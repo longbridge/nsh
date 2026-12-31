@@ -213,6 +213,7 @@ impl<M: TextEngine> Core<M> {
                 }
                 if !self.components.left_each.is_empty() {
                     self.components.left_each.remove(&id);
+                    self.components.left_too.remove(&id);
                 }
                 None
             }

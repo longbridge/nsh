@@ -11,7 +11,7 @@
 //! at the start of a commit, so a view starts with all the props set in
 //! the JS turn before.
 
-use std::{any::Any, cell::RefCell, rc::Rc, sync::Arc};
+use std::{any::Any, cell::RefCell, collections::hash_map::Entry, rc::Rc, sync::Arc};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -208,6 +208,11 @@ pub(super) struct LeftEach {
 }
 
 impl LeftEach {
+    /// The host it left.
+    pub(super) fn host(&self) -> NodeId {
+        self.host
+    }
+
     /// Not back in its host.
     pub(super) fn is_away(&self) -> bool {
         self.away
@@ -1002,6 +1007,7 @@ pub(super) struct Expanded {
     /// The placement version a `Filled` part established when this element
     /// was applied. `fill.at` is the current placement: an older part
     /// leaving after a newer one moved the fill must not take it away again.
+    /// Of a `JsChild`, the host of the view it is in ([`Self::view_host`]).
     filled_placement: u32,
     pub(super) children: Vec<Expanded>,
 }
@@ -1023,6 +1029,20 @@ impl Expanded {
             filled_placement: 0,
             children: Vec::new(),
         }
+    }
+
+    /// JS child `id` in the view of `host`, a row by itself or in one.
+    fn js_child(id: NodeId, host: NodeId) -> Self {
+        Self {
+            filled_placement: host,
+            ..Self::js(id, Part::JsChild)
+        }
+    }
+
+    /// The host of the view a `JsChild` is in.
+    pub(super) fn view_host(&self) -> NodeId {
+        debug_assert!(self.part == Part::JsChild);
+        self.filled_placement
     }
 
     /// Whether this expanded element is a bare view node with no children,
@@ -1555,7 +1575,13 @@ pub(super) struct Components {
     /// the node where JS has put it since. Kept as the child comes back in
     /// the same commit ([`LeftEach::away`]). Cleared after each commit.
     pub(super) left_each: FxHashMap<NodeId, LeftEach>,
-    /// One of [`Self::left_each`] may be away ([`LeftEach::is_away`]).
+    /// The other hosts such a child left, which may have an element for it
+    /// too: a view out of the tree keeps the one of a child that left it,
+    /// which can leave the next host in a later commit, the one the first
+    /// goes in.
+    pub(super) left_too: FxHashMap<NodeId, Vec<LeftEach>>,
+    /// One of [`Self::left_each`] or [`Self::left_too`] may be away
+    /// ([`LeftEach::is_away`]).
     pub(super) child_away: bool,
     /// JS children put back in the host they left ([`Self::left_each`]) in
     /// the same commit: that host and the child. Their elements stay, so
@@ -1907,6 +1933,7 @@ impl Default for Components {
             releasing_hosts: FxHashSet::default(),
             js_child_hosts: FxHashMap::default(),
             left_each: FxHashMap::default(),
+            left_too: FxHashMap::default(),
             child_away: false,
             back_each: Vec::new(),
             #[cfg(test)]
@@ -3166,6 +3193,7 @@ impl<M: TextEngine> Core<M> {
                 // Back in the host it left: its element there stays its own,
                 // and takes it again before the views render.
                 if !self.components.left_each.is_empty() {
+                    self.left_first(child, parent);
                     let rows = self.rows_key(place);
                     if let Some(left) = self.components.left_each.get_mut(&child)
                         && left.host == parent
@@ -3188,7 +3216,7 @@ impl<M: TextEngine> Core<M> {
                     // Before its next JS sibling, else before what the
                     // view puts after the children.
                     Placement::At(p, anchor) => {
-                        let anchor = self.anchor_node(anchor);
+                        let anchor = self.anchor_node(anchor, parent);
                         self.apply_op(Op::Insert {
                             parent: p,
                             child,
@@ -3196,7 +3224,7 @@ impl<M: TextEngine> Core<M> {
                         })?;
                     }
                     Placement::Nested(nested, anchor) => {
-                        let anchor = self.anchor_node(anchor);
+                        let anchor = self.anchor_node(anchor, parent);
                         self.join_nested_at(nested, child, at.and(before).or(anchor));
                     }
                     // Its wrapper is the view's (a region of them, keyed
@@ -3219,17 +3247,7 @@ impl<M: TextEngine> Core<M> {
                         let was_in = self
                             .key(child)
                             .map_or(NO_KEY, |key| self.nodes[key as usize].parent);
-                        // (The first it left in this commit: only that one
-                        // has an element for it.)
-                        let first = LeftEach {
-                            host: parent,
-                            away: true,
-                            was_in,
-                            bare: false,
-                        };
-                        let left = self.components.left_each.entry(child);
-                        left.and_modify(|left| left.away = true).or_insert(first);
-                        self.components.child_away = true;
+                        self.note_left(child, parent, was_in);
                     }
                     self.mark_js_children_changed(parent);
                     if empty || matches!(place, Placement::Each { .. }) {
@@ -4204,6 +4222,42 @@ impl<M: TextEngine> Core<M> {
         found.filter(|&above| !self.waits_for_tree(above))
     }
 
+    /// Notes that JS child `child` left `host`, which places its children one
+    /// by one: it was in the node with key `was_in`.
+    fn note_left(&mut self, child: NodeId, host: NodeId, was_in: u32) {
+        let left = LeftEach {
+            host,
+            away: true,
+            was_in,
+            bare: false,
+        };
+        self.components.child_away = true;
+        match self.components.left_each.entry(child) {
+            Entry::Vacant(first) => {
+                first.insert(left);
+            }
+            Entry::Occupied(mut first) if first.get().host == host => first.get_mut().away = true,
+            Entry::Occupied(_) => {
+                let too = self.components.left_too.entry(child).or_default();
+                match too.iter_mut().find(|left| left.host == host) {
+                    Some(left) => left.away = true,
+                    None => too.push(left),
+                }
+            }
+        }
+    }
+
+    /// `child` joins `host`: if that is one of the hosts it left, its entry
+    /// becomes the first ([`Components::left_each`]).
+    fn left_first(&mut self, child: NodeId, host: NodeId) {
+        if let Some(too) = self.components.left_too.get_mut(&child)
+            && let Some(left) = too.iter_mut().find(|left| left.host == host)
+            && let Some(first) = self.components.left_each.get_mut(&child)
+        {
+            std::mem::swap(first, left);
+        }
+    }
+
     /// Before the view of `inst` is released: the JS children that left the
     /// host stay where JS has put them since. A live view lets go of their
     /// elements in the commit they leave in
@@ -4214,17 +4268,14 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         let mut stack: Vec<&Expanded> = inst.root.iter().collect();
+        let mut spared = Vec::new();
         while let Some(e) = stack.pop() {
             match e.part {
                 Part::JsChild if !inst.js_children.contains(&e.id) => {
-                    let left = LeftEach {
-                        host,
-                        away: true,
-                        was_in: NO_KEY,
-                        bare: false,
-                    };
-                    self.components.left_each.insert(e.id, left);
-                    self.components.child_away = true;
+                    // (Left the one that passed it on here: known.)
+                    if !self.left_view(e.id, host) {
+                        spared.push(e.id);
+                    }
                 }
                 Part::Region(region) => {
                     if let Some(state) = self.components.regions.get(&region) {
@@ -4233,6 +4284,9 @@ impl<M: TextEngine> Core<M> {
                 }
                 _ => stack.extend(&e.children),
             }
+        }
+        for child in spared {
+            self.note_left(child, host, NO_KEY);
         }
     }
 
@@ -6328,7 +6382,7 @@ impl<M: TextEngine> Core<M> {
                     old[j] = None;
                 }
                 if inst.js_children.contains(&id) {
-                    let mut e = Expanded::js(id, Part::JsChild);
+                    let mut e = Expanded::js_child(id, host);
                     // An `Each` row returning its JS child unwrapped keeps the
                     // row's key so a later update finds it (`NewChild::Kept`).
                     e.key = el.key;
@@ -6763,7 +6817,8 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// The child at `at` of `nested`, if a component passed it on one by one
-    /// (`children_each`) and it left that component since.
+    /// (`children_each`) and it left that component since. Not one that left
+    /// another component and joined this one.
     fn passed_and_left(&self, nested: NodeId, at: usize) -> Option<NodeId> {
         if self.components.left_each.is_empty() {
             return None;
@@ -6774,11 +6829,7 @@ impl<M: TextEngine> Core<M> {
             .get(&nested)?
             .js_children
             .get(at)?;
-        self.components
-            .left_each
-            .get(&child)
-            .is_some_and(|left| left.away)
-            .then_some(child)
+        self.left_view(child, nested).then_some(child)
     }
 
     /// Whether slot node `child` is another component's than `nested`'s, whose
@@ -7236,7 +7287,7 @@ impl<M: TextEngine> Core<M> {
             Placement::At(parent, anchor) => {
                 let parent_key = self.key(parent).ok();
                 // An anchor that left the parent: at the end.
-                let mut before = self.anchor_node(anchor).filter(|&a| {
+                let mut before = self.anchor_node(anchor, nested).filter(|&a| {
                     self.key(a)
                         .is_ok_and(|k| Some(self.nodes[k as usize].parent) == parent_key)
                 });
@@ -7256,7 +7307,7 @@ impl<M: TextEngine> Core<M> {
                 }
             }
             Placement::Nested(other, anchor) => {
-                let before = self.anchor_node(anchor);
+                let before = self.anchor_node(anchor, nested);
                 self.place_in_nested(other, &nodes, before);
             }
             _ => {}
@@ -8539,10 +8590,20 @@ impl<M: TextEngine> Core<M> {
             }
             // A JS child leaves the wrapper being released, unless it left
             // the host before (detached then): JS may have put it in a
-            // view of its own since (#5306).
+            // view of its own or another component since (#5306). Each view
+            // it was passed on to lets go of it so.
             Part::JsChild => {
-                let left = &mut self.components.left_each;
-                if left.is_empty() || !left.remove(&e.id).is_some_and(|left| left.away) {
+                if self.components.left_each.is_empty() {
+                    self.leave_released(e.id, deleted);
+                } else if !self.left_view(e.id, e.view_host()) {
+                    let left = self.components.left_each.get(&e.id);
+                    if self.components.left_too.is_empty()
+                        && left.is_some_and(|left| {
+                            !left.away && self.is_in_view_of(e.view_host(), left.host)
+                        })
+                    {
+                        self.components.left_each.remove(&e.id);
+                    }
                     self.leave_released(e.id, deleted);
                 }
                 return;
@@ -8707,7 +8768,9 @@ impl<M: TextEngine> Core<M> {
             None => content.contains(&id),
         };
         for &child in &inst.js_children {
-            if !in_content(child) {
+            // (One that left the component that passed it on here is where
+            // JS put it.)
+            if !in_content(child) && !self.left_view(child, host) {
                 self.leave_released(child, deleted);
             }
         }

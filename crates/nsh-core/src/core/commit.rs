@@ -14,7 +14,10 @@ impl<M: TextEngine> Core<M> {
         self.components.committing = false;
         // The hosts the children left have rendered: an entry left (a host
         // that made no element for the child) must not spare a later one.
-        self.components.left_each.clear();
+        if !self.components.left_each.is_empty() {
+            self.components.left_each.clear();
+            self.components.left_too.clear();
+        }
         if let Some(batch) = &batch {
             self.work.commits += 1;
             self.work.mount_items += batch.items.len() as u64;

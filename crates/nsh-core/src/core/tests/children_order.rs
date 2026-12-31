@@ -737,3 +737,262 @@ fn a_region_of_a_nested_component_passes_over_a_child_that_left() {
     write(&mut c, || set_pages(2));
     assert_eq!(row(&c), "page-0 page-1 kid-6");
 }
+
+/// As [`Shell`], with pages after the children.
+#[component]
+fn ShellPagesAfter(props: GroupProps) -> impl IntoElement {
+    shell().child(props.children).child(pages(0))
+}
+
+/// Passes the children on to a component that places them one by one, with
+/// pages after them.
+#[component]
+fn EachPagesAfter(props: GroupProps) -> impl IntoElement {
+    only_each().child(props.children).child(pages(0))
+}
+
+#[component]
+fn OnlyEach(props: GroupProps) -> impl IntoElement {
+    view().children_each(props.children, |child, _| child)
+}
+
+/// As [`EachPagesAfter`], with the pages first.
+#[component]
+fn EachPagesFirst(props: GroupProps) -> impl IntoElement {
+    only_each().child(pages(1)).child(props.children)
+}
+
+/// The component the children are passed on to one by one shows while its
+/// number of pages is even.
+#[component]
+fn EachToOneThatGoes(props: GroupProps) -> impl IntoElement {
+    let pages = signal(0u32);
+    PAGES.with(|s| s.set(Some(pages)));
+    let children = props.children;
+    view().child(when(
+        move || pages.get().is_multiple_of(2),
+        move || only_each().children_each(children, |child, _| child),
+    ))
+}
+
+/// Components `A` on node 2 and `B` on node 20 with these children, and the
+/// pages of each.
+fn mount_two<A: Component, B: Component>(
+    first: &[NodeId],
+    second: &[NodeId],
+) -> (Core<FakeEngine>, [Option<Signal<u32>>; 2]) {
+    let mut c = core();
+    let mut registry = Registry::new();
+    registry.register::<A>();
+    registry.register::<B>();
+    c.set_components(registry);
+    let hosts = [
+        (2, std::any::type_name::<A>(), first),
+        (20, std::any::type_name::<B>(), second),
+    ];
+    let pages = hosts.map(|(host, component, children)| {
+        PAGES.with(|p| p.set(None));
+        let mut ops = vec![
+            Op::Create {
+                id: host,
+                tag: Tag::View,
+            },
+            Op::SetProp {
+                id: host,
+                prop: crate::Prop::Component(component.into()),
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: host,
+                before: None,
+            },
+        ];
+        for &child in children {
+            // (Into this one alone.)
+            ops.extend(js_child(child, None).into_iter().take(2));
+            ops.push(Op::Insert {
+                parent: host,
+                child,
+                before: None,
+            });
+        }
+        apply(&mut c, ops);
+        let _ = c.commit();
+        PAGES.with(Cell::get)
+    });
+    (c, pages)
+}
+
+/// JS moves a child of `A` to `B`, both mounted, as the pages of one, the
+/// other or both change in the same commit: compared with the two mounted so.
+fn moves_to_a_mounted_component<A: Component, B: Component>(wrong: &mut Vec<String>) {
+    let name = |name: &'static str| name.rsplit("::").next().unwrap();
+    let show = |c: &Core<FakeEngine>| {
+        let [first, second] = [2, 20].map(|host| within(c, host).join(" "));
+        format!("[{first}] [{second}]")
+    };
+    for (first, second) in [
+        (None, None),
+        (Some(3), None),
+        (None, Some(3)),
+        (Some(3), Some(1)),
+    ] {
+        for taken_out in [false, true] {
+            let set = |c: &mut Core<FakeEngine>, pages: [Option<Signal<u32>>; 2]| {
+                write(c, || {
+                    for (pages, count) in pages.into_iter().zip([first, second]) {
+                        if let (Some(pages), Some(count)) = (pages, count) {
+                            pages.set(count);
+                        }
+                    }
+                })
+            };
+            let (mut c, pages) = mount_two::<A, B>(&[4, 6], &[8]);
+            if taken_out {
+                apply(&mut c, vec![js_removes(4)]);
+            }
+            apply(
+                &mut c,
+                vec![Op::Insert {
+                    parent: 20,
+                    child: 4,
+                    before: Some(8),
+                }],
+            );
+            set(&mut c, pages);
+            let mut shown = show(&c);
+            let (mut fresh, pages) = mount_two::<A, B>(&[6], &[4, 8]);
+            set(&mut fresh, pages);
+            let mut expected = show(&fresh);
+            // What each has is what it shows: the next commit goes by that.
+            for (c, all) in [(&mut c, &mut shown), (&mut fresh, &mut expected)] {
+                apply(c, js_child(10, Some(6)));
+                let _ = c.commit();
+                apply(
+                    c,
+                    vec![Op::Insert {
+                        parent: 20,
+                        child: 6,
+                        before: Some(4),
+                    }],
+                );
+                let _ = c.commit();
+                *all += &format!(", then {}", show(c));
+            }
+            if shown != expected {
+                wrong.push(format!(
+                    "{} to {}, pages {first:?} {second:?}, taken out {taken_out}: {shown}, not {expected}",
+                    name(std::any::type_name::<A>()),
+                    name(std::any::type_name::<B>()),
+                ));
+            }
+        }
+    }
+}
+
+/// A child that leaves a component placing its children one by one, for
+/// another one mounted already: what the first passed it on to has it until
+/// its region runs, which neither goes before it nor takes it out of the
+/// second, and the second does not take it for one that left.
+#[test]
+fn a_child_moved_to_another_mounted_component_shows_there() {
+    let mut wrong = Vec::new();
+    macro_rules! moves {
+        ($($from:ident to $($to:ident)+;)+) => {
+            $($(moves_to_a_mounted_component::<$from, $to>(&mut wrong);)+)+
+        };
+    }
+    moves! {
+        OnlyEach to Shell ShellPagesAfter EachPagesAfter EachPagesFirst WrapsEach EachToEach ShellsEach EachToWraps;
+        NestedEachPager to Shell ShellPagesAfter EachPagesAfter EachPagesFirst WrapsEach EachToEach;
+        ShellsEach to Shell ShellPagesAfter EachPagesAfter EachPagesFirst WrapsEach EachToEach;
+        EachToWraps to Shell ShellPagesAfter EachPagesAfter EachPagesFirst WrapsEach EachToEach;
+        EachToEach to Shell ShellPagesAfter EachPagesAfter EachPagesFirst WrapsEach NestedEachPager ShellsEach EachToWraps;
+        EachToDeeper to Shell ShellPagesAfter EachPagesAfter EachPagesFirst WrapsEach EachToEach;
+        EachToOneThatGoes to Shell ShellPagesAfter EachPagesAfter EachPagesFirst WrapsEach EachToEach;
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Shows none of its children.
+#[component]
+fn Collapsed(props: GroupProps) -> impl IntoElement {
+    let children = props.children;
+    view().child(when(|| false, move || children))
+}
+
+#[component]
+fn EachToCollapsed(props: GroupProps) -> impl IntoElement {
+    collapsed().children_each(props.children, |child, _| child)
+}
+
+/// JS moves child 8 twice, in a commit each, as the component it left first
+/// waits out of the tree and still has an element for it: neither that one,
+/// released in the second commit, nor the one it left next takes it out of
+/// where it is.
+#[test]
+fn a_child_that_left_two_components_stays_in_the_third() {
+    stays_in_the_third::<OnlyEach>(true);
+    // (Passed on to one that shows none, it is in no view there.)
+    stays_in_the_third::<EachToCollapsed>(false);
+}
+
+fn stays_in_the_third<Second: Component>(shown: bool) {
+    for released_first in [true, false] {
+        let mut c = core();
+        let mut registry = Registry::new();
+        registry.register::<Second>();
+        registry.register::<WrapsEach>();
+        registry.register::<Shell>();
+        c.set_components(registry);
+        let insert = |parent, child| Op::Insert {
+            parent,
+            child,
+            before: None,
+        };
+        let mut ops = Vec::new();
+        for (id, component) in [
+            (2, std::any::type_name::<Shell>()),
+            (6, std::any::type_name::<WrapsEach>()),
+            (20, std::any::type_name::<Second>()),
+            (22, std::any::type_name::<Shell>()),
+        ] {
+            ops.push(Op::Create { id, tag: Tag::View });
+            ops.push(Op::SetProp {
+                id,
+                prop: crate::Prop::Component(component.into()),
+            });
+        }
+        ops.extend(js_child(8, None).into_iter().take(2));
+        ops.extend([insert(6, 8), insert(2, 6)]);
+        ops.extend([2, 20, 22].map(|host| insert(ROOT_ID, host)));
+        apply(&mut c, ops);
+        let _ = c.commit();
+        apply(
+            &mut c,
+            vec![
+                Op::Remove {
+                    parent: ROOT_ID,
+                    child: 2,
+                },
+                Op::Release { id: 2 },
+            ],
+        );
+        let _ = c.commit();
+        apply(&mut c, vec![insert(20, 8)]);
+        let _ = c.commit();
+        assert_eq!(within(&c, 20).contains(&"kid-8".into()), shown);
+        let mut ops = vec![Op::Release { id: 6 }, insert(22, 8)];
+        if !released_first {
+            ops.reverse();
+        }
+        apply(&mut c, ops);
+        let _ = c.commit();
+        assert_eq!(within(&c, 20), [""; 0], "released first: {released_first}");
+        assert_eq!(
+            within(&c, 22),
+            ["kid-8"],
+            "released first: {released_first}"
+        );
+    }
+}

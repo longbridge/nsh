@@ -592,7 +592,7 @@ impl<M: TextEngine> Core<M> {
             Part::JsChild if inst.is_some_and(|i| !i.js_children.contains(&e.id)) => None,
             // One back by then too, and one that left the component that
             // passed it on here, until that one's region runs.
-            Part::JsChild if self.is_out(e.id) => None,
+            Part::JsChild if self.is_out(e.id, e.view_host()) => None,
             // A slot's: placed by the nested view where it places it.
             Part::Fill(_) | Part::Tooltip => None,
             _ => (e.id != 0).then_some(e.id),
@@ -613,8 +613,8 @@ impl<M: TextEngine> Core<M> {
                 })
             }
             Placement::Nested(nested, _) => {
-                let nested = self.components.instances.get(&nested)?;
-                children.find(|&id| nested.js_children.contains(&id) && !self.is_out(id))
+                let inst = self.components.instances.get(&nested)?;
+                children.find(|&id| inst.js_children.contains(&id) && !self.is_out(id, nested))
             }
             Placement::None | Placement::Each { .. } => None,
         }
@@ -661,21 +661,27 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// The node a region's nodes go before (`None`: the end).
-    pub(super) fn anchor_node(&self, anchor: Anchor) -> Option<NodeId> {
-        self.anchor_node_with(anchor, None)
+    /// The node a region's nodes go before (`None`: the end), in the view of
+    /// `host`.
+    pub(super) fn anchor_node(&self, anchor: Anchor, host: NodeId) -> Option<NodeId> {
+        self.anchor_node_with(anchor, host, None)
     }
 
     /// [`Self::anchor_node`], with the instance of the view the anchor is
     /// in when it is out of the instances (while that view is reconciled).
-    fn anchor_node_with(&self, anchor: Anchor, out: Option<&Instance>) -> Option<NodeId> {
+    fn anchor_node_with(
+        &self,
+        anchor: Anchor,
+        host: NodeId,
+        out: Option<&Instance>,
+    ) -> Option<NodeId> {
         let mut anchor = anchor;
         loop {
             match anchor {
                 Anchor::End => return None,
                 // (The region of a row, before the row of one that is out:
                 // at the end, until the region of the rows places both.)
-                Anchor::Node(id) => return (!self.is_out(id)).then_some(id),
+                Anchor::Node(id) => return (!self.is_out(id, host)).then_some(id),
                 Anchor::Region(region) => {
                     if let Some(first) = self.first_node(region) {
                         return Some(first);
@@ -1078,7 +1084,7 @@ impl<M: TextEngine> Core<M> {
         }
         // (Resolved with the host's instance back: a region after this one
         // may hold its JS children.)
-        let mut before = self.anchor_node(state.anchor);
+        let mut before = self.anchor_node(state.anchor, host);
         if nested {
             self.place_in_nested(parent, &nodes, before);
             return;
@@ -1334,7 +1340,7 @@ impl<M: TextEngine> Core<M> {
                     .instances
                     .get(&parent)
                     .and_then(|p| p.js_children.contains(&old_id).then_some(old_id))
-                    .or_else(|| self.anchor_node_with(tail_anchor, Some(&inst)));
+                    .or_else(|| self.anchor_node_with(tail_anchor, host, Some(&inst)));
                 self.place_in_nested(parent, &nodes, before);
                 self.forget_nested(parent, old_id);
                 self.release_expanded(old_exp);
@@ -1344,7 +1350,7 @@ impl<M: TextEngine> Core<M> {
                     .ok()
                     .zip(self.key(old_id).ok())
                     .and_then(|(pk, ok)| (self.nodes[ok as usize].parent == pk).then_some(old_id))
-                    .or_else(|| self.anchor_node_with(tail_anchor, Some(&inst)));
+                    .or_else(|| self.anchor_node_with(tail_anchor, host, Some(&inst)));
                 for &child in &nodes {
                     let _ = self.apply_op(Op::Insert {
                         parent,
@@ -1443,7 +1449,8 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn put_back_children(&mut self) {
         if self.components.child_away {
             let mut left = self.components.left_each.values();
-            self.components.child_away = left.any(LeftEach::is_away);
+            self.components.child_away =
+                left.any(LeftEach::is_away) || !self.components.left_too.is_empty();
         }
         let mut back = std::mem::take(&mut self.components.back_each);
         while let Some(&(host, _)) = back.first() {
@@ -1473,12 +1480,12 @@ impl<M: TextEngine> Core<M> {
             Placement::Nested(nested, _) => self.put_back_in(nested, children),
             Placement::At(parent, anchor) => {
                 let kids = inst.js_children.to_vec();
-                let mut before = self.anchor_node(anchor);
+                let mut before = self.anchor_node(anchor, host);
                 for child in kids.into_iter().rev() {
                     if !children.contains(&child) {
                         // Another one that left in this commit, for a view
                         // of the app's or for none: not in the parent.
-                        if self.has_left(child) {
+                        if self.has_left(child, host) {
                             continue;
                         }
                     } else if self.is_detached(child) {
@@ -1588,15 +1595,36 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// Whether JS child `id` is out of the tree, or left the view of `host`
+    /// ([`Self::left_view`]).
+    fn has_left(&self, id: NodeId, host: NodeId) -> bool {
+        self.is_detached(id) || self.left_view(id, host)
+    }
+
     /// Whether JS child `id` left in this commit a host placing its children
-    /// one by one, and is not back.
-    fn has_left(&self, id: NodeId) -> bool {
-        self.is_detached(id)
-            || self
-                .components
-                .left_each
-                .get(&id)
-                .is_some_and(|left| left.is_away())
+    /// one by one, whose view the one of `host` is or is in, and is not back:
+    /// what `host`'s still has of it is from before. Another component JS put
+    /// it in since has it now.
+    pub(super) fn left_view(&self, id: NodeId, host: NodeId) -> bool {
+        if !self.components.child_away {
+            return false;
+        }
+        let of_host = |left: &LeftEach| left.is_away() && self.is_in_view_of(host, left.host());
+        self.components.left_each.get(&id).is_some_and(of_host)
+            || !self.components.left_too.is_empty()
+                && (self.components.left_too.get(&id)).is_some_and(|too| too.iter().any(of_host))
+    }
+
+    /// Whether the view of `host` is that of `outer`, or the one of a
+    /// component in it.
+    pub(super) fn is_in_view_of(&self, mut host: NodeId, outer: NodeId) -> bool {
+        while host != outer {
+            match self.components.owners.get(&host) {
+                Some(&above) => host = above,
+                None => return false,
+            }
+        }
+        true
     }
 
     /// Whether JS child `id` is back in the host it left in this commit and
@@ -1608,20 +1636,19 @@ impl<M: TextEngine> Core<M> {
             && left.get(&id).is_some_and(LeftEach::waits_for_region)
     }
 
-    /// Whether JS child `id`, still an element of a view, left a host in
-    /// this commit and is not where that view has it: out of the tree, or
-    /// in a view of the app's. Nothing goes before it.
-    fn is_out(&self, id: NodeId) -> bool {
+    /// Whether JS child `id`, still an element of the view of `host`, left a
+    /// host in this commit and is not where that view has it: out of the
+    /// tree, in a view of the app's or in another component. Nothing goes
+    /// before it.
+    fn is_out(&self, id: NodeId, host: NodeId) -> bool {
         let left = &self.components.left_each;
         if left.is_empty() {
-            false
-        } else if self.is_detached(id) {
-            left.contains_key(&id)
-        } else {
-            self.components.child_away
-                && left.get(&id).is_some_and(LeftEach::is_away)
-                && !self.components.js_child_hosts.contains_key(&id)
+            return false;
         }
+        // (One that joined another component is as new there, though out of
+        // the tree until its region puts it in.)
+        left.get(&id)
+            .is_some_and(|left| !left.is_away() && self.is_detached(id) || self.left_view(id, host))
     }
 
     /// Whether node `id` is in no parent.
