@@ -4518,44 +4518,53 @@ pub(crate) fn selection_key(
     event: &objc2_app_kit::NSEvent,
 ) -> bool {
     use objc2_app_kit::NSEventModifierFlags;
-    // A dialog over the selection, or another window, has keys of its own.
-    if !selection_in_scope(surface) {
+    let Some(target) = last_pressed(surface) else {
         return false;
-    }
+    };
     let command = event
         .modifierFlags()
         .contains(NSEventModifierFlags::Command);
-    if let Some((movement, direction)) = extend_key(event)
+    let shortcut = command
+        .then(|| crate::input::shortcut_key(event))
+        .flatten()
+        .filter(|key| matches!(key, 'a' | 'c'));
+    let extend = extend_key(event);
+    let escape = event.keyCode() == 53;
+    // Most keys do nothing to a selection: they do not ask where it is.
+    if shortcut.is_none() && extend.is_none() && !escape {
+        return false;
+    }
+    // A dialog over the selection, or another window, has keys of its own.
+    if !selection_shown(&target) || !target.is_within(&crate::navigation::focus_scope(surface)) {
+        return false;
+    }
+    if let Some((movement, direction)) = extend
         && crate::selectable_view::extend_by_key(surface, movement, direction)
     {
         return true;
     }
-    match crate::input::shortcut_key(event) {
-        Some('c') if command => copy(surface),
-        Some('a') if command => select_all(surface),
-        // Escape.
-        _ if event.keyCode() == 53 && has_selection(surface) => {
+    match shortcut {
+        Some('c') => copy(surface),
+        Some(_) => select_all(surface),
+        None if escape && has_selection(surface) => {
             clear(surface);
             true
         }
-        _ => false,
+        None => false,
     }
 }
 
-/// Whether what was last pressed to select is in the window the key is in,
-/// with no dialog over it ([`crate::navigation::focus_scope`]).
-fn selection_in_scope(surface: &crate::surface::Surface) -> bool {
-    visible_target(surface)
-        .is_some_and(|view| view.is_within(&crate::navigation::focus_scope(surface)))
-}
-
-fn visible_target(surface: &crate::surface::Surface) -> Option<crate::view::NshView> {
+/// What was last pressed to select.
+fn last_pressed(surface: &crate::surface::Surface) -> Option<crate::view::NshView> {
     surface
         .selection
         .area
         .view()
         .or_else(|| surface.selection.get())
-        .filter(selection_shown)
+}
+
+fn visible_target(surface: &crate::surface::Surface) -> Option<crate::view::NshView> {
+    last_pressed(surface).filter(selection_shown)
 }
 
 /// Follow logical parents too: a text may be a layer, or in a popup panel.
