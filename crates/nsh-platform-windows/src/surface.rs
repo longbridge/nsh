@@ -4218,14 +4218,22 @@ mod tests {
         assert_ne!(info.flags.0 & CURSOR_SHOWING.0, 0);
         assert_ne!(info.hCursor, upright, "vertical text kept the I-beam");
 
-        // So do the zoom cursors, not a system one in their place.
+        // The zoom cursors and badged arrows have distinct handles of their own.
         let system = [IDC_ARROW, IDC_HAND, IDC_CROSS].map(|id| {
             // SAFETY: loads a shared system cursor.
             unsafe { LoadCursorW(None, id) }.unwrap()
         });
-        let [zoom_in, zoom_out] = [Cursor::ZoomIn, Cursor::ZoomOut].map(|cursor| {
+        let made = [
+            Cursor::ZoomIn,
+            Cursor::ZoomOut,
+            Cursor::Copy,
+            Cursor::Alias,
+            Cursor::ContextMenu,
+        ]
+        .map(|cursor| {
             apply_cursor(&surface, cursor);
             let info = cursor_info();
+            assert_eq!((info.ptScreenPos.x, info.ptScreenPos.y), (at.x, at.y));
             assert_ne!(info.flags.0 & CURSOR_SHOWING.0, 0);
             assert!(
                 !system.contains(&info.hCursor),
@@ -4233,7 +4241,11 @@ mod tests {
             );
             info.hCursor
         });
-        assert_ne!(zoom_in, zoom_out);
+        for (i, handle) in made.iter().enumerate() {
+            assert!(!made[..i].contains(handle));
+        }
+        apply_cursor(&surface, Cursor::Default);
+        assert_eq!(cursor_info().hCursor, system[0]);
     }
 
     /// The opacity the animator has written into view `id`.
