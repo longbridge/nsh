@@ -142,19 +142,33 @@ pub(crate) mod tests {
         words.iter().flat_map(|w| w.to_le_bytes()).collect()
     }
 
-    /// A compiled `<manifest android:versionName="…">`, its value of `kind`.
+    /// `length` in units of `bits`, in two of them when it does not fit one.
+    fn length(length: usize, bits: u32) -> Vec<usize> {
+        let high = 1 << (bits - 1);
+        if length < high {
+            vec![length]
+        } else {
+            vec![length >> bits | high, length & ((1 << bits) - 1)]
+        }
+    }
+
+    /// A compiled `<manifest package android:versionCode android:versionName>`,
+    /// the last one's value of `kind`. `package` has no resource id.
     fn manifest(version: &str, utf8: bool, kind: u8) -> Vec<u8> {
         let mut strings = Vec::new();
         let mut offsets = Vec::new();
-        for text in ["versionName", "manifest", version] {
+        for text in ["versionCode", "versionName", "package", "manifest", version] {
             offsets.push(strings.len() as u32);
             if utf8 {
-                strings.push(text.encode_utf16().count() as u8);
-                strings.push(text.len() as u8);
+                for count in [text.encode_utf16().count(), text.len()] {
+                    strings.extend(length(count, 8).iter().map(|unit| *unit as u8));
+                }
                 strings.extend(text.as_bytes());
                 strings.push(0);
             } else {
-                strings.extend((text.encode_utf16().count() as u16).to_le_bytes());
+                for unit in length(text.encode_utf16().count(), 16) {
+                    strings.extend((unit as u16).to_le_bytes());
+                }
                 strings.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
                 strings.extend([0, 0]);
             }
@@ -162,11 +176,14 @@ pub(crate) mod tests {
         let flags = if utf8 { UTF8 } else { 0 };
         let mut body = words(&offsets);
         body.extend(strings);
-        let pool = chunk(STRING_POOL, &words(&[3, 0, flags, 28 + 12, 0]), &body);
-        let ids = chunk(RESOURCE_MAP, &[], &words(&[VERSION_NAME]));
-        // No namespace, the name; 20-byte attributes from byte 20, one of them.
-        let mut element = words(&[u32::MAX, 1, 20 << 16 | 20, 1, 0]);
-        element.extend(words(&[u32::MAX, 0, 2, u32::from(kind) << 24 | 8, 2]));
+        let pool = chunk(STRING_POOL, &words(&[5, 0, flags, 28 + 20, 0]), &body);
+        let ids = chunk(RESOURCE_MAP, &[], &words(&[0x0101_021b, VERSION_NAME]));
+        // No namespace, the name; 20-byte attributes from byte 20, three of them.
+        let mut element = words(&[u32::MAX, 3, 20 << 16 | 20, 3, 0]);
+        let string = u32::from(TYPE_STRING) << 24 | 8;
+        element.extend(words(&[u32::MAX, 2, 3, string, 3]));
+        element.extend(words(&[u32::MAX, 0, u32::MAX, 0x10 << 24 | 8, 7]));
+        element.extend(words(&[u32::MAX, 1, 4, u32::from(kind) << 24 | 8, 4]));
         let root = chunk(START_ELEMENT, &words(&[1, u32::MAX]), &element);
         chunk(0x0003, &[], &[pool, ids, root].concat())
     }
@@ -194,11 +211,15 @@ pub(crate) mod tests {
             Some("1.3.0-beta.1")
         );
         for utf8 in [true, false] {
-            let manifest = manifest("1.3 测试", utf8, TYPE_STRING);
-            assert_eq!(
-                manifest_version_name(&manifest).as_deref(),
-                Some("1.3 测试")
-            );
+            for version in ["1.3 测试", &"测".repeat(200), &"1".repeat(0x8001)] {
+                if utf8 && version.len() > 0x7fff {
+                    continue;
+                }
+                assert_eq!(
+                    manifest_version_name(&manifest(version, utf8, TYPE_STRING)).as_deref(),
+                    Some(version)
+                );
+            }
         }
     }
 

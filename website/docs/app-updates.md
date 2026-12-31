@@ -135,8 +135,8 @@ manifest. Google Play `.aab` builds (`--format aab`) omit `REQUEST_INSTALL_PACKA
 never attempt in-app APK installation and select only the `"android"` store link.
 
 `nsh update-manifest` reads the `versionName` inside each APK and refuses an APK of another version, even when its file
-name has the right one. It only warns when the `versionName` cannot be read or is not semver, such as a label an APK
-built by other means may have.
+name has the right one. It only warns when the `versionName` cannot be read, is not semver, or differs in build
+metadata only (`1.3.0+free`), as in an APK built by other means.
 
 Upload the archives, `latest.json` and `latest.json.sig` (with `--key`) as assets of the GitHub Release, or to your host
 next to each other. A release marked as a draft or prerelease on GitHub is not offered.

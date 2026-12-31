@@ -1111,22 +1111,32 @@ mod tests {
         }
 
         let out = dir.join("out");
-        manifest(ManifestOptions {
-            archives: &archives,
-            package: None,
-            entry: &dir,
-            key: None,
-            notes: &[],
-            links: &[
-                "android=https://play.google.com/store/apps/details?id=com.example.app".to_owned(),
-            ],
-            previous: &[],
-            previous_packages: &[],
-            base_url: Some("https://github.com/owner/repo/releases/download/v1.3.0"),
-            channel: None,
-            out: &out,
-        })
-        .unwrap();
+        let write = || {
+            manifest(ManifestOptions {
+                archives: &archives,
+                package: None,
+                entry: &dir,
+                key: None,
+                notes: &[],
+                links: &[
+                    "android=https://play.google.com/store/apps/details?id=com.example.app"
+                        .to_owned(),
+                ],
+                previous: &[],
+                previous_packages: &[],
+                base_url: Some("https://github.com/owner/repo/releases/download/v1.3.0"),
+                channel: None,
+                out: &out,
+            })
+        };
+        // An older APK under the new version's name.
+        fs::write(&archives[1], crate::apk_version::tests::apk("1.2.0")).unwrap();
+        let error = write().unwrap_err().to_string();
+        assert!(error.contains("is version 1.2.0"), "{error}");
+        assert!(!out.join(MANIFEST).exists());
+
+        fs::write(&archives[1], &apk_bytes).unwrap();
+        write().unwrap();
         let written: Manifest =
             serde_json::from_slice(&fs::read(out.join(MANIFEST)).unwrap()).unwrap();
         let arm64 = written.platforms.get("android-aarch64").unwrap();
