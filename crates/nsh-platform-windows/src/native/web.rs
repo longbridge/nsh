@@ -1905,7 +1905,11 @@ impl WebItem {
         if let Some(asked) = &asked {
             state.url.clone_from(asked);
         }
-        *self.loading.borrow_mut() = id.map(|id| Loading { id, asked });
+        *self.loading.borrow_mut() = id.map(|id| Loading {
+            id,
+            asked,
+            scripts: self.javascript_enabled(),
+        });
         self.emitter.emit(EventKind::LoadStart, || state.payload());
         self.emitter
             .emit(EventKind::NavigationStateChange, || state.payload());
@@ -1940,14 +1944,22 @@ impl WebItem {
     /// The page of navigation `id` replaced the one before it and is still
     /// loading, perhaps for long: its URL is the current one from now on.
     fn on_load_committed(&self, id: u64, state: impl FnOnce() -> Navigation) {
-        let applied = self.applied.borrow();
+        let started = match &*self.loading.borrow() {
+            Some(l) if l.id == id => Some(l.scripts),
+            _ => None,
+        };
         self.page_scripts
-            .set(applied.as_ref().is_none_or(|p| p.javascript_enabled));
-        drop(applied);
-        if self.is_loading(id) {
+            .set(started.unwrap_or_else(|| self.javascript_enabled()));
+        if started.is_some() {
             self.emitter
                 .emit(EventKind::NavigationStateChange, || state().payload());
         }
+    }
+
+    /// Whether the page that is loaded next may run scripts.
+    fn javascript_enabled(&self) -> bool {
+        let applied = self.applied.borrow();
+        applied.as_ref().is_none_or(|p| p.javascript_enabled)
     }
 
     /// The document scripts to run again now that the document is parsed.
@@ -3597,11 +3609,7 @@ impl WebItem {
         }
         if self.should_defer_actions() {
             if let Command::Evaluate { request, .. } = command
-                && !self
-                    .applied
-                    .borrow()
-                    .as_ref()
-                    .is_none_or(|p| p.javascript_enabled)
+                && !self.javascript_enabled()
             {
                 self.evaluations.reject_scripts_disabled(*request);
             } else {
@@ -3628,12 +3636,8 @@ impl WebItem {
         }
         match command {
             Command::Evaluate { request, script } => {
-                let scripts = self
-                    .applied
-                    .borrow()
-                    .as_ref()
-                    .is_none_or(|p| p.javascript_enabled);
-                self.evaluations.start(*request, script, scripts);
+                self.evaluations
+                    .start(*request, script, self.javascript_enabled());
                 return;
             }
             Command::CancelEvaluate { request } => {
@@ -5269,6 +5273,10 @@ struct Loading {
     /// The URL the app itself asked for, when it did; `None` for a
     /// navigation the page or the user started, reload and history included.
     asked: Option<String>,
+    /// Whether its page runs scripts: WebView2 takes the setting as it starts
+    /// (each redirect is a start too), and a change on the way has to wait
+    /// for the next page.
+    scripts: bool,
 }
 
 /// The page's navigation state, as `WebViewNavigation`.
@@ -6370,18 +6378,32 @@ mod tests {
                 ..WebProps::default()
             });
         };
-        let load = |id| item.on_load_committed(id, Navigation::default);
+        let start = |id| item.on_load_started(Some(id), String::new(), Navigation::default());
+        let commit = |id| item.on_load_committed(id, Navigation::default);
         scripts(true);
-        load(1);
+        start(1);
+        commit(1);
         assert!(item.scripts_left().is_empty());
-        // The page shown keeps its scripts.
+        // The page shown keeps its scripts, and one on its way gets them.
+        start(2);
         scripts(false);
         assert!(item.scripts_left().is_empty());
-        load(2);
-        assert_eq!(
-            item.scripts_left(),
-            [scroll_style(false), after_content("x()")]
-        );
+        commit(2);
+        assert!(item.scripts_left().is_empty());
+        // The next goes without, unless they are back before a redirect.
+        for (redirected, left) in [
+            (false, vec![scroll_style(false), after_content("x()")]),
+            (true, vec![]),
+        ] {
+            scripts(false);
+            start(3);
+            scripts(true);
+            if redirected {
+                start(3);
+            }
+            commit(3);
+            assert_eq!(item.scripts_left(), left);
+        }
     }
 
     #[test]
