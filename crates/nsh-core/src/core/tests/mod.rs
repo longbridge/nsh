@@ -5476,7 +5476,7 @@ fn pinned_at_end() -> (Core<FakeEngine>, NodeId) {
 
 mod lazy_rows_reading_their_position;
 
-fn desktop_keys(c: &mut Core<FakeEngine>, reduce_motion: bool) {
+fn desktop_keys<M: TextEngine>(c: &mut Core<M>, reduce_motion: bool) {
     c.set_environment(crate::element::Environment {
         os: crate::platform::Os::Linux,
         reduce_motion,

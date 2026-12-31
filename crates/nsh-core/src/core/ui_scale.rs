@@ -17,7 +17,7 @@
 
 use std::sync::Arc;
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{Core, Key, Kind, resize_anchor::ResizeAnchor};
 use crate::{
@@ -43,8 +43,7 @@ pub(super) struct UiScaleState {
     /// An app's node -> the node bound in its place.
     proxies: FxHashMap<animation::NodeId, animation::NodeId>,
     /// What the scroll views keep through the changes since the last layout
-    /// ([`Core::keep_scrolled`]), in the order of the nodes. `None` without
-    /// a change.
+    /// ([`Core::keep_scrolled`]). `None` without a change.
     pub(super) kept: Option<Vec<ResizeAnchor>>,
 }
 
@@ -116,7 +115,7 @@ impl<M: TextEngine> Core<M> {
             _ => offset,
         };
         let mut lists = Vec::new();
-        let noted = self.ui_scaled.kept.is_some();
+        let first = self.ui_scaled.kept.is_none();
         let mut kept = self.ui_scaled.kept.take().unwrap_or_default();
         for k in &mut kept {
             if let Some(scroll) = self.kept_scroll(k) {
@@ -124,6 +123,7 @@ impl<M: TextEngine> Core<M> {
                 k.offset = (at(k.offset.0, inset.left), at(k.offset.1, inset.top));
             }
         }
+        let noted: FxHashSet<Key> = kept.iter().map(|k| k.view).collect();
         for (key, n) in self.nodes.iter() {
             let Some(scroll) = n.scroll.as_deref().filter(|_| n.created) else {
                 continue;
@@ -132,17 +132,16 @@ impl<M: TextEngine> Core<M> {
                 lists.push(key as Key);
                 continue;
             }
-            // An earlier change of this turn noted what shows, and where the
-            // views are is forgotten since.
             let (x, y) = scroll.offset;
-            if noted || (x == 0.0 && y == 0.0) {
+            if (x == 0.0 && y == 0.0) || noted.contains(&(key as Key)) {
                 continue;
             }
             let inset = scroll.behavior.content_inset;
             let offset = (at(x, inset.left), at(y, inset.top));
-            // Where a view zoomed by a pinch is in its content is not where
+            // An earlier change of this turn forgot where the views are, and
+            // where a view zoomed by a pinch is in its content is not where
             // that shows.
-            let anchor = match n.kind == Kind::Scroll && scroll.zoom == 1.0 {
+            let anchor = match first && n.kind == Kind::Scroll && scroll.zoom == 1.0 {
                 true => self.resize_anchor(key as Key, n, scroll),
                 false => None,
             };

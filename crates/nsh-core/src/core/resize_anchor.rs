@@ -19,7 +19,7 @@ use super::*;
 /// The view a scroll view keeps in place, where it was in its content before
 /// this commit's layout rounds began.
 pub(super) struct ResizeAnchor {
-    view: Key,
+    pub(super) view: Key,
     anchor: Key,
     at: f32,
     applied_by: f32,

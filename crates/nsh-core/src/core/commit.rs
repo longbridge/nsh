@@ -880,19 +880,20 @@ impl<M: TextEngine> Core<M> {
                 && let Some(scroll) = self.nodes[key as usize].scroll.as_deref_mut()
             {
                 let to = if scroll.horizontal { x.0 } else { y.0 };
+                // The one of an edge key asked after this command goes out at
+                // the end of this commit. A command after the key cancelled it.
                 let asked = scroll.asked;
-                // It goes where that puts it, not back to an edge. An edge
-                // asked after this app command goes out at the end of this
-                // commit. An app command after the key cancelled it.
-                if asked.is_none() || scroll.key_target().is_none() {
+                let keyed = asked.is_some() && scroll.key_target().is_some();
+                if !keyed {
+                    // It goes where that puts it, not back to an edge.
                     scroll.edge = None;
                 }
                 // What a `ScrollBy` asked of the view before this command goes
-                // out before it (an edge asked waits for the end of the
-                // commit), and what the layout asked of a plain one: both are
-                // of where the view was before the command. A batch without
-                // one sends in the order it had.
-                if asked.is_some_and(|a| !a.key)
+                // out before it, and what the layout asked of a plain one:
+                // both are of where the view was before the command. A batch
+                // without one sends in the order it had.
+                if !keyed
+                    && asked.is_some_and(|a| !a.key)
                     && (scroll.dependents.is_empty() || by_asked.contains(&key))
                 {
                     self.send_outer_scroll(key);

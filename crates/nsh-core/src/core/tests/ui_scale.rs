@@ -8,6 +8,7 @@ use crate::{
     animation::{MathOp, Operand},
     geometry::{point, px},
     prelude::*,
+    scroll::KeyMove,
     text::ApproxTextEngine,
     transform::TransformKind,
 };
@@ -914,6 +915,44 @@ fn a_scroll_view_pinned_to_its_end_stays_there() {
         page.zoom(scale);
         assert_eq!(page.y, page.content - 480.0, "{scale} {:?}", page.sent);
     }
+}
+
+/// The End key pressed in the turn wins over the offset the view keeps, and
+/// over an earlier scroll of the app's when the layout moves the end.
+#[test]
+fn the_end_key_wins_over_a_kept_offset() {
+    for zoom in [true, false] {
+        let mut page = ZoomedPage::new(false, 1000.0);
+        desktop_keys(&mut page.c, false);
+        if zoom {
+            page.c.key_scrolled(2, KeyMove::End);
+            page.c.set_ui_scale(1.25);
+            page.c.set_viewport(size_pt(320.0, 480.0) / 1.25);
+        } else {
+            let (x, y, animated) = (px(0.0), px(700.0), false);
+            let command = Command::ScrollTo { x, y, animated };
+            page.c.apply(Op::Command { id: 2, command }).unwrap();
+            page.c.key_scrolled(2, KeyMove::End);
+            page.c.set_viewport(size_pt(250.0, 480.0));
+        }
+        page.settle();
+        assert_eq!(page.y, page.content - 480.0, "{zoom} {:?}", page.sent);
+    }
+}
+
+/// A view at its start for the first change of a turn, which the user
+/// scrolled before the second, keeps where that took it.
+#[test]
+fn a_scroll_between_changes_of_one_turn_is_kept() {
+    let mut page = ZoomedPage::new(false, 0.0);
+    page.c.set_ui_scale(1.25);
+    page.c.set_viewport(size_pt(320.0, 480.0) / 1.25);
+    page.y = 125.0;
+    page.report();
+    page.c.set_ui_scale(1.5);
+    page.c.set_viewport(size_pt(320.0, 480.0) / 1.5);
+    page.settle();
+    assert_eq!(page.y, 150.0, "{:?}", page.sent);
 }
 
 thread_local! {
