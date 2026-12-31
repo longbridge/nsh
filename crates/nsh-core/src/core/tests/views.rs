@@ -353,6 +353,51 @@ fn events_past_the_last_bit_count_as_heard_together() {
     assert_eq!(event_bit(200), 1 << 31);
 }
 
+/// Events of a type with a `Drop` of its own.
+#[derive(Event)]
+enum DroppedEvent {
+    Press,
+    Name(String),
+}
+
+impl Drop for DroppedEvent {
+    fn drop(&mut self) {}
+}
+
+#[test]
+fn an_event_without_data_is_queued_without_an_allocation() {
+    let press = ChooserEvent::Press.__queued().0;
+    assert_eq!(size_of_val(&*press), 0);
+    assert_eq!(press.name(), "press");
+    assert!(matches!(
+        press.as_any().downcast_ref(),
+        Some(ChooserEvent::Press)
+    ));
+
+    let press = DroppedEvent::Press.__queued().0;
+    assert_eq!(size_of_val(&*press), 0);
+    assert!(matches!(
+        press.as_any().downcast_ref(),
+        Some(DroppedEvent::Press)
+    ));
+}
+
+#[test]
+fn an_event_with_data_is_queued_with_it() {
+    let pick = ChooserEvent::Pick(7).__queued().0;
+    assert_eq!(pick.name(), "pick");
+    assert!(matches!(
+        pick.as_any().downcast_ref(),
+        Some(ChooserEvent::Pick(7))
+    ));
+
+    let name = DroppedEvent::Name("a".into()).__queued().0;
+    assert!(matches!(
+        name.as_any().downcast_ref(),
+        Some(DroppedEvent::Name(name)) if name == "a"
+    ));
+}
+
 /// A region made again with what it read: its pressable text is kept
 /// (the same node), its listener the new run's.
 #[component]

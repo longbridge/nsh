@@ -77,7 +77,7 @@ impl<E: Event> Scope<E> {
     /// Sends `event` to the app (its `on<Event>` handler), or to the
     /// component whose view has this one.
     pub fn emit(&self, event: E) {
-        super::reactive::emit(self.host, Box::new(event));
+        super::reactive::emit(self.host, event.__queued().0);
     }
 
     /// Makes `api` what the component's ref does in JS (its methods) for as

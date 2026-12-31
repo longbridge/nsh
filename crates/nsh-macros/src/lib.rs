@@ -1261,6 +1261,31 @@ fn event(input: DeriveInput) -> syn::Result<TokenStream2> {
     let index_arms = variants
         .enumerate()
         .map(|(i, ident)| quote!(Self::#ident { .. } => #i));
+    // `const`: a reference to one lives as long as the program whatever its
+    // type, one with a `Drop` of its own too.
+    let units = data
+        .variants
+        .iter()
+        .filter(|v| matches!(v.fields, Fields::Unit));
+    let constants: Vec<_> = units
+        .map(|v| {
+            let ident = &v.ident;
+            quote!(Self::#ident => #ui::__private::Queued::constant(|| const { &Self::#ident }))
+        })
+        .collect();
+    let queued = (!constants.is_empty()).then(|| {
+        let others = (constants.len() < data.variants.len())
+            .then(|| quote!(_ => #ui::__private::Queued::new(self),));
+        quote! {
+            #[inline]
+            fn __queued(self) -> #ui::__private::Queued {
+                match self {
+                    #(#constants,)*
+                    #others
+                }
+            }
+        }
+    });
     // The listener methods: (variant docs, method, data type, pick arm).
     let mut listeners = Vec::new();
     for v in &data.variants {
@@ -1543,6 +1568,8 @@ fn event(input: DeriveInput) -> syn::Result<TokenStream2> {
                     #(#index_arms,)*
                 })
             }
+
+            #queued
         }
     })
 }
