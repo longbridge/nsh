@@ -313,7 +313,7 @@ pub(crate) struct Input {
     wheel_listener_last: Cell<f64>,
     /// Views that track `HOVERED`.
     hover_tracked: RefCell<FxHashSet<NodeId>>,
-    /// Views listening to mouse motion; other apps skip the extra hit test.
+    /// Views listening to mouse motion or binding the mouse position.
     mouse_tracked: RefCell<FxHashSet<NodeId>>,
     /// Views that are hovered now.
     hovered: RefCell<Vec<NshView>>,
@@ -565,8 +565,9 @@ fn hoverable(view: &NshView) -> bool {
 }
 
 fn update_hover_tracking(surface: &Surface, view: &NshView) {
-    let id = view.state().id;
-    if view.state().events.contains(EventKind::MouseMove) {
+    let id = view.id();
+    let events = view.state().events;
+    if events.contains(EventKind::MouseMove) || events.mouse_values() {
         surface.input.mouse_tracked.borrow_mut().insert(id);
     } else {
         surface.input.mouse_tracked.borrow_mut().remove(&id);
@@ -580,6 +581,12 @@ fn update_hover_tracking(surface: &Surface, view: &NshView) {
         // matters again under the pointer.
         surface.input.hovered.borrow_mut().retain(|v| v != view);
     }
+}
+
+/// Stop tracking a deleted view. A removal alone may reparent it.
+pub(crate) fn deleted(surface: &Surface, id: NodeId) {
+    surface.input.mouse_tracked.borrow_mut().remove(&id);
+    surface.input.hover_tracked.borrow_mut().remove(&id);
 }
 
 /// `Remove` / `Delete` of `view`: it and the views inside it leave the
@@ -3261,7 +3268,7 @@ fn hover_link(
 /// it. Real motion and modifier changes only: views a batch moves under a
 /// still mouse are entered ([`rehover`]), not moved over.
 fn mouse_moved(
-    surface: &Surface,
+    surface: &Rc<Surface>,
     hit: Option<&Hit>,
     at: (f32, f32),
     modifiers: Modifiers,
@@ -3273,7 +3280,8 @@ fn mouse_moved(
             .rest
             .first_move(&input.hovered.borrow(), |v| v.state().events);
         for view in &brought {
-            tell_mouse(surface, view, EventKind::MouseMove, at, modifiers, button);
+            let event = mouse_at(view, at, modifiers, button);
+            tell_mouse(surface, view, EventKind::MouseMove, event);
         }
     }
     if surface.input.mouse_tracked.borrow().is_empty() {
@@ -3282,13 +3290,17 @@ fn mouse_moved(
     let Some(hit) = hit else {
         return;
     };
-    for view in chain(&hit.view) {
-        mouse_event(surface, &view, EventKind::MouseMove, at, modifiers, button);
+    let mut wrote = false;
+    for view in std::iter::successors(Some(hit.view.clone()), NshView::parent_view) {
+        wrote |= mouse_event(surface, &view, EventKind::MouseMove, at, modifiers, button);
+    }
+    if wrote {
+        surface.write_animations();
     }
 }
 
-/// `kind` (`onMouseEnter`, `onMouseLeave`, `onMouseMove`) of `view`, if it
-/// listens, with the mouse at `(x, y)` (root coordinates).
+/// Feed and report the same local position. On a repick only a newly
+/// entered view takes a position, so a transform never drives itself.
 fn mouse_event(
     surface: &Surface,
     view: &NshView,
@@ -3296,28 +3308,43 @@ fn mouse_event(
     at: (f32, f32),
     modifiers: Modifiers,
     button: Option<nsh_core::MouseButton>,
-) {
-    let listens = view.state().events.contains(kind);
-    if listens {
-        tell_mouse(surface, view, kind, at, modifiers, button);
+) -> bool {
+    let events = view.state().events;
+    let listens = events.contains(kind);
+    let drive = events.mouse_values()
+        && (kind == EventKind::MouseMove
+            || (kind == EventKind::MouseEnter && surface.input.rest.is_at_rest()));
+    if !listens && !drive {
+        return false;
     }
+    let event = mouse_at(view, at, modifiers, button);
+    let wrote = drive
+        && surface
+            .anim
+            .borrow_mut()
+            .mouse_moved(view.id(), event.position);
+    if listens {
+        tell_mouse(surface, view, kind, event);
+    }
+    wrote
 }
 
-fn tell_mouse(
-    surface: &Surface,
+fn mouse_at(
     view: &NshView,
-    kind: EventKind,
     (x, y): (f32, f32),
     modifiers: Modifiers,
     button: Option<nsh_core::MouseButton>,
-) {
+) -> nsh_core::MouseEvent {
     let (location_x, location_y) = local(view, x, y);
-    let mut event = nsh_core::MouseEvent::new(
+    nsh_core::MouseEvent::new(
         nsh_core::geometry::point(Points(location_x), Points(location_y)),
         nsh_core::geometry::point(Points(x), Points(y)),
         modifiers.core(),
         button,
-    );
+    )
+}
+
+fn tell_mouse(surface: &Surface, view: &NshView, kind: EventKind, mut event: nsh_core::MouseEvent) {
     event.at_rest = surface.input.rest.is_at_rest();
     let id = view.state().id;
     surface.event(id, kind, EventPayload::Mouse(event));
@@ -3475,7 +3502,7 @@ fn mouse_button(button: u8) -> Option<nsh_core::MouseButton> {
 /// then those it came over from the outside in, as with the DOM's
 /// `mouseleave` / `mouseenter`.
 fn set_hovered(
-    surface: &Surface,
+    surface: &Rc<Surface>,
     views: Vec<NshView>,
     at: (f32, f32),
     modifiers: Modifiers,
@@ -3492,9 +3519,13 @@ fn set_hovered(
         set_state(surface, v, HOVERED, false);
         mouse_event(surface, v, EventKind::MouseLeave, at, modifiers, button);
     }
+    let mut wrote = false;
     for v in entered {
         set_state(surface, v, HOVERED, true);
-        mouse_event(surface, v, EventKind::MouseEnter, at, modifiers, button);
+        wrote |= mouse_event(surface, v, EventKind::MouseEnter, at, modifiers, button);
+    }
+    if wrote {
+        surface.write_animations();
     }
 }
 
@@ -3503,7 +3534,7 @@ fn set_hovered(
 /// that listen hear `onMouseMove` again where it is, with the new
 /// modifiers (an editor underlines a definition while Mod is held), as
 /// they would on the next move.
-pub(crate) fn modifiers_changed(surface: &Surface, modifiers: Modifiers) {
+pub(crate) fn modifiers_changed(surface: &Rc<Surface>, modifiers: Modifiers) {
     let input = &surface.input;
     input.modifiers.set(modifiers);
     if input.button.get().is_some() || input.pointers.borrow().iter().any(|p| p.key == Key::Mouse) {
@@ -3518,7 +3549,7 @@ pub(crate) fn modifiers_changed(surface: &Surface, modifiers: Modifiers) {
 
 /// Picks the hovered views again under a mouse that did not move: after a
 /// batch or a scroll moved views under it (or away), as on macOS.
-pub(crate) fn rehover(surface: &Surface) {
+pub(crate) fn rehover(surface: &Rc<Surface>) {
     let input = &surface.input;
     input.rest.rest();
     if input.hover_tracked.borrow().is_empty() && input.hovered.borrow().is_empty() {
@@ -4864,6 +4895,48 @@ mod tests {
         events_changed(&surface, &quiet);
         move_to(&surface, 120.0, 120.0);
         assert_eq!(hovered_ids(&surface), vec![6, 2]);
+    }
+
+    #[test]
+    fn mouse_values_follow_local_points_and_only_new_enters_at_rest() {
+        use nsh_core::{MountItem, animation::AnimationOp};
+
+        let surface = Surface::new(nsh_engine::Environment::default());
+        surface.root.state_mut().frame = rect(0.0, 0.0, 400.0, 400.0);
+        let outer = view(
+            &surface.root,
+            2,
+            ViewKind::View,
+            rect(10.0, 10.0, 200.0, 200.0),
+        );
+        let inner = view(&outer, 4, ViewKind::View, rect(80.0, 0.0, 50.0, 50.0));
+        for (v, node) in [(&outer, 1), (&inner, 2)] {
+            v.state_mut().events.set_mouse_values(true);
+            events_changed(&surface, v);
+            let mut anim = surface.anim.borrow_mut();
+            anim.apply(&MountItem::Animation(AnimationOp::CreateValue {
+                node,
+                value: -1.0,
+            }));
+            anim.apply(&MountItem::MouseValues {
+                id: v.id(),
+                x: Some(node),
+                y: None,
+            });
+        }
+        let positions = || [1, 2].map(|node| surface.anim.borrow().value(node));
+        move_to(&surface, 40.0, 20.0);
+        assert_eq!(positions(), [30.0, -1.0]);
+        // The inner view arrives under the pointer, then moves again
+        // without leaving it. Neither view has a mouse listener.
+        inner.state_mut().frame = rect(10.0, 0.0, 50.0, 50.0);
+        rehover(&surface);
+        assert_eq!(positions(), [30.0, 20.0]);
+        inner.state_mut().frame = rect(15.0, 0.0, 50.0, 50.0);
+        rehover(&surface);
+        assert_eq!(positions(), [30.0, 20.0]);
+        move_to(&surface, 50.0, 20.0);
+        assert_eq!(positions(), [40.0, 25.0]);
     }
 
     #[test]

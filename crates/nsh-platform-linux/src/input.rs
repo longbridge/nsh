@@ -165,8 +165,7 @@ pub(crate) struct Input {
     /// `onMouseLeave` / `onMouseMove` (hover is only tested while there
     /// are).
     hover_tracked: RefCell<FxHashSet<NodeId>>,
-    /// Views listening to `onMouseMove`; other apps skip looking for
-    /// listeners on every move.
+    /// Views listening to `onMouseMove` or binding the mouse position.
     mouse_tracked: RefCell<FxHashSet<NodeId>>,
     /// Views that are hovered now.
     hovered: RefCell<Vec<NshView>>,
@@ -458,8 +457,9 @@ fn hoverable(view: &NshView) -> bool {
 }
 
 fn update_hover_tracking(surface: &Surface, view: &NshView) {
-    let id = view.state().id;
-    if view.state().events.contains(EventKind::MouseMove) {
+    let id = view.id();
+    let events = view.state().events;
+    if events.contains(EventKind::MouseMove) || events.mouse_values() {
         surface.input.mouse_tracked.borrow_mut().insert(id);
     } else {
         surface.input.mouse_tracked.borrow_mut().remove(&id);
@@ -961,7 +961,7 @@ fn dispatch(surface: &Rc<Surface>, event: &gdk::Event, hit: Option<Hit>) -> glib
             hover(surface, x, y, hit);
             motion(surface, Key::Mouse, x, y, time);
             if moves_mouse(event) {
-                mouse_moved(surface, x, y, state);
+                mouse_moved(surface, x, y, state, !surface.input.rest.is_at_rest());
             }
         }
         T::TouchBegin => down(
@@ -1791,7 +1791,7 @@ pub(crate) fn simulate(surface: &Rc<Surface>, action: Simulated) {
             );
             hover(surface, x, y, None);
             motion(surface, Key::Mouse, x, y, time);
-            mouse_moved(surface, x, y, gdk::ModifierType::empty());
+            mouse_moved(surface, x, y, gdk::ModifierType::empty(), true);
         }
         Simulated::Wheel(x, y, dx, dy) => {
             let step = WheelStep::Discrete {
@@ -1807,7 +1807,7 @@ pub(crate) fn simulate(surface: &Rc<Surface>, action: Simulated) {
         Simulated::Hover(x, y) => {
             surface.input.last_state.set(Some(held));
             hover(surface, x, y, None);
-            mouse_moved(surface, x, y, held);
+            mouse_moved(surface, x, y, held, true);
         }
         // A right click: the press opens the menu, the release follows,
         // as a real one's does.
@@ -3597,7 +3597,9 @@ fn hover(surface: &Rc<Surface>, x: f32, y: f32, hit: Option<Hit>) {
         });
     if !input.hover_tracked.borrow().is_empty() || !input.hovered.borrow().is_empty() {
         let views = views.into_iter().filter(hoverable).collect();
-        set_hovered(surface, views, x, y);
+        if set_hovered(surface, views, x, y) {
+            surface.write_animations();
+        }
     }
     // The same pick says which link of a text the mouse is over.
     link_cursor(surface, hit.as_ref().map(|hit| &hit.view), x, y);
@@ -3644,11 +3646,11 @@ fn thumb_cursor(surface: &Surface, view: Option<&NshView>, on_thumb: bool) {
 /// The views under the mouse at `(x, y)` (root coordinates) are `views`
 /// (innermost first): those it left hear so from the inside out, then
 /// those it came over from the outside in, as with the DOM's
-/// `pointerleave` / `pointerenter`.
-fn set_hovered(surface: &Surface, views: Vec<NshView>, x: f32, y: f32) {
+/// `pointerleave` / `pointerenter`. Returns whether an enter fed a mouse value.
+fn set_hovered(surface: &Surface, views: Vec<NshView>, x: f32, y: f32) -> bool {
     let mut hovered = surface.input.hovered.borrow_mut();
     if *hovered == views {
-        return;
+        return false;
     }
     let old = std::mem::replace(&mut *hovered, views.clone());
     drop(hovered);
@@ -3660,12 +3662,17 @@ fn set_hovered(surface: &Surface, views: Vec<NshView>, x: f32, y: f32) {
         .unwrap_or(gdk::ModifierType::empty());
     for v in left {
         set_state(surface, v, HOVERED, false);
-        mouse_event(surface, v, EventKind::MouseLeave, x, y, state);
+        mouse_event(surface, v, EventKind::MouseLeave, x, y, state, false);
     }
+    // GTK also sends motion for layout changes. A still pointer
+    // drives only views newly under it, never its own transform.
+    let drive = surface.input.rest.is_at_rest() || PEN.get().is_some();
+    let mut wrote = false;
     for v in entered {
         set_state(surface, v, HOVERED, true);
-        mouse_event(surface, v, EventKind::MouseEnter, x, y, state);
+        wrote |= mouse_event(surface, v, EventKind::MouseEnter, x, y, state, drive);
     }
+    wrote
 }
 
 /// Cancels a removed view's transform gesture without starting a zoom
@@ -3677,6 +3684,13 @@ fn abort_removed_transform(surface: &Rc<Surface>, t: &Transform) {
     } else {
         transform_end(surface, t);
     }
+}
+
+/// Only a deletion ends hover tracking. A removed view can be reinserted
+/// with the same events and tracked states.
+pub(crate) fn deleted(surface: &Surface, id: NodeId) {
+    surface.input.hover_tracked.borrow_mut().remove(&id);
+    surface.input.mouse_tracked.borrow_mut().remove(&id);
 }
 
 /// `view` is removed or deleted: it and the views inside it leave the hover
@@ -3822,22 +3836,28 @@ pub(crate) fn removed(surface: &Rc<Surface>, view: &NshView) {
 /// The hovered views are those views, as [`hover`] picked them at this
 /// position just before (listening to `onMouseMove` makes a view
 /// hoverable), so a move does not pick again.
-fn mouse_moved(surface: &Surface, x: f32, y: f32, state: gdk::ModifierType) {
+fn mouse_moved(surface: &Rc<Surface>, x: f32, y: f32, state: gdk::ModifierType, drive: bool) {
     let input = &surface.input;
     if input.rest.is_first_move() {
         let brought = input
             .rest
             .first_move(&input.hovered.borrow(), |v| v.state().events);
         for view in &brought {
-            tell_mouse(surface, view, EventKind::MouseMove, x, y, state);
+            let button = pressed_button(surface, state);
+            let event = mouse_at(&event_root(surface), view, (x, y), modifiers(state), button);
+            tell_mouse(surface, view.id(), EventKind::MouseMove, event);
         }
     }
     if surface.input.mouse_tracked.borrow().is_empty() {
         return;
     }
-    let hovered = surface.input.hovered.borrow().clone();
+    let hovered = input.hovered.borrow().clone();
+    let mut wrote = false;
     for view in &hovered {
-        mouse_event(surface, view, EventKind::MouseMove, x, y, state);
+        wrote |= mouse_event(surface, view, EventKind::MouseMove, x, y, state, drive);
+    }
+    if wrote {
+        surface.write_animations();
     }
 }
 
@@ -3957,7 +3977,7 @@ fn aux_click_up(
 /// button down: the views under it that listen hear `onMouseMove` again
 /// where it is, with the modifiers as they are now (an editor underlines
 /// a definition while Control is held), as they would on the next move.
-fn modifiers_changed(surface: &Surface, event: &gdk::Event, pressed: bool) {
+fn modifiers_changed(surface: &Rc<Surface>, event: &gdk::Event, pressed: bool) {
     let Some(key) = event.downcast_ref::<gdk::KeyEvent>() else {
         return;
     };
@@ -3978,13 +3998,14 @@ fn modifiers_changed(surface: &Surface, event: &gdk::Event, pressed: bool) {
         return;
     };
     if pressed_button(surface, state).is_none() {
-        mouse_moved(surface, x, y, state);
+        mouse_moved(surface, x, y, state, true);
     }
 }
 
 /// `kind` (`onMouseEnter`, `onMouseMove`, `onMouseLeave`) of `view`, if
 /// it listens, with the mouse at `(x, y)` (root coordinates) and `state`
-/// holding the modifiers and the buttons down.
+/// holding the modifiers and the buttons down. Returns whether the
+/// position also drove a mouse value.
 fn mouse_event(
     surface: &Surface,
     view: &NshView,
@@ -3992,25 +4013,28 @@ fn mouse_event(
     x: f32,
     y: f32,
     state: gdk::ModifierType,
-) {
-    let listens = view.state().events.contains(kind);
-    if listens {
-        tell_mouse(surface, view, kind, x, y, state);
+    drive: bool,
+) -> bool {
+    let (id, events) = {
+        let state = view.state();
+        (state.id, state.events)
+    };
+    let listens = events.contains(kind);
+    let bound = drive && events.mouse_values();
+    if !listens && !bound {
+        return false;
     }
+    let button = pressed_button(surface, state);
+    let event = mouse_at(&event_root(surface), view, (x, y), modifiers(state), button);
+    let wrote = bound && surface.anim.borrow_mut().mouse_moved(id, event.position);
+    if listens {
+        tell_mouse(surface, id, kind, event);
+    }
+    wrote
 }
 
-fn tell_mouse(
-    surface: &Surface,
-    view: &NshView,
-    kind: EventKind,
-    x: f32,
-    y: f32,
-    state: gdk::ModifierType,
-) {
-    let button = pressed_button(surface, state);
-    let mut event = mouse_at(&event_root(surface), view, (x, y), modifiers(state), button);
+fn tell_mouse(surface: &Surface, id: NodeId, kind: EventKind, mut event: nsh_core::MouseEvent) {
     event.at_rest = surface.input.rest.is_at_rest();
-    let id = view.state().id;
     surface.event(id, kind, EventPayload::Mouse(with_pen(event)));
 }
 
@@ -4814,6 +4838,42 @@ mod tests {
         for button in [MouseButton::Left, MouseButton::Middle, MouseButton::Right] {
             assert_eq!(held_button(button_mask(button)), Some(button));
         }
+    }
+
+    #[test]
+    fn mouse_tracking_survives_removal_but_ends_on_delete() {
+        use nsh_core::{EventMask, MountItem};
+
+        use crate::gtk_test::{apply, run, surface};
+
+        run(|| {
+            let surface = surface();
+            let id = 2;
+            let mut events = EventMask::default();
+            events.set_mouse_values(true);
+            apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Events { id, events },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: id,
+                        before: None,
+                    },
+                    MountItem::Remove { id },
+                ],
+            );
+            let input = &surface.input;
+            assert!(input.hover_tracked.borrow().contains(&id));
+            assert!(input.mouse_tracked.borrow().contains(&id));
+            apply(&surface, &[MountItem::Delete { id }]);
+            assert!(input.hover_tracked.borrow().is_empty());
+            assert!(input.mouse_tracked.borrow().is_empty());
+        });
     }
 
     #[test]

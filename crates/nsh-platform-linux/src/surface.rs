@@ -1267,7 +1267,9 @@ impl Surface {
             }
             if !matches!(
                 item,
-                MountItem::Animation(_) | MountItem::AnimationBindings { .. }
+                MountItem::Animation(_)
+                    | MountItem::AnimationBindings { .. }
+                    | MountItem::MouseValues { .. }
             ) {
                 self.mounter.borrow_mut().apply(self, item);
             }

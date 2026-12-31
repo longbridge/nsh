@@ -2094,6 +2094,25 @@ fn give_tooltip(node: &mut ElNode, tooltip: impl IntoTooltip) {
     node.children.push(given);
 }
 
+fn bind_axes(
+    node: &mut ElNode,
+    x: Option<&super::AnimatedValue>,
+    y: Option<&super::AnimatedValue>,
+    prop: fn(Option<crate::animation::NodeId>, Option<crate::animation::NodeId>) -> Prop,
+) {
+    let x = x.and_then(|v| v.node().live());
+    let y = y.and_then(|v| v.node().live());
+    super::host::set(
+        node,
+        prop(x.as_ref().map(|n| n.id()), y.as_ref().map(|n| n.id())),
+    );
+    if x.is_some() || y.is_some() {
+        let bound = &mut node.attrs.rare_mut().bound;
+        bound.extend(x);
+        bound.extend(y);
+    }
+}
+
 /// Elements that take touches.
 pub trait Interactive: Element {
     /// A hint about it, shown above it on the desktops while the pointer
@@ -2591,6 +2610,17 @@ pub trait Interactive: Element {
         self
     }
 
+    /// Writes the position `on_mouse_move` reports into animated values on
+    /// the UI thread. Leaving the view keeps the last position.
+    fn mouse_values(
+        mut self,
+        x: Option<&super::AnimatedValue>,
+        y: Option<&super::AnimatedValue>,
+    ) -> Self {
+        bind_axes(self.node(), x, y, Prop::MouseValues);
+        self
+    }
+
     /// Drags move these values natively (by the drag's translation from
     /// where they were), with no engine work per frame; bind them to its
     /// transform to follow the finger. `on_pan_end` reports where they
@@ -2600,15 +2630,7 @@ pub trait Interactive: Element {
         x: Option<&super::AnimatedValue>,
         y: Option<&super::AnimatedValue>,
     ) -> Self {
-        let x = x.and_then(|v| v.node().live());
-        let y = y.and_then(|v| v.node().live());
-        let prop = Prop::PanValues(x.as_ref().map(|n| n.id()), y.as_ref().map(|n| n.id()));
-        super::host::set(self.node(), prop);
-        if x.is_some() || y.is_some() {
-            let bound = &mut self.node().attrs.rare_mut().bound;
-            bound.extend(x);
-            bound.extend(y);
-        }
+        bind_axes(self.node(), x, y, Prop::PanValues);
         self
     }
 

@@ -543,7 +543,7 @@ impl Pointer {
 
     /// The mouse at its last place, as view `id` hears it (`onMouseEnter`,
     /// `onMouseLeave`, `onMouseMove`): a drag holds the primary button.
-    fn mouse_event(&self, id: NodeId, cx: &PointerContext<'_>) -> EventPayload {
+    fn mouse_event(&self, id: NodeId, cx: &PointerContext<'_>) -> nsh_core::MouseEvent {
         let (page, modifiers) = self.last.map_or_else(Default::default, |mouse| {
             (page_point(mouse, cx.area, cx.cells), mouse.modifiers)
         });
@@ -555,7 +555,7 @@ impl Pointer {
         let pressed = self.drag.is_some().then_some(nsh_core::MouseButton::Left);
         let mut event = nsh_core::MouseEvent::new(page - origin, page, modifiers, pressed);
         event.at_rest = self.rest.is_at_rest();
-        EventPayload::Mouse(event)
+        event
     }
 
     /// Hovers `hovered`, reporting whether that changed anything: a view
@@ -573,7 +573,7 @@ impl Pointer {
             .collect();
         let changed = !changes.is_empty();
         for (id, active, event) in changes {
-            let payload = self.mouse_event(id, cx);
+            let mouse = self.mouse_event(id, cx);
             // A removed view hears no leave, as a removed DOM element: a JS
             // cycle may keep it alive after its component is gone.
             let heard = active || crate::keyboard::contains(cx.tree, nsh_core::ROOT_ID, id);
@@ -587,8 +587,18 @@ impl Pointer {
                 if view.tracked & bit != 0 {
                     cx.control.set_states(id, view.states);
                 }
-                if heard && view.events.contains(event) {
-                    cx.control.dispatch_event(id, event, payload);
+                let events = view.events;
+                // A move feeds every hovered view below. A view that comes
+                // under a still pointer gets just its entry position.
+                if active
+                    && events.mouse_values()
+                    && (mouse.at_rest || self.last.is_none_or(|m| m.kind != MouseKind::Move))
+                {
+                    cx.tree.animator.mouse_moved(id, mouse.position);
+                }
+                if heard && events.contains(event) {
+                    cx.control
+                        .dispatch_event(id, event, EventPayload::Mouse(mouse));
                 }
             }
         }
@@ -709,18 +719,27 @@ impl Pointer {
             if self.rest.is_first_move() {
                 let events = |&id: &NodeId| cx.tree.get(id).map(|v| v.events).unwrap_or_default();
                 for id in self.rest.first_move(&self.hovered, events) {
-                    let payload = self.mouse_event(id, &cx);
+                    let payload = EventPayload::Mouse(self.mouse_event(id, &cx));
                     cx.control.dispatch_event(id, EventKind::MouseMove, payload);
                 }
             }
             for &id in &self.hovered {
-                if cx
-                    .tree
-                    .get(id)
-                    .is_some_and(|view| view.events.contains(EventKind::MouseMove))
-                {
-                    let payload = self.mouse_event(id, &cx);
-                    cx.control.dispatch_event(id, EventKind::MouseMove, payload);
+                let Some(events) = cx.tree.get(id).map(|view| view.events) else {
+                    continue;
+                };
+                let listens = events.contains(EventKind::MouseMove);
+                if listens || events.mouse_values() {
+                    let mouse = self.mouse_event(id, &cx);
+                    if events.mouse_values() {
+                        cx.tree.animator.mouse_moved(id, mouse.position);
+                    }
+                    if listens {
+                        cx.control.dispatch_event(
+                            id,
+                            EventKind::MouseMove,
+                            EventPayload::Mouse(mouse),
+                        );
+                    }
                 }
             }
         }

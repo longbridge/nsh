@@ -1017,6 +1017,8 @@ export interface HostProps {
   sharedTransition?: LayoutAnimationAnimation | null;
   /** How a shared element's content follows its bounds while they move: `"layout"` (the default) lays it out at both ends and moves each view in it from one layout to the other with them, `"clip"` keeps the layout of where it is going and clips it to them, `"scale"` scales that layout to them (`View::shared_resize`, `core/shared.rs`). */
   sharedResize?: SharedResize;
+  /** Writes the position onMouseMove reports into animated values on the UI thread. */
+  mouse?: { x?: AnimatedValue; y?: AnimatedValue };
   /** Drags drive these animated values (points) on the UI thread. */
   pan?: { x?: AnimatedValue; y?: AnimatedValue };
   /** Names the view for others: an input accessory's for `inputAccessoryViewID`, a scroll view's for the embedding app's `watchScroll`. */

@@ -346,6 +346,59 @@ view()
 > [!TIP]
 > Bind animated values to the gesture rather than following it through the responder whenever the drag only moves things. With bound values, busy app code cannot make the drag stutter; with the responder, every move is an event to your code and an update of what the view shows.
 
+## Following the mouse
+
+`mouse` writes the position `onMouseMove` reports into [animated values](./animation.md#animated-values) on the UI thread, before the engine merges moves. A crosshair can follow the mouse without a move listener. Use `onMouseEnter` and `onMouseLeave` for its opacity.
+
+```tsx tabs
+import { createAnimatedValue, View } from "nsh";
+
+function Chart() {
+  const x = createAnimatedValue(0);
+  const y = createAnimatedValue(0);
+  const opacity = createAnimatedValue(0);
+  return (
+    <View
+      mouse={{ x, y }}
+      onMouseEnter={() => opacity.set(1)}
+      onMouseLeave={() => opacity.set(0)}
+      style={{ width: 320, height: 180, backgroundColor: "#161b22" }}
+    >
+      <View style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: 0, opacity, pointerEvents: "none" }}>
+        <View style={{ position: "absolute", width: 1, height: "100%", backgroundColor: "#fff", translate: [x, 0] }} />
+        <View style={{ position: "absolute", height: 1, width: "100%", backgroundColor: "#fff", translate: [0, y] }} />
+      </View>
+    </View>
+  );
+}
+```
+
+```rust tabs
+use nsh_core::prelude::*;
+
+#[component]
+fn Chart() -> impl IntoElement {
+    let x = animated_value(0.0);
+    let y = animated_value(0.0);
+    let opacity = animated_value(0.0);
+    view()
+        .mouse_values(Some(&x), Some(&y))
+        .on_mouse_enter(move |_: &MouseEvent| opacity.set(1.0))
+        .on_mouse_leave(move |_: &MouseEvent| opacity.set(0.0))
+        .w(px(320.0)).h(px(180.0)).bg(rgb(0x161b22))
+        .child(
+            view().absolute().inset_0().bind_opacity(&opacity)
+                .pointer_events(PointerEvents::None)
+                .child(view().absolute().w(px(1.0)).h_full().bg(rgb(0xffffff)).bind_translate_x(&x))
+                .child(view().absolute().h(px(1.0)).w_full().bg(rgb(0xffffff)).bind_translate_y(&y)),
+        )
+}
+```
+
+Bind either axis alone with `mouse={{ x }}` or `.mouse_values(Some(&x), None)`. Entering sets the position in points relative to the view, including when the view moves under a resting mouse. Moving over a child counts. Leaving the view or window keeps the last position. Moving the same view under a resting mouse does not feed its transform back into the values.
+
+The next move takes over from `set()` or an animation. The binding takes no gesture. A `pan` on the same view can drive other values with the drag's translation. As with `onMouseMove`, a drag keeps updating the position on desktop. iOS and Android report hover only, with no button down. Touches never drive these values.
+
 ## Raw touches
 
 The touch handlers report every finger as it goes down, moves and lifts. They are useful for logging, custom hit testing and reacting to multi-touch; they do not claim the touch (presses and scroll views keep working).

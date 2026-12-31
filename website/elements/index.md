@@ -674,11 +674,12 @@ link()
 
 ### Gestures driving animated values
 
-These props bind a gesture to [native animated values](../modules/nsh.md#animation) that move on the UI thread, with no
+These props bind the mouse position or a gesture to [native animated values](../modules/nsh.md#animation) that move on the UI thread, with no
 work in the app's code per frame. See [touch and gestures](../docs/touch-and-gestures.md).
 
 | Prop | Rust | Type | Description |
 |---|---|---|---|
+| `mouse` | `.mouse_values(Some(&x), Some(&y))` | `{ x?: AnimatedValue; y?: AnimatedValue }` | Writes the local position from `onMouseMove` on the UI thread. |
 | `pan` | `.pan_values(Some(&x), Some(&y))` | `{ x?: AnimatedValue; y?: AnimatedValue }` | Drags drive these values (points). |
 | `onPanStart` | `.on_pan_start(..)` | `(e: PanEvent) => void` | A drag started. |
 | `onPanEnd` | `.on_pan_end(..)` | `(e: PanEvent) => void` | A drag ended, with the release velocity (e.g. to start a `decay`). |

@@ -741,6 +741,23 @@ fn a_culled_view_comes_when_its_animation_reaches_further() {
 }
 
 #[test]
+fn binding_mouse_values_makes_a_culled_row_before_the_first_move() {
+    let mut c = core();
+    apply(&mut c, animated_rows(40, true));
+    assert!(!created_in(&c.commit().unwrap()).contains(&30));
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: 2,
+            prop: Prop::MouseValues(None, Some(110)),
+        }],
+    );
+    let made = created_in(&c.commit().unwrap());
+    assert!(made.contains(&30));
+    assert!(!made.contains(&32));
+}
+
+#[test]
 fn a_view_moved_without_a_bound_is_made_with_its_parent() {
     // A fling with no bounds may take a row anywhere: it is made wherever
     // it is, as every transformed view used to be.

@@ -303,7 +303,9 @@ impl Mounter {
                         view.gestures = values;
                     }
                 }
-                MountItem::Animation(_) | MountItem::LayoutAnimation(_) => {}
+                MountItem::Animation(_)
+                | MountItem::MouseValues { .. }
+                | MountItem::LayoutAnimation(_) => {}
                 MountItem::AnimationBindings { id, .. } => {
                     if let Some(view) = self.get_mut(id) {
                         view.animated = Default::default();

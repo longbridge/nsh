@@ -1549,7 +1549,7 @@ fn dispatch_event(surface: &Rc<Surface>, event: &NSEvent) {
             // drag came over hears it move there.
             let mouse = Mouse::of(event);
             hover(surface, &root, x, y, mouse);
-            mouse_moved(surface, x, y, mouse);
+            mouse_moved(surface, x, y, mouse, !input.rest.is_at_rest());
             motion(surface, x, y, time);
         }
         NSEventType::LeftMouseUp => {
@@ -1603,7 +1603,7 @@ fn dispatch_event(surface: &Rc<Surface>, event: &NSEvent) {
                 .move_pointer(&root.id(), &0, point(Points(x), Points(y)));
             let mouse = Mouse::of(event);
             hover(surface, &root, x, y, mouse);
-            mouse_moved(surface, x, y, mouse);
+            mouse_moved(surface, x, y, mouse, !input.rest.is_at_rest());
             reveal_indicators(surface, x, y);
             // Set always as the mouse comes in (it may bring another app's
             // cursor); while it moves, only when it changes: setting it
@@ -4187,7 +4187,7 @@ fn held_button() -> Option<MouseButton> {
 
 /// The mouse moved to `(x, y)`: updates `HOVERED` and raises
 /// `onMouseEnter` / `onMouseLeave` along the views under it.
-fn hover(surface: &Surface, root: &NshView, x: f32, y: f32, mouse: Mouse) {
+fn hover(surface: &Rc<Surface>, root: &NshView, x: f32, y: f32, mouse: Mouse) {
     let input = &surface.input;
     if input.hover_tracked.borrow().is_empty() && input.hovered.borrow().is_empty() {
         return;
@@ -4200,7 +4200,10 @@ fn hover(surface: &Surface, root: &NshView, x: f32, y: f32, mouse: Mouse) {
         None => (None, Vec::new()),
     };
     *input.hover_target.borrow_mut() = target;
-    set_hovered(surface, views, x, y, mouse);
+    if set_hovered(surface, views, x, y, mouse) {
+        watch_flags(surface);
+        write_gesture_values(surface);
+    }
 }
 
 /// The scroll views under the mouse at `(x, y)` show their indicators.
@@ -4218,58 +4221,74 @@ fn reveal_indicators(surface: &Rc<Surface>, x: f32, y: f32) {
 /// The views under the mouse at `(x, y)` (root coordinates) are `views`
 /// (innermost first): those it left hear so from the inside out, then
 /// those it came over from the outside in, as with the DOM's `mouseleave`
-/// / `mouseenter`.
-fn set_hovered(surface: &Surface, views: Vec<NshView>, x: f32, y: f32, mouse: Mouse) {
+/// / `mouseenter`. Returns whether an enter fed a mouse value.
+fn set_hovered(surface: &Surface, views: Vec<NshView>, x: f32, y: f32, mouse: Mouse) -> bool {
     if views.is_empty() {
         surface.input.hover_target.borrow_mut().take();
     }
     let mut hovered = surface.input.hovered.borrow_mut();
     if *hovered == views {
-        return;
+        return false;
     }
     let old = std::mem::replace(&mut *hovered, views.clone());
     drop(hovered);
     let (left, entered) = surface.input.rest.hover_changes(&old, &views);
     for v in left {
         set_state(surface, v, HOVERED, false);
-        mouse_event(surface, v, EventKind::MouseLeave, x, y, mouse);
+        mouse_event(surface, v, EventKind::MouseLeave, x, y, mouse, false);
     }
+    // A repick has no move to follow the enter. Only the new views
+    // get a position, so a transform never drives its own input.
+    let drive = surface.input.rest.is_at_rest();
+    let mut wrote = false;
     for v in entered {
         set_state(surface, v, HOVERED, true);
-        mouse_event(surface, v, EventKind::MouseEnter, x, y, mouse);
+        wrote |= mouse_event(surface, v, EventKind::MouseEnter, x, y, mouse, drive);
     }
+    wrote
 }
 
 /// `onMouseMove` of the hovered views that listen (the views under the
 /// mouse and the views they are inside, inside out), with the mouse at
 /// `(x, y)` (root coordinates) in each. Only for the mouse's own moves and
 /// modifier changes: content moving under it (a repick) moves nothing.
-fn mouse_moved(surface: &Surface, x: f32, y: f32, mouse: Mouse) {
+fn mouse_moved(surface: &Rc<Surface>, x: f32, y: f32, mouse: Mouse, drive: bool) {
     let input = &surface.input;
     if input.rest.is_first_move() {
         let brought = input
             .rest
             .first_move(&input.hovered.borrow(), |v| v.state().events);
         for v in &brought {
-            tell_mouse(surface, v, EventKind::MouseMove, x, y, mouse);
+            tell_mouse(
+                surface,
+                v.id(),
+                EventKind::MouseMove,
+                mouse_at(surface, v, x, y, mouse),
+            );
         }
     }
     // Collected so no borrow is held while the events go out; empty (no
-    // allocation) when none listens, as on most moves.
-    let listeners: Vec<NshView> = surface
-        .input
+    // allocation) when no view listens or binds, as on most moves.
+    let receivers: Vec<NshView> = input
         .hovered
         .borrow()
         .iter()
-        .filter(|v| v.state().events.contains(EventKind::MouseMove))
+        .filter(|v| {
+            let events = v.state().events;
+            events.contains(EventKind::MouseMove) || (drive && events.mouse_values())
+        })
         .cloned()
         .collect();
-    if listeners.is_empty() {
+    if receivers.is_empty() {
         return;
     }
     watch_flags(surface);
-    for v in &listeners {
-        tell_mouse(surface, v, EventKind::MouseMove, x, y, mouse);
+    let mut wrote = false;
+    for v in &receivers {
+        wrote |= mouse_event(surface, v, EventKind::MouseMove, x, y, mouse, drive);
+    }
+    if wrote {
+        write_gesture_values(surface);
     }
 }
 
@@ -4577,7 +4596,7 @@ fn watch_flags(surface: &Surface) {
 /// that listen hear `onMouseMove` again where it is, with the modifiers as
 /// they are now (an editor underlines a definition while Command is held),
 /// as they would on the next move.
-fn modifiers_changed(surface: &Surface, event: &NSEvent) {
+fn modifiers_changed(surface: &Rc<Surface>, event: &NSEvent) {
     let input = &surface.input;
     if input.pointer.borrow().is_some() || held_button().is_some() {
         return;
@@ -4595,22 +4614,39 @@ fn modifiers_changed(surface: &Surface, event: &NSEvent) {
         modifiers: modifiers(event.modifierFlags()),
         pressed: None,
     };
-    mouse_moved(surface, position.x, position.y, mouse);
+    mouse_moved(surface, position.x, position.y, mouse, true);
 }
 
-/// `onMouseEnter` or `onMouseLeave` of `view`, if it listens, with the mouse
-/// at `(x, y)` (root coordinates) in it.
-fn mouse_event(surface: &Surface, view: &NshView, kind: EventKind, x: f32, y: f32, mouse: Mouse) {
-    let listens = view.state().events.contains(kind);
-    if listens {
-        tell_mouse(surface, view, kind, x, y, mouse);
+/// Report the mouse at `(x, y)` (root coordinates) in `view` if it listens.
+/// Returns whether the same position drove a mouse value.
+fn mouse_event(
+    surface: &Surface,
+    view: &NshView,
+    kind: EventKind,
+    x: f32,
+    y: f32,
+    mouse: Mouse,
+    drive: bool,
+) -> bool {
+    let (id, events) = {
+        let state = view.state();
+        (state.id, state.events)
+    };
+    let listens = events.contains(kind);
+    let bound = drive && events.mouse_values();
+    if !listens && !bound {
+        return false;
     }
+    let event = mouse_at(surface, view, x, y, mouse);
+    let wrote = bound && surface.anim.borrow_mut().mouse_moved(id, event.position);
+    if listens {
+        tell_mouse(surface, id, kind, event);
+    }
+    wrote
 }
 
-fn tell_mouse(surface: &Surface, view: &NshView, kind: EventKind, x: f32, y: f32, mouse: Mouse) {
-    let mut event = mouse_at(surface, view, x, y, mouse);
+fn tell_mouse(surface: &Surface, id: NodeId, kind: EventKind, mut event: MouseEvent) {
     event.at_rest = surface.input.rest.is_at_rest();
-    let id = view.state().id;
     surface.event(id, kind, EventPayload::Mouse(with_pen(event)));
 }
 

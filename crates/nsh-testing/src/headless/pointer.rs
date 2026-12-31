@@ -349,6 +349,15 @@ impl Headless {
     fn finger_moved(&mut self, finger: &mut Finger, at: Point<Points>) {
         finger.at = at;
         finger.velocity.add(finger.time, at);
+        if finger.pointer == nsh_core::PointerType::Mouse && self.animator.has_mouse_values() {
+            // The pan stays with the view pressed. Mouse positions go to
+            // the views under the mouse now, even with the button down.
+            let hit = self.screen.hit_pointer_at(at, finger.target);
+            let chain = self.screen.chain(hit);
+            if self.animator.mouse_moved(&chain, at, &self.screen) {
+                self.animator.show(&mut self.screen);
+            }
+        }
         let first = !std::mem::replace(&mut finger.moved, true);
         let (tx, ty) = (at.x - finger.start.x, at.y - finger.start.y);
         // A drag that selects presses nothing, as text editors do.
@@ -764,6 +773,8 @@ impl Headless {
             }
         };
         let views = self.screen.hoverable(&self.screen.chain(target));
+        let written =
+            self.animator.has_mouse_values() && self.animator.mouse_moved(&views, at, &self.screen);
         let old = self.screen.set_hovered(views.clone());
         let (left, entered) = input::hover_changes(&old, &views);
         let (left, entered): (Vec<NodeId>, Vec<NodeId>) =
@@ -789,6 +800,9 @@ impl Headless {
         }
         for id in views {
             self.send(id, EventKind::MouseMove, self.mouse_at(id, at));
+        }
+        if written {
+            self.animator.show(&mut self.screen);
         }
         self.done()
     }

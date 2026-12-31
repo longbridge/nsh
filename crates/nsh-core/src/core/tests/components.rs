@@ -5377,6 +5377,43 @@ fn components_js_placed_go_on_in_a_component_made_again() {
     folded::<FoldingTheming>();
 }
 
+#[component]
+fn MouseAxis() -> impl IntoElement {
+    let x = animated_value(0.0);
+    view().mouse_values(Some(&x), None).bind_translate_x(&x)
+}
+
+#[test]
+fn mouse_values_mount_without_a_listener_or_a_gesture() {
+    let mut c = core();
+    c.mount_root(&Root::new::<MouseAxis>(|| ()));
+    let batch = c.commit().unwrap();
+    let (view, axis) = batch
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::MouseValues {
+                id,
+                x: Some(x),
+                y: None,
+            } => Some((*id, *x)),
+            _ => None,
+        })
+        .unwrap();
+    assert!(batch.items.iter().any(|item| matches!(item,
+        MountItem::Events { id, events } if *id == view && events.mouse_values() && !events.contains(EventKind::MouseMove)
+    )));
+    assert!(batch.items.iter().any(|item| matches!(item,
+        MountItem::AnimationBindings { id, bindings } if *id == view && bindings[0].1 == axis
+    )));
+    assert!(
+        !batch
+            .items
+            .iter()
+            .any(|item| matches!(item, MountItem::Gestures { .. }))
+    );
+}
+
 /// A sheet that follows drags natively and springs back when let go.
 #[component]
 fn Sheet(_props: FormProps) -> impl IntoElement {

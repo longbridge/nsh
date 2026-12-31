@@ -818,6 +818,12 @@ pub(crate) fn selection<I: HostInput>(input: &I, _: &mut HostCx) -> Option<Prop>
     ))
 }
 
+/// `mouse`: `{ x, y }` animated values.
+pub(crate) fn mouse<I: HostInput>(input: &I, _: &mut HostCx) -> Option<Prop> {
+    let axis = |key| input.field(key).and_then(|v| v.animated_node());
+    Some(Prop::MouseValues(axis("x"), axis("y")))
+}
+
 /// `pan`: `{ x, y }` animated values.
 pub(crate) fn pan<I: HostInput>(input: &I, _: &mut HostCx) -> Option<Prop> {
     let axis = |key| input.field(key).and_then(|v| v.animated_node());

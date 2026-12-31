@@ -479,7 +479,7 @@ text(move || price.get().to_string()).bind_color(&color)
 // 价格更新时：flash.set(1.0); flash.timing(0.0, 600.0, Easing::EaseInOut);
 ```
 
-动画值还可以驱动[画布绘制](./canvas.md#用动画值驱动绘制)，接收滚动偏移（[`scrollValue`](./scrolling.md#滚动联动效果scrollvalue)）和手势（[`pan`、`pinch`、`rotation`](./touch-and-gestures.md#原生手势拖动捏合与旋转)）。
+动画值还可以驱动[画布绘制](./canvas.md#用动画值驱动绘制)，接收鼠标位置（[`mouse`](./touch-and-gestures.md#跟随鼠标)）、滚动偏移（[`scrollValue`](./scrolling.md#滚动联动效果scrollvalue)）和手势（[`pan`、`pinch`、`rotation`](./touch-and-gestures.md#原生手势拖动捏合与旋转)）。
 
 动画值由绑定它的视图和创建它的组件保持存活，所以无论你的变量如何出入作用域，绑定都保持连接。在拥有它的组件中创建动画值（如果每个实例都需要自己的值，就不要放在模块顶层）。
 
@@ -1048,6 +1048,7 @@ view().shared_scope(Some("favorites".into())).children(/* 收藏的缩略图 */)
 | 过渡、关键帧动画 | UI 线程 | 无 |
 | 动效、关键帧、`timing` / `spring` / `decay`、组合动画 | UI 线程 | 无；结束时通知你的代码 |
 | `interpolate`、算术运算、`diffClamp` | UI 线程 | 无 |
+| `mouse` | UI 线程 | 无 |
 | `scrollValue`、`pan` / `pinch` / `rotation` | UI 线程 | 无；开始和结束时通知你的代码 |
 | 布局动画 | UI 线程 | 无 |
 | `requestAnimationFrame` 循环（Rust 中的 `request_animation_frame`）、`onScroll` 处理函数、`PanResponder` | 你的代码，然后更新 | 每一帧 |

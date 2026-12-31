@@ -71,6 +71,30 @@ impl Animator {
         }
     }
 
+    /// Whether a mouse drag needs to hit test at every move.
+    pub(crate) fn has_mouse_values(&self) -> bool {
+        self.graph.has_mouse_values()
+    }
+
+    /// Sample the whole hit chain before `show` moves anything under the
+    /// mouse. An enter and a move in one step have the same position.
+    pub(crate) fn mouse_moved(
+        &mut self,
+        views: &[NodeId],
+        at: Point<Points>,
+        screen: &Screen,
+    ) -> bool {
+        let mut written = false;
+        for &id in views {
+            if screen.link(id).is_some_and(|v| v.events.mouse_values())
+                && let Some(position) = screen.local_point(id, at)
+            {
+                written |= self.graph.mouse_moved(id, position);
+            }
+        }
+        written
+    }
+
     /// A scroll view moved: feeds its offset's value.
     pub(crate) fn scrolled(&mut self, id: NodeId, offset: Point<Points>, screen: &mut Screen) {
         if self.graph.scrolled(id, offset) {

@@ -2660,6 +2660,7 @@ mod tests {
             "contentStyle",
             "headerLeftItems",
             "headerRightItems",
+            "mouse",
             "pan",
             "pinch",
             "pullValue",

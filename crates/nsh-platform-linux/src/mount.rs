@@ -258,6 +258,7 @@ impl Mounter {
             MountItem::Delete { id } => {
                 crate::access::deleted(surface, *id);
                 crate::file_drop::deleted(surface, *id);
+                crate::input::deleted(surface, *id);
                 crate::navigation::deleted(surface, *id);
                 if let Some(view) = self.views.remove(id) {
                     if view.kind() == ViewKind::Scroll {
@@ -679,6 +680,7 @@ impl Mounter {
             // The animator's (`Surface::apply`).
             MountItem::Animation(_)
             | MountItem::AnimationBindings { .. }
+            | MountItem::MouseValues { .. }
             | MountItem::ComponentPropSlots { .. }
             | MountItem::TreeOrder(_)
             | MountItem::ProjectStates { .. } => {}

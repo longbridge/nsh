@@ -141,6 +141,7 @@ fn item_keeps_selection_geometry(item: &MountItem) -> bool {
             | MountItem::LayoutAnimation(_)
             | MountItem::Animation(_)
             | MountItem::AnimationBindings { .. }
+            | MountItem::MouseValues { .. }
             | MountItem::Gestures { .. }
             | MountItem::InputValue { .. }
             | MountItem::ComponentPropSlots { .. }
@@ -391,6 +392,7 @@ impl Mounter {
             }
             MountItem::Delete { id } => {
                 crate::file_drop::deleted(surface, *id);
+                crate::input::deleted(surface, *id);
                 if let Some(view) = self.views.remove(*id) {
                     self.content_changed = true;
                     if let Some(focused) = crate::input::removed(surface, &view) {
@@ -781,6 +783,7 @@ impl Mounter {
             // The animator's (`Surface::apply`).
             MountItem::Animation(_)
             | MountItem::AnimationBindings { .. }
+            | MountItem::MouseValues { .. }
             | MountItem::ComponentPropSlots { .. }
             | MountItem::ProjectStates { .. }
             | MountItem::Directions(_) => {}
@@ -1017,6 +1020,7 @@ fn redrawn(item: &MountItem) -> Redraw {
         | MountItem::LayoutAnimation(_)
         | MountItem::Animation(_)
         | MountItem::AnimationBindings { .. }
+        | MountItem::MouseValues { .. }
         | MountItem::ComponentPropSlots { .. }
         | MountItem::TreeOrder(_)
         | MountItem::ProjectStates { .. }

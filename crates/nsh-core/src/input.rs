@@ -977,12 +977,13 @@ pub fn next_states(tracked: u16, states: u16, bit: u16, on: bool) -> Option<u16>
 
 /// Whether hovering a view that tracks `tracked` and listens to `events`
 /// matters: for its `hover:` styles (the `HOVERED` state) or its
-/// `onMouseEnter` / `onMouseLeave` / `onMouseMove`.
+/// `onMouseEnter` / `onMouseLeave` / `onMouseMove` or `mouse` binding.
 pub fn hoverable(tracked: u16, events: EventMask) -> bool {
     tracked & HOVERED != 0
         || events.contains(EventKind::MouseEnter)
         || events.contains(EventKind::MouseLeave)
         || events.contains(EventKind::MouseMove)
+        || events.mouse_values()
 }
 
 /// The views under the mouse went from `old` to `new` (innermost first):

@@ -875,6 +875,7 @@ fn subject(item: &MountItem) -> Option<NodeId> {
         | M::NavShader { id, .. }
         | M::ShaderInput { id }
         | M::AnimationBindings { id, .. }
+        | M::MouseValues { id, .. }
         | M::Gestures { id, .. }
         | M::ViewProps { id, .. }
         | M::AccessibilityLabel { id, .. }

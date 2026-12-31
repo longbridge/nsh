@@ -2306,6 +2306,7 @@ fn packs(name: &str, tag: Tag) -> bool {
             | "headerLeftItems"
             | "headerRightItems"
             | "panActivation"
+            | "mouse"
             | "pan"
             | "pinch"
             | "rotation"
@@ -2650,6 +2651,7 @@ fn set_prop(
     // hold them inside), and a `tooltip`'s or `dragPreview`'s element, stay
     // alive with the view.
     if let Some(&key) = [
+        "mouse",
         "pan",
         "pinch",
         "rotation",

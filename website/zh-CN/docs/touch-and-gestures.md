@@ -346,6 +346,59 @@ view()
 > [!TIP]
 > 只要拖动只是移动东西，就把动画值绑定到手势上，而不是通过响应者跟随手指。绑定值时，繁忙的应用代码不会让拖动卡顿；用响应者时，每一次移动都是一次发往你的代码的事件和一次视图更新。
 
+## 跟随鼠标
+
+`mouse` 在 UI 线程上把 `onMouseMove` 报告的位置写入[动画值](./animation.md#动画值)，写入发生在引擎合并移动事件之前。十字线无需监听移动事件就能跟随鼠标，只需用 `onMouseEnter` 和 `onMouseLeave` 控制透明度。
+
+```tsx tabs
+import { createAnimatedValue, View } from "nsh";
+
+function Chart() {
+  const x = createAnimatedValue(0);
+  const y = createAnimatedValue(0);
+  const opacity = createAnimatedValue(0);
+  return (
+    <View
+      mouse={{ x, y }}
+      onMouseEnter={() => opacity.set(1)}
+      onMouseLeave={() => opacity.set(0)}
+      style={{ width: 320, height: 180, backgroundColor: "#161b22" }}
+    >
+      <View style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: 0, opacity, pointerEvents: "none" }}>
+        <View style={{ position: "absolute", width: 1, height: "100%", backgroundColor: "#fff", translate: [x, 0] }} />
+        <View style={{ position: "absolute", height: 1, width: "100%", backgroundColor: "#fff", translate: [0, y] }} />
+      </View>
+    </View>
+  );
+}
+```
+
+```rust tabs
+use nsh_core::prelude::*;
+
+#[component]
+fn Chart() -> impl IntoElement {
+    let x = animated_value(0.0);
+    let y = animated_value(0.0);
+    let opacity = animated_value(0.0);
+    view()
+        .mouse_values(Some(&x), Some(&y))
+        .on_mouse_enter(move |_: &MouseEvent| opacity.set(1.0))
+        .on_mouse_leave(move |_: &MouseEvent| opacity.set(0.0))
+        .w(px(320.0)).h(px(180.0)).bg(rgb(0x161b22))
+        .child(
+            view().absolute().inset_0().bind_opacity(&opacity)
+                .pointer_events(PointerEvents::None)
+                .child(view().absolute().w(px(1.0)).h_full().bg(rgb(0xffffff)).bind_translate_x(&x))
+                .child(view().absolute().h(px(1.0)).w_full().bg(rgb(0xffffff)).bind_translate_y(&y)),
+        )
+}
+```
+
+只绑定一个轴时，写成 `mouse={{ x }}` 或 `.mouse_values(Some(&x), None)`。鼠标进入时就会写入相对于视图的位置，单位为点。视图移到静止的鼠标下方时也一样。在子视图上移动也会更新位置，离开视图或窗口则保留最后的位置。鼠标静止时，只要仍在同一视图内，视图自身的变换就不会反过来更新这些值。
+
+调用 `set()` 或启动动画后，下次鼠标移动会接管这些值。绑定不占用手势。同一视图的 `pan` 可以用拖动的位移驱动其他值。和 `onMouseMove` 一样，桌面端按住鼠标键拖动时位置仍会更新，iOS 和 Android 只报告没有按键按下时的悬停。触摸不会写入这些值。
+
 ## 原始触摸事件
 
 触摸事件报告每根手指的按下、移动和抬起。它们适合记录日志、自定义命中测试和响应多点触摸；它们不会占有触摸（按压和滚动视图照常工作）。

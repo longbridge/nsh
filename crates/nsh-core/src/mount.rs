@@ -1289,6 +1289,15 @@ pub enum MountItem {
         /// Property bindings (replaces the previous set).
         bindings: Vec<(AnimationProp, crate::animation::NodeId)>,
     },
+    /// Bind the view's local mouse position to animated values.
+    MouseValues {
+        /// View.
+        id: NodeId,
+        /// Horizontal position in points.
+        x: Option<crate::animation::NodeId>,
+        /// Vertical position in points.
+        y: Option<crate::animation::NodeId>,
+    },
     /// Drive native animation values from gestures on the view.
     Gestures {
         /// View.

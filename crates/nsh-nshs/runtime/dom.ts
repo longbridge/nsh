@@ -801,6 +801,7 @@ export function prop(node: ViewNode, name: string, value: any): void {
 /** The props whose value (an element, an animated value, or an object
  * holding some) lives as long as the view has it. */
 const HELD: Set<string> = new Set<string>([
+  "mouse",
   "pan",
   "pinch",
   "rotation",

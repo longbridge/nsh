@@ -197,7 +197,7 @@ mod dirty {
     pub(super) const REFRESHING: u32 = 1 << 6;
     /// Emit [`crate::MountItem::AnimationBindings`].
     pub(super) const ANIMATION: u32 = 1 << 7;
-    /// Emit [`crate::MountItem::PanValues`].
+    /// Emit [`crate::MountItem::Gestures`].
     pub(super) const PAN: u32 = 1 << 8;
     /// Emit [`crate::MountItem::Input`].
     pub(super) const INPUT: u32 = 1 << 9;
@@ -231,6 +231,8 @@ mod dirty {
     pub(super) const SCREEN_ANIMATION: u32 = 1 << 22;
     /// Tell which way it is laid out ([`crate::MountItem::Directions`]).
     pub(super) const DIRECTION: u32 = 1 << 23;
+    /// Emit [`crate::MountItem::MouseValues`].
+    pub(super) const MOUSE: u32 = 1 << 24;
 }
 
 /// What a node's props say in a bit each (`Node::prop_bits`).
@@ -1248,6 +1250,8 @@ struct Rare {
     /// It stands clear of the software keyboard: `env(keyboard-inset-height)`
     /// reads 0 in it and in its subtree (`Prop::ClearsKeyboard`).
     clears_keyboard: bool,
+    /// Animated values driven by the local mouse position.
+    mouse: [Option<crate::animation::NodeId>; 2],
     /// Animated values driven by gestures on the view.
     gestures: GestureValues,
     /// The area descendants cover outside the bounds, as last mounted
@@ -1335,6 +1339,7 @@ impl Default for Rare {
             key_parent: None,
             copy_text: None,
             clears_keyboard: false,
+            mouse: [None; 2],
             gestures: GestureValues::default(),
             overflow: None,
             elevation: Points::ZERO,

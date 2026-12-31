@@ -544,10 +544,11 @@ link()
 
 ### 驱动动画值的手势
 
-这些属性把手势绑定到[原生动画值](../modules/nsh.md#animation)，值在 UI 线程上变化，每帧都不经过应用代码。参见[触摸与手势](../docs/touch-and-gestures.md)。
+这些属性把鼠标位置或手势绑定到[原生动画值](../modules/nsh.md#animation)，值在 UI 线程上变化，每帧都不经过应用代码。参见[触摸与手势](../docs/touch-and-gestures.md)。
 
 | 属性 | Rust | 类型 | 说明 |
 |---|---|---|---|
+| `mouse` | `.mouse_values(Some(&x), Some(&y))` | `{ x?: AnimatedValue; y?: AnimatedValue }` | 在 UI 线程上写入 `onMouseMove` 的视图内坐标。 |
 | `pan` | `.pan_values(Some(&x), Some(&y))` | `{ x?: AnimatedValue; y?: AnimatedValue }` | 拖动驱动这些值（单位为点）。 |
 | `onPanStart` | `.on_pan_start(..)` | `(e: PanEvent) => void` | 拖动开始。 |
 | `onPanEnd` | `.on_pan_end(..)` | `(e: PanEvent) => void` | 拖动结束，带有松手时的速度（例如用来启动 `decay`）。 |

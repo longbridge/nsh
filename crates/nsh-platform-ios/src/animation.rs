@@ -140,6 +140,15 @@ impl Animator {
         self.update_link();
     }
 
+    pub(crate) fn mouse_moved(
+        &mut self,
+        axes: [Option<NodeId>; 2],
+        position: nsh_core::Point<nsh_core::Points>,
+    ) {
+        self.graph.mouse_moved(axes, position, &mut self.finished);
+        self.update_link();
+    }
+
     /// The scroll view whose scroll value is `node` came to rest: the
     /// snapping values that follow it settle.
     pub(crate) fn settle(&mut self, node: NodeId) {

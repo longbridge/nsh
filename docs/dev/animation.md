@@ -77,7 +77,8 @@
   `Live::step_frame` (iOS a text's color with `TextColor::step_frame`), deadlines with `Live::step`, since a deadline
   is the earliest end of any of the surface's transitions and would shift a longer one that has no frame. Keyframes
   count from their first step. GPUI and headless tests use the plain tick. `scrollValue` writes the scroll offset into an animated value in the same frame; `pan` lets drags drive animated values
-  directly, and JS receives the velocity when the drag ends. Animated values referenced by a view's style (or `pan`, `scrollValue`, ...) are kept by its node
+  directly, and JS receives the velocity when the drag ends. `mouse` feeds the local position to either or both axes
+  on the UI thread before the engine merges moves. Animated values referenced by a view's style (or `pan`, `mouse`, `scrollValue`, ...) are kept by its node
   (`nsh-js` `dom.rs`) and derived nodes hold their inputs, so bindings do not break when JS objects are collected. In
   Rust components `AnimatedValue` / `AnimatedNode` are `Copy` handles their owner keeps; the element's bindings, a
   drawing or a composite hold the node while bound (`docs/dev/components.md`, "Animated values").
@@ -316,7 +317,7 @@ anew (as JS makes each branch), so a pair's two ends can be its two branches; a 
 
 What the pointer drives follows it in the same frame: a hover's cross line, dots and tooltip, a dragged thumb, a
 scroll bar's thumb, a resize handle, a color area's knob, a dragged column, a dock's drag preview, a swiped toast or
-sheet. The component sets it (`AnimatedValue::set`, a style, `pan_values`) from the event, never eases or springs it
+sheet. The component sets it (`AnimatedValue::set`, a style, `mouse_values`, `pan_values`) from the event, never eases or springs it
 toward the pointer: a position that trails the hand reads as dropped frames. Transitions and springs are for discrete
 changes: a step of the keys (a plot's hover glides to the next row on `motion.pointer`), snapping to a row or a slot
 as the pointer enters or leaves it, the app setting a value, a release (a swipe settles or flies off), entering and
