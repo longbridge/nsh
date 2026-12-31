@@ -42,6 +42,8 @@ of `nsh-platform-android` (`link-gates`), without `nsh-extra`'s modules, and `pa
 links each ABI the package takes with this machine's `rust-lld`, once stripped for the package and once whole for
 `.nsh/android/symbols/<abi>/`, both with one build ID. rustc exports every `#[no_mangle]` function of a `cdylib`, and
 the linker keeps what is exported, so `script/link-kit.js` takes the gates' parts out of the kit's version script.
+On Linux and Android the kit's script also ties each function's exception table to the function (`link-order.js`), or
+the linker keeps the tables of every function it drops.
 `nsh package`
 (Linux, macOS, Windows, Android, iOS) builds a release runner with only the Cargo
 features the app can reach (`crates/nsh-cli/src/native_features.rs`, on the gates of `linked_gates`) for apps with Rust
@@ -109,17 +111,31 @@ For the web, `rust-web` always depends on `nsh-base` with `default-features = fa
 `nsh.json` `"features"` keep (`rust_web_features`), in both `nsh run --target web` and `nsh package --target web`.
 
 The `nsh init` template's crate names the platform crate with only `svg` (and `net` on Linux and Windows,
-`rust_template_platform`). On top of what the app's crates name, `nsh run` builds the runner with every
-`RUST_APP_PLATFORM` feature, so development has every component, and `nsh package` only with those the app's Rust code
-may use, by the names it spells (`rust_code_features`: `TextView`/`markdown` keep `highlight` and `math`, `Editor`
-`editor`, `RichEditor` `rich-editor`, `plot`/`chart` `plot`, `Terminal` `term`, `EmojiPicker` `emoji-picker`, `Shader`
-or `gpu_view` `shader`, `WebSocket` `websocket`, `updater`/`prompt_for_update`/`UpdatePrompt` `updater`; Linux's `sound` when it calls `load_sound`), plus those
-`nsh.json` `"features"` keeps, and Linux's and Windows' `webp` always (an image's format comes from data). A name kept by mistake only keeps a feature. A feature the code needs but does not spell
-(a TeX formula in Markdown loaded at run time), or that a crates.io or git dependency uses (only the app's crates and
-its local path dependencies are read), goes in `"features"` or the app's own dependency line. `cargo run` on the
-app's manifest builds only what that manifest names (`svg`): add features there to try shaders, formulas or the emoji
-picker without `nsh run`. `nsh-base`'s defaults stay on in the template, so its
-Rust API compiles as before; an app that writes `nsh-base = { …, default-features = false }` drops those parts too.
+`rust_template_platform`), and `nsh-base` with `default-features = false`. On top of what the app's crates name, `nsh run`
+and `nsh package` build the runner with the features the app's Rust code may use (`rust_app/code_names.rs`
+`rust_code_features`), plus those `nsh.json` `"features"` keeps, and Linux's and Windows' `webp` always (an image's
+format comes from data). Cargo's manifests alone cannot tell: such an app compiles an `Editor` in `nsh run` only
+because this turns `editor` on. The scan reads tokens, so comments, strings and `#[cfg(test)]` items name nothing, and
+a name counts whole (#9476):
+
+- a part with a Rust API of its own (`editor`, `rich-editor`, `plot`, `term`, `emoji-picker`) is kept by a path or
+  `use` of `nsh_base` that names it, under whatever name the app gives the crate (`use nsh_base as ui`, a renamed
+  dependency), or by any bare name once some file has `use nsh_base::*`. Without that glob, the app's own `fn editor`
+  keeps nothing;
+- `highlight` and `math` are kept by `nsh_base`'s text view and Markdown names, and by another crate's names with
+  `text_view` or `markdown` in them, but not by an item the app declares itself: without these features an app builds and
+  silently shows code and formulas plain. `MarkdownOptions { math: false }` does not drop `math`, since the HTML in a
+  document may hold formulas (`<math>`) all the same;
+- `updater` is kept by `nsh-core`'s names (`prompt_for_update`, `UpdatePrompt`, `PackageVersion`, …) or
+  `nsh_updater`; `websocket` by `nsh_core::websocket`;
+- `shader` by a name with `shader`, `gpu_view`, `screen_transition` or `screen_effect` in it (`makes_shader`; most come
+  through `nsh_core::prelude::*`), and Linux's `sound` by `load_sound`.
+
+A name kept by mistake only keeps a feature. A feature the code needs but does not spell, or that a crates.io or git
+dependency uses or re-exports (only the app's crates and its local path dependencies are read, its workspace's
+(`shared.workspace = true`) among them), goes in `"features"` or the app's own
+dependency line. `cargo run` on the app's manifest builds only what that manifest names (`svg`): add features there to
+try shaders, formulas or the emoji picker without `nsh run`.
 
 A Windows package ships `dxcompiler.dll` when its runner has `shader`. A Rust app has no bundle to tell, so `nsh package`
 asks Cargo what its runner was built with (`windows_runner_links_shaders`), whichever of the above kept the feature.

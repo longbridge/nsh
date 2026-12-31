@@ -420,9 +420,13 @@ pub(crate) struct AreaIvars {
     listens: Cell<bool>,
     /// The selection last reported to `onSelectionChange`.
     reported: RefCell<Selected>,
-    /// Where a selecting pointer drag is (window coordinates), while its
-    /// button is down.
+    /// Where a selecting drag is (window coordinates), while its button or
+    /// finger is down.
     pointer: Cell<Option<CGPoint>>,
+    /// The least and the greatest x and y a selecting finger was at (window
+    /// coordinates; `None` for a pointer): it scrolls towards an edge only
+    /// once it moved towards it ([`AreaResponder::past_edge`]).
+    finger_range: Cell<Option<(CGPoint, CGPoint)>>,
     /// Where the active pointer gesture began (window coordinates), to share
     /// the `PRESS_SLOP` drag threshold with `PressRecognizer`.
     pointer_start: Cell<Option<CGPoint>>,
@@ -575,6 +579,7 @@ define_class!(
                 self.hide_menu();
                 self.refresh_texts();
                 self.ivars().touch.set(true);
+                self.finger_down(recognizer);
                 let (changed, selected) = {
                     let texts = self.ivars().texts.borrow();
                     let mut model = self.ivars().model.borrow_mut();
@@ -599,7 +604,11 @@ define_class!(
                     self.redraw();
                     self.selection_haptic();
                 }
+                if self.ivars().long_press_dragging.get() {
+                    self.finger_moved(recognizer);
+                }
             } else {
+                self.end_autoscroll();
                 if self.ivars().long_press_dragging.replace(false) {
                     self.report();
                 }
@@ -639,6 +648,7 @@ define_class!(
                 self.hide_menu();
                 self.refresh_texts();
                 self.ivars().touch.set(false);
+                self.ivars().finger_range.set(None);
                 // SAFETY: UIGestureRecognizer's `modifierFlags` (iOS 13.4), a
                 // UIKeyModifierFlags (NSInteger).
                 let modifiers: isize = unsafe { msg_send![recognizer, modifierFlags] };
@@ -686,16 +696,11 @@ define_class!(
                 }
                 // A drag held near or past the edge of a scroll view around
                 // its focus scrolls it (#2996).
-                let window_at = crate::touch::recognizer_in_window(recognizer);
-                self.ivars().pointer.set(Some(window_at));
-                if self.past_edge(window_at).is_some() {
-                    self.autoscroll();
-                }
+                self.autoscroll_at(crate::touch::recognizer_in_window(recognizer));
             } else {
-                self.ivars().pointer.set(None);
+                self.end_autoscroll();
                 self.ivars().pointer_start.set(None);
                 let ended = self.ivars().pointer_dragging.replace(false);
-                self.stop_autoscroll();
                 if ended {
                     self.report();
                 }
@@ -744,40 +749,19 @@ define_class!(
                 self.ivars()
                     .dragging
                     .set(Some((handle, CGPoint::new(mid.x - finger.x, mid.y - finger.y))));
+                self.finger_down(recognizer);
                 self.report();
             } else if state == UIGestureRecognizerState::Changed {
-                let Some((handle, delta)) = self.ivars().dragging.get() else { return };
-                let at = pt(CGPoint::new(finger.x + delta.x, finger.y + delta.y));
-                let (changed, before, after) = {
-                    let texts = self.ivars().texts.borrow();
-                    let mut model = self.ivars().model.borrow_mut();
-                    let before = model.bounds();
-                    let changed = model.move_handle(&*texts, handle, at);
-                    (changed, before, model.bounds())
-                };
-                if let (Some((s0, e0)), Some((s1, e1))) = (before, after) {
-                    // Dragged past the other end: the ends swapped, and so
-                    // do the handles.
-                    let swapped = match handle {
-                        Handle::Start => s1 == e0 && e1 != e0,
-                        Handle::End => e1 == s0 && s1 != s0,
-                    };
-                    if swapped {
-                        let other = match handle {
-                            Handle::Start => Handle::End,
-                            Handle::End => Handle::Start,
-                        };
-                        for (_, role) in self.ivars().handles.borrow().iter() {
-                            role.set(if role.get() == handle { other } else { handle });
-                        }
-                        self.ivars().dragging.set(Some((other, delta)));
-                    }
+                if self.ivars().dragging.get().is_none() {
+                    return;
                 }
-                if changed {
+                if self.move_knob(finger) {
                     self.redraw();
                     self.selection_haptic();
                 }
+                self.finger_moved(recognizer);
             } else {
+                self.end_autoscroll();
                 if self.ivars().dragging.take().is_some() {
                     self.report();
                 }
@@ -1005,12 +989,10 @@ impl AreaResponder {
 
     /// The area is no longer one: its gestures, handles and highlight go.
     pub(crate) fn detach(&self) {
-        self.ivars().pointer.set(None);
         self.ivars().pointer_start.set(None);
         self.ivars().pointer_dragging.set(false);
         self.ivars().long_press_dragging.set(false);
         self.ivars().dragging.set(None);
-        self.stop_autoscroll();
         self.clear_selection();
         if self.isFirstResponder() {
             self.resignFirstResponder();
@@ -1082,10 +1064,71 @@ impl AreaResponder {
         }
     }
 
+    /// The dragged handle follows `finger` (in the area): whether the
+    /// selection changed.
+    fn move_knob(&self, finger: CGPoint) -> bool {
+        let Some((handle, delta)) = self.ivars().dragging.get() else {
+            return false;
+        };
+        let at = pt(CGPoint::new(finger.x + delta.x, finger.y + delta.y));
+        let (changed, before, after) = {
+            let texts = self.ivars().texts.borrow();
+            let mut model = self.ivars().model.borrow_mut();
+            let before = model.bounds();
+            let changed = model.move_handle(&*texts, handle, at);
+            (changed, before, model.bounds())
+        };
+        if let (Some((s0, e0)), Some((s1, e1))) = (before, after) {
+            // Dragged past the other end: the ends swapped, and so do the
+            // handles.
+            let swapped = match handle {
+                Handle::Start => s1 == e0 && e1 != e0,
+                Handle::End => e1 == s0 && s1 != s0,
+            };
+            if swapped {
+                let other = match handle {
+                    Handle::Start => Handle::End,
+                    Handle::End => Handle::Start,
+                };
+                for (_, role) in self.ivars().handles.borrow().iter() {
+                    role.set(if role.get() == handle { other } else { handle });
+                }
+                self.ivars().dragging.set(Some((other, delta)));
+            }
+        }
+        changed
+    }
+
+    /// A finger starts to drag an end of the selection.
+    fn finger_down(&self, recognizer: &UIGestureRecognizer) {
+        let at = crate::touch::recognizer_in_window(recognizer);
+        self.ivars().finger_range.set(Some((at, at)));
+    }
+
+    /// The finger dragging an end moved.
+    fn finger_moved(&self, recognizer: &UIGestureRecognizer) {
+        let at = crate::touch::recognizer_in_window(recognizer);
+        // The selection may have been cleared under the finger.
+        let Some((min, max)) = self.ivars().finger_range.get() else {
+            return;
+        };
+        self.ivars().finger_range.set(Some((
+            CGPoint::new(min.x.min(at.x), min.y.min(at.y)),
+            CGPoint::new(max.x.max(at.x), max.y.max(at.y)),
+        )));
+        self.autoscroll_at(at);
+    }
+
     /// The innermost scroll view around the selection's focus (inside the
     /// area or around it) that can still move toward where the pointer at
     /// `at` (window coordinates) is near or past its edge, and its new
     /// content offset after one 60 Hz frame ([`autoscroll_step`]).
+    ///
+    /// For a finger the edges are those of the safe area, as it does not
+    /// reach well under a bar, and it must have moved [`PRESS_SLOP`] towards
+    /// the edge: a word pressed or a handle taken near one stays put.
+    ///
+    /// [`PRESS_SLOP`]: nsh_core::input::PRESS_SLOP
     fn past_edge(&self, at: CGPoint) -> Option<(Retained<UIScrollView>, CGPoint)> {
         let start: Retained<UIView> = {
             let focus = self.ivars().model.borrow().focus();
@@ -1095,6 +1138,16 @@ impl AreaResponder {
                 None => self.superview()?,
             }
         };
+        let range = self.ivars().finger_range.get();
+        // `d` unless a finger has not moved towards that edge.
+        let towards = |d: CGFloat, at: CGFloat, min: CGFloat, max: CGFloat| {
+            let moved = if d < 0.0 { max - at } else { at - min };
+            if moved > CGFloat::from(nsh_core::input::PRESS_SLOP.0) {
+                d
+            } else {
+                0.0
+            }
+        };
         let mut view = Some(start);
         while let Some(v) = view {
             if let Some(scroll) = v.downcast_ref::<UIScrollView>()
@@ -1102,6 +1155,14 @@ impl AreaResponder {
             {
                 let b = scroll.bounds();
                 let (min, max) = offset_limits(scroll);
+                let mut shown = b;
+                if range.is_some() {
+                    let safe = scroll.safeAreaInsets();
+                    shown.origin.x += safe.left;
+                    shown.origin.y += safe.top;
+                    shown.size.width -= safe.left + safe.right;
+                    shown.size.height -= safe.top + safe.bottom;
+                }
                 let p =
                     scroll.convertPoint_fromView(at, crate::touch::window_of(scroll).as_deref());
                 let step = |at: CGFloat, origin: CGFloat, extent: CGFloat| {
@@ -1109,16 +1170,20 @@ impl AreaResponder {
                         as CGFloat
                 };
                 // Along the axes it scrolls only.
-                let dx = if max.x > min.x {
-                    step(p.x, b.origin.x, b.size.width)
+                let mut dx = if max.x > min.x {
+                    step(p.x, shown.origin.x, shown.size.width)
                 } else {
                     0.0
                 };
-                let dy = if max.y > min.y {
-                    step(p.y, b.origin.y, b.size.height)
+                let mut dy = if max.y > min.y {
+                    step(p.y, shown.origin.y, shown.size.height)
                 } else {
                     0.0
                 };
+                if let Some((min, max)) = range {
+                    dx = towards(dx, at.x, min.x, max.x);
+                    dy = towards(dy, at.y, min.y, max.y);
+                }
                 let to = scrolled_to(scroll, CGPoint::new(dx, dy));
                 if (to.x - b.origin.x).abs() > 0.5 || (to.y - b.origin.y).abs() > 0.5 {
                     return Some((scroll.retain(), CGPoint::new(dx, dy)));
@@ -1129,10 +1194,26 @@ impl AreaResponder {
         None
     }
 
-    /// Scrolls on every frame while the selecting pointer stays near or
+    /// The selecting drag is at `at` (window coordinates): scrolls while
+    /// that is near or past an edge.
+    fn autoscroll_at(&self, at: CGPoint) {
+        self.ivars().pointer.set(Some(at));
+        if self.past_edge(at).is_some() {
+            self.autoscroll();
+        }
+    }
+
+    /// The selecting drag is over.
+    fn end_autoscroll(&self) {
+        self.ivars().pointer.set(None);
+        self.ivars().finger_range.set(None);
+        self.stop_autoscroll();
+    }
+
+    /// Scrolls on every frame while the selecting pointer or finger stays near or
     /// past the edge of a scroll view around the focus, held still too:
     /// faster the further past, the selection extended each frame. It
-    /// stops when the button goes up, the pointer comes back inside or the
+    /// stops when the button or finger goes up, it comes back inside or the
     /// content ends.
     fn autoscroll(&self) {
         if self.ivars().autoscroll.borrow().is_some() {
@@ -1171,7 +1252,9 @@ impl AreaResponder {
         // The texts moved: the focus follows the pointer over them.
         self.refresh_texts();
         let local = area.convertPoint_fromView(at, crate::touch::window_of(&area).as_deref());
-        let changed = {
+        let changed = if self.ivars().dragging.get().is_some() {
+            self.move_knob(local)
+        } else {
             let texts = self.ivars().texts.borrow();
             self.ivars().model.borrow_mut().drag(&*texts, pt(local))
         };
@@ -1244,6 +1327,9 @@ impl AreaResponder {
             }
             return false;
         }
+        if !self.is_pointer(recognizer) && crate::system_context_menu::over_link_menu(&area, at) {
+            return false;
+        }
         // A long press or a pointer press begins on a text (a pointer press
         // anywhere while something is selected, which it clears). Only the
         // part of a text that shows counts: a scroll view may clip it out
@@ -1284,6 +1370,7 @@ impl AreaResponder {
     fn clear_selection(&self) {
         self.hide_menu();
         self.ivars().dragging.set(None);
+        self.end_autoscroll();
         let changed = self.ivars().model.borrow_mut().clear();
         if changed || !self.ivars().highlighted.borrow().is_empty() {
             self.redraw();

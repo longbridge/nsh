@@ -212,8 +212,7 @@ impl<M: TextEngine> Core<M> {
                     self.components.js_child_hosts.remove(&id);
                 }
                 if !self.components.left_each.is_empty() {
-                    self.components.left_each.remove(&id);
-                    self.components.left_too.remove(&id);
+                    self.components.forget_left(id);
                 }
                 None
             }
@@ -619,6 +618,13 @@ impl<M: TextEngine> Core<M> {
                         .and_then(|l| l.outer)
                         .map_or(key, |outer| outer.view);
                     self.cancel_key_edge(view);
+                }
+                let node = &mut self.nodes[key as usize];
+                if matches!(
+                    node.kind,
+                    Kind::WebView | Kind::Video | Kind::Native | Kind::GpuView
+                ) {
+                    node.prop_bits |= super::prop_bit::BEYOND_PROPS;
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 if self.hold_seek(key, &command) {

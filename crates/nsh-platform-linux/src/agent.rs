@@ -1001,7 +1001,24 @@ impl Native for LinuxNative {
     }
 
     fn quit(&self) {
-        self.with_window(|_, w| w.close());
+        self.on_main(|surface| {
+            // Not by closing the app's main window: it stays hidden in an
+            // app that opens windows of its own, and GTK ignores `close` on
+            // a window that never showed.
+            // At once, no batch being applied here: an idle source, as
+            // `app::quit` adds, waits as long as the app keeps painting.
+            if surface.standalone.get()
+                && let Some(app) = crate::app::standalone()
+            {
+                crate::app::quit_application(&app);
+                return;
+            }
+            // Embedded: the app around the view decides what its window's
+            // close ends.
+            if let Some(window) = synth::window(surface) {
+                window.close();
+            }
+        });
     }
 }
 
@@ -1348,6 +1365,8 @@ mod tests {
                         EventPayload::Map(vec![
                             ("composing", PayloadValue::Bool(true)),
                             ("text", PayloadValue::Str("ni".into())),
+                            // Only the first event says where the text starts.
+                            ("at", PayloadValue::Number(0.0)),
                         ])
                     ),
                     (

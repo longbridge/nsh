@@ -187,6 +187,10 @@ pub(crate) type KeysFn = Rc<dyn Fn() -> Rc<[u64]>>;
 /// hashing every row up front ([`List::key_at`]).
 pub(crate) type KeyAtFn = Rc<dyn Fn(usize) -> u64>;
 
+/// One row's recycling pool kind, hashed, read in place by index only for rows
+/// entering the render window ([`List::item_type`]).
+pub(crate) type ItemTypeFn = Rc<dyn Fn(usize) -> u64>;
+
 /// How a component's own list identifies its rows.
 #[derive(Clone)]
 pub(crate) enum ListKeys {
@@ -213,6 +217,8 @@ pub(crate) struct VirtualListEl {
     /// The rows' identities, for splices (rows keep their cells and sizes
     /// when rows are added or removed before them).
     pub(crate) keys: Option<ListKeys>,
+    /// Per-index recycling pool kind hasher ([`List::item_type`]).
+    pub(crate) item_type: Option<ItemTypeFn>,
     /// Between rows (after each row but the last; before it, inverted).
     pub(crate) separator: Option<SeparatorFn>,
     /// Where the list scrolls before the first frame.
@@ -251,6 +257,7 @@ pub fn list<R: IntoElement>(
         count,
         row: Rc::new(move |at| row(at).into_element()),
         keys: None,
+        item_type: None,
         separator: None,
         initial_scroll: None,
         min_view_time: None,
@@ -315,6 +322,19 @@ impl List {
     /// earlier [`Self::keys`] or [`Self::key_at`].
     pub fn key_at<K: Hash>(mut self, key: impl Fn(usize) -> K + 'static) -> Self {
         self.list().keys = Some(ListKeys::At(Rc::new(move |i| hash_key(key(i)))));
+        self
+    }
+
+    /// Classifies row `index` into a recycling pool (any hashable kind) so
+    /// heterogeneous lists reuse same-type cells instead of tearing down and
+    /// rebuilding different row subtrees on scroll (TS: `itemType`):
+    /// `.item_type(move |i| messages.with(|m| m[i].kind))`.
+    ///
+    /// Asked lazily only for rows entering the render window, never for the
+    /// whole list. Use a small number of kinds for rows that look different,
+    /// not one kind per item.
+    pub fn item_type<K: Hash>(mut self, item_type: impl Fn(usize) -> K + 'static) -> Self {
+        self.list().item_type = Some(Rc::new(move |i| hash_key(item_type(i))));
         self
     }
 

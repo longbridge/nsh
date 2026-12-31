@@ -775,6 +775,52 @@ fn EachToOneThatGoes(props: GroupProps) -> impl IntoElement {
     ))
 }
 
+/// Shows each of its children when its number of pages is 3.
+#[component]
+fn EachShownAtThree(props: GroupProps) -> impl IntoElement {
+    let pages = signal(0u32);
+    PAGES.with(|s| s.set(Some(pages)));
+    view().children_each(props.children, move |child, _| {
+        when(move || pages.get() == 3, move || child)
+    })
+}
+
+#[component]
+fn EachToShownAtThree(props: GroupProps) -> impl IntoElement {
+    each_shown_at_three().children_each(props.children, |child, _| child)
+}
+
+/// Shows its children when its number of pages is 3, or until then.
+fn at_three(props: GroupProps, shown: bool) -> impl IntoElement {
+    let pages = signal(0u32);
+    PAGES.with(|s| s.set(Some(pages)));
+    let children = props.children;
+    view().child(when(
+        move || (pages.get() == 3) == shown,
+        move || children.clone(),
+    ))
+}
+
+#[component]
+fn ShownAtThree(props: GroupProps) -> impl IntoElement {
+    at_three(props, true)
+}
+
+#[component]
+fn GoneAtThree(props: GroupProps) -> impl IntoElement {
+    at_three(props, false)
+}
+
+#[component]
+fn EachToOneShownAtThree(props: GroupProps) -> impl IntoElement {
+    shown_at_three().children_each(props.children, |child, _| child)
+}
+
+#[component]
+fn EachToOneGoneAtThree(props: GroupProps) -> impl IntoElement {
+    gone_at_three().children_each(props.children, |child, _| child)
+}
+
 /// Components `A` on node 2 and `B` on node 20 with these children, and the
 /// pages of each.
 fn mount_two<A: Component, B: Component>(
@@ -893,7 +939,7 @@ fn moves_to_a_mounted_component<A: Component, B: Component>(wrong: &mut Vec<Stri
 /// A child that leaves a component placing its children one by one, for
 /// another one mounted already: what the first passed it on to has it until
 /// its region runs, which neither goes before it nor takes it out of the
-/// second, and the second does not take it for one that left.
+/// second (nor shows it, as a row's own region first does then), and the second does not take it for one that left.
 #[test]
 fn a_child_moved_to_another_mounted_component_shows_there() {
     let mut wrong = Vec::new();
@@ -910,8 +956,70 @@ fn a_child_moved_to_another_mounted_component_shows_there() {
         EachToEach to Shell ShellPagesAfter EachPagesAfter EachPagesFirst WrapsEach NestedEachPager ShellsEach EachToWraps;
         EachToDeeper to Shell ShellPagesAfter EachPagesAfter EachPagesFirst WrapsEach EachToEach;
         EachToOneThatGoes to Shell ShellPagesAfter EachPagesAfter EachPagesFirst WrapsEach EachToEach;
+        EachToShownAtThree to Shell ShellPagesAfter EachPagesAfter EachPagesFirst WrapsEach EachToEach;
+        EachToOneShownAtThree to Shell ShellPagesAfter EachPagesAfter EachPagesFirst WrapsEach EachToEach;
+        EachToOneGoneAtThree to Shell ShellPagesAfter EachPagesAfter EachPagesFirst WrapsEach EachToEach;
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The pages before children passed on to a component that places them one by
+/// one go before a child put back in the commit they change in.
+#[test]
+fn a_region_before_children_passed_on_goes_before_one_put_back() {
+    let (mut c, [pages, _]) = mount_two::<EachPagesFirst, Shell>(&[4, 6], &[]);
+    apply(
+        &mut c,
+        vec![
+            js_removes(4),
+            Op::Insert {
+                parent: 2,
+                child: 4,
+                before: Some(6),
+            },
+        ],
+    );
+    write(&mut c, || pages.unwrap().set(3));
+    assert_eq!(
+        within(&c, 2),
+        ["page-0", "page-1", "page-2", "kid-4", "kid-6"]
+    );
+}
+
+/// A child that left a component out of the tree stays where it is as that
+/// component starts its view again, with the one it is the root of.
+#[test]
+fn a_child_that_left_a_component_out_of_the_tree_stays_as_it_comes_back() {
+    let (mut c, _) = mount_two::<EachToEach, Shell>(&[8, 10], &[]);
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    let create = Op::Create {
+        id: 60,
+        tag: Tag::View,
+    };
+    apply(&mut c, vec![create, insert(ROOT_ID, 60), insert(60, 2)]);
+    let _ = c.commit();
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: ROOT_ID,
+                child: 60,
+            },
+            Op::Release { id: 60 },
+        ],
+    );
+    let _ = c.commit();
+    apply(&mut c, vec![insert(20, 8)]);
+    let _ = c.commit();
+    assert_eq!(within(&c, 20), ["kid-8"]);
+    apply(&mut c, vec![insert(ROOT_ID, 2)]);
+    let _ = c.commit();
+    assert_eq!(within(&c, 20), ["kid-8"]);
+    assert_eq!(within(&c, 2), ["kid-10"]);
 }
 
 /// Shows none of its children.

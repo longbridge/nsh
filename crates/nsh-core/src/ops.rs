@@ -4209,6 +4209,10 @@ pub enum Prop {
     /// removed, each row that stays keeping its cell (precedes the new
     /// `Count`). Set by the runtime's lists.
     ListDiff(std::rc::Rc<crate::list_diff::ListDiff>),
+    /// Whether a list classifies its items by type for cell pooling
+    /// (`itemType` / `List::item_type`), so the core queries item types only
+    /// for lists that use them. Set by the runtime's and components' lists.
+    ListTyped(bool),
     /// `inverted`: laid out from the end, item 0 last (chat style); starts scrolled
     /// to the end and keeps its distance from the end as content changes.
     #[prop(js = "inverted", on = LIST)]
@@ -5069,6 +5073,10 @@ impl Template {
         true
     }
 }
+
+// A mount queues one op per change, thousands at once, and each takes the
+// size of the largest variant: box what would make it grow.
+const _: () = assert!(size_of::<Op>() <= 128);
 
 /// A mutation produced by the JS renderer.
 #[derive(Debug)]

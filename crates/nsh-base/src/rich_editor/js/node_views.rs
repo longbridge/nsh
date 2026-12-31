@@ -209,7 +209,7 @@ impl JsNodeView {
             session: cx.session.clone(),
         });
         {
-            let (kept, get_pos, follow) = (shared.clone(), cx.get_pos(), cx.follow.clone());
+            let (kept, get_pos, follow) = (shared.clone(), cx.settled_pos(), cx.follow.clone());
             effect(move || {
                 follow();
                 kept.pos.set(get_pos());
@@ -258,7 +258,7 @@ impl NodeView for JsNodeView {
         // JS reads no Rust signal: the position is kept here as the node
         // moves (an edit before it), for `getPos` to read.
         {
-            let (kept, get_pos, moves) = (shared.clone(), cx.get_pos(), cx.moves);
+            let (kept, get_pos, moves) = (shared.clone(), cx.settled_pos(), cx.moves);
             effect(move || {
                 if let Some(moves) = moves {
                     moves.get();
@@ -304,11 +304,19 @@ fn node_json(node: &Node) -> JsonValue {
 struct Shared {
     editor: Instance<RichEditorSession>,
     extension: JsonValue,
-    /// Where the node starts (`None` once its element is gone).
+    /// Where the node starts (`None` once its element is gone), without what
+    /// an input method composes.
     pos: Cell<Option<usize>>,
     /// Which of the elements sharing it is the current one.
     generation: Cell<u64>,
     session: EditorSession,
+}
+
+impl Shared {
+    /// Where the node starts in the document as the app reads it.
+    fn read_pos(&self) -> Option<usize> {
+        Some(self.session.read_pos(self.pos.get()?))
+    }
 }
 
 /// The value a node view's element renders: the props, in Rust.
@@ -389,7 +397,7 @@ impl RichDecorationViewProps {
 
     /// Where it is in the current document; `null` once it is gone.
     pub(crate) fn get_pos(&self) -> Option<f64> {
-        self.shared.pos.get().map(|p| p as f64)
+        self.shared.read_pos().map(|p| p as f64)
     }
 }
 
@@ -434,7 +442,7 @@ impl RichNodeViewProps {
     /// Where the node starts in the current document; `undefined` once it
     /// is gone.
     pub(crate) fn get_pos(&self) -> Option<f64> {
-        self.shared.pos.get().map(|p| p as f64)
+        self.shared.read_pos().map(|p| p as f64)
     }
 
     /// Sets the node's attributes in `attrs` (the others stay), as one
@@ -443,7 +451,7 @@ impl RichNodeViewProps {
         let JsonValue::Object(attrs) = attrs.0 else {
             return Err("updateAttributes takes an object of attributes".into());
         };
-        let Some(pos) = self.shared.pos.get() else {
+        let Some(pos) = self.shared.read_pos() else {
             return Ok(());
         };
         let session = &self.shared.session;
@@ -471,7 +479,7 @@ impl RichNodeViewProps {
 
     /// Deletes the node, as one change.
     pub(crate) fn delete_node(&self) -> Result<(), String> {
-        let Some(pos) = self.shared.pos.get() else {
+        let Some(pos) = self.shared.read_pos() else {
             return Ok(());
         };
         let session = &self.shared.session;

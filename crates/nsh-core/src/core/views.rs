@@ -20,14 +20,14 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{
     Core, NO_KEY,
-    components::{Classes, Expanded, Instance, LeftEach, NewChild, Part, Placement},
+    components::{Classes, Expanded, InItem, Instance, LeftEach, NewChild, Part, Placement},
 };
 use crate::{
     NodeId, Op, Prop, Tag, TextEngine,
     element::{
         Attrs, BoundListConfig, ElNode, JsEvent, ListConfig, Owner, SharedString, StyleRefinement,
         builder::BoundAttrs,
-        flow::{PlaceholderReplacement, Region, RegionElement, ReplacePlaceholders},
+        flow::{PlaceholderReplacement, Region, RegionElement, ReplacePlaceholders, Run},
         reactive::{Node, computed, render_effect},
     },
 };
@@ -52,12 +52,11 @@ pub(super) enum Patch {
         id: NodeId,
         style: StyleRefinement,
     },
-    /// A region's new elements; for a `when` or a `catch_error`, the
-    /// branch they are of.
+    /// A region's new elements, and what they are of.
     Region {
         region: u32,
         elements: Vec<RegionElement>,
-        branch: Option<bool>,
+        run: Run,
     },
     /// Materialized rows of an `each` replacing their placeholders in place.
     Placeholders {
@@ -530,11 +529,11 @@ impl<M: TextEngine> Core<M> {
         });
         let patches = self.components.patches.clone();
         region.bind(
-            Rc::new(move |elements, branch| {
+            Rc::new(move |elements, run| {
                 patches.borrow_mut().push(Patch::Region {
                     region: id,
                     elements,
-                    branch,
+                    run,
                 });
             }),
             replace,
@@ -614,7 +613,13 @@ impl<M: TextEngine> Core<M> {
             }
             Placement::Nested(nested, _) => {
                 let inst = self.components.instances.get(&nested)?;
-                children.find(|&id| inst.js_children.contains(&id) && !self.is_out(id, nested))
+                // (One back in its host waits for the nested one's region, which
+                // goes by its place among the children alone.)
+                children.find(|&id| {
+                    inst.js_children.contains(&id)
+                        && (!self.is_out(id, nested)
+                            || self.waits_for_region(id) && self.places_each(nested))
+                })
             }
             Placement::None | Placement::Each { .. } => None,
         }
@@ -763,8 +768,8 @@ impl<M: TextEngine> Core<M> {
             Patch::Region {
                 region,
                 elements,
-                branch,
-            } => self.reconcile_region(region, elements, branch),
+                run,
+            } => self.reconcile_region(region, elements, run),
             Patch::Placeholders {
                 region,
                 replacements,
@@ -936,16 +941,13 @@ impl<M: TextEngine> Core<M> {
     /// Region `region`'s new elements, matched with the old ones as an
     /// element's children are (kept rows stay as they are; each element is
     /// applied under its owner), then put in place among the parent's other
-    /// children, before the region's anchor. `branch`: the branch of a
-    /// `when` or a `catch_error` they are of; another than the one shown is
+    /// children, before the region's anchor. `run`: what they are of. Of
+    /// another branch of a `when` or a `catch_error` than the one shown is
     /// a flip, across which a view showing with a shared element key is not
-    /// taken over ([`Self::match_child`]).
-    fn reconcile_region(
-        &mut self,
-        region: u32,
-        elements: Vec<RegionElement>,
-        branch: Option<bool>,
-    ) {
+    /// taken over ([`Self::match_child`]). Of another item, none is while
+    /// the views shown hold something of theirs ([`Self::item_held`]); else
+    /// they take the item's look at once ([`Self::show_new_items`]).
+    fn reconcile_region(&mut self, region: u32, elements: Vec<RegionElement>, run: Run) {
         let Some(state) = self.components.regions.remove(&region) else {
             return;
         };
@@ -972,6 +974,21 @@ impl<M: TextEngine> Core<M> {
             })
             .count();
         let mut children = state.children;
+        let (branch, in_item) = match run {
+            Run::Same => (None, InItem::No),
+            Run::Branch(branch) => (Some(branch), InItem::No),
+            Run::Item(run) if run.shows_another() => {
+                if self.item_held(parent) {
+                    let left = std::mem::take(&mut children);
+                    self.match_children(parent, left, Vec::new(), host, &mut inst);
+                } else {
+                    self.components.new_items.push(parent);
+                }
+                (None, InItem::New)
+            }
+            Run::Item(_) => (None, InItem::Same),
+        };
+        let in_item = std::mem::replace(&mut self.components.in_item, in_item);
         let (mut out, placeholder) = if stay == children.len() && stay == elements.len() {
             (children, None)
         } else {
@@ -1011,6 +1028,7 @@ impl<M: TextEngine> Core<M> {
             self.components.flipping = flipping;
             matched
         };
+        self.components.in_item = in_item;
         #[cfg(test)]
         {
             self.components.cleanup_work.regions += 1;
@@ -1045,7 +1063,7 @@ impl<M: TextEngine> Core<M> {
         let mut nodes: Vec<NodeId> = Vec::with_capacity(out.len());
         for e in &out {
             match e.part {
-                Part::Children => inst.js_children.extend_into(&mut nodes),
+                Part::Children => self.children_here(host, &inst, &mut nodes),
                 Part::Filled(name) => {
                     if let Some(fill) = self.fill_of(&inst, name) {
                         nodes.extend(self.fill_nodes(fill));
@@ -1306,7 +1324,7 @@ impl<M: TextEngine> Core<M> {
             let mut nodes: Vec<NodeId> = Vec::with_capacity(out.len());
             for e in &out {
                 match e.part {
-                    Part::Children => inst.js_children.extend_into(&mut nodes),
+                    Part::Children => self.children_here(host, &inst, &mut nodes),
                     Part::Filled(name) => {
                         if let Some(fill) = self.fill_of(&inst, name) {
                             nodes.extend(self.fill_nodes(fill));
@@ -1448,9 +1466,7 @@ impl<M: TextEngine> Core<M> {
     /// nodes before one of them.
     pub(super) fn put_back_children(&mut self) {
         if self.components.child_away {
-            let mut left = self.components.left_each.values();
-            self.components.child_away =
-                left.any(LeftEach::is_away) || !self.components.left_too.is_empty();
+            self.components.child_away = self.components.is_one_away();
         }
         let mut back = std::mem::take(&mut self.components.back_each);
         while let Some(&(host, _)) = back.first() {
@@ -1592,6 +1608,22 @@ impl<M: TextEngine> Core<M> {
                 }
                 _ => out.push(e),
             }
+        }
+    }
+
+    /// Adds the JS children of `inst`, `host`'s, to `nodes`: not those that
+    /// left the component that passed them on here ([`Self::left_view`]).
+    fn children_here(&self, host: NodeId, inst: &Instance, nodes: &mut Vec<NodeId>) {
+        let mut end = nodes.len();
+        inst.js_children.extend_into(nodes);
+        if self.components.child_away {
+            for at in end..nodes.len() {
+                if !self.left_view(nodes[at], host) {
+                    nodes.swap(end, at);
+                    end += 1;
+                }
+            }
+            nodes.truncate(end);
         }
     }
 

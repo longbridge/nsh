@@ -865,7 +865,7 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
         EventKind::ContextMenu,
         on::ALL,
         "(e: ContextMenuEvent) => void",
-        "The secondary button (a right click, Control-click on Apple platforms) was pressed over the view: open a menu with `Menu.popup(items, e.pagePosition)`. The nearest listener hears it; a text input or selectable text nearer shows its own menu instead.",
+        "The secondary button (a right click, Control-click on Apple platforms) was pressed over the view: open a menu with `Menu.popup(items, e.pagePosition)`. The nearest listener hears it; a text input, a web page or selectable text nearer shows its own menu instead.",
     ),
     (
         EventKind::FileDragEnter,

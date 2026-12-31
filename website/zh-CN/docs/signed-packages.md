@@ -207,7 +207,7 @@ this host cannot run the package: it needs `acme-ui` 0.4.0 or a compatible newer
 只要宿主应用的运行时不低于包的[最低运行时版本](#哪些运行时能运行包)，它就能运行由更新的 `nsh publish` 签名的包。新版本新增、而宿主运行时
 不认识的内容会被略过，且绝不会扩大包能做的事：
 
-- 不认识的头字段和文件会被忽略（它们依然受签名和哈希保护），除非包把某个字段标记为运行时必须理解的字段：这时更旧的
+- 不认识的头字段和文件会被忽略（它们依然受签名保护），除非包把某个字段标记为运行时必须理解的字段：这时更旧的
   运行时会拒绝该包；
 - 不认识的[能力](./sandbox-and-capabilities.md)不会被授予；某项能力或某条 `http` 授权中出现不认识的键时，会整个被丢弃，
   因为这个键可能是对它的限制。
@@ -243,7 +243,7 @@ com.example.counter-2.nshpkg: com.example.counter 1.0.0 (build 2), signed again 
 
 ## 验证包
 
-`nsh verify` 检查包的方式，与信任指定根密钥的宿主应用完全一致：
+`nsh verify` 按信任指定根密钥的宿主应用的方式检查包，并核对每个文件与其哈希一致：
 
 ```sh
 nsh verify .nsh/out/com.example.counter-2.nshpkg --root keys/root.pub
@@ -265,7 +265,7 @@ valid: com.example.counter 1.0.0 (build 2), release key 3428d7136788c9ee, sha256
 3. 包由发布密钥签名；
 4. app id 是单独一级路径（不含 `/`、`\`、`:` 或 NUL，也不是 `.` 或 `..`：设备用它给包的目录命名），且证书覆盖该 app id 和签名时间；
 5. 包所需的最低运行时版本；
-6. 文件表与数据完全吻合，且每个文件都与其哈希一致；
+6. 文件表与数据完全吻合；包经过压缩时，每个文件都与其哈希一致；
 7. 包本身未被吊销；
 8. 其构建号不低于此前已接受的该应用的最高构建号（回滚保护）。
 
