@@ -3905,12 +3905,14 @@ pub(crate) fn set_cursor(hwnd: HWND, cursor: crate::input::Cursor) {
         Cursor::Copy if crate::cursor::set(Made::Copy, dpi(hwnd)) => return,
         Cursor::Alias if crate::cursor::set(Made::Alias, dpi(hwnd)) => return,
         Cursor::ContextMenu if crate::cursor::set(Made::ContextMenu, dpi(hwnd)) => return,
+        Cursor::Cell if crate::cursor::set(Made::Cell, dpi(hwnd)) => return,
         Cursor::Arrow
         | Cursor::ZoomIn
         | Cursor::ZoomOut
         | Cursor::Copy
         | Cursor::Alias
-        | Cursor::ContextMenu => IDC_ARROW,
+        | Cursor::ContextMenu
+        | Cursor::Cell => IDC_ARROW,
         Cursor::Grab if crate::cursor::set(Made::Grab, dpi(hwnd)) => return,
         Cursor::Grabbing if crate::cursor::set(Made::Grabbing, dpi(hwnd)) => return,
         Cursor::Hand | Cursor::Grab => IDC_HAND,
