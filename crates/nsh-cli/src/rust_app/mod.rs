@@ -78,6 +78,7 @@ use crate::{
 };
 
 mod build;
+mod code_names;
 mod crates;
 mod features;
 mod hack;
@@ -87,6 +88,7 @@ mod vendor;
 mod workspace;
 
 pub(crate) use build::*;
+pub(crate) use code_names::rust_code_features;
 pub(crate) use crates::*;
 pub(crate) use features::*;
 use hack::*;
