@@ -15,9 +15,10 @@
 //! selectors and zero process-wide method swizzling):
 //!
 //! - When an NSH `InputPad` is focused inside a native full-screen window (or
-//!   an anchored `NshPopupPanel` owned by one), we locate its own
-//!   `NSTextInsertionIndicator` and observe its public `displayMode` property
-//!   via KVO on that instance alone.
+//!   an anchored `NshPopupPanel` owned by one) on a display faster than 60 Hz,
+//!   we locate its own `NSTextInsertionIndicator` and observe its public
+//!   `displayMode` property via KVO on that instance alone. A 60 Hz display
+//!   keeps the native caret.
 //! - Setting `displayMode` to `.visible` removes `base_animation_N`. Whenever
 //!   AppKit resets `displayMode` back to `.automatic` (such as after typing or
 //!   `waitForTyping`), KVO immediately restores `.visible` and resets the
@@ -42,6 +43,7 @@ use std::{
     ffi::c_void,
     ptr::{self, NonNull},
     sync::OnceLock,
+    time::Instant,
 };
 
 use block2::RcBlock;
@@ -306,6 +308,12 @@ struct TrackedCaret {
     observer: Retained<DisplayModeObserver>,
     timer: Option<Retained<NSTimer>>,
     blink_visible: bool,
+    /// When the caret last had to show: the timer waits out the rest of the
+    /// visible phase from here, so typing does not make a new one per key.
+    shown_at: Instant,
+    /// Read when tracking starts, on each blink and when the preference
+    /// changes, not per key.
+    cadence: BlinkCadence,
 }
 
 impl TrackedCaret {
@@ -330,6 +338,8 @@ impl TrackedCaret {
             observer,
             timer: None,
             blink_visible: true,
+            shown_at: Instant::now(),
+            cadence: blink_cadence(),
         }
     }
 
@@ -457,7 +467,7 @@ pub(crate) fn sync_pad(pad: &NSView) {
     let Some(indicator_cls) = AnyClass::get(c"NSTextInsertionIndicator") else {
         return;
     };
-    if !pad_in_full_screen(pad) {
+    if !pad_needs_timer(pad) {
         detach_and_restore(detach_pad_entries(pad));
         return;
     }
@@ -468,6 +478,9 @@ pub(crate) fn sync_pad(pad: &NSView) {
 }
 
 fn detach_pad_entries(pad: &NSView) -> Vec<TrackedCaret> {
+    if !any_state() {
+        return Vec::new();
+    }
     STATE.with_borrow_mut(|state| {
         state.pending_sync.retain(|(_, existing)| {
             existing
@@ -483,6 +496,17 @@ fn detach_pad_entries(pad: &NSView) -> Vec<TrackedCaret> {
     })
 }
 
+/// Whether a caret is tracked or about to be. `try_with`: an input also drops
+/// as the thread ends, when the state may be gone.
+fn any_state() -> bool {
+    STATE
+        .try_with(|state| {
+            let state = state.borrow();
+            !state.tracked.is_empty() || !state.pending_sync.is_empty()
+        })
+        .unwrap_or(false)
+}
+
 /// Detaches full-screen caret tracking for an NSH `InputPad` (called on blur
 /// and `InputState::drop`).
 pub(crate) fn detach_pad(pad: &NSView) {
@@ -492,6 +516,9 @@ pub(crate) fn detach_pad(pad: &NSView) {
 /// Detaches any tracked carets owned by `surface_key` in `window` (or already
 /// moved out of full screen / orphaned) when that surface's window watch stops.
 pub(crate) fn detach_window(surface_key: u64, window: &NSWindow) {
+    if !any_state() {
+        return;
+    }
     let owner = crate::popup::key_window(window.retain());
     let removed = take_tracked(|entry| {
         if entry.pad.load().is_none() || entry.indicator.window().is_none() {
@@ -502,7 +529,7 @@ pub(crate) fn detach_window(surface_key: u64, window: &NSWindow) {
         }
         entry.indicator.window().is_none_or(|w| {
             let ind_owner = crate::popup::key_window(w);
-            ind_owner == owner || !crate::chrome::full_screen(&ind_owner)
+            ind_owner == owner || !animation_slows(&ind_owner)
         })
     });
     detach_and_restore(removed);
@@ -518,9 +545,8 @@ pub(crate) fn sync_window(window: &NSWindow) {
         return;
     };
     let owner = crate::popup::key_window(window.retain());
-    let full_screen = crate::chrome::full_screen(&owner);
 
-    if !full_screen {
+    if !animation_slows(&owner) {
         // Fast path: nothing tracked for this window.
         let removed = take_tracked(|entry| {
             entry
@@ -621,7 +647,7 @@ fn schedule_deferred_sync(pad: &NSView) {
         let Some(indicator_cls) = AnyClass::get(c"NSTextInsertionIndicator") else {
             return;
         };
-        if pad_in_full_screen(&pad) {
+        if pad_needs_timer(&pad) {
             let _ = sync_pad_now(mtm, &pad, indicator_cls);
         }
     });
@@ -669,14 +695,17 @@ fn ensure_tracked(mtm: MainThreadMarker, pad: &NSView, indicator: &NSView) -> u6
 }
 
 fn arm_visible_phase(mtm: MainThreadMarker, id: u64) {
-    let cadence = blink_cadence();
     STATE.with_borrow_mut(|state| {
         let Some(entry) = state.tracked.iter_mut().find(|e| e.id == id) else {
             return;
         };
+        entry.shown_at = Instant::now();
+        let waiting = entry.blink_visible && entry.timer.is_some();
         entry.blink_visible = true;
-        match cadence {
+        match entry.cadence {
             BlinkCadence::Steady => entry.cancel_timer(),
+            // The timer of this visible phase waits longer when it fires.
+            BlinkCadence::Blink { .. } if waiting => {}
             BlinkCadence::Blink { on_secs, .. } => entry.arm_timer(mtm, on_secs),
         }
     });
@@ -711,7 +740,7 @@ fn handle_external_display_mode(id: u64, indicator: &NSView) {
     // If the indicator moved out of our NSH pad or left full screen, detach
     // immediately; restore native `.automatic` blinking if the pad is still
     // focused outside full screen.
-    if !indicator.isDescendantOf(&pad) || !pad_in_full_screen(&pad) {
+    if !indicator.isDescendantOf(&pad) || !pad_needs_timer(&pad) {
         detach_and_restore(take_tracked(|e| e.id == id));
         return;
     }
@@ -756,10 +785,10 @@ fn handle_timer_fire(id: u64) {
         Some((
             entry.pad.load(),
             entry.indicator.retain(),
-            entry.blink_visible,
+            entry.blink_visible.then(|| entry.shown_at.elapsed()),
         ))
     });
-    let Some((pad, indicator, was_visible)) = snapshot else {
+    let Some((pad, indicator, visible_for)) = snapshot else {
         return;
     };
     let Some(pad) = pad else {
@@ -767,7 +796,7 @@ fn handle_timer_fire(id: u64) {
         drop(removed);
         return;
     };
-    if !indicator.isDescendantOf(&pad) || !pad_in_full_screen(&pad) {
+    if !indicator.isDescendantOf(&pad) || !pad_needs_timer(&pad) {
         detach_and_restore(take_tracked(|e| e.id == id));
         return;
     }
@@ -782,7 +811,13 @@ fn handle_timer_fire(id: u64) {
         return;
     }
 
-    match blink_cadence() {
+    let cadence = blink_cadence();
+    STATE.with_borrow_mut(|state| {
+        if let Some(entry) = state.tracked.iter_mut().find(|e| e.id == id) {
+            entry.cadence = cadence;
+        }
+    });
+    match cadence {
         BlinkCadence::Steady => {
             if display_mode(&indicator) != DISPLAY_MODE_VISIBLE {
                 set_display_mode(&indicator, DISPLAY_MODE_VISIBLE);
@@ -794,7 +829,20 @@ fn handle_timer_fire(id: u64) {
             });
         }
         BlinkCadence::Blink { on_secs, off_secs } => {
-            let next_visible = !was_visible;
+            // Typed or moved since the timer was set: the visible phase
+            // counts from then.
+            if let Some(rest) = visible_for
+                .map(|shown| on_secs - shown.as_secs_f64())
+                .filter(|rest| *rest > 0.001)
+            {
+                STATE.with_borrow_mut(|state| {
+                    if let Some(entry) = state.tracked.iter_mut().find(|e| e.id == id) {
+                        entry.arm_timer(mtm, rest);
+                    }
+                });
+                return;
+            }
+            let next_visible = visible_for.is_none();
             let next_mode = if next_visible {
                 DISPLAY_MODE_VISIBLE
             } else {
@@ -805,6 +853,7 @@ fn handle_timer_fire(id: u64) {
             STATE.with_borrow_mut(|state| {
                 if let Some(entry) = state.tracked.iter_mut().find(|e| e.id == id) {
                     entry.blink_visible = next_visible;
+                    entry.shown_at = Instant::now();
                     entry.arm_timer(mtm, next_delay);
                 }
             });
@@ -825,13 +874,20 @@ fn refresh_all_cadence() {
             .map(|e| (e.id, e.pad.load(), e.indicator.retain()))
             .collect()
     });
+    let cadence = blink_cadence();
+    STATE.with_borrow_mut(|state| {
+        for entry in &mut state.tracked {
+            entry.cadence = cadence;
+            entry.cancel_timer();
+        }
+    });
     for (id, pad, indicator) in entries {
         let Some(pad) = pad else {
             let removed = take_tracked(|e| e.id == id);
             drop(removed);
             continue;
         };
-        if !indicator.isDescendantOf(&pad) || !pad_in_full_screen(&pad) {
+        if !indicator.isDescendantOf(&pad) || !pad_needs_timer(&pad) {
             detach_and_restore(take_tracked(|e| e.id == id));
             continue;
         }
@@ -865,7 +921,7 @@ fn detach_and_restore(removed: Vec<TrackedCaret>) {
         .collect();
     drop(removed);
     for (pad, indicator) in to_restore {
-        if !pad_in_full_screen(&pad) {
+        if !pad_needs_timer(&pad) {
             restore_automatic_if_focused(&pad, &indicator);
         }
     }
@@ -903,12 +959,21 @@ fn take_tracked(mut pred: impl FnMut(&TrackedCaret) -> bool) -> Vec<TrackedCaret
     })
 }
 
-fn pad_in_full_screen(pad: &NSView) -> bool {
+/// Whether the native blink animation lowers `window`'s frame rate: it is in
+/// native full screen on a display faster than 60 Hz. AppKit's own caret
+/// stays everywhere else.
+fn animation_slows(window: &NSWindow) -> bool {
+    crate::chrome::full_screen(window)
+        && window
+            .screen()
+            .is_some_and(|screen| screen.maximumFramesPerSecond() > 60)
+}
+
+fn pad_needs_timer(pad: &NSView) -> bool {
     let Some(window) = pad.window() else {
         return false;
     };
-    let owner = crate::popup::key_window(window);
-    crate::chrome::full_screen(&owner)
+    animation_slows(&crate::popup::key_window(window))
 }
 
 fn focused_nsh_pad_and_editor(

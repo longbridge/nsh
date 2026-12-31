@@ -11,6 +11,7 @@
 //!
 //! - eliminates `base_animation_*` using public `displayMode` only (zero
 //!   private selectors / swizzling),
+//! - keeps the native caret in full screen on a 60 Hz display,
 //! - preserves caret blinking in full screen via timer toggles between
 //!   `.visible` and `.hidden` (and resets to `.visible` on typing, surviving
 //!   `waitForTyping`),
@@ -46,17 +47,18 @@ mod macos {
     use nsh_platform_macos::{
         AppOptions, AppView,
         objc2::{
-            DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
+            ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class,
+            msg_send,
             rc::Retained,
             runtime::{AnyClass, AnyObject, Bool, Imp, Sel},
             sel,
         },
         objc2_app_kit::{
             NSAccessibility, NSApplication, NSApplicationActivationPolicy, NSBackingStoreType,
-            NSSecureTextField, NSTextField, NSTextInputClient, NSTextView, NSView, NSWindow,
-            NSWindowDidBecomeKeyNotification, NSWindowDidEnterFullScreenNotification,
-            NSWindowDidExitFullScreenNotification, NSWindowDidResignKeyNotification,
-            NSWindowStyleMask, NSWorkspace,
+            NSScreen, NSSecureTextField, NSTextField, NSTextInputClient, NSTextView, NSView,
+            NSWindow, NSWindowDidBecomeKeyNotification, NSWindowDidChangeScreenNotification,
+            NSWindowDidEnterFullScreenNotification, NSWindowDidExitFullScreenNotification,
+            NSWindowDidResignKeyNotification, NSWindowStyleMask, NSWorkspace,
             NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
         },
         objc2_foundation::{
@@ -68,6 +70,26 @@ mod macos {
     const DISPLAY_MODE_AUTOMATIC: isize = 0;
     const DISPLAY_MODE_HIDDEN: isize = 1;
     const DISPLAY_MODE_VISIBLE: isize = 2;
+
+    thread_local! {
+        /// What [`FastScreen`] says its display's refresh rate is.
+        static REFRESH_RATE: Cell<isize> = const { Cell::new(120) };
+    }
+
+    define_class!(
+        /// The class the test window's screen gets: only its refresh rate is
+        /// the test's, so the test runs on any display.
+        #[unsafe(super(NSScreen))]
+        #[thread_kind = MainThreadOnly]
+        struct FastScreen;
+
+        impl FastScreen {
+            #[unsafe(method(maximumFramesPerSecond))]
+            fn maximum_frames_per_second(&self) -> isize {
+                REFRESH_RATE.get()
+            }
+        }
+    );
 
     struct WindowFlags {
         full_screen: Cell<bool>,
@@ -92,6 +114,18 @@ mod macos {
                 } else {
                     base - NSWindowStyleMask::FullScreen
                 }
+            }
+
+            #[unsafe(method_id(screen))]
+            fn screen(&self) -> Option<Retained<NSScreen>> {
+                // SAFETY: `NSWindow`'s own `screen`.
+                let screen: Option<Retained<NSScreen>> = unsafe { msg_send![super(self), screen] };
+                if let Some(screen) = &screen {
+                    // SAFETY: `FastScreen` adds no instance variables to
+                    // `NSScreen`, whose class the object had.
+                    unsafe { AnyObject::set_class(screen, FastScreen::class()) };
+                }
+                screen
             }
 
             #[unsafe(method(canBecomeKeyWindow))]
@@ -437,6 +471,40 @@ mod macos {
         until(&format!("{label}: windowed native blink animation"), || {
             has_blink_animation(&indicator)
         });
+
+        // A 60 Hz display in full screen: AppKit's caret stays, and typing
+        // and moving to the faster display and back change that as they come.
+        REFRESH_RATE.set(60);
+        window.set_full_screen(true);
+        let post = |name| {
+            // SAFETY: immutable AppKit notification names.
+            unsafe { center.postNotificationName_object(name, Some(&**window)) };
+        };
+        // SAFETY: immutable AppKit notification names.
+        let (entered, moved) = unsafe {
+            (
+                NSWindowDidEnterFullScreenNotification,
+                NSWindowDidChangeScreenNotification,
+            )
+        };
+        post(entered);
+        pump(0.05);
+        assert_eq!(
+            display_mode(&indicator),
+            DISPLAY_MODE_AUTOMATIC,
+            "{label}: a 60 Hz display must keep the native caret"
+        );
+        assert!(has_blink_animation(&indicator));
+        REFRESH_RATE.set(120);
+        post(moved);
+        verify_timer_blink_cycle(&format!("{label}: moved to 120 Hz"), &indicator);
+        REFRESH_RATE.set(60);
+        post(moved);
+        until(&format!("{label}: moved back to 60 Hz"), || {
+            has_blink_animation(&indicator)
+        });
+        assert_eq!(display_mode(&indicator), DISPLAY_MODE_AUTOMATIC);
+        REFRESH_RATE.set(120);
 
         // 2. Enter full screen while focused: `window_state` notification
         // switches to public `.visible` (clearing `base_animation_*`) and the
