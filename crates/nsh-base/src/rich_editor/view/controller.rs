@@ -764,6 +764,11 @@ impl Rv {
         rv.sync_tree(&state);
         rv.sync_decorations(&state);
         rv.sync_active_blocks();
+        // An `autoFocus` view opens the keyboard before any move of the caret
+        // sets the sink: empty, it would read as the start of a sentence.
+        let context = rv.sink_context();
+        rv.sink.borrow_mut().text.clone_from(&context);
+        rv.sink_value.set(context);
         rv.connect();
         rv
     }

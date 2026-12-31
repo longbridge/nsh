@@ -949,7 +949,7 @@ it owns keys and the app's field caret is hidden; closing it restores the caret 
 | F10 | The application menu's bar (System UI above): the arrows, Tab, Home / End, Down / Enter / Space, a title's initial, Escape / Alt+Escape |
 | Ctrl+H, E / Ctrl+H, P | Outside fields: the diagnostics panel / the performance line |
 
-Focus visits pressable and editable views, honoring `focusable` and disabled state, in depth-first document
+Focus visits pressable views, editable fields and read-only fields made `focusable`, honoring `focusable` and disabled state, in depth-first document
 order within the focus scope, as NSH's other platforms do (Tab and Ctrl+N / Ctrl+P; Up / Down are spatial). A sidebar's stops stay together before the next
 panel's stops, regardless of their Cell positions. Traversal wraps at the ends; horizontal movement stays
 spatial, choosing the nearest control on overlapping row ranges. Traversal centers a control vertically when
@@ -1196,6 +1196,12 @@ terminal cursor is a bar at the caret (`CursorStyle::Bar`, the terminal's own sh
 copies the field's selection. The last painted, clipped hit regions
 respect modal scope and `pointerEvents`. Esc / C-g clears field focus before a later cancellation reaches the app.
 App shortcuts run before editing, with the existing `When::Editing` policy.
+
+A `readonly` field made `focusable` takes the same focus, caret moves, selection, copy and Esc / C-g, with no caret
+drawn (`NshView::takes_field_input`). Keys that would edit, and pastes, are not its own: they keep their meaning
+outside a field (C-v pages) or are ignored, and Return and Space do not press it. As around an editable field,
+`onKeyDown` and `captureKeys` of the views around it hear and take nothing. A read-only editor's sink is no such
+field: the editor's own bindings move its caret.
 
 | Keys in a field | Action |
 |---|---|

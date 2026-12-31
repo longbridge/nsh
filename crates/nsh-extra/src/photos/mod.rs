@@ -13,8 +13,8 @@
 //! the photos selected with [`load_picked`] (`picker.rs`).
 //!
 //! [`pick_video`] lets the user choose a video of the library in the
-//! system's picker, which needs no permission either (iOS, `video.rs`): a
-//! [`PickedVideo`], whose bytes stay in a file.
+//! system's picker, which needs no permission either (iOS and Android,
+//! `video.rs`): a [`PickedVideo`], whose bytes stay in a file.
 //!
 //! iOS reads the library with the Photos framework (`ios.rs`), after the
 //! user allows it ([`request_access`]): all of it ([`Access::Full`]) or the
@@ -23,7 +23,7 @@
 //! the library (a photo taken, a selection changed) are reported
 //! ([`on_change`]) so the app refreshes what it shows.
 //!
-//! Android has no such module: an app that is not a gallery or photo
+//! Android has only the video picker: an app that is not a gallery or photo
 //! editor may not ask for the whole library there (Google Play restricts
 //! `READ_MEDIA_IMAGES` to apps whose core purpose needs it), and the
 //! system's Photo Picker (`Picker.pickImages`) is the way to the user's
@@ -39,6 +39,8 @@
 //! which `nsh` adds from this crate's `[package.metadata.nsh.features.photos]`
 //! when the feature is on.
 
+#[cfg(target_os = "android")]
+mod android_video;
 #[cfg(target_os = "ios")]
 mod ios;
 #[cfg(target_os = "ios")]
@@ -706,10 +708,10 @@ impl Photos {
     /// disk, however long the video: show it with
     /// `<Video src={URL.createObjectURL(video.file)}>`. The file goes once
     /// the app holds it no longer. Resolves after the picker has closed: a
-    /// video stored only in iCloud is downloaded first, and one in a format
-    /// few devices play (HEVC) is converted. Rejects with
-    /// `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` on Android, the desktops and
-    /// the web, with `ERR_ACCESS_DENIED` when the `picker` capability is not
+    /// video stored only in the cloud is downloaded first, and iOS converts
+    /// one in a format few devices play (HEVC); on Android it comes as it
+    /// is. Rejects with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` on the
+    /// desktops and the web, with `ERR_ACCESS_DENIED` when the `picker` capability is not
     /// granted, and when the video cannot be read (with `ENOSPC` when the
     /// device has no room for it) or the picker already shows.
     pub(crate) async fn pick_video(sys: System) -> Result<Option<PickedVideo>, JsError> {

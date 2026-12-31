@@ -55,8 +55,9 @@
 //! - **Layout**: the grid fills the width it is given, as a table's
 //!   columns do: the months share the body, and the weekdays, the days and
 //!   the months and years to pick share their rows equally (`flex: 1`), so
-//!   a calendar in a sheet as wide as a phone spans it, and one in a popup
-//!   that fits its content keeps the items' own widths. The app's
+//!   a calendar in a sheet as wide as a phone spans it, and in one that
+//!   fits its content (a popup) every column is as wide as its widest item
+//!   needs. The app's
 //!   `itemClass` / `monthClass` (`flex-none`) take that back.
 //! - **In a terminal** (`cal`'s month): each day column is two Cells, its
 //!   number right-aligned, the columns two blank Cells apart (the
@@ -1837,6 +1838,7 @@ pub(crate) fn calendar_view(grid: Grid, changed: Rc<dyn Fn(Date)>) -> Vec<AnyEle
             let changed = changed.clone();
             view()
                 .flex_row()
+                .intrinsic_flex_fraction()
                 .when(grid.terminal, |v| v.gap(cells(MONTH_GAP)))
                 .app_class(config.body_class)
                 .inline_style(config.body_style)
@@ -1895,6 +1897,7 @@ fn rows(grid: Grid, items: Vec<AnyElement>, per_row: usize) -> AnyElement {
         rows.push(
             view()
                 .flex_row()
+                .intrinsic_flex_fraction()
                 .when(grid.terminal, |v| v.gap(cells(1)))
                 .app_class(config.row_class)
                 .inline_style(config.row_style)
@@ -1931,6 +1934,7 @@ fn year_view(grid: Grid) -> AnyElement {
         let first = r * per_row;
         view()
             .flex_row()
+            .intrinsic_flex_fraction()
             .app_class(config.row_class)
             .inline_style(config.row_style)
             .children(
@@ -2397,6 +2401,7 @@ fn month(grid: Grid, offset: u32, changed: Rc<dyn Fn(Date)>) -> AnyElement {
     let row = move || {
         view()
             .flex_row()
+            .intrinsic_flex_fraction()
             .app_class(config.row_class)
             .inline_style(config.row_style)
     };

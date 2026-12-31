@@ -1667,6 +1667,84 @@ fn a_slot_passed_on_gives_its_props_to_the_apps_element() {
     assert!(is_trigger(&c, 6));
 }
 
+/// A pressable with a label of its own.
+#[component]
+fn PlainButton() -> impl IntoElement {
+    view()
+        .label("Open")
+        .on_press(|| HEARD.with(|h| h.set(h.get() + 10)))
+}
+
+/// A component whose view's root is another one's, as a styled button's.
+#[component]
+fn StyledButton() -> impl IntoElement {
+    plain_button()
+}
+
+/// The app's element may be a component whose view's root is another
+/// component, made after the slot was placed: every part it takes moves to
+/// the id that one makes the node under.
+#[test]
+fn a_slot_passed_on_gives_its_props_to_a_component_built_on_another() {
+    let mut registry = Registry::new();
+    registry.register::<PassedOnHeard>();
+    registry.register::<StyledButton>();
+    let mut c = core();
+    c.set_components(registry);
+    HEARD.with(|h| h.set(0));
+    let component = |id, name: &str| Op::SetProp {
+        id,
+        prop: Prop::Component(name.into()),
+    };
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    apply(
+        &mut c,
+        vec![
+            app_view(2),
+            component(2, std::any::type_name::<PassedOnHeard>()),
+            insert(ROOT_ID, 2),
+            app_view(4),
+            Op::SetProp {
+                id: 4,
+                prop: Prop::ComponentSlot("trigger".into()),
+            },
+            app_view(6),
+            component(6, std::any::type_name::<StyledButton>()),
+            insert(4, 6),
+            insert(2, 4),
+        ],
+    );
+    c.commit().unwrap();
+    assert!(is_trigger(&c, 6));
+    let trigger = props_of(&c, 6).accessibility;
+    assert_eq!(trigger.label.as_deref(), Some("Open"));
+    assert_eq!(trigger.description.as_deref(), Some("passed on"));
+
+    let node = c.nodes[c.key(6).unwrap() as usize].id;
+    c.component_event(node, EventKind::Press, &EventPayload::None);
+    c.commit();
+    assert_eq!(props_of(&c, 6).accessibility.state.expanded, Some(true));
+    assert_eq!(HEARD.with(Cell::get), 11);
+
+    // The parts go: its own is left.
+    let placed = PLACED.with(Cell::get).expect("placed");
+    {
+        let _entered = c.components.runtime.enter();
+        placed.set(false);
+    }
+    c.commit();
+    assert!(!is_trigger(&c, 6));
+    let own = props_of(&c, 6).accessibility;
+    assert_eq!(own.label.as_deref(), Some("Open"));
+    assert_eq!(own.description, None);
+    c.component_event(node, EventKind::Press, &EventPayload::None);
+    assert_eq!(HEARD.with(Cell::get), 21);
+}
+
 /// The component passing a slot on may listen to it and describe it
 /// itself: the app's element takes both parts, the one's it is passed on
 /// to over the other's, and both hear its events.
@@ -8212,6 +8290,54 @@ fn picks_need_the_capability() {
     assert_eq!(shown.last().unwrap(), "picked 0 []");
 }
 
+/// Sets the app's orientations, and gives them back, from Rust.
+#[component]
+fn OrientationSetter() -> impl IntoElement {
+    use crate::{element::Orientation, mobile::set_supported_orientations};
+    let turned = signal(false);
+    view().child(view().h(px(10.0)).on_press(move |_: &()| {
+        turned.update(|t| *t = !*t);
+        if turned.get_untracked() {
+            set_supported_orientations([Orientation::Landscape]);
+        } else {
+            set_supported_orientations([]);
+        }
+    }))
+}
+
+#[test]
+fn rust_sets_the_apps_orientations() {
+    let mut c = core();
+    c.mount_root(&crate::element::Root::new::<OrientationSetter>(|| ()));
+    let batch = c.commit().unwrap();
+    let button = batch
+        .items
+        .iter()
+        .find_map(|i| match i {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .expect("the button");
+    let landscape = ModalConfig::LANDSCAPE_LEFT | ModalConfig::LANDSCAPE_RIGHT;
+    for expected in [landscape, 0] {
+        assert!(c.component_event(button, EventKind::Press, &EventPayload::None));
+        c.run_component_tasks();
+        let batch = c.commit().expect("the orientations are sent");
+        let sent: Vec<_> = batch
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                MountItem::Command {
+                    id: ROOT_ID,
+                    command: Command::Orientations(bits),
+                } => Some(*bits),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent, [expected]);
+    }
+}
+
 /// Asks whether the app's settings page opens here and opens it when
 /// its button is pressed; shows both answers.
 #[component]
@@ -10786,6 +10912,7 @@ fn StatefulSpans() -> impl IntoElement {
                 text("the docs")
                     .on_press(|_: &()| {})
                     .hover(|s| s.underline())
+                    .focus(|s| s.italic())
                     .active(|s| s.text_color(rgb(0xff0000))),
             )
             .child(" or ")
@@ -10857,6 +10984,16 @@ fn a_span_takes_its_hover_and_press_styles_where_the_pointer_is() {
     assert!(style_at(&t, 5).decoration.underline);
     assert!(!style_at(&t, 4).decoration.underline, "only the span's run");
     assert!(!style_at(&t, 17).decoration.underline);
+    // The keyboard focus coming and going under the pointer: nothing else
+    // of a platform's report counts for a link.
+    c.set_states(docs.node, crate::tailwind::state::FOCUSED);
+    let t = paragraph(&mut c).expect("the span focused");
+    assert!(style_at(&t, 5).decoration.underline);
+    assert!(style_at(&t, 5).italic);
+    c.set_states(docs.node, 0);
+    let t = paragraph(&mut c).expect("the focus moved on");
+    assert!(style_at(&t, 5).decoration.underline);
+    assert!(!style_at(&t, 5).italic);
 
     let press = EventPayload::Press(crate::PressEvent::default());
     c.component_event(docs.node, EventKind::PressDown, &press);

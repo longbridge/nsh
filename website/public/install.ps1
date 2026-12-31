@@ -79,10 +79,10 @@ try {
     }
 
     # Replace the whole directory: runtimes of an older release must not stay.
-    # What NSH keeps in its home and no release ships stays, should
-    # NSH_INSTALL_DIR be the home (%USERPROFILE%\.nsh): installed nshm and
-    # the builds they share.
-    $kept = 'nshms', 'builds', 'source'
+    # The other channel `nsh upgrade` keeps stays, and what NSH keeps in its
+    # home and no release ships, should NSH_INSTALL_DIR be the home
+    # (%USERPROFILE%\.nsh): installed nshm and the builds they share.
+    $kept = 'nshms', 'builds', 'source', 'channels'
     $parent = Split-Path -Parent $dir
     if (-not (Test-Path $parent)) { New-Item -ItemType Directory -Path $parent | Out-Null }
     if (Test-Path $dir) {

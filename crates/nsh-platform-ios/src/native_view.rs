@@ -1375,6 +1375,13 @@ impl NshView {
         }
     }
 
+    /// Whether `ref.focus()` gives the page of this web view the keyboard.
+    pub(crate) fn takes_page_focus(&self) -> bool {
+        self.ivars().props.borrow().focus_stop(true)
+            && crate::keyboard::shown(self)
+            && !crate::keyboard::in_disabled_subtree(self)
+    }
+
     /// The events the app listens to.
     pub(crate) fn events(&self) -> EventMask {
         self.ivars().events.get()
@@ -1404,7 +1411,7 @@ impl NshView {
     }
 
     /// Whether this view's mounted capture rule captures `stroke` (`None`
-    /// for a key no keystroke names: only `KeyCapture::All` captures it).
+    /// for a key no keystroke names: only a rule for every key captures it).
     pub(crate) fn captures_key(&self, stroke: Option<&Keystroke>) -> bool {
         let props = self.ivars().props.borrow();
         !props.accessibility.state.disabled && props.key_capture.captures_key(stroke)
