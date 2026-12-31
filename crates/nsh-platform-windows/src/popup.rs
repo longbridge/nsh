@@ -596,6 +596,10 @@ impl Preview {
 /// shifted. It takes a new place around the preview when that no longer
 /// fits. `false` when the preview has to be drawn.
 fn carry(popup: &Popup, origin: POINT, scale: f32) -> bool {
+    // The system's blur is a tree of its own, which a shift leaves behind.
+    if popup.composition.has_backdrops() {
+        return false;
+    }
     let current = popup.rect.get();
     let (Some(shown), Some(now)) = (
         popup.preview.get(),
@@ -737,7 +741,8 @@ pub(crate) fn paint(surface: &Rc<Surface>, origin_hwnd: Option<HWND>) -> bool {
         }
         let r = popup.rect.get();
         let scale = popup.scale.get();
-        // A frame shown shifted stays so, unless what it draws leaves it.
+        // A frame shown shifted stays so, unless what it draws leaves it
+        // or it has the system's blur under it.
         let (sx, sy) = popup.shift.get();
         if (sx, sy) != (0, 0) {
             let needed = needed_rect(&popup.view, origin, scale);
@@ -747,7 +752,7 @@ pub(crate) fn paint(surface: &Rc<Surface>, origin_hwnd: Option<HWND>) -> bool {
                 right: r.right + sx,
                 bottom: r.bottom + sy,
             };
-            if !contains(&shifted, &needed) {
+            if !contains(&shifted, &needed) || popup.composition.has_backdrops() {
                 popup.shift_to((0, 0));
             }
         }
@@ -786,8 +791,13 @@ pub(crate) fn paint(surface: &Rc<Surface>, origin_hwnd: Option<HWND>) -> bool {
             PopupDrawn::DeviceLost => return true,
             PopupDrawn::Deferred | PopupDrawn::Failed => continue,
         }
-        popup.drawn.set(Some(stamp));
         popup.preview.set(preview);
+        if popup.shift.get() != (0, 0) && popup.composition.has_backdrops() {
+            // This frame brought the blur: the next one is drawn unshifted.
+            popup.drawn.set(None);
+            continue;
+        }
+        popup.drawn.set(Some(stamp));
         if !popup.shown.replace(true) {
             // SAFETY: a plain call on a window of this thread.
             let _ = unsafe { ShowWindow(popup.hwnd, SW_SHOWNOACTIVATE) };
@@ -1804,6 +1814,30 @@ mod tests {
         preview.overlay.moved_translation_only();
         preview.show_frame();
         assert_eq!(preview.presents(), frames + 2);
+    }
+
+    #[test]
+    fn a_drag_preview_over_the_systems_blur_is_drawn_as_it_moves() {
+        let preview = Dragged::new();
+        preview.move_to(104, 203);
+        assert_ne!(preview.popup.shift.get(), (0, 0));
+        let at = crate::compose::Placement {
+            matrix: windows_numerics::Matrix3x2::identity(),
+            size: (64, 28),
+            clip: crate::render::rect_f(0.0, 0.0, 64.0, 28.0),
+            radii: [0.0; 4],
+            continuous: false,
+            alpha: 1.0,
+        };
+        preview.popup.composition.backdrops_placed(&[at]);
+        if !preview.popup.composition.has_backdrops() {
+            return; // Windows 10: no blur.
+        }
+        let frames = preview.presents();
+        preview.move_to(107, 209);
+        preview.show_frame();
+        assert_eq!(preview.popup.shift.get(), (0, 0));
+        assert_eq!(preview.presents(), frames + 1);
     }
 
     #[test]
