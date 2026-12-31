@@ -88,7 +88,10 @@ use nsh_core::{
     keymap::{Key, Keystroke, Modifiers},
 };
 use objc2::{
-    MainThreadMarker, MainThreadOnly, Message, rc::Retained, runtime::ProtocolObject, sel,
+    MainThreadMarker, MainThreadOnly, Message,
+    rc::{Retained, Weak},
+    runtime::ProtocolObject,
+    sel,
 };
 use objc2_foundation::{NSArray, NSSet, NSString};
 use objc2_ui_kit::{
@@ -97,13 +100,19 @@ use objc2_ui_kit::{
 };
 
 use crate::{
-    input::{Area, Field},
+    input::{Area, CustomImeField, Field},
     native_view::NshView,
     target::EventTarget,
 };
 
 /// `UIKeyboardHIDUsageKeyboardTab`.
 const TAB: u16 = 0x2B;
+/// `UIKeyboardHIDUsageKeyboardDeleteOrBackspace`.
+pub(crate) const BACKSPACE: u16 = 0x2A;
+/// `UIKeyboardHIDUsageKeyboardReturnOrEnter`.
+pub(crate) const RETURN: u16 = 0x28;
+/// `UIKeyboardHIDUsageKeypadEnter`.
+const KEYPAD_ENTER: u16 = 0x58;
 
 /// Keyboard state of one surface: the physical keys whose press this
 /// surface reported, and the modifier keys it saw pressed.
@@ -118,6 +127,8 @@ pub(crate) struct Keyboard {
     /// Modifiers UIKit reports that no physical key seen here accounts
     /// for (held before the focused view got the keys).
     unseen: Cell<UIKeyModifierFlags>,
+    /// The hidden field typed in last, for a custom view that takes text.
+    field: RefCell<Weak<CustomImeField>>,
 }
 
 impl Default for Keyboard {
@@ -126,6 +137,7 @@ impl Default for Keyboard {
             held: RefCell::default(),
             modifiers: RefCell::default(),
             unseen: Cell::new(UIKeyModifierFlags::empty()),
+            field: RefCell::default(),
         }
     }
 }
@@ -137,6 +149,18 @@ impl Keyboard {
         self.held.borrow_mut().clear();
         self.modifiers.borrow_mut().clear();
         self.unseen.set(UIKeyModifierFlags::empty());
+    }
+
+    pub(crate) fn set_field(&self, field: &CustomImeField) {
+        *self.field.borrow_mut() = Weak::from(field);
+    }
+
+    /// [`CustomImeField::end_word`] of the field typed in last.
+    pub(crate) fn end_word(&self) {
+        let field = self.field.borrow().load();
+        if let Some(field) = field {
+            field.end_word();
+        }
     }
 
     fn down(&self, usage: u16) {
@@ -285,24 +309,89 @@ pub(crate) fn custom_ime_began(view: &NshView, presses: &NSSet<UIPress>) -> bool
         return true;
     }
     let mtm = view.mtm();
-    let typing = presses.iter().any(|press| {
-        press.key(mtm).is_some_and(|key| {
-            let mods = key.modifierFlags();
-            if mods.intersects(UIKeyModifierFlags::Command | UIKeyModifierFlags::Control) {
-                return false;
-            }
-            let chars = key.characters().to_string();
-            // UIKit has names for the keys that type nothing
-            // (`UIKeyInputLeftArrow`).
-            !chars.is_empty()
-                && !chars.starts_with("UIKeyInput")
-                && !chars.chars().all(char::is_control)
-        })
-    });
+    let typing = presses
+        .iter()
+        .any(|press| press.key(mtm).is_some_and(|key| types(&key)));
     if typing {
         return false;
     }
-    reported_began_inner(view, presses, true)
+    // UIKit edits the field with these, which then reports them as the
+    // on-screen keyboard's ([`screen_key`]).
+    let edits = presses.iter().any(|press| {
+        press
+            .key(mtm)
+            .and_then(|key| usage(&key))
+            .is_some_and(|usage| matches!(usage, BACKSPACE | RETURN | KEYPAD_ENTER))
+    });
+    reported_began_inner(view, presses, true) || edits
+}
+
+/// Whether `key` types text.
+fn types(key: &UIKey) -> bool {
+    if key
+        .modifierFlags()
+        .intersects(UIKeyModifierFlags::Command | UIKeyModifierFlags::Control)
+    {
+        return false;
+    }
+    let chars = key.characters().to_string();
+    // UIKit has names for the keys that type nothing (`UIKeyInputLeftArrow`).
+    !chars.is_empty() && !chars.starts_with("UIKeyInput") && !chars.chars().all(char::is_control)
+}
+
+/// Whether `presses` go on typing: any key but a modifier and one that types
+/// may move the app's caret.
+pub(crate) fn types_on(presses: &NSSet<UIPress>, mtm: MainThreadMarker) -> bool {
+    presses.iter().all(|press| {
+        press.key(mtm).is_none_or(|key| {
+            types(&key) || usage(&key).is_some_and(|usage| modifier_mask(usage).is_some())
+        })
+    })
+}
+
+/// The on-screen keyboard's Backspace or Return on `view`, by the HID usage
+/// of the same key: its hidden [`crate::input::CustomImeField`] has no text it
+/// would edit. It comes without a press, and is reported as pressed and
+/// released, with no place on a keyboard (`code`).
+pub(crate) fn screen_key(view: &NshView, usage: u16) {
+    let Some(target) = view.keyboard_target() else {
+        return;
+    };
+    let (Some(key), Some(name)) = (Key::from_hid_usage(usage), named_key(usage)) else {
+        return;
+    };
+    let stroke = Keystroke {
+        key,
+        modifiers: Modifiers::default(),
+    };
+    if crate::keymap::binding_consumes(&target, stroke, true, false) {
+        return;
+    }
+    let captured = captures(view, &target, Some(&stroke));
+    if captured || listens(view, &target) {
+        let mut event = pressless_event(name, stroke.modifiers);
+        event.default_prevented = captured;
+        target.dispatch(
+            view.id(),
+            EventKind::KeyDown,
+            EventPayload::Key(event.clone()),
+        );
+        target.dispatch(view.id(), EventKind::KeyUp, EventPayload::Key(event));
+    }
+    if !captured && nsh_core::input::presses_focused_control(stroke.key, stroke.modifiers) {
+        activate(view, &target);
+    }
+}
+
+/// The event of key `name` when it comes without a press, so with no time of
+/// its own: it is timed now, on the system uptime clock of
+/// `UITouch.timestamp`.
+fn pressless_event(name: &'static str, modifiers: Modifiers) -> KeyEvent {
+    let mut event = KeyEvent::default();
+    event.key = SharedString::new_static(name);
+    event.modifiers = modifiers;
+    event.timestamp = objc2_foundation::NSProcessInfo::processInfo().systemUptime() * 1000.0;
+    event
 }
 
 /// [`began`] on `view`, which holds the keyboard (as the first responder,
@@ -774,18 +863,12 @@ pub(crate) fn tab_command(view: &NshView, command: &UIKeyCommand) {
     }
     // The app's shortcuts keep their precedence over the capture, as a
     // UIPress's path does.
-    if crate::keymap::tab_binding_consumes(&target, stroke, false, view.takes_presses()) {
+    if crate::keymap::binding_consumes(&target, stroke, false, view.takes_presses()) {
         return;
     }
     let captured = captures_tab(view, &target, &stroke);
     if captured || listens(view, &target) {
-        let mut event = KeyEvent::default();
-        event.key = SharedString::new_static("Tab");
-        event.modifiers = stroke.modifiers;
-        event.repeat = false;
-        // A key command carries no press, so no time of its own: it is
-        // timed now, on the system uptime clock of `UITouch.timestamp`.
-        event.timestamp = objc2_foundation::NSProcessInfo::processInfo().systemUptime() * 1000.0;
+        let mut event = pressless_event("Tab", stroke.modifiers);
         event.default_prevented = captured;
         event.is_composing = crate::input::is_composing(view);
         target.dispatch(view.id(), EventKind::KeyDown, EventPayload::Key(event));
@@ -820,7 +903,7 @@ pub(crate) fn area_tab_command(view: &UIView, command: &UIKeyCommand) {
     if !stroke.modifiers.holds_shortcut() {
         target.input_with(nsh_core::platform::InputModality::Keyboard);
     }
-    if crate::keymap::tab_binding_consumes(&target, stroke, true, false) {
+    if crate::keymap::binding_consumes(&target, stroke, true, false) {
         return;
     }
     tab_from(view, &target, stroke.modifiers.shift);

@@ -97,6 +97,11 @@ impl std::fmt::Debug for ComponentContext {
 }
 
 impl ComponentContext {
+    /// The surface's engine.
+    pub(crate) fn control(&self) -> &EngineControl {
+        &self.control
+    }
+
     /// Emits event `name` with `data`: the handler `on<Name>` gets it.
     pub fn emit(&self, name: &str, data: JsonValue) {
         self.control.dispatch_event(
