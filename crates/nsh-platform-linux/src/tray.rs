@@ -177,7 +177,6 @@ struct Shown {
     label: String,
     click: u32,
     menu_open: u32,
-    availability: [u32; 2],
     available: Option<bool>,
     registered: bool,
     publication: u64,
@@ -212,7 +211,52 @@ impl Shown {
     }
 }
 
+// A failed publication has no Shown. Keep subscriptions alive until the
+// owner removes the icon, even when the bus itself is unavailable.
+#[derive(Default)]
+struct Observation {
+    surface: Weak<Surface>,
+    handlers: [u32; 2],
+    reported: Option<bool>,
+}
+
+impl Observation {
+    fn bind(&mut self, surface: &std::rc::Rc<Surface>, tray: &Tray) -> bool {
+        let handlers = [tray.unavailable, tray.available];
+        let changed_owner = !std::ptr::eq(self.surface.as_ptr(), surface.as_ref());
+        let attached = handlers
+            .iter()
+            .zip(self.handlers)
+            .any(|(&new, old)| new != 0 && old == 0);
+        if changed_owner || self.reported.is_some_and(|v| handlers[usize::from(v)] == 0) {
+            self.reported = None;
+        }
+        self.surface = std::rc::Rc::downgrade(surface);
+        self.handlers = handlers;
+        changed_owner || attached
+    }
+}
+
+fn report(value: bool) {
+    let target = OBSERVATION.with(|state| {
+        let mut state = state.borrow_mut();
+        let id = state.handlers[usize::from(value)];
+        if id == 0 {
+            state.reported = None;
+            return None;
+        }
+        if state.reported.replace(value) == Some(value) {
+            return None;
+        }
+        Some((state.surface.upgrade()?, id))
+    });
+    if let Some((surface, id)) = target {
+        notify(&surface, id);
+    }
+}
+
 thread_local! {
+    static OBSERVATION: RefCell<Observation> = RefCell::default();
     static TRAY: RefCell<Option<Shown>> = const { RefCell::new(None) };
     static GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
@@ -227,6 +271,7 @@ pub(crate) fn set(surface: &std::rc::Rc<Surface>, tray: Option<&Tray>) {
         remove();
         return;
     };
+    let refresh = OBSERVATION.with(|state| state.borrow_mut().bind(surface, tray));
     let (app_id, app_name) = crate::notifications::app();
     let update = TRAY.with(|t| {
         let mut t = t.borrow_mut();
@@ -238,12 +283,13 @@ pub(crate) fn set(surface: &std::rc::Rc<Surface>, tray: Option<&Tray>) {
         }
         shown.surface = std::rc::Rc::downgrade(surface);
         shown.menu_open = tray.menu_open;
-        let refresh =
-            shown.availability == [0, 0] && (tray.available != 0 || tray.unavailable != 0);
-        shown.availability = [tray.unavailable, tray.available];
         let probe = refresh.then(|| {
-            shown.available = None;
-            (shown.bus.clone(), shown.publication, shown.registered)
+            (
+                shown.bus.clone(),
+                shown.publication,
+                shown.registered,
+                shown.available,
+            )
         });
         shown.tooltip = tray.tooltip.clone();
         shown.label = label(tray);
@@ -256,8 +302,12 @@ pub(crate) fn set(surface: &std::rc::Rc<Surface>, tray: Option<&Tray>) {
         ))
     });
     if let Some((previous, revision, probe)) = update {
-        if let Some((bus, publication, true)) = probe {
-            query_host(&bus, publication);
+        if let Some((bus, publication, registered, known)) = probe {
+            if registered {
+                query_host(&bus, publication);
+            } else if let Some(value) = known {
+                report(value);
+            }
         }
         if let Some(args) = item_is_menu_changed(previous, tray.click) {
             emit(
@@ -286,12 +336,12 @@ pub(crate) fn set(surface: &std::rc::Rc<Surface>, tray: Option<&Tray>) {
             Ok(bus) => bus,
             Err(e) => {
                 log::warn!("nsh: no session bus for the tray icon: {e}");
-                notify(surface, tray.unavailable);
+                report(false);
                 return;
             }
         };
         let Some(shown) = publish(&bus, surface, tray, generation, &app_id, &app_name) else {
-            notify(surface, tray.unavailable);
+            report(false);
             return;
         };
         TRAY.with(|t| *t.borrow_mut() = Some(shown));
@@ -460,7 +510,6 @@ fn publish(
         label: label(tray),
         click: tray.click,
         menu_open: tray.menu_open,
-        availability: [tray.unavailable, tray.available],
         available: None,
         registered: false,
         publication: generation,
@@ -488,7 +537,8 @@ fn next_request(publication: u64, registered: Option<bool>) -> Option<(u64, u64)
         let shown = t.as_mut().filter(|s| s.publication == publication)?;
         if let Some(value) = registered {
             shown.registered = value;
-        } else if !shown.registered || shown.availability == [0, 0] {
+            shown.available = None;
+        } else if !shown.registered || OBSERVATION.with(|s| s.borrow().handlers == [0, 0]) {
             return None;
         }
         shown.request += 1;
@@ -507,18 +557,16 @@ fn notify(surface: &Surface, id: u32) {
 }
 
 fn availability(ticket: (u64, u64), value: bool) {
-    let target = TRAY.with(|t| {
+    let current = TRAY.with(|t| {
         let mut t = t.borrow_mut();
-        let s = t
-            .as_mut()
-            .filter(|s| (s.publication, s.request) == ticket)?;
-        if s.available.replace(value) == Some(value) {
-            return None;
-        }
-        Some((s.surface.upgrade()?, s.availability[usize::from(value)]))
+        let Some(s) = t.as_mut().filter(|s| (s.publication, s.request) == ticket) else {
+            return false;
+        };
+        s.available = Some(value);
+        true
     });
-    if let Some((surface, id)) = target {
-        notify(&surface, id);
+    if current {
+        report(value);
     }
 }
 
@@ -585,12 +633,8 @@ fn register(bus: &gio::DBusConnection, name: &str, publication: u64) {
 
 /// Removes the icon only when this surface owns it.
 pub(crate) fn clear(surface: &Surface) {
-    let owns = TRAY
-        .try_with(|t| {
-            t.borrow()
-                .as_ref()
-                .is_some_and(|shown| std::ptr::eq(shown.surface.as_ptr(), surface))
-        })
+    let owns = OBSERVATION
+        .try_with(|s| std::ptr::eq(s.borrow().surface.as_ptr(), surface))
         .unwrap_or(false);
     if owns {
         remove();
@@ -598,6 +642,7 @@ pub(crate) fn clear(surface: &Surface) {
 }
 
 fn remove() {
+    OBSERVATION.with(|s| *s.borrow_mut() = Observation::default());
     let Some(shown) = TRAY.with(|t| t.borrow_mut().take()) else {
         return;
     };

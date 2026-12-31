@@ -1,0 +1,5 @@
+{
+  "name": "TrayTest",
+  "id": "org.example.TrayTest",
+  "capabilities": { "application": true }
+}

@@ -1416,6 +1416,8 @@ function atIcon(icon: Bounds, size: Size): Point {
 }
 ```
 
+On Linux, Rust apps receive the same changes with `.on_available(|| ..)` and `.on_unavailable(|| ..)`. Attaching handlers to an existing icon reports its current state. Updating its tooltip or menu does not repeat the same state.
+
 In Rust, `set_tray(tray()...)` is the same (`None` removes it): `tray()` is a builder with `.icon(..)`, `.tooltip(..)`, `.title(runs)` (`TrayTitleRun::new(text)`, with `.color(..)`), `.title_placement(..)` (`TrayTitlePlacement`), `.menu(items)` (the same `MenuItem`s as `set_application_menu`) and `.on_click(|e| ..)`, whose `TrayClickEvent` carries `bounds: Option<Bounds<Points>>`. Its handlers run under the owner that set it, while that owner lives; in an `effect` it follows the signals it reads. One tray per app, shared with TSX: the last set wins.
 
 ```rust

@@ -1927,6 +1927,8 @@ pub struct Tray {
     menu: Vec<MenuItem>,
     on_click: Option<TrayClick>,
     on_menu_open: Option<MenuHandler>,
+    on_available: Option<MenuHandler>,
+    on_unavailable: Option<MenuHandler>,
 }
 
 type TrayClick = Rc<dyn Fn(&TrayClickEvent)>;
@@ -1991,6 +1993,18 @@ impl Tray {
         self
     }
 
+    /// On Linux, runs when the watcher accepts the icon and a panel is present.
+    pub fn on_available(mut self, f: impl Fn() + 'static) -> Self {
+        self.on_available = Some(Rc::new(f));
+        self
+    }
+
+    /// On Linux, runs when registration fails or the watcher or panel disappears.
+    pub fn on_unavailable(mut self, f: impl Fn() + 'static) -> Self {
+        self.on_unavailable = Some(Rc::new(f));
+        self
+    }
+
     /// Runs before the tray menu opens. Call [`set_tray`] here to update
     /// the menu for this opening. The platform does not await async work.
     pub fn on_menu_open(mut self, f: impl Fn() + 'static) -> Self {
@@ -2047,11 +2061,16 @@ pub fn set_tray(tray: impl Into<Option<Tray>>) {
     let owner = Owner::current();
     let mut handlers = Vec::new();
     let items = decode(tray.menu, super::os() == Os::MacOs, &owner, &mut handlers);
-    let menu_open = tray.on_menu_open.map_or(0, |f| {
-        let id = menus.borrow_mut().next_id();
-        handlers.push((id, Rc::new(move || owner.run(|| f()))));
-        id
-    });
+    let mut handler = |callback: Option<MenuHandler>| {
+        callback.map_or(0, |f| {
+            let id = menus.borrow_mut().next_id();
+            handlers.push((id, Rc::new(move || owner.run(|| f()))));
+            id
+        })
+    };
+    let menu_open = handler(tray.on_menu_open);
+    let available = handler(tray.on_available);
+    let unavailable = handler(tray.on_unavailable);
     let click = tray.on_click.map(|f| {
         let id = menus.borrow_mut().next_id();
         let handler: super::menus::TrayClickHandler =
@@ -2066,8 +2085,8 @@ pub fn set_tray(tray: impl Into<Option<Tray>>) {
         menu: items.into(),
         click: click.as_ref().map_or(0, |(id, _)| *id),
         menu_open,
-        available: 0,
-        unavailable: 0,
+        available,
+        unavailable,
     };
     let generation = {
         let mut m = menus.borrow_mut();
