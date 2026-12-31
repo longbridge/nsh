@@ -3618,6 +3618,10 @@ class Player {
         }
         return null;
       }
+      case "scroll_room": {
+        const el = this.views.get(query.id);
+        return el?.isConnected && el._kind === "scroll" ? this.scrollRoom(el, query.horizontal) : null;
+      }
       case "input_text": {
         const field = this.views.get(query.id)?._field;
         return field ? field.value : null;
@@ -9867,6 +9871,20 @@ class Player {
     const axis = el._horizontal ? 0 : 1;
     const fits = !!el._content && !!el._frame && !this.zooms(el) && el._content[axis] <= el._frame[2 + axis] + 0.5;
     el.classList.toggle("nsh-fits", fits);
+  }
+
+  /** How far scroll view `el` can still scroll along an axis (`testPage`):
+   * towards its left or top, and towards its right or bottom, in the
+   * viewport's CSS pixels. A mirrored list's offset counts from the left as
+   * well. The boxes of the view and its content keep the fractions that
+   * `scrollHeight` and `clientHeight` round away: at the end of a list whose
+   * length has a fraction, those can leave a whole pixel to scroll. */
+  scrollRoom(el, horizontal) {
+    if (el._behavior?.enabled === false || !(this.zooms(el) || !!el._horizontal === horizontal)) return [0, 0];
+    const view = el.getBoundingClientRect();
+    const content = el._spacer.getBoundingClientRect();
+    const [start, end] = horizontal ? ["left", "right"] : ["top", "bottom"];
+    return [Math.max(0, view[start] - content[start]), Math.max(0, content[end] - view[end])];
   }
 
   snapMarkers(el) {

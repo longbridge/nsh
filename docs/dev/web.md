@@ -276,9 +276,9 @@ build to the same file) and takes `nsh.js` from the crate.
   animation runs (its `animating` answer adds the finite motion nsh.js drives itself, `Player.pageMoving`: an animated
   scroll, a glide, momentum or a snap, a zoom or a pull, a field's smooth scroll, a dialog's frames before it comes in,
   a shader transition, a finite CSS or Web Animations animation; never what a person holds or the app's own frame
-  loops), `testPage` what only the DOM knows (`getBoundingClientRect` in CSS pixels, the viewport, an input's value,
-  where a dialog's button is, where a text's characters are: each run knows its first character's offset). The input
-  itself is the browser's trusted input, sent by the CLI.
+  loops), `testPage` what only the DOM knows (`getBoundingClientRect` in CSS pixels, how far a scroll view can still
+  scroll, the viewport, an input's value, where a dialog's button is, where a text's characters are: each run knows
+  its first character's offset). The input itself is the browser's trusted input, sent by the CLI.
 
 ### Runtimes linked for each app
 

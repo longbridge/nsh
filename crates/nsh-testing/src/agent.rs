@@ -1475,9 +1475,10 @@ fn pick_of(value: &serde_json::Value) -> Result<Pick, String> {
 
 /// What `model` answers of a host's part of `step` (a query
 /// [`TestStep`], or a [`TestStep::Scene`] question about the model):
-/// `None` for what only the platform's views answer (where a view is, the
-/// viewport, an input's text, animations, a dialog's buttons). The web's
-/// page answers its agent's questions so.
+/// `None` for what only the platform's views answer (where a view is, how
+/// far a scroll view can still scroll, the viewport, an input's text,
+/// animations, a dialog's buttons). The web's page answers its agent's
+/// questions so.
 pub fn answer(model: &Model, step: &TestStep) -> Option<Result<serde_json::Value, String>> {
     use serde_json::{Value, to_value};
     let json = |r: Result<Value, serde_json::Error>| r.map_err(|e| e.to_string());
@@ -1567,6 +1568,7 @@ pub fn answer(model: &Model, step: &TestStep) -> Option<Result<serde_json::Value
             SceneQuery::OpenedUrls => Ok(Value::from(model.opened_urls())),
             SceneQuery::Bounds { .. }
             | SceneQuery::TextBounds { .. }
+            | SceneQuery::ScrollRoom { .. }
             | SceneQuery::Viewport
             | SceneQuery::InputText { .. }
             | SceneQuery::Animating
@@ -2906,6 +2908,11 @@ impl Agent {
                     [b.origin.x.0, b.origin.y.0, b.size.width.0, b.size.height.0]
                 })))
             }
+            SceneQuery::ScrollRoom { id, horizontal } => json(to_value(
+                self.native
+                    .scroll_room(id, horizontal)
+                    .map(|(back, on)| [back.0, on.0]),
+            )),
             SceneQuery::Viewport => {
                 let v = self.native.viewport();
                 json(to_value([v.width.0, v.height.0]))
@@ -5114,6 +5121,40 @@ mod tests {
         assert_eq!(gone.scroll_snaps(2), Err("the page is gone".into()));
         let odd = RemoteScene::new(|_| Ok(serde_json::json!("yes")));
         assert!(odd.scroll_snaps(2).is_err());
+    }
+
+    #[test]
+    fn the_platform_says_how_far_a_scroll_view_can_still_scroll() {
+        let step = TestStep::Scene {
+            query: SceneQuery::ScrollRoom {
+                id: 2,
+                horizontal: false,
+            },
+        };
+        let model = page_model();
+        // The web's page measures it: the model does not know.
+        assert!(answer(&model, &step).is_none());
+        let page = Page {
+            offset: Mutex::new(280.0),
+            ..Page::default()
+        };
+        assert_eq!(
+            Agent::new(model.clone(), Box::new(page)).take(step.clone()),
+            StepOutcome::Done {
+                value: serde_json::json!([280.0, 2160.0])
+            }
+        );
+        // One that does not say.
+        let field = Field {
+            did: Arc::default(),
+            focused: Mutex::new(false),
+        };
+        assert_eq!(
+            Agent::new(model, Box::new(field)).take(step),
+            StepOutcome::Done {
+                value: serde_json::Value::Null
+            }
+        );
     }
 
     #[test]
