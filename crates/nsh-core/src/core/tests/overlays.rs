@@ -3027,6 +3027,134 @@ fn an_overlay_goes_beside_an_anchor_held_at_the_end_sideways_or_zoomed() {
     }
 }
 
+/// A popup by a trigger in a bar that sticks 5 below the top of a scroll view
+/// in a zoomed one: as the zoom and the offset change, as it goes to another
+/// trigger, and as the trigger leaves the bar and comes back. The same for one
+/// that sizes by its anchor, which knows the scale too.
+#[test]
+fn an_overlay_in_a_zoomed_view_stays_by_an_anchor_a_sticky_view_holds() {
+    use StyleValue::{Number, Str};
+
+    use crate::overlay::{AnchorWidth, OverlayAnchor, SizedAnchor};
+    for sized in [false, true] {
+        let mut c = core();
+        add(
+            &mut c,
+            2,
+            Tag::Scroll,
+            ROOT_ID,
+            &[("height", Number(400.0))],
+        );
+        add(&mut c, 4, Tag::Scroll, 2, &[("height", Number(150.0))]);
+        add(&mut c, 5, Tag::View, 4, &[("height", Number(50.0))]);
+        let bar = [
+            ("position", Str("sticky")),
+            ("top", Number(5.0)),
+            ("height", Number(20.0)),
+            ("paddingLeft", Number(15.0)),
+        ];
+        add(&mut c, 6, Tag::View, 4, &bar);
+        add(&mut c, 8, Tag::View, 4, &[("height", Number(900.0))]);
+        let trigger = |height| [("width", Number(48.0)), ("height", Number(height))];
+        add(&mut c, 10, Tag::View, 6, &trigger(20.0));
+        add(&mut c, 12, Tag::View, 8, &trigger(10.0));
+        let width = {
+            let _entered = c.components.runtime.enter();
+            crate::element::signal(AnchorWidth {
+                laid: None,
+                scale: 1.0,
+            })
+        };
+        let anchored = |id| {
+            let prop = match sized {
+                true => crate::OverlayProp::SizedAnchor(SizedAnchor {
+                    node: Some(id),
+                    width,
+                }),
+                false => crate::OverlayProp::Anchor(OverlayAnchor::Node(id)),
+            };
+            overlay_prop(90, prop)
+        };
+        popup_below(&mut c, OverlayAnchor::None);
+        apply(&mut c, vec![anchored(10)]);
+        c.commit();
+        let check = |c: &mut Core<FakeEngine>, y: f32, at: (f32, f32), scale: f32, what: &str| {
+            assert_eq!(popup_after_scroll(c, 4, 0.0, y), at, "{sized} {what}");
+            if sized {
+                let _entered = c.components.runtime.enter();
+                assert_eq!(width.get_untracked().scale, scale, "{what}");
+            }
+        };
+        check(&mut c, 30.0, (15.0, 40.0), 1.0, "in the flow");
+        check(&mut c, 48.0, (15.0, 25.0), 1.0, "held");
+        // The zoom changes with the anchor held, and nothing else.
+        c.set_zoom(2, 2.0);
+        c.commit();
+        assert_eq!(shown_at(&c, 90).origin, point(px(30.0), px(50.0)));
+        check(&mut c, 48.0, (30.0, 50.0), 2.0, "held at 2");
+        check(&mut c, 30.0, (30.0, 80.0), 2.0, "in the flow at 2");
+        check(&mut c, 300.0, (30.0, 50.0), 2.0, "held again at 2");
+        check(&mut c, 48.0, (30.0, 50.0), 2.0, "and further up");
+        // By a trigger that nothing holds, and back.
+        apply(&mut c, vec![anchored(12)]);
+        check(&mut c, 48.0, (0.0, 64.0), 2.0, "by another trigger");
+        apply(&mut c, vec![anchored(10)]);
+        check(&mut c, 48.0, (30.0, 50.0), 2.0, "by the first again");
+        // The trigger goes out of the bar, before the other one, and back.
+        let put = |parent, before| Op::Insert {
+            parent,
+            child: 10,
+            before,
+        };
+        apply(&mut c, vec![put(8, Some(12))]);
+        check(&mut c, 48.0, (0.0, 84.0), 2.0, "out of the bar");
+        apply(&mut c, vec![put(6, None)]);
+        check(&mut c, 48.0, (30.0, 50.0), 2.0, "in the bar again");
+        // Out of the zoomed view with the bar, where nothing holds it.
+        let bar_to = |parent, before| Op::Insert {
+            parent,
+            child: 6,
+            before,
+        };
+        apply(&mut c, vec![bar_to(ROOT_ID, Some(2))]);
+        check(&mut c, 48.0, (15.0, 20.0), 1.0, "out of the zoomed view");
+        apply(&mut c, vec![bar_to(4, Some(8))]);
+        check(&mut c, 48.0, (30.0, 50.0), 2.0, "in it again");
+        c.set_zoom(2, 3.0);
+        check(&mut c, 48.0, (45.0, 75.0), 3.0, "held at 3");
+    }
+}
+
+/// A view that zooms holds no sticky views itself: the popup goes with them.
+#[test]
+fn an_overlay_by_a_sticky_view_of_a_view_that_zooms_scrolls_with_it() {
+    use StyleValue::{Number, Str};
+    let mut c = core();
+    add(
+        &mut c,
+        2,
+        Tag::Scroll,
+        ROOT_ID,
+        &[("height", Number(400.0))],
+    );
+    let prop = Prop::Scroll(crate::ops::ScrollProp::MaxZoom(4.0));
+    apply(&mut c, vec![Op::SetProp { id: 2, prop }]);
+    add(&mut c, 3, Tag::View, 2, &[("height", Number(50.0))]);
+    let bar = [
+        ("position", Str("sticky")),
+        ("top", Number(5.0)),
+        ("height", Number(20.0)),
+    ];
+    add(&mut c, 4, Tag::View, 2, &bar);
+    add(&mut c, 6, Tag::View, 2, &[("height", Number(900.0))]);
+    c.commit();
+    popup_below(&mut c, crate::overlay::OverlayAnchor::Node(4));
+    c.set_zoom(2, 2.0);
+    for (y, bottom) in [(0.0, 140.0), (60.0, 80.0), (100.0, 40.0)] {
+        assert_eq!(popup_after_scroll(&mut c, 2, 0.0, y), (0.0, bottom), "{y}");
+    }
+}
+
 #[test]
 fn an_overlay_opened_as_its_sticky_anchor_moves_tells_one_place() {
     use StyleValue::Number;

@@ -354,6 +354,104 @@ fn a_popup_as_wide_as_its_trigger_stays_so_with_a_border() {
     no_warning();
 }
 
+/// A trigger 160 by 24 at (20, 8) of a bar that sticks 5 below the top of a
+/// scroll view (`id:inner`), 50 down in it; that is in the scroll view a test
+/// zooms (`id:page`). Its popup is a list as wide as it, or an overlay 70 wide.
+#[component]
+fn StickyTrigger(props: TriggerProps) -> impl IntoElement {
+    let trigger = || view().w(px(160.0)).h(px(24.0));
+    let field: AnyElement = if props.which == Which::Select as u32 {
+        select()
+            .items(|| vec![SelectItem::new("a", "A"), SelectItem::new("b", "B")])
+            .cover(false)
+            .open(|| Some(true))
+            .trigger(trigger())
+            .into_element()
+    } else {
+        let anchor = element_ref();
+        view()
+            .child(trigger().element_ref(&anchor))
+            .child(
+                overlay()
+                    .anchor(&anchor)
+                    .align(nsh_core::overlay::Align::Start)
+                    .child(view().w(px(70.0)).h(px(16.0))),
+            )
+            .into_element()
+    };
+    let bar = view()
+        .sticky()
+        .top(px(5.0))
+        .h(px(40.0))
+        .flex_row()
+        .pl(px(20.0))
+        .pt(px(8.0))
+        .child(field);
+    scroll().test_id("page").w(px(1000.0)).h(px(700.0)).child(
+        scroll()
+            .test_id("inner")
+            .h(px(300.0))
+            .child(view().h(px(50.0)))
+            .child(bar)
+            .child(view().h(px(2000.0))),
+    )
+}
+
+/// The popup of a trigger that a sticky view holds, in a zoomed scroll view, is
+/// where the trigger shows and, a list, as wide: opened before the zoom,
+/// zoomed while it is held, and scrolled after it.
+#[test]
+fn a_popup_of_a_zoomed_trigger_goes_where_a_sticky_view_holds_it() {
+    for which in [Which::Select, Which::Combobox] {
+        let mut app = start(move || {
+            EngineConfig::new(nsh_testing::windowed_root_with::<StickyTrigger>(
+                move || TriggerProps {
+                    which: which as u32,
+                    least: None,
+                    padding: 0.0,
+                },
+            ))
+        });
+        app.idle(Duration::from_millis(400)).unwrap();
+        let inner = (app.screen().layout_nodes().iter())
+            .find(|n| n.test_id.as_deref() == Some("inner"))
+            .expect("the inner scroll view")
+            .id;
+        let popup = |app: &Headless| {
+            let nodes = app.screen().layout_nodes();
+            let page = nodes.iter().find(|n| n.id == page(app)).unwrap();
+            let all: Vec<_> = nodes
+                .iter()
+                .filter(|n| n.parent == page.parent && n.id != page.id)
+                .map(|n| n.bounds)
+                .collect();
+            assert_eq!(all.len(), 1, "one popup: {all:?}");
+            all[0]
+        };
+        // The list keeps a gap, which the zoom does not change.
+        let gap = popup(&app).origin.y.0 - (50.0 + 8.0 + 24.0);
+        assert!((0.0..20.0).contains(&gap), "{which:?}: {gap}");
+        for scale in [1.0, 2.0, 3.0, 2.0] {
+            zoom(&mut app, scale);
+            for y in [600.0, 30.0, 0.0, 48.0, 600.0] {
+                let control = app.engine().control();
+                control.scroll(inner, point(px(0.0), px(y)), u32::MAX);
+                app.idle(Duration::from_millis(100)).unwrap();
+                let bar = (50.0 - y).max(5.0);
+                let at = popup(&app);
+                let shown = (20.0 * scale, (bar + 8.0 + 24.0) * scale + gap);
+                let what = format!("{which:?} at {scale}, scrolled to {y}");
+                assert_eq!((at.origin.x.0, at.origin.y.0), shown, "{what}");
+                let wide = match which {
+                    Which::Select => 160.0 * scale,
+                    _ => 70.0,
+                };
+                assert_eq!(at.size.width.0, wide, "{what}");
+            }
+        }
+    }
+}
+
 /// Has the trigger laid out this wide.
 fn resize(app: &mut Headless, wide: f32) {
     app.press(&format!("id:{wide}")).unwrap();
