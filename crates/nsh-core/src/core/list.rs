@@ -985,6 +985,9 @@ pub(super) struct ListState {
     /// Scroll that keeps the visible content in place after a splice or a
     /// change of columns.
     splice_anchor: f32,
+    /// The UI scale changed ([`Self::rescale`]): the next layout sends the
+    /// platform the offset itself, not how far it moved.
+    pub(super) rescaled: bool,
     /// The item the last change of the items kept in place, until the user
     /// or the app scrolls: rows that change put above it in the viewport show with
     /// estimated sizes, and measuring them keeps it in place too
@@ -1100,6 +1103,7 @@ impl ListState {
             turn_scrolled: false,
             turn_jumped: false,
             splice_anchor: 0.0,
+            rescaled: false,
             kept_item: None,
             pin: None,
             key_scrolls: Vec::new(),
@@ -1766,6 +1770,23 @@ impl ListState {
         );
     }
 
+    /// The UI scale changed. The platform is still where it was in its own
+    /// points, so it gets the list's offset with the next layout, once the
+    /// rows it lays out moved it. `at` gives the offset at the new scale for
+    /// the one the list has and its leading inset. A scroll that is under
+    /// way to a target ends there: the platform animates to where the target
+    /// was. A list in its parent's viewport goes with the view around it.
+    pub(super) fn rescale(&mut self, at: impl Fn(f32, f32) -> f32) {
+        if self.parent || (self.offset == 0.0 && self.pin.is_none() && self.settled()) {
+            return;
+        }
+        self.offset = at(self.offset, self.inset.0);
+        if let Some(pin) = &mut self.pin {
+            pin.animating = false;
+        }
+        self.rescaled = true;
+    }
+
     /// The platform reports its offset after applying `applied` of the
     /// issued scrolls: scrolls it has not applied yet still count, so a
     /// report that predates them does not move the window backwards.
@@ -1773,7 +1794,12 @@ impl ListState {
     /// multiple scroll reports arriving before the next commit accumulate into
     /// one turn step instead of each decaying `lead` on its own.
     pub(super) fn reported_scroll(&mut self, offset: f32, applied: u32, coalesce: bool) {
-        self.pending.retain(|&(n, _)| n > applied);
+        if !self.pending.is_empty() {
+            self.pending.retain(|&(n, _)| n > applied);
+        }
+        if self.rescaled && self.predates_rescale(applied) {
+            return;
+        }
         // Any uncommitted splice anchor shifts the pending coordinate frame
         // after every already-issued scroll until `commit` emits its ScrollBy.
         let at = replay(offset, &self.pending) + self.splice_anchor;
@@ -1781,6 +1807,17 @@ impl ListState {
         if !self.pending.is_empty() {
             self.land_in_place(offset, 0.0, &[]);
         }
+    }
+
+    /// Whether a report with `applied` scrolls is of where the old scale left
+    /// the platform, or where it clamped to the content's new size: the list
+    /// keeps its offset, not sent yet. Unless the platform applied a scroll
+    /// the list did not count, one the app made while the list was hidden.
+    #[cold]
+    #[inline(never)]
+    fn predates_rescale(&mut self, applied: u32) -> bool {
+        self.rescaled = applied <= self.issued;
+        self.rescaled
     }
 
     #[cfg(test)]
