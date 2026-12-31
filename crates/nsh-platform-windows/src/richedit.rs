@@ -2120,6 +2120,19 @@ impl Editor {
         u32::try_from(at.0).ok()
     }
 
+    /// The first display line in view, whole or cut.
+    pub(crate) fn first_row(&self) -> i32 {
+        let (row, _) = self.send(windows::Win32::UI::Controls::EM_GETFIRSTVISIBLELINE, 0, 0);
+        row.0 as i32
+    }
+
+    /// Whether `at` is on a display line before `row`, counting soft wraps:
+    /// always when the text ends before it.
+    pub(crate) fn is_before_row(&self, at: u32, row: i32) -> bool {
+        self.line_start(row.max(0) as u32)
+            .is_none_or(|start| at < start)
+    }
+
     /// A range within one display line, in RichEdit client pixels. Measuring
     /// the range itself keeps the trailing edge on this line even when the
     /// insertion point at `end` belongs to the next line.
