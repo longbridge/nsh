@@ -792,7 +792,11 @@ impl RustApp {
             };
             let trimmed: Vec<&str> = trimmed.iter().map(String::as_str).collect();
             let features: &[&str] = if dev && !rust {
-                &["--features", "dev"]
+                // Apps run on either VM, where nshs has the ABI.
+                match self.nsh.has_nshs() && crate::android::has_nshs(&abi) {
+                    true => &["--features", "dev,nshs"],
+                    false => &["--features", "dev"],
+                }
             } else {
                 &trimmed
             };
