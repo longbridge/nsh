@@ -3030,9 +3030,15 @@ fn free_let_go<H: Host>(h: H) {
     }
     let gone = std::mem::take(&mut g(h).let_go);
     for &made in gone.iter().rev() {
-        if g(h).is_live_slot(made) && g(h).kind(made.id) == Kind::Memo {
-            dispose(h, made.id);
+        if !g(h).is_live_slot(made) || g(h).kind(made.id) != Kind::Memo {
+            continue;
         }
+        // Its value stays too: one made before it may read it when a cleanup
+        // of those still to go writes what that one reads.
+        if let Some(n) = g(h).slot_mut(made.id) {
+            n.handle = true;
+        }
+        dispose(h, made.id);
     }
     for value in gone {
         if g(h).is_live_slot(value) {

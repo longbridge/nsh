@@ -914,7 +914,8 @@ fn make_signal<T: 'static>(value: T, equals: Equals<Compare>) -> Signal<T> {
 }
 
 /// A signal node of the current owner; under [`DISPOSED`] one disposed at
-/// once, its handle naming nothing.
+/// once, its handle naming nothing (in a run that cannot be stopped, at the
+/// round's end: [`r::goes_with_run`]).
 #[inline(never)]
 fn owned_signal(value: Value, equals: Equals<Compare>) -> Handle {
     let graph = graph();

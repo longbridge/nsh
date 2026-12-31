@@ -365,6 +365,32 @@ fn what_goes_on_after_its_owner_reads_all_it_made_or_had() {
     go.set(true);
     assert_eq!(took(), [4, 6]);
 
+    // One it makes reads a later one, also when a cleanup writes as they go.
+    let (own, seen) = (cell.clone(), log.clone());
+    let (owner, go) = create_root(move || {
+        let go = signal(false);
+        effect(move || {
+            if go.get() {
+                own.take().expect("the owner").dispose();
+                let made = signal(1);
+                let later: Rc<Cell<Option<Memo<i32>>>> = Rc::default();
+                let (reads, seen) = (later.clone(), seen.clone());
+                computed(move || {
+                    let n = made.get();
+                    if let Some(later) = reads.get() {
+                        seen.borrow_mut().push(n + later.get());
+                    }
+                });
+                computed(move || cleanup(move || made.set(2)));
+                later.set(Some(computed(|| 10)));
+            }
+        });
+        go
+    });
+    cell.set(Some(owner));
+    go.set(true);
+    assert_eq!(took(), [12]);
+
     // By a cleanup of what it reads from, a root of its own.
     let (outer, rows) = create_root(|| signal(2));
     let watcher: Rc<Cell<Option<Owner>>> = Rc::default();
