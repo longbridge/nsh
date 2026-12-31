@@ -1216,7 +1216,7 @@ pub(crate) fn application_menu_shortcut(
     }
     let bar = super::menus::app_menu(&super::view_menus())
         .with_untracked(|menu| menu.bar(crate::keymap::apple_keys(os, false)));
-    desktop::MenuItem::find_shortcut(&bar, &keystroke.into())
+    desktop::MenuItem::find_shortcut(&bar, &desktop::Shortcut::pressed(keystroke))
         .filter(|item| !editing || item.fires_while_editing())
         .cloned()
 }

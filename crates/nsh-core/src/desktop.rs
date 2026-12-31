@@ -399,30 +399,6 @@ impl Key {
     }
 }
 
-impl From<keymap::Key> for Key {
-    fn from(key: keymap::Key) -> Self {
-        match key {
-            keymap::Key::Char(' ') => Key::Space,
-            keymap::Key::Char(c) => Key::Char(c),
-            keymap::Key::Enter => Key::Enter,
-            keymap::Key::Escape => Key::Escape,
-            keymap::Key::Tab => Key::Tab,
-            keymap::Key::Backspace => Key::Backspace,
-            keymap::Key::Delete => Key::Delete,
-            keymap::Key::Insert => Key::Insert,
-            keymap::Key::Up => Key::Up,
-            keymap::Key::Down => Key::Down,
-            keymap::Key::Left => Key::Left,
-            keymap::Key::Right => Key::Right,
-            keymap::Key::Home => Key::Home,
-            keymap::Key::End => Key::End,
-            keymap::Key::PageUp => Key::PageUp,
-            keymap::Key::PageDown => Key::PageDown,
-            keymap::Key::F(n) => Key::F(n),
-        }
-    }
-}
-
 /// A keyboard shortcut of a menu item (`"mod+shift+n"`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Shortcut {
@@ -538,12 +514,11 @@ impl Shortcut {
         };
         Some(Keystroke { modifiers, key })
     }
-}
 
-impl From<Keystroke> for Shortcut {
-    fn from(Keystroke { modifiers, key }: Keystroke) -> Self {
+    /// The shortcut a pressed key stands for.
+    pub(crate) fn pressed(Keystroke { modifiers, key }: Keystroke) -> Shortcut {
         Shortcut {
-            key: key.into(),
+            key: menu_key(key),
             ctrl: modifiers.ctrl,
             alt: modifiers.alt,
             shift: modifiers.shift,
@@ -568,7 +543,30 @@ fn parse_key(text: &str, key: &str) -> Result<Key, keymap::KeystrokeError> {
     if matches!(key, "printscreen" | "print" | "prtsc") {
         return Ok(Key::PrintScreen);
     }
-    Ok(keymap::parse_key(text, key)?.into())
+    Ok(menu_key(keymap::parse_key(text, key)?))
+}
+
+/// A key of `nsh/keymap` as a menu shortcut's.
+fn menu_key(key: keymap::Key) -> Key {
+    match key {
+        keymap::Key::Char(' ') => Key::Space,
+        keymap::Key::Char(c) => Key::Char(c),
+        keymap::Key::Enter => Key::Enter,
+        keymap::Key::Escape => Key::Escape,
+        keymap::Key::Tab => Key::Tab,
+        keymap::Key::Backspace => Key::Backspace,
+        keymap::Key::Delete => Key::Delete,
+        keymap::Key::Insert => Key::Insert,
+        keymap::Key::Up => Key::Up,
+        keymap::Key::Down => Key::Down,
+        keymap::Key::Left => Key::Left,
+        keymap::Key::Right => Key::Right,
+        keymap::Key::Home => Key::Home,
+        keymap::Key::End => Key::End,
+        keymap::Key::PageUp => Key::PageUp,
+        keymap::Key::PageDown => Key::PageDown,
+        keymap::Key::F(n) => Key::F(n),
+    }
 }
 
 /// A standard menu item: the platform carries it out (and labels it when
