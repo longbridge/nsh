@@ -151,9 +151,9 @@ form while you, or an agent, edit the code. A build error still shows the [error
 the app keeps running the last build that worked.
 
 NSH builds once your files stop changing, so a branch switch, a formatter or an agent that writes many files makes one
-build rather than one per file. It waits for 200 ms without a change to TSX, assets and configuration, and for 1 second
-without any change when Rust code changed too; files that never stop changing are built after 2 and 10 seconds. What changes while the
-Rust code builds beside the running app is built once more when that build ends.
+build rather than one per file. It waits for 200 ms without a change to TSX, assets and configuration, and for 500 ms
+without any change when Rust code changed too; files that never stop changing are built after 2 seconds. Rust code
+that changes while it builds is built once more when that build ends.
 
 Test sessions apply each build at once: `nsh test` runs its own, and a host `nsh test --attach` drives applies the build
 that waits before each step. The desktop hosts (macOS, Linux, Windows and the GPUI backend) ask first; iOS, Android, the web and the terminal

@@ -160,8 +160,10 @@ trusted: every limit and check is enforced in Rust, never in JS.
   canonical form (the nearest existing ancestor canonicalized once per VM, `Roots` in `sys.locals`), so the call
   does no disk work on the engine thread; a path reaching a root through an outside symlink is refused. The
   operation then runs off the engine thread in the granted root, opened (on Unix component by component with
-  `O_NOFOLLOW` from `/`, ancestors for search only) as a cap-std `Dir`, so no symlink leads it outside; a write
-  creates a root that does not exist yet, a read finds nothing in it. Operations on links (`lstat`, `readlink`,
+  `O_NOFOLLOW` from `/`) as a cap-std `Dir`, so no symlink leads it outside. The root and the folders on the way to
+  the entry are opened for search only, as a phone lets an app reach its files through `/` but not list it: below the
+  root by cap-std where there is an `O_PATH`, else by `confined::enter` (Apple's platforms). A write creates a root
+  that does not exist yet, a read finds nothing in it. Operations on links (`lstat`, `readlink`,
   `exists`, `unlink`, `rename`, `rmdir`) act on the last component itself. Files are opened non-blocking and must be regular files. One VM has at most 1024 operations and
   64 MiB of file data in flight (`nsh_core::runtime::fs`, counted in the VM's `Quotas`). `${dataDir}`, `${pluginDir}`,
   `${homeDir}` and `${cacheDir}` are resolved from trusted host configuration; `${cacheDir}` is the

@@ -231,7 +231,9 @@ design and its reasons: `reactive-components.md`.
     arrives a placeholder is empty, so a list cell holding one is not measured (`Core::cells_awaiting_renders`): its
     row keeps its estimate (or its last size) and stays in the window, and is measured in the commit the holder
     comes in; measured empty, a list in a view sized by its content would shrink that view's viewport to nothing
-    and render no row. The roots go with their holder or with the component (`core/renders.rs`; `nsh-js`
+    and render no row. A function that throws is answered too: JS reports the error (or gives it to the error boundary
+    around the component) and inserts an empty holder, so the cell is measured with the rest of its content, and the
+    key's next value calls the function anew. The roots go with their holder or with the component (`core/renders.rs`; `nsh-js`
     `components.rs`). The decoded prop names its host, so a view may pass it on to a nested component's prop. Keys
     are unique among a component's renders of one prop.
   - `data: Prop<Rows>`: rows of data the component reads by key, `data: T[]` in TS with `#[props(generic)]` on the
@@ -934,7 +936,9 @@ reaches it and it would hold the first values (an image's pixels) for as long as
   writes in one event, task or JS turn coalesce into one run of each binding (the graph's batch), and their changes
   go out in one `MountBatch`.
 - **Regions** are effects too (`Patch::Region`): the core reconciles that region's nodes alone, in place among its
-  parent's other children before the region's anchor (the next static node, or the next region's first node);
+  parent's other children before the region's anchor (the next static node, the next region's first node, or the
+  first of the view's JS children: `Anchor`, resolved when the nodes are put in, as a region's rows and the children
+  come and go without the view);
   keyed elements (an `Each`'s rows) match by key and stay. Each element of a region is made under an owner of its
   own (the run of a `dynamic`, `when` or `catch_error`, the row of an `each`), disposed with what it made when the
   element leaves: a region that runs again disposes its last run's; a region in a nested component's content joins
@@ -1454,7 +1458,9 @@ changes no state otherwise. `TimeField`'s `renderSegment` likewise gets a
 `TimeField` (`time_field.rs`) is `gpui-base`'s `SegmentEditor` over one
 transparent native text field, as `OtpInput`'s (its `diff` / `echoed`): what the field gains or loses goes to the
 selected segment, then the field holds the time again; a value the app sets is shown unless it is the user's change
-coming back.
+coming back. An edit the app refuses goes once it answered (`settle`): at once after a step or AM / PM, as in a
+`NumberInput`, and when the field is left or disabled after typing. A `DatePicker`'s time is a draft of its own, which
+the field keeps showing.
 
 `Sheet` wraps its two overlays in a dialog's modal root (`nsh_base::dialog()`, named by `accessibilityLabel`) with no
 platform animation, closing or swipe of its own, reaching under Android's status bar as the root view does, on every

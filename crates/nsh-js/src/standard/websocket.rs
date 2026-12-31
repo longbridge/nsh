@@ -10,9 +10,14 @@
 //! quota (32 WebSockets per VM, shared with the `websocket` module) throws
 //! `ERR_NSH_QUOTA_EXCEEDED`, a platform without WebSockets
 //! `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`.
-#[cfg(all(not(target_arch = "wasm32"), feature = "websocket"))]
+nsh_core::__if_websocket!({
+    #[path = "websocket_native.rs"]
+    mod native;
+} else {});
+/// Never built: rustfmt finds a module's file only outside a macro.
+#[cfg(any())]
 #[path = "websocket_native.rs"]
-mod native;
+mod native_formatted;
 
 use std::{
     cell::RefCell,
@@ -140,32 +145,57 @@ impl Events {
     }
 }
 
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    feature = "websocket",
-    feature = "link-gates"
-))]
-type NativeConnect = fn(
-    crate::web::js::Ctx,
-    String,
-    Vec<String>,
-    crate::web::js::V,
-) -> crate::web::js::R<crate::web::js::V>;
+nsh_core::__if_websocket!({
+    #[cfg(feature = "link-gates")]
+    type NativeConnect = fn(
+        crate::web::js::Ctx,
+        String,
+        Vec<String>,
+        crate::web::js::V,
+    ) -> crate::web::js::R<crate::web::js::V>;
 
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    feature = "websocket",
-    feature = "link-gates"
-))]
-static NATIVE_CONNECT: std::sync::OnceLock<NativeConnect> = std::sync::OnceLock::new();
+    #[cfg(feature = "link-gates")]
+    static NATIVE_CONNECT: std::sync::OnceLock<NativeConnect> = std::sync::OnceLock::new();
 
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    feature = "websocket",
-    feature = "link-gates"
-))]
-pub(crate) fn enable_native() {
-    let _ = NATIVE_CONNECT.set(std::hint::black_box(native::connect as NativeConnect));
+    #[cfg(feature = "link-gates")]
+    pub(crate) fn enable_native() {
+        let _ = NATIVE_CONNECT.set(std::hint::black_box(native::connect as NativeConnect));
+    }
+
+    /// The transport of a host that supplies none.
+    fn connect_native(
+        cx: crate::web::js::Ctx,
+        url: String,
+        protocols: Vec<String>,
+        callback: crate::web::js::V,
+    ) -> crate::web::js::R<crate::web::js::V> {
+        #[cfg(not(feature = "link-gates"))]
+        return native::connect(cx, url, protocols, callback);
+        #[cfg(feature = "link-gates")]
+        match NATIVE_CONNECT.get() {
+            Some(connect) => connect(cx, url, protocols, callback),
+            None => Err(unavailable(cx)),
+        }
+    }
+} else {
+    /// The transport of a host that supplies none: this build has none.
+    fn connect_native(
+        cx: crate::web::js::Ctx,
+        _url: String,
+        _protocols: Vec<String>,
+        _callback: crate::web::js::V,
+    ) -> crate::web::js::R<crate::web::js::V> {
+        Err(unavailable(cx))
+    }
+});
+
+/// Throws that there is no transport.
+#[allow(dead_code)] // a build with the native transport and no gate
+fn unavailable(cx: crate::web::js::Ctx) -> crate::web::js::Throw {
+    let error = JsError::Error("The host has no WebSocket transport configured".into())
+        .with_code(codes::UNAVAILABLE);
+    let value = crate::classes::error_value(cx, &error.into_thrown());
+    crate::web::js::throw(cx, value)
 }
 
 pub(crate) fn connect(
@@ -176,35 +206,7 @@ pub(crate) fn connect(
 ) -> crate::web::js::R<crate::web::js::V> {
     let transport = crate::dom::shared(cx).system_websocket.borrow().clone();
     let Some(transport) = transport else {
-        #[cfg(all(
-            not(target_arch = "wasm32"),
-            feature = "websocket",
-            not(feature = "link-gates")
-        ))]
-        return native::connect(cx, url, protocols, callback);
-        #[cfg(all(
-            not(target_arch = "wasm32"),
-            feature = "websocket",
-            feature = "link-gates"
-        ))]
-        {
-            if let Some(connect) = NATIVE_CONNECT.get() {
-                return connect(cx, url, protocols, callback);
-            }
-            let _ = (url, protocols, callback);
-            let error = JsError::Error("The host has no WebSocket transport configured".into())
-                .with_code(codes::UNAVAILABLE);
-            let value = crate::classes::error_value(cx, &error.into_thrown());
-            return Err(crate::web::js::throw(cx, value));
-        }
-        #[cfg(not(all(not(target_arch = "wasm32"), feature = "websocket")))]
-        {
-            let _ = (url, protocols, callback);
-            let error = JsError::Error("The host has no WebSocket transport configured".into())
-                .with_code(codes::UNAVAILABLE);
-            let value = crate::classes::error_value(cx, &error.into_thrown());
-            return Err(crate::web::js::throw(cx, value));
-        }
+        return connect_native(cx, url, protocols, callback);
     };
     // SAFETY: the caller lends a live context for this operation.
     let rq = unsafe { Ctx::from_raw(std::ptr::NonNull::new(cx).expect("a live context")) };
@@ -627,6 +629,35 @@ mod tests {
         host.run_jobs();
         host.eval_source(r#"if (JSON.stringify(received) !== '["echo","3,4",[1000,"done",true,3]]') throw Error(JSON.stringify(received));"#).unwrap();
         assert!(DROPPED.get());
+    }
+    #[test]
+    fn service_transport_drops_messages_after_close() {
+        let host = host();
+        host.eval_source(
+            r#"
+            globalThis.received = [];
+            globalThis.socket = new WebSocket('ws://127.0.0.1/', ['chat']);
+            socket.onmessage = e => { received.push(e.data, socket.readyState); socket.close(); };
+            socket.onclose = e => received.push(e.code, socket.readyState);
+        "#,
+        )
+        .unwrap();
+        event(WebSocketEvent::Open {
+            protocol: "chat".into(),
+        });
+        for text in ["first", "second"] {
+            event(WebSocketEvent::Message(WebSocketData::Text(text.into())));
+        }
+        host.run_jobs();
+        // Also one the peer sent before it saw the close frame.
+        event(WebSocketEvent::Message(WebSocketData::Text("late".into())));
+        event(WebSocketEvent::Close {
+            code: 1000,
+            reason: String::new(),
+            was_clean: true,
+        });
+        host.run_jobs();
+        host.eval_source(r#"if (JSON.stringify(received) !== '["first",1,1000,3]') throw Error(JSON.stringify(received));"#).unwrap();
     }
     #[test]
     fn service_transport_bounds_incoming_queue_and_reports_abnormal_close() {

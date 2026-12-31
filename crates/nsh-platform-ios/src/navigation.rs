@@ -685,6 +685,11 @@ define_class!(
             crate::system::prefers_status_bar_hidden()
         }
 
+        #[unsafe(method(prefersHomeIndicatorAutoHidden))]
+        fn prefers_home_indicator_auto_hidden(&self) -> bool {
+            crate::system::prefers_home_indicator_auto_hidden()
+        }
+
         #[unsafe(method(preferredStatusBarUpdateAnimation))]
         fn preferred_status_bar_update_animation(&self) -> objc2_ui_kit::UIStatusBarAnimation {
             crate::system::status_bar_animation()
@@ -2321,6 +2326,7 @@ fn menu_element(
             items,
             icon: _,
             symbol,
+            subtitle: _,
             inline,
         } => {
             let child_enabled = enabled && *submenu_enabled;

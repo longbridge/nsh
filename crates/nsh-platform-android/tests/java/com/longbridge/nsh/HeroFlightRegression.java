@@ -1,7 +1,9 @@
 package com.longbridge.nsh;
 
+import android.accessibilityservice.AccessibilityServiceInfo;
 import android.app.Activity;
 import android.app.Instrumentation;
+import android.app.UiAutomation;
 import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.Color;
@@ -10,8 +12,12 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.SystemClock;
+import android.view.InputDevice;
+import android.view.MotionEvent;
 import android.view.PixelCopy;
 import android.view.View;
+import android.view.accessibility.AccessibilityManager;
+import android.view.accessibility.AccessibilityNodeInfo;
 import android.widget.FrameLayout;
 import java.io.File;
 import java.io.FileOutputStream;
@@ -78,6 +84,10 @@ public final class HeroFlightRegression extends Instrumentation {
     private static final int CLEAR_WEB = 122, CLEAR_SHOWN = 123;
     /** The component {@link #takenDownWithItsBatch} deletes. */
     private static final int DROPPED = 124;
+    /** The header item {@link #takenOutAndDeletedAtOnce} deletes. */
+    private static final int HEADER_ITEM = 125;
+    /** Mount operations (`encode.rs`). */
+    private static final int CREATE = 0, INSERT = 1, REMOVE = 2, DELETE = 3, EVENTS = 7;
     /** How a pop comes while its page's push still runs ({@link #poppedDuringPush}). */
     private static final int BY_BUTTON = 0, BY_APP_BACK = 1, BY_APP_ROUTES = 2, BY_GESTURE = 3;
     private static final int BLUE = 0xff1e88e5, YELLOW = 0xfffdd835, MAGENTA = 0xffd81b60, GREEN = 0xff43a047,
@@ -155,7 +165,26 @@ public final class HeroFlightRegression extends Instrumentation {
             appPopsAfterEndingTheGesture();
             passed.add("app pops the dragged page after its change ended the gesture");
             pageWithoutHeroes();
-            passed.add("a page without heroes is dismissed at once");
+            passed.add("a page without heroes is dismissed once it has gone");
+            for (boolean fade : new boolean[] {false, true}) {
+                touchedWhilePageGoes(fade, false);
+                touchedWhilePageGoes(fade, true);
+            }
+            touchedBesideShaderPage();
+            heldWhilePageGoes(false);
+            heldWhilePageGoes(true);
+            secondFingerWhilePageGoes();
+            passed.add("touches while a page goes");
+            mouseWhilePageGoes(false);
+            mouseWhilePageGoes(true);
+            passed.add("a mouse while a page goes");
+            pressedBelowWhilePageGoes();
+            passed.add("a screen reader's press below while a page goes");
+            explore(true);
+            focusedWhilePageGoes(false);
+            focusedWhilePageGoes(true);
+            explore(false);
+            passed.add("the keyboard's and a screen reader's focus while a page goes");
             twoPopsInARow();
             passed.add("two pops in a row");
             poppedDuringPush(BY_BUTTON);
@@ -192,6 +221,8 @@ public final class HeroFlightRegression extends Instrumentation {
             passed.add("the app deletes the page it took out during the gesture");
             deletedPageWithoutHeroes();
             passed.add("the app deletes a page without heroes it took out during the gesture");
+            takenOutAndDeletedAtOnce();
+            passed.add("the app takes a page out and deletes it at once");
             appGoesBackAfterDeletingTheDraggedPage();
             passed.add("the app goes back after deleting the dragged page");
             nestedStackInDeletedPage();
@@ -235,6 +266,8 @@ public final class HeroFlightRegression extends Instrumentation {
             // Last: the app stops.
             appStopsWhileDeletedViewsShow();
             passed.add("the app stops while a deleted page still shows leaving");
+            replacedWhilePageGoes();
+            passed.add("another app replaces it while a page goes");
             result.putString("stream", "HeroFlightRegression: PASS (" + String.join(", ", passed) + ")\n"
                     + releaseFrames);
         } catch (Throwable error) {
@@ -914,7 +947,10 @@ public final class HeroFlightRegression extends Instrumentation {
         }
     }
 
-    /** A page without heroes is dismissed as it pops, without a signal. */
+    /**
+     * A page without heroes is dismissed once it has slid off, without a signal. Before, it was dismissed as the pop
+     * started: the app took it out, and what was left of its way out played without it.
+     */
     private void pageWithoutHeroes() throws Exception {
         routes(LIST, DETAIL);
         settled(DETAIL);
@@ -922,18 +958,372 @@ public final class HeroFlightRegression extends Instrumentation {
         onMain(() -> {
             host.stack.pop();
             require(host.stack.flight() == null, "nothing flies");
-            require(host.sent.equals(List.of(dismissed(DETAIL))), "the page is dismissed at once (" + host.sent + ")");
-            host.sent.clear();
+            require(host.sent.isEmpty(), "the page is dismissed once it has gone, not before (" + host.sent + ")");
         });
         settled(LIST);
-        nothingSent("the end of a pop without heroes");
+        dismissedOnly(DETAIL);
+    }
+
+    /**
+     * A page on its way out takes no touches, whoever popped it, and the app hears of none. Any other touch lands the
+     * user's pop first: the app hears that the page is gone, then of the touch. The app's own pop goes on, unless the
+     * page fades ({@code fade}): the touch is for the page below once more of that shows, and Android would still give
+     * it to the page on top.
+     */
+    private void touchedWhilePageGoes(boolean fade, boolean byApp) throws Exception {
+        routes(LIST, DETAIL);
+        settled(DETAIL);
+        sent();
+        View box = host.views[DETAIL_BOX];
+        int[] touches = {0};
+        onMain(() -> {
+            stacks().add(host.stack);
+            touchListeners(true);
+            box.setOnTouchListener((view, event) -> {
+                touches[0]++;
+                return true;
+            });
+            host.screens[DETAIL].animation = fade ? 1 : 0;
+        });
+        try {
+            onMain(() -> {
+                if (byApp) setRoutes(LIST);
+                else host.stack.pop();
+                android.animation.ValueAnimator pop = (android.animation.ValueAnimator) stackTransition();
+                pop.setCurrentPlayTime(fade ? 30 : 60);
+                float edge = host.screens[DETAIL].getTranslationX(), inBox = edge + box.getLeft() + 10;
+                float y = box.getTop() + box.getHeight() / 2f;
+                require((fade || edge > 20) && inBox < host.stack.getWidth(), "the box shows yet (" + edge + ")");
+                touch(inBox, y);
+                require(pop.isRunning() && host.sent.isEmpty(), "the page goes on, untouched (" + host.sent + ")");
+                if (fade) pop.setCurrentPlayTime(150);
+                touch(fade ? inBox : edge - 10, y);
+                require(touches[0] == 0, "nothing in the page is touched");
+                require(pop.isRunning() == (byApp && !fade), "the page below is touched once the page is gone");
+            });
+            // The page and its root have one id.
+            List<String> heard = new ArrayList<>(List.of("touches 0 " + List.of(LIST, LIST), "touches 3 []"));
+            if (!byApp) heard.add(0, dismissed(DETAIL));
+            List<String> sent = sent();
+            require(sent.equals(heard), "the app hears what a touch does after the user's pop (" + sent + ")");
+            settled(LIST);
+        } finally {
+            onMain(() -> {
+                stacks().remove(host.stack);
+                touchListeners(false);
+                box.setOnTouchListener(null);
+                host.screens[DETAIL].animation = 0;
+            });
+        }
+        nothingSent("the end of the pop");
+    }
+
+    /** So does a touch beside a page that goes through its `transitionShader`, which no animator of the stack's runs. */
+    private void touchedBesideShaderPage() throws Exception {
+        routes(LIST, DETAIL);
+        settled(DETAIL);
+        sent();
+        onMain(() -> {
+            stacks().add(host.stack);
+            host.mounter.navShaders.put(DETAIL, true);
+            host.stack.setTranslationX(host.stack.getWidth() / 2f);
+        });
+        try {
+            onMain(() -> {
+                host.stack.pop();
+                require(stackTransition() == null && host.sent.isEmpty(), "the page waits for its shader ("
+                        + host.sent + ")");
+                touch(10, 10);
+                require(host.stack.indexOfChild(host.screens[DETAIL]) < 0, "the page is gone");
+            });
+            dismissedOnly(DETAIL);
+            settled(LIST);
+        } finally {
+            onMain(() -> {
+                stacks().remove(host.stack);
+                host.mounter.navShaders.delete(DETAIL);
+                host.stack.setTranslationX(0);
+            });
+        }
+        nothingSent("the end of the pop");
+    }
+
+    /** A touch under way on a page that starts to go ends there: its release does nothing, in the app either. */
+    private void heldWhilePageGoes(boolean byApp) throws Exception {
+        routes(LIST, DETAIL);
+        settled(DETAIL);
+        sent();
+        View box = host.views[DETAIL_BOX];
+        List<Integer> heard = new ArrayList<>();
+        onMain(() -> {
+            stacks().add(host.stack);
+            touchListeners(true);
+            box.setOnTouchListener((view, event) -> heard.add(event.getActionMasked()));
+        });
+        try {
+            onMain(() -> {
+                float x = box.getLeft() + 10, y = box.getTop() + box.getHeight() / 2f;
+                long down = SystemClock.uptimeMillis();
+                touch(down, MotionEvent.ACTION_DOWN, x, y);
+                if (byApp) setRoutes(LIST);
+                else host.stack.pop();
+                touch(down, MotionEvent.ACTION_MOVE, x + 5, y);
+                touch(down, MotionEvent.ACTION_UP, x + 5, y);
+                require(stackTransition().isRunning(), "the page goes on");
+                require(heard.equals(List.of(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_CANCEL)),
+                        "the page's views hear a cancel, then nothing (" + heard + ")");
+                require(host.sent.equals(List.of("touches 0 " + List.of(DETAIL, DETAIL), "touches 3 []")),
+                        "so does the app (" + host.sent + ")");
+            });
+            settled(LIST);
+        } finally {
+            onMain(() -> {
+                stacks().remove(host.stack);
+                touchListeners(false);
+                box.setOnTouchListener(null);
+            });
+        }
+        sent();
+    }
+
+    /** So it is for a second finger, while the first holds a view beside the stack. */
+    private void secondFingerWhilePageGoes() throws Exception {
+        routes(LIST, DETAIL);
+        settled(DETAIL);
+        sent();
+        View box = host.views[DETAIL_BOX], held = new View(host);
+        int half = host.stack.getWidth() / 2;
+        int[] touches = {0};
+        onMain(() -> {
+            stacks().add(host.stack);
+            touchListeners(true);
+            box.setOnTouchListener((view, event) -> {
+                touches[0]++;
+                return true;
+            });
+            held.setOnTouchListener((view, event) -> true);
+            host.owner.addView(held, new FrameLayout.LayoutParams(half, -1));
+            host.stack.setTranslationX(half);
+        });
+        await(() -> held.getWidth() > 0);
+        try {
+            onMain(() -> {
+                long down = SystemClock.uptimeMillis();
+                int second = 1 << MotionEvent.ACTION_POINTER_INDEX_SHIFT;
+                touch(down, MotionEvent.ACTION_DOWN, 10, 10);
+                host.stack.pop();
+                ((android.animation.ValueAnimator) stackTransition()).setCurrentPlayTime(60);
+                float edge = half + host.screens[DETAIL].getTranslationX(), y = box.getTop() + 10;
+                touch(down, MotionEvent.ACTION_POINTER_DOWN | second, 10, 10, edge + box.getLeft() + 10, y);
+                require(touches[0] == 0 && host.sent.isEmpty(), "the page goes on, untouched (" + host.sent + ")");
+                touch(down, MotionEvent.ACTION_POINTER_UP | second, 10, 10, edge + box.getLeft() + 10, y);
+                touch(down, MotionEvent.ACTION_POINTER_DOWN | second, 10, 10, edge - 10, y);
+                require(host.sent.equals(List.of(dismissed(DETAIL), "touches 0 " + List.of(LIST, LIST))),
+                        "the app hears of the touch beside it after the pop (" + host.sent + ")");
+                touch(down, MotionEvent.ACTION_CANCEL, 10, 10);
+            });
+            settled(LIST);
+        } finally {
+            onMain(() -> {
+                stacks().remove(host.stack);
+                touchListeners(false);
+                box.setOnTouchListener(null);
+                host.owner.removeView(held);
+                host.stack.setTranslationX(0);
+            });
+        }
+        sent();
+    }
+
+    /**
+     * Nor does a page on its way out hear a mouse: its wheel does nothing, though its turn began there, nor does a
+     * right click, and a hover ends once the page is gone.
+     */
+    private void mouseWhilePageGoes(boolean byApp) throws Exception {
+        routes(LIST, DETAIL);
+        settled(DETAIL);
+        View box = host.views[DETAIL_BOX];
+        float x = box.getLeft() + 10, y = box.getTop() + 10;
+        List<Integer> heard = new ArrayList<>();
+        onMain(() -> {
+            box.setOnGenericMotionListener((view, event) -> heard.add(event.getActionMasked()));
+            box.setOnHoverListener((view, event) -> heard.add(event.getActionMasked()));
+            batch(EVENTS, DETAIL, 0, 1 << (Native.CONTEXT_MENU - 32), 0, 0);
+        });
+        try {
+            onMain(() -> {
+                mouse(MotionEvent.ACTION_HOVER_ENTER, x, y);
+                mouse(MotionEvent.ACTION_SCROLL, x, y);
+                List<Integer> before = List.of(MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_SCROLL);
+                require(heard.equals(before), "the box hears the mouse (" + heard + ")");
+                require(rightClick(x, y), "the page is asked for its menu");
+                wheelListener(box);
+                if (byApp) setRoutes(LIST);
+                else host.stack.pop();
+                mouse(MotionEvent.ACTION_HOVER_MOVE, x, y);
+                mouse(MotionEvent.ACTION_SCROLL, x, y);
+                require(stackTransition().isRunning() && heard.equals(before), "not as its page goes (" + heard + ")");
+                require(wheelListener(null) == null, "nor the rest of the wheel's turn");
+                require(!rightClick(x, y), "nor is the page asked for its menu");
+            });
+            settled(LIST);
+            onMain(() -> require(heard.size() == 3 && heard.get(2) == MotionEvent.ACTION_HOVER_EXIT,
+                    "the hover ends with the page (" + heard + ")"));
+        } finally {
+            onMain(() -> {
+                mouse(MotionEvent.ACTION_HOVER_EXIT, x, y);
+                box.setOnGenericMotionListener(null);
+                box.setOnHoverListener(null);
+                batch(EVENTS, DETAIL, 0, 0, 0, 0);
+            });
+        }
+        sent();
+    }
+
+    /** A screen reader's press on the page below lands the user's pop first, as a touch does. */
+    private void pressedBelowWhilePageGoes() throws Exception {
+        routes(LIST, DETAIL);
+        settled(DETAIL);
+        sent();
+        onMain(() -> {
+            stacks().add(host.stack);
+            batch(EVENTS, SOURCE_A, 1 << Native.PRESS, 0, 0, 0);
+        });
+        try {
+            onMain(() -> {
+                host.stack.pop();
+                require(host.views[SOURCE_A].performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null),
+                        "the view is pressed");
+                require(host.sent.equals(List.of(dismissed(DETAIL), "event " + SOURCE_A + " " + Native.PRESS)),
+                        "the app hears of the press after the pop (" + host.sent + ")");
+            });
+            settled(LIST);
+        } finally {
+            onMain(() -> {
+                stacks().remove(host.stack);
+                batch(EVENTS, SOURCE_A, 0, 0, 0, 0);
+            });
+        }
+        sent();
+    }
+
+    /**
+     * A page on its way out takes no keys either, whoever popped it: what has the focus in it loses it, and neither
+     * Tab nor the app gives it back. So it is for a screen reader, which no longer sees the page. On the stack again,
+     * the page takes both as before.
+     */
+    private void focusedWhilePageGoes(boolean byApp) throws Exception {
+        routes(LIST, DETAIL);
+        settled(DETAIL);
+        View box = host.views[DETAIL_BOX];
+        onMain(() -> batch(EVENTS, DETAIL_BOX, 1 << Native.PRESS, 0, 0, 0));
+        try {
+            onMain(() -> {
+                require(host.mounter.moveFocus(host.stack, null, true) && box.isFocused(), "Tab goes to the box");
+                require(box.isImportantForAccessibility() && box.performAccessibilityAction(
+                        AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS, null), "a screen reader goes to it");
+                if (byApp) setRoutes(LIST);
+                else host.stack.pop();
+                require(stackTransition().isRunning() && !box.isFocused(), "the box loses the focus as its page goes");
+                require(!host.mounter.moveFocus(host.stack, null, true) && !box.requestFocus(), "nothing gives it back");
+                require(!box.isAccessibilityFocused() && !box.isImportantForAccessibility(),
+                        "a screen reader's focus leaves it too, and does not see it");
+            });
+            settled(LIST);
+        } finally {
+            onMain(() -> batch(EVENTS, DETAIL_BOX, 0, 0, 0, 0));
+        }
+        sent();
+    }
+
+    /** Whether the list and the plain page listen to touches ({@code onTouchStart}; main thread). */
+    private void touchListeners(boolean listen) {
+        int high = listen ? 1 << (Native.TOUCH - 32) : 0;
+        batch(EVENTS, LIST, 0, high, 0, 0, EVENTS, DETAIL, 0, high, 0, 0);
+    }
+
+    /** A finger goes down at (x, y) of the surface, then the gesture is cancelled (main thread). */
+    private void touch(float x, float y) {
+        long now = SystemClock.uptimeMillis();
+        touch(now, MotionEvent.ACTION_DOWN, x, y);
+        touch(now, MotionEvent.ACTION_CANCEL, x, y);
+    }
+
+    /**
+     * The fingers of the gesture that began at {@code down} (uptime ms) are at these points of the surface, x and y of
+     * each (main thread).
+     */
+    private void touch(long down, int action, float... at) {
+        MotionEvent.PointerProperties[] fingers = new MotionEvent.PointerProperties[at.length / 2];
+        MotionEvent.PointerCoords[] points = new MotionEvent.PointerCoords[fingers.length];
+        for (int i = 0; i < fingers.length; i++) {
+            fingers[i] = new MotionEvent.PointerProperties();
+            fingers[i].id = i;
+            points[i] = new MotionEvent.PointerCoords();
+            points[i].x = at[2 * i];
+            points[i].y = at[2 * i + 1];
+        }
+        MotionEvent event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, fingers.length, fingers,
+                points, 0, 0, 1, 1, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
+        host.owner.dispatchTouchEvent(event);
+        event.recycle();
+    }
+
+    /** The mouse is at (x, y) of the surface, and its wheel turns if that is the {@code action} (main thread). */
+    private void mouse(int action, float x, float y) {
+        MotionEvent event = mouseEvent(action, x, y, 0);
+        host.owner.dispatchGenericMotionEvent(event);
+        event.recycle();
+    }
+
+    /** Whether a right click at (x, y) of the surface asks a view for its menu (main thread). */
+    private boolean rightClick(float x, float y) {
+        MotionEvent event = mouseEvent(MotionEvent.ACTION_DOWN, x, y, MotionEvent.BUTTON_SECONDARY);
+        boolean asks = host.mounter.contextClick(host.owner, event);
+        event.recycle();
+        return asks;
+    }
+
+    private static MotionEvent mouseEvent(int action, float x, float y, int buttons) {
+        MotionEvent.PointerProperties[] mouse = {new MotionEvent.PointerProperties()};
+        mouse[0].toolType = MotionEvent.TOOL_TYPE_MOUSE;
+        MotionEvent.PointerCoords[] at = {new MotionEvent.PointerCoords()};
+        at[0].x = x;
+        at[0].y = y;
+        if (action == MotionEvent.ACTION_SCROLL) at[0].setAxisValue(MotionEvent.AXIS_VSCROLL, -1);
+        long now = SystemClock.uptimeMillis();
+        return MotionEvent.obtain(now, now, action, 1, mouse, at, 0, buttons, 1, 1, 0, 0, InputDevice.SOURCE_MOUSE, 0);
+    }
+
+    /** The view that heard the wheel's turn last and hears the rest of it; from now on {@code next}. */
+    private View wheelListener(View next) {
+        try {
+            java.lang.reflect.Field field = Mounter.class.getDeclaredField("wheelListener");
+            field.setAccessible(true);
+            View last = (View) field.get(host.mounter);
+            field.set(host.mounter, next);
+            return last;
+        } catch (ReflectiveOperationException error) {
+            throw new AssertionError(error);
+        }
+    }
+
+    /** Touch exploration on or off for this run: views take a screen reader's focus only while it is on. */
+    private void explore(boolean on) throws Exception {
+        UiAutomation automation = getUiAutomation();
+        AccessibilityServiceInfo info = automation.getServiceInfo();
+        int flag = AccessibilityServiceInfo.FLAG_REQUEST_TOUCH_EXPLORATION_MODE;
+        info.flags = on ? info.flags | flag : info.flags & ~flag;
+        automation.setServiceInfo(info);
+        AccessibilityManager accessibility = getTargetContext().getSystemService(AccessibilityManager.class);
+        await(() -> accessibility.isTouchExplorationEnabled() == on);
     }
 
     /**
      * A second pop while the heroes of the first fly ends that flight first: its page hears the signal and its
-     * dismissal then, once, before the second page's. The first pop lands at once, its page gone, so one animator
-     * moves the pages (before, the first went on alongside the second, both moving the page between them, and
-     * settled the stack under it as it ended).
+     * dismissal then, once, and the second page its own once it has slid off. The first pop lands at once, its page
+     * gone, so one animator moves the pages (before, the first went on alongside the second, both moving the page
+     * between them, and settled the stack under it as it ended).
      */
     private void twoPopsInARow() throws Exception {
         routes(DETAIL, LIST, PAGE);
@@ -952,10 +1342,8 @@ public final class HeroFlightRegression extends Instrumentation {
             require(!first[0].isRunning(), "the first pop ends as the second starts");
             require(host.stack.indexOfChild(host.screens[PAGE]) < 0, "the first page is gone at once");
             require(stackTransition() != null && stackTransition().isRunning(), "the second pop runs");
-            require(host.sent.equals(List.of(returned(PAGE), dismissed(PAGE), dismissed(LIST))),
-                    "the first flight ends, then the second page goes (" + host.sent + ")");
-            host.sent.clear();
         });
+        returnedThenDismissed(PAGE);
         settled(DETAIL);
         await(() -> host.stack.getChildCount() == 1);
         onMain(() -> {
@@ -963,7 +1351,7 @@ public final class HeroFlightRegression extends Instrumentation {
                 require(host.views[id].getTransitionAlpha() == 1, "view " + id + " shows again");
             }
         });
-        nothingSent("the end of two pops");
+        dismissedOnly(LIST);
     }
 
     /**
@@ -1076,7 +1464,7 @@ public final class HeroFlightRegression extends Instrumentation {
             require(host.stack.indexOfChild(page) < 0, "the page is gone");
         });
         if (way == BY_BUTTON || way == BY_GESTURE) returnedThenDismissed(PAGE);
-        else if (way == BY_APP_BACK) require(sent().equals(List.of(dismissed(DETAIL))), "the page is dismissed");
+        else if (way == BY_APP_BACK) dismissedOnly(DETAIL);
         else nothingSent("the app's own pop");
     }
 
@@ -1498,6 +1886,61 @@ public final class HeroFlightRegression extends Instrumentation {
     }
 
     /**
+     * The app's own pop as the core sends it: one batch takes the page out of the stack, then deletes what is in it
+     * and the page (`flatten.rs`). The page slides off with its content and its header's item as they were; they go
+     * once it has, and the app hears the transition end, though the page's node is gone by then. Before, they went
+     * with the batch, and the page with them.
+     */
+    private void takenOutAndDeletedAtOnce() throws Exception {
+        routes(LIST);
+        settled(LIST);
+        StackBox.ScreenBox page = host.screens[DETAIL];
+        View box = host.views[DETAIL_BOX];
+        Placed at = new Placed(box);
+        View[] item = {null};
+        onMain(() -> {
+            stacks().add(host.stack);
+            batch(CREATE, HEADER_ITEM, 8, INSERT, DETAIL, HEADER_ITEM, -1, INSERT, STACK, DETAIL, -1);
+            item[0] = host.mounter.views.get(HEADER_ITEM);
+            header(page, HEADER_ITEM, 56);
+            require(item[0].getParent() == page.toolbar, "the toolbar holds the item");
+        });
+        try {
+            settled(DETAIL);
+            sent();
+            onMain(() -> {
+                batch(REMOVE, DETAIL, DELETE, DETAIL_BOX, DELETE, HEADER_ITEM, DELETE, DETAIL);
+                require(stackTransition() != null && stackTransition().isRunning(), "the page slides off");
+                require(host.stack.indexOfChild(page) >= 0, "the page stays in the stack meanwhile");
+                require(box.getParent() == at.parent && box.isAttachedToWindow(), "what is in it stays");
+                require(item[0].getParent() == page.toolbar, "its header's item stays");
+                require(host.ended.isEmpty(), "its transition has not ended (" + host.ended + ")");
+            });
+            settled(LIST);
+            onMain(() -> {
+                require(host.stack.indexOfChild(page) < 0, "the page is gone once it slid off");
+                require(box.getParent() == null && item[0].getParent() == null, "what was in it is taken down then");
+                require(host.ended.equals(List.of(DETAIL)), "the app hears the end, once (" + host.ended + ")");
+                require(!host.stack.keepsAny(), "the stack keeps no page");
+            });
+        } finally {
+            onMain(() -> {
+                stacks().remove(host.stack);
+                header(page, -1, 0);
+                host.mounter.views.put(DETAIL, page);
+                at.restore(host, DETAIL_BOX);
+            });
+        }
+        nothingSent("the app's own pop");
+    }
+
+    /** Gives {@code page} a header {@code height} high with one trailing item, or none (main thread). */
+    private void header(StackBox.ScreenBox page, int item, float height) {
+        page.configure(host.mounter, null, true, false, false, 0, 0, 0, true, true, false, 0, -1, item, -1, height,
+                false, false, true, null);
+    }
+
+    /**
      * The app takes the dragged page out and deletes a view in it, then goes back itself ({@code Command::Back})
      * with a pop that runs no animation: the dragged page leaves at once and the view with it (before, the view
      * waited for another change of a stack, its page gone).
@@ -1624,6 +2067,23 @@ public final class HeroFlightRegression extends Instrumentation {
                 at.restore(host, HERO_A);
             });
         }
+    }
+
+    /**
+     * Another app replaces this one while a page the user popped goes on: nothing tells the new app of its end, as a
+     * view of that one may have the page's id.
+     */
+    private void replacedWhilePageGoes() throws Exception {
+        routes(LIST, DETAIL);
+        settled(DETAIL);
+        sent();
+        onMain(() -> {
+            host.stack.pop();
+            host.mounter.forgetViews();
+        });
+        settled(LIST);
+        onMain(() -> require(host.ended.isEmpty(), "the new app hears of no transition (" + host.ended + ")"));
+        nothingSent("a page of the app before");
     }
 
     /**
@@ -2887,11 +3347,7 @@ public final class HeroFlightRegression extends Instrumentation {
             onMain(() -> {
                 setRoutes(LIST);
                 require(host.stack.indexOfChild(host.screens[PAGE]) >= 0, "the page the app took out still shows");
-                // `DELETE` of the component, then `INSERT` of a page into the stack (`encode.rs`).
-                java.nio.ByteBuffer words = java.nio.ByteBuffer.allocate(24).order(java.nio.ByteOrder.LITTLE_ENDIAN);
-                words.putInt(3).putInt(DROPPED);
-                words.putInt(1).putInt(STACK).putInt(DETAIL).putInt(-1);
-                host.mounter.apply(words.array(), new Object[0], 0);
+                batch(DELETE, DROPPED, INSERT, STACK, DETAIL, -1);
                 require(host.stack.indexOfChild(host.screens[PAGE]) < 0, "the dragged page leaves with the push");
                 require(box[0].getParent() == null, "the deleted component goes with it");
                 require(destroyed[0] == 1, "the component is told once (" + destroyed[0] + ")");
@@ -3151,6 +3607,7 @@ public final class HeroFlightRegression extends Instrumentation {
         onMain(() -> {
             out.addAll(host.sent);
             host.sent.clear();
+            host.ended.clear();
         });
         return out;
     }
@@ -3165,6 +3622,12 @@ public final class HeroFlightRegression extends Instrumentation {
         List<String> sent = sent();
         require(sent.equals(List.of(returned(page), dismissed(page))),
                 "the signal, then the dismissal, once each (" + sent + ")");
+    }
+
+    /** The core heard that the page was dismissed, once, and no signal. */
+    private void dismissedOnly(int page) {
+        List<String> sent = sent();
+        require(sent.equals(List.of(dismissed(page))), "the dismissal alone, once (" + sent + ")");
     }
 
     private static String returned(int page) {
@@ -3197,11 +3660,20 @@ public final class HeroFlightRegression extends Instrumentation {
      * components deleted in a page that still shows leaving.
      */
     private void deleteBatch(int... ids) {
-        java.nio.ByteBuffer words = java.nio.ByteBuffer.allocate(8 * ids.length)
+        int[] words = new int[2 * ids.length];
+        for (int i = 0; i < ids.length; i++) {
+            words[2 * i] = DELETE;
+            words[2 * i + 1] = ids[i];
+        }
+        batch(words);
+    }
+
+    /** Applies operations, each followed by what it takes, in one mount batch (main thread). */
+    private void batch(int... words) {
+        java.nio.ByteBuffer bytes = java.nio.ByteBuffer.allocate(4 * words.length)
                 .order(java.nio.ByteOrder.LITTLE_ENDIAN);
-        // `DELETE` (`encode.rs`).
-        for (int id : ids) words.putInt(3).putInt(id);
-        host.mounter.apply(words.array(), new Object[0], 0);
+        for (int word : words) bytes.putInt(word);
+        host.mounter.apply(bytes.array(), new Object[0], 0);
     }
 
     /** Waits for the next frame: what the main thread does then is in another frame than before. */
@@ -3366,8 +3838,10 @@ public final class HeroFlightRegression extends Instrumentation {
         ScrollBox scroll;
         final StackBox.ScreenBox[] screens = new StackBox.ScreenBox[DETAIL + 1];
         final View[] views = new View[INNER_HERO + 1];
-        /** What the mounter sent the engine: hero signals and dismissals ({@link Mounter#sends}). */
+        /** What the mounter sent the engine: hero signals, dismissals, presses and touches ({@link Mounter#sends}). */
         final List<String> sent = new ArrayList<>();
+        /** The pages whose transition it told the engine ended: they listen, or the app deleted them meanwhile. */
+        final List<Integer> ended = new ArrayList<>();
         /** Whether the last press the view went back with was handled, or null. */
         Boolean pressed;
 
@@ -3384,26 +3858,26 @@ public final class HeroFlightRegression extends Instrumentation {
             mounter = owner.mounter();
             mounter.sends = what -> {
                 String[] parts = what.split(" ");
-                if (parts[0].equals("heroesReturned")) {
+                if (!parts[0].equals("event")) {
                     sent.add(what);
                     return;
                 }
                 int id = Integer.parseInt(parts[1]), kind = Integer.parseInt(parts[2]);
+                if (kind == Native.TRANSITION_END) ended.add(id);
                 // A video's load, error and end: what it tells the app on its own time.
-                if (kind == Native.DISMISS || (id == VIDEO
+                if (kind == Native.DISMISS || kind == Native.PRESS || (id == VIDEO
                         && (kind == Native.LOAD || kind == Native.ERROR || kind == Native.END))) {
                     sent.add(what);
                 }
             };
-            FrameLayout root = new FrameLayout(this);
             stack = new StackBox(this, mounter, STACK);
             mounter.views.put(STACK, stack);
-            root.addView(stack, new FrameLayout.LayoutParams(-1, -1));
+            owner.addView(stack, new FrameLayout.LayoutParams(-1, -1));
             for (int id = LIST; id <= DETAIL; id++) {
                 screens[id] = new StackBox.ScreenBox(this, mounter, id);
                 mounter.views.put(id, screens[id]);
             }
-            setContentView(root);
+            setContentView(owner);
         }
 
         /** Lays the pages out at the stack's size, as the core would, and links the heroes to their sources. */

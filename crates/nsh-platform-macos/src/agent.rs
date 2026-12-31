@@ -1047,8 +1047,8 @@ mod tests {
     fn hidden_leaf_layers_report_no_host_rect() {
         use nsh_core::{MountItem, ViewKind, ViewStyle};
         use nsh_engine::Environment;
-        // SAFETY: detached hierarchy with no windows or event monitors, on this thread.
-        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let _appkit = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
         let surface = crate::surface::Surface::detached_for_tests(mtm, Environment::default());
         let apply = |items: &[MountItem]| {
             let mut mounter = surface.mounter.borrow_mut();

@@ -2376,7 +2376,6 @@ mod tests {
     use std::{
         cell::Cell,
         rc::Rc,
-        sync::{Mutex, MutexGuard},
         time::{Duration, Instant},
     };
 
@@ -2387,25 +2386,14 @@ mod tests {
         geometry::Points,
     };
     use nsh_engine::{Environment, perf::PerfMonitor};
-    use objc2::MainThreadMarker;
 
     use super::{
         NodeId, NshView, Surface, frame_rate_range, keeper_runs_frame, keeper_wait, vsync_at,
     };
-
-    /// Detached AppKit views share class/object state across unit tests.
-    fn detached_views_lock() -> MutexGuard<'static, ()> {
-        static DETACHED_VIEWS: Mutex<()> = Mutex::new(());
-        DETACHED_VIEWS
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
+    use crate::test_appkit::lock as detached_views_lock;
 
     fn detached_surface() -> Rc<Surface> {
-        // SAFETY: the marker is used only for a detached hierarchy: the test
-        // opens no window, starts no application or event monitor, and keeps
-        // every view on this thread.
-        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let mtm = crate::test_appkit::marker();
         Surface::detached_for_tests(mtm, Environment::default())
     }
 

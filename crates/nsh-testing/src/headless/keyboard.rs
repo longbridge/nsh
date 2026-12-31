@@ -878,17 +878,14 @@ impl Headless {
             ) else {
                 continue;
             };
-            // Between the content insets, where bars may float; the browser
-            // host keeps no room for them.
-            let inset = match self.environment.os {
-                Os::Web => Default::default(),
-                _ => scroll.behavior.content_inset,
-            };
-            let (start, len, dim, offset) = if scroll.horizontal {
+            // Between the content insets, where bars may float.
+            let inset = self.screen.scroll_room(view);
+            let (start, len, clear, whole, offset) = if scroll.horizontal {
                 (
                     target.origin.x - viewport.origin.x - inset.left,
                     target.size.width,
                     viewport.size.width - inset.left - inset.right,
+                    viewport.size.width,
                     scroll.x,
                 )
             } else {
@@ -896,10 +893,11 @@ impl Headless {
                     target.origin.y - viewport.origin.y - inset.top,
                     target.size.height,
                     viewport.size.height - inset.top - inset.bottom,
+                    viewport.size.height,
                     scroll.y,
                 )
             };
-            let delta = nsh_core::scroll::reveal_focus_delta(start, start + len, dim);
+            let delta = focus_delta(start, start + len, clear, whole);
             let (first, last) = self.screen.scroll_range(view);
             let to = (offset + delta).clamp(first, last);
             if (to - offset).abs() >= Points(0.5) {
@@ -1196,6 +1194,25 @@ impl Headless {
     }
 }
 
+/// How far a scroll view moves along its axis for the focused span
+/// `[start, end)`, counted from the content inset before it: `clear` is what
+/// the insets leave of the `viewport`. The rule is that of
+/// `nsh_core::scroll::reveal`, which moves the desktops' views.
+fn focus_delta(start: Points, end: Points, clear: Points, viewport: Points) -> Points {
+    use nsh_core::scroll::{reveal_delta, reveal_focus_delta};
+    const ROUNDING: Points = Points(0.5);
+    let len = end - start;
+    if clear <= Points(0.0) || len <= clear + ROUNDING || len > viewport + ROUNDING {
+        reveal_focus_delta(start, end, clear)
+    } else if start < Points(0.0) {
+        // From the other end; only inwards, as a move back for the margin
+        // would hide some of it.
+        Points(0.0) - reveal_delta(clear - end, clear - start, clear).max(Points(0.0))
+    } else {
+        reveal_delta(start, end, clear).max(Points(0.0))
+    }
+}
+
 /// The key event of `stroke`, as a simulated platform reports it on a
 /// focused view. The logical key is what the stroke types with Shift
 /// applied and the DOM's name for the named keys.
@@ -1314,6 +1331,7 @@ fn with_role_shortcuts(items: Vec<MenuItem>, mac: bool) -> Vec<MenuItem> {
                 items,
                 icon,
                 symbol,
+                subtitle,
                 inline,
             } => MenuItem::Submenu {
                 label,
@@ -1321,6 +1339,7 @@ fn with_role_shortcuts(items: Vec<MenuItem>, mac: bool) -> Vec<MenuItem> {
                 items: with_role_shortcuts(items, mac),
                 icon,
                 symbol,
+                subtitle,
                 inline,
             },
             other => other,

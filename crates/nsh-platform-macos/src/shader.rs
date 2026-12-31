@@ -3176,10 +3176,7 @@ mod tests {
     /// A detached surface, and a view of it among the pictured views whose
     /// shader holds a children and a backdrop canvas.
     fn pictured_view() -> (Rc<Surface>, NshView) {
-        // SAFETY: the marker is used only for a detached hierarchy: the test
-        // opens no window, starts no application or event monitor, and keeps
-        // every view on this thread.
-        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let mtm = crate::test_appkit::marker();
         let surface = Surface::detached_for_tests(mtm, nsh_engine::Environment::default());
         let view = NshView::new(mtm, 10, nsh_core::ViewKind::View);
         let mut shader = Box::new(ShaderState::new(Rc::downgrade(&surface)));
@@ -3199,6 +3196,7 @@ mod tests {
 
     #[test]
     fn a_screen_effect_off_screen_keeps_its_picture_due_and_takes_no_frames() {
+        let _appkit = crate::test_appkit::lock();
         let (surface, view) = pictured_view();
         let renderer = Renderer::new(PixelFormat::Rgba);
         if renderer.is_none() {
@@ -3235,6 +3233,7 @@ mod tests {
 
     #[test]
     fn trim_drops_the_pictured_views_canvases() {
+        let _appkit = crate::test_appkit::lock();
         let (surface, view) = pictured_view();
         trim(&surface.shaders);
         assert_eq!(canvases(&view), (false, false));
@@ -3249,6 +3248,7 @@ mod tests {
 
     #[test]
     fn trim_skips_a_view_whose_state_is_borrowed() {
+        let _appkit = crate::test_appkit::lock();
         let (surface, view) = pictured_view();
         {
             let _state = view.state();
@@ -3261,6 +3261,7 @@ mod tests {
 
     #[test]
     fn a_view_leaving_the_pictured_views_drops_its_canvases() {
+        let _appkit = crate::test_appkit::lock();
         let (surface, view) = pictured_view();
         // Its shader removed: no more pictures, and out of `trim`'s reach.
         set(&surface, &view, None);

@@ -564,6 +564,8 @@ impl MediaFiles {
     /// platform allows): the caller opens the path itself.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn open(&self, path: &Path) -> Option<std::io::Result<std::fs::File>> {
+        use crate::runtime::fs::confined;
+
         if self.declared.is_empty() {
             return None;
         }
@@ -593,9 +595,9 @@ impl MediaFiles {
             return Some(Err(refused()));
         };
         Some((|| {
-            let dir = crate::runtime::fs::confined::open_root(canonical)?;
-            let file = crate::runtime::fs::confined::open_file(&dir, &relative, false)?;
-            Ok(file.into_std())
+            let dir = confined::open_root(canonical)?;
+            let (dir, relative) = confined::enter(dir, relative);
+            Ok(confined::open_file(&dir, &relative, false)?.into_std())
         })())
     }
 
@@ -2924,6 +2926,25 @@ impl Access {
             ));
         }
         Ok(())
+    }
+
+    /// Leaves out of `attributes` what the implicit first window and NSH's own
+    /// windows, which open without a `windows` grant, may not have, and
+    /// returns their names, for a warning. They keep the levels a main window
+    /// always had, unless a `windows` grant of the app or its host lists
+    /// others; what is never granted by default (the `screenSaver` level,
+    /// click-through) needs its grant as in any window.
+    pub(crate) fn deny_exempt_window_attributes(
+        &self,
+        attributes: &mut crate::desktop::WindowAttributes,
+    ) -> Vec<&'static str> {
+        let level = attributes.level.take_if(|level| {
+            *level != crate::desktop::WindowLevel::ScreenSaver
+                && self.each(|c| c.windows.as_ref().is_none_or(|w| w.allows_level(*level)))
+        });
+        let denied = self.deny_window_attributes(attributes);
+        attributes.level = attributes.level.or(level);
+        denied
     }
 
     /// Leaves out of `attributes` what the app's capabilities do not grant

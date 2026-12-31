@@ -734,6 +734,17 @@ pub extern "C" fn nsh_feature_media_session() {
     });
 }
 
+/// Links the action keymap (`keymap.load`, `keymap.onAction`,
+/// `keymap.keystrokesFor` and `keymap.bind` to an action) with its default
+/// tables. Kept in the main module when the entry uses one of the first
+/// three, or imports `keymap` in an app where any chunk does; in a side
+/// module when only lazy chunks import it; omitted when nothing uses actions.
+#[cfg(feature = "browser-core")]
+#[unsafe(no_mangle)]
+pub extern "C" fn nsh_feature_keymap() {
+    browser::keymap::link_actions();
+}
+
 /// The gated `MediaSession` registry when [`nsh_feature_media_session`] has run.
 #[cfg(feature = "browser-core")]
 pub(crate) fn media_session_registry() -> Option<Registry> {
@@ -1593,11 +1604,12 @@ pub extern "C" fn nsh_test_start() {
 /// Answers a test step (JSON `nsh_dev::protocol::TestStep`, `len` bytes at
 /// `ptr`) from the app's model: the answer's length in bytes, its JSON at
 /// [`nsh_test_answer_ptr`]: `{"done": value}`, `{"failed": message}`, or
-/// `{"page": true}` when the page's views answer it (where a view is, the
-/// viewport, an input's text, a dialog's buttons). A clock step runs the
-/// engine first (a wait's, on a manual clock), so the page calls this
-/// under its guard against re-entering the engine (`call` in `nsh.js`):
-/// the batch it applies asks the engine for more (a screen's size, a focus).
+/// `{"page": true}` when the page's views answer it (where a view is, how
+/// far a scroll view can still scroll, the viewport, an input's text, a
+/// dialog's buttons). A clock step runs the engine first (a wait's, on a
+/// manual clock), so the page calls this under its guard against re-entering
+/// the engine (`call` in `nsh.js`): the batch it applies asks the engine for
+/// more (a screen's size, a focus).
 ///
 /// # Safety
 ///
