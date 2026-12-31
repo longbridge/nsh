@@ -1893,8 +1893,8 @@ pub(crate) fn simulate(surface: &Rc<Surface>, action: Simulated) {
             }
         }
         Simulated::ButtonUp(x, y, button) => {
-            release_buttons(surface);
             mouse_up(surface, x, y, held, button);
+            release_buttons(surface);
             match button {
                 MouseButton::Left => {
                     up(surface, Key::Mouse, x, y, time, false);
