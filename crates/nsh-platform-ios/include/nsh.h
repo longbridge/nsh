@@ -193,6 +193,10 @@ UIStatusBarStyle nsh_status_bar_style(void);
 bool nsh_status_bar_hidden(void);
 UIStatusBarAnimation nsh_status_bar_animation(void);
 
+/// Whether a running app hid the system's bars, for a host view controller's
+/// `prefersHomeIndicatorAutoHidden`.
+bool nsh_home_indicator_auto_hidden(void);
+
 /// Internal: the bridge behind `NshAppView.supportedInterfaceOrientations`
 /// (`NativeShell.swift`), which host apps use; 0 when no page asks.
 UIInterfaceOrientationMask nsh_supported_orientations(void);

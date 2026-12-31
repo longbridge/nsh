@@ -2007,3 +2007,414 @@ fn a_value_at_the_end_of_the_dates_shows() {
         }
     }
 }
+
+/// A day's number, today's in brackets (`[28]`): a mark that makes one
+/// column's content wider than the others'.
+pub(crate) fn marked(e: &CalendarEntry) -> String {
+    match (e.kind, e.today) {
+        (CalendarItemKind::Day, true) => format!("[{}]", e.value),
+        (CalendarItemKind::Month, _) => MONTH_NAMES[e.value as usize - 1].to_owned(),
+        _ => e.value.to_string(),
+    }
+}
+
+/// The months' names in the month view: as wide as their letters.
+const MONTH_NAMES: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+
+/// The text views in the view `id` (it among them), as layout placed them.
+fn texts_in(nodes: &[nsh_testing::LayoutNode], id: NodeId) -> Vec<Bounds<Points>> {
+    let parents: HashMap<NodeId, NodeId> = nodes.iter().map(|n| (n.id, n.parent)).collect();
+    let within = |mut at: NodeId| loop {
+        if at == id {
+            return true;
+        }
+        match parents.get(&at) {
+            Some(parent) if *parent != at => at = *parent,
+            _ => return false,
+        }
+    };
+    nodes
+        .iter()
+        .filter(|n| n.text.is_some() && within(n.id))
+        .map(|n| n.bounds)
+        .collect()
+}
+
+/// Asserts that the items `items` name (a selector of each, and its
+/// column) are in columns of one width, each item in its column in every
+/// row, every text on one line, and the items inside `background`.
+pub(crate) fn assert_columns_fit(
+    screen: &nsh_testing::Screen,
+    items: &[(String, usize)],
+    background: Bounds<Points>,
+) {
+    let nodes = screen.layout_nodes();
+    let by_id: HashMap<NodeId, &nsh_testing::LayoutNode> =
+        nodes.iter().map(|n| (n.id, n)).collect();
+    let mut columns: HashMap<usize, (f32, f32)> = HashMap::new();
+    let mut line = None::<f32>;
+    for (label, column) in items {
+        let id = screen.press_target(label).unwrap().expect(label);
+        let item = by_id[&id].bounds;
+        let (x, width) = *columns
+            .entry(*column)
+            .or_insert((item.origin.x.0, item.size.width.0));
+        assert!(
+            (item.origin.x.0 - x).abs() < 0.5 && (item.size.width.0 - width).abs() < 0.5,
+            "{label} at {item:?} is in its column, {width} wide at {x}"
+        );
+        for text in texts_in(&nodes, id) {
+            // Frames are rounded to whole points: a second line would add
+            // a whole line's height.
+            let height = *line.get_or_insert(text.size.height.0);
+            assert!(
+                (text.size.height.0 - height).abs() <= 1.0,
+                "{label}'s text {text:?} is one line {height} high"
+            );
+        }
+        let (right, bottom) = (
+            item.origin.x + item.size.width,
+            item.origin.y + item.size.height,
+        );
+        assert!(
+            item.origin.x >= background.origin.x
+                && right <= background.origin.x + background.size.width + px(0.5)
+                && bottom <= background.origin.y + background.size.height + px(0.5),
+            "{label} at {item:?} is inside the background {background:?}"
+        );
+    }
+    let widths: Vec<f32> = columns.values().map(|(_, w)| *w).collect();
+    let widest = widths.iter().copied().fold(0.0, f32::max);
+    assert!(
+        widths.iter().all(|w| (widest - w).abs() < 0.5),
+        "the columns are as wide as each other: {columns:?}"
+    );
+}
+
+/// The days of `month` (their selectors), weeks from Sunday, with their
+/// columns.
+pub(crate) fn days_of(month: NaiveDate) -> Vec<(String, usize)> {
+    month
+        .iter_days()
+        .take_while(|day| day.month() == month.month())
+        .map(|day| {
+            (
+                format!("label:{day}"),
+                day.weekday().num_days_from_sunday() as usize,
+            )
+        })
+        .collect()
+}
+
+/// A calendar that takes its content's width, on a background, with
+/// today (2026-10-28) marked wider than the other days.
+#[component]
+fn Fitted() -> impl IntoElement {
+    view().items_start().child(
+        view().test_id("background").child(
+            calendar()
+                .default_value(Date::Single(Some(d(2026, 10, 9))))
+                .render_item(|e: &CalendarEntry| text(marked(e))),
+        ),
+    )
+}
+
+#[test]
+fn a_calendar_that_fits_its_content_gives_every_column_the_widest_days_width() {
+    let mut app = launch(nsh_testing::windowed_root::<Fitted>());
+    app.wait_for("text:[28]").unwrap();
+    let background = |app: &App| {
+        app.screen()
+            .layout("id:background")
+            .unwrap()
+            .unwrap()
+            .bounds
+    };
+    // Today's column is as wide as `[28]`, and so is every other: the
+    // columns line up and no day breaks onto a second line out of the
+    // background.
+    assert_columns_fit(app.screen(), &days_of(d(2026, 10, 1)), background(&app));
+    // So are the months of the month view, as wide as `September`.
+    app.press("label:10").unwrap();
+    app.wait_for("text:September").unwrap();
+    let months: Vec<_> = (0..12)
+        .map(|m| (format!("text:{}", MONTH_NAMES[m]), m % 3))
+        .collect();
+    assert_columns_fit(app.screen(), &months, background(&app));
+    // In a right-to-left layout the weeks run from the right, in the same
+    // columns.
+    let mut app = launch_in(nsh_testing::windowed_root::<Fitted>(), true);
+    app.wait_for("text:[28]").unwrap();
+    assert_columns_fit(app.screen(), &days_of(d(2026, 10, 1)), background(&app));
+    let x = |app: &App, date: &str| {
+        app.screen()
+            .layout(&format!("label:{date}"))
+            .unwrap()
+            .unwrap()
+            .bounds
+            .origin
+            .x
+    };
+    assert!(
+        x(&app, "2026-10-04") > x(&app, "2026-10-10"),
+        "Sunday is on the right"
+    );
+}
+
+/// A calendar 350 wide whose items say they are 20 wide.
+#[component]
+fn Spanned() -> impl IntoElement {
+    view().items_start().child(
+        calendar()
+            .default_value(Date::Single(Some(d(2026, 10, 9))))
+            .item_style(|s| s.w(px(20.0)))
+            .w(px(350.0)),
+    )
+}
+
+#[test]
+fn a_calendar_given_a_width_shares_it_whatever_width_its_items_have() {
+    let mut app = launch(nsh_testing::windowed_root::<Spanned>());
+    app.wait_for("label:2026-10-28").unwrap();
+    // Each day is a seventh of the width, not the 20 its style says.
+    for day in ["2026-10-04", "2026-10-28", "2026-10-31"] {
+        let width = app
+            .screen()
+            .layout(&format!("label:{day}"))
+            .unwrap()
+            .unwrap()
+            .bounds
+            .size
+            .width;
+        assert!((width.0 - 50.0).abs() < 0.5, "{day} is {width:?} wide");
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Props)]
+struct PartedProps {
+    row: Option<String>,
+    body: Option<String>,
+    item: Option<String>,
+    month: Option<String>,
+    months: u32,
+    /// The calendar's width, else its content's.
+    width: Option<f32>,
+    /// The width of the box around the calendar, which does not stretch
+    /// it, else the screen's.
+    space: Option<f32>,
+    /// The value, `YYYY-MM-DD` (default 2026-10-09).
+    value: Option<String>,
+    /// Today drawn wider than the other days (`[28]`).
+    mark: bool,
+}
+
+/// A calendar whose parts take the app's classes.
+#[component]
+fn Parted(props: PartedProps) -> impl IntoElement {
+    let value = props
+        .value
+        .as_deref()
+        .map_or(d(2026, 10, 9), |v| v.parse().unwrap());
+    let mut el = calendar()
+        .default_value(Date::Single(Some(value)))
+        .number_of_months(props.months);
+    if props.mark {
+        el = el.render_item(|e: &CalendarEntry| text(marked(e)));
+    }
+    if let Some(c) = props.row {
+        el = el.row_class(SharedString::from(c));
+    }
+    if let Some(c) = props.body {
+        el = el.body_class(SharedString::from(c));
+    }
+    if let Some(c) = props.item {
+        el = el.item_class(SharedString::from(c));
+    }
+    if let Some(c) = props.month {
+        el = el.month_class(SharedString::from(c));
+    }
+    if let Some(w) = props.width {
+        el = el.w(px(w));
+    }
+    let mut around = view().items_start();
+    if let Some(w) = props.space {
+        around = around.w(px(w));
+    }
+    around.child(el)
+}
+
+/// Where the days `days` are, `x y w h` each (`-` for one not on screen).
+fn frames_of(props: PartedProps, days: &[&str]) -> String {
+    let app = launch(nsh_testing::windowed_root_with::<Parted>(move || {
+        props.clone()
+    }));
+    days.iter()
+        .map(
+            |day| match app.screen().layout(&format!("label:{day}")).unwrap() {
+                Some(l) => {
+                    let b = l.bounds;
+                    format!(
+                        "{} {} {} {}",
+                        b.origin.x.0, b.origin.y.0, b.size.width.0, b.size.height.0
+                    )
+                }
+                None => "-".to_owned(),
+            },
+        )
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The app's classes that take over the rows' layout (`flex` on a row or
+/// the body, `flex-none` on an item or a month, a width of the items' own,
+/// gaps) lay the parts out as `main` does, in a calendar 350 wide and in
+/// one that takes its content's width.
+#[test]
+fn the_apps_classes_lay_the_parts_out_as_before() {
+    let base = PartedProps {
+        row: None,
+        body: None,
+        item: None,
+        month: None,
+        months: 1,
+        width: None,
+        space: None,
+        value: None,
+        mark: false,
+    };
+    let days = ["2026-10-01", "2026-10-07", "2026-10-31"];
+    let two = ["2026-10-01", "2026-10-31", "2026-11-01", "2026-11-30"];
+    let class = |s: &str| Some(s.to_owned());
+    #[rustfmt::skip]
+    let cases: Vec<(PartedProps, &[&str], [&str; 2])> = vec![
+        (PartedProps { row: class("flex w-full mt-2"), ..base.clone() }, &days,
+            ["64 50 16 16, 48 74 16 17, 96 149 16 17", "200 50 50 16, 150 74 50 17, 300 149 50 17"]),
+        (PartedProps { row: class("flex-row justify-between"), ..base.clone() }, &days,
+            ["64 34 16 16, 48 50 16 17, 96 101 16 17", "200 34 50 16, 150 50 50 17, 300 101 50 17"]),
+        (PartedProps { row: class("gap-1"), ..base.clone() }, &days,
+            ["80 34 16 16, 60 50 16 17, 120 101 16 17", "202 34 47 16, 152 50 46 17, 303 101 47 17"]),
+        (PartedProps { body: class("gap-4"), months: 2, ..base.clone() }, &two,
+            ["64 34 16 16, 96 101 16 17, 128 34 16 16, 144 101 16 17", "95 34 24 16, 143 101 24 17, 183 34 24 16, 207 101 24 17"]),
+        (PartedProps { body: class("flex"), months: 2, ..base.clone() }, &two,
+            ["64 34 16 16, 96 101 16 17, 112 34 16 16, 128 101 16 17", "100 34 25 16, 150 101 25 17, 175 34 25 16, 200 101 25 17"]),
+        (PartedProps { item: class("w-8 flex-none"), ..base.clone() }, &days,
+            ["128 34 32 16, 96 50 32 17, 192 101 32 17", "128 34 32 16, 96 50 32 17, 192 101 32 17"]),
+        (PartedProps { item: class("w-8"), ..base.clone() }, &days,
+            ["128 34 32 16, 96 50 32 17, 192 101 32 17", "200 34 50 16, 150 50 50 17, 300 101 50 17"]),
+        (PartedProps { item: class("h-8 min-w-8"), ..base.clone() }, &days,
+            ["128 64 32 32, 96 96 32 32, 192 192 32 32", "200 64 50 32, 150 96 50 32, 300 192 50 32"]),
+        (PartedProps { month: class("flex-none"), months: 2, ..base.clone() }, &two,
+            ["64 34 16 16, 96 101 16 17, 112 34 16 16, 128 101 16 17", "64 34 16 16, 96 101 16 17, 112 34 16 16, 128 101 16 17"]),
+        (base.clone(), &days,
+            ["64 34 16 16, 48 50 16 17, 96 101 16 17", "200 34 50 16, 150 50 50 17, 300 101 50 17"]),
+    ];
+    let mut differ = Vec::new();
+    for (props, days, [fitted, wide]) in cases {
+        for (width, expected) in [(None, fitted), (Some(350.0), wide)] {
+            let p = PartedProps {
+                width,
+                ..props.clone()
+            };
+            let laid = frames_of(p.clone(), days);
+            if laid != expected {
+                differ.push(format!("{p:?}\n  laid out {laid}\n  before   {expected}"));
+            }
+        }
+    }
+    assert!(differ.is_empty(), "{}", differ.join("\n"));
+}
+
+/// In a room narrower than its content, a calendar shrinks as `main` laid
+/// it out: no further than its items' own widths and the months' padding
+/// let it, its columns sharing the room (and its days wrapping where the
+/// room is less than they need), whatever classes the app gives its parts.
+#[test]
+fn a_calendar_in_a_narrower_room_shrinks_as_before() {
+    let base = PartedProps {
+        row: None,
+        body: None,
+        item: None,
+        month: None,
+        months: 1,
+        width: None,
+        space: None,
+        value: None,
+        mark: false,
+    };
+    let days = ["2026-10-01", "2026-10-07", "2026-10-31"];
+    let two = [
+        "2026-10-01",
+        "2026-10-31",
+        "2026-11-01",
+        "2026-11-28",
+        "2026-11-30",
+    ];
+    let c = |s: &str| Some(s.to_owned());
+    // In rooms 100 and 220 wide.
+    #[rustfmt::skip]
+    let cases: Vec<(PartedProps, &[&str], [&str; 2])> = vec![
+        (PartedProps { row: c("flex w-full mt-2"), ..base.clone() }, &days,
+            ["57 50 14 33, 43 91 14 34, 86 216 14 34", "64 50 16 16, 48 74 16 17, 96 149 16 17"]),
+        (PartedProps { row: c("flex-row justify-between"), ..base.clone() }, &days,
+            ["57 34 14 33, 43 67 14 34, 86 168 14 34", "64 34 16 16, 48 50 16 17, 96 101 16 17"]),
+        (PartedProps { row: c("gap-1"), ..base.clone() }, &days,
+            ["59 34 11 33, 45 67 10 34, 89 168 11 34", "80 34 16 16, 60 50 16 17, 120 101 16 17"]),
+        (PartedProps { body: c("gap-4"), months: 2, ..base.clone() }, &two,
+            ["31 34 8 33, 46 168 8 34, 70 34 8 16, 116 118 8 33, 78 151 7 34", "58 34 15 33, 87 168 15 34, 118 34 15 16, 205 118 15 33, 133 151 14 34"]),
+        (PartedProps { body: c("flex"), months: 2, ..base.clone() }, &two,
+            ["35 34 9 33, 53 168 9 34, 62 34 9 16, 115 118 9 33, 71 151 9 34", "63 34 16 16, 94 101 16 17, 110 34 16 16, 204 84 16 17, 126 101 15 17"]),
+        (PartedProps { item: c("w-8 flex-none"), ..base.clone() }, &days,
+            ["128 34 32 16, 96 50 32 17, 192 101 32 17", "128 34 32 16, 96 50 32 17, 192 101 32 17"]),
+        (PartedProps { item: c("w-8"), ..base.clone() }, &days,
+            ["73 34 18 16, 55 50 18 17, 110 101 18 17", "126 34 31 16, 94 50 32 17, 189 101 31 17"]),
+        (PartedProps { item: c("h-8 min-w-8"), ..base.clone() }, &days,
+            ["128 64 32 32, 96 96 32 32, 192 192 32 32", "128 64 32 32, 96 96 32 32, 192 192 32 32"]),
+        (PartedProps { month: c("flex-none"), months: 2, ..base.clone() }, &two,
+            ["64 34 16 16, 96 101 16 17, 112 34 16 16, 208 84 16 17, 128 101 16 17", "64 34 16 16, 96 101 16 17, 112 34 16 16, 208 84 16 17, 128 101 16 17"]),
+        (PartedProps { ..base.clone() }, &days,
+            ["57 34 14 33, 43 67 14 34, 86 168 14 34", "64 34 16 16, 48 50 16 17, 96 101 16 17"]),
+    ];
+    #[rustfmt::skip]
+    let rooms: Vec<(PartedProps, &[&str], &str)> = vec![
+        (PartedProps { months: 2, item: c("w-8"), space: Some(390.0), ..base.clone() }, &two, "111 50 28 17, 167 118 28 16, 195 50 28 17, 362 101 28 17, 223 118 28 16"),
+        (PartedProps { months: 2, item: c("w-8"), month: c("p-3"), space: Some(390.0), ..base.clone() }, &two, "110 62 24 17, 159 130 24 16, 207 62 24 17, 354 113 24 17, 231 130 25 16"),
+        (PartedProps { item: c("w-10"), space: Some(240.0), ..base.clone() }, &days, "137 34 34 16, 103 50 34 17, 206 101 34 17"),
+        (PartedProps { months: 2, space: Some(160.0), ..base.clone() }, &two, "46 34 11 33, 69 168 11 34, 80 34 11 16, 149 118 11 33, 91 151 12 34"),
+    ];
+    let mut differ = Vec::new();
+    let mut check = |p: PartedProps, days: &[&str], expected: &str| {
+        let laid = frames_of(p.clone(), days);
+        if laid != expected {
+            differ.push(format!("{p:?}\n  laid out {laid}\n  before   {expected}"));
+        }
+    };
+    for (props, days, [narrow, wider]) in cases {
+        for (space, expected) in [(100.0, narrow), (220.0, wider)] {
+            check(
+                PartedProps {
+                    space: Some(space),
+                    ..props.clone()
+                },
+                days,
+                expected,
+            );
+        }
+    }
+    for (props, days, expected) in rooms {
+        check(props, days, expected);
+    }
+    assert!(differ.is_empty(), "{}", differ.join("\n"));
+}

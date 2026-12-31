@@ -593,27 +593,30 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   triggers; an `expanded` element without it is a disclosure that shows its content in place; the web sets
   `aria-haspopup`, the terminal marks a disclosure `▸` / `▾` and a popup trigger not; elsewhere it is not exposed yet),
   `invalid` (`aria-invalid`: the content does not pass the app's checks, a rejected field; `aria-invalid:` classes
-  style it; a slot's element keeps the app's beside the component's states);
+  style it; a slot's element keeps the app's beside the component's states),
+  `required` (`aria-required`: user input or selection is required before submission; a slot's element keeps the app's
+  beside the component's states);
   `accessibilityLevel` (`aria-level`: a heading's level, a tree item's depth). Per platform: macOS a toggle is
   `AXCheckBox` / `AXToggle` with its pressed value, `region` / `navigation` are `AXGroup` with WebKit's landmark
   subroles, a tree is a list of static-text items (as options: AppKit's outline rows need its rows and columns) with
   their disclosure level, a heading's level is its value, a number, as WebKit's and Chromium's are, and its text
   then its label (without a level its text is its value, as static text's), `current` is not exposed
   (AppKit has no attribute for it), `invalid` is WebKit's `AXInvalid` attribute, which the view
-  answers itself (`view.rs`); iOS a pressed toggle carries the selected trait (UIKit's toggle
-  trait is iOS 17's), mixed, `current` and `invalid` are spoken in the value (an input's `invalid` in the hint, its value
+  answers itself (`view.rs`), and `required` sets `accessibilityRequired` (`text_input.rs` answers it on editors too); iOS a pressed toggle carries the selected trait (UIKit's toggle
+  trait is iOS 17's), mixed, `current`, `invalid` and `required` are spoken in the value (an input's `invalid` and `required` in the hint, its value
   being its text: with VoiceOver's hints turned off it is not spoken), `group` / `region` / `navigation` / `tree` /
   `toolbar` are semantic-group containers named by their label (never one element hiding their content), and so are
   `alert` / `status` / `table` / `grid` unless they hold no element, when a labelled one is an element itself
   (`native_view.rs` `is_element`), no level; Android a toggle
   is a checkable `ToggleButton`, `current` and mixed go in the state description, `invalid` there too and in
-  `setContentInvalid`, roles without a widget class in the
+  `setContentInvalid`, `required` calls `setFieldRequired` on API 36+ and goes in the state description on earlier
+  API levels, roles without a widget class in the
   role description, no level, an input's on its `EditText` with its name in the hint text; Windows a toggle has the Toggle pattern (and "toggle button"), landmarks
   (`UIA_LandmarkTypePropertyId`), `Tree` / `TreeItem` control types, a heading's `HeadingLevel1`…`9`, a tree item's
-  `UIA_LevelPropertyId`, `current` and `invalid` in `AriaProperties`, `invalid` also as `IsDataValidForForm` false;
-  Linux GTK's roles, `Pressed` on buttons, `Level`, `Invalid` (AT-SPI's invalid entry); GPUI AccessKit's roles,
-  `toggled`, `level`, `aria_current`, `invalid`; the web the ARIA attributes (`aria-invalid` on an input's field
-  too; `selected` on a button as `aria-pressed`, ARIA having no `aria-selected` there: `false` once it has been
+  `UIA_LevelPropertyId`, `current`, `invalid` and `required` in `AriaProperties`, `invalid` also as `IsDataValidForForm` false, `required` as `IsRequiredForForm` true;
+  Linux GTK's roles, `Pressed` on buttons, `Level`, `Invalid` (AT-SPI's invalid entry), `Required`; GPUI AccessKit's roles,
+  `toggled`, `level`, `aria_current`, `invalid`, `required`; the web the ARIA attributes (`aria-invalid` on an input's field
+  too; `aria-required` only on ARIA roles that support it and on an input's field; `selected` on a button as `aria-pressed`, ARIA having no `aria-selected` there: `false` once it has been
   selected, an explicit `pressed` wins, and one with `current`, `has_popup` or `expanded` gets none).
   `accessibilityActiveDescendant` and `accessibilityControls` (`aria-activedescendant`, `aria-controls`) name
   another element by its ref: the item active inside a focused control, the element it controls. The core looks the
@@ -662,8 +665,8 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   of the range, allowing for rounding) and rejects larger jumps. The app chooses the actual step size.
 - **Frames**: `requestAnimationFrame` / `cancelAnimationFrame` follow the display (CADisplayLink / Choreographer).
 - **Back button** (`nsh/mobile`): `BackHandler.on("press", listener)` (returns the function that removes it; a
-  listener added while a component renders goes with it, as `keymap.bind`'s bindings do), after modals, the top
-  overlay listening to `onCancel` and stacks; the app exits when nothing handles it. Rust components listen with `cx.on_back_press(..)`, before JS's listeners; the root wants
+  listener added while a component renders goes with it, as `keymap.bind`'s bindings do), after the top overlay
+  listening to `onCancel` and modals, before stacks; the app exits when nothing handles it. Rust components listen with `cx.on_back_press(..)`, before JS's listeners; the root wants
   the button while either side listens (`docs/dev/components.md`). `BackHandler.on("progress", listener)` /
   `on_back_progress(..)` follow the predictive back gesture (the root's `BackProgress`, Android 14+): while one
   listens, a gesture no modal takes goes to the app and the stacks do not preview their pop; the core decides at the
@@ -974,8 +977,10 @@ dialog around it (`Modal`). It is the one mechanism popups are built on (`nsh/ba
   while no dialog is shown above its root view, whose own close takes the key first (`Core::under_dialog`): the
   core binds Escape in the root's table, one binding in each window showing such an overlay, scoped to that window
   like a view's `on_key` (`KeyBinding::window`), its id derived from the window (`overlay::escape_binding`), so
-  Escape goes to the top overlay of the window it is pressed in; the back button, which only the main window sends, goes to the main window's, before
-  the views' and JS's listeners). Whether to close is the app's or `nsh/base`'s.
+  Escape goes to the top overlay of the window it is pressed in; the back button, which only the main window sends,
+  goes to the top overlay of the root view in front, the newest dialog's or without one the surface's, before the
+  dialog and the views' and JS's listeners: that root view listens to `BackPress` meanwhile (`watch::BACK`), and the
+  platform asks it before it closes the dialog). Whether to close is the app's or `nsh/base`'s.
 - **Shown beyond the root view**: a platform that shows a root view's anchored overlays outside it gives the core
   the area they may take, in that root view's coordinates (`Core::set_overlay_area` for the surface's root view,
   `Core::set_root_overlay_area` for any; `None` takes it back, and a window root forgets its area as it goes). The
@@ -1107,6 +1112,21 @@ sends `onError` with `ERR_NSH_WEBVIEW_TERMINATED` (Rust `on_process_terminated`)
 next `reload()`, `load()` or new source shows a page again. Android's `WebBox` handles
 `onRenderProcessGone` and makes a new WebView for it; the WebKit backends reload the
 same web view.
+
+iOS starts a web content process with each `WKWebView`, and the GPU and networking
+processes when no other web view keeps them running: most of the time until a page shows.
+They end with the last web view. So when a surface's last one goes, `web.rs` in
+`nsh-platform-ios` makes the next half a second later (`SpareWeb`, one per surface), with
+nothing loaded and with the props a configuration fixes (`incognito`, `zoomable`) as the
+last one had them. Making it takes the main thread longer than a frame, so it waits until
+no view scrolls. The next web view of that kind takes it; one with URL schemes of its own
+is always made anew. An `incognito` spare has a data store of its own, like any other web
+view. An app that never closes a page has no spare, and none waits beside a page that
+shows, so a page opened in place of another is as slow and as large as without it. The
+spare keeps WebKit's processes running, so it ends when no web view takes it within 10
+seconds, when the app goes to the background and at a memory warning. macOS starts these
+processes with the first load instead, so its spare
+([First native views](macos.md#first-native-views)) saves only the making.
 
 `injectedJavaScriptBeforeContentLoaded` runs as each document starts: WebKit's user scripts and WebView2's
 document-created scripts do this themselves. Android's framework has no such script, but the WebView package offers

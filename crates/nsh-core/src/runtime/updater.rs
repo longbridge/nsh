@@ -965,13 +965,34 @@ mod native {
         host: Arc<dyn UpdaterHost>,
         available: Available,
         dir: PathBuf,
-        archive: RefCell<Option<PathBuf>>,
+        archive: RefCell<Option<Archive>>,
         #[cfg(any(
             all(target_os = "linux", not(target_env = "ohos")),
             target_os = "macos",
             windows
         ))]
         installation: nsh_updater::install::Installation,
+    }
+
+    /// A downloaded archive and what the manifest says of it. Its install
+    /// checks it again: the file may wait on disk for long.
+    #[derive(Debug, Clone)]
+    #[cfg_attr(
+        not(any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows,
+            target_os = "android"
+        )),
+        allow(dead_code)
+    )]
+    struct Archive {
+        path: PathBuf,
+        /// Its SHA-256: the release's, or the one a patch makes. Without one
+        /// it does not install.
+        sha256: Option<String>,
+        /// Its size, when the manifest says it (not for what a patch makes).
+        size: Option<u64>,
     }
 
     /// Runs `work` off the engine thread.
@@ -1250,7 +1271,7 @@ mod native {
             downloaded.retain(|update| update.strong_count() > 0);
             let updates = downloaded.iter().filter_map(Weak::upgrade);
             updates
-                .filter_map(|update| update.archive.borrow().clone())
+                .filter_map(|update| Some(update.archive.borrow().as_ref()?.path.clone()))
                 .collect()
         })
     }
@@ -1919,7 +1940,8 @@ mod native {
         let host = pending.host.clone();
         let dir = pending.dir.clone();
         let url = pending.available.url.clone();
-        let sha256 = pending.available.sha256.clone().unwrap_or_default();
+        let expected = pending.available.sha256.clone();
+        let sha256 = expected.clone().unwrap_or_default();
         let size = pending.available.size;
         #[cfg(any(
             all(target_os = "linux", not(target_env = "ohos")),
@@ -1978,7 +2000,13 @@ mod native {
                         &cancel,
                         progress,
                     ) {
-                        Ok(path) => return Ok(path),
+                        Ok(path) => {
+                            return Ok(Archive {
+                                path,
+                                sha256: Some(delta.result.clone()),
+                                size: None,
+                            });
+                        }
                         Err(e) if cancel.stopped() => return Err(e),
                         Err(e) => {
                             log::warn!("updater: downloading the whole app, the patch failed: {e}")
@@ -2006,7 +2034,11 @@ mod native {
                         Ok(())
                     }
                 })?;
-                Ok(dest)
+                Ok(Archive {
+                    path: dest,
+                    sha256: expected,
+                    size,
+                })
             })();
             if result.is_err() && cancel.caller_aborted() {
                 // Cancelled by the app's AbortSignal: start over next time.
@@ -2075,11 +2107,12 @@ mod native {
         while let Ok((received, total)) = rx.try_recv() {
             post(received, total);
         }
-        let path = result?;
-        if let Some(previous) = pending.archive.borrow_mut().replace(path.clone())
-            && previous != path
+        let archive = result?;
+        let path = archive.path.clone();
+        if let Some(previous) = pending.archive.borrow_mut().replace(archive)
+            && previous.path != path
         {
-            let _ = std::fs::remove_file(previous);
+            let _ = std::fs::remove_file(previous.path);
         }
         DOWNLOADED.with_borrow_mut(|downloaded| downloaded.push(Rc::downgrade(&pending)));
         Ok(())
@@ -2859,7 +2892,7 @@ mod native {
     fn downloaded_app(
         sys: &System,
         update: Option<Rc<Pending>>,
-    ) -> Result<(Rc<Pending>, PathBuf), JsError> {
+    ) -> Result<(Rc<Pending>, Archive), JsError> {
         let pending = update.map_or_else(|| pending(sys), Ok)?;
         let archive = pending
             .archive
@@ -2923,6 +2956,25 @@ mod native {
             }
             Err(message) => Err(JsError::Error(message)),
         }
+    }
+
+    /// Unpacks and checks `archive` beside the app, if it still is what the
+    /// manifest says.
+    #[cfg(any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
+        windows
+    ))]
+    fn stage(
+        installation: &nsh_updater::install::Installation,
+        archive: &Archive,
+    ) -> Result<nsh_updater::install::Staged, String> {
+        let Some(sha256) = &archive.sha256 else {
+            return Err("downloaded update has no SHA-256 digest".into());
+        };
+        installation
+            .stage_verified(&archive.path, sha256, archive.size)
+            .map_err(|e| e.to_string())
     }
 
     /// Whether `err` is a cleanly rolled-back Windows lock held solely by this
@@ -3009,7 +3061,8 @@ mod native {
         let outcome = blocking({
             let version = version.clone();
             move || {
-                let staged = installation.stage(&archive).map_err(|e| e.to_string())?;
+                let staged = stage(&installation, &archive)?;
+                let archive = archive.path;
                 // The restart starts the app at the path the user knows: once
                 // the directory or `.app` is swapped, this process' executable
                 // is the old one, moved aside and deleted.
@@ -3067,16 +3120,16 @@ mod native {
         if let Some(dir) = updates_dir(&sys, update.as_ref()) {
             wound_down(&dir).await;
         }
-        let (pending, archive) = downloaded_app(&sys, update)?;
+        let (_, archive) = downloaded_app(&sys, update)?;
         let Some(android) = android_updater() else {
             return Err(unavailable());
         };
-        let Some(expected_sha256) = pending.available.sha256.clone() else {
+        let Some(expected_sha256) = archive.sha256 else {
             return Err(JsError::Error(
                 "downloaded Android update has no SHA-256 digest".into(),
             ));
         };
-        run_android_install(android, archive, expected_sha256, pending.available.size).await
+        run_android_install(android, archive.path, expected_sha256, archive.size).await
     }
 
     #[cfg(not(any(
@@ -3109,11 +3162,11 @@ mod native {
         // succeeds; set_at_exit below replaces and drops the superseded Staged.
         let staged = blocking({
             let archive = archive.clone();
-            move || installation.stage(&archive).map_err(|e| e.to_string())
+            move || stage(&installation, &archive)
         })
         .await?;
         let version = pending.available.version.clone();
-        register_exit_install(staged, version, archive);
+        register_exit_install(staged, version, archive.path);
         Ok(())
     }
 
@@ -3484,7 +3537,7 @@ mod native {
                     host: Arc::new(Channels(Default::default())),
                     available,
                     dir: dir.0.clone(),
-                    archive: RefCell::new(Some(archive)),
+                    archive: RefCell::new(Some(named(archive))),
                     installation: installation.clone(),
                 })
             };
@@ -3506,6 +3559,168 @@ mod native {
 
             crate::restart::run_at_exit();
             assert_eq!(std::fs::read(&exe).unwrap(), b"2.0.0");
+        }
+
+        /// The archive at `path` as a source names it that knows its hash.
+        #[cfg(any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        ))]
+        fn named(path: PathBuf) -> Archive {
+            let sha256 = nsh_updater::sha256(&std::fs::read(&path).unwrap());
+            Archive {
+                path,
+                sha256: Some(sha256),
+                size: None,
+            }
+        }
+
+        #[cfg(any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        ))]
+        #[test]
+        fn an_archive_without_a_hash_does_not_install() {
+            let dir = TempDir::new("no-hash");
+            let root = dir.0.join("Pal");
+            let exe = root.join("Pal.exe");
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(&exe, b"1.0.0").unwrap();
+            let path = dir.0.join("v2.zip");
+            write_stored_zip(&path, &[("Pal/Pal.exe", b"2.0.0", 0o100755)]);
+            let installation = nsh_updater::install::Installation::directory(&root, &exe).unwrap();
+
+            let mut archive = named(path);
+            assert!(stage(&installation, &archive).is_ok());
+            archive.sha256 = None;
+            let err = stage(&installation, &archive).unwrap_err();
+            assert!(err.contains("SHA-256"), "{err}");
+            assert_eq!(std::fs::read(&exe).unwrap(), b"1.0.0");
+        }
+
+        /// Serves the files of a release by their URLs.
+        #[cfg(any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        ))]
+        struct Release(BTreeMap<&'static str, Vec<u8>>);
+
+        #[cfg(any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        ))]
+        impl UpdaterHost for Release {
+            fn config(&self) -> Option<Vec<u8>> {
+                None
+            }
+
+            fn get(&self, url: &str, from: u64, sink: UpdaterSink<'_>) -> Result<(), String> {
+                let body = self.0.get(url).ok_or("not found")?;
+                sink(from, &body[from as usize..], Some(body.len() as u64))
+            }
+        }
+
+        /// The archive installed is the one the manifest names, also when the
+        /// file changed after its download, and so is what a patch made.
+        #[cfg(any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        ))]
+        #[test]
+        fn a_download_changed_since_is_not_installed() {
+            const ARCHIVE: &str = "https://x.dev/app.zip";
+            const PATCH: &str = "https://x.dev/app.patch";
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            let exe_name = if cfg!(windows) { "App.exe" } else { "App" };
+            let write_app = |root: &std::path::Path, version: &str| {
+                std::fs::create_dir_all(root).unwrap();
+                let exe = root.join(exe_name);
+                std::fs::write(&exe, version).unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+                }
+                exe
+            };
+            for patched in [false, true] {
+                let dir = TempDir::new(if patched { "changed-patch" } else { "changed" });
+                let root = dir.path().join("app");
+                let exe = write_app(&root, "1.0.0");
+                let zip_of = |name: &str, version: &[u8]| {
+                    let path = dir.path().join(name);
+                    write_stored_zip(&path, &[(&format!("app/{exe_name}"), version, 0o100755)]);
+                    std::fs::read(&path).unwrap()
+                };
+                let archive = zip_of("new.zip", b"2.0.0");
+                // As valid and as large as the one released.
+                let other = zip_of("other.zip", b"6.6.6");
+                assert_eq!(archive.len(), other.len());
+
+                let installation =
+                    nsh_updater::install::Installation::directory(&root, &exe).unwrap();
+                let updates = dir.path().join("updates");
+                let sha256 = nsh_updater::sha256(&archive);
+                let mut available = Available::default();
+                available.version = "2.0.0".into();
+                available.url = ARCHIVE.into();
+                available.size = Some(archive.len() as u64);
+                let mut downloaded = updates.join(format!("download-{sha256}"));
+                available.sha256 = Some(sha256);
+                let mut files = BTreeMap::from([(ARCHIVE, archive)]);
+                if patched {
+                    let new = dir.path().join("build/app");
+                    write_app(&new, "2.0.0");
+                    let (mut base, mut tar, mut patch) = (Vec::new(), Vec::new(), Vec::new());
+                    let mut delta = nsh_updater::Delta::default();
+                    delta.from = "1.0.0".into();
+                    delta.base = installation.delta_base(&mut base).unwrap();
+                    delta.result = nsh_updater::delta::tree(&new, &mut tar).unwrap();
+                    nsh_updater::delta::make(&base, &tar, &mut patch).unwrap();
+                    delta.url = PATCH.into();
+                    delta.sha256 = nsh_updater::sha256(&patch);
+                    delta.size = patch.len() as u64;
+                    downloaded = updates.join(format!("delta-{}.tar", delta.result));
+                    available.delta = Some(delta);
+                    files.insert(PATCH, patch);
+                }
+                let sys = System::default();
+                let found = sys.locals.get::<Found>();
+                *found.0.borrow_mut() = Some(Rc::new(Pending {
+                    host: Arc::new(Release(files)),
+                    available,
+                    dir: updates,
+                    archive: RefCell::new(None),
+                    installation: installation.clone(),
+                }));
+                rt.block_on(download(sys.clone(), None, None)).unwrap();
+                let genuine = std::fs::read(&downloaded).unwrap();
+
+                std::fs::write(&downloaded, &other).unwrap();
+                for error in [
+                    rt.block_on(install_on_quit(sys.clone(), None)).unwrap_err(),
+                    rt.block_on(prepare_install(sys.clone(), None)).unwrap_err(),
+                ] {
+                    assert!(error.message().contains("the manifest says"), "{error:?}");
+                }
+                assert_eq!(std::fs::read(&exe).unwrap(), b"1.0.0");
+
+                std::fs::write(&downloaded, genuine).unwrap();
+                let archive = found.0.borrow().as_ref().unwrap().archive.borrow().clone();
+                stage(&installation, &archive.unwrap())
+                    .unwrap()
+                    .finish()
+                    .unwrap();
+                assert_eq!(std::fs::read(&exe).unwrap(), b"2.0.0");
+            }
         }
 
         #[cfg(windows)]
@@ -3573,7 +3788,7 @@ mod native {
                 host: Arc::new(Channels(Default::default())),
                 available,
                 dir: dir.0.clone(),
-                archive: RefCell::new(Some(archive_v2.clone())),
+                archive: RefCell::new(Some(named(archive_v2.clone()))),
                 installation,
             }));
 
@@ -3689,7 +3904,7 @@ mod native {
                     host: Arc::new(Channels(Default::default())),
                     available,
                     dir: dir.0.clone(),
-                    archive: RefCell::new(Some(archive)),
+                    archive: RefCell::new(Some(named(archive))),
                     installation: installation.clone(),
                 })
             };
@@ -4724,7 +4939,8 @@ mod native {
                     .unwrap()
                     .archive
                     .borrow()
-                    .as_deref(),
+                    .as_ref()
+                    .map(|archive| &*archive.path),
                 Some(&*dest)
             );
         }

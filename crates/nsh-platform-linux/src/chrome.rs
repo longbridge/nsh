@@ -1309,6 +1309,7 @@ mod tests {
                     items: vec![item(4, "shift+f5")],
                     icon: None,
                     symbol: None,
+                    subtitle: None,
                     inline: false,
                 },
             ]
