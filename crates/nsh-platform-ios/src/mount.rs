@@ -9393,7 +9393,6 @@ fn set_frame(view: &UIView, frame: Bounds<Points>) {
     ));
 }
 
-/// The opacity to show: the style's or its animated value.
 /// The size in pixels the image of `slot`, shown in `view`, decodes at: its
 /// longer side (0: the image's own size, which `center` shows), and the box
 /// `cover` and `fill` fill, where an image of another shape decodes past its
@@ -9417,6 +9416,7 @@ fn image_pixels(slot: &Slot, view: &UIView, scale: CGFloat) -> (u32, Option<(u32
     (max_pixels, cover)
 }
 
+/// The opacity to show: the style's or its animated value.
 fn dynamic_background(slot: &Slot, animator: &Animator) -> Color {
     let mut background = slot.style.background_color;
     for &(prop, node) in &slot.bindings {
