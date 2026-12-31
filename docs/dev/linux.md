@@ -361,7 +361,9 @@ implements `nsh_testing::agent::Native`, each call on the GTK main thread (`Main
   outside the card);
 - a screenshot renders the window's content offscreen at its scale after the next frame is painted
   (`GtkWidgetPaintable`), whatever covers the window; the appearance is the portal's, simulated; the size is the
-  window's default size.
+  window's default size;
+- the test's end quits the app as its Quit item does (`app::quit_application`), not by closing the main window: that
+  one stays hidden in an app that opens windows of its own, and GTK ignores `close` on a window that was never realized.
 
 `nsh test --target linux` runs the host with `--background` unless `--foreground` (`AppOptions::background`) where
 someone may type on the display: the windows show without taking the focus, the window the app or a press activates

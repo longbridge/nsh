@@ -1422,6 +1422,13 @@ pub(crate) fn set_quitting() {
     QUITTING.set(true);
 }
 
+/// The app a test quit is over: the next one's windows have their policies
+/// again (the GTK tests share a thread).
+#[cfg(all(test, feature = "dev"))]
+pub(crate) fn reset_quitting() {
+    QUITTING.set(false);
+}
+
 /// The window's root view was given `width` × `height`: the core lays the
 /// root out at that size. Whether that is a new size.
 fn resize(surface: &Surface, view: &NshView, width: f32, height: f32) -> bool {
