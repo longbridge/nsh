@@ -301,3 +301,39 @@ fn buffer_alloc_repeats_its_fill_and_takes_one_of_no_bytes() {
         )
     );
 }
+
+#[test]
+fn buffer_encoding_methods_take_undefined_as_an_omitted_argument() {
+    let out = run(r#"
+        import { Buffer } from 'buffer';
+        const bytes = Buffer.from('abcd');
+        const { buffer } = new Uint8Array([97, 98, 99]);
+        const calls = [
+            () => bytes.toString(undefined),
+            () => bytes.toString(undefined, 1, 3),
+            () => bytes.toString('utf8', undefined, 2),
+            () => bytes.toString('utf8', 1, undefined),
+            () => bytes.toString('latin1', 1, undefined),
+            () => Buffer.byteLength('é', undefined),
+            () => Buffer.byteLength(bytes, undefined),
+            () => Buffer.alloc(3, 'ab', undefined).toString(),
+            () => Buffer.alloc(3, bytes, undefined).toString(),
+            () => Buffer.alloc(2, 7, undefined).toString('hex'),
+            () => Buffer.alloc(2, undefined, undefined).toString('hex'),
+            () => Buffer.from('é', undefined).toString('hex'),
+            () => Buffer.from(buffer, 1, undefined).toString(),
+            () => Buffer.from(buffer, undefined, 2).toString(),
+            () => Buffer.alloc(2).write('é', undefined, undefined, undefined),
+            () => Buffer.isEncoding(undefined),
+            // Only `undefined` is an omitted argument.
+            () => bytes.toString(null),
+        ];
+        globalThis.out = calls.map((call) => {
+            try { return call(); } catch { return 'threw'; }
+        });
+    "#);
+    assert_eq!(
+        out,
+        r#"["abcd","bc","ab","bcd","bcd",2,4,"aba","abc","0707","0000","c3a9","bc","ab",2,false,"threw"]"#
+    );
+}

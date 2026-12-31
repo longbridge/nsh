@@ -74,8 +74,8 @@
 //!   (`super::web_scheme`).
 //! - `scrollable={false}`: the wheel goes to the scroll views around the
 //!   web view instead of the page, and a style keeps the page's viewport
-//!   from scrolling (`overflow: hidden` on `html` and `body`) while scripts
-//!   still may, as a `UIScrollView` with scrolling disabled.
+//!   from scrolling ([`webview::scroll_script`]) while scripts still may, as
+//!   a `UIScrollView` with scrolling disabled.
 //! - `desktop={{ allowsBackForwardNavigationGestures }}`: WebView2's swipe navigation
 //!   (`IsSwipeNavigationEnabled`, touch swipes).
 //! - Color scheme: pages follow the surface's color scheme (`prefers-color-scheme`,
@@ -599,9 +599,7 @@ impl DownloadWatch {
             // SAFETY: a WebView2 call on the live operation.
             let _ = unsafe { self.operation.remove_StateChanged(registration) };
         }
-        WATCHES.with(|watches| {
-            watches.borrow_mut().remove(&self.key);
-        });
+        forget_watch(self.key);
         if let Some(page) = self.page.upgrade() {
             page.download_ended(&self.id);
         }
@@ -622,9 +620,7 @@ impl DownloadWatch {
             let _ = unsafe { self.operation.remove_StateChanged(registration) };
         }
         // The caller holds this watch; the registry no longer needs to.
-        WATCHES.with(|watches| {
-            watches.borrow_mut().remove(&self.key);
-        });
+        forget_watch(self.key);
         if let Some(request) = self.cancel_request.take() {
             self.report(
                 EventKind::WebViewReply,
@@ -1776,11 +1772,7 @@ impl WebItem {
             else {
                 return Ok(());
             };
-            let none = None::<&ICoreWebView2ExecuteScriptCompletedHandler>;
-            for script in item.scripts_left() {
-                // SAFETY: a WebView2 call on the live web view, on its thread.
-                unsafe { sender.ExecuteScript(&HSTRING::from(script), none)? };
-            }
+            item.run_scripts_left(&sender, false);
             Ok(())
         }));
         let weak = Rc::downgrade(self);
@@ -1800,6 +1792,7 @@ impl WebItem {
                 args.NavigationId(&mut nav_id).ok().map(|()| nav_id)
             };
             if success.as_bool() {
+                item.run_scripts_left(&sender, true);
                 item.on_navigation_completed(nav_id, Ok(navigation(&sender, false)));
             } else {
                 item.on_navigation_completed(nav_id, Err(status.0));
@@ -1972,17 +1965,29 @@ impl WebItem {
         applied.as_ref().is_none_or(|p| p.javascript_enabled)
     }
 
-    /// The document scripts to run again now that the document is parsed.
-    /// Those that wait for it do so with a listener, and in a page without
-    /// scripts Chromium calls none, the app's own included.
-    fn scripts_left(&self) -> Vec<String> {
+    /// The document scripts to run again now that the document is parsed, or
+    /// has `loaded` with its style sheets. Those that wait for it do so with
+    /// a listener, and in a page without scripts Chromium calls none, the
+    /// app's own included.
+    fn scripts_left(&self, loaded: bool) -> Vec<String> {
         let applied = self.applied.borrow();
         let Some(p) = applied.as_ref().filter(|_| !self.page_scripts.get()) else {
             return Vec::new();
         };
-        let scroll = (!p.scrollable).then(|| scroll_style(false));
-        let injected = p.injected_js.as_deref().map(after_content);
-        scroll.into_iter().chain(injected).collect()
+        let scroll = (!p.scrollable).then(|| webview::scroll_script(false));
+        let injected = p.injected_js.as_deref().filter(|_| !loaded);
+        scroll
+            .into_iter()
+            .chain(injected.map(after_content))
+            .collect()
+    }
+
+    fn run_scripts_left(&self, webview: &ICoreWebView2, loaded: bool) {
+        let none = None::<&ICoreWebView2ExecuteScriptCompletedHandler>;
+        for script in self.scripts_left(loaded) {
+            // SAFETY: a WebView2 call on the live web view, on its thread.
+            let _ = unsafe { webview.ExecuteScript(&HSTRING::from(script), none) };
+        }
     }
 
     /// Navigation `id` ended without loading its page: the page shown is
@@ -2397,9 +2402,7 @@ impl WebItem {
         if let Err(error) = unsafe { operation.add_StateChanged(&handler, &mut token) } {
             log::warn!("web view: cannot follow a download: {}", error.message());
             self.active_downloads.borrow_mut().remove(id);
-            WATCHES.with(|watches| {
-                watches.borrow_mut().remove(&watch.key);
-            });
+            forget_watch(watch.key);
             return None;
         }
         watch.registration.set(token);
@@ -3449,7 +3452,7 @@ impl WebItem {
             // SAFETY: WebView2 call on the live web view, on its thread.
             if unsafe {
                 webview.AddScriptToExecuteOnDocumentCreated(
-                    &HSTRING::from(scroll_style(false)),
+                    &HSTRING::from(before_content(&webview::scroll_script(false))),
                     &handler,
                 )
             }
@@ -3460,7 +3463,9 @@ impl WebItem {
         }
         if self.scripts_active() {
             // SAFETY: WebView2 call on the live web view, on its thread.
-            let _ = unsafe { webview.ExecuteScript(&HSTRING::from(scroll_style(enabled)), none) };
+            let _ = unsafe {
+                webview.ExecuteScript(&HSTRING::from(webview::scroll_script(enabled)), none)
+            };
         }
     }
 
@@ -5356,19 +5361,6 @@ fn html_filter_uri(base: &str) -> String {
     "*".to_owned()
 }
 
-/// The script that lets the page's viewport scroll, or keeps it from
-/// scrolling (a style on `html` and `body`; scripts still scroll it).
-fn scroll_style(enabled: bool) -> String {
-    format!(
-        "if (window === window.top) {{ (function () {{ var on = {enabled}; var id = 'nsh-no-scroll'; \
-         function apply() {{ var s = document.getElementById(id); \
-         if (on) {{ if (s) s.remove(); return; }} \
-         if (!s && document.documentElement) {{ s = document.createElement('style'); s.id = id; \
-         s.textContent = 'html, body {{ overflow: hidden !important; }}'; document.documentElement.appendChild(s); }} }} \
-         if (document.documentElement) apply(); else document.addEventListener('readystatechange', apply, {{ once: true }}); }})(); }}"
-    )
-}
-
 /// A navigation under way.
 #[derive(Debug)]
 struct Loading {
@@ -5768,6 +5760,13 @@ thread_local! {
     static WATCH_KEYS: Cell<u64> = const { Cell::new(1) };
 }
 
+/// Lets the registry's reference to watch `key` go. A page dropped as its
+/// thread ends may find the registry gone already.
+fn forget_watch(key: u64) {
+    let watch = WATCHES.try_with(|watches| watches.borrow_mut().remove(&key));
+    drop(watch);
+}
+
 /// A key no other watch on this thread uses.
 fn next_watch_key() -> u64 {
     WATCH_KEYS.with(|keys| {
@@ -5918,6 +5917,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_download_stopped_as_its_thread_ends_does_not_panic() {
+        assert!(crate::native::runs_after_thread_value(&WATCHES, || {
+            forget_watch(1)
+        }));
+    }
+
+    #[test]
     fn escapes_js_strings() {
         assert_eq!(js_string("a\"b\\c\nd\u{1}"), r#""a\"b\\c\nd\u0001""#);
         assert_eq!(
@@ -5941,7 +5947,6 @@ mod tests {
             BRIDGE.to_owned(),
             before_content("x()"),
             after_content("x()"),
-            scroll_style(false),
         ] {
             assert!(
                 script.starts_with("if (window === window.top) {"),
@@ -6532,16 +6537,19 @@ mod tests {
         scripts(true);
         start(1);
         commit(1);
-        assert!(item.scripts_left().is_empty());
+        assert!(item.scripts_left(false).is_empty());
         // The page shown keeps its scripts, and one on its way gets them.
         start(2);
         scripts(false);
-        assert!(item.scripts_left().is_empty());
+        assert!(item.scripts_left(false).is_empty());
         commit(2);
-        assert!(item.scripts_left().is_empty());
+        assert!(item.scripts_left(false).is_empty());
         // The next goes without, unless they are back before a redirect.
         for (redirected, left) in [
-            (false, vec![scroll_style(false), after_content("x()")]),
+            (
+                false,
+                vec![webview::scroll_script(false), after_content("x()")],
+            ),
             (true, vec![]),
         ] {
             scripts(false);
@@ -6551,7 +6559,9 @@ mod tests {
                 start(3);
             }
             commit(3);
-            assert_eq!(item.scripts_left(), left);
+            assert_eq!(item.scripts_left(false), left);
+            // The style sheets have loaded too: the page is looked at again.
+            assert_eq!(item.scripts_left(true), left[..left.len().min(1)]);
         }
     }
 
@@ -6691,30 +6701,6 @@ mod tests {
             button_event(4, true, 1),
             (COREWEBVIEW2_MOUSE_EVENT_KIND_X_BUTTON_DOWN, 2)
         );
-    }
-
-    #[test]
-    fn styles_scrolling() {
-        assert!(scroll_style(false).contains("var on = false"));
-        assert!(scroll_style(true).contains("var on = true"));
-        assert!(scroll_style(false).contains("overflow: hidden !important"));
-    }
-
-    #[test]
-    fn scroll_style_disabled_locks_html_and_body_overflow() {
-        let script = scroll_style(false);
-        assert!(script.contains("var on = false;"));
-        assert!(script.contains("var id = 'nsh-no-scroll';"));
-        assert!(script.contains("html, body { overflow: hidden !important; }"));
-    }
-
-    #[test]
-    fn scroll_style_enabled_removes_no_scroll_style_element() {
-        let script = scroll_style(true);
-        assert!(script.contains("var on = true;"));
-        assert!(script.contains("var id = 'nsh-no-scroll';"));
-        assert!(script.contains("var s = document.getElementById(id);"));
-        assert!(script.contains("if (on) { if (s) s.remove(); return; }"));
     }
 
     #[test]
