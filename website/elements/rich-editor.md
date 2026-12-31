@@ -624,6 +624,12 @@ first. Input rules come from `markdownRules()` (headings, quotes, lists, code fe
 `wrappingRule(match, node)` and `textblockRule(match, node)`. A rule's `match` is a regular expression ending in `$`,
 matched against the text before the cursor.
 
+A shortcut that neither a plugin nor the editor uses goes on to the app's [`keymap`](../modules/nsh.md#keymap) bindings,
+then to its [menu shortcuts](../modules/nsh-desktop.md#menu-items). Enter, Backspace, Delete, the arrows, Page Up and
+Page Down stay in the editor whatever modifiers are held: for Command+Enter, give a `keymap` plugin `"Mod-Enter"`.
+The starter kit's `Subscript` uses `Mod-,`: `StarterKit.configure({ subscript: false })` leaves the key to a Settings
+item.
+
 ### The app's plugins
 
 `new RichEditorPlugin(key)` makes a plugin whose behavior is the app's, set with chained calls:
@@ -892,6 +898,8 @@ editor.run(replaceAll()); // every match, one undo step
   `findPrevNoWrap()` stop at the end. `replaceNext()` replaces the selected match and selects the next
   (`replaceNextNoWrap()` without wrapping); `replaceCurrent()` replaces it and keeps the new text selected;
   `replaceAll()` replaces every match as one change. Each returns `false` when it does nothing.
+- A regular expression such as `$` can match an empty range at the caret. Find moves past that match.
+  Replace inserts the replacement there. Empty matches have no highlight.
 - `editor.getSearchState()` gives `{ query, range }` (`null` without the plugin); `editor.getMatchHighlights()` the
   matches' ranges, in order, so "3 of 12" is the index of the selection among them. Read them on `transaction`.
 - Matches are drawn in `matchClass` (`bg-amber-400/30`) and the selected one in `activeMatchClass`
@@ -1062,7 +1070,8 @@ The commands, each a helper of `nsh/base`:
 
 Tables read from and write to HTML (`<table>` with `<th>` / `<td>`, `colspan`, `rowspan` and `data-colwidth`) and
 Markdown: a table with a header row whose cells are each one paragraph is a GFM pipe table, and any other table is
-written as its HTML, which reads back the same. In plain text a row is a line of its cells separated by tabs.
+written as its HTML. Code blocks in cells keep their line breaks when you save and reopen the Markdown.
+In plain text a row is a line of its cells separated by tabs.
 
 ## Accessibility
 

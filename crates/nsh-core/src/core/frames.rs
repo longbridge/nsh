@@ -197,7 +197,8 @@ impl<M: TextEngine> Core<M> {
             ratio,
         );
         if node.is_overlay() {
-            frame.origin = self.overlay_origin(key, frame);
+            let anchor = self.resolved_anchor(key);
+            frame.origin = self.overlay_origin(key, frame, anchor, true);
         }
         // A multiline input's bar: over it, laid out on its own.
         let beside = self.nodes[key as usize].rare().beside;
@@ -258,20 +259,27 @@ impl<M: TextEngine> Core<M> {
         }
         if kind == Kind::Text {
             // Its padding or border can change where its lines go in a frame
-            // that stays (a box of a fixed width), which `set_frame` leaves.
+            // that stays (a box of a fixed width), which `set_frame` leaves,
+            // and a box that rounds to the same frame can have room for all
+            // of it now.
             if let Some(LeafContext::Text(cx)) = self.layout.get_node_context(layout)
-                && cx.content_box != content_box(&l)
+                && (cx.content_box != content_box(&l)
+                    || cx.whole_again(|| content_box(&unrounded).size.width.0))
             {
                 self.queue_text(key);
             }
-            if self.nodes[key as usize].rare().selection_margins != selection_margins {
+            let rare = self.nodes[key as usize].rare();
+            let attached = !rare.attached.is_empty();
+            if rare.selection_margins != selection_margins {
                 let node = &mut self.nodes[key as usize];
                 node.rare_mut().selection_margins = selection_margins;
                 let id = node.id;
                 let props = node.mounted_props();
                 self.mount.push(MountItem::ViewProps { id, props });
             }
-            self.emit_attached_frames(key, false);
+            if attached {
+                self.emit_attached_frames(key, false);
+            }
         }
         if kind == Kind::Scroll {
             let (horizontal, centers) = self.nodes[key as usize]
@@ -473,73 +481,83 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// Sets the frame of `key`. Most frames a layout or a list gives are the
+    /// ones there already.
+    #[inline]
     pub(super) fn set_frame(&mut self, key: Key, frame: Bounds<Points>) {
-        let node = &mut self.nodes[key as usize];
-        if node.frame != frame {
-            let resized = node.frame.size != frame.size;
-            let has_fractions = node.view_style.transform.has_fractions();
-            let moved = (node.frame.top(), node.frame.bottom()) != (frame.top(), frame.bottom());
-            node.frame = frame;
-            if moved {
-                self.selected_texts_changed(key);
+        if self.nodes[key as usize].frame != frame {
+            self.change_frame(key, frame);
+        }
+    }
+
+    #[inline(never)]
+    fn change_frame(&mut self, key: Key, frame: Bounds<Points>) {
+        let old = self.nodes.replace_frame(key, frame);
+        let resized = old.size != frame.size;
+        let moved = (old.top(), old.bottom()) != (frame.top(), frame.bottom());
+        if moved {
+            self.selected_texts_changed(key);
+        }
+        if resized
+            && self.nodes[key as usize]
+                .view_style
+                .transform
+                .has_fractions()
+        {
+            self.sync_reclaim_self(key);
+        }
+        self.cull_epoch += 1;
+        self.invalidate_parent_column(key);
+        self.note_resized(key, resized);
+        // What views follow may have moved.
+        self.follow_changed |= !self.followers.is_empty();
+        let node = &self.nodes[key as usize];
+        let (id, kind) = (node.id, node.kind);
+        if node.events.contains(EventKind::Layout) {
+            self.events.push(crate::element::JsEvent::Event(
+                id,
+                EventKind::Layout,
+                EventPayload::Layout(frame),
+            ));
+        }
+        if node.created {
+            self.mount.push(MountItem::Frame { id, frame });
+        }
+        // A list's cell moved: the logical order goes by where cells are.
+        if self.track_tree_order
+            && node.parent != NO_KEY
+            && self.nodes[node.parent as usize].list.is_some()
+        {
+            self.tree_order_changed = true;
+        }
+        // Translations by a fraction of the size follow it, and so does
+        // the perspective of its parent, seen from the parent's center.
+        if node.created
+            && !node.view_style.transform.ops().is_empty()
+            && (node.view_style.transform.has_fractions() || self.perspective_steps(key) > 0)
+        {
+            let style = self.mounted_view_style(key);
+            self.mount.push(MountItem::ViewStyle { id, style });
+        }
+        if node.rare().child_perspective.is_some() {
+            // Its center moved for its children.
+            let children = node.children.clone();
+            for c in children {
+                self.mark(c, dirty::VIEW);
             }
-            if has_fractions && resized {
-                self.sync_reclaim_self(key);
-            }
-            self.cull_epoch += 1;
-            self.invalidate_parent_column(key);
-            self.note_resized(key, resized);
-            // What views follow may have moved.
-            self.follow_changed |= !self.followers.is_empty();
-            let node = &self.nodes[key as usize];
-            let (id, is_text) = (node.id, node.kind == Kind::Text);
-            if node.events.contains(EventKind::Layout) {
-                self.events.push(crate::element::JsEvent::Event(
-                    id,
-                    EventKind::Layout,
-                    EventPayload::Layout(frame),
-                ));
-            }
-            if node.created {
-                self.mount.push(MountItem::Frame { id, frame });
-            }
-            let node = &self.nodes[key as usize];
-            // A list's cell moved: the logical order goes by where cells are.
-            if self.track_tree_order
-                && node.parent != NO_KEY
-                && self.nodes[node.parent as usize].list.is_some()
-            {
-                self.tree_order_changed = true;
-            }
-            let node = &self.nodes[key as usize];
-            // Translations by a fraction of the size follow it, and so does
-            // the perspective of its parent, seen from the parent's center.
-            let parent_perspective = self.perspective_steps(key) > 0;
-            if node.created && (node.view_style.transform.has_fractions() || parent_perspective) {
-                let style = self.mounted_view_style(key);
-                self.mount.push(MountItem::ViewStyle { id, style });
-            }
-            if node.rare().child_perspective.is_some() {
-                // Its center moved for its children.
-                let children = node.children.clone();
-                for c in children {
-                    self.mark(c, dirty::VIEW);
-                }
-            }
-            if is_text {
-                self.queue_text(key);
-            }
-            // A view box fits into the new size.
-            let node = &self.nodes[key as usize];
-            if node.kind == Kind::Canvas
-                && node
-                    .rare()
-                    .drawing
-                    .as_ref()
-                    .is_some_and(|d| d.fit().is_some())
-            {
-                self.fitted_pending.push(key);
-            }
+        }
+        if kind == Kind::Text {
+            self.queue_text(key);
+        }
+        // A view box fits into the new size.
+        if kind == Kind::Canvas
+            && self.nodes[key as usize]
+                .rare()
+                .drawing
+                .as_ref()
+                .is_some_and(|d| d.fit().is_some())
+        {
+            self.fitted_pending.push(key);
         }
     }
 }

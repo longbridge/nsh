@@ -293,14 +293,17 @@ pub fn TabBar(props: TabBarProps, cx: Scope<TabBarEvent>) -> impl IntoElement {
     // theme's `background`, the pages' own (one color, for the appearance
     // shown, as `tint`). iOS keeps the system's material.
     if os() == crate::platform::Os::Android {
-        bar.prop("background", || {
-            tokens()
-                .color("background")
-                .map_or(JsonValue::Null, |background| {
-                    color(background).to_hex().into()
-                })
-        })
-        .into_element()
+        bar
+            // Its view slides out below the element as it hides.
+            .overflow_visible()
+            .prop("background", || {
+                tokens()
+                    .color("background")
+                    .map_or(JsonValue::Null, |background| {
+                        color(background).to_hex().into()
+                    })
+            })
+            .into_element()
     } else {
         bar.into_element()
     }
@@ -418,6 +421,16 @@ pub fn app_settings_available() -> crate::element::Answer<bool> {
     let (answer, slot) = crate::element::Answer::new();
     crate::element::act(crate::element::Action::AppSettingsAvailable(slot));
     answer
+}
+
+/// Sets the orientations the screen may take while no page shown sets its
+/// own ([`crate::element::NavPage::supported_orientations`]; TS:
+/// `setSupportedOrientations` of `nsh/mobile`); an empty list gives back
+/// the ones the app declares. iOS and Android; the other platforms ignore
+/// it.
+pub fn set_supported_orientations(orientations: impl IntoIterator<Item = Orientation>) {
+    let bits = orientations.into_iter().fold(0, |bits, o| bits | o.bits());
+    crate::element::act(crate::element::Action::Orientations(bits));
 }
 
 #[cfg(test)]

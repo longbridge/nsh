@@ -269,6 +269,7 @@ impl Mounter {
                     crate::native::deleted(surface, &view);
                     crate::shader::deleted(surface, &view);
                     crate::gpu::deleted(surface, &view);
+                    let measured = view.is_measured();
                     // A removal animation detaches the view when it ends.
                     // One in a view that animates out leaves with it.
                     let animates = self.layout_animation.is_some() || surface.removals.any();
@@ -284,6 +285,9 @@ impl Mounter {
                     {
                         crate::transition::deleted(surface, &view);
                         self.detach(surface, &view);
+                        if measured {
+                            crate::popup::deleted(&view);
+                        }
                     }
                 }
             }
@@ -335,7 +339,14 @@ impl Mounter {
                     }
                     return;
                 }
-                let old = std::mem::replace(&mut view.state_mut().frame, *frame);
+                let old = {
+                    let mut state = if view.moves_inside(frame) {
+                        view.state_mut_inside()
+                    } else {
+                        view.state_mut()
+                    };
+                    std::mem::replace(&mut state.frame, *frame)
+                };
                 if self.has_bars
                     && view.scroll_count() > 0
                     && (carried.is_some()
@@ -392,9 +403,17 @@ impl Mounter {
                 let holds_scroll = self.has_bars && view.scroll_count() > 0;
                 let turns_back = holds_scroll && view.state().leaves_target(style);
                 let was_draw_extra = view.uses_draw_extra();
-                let old = std::mem::replace(&mut view.state_mut().style, style.clone());
+                let inside = view.restyles_inside(style);
+                let old = {
+                    let mut state = if inside {
+                        view.state_mut_inside()
+                    } else {
+                        view.state_mut()
+                    };
+                    std::mem::replace(&mut state.style, style.clone())
+                };
                 crate::input::style_changed(view);
-                crate::transition::style_changed(surface, view, &old);
+                crate::transition::style_changed(surface, view, &old, inside);
                 crate::access::style_changed(surface, view, &old);
                 crate::key_focus::changed(view);
                 view.sync_overflow();
@@ -786,11 +805,13 @@ pub(crate) fn detach(surface: &Rc<Surface>, view: &NshView) {
         ViewKind::HeaderItem => return crate::navigation::header_item_removed(surface, view),
         _ => {}
     }
+    // Deleted after the view it was in, which let go of it.
+    if view.parent_ptr().is_null() {
+        return;
+    }
     let parent = view.parent_view();
     let parent_draw_extra = parent.as_ref().is_some_and(NshView::uses_draw_extra);
-    if view.parent().is_some() {
-        view.unparent();
-    }
+    view.unparent();
     if let Some(parent) = parent {
         if parent_draw_extra != parent.uses_draw_extra() {
             parent.sync_overflow();

@@ -68,7 +68,7 @@ fn shell() -> impl IntoElement {
 | `lineHeight` | `number` | `18` | 每行高度，单位为点。 |
 | `accessibilityLabel` | `string` | 无 | 屏幕阅读器读出的终端名称。 |
 | `cursorClass`、`cursorStyle` | `string`、`StyleProp<ViewStyle>` | 无 | 覆盖默认光标样式：聚焦时为半透明前景色方块，失焦时为空心框，只读时隐藏。 |
-| `cursorBlink` | `boolean` | `true` | 聚焦时每 530 毫秒切换一次显示状态。输入或移动光标会让光标重新显示。开启减少动态效果时，或在 Linux 上空闲 10 秒后，光标保持常亮。 |
+| `cursorBlink` | `boolean` | `true` | 聚焦时每 530 毫秒切换一次显示状态。输入或移动光标会让光标重新显示。开启减少动态效果时，或在 Linux 上空闲 10 秒后，光标保持常亮。程序用 `CSI Ps SP q` 指定闪烁或常亮时，以程序为准。 |
 | `readOnly` | `boolean` | `false` | 停止向程序发送用户输入，释放键盘焦点并取消待处理的聚焦请求。仍可滚动、选择和复制文本，模拟器也会继续应答程序的查询。 |
 | `palette` | `TerminalPalette` | 无 | 可选的 `foreground`、`background` 和 `ansi`（16 个 CSS 颜色，先普通后高亮）。 |
 | `sendComposing` | `boolean` | `false` | 键盘正在组字时就逐次发送，而不只在提交时发送：手机键盘尚在组字的单词，每个字母一输入就送达程序（同一会话的其他屏幕也能看到）；已发送的字母被改写（自动更正、选用建议）时，发送退格和新文本。此时组字内容不在光标处绘制，由程序回显。用字母组字的输入法（拼音、假名）会先发送这些字母再删除。 |

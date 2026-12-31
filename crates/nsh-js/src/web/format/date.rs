@@ -8,7 +8,7 @@
 
 use super::{
     Part,
-    locale::{Calendar, Dates, Field, Locale, Numbers, english_names},
+    locale::{Calendar, Dates, Field, Locale, Months, Names, Numbers, english_names},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,6 +116,13 @@ impl Format {
         } else {
             HourCycle::H23
         })
+    }
+
+    /// Whether the minute has two digits whatever style was asked for:
+    /// next to the hour, and before seconds where the language pads it
+    /// there (`04:05`).
+    pub(crate) fn pads_minute(&self, dates: &Dates) -> bool {
+        self.hour.is_some() || (self.second.is_some() && !dates.short_minute)
     }
 }
 
@@ -229,13 +236,10 @@ pub(crate) fn format(
 ) -> Vec<Part> {
     let (dates, numbers) = (&locale.dates, &locale.numbers);
     let c = civil(ms + f64::from(offset) * 60_000.0);
-    let mut parts = Vec::new();
     let calendar = Calendar::resolve(f.calendar.or(locale.calendar), dates);
-    let date = date_parts(&c, f, calendar, dates, numbers);
+    let mut parts = date_parts(&c, f, calendar, dates, numbers);
     let time = time_parts(&c, f, locale, zone, offset, abbr, long);
-    let has_date = !date.is_empty();
-    parts.extend(date);
-    if has_date && !time.is_empty() {
+    if !parts.is_empty() && !time.is_empty() {
         literal(&mut parts, &dates.date_time_sep);
     }
     parts.extend(time);
@@ -274,6 +278,34 @@ fn narrow(name: &str) -> String {
     name.chars().next().map(String::from).unwrap_or_default()
 }
 
+/// A month that is not written by its name in a date.
+#[cold]
+#[inline(never)]
+fn undated_month(
+    c: &Civil,
+    f: &Format,
+    text: Text,
+    dates: &Dates,
+    names: &Names,
+    numbers: &Numbers,
+) -> String {
+    let month = c.month as usize - 1;
+    if dates.months[usize::from(f.day.is_none())] == Months::Numbered {
+        return numbers.in_digits(c.month.to_string());
+    }
+    let name = match text {
+        Text::Long => dates
+            .standing_month(month, false)
+            .unwrap_or(&names.months[month]),
+        Text::Short => dates
+            .standing_month(month, true)
+            .unwrap_or(&names.months_short[month]),
+        // No language with stand-alone names has narrow ones of its own.
+        Text::Narrow => return narrow(&names.months_short[month]).to_uppercase(),
+    };
+    name.to_owned()
+}
+
 fn date_parts(
     c: &Civil,
     f: &Format,
@@ -300,26 +332,24 @@ fn date_parts(
     // Chinese, Japanese and Korean separators are units (`年`): kept after
     // the last field too.
     let attach = dates.cjk;
-    let fields: Vec<(Field, &str)> = template
-        .iter()
-        .filter(|(field, _)| match field {
-            Field::Year => f.year.is_some(),
-            Field::Month => f.month.is_some(),
-            Field::Day => f.day.is_some(),
-        })
-        .map(|(field, sep)| (*field, sep.as_str()))
-        .collect();
+    let fields = template.iter().filter(|(field, _)| match field {
+        Field::Year => f.year.is_some(),
+        Field::Month => f.month.is_some(),
+        Field::Day => f.day.is_some(),
+    });
+    let count = fields.clone().count();
     // A month alone is written by its stand-alone name where the language
     // has one (Chinese `十月`, its narrow `10`), without the unit after it.
-    let alone_month = match (fields.as_slice(), f.month) {
-        ([(Field::Month, _)], Some(Month::Text(Text::Long))) => names.months_alone.as_ref(),
-        ([(Field::Month, _)], Some(Month::Text(Text::Narrow))) => names.months_narrow.as_ref(),
+    let only = fields.clone().next().filter(|_| count == 1);
+    let alone_month = match (only, f.month) {
+        (Some((Field::Month, _)), Some(Month::Text(Text::Long))) => names.months_alone.as_ref(),
+        (Some((Field::Month, _)), Some(Month::Text(Text::Narrow))) => names.months_narrow.as_ref(),
         _ => None,
     };
     if let Some(alone) = alone_month {
         field(&mut parts, "month", alone[c.month as usize - 1].clone());
     }
-    for (i, (kind, sep)) in fields.iter().enumerate() {
+    for (i, (kind, sep)) in fields.enumerate() {
         if alone_month.is_some() {
             break;
         }
@@ -327,7 +357,7 @@ fn date_parts(
             Field::Year => {
                 // The Buddhist era goes before a year alone and in the
                 // full style (`พ.ศ. 2569`).
-                if buddhist && (fields.len() == 1 || f.date_style == Some("full")) {
+                if buddhist && (count == 1 || f.date_style == Some("full")) {
                     field(&mut parts, "era", dates.buddhist_era.clone());
                     literal(&mut parts, " ");
                 }
@@ -338,16 +368,11 @@ fn date_parts(
                 // Only a number takes the numbering system's digits: a
                 // name keeps its own (`1월`).
                 let value = match f.month {
-                    // Chinese and Japanese: a month with a name is its
-                    // number and the unit after it.
-                    Some(Month::Text(_))
-                        if dates.cjk && names.months[c.month as usize - 1].is_empty() =>
+                    // Its number, or its name without a day.
+                    Some(Month::Text(text))
+                        if dates.months[usize::from(f.day.is_none())] != Months::Dated =>
                     {
-                        numbers.in_digits(c.month.to_string())
-                    }
-                    // Without names: written as a number.
-                    Some(Month::Text(_)) if dates.text.is_none() => {
-                        numbers.in_digits(c.month.to_string())
+                        undated_month(c, f, text, dates, names, numbers)
                     }
                     Some(Month::Text(Text::Long)) => names.months[c.month as usize - 1].to_owned(),
                     Some(Month::Text(Text::Short)) => {
@@ -367,7 +392,7 @@ fn date_parts(
                 field(&mut parts, "day", numbers.in_digits(num(c.day, style)));
             }
         }
-        if attach || i + 1 < fields.len() {
+        if attach || i + 1 < count {
             literal(&mut parts, sep);
         }
     }
@@ -450,7 +475,7 @@ fn time_parts(
         if !clock.is_empty() {
             literal(&mut clock, ":");
         }
-        let value = if f.hour.is_some() {
+        let value = if f.pads_minute(dates) {
             pad2(c.minute)
         } else {
             num(c.minute, style)
@@ -673,6 +698,69 @@ mod tests {
             assert_eq!(fmt(tag, long), long_date, "{tag}");
             assert_eq!(fmt(tag, short), short_date, "{tag}");
         }
+    }
+
+    /// CLDR's stand-alone month names: Russian and Polish write a month in
+    /// the genitive after a day only, so not alone and not with a year.
+    #[test]
+    fn months_without_a_day_are_not_in_the_genitive() {
+        // The 15th of each month of 2026, from the day of the year.
+        let months = [14, 45, 73, 104, 134, 165, 195, 226, 257, 287, 318, 348]
+            .map(|day| 1_767_225_600_000.0 + f64::from(day) * 86_400_000.0);
+        let write = |tag: &str, ms: f64, month: Text, year: bool, day: bool| -> String {
+            let f = Format {
+                month: Some(Month::Text(month)),
+                year: year.then_some(Num::Numeric),
+                day: day.then_some(Num::Numeric),
+                ..Format::default()
+            };
+            let locale = resolve(&[tag.to_owned()], "en-US");
+            format(ms, 0, Zone::Utc, None, None, &f, &locale)
+                .into_iter()
+                .map(|p| p.value)
+                .collect()
+        };
+        let cases = [
+            (
+                "ru-RU",
+                Text::Long,
+                "январь февраль март апрель май июнь июль август сентябрь октябрь ноябрь декабрь",
+            ),
+            (
+                "ru-RU",
+                Text::Short,
+                "янв. февр. март апр. май июнь июль авг. сент. окт. нояб. дек.",
+            ),
+            (
+                "pl-PL",
+                Text::Long,
+                "styczeń luty marzec kwiecień maj czerwiec lipiec sierpień wrzesień październik \
+                 listopad grudzień",
+            ),
+            (
+                "pl-PL",
+                Text::Short,
+                "sty lut mar kwi maj cze lip sie wrz paź lis gru",
+            ),
+        ];
+        for (tag, style, names) in cases {
+            for (ms, name) in months.into_iter().zip(names.split(' ')) {
+                assert_eq!(write(tag, ms, style, false, false), name, "{tag}");
+                assert_eq!(
+                    write(tag, ms, style, true, false),
+                    format!("{name} 2026"),
+                    "{tag}"
+                );
+            }
+        }
+        // After a day the genitive stays.
+        let may = months[4];
+        assert_eq!(write("ru-RU", may, Text::Long, false, true), "15 мая");
+        assert_eq!(write("ru-RU", may, Text::Short, true, true), "15 мая 2026");
+        assert_eq!(write("pl-PL", may, Text::Long, true, true), "15 maja 2026");
+        // Chinese keeps its number beside a year, its own name alone.
+        assert_eq!(write("zh-CN", may, Text::Long, true, false), "2026年5月");
+        assert_eq!(write("zh-CN", may, Text::Long, false, false), "五月");
     }
 
     /// Each row of #4645's dates as Node 26 (ICU 78.3, CLDR 48) writes it,
@@ -1116,6 +1204,22 @@ mod tests {
         assert_eq!(fmt("en-US", both), "10/16/2026, 3:04:05 PM");
         assert_eq!(fmt("ja-JP", both), "2026/10/16 15:04:05");
         assert_eq!(fmt("ko-KR", both), "2026. 10. 16. 오후 3:04:05");
+    }
+
+    #[test]
+    fn minutes_before_seconds_have_two_digits() {
+        let time = Format { hour: None, ..TIME };
+        assert_eq!(fmt("en-US", time), "04:05");
+        assert_eq!(fmt("de-DE", time), "04:05");
+        assert_eq!(fmt("ja-JP", time), "04:05");
+        // Persian writes the minute as it is.
+        assert_eq!(fmt("fa-IR", time), "۴:۰۵");
+        // A minute without seconds is not a clock reading.
+        let minute = Format {
+            second: None,
+            ..time
+        };
+        assert_eq!(fmt("en-US", minute), "4");
     }
 
     #[test]

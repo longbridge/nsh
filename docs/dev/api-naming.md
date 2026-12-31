@@ -217,6 +217,9 @@ go elsewhere under these rules rather than into them.
 - **State styles**: `active`, `hover`, `focus`, `disabled`, `selected` as `<state>:` classes and `<state>Style`
   objects (GPUI `InteractiveElement::active` / `hover`, `ButtonStyles::selected` / `disabled`). Later states win, and
   `disabled` wins over all (`state_style.rs` `resolve_style`). No per-feedback props (`activeOpacity`).
+- **Overflow**: the style keeps CSS's and React Native's `overflow` and its `visible` / `hidden`
+  words; Rust's `.overflow_visible()` builder sits beside `.overflow_hidden()`. Only an explicit
+  `visible` differs from unset, and only Android's native component clip reads it.
 - **Roles, not looks**: a choice that means something says what (`role: "cancel" | "destructive"`, as SwiftUI's
   `ButtonRole`); a look is the app's (`gpui-component`'s `ok_variant` has no `nsh-base` counterpart). An element's
   accessibility role is `role` (GPUI `.role(Role::…)`, `Button::role`), its name `accessibilityLabel`
@@ -486,6 +489,7 @@ them yet (`compatibility.md`). The frozen RN-shaped modules keep their names. A 
 | **`nsh/mobile`: `BackHandler`** | | | |
 | `BackHandler.addEventListener("hardwareBackPress", l)` → `{ remove() }` | `BackHandler.on("press", l)` → `() => void` | Listening | Removed with the component it was added in; `l` returns `true` when it handled the press. As `NavPage`'s `onBackPress` |
 | AndroidX `OnBackPressedCallback.handleOnBackStarted` / `handleOnBackProgressed` / `handleOnBackCancelled`, `BackEventCompat` | `BackHandler.on("progress", l)` → `() => void`; Rust `on_back_progress(f)`, `BackProgressEvent { phase, progress, edge }`, `BackPhase` | Listening | The four callbacks are one event's `phase` (`start`, `move`, `end`, `cancel`), as `PinchPhase` and `TouchPhase` name them; `progress` keeps `BackEventCompat`'s name, `edge` is a `PanEdge` as `panActivation`'s `edge` |
+| UIKit `application(_:supportedInterfaceOrientationsFor:)`, Android `Activity.setRequestedOrientation` | `setSupportedOrientations(orientations)` of `nsh/mobile`; Rust `set_supported_orientations(..)` | `NavPage`'s `supportedOrientations`, `setColorScheme` | The page prop's word and values, set for the app: a page shown with its own decides over it (UIKit intersects the two). `[]` gives back the ones the app declares, as `undefined` on the page does; no second name to release it |
 | **`nsh`: `Clipboard`** | | | |
 | `getString`, `setString`, `hasString` | `readText()`, `writeText(text): Promise<void>`, `write({ text, html }): Promise<void>`, `hasText()` | Where names come from | The DOM's `navigator.clipboard`; GPUI's `read_from_clipboard` / `write_to_clipboard` |
 | `getImage`, `setImage`, `hasImage`, `getFiles` | `readImage()`, `writeImage(src)`, `hasImage()`, `readFiles()` | Where names come from | |
@@ -692,6 +696,7 @@ and `Input`'s React Native names follow the rules as well.
 | `TabBar`'s indicator (`gpui-component`'s `TabBar::render_indicator`: the `Underline`, `Pill` and `Segmented` variants' sliding element, `spring_move`) | `Tabs`' `indicatorClass` / `indicatorStyle` | `tab_bar.rs` (`render_indicator`, `TabIndicatorBounds`); `Progress`'s and `Checkbox`'s `indicatorClass` / `indicatorStyle` | `gpui-base` has none: the styled layer's indicator becomes a part of `Tabs`, named after it, its look the app's and its variants the app's classes (an underline: `bottom-0 h-[2px]`; a pill or a segment: `inset-y-1` and a fill). It is there only while the app styles it. The core places it on the selected tab (`View::follow`) where `gpui-component` measures every tab in each render; it travels with `spring_move`'s spring, natively |
 | **DockArea** (`nsh/base`) | | | |
 | `Panel::toolbar_buttons` (`gpui-component` dock: the displayed panel's buttons at the end of its tab panel's tab bar) | `renderToolbar: (tab: DockTab) => JSX.Element`; Rust `.render_toolbar(..)` | `dock/panel.rs` (`toolbar_buttons`), `dock/tab_panel.rs`; `renderTab`, `renderDock` | As in GPUI the toolbar belongs to the displayed panel, not to the group: a render prop given that panel's `DockTab`, so no group type; the only other bar slot is `renderTabBarPrefix` (GPUI Kit `TabBar::prefix`) at the bar's start, for room or controls that should not scroll with the tabs |
+| `DockArea::set_bottom_dock_span(BottomDockSpan)` (`Center`, `LeftAndCenter`, `CenterAndRight`, `Full`) | `bottomDockSpan?: BottomDockSpan` (`"center" \| "leftAndCenter" \| "centerAndRight" \| "full"`); Rust `.bottom_dock_span(..)` | gpui-kit #5343; VS Code's panel alignment (Center, Left, Right, Justify), Qt's `QMainWindow::setCorner` | GPUI Kit's name and values; a prop, as every choice of the area's. `Left` and `Right` are `DockPlacement`'s, so they mirror from right to left |
 | **Toggle** (`nsh/base`) | | | |
 | `Toggle::pressed(bool)`, `on_change(bool, &ClickEvent, ..)` | `pressed`, `onChange({ pressed: boolean })` | `toggle.rs`; `Switch`'s `checked` / `onChange({ checked })` | The value convention; the next value is the opposite of `pressed`, whatever the app passes back |
 | `ToggleStyles::pressed`, `disabled` | `pressedStyle`, `aria-pressed:`; `disabledStyle`, `disabled:` | `toggle.rs` `ToggleStyles`; the core's `pressedStyle` (#609) | State styles, as `CheckboxStyles::checked` → `checkedStyle`; `pressed` is ARIA's `aria-pressed`, `active:` the press in progress |
@@ -1257,5 +1262,5 @@ for now (`TestStep::PressButton` carries it to a real host; `Native::press_butto
 `PickedVideo` is `PickedImage`'s `{ file, size }` and `duration` in seconds, as `<Video>`'s `onLoad` gives it. `file` is
 a `File` whose bytes stay on disk, where Flutter's `XFile` and Expo's `ImagePicker` give a path or a URI: an app reads,
 plays and uploads a `File` without a grant for a path, and nobody has to delete it. Rust's `photos::pick_video()` gives
-`PickedVideo { file, duration }`, whose `file.size` is the size in pixels, as for a picked image. GPUI Kit has no
-counterpart.
+`PickedVideo { file, duration }`, whose `file.size` is the size in pixels, as for a picked image. `duration` is 0
+when the file does not say it, which some recordings on Android do not. GPUI Kit has no counterpart.

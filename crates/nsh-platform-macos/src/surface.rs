@@ -1518,7 +1518,8 @@ impl Surface {
     /// forever, which no test step waits for), the platform's own (scroll
     /// glides, zooms; not a scroll indicator's fade, after which nothing
     /// changes) or a view's transitions (not its keyframes repeating
-    /// forever); or batches wait for the next frame.
+    /// forever); or batches wait for the next frame, or a shader or a GPU
+    /// view for its picture.
     #[cfg(feature = "dev")]
     pub(crate) fn animating(&self) -> bool {
         self.anim.borrow().finishing()
@@ -1526,6 +1527,8 @@ impl Surface {
             || self.size_waiting()
             || !self.queued.borrow().is_empty()
             || self.native.hosted_content_loading()
+            || crate::shader::picture_due(self)
+            || crate::gpu_view::picture_due(self)
     }
 
     /// Only a configured test session owns a private clipboard.
@@ -2376,7 +2379,6 @@ mod tests {
     use std::{
         cell::Cell,
         rc::Rc,
-        sync::{Mutex, MutexGuard},
         time::{Duration, Instant},
     };
 
@@ -2387,26 +2389,185 @@ mod tests {
         geometry::Points,
     };
     use nsh_engine::{Environment, perf::PerfMonitor};
-    use objc2::MainThreadMarker;
 
     use super::{
         NodeId, NshView, Surface, frame_rate_range, keeper_runs_frame, keeper_wait, vsync_at,
     };
-
-    /// Detached AppKit views share class/object state across unit tests.
-    fn detached_views_lock() -> MutexGuard<'static, ()> {
-        static DETACHED_VIEWS: Mutex<()> = Mutex::new(());
-        DETACHED_VIEWS
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
+    use crate::test_appkit::lock as detached_views_lock;
 
     fn detached_surface() -> Rc<Surface> {
-        // SAFETY: the marker is used only for a detached hierarchy: the test
-        // opens no window, starts no application or event monitor, and keeps
-        // every view on this thread.
-        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let mtm = crate::test_appkit::marker();
         Surface::detached_for_tests(mtm, Environment::default())
+    }
+
+    /// Its root as though in a window of 100 by 100 points.
+    fn in_a_window(surface: &Surface) {
+        use objc2_foundation::{NSPoint, NSRect, NSSize};
+        let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(100.0, 100.0));
+        surface.root.ns().setFrame(frame);
+        surface.root.set_test_top_shown(true);
+    }
+
+    /// A still shader for view 10, `blue` in its colour.
+    fn still_shader(blue: &str) -> MountItem {
+        use nsh_core::shader::{Shader, ShaderLayer};
+        let source = format!("fn shade(uv: vec2f) -> vec4f {{ return vec4f(uv, {blue}, 1.0); }}");
+        let shader = Shader::compile(&source).expect("a shader");
+        let layer = ShaderLayer::new(shader, &[], &mut Vec::new());
+        MountItem::Shader {
+            id: 10,
+            layer: Some(std::sync::Arc::new(layer)),
+        }
+    }
+
+    /// Mounts view 10, 40 points wide and high, with `item`.
+    fn mount_in_sight(surface: &Rc<Surface>, item: MountItem) {
+        let side = Points(40.0);
+        let items = vec![
+            MountItem::Create {
+                id: 10,
+                kind: ViewKind::View,
+            },
+            MountItem::Insert {
+                parent: nsh_core::ROOT_ID,
+                child: 10,
+                before: None,
+            },
+            MountItem::Frame {
+                id: 10,
+                frame: Bounds::new(Point::default(), nsh_core::Size::new(side, side)),
+            },
+            item,
+        ];
+        surface.apply(&MountBatch { items });
+        assert!(surface.mounter.borrow().views[&10].shown());
+    }
+
+    /// Without a GPU device a shader's picture never comes: none is due
+    /// once the device was looked for.
+    #[test]
+    fn a_shader_has_no_picture_due_without_a_device() {
+        let _appkit = crate::test_appkit::lock();
+        let surface = detached_surface();
+        in_a_window(&surface);
+        mount_in_sight(&surface, still_shader("0.0"));
+        assert!(crate::shader::picture_due(&surface), "the device opens");
+        assert!(!crate::shader::open_for_tests(&surface, false));
+        assert!(!crate::shader::picture_due(&surface));
+    }
+
+    /// A still shader's picture is due until its frame shows, whatever it
+    /// waits for (the device, its pipeline, the GPU), and not out of sight.
+    #[test]
+    fn a_shader_has_a_picture_due_until_its_frame_shows() {
+        let _appkit = crate::test_appkit::lock();
+        let surface = detached_surface();
+        in_a_window(&surface);
+        let due = || {
+            let due = crate::shader::picture_due(&surface);
+            #[cfg(feature = "dev")]
+            assert!(!due || surface.animating(), "a test step waits for it");
+            due
+        };
+        assert!(!due(), "no shader");
+        mount_in_sight(&surface, still_shader("0.0"));
+        assert!(due(), "the device opens");
+        if !crate::shader::open_for_tests(&surface, true) {
+            eprintln!("no GPU: skipped");
+            return;
+        }
+        assert!(due(), "its pass is queued");
+        crate::shader::pass(&surface);
+        assert!(due(), "its pipeline compiles");
+        surface.root.set_test_top_shown(false);
+        assert!(!due(), "out of sight");
+        surface.root.set_test_top_shown(true);
+        assert!(due(), "in sight again");
+        let shows = || {
+            let start = Instant::now();
+            while due() {
+                assert!(start.elapsed() < Duration::from_secs(10), "no frame");
+                std::thread::sleep(Duration::from_millis(2));
+                crate::shader::pass(&surface);
+            }
+        };
+        shows();
+        assert!(surface.frame_callbacks.borrow().is_empty(), "off the link");
+        let view = surface.mounter.borrow().views[&10].clone();
+        let layer = view.ns().layer().expect("a layer");
+        // SAFETY: getters, on the thread that owns the layers.
+        let shown = unsafe {
+            layer
+                .sublayers()
+                .is_some_and(|l| l.iter().any(|l| l.contents().is_some()))
+        };
+        assert!(shown, "its frame shows");
+        let apply = |items| surface.apply(&MountBatch { items });
+        apply(vec![still_shader("1.0")]);
+        assert!(due(), "another shader");
+        shows();
+        apply(vec![still_shader("0.5")]);
+        assert!(due());
+        apply(vec![MountItem::Delete { id: 10 }]);
+        crate::shader::pass(&surface);
+        assert!(!due(), "deleted");
+    }
+
+    /// A GPU view's picture is due while the render thread draws it, off
+    /// the display link too, and not once it shows.
+    #[cfg(feature = "shader")]
+    #[test]
+    fn a_gpu_view_has_a_picture_due_while_the_render_thread_draws() {
+        let _appkit = crate::test_appkit::lock();
+        use std::sync::mpsc::{Receiver, channel};
+        struct Held(Receiver<()>, std::sync::mpsc::Sender<()>);
+        impl nsh_gpu::GpuRenderer for Held {
+            fn render(&mut self, _: &mut nsh_gpu::GpuFrame<'_>) {
+                let _ = self.1.send(());
+                let _ = self.0.recv();
+            }
+        }
+        let surface = detached_surface();
+        in_a_window(&surface);
+        if !crate::shader::open_for_tests(&surface, true) {
+            eprintln!("no GPU: skipped");
+            return;
+        }
+        let due = || {
+            let due = crate::gpu_view::picture_due(&surface);
+            #[cfg(feature = "dev")]
+            assert!(!due || surface.animating(), "a test step waits for it");
+            due
+        };
+        assert!(!due(), "no GPU view");
+        let ((release, held), (tell, drawing)) = (channel(), channel());
+        let held = std::sync::Mutex::new(Some(Held(held, tell)));
+        let source = nsh_gpu::renderer_source(move || {
+            let mut held = held.lock().unwrap_or_else(|e| e.into_inner());
+            held.take().expect("made once")
+        });
+        let item = MountItem::GpuView {
+            id: 10,
+            source: Some(source),
+        };
+        mount_in_sight(&surface, item);
+        assert!(due(), "its pass is queued");
+        let held = surface.gpu.borrow_mut();
+        assert!(due(), "asked while a pass holds the views");
+        drop(held);
+        crate::gpu_view::pass_for_tests(&surface);
+        drawing
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the render thread draws");
+        assert!(surface.frame_callbacks.borrow().is_empty(), "off the link");
+        assert!(due(), "the render thread draws it");
+        release.send(()).unwrap();
+        let start = Instant::now();
+        while due() {
+            assert!(start.elapsed() < Duration::from_secs(10), "no frame");
+            std::thread::sleep(Duration::from_millis(2));
+            crate::gpu_view::pass_for_tests(&surface);
+        }
     }
 
     /// A view that only says its direction (`MountItem::Directions`) stays a
@@ -2831,6 +2992,42 @@ mod tests {
                 .expect("mounted")
         });
         (surface, views)
+    }
+
+    /// A deleted view keeps nothing of being measured in a popup, and the
+    /// views it was in are measured again without it, whichever of them stay
+    /// and whether it is gone at once or animates out.
+    #[test]
+    fn a_popup_does_not_count_what_was_deleted_in_it() {
+        use nsh_core::overlay::room;
+        let _guard = detached_views_lock();
+        for ids in [&[12][..], &[11, 12], &[12, 11]] {
+            for fades in [false, true] {
+                let case = format!("{ids:?}, fades {fades}");
+                let (surface, views) = panel_to_remove();
+                let [panel, card, dot] = &views;
+                dot.state_mut().frame.origin.x = Points(50.0);
+                assert_eq!(room::drawn(panel).rest.right, Points(70.0), "{case}");
+                assert!(views.iter().all(|v| v.measured().is_kept()), "{case}");
+                let start = objc2_quartz_core::CACurrentMediaTime();
+                let mut batch = deletes(ids);
+                if fades {
+                    batch.items.splice(0..0, fade_out(&ids[..1]).items);
+                }
+                surface.apply(&batch);
+                assert!(!dot.measured().is_kept(), "{case}");
+                assert!(!panel.measured().is_kept(), "{case}");
+                if fades {
+                    for n in 1..=30 {
+                        // As a batch does while it is open.
+                        room::drawn(panel);
+                        surface.frame(start + f64::from(n) / 60.0, 1.0 / 60.0, true);
+                    }
+                }
+                assert_eq!(room::drawn(panel).rest.right, Points(20.0), "{case}");
+                assert_eq!(card.has_parent(), ids.len() == 1, "{case}");
+            }
+        }
     }
 
     fn fade_out(ids: &[NodeId]) -> MountBatch {
