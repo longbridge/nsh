@@ -287,7 +287,7 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   (`NshView::redraw`: a plain `CALayer` sublayer whose delegate draws in `drawLayer:inContext:`, above the decoration
   behind the view and below its children); no view uses `drawRect:`, every view uses `updateLayer` and gets no backing
   store. Implicit animations are off for every change NSH makes (`surface::quiet`; the content layer's delegate
-  answers no action). Content layers include the host's bounds scale in their backing density; NSH's transforms
+  answers no action, and neither does the scroll indicator's or the refresh spinner's layer, `scroll::StillLayer`). Content layers include the host's bounds scale in their backing density; NSH's transforms
   and scroll zooms compose with it through the existing quantized sharpening path, without counting zoom twice.
   Images, shader frames and transition snapshots use `view::backing_scale_of`, the device pixels per point in
   the view's coordinates. Content layers refresh when created, reattached or notified of backing changes;

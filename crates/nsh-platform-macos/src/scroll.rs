@@ -73,11 +73,14 @@ use nsh_core::{
         wheel_glide::{Glide, Notches},
     },
 };
-use objc2::{MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, rc::Retained};
+use objc2::{
+    AnyThread, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, rc::Retained,
+    runtime::AnyObject,
+};
 use objc2_app_kit::{NSResponder, NSScroller, NSScrollerStyle, NSView, NSWindowOrderingMode};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGColor;
-use objc2_foundation::{NSArray, NSNumber, NSObject, NSObjectProtocol, NSPoint};
+use objc2_foundation::{NSArray, NSNumber, NSObject, NSObjectProtocol, NSPoint, NSString};
 use objc2_quartz_core::{CAGradientLayer, CALayer, CATransform3D};
 use rustc_hash::FxHashMap;
 
@@ -2400,6 +2403,32 @@ define_class!(
     }
 );
 
+define_class!(
+    // SAFETY: CALayer asks nothing of its subclasses here, and there is
+    // nothing to drop.
+    /// A layer that changes at once whoever changes it: one that is no
+    /// view's own animates each change implicitly unless its caller turned
+    /// that off ([`crate::surface::quiet`]).
+    #[unsafe(super(CALayer, NSObject))]
+    #[name = "NshStillLayer"]
+    struct StillLayer;
+
+    impl StillLayer {
+        #[unsafe(method_id(actionForKey:))]
+        fn action_for_key(&self, _key: &NSString) -> Option<Retained<AnyObject>> {
+            None
+        }
+    }
+);
+
+impl StillLayer {
+    fn create() -> Retained<CALayer> {
+        // SAFETY: CALayer's designated initializer.
+        let layer: Retained<Self> = unsafe { msg_send![Self::alloc(), init] };
+        Retained::into_super(layer)
+    }
+}
+
 /// A layer in `view`'s overlay view (made on first use), which stays the
 /// size of the view.
 fn overlay_layer(
@@ -2419,7 +2448,7 @@ fn overlay_layer(
             host
         }
     };
-    let layer = CALayer::new();
+    let layer = StillLayer::create();
     layer.setAnchorPoint(CGPoint::new(0.0, 0.0));
     host.layer()?.addSublayer(&layer);
     Some(layer)
@@ -2626,7 +2655,7 @@ fn update_overlays_with(view: &NshView, visible: Option<Bounds<Points>>) {
     if s.live.spinner.is_none() {
         s.live.spinner = overlay_layer(view, &mut s.live.overlay).inspect(|layer| {
             for _ in 0..SPOKES {
-                let spoke = CALayer::new();
+                let spoke = StillLayer::create();
                 spoke.setBounds(rect(0.0, 0.0, 2.5, 5.5));
                 spoke.setCornerRadius(1.25);
                 layer.addSublayer(&spoke);
