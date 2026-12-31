@@ -2716,7 +2716,7 @@ fn set_prop(
 #[inline(never)]
 fn unset_prop(cx: *mut JsContext, id: NodeId, name: &str, prev: JsValue) -> Result<(), JsValue> {
     // SAFETY: an inline check of a borrowed value.
-    if name != "captureKeys" || unsafe { qjs::JS_IsUndefined(prev) } {
+    if unsafe { qjs::JS_IsUndefined(prev) } || name != "captureKeys" {
         return Ok(());
     }
     let prop = nsh_core::Prop::KeyCapture(nsh_core::KeyCapture::None);
