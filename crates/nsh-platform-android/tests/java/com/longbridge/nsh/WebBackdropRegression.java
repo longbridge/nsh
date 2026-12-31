@@ -5,8 +5,10 @@ import android.app.Activity;
 import android.app.Instrumentation;
 import android.content.Intent;
 import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Rect;
+import android.graphics.drawable.ColorDrawable;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -104,6 +106,9 @@ public final class WebBackdropRegression extends Instrumentation {
             assertPainted();
             onMain(host::finish);
             waitForIdleSync();
+            wholePage(intent);
+            onMain(host::finish);
+            waitForIdleSync();
             longPage(intent, page -> { });
             onMain(host::finish);
             waitForIdleSync();
@@ -119,7 +124,7 @@ public final class WebBackdropRegression extends Instrumentation {
             longPage(intent, HostActivity::makeHero);
             flyBack();
             result.putString("stream",
-                    "WebBackdropRegression: PASS (pixels, blur, shared layer lifetime, long pages)\n");
+                    "WebBackdropRegression: PASS (pixels, blur, shared layer lifetime, whole and long pages)\n");
         } catch (Throwable error) {
             result.putString("stream", "WebBackdropRegression: FAIL " + android.util.Log.getStackTraceString(error));
             status = Activity.RESULT_CANCELED;
@@ -134,15 +139,39 @@ public final class WebBackdropRegression extends Instrumentation {
         afterFrame();
     }
 
+    /** Opens a page of {@code rows} at its full length in a scroll view. */
+    private void open(Intent intent, int rows) throws Exception {
+        intent.putExtra("rows", rows);
+        host = (HostActivity) startActivitySync(intent);
+        await(() -> host.web.getContentHeight() >= rows * ROW && host.web.getHeight() >= rows * ROW * host.density - 1);
+    }
+
+    /** A page that fits the GPU's largest texture is on its layer whole: scrolling does not draw it again. */
+    private void wholePage(Intent intent) throws Exception {
+        open(intent, FEW_ROWS);
+        assertRows(0);
+        AtomicInteger drawn = new AtomicInteger();
+        // Drawn with the page, each time.
+        onMain(() -> host.web.setForeground(new ColorDrawable() {
+            @Override public void draw(Canvas canvas) { drawn.incrementAndGet(); }
+        }));
+        await(() -> drawn.get() > 0);
+        afterFrame();
+        int before = drawn.get(), most = host.web.getHeight() - host.scroller.getHeight();
+        glide(most);
+        assertRows(most);
+        glide(0);
+        int again = drawn.get() - before;
+        require(again == 0, "scrolling drew a page that fits its layer again, " + again + " times");
+    }
+
     /**
      * A page longer than the GPU's largest texture, at its full length in a scroll view: wherever it is scrolled to, in
      * a jump or animated, it is painted, in the window and behind the blur, and the window comes to rest. So it does in
      * what {@code around} puts it in.
      */
     private void longPage(Intent intent, Consumer<HostActivity> around) throws Exception {
-        intent.putExtra("long", true);
-        host = (HostActivity) startActivitySync(intent);
-        await(() -> host.web.getContentHeight() >= ROWS * ROW && host.web.getHeight() >= ROWS * ROW * host.density - 1);
+        open(intent, ROWS);
         onMain(() -> around.accept(host));
         int most = Math.round(host.web.getHeight() * host.scale) - host.scroller.getHeight();
         for (int to : new int[] {0, most / 2, most / 2 + host.scroller.getHeight() / 3, most}) {
@@ -190,15 +219,15 @@ public final class WebBackdropRegression extends Instrumentation {
         assertRows(from);
     }
 
-    /** The long page, scrolled to {@code at}, is painted there and comes to rest. */
+    /** The page of rows, scrolled to {@code at}, is painted there and comes to rest. */
     private void assertRows(int at) throws Exception {
         long deadline = SystemClock.uptimeMillis() + 5000;
         while (!rowsPainted()) {
-            require(SystemClock.uptimeMillis() < deadline, "a long page is not painted at " + at);
+            require(SystemClock.uptimeMillis() < deadline, "the page is not painted at " + at);
             Thread.sleep(50);
         }
-        require(contrast() < 8, "the overlay must blur a long page at " + at);
-        require(behind() < 235, "a long page must show behind the overlay at " + at + ": " + behind());
+        require(contrast() < 8, "the overlay must blur the page at " + at);
+        require(behind() < 235, "the page must show behind the overlay at " + at + ": " + behind());
         Thread.sleep(500);
         int before = host.frames.get();
         Thread.sleep(2000);
@@ -333,12 +362,14 @@ public final class WebBackdropRegression extends Instrumentation {
 
     /** The rows of the long page, and how high each is (CSS px, dp): 84,000 px on a Pixel. */
     private static final int ROWS = 400, ROW = 80;
+    /** The rows of one that fits any GPU's largest texture: 6,300 px on a Pixel, more than two windows. */
+    private static final int FEW_ROWS = 30;
 
     private static int green(int row) {
         return 60 + row * 37 % 180;
     }
 
-    /** A nested WebBox, two native siblings, and constant HTML taller than the viewport, or a long page. */
+    /** A nested WebBox, two native siblings, and constant HTML taller than the viewport, or a page of rows. */
     public static final class HostActivity extends Activity {
         NshView owner;
         WebBox box;
@@ -360,10 +391,10 @@ public final class WebBackdropRegression extends Instrumentation {
             root.addView(page, new FrameLayout.LayoutParams(-1, -1));
             box = (WebBox) WebBox.make(this, owner.mounter(), 4);
             web = (WebView) box.getChildAt(0);
-            boolean tall = getIntent().getBooleanExtra("long", false);
-            if (tall) {
+            int rows = getIntent().getIntExtra("rows", 0);
+            if (rows > 0) {
                 scroller = new ScrollBox(this, owner.mounter(), 2);
-                scroll(box, getResources().getDisplayMetrics().widthPixels, Math.round(ROWS * ROW * density));
+                scroll(box, getResources().getDisplayMetrics().widthPixels, Math.round(rows * ROW * density));
                 page.addView(scroller, new FrameLayout.LayoutParams(-1, -1));
                 getWindow().addOnFrameMetricsAvailableListener((window, metrics, dropped) -> frames.incrementAndGet(),
                         new Handler(Looper.getMainLooper()));
@@ -375,7 +406,7 @@ public final class WebBackdropRegression extends Instrumentation {
                     + "header{height:100px;background:repeating-linear-gradient(90deg,#142e44 0 12px,white 12px 24px)}"
                     + "section{box-sizing:border-box;height:180px;padding:24px;background:#c7e6fa}</style><header></header>";
             for (int i = 0; i < 20; i++) html += "<section>Persistent WebView paragraph " + i + ".</section>";
-            if (tall) html = longHtml();
+            if (rows > 0) html = rowsHtml(rows);
             box.configure(new Object[]{2, html, "https://blur.test/"}, null, null, null, true, true, false, false, null, null, false);
             first = overlay(6, 36);
             second = overlay(8, 120);
@@ -482,12 +513,12 @@ public final class WebBackdropRegression extends Instrumentation {
         }
 
         /** Rows striped on the left half, each of a color of its own on the right. */
-        private static String longHtml() {
+        private static String rowsHtml(int rows) {
             StringBuilder html = new StringBuilder("<!doctype html><meta name='viewport' content='width=device-width'>"
                     + "<style>body{margin:0}div{height:" + ROW + "px;background:"
                     + "repeating-linear-gradient(90deg,#142e44 0 12px,white 12px 24px)}i{display:block;height:100%;"
                     + "margin-left:50%}</style>");
-            for (int i = 0; i < ROWS; i++) {
+            for (int i = 0; i < rows; i++) {
                 html.append("<div><i style='background:rgb(200,").append(green(i)).append(",250)'></i></div>");
             }
             return html.toString();
