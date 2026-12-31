@@ -761,7 +761,8 @@ The paths below keep their existing behavior:
   typed past the room left became the text). What it commits is clipped: `insertText:replacementRange:`,
   `commit_marked` on blur, and `unmarkText` (a return during a composition), which AppKit performs as removing the
   marked text and inserting it again unmarked.
-- **At the root** (`view.rs` `keyDown:` → `input::key`): the selected text's Cmd+A / Cmd+C / Escape (`text.rs`;
+- **At the root** (`view.rs` `keyDown:` → `input::key`): a hidden text or selectable view, including one under a
+  hidden parent, keeps its selection but does not answer selection commands. The selected text's Cmd+A / Cmd+C / Escape (`text.rs`;
   also the root's `selectAll:` / `copy:` for the menu), Shift with the arrows, Home and End extending a selectable
   view's selection (`text::extend_key` → `selectable_view::extend_by_key`, `NSTextView`'s `…AndModifySelection:`
   bindings; `scroll::reveal_rect` brings the focus's caret into view), going back (`navigation::key_pressed`: Escape, Option+Left,
