@@ -665,8 +665,8 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   of the range, allowing for rounding) and rejects larger jumps. The app chooses the actual step size.
 - **Frames**: `requestAnimationFrame` / `cancelAnimationFrame` follow the display (CADisplayLink / Choreographer).
 - **Back button** (`nsh/mobile`): `BackHandler.on("press", listener)` (returns the function that removes it; a
-  listener added while a component renders goes with it, as `keymap.bind`'s bindings do), after modals, the top
-  overlay listening to `onCancel` and stacks; the app exits when nothing handles it. Rust components listen with `cx.on_back_press(..)`, before JS's listeners; the root wants
+  listener added while a component renders goes with it, as `keymap.bind`'s bindings do), after the top overlay
+  listening to `onCancel` and modals, before stacks; the app exits when nothing handles it. Rust components listen with `cx.on_back_press(..)`, before JS's listeners; the root wants
   the button while either side listens (`docs/dev/components.md`). `BackHandler.on("progress", listener)` /
   `on_back_progress(..)` follow the predictive back gesture (the root's `BackProgress`, Android 14+): while one
   listens, a gesture no modal takes goes to the app and the stacks do not preview their pop; the core decides at the
@@ -977,8 +977,10 @@ dialog around it (`Modal`). It is the one mechanism popups are built on (`nsh/ba
   while no dialog is shown above its root view, whose own close takes the key first (`Core::under_dialog`): the
   core binds Escape in the root's table, one binding in each window showing such an overlay, scoped to that window
   like a view's `on_key` (`KeyBinding::window`), its id derived from the window (`overlay::escape_binding`), so
-  Escape goes to the top overlay of the window it is pressed in; the back button, which only the main window sends, goes to the main window's, before
-  the views' and JS's listeners). Whether to close is the app's or `nsh/base`'s.
+  Escape goes to the top overlay of the window it is pressed in; the back button, which only the main window sends,
+  goes to the top overlay of the root view in front, the newest dialog's or without one the surface's, before the
+  dialog and the views' and JS's listeners: that root view listens to `BackPress` meanwhile (`watch::BACK`), and the
+  platform asks it before it closes the dialog). Whether to close is the app's or `nsh/base`'s.
 - **Shown beyond the root view**: a platform that shows a root view's anchored overlays outside it gives the core
   the area they may take, in that root view's coordinates (`Core::set_overlay_area` for the surface's root view,
   `Core::set_root_overlay_area` for any; `None` takes it back, and a window root forgets its area as it goes). The

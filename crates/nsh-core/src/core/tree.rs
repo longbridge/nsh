@@ -1240,7 +1240,8 @@ impl<M: TextEngine> Core<M> {
             self.forget_outer(key);
             self.parent_lists.retain(|&k| k != key);
         }
-        if watched_bits & (overlay::watch::PRESS | overlay::watch::HOST) != 0 {
+        if watched_bits & (overlay::watch::PRESS | overlay::watch::HOST | overlay::watch::BACK) != 0
+        {
             self.dirty_overlay_watch();
         }
         if watched_bits & overlay::watch::HINT != 0 {
