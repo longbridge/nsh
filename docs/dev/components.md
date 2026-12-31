@@ -982,7 +982,8 @@ reaches it and it would hold the first values (an image's pixels) for as long as
   `props.children.get().is_empty()` in a binding follows it. With `children_each`, the children are an `Each` keyed by the child's node over a signal of the host's JS
   children: one wrapper per child, so a child added or removed leaves the others' wrappers in place, and a child JS
   moves among them (a keyed `<Each>`'s row) keeps its wrapper, which the region moves. One it takes out and puts back
-  before the next commit has only moved: it is back in its wrapper before the views render. The JS face inserts a component's
+  before the next commit has only moved: it is back in its wrapper before the views render. One that left is still among
+  a nested component's children until the region that passed it on runs: a region there does not show it. The JS face inserts a component's
   children through a memo of their getter, so their expression runs again only when what it reads itself changes: an
   `<Each>` among them is made once and keeps its rows, as a host element's does.
 - A view passes its children on by placing its `Children` among a nested component's (`<Inset>{children}</Inset>`):

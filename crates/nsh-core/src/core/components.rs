@@ -6453,7 +6453,7 @@ impl<M: TextEngine> Core<M> {
                 if let Some(j) = keys.find_js_child(old, id) {
                     old[j] = None;
                 }
-                if inst.js_children.contains(&id) {
+                if inst.js_children.contains(&id) && !self.is_gone(id) {
                     let mut e = Expanded::js(id, Part::JsChild);
                     // An `Each` row returning its JS child unwrapped keeps the
                     // row's key so a later update finds it (`NewChild::Kept`).

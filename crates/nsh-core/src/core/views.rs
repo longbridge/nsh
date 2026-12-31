@@ -1630,10 +1630,21 @@ impl<M: TextEngine> Core<M> {
         } else if self.is_detached(id) {
             left.contains_key(&id)
         } else {
-            self.components.child_away
-                && left.get(&id).is_some_and(LeftEach::is_away)
-                && !self.components.js_child_hosts.contains_key(&id)
+            self.is_gone(id)
         }
+    }
+
+    /// Whether JS child `id` left a host in this commit and is in no other: a
+    /// nested component it was passed on to has it among its children until
+    /// the region that passed it on runs, and does not show it.
+    pub(super) fn is_gone(&self, id: NodeId) -> bool {
+        self.components.child_away
+            && self
+                .components
+                .left_each
+                .get(&id)
+                .is_some_and(LeftEach::is_away)
+            && !self.components.js_child_hosts.contains_key(&id)
     }
 
     /// Whether node `id` is in no parent.
