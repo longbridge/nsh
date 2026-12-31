@@ -480,10 +480,13 @@ final class StackBox extends FrameLayout implements Node {
     static final float EDGE_SHADOW_DP = 8;
 
     /** The page sliding over the one below (null: none), and how far it is off (`t` as in {@link #place}). */
-    private View depthUpper;
+    private View depthLower, depthUpper;
     private float depthT;
-    /** The scrim's {@link #SCRIM_ALPHA}, or {@link #DARK_SCRIM_ALPHA}, for the page below in this slide. */
-    private float scrimAlpha = SCRIM_ALPHA;
+    /**
+     * The scrim's {@link #SCRIM_ALPHA}, or {@link #DARK_SCRIM_ALPHA}, for the page below in this slide; negative
+     * until the slide first draws it.
+     */
+    private float scrimAlpha = -1;
     private final android.graphics.Paint scrimPaint = new android.graphics.Paint();
     private final android.graphics.Paint edgePaint = new android.graphics.Paint();
     private float edgeShadowWidth = -1;
@@ -499,11 +502,9 @@ final class StackBox extends FrameLayout implements Node {
      * pages keep their layers and only the stack redraws each frame.
      */
     private void depthCue(View lower, View upper, float t) {
-        if (depthUpper == upper && depthT == t) return;
-        // Once a slide: the scrim does not jump when the page changes color on the way.
-        if (lower != null && depthUpper != upper) {
-            scrimAlpha = ScreenTheme.isDarkPage(pageFill(lower), mounter.night()) ? DARK_SCRIM_ALPHA : SCRIM_ALPHA;
-        }
+        if (depthUpper == upper && depthLower == lower && depthT == t) return;
+        if (depthUpper != upper || depthLower != lower) scrimAlpha = -1;
+        depthLower = lower;
         depthUpper = upper;
         depthT = t;
         invalidate();
@@ -561,6 +562,11 @@ final class StackBox extends FrameLayout implements Node {
         float edge = upper.getLeft() + upper.getTranslationX();
         if (amount <= 0 || edge <= 0) return;
         float top = upper.getTop() + upper.getTranslationY(), bottom = upper.getBottom() + upper.getTranslationY();
+        // Once a slide: the scrim does not jump when the page changes color on the way. Read here rather than as the
+        // slide starts, when a page never shown before (a stack that began with several) has no layout yet.
+        if (scrimAlpha < 0) {
+            scrimAlpha = ScreenTheme.isDarkPage(pageFill(depthLower), mounter.night()) ? DARK_SCRIM_ALPHA : SCRIM_ALPHA;
+        }
         scrimPaint.setColor(android.graphics.Color.argb(Math.round(255 * scrimAlpha * amount), 0, 0, 0));
         canvas.drawRect(0, top, edge, bottom, scrimPaint);
         float density = getResources().getDisplayMetrics().density;

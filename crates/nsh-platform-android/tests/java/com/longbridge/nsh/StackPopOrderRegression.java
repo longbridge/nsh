@@ -37,6 +37,8 @@ public final class StackPopOrderRegression extends Instrumentation {
             await(() -> host.stack.getWidth() > 0);
             waitForIdleSync();
 
+            firstBack();
+            otherPageBelow();
             routes(LIST);
             settled(LIST);
 
@@ -122,45 +124,111 @@ public final class StackPopOrderRegression extends Instrumentation {
     }
 
     /**
+     * A stack that begins with two pages: the one below has no layout before the first back gesture shows it, and its
+     * content's color still decides how much it dims.
+     */
+    private void firstBack() throws Exception {
+        onMain(() -> {
+            fill(0xffffffff, true);
+            setRoutes(LIST, PAGE);
+        });
+        settled(PAGE);
+        onMain(() -> {
+            require(host.screens[LIST].getWidth() == 0, "a page never shown has no layout");
+            host.stack.backStarted();
+            host.stack.backProgressed(0.5f);
+        });
+        await(() -> host.screens[LIST].getWidth() > 0);
+        onMain(() -> held(0xffffffff, true));
+        await(() -> host.stack.depthAmount() == 0 && host.screens[PAGE].getTranslationX() == 0);
+    }
+
+    /** A push over a dark page cut short by a pop to a light one: the page now below decides how much it dims. */
+    private void otherPageBelow() throws Exception {
+        onMain(() -> {
+            fill(0xffffffff, false);
+            host.screens[PAGE].root.decor.fill = 0xff121212;
+            setRoutes(LIST, PAGE);
+        });
+        settled(PAGE);
+        onMain(() -> {
+            setRoutes(LIST, PAGE, DETAIL);
+            scrim("a dark page below dims more", StackBox.DARK_SCRIM_ALPHA);
+            setRoutes(LIST);
+            scrim("a pop to a light page dims it as one", StackBox.SCRIM_ALPHA);
+        });
+        settled(LIST);
+    }
+
+    /** Part of the way through the slide now running, the scrim drawn is the one with this full strength. */
+    private void scrim(String what, float strength) {
+        ((android.animation.ValueAnimator) stackTransition()).setCurrentFraction(0.3f);
+        android.graphics.Bitmap shot = android.graphics.Bitmap.createBitmap(host.stack.getWidth(),
+                host.stack.getHeight(), android.graphics.Bitmap.Config.ARGB_8888);
+        host.stack.draw(new android.graphics.Canvas(shot));
+        try {
+            java.lang.reflect.Field paint = StackBox.class.getDeclaredField("scrimPaint");
+            paint.setAccessible(true);
+            int alpha = ((android.graphics.Paint) paint.get(host.stack)).getAlpha();
+            int expected = Math.round(255 * strength * host.stack.depthAmount());
+            require(alpha == expected && alpha > 0, what + " (alpha " + alpha + ", expected " + expected + ")");
+        } catch (ReflectiveOperationException error) {
+            throw new AssertionError(error);
+        }
+    }
+
+    /**
      * Holds a back gesture half way over two pages of one opaque color, the pages' own or their content's
      * ({@code onContent}), in an app of the other appearance: what the page shows decides how much it dims.
      */
     private void midBack(int color, boolean onContent) throws Exception {
-        boolean light = color == 0xffffffff;
         onMain(() -> {
-            for (int page : new int[] {LIST, PAGE}) {
-                Box root = host.screens[page].root;
-                root.decor.fill = onContent ? 0 : color;
-                root.removeAllViews();
-                if (onContent) {
-                    Box content = new Box(host, host.owner.mounter(), page + 100);
-                    content.decor.fill = color;
-                    root.addView(content);
-                    content.layout(0, 0, host.stack.getWidth(), host.stack.getHeight());
-                }
-                // The core lays no root out here, so the page itself shows the color.
-                host.screens[page].setBackgroundColor(color);
-            }
-            host.owner.mounter().appearance = light ? 2 : 1;
+            fill(color, onContent);
             host.stack.backStarted();
             host.stack.backProgressed(0.5f);
-            android.graphics.Bitmap shot = android.graphics.Bitmap.createBitmap(host.stack.getWidth(),
-                    host.stack.getHeight(), android.graphics.Bitmap.Config.ARGB_8888);
-            host.stack.draw(new android.graphics.Canvas(shot));
-            int edge = Math.round(host.screens[PAGE].getTranslationX()), y = shot.getHeight() / 2;
-            require(edge > 20 && edge < shot.getWidth() - 20, "the back gesture moves the page part of the way (" + edge + ")");
-            int below = red(shot, edge / 2, y), atEdge = red(shot, edge - 1, y), upper = red(shot, edge + 2, y);
-            String seen = " (below " + below + ", at the edge " + atEdge + ", upper " + upper
-                    + (onContent ? ", its content's color)" : ", its own color)");
-            require(upper == android.graphics.Color.red(color), "the sliding page keeps its color" + seen);
-            // On a dark page a few levels are all there is: under 3 the two pages read as one.
-            require(upper - below >= 3, "mid back gesture the page below is dimmed" + seen);
-            require(atEdge < below, "the sliding page casts a shadow at its leading edge" + seen);
-            // A light page takes a soft edge, not a dark stripe (#9438).
-            if (light) require(upper - atEdge <= 36, "the edge of a light page stays soft" + seen);
-            host.stack.backCancelled();
+            held(color, onContent);
         });
         await(() -> host.stack.depthAmount() == 0 && host.screens[PAGE].getTranslationX() == 0);
+    }
+
+    /** Gives both pages the color, in an app of the other appearance. */
+    private void fill(int color, boolean onContent) {
+        for (int page : new int[] {LIST, PAGE}) {
+            Box root = host.screens[page].root;
+            root.decor.fill = onContent ? 0 : color;
+            root.removeAllViews();
+            if (onContent) {
+                Box content = new Box(host, host.owner.mounter(), page + 100);
+                content.decor.fill = color;
+                root.addView(content);
+                Box.Frame frame = Box.frame(content);
+                frame.right = host.stack.getWidth();
+                frame.bottom = host.stack.getHeight();
+                Box.place(content);
+            }
+            // The core lays no root out here, so the page itself shows the color.
+            host.screens[page].setBackgroundColor(color);
+        }
+        host.owner.mounter().appearance = color == 0xffffffff ? 2 : 1;
+    }
+
+    /** What the held gesture shows; then gives it up. */
+    private void held(int color, boolean onContent) {
+        android.graphics.Bitmap shot = android.graphics.Bitmap.createBitmap(host.stack.getWidth(),
+                host.stack.getHeight(), android.graphics.Bitmap.Config.ARGB_8888);
+        host.stack.draw(new android.graphics.Canvas(shot));
+        int edge = Math.round(host.screens[PAGE].getTranslationX()), y = shot.getHeight() / 2;
+        require(edge > 20 && edge < shot.getWidth() - 20, "the back gesture moves the page part of the way (" + edge + ")");
+        int below = red(shot, edge / 2, y), atEdge = red(shot, edge - 1, y), upper = red(shot, edge + 2, y);
+        String seen = " (below " + below + ", at the edge " + atEdge + ", upper " + upper
+                + (onContent ? ", its content's color)" : ", its own color)");
+        require(upper == android.graphics.Color.red(color), "the sliding page keeps its color" + seen);
+        // On a dark page a few levels are all there is: under 3 the two pages read as one.
+        require(upper - below >= 3, "mid back gesture the page below is dimmed" + seen);
+        require(atEdge < below, "the sliding page casts a shadow at its leading edge" + seen);
+        // A light page takes a soft edge, not a dark stripe (#9438).
+        if (color == 0xffffffff) require(upper - atEdge <= 36, "the edge of a light page stays soft" + seen);
+        host.stack.backCancelled();
     }
 
     private static int red(android.graphics.Bitmap shot, int x, int y) {
