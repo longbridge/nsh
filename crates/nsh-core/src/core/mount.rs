@@ -82,7 +82,11 @@ impl<M: TextEngine> Core<M> {
                     self.rejoin_paced(key);
                 }
                 if bits & prop_bit::HOLDS_CULLED != 0 {
+                    let waiting = self.pace.waiting.len();
                     self.culled_moved(key);
+                    if bits & prop_bit::WAITS_APART != 0 && self.pace.waiting.len() > waiting {
+                        self.pace.wait_once();
+                    }
                 }
             }
             return created;

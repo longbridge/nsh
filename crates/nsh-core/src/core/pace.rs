@@ -138,6 +138,16 @@ impl Default for Pace {
 }
 
 impl Pace {
+    /// Each view waits once. A part put back with views kept apart that also
+    /// holds culled ones ([`Core::culled_moved`]) has some of them wait for
+    /// both, and a view made twice in a turn is inserted twice.
+    #[cold]
+    pub(super) fn wait_once(&mut self) {
+        let mut seen = std::collections::HashSet::with_capacity(self.waiting.len());
+        // By id too: of a key that is another view's by now, both stay.
+        self.waiting.retain(|&entry| seen.insert(entry));
+    }
+
     /// The views kept apart wait again: a view around some of them was put
     /// in the tree, and nothing else would make those, as their own parents
     /// are not made anew. [`Core::sync_paced`] keeps the ones still out of
@@ -304,7 +314,7 @@ impl<M: TextEngine> Core<M> {
             return 0.0;
         }
         // Widened by how far its transform may move it (`Core::reach_of`).
-        let Some((rx, ry)) = self.reach_of(key) else {
+        let Some((rx, ry)) = self.reach_of_called(key) else {
             return 0.0;
         };
         let mut r = (x - rx, y - ry, x + w + rx, y + h + ry);
@@ -313,7 +323,7 @@ impl<M: TextEngine> Core<M> {
         while k != NO_KEY {
             let n = &self.nodes[k as usize];
             let f = n.frame;
-            let moves = self.reach_of(k);
+            let moves = self.reach_of_called(k);
             if !n.created
                 || !(f.origin.x.0.is_finite() && f.origin.y.0.is_finite())
                 || moves.is_none()

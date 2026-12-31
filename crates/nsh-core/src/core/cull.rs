@@ -278,6 +278,14 @@ impl<M: TextEngine> Core<M> {
         self.reach_of_moved(node)
     }
 
+    /// [`Core::reach_of`] in a call, for the views that wait for the budget
+    /// (`pace.rs`): in line, its answer took registers from a loop over all
+    /// of them.
+    #[inline(never)]
+    pub(super) fn reach_of_called(&self, key: Key) -> Option<(f32, f32)> {
+        self.reach_of(key)
+    }
+
     /// [`Core::reach_of`] for a view with a transform: mostly one no
     /// animation drives, told without asking for its values.
     #[inline(never)]
