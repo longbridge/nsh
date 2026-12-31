@@ -10,11 +10,14 @@
 //! (blocks apart by blank lines, list items and table rows by line breaks,
 //! cells by tabs), in UTF-16 code units, so the ranges are those of
 //! `TextView.plainText` (and of the copy of the whole document, which
-//! adds the list markers). A range inside a code block, a formula, an
-//! image's alt text or a custom node counts but is not drawn. Blocks no
-//! range touches keep their allocation, so their rows are not made again,
-//! and moving the current match only remakes the two blocks it leaves and
-//! enters: their spans keep their ends, and only a color changes.
+//! adds the list markers). A range inside a code block, a formula or an
+//! image's alt text counts but is not drawn, and so is one inside a custom
+//! node when the app's render function or plugins may show it: they get
+//! the document's own nodes. Without them a custom node shows as its
+//! content, and is marked as other content is. Blocks no range touches
+//! keep their allocation, so their rows are not made again, and moving the
+//! current match only remakes the two blocks it leaves and enters: their
+//! spans keep their ends, and only a color changes.
 
 use nsh_core::element::{JsHost, JsIn, JsOwned, JsValue, PropError, TsTypes};
 
@@ -72,9 +75,15 @@ impl JsValue for TextViewRange {
 }
 
 /// `parsed` with the matches `ranges` marked, the one at `current` as the
-/// current one.
-pub(crate) fn mark(parsed: &Parsed, ranges: &[TextViewRange], current: Option<u32>) -> Parsed {
-    let mut marker = Marker::new(ranges, current);
+/// current one; those in custom nodes too with `custom`, when the view
+/// shows them as their content.
+pub(crate) fn mark(
+    parsed: &Parsed,
+    ranges: &[TextViewRange],
+    current: Option<u32>,
+    custom: bool,
+) -> Parsed {
+    let mut marker = Marker::new(ranges, current, custom);
     if marker.ranges.is_empty() {
         return parsed.clone();
     }
@@ -257,6 +266,8 @@ struct Marker {
     /// The ranges, by start, apart, each with its place among the app's.
     ranges: Vec<(u32, u32, u32)>,
     current: Option<u32>,
+    /// Whether custom nodes are marked.
+    custom: bool,
     /// Where the walk is in the plain text.
     cursor: u32,
     /// First range in `ranges` that may still meet `cursor` or later text.
@@ -264,7 +275,7 @@ struct Marker {
 }
 
 impl Marker {
-    fn new(ranges: &[TextViewRange], current: Option<u32>) -> Self {
+    fn new(ranges: &[TextViewRange], current: Option<u32>, custom: bool) -> Self {
         let mut apart = Vec::with_capacity(ranges.len());
         let mut sorted = true;
         for (i, r) in ranges.iter().enumerate() {
@@ -295,6 +306,7 @@ impl Marker {
         Self {
             ranges: apart,
             current,
+            custom,
             cursor: 0,
             next: 0,
         }
@@ -361,8 +373,23 @@ impl Marker {
                     self.blocks(children, 2);
                 }
             }
-            // Code, formulas, rules and custom nodes count, unmarked.
+            Block::Custom(node) => self.custom(node),
+            // Code, formulas and rules count, unmarked.
             other => self.cursor += block_units(other),
+        }
+    }
+
+    /// Marks `node`, as `CustomNode::write_text` counts it.
+    fn custom(&mut self, node: &mut CustomNode) {
+        if !self.custom {
+            self.cursor += custom_units(node);
+        } else if !node.content.is_empty() {
+            self.inlines(&mut node.content);
+        } else if !node.children.is_empty() {
+            self.blocks(&mut node.children, 2);
+        } else {
+            // A node of text alone shows as content of that text.
+            self.text(node.text.clone(), &mut node.content);
         }
     }
 
@@ -385,8 +412,9 @@ impl Marker {
                 | Inline::Subscript { content }
                 | Inline::Small { content }
                 | Inline::Link { content, .. } => self.inlines(content),
-                // Code spans, formulas, images, breaks, footnote numbers and
-                // custom nodes count, unmarked.
+                Inline::Custom(node) => self.custom(node),
+                // Code spans, formulas, images, breaks and footnote numbers
+                // count, unmarked.
                 other => self.cursor += inline_units(other),
             }
             out.push(inline);
@@ -468,6 +496,11 @@ mod tests {
         doc.into()
     }
 
+    /// [`super::mark`] for a view that shows custom nodes as their content.
+    fn mark(parsed: &Parsed, ranges: &[TextViewRange], current: Option<u32>) -> Parsed {
+        super::mark(parsed, ranges, current, true)
+    }
+
     /// The matches of `marked`, as `(index, current, text)`, in order.
     fn matches(marked: &Parsed) -> Vec<(u32, bool, String)> {
         fn walk(inlines: &[Inline], out: &mut Vec<(u32, bool, String)>) {
@@ -484,7 +517,8 @@ mod tests {
                     }
                     Inline::Strong { content }
                     | Inline::Emphasis { content }
-                    | Inline::Link { content, .. } => walk(content, out),
+                    | Inline::Link { content, .. }
+                    | Inline::Custom(CustomNode { content, .. }) => walk(content, out),
                     _ => {}
                 }
             }
@@ -500,6 +534,10 @@ mod tests {
                     .for_each(|b| block(b, out)),
                 Block::Blockquote { children, .. } => children.iter().for_each(|b| block(b, out)),
                 Block::Table(t) => t.all_rows().flatten().for_each(|c| walk(&c.content, out)),
+                Block::Custom(node) => {
+                    node.children.iter().for_each(|b| block(b, out));
+                    walk(&node.content, out)
+                }
                 _ => {}
             }
         }
@@ -538,6 +576,39 @@ mod tests {
         }
         // The text the view shows and copies is the same.
         assert_eq!(marked.document().plain_text(), doc.document().plain_text());
+    }
+
+    #[test]
+    fn matches_in_custom_nodes_are_marked_when_the_view_shows_their_content() {
+        let doc: Parsed = Document::new(vec![
+            Block::paragraph(vec![
+                Inline::Custom(CustomNode::new("tag").with_text("one 🦀")),
+                Inline::text(" two "),
+                Inline::Custom(CustomNode::new("em").with_content(vec![Inline::text("one")])),
+            ]),
+            Block::Custom(CustomNode::new("aside").with_children(vec![
+                Block::paragraph(vec![Inline::text("two")]),
+                Block::Custom(CustomNode::new("raw").with_text("a one")),
+            ])),
+        ])
+        .into();
+        let ranges = find(&doc, "one");
+        let marked = mark(&doc, &ranges, Some(1));
+        assert_eq!(
+            matches(&marked),
+            [
+                (0, false, "one".into()),
+                (1, true, "one".into()),
+                (2, false, "one".into()),
+            ]
+        );
+        assert_eq!(marked.document().plain_text(), doc.document().plain_text());
+        // An app that shows them gets its own nodes, the text around them is
+        // marked where it was.
+        let kept = super::mark(&doc, &ranges, None, false);
+        assert_eq!(kept, doc);
+        let around = super::mark(&doc, &find(&doc, "two"), None, false);
+        assert_eq!(matches(&around), [(0, false, "two".into())]);
     }
 
     #[test]
