@@ -410,8 +410,10 @@ touch move 30 260
 nostyle id:moved backgroundColor
 touch move 110 260
 style id:moved backgroundColor #ff0000ff
+# Both events measure from the displayed top left at (80, 260).
+expect Log: press enter top bottom drop:7 enter top leave over:30,20
 touch end
-expect Log: press enter top bottom drop:7 enter top leave moved
+expect Log: press enter top bottom drop:7 enter top leave over:30,20 moved:30,20
 covers [props] dragValue
 covers [props] dragPreview
 covers [props] canDrop

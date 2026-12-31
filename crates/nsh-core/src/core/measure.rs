@@ -271,8 +271,23 @@ struct PageOrigin {
     offset: (f32, f32),
     /// Whether the node hangs from the main tree's root ([`Core::in_tree`]).
     in_tree: bool,
-    /// A transform or sticky range may move this view on its page.
-    may_shift: bool,
+}
+
+/// A drag measures the siblings in a row or list together, often also
+/// a scroll view in each row. Keep the last parent at each of those
+/// two levels for one scan, ending before anything can move.
+#[derive(Default)]
+pub(super) struct DragOrigins {
+    parent: Option<(Key, DragOrigin)>,
+    outer: Option<(Key, DragOrigin)>,
+}
+
+/// Keep the unshifted origin too: an unknown transform anywhere on the
+/// path leaves the whole hit box at its layout position.
+#[derive(Clone, Copy)]
+struct DragOrigin {
+    page: PageOrigin,
+    shift: Option<(f32, f32)>,
 }
 
 impl Nodes {
@@ -1404,29 +1419,101 @@ impl<M: TextEngine> Core<M> {
         Some(shift)
     }
 
+    /// A drag also measures boxes outside the page cache. A frame change
+    /// there advances the cull epoch but can leave the page epoch alone.
+    pub(super) fn drag_geometry_epoch(&self) -> (u64, u64) {
+        (self.nodes.epoch, self.cull_epoch)
+    }
+
+    /// The box the pointer hits and the scale to get back to local points.
+    /// Unlike a measurement, this follows translations and sticky pinning.
+    #[inline]
+    pub(super) fn drag_bounds(
+        &self,
+        key: Key,
+        origins: &mut DragOrigins,
+    ) -> Option<(Bounds<Points>, f32)> {
+        let node = &self.nodes[key as usize];
+        if !has_frame(node) {
+            return None;
+        }
+        let DragOrigin { page, shift } = self.drag_origin(key, &mut origins.parent, |parent| {
+            self.drag_origin(parent, &mut origins.outer, |key| DragOrigin {
+                page: self.page_origin(key),
+                shift: self.drawn_shift(key),
+            })
+        });
+        if !page.in_tree {
+            return None;
+        }
+        let (dx, dy) = shift.unwrap_or_default();
+        let origin = point(Points(page.offset.0 + dx), Points(page.offset.1 + dy));
+        Some((
+            Bounds {
+                origin,
+                size: node.frame.size * page.scale,
+            },
+            page.scale,
+        ))
+    }
+
+    /// One step of [`Self::page_origin_in`] and [`Self::drawn_shift`] from
+    /// a shared parent. The parent need not have a frame of its own.
+    #[inline]
+    fn drag_origin(
+        &self,
+        key: Key,
+        last: &mut Option<(Key, DragOrigin)>,
+        measure: impl FnOnce(Key) -> DragOrigin,
+    ) -> DragOrigin {
+        let node = &self.nodes[key as usize];
+        if node.parent == NO_KEY || node.is_overlay() || self.is_own_root_view(node) {
+            return DragOrigin {
+                page: self.page_origin(key),
+                shift: self.drawn_shift(key),
+            };
+        }
+        let parent = &self.nodes[node.parent as usize];
+        let up = match *last {
+            Some((k, up)) if k == node.parent => up,
+            _ => {
+                let mut up = measure(node.parent);
+                if parent
+                    .list
+                    .as_ref()
+                    .is_some_and(|l| l.horizontal && l.mirrored)
+                {
+                    up.shift = None;
+                }
+                *last = Some((node.parent, up));
+                up
+            }
+        };
+        let page = self.page_origin_in(key, node, Some((parent, up.page)));
+        // Most siblings inherit the whole shift. Only a sticky view or a
+        // list cell can add a pin of its own.
+        let pin = self.pinning_scrolls != 0
+            && (node.kind == Kind::Cell || node.rare.as_ref().is_some_and(|r| r.sticky.is_some()));
+        if !pin && node.view_style.transform.ops().is_empty() {
+            return DragOrigin {
+                page,
+                shift: up.shift,
+            };
+        }
+        let shift = up.shift.and_then(|(x, y)| {
+            let (dx, dy) = self.translation_of(node)?;
+            let (px, py) = if pin {
+                self.pin_shift(key)?
+            } else {
+                (0.0, 0.0)
+            };
+            Some((x + (dx + px) * page.scale, y + (dy + py) * page.scale))
+        });
+        DragOrigin { page, shift }
+    }
+
     /// [`Self::shown_bounds`] of node `key`, with the scale it shows at.
     pub(super) fn shown(&self, key: Key) -> Option<(Bounds<Points>, f32)> {
-        let (bounds, page) = self.shown_on_page(key)?;
-        Some((bounds, page.scale))
-    }
-
-    /// The box drag events measure from, the box a drag can hit and their
-    /// scale. Only walk the ancestors of a view that can have moved.
-    #[inline]
-    pub(super) fn drag_bounds(&self, key: Key) -> Option<(Bounds<Points>, Bounds<Points>, f32)> {
-        let (layout, page) = self.shown_on_page(key)?;
-        let mut hit = layout;
-        if page.may_shift
-            && let Some((dx, dy)) = self.drawn_shift(key)
-        {
-            hit.origin.x += Points(dx);
-            hit.origin.y += Points(dy);
-        }
-        Some((layout, hit, page.scale))
-    }
-
-    #[inline]
-    fn shown_on_page(&self, key: Key) -> Option<(Bounds<Points>, PageOrigin)> {
         let node = &self.nodes[key as usize];
         if !has_frame(node) {
             return None;
@@ -1446,7 +1533,7 @@ impl<M: TextEngine> Core<M> {
                     height: size.height * scale,
                 },
             },
-            origin,
+            scale,
         ))
     }
 
@@ -1557,16 +1644,12 @@ impl<M: TextEngine> Core<M> {
         };
         let (ox, oy) = own_origin(n);
         let in_tree = up.in_tree || key == self.root;
-        let may_shift = up.may_shift
-            || !n.view_style.transform.ops().is_empty()
-            || (self.pinning_scrolls != 0 && Self::may_stick(n, parent));
         let Some(scroll) = parent.scroll.as_deref() else {
             return PageOrigin {
                 epoch: 0,
                 scale: up.scale,
                 offset: (up.scale * ox + up.offset.0, up.scale * oy + up.offset.1),
                 in_tree,
-                may_shift,
             };
         };
         let (zoom, (sx, sy)) = (scroll.zoom, self.content_offset(parent, scroll));
@@ -1578,20 +1661,7 @@ impl<M: TextEngine> Core<M> {
                 up.scale * (oy * zoom - sy) + up.offset.1,
             ),
             in_tree,
-            may_shift,
         }
-    }
-
-    /// Only the rows the list gave sticky ranges can move with it.
-    fn may_stick(node: &Node, parent: &Node) -> bool {
-        if node.kind == Kind::Cell {
-            return parent.list.as_ref().is_some_and(|list| {
-                list.sent_sticky
-                    .binary_search_by_key(&node.id, |r| r.cell)
-                    .is_ok()
-            });
-        }
-        node.rare.as_ref().is_some_and(|r| r.sticky.is_some())
     }
 
     /// The [`PageOrigin`] of a node that starts its page: a root view of its
@@ -1613,7 +1683,6 @@ impl<M: TextEngine> Core<M> {
             scale: 1.0,
             offset,
             in_tree: key == self.root || up.is_some_and(|(_, up)| up.in_tree),
-            may_shift: !n.view_style.transform.ops().is_empty(),
         })
     }
 

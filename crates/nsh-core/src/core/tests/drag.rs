@@ -927,7 +927,7 @@ fn a_view_moved_from_its_place_clips_where_it_is_drawn() {
         );
         // The destination moves with the clip: it starts at 190, not 150.
         assert_eq!(over(&mut c, 2, 160.0, 160.0), None, "{by}");
-        assert_eq!(over(&mut c, 2, 220.0, 160.0), Some((6, 70.0, 10.0)), "{by}");
+        assert_eq!(over(&mut c, 2, 220.0, 160.0), Some((6, 30.0, 10.0)), "{by}");
         assert_eq!(over(&mut c, 2, 245.0, 160.0), None, "{by}");
     }
     // A scale is not worked out: it cuts nothing off.
@@ -964,8 +964,8 @@ fn a_view_moved_from_its_place_clips_where_it_is_drawn() {
     hold(&mut c, 12, (15.0, 410.0));
     for offset in [0.0, 500.0] {
         c.set_scroll_offset(2, point(px(0.0), px(offset)), u32::MAX);
-        assert_eq!(over(&mut c, 12, 15.0, 15.0).map(|o| o.0), Some(14));
-        assert_eq!(over(&mut c, 12, 15.0, 100.0).map(|o| o.0), Some(10));
+        assert_eq!(over(&mut c, 12, 15.0, 15.0), Some((14, 15.0, 15.0)));
+        assert_eq!(over(&mut c, 12, 15.0, 100.0), Some((10, 15.0, 100.0)));
         assert_eq!(over(&mut c, 12, 15.0, 250.0), None, "{offset}");
     }
 }
@@ -980,14 +980,14 @@ fn a_drag_reaches_a_destination_translated_past_its_layout_box() {
             ("transform", Str("translateX(-40px)")),
         ],
     );
-    // Shown from 110 to 160, laid out from 150. The event still reports
-    // the pointer from the layout origin, both on the way in and on release.
-    assert_eq!(over(&mut c, 2, 120.0, 160.0), Some((6, -30.0, 10.0)));
+    // Shown from 110 to 160, laid out from 150. The pointer is ten
+    // points inside the visible edge, both on the way in and on release.
+    assert_eq!(over(&mut c, 2, 120.0, 160.0), Some((6, 10.0, 10.0)));
     assert_eq!(data(&c, 6), ["drag-over"]);
     let drop = hears(&mut c, TouchPhase::End, 120.0, 160.0);
     assert_eq!(drop.len(), 1);
     assert_eq!((drop[0].0, drop[0].1), (6, EventKind::Drop));
-    assert_eq!(drop[0].2.position, point(px(-30.0), px(10.0)));
+    assert_eq!(drop[0].2.position, point(px(10.0), px(10.0)));
 }
 
 #[test]
@@ -1332,6 +1332,51 @@ fn zooming_under_a_held_drag_brings_a_destination_to_it_and_away() {
 }
 
 #[test]
+fn a_held_drag_notices_a_frame_change_without_a_page_measurement() {
+    let mut c = zoomed(1.0);
+    let session = c.drag.session().unwrap();
+    assert!(hears(&mut c, TouchPhase::Move, 80.0, 90.0).is_empty());
+    c.drag_tick(session);
+    assert!(drag_events(&mut c).is_empty());
+    // Move 6 under the resting pointer without a scroll or a new commit.
+    let key = c.key(6).unwrap();
+    let mut frame = c.nodes[key as usize].frame;
+    frame.origin.x = px(60.0);
+    frame.origin.y = px(40.0);
+    c.set_frame(key, frame);
+    c.drag_tick(session);
+    assert_eq!(
+        drag_events(&mut c),
+        [
+            (6, EventKind::DragEnter, 0.0),
+            (6, EventKind::DragOver, 10.0)
+        ]
+    );
+}
+
+#[test]
+fn a_translated_row_hears_which_half_the_drag_is_over_and_drops_on() {
+    let mut row = at(20.0, 10.0, 40.0, 40.0).to_vec();
+    row.push(("transform", StyleValue::Str("translateY(40px)")));
+    for zoom in [0.5, 1.0, 2.0] {
+        for y in [10.0, 30.0] {
+            let mut c = zoomed(zoom);
+            apply(&mut c, vec![style_op(6, &row)]);
+            c.commit();
+            // The row starts 50 points into the scroll view's content.
+            let (x, page_y) = (30.0 * zoom, 40.0 + (50.0 + y) * zoom);
+            assert_eq!(over(&mut c, 2, x, page_y), Some((6, 10.0, y)));
+            let drop = hears(&mut c, TouchPhase::End, x, page_y);
+            assert_eq!(drop.len(), 1);
+            let (id, kind, e) = &drop[0];
+            assert_eq!((*id, *kind), (6, EventKind::Drop));
+            assert_eq!(e.position, point(px(10.0), px(y)));
+            assert_eq!(e.position.y.0 > e.size.height.0 / 2.0, y > 20.0);
+        }
+    }
+}
+
+#[test]
 fn a_destination_translated_under_zoom_moves_away_before_release() {
     let mut c = zoomed(2.0);
     let frame = at(20.0, 10.0, 40.0, 20.0);
@@ -1341,7 +1386,7 @@ fn a_destination_translated_under_zoom_moves_away_before_release() {
     c.commit();
     // From 40..120 to 120..200 on screen, still 40 points wide in events.
     assert_eq!(over(&mut c, 2, 80.0, 80.0), None);
-    assert_eq!(over(&mut c, 2, 160.0, 80.0), Some((6, 60.0, 10.0)));
+    assert_eq!(over(&mut c, 2, 160.0, 80.0), Some((6, 20.0, 10.0)));
     apply(&mut c, vec![style_op(6, &frame)]);
     c.commit();
     let heard = hears(&mut c, TouchPhase::End, 160.0, 80.0);
@@ -1403,8 +1448,19 @@ fn a_scroll_view_in_a_zoomed_one_steps_near_its_edge_as_it_shows() {
 #[test]
 #[ignore]
 fn per_frame_cost_of_a_drag_on_a_dense_page() {
+    for (rows, style) in [
+        (50, "plain"),
+        (2000, "plain"),
+        (2000, "sticky"),
+        (2000, "translated"),
+    ] {
+        println!("{style}, {rows} rows");
+        drag_on_a_dense_page(rows, style);
+    }
+}
+
+fn drag_on_a_dense_page(rows: u32, style: &str) {
     use StyleValue::Number;
-    let rows: u32 = 2000;
     let mut c = core();
     add(&mut c, 2, Tag::View, ROOT_ID, &[("height", Number(40.0))]);
     add(
@@ -1444,6 +1500,11 @@ fn per_frame_cost_of_a_drag_on_a_dense_page() {
             before: None,
         });
         ops.extend(listen(target, &DESTINATION));
+        match style {
+            "sticky" if row == 0 => ops.push(class_op(target, "sticky top-0")),
+            "translated" => ops.push(class_op(target, "translate-x-2")),
+            _ => {}
+        }
         if row % 2 == 0 {
             ops.push(Op::SetProp {
                 id: target,

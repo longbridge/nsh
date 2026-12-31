@@ -41,7 +41,8 @@ function App() {
       <View style={{ transform: "translateX(80px)" }}>
         <View
           testID="moved"
-          onDrop={() => say("moved")}
+          onDragOver={({ x, y }) => say(`over:${x},${y}`)}
+          onDrop={({ x, y }) => say(`moved:${x},${y}`)}
           class="data-drag-over:bg-[#ff0000]"
           style={{ width: 60, height: 40 }}
         />

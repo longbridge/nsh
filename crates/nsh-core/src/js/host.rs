@@ -901,7 +901,7 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
         EventKind::DragOver,
         on::ALL,
         "(e: { value: unknown; x: number; y: number; width: number; height: number }) => void",
-        "A drag this drop destination takes moved over it, and as it came: `x`, `y`, the pointer in logical points from the destination's top left corner as laid out (scrolling counted, its transforms not), in a box `width` by `height` (an insertion line goes before it while `y < height / 2`).",
+        "A drag this destination takes came over it or moved inside it. `x` and `y` are logical points from the hit box's top left corner, accounting for scroll zoom, translations and sticky pinning. Compare `y` with `height / 2` to place an insertion line.",
     ),
     (
         EventKind::DragLeave,
