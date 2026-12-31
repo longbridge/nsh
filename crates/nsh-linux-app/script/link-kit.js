@@ -16,6 +16,7 @@
 // are stubs in the kit (glibc-stub.js), so that the app needs the glibc of
 // this machine, not of the one that packages it.
 const fs = require('fs'), path = require('path'), { spawnSync } = require('child_process');
+const tieTables = require('./link-order.js');
 const { isGlibc, stub } = require('./glibc-stub.js');
 const [cmdFile, kit] = process.argv.slice(2);
 
@@ -50,7 +51,7 @@ if (!ldLine) { console.error(hash.stderr); process.exit(1); }
 const args = words(ldLine).slice(1);
 
 const names = new Set();
-let size = 0;
+let size = 0, tied = 0;
 const take = src => {
   let name = path.basename(src).replace(/\.rlib$/, '.a');
   for (let n = 1; names.has(name); n++) name = name.replace(/^(.*?)(-\d+)?(\.[^.]+)$/, `$1-${n}$3`);
@@ -65,6 +66,7 @@ const take = src => {
       if (r.status) { console.error(src, r.stderr); process.exit(1); }
     }
   }
+  if (name.endsWith('.rcgu.o')) tied += tieTables(out);
   size += fs.statSync(out).size;
   return '${KIT}/lib/' + name;
 };
@@ -127,4 +129,4 @@ out.push('--allow-shlib-undefined');
 // The runner shipped is stripped; so is the one linked again.
 out.push('--strip-all');
 fs.writeFileSync(path.join(kit, 'link.rsp'), out.map(a => `"${a.replace(/"/g, '\\"')}"`).join('\n') + '\n');
-console.log(`${names.size} files, ${(size / 1048576).toFixed(1)} MB in ${kit}`);
+console.log(`${names.size} files, ${(size / 1048576).toFixed(1)} MB in ${kit}, ${tied} exception tables tied to their functions`);

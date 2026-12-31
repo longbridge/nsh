@@ -3531,12 +3531,16 @@ impl Headless {
             return;
         }
         let shown = marked.as_ref().map(|m| format!("{}{m}", input.text));
+        // Where it is marked, as AppKit says: the input's text is reported
+        // only with a commit.
+        let start = input.text.encode_utf16().count() as f64;
         let payload = EventPayload::Map(vec![
             ("composing", PayloadValue::Bool(marked.is_some())),
             (
                 "text",
                 PayloadValue::Str(marked.clone().unwrap_or_default()),
             ),
+            ("start", PayloadValue::Number(start)),
         ]);
         input.composition = marked;
         input.valued_while_composing = false;

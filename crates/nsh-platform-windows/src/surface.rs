@@ -4218,12 +4218,12 @@ mod tests {
         assert_ne!(info.flags.0 & CURSOR_SHOWING.0, 0);
         assert_ne!(info.hCursor, upright, "vertical text kept the I-beam");
 
-        // So do the zoom cursors, not a system one in their place.
-        let system = [IDC_ARROW, IDC_HAND, IDC_CROSS].map(|id| {
+        // The magnifiers and grab hands each replace a system cursor.
+        let system = [IDC_ARROW, IDC_HAND, IDC_CROSS, IDC_SIZEALL].map(|id| {
             // SAFETY: loads a shared system cursor.
             unsafe { LoadCursorW(None, id) }.unwrap()
         });
-        let [zoom_in, zoom_out] = [Cursor::ZoomIn, Cursor::ZoomOut].map(|cursor| {
+        let custom = |cursor| {
             apply_cursor(&surface, cursor);
             let info = cursor_info();
             assert_ne!(info.flags.0 & CURSOR_SHOWING.0, 0);
@@ -4232,8 +4232,18 @@ mod tests {
                 "{cursor:?} shows a system cursor"
             );
             info.hCursor
-        });
-        assert_ne!(zoom_in, zoom_out);
+        };
+        let made = [
+            Cursor::ZoomIn,
+            Cursor::ZoomOut,
+            Cursor::Grab,
+            Cursor::Grabbing,
+        ]
+        .map(custom);
+        for (i, handle) in made.iter().enumerate() {
+            assert!(!made[..i].contains(handle));
+        }
+        assert_eq!(custom(Cursor::Grab), made[2]);
     }
 
     /// The opacity the animator has written into view `id`.
@@ -6062,7 +6072,9 @@ mod tests {
                     Point::new(Points(0.0), Points(0.0)),
                     Size::new(Points(w), Points(h)),
                 );
-                s.image = Some(crate::image::ImageState::loaded_for_test(64, 64.0));
+                s.image = Some(Box::new(crate::image::ImageState::loaded_for_test(
+                    64, 64.0,
+                )));
             }
 
             // Show and paint -> uploads the 64x64 image GPU bitmap into `BITMAPS`.
@@ -6098,7 +6110,7 @@ mod tests {
                 img.state()
                     .image
                     .as_ref()
-                    .is_some_and(crate::image::ImageState::has_picture_for_test),
+                    .is_some_and(|i| i.has_picture_for_test()),
                 "hiding window must preserve decoded CPU picture on the view"
             );
 

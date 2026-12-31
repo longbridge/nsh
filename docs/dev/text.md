@@ -256,9 +256,11 @@
   on by them, Shift+click extends; Ctrl / Cmd+A, Ctrl / Cmd+C, Escape; a press elsewhere clears, unless it is on a
   link or a control that selects no text itself (`nsh_core::input::keeps_selection`), whose action may be about the
   selected text, as native buttons leave it; an `Editor`, pressed or focused by the app, ends it; a dialog over the
-  selection has the keys; other text put where an end is clears it (`SelectionModel::texts_changed`); keys extend the
+  selection has the keys; other text put where an end is clears it (`SelectionModel::texts_changed`). When text
+  grows before a trailing inline view with no `copyText`, a drag through that view still selects only the original
+  words. Keys extend the
   selection's focus with `SelectionModel::extend` by a `Movement` (a character cluster, a word, a line at a kept x, a
-  line's or paragraph's edge, the document's) and the backend reveals `focus_caret`: macOS so far), touch screens with a
+  line's or paragraph's edge, the document's) and the backend reveals `focus_caret`: macOS and Windows so far), touch screens with a
   long press (a word) and then the platform's handles and edit menu (Copy, Select All). Texts with `userSelect: "none"`
   stay out; an area inside another is part of the outer one (only the outermost area keeps a model); texts outside
   areas select alone, as above. Views without the flag change nothing (no extra mount items). iOS
@@ -267,7 +269,9 @@
   is the first responder its Copy and Select All (and the hardware keyboard's ⌘C / ⌘A) go to. On the area: a long
   press (fingers, the Pencil) selects a word and its drag goes on by words; two handles (a stem and a round knob in
   the tint, subviews of the area kept in front, with enlarged touch targets; scroll views wait for their drag to
-  fail) move the ends and hide where a clipping scroll view cuts their caret off; a tap off the highlight clears, on
+  fail) move the ends and hide where a clipping scroll view cuts their caret off; a finger that drags an end, by a
+  handle or on from the long press, to the edge of a scroll view around it scrolls that while it rests there
+  (`autoscroll_step`, the desktops' step; Android's `SelectableView.autoscroll` alike); a tap off the highlight clears, on
   it toggles the edit menu (`UIEditMenuInteraction` from iOS 16, `UIMenuController` before: Copy, Select All).
   Touch selection plays a medium impact when the long press selects (the weight of a long press opening a menu) and a
   selection tick as a drag moves an end, as text views do. Pointers (Mac Catalyst's mouse, iPad trackpads) select as
