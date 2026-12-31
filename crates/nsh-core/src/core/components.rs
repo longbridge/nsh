@@ -370,10 +370,6 @@ impl JsChildren {
         self.items.len()
     }
 
-    pub(super) fn first(&self) -> Option<&NodeId> {
-        self.items.front()
-    }
-
     pub(super) fn get(&self, index: usize) -> Option<NodeId> {
         self.items.get(index).copied()
     }
@@ -5621,14 +5617,14 @@ impl<M: TextEngine> Core<M> {
         let new = new.into_iter().map(|el| NewChild::Made(None, el)).collect();
         let (mut out, placeholder) = self.match_children(parent, old, new, host, inst);
         // A region's nodes go before what follows it.
-        self.set_region_anchors(&out, inst, Anchor::End);
+        self.set_region_anchors(&out, host, inst, Anchor::End);
         let nested = parent != host && self.is_host(parent);
         if nested {
             if let Some(at) = placeholder {
-                let anchor = self.anchor_after(&out[at + 1..], inst, Anchor::End);
+                let anchor = self.anchor_after(&out[at + 1..], host, inst, Anchor::End);
                 self.place_children(&mut out, at, inst, Placement::Nested(parent, anchor));
             }
-            self.place_filled(&mut out, inst, Anchor::End, |anchor| {
+            self.place_filled(&mut out, host, inst, Anchor::End, |anchor| {
                 Placement::Nested(parent, anchor)
             });
             self.fill_nested(parent, &out, host, inst);
@@ -5636,10 +5632,10 @@ impl<M: TextEngine> Core<M> {
             return out;
         }
         if let Some(at) = placeholder {
-            let anchor = self.anchor_after(&out[at + 1..], inst, Anchor::End);
+            let anchor = self.anchor_after(&out[at + 1..], host, inst, Anchor::End);
             self.place_children(&mut out, at, inst, Placement::At(parent, anchor));
         }
-        self.place_filled(&mut out, inst, Anchor::End, |anchor| {
+        self.place_filled(&mut out, host, inst, Anchor::End, |anchor| {
             Placement::At(parent, anchor)
         });
         // The native children in the view's order: the JS children in the
@@ -6472,6 +6468,15 @@ impl<M: TextEngine> Core<M> {
                 Some(id) => inst.js_children.position(id),
                 None => Some(inst.js_children.len()),
             });
+        // A JS child that left in this commit is among `parent`'s until the
+        // region that passed it on runs again. Left between the nodes and
+        // the anchor, it would have every one of them move past it.
+        while let Some(at) = next.and_then(|at| at.checked_sub(1))
+            && let Some(left) = self.passed_and_left(parent, at)
+        {
+            self.forget_nested(parent, left);
+            next = Some(at);
+        }
         // Already contiguous before the anchor: every precedes check below
         // would succeed, so no child needs to move.
         if let Some(end) = next
@@ -6598,6 +6603,24 @@ impl<M: TextEngine> Core<M> {
         {
             self.forget_nested(deeper, child);
         }
+    }
+
+    /// The child at `at` of `nested`, if a component passed it on one by one
+    /// (`children_each`) and it left that component since.
+    fn passed_and_left(&self, nested: NodeId, at: usize) -> Option<NodeId> {
+        if self.components.left_each.is_empty() {
+            return None;
+        }
+        let child = self
+            .components
+            .instances
+            .get(&nested)?
+            .js_children
+            .get(at)?;
+        self.components
+            .left_each
+            .contains_key(&child)
+            .then_some(child)
     }
 
     /// Whether slot node `child` is another component's than `nested`'s, whose
@@ -6757,6 +6780,7 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn place_filled(
         &self,
         out: &mut [Expanded],
+        host: NodeId,
         inst: &mut Instance,
         end: Anchor,
         place: impl Fn(Anchor) -> Placement,
@@ -6766,7 +6790,7 @@ impl<M: TextEngine> Core<M> {
         }
         for i in 0..out.len() {
             let at = match out[i].part {
-                Part::Filled(_) => place(self.anchor_after(&out[i + 1..], inst, end)),
+                Part::Filled(_) => place(self.anchor_after(&out[i + 1..], host, inst, end)),
                 _ => Placement::None,
             };
             let e = &mut out[i];
