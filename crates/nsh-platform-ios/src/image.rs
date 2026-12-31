@@ -1377,6 +1377,15 @@ pub(crate) fn fills(mode: ResizeMode) -> bool {
     matches!(mode, ResizeMode::Cover | ResizeMode::Stretch)
 }
 
+/// Whether `source` is a pixel buffer (`ImageSrc::rgba`): each is an image of
+/// its own, never in memory when it is set, and often a frame of a live
+/// picture.
+pub(crate) fn is_pixels(source: Option<&ImageSource>) -> bool {
+    source
+        .and_then(|s| s.data.as_ref())
+        .is_some_and(|d| d.rgba().is_some())
+}
+
 /// Whether zooming in on `source` decodes it again for its zoomed size: its
 /// bytes are in memory, in the app or on the device. One from the network
 /// keeps its pixels, a pinch being no reason to download it again.
@@ -1631,7 +1640,7 @@ fn animated(frames: Vec<(Retained<UIImage>, u32)>) -> Option<Retained<UIImage>> 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const ICON: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8" fill="#000"/></svg>"##;
@@ -2169,6 +2178,13 @@ mod tests {
                 _ => None,
             })
             .expect("image mount item")
+    }
+
+    /// A pixel buffer of one pixel, and its image.
+    pub(crate) fn pixel(red: u8) -> (ImageSource, DecodedImage) {
+        let source = mount_image_source(nsh_core::element::ImageSrc::rgba(1, 1, vec![red, 0, 0, 255]));
+        let decoded = decode_pixels(source.data.as_ref().unwrap(), decoding(1, 1.0)).unwrap();
+        (source, decoded)
     }
 
     #[test]

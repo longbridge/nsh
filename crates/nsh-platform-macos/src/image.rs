@@ -1854,6 +1854,15 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
         .detach();
 }
 
+/// Whether `source` is a pixel buffer (`ImageSrc::rgba`): each is an image of
+/// its own, never in memory when it is set, and often a frame of a live
+/// picture.
+fn is_pixels(source: Option<&ImageSource>) -> bool {
+    source
+        .and_then(|s| s.data.as_ref())
+        .is_some_and(|d| d.rgba().is_some())
+}
+
 /// What an image view shows.
 #[derive(Default)]
 pub(crate) struct ImageState {
@@ -1873,6 +1882,12 @@ pub(crate) struct ImageState {
     lease: DisplayLease,
     /// The source's load running (a first one, or a larger size).
     load: Option<Load>,
+    /// The lease of the pixel buffer before this one, whose picture the
+    /// layer shows until this one is ready.
+    previous: Option<DisplayLease>,
+    /// The first load of an earlier pixel buffer, and its generation: when
+    /// buffers come faster than they load, it still gets to its end.
+    earlier: Option<(u64, ImageSource, Load)>,
     /// Background stat check refreshing a cached unbundled file.
     refresh: Option<Ticket>,
     /// The longest side the last larger size was asked for with (0 after it
@@ -1887,6 +1902,29 @@ pub(crate) struct ImageState {
     waits: bool,
     /// The surface's key ([`Surface::with_key`]).
     surface: u64,
+}
+
+impl ImageState {
+    /// The source changes to `next`: from one pixel buffer to another, what
+    /// shows stays until the new one is ready, and so does the first load
+    /// that would show something newer. Whether the layer keeps its picture.
+    fn keep_pixels(&mut self, next: Option<&ImageSource>) -> bool {
+        if !is_pixels(next) || !is_pixels(self.source.as_ref()) {
+            self.previous = None;
+            self.earlier = None;
+            return false;
+        }
+        if self.image.is_some() {
+            self.previous = Some(std::mem::take(&mut self.lease));
+        } else if self.earlier.is_none()
+            && let (Some(mut source), Some(load)) = (self.source.take(), self.load.take())
+        {
+            // Only its size is read from here on: the app's pixels go now.
+            source.data = None;
+            self.earlier = Some((self.generation, source, load));
+        }
+        self.previous.is_some()
+    }
 }
 
 /// Sets up an image view.
@@ -1916,6 +1954,8 @@ pub(crate) fn set(
         if same_source && same_look {
             false
         } else {
+            let next = source.filter(|_| !same_source);
+            let kept = image.keep_pixels(next);
             image.generation += 1;
             image.placeholder_epoch += 1;
             image.image = None;
@@ -1927,7 +1967,9 @@ pub(crate) fn set(
             image.placeholder_load = None;
             image.source = source.cloned();
             image.pending = image.source.is_some() || image.options.placeholder.is_some();
-            s.decor_mut().set_image(None, 0.0);
+            if !kept {
+                s.decor_mut().set_image(None, 0.0);
+            }
             true
         }
     };
@@ -2101,7 +2143,7 @@ fn want(view: &NshView) -> (Want, Look) {
 /// Requests the view's image (and placeholder) at its current size.
 fn start(surface: &Rc<Surface>, view: &NshView) {
     let (want, look) = want(view);
-    let (generation, epoch, source, placeholder, events, id) = {
+    let (generation, source, events, id) = {
         let mut guard = view.state_mut();
         let s = &mut *guard;
         let (events, id) = (s.events, s.id);
@@ -2109,19 +2151,7 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
             return;
         };
         image.pending = false;
-        let placeholder = image
-            .options
-            .placeholder
-            .clone()
-            .filter(|_| image.image.is_none() && image.placeholder_load.is_none());
-        (
-            image.generation,
-            image.placeholder_epoch,
-            image.source.clone(),
-            placeholder,
-            events,
-            id,
-        )
+        (image.generation, image.source.clone(), events, id)
     };
     let weak = Weak::from_retained(&Retained::from(&**view as &ViewObj));
     if let Some(source) = source {
@@ -2187,15 +2217,27 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
             start_refresh(surface, view, id, generation, look, request, current_source);
         }
     }
-    // The placeholder, until the image shows.
-    let shown = view
-        .state()
-        .image
-        .as_ref()
-        .is_some_and(|i| i.image.is_some());
-    let Some(placeholder) = placeholder.filter(|_| !shown) else {
-        return;
+    start_placeholder(surface, view, want);
+}
+
+/// Requests the view's placeholder, until its image shows (or the pixel
+/// buffer before it does).
+fn start_placeholder(surface: &Surface, view: &NshView, want: Want) {
+    let (epoch, placeholder) = {
+        let s = view.state();
+        let Some(image) = s.image.as_ref() else {
+            return;
+        };
+        let shown = image.image.is_some() || image.previous.is_some();
+        if shown || image.placeholder_load.is_some() {
+            return;
+        }
+        let Some(placeholder) = image.options.placeholder.clone() else {
+            return;
+        };
+        (image.placeholder_epoch, placeholder)
     };
+    let weak = Weak::from_retained(&Retained::from(&**view as &ViewObj));
     let done = move |result: Result<(Picture, DisplayLease), String>| {
         let Some(view) = weak.load().and_then(|v| NshView::from_ns(&v)) else {
             return;
@@ -2205,11 +2247,9 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
                 {
                     let mut guard = view.state_mut();
                     let s = &mut *guard;
-                    let Some(image) = s
-                        .image
-                        .as_mut()
-                        .filter(|i| i.placeholder_epoch == epoch && i.image.is_none())
-                    else {
+                    let Some(image) = s.image.as_mut().filter(|i| {
+                        i.placeholder_epoch == epoch && i.image.is_none() && i.previous.is_none()
+                    }) else {
                         return;
                     };
                     image.placeholder_lease = lease;
@@ -2492,13 +2532,20 @@ fn loaded(
     result: Result<(Picture, DisplayLease), String>,
     waited: bool,
 ) {
-    let (events, id) = {
+    let (events, id, emptied) = {
         let mut guard = view.state_mut();
         let s = &mut *guard;
         let (events, id) = (s.events, s.id);
-        let Some(image) = s.image.as_mut().filter(|i| i.generation == generation) else {
+        let Some(image) = s.image.as_mut() else {
             return;
         };
+        if image.generation != generation {
+            drop(guard);
+            return loaded_earlier(view, generation, result);
+        }
+        // A buffer replaces the one on screen at once, with no fade.
+        let replaces = image.previous.take().is_some();
+        image.earlier = None;
         image.load = None;
         match &result {
             Ok((picture, lease)) => {
@@ -2509,19 +2556,25 @@ fn loaded(
                 image.placeholder_load = None;
                 let natural = natural(picture.natural, image.source.as_ref());
                 let fade = match image.options.fade_ms {
-                    Some(ms) if waited && ms > 0.0 => ms as f64 / 1000.0,
+                    Some(ms) if waited && !replaces && ms > 0.0 => ms as f64 / 1000.0,
                     _ => 0.0,
                 };
                 quiet(|| s.decor_mut().set_image(Some((picture, natural)), fade));
             }
-            // The placeholder (if any) stays.
+            // The placeholder (if any) stays, the buffer before it does not.
             Err(message) => {
                 let uri = image.source.as_ref().map_or("", |s| &*s.uri);
                 log::warn!("image `{uri}` failed: {message}");
+                if replaces {
+                    s.decor_mut().set_image(None, 0.0);
+                }
             }
         }
-        (events, id)
+        (events, id, replaces && result.is_err())
     };
+    if emptied {
+        start_placeholder(surface, view, want(view).0);
+    }
     view.changed();
     match &result {
         Ok((picture, _)) if events.contains(EventKind::Load) => surface.event(
@@ -2545,6 +2598,35 @@ fn loaded(
     if result.is_ok() {
         resized(surface, view);
     }
+}
+
+/// The load of an earlier pixel buffer of `view` ended: its picture shows
+/// until the source's is ready.
+fn loaded_earlier(
+    view: &NshView,
+    generation: u64,
+    result: Result<(Picture, DisplayLease), String>,
+) {
+    {
+        let mut guard = view.state_mut();
+        let s = &mut *guard;
+        let Some(image) = s.image.as_mut() else {
+            return;
+        };
+        let Some((_, source, _)) = image.earlier.take_if(|(g, ..)| *g == generation) else {
+            return;
+        };
+        let Ok((picture, lease)) = result else {
+            return;
+        };
+        image.previous = Some(lease);
+        // It shows: the placeholder is no longer needed.
+        image.placeholder_lease = DisplayLease::none();
+        image.placeholder_load = None;
+        let natural = natural(picture.natural, Some(&source));
+        quiet(|| s.decor_mut().set_image(Some((&picture, natural)), 0.0));
+    }
+    view.changed();
 }
 
 /// The images a picture of `windows` would miss, by URI: those [`missing`]
@@ -2729,6 +2811,131 @@ mod tests {
         };
         loaded(&surface, &view, generation, Err("not found".into()), false);
         assert!(missing(&view).is_empty());
+    }
+
+    #[test]
+    fn a_pixel_buffer_shows_until_the_next_one_is_ready() {
+        use nsh_core::{MountItem, ViewKind, geometry::px};
+        use nsh_engine::Environment;
+        use objc2_foundation::ns_string;
+
+        let _appkit = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
+        let surface = Surface::detached_for_tests(mtm, Environment::default());
+        surface.mounter.borrow_mut().apply(
+            &surface,
+            &MountItem::Create {
+                id: 2,
+                kind: ViewKind::Image,
+            },
+        );
+        let view = surface.mounter.borrow().views.get(&2).cloned().unwrap();
+        view.state_mut().frame.size = size(px(16.0), px(16.0));
+
+        // Loads run, but what they call on the main queue never does here:
+        // the test ends them itself.
+        let buffers = std::array::from_fn::<_, 6, _>(|i| {
+            let data = pixel_source(1, 1, Arc::from([i as u8, 0, 0, 255]));
+            let picture = from_rgba(&data).unwrap();
+            let source = ImageSource {
+                uri: format!("data:image/png;nsh-key={i}").into(),
+                data: Some(data),
+                ..Default::default()
+            };
+            (source, picture)
+        });
+        let show = |source: Option<&ImageSource>, options: &ImageOptions| {
+            set(&surface, &view, source, ResizeMode::Stretch, options);
+            view.state().image.as_ref().unwrap().generation
+        };
+        let plain = ImageOptions::default();
+        let end = |generation, i: usize| {
+            let result = Ok((buffers[i].1.clone(), DisplayLease::none()));
+            loaded(&surface, &view, generation, result, true);
+        };
+        let fail = |generation| loaded(&surface, &view, generation, Err("failed".into()), true);
+        // The picture in the view's layer.
+        let shown = || {
+            let s = view.state();
+            // SAFETY: a plain getter.
+            unsafe { s.decor().unwrap().picture_layer().contents() }
+        };
+        let shows = |i: usize| {
+            let object = buffers[i].1.contents_object();
+            shown().is_some_and(|c| std::ptr::eq(&*c, &*object))
+        };
+        let source = |i: usize| Some(&buffers[i].0);
+
+        let first = show(source(0), &plain);
+        assert!(shown().is_none());
+        end(first, 0);
+        assert!(shows(0));
+
+        // The last buffer stays while the next one loads, which then takes
+        // its place at once.
+        let fades = ImageOptions {
+            fade_ms: Some(10_000.0),
+            ..Default::default()
+        };
+        let next = show(source(1), &fades);
+        assert!(shows(0));
+        end(next, 1);
+        assert!(shows(1));
+        {
+            let s = view.state();
+            let layer = s.decor().unwrap().picture_layer();
+            // SAFETY: querying the layer's animations.
+            assert!(unsafe { layer.animationForKey(ns_string!("fade")) }.is_none());
+        }
+
+        // Buffers that come faster than they load: the first of them still
+        // gets to show, whatever came after it, and the others do not.
+        let first = show(source(2), &plain);
+        let second = show(source(3), &plain);
+        let last = show(source(4), &plain);
+        assert!(shows(1));
+        end(second, 3);
+        assert!(shows(1));
+        end(first, 2);
+        assert!(shows(2));
+        end(last, 4);
+        assert!(shows(4));
+        end(first, 2);
+        assert!(shows(4));
+
+        // One that fails leaves nothing behind.
+        let failed = show(source(5), &plain);
+        assert!(shows(4));
+        fail(failed);
+        assert!(shown().is_none());
+
+        // Its placeholder loads only then.
+        let held = ImageOptions {
+            placeholder: Some(buffers[0].0.clone()),
+            ..Default::default()
+        };
+        let waits = || view.state().image.as_ref().unwrap().placeholder_load.is_some();
+        let buffer = show(source(1), &held);
+        assert!(waits());
+        end(buffer, 1);
+        let failed = show(source(2), &held);
+        assert!(shows(1) && !waits());
+        fail(failed);
+        assert!(shown().is_none() && waits());
+
+        // Any other change of source clears the view, as it always did.
+        let other = ImageSource {
+            uri: "asset:/missing.png".into(),
+            ..Default::default()
+        };
+        for next in [Some(&other), None] {
+            let buffer = show(source(0), &plain);
+            assert!(shown().is_none());
+            end(buffer, 0);
+            assert!(shows(0));
+            show(next, &plain);
+            assert!(shown().is_none());
+        }
     }
 
     /// `bytes` decoded with its longest side `longest` pixels (0: its own).
