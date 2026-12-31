@@ -257,6 +257,13 @@ download of the page's own content (`data:` and `blob:` URLs) comes from no host
   last web view closes, the next one is made ahead, so a page opened soon after shows sooner. It keeps WebKit's
   processes and their memory, and goes after 10 seconds without a new page, when the app goes to the background or
   when memory runs low.
+- On iOS and macOS a page's `alert()`, `confirm()` and `prompt()` show as the system's alert (on macOS a sheet of the
+  window), with the system's own button labels, titled with the origin of the page that asks (the app's own HTML without
+  a web `baseUrl` has none). One still open when the page is left, reloaded or its web view removed closes, and the page
+  reads it as cancelled. So it reads, without one showing, for a frame without an origin (a sandboxed `data:` one) and
+  for a web view that the app removed (its removal may still animate), that is in no window or, on macOS, whose window
+  is hidden or minimized. After ten in a row, with less than a second between an answer and the next one, a page's
+  dialogs are cancelled too until it pauses or the app loads something. A long message is cut.
 - On macOS `onDownload` saves downloads with WebKit's `WKDownload`.
 - On Android the page's `postMessage` calls arrive on a background thread and are forwarded to the app in order.
 - On Android the page's `prefers-color-scheme` is the appearance the app shows: the system's, or the one

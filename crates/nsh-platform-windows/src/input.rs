@@ -1333,7 +1333,7 @@ pub(crate) fn css_cursor(cursor: nsh_core::Cursor) -> Option<Cursor> {
     use nsh_core::Cursor as C;
     Some(match cursor {
         C::Auto => return None,
-        C::Default => Cursor::Arrow,
+        C::Default | C::ContextMenu | C::Alias | C::Copy | C::Cell => Cursor::Arrow,
         C::Pointer => Cursor::Hand,
         C::Text => Cursor::Text,
         C::VerticalText => Cursor::VerticalText,
@@ -1341,10 +1341,10 @@ pub(crate) fn css_cursor(cursor: nsh_core::Cursor) -> Option<Cursor> {
         C::Progress => Cursor::Progress,
         C::Help => Cursor::Help,
         C::Crosshair => Cursor::Crosshair,
-        C::Move => Cursor::Move,
+        C::Move | C::AllScroll => Cursor::Move,
         C::Grab => Cursor::Grab,
         C::Grabbing => Cursor::Grabbing,
-        C::NotAllowed => Cursor::NotAllowed,
+        C::NotAllowed | C::NoDrop => Cursor::NotAllowed,
         C::ZoomIn => Cursor::ZoomIn,
         C::ZoomOut => Cursor::ZoomOut,
         // Windows has no single-arrow or barred resize cursors: each
@@ -6195,6 +6195,11 @@ mod tests {
         use nsh_core::Cursor as C;
         assert_eq!(css_cursor(C::Auto), None);
         assert_eq!(css_cursor(C::Default), Some(Cursor::Arrow));
+        for cursor in [C::ContextMenu, C::Alias, C::Copy, C::Cell] {
+            assert_eq!(css_cursor(cursor), Some(Cursor::Arrow));
+        }
+        assert_eq!(css_cursor(C::AllScroll), Some(Cursor::Move));
+        assert_eq!(css_cursor(C::NoDrop), Some(Cursor::NotAllowed));
         assert_eq!(css_cursor(C::Pointer), Some(Cursor::Hand));
         assert_eq!(css_cursor(C::Grab), Some(Cursor::Grab));
         assert_eq!(css_cursor(C::Grabbing), Some(Cursor::Grabbing));

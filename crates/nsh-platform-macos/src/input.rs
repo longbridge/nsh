@@ -693,12 +693,15 @@ fn ns_cursor(cursor: Cursor) -> Retained<NSCursor> {
     }
     match cursor {
         Cursor::Pointer => NSCursor::pointingHandCursor(),
+        Cursor::ContextMenu => NSCursor::contextualMenuCursor(),
+        Cursor::Alias => NSCursor::dragLinkCursor(),
+        Cursor::Copy => NSCursor::dragCopyCursor(),
         Cursor::Text => NSCursor::IBeamCursor(),
         Cursor::VerticalText => NSCursor::IBeamCursorForVerticalLayout(),
         Cursor::Crosshair => NSCursor::crosshairCursor(),
-        Cursor::Move | Cursor::Grab => NSCursor::openHandCursor(),
+        Cursor::Move | Cursor::AllScroll | Cursor::Grab => NSCursor::openHandCursor(),
         Cursor::Grabbing => NSCursor::closedHandCursor(),
-        Cursor::NotAllowed => NSCursor::operationNotAllowedCursor(),
+        Cursor::NotAllowed | Cursor::NoDrop => NSCursor::operationNotAllowedCursor(),
         Cursor::ZoomIn if supported(sel!(zoomInCursor)) => NSCursor::zoomInCursor(),
         Cursor::ZoomOut if supported(sel!(zoomOutCursor)) => NSCursor::zoomOutCursor(),
         // The dividers' cursors (arrows on both sides of a bar); their

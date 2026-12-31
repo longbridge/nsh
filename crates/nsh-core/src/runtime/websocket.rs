@@ -426,6 +426,7 @@ trait NativeConnectionOps {
     fn write(&self, data: Data) -> Result<Later<()>, JsError>;
     fn read(&self) -> Result<Later<Option<Data>>, JsError>;
     fn close(&self, frame: CloseStatus) -> Later<()>;
+    fn protocol(&self) -> &str;
     fn status(&self) -> Option<CloseStatus>;
 }
 
@@ -445,6 +446,10 @@ impl NativeConnectionOps for native::WebSocketConnection {
 
     fn close(&self, frame: CloseStatus) -> Later<()> {
         self.close(frame)
+    }
+
+    fn protocol(&self) -> &str {
+        self.protocol()
     }
 
     fn status(&self) -> Option<CloseStatus> {
@@ -1038,6 +1043,55 @@ mod tests {
         };
         assert!(!message.contains("CryptoProvider"), "{message}");
         assert!(message.contains("WebSocket handshake failed"), "{message}");
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), feature = "websocket"))]
+    #[tokio::test]
+    async fn a_native_connection_has_the_subprotocol_the_server_chose() {
+        use tokio_tungstenite::tungstenite::{
+            accept_hdr,
+            handshake::server::{Request, Response},
+        };
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            // Tungstenite fixes the callback error type to an HTTP response.
+            #[allow(clippy::result_large_err)]
+            let choose = |request: &Request, mut response: Response| {
+                assert_eq!(request.headers()["Sec-WebSocket-Protocol"], "v2, v1");
+                let chosen = "v1".parse().unwrap();
+                response
+                    .headers_mut()
+                    .insert("Sec-WebSocket-Protocol", chosen);
+                Ok(response)
+            };
+            accept_hdr(stream, choose).unwrap()
+        });
+        // The connection's task runs on the engine's executor.
+        let runtime = crate::element::Runtime::default();
+        runtime.set_services(Default::default());
+        let _entered = runtime.enter();
+        let sys = System {
+            access: Arc::new(Access::all()),
+            ..System::default()
+        };
+        let options = ConnectOptions {
+            protocols: vec!["v2".into(), "v1".into()],
+            ..Default::default()
+        };
+        let connect = native::WebSocket::connect(url, Some(options), sys).unwrap();
+        let Ok(native) = connect.await else {
+            panic!("the handshake failed")
+        };
+        // As a packaged app has it.
+        #[cfg(feature = "websocket-gate")]
+        let native = Box::new(native);
+        let connection = WebSocketConnection {
+            inner: Connection::Native(native),
+        };
+        assert_eq!(connection.protocol(), "v1");
+        server.join().unwrap();
     }
 
     #[tokio::test]
