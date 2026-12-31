@@ -3059,7 +3059,9 @@ pub(crate) fn removed(surface: &Surface, view: &NshView) -> bool {
     dock::set(surface.key(), id, None);
     crate::input::window_closed(surface, &w.view);
     let window = w.window.clone();
+    let number = window.windowNumber();
     close(w);
+    crate::image::window_closed(number);
     lost_key(surface, &window);
     // A link made from its root would neither fire nor let the root go.
     surface.follow_windows();
