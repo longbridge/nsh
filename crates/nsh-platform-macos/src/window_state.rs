@@ -587,6 +587,9 @@ fn left_full_screen(surface: &Surface, target: Target, step: fn(&mut FullScreenH
         });
     }
     crate::window::left_full_screen(surface, target);
+    if let Some(window) = with_watch(surface, target, Watch::window).flatten() {
+        crate::caret_blink::sync_window(&window);
+    }
     report(surface, target);
     // Hidden in full screen: it goes now that it is back on the desktop it
     // came from. Shown again on its way out, it enters the full screen
@@ -626,6 +629,9 @@ fn entered_full_screen(surface: &Surface, target: Target, step: fn(&mut FullScre
         });
     } else {
         apply_held(key, target);
+    }
+    if let Some(window) = with_watch(surface, target, Watch::window).flatten() {
+        crate::caret_blink::sync_window(&window);
     }
     report(surface, target);
     surface.follow_windows();

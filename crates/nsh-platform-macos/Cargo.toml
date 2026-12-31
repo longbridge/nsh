@@ -122,3 +122,7 @@ harness = false
 [[test]]
 name = "layout_marks"
 harness = false
+
+[[test]]
+name = "fullscreen_caret"
+harness = false

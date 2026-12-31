@@ -4823,6 +4823,7 @@ impl InputState {
 
 /// Sets up an input view.
 pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
+    crate::caret_blink::install();
     warm_later(surface);
     let mtm = surface.mtm;
     let input = Rc::new_cyclic(|weak| {
