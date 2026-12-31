@@ -92,7 +92,11 @@ pub(crate) struct Part {
 }
 
 fn join(parts: &[Part]) -> String {
-    parts.iter().map(|p| p.value.as_str()).collect()
+    let mut text = String::with_capacity(parts.iter().map(|p| p.value.len()).sum());
+    for part in parts {
+        text.push_str(&part.value);
+    }
+    text
 }
 
 fn parts_array(cx: Ctx, parts: &[Part]) -> R<V> {
@@ -1542,9 +1546,9 @@ native!(
         }
         for (key, value) in [("day", f.day), ("hour", f.hour), ("minute", f.minute), ("second", f.second)] {
             if let Some(n) = value {
-                // Minutes and seconds are written with two digits next to
-                // the hour, as browsers report.
-                let n = if (key == "minute" && f.hour.is_some()) || (key == "second" && f.minute.is_some()) {
+                // The two digits a minute or a second is written with,
+                // as browsers report them.
+                let n = if (key == "minute" && f.pads_minute(&locale.dates)) || (key == "second" && f.minute.is_some()) {
                     Num::TwoDigit
                 } else {
                     n

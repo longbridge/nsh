@@ -370,10 +370,6 @@ impl JsChildren {
         self.items.len()
     }
 
-    pub(super) fn first(&self) -> Option<&NodeId> {
-        self.items.front()
-    }
-
     pub(super) fn get(&self, index: usize) -> Option<NodeId> {
         self.items.get(index).copied()
     }
@@ -1631,10 +1627,6 @@ pub(super) struct Components {
     /// The parents nodes left, or came to from outside the tree, since: for
     /// the watches that follow their elements' placement.
     pub(super) relinked: Vec<NodeId>,
-    /// Subtrees that may carry a placement container across the tree boundary.
-    pub(super) placement_roots: Vec<NodeId>,
-    /// The way down from those to the containers in them.
-    pub(super) placement_marks: super::placement::PlacementMarks,
     /// [`Watches::counts`](crate::element::watch::Watches::counts), read for
     /// each node that comes or goes.
     pub(super) placement_counts: Rc<crate::element::watch::PlacementCounts>,
@@ -1774,6 +1766,9 @@ pub(super) struct Components {
     /// Pointers to pass on inside elements as the next commit starts
     /// ([`crate::element::ElementRef::hover_at`]); `None`: it left.
     pub(super) hovers: Vec<(NodeId, Option<crate::MouseEvent>, AnswerSlot<crate::Cursor>)>,
+    /// Pointers down to pass on inside elements as the next commit starts
+    /// ([`crate::element::ElementRef::press_down_at`]); `None`: up.
+    pub(super) presses_down: Vec<(NodeId, Option<crate::Point<crate::Points>>)>,
     /// The web views' downloads ([`crate::webview::downloads`]): the
     /// sessions, their files and the platform's replies.
     pub(super) downloads: crate::webview::downloads::Downloads,
@@ -1919,8 +1914,6 @@ impl Default for Components {
             flipping: false,
             moved: Vec::new(),
             relinked: Vec::new(),
-            placement_roots: Vec::new(),
-            placement_marks: Default::default(),
             placement_counts,
             lists: FxHashMap::default(),
             environment: Environment::default(),
@@ -1977,6 +1970,7 @@ impl Default for Components {
             text_contents: Vec::new(),
             presses: Vec::new(),
             hovers: Vec::new(),
+            presses_down: Vec::new(),
             downloads: crate::webview::downloads::Downloads::default(),
             #[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
             next_webview_request: 1,
@@ -2017,6 +2011,11 @@ impl Components {
     /// core).
     pub(super) fn is_virtual_list(&self, list: NodeId) -> bool {
         self.virtual_lists.contains_key(&list)
+    }
+
+    /// Whether components have lists of their own at all.
+    pub(super) fn has_virtual_lists(&self) -> bool {
+        !self.virtual_lists.is_empty()
     }
 
     pub(super) fn for_viewport(viewport: crate::Size<crate::Points>) -> Self {
@@ -2375,6 +2374,7 @@ impl<M: TextEngine> Core<M> {
             crate::i18n::text_locale(&translations, env.locale, env.locale_settings.languages);
         if self.components.shaping_locale != locale {
             self.components.shaping_locale = locale;
+            self.components.runtime.set_shaping_locale(locale);
             self.relayout_text();
         }
     }
@@ -2663,6 +2663,9 @@ impl<M: TextEngine> Core<M> {
         // On a grid surface, lengths and frames are put on its Cells.
         self.cell_changed(environment.cell, environment.dark);
         self.resnap_borders(old_border_ratio);
+        if language_changed {
+            self.update_shaping_locale();
+        }
         if changed {
             // What reads a part that changed runs again.
             self.components.runtime.set_environment(environment);
@@ -2670,7 +2673,6 @@ impl<M: TextEngine> Core<M> {
         if language_changed {
             self.dirty_overlay_listeners();
             self.localize_platform();
-            self.update_shaping_locale();
         }
         // A main window that keeps its placement saves it as it changes.
         if let Some(state) = environment.window_state {
@@ -3013,22 +3015,14 @@ impl<M: TextEngine> Core<M> {
             // A slot filled or emptied: the component's slot prop follows
             // (it is marked).
             Op::Insert { parent, .. } | Op::Remove { parent, .. }
-                if self.components.slot_hosts.contains_key(&parent) =>
+                if let Some(&host) = self.components.slot_hosts.get(&parent) =>
             {
-                if let Ok(k) = self.key(parent) {
-                    self.flush_detached_node(k);
-                }
-                let empty = |core: &Self| {
-                    core.key(parent)
-                        .map_or(true, |k| core.slot_content(k).next().is_none())
-                };
-                let before = empty(self);
+                let holder = self.key(parent)?;
+                self.flush_detached_node(holder);
+                let before = self.slot_is_empty(holder);
                 self.apply_op(op)?;
-                if let Ok(k) = self.key(parent) {
-                    self.flush_detached_node(k);
-                }
-                if empty(self) != before {
-                    let host = self.components.slot_hosts[&parent];
+                self.flush_detached_node(holder);
+                if self.slot_is_empty(holder) != before {
                     self.components.mark(host);
                 }
                 // The slot's props follow its one element.
@@ -3225,8 +3219,8 @@ impl<M: TextEngine> Core<M> {
                 self.update_user_class(id);
                 Ok(None)
             }
-            // The root listens to the back button while JS, a component or
-            // an overlay does.
+            // The root listens to the back button while JS or a component
+            // does (and while an overlay in it does: `watch::BACK`).
             Op::Listen {
                 id: crate::ROOT_ID,
                 event: EventKind::BackPress,
@@ -3237,7 +3231,7 @@ impl<M: TextEngine> Core<M> {
                 Ok(Some(Op::Listen {
                     id: crate::ROOT_ID,
                     event: EventKind::BackPress,
-                    enabled: enabled || rust || self.overlay_state.back,
+                    enabled: enabled || rust,
                 }))
             }
             // The root listens to the back gesture's steps while JS or a
@@ -4540,10 +4534,7 @@ impl<M: TextEngine> Core<M> {
                 if let Some(spec) = &inst.spec {
                     for name in spec.slots() {
                         let filled = inst.slots.iter().any(|(s, node)| {
-                            *s == name
-                                && self
-                                    .key(*node)
-                                    .is_ok_and(|k| self.slot_content(k).next().is_some())
+                            *s == name && self.key(*node).is_ok_and(|k| !self.slot_is_empty(k))
                         }) || inst
                             .fills
                             .iter()
@@ -5623,14 +5614,14 @@ impl<M: TextEngine> Core<M> {
         let new = new.into_iter().map(|el| NewChild::Made(None, el)).collect();
         let (mut out, placeholder) = self.match_children(parent, old, new, host, inst);
         // A region's nodes go before what follows it.
-        self.set_region_anchors(&out, inst, Anchor::End);
+        self.set_region_anchors(&out, host, inst, Anchor::End);
         let nested = parent != host && self.is_host(parent);
         if nested {
             if let Some(at) = placeholder {
-                let anchor = self.anchor_after(&out[at + 1..], inst, Anchor::End);
+                let anchor = self.anchor_after(&out[at + 1..], host, inst, Anchor::End);
                 self.place_children(&mut out, at, inst, Placement::Nested(parent, anchor));
             }
-            self.place_filled(&mut out, inst, Anchor::End, |anchor| {
+            self.place_filled(&mut out, host, inst, Anchor::End, |anchor| {
                 Placement::Nested(parent, anchor)
             });
             self.fill_nested(parent, &out, host, inst);
@@ -5638,10 +5629,10 @@ impl<M: TextEngine> Core<M> {
             return out;
         }
         if let Some(at) = placeholder {
-            let anchor = self.anchor_after(&out[at + 1..], inst, Anchor::End);
+            let anchor = self.anchor_after(&out[at + 1..], host, inst, Anchor::End);
             self.place_children(&mut out, at, inst, Placement::At(parent, anchor));
         }
-        self.place_filled(&mut out, inst, Anchor::End, |anchor| {
+        self.place_filled(&mut out, host, inst, Anchor::End, |anchor| {
             Placement::At(parent, anchor)
         });
         // The native children in the view's order: the JS children in the
@@ -6474,6 +6465,15 @@ impl<M: TextEngine> Core<M> {
                 Some(id) => inst.js_children.position(id),
                 None => Some(inst.js_children.len()),
             });
+        // A JS child that left in this commit is among `parent`'s until the
+        // region that passed it on runs again. Left between the nodes and
+        // the anchor, it would have every one of them move past it.
+        while let Some(at) = next.and_then(|at| at.checked_sub(1))
+            && let Some(left) = self.passed_and_left(parent, at)
+        {
+            self.forget_nested(parent, left);
+            next = Some(at);
+        }
         // Already contiguous before the anchor: every precedes check below
         // would succeed, so no child needs to move.
         if let Some(end) = next
@@ -6600,6 +6600,24 @@ impl<M: TextEngine> Core<M> {
         {
             self.forget_nested(deeper, child);
         }
+    }
+
+    /// The child at `at` of `nested`, if a component passed it on one by one
+    /// (`children_each`) and it left that component since.
+    fn passed_and_left(&self, nested: NodeId, at: usize) -> Option<NodeId> {
+        if self.components.left_each.is_empty() {
+            return None;
+        }
+        let child = self
+            .components
+            .instances
+            .get(&nested)?
+            .js_children
+            .get(at)?;
+        self.components
+            .left_each
+            .contains_key(&child)
+            .then_some(child)
     }
 
     /// Whether slot node `child` is another component's than `nested`'s, whose
@@ -6759,6 +6777,7 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn place_filled(
         &self,
         out: &mut [Expanded],
+        host: NodeId,
         inst: &mut Instance,
         end: Anchor,
         place: impl Fn(Anchor) -> Placement,
@@ -6768,7 +6787,7 @@ impl<M: TextEngine> Core<M> {
         }
         for i in 0..out.len() {
             let at = match out[i].part {
-                Part::Filled(_) => place(self.anchor_after(&out[i + 1..], inst, end)),
+                Part::Filled(_) => place(self.anchor_after(&out[i + 1..], host, inst, end)),
                 _ => Placement::None,
             };
             let e = &mut out[i];
@@ -7195,17 +7214,13 @@ impl<M: TextEngine> Core<M> {
         inst: &mut Instance,
     ) -> Expanded {
         let bound = super::views::Bound::take(&mut el);
-        // The tooltip it gives: an element of this view, which the slot's
-        // target shows as it shows JS's.
-        let mut old_children = prev
-            .as_mut()
-            .map(|p| std::mem::take(&mut p.children))
-            .unwrap_or_default();
-        let tooltip =
-            self.reconcile_given_tooltip(node, &mut old_children, &mut el.children, host, inst);
-        if let Some(prop) = tooltip.as_ref().and_then(given_tooltip_prop) {
-            crate::element::host::set_in(&mut el.attrs.props, prop);
-        }
+        // The tooltip it gives: few slots have one.
+        let children =
+            if el.children.is_empty() && prev.as_ref().is_none_or(|p| p.children.is_empty()) {
+                Vec::new()
+            } else {
+                self.reconcile_slot_tooltip(prev.as_mut(), node, &mut el, host, inst)
+            };
         // What its bindings applied since it was placed is what the node
         // has (an `Expanded` keeps what was applied with it).
         let applied = inst.bound.remove(&node);
@@ -7243,8 +7258,29 @@ impl<M: TextEngine> Core<M> {
             list: None,
             part: Part::Slot,
             filled_placement: 0,
-            children: tooltip.into_iter().collect(),
+            children,
         }
+    }
+
+    /// The tooltip slot node `node` is given: an element of this view, which
+    /// the slot's target shows as it shows JS's.
+    #[inline(never)]
+    fn reconcile_slot_tooltip(
+        &mut self,
+        prev: Option<&mut Expanded>,
+        node: NodeId,
+        el: &mut ElNode,
+        host: NodeId,
+        inst: &mut Instance,
+    ) -> Vec<Expanded> {
+        let mut old = prev
+            .map(|p| std::mem::take(&mut p.children))
+            .unwrap_or_default();
+        let tooltip = self.reconcile_given_tooltip(node, &mut old, &mut el.children, host, inst);
+        if let Some(prop) = tooltip.as_ref().and_then(given_tooltip_prop) {
+            crate::element::host::set_in(&mut el.attrs.props, prop);
+        }
+        tooltip.into_iter().collect()
     }
 
     /// Stamps the placement version of a `Part::Slot` node: a placeholder
@@ -8323,8 +8359,10 @@ impl<M: TextEngine> Core<M> {
                     self.left_holder(outer);
                 }
                 // The tooltip it gave is this view's own element.
-                for c in e.children {
-                    self.release_expanded_in(c, deleted);
+                if !e.children.is_empty() {
+                    for c in e.children {
+                        self.release_expanded_in(c, deleted);
+                    }
                 }
                 return;
             }
@@ -8555,6 +8593,8 @@ impl<M: TextEngine> Core<M> {
     /// it.
     fn release_virtual_list(&mut self, id: NodeId) {
         if let Some(state) = self.components.virtual_lists.remove(&id) {
+            // What a commit that ran out of rounds left it.
+            self.list_binds.retain(|bind| bind.list != id);
             let parts = state.contents.into_iter().chain(state.cells);
             for part in parts.filter(|&c| c != 0) {
                 self.release_instance(part);
@@ -8725,8 +8765,8 @@ impl<M: TextEngine> Core<M> {
     /// mounted [`crate::KeyCapture`] rule (`captureKeys`). The platform
     /// decides before native defaults from the stroke its own shortcut
     /// vocabulary names, never from [`crate::KeyEvent`]'s `key` or `code`;
-    /// `None` (a key no shortcut names) is captured only by
-    /// [`crate::KeyCapture::All`]. A focused native text input keeps the
+    /// `None` (a key no shortcut names) is captured only by a rule
+    /// for every key ([`crate::KeyCapture::All`]). A focused native text input keeps the
     /// keys that edit it: nothing captures them.
     #[doc(hidden)]
     pub fn key_captured(&self, id: NodeId, keystroke: Option<&crate::keymap::Keystroke>) -> bool {
@@ -9233,7 +9273,10 @@ impl<M: TextEngine> Core<M> {
                 state.next = id.wrapping_add(1);
                 let icon = notification.icon.as_ref().and_then(|i| i.data.clone());
                 state.shows.insert(id, (answer, icon));
-                NotificationCommand::Show { id, notification }
+                NotificationCommand::Show {
+                    id,
+                    notification: Box::new(notification),
+                }
             }
             NotificationRequest::Close(id) => {
                 if !available {
@@ -9693,7 +9736,7 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// The key that fired `binding` goes on to the bindings below it, as if
-    /// that one were not there.
+    /// that one were not there, then to the application menu.
     fn pass_key(&mut self, binding: u32) {
         let _entered = self.components.runtime.enter();
         let keymap = self.keymap();
@@ -9721,28 +9764,58 @@ impl<M: TextEngine> Core<M> {
             editing: focused.is_some_and(|(key, _)| self.nodes[key as usize].kind == Kind::Input),
             ..KeyFocus::default()
         };
-        let mut below = binding;
-        loop {
-            let found = keymap.find_below(below, window, keystroke, focus, false);
-            let (KeyMatch::Fire(id) | KeyMatch::Notify(id)) = found else {
-                break;
-            };
-            if id < crate::element::keys::FIRST_ID {
-                self.events.push(JsEvent::Event(
-                    crate::ROOT_ID,
-                    EventKind::KeyCommand,
-                    EventPayload::Value(crate::PayloadValue::Number(f64::from(id))),
-                ));
-            } else {
-                self.run_view_key(id, None);
-            }
-            if matches!(found, KeyMatch::Fire(_)) {
-                return;
-            }
-            below = id;
+        // A terminal that cannot report Command sends Ctrl for it: the key
+        // is first the one with Ctrl, then the one with Command, for the
+        // bindings as for the menu.
+        let ctrl_for_command = self.components.environment.ctrl_for_command;
+        let pressed = keystroke.pressed(ctrl_for_command);
+        let mut keystrokes = vec![pressed];
+        if ctrl_for_command && pressed.modifiers.ctrl && !pressed.modifiers.cmd {
+            let mut command = pressed;
+            command.modifiers.ctrl = false;
+            command.modifiers.cmd = true;
+            keystrokes.push(command);
         }
-        // The platform took the key as used, so an Escape in a dialog, which
-        // closes it unused, goes back from here, in the dialog's window.
+        let mut below = Some(binding);
+        for &keystroke in keystrokes.iter().skip_while(|&&k| k != keystroke) {
+            loop {
+                let found = match below.take() {
+                    Some(below) => keymap.find_below(below, window, keystroke, focus, false),
+                    None => keymap.find_with(window, keystroke, focus, false),
+                };
+                let (KeyMatch::Fire(id) | KeyMatch::Notify(id)) = found else {
+                    break;
+                };
+                if id < crate::element::keys::FIRST_ID {
+                    self.events.push(JsEvent::Event(
+                        crate::ROOT_ID,
+                        EventKind::KeyCommand,
+                        EventPayload::Value(crate::PayloadValue::Number(f64::from(id))),
+                    ));
+                } else {
+                    self.run_view_key(id, None);
+                }
+                if matches!(found, KeyMatch::Fire(_)) {
+                    return;
+                }
+                below = Some(id);
+            }
+        }
+        // The platform took the key as used, so what it does with one no
+        // binding takes runs from here. First the item with that shortcut in
+        // the application menu, which an app needs `application` to show.
+        if self.access.allows_application()
+            && let Some(item) = keystrokes
+                .into_iter()
+                .find_map(crate::element::desktop::application_menu_shortcut)
+            && (!focus.editing || item.fires_while_editing())
+        {
+            crate::element::desktop::choose_application_menu_item(&item);
+            self.apply_actions();
+            return;
+        }
+        // An Escape in a dialog, which closes it unused, goes back, in the
+        // dialog's window.
         let escape = crate::keymap::Keystroke {
             modifiers: crate::keymap::Modifiers::default(),
             key: crate::keymap::Key::Escape,
@@ -9859,6 +9932,9 @@ impl<M: TextEngine> Core<M> {
     fn apply_action(&mut self, action: Action) {
         match action {
             Action::Command(id, command) => {
+                if matches!(command, Command::Focus | Command::ScrollToIndex { .. }) {
+                    self.note_reached(id);
+                }
                 let _ = self.apply_op(Op::Command { id, command });
             }
             Action::Listen {
@@ -9968,6 +10044,7 @@ impl<M: TextEngine> Core<M> {
             Action::TextContent(id, answer) => self.components.text_contents.push((id, answer)),
             Action::PressAt(id, press, answer) => self.components.presses.push((id, press, answer)),
             Action::HoverAt(id, mouse, answer) => self.components.hovers.push((id, mouse, answer)),
+            Action::PressDownAt(id, page) => self.components.presses_down.push((id, page)),
             Action::ImageInfo(uri, answer) => {
                 let id = self.components.next_image_info;
                 self.components.next_image_info += 1;
@@ -11082,22 +11159,25 @@ impl<M: TextEngine> Core<M> {
                 }
                 true
             }
-            EventKind::BackPress if id == crate::ROOT_ID => {
-                // The main window's top overlay listening to it takes it
-                // first.
-                if self.overlay_cancel(crate::ROOT_ID, true) {
+            EventKind::BackPress => {
+                // The top overlay listening to it in the root view that
+                // heard it takes it first: the surface's, or a dialog's,
+                // which listens for its overlays alone.
+                if self.overlay_cancel(id, true) {
                     return true;
                 }
-                let listeners = self.components.executor.back.borrow().newest_first();
-                for listener in listeners {
-                    if self.back_pressed(&listener) {
-                        return true;
+                if id == crate::ROOT_ID {
+                    let listeners = self.components.executor.back.borrow().newest_first();
+                    for listener in listeners {
+                        if self.back_pressed(&listener) {
+                            return true;
+                        }
                     }
-                }
-                // JS's listeners run next (and go back when none handles
-                // it).
-                if self.components.js_back {
-                    return false;
+                    // JS's listeners run next (and go back when none
+                    // handles it).
+                    if self.components.js_back {
+                        return false;
+                    }
                 }
                 let _ = self.apply_op(Op::Command {
                     id: crate::ROOT_ID,
@@ -11113,7 +11193,8 @@ impl<M: TextEngine> Core<M> {
                 // `onCancel` takes is the overlay's: the app follows only
                 // the gestures that start without one.
                 if event.phase == crate::BackPhase::Start {
-                    self.components.back_gesture = !self.overlay_state.back;
+                    self.components.back_gesture =
+                        self.top_cancel_overlay(crate::ROOT_ID, true).is_none();
                 }
                 if !self.components.back_gesture {
                     return true;
@@ -11478,9 +11559,8 @@ impl<M: TextEngine> Core<M> {
         })
     }
 
-    /// The root listens to the back button while JS, a component or an
-    /// overlay does: follows the components' listeners and the overlays
-    /// coming and going.
+    /// The root listens to the back button while JS or a component does:
+    /// follows the components' listeners coming and going.
     pub(super) fn sync_back(&mut self) {
         let rust = {
             let mut back = self.components.executor.back.borrow_mut();
@@ -11492,7 +11572,7 @@ impl<M: TextEngine> Core<M> {
         let _ = self.apply_op(Op::Listen {
             id: crate::ROOT_ID,
             event: EventKind::BackPress,
-            enabled: rust || self.components.js_back || self.overlay_state.back,
+            enabled: rust || self.components.js_back,
         });
     }
 

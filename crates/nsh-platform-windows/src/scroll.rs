@@ -866,8 +866,8 @@ pub(crate) fn reveal_rect(surface: &Rc<Surface>, target: &NshView, local_rect: B
     }) else {
         return;
     };
-    // Content moved by the scroll views inside, which bounds measured now
-    // do not show yet.
+    // How far the content of the scroll views inside has yet to go, which
+    // bounds measured now do not show.
     let (mut moved_x, mut moved_y) = (0.0, 0.0);
     let mut current = target.parent_view();
     while let Some(view) = current {

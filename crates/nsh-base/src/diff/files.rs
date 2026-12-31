@@ -713,6 +713,11 @@ impl Files {
         Some((self.id(index)?, gap - self.sections[index].header_at))
     }
 
+    /// Whether a file may be collapsed, so that its changes have no rows.
+    pub(super) fn any_collapsed(&self) -> bool {
+        !self.collapsed.is_empty()
+    }
+
     /// The path of the collapsed file hunk `index` belongs to.
     pub(crate) fn collapsed_file_of_hunk(&self, index: usize) -> Option<String> {
         let f = self.section_of_hunk(index as u32)?;
@@ -1187,7 +1192,18 @@ rename to e
         let rows = files.rows(&joined.old, &joined.new, Layout::Unified, false);
         assert_eq!(&rows[..2], &[Row::File { file: 0 }, Row::File { file: 1 }]);
         assert_eq!(rows.len(), 7);
+        // Changes 0 and 1 are hidden: they anchor nothing and are skipped.
+        let step = |at, by| crate::diff::review::step_hunk(&rows, &files, at, by, 3);
+        assert_eq!([step(1, 0), step(1, 1)], [None, None]);
+        assert_eq!([step(2, -1), step(2, 0), step(2, 1)], [Some(2); 3]);
         assert_eq!(files.set_collapsed("missing", None), None);
+        files.set_collapsed("a.rs", Some(false));
+        files.set_collapsed("c.txt", Some(true));
+        let rows = files.rows(&joined.old, &joined.new, Layout::Unified, false);
+        let step = |at, by| crate::diff::review::step_hunk(&rows, &files, at, by, 3);
+        assert_eq!([step(0, -1), step(0, 1)], [Some(1); 2]);
+        assert_eq!([step(1, -1), step(1, 1)], [Some(0); 2]);
+        assert_eq!(step(2, 1), None);
     }
 
     #[test]

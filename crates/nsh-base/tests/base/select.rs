@@ -1242,6 +1242,28 @@ fn search_filters_the_items_and_their_sections() {
 }
 
 #[test]
+fn search_ignores_the_spaces_around_the_query() {
+    let mut app = desktop(HarnessProps {
+        searchable: true,
+        ..props(fruits())
+    });
+    app.open_list();
+    // Spaces alone filter nothing.
+    app.type_text("Search", "  ").unwrap();
+    app.see("Apple");
+    app.see("Rice");
+    // As a phone's keyboard leaves a completed word, or a paste does.
+    app.type_text("text:  ", "rice ").unwrap();
+    app.see_row(">Rice");
+    assert!(!app.shows("Apple"));
+    // The field and the app keep what was typed.
+    app.see("Query:   rice ");
+    app.key("enter");
+    app.gone("role:listbox");
+    app.see("Value: rice");
+}
+
+#[test]
 fn search_matches_item_keywords_and_drops_empty_sections() {
     let items = vec![
         SelectItem::new("apple", "Apple")
@@ -1692,6 +1714,44 @@ fn the_first_and_last_rows_come_into_view_with_the_lists_padding() {
         },
     )
     .unwrap();
+}
+
+/// Scrolled far from the chosen item, whose row the list then takes for
+/// another one, the popup laid over the trigger stays where it opened.
+#[test]
+fn the_popup_stays_over_the_trigger_when_the_chosen_row_scrolls_away() {
+    let mut config = EngineConfig::new(nsh_testing::windowed_root_with::<Covering>(|| {
+        CoveringProps {}
+    }));
+    config.environment.os = Os::MacOs;
+    let mut app = Headless::start(config).unwrap();
+    app.first_render().unwrap();
+    app.press("role:combobox").unwrap();
+    app.wait_for("role:option[Item 3]").unwrap();
+    app.settle();
+    let frame = |app: &Headless| app.screen().layout("role:listbox").unwrap().unwrap().bounds;
+    let opened = frame(&app);
+    app.press_key("end").unwrap();
+    app.wait_for("role:option[Item 199]").unwrap();
+    app.settle();
+    assert_eq!(app.screen().count("role:option[Item 3]").unwrap(), 0);
+    assert_eq!(frame(&app), opened);
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct CoveringProps {}
+
+/// A select of 200 items, the fourth chosen, with a popup of 300 pt.
+#[component]
+fn Covering(_props: CoveringProps) -> impl IntoElement {
+    view().p(px(200.0)).child(
+        select()
+            .items(many(200))
+            .default_value("item3")
+            .accessibility_label("Covering")
+            .trigger(view().w(px(160.0)).h(px(30.0)).child(text("Pick")))
+            .popup_class("h-[300px]"),
+    )
 }
 
 /// Closed before the list says where End took it, the list opens again at
@@ -3372,5 +3432,84 @@ fn an_auto_width_list_is_as_wide_as_its_widest_option() {
             row.origin.x.0 + row.size.width.0 <= list.origin.x.0 + list.size.width.0 + 0.5,
             "{os:?}: the row is in the list: {row:?} {list:?}"
         );
+    }
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct FittedProps {
+    /// What takes a padding or a border of 20 pt on each side: `list_class`,
+    /// `list_style`, `border`, `popup_class`, or nothing.
+    padding: String,
+    grouped: bool,
+}
+
+/// #9328: a select on a trigger narrower than its option, or than the
+/// header over it (`grouped`).
+#[component]
+fn FittedSelect(props: FittedProps) -> impl IntoElement {
+    let items = match props.grouped {
+        true => vec![SelectItem::new("s", "S").group(WIDE)],
+        false => vec![SelectItem::new("s", "S"), SelectItem::new("long", WIDE)],
+    };
+    let select = select()
+        .items(move || items.clone())
+        .default_open(true)
+        .accessibility_label("Size")
+        .trigger(view().w(px(60.0)).h(px(30.0)).child(text("Pick")));
+    view().flex_row().p_4().child(match &*props.padding {
+        "list_class" => select.list_class("px-5"),
+        "list_style" => select.list_style(|s| s.px(px(20.0))),
+        "border" => select.list_class("border-x-[20px]"),
+        "popup_class" => select.popup_class("px-5"),
+        _ => select,
+    })
+}
+
+/// The widths of the listbox and of the row with the widest title.
+fn fitted_widths(os: Os, padding: &str, grouped: bool) -> (f32, f32) {
+    let padding = padding.to_string();
+    let mut config = EngineConfig {
+        viewport: Size::new(px(1000.0), px(700.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<FittedSelect>(move || {
+            FittedProps {
+                padding: padding.clone(),
+                grouped,
+            }
+        }))
+    };
+    config.environment.os = os;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.first_render().unwrap();
+    let row = match grouped {
+        true => "role:header".to_string(),
+        false => format!("role:option[{WIDE}]"),
+    };
+    app.wait_for(&row).unwrap();
+    app.idle(Duration::from_millis(400)).unwrap();
+    let screen = app.screen();
+    let width = |selector: &str| {
+        let layout = screen.layout(selector).unwrap().unwrap();
+        layout.bounds.size.width.0
+    };
+    (width("role:listbox"), width(&row))
+}
+
+#[test]
+fn a_popup_is_wider_by_the_padding_of_its_list() {
+    for os in [Os::Windows, Os::MacOs, Os::Linux] {
+        for grouped in [false, true] {
+            let (list, row) = fitted_widths(os, "none", grouped);
+            assert!(row > 250.0, "{os:?}: the row fits its title: {row}");
+            for padding in ["list_class", "list_style", "border"] {
+                let (padded, shown) = fitted_widths(os, padding, grouped);
+                assert!(
+                    (padded - list - 40.0).abs() < 0.5 && (shown - row).abs() < 0.5,
+                    "{os:?} {padding} grouped {grouped}: a list of {padded}, not {list} and 40; \
+                     its row is {shown}, not {row}"
+                );
+            }
+            let (_, shown) = fitted_widths(os, "popup_class", grouped);
+            assert!((shown - row).abs() < 0.5, "{os:?}: {shown}, not {row}");
+        }
     }
 }

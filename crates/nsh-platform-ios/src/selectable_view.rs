@@ -350,31 +350,16 @@ fn scrolled_to(scroll: &UIScrollView, d: CGPoint) -> CGPoint {
     )
 }
 
-/// Whether `location` (in `area`'s coordinates) lands on a pressable target
-/// (a view or ancestor with an enabled `PressRecognizer` handling taps, or a
-/// pressable link span). When none exists, pointer drags select immediately
-/// without waiting for `PRESS_SLOP`.
+/// Whether `location` (in `area`'s coordinates) lands on a pressable target:
+/// the view under it or one around it takes taps there
+/// ([`crate::press::takes_tap`]). When none does, pointer drags select
+/// immediately without waiting for `PRESS_SLOP`.
 pub(crate) fn has_press_target(area: &UIView, location: CGPoint) -> bool {
-    let hit = area.hitTest_withEvent(location, None);
-    if let Some(view) = hit.as_ref()
-        && let Some(text) = view.downcast_ref::<TextView>()
-    {
-        let local = area.convertPoint_toView(location, Some(view));
-        if text
-            .link_at(local)
-            .is_some_and(|link| nsh_core::input::has_tap(link.events))
-        {
-            return true;
-        }
-    }
-    let mut current = hit.or_else(|| Some(area.retain()));
+    let mut current = area
+        .hitTest_withEvent(location, None)
+        .or_else(|| Some(area.retain()));
     while let Some(v) = current {
-        if let Some(recognizers) = v.gestureRecognizers()
-            && recognizers.iter().any(|r| {
-                r.downcast_ref::<crate::press::PressRecognizer>()
-                    .is_some_and(crate::press::PressRecognizer::handles_tap)
-            })
-        {
+        if crate::press::takes_tap(&v, area.convertPoint_toView(location, Some(&v))) {
             return true;
         }
         current = v.superview();
