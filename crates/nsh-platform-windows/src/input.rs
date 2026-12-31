@@ -283,8 +283,8 @@ pub(crate) enum Cursor {
     Help,
     /// No cursor (`cursor: none`).
     Hidden,
-    /// A cursor of the system's or a page's (an `HCURSOR`): a web view's.
-    #[cfg_attr(not(feature = "webview"), allow(dead_code))]
+    /// A cursor by its handle (an `HCURSOR`): a page's in a web view, or a
+    /// native component's own.
     Native(isize),
 }
 
