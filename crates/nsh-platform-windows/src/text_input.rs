@@ -438,6 +438,8 @@ pub(crate) struct InputState {
     pending: RefCell<Option<(String, u32)>>,
     /// Changes RichEdit reports are the field's own (a JS value).
     programmatic: Cell<bool>,
+    /// A user edit since the last value set by the app may have left a typing format.
+    edited: Cell<bool>,
     /// The text left after a typed edit undid RichEdit's automatic spelling
     /// correction. While automatic corrections are disabled for this config
     /// (`checks_spelling(Os::Windows) && auto_correct` false, including
@@ -628,6 +630,7 @@ impl InputState {
                 composed: RefCell::new(None),
                 pending: RefCell::new(None),
                 programmatic: Cell::new(false),
+                edited: Cell::new(false),
                 undone_spelling: RefCell::new(None),
                 anim_color: Cell::new(None),
                 window_background: Cell::new(None),
@@ -1641,6 +1644,7 @@ impl InputState {
         let bits = self.bits();
         let target_lcid = locale_to_lcid(config.locale);
         let composing = self.is_composing();
+        let old = (self.edited.get() && !composing).then(|| e.props().char_format);
         // Keep the previously published LCID while an IME composition is
         // active so neither TXTBIT_CHARFORMATCHANGE nor EM_SETCHARFORMAT
         // publishes a new locale until the composition settles.
@@ -1677,7 +1681,6 @@ impl InputState {
         if shrink_client.is_some() {
             notify |= TXTBIT_CLIENTRECTCHANGE | TXTBIT_EXTENTCHANGE;
         }
-        let old = e.props().char_format;
         e.update(
             |p| {
                 let cf = &mut p.char_format;
@@ -1777,8 +1780,7 @@ impl InputState {
             self.pending_inserted.set(None);
         }
         let mut cf = e.props().char_format;
-        if self.configured.get()
-            && !composing
+        if let Some(old) = old
             && (cf.Base != old.Base || cf.wWeight != old.wWeight || cf.sSpacing != old.sSpacing)
             && e.text_len() == Some(0)
         {
@@ -4112,6 +4114,9 @@ fn process(surface: &Surface, view: &NshView, input: &InputState) -> bool {
             changed |= report_text(surface, view, input, &mut read);
         }
     }
+    if changed && !input.programmatic.get() {
+        input.edited.set(true);
+    }
     if !input.is_composing() {
         // What the app did with the text it got may have changed it.
         read = read.filter(|read| {
@@ -4768,6 +4773,7 @@ fn set_value(view: &NshView, input: &InputState, text: &str, count: u32) {
     input.record_retries.set(0);
     input.invalidate_native_line();
     input.programmatic.set(true);
+    input.edited.set(false);
     // The app's value is never cut to `maxLength`, as on every platform.
     input.with_editor(|e| e.set_text(text));
     // `TxSetText` resets every run's face to the default format.
