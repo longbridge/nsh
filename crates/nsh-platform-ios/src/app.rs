@@ -245,6 +245,11 @@ define_class!(
             crate::system::prefers_status_bar_hidden()
         }
 
+        #[unsafe(method(prefersHomeIndicatorAutoHidden))]
+        fn prefers_home_indicator_auto_hidden(&self) -> bool {
+            crate::system::prefers_home_indicator_auto_hidden()
+        }
+
         #[unsafe(method(preferredStatusBarUpdateAnimation))]
         fn preferred_status_bar_update_animation(&self) -> objc2_ui_kit::UIStatusBarAnimation {
             crate::system::status_bar_animation()
@@ -252,7 +257,15 @@ define_class!(
 
         #[unsafe(method(supportedInterfaceOrientations))]
         fn supported_interface_orientations(&self) -> UIInterfaceOrientationMask {
-            if let Some(mask) = crate::system::page_orientations() {
+            // UIKit's documentation says it raises an exception when the app
+            // declares none of the orientations returned (iOS 27.0 ignores
+            // them): such a setting changes nothing.
+            if let Some(mask) = crate::system::page_orientations()
+                && mask.intersects(
+                    UIApplication::sharedApplication(self.mtm())
+                        .supportedInterfaceOrientationsForWindow(None),
+                )
+            {
                 return mask;
             }
             // SAFETY: calling the superclass implementation.
@@ -376,8 +389,11 @@ fn connect(mtm: MainThreadMarker, scene: &UIWindowScene) {
     let Some((source, options)) = LAUNCH.lock().expect("launch lock").take() else {
         return log::error!("no app to launch");
     };
-    if let Some(restrictions) = scene.sizeRestrictions() {
-        // Only Mac Catalyst has resizable windows.
+    // The phone-sized window of Mac Catalyst: iPadOS has size restrictions
+    // too, and its windows keep the system's.
+    if cfg!(target_abi = "macabi")
+        && let Some(restrictions) = scene.sizeRestrictions()
+    {
         restrictions.setMinimumSize(CATALYST_WINDOW);
         restrictions.setMaximumSize(CATALYST_WINDOW);
     }
@@ -466,14 +482,15 @@ mod tests {
     };
 
     use super::{AppView, RootController};
-    use crate::system::set_appearance;
+    use crate::system::Asked;
 
     #[test]
     #[ignore = "requires a UIKit main-thread harness"]
     fn standalone_backdrops_keep_unstyled_text_readable_and_follow_app_colors() {
         let mtm = MainThreadMarker::new().expect("UIKit needs the main thread");
         let surface = UIView::new(mtm);
-        set_appearance(Appearance::Dark, &surface);
+        let asked = Asked::default();
+        asked.set_appearance(Appearance::Dark, &surface);
 
         let window = UIWindow::new(mtm);
         let root = RootController::install(&window);
@@ -493,7 +510,7 @@ mod tests {
             (Appearance::Dark, Style::Dark),
             (Appearance::System, Style::Unspecified),
         ] {
-            set_appearance(appearance, &surface);
+            asked.set_appearance(appearance, &surface);
             assert_eq!(window.overrideUserInterfaceStyle(), style);
             assert_eq!(controller.overrideUserInterfaceStyle(), style);
             assert_eq!(surface.overrideUserInterfaceStyle(), style);
@@ -777,11 +794,13 @@ mod tests {
         let app = AppView::new(mtm, CGRect::ZERO, Default::default());
         shown_view.addSubview(app.view());
 
-        set_appearance(Appearance::Dark, app.view());
+        let asked = Asked::default();
+        asked.set_appearance(Appearance::Dark, app.view());
         assert_eq!(app.view().overrideUserInterfaceStyle(), Style::Dark);
         assert_eq!(window.overrideUserInterfaceStyle(), Style::Light);
         assert_eq!(controller.overrideUserInterfaceStyle(), Style::Light);
         assert_eq!(presented.overrideUserInterfaceStyle(), Style::Unspecified);
+        asked.give_back_appearance(app.view());
     }
 
     /// The engine hears the scheme around the surface, not the one the app
@@ -806,15 +825,16 @@ mod tests {
         let app = nsh_engine::Root::of::<EmptyApp>();
         let surface = crate::Surface::new(mtm, app, CGRect::ZERO, Default::default()).unwrap();
         around.addSubview(surface.view());
+        let asked = Asked::default();
         for appearance in [Appearance::System, Appearance::Light, Appearance::Dark] {
             let view = surface.view();
             let root = view.downcast_ref::<crate::surface::RootView>().unwrap();
-            root.with_app_appearance(|| set_appearance(appearance, view));
+            root.with_app_appearance(|| asked.set_appearance(appearance, view));
             assert_eq!(surface.system_scheme(), ColorScheme::Dark, "{appearance:?}");
         }
-        set_appearance(Appearance::Light, surface.view());
+        asked.set_appearance(Appearance::Light, surface.view());
         assert_eq!(surface.view().overrideUserInterfaceStyle(), Style::Light);
-        set_appearance(Appearance::System, surface.view());
+        asked.set_appearance(Appearance::System, surface.view());
         window.setHidden(true);
     }
 }

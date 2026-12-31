@@ -197,7 +197,9 @@ impl ShowNotificationOptions {
             Notification::new(self.id, self.title, self.body.unwrap_or_default())
                 .silent(self.silent.unwrap_or_default());
         if let Some(sound) = self.sound {
-            if (sound.contains("://") && !sound.starts_with("asset:")) || sound.starts_with("data:")
+            if (sound.contains("://") && !sound.starts_with("asset:"))
+                || sound.starts_with("data:")
+                || leaves_assets(&sound)
             {
                 return Err(JsError::Range(format!(
                     "Notifications.show: `sound` must be a sound the app ships (an asset), not {sound}"
@@ -211,6 +213,28 @@ impl ShowNotificationOptions {
         notification.actions = actions;
         Ok(notification)
     }
+}
+
+/// Whether the asset path or `asset:/` URI `sound` names a file outside the
+/// app's assets on some platform. A leading `/` is the assets' own root
+/// ([`Notification::sound`]).
+fn leaves_assets(sound: &str) -> bool {
+    let path = sound.strip_prefix("asset:").unwrap_or(sound);
+    let path = path.trim_start_matches('/');
+    // Windows reads a drive (`C:`) as a root of its own and `\` as a `/`.
+    if matches!(path.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic()) {
+        return true;
+    }
+    let mut depth = 0usize;
+    for part in path.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." if depth == 0 => return true,
+            ".." => depth -= 1,
+            _ => depth += 1,
+        }
+    }
+    false
 }
 
 /// `Notifications.on`'s events.
@@ -253,6 +277,49 @@ async fn deliver(presses: Weak<Presses>) {
         }
         for (_, listener) in &*listeners {
             listener.post(pressed.clone());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_sound_stays_inside_the_apps_assets() {
+        let sound = |sound: &str| {
+            ShowNotificationOptions {
+                id: "a".into(),
+                title: "T".into(),
+                sound: Some(sound.into()),
+                ..Default::default()
+            }
+            .notification()
+            .map(|n| n.sound)
+        };
+        for outside in [
+            "../ding.wav",
+            "asset:/../ding.wav",
+            "asset:/sounds/../../ding.wav",
+            "/../ding.wav",
+            "./../ding.wav",
+            r"sounds\..\..\ding.wav",
+            "C:/ding.wav",
+            r"asset:/C:\ding.wav",
+        ] {
+            assert!(
+                matches!(sound(outside), Err(JsError::Range(_))),
+                "{outside}"
+            );
+        }
+        for (inside, path) in [
+            ("asset:/sounds/ding.wav", "sounds/ding.wav"),
+            // A leading `/` is the assets' own root, not the disk's.
+            ("/sounds/ding.wav", "sounds/ding.wav"),
+            ("./sounds/ding.wav", "./sounds/ding.wav"),
+            ("sounds/new/../ding..wav", "sounds/new/../ding..wav"),
+        ] {
+            assert_eq!(sound(inside).unwrap().as_deref(), Some(path), "{inside}");
         }
     }
 }

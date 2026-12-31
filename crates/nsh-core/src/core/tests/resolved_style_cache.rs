@@ -60,7 +60,7 @@ fn node_snapshot(c: &Core<FakeEngine>, id: NodeId) -> Option<String> {
             n.rare().resting_fill,
             n.frame,
             n.direction,
-            n.rare().object_fit,
+            n.rare().image_fit,
             n.rare().child_perspective,
         )
     ))
