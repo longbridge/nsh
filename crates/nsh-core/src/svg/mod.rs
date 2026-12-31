@@ -937,8 +937,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
                     return Some(Ok(has_text));
                 }
             }
-            let length = texts.iter().map(|text| text.len()).sum();
-            (added, has_text) = self.matched(&total, rules, length, &sheets.uses);
+            (added, has_text) = self.matched(&total, rules, sheets);
         } else if count > 0 {
             return None;
         }
@@ -961,17 +960,27 @@ impl<'a, 'input> TextScan<'a, 'input> {
         Self::spread(next, added, &loads, 2 * count - 1, limit)
     }
 
-    /// What the `rules` of the stylesheets, of so many bytes, add, going by the
-    /// elements that each may be for, and whether there is text then.
+    /// What the `rules` of the stylesheets add, going by the elements that each may be
+    /// for, and whether there is text then.
     fn matched(
         &mut self,
         total: &Expansion,
         rules: Rules<'_>,
-        length: usize,
-        uses: &[roxmltree::Node<'a, 'input>],
+        sheets: &matching::Sheets<'a, 'input>,
     ) -> (Added, bool) {
-        let (names, nested) = self.references.reach(rules, length, uses, total.nodes);
+        let (names, nested) = self.references.reach(rules, sheets, total.nodes);
         let is_own = names.iter().any(|name| name.reach == Reach::Resource);
+        // The most elements that have one of these where each is drawn once: in a
+        // resource that holds no other, without a copy.
+        let mut few = [0u64; 5];
+        for name in names.iter().filter(|name| name.reach >= Reach::Drawn) {
+            let kind = self.references.resources[name.resource as usize].kind;
+            let few = &mut few[kind as usize];
+            *few = few.saturating_add(name.matched.elements.into());
+        }
+        let few = few.into_iter().max().unwrap_or_default();
+        let has_copies = !sheets.uses.is_empty() || self.references.has_images;
+        let few = if has_copies { u64::MAX } else { few };
         // The most that rules for what resources draw name, and what those for
         // others add, by kind.
         let mut has_text = total.has_text;
@@ -989,10 +998,14 @@ impl<'a, 'input> TextScan<'a, 'input> {
         // A rule, and what its filters add up to: a value can name several.
         let mut filters = (u32::MAX, Load::default());
         for name in names.iter().filter(|name| name.reach >= Reach::Outside) {
+            if name.reach == Reach::Outside && name.matched.elements == 0 {
+                // No element has what the rule asks for.
+                continue;
+            }
             let index = name.resource as usize;
             let kind = self.references.resources[index].kind;
             if last.0 != name.resource {
-                last = (name.resource, self.load(index, kind, is_own, true));
+                last = (name.resource, self.load(index, kind, is_own, Some(few)));
             }
             let load = last.1;
             let mut in_rule = load;
@@ -1011,13 +1024,12 @@ impl<'a, 'input> TextScan<'a, 'input> {
             let of = name.matched;
             has_text |= of.elements > 0 && load.layout > 0;
             let of = Drawn {
-                elements: of.elements,
+                elements: of.elements.into(),
                 // A piece of text has more than an element.
-                paints: of
-                    .around
+                paints: u64::from(of.around)
                     .saturating_add(4 * u64::from(total.chars))
                     .saturating_mul(2),
-                markers: self.markers(of.vertices, of.around),
+                markers: self.markers(of.vertices.into(), of.around.into()),
             };
             outside[kind] = outside[kind].with(load.times(of.of(kind).min(all.of(kind))));
             most[kind] = most[kind].most(in_rule);
@@ -1032,7 +1044,10 @@ impl<'a, 'input> TextScan<'a, 'input> {
         if nested == 0 {
             return (added, has_text);
         }
-        let drawn = self.drawn(total, None);
+        let mut drawn = self.drawn(total, None);
+        if total.again == total.nodes {
+            drawn.elements = drawn.elements.min(few);
+        }
         draws = draws.with(added.add(drawn, &loads), 1);
         let added = Self::spread(draws, added, &loads, 2 * nested, exact::MAX_REPEATED);
         (added, has_text)
@@ -1090,7 +1105,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
             if named == 0 {
                 continue;
             }
-            let load = self.load(index, kind, true, false);
+            let load = self.load(index, kind, true, None);
             let most = &mut most[kind as usize];
             *most = match kind {
                 ResourceKind::Filter => most.with(load.times(named.into())),
@@ -1101,8 +1116,10 @@ impl<'a, 'input> TextScan<'a, 'input> {
     }
 
     /// What the resource at `index` is once more. `is_own` says that a rule may be
-    /// for a resource, and `do_look` to find what is made each time.
-    fn load(&mut self, index: usize, kind: ResourceKind, is_own: bool, do_look: bool) -> Load {
+    /// for a resource. `few` is the most elements that rules for what resources draw
+    /// may be for, if each is drawn once: with it, this looks for what is made each
+    /// time.
+    fn load(&mut self, index: usize, kind: ResourceKind, is_own: bool, few: Option<u64>) -> Load {
         // It is known, so this does not fail.
         let Ok(body) = self.resource_body(index, 0) else {
             return Load::default();
@@ -1111,7 +1128,8 @@ impl<'a, 'input> TextScan<'a, 'input> {
             again: body.again.into(),
             ..Load::default()
         };
-        if do_look && (!self.references.is_cached(index) || self.references.is_copied(index)) {
+        if few.is_some() && (!self.references.is_cached(index) || self.references.is_copied(index))
+        {
             load.made = body.made.into();
         }
         if body.chars > 0 {
@@ -1128,6 +1146,12 @@ impl<'a, 'input> TextScan<'a, 'input> {
             let may_have = matches!(kind, ResourceKind::ClipPath | ResourceKind::Mask);
             if !may_have || !is_own {
                 load.draws.elements -= 1;
+            }
+            // It holds no other resource: that counts as an element too.
+            if let Some(few) = few
+                && u64::from(body.again) == u64::from(body.nodes) + 1
+            {
+                load.draws.elements = load.draws.elements.min(few);
             }
         }
         load

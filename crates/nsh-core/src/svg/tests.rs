@@ -3275,6 +3275,43 @@ fn svg_text_is_counted_once_where_few_elements_have_a_resource() {
 }
 
 #[test]
+fn svg_text_of_nested_resources_by_class_is_counted_once() {
+    let path = r#"<path d="M0 0h9v9z"/>"#;
+    let many = path.repeat(1500);
+    let sheet = "<style>.k{mask:url(#m)}.c{clip-path:url(#c)}</style>";
+    let nested = |around: &str| {
+        format!(
+            r#"{sheet}<clipPath id="c">{many}</clipPath><mask id="m"><g class="c">{many}</g></mask>{}{around}"#,
+            path.repeat(400)
+        )
+    };
+    let count = |body: String| {
+        let text = format!(r#"<svg xmlns="http://www.w3.org/2000/svg">{body}</svg>"#);
+        let runs = exact::RUNS.get();
+        let result = check_text(&xml(&text).unwrap(), None);
+        (result, exact::RUNS.get() - runs)
+    };
+    let one = r#"<path class="k" d="M0 0h9v9z"/>"#;
+    assert_eq!(count(nested(one)), (Ok(false), 0));
+    // With a copy, an element is drawn more often than it is written.
+    let copied = format!(r##"<g id="u">{one}</g><use href="#u"/>"##);
+    assert_eq!(count(nested(&copied)), (Ok(false), 1));
+    // The text in the resource inside is laid out for each element that has it.
+    let text = format!(r#"<text class="c">{}</text>"#, "a".repeat(40));
+    let clip =
+        r#"<clipPath id="c" clipPathUnits="objectBoundingBox"><text>aaaaaaaaaa</text></clipPath>"#;
+    let body = |texts: usize| {
+        format!(
+            r#"{sheet}{clip}<mask id="m">{}</mask>{}"#,
+            text.repeat(texts),
+            one.repeat(2)
+        )
+    };
+    assert_eq!(count(body(100)).0, Ok(true));
+    assert!(count(body(1000)).0.is_err());
+}
+
+#[test]
 fn svg_safety_rules_for_what_the_walk_skips_are_counted() {
     let text = |count: usize| format!(r#"<text y="9">{}</text>"#, "a".repeat(count));
     let paths = r#"<path d="M0 0h1" stroke="red"/>"#.repeat(1000);
