@@ -386,7 +386,8 @@ URL 请写成 `scheme://host/path` 的形式（`app-image://img/42`）：所有�
 加载，但不能 `fetch` 它，也不能用 `XMLHttpRequest` 读取它。提供多个 scheme 的应用应把它们交给最先显示的网页视图。在那里，失败的请求应答 HTTP 404（图片的 `error` 事件；`fetch` 得到一个 `ok` 为 false 的响应）；
 从 HTML 加载且没有 base URL 的页面可以加载该 scheme 的图片，但不能 `fetch` 它，也不能用 `XMLHttpRequest`
 读取它，因为 WebView2 不放行来自该页面不透明来源、带 `Origin` 头的请求；页面的脚本需要读取 scheme 时，请给页面
-一个 base URL。
+一个 base URL。没有 base URL 的 HTML 超过约 1.5 MB 时，页面在 Windows 上有自己的来源，也就有存储；较短的 HTML
+两者都没有，页面的脚本需要它们时请设置 base URL。
 
 ### 应用自带的页面
 
