@@ -421,10 +421,54 @@ fn PassesToEach(props: GroupProps) -> impl IntoElement {
     wraps_each().child(props.children)
 }
 
+/// Passes its children on one by one to an [`EachPager`].
+#[component]
+fn EachToEach(props: GroupProps) -> impl IntoElement {
+    each_pager().children_each(props.children, |child, _| child)
+}
+
+/// Passes its children on one by one to a [`WrapsEach`].
+#[component]
+fn EachToWraps(props: GroupProps) -> impl IntoElement {
+    wraps_each().children_each(props.children, |child, _| child)
+}
+
+/// Passes its children on one by one to one that passes them on.
+#[component]
+fn EachToDeeper(props: GroupProps) -> impl IntoElement {
+    root_each_pager().children_each(props.children, |child, _| child)
+}
+
 /// An [`EachPager`] is all of its view.
 #[component]
 fn RootEachPager(props: GroupProps) -> impl IntoElement {
     each_pager().child(props.children)
+}
+
+/// The child with id 6 is pages, the others as they are.
+fn pages_or_it(child: Child) -> AnyElement {
+    if format!("{child:?}").contains("Js(6,") {
+        pages(1)
+    } else {
+        child.into_element()
+    }
+}
+
+/// Its children one by one, one of them a region.
+#[component]
+fn PagesOrChild(props: GroupProps) -> impl IntoElement {
+    view()
+        .test_id("row")
+        .children_each(props.children, |child, _| pages_or_it(child))
+        .child(view().test_id("next"))
+}
+
+/// [`PagesOrChild`], in the content of another component.
+#[component]
+fn NestedPagesOrChild(props: GroupProps) -> impl IntoElement {
+    shell()
+        .children_each(props.children, |child, _| pages_or_it(child))
+        .child(view().test_id("next"))
 }
 
 /// The test ids of `id`'s descendants, depth first.
@@ -582,6 +626,9 @@ fn a_child_taken_out_and_put_back_in_one_commit_stays() {
     stays_when_put_back::<FillsEach>(&mut wrong);
     stays_when_put_back::<PassesToEach>(&mut wrong);
     stays_when_put_back::<RootEachPager>(&mut wrong);
+    stays_when_put_back::<EachToEach>(&mut wrong);
+    stays_when_put_back::<EachToWraps>(&mut wrong);
+    stays_when_put_back::<EachToDeeper>(&mut wrong);
     wrong.finish();
 }
 
@@ -644,4 +691,49 @@ fn a_region_fills_as_the_child_after_it_is_put_back() {
         );
     }
     wrong.finish();
+}
+
+/// The region of a row is made while the child after it is out and back: it
+/// goes before that child, then and in later commits.
+#[test]
+fn a_region_of_a_row_stays_before_the_child_put_back_after_it() {
+    let mut wrong = Wrong::default();
+    for nested in [false, true] {
+        let mut c = if nested {
+            mount_js::<NestedPagesOrChild>(&[4])
+        } else {
+            mount_js::<PagesOrChild>(&[4])
+        };
+        // A row of pages, before a child that is out and back.
+        apply(&mut c, vec![js_removes(4)]);
+        apply(&mut c, js_child(6, None));
+        apply(
+            &mut c,
+            vec![Op::Insert {
+                parent: 2,
+                child: 4,
+                before: None,
+            }],
+        );
+        let _ = c.commit();
+        wrong.check(&c, format!("nested: {nested}"), "page-0 kid-4 next");
+        write(&mut c, || set_pages(3));
+        wrong.check(
+            &c,
+            format!("nested: {nested}, more pages"),
+            "page-0 page-1 page-2 kid-4 next",
+        );
+    }
+    wrong.finish();
+}
+
+/// A nested component's own region goes past a child that left the
+/// component passing it on: it is among the nested one's children until the
+/// region that passed it on runs again.
+#[test]
+fn a_region_of_a_nested_component_passes_over_a_child_that_left() {
+    let mut c = mount_js::<EachToEach>(&[4, 6]);
+    apply(&mut c, vec![js_removes(4)]);
+    write(&mut c, || set_pages(2));
+    assert_eq!(row(&c), "page-0 page-1 kid-6");
 }

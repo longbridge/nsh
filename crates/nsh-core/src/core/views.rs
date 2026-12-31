@@ -20,7 +20,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{
     Core, NO_KEY,
-    components::{Classes, Expanded, Instance, NewChild, Part, Placement},
+    components::{Classes, Expanded, Instance, LeftEach, NewChild, Part, Placement},
 };
 use crate::{
     NodeId, Op, Prop, Tag, TextEngine,
@@ -590,18 +590,9 @@ impl<M: TextEngine> Core<M> {
             // One that left in this commit is in its region until that runs
             // again, and no longer in the parent.
             Part::JsChild if inst.is_some_and(|i| !i.js_children.contains(&e.id)) => None,
-            // One back by then too, until that region puts it in.
-            Part::JsChild
-                if !self.components.left_each.is_empty()
-                    && self
-                        .components
-                        .left_each
-                        .get(&e.id)
-                        .is_some_and(|l| l.waits_for_region())
-                    && self.is_detached(e.id) =>
-            {
-                None
-            }
+            // One back by then too, and one that left the component that
+            // passed it on here, until that one's region runs.
+            Part::JsChild if self.is_out(e.id) => None,
             // A slot's: placed by the nested view where it places it.
             Part::Fill(_) | Part::Tooltip => None,
             _ => (e.id != 0).then_some(e.id),
@@ -623,9 +614,9 @@ impl<M: TextEngine> Core<M> {
             }
             Placement::Nested(nested, _) => {
                 let nested = self.components.instances.get(&nested)?;
-                children.find(|id| nested.js_children.contains(id))
+                children.find(|&id| nested.js_children.contains(&id) && !self.is_out(id))
             }
-            Placement::None | Placement::Each(_) => None,
+            Placement::None | Placement::Each { .. } => None,
         }
     }
 
@@ -645,6 +636,8 @@ impl<M: TextEngine> Core<M> {
             .find_map(|e| match e.part {
                 Part::Region(region) => Some(Anchor::Region(region)),
                 Part::Children => Some(Anchor::Children(host)),
+                // (Out of the tree or not: its place is here.)
+                Part::JsChild if inst.js_children.contains(&e.id) => Some(Anchor::Node(e.id)),
                 _ => self.node_of(e, Some(inst)).map(Anchor::Node),
             })
             .unwrap_or(end)
@@ -680,7 +673,9 @@ impl<M: TextEngine> Core<M> {
         loop {
             match anchor {
                 Anchor::End => return None,
-                Anchor::Node(id) => return Some(id),
+                // (The region of a row, before the row of one that is out:
+                // at the end, until the region of the rows places both.)
+                Anchor::Node(id) => return (!self.is_out(id)).then_some(id),
                 Anchor::Region(region) => {
                     if let Some(first) = self.first_node(region) {
                         return Some(first);
@@ -695,7 +690,7 @@ impl<M: TextEngine> Core<M> {
                     }
                     anchor = match inst.children_at {
                         Placement::At(_, after) | Placement::Nested(_, after) => after,
-                        Placement::None | Placement::Each(_) => return None,
+                        Placement::None | Placement::Each { .. } => return None,
                     };
                 }
             }
@@ -1446,6 +1441,10 @@ impl<M: TextEngine> Core<M> {
     /// they only moved. Before anything renders, as a region may put its
     /// nodes before one of them.
     pub(super) fn put_back_children(&mut self) {
+        if self.components.child_away {
+            let mut left = self.components.left_each.values();
+            self.components.child_away = left.any(LeftEach::is_away);
+        }
         let mut back = std::mem::take(&mut self.components.back_each);
         while let Some(&(host, _)) = back.first() {
             let (of_host, others) = back.into_iter().partition(|&(h, _)| h == host);
@@ -1492,7 +1491,7 @@ impl<M: TextEngine> Core<M> {
                     before = Some(child);
                 }
             }
-            Placement::Each(_) => {
+            Placement::Each { .. } => {
                 let mut places = Vec::new();
                 let root = inst.root.as_slice();
                 self.back_places(host, inst, host, root, children, &mut places);
@@ -1563,8 +1562,11 @@ impl<M: TextEngine> Core<M> {
                         child: e.id,
                         before,
                     });
+                    // (In by the time the one before it goes there.)
+                    before = Some(e.id);
+                } else {
+                    before = self.node_of(e, Some(inst)).or(before);
                 }
-                before = self.node_of(e, Some(inst)).or(before);
             }
             if !e.children.is_empty() {
                 self.back_places(host, inst, e.id, &e.children, children, places);
@@ -1595,6 +1597,31 @@ impl<M: TextEngine> Core<M> {
                 .left_each
                 .get(&id)
                 .is_some_and(|left| left.is_away())
+    }
+
+    /// Whether JS child `id` is back in the host it left in this commit and
+    /// out of the tree until the region of the rows there runs.
+    pub(super) fn waits_for_region(&self, id: NodeId) -> bool {
+        let left = &self.components.left_each;
+        !left.is_empty()
+            && self.is_detached(id)
+            && left.get(&id).is_some_and(LeftEach::waits_for_region)
+    }
+
+    /// Whether JS child `id`, still an element of a view, left a host in
+    /// this commit and is not where that view has it: out of the tree, or
+    /// in a view of the app's. Nothing goes before it.
+    fn is_out(&self, id: NodeId) -> bool {
+        let left = &self.components.left_each;
+        if left.is_empty() {
+            false
+        } else if self.is_detached(id) {
+            left.contains_key(&id)
+        } else {
+            self.components.child_away
+                && left.get(&id).is_some_and(LeftEach::is_away)
+                && !self.components.js_child_hosts.contains_key(&id)
+        }
     }
 
     /// Whether node `id` is in no parent.
