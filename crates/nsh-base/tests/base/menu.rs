@@ -610,20 +610,26 @@ fn LongTitledMenus() -> impl IntoElement {
 
 /// As a popup a menu fits its items, not its header: a header longer than
 /// every item wraps in the popup's width and does not widen it, a `Menu`'s
-/// and a `ContextMenu`'s alike. With a header the popup is at least 128
-/// points wide, so a short one stays on its line over narrow items.
+/// and a `ContextMenu`'s alike. With a header the popup is at least 8 rem
+/// wide (128 points, 160 at a base font size of 20), so a short one stays on
+/// its line over narrow items.
 #[test]
 fn a_long_header_wraps_in_the_popups_width() {
-    // The trigger to open, by a press or the secondary button, and the
-    // header's text.
-    for (trigger, secondary, title) in [
-        ("sort", false, LONG_HEADER),
-        ("doc", true, LONG_HEADER),
-        ("order", false, "Sort by"),
+    // The trigger to open, by a press or the secondary button, the header's
+    // text and the base font size.
+    for (trigger, secondary, title, rem) in [
+        ("sort", false, LONG_HEADER, 16.0),
+        ("doc", true, LONG_HEADER, 16.0),
+        ("order", false, "Sort by", 16.0),
+        ("order", false, "Sort by", 20.0),
     ] {
+        let mut theme = nsh_base::Theme::default();
+        theme.set_number("font-size", rem);
         let mut config = EngineConfig {
             viewport: Size::new(px(390.0), px(844.0)),
-            ..EngineConfig::new(nsh_testing::windowed_root::<LongTitledMenus>())
+            ..EngineConfig::new(
+                nsh_testing::windowed_root::<LongTitledMenus>().tokens(theme.into_tokens()),
+            )
         };
         config.environment.os = Os::MacOs;
         config.environment.idiom = Idiom::Desktop;
@@ -650,7 +656,7 @@ fn a_long_header_wraps_in_the_popups_width() {
             .bounds;
         assert_eq!(
             item.size.width,
-            px(128.0),
+            px(8.0 * rem),
             "{trigger}: the floor, not the header's width: {item:?}"
         );
         assert!(

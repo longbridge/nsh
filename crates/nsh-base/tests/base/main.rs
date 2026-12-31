@@ -4,6 +4,7 @@
 mod accordion;
 mod alert_dialog;
 mod avatar;
+mod base_font_size;
 mod button;
 mod calendar;
 mod carousel;

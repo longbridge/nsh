@@ -2583,7 +2583,7 @@ impl Cx {
             .border_b_1()
             .border_color(move || theme().border)
             .when(head, |v| {
-                v.text_size(px(CODE_SIZE))
+                v.text_size(rem(SMALL_SIZE))
                     .text_color(move || theme().muted_foreground)
             });
         self.parts(cell, cell_parts)
@@ -3572,7 +3572,7 @@ fn bullet(depth: u8) -> &'static str {
     }
 }
 
-/// The size of footnotes' text.
+/// The size of footnotes' and table heads' text.
 const SMALL_SIZE: f32 = 13.0;
 /// The size of tables' text.
 const TABLE_SIZE: f32 = 14.0;

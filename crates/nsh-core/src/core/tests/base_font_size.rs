@@ -221,6 +221,35 @@ fn inline_rem_inside_a_value_follows() {
     }
 }
 
+/// Borders and radii in points keep theirs, and a host's UI scale multiplies
+/// with the base font size as it does with 16.
+#[test]
+fn borders_and_radii_in_points_stay_and_a_ui_scale_multiplies() {
+    let mut c = core();
+    view_with_classes(&mut c, 2, "w-10 h-[30px] border-2 rounded-[6px]");
+    view_with_classes(&mut c, 3, "w-10 h-[30px] rounded-[0.5rem]");
+    c.commit().unwrap();
+    let look = |c: &Core<FakeEngine>, id| {
+        let view = &c.nodes[c.key(id).unwrap() as usize].view_style;
+        (view.borders, view.border_radius, view.corner_radius)
+    };
+    let (points, rem) = (look(&c, 2), look(&c, 3));
+    c.set_tokens(sized(20.0));
+    c.commit().unwrap();
+    assert_eq!(size_of(&c, 2), (50.0, 30.0));
+    assert_eq!(look(&c, 2), points);
+    assert_ne!(look(&c, 3), rem);
+    c.set_ui_scale(1.5);
+    let batch = c.commit().unwrap();
+    // The app's points are the same, the platform's 1.5 times as many.
+    assert_eq!(size_of(&c, 2), (50.0, 30.0));
+    let sent = batch.items.iter().find_map(|item| match item {
+        MountItem::Frame { id: 2, frame, .. } => Some(frame.size),
+        _ => None,
+    });
+    assert_eq!(sent, Some(size_pt(75.0, 45.0)));
+}
+
 #[test]
 fn a_theme_without_a_base_font_size_keeps_it() {
     let mut c = core();

@@ -5,6 +5,7 @@
 //! back, and lists' items show their markers.
 
 mod accessibility;
+mod base_font_size;
 mod bidi_caret;
 mod code_highlight;
 mod commands;

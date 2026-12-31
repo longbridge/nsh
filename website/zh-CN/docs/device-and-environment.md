@@ -307,7 +307,7 @@ set_base_font_size(18.0);
 | `text-sm`、`text-lg` 等字号档位 | 按点写的长度：`width: 200`、`w-[200px]`、`px(200.0)` |
 | Tailwind 的间距、尺寸和圆角档位：`p-4`、`gap-2`、`h-9`、`rounded-lg` | 边框，以及按点写的圆角 |
 | 按 `rem` 写的长度：`w-[2rem]`、`flex: "0 0 2rem"`、`rems(2.0)` | 代码块和终端里的等宽文字 |
-| `nsh/base` 的 `TextView` 的文字和间距 | `windowSize()`、断点和 `pixelRatio()` |
+| `nsh/base` 的 `TextView` 的文字和间距，以及 `RichEditor` 的列表标记、勾选符号和表格单元格 | `windowSize()`、断点和 `pixelRatio()` |
 
 已挂载的视图就地变化，状态保留。没有 `font-size` 的主题沿用当前的字号，所以换主题不会丢掉用户的选择；要回到默认大小，设为 16。NSH 不保存这个值：自己保存用户的选择，下次启动时再设置。在 Rust 中用 `set_number` 设置这个 token，`theme().font_size` 只用来读取。在[终端](./tui.md)里，每个框都是整数个字符格，基准字号不起作用。
 

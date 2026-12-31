@@ -88,7 +88,7 @@ The editor draws the document with the app's look: `classes` and `styles` style 
 lists whose node spec sets `extra.listMarker` to `"bullet"` or `"ordered"` (the starter schema's lists) show a marker
 in the `bulletMarker` part (`•`, `◦`, `▪` by depth) or the `orderedMarker` part (numbers from the list's `start`), placed before the item, in the list's indent (`pl-6` on the list, as a browser indents `ul`).
 A task item's checkbox is a box of the app's (`taskCheckbox`, whose `checked:` classes follow the item). Give the
-`taskCheckmark` part classes or a style and the box shows a `✓` while the item is done (12 points, bold,
+`taskCheckmark` part classes or a style and the box shows a `✓` while the item is done (0.75 rem, bold,
 `foreground` by default: `text-primary` on an outlined box, `text-primary-foreground` on a filled one); without it the
 box draws nothing of its own.
 
