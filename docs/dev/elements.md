@@ -1163,8 +1163,9 @@ for itself: a box that the user can scroll, or that cuts the page off and hides 
 page's scripts. So it gets `visible`. In a page that gives `html` an `overflow`, the body's makes
 it a box in a browser too, and stays, with `hidden` for what the user could scroll. The script
 looks at the page's own styles once the document is parsed, and again when its style sheets have
-loaded. It adds a constructed style sheet: a page's content security policy can refuse a `<style>`
-element.
+loaded. It adds a constructed style sheet, as a page's content security policy can refuse a
+`<style>` element, with the rules in a cascade layer: they go before the page's own `!important`
+ones.
 
 Inside an app scroll view, a drag the page does not use is that scroll view's, as WebKit
 leaves it to an enclosing `UIScrollView` on iOS. Android's `WebBox` keeps enclosing scroll
