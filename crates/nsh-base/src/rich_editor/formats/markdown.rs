@@ -59,7 +59,7 @@ use serde_json::Value;
 
 use super::{DocFormat, DomParser, DomSerializer, FormatError, ParseOptions, block_image};
 use crate::{
-    mdast_parse::{html_end, is_punctuation},
+    mdast_parse::{html_end, is_punctuation, starts_character_reference},
     mdast_tree::{Mdast, plain_text},
     rich_editor::{
         details,
@@ -2384,24 +2384,6 @@ fn code_span(text: &str) -> String {
         ""
     };
     format!("{fence}{pad}{text}{pad}{fence}")
-}
-
-/// Whether the text after an `&` starts a CommonMark character reference.
-fn starts_character_reference(rest: &str) -> bool {
-    // The longest name has 31 bytes. Bound the search even for a URL
-    // with many query parameters and no semicolon.
-    let Some(end) = rest.bytes().take(32).position(|b| b == b';') else {
-        return false;
-    };
-    match &rest.as_bytes()[..end] {
-        [b'#', b'x' | b'X', digits @ ..] => {
-            (1..=6).contains(&digits.len()) && digits.iter().all(u8::is_ascii_hexdigit)
-        }
-        [b'#', digits @ ..] => {
-            (1..=7).contains(&digits.len()) && digits.iter().all(u8::is_ascii_digit)
-        }
-        _ => html5ever::data::NAMED_ENTITIES.contains_key(&rest[..=end]),
-    }
 }
 
 const LINE_FEED_REFERENCE: &str = "&#10;";
