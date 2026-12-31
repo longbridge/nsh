@@ -2897,9 +2897,10 @@ const MAX_RELEASES: u32 = 8;
 /// grows for good reports a new one each time), and the views it awaits.
 const MAX_LAYOUTS_HEARD: usize = 16 * 1024;
 
-/// One commit in so many is looked at until a frame comes back: a chain that
-/// does end pays next to nothing. Odd, to meet every round of a long circle.
-const COMMITS_A_LOOK: u32 = 7;
+/// One commit in so many is looked at until a frame comes back, from the
+/// middle of the first so many on: a chain that does end pays next to nothing.
+/// Odd, to meet every round of a long circle.
+const COMMITS_A_LOOK: u32 = 31;
 
 /// A view's report of its frame to its layout listener.
 fn layout_event((id, frame): (NodeId, Bounds<Points>)) -> JsEvent {
@@ -2965,7 +2966,15 @@ impl CirclingLayouts {
 
     /// Takes the reports that come back out of those a round made.
     fn sift(&mut self, events: &mut Vec<JsEvent>) {
-        if !self.counting && self.commits % COMMITS_A_LOOK != 1 {
+        if !self.counting {
+            if self.commits % COMMITS_A_LOOK == COMMITS_A_LOOK / 2 {
+                self.counting = events.iter().any(|event| match event {
+                    JsEvent::Event(id, EventKind::Layout, EventPayload::Layout(frame)) => {
+                        self.came_back(*id, *frame)
+                    }
+                    _ => false,
+                });
+            }
             return;
         }
         let (mut any, mut own) = (false, false);
@@ -2974,10 +2983,6 @@ impl CirclingLayouts {
                 return true;
             };
             let (id, frame) = (*id, *frame);
-            if !self.counting {
-                self.counting = self.came_back(id, frame);
-                return true;
-            }
             self.held.retain(|(held, _)| *held != id);
             if !self.comes_back(id, frame) {
                 return true;
@@ -3013,7 +3018,8 @@ impl CirclingLayouts {
     /// Whether the view is back at the frame awaited of it: its 1st, 2nd, 4th,
     /// 8th ... report, to get past the length of the circle.
     fn came_back(&mut self, id: NodeId, frame: Bounds<Points>) -> bool {
-        let hash = FxBuildHasher.hash_one(frame_bits(frame)) as u32;
+        // As a tuple, which hashes number by number: an array does as bytes.
+        let hash = FxBuildHasher.hash_one(<(_, _, _, _)>::from(frame_bits(frame))) as u32;
         let (awaited, reports) = self.awaited.entry(id).or_default();
         if *reports > 0 && *awaited == hash {
             return true;
