@@ -68,6 +68,10 @@ pub(crate) struct Mounter {
     pub(crate) focused_span: Option<NodeId>,
     /// Where image views load and how the terminal shows them.
     pub(crate) images: crate::image::Loader,
+    /// Set when the tree mutates after the last `render::draw`, so keyboard
+    /// candidate filtering falls back from cached `Geometry` scope/disabled
+    /// flags to a live ancestor walk until the next frame paints.
+    pub(crate) geometry_stale: bool,
     unhandled: HashSet<Discriminant<MountItem>>,
     unsupported: HashSet<String>,
 }
@@ -103,6 +107,7 @@ impl Default for Mounter {
             images: Default::default(),
             dialogs: Default::default(),
             menus: Default::default(),
+            geometry_stale: true,
             unhandled: HashSet::new(),
             unsupported: HashSet::new(),
         };
@@ -269,9 +274,13 @@ impl Mounter {
         self.modals.clear();
         self.pending_modals.clear();
         self.back_requests = 0;
+        self.geometry_stale = true;
     }
 
     pub(crate) fn apply(&mut self, batch: MountBatch) {
+        if !batch.items.is_empty() {
+            self.geometry_stale = true;
+        }
         // The scroll views whose viewport or content changed: their offset
         // is pulled back within the content once the batch is applied.
         let mut resized: Vec<NodeId> = Vec::new();
