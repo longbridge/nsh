@@ -963,6 +963,8 @@ pub(crate) struct Mounter {
     web_keyboard: Rc<crate::web::KeyboardEdge>,
     /// Animates the frames, insertions and removals of the current batch.
     layout_animation: Option<LayoutAnimation>,
+    /// The texts it resizes ([`TextView::pin`](crate::text_view::TextView::pin)).
+    pinned: RefCell<Vec<NodeId>>,
     /// How the content of a view follows its next frame
     /// (`MountItem::FrameContent`): the view, the mode and the size its
     /// children are laid out at.
@@ -1223,6 +1225,7 @@ impl Mounter {
             auto_focus: Vec::new(),
             web_keyboard: Rc::default(),
             layout_animation: None,
+            pinned: RefCell::default(),
             frame_content: None,
             carried: Vec::new(),
             follow_runs: Cell::new(0),
@@ -1385,6 +1388,17 @@ impl Mounter {
         }
         if let Some(animation) = self.layout_animation.take() {
             self.animate_appearing(&animation, previews.as_ref());
+            // A batch brings a text's new size before its new lines, which
+            // may be flush with the other side.
+            for id in self.pinned.take() {
+                if let Some(Slot {
+                    native: Native::Text(text),
+                    ..
+                }) = self.slot(id)
+                {
+                    text.pin();
+                }
+            }
         }
         self.frame_content = None;
         self.carried.clear();
@@ -2286,6 +2300,16 @@ impl Mounter {
                     let moves = match update {
                         // Views that already had a frame move; new ones appear.
                         Some(t) if !self.appears(id) && from != CGSize::ZERO => {
+                            let to = CGSize::new(
+                                frame.size.width.0 as CGFloat,
+                                frame.size.height.0 as CGFloat,
+                            );
+                            if let Native::Text(text) = &s.native
+                                && from != to
+                            {
+                                text.pin();
+                                self.pinned.borrow_mut().push(id);
+                            }
                             let target = view.retain();
                             // A shared element's content follows the move
                             // until it ends ([`Mounter::content_followed`]).

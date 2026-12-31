@@ -483,7 +483,11 @@ Things that were found the hard way. Read the section of the area you change bef
   launch). When a method is missing after using a new API, enable the header feature named in its `#[cfg(feature = ...)]`; check
   `otool -L` on a release `nsh-ios-app` afterwards (only UIKit, Foundation, CoreFoundation, CoreGraphics, CoreText, QuartzCore, ImageIO).
 - **`TextView` uses `UIViewContentMode::Redraw`**: list cells can get their text before their frame; without redrawing on
-  resize the text stays drawn at zero size.
+  resize the text stays drawn at zero size. It also stretches the picture over the box, and a layout animation draws a
+  text once, at the size it ends with: its letters were out of shape on the way. So a text that an animation resizes
+  keeps its picture in its own size, at the side its lines are flush with (`TextView::pin`). Only then: doing that for
+  every text on every update costs several times the rest of `set_layout`. Setting a content mode turns
+  `needsDisplayOnBoundsChange` off, so it is set again after it. `tests/text_resize` checks it.
 - **UINavigationController breaks transitions started during another one**: stack changes that arrive while
   `transitionCoordinator()` is set wait for the transition's end (`didShow`, or the coordinator's completion: a modal
   presented or dismissed over the stack sets the coordinator too and never reaches `didShow`) and are applied on the next
