@@ -11344,7 +11344,7 @@ class Player {
    * names, or none (it draws nothing). `ratio` is the caller's points to
    * pixels scale (the pixel ratio `draw` set, or `renderCanvas`'s scale).
    */
-  replayCanvas(cx, ops, slots, image, ratio = 1) {
+  replayCanvas(cx, ops, slots, image, ratio) {
     cx.save();
     const v = (n) => (Array.isArray(n) && n[0] === "$" ? (slots?.[n[1]] ?? 0) : n);
     const paint = (p) => {
@@ -11404,7 +11404,10 @@ class Player {
           // (CanvasOp::SetTransform; macOS composes with the layer's base via
           // `concat_ctm`), so compose it onto the caller's points to pixels
           // scale instead of replacing it.
-          cx.setTransform(...args.map((n) => v(n) * ratio));
+          cx.setTransform(
+            v(args[0]) * ratio, v(args[1]) * ratio, v(args[2]) * ratio,
+            v(args[3]) * ratio, v(args[4]) * ratio, v(args[5]) * ratio,
+          );
         } else if (name === "setLineDash") {
           cx.setLineDash(args[0]);
         } else if (typeof cx[name] === "function") {
