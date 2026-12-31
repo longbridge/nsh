@@ -424,7 +424,7 @@ impl ViewState {
     /// True if a filter on this view samples outside a child's own box
     /// (blur or drop-shadow), so GTK's overflow clip or viewport culling
     /// must not cut pixels before the filter runs.
-    fn has_spatial_filter(&self) -> bool {
+    pub(crate) fn has_spatial_filter(&self) -> bool {
         self.style.effects.as_deref().is_some_and(|e| {
             e.filters.iter().any(|f| {
                 matches!(f, Filter::Blur(r) if r.0 > 0.0)

@@ -404,7 +404,8 @@ pub(crate) fn push_mask(snapshot: &gtk::Snapshot, state: &ViewState, children: b
             .effects
             .as_deref()
             .is_none_or(|e| e.box_shadows.is_empty())
-        && !state.style.outline.is_visible();
+        && !state.style.outline.is_visible()
+        && !state.has_spatial_filter();
     let room = alone.then(|| crate::text::clip_room(state)).flatten();
     let (above, below) = room.unwrap_or_default();
     snapshot.push_mask(gsk::MaskMode::Alpha);

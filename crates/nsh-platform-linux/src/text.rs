@@ -2859,11 +2859,11 @@ fn main_font(desc: &Arc<str>) -> Option<pango::Font> {
 struct Nodes {
     /// Its lines before, in and after the view's frame ([`split_lines`]).
     split: [Range<usize>; 3],
-    /// Whether the view clips, which decides on the shadow of `text`.
+    /// Whether the view clips or masks, which decides on the shadow of `text`.
     clips: bool,
-    /// The text on its shadow, or without it in a view that clips.
+    /// The text on its shadow, or without it in a view that clips or masks.
     text: Drawing,
-    /// The shadow of all lines, for a view that clips ([`build_cast`]).
+    /// The shadow of all lines, for such a view ([`build_cast`]).
     cast: Option<Option<gsk::RenderNode>>,
     /// The glyphs in opaque colors, the mask of `backgroundClip: "text"`.
     mask: Drawing,
@@ -3060,7 +3060,7 @@ fn split_lines(layout: &LinuxLayout, top: f32, height: f32) -> [Range<usize>; 3]
 /// [`clip_room`] widens for the others would show some of them.
 fn nodes<'a>(state: &ViewState, drawn: &'a DrawnText, layout: &LinuxLayout) -> RefMut<'a, Nodes> {
     let split = split_lines(layout, drawn.content.origin.y.0, state.frame.size.height.0);
-    let clips = state.clips();
+    let clips = state.clips() || masks(state);
     RefMut::map(drawn.nodes.borrow_mut(), |nodes| {
         if (nodes.as_ref()).is_some_and(|nodes| nodes.split != split || nodes.clips != clips) {
             *nodes = None;
@@ -3073,6 +3073,11 @@ fn nodes<'a>(state: &ViewState, drawn: &'a DrawnText, layout: &LinuxLayout) -> R
             })
         })
     })
+}
+
+/// Whether the view has a `maskImage`, which hides what is past its frame.
+fn masks(state: &ViewState) -> bool {
+    (state.style.effects.as_deref()).is_some_and(|e| !e.mask_images.is_empty())
 }
 
 /// How far above and below its frame a view that clips, or masks, lets its
@@ -3255,7 +3260,7 @@ pub(crate) fn draw_behind(snapshot: &gtk::Snapshot, state: &ViewState) {
     let split = &nodes(state, drawn, layout).split.clone();
     let lines_cut = cut_lines(state, drawn, layout);
     // A mask gives its room to the glyphs alone.
-    let masked = (state.style.effects.as_deref()).is_some_and(|e| !e.mask_images.is_empty());
+    let masked = masks(state);
     if masked {
         let (width, height) = (state.frame.size.width.0, state.frame.size.height.0);
         snapshot.push_clip(&rect([0.0, 0.0, width, height]));
@@ -3322,8 +3327,11 @@ pub(crate) fn draw(snapshot: &gtk::Snapshot, state: &ViewState, cut: Option<Edge
         if let Some(cast) = cast {
             // Only the glyphs have the room of a wider clip.
             let wider = clip_room(state).is_some();
-            if wider {
+            if wider && state.clips() {
                 crate::decor::push_clip(&both, state);
+            } else if wider {
+                let (width, height) = (state.frame.size.width.0, state.frame.size.height.0);
+                both.push_clip(&rect([0.0, 0.0, width, height]));
             }
             both.append_node(&*cast);
             if wider {
@@ -3345,7 +3353,7 @@ pub(crate) fn draw(snapshot: &gtk::Snapshot, state: &ViewState, cut: Option<Edge
     }
 }
 
-/// The shadow of the text of a view that clips, without the text: that of the
+/// The shadow of the text of a view that clips or masks, without the text: that of the
 /// lines the view hides too, where it reaches into the frame.
 fn build_cast(
     drawn: &DrawnText,
@@ -6258,6 +6266,53 @@ mod tests {
                 );
                 assert!(past(black, false, 0.0, 15.0, at), "glyphs, {at:?}");
             }
+            // Nor what a filter or a text's shadow adds below a masked view.
+            let view = |edit: &dyn Fn(&mut ViewState), shadow| {
+                let style = ResolvedTextStyle {
+                    font_family: Some(nsh_core::FontFamily::new("Noto Sans CJK SC")),
+                    font_size: Points(15.0),
+                    line_height: Points(15.0),
+                    color: if shadow { black } else { clear },
+                    ..ResolvedTextStyle::default()
+                };
+                let mut t = text(&[("签", style)]);
+                t.shadow = blue_shadow(0.0, 3.0, 0.0).filter(|_| shadow);
+                let prepared = engine.prepare(&t);
+                let size = engine.measure(&prepared, None);
+                let layout = engine.layout(&prepared, size);
+                let view = NshView::new(1, nsh_core::ViewKind::Text);
+                set(
+                    &view,
+                    &Arc::new(t),
+                    &layout,
+                    Bounds::new(Default::default(), size),
+                );
+                {
+                    let mut state = view.state_mut();
+                    state.frame = crate::gtk_test::frame(0.0, 0.0, 60.0, 15.0);
+                    *state.style = masked();
+                    edit(&mut state);
+                }
+                outside(&painted(|s| view.draw(s)), (60.0, 15.0))
+            };
+            let filtered = view(
+                &|state| {
+                    let mut style = nsh_core::Style::default();
+                    for (name, value) in [
+                        ("maskImage", "linear-gradient(#000, #000)"),
+                        ("backgroundColor", "#f00"),
+                        ("filter", "drop-shadow(0 1px 0 blue)"),
+                    ] {
+                        style.set(name, nsh_core::StyleValue::Str(value)).unwrap();
+                    }
+                    *state.style = style.view;
+                },
+                false,
+            );
+            assert!(filtered.iter().all(|p| p[3] == 0), "a filter's shadow");
+            let shadowed = view(&|_| {}, true);
+            assert!(shadowed.iter().all(|p| p[2] == 0), "a text's shadow");
+            assert!(shadowed.iter().any(|p| p[3] > 0), "its glyphs");
         });
     }
 
