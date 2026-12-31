@@ -1347,6 +1347,7 @@ impl Surface {
             *at = Some(now);
         }
         crate::access::prepare(batch);
+        let outer = crate::image::begin_batch();
         self.mounter.borrow_mut().begin_batch(&batch.items);
         for item in &batch.items {
             self.anim.borrow_mut().apply(item);
@@ -1358,6 +1359,7 @@ impl Surface {
             }
         }
         self.mounter.borrow_mut().end_batch(self);
+        crate::image::batch_applied(outer);
         crate::scroll::pin_moved_bars(self);
         self.anim.borrow().invalidate_visibility();
         if was_suppressed && self.anim_wants_frames() {
@@ -2269,17 +2271,16 @@ impl Surface {
     /// every row put off above it with each word (#9076). What the batch
     /// itself put off was decided as it ended ([`Mounter::end_batch`]).
     fn revisit_after_batch(&self) {
-        if self.needs_revisit()
-            || (self.mounter.try_borrow()).is_ok_and(|mounter| mounter.has_unplaced())
-        {
-            self.revisit();
-            return;
-        }
+        let waits = self.needs_revisit()
+            || (self.mounter.try_borrow()).is_ok_and(|mounter| mounter.has_unplaced());
         #[cfg(test)]
         assert!(
-            !self.mounter.borrow().misses_a_pass(),
+            waits || !self.mounter.borrow().misses_a_pass(),
             "a batch showed a view put off and told nobody"
         );
+        if waits {
+            self.revisit();
+        }
     }
 
     /// Draws views whose drawing changed out of sight and that show now

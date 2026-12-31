@@ -1578,6 +1578,7 @@ fn input_targets_report_document_values_and_do_not_edit_covering_fields() {
 
 mod component_order;
 mod controlled_input;
+mod data_table_reuse;
 mod drag;
 mod drag_escape;
 mod list_reclaim;
@@ -2578,4 +2579,18 @@ fn wait_until_fails_immediately_on_exit_and_js_error() {
     let (err, elapsed) = trigger_on_second_poll(error_bundle, "after error");
     assert!(err.contains("boom during wait"), "{err}");
     assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+}
+
+#[test]
+fn back_goes_back_in_the_focused_window() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/back-window");
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 15);
 }

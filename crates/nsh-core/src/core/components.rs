@@ -1293,8 +1293,8 @@ type MediaActionSlot = (u64, Rc<dyn Fn()>);
 struct MediaSessionState {
     /// Shared snapshot read synchronously by JS and Rust.
     cell: crate::media_session::MediaSessionCell,
-    /// Registered handlers for `Play`, `Pause` and `Stop`.
-    handlers: [Option<MediaActionSlot>; 3],
+    /// Registered handlers in action index order.
+    handlers: [Option<MediaActionSlot>; crate::media_session::MediaSessionAction::ALL.len()],
     /// What was last sent to the platform backend.
     sent_metadata: Option<crate::media_session::MediaMetadata>,
     sent_state: crate::media_session::MediaSessionPlaybackState,
@@ -1303,11 +1303,11 @@ struct MediaSessionState {
 
 impl MediaSessionState {
     fn actions(&self) -> crate::media_session::MediaSessionActions {
-        crate::media_session::MediaSessionActions::new(
-            self.handlers[0].is_some(),
-            self.handlers[1].is_some(),
-            self.handlers[2].is_some(),
-        )
+        let mut actions = crate::media_session::MediaSessionActions::default();
+        for &action in crate::media_session::MediaSessionAction::ALL {
+            actions.set(action, self.handlers[action.index()].is_some());
+        }
+        actions
     }
 }
 

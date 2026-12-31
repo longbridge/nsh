@@ -441,6 +441,8 @@ pub(crate) struct InputState {
     pending: RefCell<Option<(String, u32)>>,
     /// Changes RichEdit reports are the field's own (a JS value).
     programmatic: Cell<bool>,
+    /// A user edit since the last value set by the app may have left a typing format.
+    edited: Cell<bool>,
     /// The text left after a typed edit undid RichEdit's automatic spelling
     /// correction. While automatic corrections are disabled for this config
     /// (`checks_spelling(Os::Windows) && auto_correct` false, including
@@ -632,6 +634,7 @@ impl InputState {
                 ending: Cell::new(false),
                 pending: RefCell::new(None),
                 programmatic: Cell::new(false),
+                edited: Cell::new(false),
                 undone_spelling: RefCell::new(None),
                 anim_color: Cell::new(None),
                 window_background: Cell::new(None),
@@ -1216,6 +1219,69 @@ impl InputState {
         });
     }
 
+    /// The insertion point of a focused multiline field, when it can be the
+    /// line being typed: no selection, no active composition.
+    fn typing_position(&self, e: &Editor) -> Option<u32> {
+        if !self.focused.get() || !self.multiline() || self.is_composing() {
+            return None;
+        }
+        let client = e.props().client;
+        if client.left >= client.right || client.top >= client.bottom {
+            return None;
+        }
+        let (start, end) = e.raw_selection();
+        (start == end).then_some(end)
+    }
+
+    /// Before a step that makes the field shorter: the typing position it has
+    /// to keep in view and, when the width stays, how far that has to scroll.
+    /// The text is laid out here already, and only the height changes then, so
+    /// there is nothing to ask again after the step.
+    fn typing_before_resize(&self, e: &Editor, new: RECT) -> Option<(u32, Option<i32>)> {
+        let old = e.props().client;
+        let now = new.bottom - new.top;
+        if now >= old.bottom - old.top {
+            return None;
+        }
+        let at = self.typing_position(e)?;
+        let pitch = line_pitch(&self.config.borrow().style) * self.scale.get();
+        let same_width = old.right - old.left == new.right - new.left;
+        if same_width && e.is_before_row(at, e.first_row() + rows_in(now, pitch)) {
+            return None;
+        }
+        if !is_near_view(e, at, pitch) {
+            return None;
+        }
+        let y = line_in_view(e, at)?;
+        if !same_width {
+            return Some((at, None));
+        }
+        let line = (pitch.ceil() as i32).max(1);
+        let dy = (y - old.top) - (now - line).max(0);
+        (dy > 0).then_some((at, Some(dy)))
+    }
+
+    /// Before new line metrics: the typing position if it is in view, its
+    /// lines `pitch` pixels apart by now.
+    fn typing_before_metrics(&self, e: &Editor, pitch: f32) -> Option<u32> {
+        let at = self.typing_position(e)?;
+        let shown = is_near_view(e, at, pitch)
+            && (is_shown_whole(e, at, pitch) || line_in_view(e, at).is_some());
+        shown.then_some(at)
+    }
+
+    fn keep_typing_line_in_view(&self, e: &Editor, at: u32) {
+        let pitch = line_pitch(&self.config.borrow().style) * self.scale.get();
+        if is_shown_whole(e, at, pitch) {
+            return;
+        }
+        let client = e.props().client;
+        let line = (pitch.ceil() as i32).max(1);
+        let last = client.bottom.saturating_sub(line).max(client.top);
+        let y = e.position(at).y;
+        scroll_down_by(e, y.saturating_sub(y.clamp(client.top, last)));
+    }
+
     /// Tells RichEdit its client rectangle and transform if either changed, and
     /// whether the text wraps, which changes as the field becomes narrow or
     /// stops being narrow.
@@ -1263,15 +1329,23 @@ impl InputState {
             // changed (its lines kept the width they were first laid out
             // at until it next drew).
             let size = |r: RECT| (r.right - r.left, r.bottom - r.top);
-            let resized = if size(old) != size(client) {
+            let before = size(old);
+            let after = size(client);
+            let resized = if before != after {
                 TXTBIT_EXTENTCHANGE
             } else {
                 0
             };
+            let typing = self.typing_before_resize(e, client);
             if old != RECT::default() {
                 e.shift_caret(client.left - old.left, client.top - old.top);
             }
             e.update(|p| p.client = client, TXTBIT_CLIENTRECTCHANGE | resized);
+            match typing {
+                Some((_, Some(dy))) => scroll_down_by(e, dy),
+                Some((at, None)) => self.keep_typing_line_in_view(e, at),
+                None => {}
+            }
         } else if transform_changed {
             // The client rectangle stayed put (e.g. a zoom around the field's
             // origin), but client-to-screen mapping changed for TSF/IME.
@@ -1645,6 +1719,7 @@ impl InputState {
         let bits = self.bits();
         let target_lcid = locale_to_lcid(config.locale);
         let composing = self.is_composing();
+        let old = (self.edited.get() && !composing).then(|| e.props().char_format);
         // Keep the previously published LCID while an IME composition is
         // active so neither TXTBIT_CHARFORMATCHANGE nor EM_SETCHARFORMAT
         // publishes a new locale until the composition settles.
@@ -1681,6 +1756,18 @@ impl InputState {
         if shrink_client.is_some() {
             notify |= TXTBIT_CLIENTRECTCHANGE | TXTBIT_EXTENTCHANGE;
         }
+        let height = (style.font_size.0 * s * twips).round() as i32;
+        let line = if config.multiline {
+            line_pitch(style)
+        } else {
+            self.font_line().height
+        };
+        let spacing = (line * s * twips).round() as i32;
+        let old_spacing = e.props().para_format.dyLineSpacing;
+        let resizing = e.props().char_format.Base.yHeight != height || old_spacing != spacing;
+        let typing = resizing
+            .then(|| self.typing_before_metrics(e, old_spacing as f32 / twips))
+            .flatten();
         e.update(
             |p| {
                 let cf = &mut p.char_format;
@@ -1702,7 +1789,7 @@ impl InputState {
                     | CFM_COLOR
                     | CFM_SPACING
                     | CFM_LCID;
-                cf.Base.yHeight = (style.font_size.0 * s * twips).round() as i32;
+                cf.Base.yHeight = height;
                 // The weight alone: with CFM_BOLD in the mask too, RichEdit
                 // takes the bold effect over wWeight, and no CFE_BOLD meant
                 // every weight drew at 400 (#4715).
@@ -1737,13 +1824,8 @@ impl InputState {
                 // own is taller for some fonts (Maple Mono NF CN), which put
                 // the text and the caret below the center, cut off at the
                 // bottom, while the placeholder drawn here stayed centered.
-                let line = if config.multiline {
-                    line_pitch(style)
-                } else {
-                    self.font_line().height
-                };
                 pf.bLineSpacingRule = 4;
-                pf.dyLineSpacing = (line * s * twips).round() as i32;
+                pf.dyLineSpacing = spacing;
                 p.bits = bits;
                 if let Some(client) = shrink_client {
                     p.client = client;
@@ -1779,6 +1861,21 @@ impl InputState {
             self.applied_lcid.set(target_lcid);
             self.pending_inserted.set(None);
         }
+        if let Some(old) = old {
+            let new = e.props().char_format;
+            let sized = new.wWeight != old.wWeight || new.sSpacing != old.sSpacing;
+            if sized || new.Base != old.Base {
+                e.typing_format_stale();
+                // The caret of an empty text has the size of its typing format.
+                // The color shows in the next text only: it waits for that, or
+                // an animated one would be set on every frame.
+                let mut base = old.Base;
+                base.crTextColor = new.Base.crTextColor;
+                if self.focused.get() && (sized || new.Base != base) {
+                    e.settle_typing_format();
+                }
+            }
+        }
         let mut options = latin_font_option(resolved);
         self.dual_font.set(options != 0);
         if spell {
@@ -1792,6 +1889,9 @@ impl InputState {
         self.clear_fallback_faces();
         let text = Self::editor_units(e);
         self.apply_fallback_faces_to(e, resolved, &text, had_fallback);
+        if let Some(at) = typing {
+            self.keep_typing_line_in_view(e, at);
+        }
     }
 
     /// The selection's background and text RichEdit draws with
@@ -2343,7 +2443,6 @@ fn metrics(layout: &IDWriteTextLayout) -> DWRITE_TEXT_METRICS {
 /// typed ASCII runs under `IMF_DUALFONT`, while leaving existing runs' bound
 /// charsets intact on `SCF_ALL`.
 fn apply_lcid_to(e: &Editor, lcid: u32) {
-    const SCF_NOKBUPDATE: usize = 0x0020;
     let mut def = CHARFORMAT2W::default();
     def.Base.cbSize = size_of::<CHARFORMAT2W>() as u32;
     def.Base.dwMask = CFM_LCID | CFM_CHARSET;
@@ -2356,10 +2455,14 @@ fn apply_lcid_to(e: &Editor, lcid: u32) {
     let def_ptr = &def as *const CHARFORMAT2W as isize;
     let all_ptr = &all as *const CHARFORMAT2W as isize;
     e.without_undo(|| {
-        e.send(EM_SETCHARFORMAT, SCF_ALL as usize | SCF_NOKBUPDATE, all_ptr);
         e.send(
             EM_SETCHARFORMAT,
-            SCF_DEFAULT as usize | SCF_NOKBUPDATE,
+            SCF_ALL as usize | richedit::SCF_NOKBUPDATE,
+            all_ptr,
+        );
+        e.send(
+            EM_SETCHARFORMAT,
+            SCF_DEFAULT as usize | richedit::SCF_NOKBUPDATE,
             def_ptr,
         );
     });
@@ -2510,6 +2613,50 @@ fn indicator_thumb(
         thick,
         thumb,
     ))
+}
+
+/// How many lines `pitch` pixels apart fit whole in `height` pixels, however
+/// RichEdit rounds them.
+fn rows_in(height: i32, pitch: f32) -> i32 {
+    height.max(0) / (pitch.ceil() as i32).max(1)
+}
+
+/// Whether the display line of `at` surely shows whole, asked by line numbers
+/// alone: measuring in a line ([`Editor::position`]) costs several times that.
+fn is_shown_whole(e: &Editor, at: u32, pitch: f32) -> bool {
+    // First: after a change it lays out the lines the others answer from.
+    let Some(row) = e.line_at(at) else {
+        return false;
+    };
+    let below = row as i32 - e.first_row();
+    let client = e.props().client;
+    // The view's top can cut the first line.
+    (below > 0 || (below == 0 && e.scroll_pos().y <= 0))
+        && below < rows_in(client.bottom - client.top, pitch)
+}
+
+/// Whether `at` is above, in or just below the view. Farther down RichEdit
+/// would lay out every line on the way to say where it is.
+fn is_near_view(e: &Editor, at: u32, pitch: f32) -> bool {
+    let client = e.props().client;
+    let rows = (client.bottom - client.top) / (pitch as i32).max(1) + 2;
+    e.is_before_row(at, e.first_row() + rows)
+}
+
+/// The top of the display line of `at`, if that is in view.
+fn line_in_view(e: &Editor, at: u32) -> Option<i32> {
+    let client = e.props().client;
+    let y = e.position(at).y;
+    (client.top..client.bottom).contains(&y).then_some(y)
+}
+
+fn scroll_down_by(e: &Editor, dy: i32) {
+    if dy != 0 {
+        let mut scroll = e.scroll_pos();
+        scroll.y = scroll.y.saturating_add(dy).max(0);
+        e.set_scroll_pos(scroll);
+        e.mark_visual_dirty();
+    }
 }
 
 /// The distance between lines of several lines in `style`, as the core
@@ -3206,6 +3353,7 @@ fn set_focus(surface: &Rc<Surface>, view: Option<&NshView>) {
             input.with_editor(|e| e.set_focus(true));
             input.wake_caret();
         }
+        input.with_editor(Editor::settle_typing_format);
         crate::input::set_state(surface, view, state::FOCUSED, true);
         send(surface, view, EventKind::Focus, || EventPayload::None);
         // The scroll views around bring the field into view.
@@ -4120,6 +4268,9 @@ fn process(surface: &Surface, view: &NshView, input: &InputState) -> bool {
             changed |= report_text(surface, view, input, &mut read);
         }
     }
+    if changed && !input.programmatic.get() {
+        input.edited.set(true);
+    }
     if !input.is_composing() {
         // What the app did with the text it got may have changed it.
         read = read.filter(|read| {
@@ -4776,6 +4927,7 @@ fn set_value(view: &NshView, input: &InputState, text: &str, count: u32) {
     input.record_retries.set(0);
     input.invalidate_native_line();
     input.programmatic.set(true);
+    input.edited.set(false);
     // The app's value is never cut to `maxLength`, as on every platform.
     input.with_editor(|e| e.set_text(text));
     // `TxSetText` resets every run's face to the default format.
@@ -6930,6 +7082,75 @@ mod tests {
         assert_eq!(line_count(&input), wide);
     }
 
+    #[test]
+    fn a_shorter_field_keeps_the_typing_line_in_view() {
+        let surface = Surface::new(Default::default());
+        let (view, input) = multiline(&surface, 20.0, (300.0, 120.0));
+        focus(&view);
+        replace_selection(&input, "one\ntwo\nthree\nfour\nfive\nsix");
+        process(&surface, &view, &input);
+        let end = input.selection().1;
+        let visible = || {
+            let client = input.client();
+            (client.top..client.bottom).contains(&editor(&input).position(end).y)
+        };
+        assert!(visible());
+        resize(&view, (300.0, 40.0));
+        assert!(visible());
+        scroll_to(&view, Points(0.0));
+        assert!(!visible());
+        resize(&view, (300.0, 60.0));
+        assert!(!visible());
+        resize(&view, (300.0, 40.0));
+        assert_eq!(scrolled(&input), 0);
+        destroyed(&surface);
+    }
+
+    #[test]
+    fn larger_text_keeps_the_typing_line_in_view_in_an_inactive_window() {
+        let surface = Surface::new(Default::default());
+        let (view, input) = multiline(&surface, 20.0, (300.0, 120.0));
+        focus(&view);
+        replace_selection(&input, "one\ntwo\nthree\nfour\nfive\nsix");
+        process(&surface, &view, &input);
+        window_focus(&surface, false);
+        let end = input.selection().1;
+        let client = input.client();
+        assert!((client.top..client.bottom).contains(&editor(&input).position(end).y));
+        let mut cfg = input.config.borrow().clone();
+        cfg.style.font_size = Points(24.0);
+        cfg.style.line_height = Points(30.0);
+        config(&surface, &view, &cfg);
+        assert!((client.top..client.bottom).contains(&editor(&input).position(end).y));
+        destroyed(&surface);
+    }
+
+    /// A caret the field still has room for stays where it is, and one below a
+    /// first line that shows only in part moves up by just what it lacks.
+    #[test]
+    fn a_shorter_field_scrolls_only_as_far_as_the_typing_line_needs() {
+        let surface = Surface::new(Default::default());
+        let (view, input) = multiline(&surface, 20.0, (300.0, 120.0));
+        focus(&view);
+        replace_selection(&input, "one\ntwo\nthree\nfour\nfive\nsix");
+        process(&surface, &view, &input);
+        // On the second line, which every step below has room for.
+        assert!(editor(&input).try_set_selection(5, 5));
+        process(&surface, &view, &input);
+        for height in [100.0, 60.0, 40.0] {
+            resize(&view, (300.0, height));
+            assert_eq!(scrolled(&input), 0, "{height}");
+        }
+        // The first line is cut by half: two whole lines do not fit below it.
+        resize(&view, (300.0, 60.0));
+        scroll_to(&view, Points(10.0));
+        assert!(editor(&input).try_set_selection(10, 10));
+        process(&surface, &view, &input);
+        resize(&view, (300.0, 40.0));
+        assert_eq!(scrolled(&input), 20);
+        destroyed(&surface);
+    }
+
     /// A composer that grows a line as its text wraps: RichEdit scrolled its
     /// one line to the caret on the second, and once the field is two lines
     /// tall it shows both, from the first, with nothing blank below.
@@ -6948,6 +7169,26 @@ mod tests {
         assert_eq!(e.position(0).y, input.client().top);
         assert_eq!(input.text_scroll(), Some((0, 0)));
         destroyed(&surface);
+    }
+
+    #[test]
+    fn a_field_grown_to_fit_fractional_lines_starts_at_the_top() {
+        for (pitch, scale) in [(20.25, 1.0), (20.25, 1.25), (20.25, 1.5)] {
+            let surface = Surface::new(Default::default());
+            let (view, input) = multiline(&surface, pitch, (300.0, pitch));
+            surface.resized((1200, 900), scale);
+            input.follow(&view);
+            focus_editor(&input);
+            replace_selection(&input, WRAPPING);
+            process(&surface, &view, &input);
+            let e = editor(&input);
+            assert!(scrolled(&input) > 0);
+            let height = e.vscroll().1 as f32 / scale;
+            resize(&view, (300.0, height));
+            assert_eq!(scrolled(&input), 0, "pitch {pitch} at {scale}x");
+            assert_eq!(e.position(0).y, input.client().top);
+            destroyed(&surface);
+        }
     }
 
     /// A press on the second of the lines the field shows puts the caret
@@ -11074,7 +11315,73 @@ mod tests {
         destroyed(&surface);
     }
 
-    fn selection_face_at(input: &InputState, pos: usize) -> String {
+    #[test]
+    fn an_emptied_input_types_in_its_new_style() {
+        let surface = Surface::new(Default::default());
+        let (view, input) = multiline(&surface, 32.0, (360.0, 120.0));
+        let mut cfg = input.config.borrow().clone();
+        cfg.locale = Some(nsh_core::platform::Locale::EN_US);
+        cfg.style.color = Color(0xf5f3_ffff);
+        config(&surface, &view, &cfg);
+        focus(&view);
+        char_input(&surface, "a");
+        send_key(&input, VK_BACK.0, Modifiers::default());
+        process(&surface, &view, &input);
+        assert_eq!(input.text(), "");
+
+        cfg.style.color = Color(0x1b1a_2bff);
+        cfg.style.font_size = Points(24.0);
+        cfg.style.font_weight = 700;
+        let count = input.count.get();
+        config(&surface, &view, &cfg);
+        assert!(!editor(&input).has_notes());
+        process(&surface, &view, &input);
+        assert_eq!(input.count.get(), count);
+        char_input(&surface, "b");
+        assert_eq!(input.text(), "b");
+        let typed = selection_format_at(&input, 0);
+        let expected = editor(&input).props().char_format;
+        assert_eq!(typed.Base.crTextColor, colorref(cfg.style.color));
+        assert_eq!(typed.Base.yHeight, expected.Base.yHeight);
+        assert_eq!(typed.wWeight, cfg.style.font_weight);
+        destroyed(&surface);
+    }
+
+    #[test]
+    fn an_emptied_input_takes_an_animated_or_unfocused_style_before_the_next_text() {
+        for unfocused in [false, true] {
+            let surface = Surface::new(Default::default());
+            let (view, input) = multiline(&surface, 32.0, (360.0, 120.0));
+            let mut cfg = input.config.borrow().clone();
+            cfg.style.color = Color(0xf5f3_ffff);
+            config(&surface, &view, &cfg);
+            focus(&view);
+            char_input(&surface, "a");
+            send_key(&input, VK_BACK.0, Modifiers::default());
+            process(&surface, &view, &input);
+
+            let last = Color(0x4400_04ff);
+            if unfocused {
+                blur(&view);
+                cfg.style.color = last;
+                config(&surface, &view, &cfg);
+                focus(&view);
+            } else {
+                for i in 0..5 {
+                    input.anim_color.set(Some(Color(0x4400_00ff + (i << 8))));
+                    input.apply_formats();
+                }
+            }
+            char_input(&surface, "b");
+            assert_eq!(
+                selection_format_at(&input, 0).Base.crTextColor,
+                colorref(last)
+            );
+            destroyed(&surface);
+        }
+    }
+
+    fn selection_format_at(input: &InputState, pos: usize) -> CHARFORMAT2W {
         use windows::Win32::UI::Controls::RichEdit::{
             CHARFORMAT2W, EM_GETCHARFORMAT, SCF_SELECTION,
         };
@@ -11086,7 +11393,11 @@ mod tests {
             SCF_SELECTION as usize,
             &mut cf as *mut _ as isize,
         );
-        let face = &cf.Base.szFaceName;
+        cf
+    }
+
+    fn selection_face_at(input: &InputState, pos: usize) -> String {
+        let face = &selection_format_at(input, pos).Base.szFaceName;
         let len = face.iter().position(|&u| u == 0).unwrap_or(face.len());
         String::from_utf16_lossy(&face[..len])
     }
