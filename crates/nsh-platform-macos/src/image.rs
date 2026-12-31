@@ -1117,12 +1117,30 @@ impl DisplayLease {
         Self::None
     }
 
-    /// Notes the window that shows it ([`window_closed`]).
+    /// Notes that `view` shows it, in its window ([`window_closed`]): now,
+    /// or once the batch being applied is, when a window it opens has its
+    /// views.
     fn shown_by(&self, view: &NshView) {
+        if !matches!(self, Self::Static { .. }) {
+            return;
+        }
+        let waits = IN_BATCH.with_borrow_mut(|batch| {
+            let batch = batch.as_mut();
+            batch.map(|views| views.push(view.clone())).is_some()
+        });
+        if !waits {
+            self.shown_in_window_of(view);
+        }
+    }
+
+    fn shown_in_window_of(&self, view: &NshView) {
+        // The number is not positive for a window never on screen (the
+        // host's before an app shows its main window).
         if let Self::Static { _lease } = self
-            && let Some(window) = view.ns().window()
+            && let Some(window) = view.key_window()
+            && let number @ 1.. = window.windowNumber()
         {
-            _lease.shown_in(window.windowNumber());
+            _lease.shown_in(number);
         }
     }
 
@@ -1211,6 +1229,29 @@ fn variants() -> &'static MemoryCache<VariantKey, Picture> {
     &VARIANTS
 }
 
+thread_local! {
+    /// The views that took an image in the batch being applied
+    /// ([`DisplayLease::shown_by`]); `None` between batches.
+    static IN_BATCH: RefCell<Option<Vec<NshView>>> = const { RefCell::new(None) };
+}
+
+/// A batch starts: the images its views take wait for [`batch_applied`].
+pub(crate) fn begin_batch() {
+    IN_BATCH.set(Some(Vec::new()));
+}
+
+/// The batch is applied, its windows are open: their views' images are
+/// theirs.
+pub(crate) fn batch_applied() {
+    for view in IN_BATCH.take().unwrap_or_default() {
+        let state = view.state();
+        if let Some(image) = &state.image {
+            image.lease.shown_in_window_of(&view);
+            image.placeholder_lease.shown_in_window_of(&view);
+        }
+    }
+}
+
 /// How long after a window closed the images only it showed rest: a window
 /// opened again at once finds them as they were, and the window server has
 /// let go of the closed one's.
@@ -1227,6 +1268,10 @@ static CLOSED: AtomicUsize = AtomicUsize::new(0);
 /// a photo viewer's pictures (up to the whole budget) for as long as another
 /// window shows.
 pub(crate) fn window_closed(window: isize) {
+    // A window never on screen has no number of its own.
+    if window <= 0 {
+        return;
+    }
     nsh_core::image::budget().window_closed(window);
     closed(&CLOSED, rest_after);
 }

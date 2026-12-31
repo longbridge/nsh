@@ -1309,6 +1309,7 @@ impl Surface {
             *at = Some(now);
         }
         crate::access::prepare(batch);
+        crate::image::begin_batch();
         self.mounter.borrow_mut().begin_batch(&batch.items);
         for item in &batch.items {
             self.anim.borrow_mut().apply(item);
@@ -1320,6 +1321,7 @@ impl Surface {
             }
         }
         self.mounter.borrow_mut().end_batch(self);
+        crate::image::batch_applied();
         crate::scroll::pin_moved_bars(self);
         self.anim.borrow().invalidate_visibility();
         if was_suppressed && self.anim_wants_frames() {
