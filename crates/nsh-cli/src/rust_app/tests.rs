@@ -471,8 +471,14 @@ fn the_generated_windows_host_keeps_the_apps_manifest_or_gets_nshs() {
         "</windowsSettings>",
         r#"<activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage></windowsSettings>"#,
     );
-    for language in [Some(1033u16), Some(0), None] {
-        let case = language.map_or("default".to_owned(), |id| id.to_string());
+    for resource in [
+        Some((1000u16, 0u16)),
+        Some((1000, 1033)),
+        Some((1, 1033)),
+        Some((1, 0)),
+        None,
+    ] {
+        let case = resource.map_or("default".to_owned(), |(id, lang)| format!("{id}-{lang}"));
         let name = format!("manifest-{}-{case}", std::process::id());
         let dir = std::env::temp_dir().join(&name);
         let native = dir.join("native");
@@ -507,8 +513,15 @@ unsafe extern "system" {
 }
 unsafe extern "system" {
     fn GetACP() -> u32;
+    fn FindResourceW(module: *mut (), name: *const u16, kind: *const u16) -> *mut ();
 }
 pub fn probe() {
+    for arg in std::env::args().skip(1) {
+        let id = arg.parse::<u16>().unwrap();
+        // SAFETY: A null module selects this executable. Both keys are integer resources.
+        let res = unsafe { FindResourceW(std::ptr::null_mut(), id as *const u16, 24 as *const u16) };
+        assert!(!res.is_null(), "missing manifest {id}");
+    }
     std::hint::black_box(GetWindowSubclass as *const ());
     // SAFETY: GetACP takes no arguments and has no preconditions.
     println!("{}", unsafe { GetACP() });
@@ -516,8 +529,8 @@ pub fn probe() {
 "#,
         )
         .unwrap();
-        if let Some(lang) = language {
-            let res = crate::windows::manifest_res(1, lang, &custom);
+        if let Some((id, lang)) = resource {
+            let res = crate::windows::manifest_res(&[0xffff, id], lang, &custom);
             fs::write(native.join("own.res"), res).unwrap();
             write(
                 &native.join("build.rs"),
@@ -534,11 +547,18 @@ pub fn probe() {
         let has = |s: &str| bytes.windows(s.len()).any(|w| w == s.as_bytes());
         assert!(has("GetWindowSubclass"));
         assert!(has(default));
-        assert_eq!(has(&custom), language.is_some(), "{language:?}");
-        let output = Command::new(&exe).output().unwrap();
-        assert!(output.status.success());
+        assert_eq!(has(&custom), resource.is_some(), "{resource:?}");
+        let mut command = Command::new(&exe);
+        command.arg("1");
+        if let Some((id, _)) = resource
+            && id != 1
+        {
+            command.arg(id.to_string());
+        }
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{resource:?}: {output:?}");
         // The fallback is also in the image. The app's code page must win.
-        if language.is_some() {
+        if matches!(resource, Some((1, _))) {
             assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "65001");
         }
         fs::remove_dir_all(dir).unwrap();

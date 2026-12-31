@@ -1388,7 +1388,7 @@ mod tests {
     /// A minimal PE32+ image with one `.rsrc` section whose root directory
     /// lists `types`.
     fn pe_with_resources(types: &[u16]) -> Vec<u8> {
-        let mut bytes = vec![0u8; 0x400];
+        let mut bytes = vec![0u8; 0xa00];
         bytes[..2].copy_from_slice(b"MZ");
         bytes[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
         bytes[0x80..0x84].copy_from_slice(b"PE\0\0");
@@ -1400,12 +1400,12 @@ mod tests {
         let resource_directory = optional + 112 + 16;
         bytes[resource_directory..resource_directory + 4].copy_from_slice(&0x1000u32.to_le_bytes());
         bytes[resource_directory + 4..resource_directory + 8]
-            .copy_from_slice(&0x200u32.to_le_bytes());
+            .copy_from_slice(&0x800u32.to_le_bytes());
         let section = optional + 240;
         bytes[section..section + 5].copy_from_slice(b".rsrc");
-        bytes[section + 8..section + 12].copy_from_slice(&0x200u32.to_le_bytes());
+        bytes[section + 8..section + 12].copy_from_slice(&0x800u32.to_le_bytes());
         bytes[section + 12..section + 16].copy_from_slice(&0x1000u32.to_le_bytes());
-        bytes[section + 16..section + 20].copy_from_slice(&0x200u32.to_le_bytes());
+        bytes[section + 16..section + 20].copy_from_slice(&0x800u32.to_le_bytes());
         bytes[section + 20..section + 24].copy_from_slice(&0x200u32.to_le_bytes());
         let root = 0x200;
         bytes[root + 14..root + 16].copy_from_slice(&(types.len() as u16).to_le_bytes());
@@ -1429,20 +1429,60 @@ mod tests {
     }
 
     #[test]
+    fn the_generated_windows_host_links_a_named_neutral_manifest() {
+        let res = host_manifest_res();
+        let entry = &res[32..]; // Skip the empty .res header.
+        let header = u32::from_le_bytes(entry[4..8].try_into().unwrap()) as usize;
+        assert_eq!(&entry[8..12], &[0xff, 0xff, 24, 0]);
+        let name: Vec<_> = resources::FALLBACK_NAME
+            .encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(&entry[12..12 + name.len()], name);
+        assert_eq!(header, (12 + name.len()).next_multiple_of(4) + 16);
+        assert_eq!(&entry[header - 10..header - 8], &[0, 0]);
+        assert_eq!(&entry[header..header + MANIFEST.len()], MANIFEST.as_bytes());
+    }
+
+    fn manifest_entry(name: u32, languages: u32) -> [u8; 8] {
+        let mut entry = [0; 8];
+        entry[..4].copy_from_slice(&name.to_le_bytes());
+        entry[4..].copy_from_slice(&(0x80000000 | languages).to_le_bytes());
+        entry
+    }
+
+    fn pe_with_fallback() -> Vec<u8> {
+        let mut image = pe_with_resources(&[RT_MANIFEST]);
+        // Type -> one named manifest -> neutral language -> data at RVA 0x1400.
+        image[0x214..0x218].copy_from_slice(&0x80000020u32.to_le_bytes());
+        image[0x22c..0x22e].copy_from_slice(&1u16.to_le_bytes());
+        image[0x230..0x238].copy_from_slice(&manifest_entry(0x80000100, 0x180));
+        let name = resources::FALLBACK_NAME;
+        image[0x300..0x302].copy_from_slice(&(name.len() as u16).to_le_bytes());
+        let (words, _) = image[0x302..].as_chunks_mut::<2>();
+        for (word, dst) in name.encode_utf16().zip(words) {
+            *dst = word.to_le_bytes();
+        }
+        image[0x38e..0x390].copy_from_slice(&1u16.to_le_bytes());
+        image[0x394..0x398].copy_from_slice(&0x1a0u32.to_le_bytes());
+        image[0x3a0..0x3a4].copy_from_slice(&0x1400u32.to_le_bytes());
+        image[0x3a4..0x3a8].copy_from_slice(&(MANIFEST.len() as u32).to_le_bytes());
+        image[0x600..0x600 + MANIFEST.len()].copy_from_slice(MANIFEST.as_bytes());
+        image
+    }
+
+    #[test]
     fn the_generated_windows_host_promotes_only_the_fallback_in_place() {
         let dir = std::env::temp_dir().join(format!("nsh-pe-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let exe = dir.join("host.exe");
         let link = dir.join("cargo.exe");
-        let mut image = pe_with_resources(&[RT_MANIFEST]);
-        // The manifest type points at a directory with one numeric name.
-        image[0x214..0x218].copy_from_slice(&0x80000020u32.to_le_bytes());
-        image[0x22e..0x230].copy_from_slice(&1u16.to_le_bytes());
-        image[0x230..0x234].copy_from_slice(&1000u32.to_le_bytes());
-        image[0x234..0x238].copy_from_slice(&0x80000060u32.to_le_bytes());
+        let mut image = pe_with_fallback();
         fs::write(&exe, &image).unwrap();
         fs::hard_link(&exe, &link).unwrap();
         ensure_host_manifest(&exe).unwrap();
+        image[0x22c..0x230].copy_from_slice(&[0, 0, 1, 0]);
         image[0x230..0x234].copy_from_slice(&1u32.to_le_bytes());
         assert!(fs::read(&link).unwrap() == image);
         let modified = fs::metadata(&exe).unwrap().modified().unwrap();
@@ -1457,13 +1497,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("nsh-pe-ids-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let exe = dir.join("host.exe");
-        let mut image = pe_with_resources(&[RT_MANIFEST]);
-        image[0x214..0x218].copy_from_slice(&0x80000020u32.to_le_bytes());
-        image[0x22e..0x230].copy_from_slice(&2u16.to_le_bytes());
-        let entry =
-            |id: u32, offset: u32| [id.to_le_bytes(), (offset | 0x80000000).to_le_bytes()].concat();
-        image[0x230..0x238].copy_from_slice(&entry(1, 0x60));
-        image[0x238..0x240].copy_from_slice(&entry(1000, 0x80));
+        let mut image = pe_with_fallback();
+        image[0x22e..0x230].copy_from_slice(&1u16.to_le_bytes());
+        image[0x238..0x240].copy_from_slice(&manifest_entry(1, 0x80));
         fs::write(&exe, &image).unwrap();
         {
             // The running app may still hold the executable open.
@@ -1479,18 +1515,50 @@ mod tests {
             ensure_host_manifest(&exe).unwrap();
             assert!(fs::read(&exe).unwrap() == image);
         }
-        // Other IDs stay sorted and point at the same language directories.
-        image[0x230..0x238].copy_from_slice(&entry(2, 0x60));
+        // Other names and IDs stay sorted and keep their language directories.
+        image[0x2e0..0x2e4].copy_from_slice(&[1, 0, b'A', 0]);
+        image[0x360..0x364].copy_from_slice(&[1, 0, b'Z', 0]);
+        let a = manifest_entry(0x800000e0, 0x80);
+        let z = manifest_entry(0x80000160, 0x90);
+        let zero = manifest_entry(0, 0xa0);
+        let two = manifest_entry(2, 0xb0);
+        let app = manifest_entry(1000, 0xc0);
+        let fallback = manifest_entry(0x80000100, 0x180);
+        image[0x22c..0x230].copy_from_slice(&[3, 0, 3, 0]);
+        image[0x230..0x260].copy_from_slice(&[a, fallback, z, zero, two, app].concat());
         fs::write(&exe, &image).unwrap();
         ensure_host_manifest(&exe).unwrap();
-        image[0x230..0x238].copy_from_slice(&entry(1, 0x80));
-        image[0x238..0x240].copy_from_slice(&entry(2, 0x60));
+        image[0x22c..0x230].copy_from_slice(&[2, 0, 4, 0]);
+        image[0x230..0x260]
+            .copy_from_slice(&[a, z, zero, manifest_entry(1, 0x180), two, app].concat());
         assert!(fs::read(&exe).unwrap() == image);
-        // A corrupt directory offset must never turn into a write.
-        image[0x214..0x218].copy_from_slice(&u32::MAX.to_le_bytes());
-        fs::write(&exe, &image).unwrap();
-        assert!(ensure_host_manifest(&exe).is_err());
-        assert!(fs::read(&exe).unwrap() == image);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_generated_windows_host_rejects_ambiguous_or_invalid_fallbacks_without_writing() {
+        let dir = std::env::temp_dir().join(format!("nsh-pe-invalid-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("host.exe");
+        for (offset, value) in [
+            (0x22c, 2),        // second named entry with no name pointer
+            (0x214, u32::MAX), // invalid directory offset
+            (0x230, u32::MAX), // invalid name offset
+            (0x302, 0),        // different name
+            (0x38e, 2),        // more than one language
+            (0x390, 1033),     // non-neutral language
+            (0x394, u32::MAX), // directory instead of data
+            (0x3a0, 0xfff),    // RVA before the resource section
+            (0x3a0, 0x17ff),   // data extends past the section
+            (0x3a4, 0),        // wrong size
+            (0x600, 0),        // wrong contents
+        ] {
+            let mut image = pe_with_fallback();
+            image[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            fs::write(&exe, &image).unwrap();
+            assert!(ensure_host_manifest(&exe).is_err(), "{offset:x}");
+            assert!(fs::read(&exe).unwrap() == image);
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 

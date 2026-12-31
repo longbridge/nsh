@@ -235,9 +235,11 @@ server client, log forwarding, the error overlay: `dev.rs`). The host turns on `
   imports such as `GetWindowSubclass` by name before any code runs.
   The standalone development host links the manifest as a `.res` (`build.rs`, MSVC).
   Cargo limits `rustc-link-arg-bins` to that package's binaries, so the generated `windows-host`
-  reserves `RT_MANIFEST` ID 1000 for the MSVC fallback. The app's process manifest (ID 1) wins,
-  regardless of language. If it is missing, the CLI promotes the fallback to ID 1 in the PE
-  resource directory before caching the host. The usual edit is four bytes and keeps Cargo's
+  links its fallback as `RT_MANIFEST` named `NSH_WINDOWS_DEVELOPMENT_HOST_DEFAULT` on MSVC.
+  This leaves numeric IDs free for the app. If the app supplies ID 1 in any language, the CLI
+  leaves the file untouched. Otherwise it checks the name, neutral language and exact manifest
+  bytes before promoting the fallback to ID 1 in the PE resource directory. The usual edit
+  updates the entry counts and name in eight bytes, keeping the table sorted and Cargo's
   hard link intact. The CLI uses file I/O for this step, so cross-builds targeting Windows MSVC
   need no `mt.exe`. When packaging on Windows, `nsh package` uses the resource update API on a separate
   copy of the runner and preserves an existing manifest.
