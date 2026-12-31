@@ -346,7 +346,9 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   WebKit's rubber band adds up the same deltas, which `scrollingDeltaY` and the public
   `kCGScrollWheelEventPointDeltaAxis1` carry). A move back towards the content takes the stretch back one to one, and
   fingers that touch stretched content go on from where it shows (`unstretched`). A view that does not bounce stays at
-  the edge, whatever the fingers travel past it, so a move back scrolls it at once. A view that pulls to refresh is less
+  the edge, whatever the fingers travel past it, so a move back scrolls it at once. A zoomable view whose content fits
+  across does not stretch that way (`bounces_along`), as `.automatic` elasticity has it: fingers that scroll down also
+  drift across a little, which swayed the content and, past its edge at the lift, kept it from gliding on down. A view that pulls to refresh is less
   stiff past its top short of its threshold, as AppKit's refresh controller: the fingers' moves divided by
   `0.1 + 0.9 p^4` of the share `p` of the threshold shown, which takes 5.6 times the threshold to reach it
   (`stretch_for`).
