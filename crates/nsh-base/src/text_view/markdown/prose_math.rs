@@ -155,30 +155,38 @@ fn starts_variable(raw: &str, rest: &str) -> bool {
         return false;
     }
     match last {
+        // Not the interval `$]a,b[$is`.
+        '[' if raw.starts_with(']') => false,
         '"' | '`' | '/' | '@' | '=' | '<' | '>' | '&' | '#' | '~' | '(' | '[' | '{' | '_' => true,
-        // Not the end of a sentence in the formula (`$x=1.$Then`).
+        // Not the end of a sentence in the formula (`$n.$Then`, `$x=1.$Then`).
         '.' | ',' | ':' | ';' | '?' => {
-            !before.contains(|c: char| c.is_whitespace() || matches!(c, '=' | '\\'))
+            before.len() > 1
+                && !before.contains(|c: char| c.is_whitespace() || matches!(c, '=' | '\\'))
         }
         // Not `$p-$adic`, `$C^*$algebra` or `$H^+$ion`.
         '+' | '-' | '*' => variable_name(before) == Some(before.len()),
         // Not a prime (`f'`).
         '\'' => !before.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '\'' | ')' | '}')),
-        // Not `$(0,1)$(open)` or `$(n)$(see below)`.
+        // Not `$(0,1)$(open)`, `$(n)$(see below)` or `$(10)$(below)`.
         ')' if next == '(' => raw.strip_prefix('(').is_some_and(|command| {
             let word = command
                 .split(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit()))
                 .next()
                 .unwrap_or_default();
-            word.len() > 1 && command[word.len()..].starts_with([')', ' ', '-', '_'])
+            word.len() > 1
+                && word.starts_with(|c: char| c.is_ascii_lowercase())
+                && command[word.len()..].starts_with([')', ' ', '-', '_'])
         }),
         _ => variable_name(raw) == Some(raw.len()) && variable_name(rest).is_some(),
     }
 }
 
 /// The length of the environment variable's name `s` starts with, longer
-/// than one letter.
+/// than one letter. A digit starts none (`$100$MHz`).
 fn variable_name(s: &str) -> Option<usize> {
+    if s.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
     let end = s
         .find(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
         .unwrap_or(s.len());
@@ -304,13 +312,17 @@ impl Settle<'_> {
         let Some(children) = node.children_mut() else {
             return true;
         };
+        // Put in place all at once: a text may have thousands.
+        let mut runs: Vec<(Range<usize>, Vec<Node>)> = Vec::new();
         let mut i = 0;
         while i < children.len() {
             if prose_at(&children[i], self.source) {
-                let Some(next) = self.run(children, i) else {
+                let from = runs.last().map_or(0, |(run, _)| run.end);
+                let Some((run, nodes)) = self.run(children, from, i) else {
                     return false;
                 };
-                i = next;
+                i = run.end;
+                runs.push((run, nodes));
             } else {
                 if !self.node(&mut children[i], depth + 1) {
                     return false;
@@ -318,13 +330,30 @@ impl Settle<'_> {
                 i += 1;
             }
         }
+        if !runs.is_empty() {
+            let mut old = std::mem::take(children).into_iter();
+            let mut at = 0;
+            for (run, nodes) in runs {
+                children.extend(old.by_ref().take(run.start - at));
+                children.extend(nodes);
+                at = run.end;
+                old.by_ref().take(run.len()).for_each(drop);
+            }
+            children.extend(old);
+        }
         true
     }
 
     /// Settles the pair at `children[at]`, which is prose, and those after it
-    /// that its closing `$` changes: the index to go on from. `None` when
-    /// that takes a parse.
-    fn run(&mut self, children: &mut Vec<Node>, at: usize) -> Option<usize> {
+    /// that its closing `$` changes: the children that go, none before
+    /// `from`, and the ones that take their place. `None` when that takes a
+    /// parse.
+    fn run(
+        &mut self,
+        children: &[Node],
+        from: usize,
+        at: usize,
+    ) -> Option<(Range<usize>, Vec<Node>)> {
         let source = self.source;
         let block = source.get(self.block.clone())?;
         if *self.doubled.get_or_insert_with(|| block.contains("$$")) {
@@ -333,7 +362,7 @@ impl Settle<'_> {
         let mut out = Vec::new();
         // The text before it goes on.
         let (first, mut text) = match at.checked_sub(1).map(|i| &children[i]) {
-            Some(Node::Text(before)) => (at - 1, before.clone()),
+            Some(Node::Text(before)) if at > from => (at - 1, before.clone()),
             // The end of a bare URL may go on with the `$`.
             Some(_) => return None,
             None => (
@@ -344,6 +373,7 @@ impl Settle<'_> {
                 },
             ),
         };
+        let mut url = UrlEnd::default();
         let mut next = at;
         // Where the pair at `next` starts as text: at its opening `$`, or
         // after it when that one closed a formula.
@@ -352,7 +382,7 @@ impl Settle<'_> {
             let pair = children[next].position()?;
             let close = pair.end.offset.checked_sub(1)?;
             let between = source.get(pair.start.offset + skip..close)?;
-            if ends_in_url(&text.value)
+            if url.reaches(&text.value)
                 || !self.is_plain(between.strip_prefix('$').unwrap_or(between))
             {
                 return None;
@@ -448,6 +478,7 @@ impl Settle<'_> {
                 }),
             };
             push_text(&mut out, std::mem::replace(&mut text, after));
+            url = UrlEnd::default();
             out.push(Node::InlineMath(InlineMath {
                 value: tex.to_owned(),
                 position: Some(formula),
@@ -455,9 +486,7 @@ impl Settle<'_> {
             skip = 1;
         }
         push_text(&mut out, text);
-        let settled = first + out.len();
-        children.splice(first..next, out);
-        Some(settled)
+        Some((first..next, out))
     }
 
     /// Whether `text`, read as a formula, is the same characters as text:
@@ -470,6 +499,8 @@ impl Settle<'_> {
             b'{' | b'}' => !self.mdx,
             // A tag or an autolink, a character reference, an address: none
             // of them goes on with a space or the `$`.
+            // In MDX the `$` may start a tag's name.
+            b'<' if self.mdx => false,
             b'<' | b'&' | b'@' => bytes.get(i + 1).is_none_or(|&b| b == b' '),
             // Inside a word it is no emphasis.
             b'_' => i > 0 && word(i - 1) && word(i + 1),
@@ -498,8 +529,31 @@ fn push_text(out: &mut Vec<Node>, text: Text) {
 
 /// Whether `text` ends in what a bare URL may start with.
 fn ends_in_url(text: &str) -> bool {
-    let word = text
-        .rfind(|c: char| c.is_ascii_whitespace())
-        .map_or(text, |i| &text[i + 1..]);
-    word.contains("://") || word.to_ascii_lowercase().contains("www.")
+    UrlEnd::default().reaches(text)
+}
+
+/// [`ends_in_url`] of a text that grows, which reads only what is new.
+#[derive(Default)]
+struct UrlEnd {
+    read: usize,
+    found: bool,
+}
+
+impl UrlEnd {
+    fn reaches(&mut self, text: &str) -> bool {
+        let bytes = text.as_bytes();
+        // What starts a URL may have begun in what was read.
+        let mut from = self.read.saturating_sub(3);
+        if let Some(i) = bytes[self.read..].iter().rposition(u8::is_ascii_whitespace) {
+            from = self.read + i + 1;
+            self.found = false;
+        }
+        self.read = bytes.len();
+        self.found = self.found
+            || bytes[from..].windows(3).any(|w| w == b"://")
+            || bytes[from..]
+                .windows(4)
+                .any(|w| w.eq_ignore_ascii_case(b"www."));
+        self.found
+    }
 }

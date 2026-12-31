@@ -2168,6 +2168,7 @@ fn dollars_of_shell_variables_are_prose() {
         "Named $FOO_$BAR or $FOO-$BAR.",
         "Joined $FOO$BAR here.",
         "Mail $user@$host now.",
+        "Copy $name.$ext there.",
         "Price $5 to $6 ok.",
     ] {
         let shown = source.replace('`', "");
@@ -2212,6 +2213,11 @@ fn formulas_a_word_or_a_parenthesis_follows_stay_formulas() {
         ("\u{5176}\u{4e2d}$x$\u{662f}\u{6570}", "x"),
         ("Ends $x=1.$", "x=1."),
         ("In ($a$, $b$)", "a"),
+        ("Runs at $100$MHz.", "100"),
+        ("A $3D$CNN.", "3D"),
+        ("See $(10)$(below).", "(10)"),
+        ("Up to $n.$Then it is.", "n."),
+        ("The $]a,b[$is open.", "]a,b["),
     ] {
         let blocks = blocks(source);
         let Block::Paragraph { content, .. } = &blocks[0] else {
