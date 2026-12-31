@@ -718,6 +718,17 @@ struct LeavingPage {
     waits: bool,
 }
 
+/// Whose picture an image view's layer has.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pictured {
+    /// None, or the placeholder's.
+    Other,
+    /// Its source's, also while that decodes again with other filters.
+    Source,
+    /// The pixel buffer's before its source, until that is ready.
+    Earlier,
+}
+
 struct Slot {
     native: Native,
     style: ViewStyle,
@@ -779,9 +790,14 @@ struct Slot {
     /// The placeholder's load in flight.
     placeholder_key: Option<String>,
     /// The video poster's load in flight.
-    poster_key: Option<String>,
+    poster_key: Option<Box<str>>,
     /// The image (not its placeholder) is shown.
     image_shown: bool,
+    /// Whose picture the image view's layer has.
+    pictured: Pictured,
+    /// The first load of an earlier pixel buffer (its key and source): when
+    /// buffers come faster than they load, it still gets to its end.
+    image_earlier: Option<Box<(String, ImageSource)>>,
     /// Interaction states the core wants reported (`tailwind::state`).
     tracked: u16,
     /// Current interaction states.
@@ -850,6 +866,8 @@ impl Slot {
             placeholder_key: None,
             poster_key: None,
             image_shown: false,
+            pictured: Pictured::Other,
+            image_earlier: None,
             tracked: 0,
             states: 0,
             styled: false,
@@ -2148,7 +2166,11 @@ impl Mounter {
                         self.touch_listener_changed(false);
                     }
                     self.touch_trackers.retain(|(root, _)| *root != id);
-                    for key in [&s.image_key, &s.placeholder_key].into_iter().flatten() {
+                    let earlier = s.image_earlier.as_ref().map(|e| &e.0);
+                    for key in [s.image_key.as_ref(), s.placeholder_key.as_ref(), earlier]
+                        .into_iter()
+                        .flatten()
+                    {
                         self.images.cancel(id, key);
                     }
                     self.unlink_anim_view_nodes(id, &s.bindings);
@@ -4486,6 +4508,8 @@ impl Mounter {
             s.image_pixels = 0;
             s.image_can_sharpen = false;
             if let Some(key) = s.image_key.take() {
+                // It may be the earlier buffer's load too.
+                s.image_earlier.take_if(|e| e.0 == key);
                 self.images.cancel(id, &key);
             }
             if !self.pending_images.contains(&id) {
@@ -4805,14 +4829,41 @@ impl Mounter {
         if same_source && same_look {
             return;
         }
-        s.decor.set_image(None, 0.0);
+        let mut old = [s.image_key.take(), s.placeholder_key.take(), None];
+        // From one pixel buffer to another, what shows stays until the new
+        // one is ready, and so does the first load that would show something
+        // newer.
+        let pixels = s.image.as_ref().map(|i| &i.uri) != source.as_ref().map(|i| &i.uri)
+            && crate::image::is_pixels(s.image.as_ref())
+            && crate::image::is_pixels(source.as_ref());
+        if !pixels {
+            old[2] = s.image_earlier.take().map(|e| e.0);
+        } else if !s.image_shown
+            && s.image_earlier.is_none()
+            && let (Some(mut image), Some(key)) = (s.image.take(), old[0].take())
+        {
+            // Only its size is read from here on: the app's pixels go now.
+            image.data = None;
+            s.image_earlier = Some(Box::new((key, image)));
+        }
+        if pixels && s.pictured != Pictured::Other {
+            s.pictured = Pictured::Earlier;
+        } else {
+            s.pictured = Pictured::Other;
+            s.decor.set_image(None, 0.0);
+        }
         s.image_shown = false;
         s.image_pixels = 0;
         s.image_can_sharpen = false;
-        let old = [s.image_key.take(), s.placeholder_key.take()];
         s.image = source;
         let wants = s.image.is_some() || s.image_options.placeholder.is_some();
-        for key in old.into_iter().flatten() {
+        // The same buffer set again shares its load.
+        let earlier = s.image_earlier.as_ref().map(|e| e.0.clone());
+        for key in old
+            .into_iter()
+            .flatten()
+            .filter(|k| Some(k) != earlier.as_ref())
+        {
             self.images.cancel(id, &key);
         }
         if wants {
@@ -4863,6 +4914,8 @@ impl Mounter {
                 .into_iter()
                 .flatten()
             {
+                // It may be the earlier buffer's load too.
+                s.image_earlier.take_if(|e| e.0 == key);
                 self.images.cancel(id, &key);
             }
             if !self.pending_images.contains(&id) {
@@ -4954,27 +5007,7 @@ impl Mounter {
             let Native::Image(view) = &s.native else {
                 continue;
             };
-            let size = view.bounds().size;
-            let mode = s.decor.resize_mode();
-            let zoom = if s.image.as_ref().is_some_and(crate::image::zooms_in) {
-                crate::zoom::image_zoom(view).unwrap_or(1.0)
-            } else {
-                1.0
-            };
-            // 0: the image's own size, which `center` shows.
-            let max_pixels = if mode == ResizeMode::Center {
-                0
-            } else {
-                crate::image::display_pixels(size.width.max(size.height), scale, zoom)
-            };
-            // `cover` and `fill` fill the view: an image of another shape
-            // decodes past its longer side.
-            let cover = (crate::image::fills(mode) && max_pixels > 0).then(|| {
-                (
-                    crate::image::display_pixels(size.width, scale, zoom),
-                    crate::image::display_pixels(size.height, scale, zoom),
-                )
-            });
+            let (max_pixels, cover) = image_pixels(s, view, scale);
             let first_load = !s.image_shown;
             let filters = s
                 .style
@@ -4986,13 +5019,7 @@ impl Mounter {
                 blur: s.image_options.blur_radius.0 + nsh_core::blur_radius(filters).0,
                 matrix: nsh_core::compose_color_matrices(filters),
             };
-            let (source, placeholder) = (
-                s.image.as_ref().map(|s| (s.uri.clone(), s.data.clone())),
-                s.image_options
-                    .placeholder
-                    .as_ref()
-                    .map(|s| (s.uri.clone(), s.data.clone())),
-            );
+            let source = s.image.as_ref().map(|s| (s.uri.clone(), s.data.clone()));
             if let Some((uri, data)) = source {
                 if let Some(s) = self.slot_mut(id) {
                     s.image_pixels = max_pixels;
@@ -5006,6 +5033,7 @@ impl Mounter {
                             let natural = decoded.natural_points(s.image.as_ref());
                             s.decor.set_image(Some((&decoded.image, natural)), 0.0);
                             s.image_shown = true;
+                            s.pictured = Pictured::Source;
                             s.image_can_sharpen = decoded.can_sharpen;
                             if let Some(previews) = previews.as_ref() {
                                 previews.mark_view_dirty(s.native.view());
@@ -5029,35 +5057,53 @@ impl Mounter {
                     }
                 }
             }
-            // The placeholder, until the image shows.
-            let shown = self.slot(id).is_some_and(|s| s.image_shown);
-            if let Some((uri, data)) = placeholder.filter(|_| !shown) {
-                let plain = crate::image::Look::default();
-                match self
-                    .images
-                    .request(id, &uri, data.as_ref(), max_pixels, cover, scale, plain)
-                {
-                    Request::Ready(decoded) => {
-                        if let Some(s) = self.slot_mut(id) {
-                            let natural =
-                                decoded.natural_points(s.image_options.placeholder.as_ref());
-                            s.decor.set_image(Some((&decoded.image, natural)), 0.0);
-                            if let Some(previews) = previews.as_ref() {
-                                previews.mark_view_dirty(s.native.view());
-                            }
-                        }
-                    }
-                    Request::Pending => {
-                        if let Some(s) = self.slot_mut(id) {
-                            s.placeholder_key =
-                                Some(ImageLoader::key(&uri, max_pixels, cover, plain));
-                        }
-                    }
-                }
-            }
+            self.start_placeholder(id, scale, previews.as_ref());
         }
         if let Some(previews) = previews.as_ref() {
             previews.flush();
+        }
+    }
+
+    /// Requests image view `id`'s placeholder, until its image shows (or the
+    /// pixel buffer before it does).
+    fn start_placeholder(
+        &mut self,
+        id: NodeId,
+        scale: CGFloat,
+        previews: Option<&crate::system_context_menu::ActivePreviews>,
+    ) {
+        let Some(s) = self.slot(id) else { return };
+        let Native::Image(view) = &s.native else {
+            return;
+        };
+        if s.image_shown || s.pictured == Pictured::Earlier {
+            return;
+        }
+        let Some(source) = s.image_options.placeholder.as_ref() else {
+            return;
+        };
+        let (uri, data) = (source.uri.clone(), source.data.clone());
+        let (max_pixels, cover) = image_pixels(s, view, scale);
+        let plain = crate::image::Look::default();
+        match self
+            .images
+            .request(id, &uri, data.as_ref(), max_pixels, cover, scale, plain)
+        {
+            Request::Ready(decoded) => {
+                if let Some(s) = self.slot_mut(id) {
+                    let natural = decoded.natural_points(s.image_options.placeholder.as_ref());
+                    s.decor.set_image(Some((&decoded.image, natural)), 0.0);
+                    s.pictured = Pictured::Other;
+                    if let Some(previews) = previews {
+                        previews.mark_view_dirty(s.native.view());
+                    }
+                }
+            }
+            Request::Pending => {
+                if let Some(s) = self.slot_mut(id) {
+                    s.placeholder_key = Some(ImageLoader::key(&uri, max_pixels, cover, plain));
+                }
+            }
         }
     }
 
@@ -5220,9 +5266,14 @@ impl Mounter {
                 self.shaders.ui_changed(s.native.view());
             }
             let Some(s) = self.slot_mut(id) else { continue };
-            if s.placeholder_key.as_deref() == Some(key) {
-                s.placeholder_key = None;
-                if let (Ok(decoded), false) = (&result, s.image_shown) {
+            // The source's too, when the app went back to that buffer.
+            let current = s.image_key.as_deref() == Some(key);
+            let earlier = s.image_earlier.as_ref().is_some_and(|e| e.0 == key);
+            // A placeholder may be the image itself, which then shows as that.
+            if s.placeholder_key.take_if(|k| k == key).is_some() && !current && !earlier {
+                let shown = s.image_shown || s.pictured == Pictured::Earlier;
+                if let (Ok(decoded), false) = (&result, shown) {
+                    s.pictured = Pictured::Other;
                     let natural = decoded.natural_points(s.image_options.placeholder.as_ref());
                     s.decor.set_image(Some((&decoded.image, natural)), 0.0);
                     if let Some(previews) = previews.as_ref() {
@@ -5231,10 +5282,25 @@ impl Mounter {
                 }
                 continue;
             }
-            if s.image_key.as_deref() != Some(key) {
+            if let Some(earlier) = s.image_earlier.take_if(|e| !current && e.0 == key) {
+                // It shows until the source's is ready.
+                if let Ok(decoded) = &result {
+                    let natural = decoded.natural_points(Some(&earlier.1));
+                    s.decor.set_image(Some((&decoded.image, natural)), 0.0);
+                    s.pictured = Pictured::Earlier;
+                    if let Some(previews) = previews.as_ref() {
+                        previews.mark_view_dirty(s.native.view());
+                    }
+                }
+                continue;
+            }
+            if !current {
                 continue;
             }
             s.image_key = None;
+            let mut earlier = s.image_earlier.take();
+            // A buffer replaces the one on screen at once, with no fade.
+            let replaces = s.pictured == Pictured::Earlier;
             let first_load = !s.image_shown;
             match &result {
                 Ok(decoded) => {
@@ -5247,7 +5313,7 @@ impl Mounter {
                     let in_preview = previews
                         .as_ref()
                         .is_some_and(|previews| previews.mark_contained_dirty(s.native.view()));
-                    let fade = if first_load && !in_preview {
+                    let fade = if first_load && !in_preview && !replaces {
                         s.image_options.fade_ms.unwrap_or(0.0) as f64 / 1000.0
                     } else {
                         0.0
@@ -5255,6 +5321,7 @@ impl Mounter {
                     let natural = decoded.natural_points(s.image.as_ref());
                     s.decor.set_image(Some((&decoded.image, natural)), fade);
                     s.image_shown = true;
+                    s.pictured = Pictured::Source;
                     s.image_can_sharpen = decoded.can_sharpen;
                     if first_load {
                         self.image_event(id, Ok(decoded));
@@ -5265,11 +5332,25 @@ impl Mounter {
                 }
                 Err(message) => {
                     log::warn!("image failed: {message}");
-                    // The placeholder or already displayed image stays.
+                    // The placeholder or already displayed image stays, the
+                    // buffer before it does not.
+                    if replaces {
+                        s.pictured = Pictured::Other;
+                        s.decor.set_image(None, 0.0);
+                        // First: the placeholder may be that buffer.
+                        if let Some(earlier) = earlier.take() {
+                            self.images.cancel(id, &earlier.0);
+                        }
+                        let scale = self.image_scale;
+                        self.start_placeholder(id, scale, previews.as_ref());
+                    }
                     if first_load {
                         self.image_event(id, Err(message));
                     }
                 }
+            }
+            if let Some(earlier) = earlier {
+                self.images.cancel(id, &earlier.0);
             }
         }
         if let Some(previews) = previews.as_ref() {
@@ -7098,7 +7179,7 @@ impl Mounter {
             }
             crate::image::Request::Pending => {
                 if let Some(s) = self.slot_mut(id) {
-                    s.poster_key = Some(key);
+                    s.poster_key = Some(key.into());
                 }
             }
         }
@@ -9329,6 +9410,29 @@ fn set_frame(view: &UIView, frame: Bounds<Points>) {
         (frame.origin.x.0 + frame.size.width.0 / 2.0) as CGFloat,
         (frame.origin.y.0 + frame.size.height.0 / 2.0) as CGFloat,
     ));
+}
+
+/// The size in pixels the image of `slot`, shown in `view`, decodes at: its
+/// longer side (0: the image's own size, which `center` shows), and the box
+/// `cover` and `fill` fill, where an image of another shape decodes past its
+/// longer side.
+fn image_pixels(slot: &Slot, view: &UIView, scale: CGFloat) -> (u32, Option<(u32, u32)>) {
+    let size = view.bounds().size;
+    let mode = slot.decor.resize_mode();
+    let zoom = if slot.image.as_ref().is_some_and(crate::image::zooms_in) {
+        crate::zoom::image_zoom(view).unwrap_or(1.0)
+    } else {
+        1.0
+    };
+    let pixels = |side| crate::image::display_pixels(side, scale, zoom);
+    let max_pixels = if mode == ResizeMode::Center {
+        0
+    } else {
+        pixels(size.width.max(size.height))
+    };
+    let cover = (crate::image::fills(mode) && max_pixels > 0)
+        .then(|| (pixels(size.width), pixels(size.height)));
+    (max_pixels, cover)
 }
 
 /// The opacity to show: the style's or its animated value.
@@ -12453,5 +12557,211 @@ mod tests {
         mounter.apply(zooms(false));
         mounter.apply(command(Command::ClearJsResponder));
         assert_eq!(on(&mounter)[0], [true, false]);
+    }
+
+    #[test]
+    fn a_pixel_buffer_shows_until_the_next_one_is_ready() {
+        use dispatch2::MainThreadBound;
+        use nsh_core::{ImageOptions, MountBatch, prelude::*};
+
+        struct NoopSink;
+        impl nsh_engine::MountSink for NoopSink {
+            fn submit(&self, _batch: MountBatch) {}
+        }
+
+        #[component]
+        fn EmptyApp() -> impl IntoElement {
+            view()
+        }
+
+        // SAFETY: the views are made, used and dropped on this test thread
+        // alone, never attached to a UIWindow.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let engine = nsh_engine::Engine::start(
+            nsh_engine::EngineConfig::new(
+                nsh_engine::App::Rust(nsh_engine::Root::of::<EmptyApp>()),
+            ),
+            crate::text::CoreTextEngine::default,
+            NoopSink,
+        )
+        .expect("engine starts");
+        let shared = SharedMounter::new(MainThreadBound::new(RefCell::new(None), mtm));
+        let mut mounter = Mounter::new(
+            mtm,
+            UIView::new(mtm),
+            &engine,
+            shared.clone(),
+            None,
+            std::sync::Arc::new(nsh_engine::Access::default()),
+            crate::component::Components::default(),
+        );
+        let id = 10;
+        mounter.apply(MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id,
+                    kind: ViewKind::Image,
+                },
+                MountItem::Insert {
+                    parent: nsh_core::ROOT_ID,
+                    child: id,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id,
+                    frame: Bounds::new(point(px(0.0), px(0.0)), size(px(16.0), px(16.0))),
+                },
+            ],
+        });
+
+        // Loads run, but what they call on the main queue never does here:
+        // the test ends them itself.
+        let buffers =
+            std::array::from_fn::<_, 6, _>(|i| crate::image::tests::pixel_buffer(i as u8));
+        // Sets a source; the load it started.
+        let show = |m: &mut Mounter, source: Option<&ImageSource>, options: &ImageOptions| {
+            m.apply(MountBatch {
+                items: vec![MountItem::Image {
+                    id,
+                    source: source.cloned(),
+                    resize_mode: ResizeMode::Stretch,
+                    options: options.clone(),
+                }],
+            });
+            let key = m.slot(id).unwrap().image_key.clone()?;
+            let request = m.images.inflight_id(&key)?;
+            Some((request, key))
+        };
+        let plain = ImageOptions::default();
+        let end = |m: &mut Mounter, load: &Option<(u64, String)>, i: usize| {
+            let (request, key) = load.as_ref().unwrap();
+            m.image_loaded(*request, key, Ok(buffers[i].1.clone()));
+        };
+        // SAFETY: plain getters.
+        let shown = |m: &Mounter| unsafe { m.slot(id).unwrap().decor.picture_layer().contents() };
+        let shows = |m: &Mounter, i: usize| {
+            // SAFETY: a plain getter.
+            let image = unsafe { buffers[i].1.image.CGImage() }.unwrap();
+            shown(m).is_some_and(|c| std::ptr::eq((&raw const *c).cast(), &raw const *image))
+        };
+        let source = |i: usize| Some(&buffers[i].0);
+        let m = &mut mounter;
+
+        let first = show(m, source(0), &plain);
+        assert!(shown(m).is_none());
+        end(m, &first, 0);
+        assert!(shows(m, 0));
+
+        // The last buffer stays while the next one loads, which then takes
+        // its place at once.
+        let fades = ImageOptions {
+            fade_ms: Some(10_000.0),
+            ..Default::default()
+        };
+        let next = show(m, source(1), &fades);
+        assert!(shows(m, 0));
+        end(m, &next, 1);
+        assert!(shows(m, 1));
+        let fade = objc2_foundation::ns_string!("fade");
+        let layer = m.slot(id).unwrap().decor.picture_layer();
+        // SAFETY: querying the layer's animations.
+        assert!(unsafe { layer.animationForKey(fade) }.is_none());
+
+        // Buffers that come faster than they load: the first of them still
+        // gets to show, whatever came after it, and the others do not.
+        let first = show(m, source(2), &plain);
+        let second = show(m, source(3), &plain);
+        let last = show(m, source(4), &plain);
+        assert!(shows(m, 1));
+        end(m, &second, 3);
+        assert!(shows(m, 1));
+        end(m, &first, 2);
+        assert!(shows(m, 2));
+        end(m, &last, 4);
+        assert!(shows(m, 4));
+
+        // Back to a buffer that still loads: it is the source's again, and
+        // still gets to show if another one comes.
+        let first = show(m, source(2), &plain);
+        show(m, source(3), &plain);
+        assert_eq!(show(m, source(2), &plain), first);
+        end(m, &first, 2);
+        assert!(shows(m, 2));
+        let s = m.slot(id).unwrap();
+        assert!(s.image_shown && s.image_key.is_none() && s.image_earlier.is_none());
+        let first = show(m, source(3), &plain);
+        show(m, source(5), &plain);
+        show(m, source(3), &plain);
+        let last = show(m, source(4), &plain);
+        end(m, &first, 3);
+        assert!(shows(m, 3) && !m.slot(id).unwrap().image_shown);
+        end(m, &last, 4);
+        assert!(shows(m, 4));
+
+        // One that is its own placeholder shows as the source's, and does not
+        // stay the first of those that follow.
+        let itself = ImageOptions {
+            placeholder: Some(buffers[0].0.clone()),
+            ..Default::default()
+        };
+        show(m, None, &plain);
+        let own = show(m, source(0), &itself);
+        end(m, &own, 0);
+        let s = m.slot(id).unwrap();
+        assert!(s.image_shown && s.image_key.is_none() && s.placeholder_key.is_none());
+        assert!(shows(m, 0));
+
+        // Nor does one whose load other filters cancel.
+        let first = show(m, source(1), &plain);
+        show(m, source(2), &plain);
+        assert_eq!(show(m, source(1), &plain), first);
+        assert!(m.slot(id).unwrap().image_earlier.is_some());
+        let mut style = m.slot(id).unwrap().style.clone();
+        style.effects = Some(std::sync::Arc::new(nsh_core::Effects {
+            filters: vec![nsh_core::Filter::Blur(px(2.0))],
+            ..Default::default()
+        }));
+        m.apply(MountBatch {
+            items: vec![MountItem::ViewStyle {
+                id,
+                style: Box::new(style),
+            }],
+        });
+        assert!(m.slot(id).unwrap().image_earlier.is_none());
+        let last = show(m, source(4), &plain);
+        end(m, &last, 4);
+        assert!(shows(m, 4));
+
+        // One that fails leaves nothing behind; its placeholder loads only
+        // then.
+        let held = ImageOptions {
+            placeholder: Some(buffers[0].0.clone()),
+            ..Default::default()
+        };
+        let waits = |m: &Mounter| m.slot(id).unwrap().placeholder_key.is_some();
+        let failed = show(m, source(5), &held);
+        assert!(shows(m, 4) && !waits(m));
+        let (request, key) = failed.unwrap();
+        m.image_loaded(request, &key, Err("failed".into()));
+        assert!(shown(m).is_none() && waits(m));
+
+        // Any other change of source clears the view, as it always did.
+        let other = ImageSource {
+            uri: "test://missing.png".into(),
+            ..Default::default()
+        };
+        for next in [Some(&other), None] {
+            let buffer = show(m, source(0), &plain);
+            assert!(shown(m).is_none());
+            end(m, &buffer, 0);
+            assert!(shows(m, 0));
+            // The load of a buffer that never showed goes with it.
+            show(m, source(1), &plain);
+            show(m, source(2), &plain);
+            assert!(m.slot(id).unwrap().image_earlier.is_some());
+            show(m, next, &plain);
+            assert!(shown(m).is_none());
+            assert!(m.slot(id).unwrap().image_earlier.is_none());
+        }
     }
 }
