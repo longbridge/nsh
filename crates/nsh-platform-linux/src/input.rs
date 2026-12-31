@@ -1003,8 +1003,8 @@ enum SecondaryMenu {
     /// An NSH `onContextMenu` listener, selection edit menu or overlay dismiss
     /// handled the press (stop GTK propagation).
     Taken,
-    /// A hosted text field owns the press so GTK can show its native edit menu
-    /// (let GTK propagate, but do not emit `onAuxClick`).
+    /// A hosted widget with a menu of its own, a text field or a web page,
+    /// owns the press (let GTK propagate, but do not emit `onAuxClick`).
     NativeField,
     /// Nothing took the context menu.
     Unused,
@@ -1015,8 +1015,9 @@ enum SecondaryMenu {
 /// ([`SecondaryMenu::Taken`]: the click is taken), unless selectable text is
 /// nearer: that shows its edit menu, but where its selectable view, or a view
 /// between them, listens ([`nsh_core::input::context_menu_target`], as on
-/// macOS and Windows). Text fields are GTK's widgets, which show their own
-/// menu ([`SecondaryMenu::NativeField`]).
+/// macOS and Windows). Text fields are GTK's widgets and web pages
+/// WebKitGTK's, which show their own menu
+/// ([`SecondaryMenu::NativeField`]).
 fn context_menu(surface: &Rc<Surface>, x: f32, y: f32, state: gdk::ModifierType) -> SecondaryMenu {
     let Some(hit) = pick(&event_root(surface), x, y) else {
         return SecondaryMenu::Unused;
@@ -1110,7 +1111,9 @@ fn context_menu(surface: &Rc<Surface>, x: f32, y: f32, state: gdk::ModifierType)
 fn context_menu_hop(state: &crate::view::ViewState) -> input::ContextMenuHop {
     input::ContextMenuHop {
         listens: state.events.contains(EventKind::ContextMenu),
-        field: state.kind == ViewKind::Input,
+        // A web page hears the click as `contextmenu`, as on macOS and
+        // Windows, whose web views get the mouse before NSH does.
+        field: matches!(state.kind, ViewKind::Input | ViewKind::WebView),
         selectable_text: crate::text::selectable(state),
         selectable_view: state.props.selectable_view,
         press_outside: state.events.contains(EventKind::PressOutside),
@@ -4505,6 +4508,48 @@ mod tests {
         );
         // Nothing to copy: only Select All.
         assert_eq!(actions(&edit_menu_model(false)), ["selection.select-all"]);
+    }
+
+    #[test]
+    fn a_secondary_click_on_a_web_page_is_the_pages() {
+        use nsh_core::{EventMask, MountItem, ROOT_ID};
+
+        use crate::gtk_test::{apply, frame, run, show, surface, view, wait_until};
+
+        run(|| {
+            let surface = surface();
+            for (id, parent, kind, height) in [
+                (2, ROOT_ID, ViewKind::View, 100.0),
+                (3, 2, ViewKind::WebView, 60.0),
+            ] {
+                apply(
+                    &surface,
+                    &[
+                        MountItem::Create { id, kind },
+                        MountItem::Insert {
+                            parent,
+                            child: id,
+                            before: None,
+                        },
+                        MountItem::Frame {
+                            id,
+                            frame: frame(0.0, 0.0, 100.0, height),
+                        },
+                    ],
+                );
+            }
+            let mut events = EventMask::default();
+            events.set(EventKind::ContextMenu, true);
+            apply(&surface, &[MountItem::Events { id: 2, events }]);
+            let page = gtk::DrawingArea::new();
+            view(&surface, 3).set_native(&page, frame(0.0, 0.0, 100.0, 60.0));
+            let window = show(&surface);
+            assert!(wait_until(|| page.is_mapped() && page.width() > 0));
+            let click = |y| context_menu(&surface, 20.0, y, gdk::ModifierType::empty());
+            assert!(click(30.0) == SecondaryMenu::NativeField);
+            assert!(click(80.0) == SecondaryMenu::Taken);
+            window.destroy();
+        });
     }
 
     #[test]

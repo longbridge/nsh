@@ -2389,7 +2389,8 @@ pub trait Interactive: Element {
     /// The secondary button was pressed over it (a right click,
     /// Control-click on Apple platforms): where, to open a menu at
     /// (`page_x`, `page_y`). The nearest element that listens hears it;
-    /// a text input or selectable text nearer shows its own menu instead.
+    /// a text input, a web page or selectable text nearer shows its own
+    /// menu instead.
     fn on_context_menu<M>(self, listener: impl IntoListener<ContextMenuEvent, M>) -> Self {
         self.on(
             EventKind::ContextMenu,
