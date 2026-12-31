@@ -24,9 +24,9 @@ import { mount, signal, Text } from "nsh";
 import { Application } from "nsh/desktop";
 function App() {
   const said = signal("");
-  const say = (s) => said.set(`${said()} ${s}`);
+  const say = (s: string | boolean) => said.set(`${said()} ${s}`);
   const ok = () => say("ok");
-  const code = (e) => say(e.code ?? e.name);
+  const code = (e: any) => say(e.code ?? e.name);
   (async () => {
     // Made together, they run in the order the app made them.
     const calls = [
@@ -41,7 +41,7 @@ function App() {
     await Application.launchAtLogin().then(say, code);
     await Application.setLaunchAtLogin(false).then(ok, code);
     // Anything but a boolean rejects before the system is asked.
-    await Application.setLaunchAtLogin().then(ok, code);
+    await (Application.setLaunchAtLogin as any)().then(ok, code);
     say("done");
   })();
   return <Text>{said()}</Text>;
@@ -90,7 +90,7 @@ fn bundle(app: &str, name: &str) -> Bundle {
     let entry = dir.join("App.tsx");
     std::fs::write(&entry, app).unwrap();
     let ui_sets = [nsh_base::registry()];
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundle = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,
         split: false,
@@ -107,7 +107,7 @@ fn bundle(app: &str, name: &str) -> Bundle {
     )
     .unwrap();
     // SAFETY: compiled just now by this runtime.
-    unsafe { Bundle::bytecode(bytecode) }
+    unsafe { crate::vm::bytecode(bytecode) }
 }
 
 /// Runs `bundle` with the platform's login item `backend` until its text

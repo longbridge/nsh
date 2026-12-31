@@ -1,0 +1,27 @@
+[package]
+name = "nsh-intl"
+description = "Native Shell's `Intl`: numbers, dates, lists and relative times as languages write them, and strings as they sort, for either JS engine."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+readme.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# Locale tags and time zone names.
+nsh-core.workspace = true
+# English's language data.
+nsh-i18n.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# `Collator`: canonical decomposition.
+icu_normalizer = { version = "2.3", default-features = false, features = ["compiled_data"] }
+
+[dev-dependencies]
+nsh-i18n = { workspace = true, features = ["build"] }

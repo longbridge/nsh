@@ -454,6 +454,232 @@ fn changes_of_one_turn_keep_the_offset_at_the_last_scale() {
     }
 }
 
+/// List 2 ([`estimated_list`]) and the platform's scroll view for it, which
+/// keeps its own points.
+struct ZoomedList {
+    c: Core<FakeEngine>,
+    y: f32,
+    applied: u32,
+    content: f32,
+    next_id: u32,
+    cells: Vec<u32>,
+}
+
+impl ZoomedList {
+    /// The list with `props`, its rows 50 points tall, scrolled to `y`.
+    fn new(props: Vec<Prop>, y: Option<f32>) -> Self {
+        let mut c = core();
+        estimated_list(&mut c);
+        let props = props.into_iter().map(|prop| Op::SetProp { id: 2, prop });
+        apply(&mut c, props.collect());
+        let mut list = Self {
+            c,
+            y: 0.0,
+            applied: 0,
+            content: 0.0,
+            next_id: 100,
+            cells: Vec::new(),
+        };
+        list.settle(&|_| 50.0);
+        if let Some(y) = y {
+            list.y = y;
+            let applied = list.applied;
+            list.c.set_scroll_offset(2, point(px(0.0), px(y)), applied);
+            list.settle(&|_| 50.0);
+        }
+        list
+    }
+
+    /// Commits, scrolls as the platform does and reports where that is, and
+    /// renders the rows the list binds, until nothing changes.
+    fn settle(&mut self, height: &dyn Fn(u32) -> f32) {
+        for _ in 0..50 {
+            let batch = self.c.commit();
+            let scale = self.c.ui_scale();
+            let before = self.applied;
+            for item in batch.iter().flat_map(|b| &b.items) {
+                match item {
+                    MountItem::ScrollContent { id: 2, size } => self.content = size.height.0,
+                    MountItem::ScrollBy { id: 2, dy, .. } => {
+                        self.y += dy.0;
+                        self.applied += 1;
+                    }
+                    MountItem::Command {
+                        id: 2,
+                        command: Command::ScrollTo { y, .. },
+                    } => {
+                        self.y = y.0;
+                        self.applied += 1;
+                    }
+                    _ => {}
+                }
+                let end = (self.content - 400.0 * scale).max(0.0);
+                self.y = self.y.clamp(0.0, end);
+            }
+            if self.applied != before {
+                let at = point(px(0.0), px(self.y / scale));
+                self.c.set_scroll_offset(2, at, self.applied);
+            }
+            let bound = render_sized_binds(
+                &mut self.c,
+                &mut self.next_id,
+                &mut self.cells,
+                height,
+                usize::MAX,
+            );
+            if batch.is_none() && self.applied == before && bound == 0 {
+                return;
+            }
+        }
+        panic!("the list never settled");
+    }
+
+    fn zoom(&mut self, scale: f32) {
+        self.c.set_ui_scale(scale);
+        self.settle(&|_| 50.0);
+    }
+
+    /// Where the platform shows the list, in the app's points.
+    fn shown(&self) -> f32 {
+        self.y / self.c.ui_scale()
+    }
+
+    /// The core's offset is the platform's.
+    fn assert_agrees(&self) {
+        let key = self.c.key(2).unwrap();
+        let offset = self.c.nodes[key as usize].list.as_ref().unwrap().offset;
+        assert!((offset - self.shown()).abs() < 0.01, "{offset} {}", self.y);
+    }
+}
+
+/// A list keeps the row at its start, near it and far down, where the
+/// platform's old offset showed rows the list had not made.
+#[test]
+fn a_list_keeps_the_rows_it_shows() {
+    for y in [200.0, 3010.0, 4600.0] {
+        let mut list = ZoomedList::new(vec![], Some(y));
+        for scale in [2.0, 0.5, 1.25, 1.0] {
+            list.zoom(scale);
+            assert!((list.shown() - y).abs() < 0.01, "{y} {scale}: {}", list.y);
+            list.assert_agrees();
+        }
+    }
+}
+
+/// A report of where the platform was before the change, which the engine
+/// divides by the new scale, does not move the list, also while it is hidden
+/// and its layout waits. A scroll of the app's meanwhile does.
+#[test]
+fn a_report_from_before_the_scale_does_not_move_a_list() {
+    let mut list = ZoomedList::new(vec![], Some(1000.0));
+    list.c.set_ui_scale(2.0);
+    let old = point(px(0.0), px(500.0));
+    list.c.set_scroll_offset(2, old, list.applied);
+    list.settle(&|_| 50.0);
+    assert_eq!(list.y, 2000.0);
+    list.assert_agrees();
+
+    let display = |v: &'static str| style_op(2, &[("display", StyleValue::Str(v))]);
+    for (app, shown) in [(None, 1000.0), (Some(300.0), 300.0)] {
+        let mut list = ZoomedList::new(vec![], Some(1000.0));
+        list.c.apply(display("none")).unwrap();
+        list.settle(&|_| 50.0);
+        list.zoom(0.5);
+        let mut at = 700.0;
+        if let Some(y) = app {
+            let (x, y, animated) = (px(0.0), px(y), false);
+            let command = Command::ScrollTo { x, y, animated };
+            list.c.apply(Op::Command { id: 2, command }).unwrap();
+            list.settle(&|_| 50.0);
+            at = list.shown();
+        }
+        let at = point(px(0.0), px(at));
+        list.c.set_scroll_offset(2, at, list.applied);
+        list.c.apply(display("flex")).unwrap();
+        list.settle(&|_| 50.0);
+        assert_eq!(list.shown(), shown);
+        list.assert_agrees();
+    }
+}
+
+/// At its start a list has nothing to keep: it gets no scroll.
+#[test]
+fn a_list_at_its_start_is_not_scrolled() {
+    let mut list = ZoomedList::new(vec![], None);
+    let before = list.applied;
+    list.zoom(2.0);
+    assert_eq!((list.y, list.applied), (0.0, before));
+}
+
+/// Rows above the viewport that wrap onto more lines in the narrower app
+/// move the offset sent, once.
+#[test]
+fn a_list_anchors_the_rows_a_scale_wraps_again() {
+    let mut list = ZoomedList::new(vec![], Some(1000.0));
+    // Rows 15 to 19, above row 20 at the viewport's start.
+    let above: Vec<_> = (15..20).map(|i| cell_showing(&list.c, 2, i)).collect();
+    list.c.set_ui_scale(1.25);
+    for cell in above {
+        let taller = style_op(cell, &[("height", StyleValue::Number(70.0))]);
+        list.c.apply(taller).unwrap();
+    }
+    list.settle(&|i| if (15..20).contains(&i) { 70.0 } else { 50.0 });
+    assert!((list.shown() - 1100.0).abs() < 0.01, "{}", list.shown());
+    list.assert_agrees();
+}
+
+/// Lists that rest at their end, inverted or following it, stay there.
+#[test]
+fn a_list_at_its_end_stays_there() {
+    let bottom = Prop::ListAlignment(crate::ListAlignment::Bottom);
+    for (prop, y, scales) in [
+        (Prop::Inverted(true), None, [2.0, 0.5]),
+        (
+            Prop::FollowEnd(Some(px(32.0)), false),
+            Some(4600.0),
+            [0.5, 2.0],
+        ),
+        (bottom, None, [1.25, 0.5]),
+    ] {
+        let mut list = ZoomedList::new(vec![prop], y);
+        for scale in scales {
+            list.zoom(scale);
+            assert!((list.shown() - 4600.0).abs() < 0.01, "{}", list.shown());
+            list.assert_agrees();
+        }
+    }
+}
+
+/// A scroll of the app's in the turn that changes the scale comes last, and
+/// one under way to a row ends at that row.
+#[test]
+fn a_list_goes_where_the_app_scrolls_it() {
+    let to = |index, animated| Op::Command {
+        id: 2,
+        command: Command::ScrollToIndex {
+            index,
+            animated,
+            view_position: crate::geometry::Percentage(0.0),
+            view_offset: px(0.0),
+        },
+    };
+    for animated in [false, true] {
+        let mut list = ZoomedList::new(vec![], Some(1000.0));
+        list.c.apply(to(60, animated)).unwrap();
+        list.zoom(1.25);
+        assert!((list.shown() - 3000.0).abs() < 0.01, "{}", list.shown());
+        list.assert_agrees();
+
+        list.c.apply(to(30, animated)).unwrap();
+        // The platform only starts the scroll.
+        list.c.commit();
+        list.applied += 1;
+        list.zoom(2.0);
+        assert!((list.shown() - 1500.0).abs() < 0.01, "{}", list.shown());
+        list.assert_agrees();
+    }
+}
+
 /// A scroll command of the app's in the turn that changes the scale comes
 /// after the one that keeps the offset, so it is where the view ends up.
 #[test]

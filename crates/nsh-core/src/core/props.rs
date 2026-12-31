@@ -1854,6 +1854,11 @@ impl<M: TextEngine> Core<M> {
                     list.reorder(&diff);
                 }
             }
+            Prop::ListTyped(typed) => {
+                if let Some(list) = node.list.as_mut() {
+                    list.set_typed(typed);
+                }
+            }
             Prop::Columns(columns) => {
                 let rtl = node.rtl;
                 if let Some(list) = node.list.as_mut()

@@ -14,8 +14,8 @@
 
 use super::Core;
 use crate::{
-    Command, EventKind, EventPayload, NodeId, ROOT_ID, TextEngine, TouchEvent, TouchPhase,
-    TouchPoint,
+    Command, EventKind, EventPayload, MountItem, NodeId, ROOT_ID, TextEngine, TouchEvent,
+    TouchPhase, TouchPoint,
     element::{
         ClaimRequest, Listener, PanGesture, ResponderEvent,
         responder::{ClaimPhase, ResponderEl},
@@ -29,6 +29,21 @@ pub(super) enum Side {
     Rust = 1,
     /// A drag and drop in progress (`drag.rs`).
     Drag = 2,
+}
+
+/// The gestures a view hears of: the event each begins with, and ends with.
+pub(super) const GESTURES: [(EventKind, EventKind); 3] = [
+    (EventKind::PanStart, EventKind::PanEnd),
+    (EventKind::PinchStart, EventKind::PinchEnd),
+    (EventKind::RotationStart, EventKind::RotationEnd),
+];
+
+/// Makes `transition` take no time. It is not left out: platforms choose how
+/// to draw a view by whether it has one.
+fn stop(transition: &mut crate::effects::Transition) {
+    transition.duration = 0.0;
+    transition.delay = 0.0;
+    transition.spring = None;
 }
 
 /// The touches the components hear and their responder.
@@ -57,6 +72,9 @@ pub(crate) struct TouchState {
     /// ([`Command::CancelPress`]): its release reports nothing, and it
     /// shows no `active:` styles, until the next press begins.
     pub(super) cancelled: Option<NodeId>,
+    /// The views that reported a press going in, or a gesture beginning
+    /// (the event), and not its end yet.
+    down: Vec<(NodeId, EventKind)>,
 }
 
 impl TouchState {
@@ -131,6 +149,8 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         for &(id, host) in &path {
+            // Touches come on the root: each node's listeners read its window.
+            let _window = self.event_window(id);
             let mut from = 0;
             while let Some((at, listener)) = self.next_handler(host, id, EventKind::Touch, from) {
                 from = at + 1;
@@ -339,6 +359,7 @@ impl<M: TextEngine> Core<M> {
                 None => return Some(claim.block_native),
                 Some(ask) => {
                     let request = ClaimRequest::new(event);
+                    let _window = self.event_window(id);
                     self.run_listener(host, ask, &request);
                     if request.claimed() {
                         return Some(claim.block_native);
@@ -384,6 +405,7 @@ impl<M: TextEngine> Core<M> {
             return;
         };
         if let Some(listener) = pick(&el) {
+            let _window = self.event_window(id);
             self.run_listener(host, listener, &event);
         }
     }
@@ -445,6 +467,156 @@ impl<T: TextEngine> Core<T> {
         for key in pressed {
             self.nodes[key as usize].states &= !crate::tailwind::state::PRESSED;
             self.states_changed(key);
+        }
+    }
+
+    /// A press went in or out of view `id`, or a gesture began or ended, or
+    /// its native component reported an event.
+    pub(super) fn note_gesture(&mut self, id: NodeId, kind: EventKind) {
+        if kind == EventKind::NativeEvent
+            && let Ok(key) = self.key(id)
+        {
+            self.nodes[key as usize].prop_bits |= super::prop_bit::BEYOND_PROPS;
+            return;
+        }
+        let press = (EventKind::PressDown, EventKind::PressUp);
+        let Some(&(start, _)) = std::iter::once(&press)
+            .chain(&GESTURES)
+            .find(|&&(start, end)| kind == start || kind == end)
+        else {
+            return;
+        };
+        let mut down = std::mem::take(&mut self.components.touch.down);
+        // (A view removed while it is pressed reports no end.)
+        down.retain(|&(other, of)| (other, of) != (id, start) && self.key(other).is_ok());
+        if kind == start {
+            down.push((id, start));
+        }
+        self.components.touch.down = down;
+    }
+
+    /// Whether what shows an item in view `outer` holds something of that
+    /// item, which another must not take over: the keyboard focus, a press,
+    /// a gesture, a drag, a finger a listener follows, an end of the
+    /// selected text, a draft or a scroll offset. A web view, a video, a
+    /// native component or a GPU view is taken to show its props alone until
+    /// it is sent a command or, the last two, reports an event. What it
+    /// changes by itself is not known here, and made anew for each item it
+    /// would cost the platform's view each time (a web view: milliseconds
+    /// of the main thread).
+    pub(super) fn item_held(&self, outer: NodeId) -> bool {
+        let Ok(outer) = self.key(outer) else {
+            return false;
+        };
+        let within = |id: NodeId| self.key(id).is_ok_and(|key| self.is_within(key, outer));
+        let focused = match self.focus {
+            // Reported since the chain was worked out.
+            Some((_, id)) if self.focus_moved => within(id),
+            Some(_) => {
+                self.nodes[outer as usize].states & crate::tailwind::state::FOCUS_WITHIN != 0
+            }
+            None => false,
+        };
+        let touch = &self.components.touch;
+        focused
+            || touch.down.iter().any(|&(id, _)| within(id))
+            || (touch.paths.iter().flat_map(|(_, path)| path)).any(|&(id, _)| within(id))
+            || self.drag.source().is_some_and(within)
+            || self.selection_kept.iter().any(|&id| within(id))
+            || self.holds_own(outer)
+    }
+
+    /// Whether view `key` or one inside it shows more than it was given.
+    fn holds_own(&self, key: super::Key) -> bool {
+        use super::Kind;
+        let node = &self.nodes[key as usize];
+        let own = match node.kind {
+            Kind::Input => (node.input.as_ref()).is_some_and(|input| {
+                input.count > 0
+                    || input.composing.is_some()
+                    || (input.scroll).is_some_and(|scroll| scroll.offset != Default::default())
+            }),
+            Kind::Scroll | Kind::List => {
+                (node.scroll.as_ref()).is_none_or(|scroll| scroll.offset != (0.0, 0.0))
+            }
+            Kind::WebView | Kind::Video | Kind::Native | Kind::GpuView => {
+                node.prop_bits & super::prop_bit::BEYOND_PROPS != 0
+            }
+            _ => false,
+        };
+        let pressed = node.states & crate::tailwind::state::PRESSED != 0;
+        own || pressed || node.children.iter().any(|&child| self.holds_own(child))
+    }
+
+    /// The views that took another item's content in this commit show its
+    /// look at once: a `transition` is from one look of an item to another,
+    /// not from another item's. Each that has one gets its new style with no
+    /// time for it (`prop_bit::STILL`). Its next style is whole again, and a
+    /// text, whose color changes without one, gets it before its next color.
+    pub(super) fn show_new_items(&mut self) {
+        if self.components.new_items.is_empty() && !self.components.still {
+            return;
+        }
+        let mut items = std::mem::take(&mut self.components.new_items);
+        let recolored = std::mem::take(&mut self.components.recolored);
+        items.sort_unstable();
+        let mut mount = std::mem::take(&mut self.mount);
+        for item in &mut mount {
+            if let MountItem::ViewStyle { id, style } = item
+                && let Some(transition) = &mut style.transition
+                && let Ok(key) = self.key(*id)
+            {
+                let still = self.in_one_of(key, &items);
+                if still {
+                    stop(transition);
+                }
+                self.set_still(key, still);
+            }
+        }
+        // Texts whose color changed without a style: theirs, or what they
+        // inherit.
+        let mut first = Vec::new();
+        for id in recolored {
+            let Ok(key) = self.key(id) else { continue };
+            let still = self.in_one_of(key, &items);
+            if still != (self.nodes[key as usize].prop_bits & super::prop_bit::STILL != 0) {
+                let mut style = self.mounted_view_style(key);
+                if still && let Some(transition) = &mut style.transition {
+                    stop(transition);
+                }
+                self.set_still(key, still);
+                first.push(MountItem::ViewStyle { id, style });
+            }
+        }
+        if !first.is_empty() {
+            mount.splice(0..0, first);
+        }
+        self.mount = mount;
+        items.clear();
+        self.components.new_items = items;
+    }
+
+    /// Whether `key` is one of the views `items` (sorted), or inside one.
+    fn in_one_of(&self, key: super::Key, items: &[NodeId]) -> bool {
+        let mut at = key;
+        while !items.is_empty() && at != super::NO_KEY {
+            let node = &self.nodes[at as usize];
+            if items.binary_search(&node.id).is_ok() {
+                return true;
+            }
+            at = node.parent;
+        }
+        false
+    }
+
+    /// Whether the platform has the `transition` of `key` with no time.
+    fn set_still(&mut self, key: super::Key, still: bool) {
+        let bits = &mut self.nodes[key as usize].prop_bits;
+        if still {
+            *bits |= super::prop_bit::STILL;
+            self.components.still = true;
+        } else {
+            *bits &= !super::prop_bit::STILL;
         }
     }
 

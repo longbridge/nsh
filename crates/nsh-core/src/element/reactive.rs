@@ -1637,6 +1637,11 @@ impl Owner {
         }
     }
 
+    /// Whether a live owner owns what runs now (a listener runs with none).
+    pub(crate) fn exists() -> bool {
+        graph().has_owner()
+    }
+
     /// The owner of what runs now.
     pub fn current() -> Self {
         let graph = graph();

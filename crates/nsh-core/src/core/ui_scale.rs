@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 
-use super::{Core, Kind};
+use super::Core;
 use crate::{
     animation::{self, AnimationOp, AnimationProp, MathOp, Operand},
     canvas::{CanvasOp, Drawing, Num},
@@ -98,9 +98,10 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Scroll views keep their offsets in the app's points across a change
-    /// of the scale: the content at their start stays there. Lists that
-    /// follow a target of a scroll command find it again themselves. The
-    /// app's own scroll commands of the turn come after, and win.
+    /// of the scale: the content at their start stays there. A list sends
+    /// its offset with its layout (`ListState::rescale`), where it anchors
+    /// its rows. The app's own scroll commands of the turn come after, and
+    /// win.
     ///
     /// An offset further before the content's start than the app's own
     /// `contentInset` is one into the platform's inset (on iOS a view under
@@ -120,14 +121,11 @@ impl<M: TextEngine> Core<M> {
         }
         let mut kept = Vec::new();
         for (_, n) in self.nodes.iter_mut() {
-            if !n.created || n.kind != Kind::Scroll || n.list.as_ref().is_some_and(|l| l.pinned()) {
-                continue;
-            }
-            let Some(scroll) = n.scroll.as_mut() else {
+            let Some(scroll) = n.scroll.as_mut().filter(|_| n.created) else {
                 continue;
             };
             let (x, y) = scroll.offset;
-            if x == 0.0 && y == 0.0 {
+            if x == 0.0 && y == 0.0 && n.list.is_none() {
                 continue;
             }
             // Kept here too: the platform reports nothing where it does not
@@ -135,6 +133,10 @@ impl<M: TextEngine> Core<M> {
             let inset = scroll.behavior.content_inset;
             let (x, y) = (at(x, inset.left), at(y, inset.top));
             scroll.offset = (x, y);
+            if let Some(list) = n.list.as_mut() {
+                list.rescale(|offset, lead| at(offset, Points(lead)));
+                continue;
+            }
             let (x, y) = (Points(x), Points(y));
             let animated = false;
             kept.push((n.id, Command::ScrollTo { x, y, animated }));
