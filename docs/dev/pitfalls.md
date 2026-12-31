@@ -303,6 +303,11 @@ Things that were found the hard way. Read the section of the area you change bef
   Preserve those faces at the standard weights; only intermediate weights and explicitly named variable
   families need the OpenType coordinate. Use the face's selection through a generic family, not its private
   family name, to distinguish the two.
+- **Set a font's axes with a descriptor that has only those axes** (macOS and iOS): the system font takes its
+  optical size (`opsz`) from the font size, and a copy of its own descriptor with another `opsz`
+  (`CTFontDescriptorCreateCopyWithVariation`) comes back at the first one, without an error. A descriptor with
+  nothing but `kCTFontVariationAttribute`, passed to `CTFontCreateCopyWithAttributes`, sets it, and keeps the
+  weight, features, cascade list and CJK metrics (`with_axes` in `core_text.rs`).
 - **A CoreText truncation token can be taller than the source text**: a last line consisting of CJK fallback
   glyphs can have less ascent or descent than its Latin ellipsis, even in one style. A measurement that skips
   truncating must bound both the rest of the source line and the marked token. A font containing U+2026 can
@@ -391,7 +396,12 @@ Things that were found the hard way. Read the section of the area you change bef
   a character comes by the private `insertFilteredText:`, an input method's text by
   `setAttributedMarkedText:selectedRange:`, and neither calls those. `UIControlEventEditingChanged` follows every edit
   of the user's. The hidden field of a view that listens with `onTextInput` (`input.rs`, `CustomImeField`) reads its
-  text there and empties itself. It has no undo manager, as undoing text that has left crashes the app like above.
+  text there. It has no undo manager, as undoing text that has left crashes the app like above. The on-screen Return
+  asks the field's delegate. UIKit takes a hardware Backspace and Return the same ways, when the press goes on to it.
+- **Many iOS keyboards change letters they have typed, and mark nothing** (iOS 27.3): Korean, Vietnamese and Tamil Anjal
+  with the next key, a transliteration keyboard (Hindi, Bangla) the whole Latin word when it ends. They can do so only
+  while the word is in the field. So the hidden field above keeps the word until it ends, a key that types nothing goes
+  down or the app hears a touch, and reports what the keyboard takes away as Backspace.
 - **An input method's marked range and caret are drawn in the input's tint whatever its colors**: an editor's sink
   (transparent text, `caret={false}`, whose `caretRectForPosition:` is empty) showed UIKit's blue marked range and
   caret at the editor's caret while composing pinyin. An input that draws no caret and no text is tinted clear
@@ -478,7 +488,11 @@ Things that were found the hard way. Read the section of the area you change bef
   launch). When a method is missing after using a new API, enable the header feature named in its `#[cfg(feature = ...)]`; check
   `otool -L` on a release `nsh-ios-app` afterwards (only UIKit, Foundation, CoreFoundation, CoreGraphics, CoreText, QuartzCore, ImageIO).
 - **`TextView` uses `UIViewContentMode::Redraw`**: list cells can get their text before their frame; without redrawing on
-  resize the text stays drawn at zero size.
+  resize the text stays drawn at zero size. It also stretches the picture over the box, and a layout animation draws a
+  text once, at the size it ends with: its letters were out of shape on the way. So a text that an animation resizes
+  keeps its picture in its own size, at the side its lines are flush with (`TextView::pin`). Only then: doing that for
+  every text on every update costs several times the rest of `set_layout`. Setting a content mode turns
+  `needsDisplayOnBoundsChange` off, so it is set again after it. `tests/text_resize` checks it.
 - **UINavigationController breaks transitions started during another one**: stack changes that arrive while
   `transitionCoordinator()` is set wait for the transition's end (`didShow`, or the coordinator's completion: a modal
   presented or dismissed over the stack sets the coordinator too and never reaches `didShow`) and are applied on the next

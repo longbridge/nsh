@@ -239,3 +239,48 @@ fn a_token_names_a_document_while_it_lives() {
     assert_eq!(SelectionDocument::from_token(token), None);
     assert_eq!(SelectionDocument::from_token(0), None);
 }
+
+#[test]
+fn a_selection_follows_partial_wraps_in_both_directions() {
+    let doc = document(&["ab", "😀a a a a ", "cd"]);
+    let parts = doc.part_ids(2).unwrap();
+    // Only the first or last "a " is mounted. The emoji takes two
+    // UTF-16 units. Finding the part by its text would be ambiguous.
+    let show = |offset| {
+        let mut shown = rows(&doc, 1..2, 2);
+        shown.texts.truncate(1);
+        shown.texts[0].0 = parts.start + offset;
+        shown.texts[0].1 = "a ".into();
+        shown
+    };
+    for (from, to) in [(2, 8), (8, 2)] {
+        let mut model = SelectionModel::new();
+        let a = show(from);
+        let b = show(to);
+        model.press(&a, at(1, 0, 0), 1, false);
+        model.texts_changed(&b);
+        model.drag(&b, at(1, 0, 0));
+        assert_eq!(model.text(&b), "a a a ");
+        assert_eq!(model.start_offset(&b), 5);
+        assert!(!model.shows_all(&b));
+        model.texts_changed(&a);
+        assert_eq!(model.text(&a), "a a a ");
+    }
+}
+
+#[test]
+fn visible_ends_do_not_make_a_partial_line_a_complete_copy() {
+    let doc = document(&["ab", "cdef", "gh"]);
+    let mut shown = rows(&doc, 0..3, 8);
+    let mut model = SelectionModel::new();
+    model.select_all(&shown);
+    assert!(model.shows_all(&shown));
+    shown.texts[1].1 = "cd".into();
+    assert!(!model.shows_all(&shown));
+    shown.texts[1].0 = doc.part_ids(2).unwrap().start + 2;
+    shown.texts[1].1 = "ef".into();
+    assert!(!model.shows_all(&shown));
+    assert_eq!(model.text(&shown), "ab\ncdef\ngh");
+    assert_eq!(doc.part_ids(1), None);
+    assert_eq!(doc.part(u32::MAX), None);
+}

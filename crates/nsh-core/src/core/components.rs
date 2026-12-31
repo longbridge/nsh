@@ -125,6 +125,11 @@ const INDEXED_FULL_LIMIT: u32 = 4096;
 /// [`crate::element::List::key_at`] list.
 const INDEXED_WINDOW_PAD: u32 = 256;
 
+/// Cap on interned distinct type keys per virtual list
+/// ([`crate::element::List::item_type`]), protecting against callbacks that
+/// return per-item unique ids. Overflow falls back to the common kind (`0`).
+const MAX_TYPE_TABLE: usize = 256;
+
 /// A component's own list.
 struct VirtualListState {
     /// The component whose view it is in (its rows' handlers are its).
@@ -140,6 +145,12 @@ struct VirtualListState {
     /// Per-index key hasher for [`crate::element::List::key_at`], kept so
     /// newly bound cells record their current row's key on demand.
     key_at: Option<virtual_list::KeyAtFn>,
+    /// Per-index recycling pool kind hasher for
+    /// [`crate::element::List::item_type`], queried lazily for incoming rows.
+    item_type: Option<virtual_list::ItemTypeFn>,
+    /// Dense type ids (`1..`) assigned to hashed kinds returned by
+    /// `item_type`, bounded by [`MAX_TYPE_TABLE`]; `0` is the common kind.
+    type_table: FxHashMap<u64, u32>,
     separator: Option<SeparatorFn>,
     /// The cells, by recycling slot.
     cells: Vec<NodeId>,
@@ -1474,6 +1485,18 @@ struct SecondInstances {
     next: Option<AnswerSlot<crate::single_instance::SecondInstance>>,
 }
 
+/// Whether what is matched is an item's content ([`Region::Item`]).
+///
+/// [`Region::Item`]: crate::element::flow::Region::Item
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum InItem {
+    No,
+    /// The item shown, drawn again.
+    Same,
+    /// Another one than shown.
+    New,
+}
+
 /// The core's component state.
 pub(super) struct Components {
     pub(super) web_evaluations: super::web_evaluation::Evaluations,
@@ -1619,6 +1642,23 @@ pub(super) struct Components {
     /// they take over: a view with a shared element key, old or new, takes
     /// part in no matching ([`Core::match_child`]).
     pub(super) flipping: bool,
+    /// While an item's content is matched ([`Region::Item`]), down through
+    /// its nodes: what is pressable there reports a press going in and out,
+    /// listened to or not, and what hears one end of a pan, a pinch or a
+    /// rotation the other too, so the core knows of one in progress
+    /// ([`Core::item_held`]). (Regions in it are made anew with the next
+    /// item.)
+    ///
+    /// [`Region::Item`]: crate::element::flow::Region::Item
+    pub(super) in_item: InItem,
+    /// The views whose content took another item's in this commit
+    /// ([`Core::show_new_items`]).
+    pub(super) new_items: Vec<NodeId>,
+    /// The texts that changed color and have a transition for it: in a view
+    /// of `new_items`, or `prop_bit::STILL`.
+    pub(super) recolored: Vec<NodeId>,
+    /// Whether any node was ever `prop_bit::STILL`.
+    pub(super) still: bool,
     /// The parents nodes moved out of and into since the order watches
     /// last looked (`core/watch.rs`), as an app's keyed reorder moves its
     /// rows: only a watch whose elements share one of them (or an ancestor
@@ -1917,6 +1957,10 @@ impl Default for Components {
             merges: FxHashMap::default(),
             filling: None,
             flipping: false,
+            in_item: InItem::No,
+            new_items: Vec::new(),
+            recolored: Vec::new(),
+            still: false,
             moved: Vec::new(),
             relinked: Vec::new(),
             placement_counts,
@@ -2017,6 +2061,36 @@ impl Components {
     /// core).
     pub(super) fn is_virtual_list(&self, list: NodeId) -> bool {
         self.virtual_lists.contains_key(&list)
+    }
+
+    /// What recycling pool type id row `index` of component virtual list
+    /// `list` belongs to ([`crate::element::List::item_type`]): `0` when
+    /// untyped, out of range, or past [`MAX_TYPE_TABLE`]; `1..` for distinct
+    /// hashed kinds.
+    pub(super) fn virtual_list_item_type(&mut self, list: NodeId, index: u32) -> u32 {
+        let Some(f) = self.virtual_lists.get(&list).and_then(|state| {
+            ((index as usize) < state.count as usize)
+                .then(|| state.item_type.clone())
+                .flatten()
+        }) else {
+            return 0;
+        };
+        // The window is picked outside of any component's run, and the
+        // callback reads the app's signals.
+        let _entered = self.runtime.enter();
+        let hash = crate::element::untracked(|| f(index as usize));
+        let Some(state) = self.virtual_lists.get_mut(&list) else {
+            return 0;
+        };
+        if let Some(&id) = state.type_table.get(&hash) {
+            return id;
+        }
+        if state.type_table.len() >= MAX_TYPE_TABLE {
+            return 0;
+        }
+        let id = state.type_table.len() as u32 + 1;
+        state.type_table.insert(hash, id);
+        id
     }
 
     /// Whether components have lists of their own at all.
@@ -5284,6 +5358,9 @@ impl<M: TextEngine> Core<M> {
             let _ = self.apply_op(Op::SetProp { id, prop });
         }
         self.components.props = props;
+        if self.components.in_item == InItem::New {
+            self.take_initial_text(id, new, old);
+        }
         let animated_changed = has_rare && new.animated() != old.animated();
         if new.inline != old.inline || animated_changed {
             let _ = self.apply_op(inline_style(id, new.inline.as_deref(), new.animated(), app));
@@ -5333,6 +5410,30 @@ impl<M: TextEngine> Core<M> {
                     }
                 }
             }
+        }
+    }
+
+    /// Input `id`, unedited, is another item's now: it starts from that
+    /// one's text (a `defaultValue` is only read by a new input).
+    fn take_initial_text(&mut self, id: NodeId, new: &Attrs, old: &Attrs) {
+        let value = |attrs: &Attrs| attrs.props.iter().any(|p| matches!(p, Prop::Value(_)));
+        let initial = |attrs: &Attrs| {
+            attrs.props.iter().find_map(|p| match p {
+                Prop::DefaultValue(text) => Some(text.clone()),
+                _ => None,
+            })
+        };
+        let text = initial(new);
+        if value(new) || text.is_none() && !value(old) && initial(old).is_none() {
+            return;
+        }
+        let text = text.unwrap_or_default();
+        let shown = (self.key(id).ok())
+            .and_then(|key| self.nodes[key as usize].input.as_ref())
+            .is_some_and(|input| input.value == text);
+        if !shown {
+            let prop = Prop::Value(text);
+            let _ = self.apply_op(Op::SetProp { id, prop });
         }
     }
 
@@ -5542,6 +5643,25 @@ impl<M: TextEngine> Core<M> {
         for (kind, handler) in &el.handlers {
             mask.set(*kind, true);
             inst.handlers.push(id, *kind, handler.clone());
+        }
+        if self.components.in_item != InItem::No {
+            if crate::input::has_tap(mask) {
+                mask.set(EventKind::PressDown, true);
+                mask.set(EventKind::PressUp, true);
+            } else if mask.contains(EventKind::LongPress) {
+                // (`onPressDown` would make it take the taps meant for what
+                // is around it.)
+                if let Ok(key) = self.key(id) {
+                    self.nodes[key as usize].prop_bits |= super::prop_bit::TRACKS_PRESS;
+                    self.update_tracking(key);
+                }
+            }
+            for (start, end) in super::touch::GESTURES {
+                if mask.contains(start) || mask.contains(end) {
+                    mask.set(start, true);
+                    mask.set(end, true);
+                }
+            }
         }
         // The responder hears the touches the platform reports.
         if let Some(responder) = &el.responder {
@@ -7741,6 +7861,8 @@ impl<M: TextEngine> Core<M> {
                 count: 0,
                 keys: None,
                 key_at: None,
+                item_type: None,
+                type_table: FxHashMap::default(),
                 separator: None,
                 cells: Vec::new(),
                 rows: CellRows::default(),
@@ -7911,14 +8033,35 @@ impl<M: TextEngine> Core<M> {
         {
             let _ = self.apply_op(Op::Command { id, command });
         }
+        let is_typed = list.item_type.is_some();
         let state = self.components.virtual_lists.get_mut(&id).expect("list");
+        let was_typed = state.item_type.is_some();
         state.row = list.row;
         state.count = count;
         state.keys = keys;
         state.key_at = key_at_state;
+        state.item_type = list.item_type;
+        if !is_typed || before.is_some() {
+            state.type_table.clear();
+        }
         state.moves = moves;
         state.separator = list.separator;
         state.min_view = list.min_view_time;
+        if is_typed != was_typed {
+            let _ = self.apply_op(Op::SetProp {
+                id,
+                prop: Prop::ListTyped(is_typed),
+            });
+        }
+        // The new callback may name the kinds otherwise, and its ids start
+        // over: the cells there are take theirs from it.
+        if is_typed && before.is_some() {
+            let key = self.key(id).expect("virtual list node");
+            let components = &mut self.components;
+            if let Some(list_state) = self.nodes[key as usize].list.as_mut() {
+                list_state.retype(|index| components.virtual_list_item_type(id, index));
+            }
+        }
         self.sync_virtual_cells(id, true);
     }
 
@@ -8909,6 +9052,7 @@ impl<M: TextEngine> Core<M> {
         // Before a cancelled press's release is dropped: it still ends the
         // span's press.
         self.span_state(id, kind);
+        self.note_gesture(id, kind);
         // A cancelled press's release reaches no one, JS included.
         if self.drop_cancelled_press(id, kind, payload) {
             return true;
@@ -11058,7 +11202,13 @@ impl<M: TextEngine> Core<M> {
                         {
                             self.components.runtime.main_close_pressed(*reason);
                         }
-                        crate::desktop::WindowEvent::QuitRequest if id == crate::ROOT_ID => {
+                        // The core's listeners hear it; without them (an
+                        // app whose runtime listens itself, nshs's) it
+                        // goes on to the app.
+                        crate::desktop::WindowEvent::QuitRequest
+                            if id == crate::ROOT_ID
+                                && !self.components.executor.quit_requests.borrow().is_empty() =>
+                        {
                             self.quit_requested();
                             return true;
                         }
@@ -11195,8 +11345,8 @@ impl<M: TextEngine> Core<M> {
             }
             EventKind::BackPress => {
                 // The top overlay listening to it in the root view that
-                // heard it takes it first: the surface's, or a dialog's,
-                // which listens for its overlays alone.
+                // heard it takes it first: the surface's, another window's
+                // or a dialog's, which listen for their overlays alone.
                 if self.overlay_cancel(id, true) {
                     return true;
                 }
@@ -11213,10 +11363,13 @@ impl<M: TextEngine> Core<M> {
                         return false;
                     }
                 }
-                let _ = self.apply_op(Op::Command {
-                    id: crate::ROOT_ID,
-                    command: Command::Back,
-                });
+                // In the window it was pressed in, unless that has closed.
+                if let Ok(key) = self.key(id) {
+                    let _ = self.apply_op(Op::Command {
+                        id: self.key_window(key),
+                        command: Command::Back,
+                    });
+                }
                 true
             }
             EventKind::BackProgress if id == crate::ROOT_ID => {

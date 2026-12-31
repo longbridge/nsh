@@ -24,7 +24,7 @@ use crate::ChannelSink;
 
 fn counter(build_number: u64, bytecode_version: &str) -> Contents {
     let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/counter/App.tsx");
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundle = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: true,
         split: false,
@@ -281,7 +281,7 @@ fn a_verified_package_reports_its_headers_app_info() {
     built.name = Some("Built".into());
     built.version = Some("1.0.0".into());
     built.build = Some(1);
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundle = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry: dir.join("App.tsx"),
         minify: true,
         split: false,
@@ -293,7 +293,7 @@ fn a_verified_package_reports_its_headers_app_info() {
     let bytecode = nsh_js::compile_bytecode(&bundle.code, true).unwrap();
 
     // The bundle alone (a plain bundle, the dev server's) reports the build's.
-    let plain = nsh_engine::Bundle::source(bundle.code.clone());
+    let plain = crate::vm::source(bundle.code.clone());
     assert!(
         first_texts(plain).contains(&"com.example.built|Built|1.0.0|1|false".to_owned()),
         "a plain bundle reports the app info it was built with"
@@ -334,6 +334,60 @@ fn a_verified_package_reports_its_headers_app_info() {
         assert!(
             texts.contains(&"com.example.signed|Signed|2.0.0|7|false".to_owned()),
             "{bytecode_version}: {texts:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An update over the air of an app on nshs (`nsh publish --nshs`): it
+/// runs as compiled, and from its sources where its nshs is not the
+/// runtime's.
+#[cfg(feature = "nshs")]
+#[test]
+fn a_nshs_package_runs_on_another_version() {
+    let _ = env_logger::builder().try_init();
+    let dir = std::env::temp_dir().join(format!("nsh-package-nshs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("app")).unwrap();
+    let entry = dir.join("app/App.tsx");
+    let source = "import { appInfo, mount, Text } from \"nsh\";\n\
+                  import { word } from \"./word\";\n\
+                  mount(() => <Text>{`${word} ${appInfo().id} ${appInfo().build}`}</Text>);\n";
+    std::fs::write(&entry, source).unwrap();
+    std::fs::write(
+        dir.join("app/word.ts"),
+        "export const word: string = \"here\";\n",
+    )
+    .unwrap();
+    let sets = [nsh_base::registry()];
+    let (package, sources) =
+        nsh_nshs::App::publish(&entry.to_string_lossy(), source, &sets, None).unwrap();
+    // (Nothing of it is read any more.)
+    std::fs::remove_dir_all(dir.join("app")).unwrap();
+    let root = SecretKey::generate().unwrap();
+    let release = SecretKey::generate().unwrap();
+    let cert = certify(&root, &release.public(), &["*".into()], 0, u64::MAX);
+    let mut trust = TrustStore::open(dir.join("trust")).unwrap();
+    trust.add_root(root.public());
+    for version in [nsh_engine::BYTECODE_VERSION, "nshs-of-next-year"] {
+        let app = App {
+            id: "com.example.signed".into(),
+            name: "Signed".into(),
+            version: "2.0.0".into(),
+            build: 7,
+        };
+        let contents = Contents::new(app, sources.clone()).bytecode(package.to_bytes(), version);
+        let bytes = build(&contents, &release, &cert).unwrap();
+        let loaded =
+            nsh_engine::verify_package(&trust, &bytes, &dir.join("packages"), &host()).unwrap();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let config = config(loaded.bundle, vec![nsh_base::registry()]);
+        let _engine = Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap();
+        let first = rx.recv_timeout(Duration::from_secs(60)).unwrap();
+        let shown = format!("{:?}", first.items);
+        assert!(
+            shown.contains("here com.example.signed 7"),
+            "{version}: {shown}"
         );
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -590,7 +644,7 @@ impl MountSink for HungMainThread {
 /// Starts an app on `trial`, on a manual clock, its batches and main-thread
 /// functions going to `sink`.
 fn start_on_trial(trial: &Arc<Decided>, sink: impl MountSink) -> Engine {
-    let mut bundle = nsh_engine::Bundle::source("globalThis.started = true;".into());
+    let mut bundle = crate::vm::source("console.log(\"started\");".into());
     bundle.trial = Some(trial.clone());
     let mut config = config(bundle, Vec::new());
     config.clock = nsh_engine::Clock::manual(std::time::SystemTime::now());
@@ -629,7 +683,7 @@ fn a_trial_is_healthy_once_its_period_passes_and_the_host_runs_main_thread_tasks
 #[test]
 fn an_idle_app_on_trial_wakes_at_the_end_of_its_period() {
     let trial = Arc::new(Decided::default());
-    let mut bundle = nsh_engine::Bundle::source("globalThis.started = true;".into());
+    let mut bundle = crate::vm::source("console.log(\"started\");".into());
     bundle.trial = Some(trial.clone());
     let (tx, _batches) = crossbeam_channel::unbounded();
     let started = std::time::Instant::now();
@@ -703,7 +757,7 @@ fn an_unregistered_import_fails_to_load_naming_it() {
     let mut trust = TrustStore::new();
     trust.add_root(root.public());
     let dir = std::env::temp_dir().join(format!("nsh-package-import-{}", std::process::id()));
-    let source = "import { Gauge } from \"acme-ui/gauge\";\nglobalThis.gauge = Gauge;\n";
+    let source = "import { Gauge } from \"acme-ui/gauge\";\nconsole.log(typeof Gauge);\n";
     for declared in [true, false] {
         let app = App {
             id: "com.example.counter".into(),
