@@ -16488,34 +16488,26 @@ test("reduced transparency promotes >=40% solid backdrop fills on style updates 
   }
 });
 
-test("a drawing's setTransform is relative to the view and keeps the canvas's pixel ratio", (t) => {
+test("a drawing's setTransform keeps the view scale and replaces its own transform", (t) => {
   const { player } = fakePlayer();
   const saved = globalThis.devicePixelRatio;
   t.after(() => {
     globalThis.devicePixelRatio = saved;
   });
   globalThis.devicePixelRatio = 2;
-  const calls = [];
   let m = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
   const cx = {
     save() {},
     restore() {},
     clearRect() {},
-    getTransform: () => ({ ...m }),
     setTransform(a, b, c, d, e, f) {
       m = { a, b, c, d, e, f };
-      calls.push(["setTransform", a, b, c, d, e, f]);
     },
-    transform(a, b, c, d, e, f) {
-      calls.push(["transform", a, b, c, d, e, f]);
-      m = {
-        a: m.a * a + m.c * b,
-        b: m.b * a + m.d * b,
-        c: m.a * c + m.c * d,
-        d: m.b * c + m.d * d,
-        e: m.a * e + m.c * f + m.e,
-        f: m.b * e + m.d * f + m.f,
-      };
+    translate(x, y) {
+      m = { a: m.a, b: m.b, c: m.c, d: m.d, e: m.a * x + m.c * y + m.e, f: m.b * x + m.d * y + m.f };
+    },
+    scale(x, y) {
+      m = { a: m.a * x, b: m.b * x, c: m.c * y, d: m.d * y, e: m.e, f: m.f };
     },
   };
   const icon = {
@@ -16527,21 +16519,17 @@ test("a drawing's setTransform is relative to the view and keeps the canvas's pi
   player.draw(icon);
   // The view draws at 2 pixels per point; the drawing's own 2x transform is
   // 4 pixels per point on the canvas, not 2.
-  assert.deepEqual(calls, [
-    ["setTransform", 2, 0, 0, 2, 0, 0],
-    ["setTransform", 2, 0, 0, 2, 0, 0],
-    ["transform", 2, 0, 0, 2, 0, 0],
-  ]);
   assert.deepEqual(m, { a: 4, b: 0, c: 0, d: 4, e: 0, f: 0 });
-  // A context that cannot tell its transform keeps the plain call.
-  delete cx.getTransform;
-  calls.length = 0;
-  m = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
+
+  // A transform placed before setTransform is replaced by it, so a UI scale or
+  // an earlier move does not leak into the drawing's transform.
+  icon._ops = [["translate", 20, 20], ["setTransform", 1, 0, 0, 1, 0, 0], ["fillRect", 0, 0, 10, 10]];
   player.draw(icon);
-  assert.deepEqual(calls, [
-    ["setTransform", 2, 0, 0, 2, 0, 0],
-    ["setTransform", 2, 0, 0, 2, 0, 0],
-  ]);
+  assert.deepEqual(m, { a: 2, b: 0, c: 0, d: 2, e: 0, f: 0 });
+
+  icon._ops = [["scale", 2, 2], ["setTransform", 1, 0, 0, 1, 0, 0], ["fillRect", 0, 0, 10, 10]];
+  player.draw(icon);
+  assert.deepEqual(m, { a: 2, b: 0, c: 0, d: 2, e: 0, f: 0 });
 });
 
 test("read-only inputs do not fire onSubmitEditing, blur on Enter, or dispatch onPaste", async () => {
