@@ -1,8 +1,8 @@
-import { batch, cleanup, createAnimatedValue, createMotion, Easing, effect, keyboardFrame, List, type ListRef, platform, type Point, reduceMotion, safeAreaInsets, signal, Text, untracked, View, type ViewRef, type ViewStyle, windowSize } from "nsh";
+import { batch, cleanup, computed, createAnimatedValue, createMotion, Easing, effect, keyboardFrame, linkedSignal, List, type ListRef, platform, type Point, reduceMotion, safeAreaInsets, signal, Text, untracked, View, type ViewRef, type ViewStyle, windowSize } from "nsh";
 import { Sheet } from "nsh/base";
 import { alpha, backdrop, Button, colors, finish, focusRing, follow, motion, paneWidth, RoundButton, sheetGrabber, sheetPanel, terminal, TERMINAL_COLUMN, TERMINAL_ROW } from "../ui";
 import { ArtifactBody } from "./chat/artifact";
-import { Composer } from "./chat/composer";
+import { Composer, createCommands } from "./chat/composer";
 import { give, slide, Suggestion, Swap } from "./chat/controls";
 import { Mascot, MASCOT, type MascotRef } from "./chat/mark";
 import { MARK, MessageRow } from "./chat/rows";
@@ -42,12 +42,12 @@ export function Chat(props: { /** Runs a local CLI (default: the real one). */ a
   const beside = () => !terminal && paneWidth() >= WITH_PANEL;
   const artifact = () => current().artifact();
   const panel = () => beside() && !!artifact()?.open();
-  const sidebar = () => paneWidth() >= WITH_SIDEBAR && !(panel() && paneWidth() < WITH_BOTH);
+  const sidebar = computed(() => paneWidth() >= WITH_SIDEBAR && !(panel() && paneWidth() < WITH_BOTH));
   const panelWidth = () => Math.round(Math.min(480, Math.max(360, (paneWidth() - (sidebar() ? SIDEBAR : 0)) * 0.45)));
-  const drawer = signal(false);
   // It gives way to the sidebar, and does not come back by itself when that goes.
-  effect(() => {
-    if (sidebar()) drawer.set(false);
+  const drawer = linkedSignal<boolean>(() => {
+    sidebar();
+    return false;
   });
   /** The app over the conversation, where there is no room beside it. */
   const sheet = signal(false);
@@ -64,10 +64,10 @@ export function Chat(props: { /** Runs a local CLI (default: the real one). */ a
     if (now) leaving = artifact();
     if (now === open) return;
     open = now;
-    if (now) panelMounted.set(true);
+    if (now) untracked(() => panelMounted.set(true));
     if (reduceMotion()) {
       away.set(now ? 0 : 1);
-      if (!now) panelMounted.set(false);
+      if (!now) untracked(() => panelMounted.set(false));
       return;
     }
     void away.timing(now ? 0 : 1, { duration: now ? 340 : 220, easing: Easing.bezier(0.22, 1, 0.36, 1) }).then(() => panelMounted.set(untracked(panel)));
@@ -85,8 +85,9 @@ export function Chat(props: { /** Runs a local CLI (default: the real one). */ a
   const pane = signal({ width: 0, height: 0 });
   const composer = signal(terminal ? 4 * TERMINAL_ROW : 92);
   const lead = signal(0);
+  const commands = createCommands(store);
   /** The command list is open: it covers the suggestions, so they step aside. */
-  const choosing = signal(false);
+  const choosing = commands.listing;
   const ideas = signal(0);
   /** Room for the composer in the middle, with its suggestions under it. */
   const roomy = () => !terminal && pane().width >= 560 && pane().height >= 460;
@@ -157,11 +158,14 @@ export function Chat(props: { /** Runs a local CLI (default: the real one). */ a
     const now = empty();
     if (now === wasEmpty) return;
     wasEmpty = now;
-    if (now) greeting.set(true);
-    untracked(() => (now ? meet() : part()));
+    untracked(() => {
+      if (now) greeting.set(true);
+      if (now) meet();
+      else part();
+    });
     if (reduceMotion()) {
       words.set(now ? 1 : 0);
-      greeting.set(now);
+      untracked(() => greeting.set(now));
       return;
     }
     if (!terminal) place?.animateLayout(slide(420));
@@ -337,7 +341,7 @@ export function Chat(props: { /** Runs a local CLI (default: the real one). */ a
           style={{ position: "absolute", left: 0, right: 0, bottom: raised(), paddingHorizontal: gutter(), paddingBottom: bottom(), opacity: pane().height > 0 ? 1 : 0, pointerEvents: "box-none" }}
         >
           <View style={{ width: "100%", maxWidth: COLUMN, alignSelf: "center" }}>
-            <Composer store={store} slim={slim()} below={empty() && roomy()} room={empty() && roomy() ? raised() : pane().height - composer() - (sidebar() ? 0 : BAR)} onList={(open) => choosing.set(open)} onCaret={(at) => empty() && mascot?.caret(at)} />
+            <Composer store={store} commands={commands} slim={slim()} below={empty() && roomy()} room={empty() && roomy() ? raised() : pane().height - composer() - (sidebar() ? 0 : BAR)} onCaret={(at) => empty() && mascot?.caret(at)} />
           </View>
         </View>
         <If when={!sidebar()}>{bar}</If>

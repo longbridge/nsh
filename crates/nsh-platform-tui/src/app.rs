@@ -1334,7 +1334,7 @@ impl AppView {
             return None;
         }
         let id = key_event::target(&self.tree, self.keyboard.focused)?;
-        if !key_event::listens(&self.tree, id) {
+        if crate::keyboard::focus_disabled(&self.tree, id) || !key_event::listens(&self.tree, id) {
             return None;
         }
         Some((id, key_event::captures(&self.tree, id, stroke)))
@@ -1447,7 +1447,7 @@ impl AppView {
         }
         let id = self.keyboard.focused?;
         let view = self.tree.get(id)?;
-        view.takes_field_input().then_some(id)
+        (view.takes_field_input() && !crate::keyboard::focus_disabled(&self.tree, id)).then_some(id)
     }
 
     /// The focused field whose text can be edited.
@@ -1684,9 +1684,9 @@ impl AppView {
             hit.area.contains(position) && crate::keyboard::contains(&self.tree, scope, hit.node)
         });
         let id = hit.map(|hit| hit.node).filter(|&id| {
-            self.tree
-                .get(id)
-                .is_some_and(crate::view::NshView::takes_field_input)
+            self.tree.get(id).is_some_and(|view| {
+                view.takes_field_input() && !crate::keyboard::disabled_in_tree(&self.tree, id)
+            })
         });
         self.press_focus = None;
         if let Some(id) = id {

@@ -14,8 +14,8 @@ use std::{
 use crossbeam_channel::Receiver;
 use nsh_core::{ApproxTextEngine, MountBatch, Size, platform::Os};
 use nsh_engine::{
-    Bundle, Engine, EngineConfig, Environment, FetchEvent, FetchEvents, FetchTask, HttpBody,
-    HttpHead, HttpRequest, Network,
+    Engine, EngineConfig, Environment, FetchEvent, FetchEvents, FetchTask, HttpBody, HttpHead,
+    HttpRequest, Network,
 };
 
 use crate::{ChannelSink, rust_classes::shown};
@@ -78,14 +78,14 @@ impl App {
             format!(
                 r#"import {{ mount, signal, Text }} from "nsh";
 const shown = signal("waiting");
-const report = (value) => shown.set(`done ${{JSON.stringify(value)}}`);
+const report = (value: unknown) => shown.set(`done ${{JSON.stringify(value)}}`);
 {body}
 mount(() => <Text>{{shown()}}</Text>);
 "#
             ),
         )
         .unwrap();
-        let bundled = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+        let bundled = crate::vm::bundle(&nsh_bundler::BundleOptions {
             entry,
             minify: false,
             split: false,
@@ -97,7 +97,7 @@ mount(() => <Text>{{shown()}}</Text>);
         if located {
             paths.plugin_dir = Some(root.canonicalize().unwrap());
         }
-        let bundle = Bundle::source(bundled.code)
+        let bundle = crate::vm::source(bundled.code)
             .with_app_id(Some(APP_ID))
             .with_system_paths(paths)
             .with_capabilities_json(Some(&capabilities.to_string()))
@@ -170,16 +170,16 @@ fn file_calls_of_the_bench_apps() {
     let app = App::start(
         r##"
 import * as fs from "fs/promises";
-const reason = (error) => (error instanceof Error ? error.message : String(error));
+const reason = (error: unknown) => (error instanceof Error ? error.message : String(error));
 // skills-manager's and finder's test for a missing entry.
-const missing = (error) => error?.code === "ENOENT" || /no such file|not found/i.test(reason(error));
-const exists = async (path, follow = true) => {
+const missing = (error: any) => error?.code === "ENOENT" || /no such file|not found/i.test(reason(error));
+const exists = async (path: string, follow = true) => {
   try { await (follow ? fs.stat(path) : fs.lstat(path)); return true; }
   catch (error) { if (missing(error)) return false; throw error; }
 };
-const kindOf = (stat) => stat.isSymbolicLink() ? "link" : stat.isDirectory() ? "dir" : stat.isFile() ? "file" : "other";
+const kindOf = (stat: Awaited<ReturnType<typeof fs.stat>>) => stat.isSymbolicLink() ? "link" : stat.isDirectory() ? "dir" : stat.isFile() ? "file" : "other";
 (async () => {
-  const out = {};
+  const out: Record<string, any> = {};
   // ocean-view: reports
   await fs.mkdir("reports", { recursive: true });
   await fs.mkdir("reports", { recursive: true });
@@ -213,7 +213,7 @@ const kindOf = (stat) => stat.isSymbolicLink() ? "link" : stat.isDirectory() ? "
   await fs.rename("reports/day.md", "store/skills/day.md");
   out.moved = [await exists("reports/day.md"), await exists("store/skills/day.md")];
   // removeTree
-  const removeTree = async (path) => {
+  const removeTree = async (path: string): Promise<void> => {
     const s = await fs.lstat(path);
     if (s.isDirectory() && !s.isSymbolicLink()) {
       for (const name of await fs.readdir(path)) await removeTree(`${path}/${name}`);
@@ -227,7 +227,7 @@ const kindOf = (stat) => stat.isSymbolicLink() ? "link" : stat.isDirectory() ? "
   await fs.writeFile("trash/1/entry.json", JSON.stringify({ path: "/x", at: 1 }));
   out.record = JSON.parse(await fs.readFile("trash/1/entry.json", "utf8"));
   // Errors the apps tell apart by message or code.
-  const failure = async (p) => { try { await p; return null; } catch (e) { return { code: e.code ?? null, missing: missing(e), message: e.message }; } };
+  const failure = async (p: Promise<unknown>) => { try { await p; return null; } catch (e: any) { return { code: e.code ?? null, missing: missing(e), message: e.message }; } };
   out.errors = {
     stat: await failure(fs.stat("nowhere")),
     readdir: await failure(fs.readdir("nowhere")),
@@ -353,20 +353,20 @@ fn process_calls_of_the_bench_apps() {
         r##"
 import process from "process";
 (async () => {
-  const out = {};
+  const out: Record<string, any> = {};
   const ran = await process.run("/bin/sh", ["-c", "echo out; echo err >&2; exit 3"]);
   out.run = { code: ran.code, signal: ran.signal, stdout: ran.stdout, stderr: ran.stderr, keys: Object.keys(ran).sort() };
   const ok = await process.run("/bin/sh", ["-c", "pwd"], { cwd: process.dataDir });
   out.cwd = ok.stdout.trim() === process.dataDir && ok.code === 0;
   // chat: a one-shot provider, read line by line.
-  out.lines = await new Promise((resolve) => {
-    const lines = [], errs = [];
+  out.lines = await new Promise<unknown>((resolve) => {
+    const lines: string[] = [], errs: string[] = [];
     const child = process.spawn("/bin/sh", ["-c", "printf 'a\\nb\\r\\nc'; echo e >&2"], { lines: true, stdin: "null", cwd: process.dataDir });
     child.on("stdout", (line) => lines.push(line)).on("stderr", (line) => errs.push(line)).on("exit", (exit) => resolve({ lines, errs, exit }));
   });
   // chat: the codex app server, JSON lines over stdin.
-  out.server = await new Promise((resolve) => {
-    const replies = [];
+  out.server = await new Promise<unknown>((resolve) => {
+    const replies: string[] = [];
     const child = process.spawn("/bin/sh", ["-c", "while read line; do echo \"got $line\"; done"], { lines: true, stdin: "pipe" });
     child.on("stdout", (line) => {
       replies.push(line);
@@ -377,9 +377,9 @@ import process from "process";
   });
   // A launch failure: chat's `catch (error)` around spawn, its `run` path.
   try { await process.run("/nonexistent/bin", []); out.missing = "ran"; }
-  catch (e) { out.missing = { name: e.constructor.name, code: e.code ?? null, syscall: e.syscall, path: e.path }; }
+  catch (e: any) { out.missing = { name: e.constructor.name, code: e.code ?? null, syscall: e.syscall, path: e.path }; }
   try { process.spawn("/nonexistent/bin", [], { lines: true }); out.spawnMissing = "spawned"; }
-  catch (e) { out.spawnMissing = { name: e.constructor.name, code: e.code ?? null }; }
+  catch (e: any) { out.spawnMissing = { name: e.constructor.name, code: e.code ?? null }; }
   report(out);
 })().catch((e) => report({ failed: String(e) }));
 "##,
@@ -435,8 +435,8 @@ fn crypto_buffer_and_encoding() {
         r##"
 import { randomUUID, createHash, randomBytes } from "crypto";
 import { Buffer } from "buffer";
-const base64url = (bytes) => Buffer.from(bytes).toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-const out = {};
+const base64url = (bytes: Uint8Array) => Buffer.from(bytes).toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+const out: Record<string, any> = {};
 const id = randomUUID();
 out.uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id) && id !== randomUUID();
 const verifier = base64url(randomBytes(32));
@@ -452,7 +452,7 @@ out.instance = Buffer.from("x") instanceof Uint8Array;
 out.encoded = [...new TextEncoder().encode("é/")];
 out.decoded = new TextDecoder().decode(new Uint8Array([0xc3, 0xa9]));
 try { new TextDecoder("utf-8", { fatal: true }).decode(new Uint8Array([0xff])); out.fatal = "decoded"; }
-catch (e) { out.fatal = e.constructor.name; }
+catch (e: any) { out.fatal = e.constructor.name; }
 out.lossy = new TextDecoder().decode(new Uint8Array([0xff]));
 report(out);
 "##,
@@ -546,7 +546,7 @@ fn fetch_and_url_shapes() {
     let app = App::start(
         r##"
 (async () => {
-  const out = {};
+  const out: Record<string, any> = {};
   const HEADERS = { "User-Agent": "gpui-shell-skills-manager" };
   const response = await fetch("https://api.github.com/repos/x/y", { headers: { ...HEADERS, Accept: "application/vnd.github+json" } });
   const data = await response.json();
@@ -560,7 +560,7 @@ fn fetch_and_url_shapes() {
   const url = new URL("http://127.0.0.1:9481/callback?code=abc&state=xyz");
   out.url = { origin: url.origin, code: url.searchParams.get("code"), path: url.pathname };
   out.result = `${new URL("http://127.0.0.1:9481/callback").origin}/result`;
-  try { new URL("not a url"); out.invalid = "parsed"; } catch (e) { out.invalid = e.constructor.name; }
+  try { new URL("not a url"); out.invalid = "parsed"; } catch (e: any) { out.invalid = e.constructor.name; }
   report(out);
 })().catch((e) => report({ failed: String(e) }));
 "##,
@@ -597,17 +597,17 @@ fn fetch_and_url_shapes() {
 #[test]
 fn import_meta_url() {
     const BODY: &str = r##"
-import { helperUrl } from "./lib/helper.js";
-let url = null, root = null;
+import { helperUrl } from "./lib/helper";
+let url: string | null = null, root: string | null = null;
 try { url = import.meta.url ?? null; root = decodeURIComponent(new URL(".", import.meta.url).pathname).replace(/\/$/, ""); }
-catch (e) { root = e.constructor.name; }
+catch (e: any) { root = e.constructor.name; }
 report({ url, root, helperUrl, image: new URL("./logo.png", import.meta.url).href });
 "##;
     let helper = |data: &std::path::Path| {
         let root = data.ancestors().nth(2).unwrap();
         std::fs::create_dir_all(root.join("lib")).unwrap();
         std::fs::write(
-            root.join("lib/helper.js"),
+            root.join("lib/helper.ts"),
             "export const helperUrl = import.meta.url;\n",
         )
         .unwrap();
@@ -620,7 +620,7 @@ report({ url, root, helperUrl, image: new URL("./logo.png", import.meta.url).hre
         serde_json::json!({
             "url": format!("file://{}/App.tsx", dir.display()),
             "root": dir.to_str().unwrap(),
-            "helperUrl": format!("file://{}/lib/helper.js", dir.display()),
+            "helperUrl": format!("file://{}/lib/helper.ts", dir.display()),
             "image": format!("file://{}/logo.png", dir.display()),
         })
     );
@@ -631,7 +631,7 @@ report({ url, root, helperUrl, image: new URL("./logo.png", import.meta.url).hre
         serde_json::json!({
             "url": "asset:/App.tsx",
             "root": "",
-            "helperUrl": "asset:/lib/helper.js",
+            "helperUrl": "asset:/lib/helper.ts",
             "image": "asset:/logo.png",
         })
     );

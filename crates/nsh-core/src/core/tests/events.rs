@@ -1157,6 +1157,97 @@ fn presses_passed_on_reach_the_innermost_pressable_view() {
     ));
 }
 
+/// A component passes the pointer on into cell 6. Its button 8 starts
+/// at (40, 20) in the scroll content, before the zoom and scroll offset.
+fn zoomed_cell(zoom: f32) -> Core<FakeEngine> {
+    let mut c = scroll_around_view(0.0, 60.0);
+    views(
+        &mut c,
+        &[(8, 6, "ml-[20px] w-[20px] h-[20px] active:opacity-50")],
+    );
+    for event in [
+        EventKind::Press,
+        EventKind::MouseEnter,
+        EventKind::MouseMove,
+        EventKind::MouseLeave,
+    ] {
+        c.apply(Op::Listen {
+            id: 8,
+            event,
+            enabled: true,
+        })
+        .unwrap();
+    }
+    c.commit();
+    c.set_zoom(2, zoom);
+    c.set_scroll_offset(2, point(px(0.0), px(4.0)), u32::MAX);
+    c
+}
+
+#[test]
+fn presses_passed_on_into_a_zoomed_cell_reach_its_button() {
+    for zoom in [0.5, 1.0, 2.0] {
+        let c = zoomed_cell(zoom);
+        let at = point(px(45.0 * zoom), px(25.0 * zoom - 4.0));
+        let button = Some(PressTarget::Press(8, point(px(5.0), px(5.0))));
+        // The same press entering above or below the zoom crosses it once.
+        assert_eq!(c.press_target(2, at), button);
+        assert_eq!(c.press_target(6, at), button);
+        assert_eq!(c.press_target(6, point(px(65.0 * zoom), at.y)), None);
+    }
+}
+
+#[test]
+fn a_pointer_down_passed_on_into_a_zoomed_cell_tracks_its_button() {
+    let mut c = zoomed_cell(2.0);
+    for (x, opacity) in [(90.0, 0.5), (130.0, 1.0)] {
+        c.components
+            .presses_down
+            .push((6, Some(point(px(x), px(46.0)))));
+        let style = c.commit().and_then(|batch| view_style_of(&batch, 8));
+        assert_eq!(style.map(|s| s.opacity), Some(opacity));
+    }
+}
+
+#[test]
+fn hovers_passed_on_into_a_zoomed_cell_keep_page_and_local_points() {
+    let mut c = zoomed_cell(2.0);
+    let mut hover = |x| {
+        let page = point(px(x), px(46.0));
+        let mouse = crate::MouseEvent {
+            page_position: page,
+            ..Default::default()
+        };
+        c.components
+            .hovers
+            .push((6, Some(mouse), crate::element::Answer::new().1));
+        c.commit();
+        js_events(&mut c)
+            .into_iter()
+            .filter_map(|(id, kind, payload)| {
+                let EventPayload::Mouse(m) = payload else {
+                    return None;
+                };
+                assert_eq!(id, 8);
+                assert_eq!(m.page_position, page);
+                Some((kind, m.position))
+            })
+            .collect::<Vec<_>>()
+    };
+    let inside = point(px(5.0), px(5.0));
+    assert_eq!(
+        hover(90.0),
+        [
+            (EventKind::MouseEnter, inside),
+            (EventKind::MouseMove, inside)
+        ]
+    );
+    assert_eq!(
+        hover(130.0),
+        [(EventKind::MouseLeave, point(px(25.0), px(5.0)))]
+    );
+}
+
 /// A press passed on onto an input (a table cell's editor, #6965) gives
 /// it the focus and the caret at the press, as a pointer's press on it
 /// would, rather than `onPress` to a pressable view around it.

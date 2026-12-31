@@ -2,13 +2,14 @@
 // `nsh/base`, run as on Windows (`platform windows`), where it draws the
 // application menu the app set as a bar of menus, each part in the app's
 // look: the menus' titles, their popups, the rows, a row's shortcut, a
-// checked row's check mark and the lines between groups. Its script
-// checks each.
+// checked row's check mark and the lines between groups. A row with a role
+// runs its handler too. Its script checks each.
 import { Menu } from "nsh/desktop";
-import { View } from "nsh";
+import { signal, Text, View } from "nsh";
 import { MenuBar } from "nsh/base";
 
 function App() {
+  const infos = signal(0);
   Menu.setApplicationMenu([
     {
       label: "Tools",
@@ -16,6 +17,7 @@ function App() {
         { label: "Run", shortcut: "mod+r", onSelect: () => {} },
         { type: "separator" },
         { label: "Watch", checked: true, onSelect: () => {} },
+        { role: "about", label: "Info", onSelect: () => infos.set(infos() + 1) },
       ],
     },
   ]);
@@ -29,6 +31,7 @@ function App() {
         checkClass="text-[#550000]"
         separatorClass="h-[3px] bg-[#660000]"
       />
+      <Text>Infos: {infos()}</Text>
     </View>
   );
 }

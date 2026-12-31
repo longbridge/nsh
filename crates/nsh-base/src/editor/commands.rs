@@ -1415,6 +1415,12 @@ impl Editing<'_> {
                 plan.follow(s);
                 continue;
             };
+            // Carets are in text order. Two swaps sharing a grapheme
+            // would both write it when the plan joins their replacements.
+            if plan.edits.last().is_some_and(|(range, _)| a < range.end) {
+                plan.follow(s);
+                continue;
+            }
             let swapped = self.buffer.slice(b..c) + &self.buffer.slice(a..b);
             let len = swapped.len();
             let i = plan.edit(a..c, swapped);
@@ -1945,6 +1951,25 @@ mod tests {
         let mut t = Test::plain("x\n日本ˇ");
         t.run(Command::TransposeChars);
         t.assert("x\n本日ˇ");
+    }
+
+    #[test]
+    fn transposing_at_adjacent_carets_uses_each_grapheme_once() {
+        let mut t = Test::plain("aˇbˇc");
+        t.run(Command::TransposeChars);
+        t.assert("baˇc");
+        t.run(Command::Undo);
+        t.assert("aˇbˇc");
+
+        // The third pair touches the first but shares no grapheme with it.
+        let mut t = Test::plain("aˇ界ˇcˇd");
+        t.run(Command::TransposeChars);
+        t.assert("界aˇdcˇ");
+
+        // Both carets ask to swap the same pair at the end of the line.
+        let mut t = Test::plain("aˇbˇ");
+        t.run(Command::TransposeChars);
+        t.assert("baˇ");
     }
 
     #[test]

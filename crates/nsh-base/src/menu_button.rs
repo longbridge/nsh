@@ -57,7 +57,8 @@ pub struct MenuButtonItem {
     /// app owns the value and changes it from `onSelect`.
     #[prop(skip_none)]
     pub checked: Option<bool>,
-    /// It cannot be chosen (or opened): the system dims it.
+    /// It cannot be chosen (or opened): the system dims it. A disabled
+    /// section's items are disabled with it.
     #[prop(default)]
     pub disabled: bool,
     /// It destroys or removes something: iOS draws it in red, Android in
@@ -313,6 +314,12 @@ pub fn MenuButton(props: MenuButtonProps, cx: Scope<MenuButtonEvent>) -> impl In
 /// They report a choice as `select`, or as `selectOpen` when the menu stays
 /// open after it.
 pub(crate) fn menu_json(items: &[MenuButtonItem]) -> JsonValue {
+    json_level(items, false)
+}
+
+/// One level's entries for [`menu_json`]; `off` in a disabled section,
+/// which disables what it brings.
+fn json_level(items: &[MenuButtonItem], off: bool) -> JsonValue {
     items
         .iter()
         .map(|item| {
@@ -331,7 +338,8 @@ pub(crate) fn menu_json(items: &[MenuButtonItem]) -> JsonValue {
             if let Some(checked) = item.checked {
                 entry.insert("checked".into(), checked.into());
             }
-            if item.disabled {
+            let disabled = off || item.disabled;
+            if disabled {
                 entry.insert("disabled".into(), true.into());
             }
             if item.destructive {
@@ -341,7 +349,9 @@ pub(crate) fn menu_json(items: &[MenuButtonItem]) -> JsonValue {
                 entry.insert("closeOnSelect".into(), false.into());
             }
             if !item.items.is_empty() {
-                entry.insert("items".into(), menu_json(&item.items));
+                // A disabled submenu does not open: its items stay as they are.
+                let off = item.inline && disabled;
+                entry.insert("items".into(), json_level(&item.items, off));
                 if item.inline {
                     entry.insert("inline".into(), true.into());
                 }
@@ -357,7 +367,7 @@ pub(crate) fn menu_json(items: &[MenuButtonItem]) -> JsonValue {
 /// The items as the desktops' context menu: a section's items between
 /// separators (never two in a row, none at either end), each action
 /// reporting its id.
-fn desktop_items(
+pub(crate) fn desktop_items(
     items: &[MenuButtonItem],
     select: impl Fn(SharedString) + Clone + 'static,
 ) -> Vec<DesktopMenuItem> {
@@ -398,8 +408,18 @@ fn desktop_entries(
             }
             entries.push(Entry::Item(action));
         } else if item.inline {
+            let mut section = desktop_entries(&item.items, select.clone());
+            if item.disabled {
+                section = section
+                    .into_iter()
+                    .map(|entry| match entry {
+                        Entry::Item(item) => Entry::Item(item.disabled(true)),
+                        Entry::Separator => Entry::Separator,
+                    })
+                    .collect();
+            }
             entries.push(Entry::Separator);
-            entries.extend(desktop_entries(&item.items, select.clone()));
+            entries.append(&mut section);
             entries.push(Entry::Separator);
         } else {
             let submenu = desktop_items(&item.items, select.clone());
@@ -501,6 +521,36 @@ mod tests {
         let made = |item| format!("{:?}", desktop_items(&[item], |_| {}));
         assert!(made(MenuButtonItem::submenu("Model", one()).subtitle("Fast")).contains("Fast"));
         assert!(!made(MenuButtonItem::section("Model", one()).subtitle("Fast")).contains("Fast"));
+    }
+
+    /// A disabled section disables the items it brings, as iOS disables a
+    /// disabled section's children: the desktops and Android read the flag
+    /// from each item alone.
+    #[test]
+    fn a_disabled_section_disables_its_items() {
+        let items = [MenuButtonItem::section(
+            "Sync",
+            [
+                MenuButtonItem::new("now", "Sync now"),
+                MenuButtonItem::submenu("Every", [MenuButtonItem::new("hour", "Hour")]),
+                MenuButtonItem::section("", [MenuButtonItem::new("all", "Sync all")]),
+            ],
+        )
+        .disabled(true)];
+        assert_eq!(
+            menu_json(&items),
+            json!([
+                { "id": "", "label": "Sync", "disabled": true, "inline": true, "items": [
+                    { "id": "now", "label": "Sync now", "disabled": true },
+                    { "id": "", "label": "Every", "disabled": true, "items": [
+                        { "id": "hour", "label": "Hour" },
+                    ] },
+                    { "id": "", "label": "", "disabled": true, "inline": true, "items": [
+                        { "id": "all", "label": "Sync all", "disabled": true },
+                    ] },
+                ] },
+            ])
+        );
     }
 
     /// An action that keeps the menu open says so; one that closes it, and a

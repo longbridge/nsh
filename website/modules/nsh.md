@@ -414,6 +414,32 @@ const { version, build, development } = appInfo();
 export const About = () => <Text>{`${version} (${build})${development ? " · dev" : ""}`}</Text>;
 ```
 
+## runtimeInfo
+
+```ts
+function runtimeInfo(): RuntimeInfo;
+
+interface RuntimeInfo {
+  version: string;
+  engine: "quickjs" | "nshs" | "browser" | null;
+  engineVersion: string | null;
+}
+```
+
+The runtime that runs the app: `version` is NSH's, `engine` the JS engine that runs the app's code and `engineVersion`
+that engine's own version, `null` in browsers. It reports what runs the app now, whichever command built or started it,
+so it is worth a line in bug reports and logs. A later release may add engines: give a `switch` a `default`.
+`engine` is `"nshs"` for an app run with [`--nshs`](../docs/nshs.md). Rust: `runtime_info()`, whose `engine` is `None`
+in an app written in Rust only.
+
+```tsx
+import { runtimeInfo } from "nsh";
+
+const { version, engine, engineVersion } = runtimeInfo();
+
+console.log(`NSH ${version}, ${engine} ${engineVersion ?? ""}`);
+```
+
 ## View, Text, Scroll, Overlay
 
 ```ts
@@ -2344,6 +2370,25 @@ Rust code calls `request_notification_permission`, `show_notification`, `close_n
 shows while the app is in front as it does behind it. Showing another with the same `id` replaces it, and
 `Notifications.close(id)` removes it.
 
+`subtitle` is a line between the title and the text, such as a message's subject: the title says who, the subtitle what
+about, and the text how it begins.
+
+```tsx
+await Notifications.show({ id: "chat:42", title: "Ada", subtitle: "Dinner tonight", body: "Are you coming?" });
+```
+
+```rust
+show_notification(Notification::new("chat:42", "Ada", "Are you coming?").subtitle("Dinner tonight")).await;
+```
+
+| Platform | Where the subtitle shows |
+| --- | --- |
+| macOS, iOS | The system's own line for it, under the title |
+| Android | The first line of the text. In bold up to Android 14; later versions show the text in one style |
+| Windows | A line of its own, in the style of the text |
+| Linux | The first line of the text, in bold where the notification daemon reads markup (its `body-markup` capability) |
+| Web | The first line of the text |
+
 `silent: true` shows it without a sound or vibration, as the web's `Notification` does; by default it plays the
 system's sound. Apple platforms show it with no sound, Android in a group that does not alert (no sound, vibration or
 pop-up banner), Windows with a silent toast, Linux with the daemon's `suppress-sound` hint, and the web passes `silent`
@@ -3580,6 +3625,8 @@ Use `mod` for an app's own shortcuts: it is the key each platform's apps use for
 The key is a letter, digit or punctuation key, written as the character it types on a US keyboard without Shift (`k`, `1`, `,`, `/`, `[`; `"shift+/"` for `?`, `"shift+k"` for Shift+K), or a name: `plus` (the `=` / `+` key, also written `=`), `minus` (also `-`), `space`, `enter` (`return`), `escape` (`esc`), `tab`, `backspace`, `delete` (`del`), `insert`, the arrows `up`, `down`, `left`, `right` (`arrowup`, …), `home`, `end`, `pageup`, `pagedown`, `f1` to `f24`. Case does not matter: `"Mod+Shift+K"` is `"mod+shift+k"`, and a capital letter is the same key, not Shift (`"mod+K"` is `"mod+k"`). Lowercase is the recommended style, which these pages use. `"mod-k"` and `"mod++"` are errors whose messages give the right spelling. Menu shortcuts in `nsh/desktop` take the same keystrokes.
 
 Shortcuts work with any keyboard layout: on a Cyrillic or Greek layout, `mod+k` is the key that types K on a US layout, as menu shortcuts are.
+
+On iPhone and iPad, Command-period is Escape, for keyboards without that key. It fires the bindings on `escape`, and none on `mod+.`.
 
 `bind` throws a `TypeError` that says what is wrong with an invalid keystroke (`keymap.bind: invalid keystroke "cmd+kk": unknown key "kk"`), and refuses the keystrokes the system keeps for itself, so an app can never break them:
 

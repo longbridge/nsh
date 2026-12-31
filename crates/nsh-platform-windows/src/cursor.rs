@@ -1,10 +1,11 @@
 //! The cursors Windows has none of. For `vertical-text` the I-beam of the
 //! user's scheme is turned a quarter turn. Turning theirs, rather than
 //! shipping an image, keeps the color they chose. For `zoom-in` and
-//! `zoom-out` a magnifier is drawn, for `cell` a thick plus. The
-//! system sizes its own cursors for each display and for the pointer size of
-//! the accessibility settings but shows an app's as it was made, so each is
-//! made at that size. Made on first use, then kept for the thread.
+//! `zoom-out` a magnifier is drawn, for `grab` and `grabbing` a hand, and
+//! for `cell` a thick plus. The system sizes its own cursors for each
+//! display and for the pointer size of the accessibility settings but
+//! shows an app's as it was made, so each is made at that size. Made on
+//! first use, then kept for the thread.
 
 use std::{cell::RefCell, ffi::c_void};
 
@@ -41,6 +42,10 @@ pub(crate) enum Made {
     ZoomIn,
     /// A magnifier with a minus.
     ZoomOut,
+    /// An open hand.
+    Grab,
+    /// A closed hand.
+    Grabbing,
     /// A thick plus for selecting cells.
     Cell,
 }
@@ -70,7 +75,7 @@ struct Kept {
 
 thread_local! {
     /// By [`Made`].
-    static KEPT: RefCell<[Option<Kept>; 4]> = const { RefCell::new([const { None }; 4]) };
+    static KEPT: RefCell<[Option<Kept>; 6]> = const { RefCell::new([const { None }; 6]) };
 }
 
 /// Shows `made` at `dpi`. False when it could not be made.
@@ -83,7 +88,7 @@ pub(crate) fn set(made: Made, dpi: u32) -> bool {
         base: base_size(),
         file: match made {
             Made::VerticalText => beam_file(),
-            Made::ZoomIn | Made::ZoomOut | Made::Cell => None,
+            Made::ZoomIn | Made::ZoomOut | Made::Grab | Made::Grabbing | Made::Cell => None,
         },
     };
     KEPT.with_borrow_mut(|kept| {
@@ -133,6 +138,8 @@ fn make(made: Made, from: &Source) -> Option<HCURSOR> {
         }),
         Made::ZoomIn => create(&magnifier(side as usize, true)),
         Made::ZoomOut => create(&magnifier(side as usize, false)),
+        Made::Grab => create(&hand(side as usize, false)),
+        Made::Grabbing => create(&hand(side as usize, true)),
         Made::Cell => create(&cell(side as usize)),
     }
     .inspect_err(|e| log::warn!("the {made:?} cursor could not be made: {e}"))
@@ -164,6 +171,49 @@ fn magnifier(side: usize, plus: bool) -> Images {
             (lens.abs() - 0.75).min(handle).min(sign),
             (lens - 0.75).min(handle) - EDGE,
         )
+    })
+}
+
+/// The fingers fold in over the palm. Both hands point with the same
+/// spot on the palm so the wrist stays put when the hand closes.
+fn hand(side: usize, closed: bool) -> Images {
+    let tips = if closed {
+        [(10.5, 10.5), (14.5, 9.5), (18.5, 10.5), (22.5, 11.5)]
+    } else {
+        [(7.5, 6.5), (13.5, 4.5), (19.5, 5.5), (25.5, 9.0)]
+    };
+    draw(side, (16.5, 17.5), |x, y| {
+        // The distance to a finger with round ends, negative inside.
+        let finger = |a: f32, b: f32, c: f32, d: f32, radius: f32| {
+            let (dx, dy) = (c - a, d - b);
+            let t = (((x - a) * dx + (y - b) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+            (x - a - t * dx).hypot(y - b - t * dy) - radius
+        };
+        let mut fingers = f32::INFINITY;
+        for (i, (a, b)) in tips.into_iter().enumerate() {
+            let end = if closed { b + 3.0 } else { 15.5 };
+            fingers = fingers.min(finger(a, b, 10.5 + 4.0 * i as f32, end, 2.0));
+        }
+        // Rounded palm and wrist.
+        let dx = ((x - 16.5).abs() - 3.5).max(0.0);
+        let mut palm = dx.hypot(((y - 17.5).abs() - 1.5).max(0.0)) - 4.5;
+        let wrist = dx.hypot(((y - 22.5).abs() - 1.5).max(0.0)) - 1.5;
+        let thumb = if closed {
+            palm = palm.min(finger(8.3, 15.7, 11.2, 20.8, 2.2));
+            finger(8.3, 15.7, 13.8, 14.7, 2.2)
+        } else {
+            finger(5.2, 15.2, 12.5, 21.3, 2.3)
+        };
+        let outline = palm.min(wrist).min(fingers).min(thumb);
+        let mut ink = outline.abs();
+        if closed {
+            // The curled fingers show in front of the palm, the thumb
+            // in front of the fingers, joined to the palm on the left.
+            ink = ink
+                .min(fingers.abs().max(-thumb))
+                .min(thumb.abs().max(9.5 - x));
+        }
+        (ink - 0.7, outline - 1.45)
     })
 }
 
@@ -695,6 +745,39 @@ mod tests {
     }
 
     #[test]
+    fn grab_hands_close_around_the_same_hot_spot() {
+        for side in [32usize, 48, 64, 96, 128] {
+            for closed in [false, true] {
+                let cursor = create(&hand(side, closed)).unwrap();
+                let images = read(cursor).unwrap();
+                assert_eq!((images.width, images.height), (side, side));
+                assert_eq!(images.hot_spot, (side * 33 / 64, side * 35 / 64));
+                for gray in [0u32, 0x80, 0xFF] {
+                    let shown = drawn(cursor, side, gray);
+                    let at = |x: f32, y: f32| {
+                        let at = |v: f32| (v * side as f32 / 32.0) as usize;
+                        shown[at(y) * side + at(x)] & 0xFF
+                    };
+                    assert_eq!(at(1.0, 1.0), gray);
+                    assert!(at(16.5, 17.5) > 0xC0, "inside the palm");
+                    assert!(at(16.5, 25.5) < 0x40, "the wrist");
+                    if closed {
+                        assert_eq!(at(13.5, 4.5), gray, "fingers tucked in");
+                        assert!(at(14.5, 7.5) < 0x40, "top of the fist");
+                        assert!(at(12.5, 15.0) > 0xC0, "thumb over the fingers");
+                    } else {
+                        assert!(at(13.5, 2.5) < 0x40, "middle fingertip");
+                        assert!(at(13.5, 4.5) > 0xC0, "inside the finger");
+                        assert!(at(5.2, 15.2) > 0xC0, "outstretched thumb");
+                    }
+                }
+                // SAFETY: a cursor made here, not on show.
+                unsafe { DestroyCursor(cursor) }.unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn cell_cursor_points_with_the_center_of_a_thick_plus() {
         for side in [32usize, 48, 64, 96, 128] {
             let cursor = create(&cell(side)).unwrap();
@@ -731,7 +814,14 @@ mod tests {
             assert!(set(made, 96));
             unsafe { GetCursor() }
         };
-        let all = [Made::ZoomIn, Made::ZoomOut, Made::VerticalText, Made::Cell];
+        let all = [
+            Made::ZoomIn,
+            Made::ZoomOut,
+            Made::VerticalText,
+            Made::Grab,
+            Made::Grabbing,
+            Made::Cell,
+        ];
         let first = all.map(shown);
         for (i, cursor) in first.iter().enumerate() {
             assert!(!first[..i].contains(cursor));

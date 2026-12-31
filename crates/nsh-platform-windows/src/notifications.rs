@@ -188,7 +188,8 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &NotificationCommand) {
     match command {
         NotificationCommand::SetBadge(count) => {
             surface.notification_badge.set(*count);
-            for window in std::iter::once(root(surface)).chain(crate::app_window::hwnds(surface)) {
+            let host = (!surface.hidden_host.get()).then(|| root(surface));
+            for window in host.into_iter().chain(crate::app_window::hwnds(surface)) {
                 apply_badge(window, *count);
             }
         }
@@ -240,7 +241,9 @@ pub(crate) fn taskbar_button_created() -> u32 {
 
 /// Puts the count back on the host's taskbar button just made.
 pub(crate) fn button_created(surface: &Surface) {
-    reapply_badge(surface, root(surface));
+    if !surface.hidden_host.get() {
+        reapply_badge(surface, root(surface));
+    }
 }
 
 /// Restores the owning surface's badge on a newly made taskbar button.
@@ -593,8 +596,10 @@ fn close_all() -> Result<()> {
 /// button's `arguments`, exactly: [`press_arguments`].
 fn toast_xml(notification: &Notification, icon: Option<&Path>) -> String {
     let mut lines = format!("<text>{}</text>", escape(&notification.title));
-    if !notification.body.is_empty() {
-        lines += &format!("<text>{}</text>", escape(&notification.body));
+    for text in [&notification.subtitle, &notification.body] {
+        if !text.is_empty() {
+            lines += &format!("<text>{}</text>", escape(text));
+        }
     }
     if let Some(icon) = icon {
         lines += &format!(
@@ -1042,7 +1047,11 @@ mod tests {
             "<toast launch=\"61\"><visual><binding template=\"ToastGeneric\">\
              <text>&lt;T&gt; &amp; x</text></binding></visual></toast>"
         );
-        assert!(toast_xml(&Notification::new("a", "T", "B"), None).contains("<text>B</text>"));
+        let xml = toast_xml(&Notification::new("a", "T", "B").subtitle("S"), None);
+        assert!(
+            xml.contains("<text>T</text><text>S</text><text>B</text>"),
+            "{xml}"
+        );
     }
 
     #[test]
