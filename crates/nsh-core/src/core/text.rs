@@ -387,12 +387,13 @@ impl<M: TextEngine> Core<M> {
             .or_else(|| self.inherited_text_align(key))
             .unwrap_or_default();
         let base = inherited.inherit(&node.text_style);
-        let mut text = AttributedText {
+        let locale = self.components.shaping_locale;
+        let paragraph = |node: &Node| AttributedText {
             paragraph_strut: Some(base),
             align: directed_align(align, node.rtl && !physical),
             writing_direction: node.text_style.writing_direction,
             rtl: node.rtl,
-            locale: Some(self.components.shaping_locale),
+            locale: Some(locale),
             max_lines,
             ellipsize,
             // A line clamp already keeps lines from wrapping past it, and
@@ -420,12 +421,25 @@ impl<M: TextEngine> Core<M> {
         self.attachments_of(key, &mut attached);
         let unplaced = self.update_attachments(key, &attached);
         let in_line = self.attachments_in_line(&attached);
-        let mut parts = TextAttachments {
+        let attachments = |joins: Vec<bool>| TextAttachments {
             alignments: crate::AttachmentAlignments::default(),
             spacers: Vec::new(),
+            first_byte: 0,
+            joins: joins.into_iter(),
             in_line: in_line.iter(),
         };
+        let node = &self.nodes[key as usize];
+        let mut text = paragraph(node);
+        let mut parts = attachments(Vec::new());
         self.collect_text(key, base, &mut text, &mut parts, false);
+        if !parts.spacers.is_empty() && !text.no_wrap {
+            let joins = padding_joins(&text.text, &parts.spacers, parts.first_byte);
+            if joins.contains(&true) {
+                text = paragraph(node);
+                parts = attachments(joins);
+                self.collect_text(key, base, &mut text, &mut parts, false);
+            }
+        }
         // Kept for as long as the block shows it: no room past its runs.
         text.spans.shrink_to_fit();
         let TextAttachments {
@@ -650,34 +664,40 @@ impl<M: TextEngine> Core<M> {
                     // Horizontal padding takes room in the line, as a CSS
                     // inline box's does: an empty attachment at each end in
                     // the span's style, so its background spans it too,
-                    // glued to the span's characters by a word joiner on
-                    // its inner side, so a line breaks around the padded
-                    // span as around its characters, never between them and
-                    // their padding (`crate::text::PADDING_GLUE`). Both are
+                    // glued on the inside and, where the attachment would
+                    // add a break, on the outside (`crate::text::PADDING_GLUE`).
+                    // Both the attachment and its glue are
                     // synthetic: offsets for the app skip them.
                     let (first, last) = span_padding(child, out.rtl);
-                    let pad =
-                        |out: &mut AttributedText, spacers: &mut Vec<u32>, w: f32, start: bool| {
-                            if w <= 0.0 {
-                                return;
-                            }
-                            let glue = |out: &mut AttributedText, spacers: &mut Vec<u32>| {
-                                spacers.push(out.len_utf16());
-                                let mut buf = [0; 4];
-                                out.push(crate::text::PADDING_GLUE.encode_utf8(&mut buf), inner);
-                            };
-                            if !start {
-                                glue(out, spacers);
-                            }
+                    let pad = |out: &mut AttributedText,
+                               parts: &mut TextAttachments<'_>,
+                               w: f32,
+                               start: bool| {
+                        if w <= 0.0 {
+                            return;
+                        }
+                        if parts.spacers.is_empty() {
+                            parts.first_byte = out.text.len();
+                        }
+                        let outer = parts.joins.next().unwrap_or(false);
+                        let spacers = &mut parts.spacers;
+                        let glue = |out: &mut AttributedText, spacers: &mut Vec<u32>| {
                             spacers.push(out.len_utf16());
-                            out.push_attachment(crate::geometry::size_pt(w, 0.0), inner);
-                            if start {
-                                glue(out, spacers);
-                            }
+                            let mut buf = [0; 4];
+                            out.push(crate::text::PADDING_GLUE.encode_utf8(&mut buf), inner);
                         };
-                    pad(out, &mut parts.spacers, first, true);
+                        if !start || outer {
+                            glue(out, spacers);
+                        }
+                        spacers.push(out.len_utf16());
+                        out.push_attachment(crate::geometry::size_pt(w, 0.0), inner);
+                        if start || outer {
+                            glue(out, spacers);
+                        }
+                    };
+                    pad(out, parts, first, true);
                     self.collect_text(c, inner, out, parts, in_press || press);
-                    pad(out, &mut parts.spacers, last, false);
+                    pad(out, parts, last, false);
                     // A link with a hint (its URL) hears the pointer come
                     // over its characters and leave them. A span that takes
                     // no presses (a `RichEditor`'s link mark: the editor's

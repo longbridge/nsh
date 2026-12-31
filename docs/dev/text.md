@@ -356,8 +356,10 @@
   its background covers them. Each is glued to the span's characters by a U+2060 WORD JOINER on its inner side
   (`text::PADDING_GLUE`): `[U+FFFC][U+2060]text[U+2060][U+FFFC]`. UAX #14 keeps the characters on both sides of a
   word joiner together, and every engine breaks lines by UAX #14 (CoreText, ICU in `StaticLayout`, Pango,
-  DirectWrite, the web's `wrap::glue`), so a line breaks before the leading padding and after the trailing one as
-  around the span's characters, never between them and their padding: no orphan padding box at a line's start or end
+  DirectWrite, the web's `wrap::glue`). For wrapping text, `padding_joins` compares breaks with and without the
+  padding from the last safe split before the first spacer through the character after the last. Where an
+  attachment would add a break (between a padded `Vec` and the `s` after it), `collect_text` adds a joiner on
+  that outer edge too. A line can still break at a space, never between a span and its padding.
   (Some engines use U+034F COMBINING GRAPHEME JOINER for this; a combining mark would join the grapheme cluster
   before it, the space before a padded span, so an engine that breaks only between clusters could not break after
   that space). The joiner is default ignorable: no engine draws it or gives it an advance. Both are synthetic:

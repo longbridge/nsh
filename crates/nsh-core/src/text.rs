@@ -753,7 +753,8 @@ pub const ATTACHMENT_CHAR: char = '\u{FFFC}';
 /// The character the core glues a span's horizontal padding to its text
 /// with (UAX #14 WJ, U+2060 WORD JOINER): after the empty attachment
 /// ([`TextAttachment::height`] 0) that pads its start, before the one
-/// that pads its end. Every engine's line breaker keeps the characters on
+/// that pads its end, and on the other side too if the padding adds a
+/// break there. Every engine's line breaker keeps the characters on
 /// both sides of it together, so a line never breaks between a padded
 /// span's text and its padding, and breaks before the padding at its start
 /// and after the padding at its end as it would around the span's
@@ -1199,8 +1200,8 @@ impl AttributedText {
 
     /// Whether the character `c` at UTF-16 offset `at` is the glue of a
     /// span's padding: a U+2060 WORD JOINER beside an empty attachment,
-    /// which the core puts on the inner side of a padded span's spacers so
-    /// a line never breaks between them and its characters. Like the
+    /// on the inside to keep the padding with the span, on the outside
+    /// to keep the span with the rest of a word. Like the
     /// spacers, it is no content: copies and what screen readers read
     /// ([`Self::visible_text`], [`Self::text_without_attachments`]) leave
     /// it out, and a platform mapping offsets in those back into the text

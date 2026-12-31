@@ -2089,6 +2089,53 @@ fn incremental_baseline_layout_equals_layout_from_scratch() {
 }
 
 #[test]
+fn span_padding_does_not_split_the_word_around_it() {
+    for (before, after, nested) in [
+        ("a non", "-like word", false),
+        ("two ", "s here", false),
+        ("see (", "), please", false),
+        ("😀 left ", "右", true),
+        ("one ", " two", false),
+    ] {
+        let mut c = core();
+        apply(&mut c, hidden_span_ops(false));
+        let pad = |id| style_op(id, &[("paddingHorizontal", StyleValue::Number(4.0))]);
+        if nested {
+            apply(&mut c, vec![pad(6)]);
+        }
+        apply(
+            &mut c,
+            vec![
+                Op::SetText {
+                    id: 3,
+                    text: before.into(),
+                },
+                Op::SetText {
+                    id: 8,
+                    text: after.into(),
+                },
+                pad(4),
+            ],
+        );
+        let text = text_item(&c.commit().unwrap()).unwrap();
+        let plain = format!("{before}bc{after}");
+        assert_eq!(text.copied_text(0..text.len_utf16()), plain);
+        let link = &text.links[0];
+        assert_eq!(text.copied_text(link.start..link.end), "bc");
+        let breaks: Vec<_> = unicode_linebreak::linebreaks(&text.text)
+            .map(|(i, _)| {
+                text.copied_text(0..text.text[..i].encode_utf16().count() as u32)
+                    .len()
+            })
+            .collect();
+        let expected: Vec<_> = unicode_linebreak::linebreaks(&plain)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(breaks, expected, "{plain}");
+    }
+}
+
+#[test]
 fn span_padding_widens_its_box_in_the_line() {
     // <Text>a <Text bg paddingHorizontal=4>b</Text> c</Text>
     let mut c = core();

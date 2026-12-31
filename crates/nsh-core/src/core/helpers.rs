@@ -275,6 +275,48 @@ pub(super) fn span_padding(node: &Node, rtl: bool) -> (f32, f32) {
     if rtl { (right, left) } else { (left, right) }
 }
 
+/// Which padding attachments add a break on their outer side that the
+/// characters without padding would not have. Each spacer and its inner
+/// word joiner occupy two consecutive UTF-16 offsets in `spacers`.
+pub(super) fn padding_joins(text: &str, spacers: &[u32], first_byte: usize) -> Vec<bool> {
+    use crate::text::{ATTACHMENT_CHAR, PADDING_GLUE};
+
+    let (prefix, context) = unicode_linebreak::split_at_safe(&text[..first_byte]);
+    let text = &text[prefix.len()..];
+    let mut plain = context.to_owned();
+    let mut sides = Vec::with_capacity(spacers.len() / 2);
+    let (mut byte, mut unit) = (context.len(), spacers[0]);
+    for &[first, last] in spacers.as_chunks::<2>().0 {
+        let start = byte + crate::text_edit::utf16_to_byte(&text[byte..], first - unit);
+        plain.push_str(&text[byte..start]);
+        byte = start + ATTACHMENT_CHAR.len_utf8() + PADDING_GLUE.len_utf8();
+        unit = last + 1;
+        let opens = text[start..].starts_with(ATTACHMENT_CHAR);
+        sides.push((if opens { start } else { byte }, plain.len()));
+    }
+    let end = byte + text[byte..].chars().next().map_or(0, char::len_utf8);
+    plain.push_str(&text[byte..end]);
+    fn breaks(s: &str) -> impl FnMut(usize) -> bool {
+        let mut it = unicode_linebreak::linebreaks(s).peekable();
+        move |at: usize| {
+            while it.next_if(|&(end, _)| end < at).is_some() {}
+            it.peek().is_some_and(|&(end, _)| end == at)
+        }
+    }
+    let mut padded_break = breaks(&text[..end]);
+    let mut plain_break = breaks(&plain);
+    sides
+        .into_iter()
+        .map(|(padded, at)| {
+            at > 0
+                && at < plain.len()
+                && !text[padded..].starts_with(' ')
+                && !plain_break(at)
+                && padded_break(padded)
+        })
+        .collect()
+}
+
 /// A span's top and bottom padding, which only its background takes (as
 /// a CSS inline box's): the line keeps its height. Percentages count as
 /// none.
@@ -638,6 +680,10 @@ pub(super) struct TextAttachments<'a> {
     pub(super) alignments: crate::AttachmentAlignments,
     /// The empty attachments standing for spans' horizontal padding.
     pub(super) spacers: Vec<u32>,
+    /// Where the first padding pair starts in the UTF-8 text.
+    pub(super) first_byte: usize,
+    /// Whether to glue the outer edge of each padding attachment too.
+    pub(super) joins: std::vec::IntoIter<bool>,
     /// How those not met yet stand in their line, in the order they are met
     /// ([`Core::attachments_of`]).
     pub(super) in_line: std::slice::Iter<'a, InLine>,
