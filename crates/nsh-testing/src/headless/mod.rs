@@ -8130,6 +8130,76 @@ mod tests {
         assert!(lefts[3..].is_sorted_by(|a, b| a < b), "{lefts:?}");
     }
 
+    #[component]
+    fn ResizedList() -> impl IntoElement {
+        let short = signal(false);
+        let grown = signal(false);
+        let focused = signal(None);
+        on_key("f1", move |_| short.set(true));
+        on_key("f2", move |_| grown.set(true));
+        view()
+            .flex_1()
+            .child(
+                list(8, move |at| {
+                    view()
+                        .h(move || {
+                            Length::from(px(if at.index() == 0 && grown.get() {
+                                140.0
+                            } else {
+                                100.0
+                            }))
+                        })
+                        .focusable(move || at.index() == 0 || at.index() == 7)
+                        .on_focus(move || focused.set(Some(at.index())))
+                        .child(text(move || format!("Item {}", at.index())))
+                })
+                .estimated_item_size(px(100.0))
+                .test_id("list")
+                .h(move || Length::from(px(if short.get() { 200.0 } else { 800.0 }))),
+            )
+            .child(text(move || {
+                format!(
+                    "Short {}, grown {}, focus {:?}",
+                    short.get(),
+                    grown.get(),
+                    focused.get()
+                )
+            }))
+    }
+
+    #[test]
+    fn tab_brings_the_whole_row_into_view_after_an_earlier_row_grows() {
+        let mut config = EngineConfig::new(crate::windowed_root::<ResizedList>());
+        config.environment.os = Os::MacOs;
+        config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        let crate::screen::Pick::One(list) =
+            app.screen().view(&Selector::parse("id:list").unwrap())
+        else {
+            panic!("the list is shown");
+        };
+        app.press_key("f1").unwrap();
+        app.wait_for("Short true, grown false, focus None").unwrap();
+        app.press_key("f2").unwrap();
+        app.wait_for("Short true, grown true, focus None").unwrap();
+        for i in [0, 7] {
+            app.press_key("tab").unwrap();
+            app.wait_for(&format!("Short true, grown true, focus Some({i})"))
+                .unwrap();
+        }
+        let row = app
+            .screen()
+            .bounds_in_root(app.screen().key_focus().unwrap())
+            .unwrap();
+        let frame = app.screen().bounds_in_root(list).unwrap();
+        assert!(
+            row.origin.y >= frame.origin.y
+                && row.origin.y + row.size.height <= frame.origin.y + frame.size.height,
+            "focused row {row:?} outside list {frame:?}"
+        );
+    }
+
     /// A short list of 30 rows of its own, four on screen, each a button
     /// that says when it has the focus, and a button after it.
     #[component]
