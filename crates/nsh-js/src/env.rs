@@ -1033,6 +1033,15 @@ pub(crate) fn current(cx: *mut JsContext) -> Environment {
     (*env(cx).current.borrow()).unwrap_or_default()
 }
 
+/// [`Environment::apple_keyboard`] of [`current`], without copying the rest.
+pub(crate) fn apple_keyboard(cx: *mut JsContext) -> bool {
+    env(cx)
+        .current
+        .borrow()
+        .as_ref()
+        .is_some_and(|env| env.apple_keyboard)
+}
+
 /// The user's locale and preferred languages, read so that what reads them
 /// (`nsh/i18n`'s `t`) runs again when they change.
 pub(crate) fn tracked_languages(
