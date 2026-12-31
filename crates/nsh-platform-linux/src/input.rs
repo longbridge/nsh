@@ -3819,7 +3819,7 @@ fn tell_mouse_up(
 
 /// `button` (every button held without one) goes up for the views that heard
 /// it go down: something else took the mouse, and its release may never come.
-fn release_lost(surface: &Surface, button: Option<MouseButton>) {
+pub(crate) fn release_lost(surface: &Surface, button: Option<MouseButton>) {
     let input = &surface.input;
     let lost = input.mouse_downs.borrow_mut().lost(button);
     if lost.is_empty() {
@@ -4643,7 +4643,8 @@ mod tests {
                 let named = |v: &&NshView| v.state().props.test_id.as_deref() == Some("a");
                 mounter.views.values().find(named).cloned()
             };
-            assert!(wait_until(|| find().is_some_and(|v| v.is_mapped())));
+            let laid_out = |v: NshView| v.state().frame.size.width.0 > 0.0;
+            assert!(wait_until(|| find().is_some_and(laid_out)));
             let none = gdk::ModifierType::empty();
             let heard = || {
                 flush(&surface);

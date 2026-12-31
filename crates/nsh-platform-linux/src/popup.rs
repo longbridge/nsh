@@ -330,6 +330,8 @@ fn show_popups(surface: &Rc<Surface>, root: &NshView) {
 /// its popups wait for that, and not at all in an unmapped one, where it
 /// closes at once.
 pub(crate) fn popup_menu(surface: &Rc<Surface>, menu: &gtk::Popover) {
+    // The menu takes the release of the press that opened it.
+    crate::input::release_lost(surface, None);
     if surface.popups.hold(menu) {
         return;
     }
