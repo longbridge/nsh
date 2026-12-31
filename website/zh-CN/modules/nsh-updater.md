@@ -368,6 +368,7 @@ export const install = () =>
 | `github` | string | `owner/repo`：清单是其最新 Release 的附件 `latest.json`，跳过 draft 和 prerelease |
 | `url` | string | 自己服务器上清单的 HTTPS 地址；压缩包的相对地址相对它解析 |
 | `source` | `"runtime"` | 应用在 `checkForUpdate({ url })` 或 `checkForPackage({ url })` 中指定清单。需要 `publicKey` |
+| `verifyAndroidVersionName` | boolean | 仅用于 Android 直发更新。开启后，APK 的 `versionName` 必须与更新清单的 `version` 完全一致，应用才会请求安装。默认为 `false` |
 | `allowHttp` | boolean | 配合 `source: "runtime"`，允许使用明文 HTTP 运行时更新源 |
 | `channels` | object | 频道名（字母、数字、`-`、`_`、`.`）到它的清单 HTTPS URL，供 `checkForUpdate({ channel })` 使用。需要 `publicKey` |
 | `publicKey` | string | 给清单签名（`latest.json.sig`）的 Ed25519 公钥。使用 `url` 或 `channels` 时必填 |

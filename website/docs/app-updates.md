@@ -134,6 +134,12 @@ ARM-only APK is never offered to `x86_64` devices and can coexist with `--link a
 manifest. Google Play `.aab` builds (`--format aab`) omit `REQUEST_INSTALL_PACKAGES` and `UpdateApkProvider`, so they
 never attempt in-app APK installation and select only the `"android"` store link.
 
+For direct APK updates, set `"verifyAndroidVersionName": true` in `nsh.json` under `updater` to check
+the APK against the version you offered. `installAndRestart` rejects a missing or different `versionName`
+before asking for install permission or opening the installer. The comparison includes any build metadata.
+Leave this off (the default) if your APK uses a custom version label. The check applies once users run a
+build with the option enabled.
+
 Upload the archives, `latest.json` and `latest.json.sig` (with `--key`) as assets of the GitHub Release, or to your host
 next to each other. A release marked as a draft or prerelease on GitHub is not offered.
 

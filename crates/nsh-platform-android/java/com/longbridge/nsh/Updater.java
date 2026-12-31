@@ -21,8 +21,8 @@ import java.util.Arrays;
 /**
  * Android APK self-update bridge for {@code nsh/updater}: checks whether this
  * packaged APK is allowed to install updates, exposes the private cache
- * staging directory, validates the staged APK's package name, and hands it to
- * Android's package installer via {@link UpdateApkProvider} (prompting for
+ * staging directory, validates the staged APK's package name and optional
+ * version, and hands it to Android via {@link UpdateApkProvider} (prompting for
  * "Install unknown apps" in system settings first when needed).
  */
 final class Updater {
@@ -68,10 +68,11 @@ final class Updater {
     /**
      * Launches Android's package installer for a verified staged APK at
      * {@code path}, asking the user to grant {@code REQUEST_INSTALL_PACKAGES}
-     * in system settings first if needed. Answers Rust request {@code key} via
+     * in system settings first if needed. A non-null {@code expectedVersionName}
+     * must match the archive before either prompt. Answers Rust request {@code key} via
      * {@link #nativeInstallResult}. Callable from any thread.
      */
-    static void installApk(String path, long key) {
+    static void installApk(String path, String expectedVersionName, long key) {
         main.post(() -> {
             Context context = Permissions.application();
             if (context == null) {
@@ -99,6 +100,11 @@ final class Updater {
                     || !UpdateApkRules.matchesAppPackage(context.getPackageName(), archive.packageName)) {
                 nativeInstallResult(key, "failed",
                         "downloaded APK package does not match this app");
+                return;
+            }
+            if (!UpdateApkRules.matchesVersionName(expectedVersionName, archive.versionName)) {
+                nativeInstallResult(key, "failed",
+                        "downloaded APK versionName does not match the offered update");
                 return;
             }
             Uri uri = UpdateApkProvider.uriForFile(context, staged);

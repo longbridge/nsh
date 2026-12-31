@@ -6,5 +6,6 @@
   "schemes": ["compat"],
   "links": [{ "host": "compat.example", "paths": ["/orders/*"] }],
   "locales": ["de", "fa", "zh-CN"],
+  "updater": { "github": "example/api-modules", "verifyAndroidVersionName": true },
   "extensions": { "api": "1.0", "roots": ["iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w="] }
 }

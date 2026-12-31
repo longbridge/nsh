@@ -122,6 +122,18 @@ public final class UpdateApkRulesTest {
         check("null archive package name is rejected",
                 !UpdateApkRules.matchesAppPackage("com.example.app", null));
 
+        check("version checks are optional for custom feeds",
+                UpdateApkRules.matchesVersionName(null, "Preview 7")
+                        && UpdateApkRules.matchesVersionName(null, null));
+        check("a matching version name is accepted",
+                UpdateApkRules.matchesVersionName("1.2.3-beta.1+7", "1.2.3-beta.1+7"));
+        check("a different build is rejected",
+                !UpdateApkRules.matchesVersionName("1.2.3+7", "1.2.3+8"));
+        check("a missing version is rejected when checking",
+                !UpdateApkRules.matchesVersionName("1.2.3", null)
+                        && !UpdateApkRules.matchesVersionName("1.2.3", "")
+                        && !UpdateApkRules.matchesVersionName("", ""));
+
         System.out.println("UpdateApkRulesTest: ok");
     }
 

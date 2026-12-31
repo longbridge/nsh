@@ -96,6 +96,18 @@ pub trait AndroidUpdater: Send + Sync + 'static {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<AndroidInstallOutcome, String>> + Send>,
     >;
+
+    /// As `install_apk`, but require the archive's versionName to match
+    /// before prompting. A host without this check must not skip it.
+    fn install_versioned_apk(
+        &self,
+        _apk: &std::path::Path,
+        _version_name: &str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<AndroidInstallOutcome, String>> + Send>,
+    > {
+        Box::pin(async { Err("Android APK version verification is unavailable".to_owned()) })
+    }
 }
 
 static ANDROID_UPDATER: std::sync::OnceLock<std::sync::Arc<dyn AndroidUpdater>> =
@@ -964,6 +976,8 @@ mod native {
     pub(super) struct Pending {
         host: Arc<dyn UpdaterHost>,
         available: Available,
+        #[cfg(target_os = "android")]
+        verify_version_name: bool,
         dir: PathBuf,
         archive: RefCell<Option<Archive>>,
         #[cfg(any(
@@ -1160,13 +1174,14 @@ mod native {
         }
         #[cfg(target_os = "android")]
         {
-            let _ = (&bytes, &config);
+            let _ = &bytes;
             let can_install = direct_apk && available.sha256.is_some();
             let mut found = found.0.borrow_mut();
             if let (true, Some(dir)) = (can_install, sys.data_dir.clone()) {
                 update.can_install = true;
                 let same = found.as_ref().is_some_and(|pending| {
-                    pending.available.version == available.version
+                    pending.verify_version_name == config.verify_android_version_name
+                        && pending.available.version == available.version
                         && pending.available.sha256 == available.sha256
                         && pending.available.url == available.url
                         && pending.available.delta == available.delta
@@ -1175,6 +1190,7 @@ mod native {
                     *found = Some(Rc::new(Pending {
                         host,
                         available,
+                        verify_version_name: config.verify_android_version_name,
                         dir: dir.join("updates"),
                         archive: RefCell::new(None),
                     }));
@@ -2943,13 +2959,18 @@ mod native {
         archive: PathBuf,
         expected_sha256: String,
         expected_size: Option<u64>,
+        version_name: Option<&str>,
     ) -> Result<(), JsError> {
         let staged = blocking({
             let android = android.clone();
             move || prepare_android_apk(&*android, &archive, &expected_sha256, expected_size)
         })
         .await?;
-        match android.install_apk(&staged).await {
+        let install = match version_name {
+            Some(name) => android.install_versioned_apk(&staged, name),
+            None => android.install_apk(&staged),
+        };
+        match install.await {
             Ok(AndroidInstallOutcome::Launched) => Ok(()),
             Ok(AndroidInstallOutcome::PermissionRequired(message)) => {
                 Err(JsError::Error(message).with_code(codes::UPDATE_PERMISSION_REQUIRED))
@@ -3120,7 +3141,7 @@ mod native {
         if let Some(dir) = updates_dir(&sys, update.as_ref()) {
             wound_down(&dir).await;
         }
-        let (_, archive) = downloaded_app(&sys, update)?;
+        let (pending, archive) = downloaded_app(&sys, update)?;
         let Some(android) = android_updater() else {
             return Err(unavailable());
         };
@@ -3129,7 +3150,17 @@ mod native {
                 "downloaded Android update has no SHA-256 digest".into(),
             ));
         };
-        run_android_install(android, archive.path, expected_sha256, archive.size).await
+        let version_name = pending
+            .verify_version_name
+            .then_some(pending.available.version.as_str());
+        run_android_install(
+            android,
+            archive.path,
+            expected_sha256,
+            archive.size,
+            version_name,
+        )
+        .await
     }
 
     #[cfg(not(any(
@@ -6811,6 +6842,22 @@ mod native {
                     let outcome = self.outcome.clone();
                     Box::pin(async move { outcome })
                 }
+
+                fn install_versioned_apk(
+                    &self,
+                    apk: &std::path::Path,
+                    version_name: &str,
+                ) -> std::pin::Pin<
+                    Box<
+                        dyn std::future::Future<Output = Result<AndroidInstallOutcome, String>>
+                            + Send,
+                    >,
+                > {
+                    if version_name != "1.1.0" {
+                        return Box::pin(async { Err("wrong APK version".into()) });
+                    }
+                    self.install_apk(apk)
+                }
             }
 
             let rt = tokio::runtime::Builder::new_current_thread()
@@ -6842,11 +6889,21 @@ mod native {
                 installed: std::sync::Mutex::new(Vec::new()),
             });
             let updater: Arc<dyn AndroidUpdater> = launched_updater.clone();
+            let mismatch = rt.block_on(run_android_install(
+                &updater,
+                downloaded.clone(),
+                apk_sha.clone(),
+                Some(apk_size),
+                Some("1.2.0"),
+            ));
+            assert!(mismatch.is_err());
+            assert!(launched_updater.installed.lock().unwrap().is_empty());
             rt.block_on(run_android_install(
                 &updater,
                 downloaded.clone(),
                 apk_sha.clone(),
                 Some(apk_size),
+                Some("1.1.0"),
             ))
             .unwrap();
             let expected_staged = staging.join(format!("update-{apk_sha}.apk"));
@@ -6879,6 +6936,7 @@ mod native {
                     downloaded.clone(),
                     apk_sha.clone(),
                     Some(apk_size),
+                    None,
                 ))
                 .unwrap_err();
             assert_eq!(err.code(), Some(codes::UPDATE_PERMISSION_REQUIRED));
@@ -6900,6 +6958,7 @@ mod native {
                     tampered,
                     apk_sha.clone(),
                     Some(apk_size),
+                    None,
                 ))
                 .is_err()
             );
@@ -6910,8 +6969,14 @@ mod native {
             std::fs::write(&corrupt, b"not a zip").unwrap();
             let corrupt_sha = nsh_updater::sha256(b"not a zip");
             assert!(
-                rt.block_on(run_android_install(&updater, corrupt, corrupt_sha, Some(9),))
-                    .is_err()
+                rt.block_on(run_android_install(
+                    &updater,
+                    corrupt,
+                    corrupt_sha,
+                    Some(9),
+                    None
+                ))
+                .is_err()
             );
             assert!(never_called.installed.lock().unwrap().is_empty());
 
@@ -6921,8 +6986,14 @@ mod native {
                 let link = dir.path().join("download-link");
                 std::os::unix::fs::symlink(&downloaded, &link).unwrap();
                 assert!(
-                    rt.block_on(run_android_install(&updater, link, apk_sha, Some(apk_size),))
-                        .is_err()
+                    rt.block_on(run_android_install(
+                        &updater,
+                        link,
+                        apk_sha,
+                        Some(apk_size),
+                        None
+                    ))
+                    .is_err()
                 );
                 assert!(never_called.installed.lock().unwrap().is_empty());
             }

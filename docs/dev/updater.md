@@ -62,7 +62,9 @@ in `crates/nsh-core/src/runtime/updater.rs`, the toolchain's side in `crates/nsh
      `O_CREAT|O_EXCL` temp file under `<cacheDir>/nsh-updater-apks/`, re-verifying SHA-256, expected size, and ZIP/EOCD
      structure on the open descriptor, marking it read-only (`0444`), atomically replacing `update-<sha256>.apk`, and
      pruning stale `update-*.apk` / `update-*.apk.part` files. `Updater.java` then checks `getPackageArchiveInfo` to
-     ensure the APK's package name matches `context.getPackageName()`, serves it exclusively via `UpdateApkProvider`
+     ensure the APK's package name matches `context.getPackageName()`. With `updater.verifyAndroidVersionName`
+     enabled in the installed app, it also requires the staged APK's `versionName` to equal the pending offer's
+     version, including build metadata. The default is off for custom version labels. It then serves the APK via `UpdateApkProvider`
      (read-only, single digest filename segment, non-symlink check), prompts the user in
      `Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES` (with `ACTION_APPLICATION_DETAILS_SETTINGS` fallback) via
      `Activities.start` when `canRequestPackageInstalls()` is false, and launches `Intent.ACTION_VIEW` with MIME

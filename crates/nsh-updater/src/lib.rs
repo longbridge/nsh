@@ -105,6 +105,10 @@ pub struct Config {
     /// Runtime feeds may use plain HTTP on their own origin.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_http: bool,
+    /// Require a direct Android APK's `versionName` to equal the version
+    /// offered by the manifest before asking Android to install it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub verify_android_version_name: bool,
     /// Other manifests the app may check instead, by name (`"beta"`): the
     /// app's code picks one by its name ([`Config::channel`]), never by its
     /// URL. Each needs HTTPS and `public_key`, as `url` does.

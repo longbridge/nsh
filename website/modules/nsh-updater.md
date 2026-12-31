@@ -473,6 +473,7 @@ file; with it, unsigned manifests are refused. `channels` names other manifests 
 | `github` | string | `owner/repo`: the manifest is the asset `latest.json` of its latest release. Drafts and prereleases are skipped |
 | `url` | string | The manifest's HTTPS URL on your own host; archives' relative URLs resolve next to it |
 | `source` | `"runtime"` | The app names the manifest in `checkForUpdate({ url })` or `checkForPackage({ url })`. Requires `publicKey` |
+| `verifyAndroidVersionName` | boolean | For direct Android updates, require the APK's `versionName` to match the manifest's `version` exactly before asking to install. Defaults to `false` |
 | `allowHttp` | boolean | Allows plain HTTP for runtime feeds named by `source: "runtime"` |
 | `channels` | object | Channel name (letters, digits, `-`, `_`, `.`) to the HTTPS URL of its manifest, for `checkForUpdate({ channel })`. Requires `publicKey` |
 | `publicKey` | string | The Ed25519 key that signs the manifests (`latest.json.sig`). Required with `url` and `channels` |

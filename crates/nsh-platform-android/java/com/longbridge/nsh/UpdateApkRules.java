@@ -139,6 +139,11 @@ final class UpdateApkRules {
                 && grantUriPermissions;
     }
 
+    /** A null expectation keeps feeds that use a custom versionName working. */
+    static boolean matchesVersionName(String expected, String actual) {
+        return expected == null || (!expected.isEmpty() && expected.equals(actual));
+    }
+
     /** Whether a downloaded APK's manifest package matches this running app's package. */
     static boolean matchesAppPackage(String appPackage, String archivePackage) {
         return appPackage != null

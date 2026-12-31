@@ -110,6 +110,11 @@ nsh update-manifest My-App-1.3.0-*.tar.gz My-App-1.3.0-*.zip My-App-1.3.0-*.apk 
 
 Android 直发 APK 更新时，每个版本都必须用同一份 `--keystore` 和 `--key-alias` 签名，系统才会允许覆盖安装。`nsh package --target android` 会按 APK 实际包含的每个 ABI 写出带版本号的更新包（`arm64-v8a` 对应 `"android-aarch64"`，`armeabi-v7a` 对应 `"android-arm"`，`x86_64` 对应 `"android-x86_64"`），因此仅含 ARM 的包不会推送给 `x86_64` 设备，也可在同一份清单里与 `--link android=<Play 商店链接>` 共存。Google Play 的 `.aab` 构建（`--format aab`）省略 `REQUEST_INSTALL_PACKAGES` 与 `UpdateApkProvider`，不会触发应用内 APK 安装，且只选择 `"android"` 商店链接。
 
+直发 APK 的应用可以在 `nsh.json` 的 `updater` 中设置 `"verifyAndroidVersionName": true`。
+用户运行启用此选项的版本后，`installAndRestart` 会在请求安装权限或打开安装器前核对 APK 的 `versionName`。
+如果该字段缺失，或与更新清单中的 `version` 不完全一致（包括构建元数据），安装就会中止。
+如果 APK 使用自定义版本名称，请保持默认的关闭状态。
+
 把压缩包、`latest.json` 和 `latest.json.sig`（使用 `--key` 时）上传为 GitHub Release 的附件，或放到自己服务器的同一目录。GitHub 上标记为 draft 或 prerelease 的版本不会被推送。
 
 在 GitHub 上，把 `<tag>` 换成这个 Release 的 tag。应用从 `releases/latest/download/latest.json` 读取清单，这个地址总是指向最新的 Release。压缩包的相对地址也会跟着移动。如果检查到更新后、下载前正好发布了下一个版本，应用就会去新版本里找旧的压缩包，导致下载失败。设置了 `updater.github` 却没传 `--base-url` 时，`nsh update-manifest` 会给出警告。

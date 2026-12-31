@@ -287,7 +287,7 @@ pub(crate) fn init(vm: JavaVM) -> jni::errors::Result<()> {
         updater_install_apk: env.get_static_method_id(
             updater_class,
             "installApk",
-            "(Ljava/lang/String;J)V",
+            "(Ljava/lang/String;Ljava/lang/String;J)V",
         )?,
         view: view.clone(),
         view_new: env.get_method_id(view_class, "<init>", "(Landroid/content/Context;J)V")?,

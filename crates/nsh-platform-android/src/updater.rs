@@ -77,6 +77,23 @@ impl nsh_core::runtime::AndroidUpdater for AndroidUpdater {
     }
 
     fn install_apk(&self, apk: &Path) -> Pin<Box<dyn Future<Output = Answer> + Send>> {
+        Self::install(apk, None)
+    }
+
+    fn install_versioned_apk(
+        &self,
+        apk: &Path,
+        version_name: &str,
+    ) -> Pin<Box<dyn Future<Output = Answer> + Send>> {
+        Self::install(apk, Some(version_name))
+    }
+}
+
+impl AndroidUpdater {
+    fn install(
+        apk: &Path,
+        version_name: Option<&str>,
+    ) -> Pin<Box<dyn Future<Output = Answer> + Send>> {
         let Some(path_str) = apk.to_str() else {
             return Box::pin(async { Err("downloaded APK path is not valid UTF-8".to_owned()) });
         };
@@ -89,13 +106,21 @@ impl nsh_core::runtime::AndroidUpdater for AndroidUpdater {
             .insert(key, sender);
         let started = try_with_env(|env| {
             let arg = env.new_string(path_str)?;
+            let version = version_name
+                .map(|s| env.new_string(s))
+                .transpose()?
+                .unwrap_or_default();
             // SAFETY: matches the signature checked in `java::init`.
             unsafe {
                 env.call_static_method_unchecked(
                     <&JClass<'_>>::from(java().updater.as_obj()),
                     java().updater_install_apk,
                     ReturnType::Primitive(Primitive::Void),
-                    &[JValue::Object(&arg).as_jni(), JValue::Long(key).as_jni()],
+                    &[
+                        JValue::Object(&arg).as_jni(),
+                        JValue::Object(&version).as_jni(),
+                        JValue::Long(key).as_jni(),
+                    ],
                 )
             }
             .map(|_| ())

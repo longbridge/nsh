@@ -31,6 +31,9 @@ pub(crate) struct UpdaterConfig {
     /// Runtime feeds may use plain HTTP on their own origin.
     #[serde(default)]
     pub(crate) allow_http: bool,
+    /// Require the staged APK's versionName to match the offered version.
+    #[serde(default)]
+    pub(crate) verify_android_version_name: bool,
     /// Other manifests the app's code may check instead, by name
     /// (`checkForUpdate({ channel })`).
     #[serde(default)]
@@ -134,6 +137,7 @@ pub(crate) fn runtime_config(config: &AppConfig, id: &str) -> anyhow::Result<Opt
     runtime.url = updater.url.clone();
     runtime.source = updater.source;
     runtime.allow_http = updater.allow_http;
+    runtime.verify_android_version_name = updater.verify_android_version_name;
     runtime.channels = updater.channels.clone();
     runtime.public_key = updater.public_key.clone();
     runtime.build = Some(config.build.unwrap_or(1).into());
@@ -1698,6 +1702,21 @@ mod tests {
         runtime.extensions = None;
         assert!(shipped_extensions(&dir, &runtime).is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apk_version_name_checks_are_opt_in() {
+        for (extra, enabled) in [("", false), (r#", "verifyAndroidVersionName": true"#, true)] {
+            let app: AppConfig = serde_json::from_str(&format!(
+                r#"{{"version":"1.2.0","updater":{{"github":"org/app"{extra}}}}}"#
+            ))
+            .unwrap();
+            let runtime = runtime_config(&app, "dev.app").unwrap().unwrap();
+            let shipped = serde_json::to_value(&runtime).unwrap();
+            assert_eq!(shipped.get("verifyAndroidVersionName").is_some(), enabled);
+            let read: Config = serde_json::from_value(shipped).unwrap();
+            assert_eq!(read.verify_android_version_name, enabled);
+        }
     }
 
     #[test]
