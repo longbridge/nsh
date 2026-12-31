@@ -67,11 +67,11 @@ fn results() -> impl IntoElement {
 
 | 共 20 页时的 `page`，`visiblePages={7}` | 显示 |
 |---|---|
-| 1 | `1 2 3 4 5 6 … 20` |
+| 1 | `1 2 3 4 5 6 7 … 20` |
 | 6 | `1 … 4 5 6 7 8 … 20` |
-| 20 | `1 … 15 16 17 18 19 20` |
+| 20 | `1 … 14 15 16 17 18 19 20` |
 
-在页码范围中段，奇数的 `visiblePages` 让当前页居中。如果中段会显示两个省略号，靠近首尾时也会保留两个省略号的空间。将各项设为等宽，上一页和下一页的位置就能保持不变。
+奇数的 `visiblePages` 让当前页居中。靠近首尾时只有一个省略号，另一个省略号的位置会多显示一页：此时最多显示 `visiblePages` + 1 页，整行与中段一样长。将各项设为等宽，翻页时上一页和下一页的位置就不会变。
 
 ## 各项
 
@@ -124,7 +124,7 @@ fn results() -> impl IntoElement {
 |---|---|---|---|---|
 | `page` | `.page(..)` | `number` | 必填 | 当前页，从 1 开始；应用在 `onChange` 中设置它。 |
 | `totalPages` | `.total_pages(..)` | `number` | 必填 | 总页数，至少为 1。 |
-| `visiblePages` | `.visible_pages(..)` | `number` | `5` | 同时显示的最多页数，包括第一页和最后一页；至少为 5。 |
+| `visiblePages` | `.visible_pages(..)` | `number` | `5` | 同时显示的页数，包括第一页和最后一页；至少为 5。靠近首尾时最多多显示一页。 |
 | `compact` | `.compact(..)` | `boolean` | `false` | 只显示上一页、子元素和下一页。 |
 | `disabled` | `.disabled(..)` | `boolean` | `false` | 所有项都不接受按压和键盘焦点；`disabled:` 样式生效，屏幕阅读器读作已变暗。 |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | 无 | 屏幕阅读器对这个导航的称呼：它分页的是什么。 |

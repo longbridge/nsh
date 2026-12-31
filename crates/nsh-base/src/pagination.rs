@@ -5,7 +5,9 @@
 //! - **The pages shown** (`visiblePages`, at least 5): every page while
 //!   they fit, else the first and the last, the current one with as many
 //!   pages on each side as fit, and an ellipsis for each run of pages left
-//!   out ([`pagination_items`], `gpui-base`'s `calculate_items`).
+//!   out ([`pagination_items`], `gpui-base`'s `calculate_items`). Near the
+//!   first or the last page one more page takes the place of the second
+//!   ellipsis, so with items of one size Previous and Next stay put.
 //! - **Items**: Previous, the pages and ellipses, then the app's children
 //!   and Next, each an item the app draws (`renderItem`,
 //!   [`PaginationItemState`]) or styles (`itemClass`: `selected:` on the
@@ -23,8 +25,7 @@
 //!   numbers, their states, the one of the two they show), and makes and
 //!   drops no view. `renderItem` renders each place under its own key, so
 //!   only the places whose item changed render again; hidden places don't
-//!   call it. With fixed-size items, the unused ellipsis keeps its space
-//!   near either end so Previous and Next stay put.
+//!   call it.
 //! - **The keyboard**: each page, Previous and Next is a stop of the
 //!   keyboard focus (the current page too), Return and Space press it, as
 //!   `gpui-component`'s buttons. A page pressed from the keyboard keeps the
@@ -52,14 +53,15 @@ pub enum PaginationItem {
     Ellipsis(Range<u32>),
 }
 
-/// The items a pagination shows on `page` of `total_pages`, showing at
-/// most `visible_pages` pages (at least 5) besides its ellipses
-/// (`gpui-base`'s `calculate_items`): none for a single page, every page
+/// The items a pagination shows on `page` of `total_pages`, with room for
+/// `visible_pages` pages (at least 5) and two ellipses (after `gpui-base`'s
+/// `calculate_items`): none for a single page, every page
 /// while they fit, else the first and the last pages around the current
 /// one and its neighbours, `(visible_pages - 3) / 2` on each side, with an
 /// ellipsis for each run of pages left out. Near the first or the last page
-/// the neighbours the other side would show move to this side, so as many
-/// pages show there as in the middle.
+/// the neighbours the other side would show move to this side, and one more
+/// page takes the place of the ellipsis missing there: the row is as long as
+/// in the middle, with up to `visible_pages` + 1 pages.
 pub fn pagination_items(page: u32, total_pages: u32, visible_pages: u32) -> Vec<PaginationItem> {
     let total = total_pages.max(1);
     let current = page.clamp(1, total);
@@ -88,6 +90,13 @@ pub fn pagination_items(page: u32, total_pages: u32, visible_pages: u32) -> Vec<
     } else {
         current + side
     };
+    // With one run left out the place of the second ellipsis shows one more
+    // page, so the row is as long at either end as in the middle.
+    let (start, end) = match (start > 2, end < total - 1) {
+        (false, true) if end + 2 < total => (start, end + 1),
+        (true, false) if start > 3 => (start - 1, end),
+        _ => (start, end),
+    };
     let mut items = vec![PaginationItem::Page(1)];
     if start > 2 {
         items.push(PaginationItem::Ellipsis(2..start));
@@ -104,19 +113,6 @@ pub fn pagination_items(page: u32, total_pages: u32, visible_pages: u32) -> Vec<
 /// pages and two ellipses.
 fn places(visible_pages: u32) -> usize {
     visible_pages.max(MIN_VISIBLE) as usize + 2
-}
-
-/// When the middle can show two ellipses, leave the extra place beside
-/// the single ellipsis at either end. Keep both boundary pages in place
-/// without adding a page beyond `visiblePages` or asking `renderItem` for it.
-fn reserved_place(items: &[PaginationItem]) -> Option<usize> {
-    use PaginationItem::{Ellipsis, Page};
-
-    match items {
-        [_, Ellipsis(range), .., Page(_), _] if range.len() > 1 => Some(2),
-        [_, Page(_), .., Ellipsis(range), _] if range.len() > 1 => Some(items.len() - 2),
-        _ => None,
-    }
 }
 
 /// What a pagination's item is.
@@ -166,9 +162,10 @@ pub struct PaginationProps {
     pub page: Prop<u32>,
     /// How many pages there are, at least 1 (`gpui-base`'s `total_pages`).
     pub total_pages: Prop<u32>,
-    /// The most pages shown at once, the first and the last included, at
-    /// least 5 (the default; `gpui-base`'s `visible_pages`): odd numbers
-    /// center the current page.
+    /// How many pages show at once around the current one, the first and
+    /// the last included, at least 5 (the default; `gpui-base`'s
+    /// `visible_pages`): odd numbers center the current page. Near the first
+    /// or the last page one more shows, in the place of the second ellipsis.
     #[prop(default = 5)]
     pub visible_pages: Prop<u32>,
     /// Only Previous, the children and Next (`gpui-component`'s
@@ -226,8 +223,6 @@ struct Pager {
     current: Memo<u32>,
     /// What the places show.
     items: Memo<Vec<PaginationItem>>,
-    /// An empty place laid out like an ellipsis.
-    reserved: Memo<Option<usize>>,
     /// The item with the keyboard focus.
     focused: Stored<Option<Focus>>,
     /// A press from the keyboard asked for this page: the focus goes to the
@@ -393,14 +388,7 @@ fn place_view(props: PaginationProps, shown: Memo<bool>) -> View {
 /// holds, if any.
 fn place(pager: Pager, at: usize, cx: Scope<PaginationEvent>) -> Vec<AnyElement> {
     let props = pager.props;
-    let item = computed(move || {
-        let index = match pager.reserved.get() {
-            Some(slot) if at == slot => return None,
-            Some(slot) if at > slot => at - 1,
-            _ => at,
-        };
-        pager.items.with(|items| items.get(index).cloned())
-    });
+    let item = computed(move || pager.items.with(|items| items.get(at).cloned()));
     let compact = props.compact;
     let number = computed(move || match item.get() {
         Some(PaginationItem::Page(page)) => Some(page),
@@ -483,9 +471,7 @@ fn place(pager: Pager, at: usize, cx: Scope<PaginationEvent>) -> Vec<AnyElement>
             ..PaginationItemState::default()
         }
     });
-    let laid_out = computed(move || ellipsis_shown.get() || pager.reserved.get() == Some(at));
-    let ellipsis = place_view(props, laid_out)
-        .style_when(move || pager.reserved.get() == Some(at), |s| s.invisible())
+    let ellipsis = place_view(props, ellipsis_shown)
         // Ellipsis is not an interactive button, so project `disabled:`
         // styling without adding button/accessibility disabled semantics.
         .project_disabled(props.disabled)
@@ -528,18 +514,11 @@ pub fn Pagination(props: PaginationProps, cx: Scope<PaginationEvent>) -> impl In
     let current = computed(move || props.page.get().clamp(1, total.get()));
     let visible = props.visible_pages;
     let items = computed(move || pagination_items(current.get(), total.get(), visible.get()));
-    let reserved = computed(move || {
-        if props.compact.get() || is_terminal() {
-            return None;
-        }
-        items.with(|items| reserved_place(items))
-    });
     let pager = Pager {
         props,
         total,
         current,
         items,
-        reserved,
         focused: stored(None),
         follow: signal(None),
     };

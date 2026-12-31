@@ -84,7 +84,8 @@ fn near_an_end_one_ellipsis_shows() {
             Page(2),
             Page(3),
             Page(4),
-            Ellipsis(5..10),
+            Page(5),
+            Ellipsis(6..10),
             Page(10)
         ]
     );
@@ -95,7 +96,8 @@ fn near_an_end_one_ellipsis_shows() {
             Page(2),
             Page(3),
             Page(4),
-            Ellipsis(5..10),
+            Page(5),
+            Ellipsis(6..10),
             Page(10)
         ]
     );
@@ -106,31 +108,47 @@ fn near_an_end_one_ellipsis_shows() {
             Page(2),
             Page(3),
             Page(4),
-            Ellipsis(5..10),
+            Page(5),
+            Ellipsis(6..10),
             Page(10)
         ]
     );
     assert_eq!(
         pages(10, 10, 5),
-        [Page(1), Ellipsis(2..7), Page(7), Page(8), Page(9), Page(10)]
+        [
+            Page(1),
+            Ellipsis(2..6),
+            Page(6),
+            Page(7),
+            Page(8),
+            Page(9),
+            Page(10)
+        ]
     );
     assert_eq!(
         pages(8, 10, 5),
-        [Page(1), Ellipsis(2..7), Page(7), Page(8), Page(9), Page(10)]
+        [
+            Page(1),
+            Ellipsis(2..6),
+            Page(6),
+            Page(7),
+            Page(8),
+            Page(9),
+            Page(10)
+        ]
     );
 }
 
 #[test]
-fn as_many_pages_show_near_either_end_as_in_the_middle() {
+fn the_row_is_as_long_near_either_end_as_in_the_middle() {
     for visible in [5, 6, 7, 9] {
-        let middle = 3 + (visible - 3) / 2 * 2;
+        // The pages in the middle and an ellipsis on each side.
+        let middle = 3 + (visible - 3) / 2 * 2 + 2;
         for total in [visible + 1, 10, 11, 40] {
             for page in 1..=total {
-                let shown = pages(page, total, visible)
-                    .iter()
-                    .filter(|i| matches!(i, Page(_)))
-                    .count() as u32;
-                assert_eq!(shown, middle, "{page}/{total} of {visible}");
+                // With one page left out there is no second ellipsis.
+                let items = pages(page, total, visible).len() as u32;
+                assert_eq!(items, middle.min(total), "{page}/{total} of {visible}");
             }
         }
     }
@@ -143,7 +161,8 @@ fn as_many_pages_show_near_either_end_as_in_the_middle() {
             Page(4),
             Page(5),
             Page(6),
-            Ellipsis(7..10),
+            Page(7),
+            Ellipsis(8..10),
             Page(10)
         ]
     );
@@ -169,7 +188,10 @@ fn no_item_list_is_longer_than_the_visible_pages_and_two_ellipses() {
                     "{page}/{total} of {visible}"
                 );
                 let shown = items.iter().filter(|i| matches!(i, Page(_))).count();
-                assert!(shown <= visible as usize, "{page}/{total} of {visible}");
+                // One more than `visible` in the place of an ellipsis.
+                let gaps = items.len() - shown;
+                let most = visible as usize + usize::from(gaps == 1);
+                assert!(shown <= most, "{page}/{total} of {visible}");
                 if total > 1 {
                     assert_eq!(items.first(), Some(&Page(1)));
                     assert_eq!(items.last(), Some(&Page(total)));
@@ -309,15 +331,15 @@ fn row(app: &Headless) -> Vec<String> {
 #[test]
 fn a_press_on_a_page_reports_it_and_the_app_sets_it() {
     let mut app = start(props());
-    assert_eq!(row(&app), ["1", "2", "3", "4", "…", "10"]);
+    assert_eq!(row(&app), ["1", "2", "3", "4", "5", "…", "10"]);
     app.press("role:button[3]").unwrap();
     app.wait_for("text:3 of 10").unwrap();
     assert_eq!(log(&app), "3");
-    assert_eq!(row(&app), ["1", "2", "3", "4", "…", "10"]);
+    assert_eq!(row(&app), ["1", "2", "3", "4", "5", "…", "10"]);
     // The last page, past the ellipsis.
     app.press("role:button[10]").unwrap();
     app.wait_for("text:10 of 10").unwrap();
-    assert_eq!(row(&app), ["1", "…", "7", "8", "9", "10"]);
+    assert_eq!(row(&app), ["1", "…", "6", "7", "8", "9", "10"]);
     assert_eq!(log(&app), "3 10");
 }
 
@@ -494,8 +516,8 @@ fn a_page_pressed_from_the_keyboard_keeps_the_focus_where_it_lands() {
 #[test]
 fn next_onto_the_last_page_gives_it_the_focus() {
     let mut app = start(HarnessProps { page: 9, ..props() });
-    // Before, Previous, 1, 8, 9, 10, Next.
-    for _ in 0..7 {
+    // Before, Previous, 1, 6, 7, 8, 9, 10, Next.
+    for _ in 0..9 {
         app.press_key("tab").unwrap();
     }
     app.press_key("enter").unwrap();
@@ -695,13 +717,14 @@ fn a_page_change_draws_only_the_items_it_changes() {
         "drawn, page 2: {} mount items",
         cost.items.load(Ordering::Relaxed)
     );
-    // A jump to the last page: every place shows another page.
+    // A jump to the last page: every place but page 1's shows another page,
+    // and Previous and Next go elsewhere, each drawn once.
     app.press("role:button[p10000]").unwrap();
     app.wait_for("text:page 10000").unwrap();
     app.idle(Duration::from_millis(20)).unwrap();
-    assert!(app.screen().matches("text:…2-9997").unwrap());
+    assert!(app.screen().matches("text:…2-9996").unwrap());
     assert!(
-        DRAWN.lock().unwrap().len() <= 7,
+        DRAWN.lock().unwrap().len() <= 8,
         "{:?}",
         DRAWN.lock().unwrap()
     );
