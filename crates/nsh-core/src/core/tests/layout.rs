@@ -3872,6 +3872,21 @@ fn a_container_sized_by_its_items_holds_them_to_their_maximum() {
     let alone = fitted(&[(&basis, 100.0)]);
     assert_eq!(fitted(&[(&basis, 100.0), (&aside, 10.0)]), alone);
 
+    // A column as tall as the row around it, whose height is the content's:
+    // it is measured by what it holds.
+    let batch = commit(&[
+        (
+            2,
+            ROOT_ID,
+            &[("flexDirection", S("row")), ("alignItems", S("center"))],
+        ),
+        (3, 2, &[("flexDirection", S("row"))]),
+        (4, 3, &[("height", S("100%"))]),
+        (5, 4, &[("height", N(427.0)), max]),
+    ]);
+    let heights = [3, 4, 5].map(|id| frame_of(&batch, id).unwrap().size.height.0);
+    assert_eq!(heights, [320.0; 3]);
+
     // A maximum that is a percentage of a height the content gives is none.
     let grid = [
         ("display", S("grid")),
@@ -3885,4 +3900,114 @@ fn a_container_sized_by_its_items_holds_them_to_their_maximum() {
     ]);
     let heights = [3, 4].map(|id| frame_of(&batch, id).unwrap().size.height.0);
     assert_eq!(heights, [100.0, 100.0]);
+}
+
+/// A maximum that is a percentage of a dialog's or a page's height is of that
+/// height: what is in the box shrinks to it (nsh#9274).
+#[test]
+fn a_percentage_maximum_in_a_layout_root_is_of_its_height() {
+    use StyleValue::{Number as N, Str as S};
+    // The `y` and the height of the box, what scrolls in it and its footer.
+    let frames = |roots: &[(NodeId, Tag, NodeId)], max: StyleValue<'static>| {
+        let mut c = core();
+        c.set_viewport(size_pt(400.0, 800.0));
+        for &(id, tag, parent) in roots {
+            apply(
+                &mut c,
+                vec![
+                    Op::Create { id, tag },
+                    Op::Insert {
+                        parent,
+                        child: id,
+                        before: None,
+                    },
+                ],
+            );
+        }
+        let parent = roots[roots.len() - 1].0;
+        // A page fills its stack, with no bar over it.
+        if let [(stack, ..), (page, ..)] = *roots {
+            let bar = crate::ScreenProp::HeaderVisible(false);
+            apply(
+                &mut c,
+                vec![
+                    style_op(stack, &[("flex", N(1.0))]),
+                    Op::SetProp {
+                        id: page,
+                        prop: Prop::Screen(bar),
+                    },
+                ],
+            );
+        }
+        let views: [(NodeId, NodeId, StyleProps); 4] = [
+            (10, parent, &[("width", N(300.0)), ("maxHeight", max)]),
+            (11, 10, &[("minHeight", N(0.0)), ("flexShrink", N(1.0))]),
+            (12, 11, &[("height", N(1800.0))]),
+            (13, 10, &[("height", N(48.0))]),
+        ];
+        for (id, parent, style) in views {
+            apply(
+                &mut c,
+                vec![
+                    Op::Create { id, tag: Tag::View },
+                    style_op(id, style),
+                    Op::Insert {
+                        parent,
+                        child: id,
+                        before: None,
+                    },
+                ],
+            );
+        }
+        let batch = c.commit().unwrap();
+        [10, 11, 13].map(|id| {
+            let frame = frame_of(&batch, id).unwrap();
+            (frame.origin.y.0, frame.size.height.0)
+        })
+    };
+    let dialog = [(2, Tag::Modal, ROOT_ID)];
+    let page = [(2, Tag::Stack, ROOT_ID), (3, Tag::Screen, 2)];
+    for roots in [&dialog[..], &page] {
+        let expected = [(0.0, 680.0), (0.0, 632.0), (632.0, 48.0)];
+        assert_eq!(frames(roots, N(680.0)), expected);
+        assert_eq!(frames(roots, S("85%")), expected);
+    }
+}
+
+/// A column in a dialog wraps at its maximum height.
+#[test]
+fn a_wrapping_column_in_a_layout_root_wraps_at_its_maximum() {
+    use StyleValue::{Number as N, Str as S};
+    let mut c = core();
+    c.set_viewport(size_pt(400.0, 800.0));
+    let item = [("width", N(50.0)), ("height", N(80.0))];
+    let nodes: [(NodeId, NodeId, Tag, StyleProps); 4] = [
+        (2, ROOT_ID, Tag::Modal, &[]),
+        (
+            3,
+            2,
+            Tag::View,
+            &[("maxHeight", N(100.0)), ("flexWrap", S("wrap"))],
+        ),
+        (4, 3, Tag::View, &item),
+        (5, 3, Tag::View, &item),
+    ];
+    for (id, parent, tag, style) in nodes {
+        apply(
+            &mut c,
+            vec![
+                Op::Create { id, tag },
+                style_op(id, style),
+                Op::Insert {
+                    parent,
+                    child: id,
+                    before: None,
+                },
+            ],
+        );
+    }
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 3), Some(rect(0.0, 0.0, 400.0, 80.0)));
+    assert_eq!(frame_of(&batch, 4), Some(rect(0.0, 0.0, 50.0, 80.0)));
+    assert_eq!(frame_of(&batch, 5), Some(rect(50.0, 0.0, 50.0, 80.0)));
 }

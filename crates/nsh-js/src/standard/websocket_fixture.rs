@@ -8,7 +8,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nsh_core::access::{Access, Capabilities};
+use nsh_core::{
+    __websocket::{rustls, tokio_tungstenite},
+    access::{Access, Capabilities},
+};
 
 use crate::Host;
 
@@ -599,7 +602,7 @@ fn pieces_of_an_unfinished_message_cannot_hold_a_turn() {
 fn pieces_of_an_unfinished_message_cannot_hold_a_poll_over_tls() {
     use std::{future::Future, task::Context};
 
-    use futures_util::StreamExt;
+    use nsh_core::__websocket::futures_util::StreamExt;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
     use tokio_tungstenite::tungstenite::{client::IntoClientRequest, protocol::WebSocketConfig};
 

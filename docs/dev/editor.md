@@ -52,6 +52,9 @@ user-facing page is `website/elements/editor.md`; how each module works inside i
   lines. The JS API speaks positions (`EditorPosition`: a line and a UTF-16 column from 0, as JS strings and LSP's
   `Position` do), converted at the edge (`Buffer::position` / `offset_of`, clamped), so a language server's
   diagnostics pass through as they come.
+- **Subword moves** scan the rope in the direction of travel until the next part of the identifier. A run of
+  underscores goes with the following part when moving right and the preceding one when moving left. The
+  capital in `HTML|Parser` starts a part because a lowercase letter follows it, even across the caret.
 - **An edit is a change list.** `Buffer::edit` takes the edits of one command at once (ranges of the text as it is,
   sorted, not overlapping) with the selections before and after, and returns the `Change`s applied; everything that
   follows the text (the display map, the highlighter, marks, matches) is brought up to date from them in
@@ -68,6 +71,7 @@ user-facing page is `website/elements/editor.md`; how each module works inside i
   to the smallest unit around it that is larger, without a syntax tree: the word, a string's contents (the language's
   `string_quotes`, paired on the line), the string, a bracket pair's contents, the pair, the line's text, the whole
   lines, the text; `shrinkSelection` retraces those steps while nothing else moved the selections.
+  `transposeCharacters` takes pairs in text order and skips a pair that shares a grapheme with the previous swap.
 - **The text is controlled or the editor's own.** `value` replaces the text as one undoable edit that changes only
   what differs (the common prefix and suffix stay, so carets and folds away from the change stay with their text); the
   value `onChange` just reported is recognized and costs nothing. `defaultValue` is the first text of an uncontrolled

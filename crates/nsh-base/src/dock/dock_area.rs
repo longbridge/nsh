@@ -349,7 +349,7 @@ pub struct DockAreaProps {
     /// (`ResizablePanelGroup`'s `renderHandle`). The handles at the docks'
     /// edges keep the indicator the classes style.
     pub render_handle: Prop<Option<Renderer<ResizeHandleContext>>>,
-    /// What screen readers say for each handle (an `adjustable` element):
+    /// What screen readers say for each handle (a `splitter` element):
     /// what dragging it resizes.
     pub handle_accessibility_label: Prop<Option<SharedString>>,
     /// The classes of each dock's frame.

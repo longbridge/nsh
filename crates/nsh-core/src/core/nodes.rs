@@ -503,7 +503,6 @@ impl<M: TextEngine> Core<M> {
             self.unmake(id, made);
         }
         if !in_place && parent != NO_KEY {
-            self.unlink_placement(key);
             self.unlink_inner(key, false, false, false);
         } else if parent != NO_KEY
             && self.nodes[parent as usize]
@@ -513,6 +512,7 @@ impl<M: TextEngine> Core<M> {
             self.positional_parents.remove(&parent);
         }
         self.invalidate_parent_column(key);
+        self.anchor_path_changed(key);
         // The kind's own state and layout.
         let fresh = Node::new(id, kind, &self.base_inherited);
         let node = &mut self.nodes[key as usize];

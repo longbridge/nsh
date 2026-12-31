@@ -828,7 +828,8 @@ nothing), and dark mode is the
 system's as the app sees it (`system::simulate_system_scheme`): every window follows it unless the app forces an appearance. `dev.rs`'s `Tester` attaches
 the agent's model to the surface when the server says it runs a test session, before the first bundle. A step ends
 once the app is quiet and no native animation runs (`Surface::animating`: the animation graph, the platform's own
-motion on the display link, batches waiting for a frame); a scroll indicator fading out after a scroll does not count
+motion on the display link, batches waiting for a frame, a shader or a GPU view in sight whose picture is on its way:
+`picture_due`); a scroll indicator fading out after a scroll does not count
 (`Surface::cosmetic_frame`), so a key that scrolls the page (an arrow on a view that binds none) costs the scroll's
 200 ms rather than the indicator's second.
 
