@@ -32,9 +32,9 @@ use std::{
     ptr,
 };
 
-pub(crate) use streams::readable::chunk_puller;
 use js::{Args, Closure, Ctx, Native, R, Raw, Throw, Trace, UNDEFINED, V};
 use rquickjs::qjs;
+pub(crate) use streams::readable::chunk_puller;
 
 /// The Rust data of an object of a web class.
 pub(crate) trait Object: Trace + Any {

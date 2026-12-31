@@ -42,6 +42,11 @@ const PENDING: &str = "fs.pending";
 const IN_FLIGHT: &str = "fs.bytes";
 /// The [`Quotas`] kind of streams' chunks being written.
 const STREAMED: &str = "fs.streamed";
+/// The [`Quotas`] kind of streams' chunks a [`VirtualGrant`] gathers, at most
+/// [`MAX_WRITE`] in one VM. Held as long as the download runs, so apart from
+/// [`MAX_IN_FLIGHT`], which each of its reads takes whole.
+#[cfg(any(target_arch = "wasm32", test))]
+const GATHERED: &str = "fs.gathered";
 /// What a read holds of the budget at a time past the size the file had
 /// when it was opened.
 #[cfg(not(target_arch = "wasm32"))]
@@ -88,7 +93,8 @@ impl Fs {
     /// (a `fetch` response's `body`) as they come, replacing an existing
     /// regular file. A string, a buffer and each chunk are at most 64 MiB;
     /// the chunks together have no limit, but in a browser 64 MiB. What a
-    /// failed iterable gave before it failed stays in the file, as in Node.
+    /// failed iterable gave before it failed stays in the file, as in Node;
+    /// in a browser the file is left empty.
     pub(crate) fn write_file(
         path: String,
         data: WriteData,
@@ -290,6 +296,14 @@ fn in_flight_exceeded() -> JsError {
     .with_code(codes::QUOTA_EXCEEDED)
 }
 
+/// A chunk for `name` past what streams may hold in the VM.
+fn streamed_exceeded(name: &str) -> JsError {
+    JsError::Error(format!(
+        "cannot write `{name}`: the runtime already holds {MAX_STREAMED} bytes of streamed file data"
+    ))
+    .with_code(codes::QUOTA_EXCEEDED)
+}
+
 /// What `writeFile` writes: all of it, or an async iterable's chunks.
 #[derive(Debug)]
 pub(crate) enum WriteData {
@@ -372,12 +386,7 @@ impl Chunks {
         };
         let held = quotas
             .reserve(STREAMED, bytes.len(), MAX_STREAMED)
-            .ok_or_else(|| {
-                JsError::Error(format!(
-                    "cannot write `{name}`: the runtime already holds {MAX_STREAMED} bytes of streamed file data"
-                ))
-                .with_code(codes::QUOTA_EXCEEDED)
-            })?;
+            .ok_or_else(|| streamed_exceeded(name))?;
         Ok(Some((bytes, held)))
     }
 
@@ -2134,8 +2143,8 @@ impl VirtualGrant {
             }
             held.push(
                 quotas
-                    .reserve(IN_FLIGHT, bytes.len(), MAX_IN_FLIGHT)
-                    .ok_or_else(in_flight_exceeded)?,
+                    .reserve(GATHERED, bytes.len(), MAX_WRITE)
+                    .ok_or_else(|| streamed_exceeded(self.name()))?,
             );
             all.extend_from_slice(&bytes);
         }
@@ -3414,6 +3423,86 @@ pub(crate) mod tests {
                 error.field("syscall").and_then(|v| v.as_str()),
                 Some("stat")
             );
+        });
+    }
+
+    /// The web gathers a stream's chunks for as long as the download runs:
+    /// reads, which take the whole budget of file data each, go on beside it.
+    #[test]
+    fn a_gathered_stream_leaves_the_budget_to_reads() {
+        use std::{cell::Cell, future::Future, pin::Pin, rc::Rc, sync::Arc};
+
+        use serde_json::json;
+
+        use crate::{
+            element::{
+                Callback, CallbackHandle, JsCall, JsError, JsIn, Quotas, json_host::JsonHost,
+            },
+            filesystem::*,
+        };
+        #[derive(Default)]
+        struct Fake(std::sync::Mutex<Vec<Vec<u8>>>);
+        impl FileSystem for Fake {
+            fn execute(
+                &self,
+                request: FileRequest,
+            ) -> Pin<Box<dyn Future<Output = Result<FileResponse, JsError>>>> {
+                let response = match request.operation {
+                    FileOperation::Write(bytes) => {
+                        self.0.lock().unwrap().push(bytes);
+                        FileResponse::Unit
+                    }
+                    _ => FileResponse::Bytes(b"hello".to_vec()),
+                };
+                Box::pin(async move { Ok(response) })
+            }
+        }
+        /// Two chunks, then the end; what is held when each is asked for.
+        struct Source {
+            quotas: Rc<Quotas>,
+            asked: Cell<usize>,
+        }
+        impl CallbackHandle for Source {
+            fn call_now(&self, _: JsCall) {
+                unreachable!("chunks are asked for from a task");
+            }
+            fn post(&self, call: JsCall) {
+                let asked = self.asked.replace(self.asked.get() + 1);
+                assert_eq!(self.quotas.held(super::GATHERED), 2 * asked);
+                drop(
+                    self.quotas
+                        .reserve(super::IN_FLIGHT, super::MAX_READ, super::MAX_IN_FLIGHT)
+                        .expect("a read beside the stream"),
+                );
+                let host = JsonHost::default();
+                let raw = host.value(match asked {
+                    0 => json!({ "done": false, "value": "ab" }),
+                    1 => json!({ "done": false, "value": "cd" }),
+                    _ => json!({ "done": true }),
+                });
+                call.reply(Ok(JsIn::new(&host, raw)));
+            }
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let files = Arc::new(Fake::default());
+            let quotas = Rc::new(Quotas::default());
+            let make = || super::VirtualGrant {
+                filesystem: files.clone(),
+                relative: "note.txt".into(),
+                path: "${dataDir}/note.txt".into(),
+            };
+            let chunks = || {
+                super::Chunks(Callback::from_handle(Rc::new(Source {
+                    quotas: quotas.clone(),
+                    asked: Cell::new(0),
+                })))
+            };
+            make().write_chunks(&chunks(), &quotas).await.unwrap();
+            assert_eq!(*files.0.lock().unwrap(), [b"".to_vec(), b"abcd".to_vec()]);
+            assert_eq!(quotas.held(super::GATHERED), 0);
         });
     }
 
