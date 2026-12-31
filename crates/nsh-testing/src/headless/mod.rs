@@ -741,6 +741,7 @@ impl Headless {
         let mut screen = Screen::default();
         screen.keep_images();
         screen.set_viewport(viewport);
+        screen.set_clock(clock.clone());
         if let Some(bar) = system_bar {
             screen.set_system_bar(bar);
         } else {

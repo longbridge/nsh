@@ -31,6 +31,7 @@
 
 #[cfg(feature = "agent")]
 pub mod agent;
+mod bound;
 #[cfg(feature = "js")]
 mod data_dir;
 mod drag;

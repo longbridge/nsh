@@ -521,10 +521,17 @@ impl Model {
         // Before the engine starts, not once it has: a host whose engine
         // runs on the host's own thread (the web's) gets the app's first batch
         // while starting it.
+        let clock = {
+            let setup = self.setup.lock().unwrap_or_else(|e| e.into_inner());
+            setup.as_ref().and_then(|s| s.clock.clone())
+        };
         {
             let mut state = self.lock();
             if state.batches > 0 {
                 state.screen = state.screen.restarted();
+            }
+            if let Some(clock) = clock {
+                state.screen.set_clock(clock);
             }
             state.started_at = state.batches;
         }

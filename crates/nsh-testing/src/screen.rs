@@ -216,6 +216,8 @@ impl WindowFocus {
 #[derive(Debug, Default)]
 pub struct Screen {
     nodes: HashMap<NodeId, View>,
+    /// What the app's animations put on the views they are bound to.
+    bound: crate::bound::Bound,
     /// Children of each view, bottom to top.
     children: HashMap<NodeId, Vec<NodeId>>,
     commands: Vec<(NodeId, Command)>,
@@ -936,7 +938,13 @@ impl Screen {
         }
     }
 
+    /// The clock the app's animations run on.
+    pub(crate) fn set_clock(&mut self, clock: nsh_core::time::Clock) {
+        self.bound.set_clock(clock);
+    }
+
     fn apply_item(&mut self, item: &MountItem) {
+        self.bound.apply(item);
         match item {
             MountItem::Create { id, kind } => {
                 let view = View {
@@ -1606,21 +1614,34 @@ impl Screen {
             ref all => return Err(format!("`{selector}` matches {} views", all.len())),
         };
         let view = self.nodes.get(&id);
-        let opacity = view.and_then(|v| v.opacity).unwrap_or(1.0);
+        // What an animated value is bound to is its, not the style's.
+        let bound = self.bound.ends();
+        let opacity_of = |id: NodeId, v: &View| {
+            let animated = bound.get(&id).and_then(|b| b.opacity);
+            animated.or(v.opacity).unwrap_or(1.0)
+        };
+        let own = bound.get(&id).copied().unwrap_or_default();
+        let opacity = view.map_or(1.0, |v| opacity_of(id, v));
         let mut effective = opacity;
         let mut parent = view.and_then(|v| v.parent);
         while let Some(p) = parent {
             let Some(v) = self.nodes.get(&p) else { break };
-            effective *= v.opacity.unwrap_or(1.0);
+            effective *= opacity_of(p, v);
             parent = v.parent;
         }
         let style = ViewStyle {
-            background_color: view.map(|v| v.background).filter(|c| c & 0xff != 0),
+            background_color: own
+                .background
+                .map(|c| c.0)
+                .or(view.map(|v| v.background))
+                .filter(|c| c & 0xff != 0),
             opacity,
             effective_opacity: effective,
             corner_radii: view.map_or([Points::ZERO; 4], |v| v.corners),
             border_widths: view.map_or([Points::ZERO; 4], |v| v.border_widths),
-            border_colors: view.map_or([0; 4], |v| v.border_colors),
+            border_colors: own
+                .border_color
+                .map_or_else(|| view.map_or([0; 4], |v| v.border_colors), |c| [c.0; 4]),
         };
         let shadows = view
             .and_then(|v| v.effects.as_ref())
