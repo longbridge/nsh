@@ -626,8 +626,8 @@ own background, so what its children filled stays, and it is at least one step a
   (the chosen swatch) keeps its fill, and one with no glyph shows a `✓` in its middle, black on a light fill and
   white on a dark one (`palette::mark_on`), focused or not;
 - a trigger whose popup or menu is open (`expanded`) stands on a raised band;
-- an `adjustable` view (a slider's track, a resize handle's line) shows focus its own way and takes no focus
-  marks; a slider's thumb `●` and a color area's picked Cell `◆` are reversed while it has the focus;
+- an `adjustable` or `splitter` view (a slider's track, a resize handle's line) shows focus its own way and takes no
+  focus marks; a slider's thumb `●` and a color area's picked Cell `◆` are reversed while it has the focus;
 - a divider (a row of `─` alone, as a menu's separator draws, or a resize handle's column of `│`) is a line of
   the box it splits: in the frame's color (a popup's line color in a popup), lit only in its accent, its box's
   fill (the app's line color on a hairline) no band; where it ends on another line (a frame's side, another
