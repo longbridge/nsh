@@ -1026,8 +1026,11 @@ fn context_menu(surface: &Rc<Surface>, x: f32, y: f32, state: gdk::ModifierType)
     let mut hops: Vec<_> = views.iter().map(|v| context_menu_hop(&v.state())).collect();
     // A web page hears the click as `contextmenu`, as on macOS and Windows,
     // whose web views get the mouse before NSH does. One whose view keeps the
-    // pointer to itself (`pointerEvents: "box-only"`) does not.
-    hops[0].field |= hit.native.is_some() && hit.view.state().kind == ViewKind::WebView;
+    // pointer to itself (`pointerEvents: "box-only"`) does not, nor does one
+    // in a popup, which GTK gives no press ([`popup_event`]).
+    hops[0].field |= hit.native.is_some()
+        && hit.view.state().kind == ViewKind::WebView
+        && !views.iter().any(|v| crate::popup::shows(v.upcast_ref()));
     let target = input::context_menu_target(&hops);
     if hit.native.is_none() && !matches!(target, Some(ContextMenuTarget::Dismiss(_))) {
         let has_links = hit
@@ -4642,8 +4645,12 @@ mod tests {
             let click = |y| context_menu(&surface, 20.0, y, gdk::ModifierType::empty());
             assert!(click(30.0) == SecondaryMenu::NativeField);
             assert!(click(80.0) == SecondaryMenu::Taken);
-            // The page does not get this one.
-            view(&surface, 3).state_mut().props.pointer_events = PointerEvents::BoxOnly;
+            // The page does not get these.
+            let page = view(&surface, 3);
+            page.state_mut().props.pointer_events = PointerEvents::BoxOnly;
+            assert!(click(30.0) == SecondaryMenu::Taken);
+            page.state_mut().props.pointer_events = PointerEvents::Auto;
+            crate::popup::open(&surface, ROOT_ID, &surface.root, &view(&surface, 2));
             assert!(click(30.0) == SecondaryMenu::Taken);
             window.destroy();
         });
