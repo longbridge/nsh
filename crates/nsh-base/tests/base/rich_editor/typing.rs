@@ -1548,7 +1548,7 @@ fn a_press_corrects_nothing_while_a_suggestion_list_shows() {
         EditorState::create(EditorStateConfig::new(schema).doc(doc).plugins(plugins)).unwrap();
     let session = EditorSession::new(state, NodeViews::new());
     let shown = session.clone();
-    let mut app = Headless::start(EngineConfig {
+    let mut config = EngineConfig {
         viewport: Size::new(px(800.0), px(900.0)),
         ..EngineConfig::new(nsh_testing::windowed_root_with::<Corrected>(move || {
             CorrectedProps {
@@ -1557,8 +1557,9 @@ fn a_press_corrects_nothing_while_a_suggestion_list_shows() {
                 auto_capitalize: None,
             }
         }))
-    })
-    .expect("the engine starts");
+    };
+    config.environment.os = Os::Ios;
+    let mut app = Headless::start(config).expect("the engine starts");
     let corrects = std::sync::Arc::new(std::sync::Mutex::new(None));
     let seen = corrects.clone();
     app.observe(move |_, batch| {
@@ -1568,7 +1569,7 @@ fn a_press_corrects_nothing_while_a_suggestion_list_shows() {
             }
         }
     });
-    let mut corrects = |app: &mut Headless| {
+    let corrects = |app: &mut Headless| {
         app.wait(Duration::from_millis(50)).unwrap();
         corrects.lock().unwrap().expect("the sink is configured")
     };

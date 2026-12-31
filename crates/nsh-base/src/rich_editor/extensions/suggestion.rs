@@ -591,17 +591,6 @@ pub fn suggestion_state(state: &EditorState, key: &str) -> Option<Arc<Suggestion
     PluginKey::new(key).get_state::<SuggestionState>(state)
 }
 
-/// Whether the app's list shows for an active suggestion in `state`, whichever
-/// plugin's it is.
-pub(crate) fn any_suggestion_open(state: &EditorState) -> bool {
-    state.plugins().iter().any(|plugin| {
-        plugin
-            .key()
-            .get_state::<SuggestionState>(state)
-            .is_some_and(|s| s.open)
-    })
-}
-
 /// Dismisses the active suggestion of the plugin keyed `key` (what Escape
 /// does); refused when none is active.
 pub fn exit_suggestion(key: &str) -> BoxCommand {

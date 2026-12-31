@@ -53,7 +53,7 @@ use crate::{
         commands::base_keymap,
         extensions::{
             HistoryOptions, Keymap, KeymapOptions, clear_document::replace_document, history, link,
-            starter,
+            starter, suggestion::SuggestionState,
         },
         formats::{DomSerializer, slice_to_text},
         js::{RichClipboardContent, SliceJson, paste_hooks, take_key_answer},
@@ -833,6 +833,8 @@ pub(crate) struct Rv {
     pub(crate) sel_rev: Signal<u64>,
     /// The decorations changed.
     pub(crate) deco_rev: Signal<u64>,
+    /// The app's list for a suggestion shows (followed on iOS only).
+    pub(crate) suggesting: Signal<bool>,
     /// A block's frame or a text's lines changed.
     pub(crate) layout_rev: Signal<u64>,
     /// A top-level block's frame changed: the only layout a long
@@ -1002,6 +1004,7 @@ impl Rv {
             doc_rev,
             sel_rev,
             deco_rev: signal(0),
+            suggesting: signal(false),
             layout_rev: signal(0),
             doc_frames_rev: signal(0),
             doc_frames_pending: Rc::default(),
@@ -1068,6 +1071,7 @@ impl Rv {
         };
         rv.sync_tree(&state);
         rv.sync_decorations(&state);
+        rv.sync_suggesting(&state);
         rv.sync_active_blocks();
         // An `autoFocus` view opens the keyboard before any move of the caret
         // sets the sink: empty, it would read as the start of a sentence.
@@ -1349,6 +1353,7 @@ impl Rv {
         if self.sync_decorations(&state) {
             self.deco_rev.update(|r| *r += 1);
         }
+        self.sync_suggesting(&state);
         let selection_changed = doc_changed || !same_selection(&old, &state);
         let own = self
             .own_state
@@ -1649,6 +1654,15 @@ impl Rv {
         }
         *current = all;
         true
+    }
+
+    /// Whether the app's list for a suggestion shows. Only iOS asks: a press
+    /// there has the last word corrected first.
+    fn sync_suggesting(&self, state: &EditorState) {
+        if os() == Os::Ios {
+            let shows = |suggestion: &SuggestionState| suggestion.open;
+            self.suggesting.set(state.any_plugin_state(shows));
+        }
     }
 
     /// Tells node views a node selection took or left their node.
