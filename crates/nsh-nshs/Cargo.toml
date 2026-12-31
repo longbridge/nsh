@@ -5,7 +5,9 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-publish = false
+homepage.workspace = true
+readme.workspace = true
+repository.workspace = true
 
 [lints]
 workspace = true
@@ -34,8 +36,8 @@ nsh-base.workspace = true
 # Image sizes of asset imports (as the bundler reads them).
 imagesize.workspace = true
 # With the standard modules nsh's runtime does not serve itself (nsh-js's
-# llrt modules). To build with a local checkout,
-# `[patch."https://github.com/longbridge/nshs"]` with the path of its `nshs`.
+# llrt modules). To build with a local checkout, `[patch.crates-io]` with the
+# path of its `nshs`.
 nshs = { workspace = true, features = ["js", "std-path", "std-crypto", "std-zlib"] }
 
 [dev-dependencies]
