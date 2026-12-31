@@ -225,13 +225,21 @@ pub(crate) fn reveal() {
 /// in its snapshot, which GTK's transforms do not know, while their
 /// allocations stay the ones they are laid out at.
 pub(crate) fn in_sight(view: &NshView) -> bool {
-    sight_bounds(view).is_some()
+    walk_sight::<false>(view).is_some()
 }
 
 /// If `view` may show, returns the tightest `(width, height)` in points
 /// among its clipping ancestors and the window (or `(f32::INFINITY,
 /// f32::INFINITY)` when unclipped).
 fn sight_bounds(view: &NshView) -> Option<(f32, f32)> {
+    walk_sight::<true>(view)
+}
+
+/// [`sight_bounds`] with `BOUNDS`; without, only whether `view` may show.
+/// Where a clipping ancestor cuts `view`, the bounds are at most
+/// [`MAX_CUT_SIDE`]: a larger texture would cost more than its tiles in
+/// sight, on each frame that shows it.
+fn walk_sight<const BOUNDS: bool>(view: &NshView) -> Option<(f32, f32)> {
     let mut b = graphene::Rect::new(0.0, 0.0, view.width() as f32, view.height() as f32);
     let mut at: gtk::Widget = view.clone().upcast();
     let mut clip = (f32::INFINITY, f32::INFINITY);
@@ -246,7 +254,7 @@ fn sight_bounds(view: &NshView) -> Option<(f32, f32)> {
         };
         let (clips, clips_rest, scale) = {
             let s = a.state();
-            (s.clips(), s.clips_at(true), s.content_scale())
+            (s.clips(), BOUNDS && s.clips_at(true), s.content_scale())
         };
         if let Some((k, o)) = scale {
             b = graphene::Rect::new(
@@ -269,11 +277,19 @@ fn sight_bounds(view: &NshView) -> Option<(f32, f32)> {
             }
             return None;
         }
-        if (root || clips_rest)
+        if BOUNDS
+            && (root || clips_rest)
             && !(root && crate::popup::any_open() && crate::popup::shows(&below))
         {
             clip.0 = clip.0.min(w);
             clip.1 = clip.1.min(h);
+            if b.x() < -0.5
+                || b.y() < -0.5
+                || b.x() + b.width() > w + 0.5
+                || b.y() + b.height() > h + 0.5
+            {
+                clip = (clip.0.min(MAX_CUT_SIDE), clip.1.min(MAX_CUT_SIDE));
+            }
         }
     }
     Some(clip)
@@ -286,6 +302,9 @@ const TILE: i32 = 256;
 /// canvas: larger canvases keep [`TILE`] tiling so GSK can clip and upload
 /// only what is on screen.
 const MAX_SINGLE_SIDE: i32 = 4096;
+
+/// The same for a canvas partly out of sight, in points.
+const MAX_CUT_SIDE: f32 = 400.0;
 
 /// The side of the cells, in view points, a partial redraw is tracked in:
 /// separate changes redraw their own cells, not the box around them all.
@@ -3962,6 +3981,87 @@ mod tests {
                     "single-texture static canvas should not retain a duplicate Cairo surface"
                 );
             }
+
+            window.destroy();
+        });
+    }
+
+    #[test]
+    fn a_canvas_partly_out_of_sight_keeps_tiles_until_drawn_whole() {
+        use nsh_core::{MountItem, ROOT_ID, ViewKind};
+
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            surface.root.state_mut().frame = crate::gtk_test::frame(0.0, 0.0, 600.0, 600.0);
+            let (scroll_id, id) = (9700, 9701);
+            let place = |y: f32| MountItem::Frame {
+                id,
+                frame: crate::gtk_test::frame(0.0, y, 600.0, 500.0),
+            };
+            crate::gtk_test::apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id: scroll_id,
+                        kind: ViewKind::Scroll,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: scroll_id,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: scroll_id,
+                        frame: crate::gtk_test::frame(0.0, 0.0, 600.0, 600.0),
+                    },
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::Canvas,
+                    },
+                    MountItem::Insert {
+                        parent: scroll_id,
+                        child: id,
+                        before: None,
+                    },
+                    // Only its first 40 points show.
+                    place(560.0),
+                ],
+            );
+            let view = crate::gtk_test::view(&surface, id);
+            let window = gtk::Window::new();
+            window.set_default_size(600, 600);
+            window.set_child(Some(&surface.root));
+            window.present();
+            let top = || {
+                let at = view.compute_bounds(&surface.root);
+                at.map(|b| b.y())
+            };
+            assert!(crate::gtk_test::wait_until(|| {
+                view.is_mapped() && view.width() > 0 && top() == Some(560.0)
+            }));
+
+            let c = Num::Const;
+            let drawing = Arc::new(Drawing {
+                ops: vec![
+                    CanvasOp::FillStyle(Paint::Color(Color(0xffffffff))),
+                    CanvasOp::FillRect([c(0.0), c(0.0), c(600.0), c(500.0)]),
+                ],
+                ..Drawing::default()
+            });
+            let single = || {
+                draw(&gtk::Snapshot::new(), &view, &view.state(), 1.0);
+                let state = view.state();
+                let raster = state.canvas.as_ref().unwrap().raster.borrow();
+                raster.as_ref().expect("drawn").single.is_some()
+            };
+            set(&surface, &view, drawing.clone());
+            assert!(!single(), "tiles while the scroll view cuts it");
+
+            crate::gtk_test::apply(&surface, &[place(50.0)]);
+            assert!(crate::gtk_test::wait_until(|| top() == Some(50.0)));
+            set(&surface, &view, drawing.clone());
+            view.state().canvas.as_ref().unwrap().dirty.set(Damage::All);
+            assert!(single(), "one texture once all of it shows");
 
             window.destroy();
         });
