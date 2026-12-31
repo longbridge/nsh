@@ -801,6 +801,16 @@ fn send(c: &mut Core<FakeEngine>, command: AudioCommand) {
     act(c, AudioAction::Command(command));
 }
 
+/// Sends `commands` as one handler does: a file the first starts to write is
+/// not seen as written before the last is taken.
+fn send_together<const N: usize>(c: &mut Core<FakeEngine>, commands: [AudioCommand; N]) {
+    for command in commands {
+        let action = Action::Audio(AudioAction::Command(command));
+        c.components.executor.act(action);
+    }
+    c.run_component_tasks();
+}
+
 /// What the platform was asked since the last call.
 fn asked(c: &mut Core<FakeEngine>) -> Vec<AudioCommand> {
     c.run_component_tasks();
@@ -893,8 +903,8 @@ fn what_is_asked_while_the_file_is_written_follows_the_open() {
     send(&mut c, seek(2));
     send(&mut c, AudioCommand::Set { id, settings });
     assert!(!cache.0.join("media").exists());
-    send(&mut c, AudioCommand::Resume { id });
-    send(&mut c, AudioCommand::Resume { id });
+    let resume = AudioCommand::Resume { id };
+    send_together(&mut c, [resume.clone(), resume]);
     let commands = wait_asked(&mut c);
     let src = opened(&commands).to_str().unwrap().to_owned();
     assert_eq!(
@@ -919,8 +929,10 @@ fn closing_a_player_leaves_no_file() {
 
     // Closed while it is written: the late file is dropped.
     let (id, _events) = open(&mut c, WAV, None);
-    send(&mut c, AudioCommand::Preload { id });
-    send(&mut c, AudioCommand::Close { id });
+    send_together(
+        &mut c,
+        [AudioCommand::Preload { id }, AudioCommand::Close { id }],
+    );
     let end = std::time::Instant::now() + Duration::from_secs(5);
     while !(cache.0.join("media").exists() && cache.files().is_empty()) {
         assert!(std::time::Instant::now() < end, "{:?}", cache.files());

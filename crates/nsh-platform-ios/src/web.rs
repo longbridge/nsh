@@ -4,28 +4,36 @@
 
 use std::{
     cell::{Cell, RefCell},
-    ffi::CStr,
+    ffi::{CStr, c_void},
+    ptr::NonNull,
     rc::Rc,
     sync::OnceLock,
 };
 
+use block2::RcBlock;
 use nsh_core::{
-    EventKind, EventMask, EventPayload, JsonValue, NodeId, PayloadValue, WebProps, WebSource,
-    web_resource::AppPage,
+    Color, EventKind, EventMask, EventPayload, JsonValue, NodeId, PayloadValue, WebProps,
+    WebSource,
+    platform::Lifecycle,
+    web_resource::{AppPage, WebUrlScheme},
     webview::{WebViewOperation, WebViewRequest},
 };
 use nsh_engine::EngineControl;
-use nsh_platform_apple::{web_download, web_frame};
+use nsh_platform_apple::{
+    web_download, web_frame,
+    web_scheme::{self, SchemeServer},
+};
 use objc2::{
-    DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
-    rc::{Allocated, Retained},
+    DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
+    rc::{Allocated, Retained, Weak},
     runtime::{AnyClass, AnyObject, Bool},
 };
-use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
 use objc2_foundation::{
-    NSObject, NSObjectProtocol, NSString, NSURL, NSURLErrorCancelled, NSURLErrorDomain, ns_string,
+    NSObject, NSObjectProtocol, NSString, NSTimer, NSURL, NSURLErrorCancelled, NSURLErrorDomain,
+    ns_string,
 };
-use objc2_ui_kit::{UIView, UIViewAutoresizing};
+use objc2_ui_kit::{UIColor, UIScrollView, UIView, UIViewAutoresizing};
 use rustc_hash::FxHashSet;
 
 use crate::native_view::NshView;
@@ -68,6 +76,8 @@ pub(crate) struct WebIvars {
     /// The page of a URL scheme the web view serves that the app itself
     /// opened last, if it did: its pages may link to each other.
     app_page: RefCell<AppPage>,
+    /// Where the surface's keyboard is, for a page that is not `scrollable`.
+    keyboard: Rc<KeyboardEdge>,
     navigation: Cell<Option<usize>>,
     /// Only these navigations may report an expected policy interruption.
     downloading: RefCell<FxHashSet<usize>>,
@@ -84,6 +94,28 @@ define_class!(
     unsafe impl NSObjectProtocol for WebHandler {}
 
     impl WebHandler {
+        /// The delegate method of its scroll view, while the page is not
+        /// `scrollable` ([`WebHost::hold_page`]).
+        #[unsafe(method(scrollViewDidScroll:))]
+        fn did_scroll(&self, scroll: &UIScrollView) {
+            self.keep_in_page(scroll);
+        }
+
+        /// The scroll view's `contentSize` changed: a page shrinks after the
+        /// view around it, which may leave it scrolled past its end.
+        #[unsafe(method(observeValueForKeyPath:ofObject:change:context:))]
+        fn observed(
+            &self,
+            _path: Option<&NSString>,
+            scroll: Option<&AnyObject>,
+            _change: Option<&AnyObject>,
+            _context: *mut c_void,
+        ) {
+            if let Some(scroll) = scroll.and_then(|scroll| scroll.downcast_ref::<UIScrollView>()) {
+                self.keep_in_page(scroll);
+            }
+        }
+
         #[unsafe(method(userContentController:didReceiveScriptMessage:))]
         fn did_receive_message(&self, _controller: &AnyObject, message: &AnyObject) {
             if !web_frame::posted_by_page(message) {
@@ -269,6 +301,7 @@ define_class!(
 );
 
 impl WebHandler {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         mtm: MainThreadMarker,
         id: NodeId,
@@ -277,6 +310,7 @@ impl WebHandler {
         limits: Rc<web_download::WebLimits>,
         download: Rc<web_download::Transport>,
         evaluations: Rc<nsh_platform_apple::web_evaluation::Evaluations>,
+        keyboard: Rc<KeyboardEdge>,
     ) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(WebIvars {
             id,
@@ -287,12 +321,44 @@ impl WebHandler {
             defer_downloads: Cell::new(false),
             limits,
             app_page: RefCell::default(),
+            keyboard,
             navigation: Cell::default(),
             downloading: RefCell::default(),
             evaluations,
         });
         // SAFETY: NSObject's designated initializer.
         unsafe { msg_send![super(this), init] }
+    }
+
+    /// WebKit makes room below the page for the keyboard and scrolls all of
+    /// it to reveal the focused field, before the app has answered the
+    /// keyboard: a page that is not `scrollable` would slide up and back in a
+    /// web view the app ends above the keyboard. It stays within its own
+    /// content, unless the keyboard covers the web view once the app has
+    /// answered: there the field would stay hidden, and the user could not
+    /// scroll to it ([`KeyboardEdge::settled`]).
+    fn keep_in_page(&self, scroll: &UIScrollView) {
+        let keyboard = &self.ivars().keyboard;
+        if keyboard.covers(scroll) {
+            return;
+        }
+        let (offset, kept) = (scroll.contentOffset(), in_page(scroll));
+        if kept == offset {
+            return;
+        }
+        // As far as the room for the keyboard goes: not a page that shrank.
+        if offset.y > kept.y + 0.5 && offset.y <= furthest(scroll) + 0.5 {
+            keyboard.hold(scroll, offset);
+        }
+        scroll.setContentOffset(kept);
+        // WebKit scrolls within the keyboard's animation, which is added to
+        // the offset set here: the page would still slide in from below.
+        let layer = scroll.layer();
+        for key in layer.animationKeys().into_iter().flatten() {
+            if key.to_string().starts_with("bounds.origin") {
+                layer.removeAnimationForKey(&key);
+            }
+        }
     }
 
     fn send(&self, event: EventKind, payload: EventPayload) {
@@ -475,6 +541,245 @@ fn js_string(s: &str) -> String {
     out
 }
 
+/// The keyboard over a surface, as its web views have to know it: one for
+/// all of them, which the mounter keeps up to date.
+#[derive(Default)]
+pub(crate) struct KeyboardEdge {
+    /// Its top, in window coordinates, once the app has answered its last
+    /// move; none while no keyboard shows.
+    top: Cell<Option<CGFloat>>,
+    /// The pages WebKit scrolled for it that stayed where they were
+    /// ([`WebHandler::keep_in_page`]), and where to.
+    held: RefCell<Vec<(Weak<UIScrollView>, CGPoint)>>,
+}
+
+impl KeyboardEdge {
+    /// Whether it covers the end of `scroll`, a page's.
+    fn covers(&self, scroll: &UIScrollView) -> bool {
+        let Some(top) = self.top.get() else {
+            return false;
+        };
+        let frame = scroll.convertRect_toView(scroll.bounds(), None);
+        // To within a rounded point.
+        frame.origin.y + frame.size.height > top + 0.5
+    }
+
+    fn hold(&self, scroll: &UIScrollView, to: CGPoint) {
+        let mut held = self.held.borrow_mut();
+        held.retain(|(s, _)| s.load().is_some_and(|s| !std::ptr::eq(&*s, scroll)));
+        held.push((Weak::from_retained(&scroll.retain()), to));
+    }
+
+    /// The keyboard is at `top` (none: it hides) and the app has answered it:
+    /// the pages it still covers go where WebKit scrolled them, through
+    /// `scroll_to`, along with the keyboard.
+    pub(crate) fn settled(&self, top: Option<CGFloat>, scroll_to: impl Fn(&UIScrollView, CGPoint)) {
+        self.top.set(top);
+        for (scroll, to) in self.held.take() {
+            if let Some(scroll) = scroll.load().filter(|scroll| self.covers(scroll)) {
+                scroll_to(&scroll, to);
+            }
+        }
+    }
+}
+
+/// How far down `scroll` goes, with the room below its content.
+fn furthest(scroll: &UIScrollView) -> CGFloat {
+    scroll.contentSize().height + scroll.adjustedContentInset().bottom - scroll.bounds().size.height
+}
+
+/// Where `scroll` is, or the nearest place that shows its content alone: up
+/// to its end above the home indicator, where WebKit scrolls a page without a
+/// keyboard, but not into the room it adds below for one.
+fn in_page(scroll: &UIScrollView) -> CGPoint {
+    let (offset, inset) = (scroll.contentOffset(), scroll.adjustedContentInset());
+    let (content, view) = (scroll.contentSize(), scroll.bounds().size);
+    // WebKit's room for the keyboard is in the adjusted inset only. The safe
+    // area's is 0 in a web view the app ends above the keyboard.
+    let below = inset
+        .bottom
+        .min(scroll.contentInset().bottom + scroll.safeAreaInsets().bottom);
+    let within = |at: CGFloat, start: CGFloat, end: CGFloat| at.min(end.max(-start)).max(-start);
+    CGPoint::new(
+        within(offset.x, inset.left, content.width - view.width),
+        within(offset.y, inset.top, content.height - view.height + below),
+    )
+}
+
+/// What a `WKWebView`'s configuration has of the first props of its
+/// `<webview>`: it is read only when the web view is made. (So are the URL
+/// schemes, but their server belongs to one web view.)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Kind {
+    incognito: bool,
+    zoomable: bool,
+}
+
+impl Kind {
+    fn of(p: &WebProps) -> Self {
+        Self {
+            incognito: p.incognito,
+            zoomable: p.zoomable,
+        }
+    }
+}
+
+/// Makes a `WKWebView` of `kind`, and the server of the app's URL `schemes`
+/// to keep with it. iOS starts its web content process at once, and the GPU
+/// and networking processes when no other web view keeps them running.
+fn web_view(
+    mtm: MainThreadMarker,
+    kind: Kind,
+    schemes: &[WebUrlScheme],
+) -> Option<(Retained<AnyObject>, Option<SchemeServer>)> {
+    // SAFETY: WebKit's documented API, sent dynamically.
+    unsafe {
+        let config: Retained<AnyObject> = msg_send![class(c"WKWebViewConfiguration"), new];
+        // A phone's WKWebViewConfiguration answers `false` here, and a
+        // page's `playsinline` does not help: the first frame of a video
+        // the page plays takes the screen. The iPad, the Mac and the
+        // other engines NSH embeds all play inline, so the iPhone does
+        // too; a page whose own control asks for the whole screen gets it.
+        let _: () = msg_send![&config, setAllowsInlineMediaPlayback: true];
+        // A page's own full-screen control (`element.requestFullscreen`)
+        // is off unless the configuration turns it on, and Safari has it
+        // on: without it bilibili's player and every other page that asks
+        // for the screen does nothing when its button is tapped. The
+        // runtime runs on iOS 15.0, where the property is not there yet.
+        let preferences: Retained<AnyObject> = msg_send![&config, preferences];
+        let has_fullscreen: Bool =
+            msg_send![&preferences, respondsToSelector: objc2::sel!(setElementFullscreenEnabled:)];
+        if has_fullscreen.as_bool() {
+            let _: () = msg_send![&preferences, setElementFullscreenEnabled: true];
+        }
+        if kind.incognito {
+            let store: Retained<AnyObject> =
+                msg_send![class(c"WKWebsiteDataStore"), nonPersistentDataStore];
+            let _: () = msg_send![&config, setWebsiteDataStore: &*store];
+        }
+        // `zoomable`: pinch zoom past the page's viewport limits
+        // (`user-scalable=no`, `maximum-scale`). WKWebView pinches
+        // within them anyway.
+        if kind.zoomable {
+            let _: () = msg_send![&config, setIgnoresViewportScaleLimits: Bool::YES];
+        }
+        let server = web_scheme::serve(mtm, &config, schemes);
+        let alloc: Allocated<AnyObject> = msg_send![class(c"WKWebView"), alloc];
+        let web: Option<Retained<AnyObject>> = msg_send![alloc, initWithFrame: CGRect::new(CGPoint::ZERO, CGSize::ZERO), configuration: &*config];
+        Some((web?, server))
+    }
+}
+
+/// A `WKWebView` with nothing loaded, kept ready for the surface's next
+/// `<webview>`: starting WebKit's processes takes most of the time until a
+/// page shows, and they end with the last web view.
+///
+/// It is made when the surface's last web view goes, to take its place: an
+/// app that never closes a page, or never shows one, has none, and none waits
+/// beside a page that shows. It keeps WebKit's processes, so it goes too when
+/// no web view takes it for a while ([`Self::WAIT`]), in the background and
+/// under memory pressure.
+#[derive(Default)]
+pub(crate) struct SpareWeb {
+    web: RefCell<Option<(Kind, Retained<AnyObject>)>>,
+    /// Makes the next one, then ends it ([`Self::closed`]).
+    timer: RefCell<Option<Retained<NSTimer>>>,
+    /// How many web views the surface has.
+    open: Cell<usize>,
+    /// A view scrolled since the timer last looked.
+    scrolled: Cell<bool>,
+}
+
+impl SpareWeb {
+    /// How long after the last web view went the spare is made, in seconds:
+    /// past the transition it went with.
+    const DELAY: f64 = 0.5;
+
+    /// How long no view has scrolled when the spare is made, in seconds.
+    const STILL: f64 = 0.1;
+
+    /// How long the spare waits for a web view to take it, in seconds.
+    const WAIT: f64 = 10.0;
+
+    /// The spare, for the web view that opens and takes it alone, if it is
+    /// of `kind`. One of another kind goes, as does one on its way.
+    fn take(&self, kind: Option<Kind>) -> Option<Retained<AnyObject>> {
+        let spare = self.web.take();
+        self.clear();
+        spare
+            .filter(|(made, _)| Some(*made) == kind)
+            .map(|(_, web)| web)
+    }
+
+    /// A web view opened.
+    fn opened(&self) {
+        self.open.set(self.open.get() + 1);
+    }
+
+    /// A web view went. A spare of its `kind`, if one could take its place,
+    /// follows the last one.
+    fn closed(self: &Rc<Self>, kind: Option<Kind>) {
+        self.open.set(self.open.get().saturating_sub(1));
+        if let Some(kind) = kind
+            && self.open.get() == 0
+        {
+            self.scrolled.set(false);
+            self.make_in(Self::DELAY, kind);
+        }
+    }
+
+    /// A view scrolled.
+    pub(crate) fn scrolled(&self) {
+        self.scrolled.set(true);
+    }
+
+    /// Makes a spare of `kind` in `seconds`, or once no view scrolls: it
+    /// takes the main thread longer than a frame. In the background it makes
+    /// none.
+    fn make_in(self: &Rc<Self>, seconds: f64, kind: Kind) {
+        self.after(seconds, move |spare, mtm| {
+            if crate::surface::lifecycle(mtm) == Lifecycle::Background {
+                return;
+            }
+            if spare.scrolled.take() {
+                spare.make_in(Self::STILL, kind);
+                return;
+            }
+            let web = web_view(mtm, kind, &[]);
+            spare.web.replace(web.map(|(web, _)| (kind, web)));
+            spare.after(Self::WAIT, |spare, _| spare.clear());
+        });
+    }
+
+    /// Runs `then` in `seconds`, in place of what was to run, unless the
+    /// surface is gone by then.
+    fn after(self: &Rc<Self>, seconds: f64, then: impl Fn(&Rc<Self>, MainThreadMarker) + 'static) {
+        let spare = Rc::downgrade(self);
+        let run = RcBlock::new(move |_: NonNull<NSTimer>| {
+            if let (Some(spare), Some(mtm)) = (spare.upgrade(), MainThreadMarker::new()) {
+                then(&spare, mtm);
+            }
+        });
+        // Scheduled in the run loop's default mode, which waits while a
+        // finger scrolls.
+        // SAFETY: the block runs on this run loop's thread, the main one.
+        let timer =
+            unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(seconds, false, &run) };
+        if let Some(earlier) = self.timer.replace(Some(timer)) {
+            earlier.invalidate();
+        }
+    }
+
+    /// Lets go of the spare and its processes, or does not make the one on
+    /// its way.
+    pub(crate) fn clear(&self) {
+        if let Some(timer) = self.timer.take() {
+            timer.invalidate();
+        }
+        self.web.take();
+    }
+}
+
 /// A web view: a `NshView` placed by the core, holding the WKWebView.
 pub(crate) struct WebHost {
     pub(crate) view: Retained<NshView>,
@@ -487,8 +792,17 @@ pub(crate) struct WebHost {
     evaluations: Rc<nsh_platform_apple::web_evaluation::Evaluations>,
     /// Serves the URL schemes of the first props while the web view is
     /// here.
-    schemes: Option<nsh_platform_apple::web_scheme::SchemeServer>,
+    schemes: Option<SchemeServer>,
     props: WebProps,
+    /// The view's background, the page's until it paints.
+    background: Cell<Color>,
+    /// Whether the page is held within its content ([`Self::hold_page`]).
+    holds_page: Cell<bool>,
+    /// The `WKWebView`'s own background, kept while an opaque one of the
+    /// view replaces it.
+    own_background: RefCell<Option<Option<Retained<UIColor>>>>,
+    /// The surface's web view made ahead.
+    spare: Rc<SpareWeb>,
 }
 
 impl WebHost {
@@ -497,6 +811,8 @@ impl WebHost {
         id: NodeId,
         control: EngineControl,
         access: std::sync::Arc<nsh_engine::Access>,
+        keyboard: Rc<KeyboardEdge>,
+        spare: Rc<SpareWeb>,
     ) -> Self {
         let view = NshView::new(mtm);
         let evaluations = {
@@ -534,6 +850,7 @@ impl WebHost {
             limits,
             download,
             evaluations.clone(),
+            keyboard,
         );
         Self {
             view,
@@ -547,11 +864,108 @@ impl WebHost {
                 source: WebSource::Uri("".into()),
                 ..WebProps::default()
             },
+            spare,
+            background: Cell::new(Color::default()),
+            holds_page: Cell::new(false),
+            own_background: RefCell::new(None),
         }
     }
 
-    /// Makes the WKWebView, keeping its website data in memory only (a
-    /// store of its own) when `incognito`, serving the app's URL schemes.
+    /// Watches where the page scrolls while it is not `scrollable`, to keep
+    /// it there ([`WebHandler::keep_in_page`]); a scrollable page has nobody
+    /// to call as it scrolls.
+    fn hold_page(&self, hold: bool) {
+        let Some(web) = &self.web else { return };
+        if self.holds_page.replace(hold) == hold {
+            return;
+        }
+        let handler = &*self.handler;
+        // SAFETY: WebKit's documented scroll view and UIKit's and
+        // Foundation's methods on it; the handler observes it exactly while
+        // `holds_page`, which `drop` ends too.
+        unsafe {
+            let scroll: Retained<AnyObject> = msg_send![web, scrollView];
+            let key = ns_string!("contentSize");
+            let _: () = msg_send![&scroll, setDelegate: hold.then_some(handler)];
+            if hold {
+                let _: () = msg_send![
+                    &scroll,
+                    addObserver: handler,
+                    forKeyPath: key,
+                    options: 0usize,
+                    context: std::ptr::null_mut::<c_void>()
+                ];
+            } else {
+                let _: () = msg_send![&scroll, removeObserver: handler, forKeyPath: key];
+            }
+        }
+    }
+
+    /// The view's background is `color`.
+    pub(crate) fn set_background(&self, color: Color) {
+        if self.background.replace(color) != color {
+            self.paint_background();
+        }
+    }
+
+    /// `ref.focus()`: hands the page the hardware keyboard, whose keys go to
+    /// what the page itself focused. Not again where it has it: WebKit's
+    /// inner view is then the first responder. A web view needs no
+    /// `focusable` for that; `focusable={false}` and `disabled`, its own or
+    /// of a view around it, keep the keyboard out, as on the other platforms.
+    pub(crate) fn focus(&self) {
+        let Some(web) = &self.web else { return };
+        if !self.view.takes_page_focus() {
+            return;
+        }
+        // SAFETY: a `WKWebView` is a `UIView`.
+        let ui: &UIView = unsafe { &*(Retained::as_ptr(web) as *const UIView) };
+        if !holds_first_responder(ui) {
+            ui.becomeFirstResponder();
+        }
+    }
+
+    /// `ref.blur()`: takes the keyboard from the page, if it has it.
+    pub(crate) fn blur(&self) {
+        let Some(web) = &self.web else { return };
+        // SAFETY: as in `focus`.
+        let ui: &UIView = unsafe { &*(Retained::as_ptr(web) as *const UIView) };
+        ui.endEditing(true);
+    }
+
+    /// An opaque background of the view shows until the page paints (and
+    /// behind pages without one of their own), as on Windows, Linux and
+    /// Android; with any other the `WKWebView` keeps its own.
+    fn paint_background(&self) {
+        let Some(web) = &self.web else { return };
+        let (r, g, b, a) = self.background.get().to_f64();
+        let color = (a >= 1.0).then(|| UIColor::colorWithRed_green_blue_alpha(r, g, b, 1.0));
+        let mut own = self.own_background.borrow_mut();
+        if color.is_none() && own.is_none() {
+            return;
+        }
+        // SAFETY: a `WKWebView` is a `UIView`; `underPageBackgroundColor`
+        // is there since iOS 15.0, the runtime's oldest, and `nil` gives it
+        // and the scroll view's color back to WebKit.
+        unsafe {
+            let ui: &UIView = &*(Retained::as_ptr(web) as *const UIView);
+            let scroll: Retained<AnyObject> = msg_send![web, scrollView];
+            if own.is_none() {
+                *own = Some(ui.backgroundColor());
+            }
+            ui.setOpaque(color.is_none());
+            match &color {
+                Some(color) => ui.setBackgroundColor(Some(color)),
+                None => ui.setBackgroundColor(own.take().flatten().as_deref()),
+            }
+            let _: () = msg_send![&scroll, setBackgroundColor: color.as_deref()];
+            let _: () = msg_send![web, setUnderPageBackgroundColor: color.as_deref()];
+        }
+    }
+
+    /// Makes the WKWebView, or takes the surface's spare one: keeping its
+    /// website data in memory only (a store of its own) when `incognito`,
+    /// serving the app's URL schemes.
     fn make(&mut self, p: &WebProps) {
         self.made = true;
         if !webkit() {
@@ -571,46 +985,24 @@ impl WebHost {
             );
             return;
         }
+        let kind = Kind::of(p);
+        // One with URL schemes of its own is always made anew.
+        let web = match self.spare.take(p.url_schemes.is_empty().then_some(kind)) {
+            Some(web) => web,
+            None => {
+                let made = web_view(self.handler.mtm(), kind, &p.url_schemes);
+                let Some((web, schemes)) = made else { return };
+                self.schemes = schemes;
+                web
+            }
+        };
         let handler = &self.handler;
         // SAFETY: WebKit's documented API, sent dynamically; the handler
         // is unregistered when the host is dropped.
-        let web = unsafe {
-            let config: Retained<AnyObject> = msg_send![class(c"WKWebViewConfiguration"), new];
-            // A phone's WKWebViewConfiguration answers `false` here, and a
-            // page's `playsinline` does not help: the first frame of a video
-            // the page plays takes the screen. The iPad, the Mac and the
-            // other engines NSH embeds all play inline, so the iPhone does
-            // too; a page whose own control asks for the whole screen gets it.
-            let _: () = msg_send![&config, setAllowsInlineMediaPlayback: true];
-            // A page's own full-screen control (`element.requestFullscreen`)
-            // is off unless the configuration turns it on, and Safari has it
-            // on: without it bilibili's player and every other page that asks
-            // for the screen does nothing when its button is tapped. The
-            // runtime runs on iOS 15.0, where the property is not there yet.
-            let preferences: Retained<AnyObject> = msg_send![&config, preferences];
-            let has_fullscreen: Bool = msg_send![&preferences, respondsToSelector: objc2::sel!(setElementFullscreenEnabled:)];
-            if has_fullscreen.as_bool() {
-                let _: () = msg_send![&preferences, setElementFullscreenEnabled: true];
-            }
-            if p.incognito {
-                let store: Retained<AnyObject> =
-                    msg_send![class(c"WKWebsiteDataStore"), nonPersistentDataStore];
-                let _: () = msg_send![&config, setWebsiteDataStore: &*store];
-            }
-            // `zoomable`: pinch zoom past the page's viewport limits
-            // (`user-scalable=no`, `maximum-scale`). WKWebView pinches
-            // within them anyway; the configuration is read only when the
-            // web view is made.
-            if p.zoomable {
-                let _: () = msg_send![&config, setIgnoresViewportScaleLimits: Bool::YES];
-            }
-            self.schemes =
-                nsh_platform_apple::web_scheme::serve(handler.mtm(), &config, &p.url_schemes);
+        unsafe {
+            let config: Retained<AnyObject> = msg_send![&web, configuration];
             let content: Retained<AnyObject> = msg_send![&config, userContentController];
             let _: () = msg_send![&content, addScriptMessageHandler: &**handler, name: &*NSString::from_str("nsh")];
-            let alloc: Allocated<AnyObject> = msg_send![class(c"WKWebView"), alloc];
-            let web: Option<Retained<AnyObject>> = msg_send![alloc, initWithFrame: CGRect::new(CGPoint::ZERO, CGSize::ZERO), configuration: &*config];
-            let Some(web) = web else { return };
             let _: () = msg_send![&web, setNavigationDelegate: &**handler];
             let _: () = msg_send![&web, setUIDelegate: &**handler];
             // Safari's Web Inspector reaches the page in development hosts
@@ -626,10 +1018,11 @@ impl WebHost {
             );
             ui.setFrame(self.view.bounds());
             self.view.addSubview(ui);
-            web
-        };
+        }
         self.evaluations.set_web(Some(&web));
         self.web = Some(web);
+        self.spare.opened();
+        self.paint_background();
     }
 
     pub(crate) fn configure(&mut self, p: WebProps) {
@@ -681,6 +1074,7 @@ impl WebHost {
             let _: () = msg_send![web, setCustomUserAgent: ua.as_deref()];
             let scroll: Retained<AnyObject> = msg_send![web, scrollView];
             let _: () = msg_send![&scroll, setScrollEnabled: Bool::new(p.scrollable)];
+            self.hold_page(!p.scrollable);
             let _: () = msg_send![web, setAllowsBackForwardNavigationGestures: Bool::new(p.back_forward_gestures)];
             let config: Retained<AnyObject> = msg_send![web, configuration];
             let prefs: Retained<AnyObject> = msg_send![&config, defaultWebpagePreferences];
@@ -811,8 +1205,17 @@ impl WebHost {
     }
 }
 
+fn holds_first_responder(view: &UIView) -> bool {
+    view.isFirstResponder()
+        || view
+            .subviews()
+            .iter()
+            .any(|child| holds_first_responder(&child))
+}
+
 impl Drop for WebHost {
     fn drop(&mut self) {
+        self.hold_page(false);
         // A transfer still writing keeps the transport (and its events)
         // alive until WebKit confirms it stopped, so the core can clean its
         // staging directory afterwards.
@@ -829,5 +1232,58 @@ impl Drop for WebHost {
                 msg_send![&content, removeScriptMessageHandlerForName: &*NSString::from_str("nsh")];
         }
         let _ = &self.handler;
+        // An app that closed one page is likely to open another.
+        let plain = self.props.url_schemes.is_empty();
+        self.spare.closed(plain.then(|| Kind::of(&self.props)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PLAIN: Kind = Kind {
+        incognito: false,
+        zoomable: false,
+    };
+
+    #[test]
+    fn a_spare_web_view_follows_only_the_last_one_that_went() {
+        let spare = Rc::new(SpareWeb::default());
+        let on_its_way = || spare.timer.borrow().is_some();
+        spare.opened();
+        spare.opened();
+        spare.closed(Some(PLAIN));
+        assert!(!on_its_way(), "a page still shows");
+        spare.closed(Some(PLAIN));
+        assert!(on_its_way());
+        // The page that opens before it is made has its place.
+        assert!(spare.take(Some(PLAIN)).is_none());
+        assert!(!on_its_way());
+        // One with URL schemes of its own went last.
+        spare.opened();
+        spare.closed(None);
+        assert!(!on_its_way());
+    }
+
+    #[test]
+    fn a_spare_web_view_goes_to_a_page_of_its_kind_only() {
+        let spare = SpareWeb::default();
+        let made = || Retained::into_super(NSObject::new());
+        for (kind, taken) in [
+            (Some(PLAIN), true),
+            (
+                Some(Kind {
+                    incognito: true,
+                    ..PLAIN
+                }),
+                false,
+            ),
+            (None, false),
+        ] {
+            spare.web.replace(Some((PLAIN, made())));
+            assert_eq!(spare.take(kind).is_some(), taken, "{kind:?}");
+            assert!(spare.web.borrow().is_none(), "none stays beside a page");
+        }
     }
 }

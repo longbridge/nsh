@@ -232,7 +232,11 @@ impl Token {
 
 #[cfg(feature = "highlight")]
 mod syntect_syntaxes {
-    use std::{cell::RefCell, collections::HashMap, sync::OnceLock};
+    use std::{
+        cell::RefCell,
+        collections::HashMap,
+        sync::{LazyLock, OnceLock},
+    };
 
     use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxReference, SyntaxSet};
 
@@ -267,6 +271,10 @@ mod syntect_syntaxes {
     /// Deserializing the syntaxes takes about a millisecond (tens on the
     /// web): once per process, on a blocking thread where the caller can.
     static SYNTAXES: OnceLock<SyntaxSet> = OnceLock::new();
+
+    /// What an object's key is in, its quotes included.
+    static JSON_KEY: LazyLock<Scope> =
+        LazyLock::new(|| Scope::new("meta.mapping.key.json").expect("a scope's name"));
 
     nsh_core::pooled_thread_local! {
         /// The token of each scope met (building a scope's name is slow).
@@ -416,6 +424,11 @@ mod syntect_syntaxes {
                 .rev()
                 .find_map(|scope| *names.entry(*scope).or_insert_with(|| token(*scope)))
         });
+        // A JSON key is a string inside its own scope: the string is the innermost.
+        let token = match token {
+            Some(Token::String) if scopes.as_slice().contains(&*JSON_KEY) => Some(Token::Attr),
+            token => token,
+        };
         token.and_then(|token| token.settle(text.trim()))
     }
 

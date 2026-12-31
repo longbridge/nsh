@@ -45,6 +45,10 @@ pub(super) fn not_granted(what: &str, uri: &str, capability: &str) -> String {
     format!("{what} {uri} is not granted: {advice}")
 }
 
+/// The message for a web view source that is a script and not a page
+/// (`access::is_script_address`).
+pub(super) const SCRIPT_ADDRESS: &str = "a web view loads no `javascript:` address, which runs code in the page it shows: run scripts with `injectJavaScript`";
+
 /// The message for a refused media source, read against `base` as
 /// `Access::media_url` reads it.
 pub(super) fn media_not_granted(what: &str, uri: &str, base: Option<&str>) -> String {
@@ -180,12 +184,14 @@ pub(super) fn text_layout_hash(
     options: &crate::TextOptions,
     merge_paint_spans: bool,
 ) -> u64 {
-    use std::hash::{Hash as _, Hasher as _};
+    let base = alignments.layout_hash_for(text, merge_paint_spans);
+    let Some(indent) = options.indent else {
+        return base;
+    };
+    use std::hash::Hasher as _;
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    alignments
-        .layout_hash_for(text, merge_paint_spans)
-        .hash(&mut h);
-    options.indent.map(|indent| indent.0.to_bits()).hash(&mut h);
+    h.write_u64(base);
+    h.write_u32(indent.0.to_bits());
     h.finish()
 }
 
@@ -445,7 +451,7 @@ pub(super) struct StyleRecord<L, V, X> {
     /// A sticky box's insets, taken out of its layout.
     pub(super) sticky: Option<taffy::Rect<taffy::LengthPercentageAuto>>,
     pub(super) perspective: Option<Points>,
-    pub(super) object_fit: Option<ResizeMode>,
+    pub(super) image_fit: crate::style::ImageFit,
     pub(super) wants_fixed: bool,
     pub(super) env: crate::style::EnvEdges,
     pub(super) z_index: i32,
@@ -568,6 +574,7 @@ pub(super) fn shown_by(item: &MountItem) -> Shown {
         | M::Animation(_)
         | M::ComponentPropSlots { .. }
         | M::TrackStates { .. }
+        | M::Directions(_)
         | M::InputContent { .. }
         | M::Remove { .. }
         | M::Delete { .. } => Shown::Nothing,
@@ -591,6 +598,7 @@ pub(super) fn shown_by(item: &MountItem) -> Shown {
                 | C::SendInput { .. }
                 | C::SetJsResponder { .. }
                 | C::ClearJsResponder
+                | C::EndPresses
                 | C::Announce { .. }
                 | C::ImageInfo { .. }
                 | C::AccessibilityFocus
@@ -633,6 +641,16 @@ pub(super) struct TextAttachments<'a> {
     /// How those not met yet stand in their line, in the order they are met
     /// ([`Core::attachments_of`]).
     pub(super) in_line: std::slice::Iter<'a, InLine>,
+}
+
+/// What laying out an attachment ([`Core::layout_attachment`]) found.
+pub(super) struct LaidOut {
+    /// There are percentages of the text's width, of its own or of the view
+    /// it shows: it can then keep its size in another width and still move
+    /// its content, as with a padding that is one.
+    pub(super) shares: bool,
+    /// The margins its style sets are others than its last layout had.
+    pub(super) margins_changed: bool,
 }
 
 /// How an attachment stands in its line ([`Core::attachments_in_line`]).

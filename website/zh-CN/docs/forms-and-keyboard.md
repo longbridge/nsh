@@ -220,7 +220,7 @@ input()
 | `keyboardType` | `KeyboardType` | `"default"` | 键盘布局。 |
 | `returnKeyType` | `ReturnKeyType` | `"default"` | 回车键上的文字。 |
 | `autoCapitalize` | `"none" \| "sentences" \| "words" \| "characters"` | `"sentences"` | 自动大写。 |
-| `autoCorrect` | `boolean` | `true` | 系统的自动更正，以及 iOS、macOS 上的智能引号、破折号和文本替换。输入代码或标识符时关掉它。拼写由 `spellCheck` 控制。 |
+| `autoCorrect` | `boolean` | `true` | 系统的自动更正，以及 iOS、macOS 上的智能引号、破折号和文本替换；在 iOS 上还包括系统在剪切或粘贴处增删的空格。输入代码或标识符时关掉它。拼写由 `spellCheck` 控制。 |
 | `spellCheck` | `boolean` | 平台默认 | 是否用下划线标出拼写错误的单词，并提供系统建议。未设置时，Android、Windows、Web 和 macOS 多行输入框跟随 `autoCorrect`。iOS 由系统决定，`autoCorrect` 关闭时不绘制下划线。macOS 单行输入框保留 AppKit 自身状态。Linux 忽略该项，不绘制下划线。密码和 Windows 只读字段从不检查。 |
 | `autoComplete` | `AutoComplete` | | 输入框内容的类型，用于自动填充。 |
 | `multiline` | `boolean` | `false` | 多行；回车插入换行（`submitBehavior` 另有设置时除外）。 |
@@ -291,6 +291,7 @@ input()
 | `KeyboardType::Numeric` | `"numeric"` | 与 React Native 相同：iOS 上是小数键盘；Android 上是带正负号和小数点的数字键盘。 |
 | `KeyboardType::NumbersAndPunctuation` | `"numbers-and-punctuation"` | 数字、负号和标点（iOS 的数字与标点键盘；Android 上是带正负号和小数点的数字键盘）。在 iOS 上输入负数时使用它。 |
 | `KeyboardType::Phone` | `"phone-pad"` | 电话拨号盘。 |
+| `KeyboardType::AsciiCapable` | `"ascii-capable"` | 拉丁字母和数字，用于验证码和命令：需要组字的键盘（拼音、假名）显示英文布局。在浏览器中是文本键盘。 |
 
 在 iOS 上，`.keyboard_appearance(KeyboardAppearance::Dark)`（TSX 的 `ios={{ keyboardAppearance: "dark" }}`；或浅色、默认）让键盘使用浅色或深色外观而不随系统外观变化，适合在浅色模式下运行的深色应用。Android 的键盘始终跟随系统主题。
 
@@ -335,7 +336,7 @@ input()
 | `SubmitBehavior::Submit` | `"submit"` | 触发提交事件，输入框保持焦点 | |
 | `SubmitBehavior::Newline` | `"newline"` | 插入换行（仅多行输入框） | 多行输入框 |
 
-设置了 `"submit"` 或 `"blurAndSubmit"` 的多行输入框像聊天输入框一样按回车发送，文本仍会自动换行；使用硬件键盘时（桌面、Mac、平板的外接键盘），Shift+Return 或 Option / Alt+Return 插入换行。用回车确认输入法的候选词（例如中文或日文输入）只会上屏，不会提交。
+设置了 `"submit"` 或 `"blurAndSubmit"` 的多行输入框像聊天输入框一样按回车发送，文本仍会自动换行；使用硬件键盘时（桌面、Mac、平板的外接键盘），Shift+Return 或 Option / Alt+Return 插入换行。在 Android 上，屏幕键盘的操作键负责发送，键盘自己输入的换行（支持 Shift 加回车的键盘）会插入文本。用回车确认输入法的候选词（例如中文或日文输入）只会上屏，不会提交。
 
 要切换到下一个字段，保存输入框的 ref（Rust 中是 `element_ref()` 和 `.element_ref(&r)`，TSX 中是 `ref`）并调用 `focus()`：
 
@@ -685,7 +686,7 @@ input()
 
 ### 滚动视图内：自动处理
 
-当键盘弹出、而获得焦点的输入框位于滚动视图或列表中时，NSH 会给滚动视图加上底部 inset，高度等于应用按键盘排版之后键盘仍盖住的那一段，并把输入框滚动到可见位置。应用已经把滚动视图让到键盘上方时（例如下文用 `env(keyboard-inset-height)` 加了底部内边距的页面），不再加 inset。在 iOS 上，之后用户打字或移动光标时，滚动视图会跟着光标走：[随内容增高](#自动增高的多行输入框)的输入框，正在写的那一行始终在键盘上方；比键盘上方空间还高的输入框，显示的是光标所在的那一段。这是原生完成的，不需要任何代码。长表单就是一个装满输入框的滚动视图：
+当键盘弹出、而获得焦点的输入框位于滚动视图或列表中时，NSH 会给滚动视图加上底部 inset，高度等于应用按键盘排版之后键盘仍盖住的那一段，并把输入框滚动到可见位置。应用已经把滚动视图让到键盘上方时（例如下文用 `env(keyboard-inset-height)` 加了底部内边距的页面），不再加 inset。在 iOS 和 Android 上，之后用户打字或移动光标时，滚动视图会跟着光标走：[随内容增高](#自动增高的多行输入框)的输入框，正在写的那一行始终在键盘上方；比键盘上方空间还高的输入框，显示的是光标所在的那一段。这是原生完成的，不需要任何代码。长表单就是一个装满输入框的滚动视图：
 
 ```tsx tabs
 <Scroll style={{ flex: 1 }} keyboardDismissMode="on-drag" keyboardShouldPersistTaps="handled">

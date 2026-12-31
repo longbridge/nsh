@@ -30,6 +30,8 @@ function App() {
   const changes = signal(0);
   const events = signal<string[]>([]);
   const asks = signal(0);
+  const photo = signal(0);
+  const photos = signal(0);
   const log = (e: string) => events.set([...events(), e]);
   const slide = (i: number, name: string) => (
     <CarouselItem testID={`slide-${i}`} accessibilityLabel={`${i + 1} of 3`} class="h-full w-[200px]">
@@ -110,10 +112,30 @@ function App() {
           <CarouselPaginationItem testID="k-dot-1" index={1} accessibilityLabel="Kept 2" class="h-[10px] w-[10px]" />
         </CarouselPagination>
       </Carousel>
+      <Carousel
+        testID="several"
+        index={photo()}
+        onChange={({ index: next }) => {
+          photos.set(photos() + 1);
+          photo.set(next);
+        }}
+        accessibilityLabel="Photos"
+      >
+        <CarouselContent testID="several-content" class="h-[20px] w-[100px]">
+          {[0, 1, 2, 3].map(() => (
+            <CarouselItem class="h-[20px] w-[50px]" />
+          ))}
+        </CarouselContent>
+        <CarouselPagination class="flex-row">
+          <CarouselPaginationItem testID="s-dot-3" index={3} accessibilityLabel="Photo 4" class="h-[10px] w-[10px]" />
+        </CarouselPagination>
+      </Carousel>
       <Text>{`Index: ${index()}`}</Text>
       <Text>{`Changes: ${changes()}`}</Text>
       <Text>{`Events: ${events().join(",")}`}</Text>
       <Text>{`Asks: ${asks()}`}</Text>
+      <Text>{`Photo: ${photo()}`}</Text>
+      <Text>{`Photo changes: ${photos()}`}</Text>
     </View>
   );
 }

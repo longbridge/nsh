@@ -184,9 +184,34 @@ pub(crate) fn band(
             end_active(Points::ZERO);
         }
     };
+    // ARIA `aria-orientation` is the direction of the separator bar itself:
+    // a vertical bar separates horizontal panes, and a horizontal bar separates
+    // vertical panes.
+    let bar_orientation = match axis {
+        Axis::Horizontal => Axis::Vertical,
+        Axis::Vertical => Axis::Horizontal,
+    };
     let band = view()
         .group()
-        .role(AccessibilityRole::Adjustable)
+        // Assistive technologies cannot drag one kept to the pointer. A view
+        // without a role is nothing to them in a desktop's window; a terminal
+        // and Android know a handle by its role (Android with its direction,
+        // to keep a drag of it from the back gesture), so there it is hidden.
+        .map(|v| {
+            let pointer_only = use_context::<PointerOnly>().is_some();
+            if pointer_only && is_desktop() && cell.is_none() {
+                return v;
+            }
+            let v = v
+                .role(AccessibilityRole::Splitter)
+                .accessibility_orientation(Some(bar_orientation));
+            if pointer_only {
+                v.accessibility_elements_hidden(true)
+            } else {
+                v
+            }
+        })
+        .disabled(disabled)
         .map(|v| match axis {
             Axis::Horizontal => v.flex_row().w(extent).cursor(Cursor::ColResize),
             Axis::Vertical => v.flex_col().h(extent).cursor(Cursor::RowResize),
@@ -198,10 +223,9 @@ pub(crate) fn band(
         })
         // A terminal shows no pointer's shape, and its layout knows a
         // divider by its cursor: a disabled band stays one Cell there.
-        .style_when(
-            move || disabled.get() && cell.is_none(),
-            |s| s.cursor(Cursor::Default),
-        )
+        .when(cell.is_none(), |v| {
+            v.disabled_style(|s| s.cursor(Cursor::Default))
+        })
         .when(!is_desktop(), |v| {
             let slop = match axis {
                 Axis::Horizontal => Edges {
@@ -403,9 +427,10 @@ fn terminal_band(
 }
 
 /// Provided around a [`ResizeHandle`], it keeps the handle to the pointer:
-/// no stop of Tab in a terminal either (a table's column handles, which
-/// would otherwise put a stop per column after the table, as
-/// `gpui-component`'s table resizes with the mouse only).
+/// hidden from assistive technologies, and no stop of Tab in a terminal
+/// either (a table's column handles, which would otherwise put a stop per
+/// column after the table, as `gpui-component`'s table resizes with the
+/// mouse only).
 #[derive(Clone, Copy)]
 pub(crate) struct PointerOnly;
 

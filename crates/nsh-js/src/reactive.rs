@@ -368,7 +368,7 @@ fn keep_error(cx: *mut JsContext, exception: JsValue) {
 /// its budget, or its engine closing). `catch` never sees one, so an error
 /// boundary does not either: its fallback would run in the call being
 /// stopped, and show an app that closes as one that crashed.
-fn is_interrupt(exception: JsValue) -> bool {
+pub(crate) fn is_interrupt(exception: JsValue) -> bool {
     // SAFETY: a flag check of a live value.
     unsafe { qjs::JS_IsUncatchableError(exception) }
 }

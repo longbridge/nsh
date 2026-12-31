@@ -26,6 +26,47 @@ pub(crate) fn rect(x: f32, y: f32, width: f32, height: f32) -> Bounds<Points> {
     }
 }
 
+/// A map of the plane that only scales, by positive amounts, and moves.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Upright {
+    /// Along x and y.
+    pub(crate) scale: (f32, f32),
+    /// Where `(0, 0)` goes.
+    pub(crate) origin: (f32, f32),
+}
+
+impl Upright {
+    /// Leaves every point where it is.
+    pub(crate) const IDENTITY: Upright = Upright {
+        scale: (1.0, 1.0),
+        origin: (0.0, 0.0),
+    };
+
+    /// This map, then `outer`.
+    pub(crate) fn then(self, outer: Upright) -> Upright {
+        let (sx, sy) = outer.scale;
+        Upright {
+            scale: (self.scale.0 * sx, self.scale.1 * sy),
+            origin: (
+                self.origin.0 * sx + outer.origin.0,
+                self.origin.1 * sy + outer.origin.1,
+            ),
+        }
+    }
+
+    /// As Direct2D's 3x2 matrix.
+    pub(crate) fn to_3x2(self) -> Matrix3x2 {
+        Matrix3x2 {
+            M11: self.scale.0,
+            M12: 0.0,
+            M21: 0.0,
+            M22: self.scale.1,
+            M31: self.origin.0,
+            M32: self.origin.1,
+        }
+    }
+}
+
 /// A 4x4 transform (row-vector convention: `m[row][col]`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Mat4 {
@@ -57,13 +98,17 @@ impl Mat4 {
 
     /// `a · b`: `a` applied to points first, then `b`.
     pub(crate) fn mul(a: &Mat4, b: &Mat4) -> Mat4 {
-        let mut out = [[0.0f32; 4]; 4];
-        for (r, row) in out.iter_mut().enumerate() {
-            for (c, v) in row.iter_mut().enumerate() {
-                *v = (0..4).map(|k| a.m[r][k] * b.m[k][c]).sum();
-            }
+        // By whole rows, which compiles to vector instructions.
+        Mat4 {
+            m: a.m.map(|[x, y, z, w]| b.combine(x, y, z, w)),
         }
-        Mat4 { m: out }
+    }
+
+    /// The rows, each times its factor, added up.
+    #[inline]
+    fn combine(&self, x: f32, y: f32, z: f32, w: f32) -> [f32; 4] {
+        let [a, b, c, d] = &self.m;
+        std::array::from_fn(|i| x * a[i] + y * b[i] + z * c[i] + w * d[i])
     }
 
     /// `op` applied to points before `self`.
@@ -83,17 +128,17 @@ impl Mat4 {
 
     /// Translated by `(x, y, z)` (applied first).
     pub(crate) fn translate_3d(self, x: f32, y: f32, z: f32) -> Mat4 {
-        let mut t = Mat4::IDENTITY;
-        t.m[3] = [x, y, z, 1.0];
-        self.then_before(&t)
+        let mut out = self;
+        out.m[3] = self.combine(x, y, z, 1.0);
+        out
     }
 
     /// Scaled (applied first).
     pub(crate) fn scale(self, sx: f32, sy: f32) -> Mat4 {
-        let mut t = Mat4::IDENTITY;
-        t.m[0][0] = sx;
-        t.m[1][1] = sy;
-        self.then_before(&t)
+        let mut out = self;
+        out.m[0] = self.m[0].map(|v| v * sx);
+        out.m[1] = self.m[1].map(|v| v * sy);
+        out
     }
 
     /// Rotated by `degrees` in the plane, clockwise on screen (y down), as
@@ -162,6 +207,16 @@ impl Mat4 {
             && self.m[0][1] == 0.0
             && self.m[1][0] == 0.0
             && self.m[1][1] == 1.0
+    }
+
+    /// The plane's map as [`Upright`], when it is one.
+    pub(crate) fn upright(&self) -> Option<Upright> {
+        let m = &self.m;
+        (self.is_affine() && m[0][1] == 0.0 && m[1][0] == 0.0 && m[0][0] > 0.0 && m[1][1] > 0.0)
+            .then(|| Upright {
+                scale: (m[0][0], m[1][1]),
+                origin: (m[3][0], m[3][1]),
+            })
     }
 
     /// The plane's affine map as Direct2D's 3x2 matrix (exact when
@@ -285,6 +340,29 @@ mod tests {
 
     fn close(a: (f32, f32), b: (f32, f32)) -> bool {
         (a.0 - b.0).abs() < 1e-3 && (a.1 - b.1).abs() < 1e-3
+    }
+
+    #[test]
+    fn moving_and_scaling_match_the_whole_product() {
+        let mut m = Mat4::new().rotate(17.0).skew(3.0, 5.0).perspective(700.0);
+        m.m[3] = [12.3, -4.56, 7.89, 1.0];
+        // Each entry as a row times a column, term by term.
+        let product = |a: &Mat4, b: &Mat4| {
+            let mut out = Mat4::IDENTITY;
+            for r in 0..4 {
+                for c in 0..4 {
+                    out.m[r][c] = (0..4).map(|k| a.m[r][k] * b.m[k][c]).sum();
+                }
+            }
+            out
+        };
+        assert_eq!(Mat4::mul(&m, &m), product(&m, &m));
+        let mut t = Mat4::IDENTITY;
+        t.m[3] = [0.1, -20.7, 3.3, 1.0];
+        assert_eq!(m.translate_3d(0.1, -20.7, 3.3), product(&t, &m));
+        let mut t = Mat4::IDENTITY;
+        (t.m[0][0], t.m[1][1]) = (1.01, 0.37);
+        assert_eq!(m.scale(1.01, 0.37), product(&t, &m));
     }
 
     #[test]

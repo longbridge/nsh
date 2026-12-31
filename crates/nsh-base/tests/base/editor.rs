@@ -17,7 +17,7 @@ use nsh_base::editor::{
     EditorPosition, EditorSearch, EditorSearchResult, EditorSelection, editor,
 };
 use nsh_core::{
-    AccessibilityValue, MountItem, NodeId, PayloadValue, PointerEvents, Size,
+    AccessibilityValue, MountItem, NodeId, PayloadValue, Point, PointerEvents, Size,
     platform::{Idiom, Os},
     prelude::*,
 };
@@ -3222,6 +3222,149 @@ fn the_gutter_fits_line_numbers_in_a_font_that_comes_late() {
     assert_eq!(width(&app), px(240.0));
 }
 
+/// CJK marks are as wide as the app's language draws them, in a decoration's
+/// own font and in the texts of the line numbers too. Another language while
+/// the editor shows places the caret and sizes the gutter as if the app had
+/// started in it.
+#[test]
+fn another_language_measures_decorations_and_line_numbers_again() {
+    use nsh_base::editor::{EditorDecoration, EditorLineNumbers, EditorRange};
+    use nsh_core::platform::Locale;
+
+    use super::rich_editor::sizing::ProportionalWrapEngine;
+
+    /// Its `，` is as wide as a `W` in English only: not without a language.
+    struct Localized;
+
+    impl nsh_core::TextEngine for Localized {
+        type Prepared = <ProportionalWrapEngine as nsh_core::TextEngine>::Prepared;
+
+        fn prepare(&self, text: &nsh_core::AttributedText) -> Self::Prepared {
+            let mut text = text.clone();
+            if text.locale == Locale::parse("en") {
+                text.text = text.text.replace('，', "W");
+            }
+            ProportionalWrapEngine.prepare(&text)
+        }
+
+        fn measure(&self, prepared: &Self::Prepared, width: Option<Points>) -> Size<Points> {
+            ProportionalWrapEngine.measure(prepared, width)
+        }
+
+        fn layout(&self, prepared: &Self::Prepared, size: Size<Points>) -> nsh_core::TextLayout {
+            ProportionalWrapEngine.layout(prepared, size)
+        }
+
+        fn lines(&self, layout: &nsh_core::TextLayout) -> Vec<nsh_core::TextLine> {
+            ProportionalWrapEngine.lines(layout)
+        }
+
+        fn caret_rect(
+            &self,
+            layout: &nsh_core::TextLayout,
+            position: nsh_core::TextPosition,
+        ) -> Option<Bounds<Points>> {
+            ProportionalWrapEngine.caret_rect(layout, position)
+        }
+    }
+
+    #[component]
+    fn Decorated() -> impl IntoElement {
+        let mut large = EditorDecoration::default();
+        large.range = EditorRange::new(EditorPosition::new(0, 0), EditorPosition::new(0, 3));
+        large.font_size = Some(px(26.0));
+        view().test_id("editor").w(px(1200.0)).h(px(200.0)).child(
+            editor()
+                .default_value("中，文")
+                .decorations(vec![large])
+                .line_numbers(EditorLineNumbers::from_fn(|_| "一，二"))
+                .size_full(),
+        )
+    }
+
+    let start = |locale: &str| {
+        let mut config = EngineConfig {
+            viewport: Size::new(px(1200.0), px(400.0)),
+            ..EngineConfig::new(nsh_testing::windowed_root::<Decorated>())
+        };
+        config.environment.os = Os::Linux;
+        config.environment.idiom = Idiom::Desktop;
+        config.environment.locale = Locale::parse(locale).unwrap();
+        let mut app = Headless::start_with_text_engine(config, || Localized).unwrap();
+        see(&mut app, "一，二");
+        app.type_text("id:editor", "").unwrap();
+        app
+    };
+    // The gutter's width, and the caret's way along the line.
+    let places = |app: &mut Headless| {
+        let mut caret = |key: &str| {
+            app.press_key(key).unwrap();
+            app.settle();
+            let carets = app.screen().layout_nodes().into_iter();
+            let mut carets = carets.filter(|n| {
+                (n.bounds.size.width.0 - 2.0).abs() < 0.01 && n.bounds.size.height.0 >= 10.0
+            });
+            carets.next().expect("a caret").bounds.origin.x
+        };
+        let along = caret("end") - caret("home");
+        let number = app.screen().layout("text:一，二").unwrap();
+        (number.expect("a number").bounds.size.width, along)
+    };
+    let english = (px(160.0), px(160.0));
+    let chinese = (px(60.0), px(60.0));
+    for (from, before, to, after) in [
+        ("en", english, "zh-Hans", chinese),
+        ("zh-Hans", chinese, "en", english),
+    ] {
+        let mut app = start(from);
+        assert_eq!(places(&mut app), before, "started in {from}");
+        let locale = Locale::parse(to).unwrap();
+        app.set_environment("another language", |e| e.locale = locale)
+            .unwrap();
+        app.settle();
+        assert_eq!(places(&mut app), after, "{from} changed to {to}");
+    }
+}
+
+/// Decorations are carried with the edits until the app sets new ones: the
+/// app's language changing is no new set, though their labels are measured
+/// in it.
+#[test]
+fn another_language_leaves_decorations_where_edits_carried_them() {
+    use nsh_base::editor::{EditorDecoration, EditorRange};
+    use nsh_core::platform::Locale;
+
+    #[component]
+    fn Labeled() -> impl IntoElement {
+        let mut named = EditorDecoration::default();
+        named.range = EditorRange::new(EditorPosition::new(1, 0), EditorPosition::new(1, 3));
+        named.label = Some("Tag".into());
+        view().test_id("editor").w(px(600.0)).h(px(200.0)).child(
+            editor()
+                .default_value("note\none two")
+                .decorations(vec![named])
+                .size_full(),
+        )
+    }
+
+    let mut app = start_component::<Labeled>("Tag");
+    app.type_text("id:editor", "").unwrap();
+    // An empty line above, with the caret on it.
+    for key in ["ctrl+home", "enter", "up"] {
+        app.press_key(key).unwrap();
+    }
+    app.settle();
+    see(&mut app, "note");
+    app.set_environment("another language", |e| {
+        e.locale = Locale::parse("zh-Hans").unwrap();
+    })
+    .unwrap();
+    app.settle();
+    // On its first lines again, the label would cover "not".
+    see(&mut app, "note");
+    see(&mut app, "Tag");
+}
+
 /// With soft wrap a wider gutter wraps the lines sooner, which moves lines
 /// out of the rows made. A wide text among those must not make the gutter
 /// narrow again, and so back and forth.
@@ -5275,6 +5418,75 @@ fn selection_rects_follow_the_clamped_sink() {
     // Back at the top, the sink stays on the last of 20 visible rows
     // while the selection head is still on row 32.
     assert_eq!(value.text_selection_rects[0].origin.y, px(-380.0));
+}
+
+/// The tops the sink was placed at since the last look, in the editor.
+fn watch_sink(app: &mut Headless) -> Arc<Mutex<Vec<f32>>> {
+    let tops = Arc::new(Mutex::new(Vec::new()));
+    let (into, mut sink) = (tops.clone(), None);
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            match item {
+                MountItem::ViewProps { id, props }
+                    if props.accessibility.label.as_deref() == Some("Code") =>
+                {
+                    sink = Some(*id);
+                }
+                MountItem::Frame { id, frame } if Some(*id) == sink => {
+                    into.lock().unwrap().push(frame.origin.y.0);
+                }
+                _ => {}
+            }
+        }
+    });
+    // It is known once its props changed.
+    focus(app);
+    keys(app, &["ctrl+home", "shift+right", "left"]);
+    keys(app, &["down", "down", "down", "down", "down", "down"]);
+    tops
+}
+
+/// A view that moves on every frame of a scroll has AppKit lay out the
+/// whole window again.
+#[test]
+fn the_sink_waits_for_the_end_of_a_scroll() {
+    let text = ["line"; 200].join("\n");
+    let (mut app, _) = start_accessibility(&text);
+    let tops = watch_sink(&mut app);
+    let caret = *tops.lock().unwrap().last().expect("the sink's place");
+    assert_eq!(caret, 120.0, "on the seventh row");
+    tops.lock().unwrap().clear();
+
+    // Ten frames, with the caret in view all the way.
+    app.scroll("id:editor", px(100.0)).unwrap();
+    let expected = [caret - 10.0, caret - 100.0];
+    assert_eq!(*tops.lock().unwrap(), expected, "at its start and its end");
+}
+
+/// A wheel's turn tells no end here, and the caret may move meanwhile.
+#[test]
+fn the_sink_finds_the_caret_again_without_the_end_of_a_scroll() {
+    let text = ["line"; 200].join("\n");
+    let (mut app, _) = start_accessibility(&text);
+    let tops = watch_sink(&mut app);
+    let wheel = |app: &mut Headless| {
+        app.wheel("id:editor", Point::new(px(0.0), px(20.0)))
+            .unwrap();
+    };
+    wheel(&mut app);
+    wheel(&mut app);
+    for _ in 0..200 {
+        if tops.lock().unwrap().last() == Some(&80.0) {
+            break;
+        }
+        app.wait(Duration::from_millis(10)).unwrap();
+    }
+    assert_eq!(tops.lock().unwrap().last(), Some(&80.0), "once it is quiet");
+
+    wheel(&mut app);
+    wheel(&mut app);
+    keys(&mut app, &["down"]);
+    assert_eq!(tops.lock().unwrap().last(), Some(&60.0), "at the new caret");
 }
 
 #[test]

@@ -109,6 +109,16 @@ jobs:
           components: clippy
           targets: x86_64-pc-windows-gnullvm
 
+      # The builds go to the drive of the checkout, which is nearly empty: the
+      # system drive has room for few of them, and ran out while the examples'
+      # hosts built. A junction, so the builds and their cache keep their paths.
+      - name: Keep the builds on the checkout's drive
+        shell: pwsh
+        run: |
+          $builds = Join-Path $env:RUNNER_TEMP 'cargo-targets'
+          New-Item -ItemType Directory -Force -Path $builds, "$HOME\.cargo" | Out-Null
+          New-Item -ItemType Junction -Path "$HOME\.cargo\targets" -Target $builds | Out-Null
+
       # huacnlee/cargo, and the dependencies' builds: main's runs save
       # them, pull requests restore them.
       - name: Cargo
@@ -203,7 +213,8 @@ jobs:
         run: |
           df -h || true
           targets="$(cygpath -u "${CARGO_HOME:-$HOME/.cargo}")/targets"
-          find "$targets" -mindepth 1 -maxdepth 1 ! -name shared-deps -exec rm -rf {} + ||
+          # The slash: `find` does not enter a junction named without one.
+          find "$targets/" -mindepth 1 -maxdepth 1 ! -name shared-deps -exec rm -rf {} + ||
             echo "::warning::Some builds could not be removed; the disk may run out below."
           df -h || true
 

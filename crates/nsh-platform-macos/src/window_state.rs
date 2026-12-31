@@ -885,6 +885,17 @@ pub(crate) fn centered(size: NSSize, area: NSRect) -> NSPoint {
     NSPoint::new(x, y)
 }
 
+/// Where `frame` goes to lie within `area` (both in screen coordinates,
+/// from the bottom), moved as little as it takes; one wider or taller than
+/// the area keeps its left edge and its top (the title bar) in it.
+pub(crate) fn within(frame: NSRect, area: NSRect) -> NSPoint {
+    let right = area.origin.x + area.size.width - frame.size.width;
+    let x = frame.origin.x.min(right).max(area.origin.x);
+    let top = area.origin.y + area.size.height - frame.size.height;
+    let y = frame.origin.y.max(area.origin.y).min(top);
+    NSPoint::new(x, y)
+}
+
 /// The height of the primary screen, whose bottom left corner Cocoa's
 /// screen coordinates start from.
 pub(crate) fn primary_height(mtm: MainThreadMarker) -> f64 {

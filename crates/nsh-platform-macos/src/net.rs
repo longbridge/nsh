@@ -12,16 +12,21 @@ use std::{
     ptr::NonNull,
     sync::{
         Arc, LazyLock, Mutex, OnceLock,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc::{Sender, channel},
     },
+    time::Duration,
 };
 
 use nsh_core::image::loader::Transport;
 use nsh_engine::{
     FetchEvent, FetchEvents, FetchTask, HttpBody, HttpCache, HttpHead, HttpRequest, Network,
 };
-use nsh_platform_apple::http_store::{self, Answer, EmbeddedApp, Keep, MemoryOnly};
+use nsh_platform_apple::{
+    head_deadline::{self, HeadDeadline, TIMED_OUT},
+    http_store::{self, Answer, EmbeddedApp, Keep, MemoryOnly},
+    shared_data::shared_data,
+};
 use objc2::{
     AnyThread, DefinedClass, define_class, msg_send,
     rc::{Retained, autoreleasepool},
@@ -60,15 +65,20 @@ pub(crate) fn embedded_network(app: EmbeddedApp) -> Arc<dyn Network> {
 /// Bytes the bound stream pair buffers between the writer and the task.
 const BODY_BUFFER: usize = 64 << 10;
 
+/// How long a request may go without moving before its response's head. (The
+/// body has no deadline: an event stream may be quiet for long.)
+const HEAD_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 60 });
+
 /// A task: its session's number ([`Session`]) and, as those repeat from one
 /// session to the next, its identifier.
 type TaskKey = (u32, usize);
 
-/// A task under way: what the delegate reports to, and how much of its
-/// response is stored.
+/// A task under way: what the delegate reports to, how much of its response
+/// is stored, and its deadline until the response's head.
 struct Reporting {
     events: FetchEvents,
     keep: Keep,
+    head: Option<HeadDeadline>,
 }
 
 type Tasks = Mutex<FxHashMap<TaskKey, Reporting>>;
@@ -98,11 +108,48 @@ fn report(session: u32, task: &NSURLSessionTask, event: FetchEvent) {
     let mut tasks = tasks().lock().expect("tasks");
     let done = matches!(event, FetchEvent::End | FetchEvent::Failed(_));
     if let Some(task) = tasks.get_mut(&key) {
+        if matches!(event, FetchEvent::Head(_)) {
+            task.head = None;
+        }
         (task.events)(event);
     }
     if done {
         tasks.remove(&key);
     }
+}
+
+/// Task `key` moved, which puts its deadline off.
+fn moved(key: TaskKey) {
+    let mut tasks = tasks().lock().expect("tasks");
+    if let Some(head) = tasks.get_mut(&key).and_then(|task| task.head.as_mut()) {
+        head.moved();
+    }
+}
+
+/// Whether a timer runs [`end_late`]: one for all tasks, however many start.
+static WATCHED: AtomicBool = AtomicBool::new(false);
+
+/// Fails the tasks whose deadline passed; how long until the next one's.
+fn end_late() -> Option<Duration> {
+    let mut tasks = tasks().lock().expect("tasks");
+    let mut next: Option<Duration> = None;
+    tasks.retain(|_, task| {
+        let Some(head) = &task.head else {
+            return true;
+        };
+        let Some(left) = head.left() else {
+            (task.events)(FetchEvent::Failed(TIMED_OUT.to_owned()));
+            head.task().cancel();
+            return false;
+        };
+        next = Some(next.map_or(left, |next| next.min(left)));
+        true
+    });
+    if next.is_none() {
+        // Under the lock: a task registered later starts the timer again.
+        WATCHED.store(false, Ordering::Relaxed);
+    }
+    next
 }
 
 struct UrlSessionNetwork {
@@ -258,11 +305,14 @@ impl UrlSessionNetwork {
             return Box::new(Failed);
         };
         let ns = NSMutableURLRequest::requestWithURL(&url);
+        head_deadline::no_timeout(&ns);
         // `GET` is what a request is made with.
         if request.method != "GET" {
             ns.setHTTPMethod(&NSString::from_str(&request.method));
         }
-        ns.setCachePolicy(cache_policy(request.cache));
+        if request.cache != HttpCache::Default {
+            ns.setCachePolicy(cache_policy(request.cache));
+        }
         if !cookies {
             ns.setHTTPShouldHandleCookies(false);
         }
@@ -273,6 +323,7 @@ impl UrlSessionNetwork {
         match &request.body {
             HttpBody::Empty => {}
             HttpBody::Bytes(bytes) => ns.setHTTPBody(Some(&NSData::with_bytes(bytes))),
+            HttpBody::Shared(bytes) => ns.setHTTPBody(Some(&shared_data(bytes.clone()))),
             HttpBody::Stream => {
                 let (mut input, mut output) = (None, None);
                 NSStream::getBoundStreamsWithBufferSize_inputStream_outputStream(
@@ -304,8 +355,12 @@ impl UrlSessionNetwork {
             events = Box::new(move |e| (reported.lock().expect("events"))(e));
             (output, shared)
         });
+        let head = Some(HeadDeadline::new(
+            Retained::into_super(task.clone()),
+            HEAD_LIMIT,
+        ));
         // Registered before the task starts: the delegate may report at once.
-        (tasks().lock().expect("tasks")).insert(key, Reporting { events, keep });
+        (tasks().lock().expect("tasks")).insert(key, Reporting { events, keep, head });
         let body = writer.map(|(output, events)| {
             let (tx, rx) = channel::<Option<Vec<u8>>>();
             let output = Output(output);
@@ -316,6 +371,9 @@ impl UrlSessionNetwork {
             tx
         });
         task.resume();
+        if !WATCHED.swap(true, Ordering::Relaxed) {
+            head_deadline::watch(HEAD_LIMIT, end_late);
+        }
         Box::new(Task { task, key, body })
     }
 }
@@ -366,19 +424,18 @@ impl FetchTask for Failed {
     fn cancel(self: Box<Self>) {}
 }
 
-/// The head of an HTTP response.
-fn head(response: &NSURLResponse, requested: Option<Retained<NSURL>>) -> Result<HttpHead, String> {
-    let Some(http) = response.downcast_ref::<NSHTTPURLResponse>() else {
-        return Err("not an HTTP response".to_owned());
-    };
+/// The head of an HTTP response to `task`, whose session follows redirects if
+/// `follow`. (The request is copied to be looked at, so only when it matters.)
+fn head(response: &NSHTTPURLResponse, task: &NSURLSessionTask, follow: bool) -> HttpHead {
     let url = response.URL();
-    let redirected = (requested.as_ref().zip(url.as_ref())).is_some_and(|(r, url)| r != url);
+    let redirected =
+        follow && (requested(task).as_ref().zip(url.as_ref())).is_some_and(|(r, url)| r != url);
     let url = url
-        .or(requested)
+        .or_else(|| requested(task))
         .and_then(|url| url.absoluteString())
         .map(|url| url.to_string())
         .unwrap_or_default();
-    let (keys, values) = http.allHeaderFields().to_vecs();
+    let (keys, values) = response.allHeaderFields().to_vecs();
     let headers = keys
         .iter()
         .zip(values.iter())
@@ -388,14 +445,14 @@ fn head(response: &NSURLResponse, requested: Option<Retained<NSURL>>) -> Result<
             Some((k.to_string(), v.to_string()))
         })
         .collect();
-    Ok(HttpHead {
-        status: http.statusCode() as u16,
+    HttpHead {
+        status: response.statusCode() as u16,
         // HTTP/2 and 3 have no reason phrases; browsers report "" too.
         status_text: String::new(),
         redirected,
         url,
         headers,
-    })
+    }
 }
 
 /// The URL the task was made with.
@@ -428,11 +485,12 @@ define_class!(
         fn will_redirect(
             &self,
             _session: &NSURLSession,
-            _task: &NSURLSessionTask,
+            task: &NSURLSessionTask,
             response: &NSHTTPURLResponse,
             request: &NSURLRequest,
             completion: &block2::DynBlock<dyn Fn(*mut NSURLRequest)>,
         ) {
+            moved((self.ivars().session, task.taskIdentifier()));
             let next = if self.ivars().follow {
                 self.ivars().memory_only.redirected(response);
                 request as *const NSURLRequest as *mut NSURLRequest
@@ -440,6 +498,18 @@ define_class!(
                 std::ptr::null_mut()
             };
             completion.call((next,));
+        }
+
+        #[unsafe(method(URLSession:task:didSendBodyData:totalBytesSent:totalBytesExpectedToSend:))]
+        fn did_send_body_data(
+            &self,
+            _session: &NSURLSession,
+            task: &NSURLSessionTask,
+            _sent: i64,
+            _total: i64,
+            _expected: i64,
+        ) {
+            moved((self.ivars().session, task.taskIdentifier()));
         }
 
         #[unsafe(method(URLSession:task:needNewBodyStream:))]
@@ -478,18 +548,19 @@ define_class!(
             response: &NSURLResponse,
             completion: &block2::DynBlock<dyn Fn(NSURLSessionResponseDisposition)>,
         ) {
-            match head(response, requested(task)) {
-                Ok(head) => {
-                    let answer = Answer::new(&head.headers);
-                    report(self.ivars().session, task, FetchEvent::Head(head));
-                    completion.call((NSURLSessionResponseDisposition::Allow,));
-                    self.settle(task, answer);
-                }
-                Err(e) => {
-                    report(self.ivars().session, task, FetchEvent::Failed(e));
-                    completion.call((NSURLSessionResponseDisposition::Cancel,));
-                }
-            }
+            let Some(http) = response.downcast_ref::<NSHTTPURLResponse>() else {
+                let error = "not an HTTP response".to_owned();
+                report(self.ivars().session, task, FetchEvent::Failed(error));
+                completion.call((NSURLSessionResponseDisposition::Cancel,));
+                return;
+            };
+            // First, so that the body is on its way meanwhile. It is reported
+            // on this queue, after the head.
+            completion.call((NSURLSessionResponseDisposition::Allow,));
+            let head = head(http, task, self.ivars().follow);
+            let answer = Answer::new(&head.headers);
+            report(self.ivars().session, task, FetchEvent::Head(head));
+            self.settle(task, response, answer);
         }
 
         #[unsafe(method(URLSession:dataTask:willCacheResponse:completionHandler:))]
@@ -521,14 +592,18 @@ define_class!(
             task: &NSURLSessionDataTask,
             data: &NSData,
         ) {
-            report(self.ivars().session, task, FetchEvent::Data(http_store::to_vec(data)));
+            report(
+                self.ivars().session,
+                task,
+                FetchEvent::Data(http_store::to_vec(data)),
+            );
         }
     }
 );
 
 impl Delegate {
-    /// Settles how much of `task`'s response is stored.
-    fn settle(&self, task: &NSURLSessionTask, answer: Answer) {
+    /// Settles how much of `response`, `task`'s, is stored.
+    fn settle(&self, task: &NSURLSessionTask, response: &NSURLResponse, answer: Answer) {
         let key = (self.ivars().session, task.taskIdentifier());
         let known = |keep: Option<Keep>| {
             let mut tasks = tasks().lock().expect("tasks");
@@ -538,7 +613,8 @@ impl Delegate {
         };
         // Not under the lock: it asks the cookies.
         if let Some(keep) = known(None) {
-            known(Some(self.ivars().memory_only.settle(keep, task, answer)));
+            let keep = self.ivars().memory_only.settle(keep, response, answer);
+            known(Some(keep));
         }
     }
 
@@ -559,8 +635,8 @@ mod tests {
         io::{BufRead, BufReader, Write},
         net::TcpListener,
         path::Path,
-        sync::atomic::{AtomicBool, AtomicUsize},
-        time::{Duration, Instant},
+        sync::{atomic::AtomicUsize, mpsc::Receiver},
+        time::Instant,
     };
 
     use nsh_core::image::loader::Get;
@@ -571,6 +647,8 @@ mod tests {
     /// A server on this machine that answers every request with the `Cookie`
     /// it came with; `/set/<name>` sets a cookie, and `/cached/…` may be
     /// cached (`/cached/size/<bytes>/…`: with so many more).
+    /// `/moved/<status>/<name>` redirects to `/to/<name>`, with a body of
+    /// 30 KB if the name starts with `large`.
     struct Server {
         url: String,
         /// Requests answered.
@@ -618,7 +696,17 @@ mod tests {
                             if path.starts_with("/cached/") {
                                 head += "Cache-Control: max-age=600\r\n";
                             }
-                            let answer = format!("HTTP/1.1 200 OK\r\n{head}\r\n{body}");
+                            let mut status = "200";
+                            if let Some(moved) = path.strip_prefix("/moved/") {
+                                let (code, name) = moved.split_once('/').unwrap();
+                                status = code;
+                                if name.starts_with("large") {
+                                    body = "-".repeat(30_000);
+                                    head = format!("Content-Length: {}\r\n", body.len());
+                                }
+                                head += &format!("Location: /to/{name}\r\n");
+                            }
+                            let answer = format!("HTTP/1.1 {status} OK\r\n{head}\r\n{body}");
                             if socket.write_all(answer.as_bytes()).is_err() {
                                 break;
                             }
@@ -681,10 +769,22 @@ mod tests {
         embedded_network(EmbeddedApp::new(Some(id), &CacheOptions::at(cache)))
     }
 
+    /// The stack of the process's own app, as `run_app` starts it.
+    fn own_app() -> Arc<dyn Network> {
+        http_store::guard_shared_cache();
+        network()
+    }
+
+    /// Where the system keeps the shared cache of this process.
+    fn own_cache() -> std::path::PathBuf {
+        let caches = std::env::home_dir().unwrap().join("Library/Caches");
+        caches.join(std::env::current_exe().unwrap().file_name().unwrap())
+    }
+
     #[test]
     fn an_embedded_app_keeps_its_cookies_to_itself() {
         let server = Server::start();
-        let host = network();
+        let host = own_app();
         let app = || embedded("com.example.cookies", CacheLocation::Off);
         let other = embedded("com.example.other", CacheLocation::Off);
         server.get(&*host, "/set/host", &[], true);
@@ -713,16 +813,25 @@ mod tests {
         });
         assert_eq!(&image.unwrap().body[..], b"/image [app=1]");
         // The process's own app's download as they always did.
-        assert!(network().image_transport().is_none());
+        assert!(own_app().image_transport().is_none());
     }
 
     /// What a response is known to be allowed when its head arrives.
     #[test]
     fn credentials_settle_how_much_of_a_response_is_stored() {
-        let stores = MemoryOnly::of(None, &http_store::configuration(None));
+        // An app of its own: other tests change the cookies of the process's.
+        let options = CacheOptions::at(CacheLocation::Off);
+        let app = EmbeddedApp::new(Some("com.example.settle"), &options);
+        let stores = MemoryOnly::of(Some(&app), &http_store::configuration(Some(&app)));
         let header = |name: &str| [(name.to_owned(), "x".to_owned())];
         let url = NSURL::URLWithString(&NSString::from_str("https://settle.example/")).unwrap();
-        let task = NSURLSession::sharedSession().dataTaskWithURL(&url);
+        let response = NSURLResponse::initWithURL_MIMEType_expectedContentLength_textEncodingName(
+            NSURLResponse::alloc(),
+            &url,
+            None,
+            0,
+            None,
+        );
         let plain = Answer::new(&[]);
         let signs_in = Answer::new(&header("set-cookie"));
         let tagged = Answer::new(&header("ETag"));
@@ -730,18 +839,18 @@ mod tests {
         let made = |headers: &[_], store, cookies| stores.keep("GET", headers, store, cookies);
 
         let keep = made(&[], true, true);
-        assert_eq!(stores.settle(keep, &task, plain), Keep::Allowed);
+        assert_eq!(stores.settle(keep, &response, plain), Keep::Allowed);
         let signed_in = made(&header("authorization"), true, false);
         assert_eq!(signed_in, once);
-        assert_eq!(stores.settle(signed_in, &task, plain), once);
+        assert_eq!(stores.settle(signed_in, &response, plain), once);
         let again = Keep::InMemory { again: true };
-        assert_eq!(stores.settle(signed_in, &task, tagged), again);
+        assert_eq!(stores.settle(signed_in, &response, tagged), again);
         assert_eq!(made(&[], true, false), Keep::Allowed);
         assert_eq!(made(&header("Cookie"), false, true), Keep::Nothing);
-        assert_eq!(stores.settle(Keep::Nothing, &task, signs_in), Keep::Nothing);
-        assert_eq!(stores.settle(Keep::Allowed, &task, signs_in), once);
+        assert_eq!(stores.settle(Keep::Nothing, &response, signs_in), Keep::Nothing);
+        assert_eq!(stores.settle(Keep::Allowed, &response, signs_in), once);
         // Another response signed the user in or out while it was under way.
-        assert_eq!(stores.settle(keep, &task, plain), once);
+        assert_eq!(stores.settle(keep, &response, plain), once);
     }
 
     #[test]
@@ -815,14 +924,134 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Permanent redirects, which a session stores without asking its
+    /// delegate: `app`, whose cache is in `cache`, has those a signed-in user
+    /// got in memory only, whether it follows them or not.
+    fn redirects_of_a_signed_in_user_stay_in_memory(app: &dyn Network, cache: &Path) {
+        let mut server = Server::start();
+        // Not the host of the other tests, whose cookies this one would get.
+        server.url = server.url.replace("127.0.0.1", "localhost");
+        let run = std::process::id();
+        let get = |path: &str, token: bool, follow: bool| {
+            let mut request = HttpRequest::get(format!("{}{path}", server.url));
+            if token {
+                request = request.header("Authorization", format!("Bearer secret-{run}"));
+            }
+            request.follow_redirects = follow;
+            server.send(app, path, request, true);
+        };
+        let public = format!("/moved/301/public-{run}");
+        get(&public, false, false);
+        let mut own = vec![format!("secret-{run}")];
+        let mut twice = |by: &str, token| {
+            for (code, follow) in [(301, false), (308, false), (301, true), (308, true)] {
+                let name = format!("{by}-{code}-{follow}-{run}");
+                let path = format!("/moved/{code}/{name}");
+                get(&path, token, follow);
+                let sent = server.count();
+                get(&path, token, follow);
+                // (Where it leads to is not cached.)
+                let again = usize::from(follow);
+                assert_eq!(server.count(), sent + again, "{path} was sent again");
+                own.push(format!("/to/{name}"));
+            }
+        };
+        twice("token", true);
+        let large = format!("large-{run}");
+        get(&format!("/moved/301/{large}"), true, false);
+        // A token NSH does not know for one, sent as the docs say.
+        let other = format!("other-{run}");
+        let path = format!("/moved/301/{other}");
+        let request = HttpRequest::get(format!("{}{path}", server.url))
+            .header("X-Auth-Token", format!("unnamed-{run}"))
+            .cache(HttpCache::NoStore);
+        server.send(app, &path, request, true);
+        server.get(app, "/set/sid", &[], true);
+        twice("cookie", false);
+        let sent = server.count();
+        get(&public, false, false);
+        assert_eq!(server.count(), sent, "the public one was sent again");
+        // By the time this one is there, so would the others be.
+        let last = format!("/moved/301/last-{run}");
+        let request = HttpRequest::get(format!("{}{last}", server.url));
+        server.send(app, &last, request, false);
+        written(cache, &format!("/to/last-{run}"));
+        assert!(on_disk(cache, &format!("/to/public-{run}")));
+        own.extend([large, other, format!("unnamed-{run}")]);
+        for text in own {
+            assert!(!on_disk(cache, &text), "{text} is on the disk");
+        }
+    }
+
+    #[test]
+    fn redirects_a_signed_in_user_of_an_embedded_app_gets_stay_in_memory() {
+        let dir = std::env::temp_dir().join(format!("nsh-http-moved-{}", std::process::id()));
+        let app = embedded("com.example.moved", CacheLocation::Dir(dir.clone()));
+        let cache = dir.join("com.example.moved/http");
+        redirects_of_a_signed_in_user_stay_in_memory(&*app, &cache);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn redirects_a_signed_in_user_of_the_own_app_gets_stay_in_memory() {
+        redirects_of_a_signed_in_user_stay_in_memory(&*own_app(), &own_cache());
+    }
+
+    /// A redirect with credentials takes the place of an older one (which had
+    /// expired, say), kept or not: a new run does not find that on the disk.
+    #[test]
+    fn a_redirect_of_a_signed_in_user_replaces_the_one_on_the_disk() {
+        let dir = std::env::temp_dir().join(format!("nsh-http-replaced-{}", std::process::id()));
+        let options = CacheOptions::at(CacheLocation::Dir(dir.clone()));
+        let app = EmbeddedApp::new(Some("com.example.old"), &options);
+        let run = || http_store::configuration(Some(&app)).URLCache().unwrap();
+        let cache = run();
+        for length in [100, 30_000] {
+            let url = NSString::from_str(&format!("https://replaced.example/{length}"));
+            let url = NSURL::URLWithString(&url).unwrap();
+            let public = NSMutableURLRequest::requestWithURL(&url);
+            let private = NSMutableURLRequest::requestWithURL(&url);
+            private.setValue_forHTTPHeaderField(
+                Some(&NSString::from_str("Bearer x")),
+                &NSString::from_str("Authorization"),
+            );
+            let response = NSHTTPURLResponse::initWithURL_statusCode_HTTPVersion_headerFields(
+                NSHTTPURLResponse::alloc(),
+                &url,
+                301,
+                None,
+                None,
+            )
+            .unwrap();
+            let answer = NSCachedURLResponse::initWithResponse_data(
+                NSCachedURLResponse::alloc(),
+                &response,
+                &NSData::with_bytes(&vec![b'-'; length]),
+            );
+            let on_the_disk = |expected: bool| {
+                let found = || run().cachedResponseForRequest(&public).is_some();
+                let start = std::time::Instant::now();
+                while found() != expected {
+                    assert!(start.elapsed().as_secs() < 20, "{length}: not {expected}");
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            };
+            cache.storeCachedResponse_forRequest(&answer, &public);
+            on_the_disk(true);
+            cache.storeCachedResponse_forRequest(&answer, &private);
+            on_the_disk(false);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Images of the process's own app download in the system's shared
     /// session, whose cache its `fetch` uses.
     #[test]
     fn an_image_does_not_put_an_answer_to_a_signed_in_user_on_the_disk() {
         let server = Server::start();
-        let app = network();
+        let app = own_app();
         let token: &[_] = &[("Authorization", "Bearer secret-token")];
-        let images = crate::image::transport(NSURLSession::sharedSession);
+        let images = crate::image::transport(http_store::shared_session);
         let image = |path: &str| {
             let image = images.get(Get {
                 url: &format!("{}{path}", server.url),
@@ -842,8 +1071,7 @@ mod tests {
         assert_eq!(server.count(), sent, "sent again");
         let public = format!("/cached/size/3000/public-{}", std::process::id());
         image(&public);
-        let caches = std::env::home_dir().unwrap().join("Library/Caches");
-        let cache = caches.join(std::env::current_exe().unwrap().file_name().unwrap());
+        let cache = own_cache();
         written(&cache, &public);
         assert!(!on_disk(&cache, &own), "on the disk");
     }
@@ -897,5 +1125,136 @@ mod tests {
         let sent = server.count();
         assert_eq!(server.get(&*app, path, token, true).len(), old);
         assert_eq!(server.count(), sent, "sent again");
+    }
+
+    /// The URL of a server that hands its one connection to `serve`.
+    fn one_connection(serve: impl FnOnce(std::net::TcpStream) + Send + 'static) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || serve(listener.accept().unwrap().0));
+        url
+    }
+
+    /// Longer than [`HEAD_LIMIT`].
+    const LATE: Duration = Duration::from_secs(4);
+
+    /// An event stream may be quiet for longer than the head may take.
+    #[test]
+    fn a_quiet_body_goes_on() {
+        let url = one_connection(|mut socket| {
+            let request = BufReader::new(socket.try_clone().unwrap()).lines();
+            (request.map_while(Result::ok)).find(|line| line.is_empty());
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n";
+            socket.write_all(head.as_bytes()).unwrap();
+            socket.write_all(b"a").unwrap();
+            std::thread::sleep(LATE);
+            socket.write_all(b"b").unwrap();
+        });
+        let (tx, rx) = channel();
+        let _task = network().fetch(
+            HttpRequest::get(url),
+            Box::new(move |event| drop(tx.send(event))),
+        );
+        // Nor does the system end it, whose own limit is a minute.
+        for reporting in tasks().lock().unwrap().values() {
+            if let Some(head) = &reporting.head {
+                let request = head.task().originalRequest().unwrap();
+                assert!(request.timeoutInterval() > 24.0 * 60.0 * 60.0);
+            }
+        }
+        let mut body = Vec::new();
+        loop {
+            match rx.recv_timeout(Duration::from_secs(30)).unwrap() {
+                FetchEvent::Data(data) => body.extend(data),
+                FetchEvent::End => break,
+                FetchEvent::Failed(error) => panic!("{error}"),
+                _ => {}
+            }
+        }
+        assert_eq!(body, b"ab");
+    }
+
+    #[test]
+    fn a_response_that_does_not_begin_times_out() {
+        let (closed_tx, closed) = channel();
+        let url = one_connection(move |socket| {
+            let lines = BufReader::new(socket).lines();
+            let _ = closed_tx.send(lines.map_while(Result::ok).count());
+        });
+        let (tx, rx) = channel();
+        let start = Instant::now();
+        let _task = network().fetch(
+            HttpRequest::get(url),
+            Box::new(move |event| drop(tx.send(event))),
+        );
+        match rx.recv_timeout(Duration::from_secs(30)).unwrap() {
+            FetchEvent::Failed(error) => assert_eq!(error, TIMED_OUT),
+            _ => panic!("the response began"),
+        }
+        assert!(start.elapsed() >= HEAD_LIMIT);
+        // The connection went with it.
+        closed.recv_timeout(Duration::from_secs(10)).unwrap();
+    }
+
+    /// One timer ends them all, each at its own time, and starts again for
+    /// a request after the last one.
+    #[test]
+    fn requests_time_out_one_by_one() {
+        let start = || {
+            let url = one_connection(|socket| {
+                BufReader::new(socket).lines().map_while(Result::ok).count();
+            });
+            let (tx, rx) = channel();
+            let events: FetchEvents = Box::new(move |event| drop(tx.send((event, Instant::now()))));
+            let start = Instant::now();
+            (network().fetch(HttpRequest::get(url), events), rx, start)
+        };
+        let took = |(_task, rx, start): (Box<dyn FetchTask>, Receiver<_>, Instant)| {
+            let (event, at): (FetchEvent, Instant) =
+                rx.recv_timeout(Duration::from_secs(30)).unwrap();
+            assert!(matches!(event, FetchEvent::Failed(error) if error == TIMED_OUT));
+            assert!(at - start >= HEAD_LIMIT);
+            at
+        };
+        let first = start();
+        std::thread::sleep(Duration::from_secs(1));
+        let second = start();
+        assert!(took(first) < took(second));
+        took(start());
+    }
+
+    /// The parts of a body put the deadline off: an upload may take longer.
+    #[test]
+    fn a_long_upload_does_not_time_out() {
+        let url = one_connection(|socket| {
+            let mut lines = BufReader::new(socket.try_clone().unwrap()).lines();
+            // The end of the chunked body.
+            lines
+                .by_ref()
+                .map_while(Result::ok)
+                .find(|line| line == "0");
+            let answer = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+            (&socket).write_all(answer.as_bytes()).unwrap();
+        });
+        let mut request = HttpRequest::get(url);
+        request.method = "POST".into();
+        request.body = HttpBody::Stream;
+        let (tx, rx) = channel();
+        let mut task = network().fetch(request, Box::new(move |event| drop(tx.send(event))));
+        let mut parts = 0;
+        loop {
+            match rx.recv_timeout(Duration::from_secs(30)).unwrap() {
+                FetchEvent::BodyWanted if parts < LATE.as_secs() => {
+                    std::thread::sleep(Duration::from_secs(1));
+                    parts += 1;
+                    task.send(b"part\n".to_vec());
+                }
+                FetchEvent::BodyWanted => task.finish(),
+                FetchEvent::Head(head) => assert_eq!(head.status, 200),
+                FetchEvent::End => break,
+                FetchEvent::Failed(error) => panic!("{error}"),
+                _ => {}
+            }
+        }
     }
 }

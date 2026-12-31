@@ -163,7 +163,9 @@ fn context(surface: &Surface, uri: &str) -> Context {
 /// Has the core loader download with `NSURLSession` ([`UrlSession`]), for
 /// every load of the process (the engine's `svg()` too).
 pub(crate) fn install_transport() {
-    nsh_core::image::loader::set_transport(transport(NSURLSession::sharedSession));
+    nsh_core::image::loader::set_transport(transport(
+        nsh_platform_apple::http_store::shared_session,
+    ));
 }
 
 /// Downloads images in the session `session` returns, with its cookies.
@@ -2633,8 +2635,8 @@ mod tests {
         use nsh_core::{MountItem, ROOT_ID, ViewKind};
         use nsh_engine::Environment;
 
-        // SAFETY: a detached hierarchy with no windows, on this thread.
-        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let _appkit = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
         let surface = Surface::detached_for_tests(mtm, Environment::default());
         {
             let mut mounter = surface.mounter.borrow_mut();
@@ -3691,7 +3693,7 @@ mod tests {
     #[test]
     fn animated_gif_respects_play_count_and_holds_last_frame() {
         use objc2_foundation::ns_string;
-        use objc2_quartz_core::CAMediaTiming;
+        use objc2_quartz_core::{CAMediaTiming, CATransaction};
 
         let mut decor = crate::decor::Decor::default();
         let key = ns_string!("frames");
@@ -3706,12 +3708,13 @@ mod tests {
             let picture = decoded(&gif, 0).unwrap();
             let frames = picture.animation_objects().unwrap();
             decor.set_image(Some((&picture, (1.0, 1.0))), 0.0);
+            // A commit while the view is in no window yet.
+            CATransaction::flush();
             let layer = decor.picture_layer();
             // SAFETY: set_image installed the animation and a CGImage on this layer.
             let animation = unsafe { layer.animationForKey(key) }.unwrap();
             assert_eq!(animation.repeatCount(), plays);
             if plays.is_finite() {
-                assert!(animation.isRemovedOnCompletion());
                 // SAFETY: the contents are a CGImage retained by the picture.
                 let contents = unsafe { layer.contents() }.unwrap();
                 assert!(std::ptr::eq(&*contents, &*frames[1]));

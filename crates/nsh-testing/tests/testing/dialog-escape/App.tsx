@@ -7,6 +7,7 @@ const editor = createRichEditor({ extensions: [StarterKit] });
 const open = signal(false);
 const closed = signal(0);
 const detent = signal<"medium" | "large" | null>(null);
+const pressed = signal(0);
 
 mount(() => (
   <View>
@@ -39,5 +40,11 @@ mount(() => (
     >
       <Text>In sheet</Text>
     </Dialog>
+    {[200, 700].map((top) => (
+      <Button testID={`at-${top}`} style={{ position: "absolute", top }} onPress={() => pressed.set(top)}>
+        <Text>{`At ${top}`}</Text>
+      </Button>
+    ))}
+    <Text>{`Pressed: ${pressed()}`}</Text>
   </View>
 ));

@@ -147,7 +147,8 @@ release 构建（所有并非从开发服务器加载的代码）在加载时会
 ### `network`
 
 涵盖 `fetch`（包括每一次重定向）、WebSocket、远程图片（`<Image>`、`placeholder`、canvas 图片、`Image.getSize` /
-`Image.prefetch`）、视频和声音源以及原始 TCP socket（`net.connect`）。
+`Image.prefetch`）、视频和声音源以及原始 TCP socket（`net.connect`）。在原生平台中，只有 Android 会检查
+[视频和声音的重定向](#视频和声音的重定向)。
 
 | 键 | 类型 | 说明 |
 |---|---|---|
@@ -211,6 +212,7 @@ WebView2 一边询问应用，一边就发出了导航的 `GET`。表单的 `POS
 `about:blank` 和内联 HTML（`html`）只要求 web view 被授予即可：`"webview": { "hosts": [] }`
 允许它们，但不允许任何远程页面。在原生 web view 中，`baseUrl` 让内联 HTML 获得该 URL 的源，
 所以基准 URL 需要与该地址的页面相同的授权：它的主机在 `hosts` 中。
+`javascript:` 地址从不加载，没有 `"capabilities"` 的应用也一样。
 应用自己提供的 URL scheme 的页面同样不需要主机：web view 可以显示
 [应用在其中打开的](./web-view-and-video.md#应用自带的页面)那个 scheme 的页面。
 
@@ -254,7 +256,7 @@ blob（`blob:null/…`），都不允许。各原生平台的检查方式相同�
 
 ### `statusBar`
 
-`"statusBar": true` 允许应用修改状态栏（[`nsh/base`](../modules/nsh-base.md#status-bar) 中页面和对话框的 `statusBar`，以及 `nsh.json` 中 `"statusBar"` 的默认值）。
+`"statusBar": true` 允许应用修改状态栏（[`nsh/base`](../modules/nsh-base.md#status-bar) 中页面和对话框的 `statusBar`，以及 `nsh.json` 中 `"statusBar"` 的默认值），并在页面或对话框全屏显示内容时隐藏系统栏（`systemBarsHidden`）：状态栏、Android 的导航栏和 iOS 的主屏幕指示条（[系统栏](../modules/nsh-base.md#system-bars)）。
 
 ### `clipboard`
 
@@ -368,7 +370,7 @@ if (host.available()) {
 | 文件（`fs/promises`） | Promise 以 `ERR_ACCESS_DENIED` 被 reject，`permission` 为 `"fs"`，`resource` 为该路径；不会访问磁盘。 |
 | 进程（`process`） | `run` 被 reject，`spawn` 和 `exit` 抛出，错误为 `ERR_ACCESS_DENIED`，`permission` 为 `"process"`，`resource` 为该命令（`exit` 为 `"exit"`）；不会启动子进程。 |
 | TCP socket（`net.connect`） | Promise 以 `ERR_ACCESS_DENIED` 被 reject，`permission` 为 `"network"`，`resource` 为 `"host:port"`；发生在任何 DNS 查询之前。 |
-| 窗口（`Window.open`、`<Window>`） | 抛出 `ERR_ACCESS_DENIED`，`permission` 为 `"windows"`，`resource` 为窗口的 id；不会打开任何窗口。`set()` 中未授权的属性保持不变，并给出警告。 |
+| 窗口（`Window.open`、`<Window>`） | 抛出 `ERR_ACCESS_DENIED`，`permission` 为 `"windows"`，`resource` 为窗口的 id；不会打开任何窗口。`set()` 中未授权的属性保持不变，并给出警告。没有声明 `<Window>` 的应用，其主窗口总会打开，但会去掉需要授权而未授权的属性（点击穿透、`"screenSaver"`、`levels` 未列出的层级），并给出警告。 |
 | WebSocket | `websocket` 模块的 `connect` 以 `ERR_ACCESS_DENIED` 被 reject，`permission` 为 `"network"`，`resource` 为该 URL；全局 `WebSocket` 像连接失败时那样先触发 `error`，再触发 `close`（code 为 1006）。 |
 
 [标准模块](../modules/standard-modules.md#失败)的错误带有 `code` `"ERR_ACCESS_DENIED"`，应用借此区分被拒绝与操作失败；
@@ -397,6 +399,21 @@ fetch GET https://evil.example.org/x is not granted: add `evil.example.org` to c
 
 重定向由 NSH 跟随，而不是由平台的 HTTP 栈跟随，因此每一跳都会按能力检查。（流式请求体不会发送两次，所以流式上传遇到
 `307` / `308` 重定向会失败。）
+
+#### 视频和声音的重定向
+
+在每个平台上，NSH 都会检查传给 `<Video>` 或 `AudioPlayer` 的 URL。之后由系统播放器加载，重定向如何处理取决于平台：
+
+| 平台 | 重定向到 `network` 未授权的主机时 |
+|---|---|
+| Android | 加载失败并触发 `onError`（播放器的 `error` 事件），不会请求那个主机。 |
+| iOS、macOS、Windows、Linux | **不检查**：系统播放器会跟随重定向。 |
+
+- 在 iOS、macOS、Windows 和 Linux 上，只授权你信任其重定向的媒体主机。
+- 在 Android 上，播放前会跟随到已授权主机的重定向，起播会稍慢。播放期间再重定向到其他主机都会失败，已授权的主机也一样。
+- HLS 流的播放列表可以指向任何主机上的分段，分段也可以重定向到任何主机。原生平台都不检查它们：Android 只检查播放列表自身地址的重定向。
+- 在 Web 上由浏览器加载媒体，受发布页面的 Content-Security-Policy 约束（[Web](./web.md#部署)）。
+- 没有限制 `network` 的应用按平台原本的方式播放，不会多发请求。
 
 ### 能力随应用传递
 

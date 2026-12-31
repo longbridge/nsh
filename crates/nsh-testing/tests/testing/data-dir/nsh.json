@@ -1,0 +1,6 @@
+{
+  "capabilities": {
+    "windows": true,
+    "fs": { "read": ["${dataDir}"], "write": ["${dataDir}"] }
+  }
+}

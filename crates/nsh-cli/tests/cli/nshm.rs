@@ -3,8 +3,12 @@
 //! (crates.io is where TSX nshm are published).
 //! A shared build can coexist with a local target's workspace.
 //! `nsh compat record` refuses a crate that offers its hosts no API.
+//! An nshm from Git installs and updates where Git takes a bare repository
+//! only by name.
 
 use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
+
+use crate::git_hook::git;
 
 struct Directory(std::path::PathBuf);
 impl Drop for Directory {
@@ -133,6 +137,78 @@ fn a_tsx_nshm_published_as_a_crate_starts_no_cargo() {
 }
 
 #[test]
+fn a_package_that_leaves_an_nshm_out_has_types_to_check_with() {
+    let dir =
+        Directory(std::env::temp_dir().join(format!("nsh-cli-left-out-{}", std::process::id())));
+    let root = &dir.0;
+    let _ = fs::remove_dir_all(root);
+    let app = root.join("app");
+    fs::create_dir_all(&app).unwrap();
+    carrier(
+        &root.join("acme-stats"),
+        "use nsh_core::prelude::*;\n\n#[native_module(\"acme-stats/native\")]\n\
+         fn native(registry: &mut Registry) { registry.module::<Stats>(); }\n",
+    );
+    fs::write(
+        app.join("nsh.json"),
+        r#"{ "name": "Stats Demo", "dependencies": {
+            "acme-stats": { "path": "../acme-stats", "targets": ["macos"] }
+        } }"#,
+    )
+    .unwrap();
+    fs::write(
+        app.join("App.tsx"),
+        "import { mount, Text } from 'nsh';\nmount(() => <Text>Hello</Text>);\n",
+    )
+    .unwrap();
+    fs::write(
+        app.join("tsconfig.json"),
+        "{ \"extends\": \"./.nsh/tsconfig.json\" }\n",
+    )
+    .unwrap();
+    // A `tsc` that keeps the settings it was started with. Cargo fails, so
+    // the package ends after its type check, before any runner is built.
+    let tsc = root.join("tsc");
+    let seen = root.join("tsconfig-seen");
+    fs::write(
+        &tsc,
+        format!(
+            "#!/bin/sh\ncp \"$2/.nsh/tsconfig.json\" '{}'\n",
+            seen.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&tsc, fs::Permissions::from_mode(0o755)).unwrap();
+    let package = || {
+        let _ = fs::remove_file(&seen);
+        let output = Command::new(env!("CARGO_BIN_EXE_nsh"))
+            .args(["package", "--target", "android"])
+            .current_dir(&app)
+            .env("CARGO", "/usr/bin/false")
+            .env("NSH_HOME", root.join("home"))
+            .env("NSH_TSC", &tsc)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        fs::read_to_string(&seen).unwrap_or_else(|e| panic!("{e}: {stderr}"))
+    };
+
+    // A fresh checkout: the type check finds the settings and declarations.
+    let settings = app.join(".nsh/tsconfig.json");
+    assert!(!settings.exists());
+    assert!(package().contains("compilerOptions"));
+    assert!(app.join(".nsh/types/nsh/tokens.d.ts").is_file());
+    let lock = fs::read_to_string(app.join("nsh.lock")).unwrap();
+    assert!(lock.contains("acme-stats/native"), "{lock}");
+
+    // Those an earlier command wrote stay: they may declare the nshm this
+    // target leaves out.
+    fs::write(&settings, "{}\n").unwrap();
+    assert_eq!(package(), "{}\n");
+    assert_eq!(fs::read_to_string(&settings).unwrap(), "{}\n");
+}
+
+#[test]
 fn a_shared_web_build_preserves_the_native_workspace() {
     let dir =
         Directory(std::env::temp_dir().join(format!("nsh-cli-shared-web-{}", std::process::id())));
@@ -224,4 +300,59 @@ fn an_nshm_without_rust_has_no_api_to_record() {
     );
     assert!(!cargo, "nsh compat record started cargo: {stderr}");
     assert!(!root.join("app/nsh-api").exists());
+}
+
+#[test]
+fn a_git_nshm_installs_where_bare_repositories_must_be_named() {
+    let dir = Directory(std::env::temp_dir().join(format!("nsh-cli-bare-{}", std::process::id())));
+    let root = &dir.0;
+    let _ = fs::remove_dir_all(root);
+    let kit = root.join("kit");
+    let app = root.join("app");
+    fs::create_dir_all(&kit).unwrap();
+    fs::create_dir_all(&app).unwrap();
+    fs::write(kit.join("index.ts"), "export const kit = 1;\n").unwrap();
+    git(&kit, "init -q -b main");
+    let release = |version: &str| {
+        fs::write(
+            kit.join("nsh.json"),
+            format!(
+                r#"{{ "name": "acme-kit", "version": "{version}", "exports": {{ "acme-kit": "index.ts" }} }}"#
+            ),
+        )
+        .unwrap();
+        git(&kit, "add .");
+        git(&kit, "commit -q -m release");
+        git(&kit, &format!("tag v{version}"));
+    };
+    release("1.0.0");
+    fs::write(
+        app.join("App.tsx"),
+        "import { mount, Text } from \"nsh\";\nimport { kit } from \"acme-kit\";\n\
+         mount(() => <Text>{`${kit}`}</Text>);\n",
+    )
+    .unwrap();
+    fs::write(app.join("nsh.json"), "{}").unwrap();
+    let config = root.join("gitconfig");
+    fs::write(&config, "[safe]\n\tbareRepository = explicit\n").unwrap();
+    let nsh = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_nsh"))
+            .args(args)
+            .current_dir(&app)
+            .env("NSH_HOME", root.join("home"))
+            .env("GIT_CONFIG_GLOBAL", &config)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "nsh {args:?}: {said}");
+    };
+    let locked = || fs::read_to_string(app.join("nsh.lock")).unwrap();
+
+    nsh(&["add", &format!("file://{}", kit.display())]);
+    assert!(locked().contains("1.0.0"), "{}", locked());
+    release("1.1.0");
+    // Fetches into the clone that is there.
+    nsh(&["update"]);
+    assert!(locked().contains("1.1.0"), "{}", locked());
+    nsh(&["build"]);
 }

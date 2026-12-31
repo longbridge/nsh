@@ -1,0 +1,5 @@
+{
+  "name": "Media Hosts",
+  "id": "com.example.nsh.media-hosts",
+  "capabilities": { "audio": true, "network": { "hosts": ["listed.test", "cdn.test"] } }
+}

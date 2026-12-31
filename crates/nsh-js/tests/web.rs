@@ -550,6 +550,57 @@ fn abort_signals_abort_once_and_propagate() {
     );
 }
 
+/// The DOM Standard keeps a signal of `AbortSignal.any` alive while it has
+/// something to run on abort, whether or not the app still holds it.
+#[test]
+fn abort_signal_any_keeps_its_listeners_alive() {
+    let host = Host::new().unwrap();
+    // In a function, so nothing but the sources can hold the signals.
+    host.eval_source(
+        r#"
+        (() => {
+            const out = globalThis.out = [];
+            const c = globalThis.c = new AbortController();
+            const other = new AbortController();
+            const target = globalThis.target = new EventTarget();
+            const any = () => AbortSignal.any([c.signal, other.signal]);
+            any().addEventListener("abort", () => out.push("listener"));
+            any().onabort = () => out.push("onabort");
+            target.addEventListener("x", () => out.push("x"), { signal: any() });
+
+            // Nothing left to run: the signal may be collected.
+            const removed = any();
+            const listener = () => {};
+            removed.addEventListener("abort", listener);
+            removed.removeEventListener("abort", listener);
+            globalThis.removed = new WeakRef(removed);
+            const cleared = any();
+            cleared.onabort = listener;
+            cleared.onabort = null;
+            globalThis.cleared = new WeakRef(cleared);
+            const piped = any();
+            new ReadableStream({ start: (k) => k.close() })
+                .pipeTo(new WritableStream(), { signal: piped });
+            globalThis.piped = new WeakRef(piped);
+        })();
+        "#,
+    )
+    .unwrap();
+    // Let the pipe finish.
+    host.run_jobs();
+    host.collect_garbage();
+    let out = run(
+        &host,
+        r#"
+        // Before the abort, which would free them anyway.
+        out.push([removed, cleared, piped].every((w) => w.deref() === undefined));
+        c.abort();
+        target.dispatchEvent(new Event("x"));
+        "#,
+    );
+    assert_eq!(out, r#"[true,"listener","onabort"]"#);
+}
+
 #[test]
 fn event_redispatch_preserves_is_trusted() {
     let host = Host::new().unwrap();
@@ -1701,6 +1752,46 @@ fn read_out(host: &Host) -> String {
     output(host)
 }
 
+/// A `File` may be a video mapped into memory: sending one, or a part of
+/// one, hands the network the bytes the app holds. (Two [`HttpBody::Shared`]
+/// are equal when they are the same bytes in memory.)
+#[test]
+fn a_blob_is_sent_without_copying_its_bytes() {
+    let host = Host::new().unwrap();
+    host.eval_source(
+        r#"
+        const clip = new File(["first,second"], "clip.mp4", { type: "video/mp4" });
+        const url = "https://example.com/";
+        fetch(url, { method: "PUT", body: clip });
+        fetch(new Request(url, { method: "PUT", body: clip }));
+        fetch(url, { method: "PUT", body: clip.slice(6) });
+        fetch(url, { method: "PUT", body: new Blob([]) });
+        const form = new FormData();
+        form.append("clip", clip);
+        fetch(url, { method: "PUT", body: form });
+        "#,
+    )
+    .unwrap();
+    let mut queue = NetworkQueue::default();
+    host.take_network(&mut queue);
+    let requests = started(&queue);
+    let [whole, request, part, empty, form] = &requests[..] else {
+        panic!("{queue:?}")
+    };
+    assert!(matches!(whole.1.body, HttpBody::Shared(_)), "{whole:?}");
+    assert_eq!(whole.1.body.as_bytes(), Some(&b"first,second"[..]));
+    assert!(
+        (whole.1.headers).contains(&("content-type".into(), "video/mp4".into())),
+        "{whole:?}"
+    );
+    assert_eq!(whole.1.body, request.1.body, "copied");
+    assert_eq!(part.1.body.as_bytes(), Some(&b"second"[..]));
+    let at = |r: &HttpRequest| r.body.as_bytes().unwrap().as_ptr() as usize;
+    assert_eq!(at(part.1), at(whole.1) + 6, "copied");
+    assert_eq!(empty.1.body, HttpBody::Empty);
+    assert!(matches!(form.1.body, HttpBody::Bytes(_)), "{form:?}");
+}
+
 #[test]
 fn response_bodies_stream_with_back_pressure() {
     let host = Host::new().unwrap();
@@ -2313,6 +2404,24 @@ fn date_time_format_truncates_a_fractional_time_value() {
         out,
         r#"["1/1/70, 12:00:00 AM","12/31/69, 11:59:59 PM","1/1/70, 12:00:00 AM","1/1/70, 12:00:00 AM"]"#
     );
+}
+
+#[test]
+fn date_time_format_pads_the_minute_before_seconds() {
+    let host = Host::new().unwrap();
+    let out = run(
+        &host,
+        r#"
+        const fmt = new Intl.DateTimeFormat("en", {
+            timeZone: "UTC",
+            minute: "numeric",
+            second: "numeric",
+        });
+        const { minute, second } = fmt.resolvedOptions();
+        globalThis.out = [fmt.format(245000), minute, second];
+        "#,
+    );
+    assert_eq!(out, r#"["04:05","2-digit","2-digit"]"#);
 }
 
 #[test]

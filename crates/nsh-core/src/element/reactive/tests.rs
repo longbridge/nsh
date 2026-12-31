@@ -1741,6 +1741,9 @@ fn a_cleanup_finds_a_failed_memo_gone() {
 #[derive(Clone, Copy)]
 struct Around(Signal<i32>, Memo<i32>, Stored<i32>);
 
+/// What the cleanups read of the three, in the order they ran.
+type Reads = Rc<RefCell<Vec<(i32, i32, i32)>>>;
+
 impl Around {
     fn new() -> Self {
         let count = signal(1);
@@ -1749,7 +1752,7 @@ impl Around {
 
     /// Adds a cleanup to the current owner that logs what it reads of the
     /// values in `around` when it runs.
-    fn log_in_cleanup(around: &Rc<Cell<Option<Self>>>, log: &Rc<RefCell<Vec<(i32, i32, i32)>>>) {
+    fn log_in_cleanup(around: &Rc<Cell<Option<Self>>>, log: &Reads) {
         let (around, log) = (around.clone(), log.clone());
         cleanup(move || {
             let Self(count, twice, kept) = around.get().unwrap();
@@ -1768,7 +1771,7 @@ impl Around {
 /// before or after it, whether or not the owner has a cleanup itself.
 #[test]
 fn a_cleanup_inside_an_owner_finds_its_values() {
-    type Child = fn(Rc<Cell<Option<Around>>>, Rc<RefCell<Vec<(i32, i32, i32)>>>);
+    type Child = fn(Rc<Cell<Option<Around>>>, Reads);
     let children: [(&str, Child); 4] = [
         ("an effect", |around, log| {
             effect(move || Around::log_in_cleanup(&around, &log));
@@ -1822,6 +1825,191 @@ fn a_cleanup_inside_an_owner_finds_its_values() {
             assert_eq!(graph().slots().0, 0, "{case}: nothing is left");
         }
     }
+}
+
+/// What goes with an owner goes before what the owner made: a cleanup in
+/// there still finds the values of the one that went, and they are freed once
+/// the outermost owner is clean.
+#[test]
+fn a_cleanup_finds_the_values_of_a_root_that_went_before() {
+    for depth in 1..4 {
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let around: Rc<Cell<Option<Around>>> = Rc::default();
+        let freed = Rc::new(());
+        let shown = signal(true);
+        let (outer, ()) = create_root(|| {
+            let (around, log, freed) = (around.clone(), log.clone(), freed.clone());
+            effect(move || {
+                if !shown.get() {
+                    return;
+                }
+                // Roots in roots, the values in the innermost.
+                let mut at = Owner::current();
+                for _ in 0..depth {
+                    let (root, ()) = create_root(|| ());
+                    root.dispose_with(at);
+                    at = root;
+                }
+                at.scope(|| {
+                    around.set(Some(Around::new()));
+                    stored(freed.clone());
+                });
+                let (around, log) = (around.clone(), log.clone());
+                effect(move || {
+                    let (root, ()) = create_root(|| Around::log_in_cleanup(&around, &log));
+                    root.dispose_with(Owner::current());
+                });
+            });
+        });
+        let used = graph().slots().0;
+        shown.set(false);
+        assert_eq!(log.take(), [(11, 2, 3)], "{depth} deep");
+        assert_eq!(Rc::strong_count(&freed), 2, "{depth} deep: freed");
+        shown.set(true);
+        assert_eq!(graph().slots().0, used, "{depth} deep");
+        outer.dispose();
+        assert_eq!(log.take(), [(11, 2, 3)], "{depth} deep");
+        assert!(graph().data.failures.is_empty(), "{depth} deep");
+        assert_eq!(Rc::strong_count(&freed), 1, "{depth} deep: freed");
+    }
+}
+
+/// What a cleanup makes run again, by a write or a read, does not go with
+/// the owner being cleaned: its old values are freed before it makes new
+/// ones, as in any other run.
+#[test]
+fn a_run_a_cleanup_starts_frees_its_old_values_first() {
+    struct Lives(Rc<RefCell<Vec<&'static str>>>);
+    impl Lives {
+        fn new(log: &Rc<RefCell<Vec<&'static str>>>) -> Self {
+            log.borrow_mut().push("made");
+            Self(log.clone())
+        }
+    }
+    impl Drop for Lives {
+        fn drop(&mut self) {
+            self.0.borrow_mut().push("freed");
+        }
+    }
+    type Log = Rc<RefCell<Vec<&'static str>>>;
+    type Made = fn(Signal<i32>, Log) -> Option<Memo<i32>>;
+    let cases: [(&str, Made); 4] = [
+        ("an effect", |s, log| {
+            effect(move || {
+                s.get();
+                stored(Lives::new(&log));
+            });
+            None
+        }),
+        ("a root an effect replaces", |s, log| {
+            let last: Cell<Option<Owner>> = Cell::new(None);
+            effect(move || {
+                s.get();
+                if let Some(last) = last.take() {
+                    last.dispose();
+                }
+                last.set(Some(create_root(|| stored(Lives::new(&log))).0));
+            });
+            None
+        }),
+        ("a memo the cleanup reads", |s, log| {
+            Some(computed(move || {
+                stored(Lives::new(&log));
+                s.get()
+            }))
+        }),
+        ("a memo behind it", |s, log| {
+            let doubled = computed(move || s.get() * 2);
+            Some(computed(move || {
+                stored(Lives::new(&log));
+                doubled.get()
+            }))
+        }),
+    ];
+    for (name, made) in cases {
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        let log = Log::default();
+        let s = signal(0);
+        let (_stays, read) = create_root(|| made(s, log.clone()));
+        let used = graph().slots();
+        for _ in 0..2 {
+            log.borrow_mut().clear();
+            let (goes, ()) = create_root(|| {
+                stored(0);
+                cleanup(move || {
+                    batch(|| {
+                        s.update(|s| *s += 1);
+                        if let Some(read) = read {
+                            read.get_untracked();
+                        }
+                    });
+                });
+            });
+            goes.dispose();
+            assert_eq!(*log.borrow(), ["freed", "made"], "{name}");
+        }
+        assert_eq!(graph().slots().0, used.0, "{name}");
+        assert!(graph().data.failures.is_empty(), "{name}");
+    }
+}
+
+/// A value a cleanup makes for the owner being cleaned, which had none, stays
+/// for the cleanups still to run.
+#[test]
+fn a_cleanup_finds_what_one_before_it_made() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let again = signal(0);
+    let found = Rc::new(Cell::new(None));
+    let seen = found.clone();
+    let (outer, ()) = create_root(|| {
+        effect(move || {
+            again.get();
+            let owner = Owner::current();
+            let made: Rc<Cell<Option<Signal<i32>>>> = Rc::default();
+            let (at, seen) = (made.clone(), seen.clone());
+            cleanup(move || seen.set(at.get().and_then(|at| at.try_get())));
+            cleanup(move || made.set(Some(owner.scope(|| signal(7)))));
+        });
+    });
+    let used = graph().slots().0;
+    again.set(1);
+    assert_eq!(found.get(), Some(7));
+    assert_eq!(graph().slots().0, used);
+    outer.dispose();
+}
+
+/// A value that panics as it is dropped ends the disposal, but not the
+/// freeing of what goes later.
+#[test]
+fn values_are_freed_after_one_panicked_as_it_dropped() {
+    struct Bad;
+    impl Drop for Bad {
+        fn drop(&mut self) {
+            panic!("dropped");
+        }
+    }
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let (bad, ()) = create_root(|| {
+        let bad = Bad;
+        effect(move || {
+            let _bad = &bad;
+        });
+        effect(|| cleanup(|| ()));
+    });
+    let disposed = std::panic::catch_unwind(AssertUnwindSafe(|| bad.dispose()));
+    assert!(disposed.is_err());
+    let value = Rc::new(());
+    let (good, ()) = create_root(|| {
+        stored(value.clone());
+        effect(|| cleanup(|| ()));
+    });
+    good.dispose();
+    assert_eq!(Rc::strong_count(&value), 1);
 }
 
 /// A memo that fails lets go what the run made: the cleanups in there find

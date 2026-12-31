@@ -84,7 +84,7 @@ pub use self::{
 };
 use crate::{
     failure,
-    screen::{Back, Pick, PressKind, Screen, SystemBar},
+    screen::{Back, Pick, PressKind, Screen, SystemBar, WindowFocus},
     selector::Selector,
 };
 
@@ -95,8 +95,9 @@ pub const WAIT: Duration = Duration::from_secs(5);
 const QUIET: Duration = Duration::from_millis(100);
 
 /// How long a look of [`Headless::next_frame`] waits in real time on a
-/// paused clock ([`Headless::pause_clock`]), as `waitUntil` looks on the
-/// system's clock.
+/// paused clock ([`Headless::pause_clock`]), and how long
+/// [`Headless::wait_until`] waits between predicate checks in real time,
+/// matching `waitUntil` on the system clock.
 const PAUSED_LOOK: Duration = Duration::from_millis(50);
 /// How long a step waits for the app to be quiet at most: an app with a
 /// running timer or animation never is.
@@ -117,7 +118,7 @@ const FRAME_LOOK: Duration = Duration::from_millis(1);
 /// On a manual clock: how far a wait moves the clock between two looks. A
 /// display frame would cost a round trip every 16 ms of the app's time
 /// (ten seconds: 625 of them); animations still run on the way.
-const WAIT_STEP: Duration = Duration::from_millis(100);
+pub(crate) const WAIT_STEP: Duration = Duration::from_millis(100);
 
 struct ChannelSink {
     batches: Sender<MountBatch>,
@@ -290,6 +291,11 @@ type DialogHandler = Box<dyn FnMut(&AlertDialogRequest) -> DialogAnswer + Send>;
 type HostCalls = Box<dyn FnMut(u64, &str, &nsh_core::JsonValue) + Send>;
 #[cfg(feature = "js")]
 type HostPosts = Box<dyn FnMut(&str, &nsh_core::JsonValue) + Send>;
+/// Offers a URL the app opens to the web page's host
+/// ([`Headless::on_open_url`]): the request, the URL and whether it opens
+/// when the page does not take it.
+#[cfg(feature = "js")]
+type HostUrls = Box<dyn FnMut(u32, &str, bool) + Send>;
 
 /// The answer to a dialog (`AlertDialog.show`, an action sheet).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -370,6 +376,15 @@ const CLICK_INTERVAL: Duration = Duration::from_millis(500);
 /// backend's `CLICK_DISTANCE`.
 const CLICK_DISTANCE: f32 = 5.0;
 
+/// What a modal took the keyboard focus from as it came.
+struct FocusBefore {
+    modal: NodeId,
+    /// The root of the window the modal shows over.
+    window: NodeId,
+    /// The input or Tab stop that had the focus under it, if one had.
+    view: Option<NodeId>,
+}
+
 /// An app on a headless engine ([`start`]) and what it shows ([`Screen`]),
 /// driven by steps: press views, type into inputs, scroll, go back, wait
 /// for what it shows.
@@ -426,7 +441,7 @@ pub struct Headless {
     /// with the input or Tab stop that had the keyboard focus under it
     /// when it came, which gets it back when the modal goes
     /// ([`Headless::modals_closed`]).
-    focus_before: Vec<(NodeId, Option<NodeId>)>,
+    focus_before: Vec<FocusBefore>,
     /// The finger a `dragAndHold` left down, until `drop()`.
     finger: Option<pointer::Finger>,
     /// The fingers `touch` steps put down, in the order they went down.
@@ -522,6 +537,8 @@ pub struct Headless {
     host_calls: Option<HostCalls>,
     #[cfg(feature = "js")]
     host_posts: Option<HostPosts>,
+    #[cfg(feature = "js")]
+    host_urls: Option<HostUrls>,
     /// The app's windows, on a desktop ([`windows`]); `None` elsewhere, and
     /// when the config gives its own windows (`EngineConfig::windows`).
     windows: Option<windows::Windows>,
@@ -529,8 +546,12 @@ pub struct Headless {
     /// ([`Headless::start_at_page`]).
     history: Option<browser::History>,
     /// The app's turn to have its fakes installed, while its sets give
-    /// any; last, so it ends after the engine stopped.
+    /// any; after the engine, so it ends once that stopped.
     _fakes_turn: Option<FakesTurn>,
+    /// The app's data directory ([`Headless::keep_data_dir`]), removed
+    /// after the engine stopped too.
+    #[cfg(feature = "js")]
+    _data_dir: Option<crate::data_dir::DataDir>,
 }
 
 /// The fakes installed for the headless apps running in the process, and
@@ -729,6 +750,7 @@ impl Headless {
         if windows.is_some() {
             // The app host's root is not a user window.
             screen.set_window_hidden(ROOT_ID, true);
+            screen.set_key_window(ROOT_ID);
         }
         Ok(Headless {
             stub: None,
@@ -779,10 +801,20 @@ impl Headless {
             host_calls: None,
             #[cfg(feature = "js")]
             host_posts: None,
+            #[cfg(feature = "js")]
+            host_urls: None,
             windows,
             history: None,
             _fakes_turn: fakes_turn,
+            #[cfg(feature = "js")]
+            _data_dir: None,
         })
+    }
+
+    /// Keeps `dir`, the one the app's config names, until the app closed.
+    #[cfg(feature = "js")]
+    pub(crate) fn keep_data_dir(&mut self, dir: crate::data_dir::DataDir) {
+        self._data_dir = Some(dir);
     }
 
     /// The app's clock (`EngineConfig::clock`).
@@ -890,6 +922,10 @@ impl Headless {
     /// clock untrusted, and every later step fails (`clock_lost`). False
     /// when the clock did not get there.
     fn advance(&mut self, by: Duration) -> bool {
+        // The app left, and its engine with it: no time passes for it.
+        if self.exited {
+            return false;
+        }
         // A failed move asks for no more: the step fails at its check.
         if self.clock_failed() {
             return false;
@@ -1540,6 +1576,15 @@ impl Headless {
         self.host_posts = Some(Box::new(posts));
     }
 
+    /// Offers the URLs the app opens (the root's `Command::OpenUrl`) to
+    /// `urls` as their batches are applied. It answers the app
+    /// (`EventKind::OpenUrl`), with its last argument for a URL it does not
+    /// take.
+    #[cfg(feature = "js")]
+    pub(crate) fn on_open_url(&mut self, urls: impl FnMut(u32, &str, bool) + Send + 'static) {
+        self.host_urls = Some(Box::new(urls));
+    }
+
     /// Puts `text` on the clipboard (`None`: nothing), as the user copying.
     pub fn set_clipboard(&mut self, text: Option<String>) {
         self.screen.set_clipboard(text);
@@ -1564,15 +1609,18 @@ impl Headless {
     }
 
     fn apply(&mut self, batch: &MountBatch) {
-        let focused = self.screen.focused();
-        let before = focused.or(self.screen.key_focus());
+        let before = self.screen.focuses();
         self.screen.apply(batch);
         self.selection_batch_applied();
         for (id, states) in self.screen.take_restated() {
             self.engine.control().set_states(id, states);
         }
-        self.focus_calls(batch, focused);
-        self.modals_presented(before);
+        if let Some(mut finger) = self.finger.take() {
+            self.finger_batch_applied(&mut finger);
+            self.finger = Some(finger);
+        }
+        self.focus_calls(batch, &before);
+        self.modals_presented(&before);
         self.modals_closed();
         self.leave_covered_pages();
         self.leave_disabled_views();
@@ -1692,6 +1740,12 @@ impl Headless {
                 self.animator.scrolled(id, point(x, y), &mut self.screen);
             }
         }
+        for id in self.screen.take_rested() {
+            // One a finger drags comes to rest as it lifts.
+            if !self.held_scroll(id) {
+                self.animator.scroll_ended(id, &mut self.screen);
+            }
+        }
         for modal in self.screen.take_presented() {
             self.send(modal, EventKind::Show, EventPayload::None);
         }
@@ -1724,9 +1778,15 @@ impl Headless {
         self.fail_matching_images();
         // URLs are recorded (`Screen::opened_urls`) and reported opened, as
         // a device with an app for every scheme would, but for those the
-        // test fails (`fail_open_urls`).
+        // test fails (`fail_open_urls`). The page's host is asked first, and
+        // answers the app.
         for (id, url) in self.screen.take_url_opens() {
             let opened = !self.failing_url_opens.iter().any(|u| u.matches(&url));
+            #[cfg(feature = "js")]
+            if let Some(urls) = &mut self.host_urls {
+                urls(id, &url, opened);
+                continue;
+            }
             let fields = vec![
                 ("id", PayloadValue::Number(f64::from(id))),
                 ("opened", PayloadValue::Bool(opened)),
@@ -1755,7 +1815,15 @@ impl Headless {
             );
         }
         if let Some(window) = self.screen.take_back_asked() {
-            self.go_back_to(self.screen.back_target_in(window));
+            let target = match self.screen.back_target_in(window) {
+                // A press no listener took names the app's root. An app
+                // whose windows are all its own (`<Window>`) has nothing
+                // there: it goes back on the whole screen, as the press
+                // would have without a listener (#9242).
+                Back::Nothing if window == ROOT_ID => self.screen.back_target(),
+                target => target,
+            };
+            self.go_back_to(target);
         }
         // A page's history follows its pages, dialogs and address.
         self.sync_history();
@@ -1770,6 +1838,8 @@ impl Headless {
         let Some(windows) = &mut self.windows else {
             return;
         };
+        self.screen
+            .set_key_window(windows.focused().unwrap_or(ROOT_ID));
         let control = self.engine.control();
         let mut environment = false;
         for report in windows.take_reports() {
@@ -1897,11 +1967,13 @@ impl Headless {
 
     /// Applies the batches that came, without waiting.
     fn drain(&mut self) -> bool {
-        self.tick_held_press();
         let mut applied = false;
         while let Ok(batch) = self.batches.try_recv() {
             self.apply(&batch);
             applied = true;
+        }
+        if !self.exited && self.errors.is_empty() && self.seen.is_empty() {
+            self.tick_held_press();
         }
         self.animator.tick(&mut self.screen);
         self.report_finished();
@@ -1925,10 +1997,28 @@ impl Headless {
 
     fn pump_framing(&mut self, deadline: Instant, may_frame: bool) -> Pumped {
         loop {
-            self.tick_held_press();
             if self.exited {
                 return Pumped::Exited;
             }
+            if !self.seen.is_empty() {
+                return Pumped::Error;
+            }
+            if let Ok(error) = self.errors.try_recv() {
+                self.seen.push(error);
+                return Pumped::Error;
+            }
+            // Apply one queued batch before firing any due held long press so
+            // a removal or responder batch cancels it first while preserving
+            // per-batch observation in `wait_until` and `next_change`.
+            if let Ok(batch) = self.batches.try_recv() {
+                self.apply(&batch);
+                return if self.exited {
+                    Pumped::Exited
+                } else {
+                    Pumped::Batch
+                };
+            }
+            self.tick_held_press();
             // Its closed channels would wake the wait at once until the
             // deadline: the caller's check fails with why.
             if self.engine_stopped() {
@@ -2019,6 +2109,7 @@ impl Headless {
         // Frames on a manual clock come at once: the limit is its time too.
         let clock_end = self.clock.now() + limit;
         let mut last = Instant::now();
+        let mut reported = self.reported;
         loop {
             if self.clock.is_manual() && self.clock.now() >= clock_end {
                 return false;
@@ -2028,6 +2119,16 @@ impl Headless {
                 Pumped::Error | Pumped::Exited => return true,
                 Pumped::Timeout => {
                     let now = Instant::now();
+                    // The wait can end on the frame that ends an animation,
+                    // before the engine ran what its end sets off.
+                    if self.reported != reported && now < end {
+                        reported = self.reported;
+                        self.flush(end);
+                        if self.drain() {
+                            last = Instant::now();
+                        }
+                        continue;
+                    }
                     // Paused, a native animation holds its values.
                     let animating = self.animator.finishing() && !self.clock_paused;
                     if !animating && now >= last + quiet {
@@ -2512,19 +2613,20 @@ impl Headless {
         self.done()
     }
 
-    /// Goes back as a platform does; false when nothing could. The
-    /// root's back listener hears it first, outside dialogs (the overlays'
-    /// `onCancel`, `BackHandler`; what none takes comes back as the app's
-    /// `Command::Back`, which goes back without asking).
+    /// Goes back as a platform does; false when nothing could. The root
+    /// view in front hears it first when it listens: the newest dialog's
+    /// for the overlays in it (`onCancel`), else the app's, for its
+    /// overlays and `BackHandler`. What none takes comes back as the app's
+    /// `Command::Back`, which goes back without asking.
     fn go_back(&mut self) -> bool {
-        let control = self.engine.control();
-        let target = self.screen.back_target();
-        if !matches!(target, Back::Close { .. }) && self.screen.hears(ROOT_ID, EventKind::BackPress)
-        {
-            control.dispatch_event(ROOT_ID, EventKind::BackPress, EventPayload::None);
+        let front = self.screen.newest_modal().unwrap_or(ROOT_ID);
+        if self.screen.hears(front, EventKind::BackPress) {
+            self.engine
+                .control()
+                .dispatch_event(front, EventKind::BackPress, EventPayload::None);
             return true;
         }
-        self.go_back_to(target)
+        self.go_back_to(self.screen.back_target())
     }
 
     fn go_back_to(&mut self, target: Back) -> bool {
@@ -2650,13 +2752,19 @@ impl Headless {
         while !done(&self.screen) {
             // The clock moves by the timeout at most; then the wait goes on
             // for what comes from outside the app, until as much real time
-            // passed.
+            // passed. Cap each real-time wait to `PAUSED_LOOK` so `done` is
+            // rechecked periodically when the screen is idle.
             let pumped = match clock_end {
                 Some(end) if self.clock.now() < end => {
                     let left = end.saturating_duration_since(self.clock.now());
                     self.wait_frame(left.min(WAIT_STEP))
                 }
-                _ => self.pump(deadline),
+                _ => {
+                    let look_deadline = Instant::now()
+                        .checked_add(PAUSED_LOOK)
+                        .map_or(deadline, |look| look.min(deadline));
+                    self.pump(look_deadline)
+                }
             };
             match pumped {
                 // An app that keeps rendering does not hold the wait past
@@ -2674,6 +2782,11 @@ impl Headless {
             let over =
                 Instant::now() >= deadline && clock_end.is_none_or(|end| self.clock.now() >= end);
             if over {
+                // Not every change brings a batch (a native animation's,
+                // or what `done` reads besides the screen).
+                if done(&self.screen) {
+                    break;
+                }
                 return Err(format!(
                     "{}; {}",
                     failure::never_happened(what, timeout),
@@ -2695,7 +2808,7 @@ impl Headless {
     pub fn wait_for_within(&mut self, selector: &str, timeout: Duration) -> Result<(), String> {
         Selector::parse(selector)?;
         self.step(format!("waitFor({selector})"));
-        self.wait_until(&format!("`{selector}` showing"), timeout, |s| {
+        self.wait_until(&failure::waited_for(selector, false), timeout, |s| {
             s.matches(selector) == Ok(true)
         })
     }
@@ -2705,9 +2818,57 @@ impl Headless {
     pub fn wait_for_gone(&mut self, selector: &str, timeout: Duration) -> Result<(), String> {
         Selector::parse(selector)?;
         self.step(format!("waitFor({selector}, gone)"));
-        self.wait_until(&format!("`{selector}` gone"), timeout, |s| {
+        self.wait_until(&failure::waited_for(selector, true), timeout, |s| {
             s.matches(selector) == Ok(false)
         })
+    }
+
+    /// One look of `nsh/test`'s `waitFor`: whether a view matches `selector`
+    /// (none does, with `gone`). It takes the batches that came since the
+    /// last one at a time, so it finds what shows for a single batch too.
+    #[cfg(feature = "js")]
+    pub(crate) fn look_for(&mut self, selector: &str, gone: bool) -> Result<bool, String> {
+        loop {
+            let shows = self.screen.matches(selector)?;
+            self.check()?;
+            if shows != gone {
+                return Ok(true);
+            }
+            let Ok(batch) = self.batches.try_recv() else {
+                break;
+            };
+            self.apply(&batch);
+        }
+        if self.exited {
+            let what = failure::waited_for(selector, gone);
+            return Err(format!(
+                "{what} never happened: the app left; {}",
+                self.on_screen()
+            ));
+        }
+        Ok(false)
+    }
+
+    /// The look `nsh/test`'s `waitFor` ends with once its `timeout` is over,
+    /// which fails as [`Headless::wait_for_within`] and
+    /// [`Headless::wait_for_gone`] do. Only this one reads the texts on
+    /// screen: a wait on a manual clock looks hundreds of times.
+    #[cfg(feature = "js")]
+    pub(crate) fn last_look_for(
+        &mut self,
+        selector: &str,
+        gone: bool,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        if self.look_for(selector, gone)? {
+            return Ok(());
+        }
+        let what = failure::waited_for(selector, gone);
+        Err(format!(
+            "{}; {}",
+            failure::never_happened(&what, timeout),
+            self.on_screen()
+        ))
     }
 
     /// Applies the next batch, or runs the native animations, for `timeout`
@@ -2739,7 +2900,7 @@ impl Headless {
                 .next_change(timeout.min(PAUSED_LOOK))
                 .map(|()| Duration::ZERO);
         }
-        // The wait looks at the app again only when a step brought
+        // `waitUntil` looks at the app again only when a step brought
         // something: a timer due ten seconds away must not cost 625 round
         // trips (nor 625 frames of 16 ms).
         let mut moved = Duration::ZERO;
@@ -2776,7 +2937,18 @@ impl Headless {
             // its end. The step fails at its check.
             return Pumped::Error;
         }
-        if self.drain() {
+        let applied = self.drain();
+        if let Ok(error) = self.errors.try_recv() {
+            self.seen.push(error);
+            return Pumped::Error;
+        }
+        if !self.seen.is_empty() {
+            return Pumped::Error;
+        }
+        if self.exited {
+            return Pumped::Exited;
+        }
+        if applied {
             return Pumped::Batch;
         }
         crossbeam_channel::select_biased! {
@@ -2972,7 +3144,7 @@ impl Headless {
         // A text field that listens to presses (a combobox's) takes the
         // focus as a tap's does, then hears the press.
         if self.screen.input(id).is_some_and(|i| i.config.editable)
-            && self.screen.focused() != Some(id)
+            && self.screen.focus_in(self.screen.focus_window(id)).input != Some(id)
         {
             self.move_focus(Some(id));
         }
@@ -3057,21 +3229,23 @@ impl Headless {
             .point_in_root(view, position)
             .unwrap_or(bounds.origin + position);
         let desktop = self.environment.idiom == nsh_core::platform::Idiom::Desktop;
+        let window = self.screen.focus_window(view);
+        let focus = self.screen.focus_in(window);
         if desktop && self.environment.os == Os::Windows {
-            self.move_focus(self.screen.windows_press_focus(view, page_position));
+            self.move_focus_in(window, self.screen.windows_press_focus(view, page_position));
         } else if self.environment.idiom == nsh_core::platform::Idiom::Terminal
             && let Some(stop) = self.screen.stop_around(view)
         {
             self.move_focus(Some(stop));
-        } else if self.screen.key_focus().is_some_and(|id| id != view)
+        } else if focus.view.is_some_and(|id| id != view)
             || (desktop
-                && self.screen.focused().is_some_and(|id| id != view)
+                && focus.input.is_some_and(|id| id != view)
                 && !self.screen.keeps_focus(view))
         {
             // A pointer's press takes the keyboard focus off the view Tab
             // gave it to, and on the desktops off a field it is outside of
             // (unless pressed in a `focusable={false}` view).
-            self.move_focus(None);
+            self.move_focus_in(window, None);
         }
         let now = self.clock.now();
         let clicks = match self.last_press {
@@ -3384,16 +3558,8 @@ impl Headless {
         if let Some(cover) = self.screen.dialog_over(id) {
             return Err(self.covered_by(cover, selector));
         }
-        if self.screen.focused() != Some(id) {
-            if let Some(old) = self.screen.focused() {
-                self.set_focused_state(old, false);
-                self.send(old, EventKind::Blur, EventPayload::None);
-            }
-            self.screen.set_focused(Some(id));
-            self.set_focused_state(id, true);
-            self.send(id, EventKind::Focus, EventPayload::None);
-            self.select_on_focus(id);
-        }
+        self.activate_window_of(id);
+        self.move_focus(Some(id));
         Ok(id)
     }
 
@@ -3615,7 +3781,8 @@ impl Headless {
         self.key_press(id, "Enter");
         self.send(id, EventKind::SubmitEditing, payload);
         if behavior == SubmitBehavior::BlurAndSubmit {
-            self.screen.set_focused(None);
+            let window = self.screen.focus_window(id);
+            self.screen.set_focus_in(window, WindowFocus::default());
             self.set_focused_state(id, false);
             self.send(id, EventKind::Blur, EventPayload::None);
         }
@@ -3876,6 +4043,7 @@ pub fn print_batch(out: &mut dyn Write, step: &str, batch: &MountBatch) {
 mod tests {
     use nsh_core::{
         KeyCapture, WheelDelta,
+        animation::KeyframeTiming,
         element::{Root, input},
         keymap::{Keystroke, When},
         platform::{Idiom, Os},
@@ -3937,6 +4105,37 @@ mod tests {
         assert!(!app.quiet(QUIET, limit));
         assert!(started.elapsed() >= limit);
         assert!(app.animator.finishing());
+    }
+
+    /// A card that fades out a while after it mounts and leaves the tree
+    /// once faded.
+    #[component]
+    fn FadesAway() -> impl IntoElement {
+        let shown = signal(true);
+        let card = motion();
+        set_timeout(Duration::from_millis(200), move || {
+            spawn(async move {
+                let fade = MotionPreset::FadeOut
+                    .spec()
+                    .timing(|_| KeyframeTiming::new(600.0));
+                card.play(fade).await;
+                shown.set(false);
+            });
+        });
+        view().child(when(shown, move || {
+            view().bind_motion(&card).child(text("Card"))
+        }))
+    }
+
+    #[test]
+    fn a_quiet_app_has_run_what_the_end_of_an_animation_sets_off() {
+        let mut app =
+            Headless::start(EngineConfig::new(crate::windowed_root::<FadesAway>())).unwrap();
+        app.first_render().unwrap();
+        // Longer than until the fade starts and shorter than the fade: the
+        // wait ends with the frame that ends it.
+        assert!(app.idle(Duration::from_millis(400)).unwrap());
+        assert!(!app.screen().shows("Card"));
     }
 
     #[test]
@@ -5930,7 +6129,7 @@ mod tests {
     }
 
     /// A card with room on both sides to be pushed into, and a list with
-    /// room above its rows that refreshes when pulled.
+    /// room above and beside its rows that refreshes when pulled.
     #[component]
     fn Insets() -> impl IntoElement {
         let (card, list) = (signal(0.0_f32), signal(0.0_f32));
@@ -5941,6 +6140,7 @@ mod tests {
             ..Default::default()
         };
         let above = nsh_core::EdgeInsets {
+            left: px(24.0),
             top: px(40.0),
             ..Default::default()
         };
@@ -5993,35 +6193,30 @@ mod tests {
             app.first_render().unwrap();
             app
         };
-        // How far below the top of its list the first row is.
+        // How far the first row is from the corner of its list.
         let first_row = |app: &Headless| {
-            let top = |selector: &str| match app.screen().view(&Selector::parse(selector).unwrap())
-            {
-                Pick::One(id) => app.screen().bounds_in_root(id).unwrap().top(),
+            let at = |selector: &str| match app.screen().view(&Selector::parse(selector).unwrap()) {
+                Pick::One(id) => app.screen().bounds_in_root(id).unwrap().origin,
                 _ => panic!("one {selector}"),
             };
-            top("Row 0") - top("id:list")
+            at("Row 0") - at("id:list")
         };
-        // Offsets count from the content, on Android from the room before it.
-        for (os, card, list) in [
-            (Os::MacOs, -80.0, -40.0),
-            (Os::Ios, -80.0, -40.0),
-            (Os::Android, 0.0, 0.0),
-        ] {
+        for os in [Os::MacOs, Os::Ios, Os::Android] {
             let mut app = start(os);
-            // The content starts after the room before it.
-            assert_eq!(offset(&app, "id:card"), px(card), "{os:?}");
-            assert_eq!(offset(&app, "id:list"), px(list), "{os:?}");
-            assert_eq!(first_row(&app), px(40.0), "{os:?}");
+            // The content starts after the room before it, where offsets
+            // count from.
+            assert_eq!(offset(&app, "id:card"), px(-80.0), "{os:?}");
+            assert_eq!(offset(&app, "id:list"), px(-40.0), "{os:?}");
+            assert_eq!(first_row(&app), point(px(24.0), px(40.0)), "{os:?}");
             app.scroll("id:card", px(80.0)).unwrap();
-            app.wait_for(&format!("Card at {}", card + 80.0)).unwrap();
+            app.wait_for("Card at 0").unwrap();
             app.scroll("id:card", px(1000.0)).unwrap();
-            app.wait_for(&format!("Card at {}", card + 140.0)).unwrap();
+            app.wait_for("Card at 60").unwrap();
             app.wheel("id:card", point(px(-1000.0), px(0.0))).unwrap();
-            app.wait_for(&format!("Card at {card}")).unwrap();
+            app.wait_for("Card at -80").unwrap();
         }
         // A pull starts at the first offset, and the list goes back to it.
-        for (os, list) in [(Os::Ios, -40.0), (Os::Android, 0.0)] {
+        for os in [Os::Ios, Os::Android] {
             let mut app = start(os);
             app.drag("Row 2", point(px(0.0), px(30.0)), DragOptions::default())
                 .unwrap();
@@ -6029,11 +6224,11 @@ mod tests {
             app.drag("Row 2", point(px(0.0), px(300.0)), DragOptions::default())
                 .unwrap();
             app.wait_for("Refreshes 1").unwrap();
-            app.wait_for(&format!("List at {list}")).unwrap();
+            app.wait_for("List at -40").unwrap();
         }
         // The browser host keeps no such room.
         let mut app = start(Os::Web);
-        assert_eq!(first_row(&app), Points::ZERO);
+        assert_eq!(first_row(&app), Point::default());
         let error = app.scroll("id:card", px(80.0)).unwrap_err();
         assert!(
             error.contains("cannot scroll by 80: it is at 0 of 0"),
@@ -6070,7 +6265,7 @@ mod tests {
         for (os, small, grown, then) in [
             (Os::MacOs, -40.0, -90.0, 50.0),
             (Os::Ios, -40.0, -90.0, 100.0),
-            (Os::Android, 0.0, 0.0, 140.0),
+            (Os::Android, -40.0, -90.0, 50.0),
         ] {
             let mut config = EngineConfig::new(crate::windowed_root::<UnderHeader>());
             config.environment.os = os;
@@ -6082,22 +6277,125 @@ mod tests {
                 assert_eq!(offset(app, "id:page"), px(y), "{os:?}");
                 assert!(app.shows(&format!("At {told}")), "{os:?}: {told}");
             };
-            // UIKit tells of an offset it moves; elsewhere the next scroll
-            // does.
-            let ios = |moved: f32, last: f32| if os == Os::Ios { moved } else { last };
-            at(&mut app, small, ios(small, 0.0));
+            // The phones tell of an offset the inset moves; elsewhere the
+            // next scroll does.
+            let phone = |moved: f32, last: f32| if os == Os::MacOs { last } else { moved };
+            at(&mut app, small, phone(small, 0.0));
             // A page at its start stays there.
             app.press("Header").unwrap();
-            at(&mut app, grown, ios(grown, 0.0));
+            at(&mut app, grown, phone(grown, 0.0));
             app.press("Header").unwrap();
-            at(&mut app, small, ios(small, 0.0));
+            at(&mut app, small, phone(small, 0.0));
             app.scroll("id:page", px(140.0)).unwrap();
             let scrolled = small + 140.0;
             at(&mut app, scrolled, scrolled);
             app.press("Header").unwrap();
-            at(&mut app, then, scrolled);
+            at(&mut app, then, phone(then, scrolled));
             app.press("Header").unwrap();
             at(&mut app, scrolled, scrolled);
+        }
+    }
+
+    /// A title that hides as the page under it scrolls, and a page with room
+    /// above its content that grows from 40 to 60 points.
+    #[component]
+    fn HidingTitle() -> impl IntoElement {
+        let grown = signal(false);
+        let offset = animated_value(0.0);
+        let hidden = offset.diff_clamp_with(0.0, 56.0, DiffClamp::snapping());
+        let above = move || nsh_core::EdgeInsets {
+            top: px(if grown.get() { 60.0 } else { 40.0 }),
+            ..Default::default()
+        };
+        view()
+            .flex_1()
+            .child(text("Grow").on_press(move || grown.set(true)))
+            .child(text("Title").bind_translate_y(&hidden.mul(-1.0)))
+            .child(
+                scroll()
+                    .test_id("page")
+                    .flex_1()
+                    .content_inset(above)
+                    .scroll_value(&offset)
+                    .child(view().h(px(5000.0))),
+            )
+    }
+
+    /// `HidingTitle` on `os`, and how far its title is hidden.
+    fn title_over_page(os: Os) -> (Headless, impl Fn(&Headless) -> Points) {
+        let mut config = EngineConfig::new(crate::windowed_root::<HidingTitle>());
+        config.environment.os = os;
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        let Pick::One(title) = app.screen().view(&Selector::parse("Title").unwrap()) else {
+            panic!("one title");
+        };
+        let top = move |app: &Headless| app.screen().drawn_bounds_in_root(title).unwrap().top();
+        let shown = top(&app);
+        (app, move |app| shown - top(app))
+    }
+
+    #[test]
+    fn a_hidden_title_stays_hidden_as_the_content_inset_grows() {
+        for os in [Os::MacOs, Os::Ios, Os::Android] {
+            let (mut app, hidden) = title_over_page(os);
+            app.scroll("id:page", px(240.0)).unwrap();
+            app.settle();
+            assert_eq!(hidden(&app), px(56.0), "{os:?}");
+            app.press("Grow").unwrap();
+            app.settle();
+            assert_eq!(hidden(&app), px(56.0), "{os:?}");
+        }
+    }
+
+    #[test]
+    fn a_title_follows_a_held_page_and_settles_as_the_finger_lifts() {
+        let (mut app, hidden) = title_over_page(Os::Android);
+        let up = point(px(0.0), px(-240.0));
+        app.drag_and_hold("id:page", up, DragOptions::default())
+            .unwrap();
+        assert_eq!(hidden(&app), px(56.0));
+        // The page moves down by 20 under the finger, and the title with it.
+        app.press("Grow").unwrap();
+        app.settle();
+        assert_eq!(hidden(&app), px(36.0));
+        app.drop_held().unwrap();
+        app.settle();
+        assert_eq!(hidden(&app), px(56.0));
+    }
+
+    /// A page whose room above its content grows from 40 to 60 points as it
+    /// passes 100.
+    #[component]
+    fn GrowingRoom() -> impl IntoElement {
+        let above = signal(40.0_f32);
+        scroll()
+            .test_id("page")
+            .flex_1()
+            .content_inset(move || nsh_core::EdgeInsets {
+                top: px(above.get()),
+                ..Default::default()
+            })
+            .on_scroll(move |e: &ScrollEvent| {
+                if e.offset.y > px(100.0) {
+                    above.set(60.0);
+                }
+            })
+            .child(view().h(px(5000.0)))
+    }
+
+    #[test]
+    fn a_drag_goes_on_from_where_a_new_content_inset_put_the_page() {
+        // UIKit keeps the offset. Android's content moves down by 20, and
+        // stays under the finger from there.
+        for (os, to) in [(Os::Ios, 190.0), (Os::Android, 170.0)] {
+            let mut config = EngineConfig::new(crate::windowed_root::<GrowingRoom>());
+            config.environment.os = os;
+            let mut app = Headless::start(config).unwrap();
+            app.first_render().unwrap();
+            let up = point(px(0.0), px(-240.0));
+            app.drag("id:page", up, DragOptions::default()).unwrap();
+            assert_eq!(offset(&app, "id:page"), px(to), "{os:?}");
         }
     }
 
@@ -6321,13 +6619,20 @@ mod tests {
             .unwrap();
         shows(&app, "Lifted 100 ms after");
         shows(&app, "Speed 0");
-        // It rests still down: a long press due meanwhile comes first.
+        // One that never moved has no speed to lose: it lifts at once, before
+        // a long press that is not due yet.
         let pressing = DragOptions::default().hold(Duration::ZERO);
         app.drag_and_hold("Key", point(px(0.0), px(0.0)), pressing)
             .unwrap();
         shows(&app, "Long presses 0 presses 1");
         app.drop_held().unwrap();
-        shows(&app, "Long presses 1 presses 1");
+        shows(&app, "Long presses 0 presses 2");
+        // Held past the deadline, the long press comes first.
+        app.drag_and_hold("Key", point(px(0.0), px(0.0)), pressing)
+            .unwrap();
+        app.wait(Duration::from_millis(60)).unwrap();
+        app.drop_held().unwrap();
+        shows(&app, "Long presses 1 presses 2");
     }
 
     #[test]
@@ -6796,6 +7101,7 @@ mod tests {
         let Pick::One(trigger) = app.screen().view(&Selector::parse("id:after").unwrap()) else {
             panic!("one view after the region");
         };
+        let window = app.screen().window_of(trigger);
         let field = 9001;
         app.apply(&MountBatch {
             items: vec![
@@ -6815,7 +7121,7 @@ mod tests {
                     }),
                 },
                 MountItem::Insert {
-                    parent: ROOT_ID,
+                    parent: window,
                     child: field,
                     before: None,
                 },
@@ -7800,6 +8106,46 @@ mod tests {
         assert_eq!(app.screen().tab_stops().len(), rows.len());
     }
 
+    /// Two horizontal rows of buttons, the first laid out right to left.
+    #[component]
+    fn RowsBothWays() -> impl IntoElement {
+        let row = |name: &'static str, direction| {
+            scroll()
+                .horizontal()
+                .direction(direction)
+                .h(px(40.0))
+                .children((1..=3).map(move |at| {
+                    view()
+                        .size(px(40.0))
+                        .on_press(|| {})
+                        .child(text(format!("{name}{at}")))
+                }))
+        };
+        view()
+            .flex_1()
+            .child(row("R", LayoutDirection::Rtl))
+            .child(row("L", LayoutDirection::Ltr))
+    }
+
+    /// What reads the screen, and Tab, go through a horizontal scroll view
+    /// laid out right to left from its right.
+    #[test]
+    fn a_right_to_left_scroll_view_is_read_from_its_right() {
+        let mut app =
+            Headless::start(EngineConfig::new(crate::windowed_root::<RowsBothWays>())).unwrap();
+        app.first_render().unwrap();
+        assert_eq!(app.screen().texts(), ["R1", "R2", "R3", "L1", "L2", "L3"]);
+        let screen = app.screen();
+        let lefts = screen.tab_stops().into_iter().map(|id| {
+            let frame = screen.bounds_in_root(id).expect("a stop is on screen");
+            frame.origin.x.0
+        });
+        let lefts: Vec<_> = lefts.collect();
+        assert_eq!(lefts.len(), 6);
+        assert!(lefts[..3].is_sorted_by(|a, b| a > b), "{lefts:?}");
+        assert!(lefts[3..].is_sorted_by(|a, b| a < b), "{lefts:?}");
+    }
+
     /// A short list of 30 rows of its own, four on screen, each a button
     /// that says when it has the focus, and a button after it.
     #[component]
@@ -8114,6 +8460,29 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2));
     }
 
+    /// The engine ends with the app that quits: a frame the app still wants
+    /// has no clock to move, and the step does not fail for it.
+    #[cfg(feature = "js")]
+    #[test]
+    fn an_app_quits_while_it_wants_frames() {
+        use nsh_core::platform::Os;
+
+        let bundle = nsh_engine::Bundle::source(
+            "import { Application } from 'nsh/desktop';
+            const frame = () => requestAnimationFrame(frame);
+            frame();
+            Application.on('quitRequest', () => Application.quit());"
+                .into(),
+        );
+        let mut config = EngineConfig::new(bundle);
+        config.environment.os = Os::MacOs;
+        config.clock = Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let mut app = Headless::start(config).unwrap();
+        app.wait(Duration::from_millis(100)).unwrap();
+        app.quit_request().unwrap();
+        assert!(app.quit());
+    }
+
     /// Saves to the path the user chooses and shows it in the file manager.
     #[component]
     fn SaveAs() -> impl IntoElement {
@@ -8293,6 +8662,85 @@ mod tests {
         app.first_render().unwrap();
         assert!(seen.load(Ordering::Relaxed) > 0);
         assert!(app.shows("Label"));
+    }
+
+    /// Two pages; a back listener that takes the press while the second
+    /// shows; and a dialog with an Escape binding that passes the key on.
+    #[component]
+    fn TakenBackThenDialog() -> impl IntoElement {
+        let pages = signal(vec![0_u32, 1]);
+        let open = signal(false);
+        let hits = signal(0);
+        nsh_core::element::on_back_press(move || {
+            hits.update(|n| *n += 1);
+            true
+        });
+        view()
+            .flex_1()
+            .child(text(move || {
+                format!("pages {} hits {}", pages.get().len(), hits.get())
+            }))
+            .child(
+                view()
+                    .test_id("open")
+                    .on_press(move || open.set(true))
+                    .child(text("Open")),
+            )
+            .child(nsh_base::nav_stack().flex_1().child(each(
+                move || pages.get(),
+                |&page: &u32| page,
+                move |page, _| {
+                    let page = page.get_untracked();
+                    nsh_base::nav_page()
+                        .on_dismiss(move |_: &()| pages.update(|p| p.retain(|p| *p < page)))
+                        .child(text(format!("page {page}")))
+                },
+            )))
+            .child(dynamic(move || {
+                open.get().then(|| {
+                    let handle = std::rc::Rc::new(std::cell::RefCell::new(
+                        None::<nsh_core::element::KeyBindingHandle>,
+                    ));
+                    let always = KeyOptions {
+                        when: When::Always,
+                        ..Default::default()
+                    };
+                    let bound = nsh_core::element::on_key_with_handle("escape", always, {
+                        let handle = handle.clone();
+                        move |_| {
+                            if let Some(h) = handle.borrow().as_ref() {
+                                h.pass_on();
+                            }
+                        }
+                    });
+                    *handle.borrow_mut() = Some(bound);
+                    nsh_base::dialog()
+                        .on_close(move || open.set(false))
+                        .child(input().test_id("field").auto_focus(true))
+                })
+            }))
+    }
+
+    /// A press the app's listener took is over: an Escape a dialog's binding
+    /// passes on later closes the dialog, not the page the press was for.
+    #[test]
+    fn escape_closes_a_dialog_after_a_listener_took_a_back() {
+        for os in [Os::MacOs, Os::Windows, Os::Linux] {
+            let mut config = EngineConfig::new(crate::windowed_root::<TakenBackThenDialog>());
+            config.environment.os = os;
+            config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+            let mut app = Headless::start(config).unwrap();
+            app.first_render().unwrap();
+            app.wait_for("pages 2 hits 0").unwrap();
+            app.back().unwrap();
+            app.wait_for("pages 2 hits 1").unwrap();
+            app.press("id:open").unwrap();
+            app.wait_for("id:field").unwrap();
+            app.press_key("escape").unwrap();
+            app.wait_for_gone("id:field", Duration::from_secs(2))
+                .unwrap_or_else(|e| panic!("{os:?}: {e}"));
+            assert!(app.shows("pages 2 hits 1"), "{os:?}");
+        }
     }
 
     // Escape bound in the main window and in a window of the app's own.
@@ -10109,6 +10557,119 @@ mod tests {
         app.wait_for("downs 3").unwrap();
     }
 
+    /// Two windows of the app's own, each with a field, a `focusable` view
+    /// that a press focuses, and one that leaves the focus where it is.
+    #[component]
+    fn FocusWindows() -> impl IntoElement {
+        let log = signal(Vec::<String>::new());
+        let pane = move |name: &'static str, ids: [&'static str; 3]| {
+            let heard = move |what: &str| log.update(|l| l.push(format!("{name} {what}")));
+            let pad = element_ref();
+            nsh_core::element::desktop::window()
+                .id(name)
+                .default_size(size(px(300.0), px(200.0)))
+                .content(move || {
+                    view()
+                        .child(
+                            view()
+                                .test_id(ids[0])
+                                .h(px(40.0))
+                                .focusable(true)
+                                .element_ref(&pad)
+                                .on_press(move |_: &()| pad.focus())
+                                .on_focus(move || heard("focus"))
+                                .on_blur(move || heard("blur"))
+                                .on_key_down(move |e: &KeyEvent| heard(&e.key)),
+                        )
+                        .child(input().test_id(ids[1]))
+                        .child(
+                            view()
+                                .test_id(ids[2])
+                                .focusable(false)
+                                .h(px(40.0))
+                                .on_press(|_: &()| {}),
+                        )
+                })
+        };
+        view()
+            .child(pane("one", ["one-pad", "one-field", "one-front"]))
+            .child(pane("two", ["two-pad", "two-field", "two-front"]))
+            .child(text(move || format!("log {}", log.get().join(", "))))
+    }
+
+    /// [`FocusWindows`] on macOS, both windows open.
+    fn start_focus_windows() -> Headless {
+        let root = crate::windowed_root::<FocusWindows>();
+        let mut app = start_as(root, Os::MacOs, Idiom::Desktop);
+        app.first_render().unwrap();
+        app
+    }
+
+    /// What the field `selector` names holds.
+    fn field_text(app: &Headless, selector: &str) -> String {
+        let selector = Selector::parse(selector).unwrap();
+        let Pick::One(id) = app.screen().input_view(&selector) else {
+            panic!("no field {selector:?}");
+        };
+        app.screen().input(id).unwrap().text.clone()
+    }
+
+    #[test]
+    fn a_window_keeps_its_focus_while_another_takes_the_keys() {
+        let mut app = start_focus_windows();
+        app.press("id:one-pad").unwrap();
+        // The other window's view takes the focus there: `one`'s hears no
+        // blur, nor a focus as its window comes to the front again.
+        app.press("id:two-pad").unwrap();
+        app.press_key("a").unwrap();
+        app.press("id:one-pad").unwrap();
+        app.press_key("b").unwrap();
+        assert_eq!(
+            app.screen()
+                .count("text:log one focus, two focus, two a, one b"),
+            Ok(1),
+            "{:?}",
+            app.screen().texts()
+        );
+    }
+
+    #[test]
+    fn keys_type_into_the_field_of_the_window_in_front() {
+        let mut app = start_focus_windows();
+        app.type_text("id:one-field", "x").unwrap();
+        // Typing in a field brings its window to the front.
+        app.type_text("id:two-field", "y").unwrap();
+        app.press_key("b").unwrap();
+        app.press("id:one-front").unwrap();
+        app.press_key("a").unwrap();
+        assert_eq!(field_text(&app, "id:one-field"), "xa");
+        assert_eq!(field_text(&app, "id:two-field"), "yb");
+    }
+
+    #[test]
+    fn tab_stays_in_the_window_in_front() {
+        let mut app = start_focus_windows();
+        app.type_text("id:two-field", "y").unwrap();
+        app.press("id:one-front").unwrap();
+        let stops = ["one-pad", "one-field", "one-pad"].map(|_| {
+            app.press_key("tab").unwrap();
+            app.screen().focused().or(app.screen().key_focus())
+        });
+        let one = app.screen().window_root("one").unwrap();
+        assert!(
+            stops
+                .iter()
+                .all(|stop| stop.is_some_and(|id| app.screen().window_of(id) == one)),
+            "{stops:?}"
+        );
+        assert_ne!(stops[0], stops[1]);
+        assert_eq!(stops[0], stops[2]);
+        // The field behind kept the focus of its window.
+        app.press("id:two-front").unwrap();
+        app.press_key("z").unwrap();
+        assert_eq!(field_text(&app, "id:two-field"), "yz");
+    }
+
     /// A web view in a view that listens to the wheel itself.
     #[component]
     fn WheelWebView() -> impl IntoElement {
@@ -10438,6 +10999,45 @@ mod tests {
         });
         stalled.recv_timeout(Duration::from_secs(5)).unwrap();
         release
+    }
+
+    #[cfg(feature = "js")]
+    #[test]
+    fn a_look_of_a_wait_finds_what_each_batch_shows_and_that_the_app_left() {
+        let mut app = Headless::start(EngineConfig::new(crate::windowed_root::<Tally>())).unwrap();
+        app.first_render().unwrap();
+        let add = app.screen().press_target("Add").unwrap().unwrap();
+        // Two presses, a batch each, before the wait looks.
+        for _ in 0..2 {
+            let control = app.engine().control();
+            control.dispatch_event(add, EventKind::Press, EventPayload::None);
+            assert!(app.flush(Instant::now() + Duration::from_secs(5)));
+        }
+        assert_eq!(app.look_for("Count: 1", false), Ok(true));
+        assert_eq!(app.look_for("Count: 1", true), Ok(true));
+        assert_eq!(app.look_for("Ada", false), Ok(false));
+        assert_eq!(app.look_for("Add", true), Ok(false));
+        let timeout = Duration::from_secs(5);
+        let on_screen = "on screen: [\"Count: 2\", \"Add\"]";
+        assert_eq!(app.last_look_for("Count: 2", false, timeout), Ok(()));
+        assert_eq!(
+            app.last_look_for("Ada", false, timeout),
+            Err(format!(
+                "`Ada` showing never happened in 5000 ms; {on_screen}"
+            ))
+        );
+        assert_eq!(
+            app.last_look_for("Add", true, timeout),
+            Err(format!("`Add` gone never happened in 5000 ms; {on_screen}"))
+        );
+        app.exited = true;
+        assert_eq!(app.look_for("Count: 2", false), Ok(true));
+        assert_eq!(
+            app.look_for("Ada", false),
+            Err(format!(
+                "`Ada` showing never happened: the app left; {on_screen}"
+            ))
+        );
     }
 
     #[test]

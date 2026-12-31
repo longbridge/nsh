@@ -35,6 +35,7 @@ use nsh_core::{
     time::{Instant, now},
 };
 
+use self::vt::CursorStyle;
 pub use self::{
     emulator::{
         TerminalColor, TerminalCursor, TerminalEmulator, TerminalEmulatorEvent,
@@ -63,7 +64,9 @@ pub struct TerminalProps {
     pub line_height: Prop<Points>,
     /// What screen readers say the terminal is.
     pub accessibility_label: Prop<Option<SharedString>>,
-    /// Blink the focused cursor unless the user prefers reduced motion.
+    /// Blink the focused cursor unless the user prefers reduced motion. A
+    /// program that asks NSH's own emulator for a blinking or a steady cursor
+    /// (`CSI Ps SP q`) goes before it, until it asks for the terminal's own.
     #[prop(default = true)]
     pub cursor_blink: Prop<bool>,
     /// Tailwind classes over the one-cell cursor (a foreground block
@@ -190,6 +193,13 @@ struct Term {
     sink_text: Rc<RefCell<SinkText>>,
     /// Which mouse events the program asked for, as of the last output.
     mouse_tracking: Signal<Option<TerminalMouseTracking>>,
+    /// The cursor style the program asked NSH's own emulator for; an app's
+    /// has no way to tell, and leaves it as it starts.
+    cursor_style: CursorStyle,
+    /// Whether it asked for a cursor that blinks, as of the last output:
+    /// that goes before the `cursorBlink` prop.
+    program_blink: Signal<Option<bool>>,
+    last_program_blink: Rc<Cell<Option<bool>>>,
     /// The user scrolled back while the program tracks the mouse: the
     /// screen it means is not (all) shown.
     scrolled_back: Signal<bool>,
@@ -385,6 +395,11 @@ impl Term {
             emu.feed(bytes);
             emu.take_events()
         };
+        let blink = self.cursor_style.blinks();
+        if self.last_program_blink.get() != blink {
+            self.last_program_blink.set(blink);
+            self.program_blink.set(blink);
+        }
         self.rev.update(|r| *r += 1);
         for event in events {
             match event {
@@ -525,26 +540,30 @@ impl Term {
             if term.read_only.get() || !term.focused.get() {
                 return;
             }
-            for (keys, bytes) in keys::bindings(apple_keys()) {
-                let term = term.clone();
-                on_key_with(
-                    &keys,
-                    KeyOptions {
-                        when: nsh_core::keymap::When::Always,
-                        repeat: true,
-                        for_focus: true,
-                        ..Default::default()
-                    },
-                    move |_| {
-                        let modes = term.emu.borrow().modes();
-                        let data = bytes.encode(modes);
-                        term.typed(&data);
-                        if data == "\r" {
-                            term.clear_input();
-                        }
-                    },
-                );
-            }
+            let table = keys::shared_bindings(apple_keys());
+            let term = term.clone();
+            // In one call: registered one by one, each key would cost the
+            // focus its own handler and cleanup.
+            nsh_core::element::on_keys(
+                table.iter().map(|(keys, _)| keys.as_str()),
+                KeyOptions {
+                    when: nsh_core::keymap::When::Always,
+                    repeat: true,
+                    for_focus: true,
+                    ..Default::default()
+                },
+                move |pressed| {
+                    let Some(&(_, bytes)) = table.iter().find(|(keys, _)| keys == pressed) else {
+                        return;
+                    };
+                    let modes = term.emu.borrow().modes();
+                    let data = bytes.encode(modes);
+                    term.typed(&data);
+                    if data == "\r" {
+                        term.clear_input();
+                    }
+                },
+            );
         });
     }
 }
@@ -627,9 +646,14 @@ fn fit_cells(term: &Term, frame: Bounds<Points>, cell_width: Points, line_height
 pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElement {
     let size = TerminalSize::default();
     let scrollback = props.scrollback.get_untracked() as usize;
+    let mut cursor_style = CursorStyle::default();
     let emu = match use_context::<TerminalEmulatorFactory>() {
         Some(factory) => factory.make(size, scrollback),
-        None => Box::new(VtEmulator::new(size, scrollback)),
+        None => {
+            let emu = VtEmulator::new(size, scrollback);
+            cursor_style = emu.cursor_style();
+            Box::new(emu)
+        }
     };
     let tracking = emu.modes().mouse_tracking;
     let term = Term {
@@ -650,6 +674,9 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
         rows_frame: signal(Bounds::default()),
         sink_text: Rc::default(),
         mouse_tracking: signal(tracking),
+        cursor_style,
+        program_blink: signal(None),
+        last_program_blink: Rc::default(),
         scrolled_back: signal(false),
     };
     cx.methods(TerminalApi { term: term.clone() });
@@ -699,9 +726,28 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
             emu.line_count()
         }
     };
+    let (focused, program_blink) = (term.focused, term.program_blink);
+    // The program's word goes before the app's default, not before the
+    // user's reduced motion. Made once here, as the cursor's view is made
+    // again on every line the cursor moves to.
+    let wants_blink = computed(move || {
+        focused.get()
+            && program_blink
+                .get()
+                .unwrap_or_else(|| props.cursor_blink.get())
+            && !reduce_motion()
+    });
     let row_term = term.clone();
     let rows = list(count, move |at| {
-        row(row_term.clone(), props, font, cell_width, lh, at)
+        row(
+            row_term.clone(),
+            props,
+            font,
+            cell_width,
+            lh,
+            wants_blink,
+            at,
+        )
     })
     .element_ref(&term.list)
     .alignment(ListAlignment::Bottom)
@@ -761,6 +807,7 @@ fn row(
     font: Memo<String>,
     cell_width: Memo<Points>,
     lh: Memo<Points>,
+    wants_blink: Memo<bool>,
     at: Position,
 ) -> impl IntoElement {
     let line = {
@@ -791,8 +838,7 @@ fn row(
         caret.get()?;
         composition.get().filter(|text| !text.is_empty())
     });
-    let focused = term.focused;
-    let input_rev = term.input_rev;
+    let (focused, input_rev) = (term.focused, term.input_rev);
     let cursor = computed(move || {
         // Hidden while an input method composes: a composition carries no
         // caret of its own, so no column would be where its caret is.
@@ -874,7 +920,7 @@ fn row(
         ))
         .child(when(
             move || cursor.get().is_some(),
-            move || cursor_view(props, cursor, cell_width, focused, input_rev),
+            move || cursor_view(props, cursor, cell_width, focused, input_rev, wants_blink),
         ))
 }
 
@@ -887,12 +933,12 @@ fn cursor_view(
     cell_width: Memo<Points>,
     focused: Signal<bool>,
     input_rev: Signal<u64>,
+    wants_blink: Memo<bool>,
 ) -> impl IntoElement {
     let blink_on = signal(true);
     effect(move || {
         untracked(|| blink_on.set(true));
-        if !focused.get() || !props.cursor_blink.get() || reduce_motion() || cursor.get().is_none()
-        {
+        if !wants_blink.get() || cursor.get().is_none() {
             return;
         }
         input_rev.get();

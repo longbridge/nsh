@@ -98,7 +98,7 @@ fn release_notes() -> impl IntoElement {
 内容来自以下三个属性之一，按此顺序读取：
 
 - **`markdown`**：CommonMark 加上 GitHub 的扩展（表格、任务列表、删除线、自动链接、脚注、提示块）、公式（`$…$` 和 `$$…$$`）以及 Markdown 中的 HTML。中日韩文字旁的强调按 CommonMark 的 CJK 友好修订判定，`**涨幅：**5%` 会加粗到冒号为止；裸网址遇到中日韩文字或弯引号即结束：`https://example.com。下一句` 只链接 `https://example.com`。写在尖括号里（`<https://zh.wikipedia.org/wiki/中文>`）或写成链接的网址保留全部字符。标签名既不是 HTML 元素、也不是 `tag` 扩展时（`<US tech>`、`<公司名>`），按原样显示为文字。删除线使用双波浪线（`~~旧价~~`）。单个波浪线按原样显示，例如 `~1.1M` 和 `100~200`。
-- **`html`**：按阅读模式的方式显示 HTML。文本、结构和行内格式都会保留，文字颜色也会保留（`<span style="color: …">` 和 `<font color="…">` 读成带该颜色的 `textStyle`）；脚本、样式、表单控件和隐藏元素不会显示。片段和完整页面都可以（完整页面显示其 body）。只有标明了表头的表格才有表头行（`<thead>`，或第一行全是 `<th>` 单元格）；邮件里用 `<td>` 排版的表格没有表头。加载不了的图片（邮件的 `cid:` 部件、下载失败）在原位显示 alt 文本，不再留出一块同样大小的空白。
+- **`html`**：按阅读模式的方式显示 HTML。文本、结构和行内格式都会保留，文字颜色也会保留（`<span style="color: …">` 和 `<font color="…">` 读成带该颜色的 `textStyle`）；脚本、样式、表单控件和隐藏元素不会显示。片段和完整页面都可以（完整页面显示其 body）。只有标明了表头的表格才有表头行（`<thead>`，或第一行全是 `<th>` 单元格）；邮件里用 `<td>` 排版的表格没有表头。图片按文档给的尺寸显示，没有给就按图片自己的尺寸，最宽与文本同宽，连在一起的几张图片并排显示。加载不了的图片（邮件的 `cid:` 部件、下载失败）在原位显示 alt 文本，不再留出一块同样大小的空白。
 - **`document`**：应用构建或保存的文档块：TSX 中是普通对象，Rust 中是 `nsh_base::text_view::Document`（[文档模型](#the-document-model)）。
 
 ```tsx tabs
@@ -323,7 +323,7 @@ fn reply(text: Signal<SharedString>, done: Signal<bool>) -> impl IntoElement {
 
 ## 链接
 
-链接是[可点击的片段](./text.md#链接)。点击链接会以 `{ url }` 调用 `onLinkPress`；打开什么由应用决定（应用自己的页面、[`WebView`](./web-view.md)、滚动到某个标题）。标题带有锚点（GitHub 的规则：`## Getting started` 是 `#getting-started`），因此指向 `#getting-started` 的链接会以这个字符串到达，脚注引用则以 `#footnote-<label>` 到达。在 Windows、Android、终端和浏览器里，Tab 依次到达每个链接和脚注引用，Return 按下获得焦点的那一个：`onLinkPress` 收到它，与收到点击一样。事件还带有按下时按住的修饰键（`modifiers`，与点击事件的相同），应用可以把按住 Command（macOS 以外是 Control）的点击交给浏览器，普通点击自己处理；键盘或辅助技术触发的按下不带修饰键。
+链接是[可点击的片段](./text.md#链接)。点击链接会以 `{ url }` 调用 `onLinkPress`；打开什么由应用决定（应用自己的页面、[`WebView`](./web-view.md)、滚动到某个标题）。标题带有锚点（GitHub 的规则：`## Getting started` 是 `#getting-started`），因此指向 `#getting-started` 的链接会以这个字符串到达，脚注引用则以 `#footnote-<label>` 到达。在 macOS、Windows、Android、终端和浏览器里，Tab 依次到达每个链接和脚注引用，Return 按下获得焦点的那一个：`onLinkPress` 收到它，与收到点击一样。事件还带有按下时按住的修饰键（`modifiers`，与点击事件的相同），应用可以把按住 Command（macOS 以外是 Control）的点击交给浏览器，普通点击自己处理；键盘或辅助技术触发的按下不带修饰键。
 
 ```tsx tabs
 <TextView
@@ -498,7 +498,7 @@ fn reply(markdown: Signal<SharedString>) -> impl IntoElement {
 }
 ```
 
-单独成段的图片（一段或一个表格单元格里只有图片）放在与正文同宽的框里：`w-full` 填满这个宽度，`max-w-full` 让更宽的图片收在其中，固定宽度的图片保持自己的宽度，靠行首排列。位于一行文字中的图片保持它要求的尺寸，规则与[文本中的视图](./text.md#行内视图和图片)相同：百分比宽度按文本的宽度计算，`verticalAlign` 决定它在行内的位置（`align-middle` 让图标与字母居中对齐）。
+一段或一个表格单元格里只有一张图片时，图片放在与正文同宽的框里：`w-full` 填满这个宽度，`max-w-full` 让更宽的图片收在其中，固定宽度的图片保持自己的宽度，靠行首排列。旁边还有文字或别的图片时，图片保持它要求的尺寸，规则与[文本中的视图](./text.md#行内视图和图片)相同：几张图片并排，放不下就换行，百分比宽度按文本的宽度计算，`verticalAlign` 决定图片在行内的位置（`align-middle` 让图标与字母居中对齐）。
 
 如果 `renderImage` 只显示图片，读屏软件会把它读作按钮，用图片的替代文本作为名称。激活按钮会触发 `onImagePress`。如果你在图片里加入控件，读屏软件就能逐个访问这些控件。链接里的图片仍按链接处理。
 

@@ -52,7 +52,7 @@ web view 接受 [view](./view.md) 的属性（它没有子元素），另外还�
 
 | 属性 | Rust | 类型 | 默认值 | 说明 |
 |---|---|---|---|---|
-| `src` | `web_view(url)` | `string` | | 要显示的页面的 URL。 |
+| `src` | `web_view(url)` | `string` | | 要显示的页面的 URL。`javascript:` 地址不是页面：什么也不加载，`onError` 报告 `ERR_ACCESS_DENIED`；运行脚本请用 `injectJavaScript`。 |
 | `html` | `web_view_html(html, base_url)`、`.html(html, base_url)` | `string` | | 内联 HTML，代替 `src` 显示。新的值会重新加载页面；要在原页面上更新内容，请[向它发送消息](#通信)。 |
 | `baseUrl` | `web_view_html` / `.html` 的 `base_url` | `string` | | `html` 中相对链接的解析基准。它需要与该地址的页面相同的授权（`webview.hosts`）；未授权时 HTML 不带基准 URL 加载，`onError` 报告 `ERR_ACCESS_DENIED`。 |
 | `allowOrigin` | `.allow_origin(..)` | `string` | | 除 `webview.hosts` 之外，这个网页视图还可以显示和导航到的一个源，用于应用运行时才知道的源（例如用户填写的服务器）：`scheme://host[:port]`，`http` 或 `https`，精确匹配（相同的 scheme、主机和端口，不包括子域名）。需要在 [`capabilities.webview`](../docs/sandbox-and-capabilities.md#webview) 中声明 `"runtimeOrigin": true`；其他值会被拒绝并给出提示。与 `src` 在同一次渲染中设置时，对这个 `src` 生效；之后再改，从下一次导航开始生效。其他网页视图和页面打开的窗口都没有它。 |
@@ -60,7 +60,7 @@ web view 接受 [view](./view.md) 的属性（它没有子元素），另外还�
 | `injectedJavaScript` | `.injected_java_script(..)` | `string` | | 每个页面加载完成后执行。 |
 | `injectedJavaScriptBeforeContentLoaded` | `.injected_java_script_before_content(..)` | `string` | | 在每个页面自身的脚本之前执行。 |
 | `userAgent` | `.user_agent(..)` | `string` | | 浏览器的 user agent 字符串。 |
-| `javaScriptEnabled` | `.java_script_enabled(..)` | `boolean` | `true` | 页面可以运行脚本。 |
+| `javaScriptEnabled` | `.java_script_enabled(..)` | `boolean` | `true` | 页面可以运行脚本。关闭后，页面自己的脚本不再运行；应用的脚本（`injectedJavaScript`、`injectJavaScript`）在 iOS、macOS 和 Linux 上照常运行，在 Android 和 Web 上不运行，Windows 上未验证（见[只运行应用的脚本](../docs/web-view-and-video.md#只运行应用的脚本)）。 |
 | `scrollable` | `.scrollable(..)` | `boolean` | `true` | 用户可以滚动页面。关闭时页面仍会收到触摸，它自己的拖动处理（滑块、拖拽排序）照常工作，脚本也仍可滚动它。在 `Scroll` 中时，页面没有用到的拖动（页面自己的滚动区域在滚动，或用 `preventDefault`、`touch-action: none` 占用的除外）会滚动这个 `Scroll`，与 iOS 一致。 |
 | `incognito` | `.incognito(bool)` | `boolean` | `false` | 页面的网站数据（cookie、存储、缓存）只与网页视图同存亡，与应用的数据分开；Windows 上同时打开的 incognito 网页视图共用一份；Android 上 cookie 和存储仍与应用共用，网页视图只是加载时不使用 HTTP 缓存、不保存表单数据（见[网站数据](../docs/web-view-and-video.md#网站数据)）。在网页视图创建时读取。 |
 | `zoomable` | `.zoomable(bool)` | `boolean` | `false` | 用户可以双指缩放页面，也可以超出页面 viewport 的缩放限制：Android 上是内置缩放（不显示缩放按钮），iOS 上忽略 viewport 的缩放限制，macOS 上是放大。关闭时保持各平台自己的行为（Android 和 macOS 不缩放，iOS 在 viewport 允许的范围内缩放，Windows 可以缩放）。在网页视图创建时读取。 |
@@ -135,6 +135,7 @@ web_view("https://example.com").on_download_pending(|event: &WebDownloadPending|
 | `stopLoading()` | `stop_loading()` | 停止加载。 |
 | `injectJavaScript(script)` | `inject_java_script(script)` | 在页面中执行 JavaScript。 |
 | `postMessage(data)` | `post_message(data)` | 向页面发送一个字符串，页面会在 `window` 上收到 `message` 事件。 |
+| `focus()` / `blur()` | `focus()` / `blur()` | iOS 与 Android 上把实体键盘交给页面，或收回：按键送给页面自己聚焦着的元素。没接实体键盘时，页面里聚焦着输入框会弹出软键盘。设了 `focusable={false}`，或位于禁用视图中的 web view 不会拿到键盘（[指南](../docs/web-view-and-video.md#把键盘交给页面)）。 |
 | `load({ src, headers })` | `load(WebLoad::new(src, headers)?)` | 加载 `src`，只给页面自身的请求带上 `headers`（如 `Authorization`），子资源和之后的导航不带（[指南](../docs/web-view-and-video.md#已登录的页面请求头)）。 |
 
 ## 通信
@@ -215,8 +216,9 @@ fn bridge() -> impl IntoElement {
 
 ## 平台说明
 
-- iOS 在第一次创建 web view 时才加载 WebKit，应用在显示 web view 时才为此付出开销。
+- iOS 在第一次创建 web view 时才加载 WebKit，应用在显示 web view 时才为此付出开销。最后一个 web view 关闭后，下一个会提前创建好，因此紧接着打开的页面能更快显示。它会保留 WebKit 的进程和它们占用的内存，10 秒内没有打开新页面、应用进入后台或内存不足时就会释放。
 - 在 macOS 上，`onDownload` 通过 WebKit 的 `WKDownload` 保存下载内容。
 - 在 Android 上，页面的 `postMessage` 调用会到达后台线程，再按顺序转发给应用。
 - 在 Android 上，页面的 `prefers-color-scheme` 与应用显示的外观一致：跟随系统，或 `setColorScheme` 设置的外观。
+- 页面绘制之前，web view 显示它不透明的 `backgroundColor`（`bg-*` 类），没有设置时是系统的白色：设成与页面相同的颜色，深色页面打开时就不会先闪一下白。在 iOS、Android、Windows 和 Linux 上，页面自己没有背景时也显示这个颜色。
 - 要给 web view 加圆角，设置圆角半径和 `overflow: "hidden"`（`.overflow_hidden()`）。

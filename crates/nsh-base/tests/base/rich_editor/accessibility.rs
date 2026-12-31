@@ -67,6 +67,41 @@ fn selection_rects_follow_the_clamped_sink() {
     assert_eq!(*y.lock().unwrap(), Some(first - px(7.0)));
 }
 
+/// As `Editor`'s: a view that moves on every frame of a scroll has AppKit
+/// lay out the whole window again.
+#[test]
+fn the_sink_waits_for_the_end_of_a_scroll() {
+    let mut app = start_labelled(paragraphs(&["line"; 64]), "Message");
+    let tops = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (into, mut sink) = (tops.clone(), None);
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            match item {
+                nsh_core::MountItem::ViewProps { id, props }
+                    if props.accessibility.label.as_deref() == Some("Message") =>
+                {
+                    sink = Some(*id);
+                }
+                nsh_core::MountItem::Frame { id, frame } if Some(*id) == sink => {
+                    into.lock().unwrap().push(frame.origin.y);
+                }
+                _ => {}
+            }
+        }
+    });
+    app.type_text("id:editor", "").unwrap();
+    for _ in 0..6 {
+        app.press_key("down").unwrap();
+    }
+    let caret = *tops.lock().unwrap().last().expect("the sink's place");
+    assert!(caret > px(60.0), "the caret is at {caret:?}");
+    tops.lock().unwrap().clear();
+
+    app.scroll("id:editor", px(50.0)).unwrap();
+    let expected = [caret - px(10.0), caret - px(50.0)];
+    assert_eq!(*tops.lock().unwrap(), expected, "at its start and its end");
+}
+
 #[test]
 fn the_editor_is_one_text_box() {
     let app = start_labelled(paragraphs(&["hello world"]), "Message");

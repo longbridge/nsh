@@ -152,7 +152,7 @@ impl<M: TextEngine> Core<M> {
 
     fn place_follower(&mut self, key: Key) {
         let node = &self.nodes[key as usize];
-        let Some(f) = node.rare().follow.as_deref() else {
+        let Some(f) = node.rare.as_deref().and_then(|r| r.follow.as_deref()) else {
             return;
         };
         let Some(mut frame) = f.laid else { return };
@@ -197,8 +197,10 @@ impl<M: TextEngine> Core<M> {
             self.scope_frame_animation(id, transition);
         }
         self.set_frame(key, frame);
-        if parent != NO_KEY {
-            self.update_overflow(parent);
+        // No walk over the frames reaches the views further out: the commit
+        // takes the parent's changed area up to them (`flush_overflow`).
+        if parent != NO_KEY && self.update_overflow(parent) {
+            self.queue_parent_overflow(parent);
         }
     }
 

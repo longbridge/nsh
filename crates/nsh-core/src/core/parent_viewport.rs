@@ -137,6 +137,12 @@ impl Landing {
     }
 }
 
+/// Whether a scroll view's sticky ranges hold a view or row in place: its
+/// built-in bar, which stays over the viewport, is not one.
+pub(super) fn holds_any(ranges: &[StickyRange]) -> bool {
+    ranges.iter().any(|range| !range.pinned)
+}
+
 impl<M: TextEngine> Core<M> {
     /// Whether scroll view `id`, at rest at `offset` (`onScrollEnd`), is
     /// where the last `ScrollTo` sent it, or where the user took it. `None`
@@ -280,9 +286,12 @@ impl<M: TextEngine> Core<M> {
         }
         let id = node.id;
         let (created, layout) = (node.created, node.layout);
-        // A list that was a component's view before it took its kind has
-        // its first `Create` among the items until they go.
-        self.drop_retagged();
+        // A list that was a component's view before it took its kind may
+        // have its first `Create` among the items until they go.
+        // Other views' wait for the end of the round: it is one pass then.
+        if (self.retags.as_deref()).is_some_and(|r| r.unmade.contains_key(&id)) {
+            self.drop_retagged();
+        }
         let create = created.then(|| {
             self.mount
                 .iter()
@@ -345,6 +354,7 @@ impl<M: TextEngine> Core<M> {
                 (false, true) => dirty::VIEW | dirty::SCROLL | dirty::REFRESHING,
             };
             self.mark(key, flags);
+            self.tell_direction(key);
             self.smooth_stale |= !parent && self.smooth_windows;
         }
         if parent {
@@ -578,13 +588,39 @@ impl<M: TextEngine> Core<M> {
                     pinned: r.pinned,
                 })
                 .collect();
-            self.nodes[view as usize]
-                .scroll
-                .as_mut()
+            let holds = usize::from(holds_any(&all));
+            let others = self.holds_others(&scroll.page_sticky, &all);
+            let sent = &mut (self.nodes[view as usize].scroll.as_mut())
                 .expect("scroll")
-                .page_sticky = all;
+                .page_sticky;
+            let held = usize::from(holds_any(sent));
+            *sent = all;
+            self.pinning_scrolls = self.pinning_scrolls + holds - held;
+            if others {
+                self.forget_anchor_paths();
+            }
             self.mount.push(MountItem::StickyCells { id, cells });
         }
+    }
+
+    /// Whether a view of `anchor_paths` can stick with only one of `before`
+    /// and `after`, a scroll view's ranges: ranges that only move, and those
+    /// of other views, leave what holds the overlays' anchors as it is.
+    fn holds_others(&self, before: &[StickyRange], after: &[StickyRange]) -> bool {
+        let cells = |ranges: &[StickyRange], cell| ranges.iter().any(|r| r.cell == cell);
+        let paths = self.anchor_paths.borrow();
+        if paths.is_empty()
+            || before
+                .iter()
+                .map(|r| r.cell)
+                .eq(after.iter().map(|r| r.cell))
+        {
+            return false;
+        }
+        (before.iter().chain(after)).any(|r| {
+            self.key(r.cell).is_ok_and(|key| paths.contains(key))
+                && cells(before, r.cell) != cells(after, r.cell)
+        })
     }
 
     /// Node `key`, a view parent-viewport lists were virtualized against,

@@ -9,8 +9,9 @@ package com.longbridge.nsh;
  * use ({@code keymap.rs} {@code keystroke}): a printable ASCII character on
  * the key's layout (letters lower case), else the Android key code's US
  * key (39/{@code 'л'} is {@code k}), else a named key, with the exact
- * modifiers. {@code none} captures nothing, {@code all} every key, and
- * {@code keys} the listed ones. State is a flat {@code int[]}: mode, and
+ * modifiers. {@code none} captures nothing, {@code all} every key,
+ * {@code keys} the listed ones, and {@code ShortcutInput}'s own rule every
+ * key but Tab and Shift+Tab alone. State is a flat {@code int[]}: mode, and
  * for {@code keys} the count and each key's id and modifiers.
  * {@code keymap.rs} {@code capture_key} and {@code capture_modifiers} write
  * it; this class is the reader, kept in step by {@code KeyCaptureTest}.
@@ -25,6 +26,7 @@ final class KeyCaptures {
     static final int NONE = 0;
     static final int ALL = 1;
     static final int KEYS = 2;
+    static final int ALL_BUT_TAB = 3;
 
     /** Modifier bits, in `keymap.rs` `capture_modifiers` order. */
     static final int CTRL = 1, ALT = 2, SHIFT = 4, CMD = 8;
@@ -41,7 +43,8 @@ final class KeyCaptures {
     /** Whether {@code policy} captures any key at all. */
     static boolean capturesAnything(int[] policy) {
         if (policy == null || policy.length == 0) return false;
-        return policy[0] == ALL || (policy[0] == KEYS && policy.length > 1 && policy[1] > 0);
+        return policy[0] == ALL || policy[0] == ALL_BUT_TAB
+                || (policy[0] == KEYS && policy.length > 1 && policy[1] > 0);
     }
 
     /**
@@ -51,6 +54,7 @@ final class KeyCaptures {
     static boolean matches(int[] policy, int key, int modifiers) {
         if (policy == null || policy.length == 0) return false;
         if (policy[0] == ALL) return true;
+        if (policy[0] == ALL_BUT_TAB) return key != TAB || (modifiers & ~SHIFT) != 0;
         if (policy[0] != KEYS || policy.length < 2) return false;
         int count = policy[1];
         for (int i = 0; i < count; i++) {

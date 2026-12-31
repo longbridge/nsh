@@ -230,7 +230,9 @@ selected in Finder, File Explorer or the file manager) and `move_to_trash` (wher
 item went, when macOS says). Single-path dialogs answer `Ok(None)` and multi-path
 dialogs answer `Ok(vec![])` when the user cancels, and an error when they cannot show
 (on Linux without a file chooser portal, or on platforms without file dialogs). Every
-request that fails answers its error, never `false`.
+request that fails answers its error, never `false`. `open_path` also opens a file of
+the app's own on the phones: in Quick Look over the app on iOS, where it answers once
+the file shows, and in the user's viewer on Android.
 
 ```rust
 use nsh_core::prelude::*;

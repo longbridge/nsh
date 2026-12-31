@@ -316,6 +316,11 @@ returns the document with its attribute defaults filled in. `nodes`, `marks` and
 maps to the starter schema's names (`paragraph`, `heading`, `blockquote`, `codeBlock`, `bulletList`,
 `orderedList`, `listItem`, `bold`, `italic`, `code`, `link`, `strike`).
 
+Markdown beside Chinese, Japanese and Korean characters reads as in [`TextView`](./text-view.md#the-document):
+`**注意：**请看` is bold up to the colon and stays bold when you export and reimport it, and
+`https://example.com。下一句` links `https://example.com`. Strikethrough takes two tildes (`~~gone~~`). A single one is
+text, as in `1~3天`.
+
 Bold and italic can start together and end at different points. After you export and reimport
 `**_Note_: save**` as Markdown, the whole phrase stays bold and only `Note` stays italic.
 
@@ -325,6 +330,9 @@ For example, `**&#160;Plan**` becomes a nonbreaking space followed by `**Plan**`
 Bold, italic and strikethrough can start or end at a soft break.
 If you remove bold from the second line of a paragraph, RichEditor writes the closing `**` before the break.
 The first line stays bold when you import the Markdown again.
+
+RichEditor keeps blank lines within a paragraph when you export and reimport Markdown.
+For example, `**Plan&#10;&#10;Next**` stays one bold paragraph with a blank line between the words.
 
 Bold, italic and strikethrough keep the punctuation you select. For example, if you make
 `(file)` bold in `open(file)now`, both parentheses stay bold when you export and reimport Markdown.
@@ -466,7 +474,7 @@ Backspace, Delete, select all).
 
 Images are blocks, as in Tiptap: `<p>a</p><img src="a.png"><p>b</p>` keeps its image between the paragraphs. JSON, HTML
 and Markdown that have an image inside a paragraph read as the text before it, the image, and the text after it; a
-linked image loses its link. `RichImage.configure({ inline: true })`, or
+linked image loses its link. An image's `width` and `height` are read from HTML and written back by `getHTML()`. `RichImage.configure({ inline: true })`, or
 `StarterKit.configure({ image: { inline: true } })`, makes images part of the text around them. In Rust it is
 `kit::image().configure(json!({ "inline": true }))`.
 
@@ -615,6 +623,12 @@ first. Input rules come from `markdownRules()` (headings, quotes, lists, code fe
 `typographyRules()` (smart quotes, ellipsis, em dash), `textRule(match, replacement)`, `markRule(match, mark)`,
 `wrappingRule(match, node)` and `textblockRule(match, node)`. A rule's `match` is a regular expression ending in `$`,
 matched against the text before the cursor.
+
+A shortcut that neither a plugin nor the editor uses goes on to the app's [`keymap`](../modules/nsh.md#keymap) bindings,
+then to its [menu shortcuts](../modules/nsh-desktop.md#menu-items). Enter, Backspace, Delete, the arrows, Page Up and
+Page Down stay in the editor whatever modifiers are held: for Command+Enter, give a `keymap` plugin `"Mod-Enter"`.
+The starter kit's `Subscript` uses `Mod-,`: `StarterKit.configure({ subscript: false })` leaves the key to a Settings
+item.
 
 ### The app's plugins
 
@@ -884,6 +898,8 @@ editor.run(replaceAll()); // every match, one undo step
   `findPrevNoWrap()` stop at the end. `replaceNext()` replaces the selected match and selects the next
   (`replaceNextNoWrap()` without wrapping); `replaceCurrent()` replaces it and keeps the new text selected;
   `replaceAll()` replaces every match as one change. Each returns `false` when it does nothing.
+- A regular expression such as `$` can match an empty range at the caret. Find moves past that match.
+  Replace inserts the replacement there. Empty matches have no highlight.
 - `editor.getSearchState()` gives `{ query, range }` (`null` without the plugin); `editor.getMatchHighlights()` the
   matches' ranges, in order, so "3 of 12" is the index of the selection among them. Read them on `transaction`.
 - Matches are drawn in `matchClass` (`bg-amber-400/30`) and the selected one in `activeMatchClass`
@@ -961,6 +977,13 @@ A fold that holds nothing — an empty summary line and an empty body — is del
 anywhere in it: there is nothing inside to join, and `details` cannot lose its summary or its
 content, so the whole block goes. A paragraph takes its place, joined into the textblock before
 when there is one, which takes the caret.
+
+With `Details` enabled, Markdown import and export preserve collapsible blocks as `<details>` or
+`<details open>` with a single-line `<summary>` HTML element and a Markdown body, which `TextView`
+also renders. Toggling a fold in the view leaves the document's `open` attribute unchanged, so
+`getMarkdown()` exports its initial open state. Inline formatting and escaped characters in the
+summary are kept, and raw line endings are written as `&#13;` and `&#10;`. Unclosed `<details>`
+tags, stray `</details>` tags, and documents in schemas without `Details` remain literal text.
 
 ## Tables
 

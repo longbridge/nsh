@@ -17,6 +17,8 @@ pub mod protocol;
 mod attach;
 #[cfg(feature = "client")]
 mod client;
+#[cfg(feature = "server")]
+mod host_token;
 #[cfg(feature = "client")]
 #[doc(hidden)]
 pub mod logging;
@@ -26,6 +28,9 @@ mod range;
 mod server;
 #[cfg(feature = "server")]
 mod site;
+#[cfg(feature = "server")]
+#[doc(hidden)]
+pub mod terminal;
 
 #[cfg(feature = "client")]
 pub use crate::{

@@ -530,7 +530,7 @@ impl<M: TextEngine> Core<M> {
                 } else if !c.header_visible {
                     0.0
                 } else if let Some(measured) = measured {
-                    measured
+                    measured / self.ui_scale
                 } else {
                     let bar = if large_title {
                         self.header_heights().1
@@ -964,56 +964,87 @@ impl<M: TextEngine> Core<M> {
     /// `cull.rs`) are left to the layout, which may not need to prepare
     /// them.
     pub(super) fn prepare_new_texts(&mut self, roots: &[LayoutId]) {
-        let mut found = Vec::new();
+        let mut found: Vec<(LayoutId, Option<Points>)> = Vec::new();
         for &root in roots {
             self.layout.each_dirty_context(root, |node, cx| {
+                let hint_width = styled_content_width(self.layout.style(node)).map(Points);
                 if let LeafContext::Text(t) = cx
                     && t.prepared.is_none()
                     && t.laid_out.is_none()
                     && t.cache.is_none()
                     && !t.deferred
                     && !t.text.text.is_empty()
-                    && !styled_content_width(self.layout.style(node)).is_some_and(|width| {
-                        self.measure_cache
-                            .get(t.layout_hash, Some(Points(width)))
-                            .is_some()
-                    })
+                    && !hint_width
+                        .is_some_and(|w| self.measure_cache.get(t.layout_hash, Some(w)).is_some())
                 {
-                    found.push(node);
+                    found.push((node, hint_width));
                 }
             });
         }
         // Nested boundaries reach a text twice.
-        found.sort_unstable_by_key(|&node| u64::from(node));
-        found.dedup();
-        self.prepare_texts(found);
+        found.sort_unstable_by_key(|&(node, _)| u64::from(node));
+        found.dedup_by_key(|&mut (node, _)| node);
+        self.prepare_texts_with_widths(found);
     }
 
-    /// Prepares `found`, distinct text blocks about to be measured, as one
-    /// batch, unless they are few: those are prepared as they are measured.
+    /// Prepares `found`, distinct text blocks about to be measured (with an
+    /// optional known layout width hint for parallel pre-measurement), as one
+    /// batch, unless they are few and lightweight.
     ///
     /// A text takes the typesetting state an equal text of this commit
     /// already has ([`crate::text::SharedPrepared`]). Equal texts that are
     /// still to be prepared make one request, and share the state the
     /// batch returns for it.
-    pub(super) fn prepare_texts(&mut self, found: Vec<LayoutId>) {
-        /// Below this many, the batch costs more than it saves.
+    pub(super) fn prepare_texts_with_widths(&mut self, found: Vec<(LayoutId, Option<Points>)>) {
+        /// Below this many short ASCII texts, the batch costs more than it saves.
         const MIN_BATCH: usize = 8;
-        if found.len() < MIN_BATCH {
+        if found.len() < 2 {
             return;
+        }
+        if self.text_engine.stopping() {
+            // One empty text for the batch: a call to the platform for each
+            // adds up.
+            let empty = Rc::new(self.text_engine.prepare(&AttributedText::default()));
+            for (node, _) in found {
+                if let Some(LeafContext::Text(t)) = self.layout.get_node_context_mut(node) {
+                    t.prepared = Some(empty.clone());
+                    self.measure_cache.record_prepared(node);
+                }
+            }
+            return;
+        }
+        if found.len() < MIN_BATCH {
+            let heavy_bytes: usize = found
+                .iter()
+                .filter_map(|&(node, _)| match self.layout.get_node_context(node) {
+                    Some(LeafContext::Text(cx))
+                        if cx.text.spans.len() != 1
+                            || cx.text.text.len() > 256
+                            || !cx.text.text.is_ascii() =>
+                    {
+                        Some(cx.text.text.len())
+                    }
+                    _ => None,
+                })
+                .sum();
+            if heavy_bytes < 512 {
+                return;
+            }
         }
         let started = self.measure_cache.timing.then(crate::time::Instant::now);
         let colors_from_text = self.text_engine.draws_colors_from_text();
+        struct BatchText {
+            key: u64,
+            text: Arc<AttributedText>,
+            alignments: crate::AttachmentAlignments,
+            options: crate::TextOptions,
+            width: Option<Points>,
+        }
         // The distinct texts to prepare, and which of them each block takes.
-        let mut texts: Vec<(
-            u64,
-            Arc<AttributedText>,
-            crate::AttachmentAlignments,
-            crate::TextOptions,
-        )> = Vec::new();
+        let mut texts: Vec<BatchText> = Vec::new();
         let mut first: rustc_hash::FxHashMap<u64, usize> = rustc_hash::FxHashMap::default();
         let mut takes: Vec<(LayoutId, usize)> = Vec::with_capacity(found.len());
-        for node in found {
+        for (node, hint_width) in found {
             let Some(LeafContext::Text(cx)) = self.layout.get_node_context_mut(node) else {
                 continue;
             };
@@ -1031,26 +1062,32 @@ impl<M: TextEngine> Core<M> {
             // Equal as `SharedPrepared` matches them: colors aside when the
             // engine draws them from the text.
             let same = first.get(&cx.layout_hash).filter(|&&i| {
-                let (_, text, alignments, options) = &texts[i];
-                *alignments == cx.alignments
-                    && *options == cx.options
-                    && (Arc::ptr_eq(text, &cx.text)
+                let item = &texts[i];
+                item.alignments == cx.alignments
+                    && item.options == cx.options
+                    && (Arc::ptr_eq(&item.text, &cx.text)
                         || if colors_from_text {
-                            text.same_but_colors(&cx.text)
+                            item.text.same_but_colors(&cx.text)
                         } else {
-                            **text == *cx.text
+                            *item.text == *cx.text
                         })
             });
             let i = match same {
-                Some(&i) => i,
+                Some(&i) => {
+                    if texts[i].width.is_none() {
+                        texts[i].width = hint_width;
+                    }
+                    i
+                }
                 None => {
                     first.entry(cx.layout_hash).or_insert(texts.len());
-                    texts.push((
-                        cx.layout_hash,
-                        cx.text.clone(),
-                        cx.alignments.clone(),
-                        cx.options,
-                    ));
+                    texts.push(BatchText {
+                        key: cx.layout_hash,
+                        text: cx.text.clone(),
+                        alignments: cx.alignments.clone(),
+                        options: cx.options,
+                        width: hint_width,
+                    });
                     texts.len() - 1
                 }
             };
@@ -1061,13 +1098,16 @@ impl<M: TextEngine> Core<M> {
         }
         let requests: Vec<_> = texts
             .iter()
-            .map(|(_, text, alignments, options)| crate::PrepareRequest {
-                text,
-                alignments,
-                options,
+            .map(|item| crate::PrepareRequest {
+                text: &item.text,
+                alignments: &item.alignments,
+                options: &item.options,
             })
             .collect();
-        let prepared = self.text_engine.prepare_batch(&requests);
+        let widths: Vec<Option<Points>> = texts.iter().map(|item| item.width).collect();
+        let prepared = self
+            .text_engine
+            .prepare_batch_for_widths(&requests, &widths);
         debug_assert_eq!(
             prepared.len(),
             requests.len(),
@@ -1078,11 +1118,15 @@ impl<M: TextEngine> Core<M> {
         let prepared: Vec<Rc<M::Prepared>> = prepared
             .into_iter()
             .zip(&texts)
-            .map(|(prepared, (key, text, alignments, options))| {
+            .map(|(prepared, item)| {
                 let prepared = Rc::new(prepared);
-                self.measure_cache
-                    .shared
-                    .insert(*key, text, alignments, options, &prepared);
+                self.measure_cache.shared.insert(
+                    item.key,
+                    &item.text,
+                    &item.alignments,
+                    &item.options,
+                    &prepared,
+                );
                 prepared
             })
             .collect();
@@ -1172,6 +1216,56 @@ impl<M: TextEngine> Core<M> {
     /// box changed, and emits it.
     pub(super) fn flush_text(&mut self) {
         let mut pending = std::mem::take(&mut self.pending_text);
+        if self.text_engine.prepares_in_batches() && pending.len() >= 2 {
+            let ratio = self.frame_ratio().width;
+            let on_grid = self.layout.grid().is_some();
+            let mut to_prepare: Vec<(LayoutId, Option<Points>)> = Vec::new();
+            for &key in &pending {
+                let Some(node) = self.nodes.get(key as usize) else {
+                    continue;
+                };
+                if !node.created || self.displays_none(key) {
+                    continue;
+                }
+                let Some(layout) = node.layout else {
+                    continue;
+                };
+                let content = content_box(&self.rounded_layout(layout));
+                let measured_width = (!on_grid).then(|| {
+                    snap_to_pixel(
+                        content_box(self.layout.unrounded_layout(layout)).size.width,
+                        ratio,
+                    )
+                });
+                let Some(LeafContext::Text(cx)) = self.layout.get_node_context(layout) else {
+                    continue;
+                };
+                if cx.prepared.is_some()
+                    || cx.text.text.is_empty()
+                    || cx.text.no_wrap
+                    || cx
+                        .laid_out
+                        .as_ref()
+                        .is_some_and(|l| Arc::ptr_eq(&l.text, &cx.text))
+                {
+                    continue;
+                }
+                let typeset_w = measured_width.unwrap_or(content.size.width);
+                let box_size = Size::new(typeset_w, content.size.height);
+                if self
+                    .measure_cache
+                    .laid_out(cx.layout_hash, box_size, &cx.text, &cx.options)
+                    .is_some()
+                {
+                    continue;
+                }
+                let hint = (typeset_w > Points::ZERO).then_some(typeset_w);
+                to_prepare.push((layout, hint));
+            }
+            if to_prepare.len() >= 2 {
+                self.prepare_texts_with_widths(to_prepare);
+            }
+        }
         // Attachment views to place: (block, its final layout, content box).
         let mut placements: Vec<(Key, TextLayout, Bounds<Points>)> = Vec::new();
         for &key in &pending {
@@ -1238,6 +1332,9 @@ impl<M: TextEngine> Core<M> {
                 .as_ref()
                 .filter(|l| Arc::ptr_eq(&l.text, &cx.text) && l.content != Bounds::default())
                 .map(|l| l.content.size.width);
+            if unrounded.is_some_and(|size| cx.whole_again(|| size.width.0)) {
+                cx.laid_out = None;
+            }
             'text: {
                 let no_wrap = cx.text.no_wrap;
                 let typeset = |rounded: Points| {
@@ -1273,6 +1370,7 @@ impl<M: TextEngine> Core<M> {
                         engine.layout(&engine.prepare(&AttributedText::default()), content.size);
                     cx.laid_out = Some(LaidText {
                         content,
+                        width: content.size.width,
                         layout: layout.clone(),
                         text: cx.text.clone(),
                         shared: None,
@@ -1360,6 +1458,9 @@ impl<M: TextEngine> Core<M> {
                         key,
                         id,
                         content,
+                        // Scaled to the rounded box: more room in the one
+                        // before rounding changes nothing.
+                        Points(f32::INFINITY),
                         text,
                         text_layout,
                         report_lines,
@@ -1371,9 +1472,8 @@ impl<M: TextEngine> Core<M> {
                 // before rounding: rounding its edges to device pixels can take
                 // most of a pixel off a box as tall as its lines.
                 let box_height = unrounded.map_or(size.height, |u| size.height.max(u.height));
-                if let Some(lines) =
-                    lines_in_box(engine, cache, cx, typeset(size.width), box_height)
-                {
+                let typeset_in = typeset(size.width);
+                if let Some(lines) = lines_in_box(engine, cache, cx, typeset_in, box_height) {
                     // A box shorter than its lines (a fixed height, no or a
                     // larger `numberOfLines`): the lines that fit, the last one
                     // cut as the text says (an ellipsis by default, `text-clip`
@@ -1388,8 +1488,7 @@ impl<M: TextEngine> Core<M> {
                     let text = Arc::new(clamped);
                     cache.prepares += 1;
                     let prepared = engine.prepare_with(&text, &cx.alignments, &cx.options);
-                    let text_layout =
-                        engine.layout(&prepared, Size::new(typeset(size.width), size.height));
+                    let text_layout = engine.layout(&prepared, Size::new(typeset_in, size.height));
                     commit_text(
                         engine,
                         &self.geometry_engine,
@@ -1401,6 +1500,7 @@ impl<M: TextEngine> Core<M> {
                         key,
                         id,
                         content,
+                        typeset_in,
                         text,
                         text_layout,
                         report_lines,
@@ -1411,17 +1511,21 @@ impl<M: TextEngine> Core<M> {
                 // Its lines are reported when they are new to this text: a
                 // layout kept from before was reported when it was made, and a
                 // layout shared with another text is new to this one.
-                let (text_layout, typeset_again, shared_key) = match &cx.laid_out {
+                let (text_layout, typeset_again, shared_key, width) = match &cx.laid_out {
                     Some(l) if l.content == content => break 'text,
                     // Only moved (padding, vertical alignment): the same layout.
-                    Some(l) if l.content.size == size => (l.layout.clone(), false, l.shared),
+                    Some(l) if l.content.size == size => {
+                        (l.layout.clone(), false, l.shared, l.width)
+                    }
                     // Another width with the same lines in the same places: what
                     // a window's resize does to most text, typeset for nothing.
-                    Some(l) if keeps_lines(cx, l, size) => (l.layout.clone(), false, l.shared),
+                    Some(l) if keeps_lines(cx, l, size) => {
+                        (l.layout.clone(), false, l.shared, l.width)
+                    }
                     _ => {
                         // A box another text of the same content laid out
                         // before shows the same layout (`shares_layout`).
-                        let box_size = Size::new(typeset(size.width), size.height);
+                        let box_size = Size::new(typeset_in, size.height);
                         let shareable = shares_layout(engine, cache, cx);
                         let shared = shareable
                             .then(|| {
@@ -1429,7 +1533,10 @@ impl<M: TextEngine> Core<M> {
                             })
                             .flatten();
                         let layout = match shared {
-                            Some(layout) => layout,
+                            Some(layout) => {
+                                cache.laid_shared += 1;
+                                layout
+                            }
                             None => {
                                 let prepared = prepared_of(engine, cache, cx);
                                 let layout = engine.layout(&prepared, box_size);
@@ -1449,6 +1556,19 @@ impl<M: TextEngine> Core<M> {
                             layout,
                             true,
                             shareable.then_some((cx.layout_hash, box_size)),
+                            // Without a limit on lines, as wide as on one
+                            // line it is on one: more room changes nothing.
+                            match cx.cache {
+                                Some((Some(width), measured))
+                                    if width == typeset_in.0
+                                        && cx.text.max_lines == 0
+                                        && cx.whole > 0.0
+                                        && measured.width.0 >= cx.whole =>
+                                {
+                                    Points(f32::INFINITY)
+                                }
+                                _ => typeset_in,
+                            },
                         )
                     }
                 };
@@ -1464,6 +1584,7 @@ impl<M: TextEngine> Core<M> {
                     key,
                     id,
                     content,
+                    width,
                     text,
                     text_layout,
                     report_lines && typeset_again,
@@ -1551,9 +1672,13 @@ impl<M: TextEngine> Core<M> {
             let Some(l) = self.nodes[a as usize].layout else {
                 continue;
             };
-            let size = self.rounded_layout(l).size;
+            // Its placeholder is its margin box.
+            let (size, margin) = self.attachment_box(l);
             let (x, y) = match points.get(i).copied().flatten() {
-                Some(p) => (content.origin.x.0 + p.x.0, content.origin.y.0 + p.y.0),
+                Some(p) => (
+                    content.origin.x.0 + p.x.0 + margin.left,
+                    content.origin.y.0 + p.y.0 + margin.top,
+                ),
                 // Far away, like unbound list cells.
                 None => (-100_000.0, 0.0),
             };

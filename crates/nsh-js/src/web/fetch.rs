@@ -17,6 +17,7 @@
 
 use std::{
     cell::{Cell, RefMut},
+    ops::Deref,
     rc::Rc,
 };
 
@@ -342,11 +343,31 @@ native!(
 
 // --- Bodies ---------------------------------------------------------------
 
+/// The bytes of a body, shared by its clones.
+#[derive(Clone)]
+enum BodyBytes {
+    Own(Rc<[u8]>),
+    /// A `Blob`'s, shared with it: a `File`'s may be a file mapped into
+    /// memory, which a copy would load whole.
+    Blob(nsh_core::ImageData),
+}
+
+impl Deref for BodyBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            BodyBytes::Own(b) => b,
+            BodyBytes::Blob(b) => b,
+        }
+    }
+}
+
 /// A body: bytes known up front (until something asks for its stream),
 /// or a stream.
 #[derive(Default)]
 pub(crate) struct Body {
-    bytes: Option<Rc<[u8]>>,
+    bytes: Option<BodyBytes>,
     stream: V,
     /// Consumed while still bytes.
     used: bool,
@@ -360,8 +381,12 @@ impl Body {
     }
 
     fn bytes(bytes: Vec<u8>) -> Body {
+        Body::known(BodyBytes::Own(bytes.into()))
+    }
+
+    fn known(bytes: BodyBytes) -> Body {
         Body {
-            bytes: Some(bytes.into()),
+            bytes: Some(bytes),
             stream: V::undefined(),
             used: false,
         }
@@ -380,7 +405,7 @@ fn body<'a>(cx: Ctx, v: Raw) -> R<RefMut<'a, Body>> {
 fn extract_body(cx: Ctx, init: Raw) -> R<(Body, Option<String>)> {
     if let Some(b) = blob::blob_of(cx, init)? {
         let mime = (!b.mime.is_empty()).then(|| b.mime.clone());
-        return Ok((Body::bytes(b.bytes().to_vec()), mime));
+        return Ok((Body::known(BodyBytes::Blob(b.image_data())), mime));
     }
     if let Some(bytes) = js::buffer_source(cx, init) {
         return Ok((Body::bytes(bytes), None));
@@ -1590,8 +1615,10 @@ fn start_fetch(cx: Ctx, input: Raw, init: Raw) -> R<V> {
         HttpBody::Stream
     } else {
         match body_bytes {
-            Some(b) if !b.is_empty() => HttpBody::Bytes(b.to_vec()),
-            _ => HttpBody::Empty,
+            Some(b) if b.is_empty() => HttpBody::Empty,
+            Some(BodyBytes::Own(b)) => HttpBody::Bytes(b.to_vec()),
+            Some(BodyBytes::Blob(b)) => HttpBody::Shared(b),
+            None => HttpBody::Empty,
         }
     };
     let streamed = http_body == HttpBody::Stream;

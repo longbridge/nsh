@@ -13,7 +13,7 @@ import java.util.Map;
  *
  * <pre>
  * javac -d target/java-tests \
- *   crates/nsh-platform-android/java/com/longbridge/nsh/ForeignIntents.java \
+ *   crates/nsh-platform-android/java/com/longbridge/nsh/{ForeignIntents,LinkIntents}.java \
  *   crates/nsh-platform-android/tests/java/com/longbridge/nsh/ForeignIntentsTest.java
  * java -cp target/java-tests com.longbridge.nsh.ForeignIntentsTest
  * </pre>
@@ -32,7 +32,8 @@ public final class ForeignIntentsTest {
                 !ForeignIntents.isPress(ForeignIntents.ACTION_MAIN, 0, Collections.emptyList()));
         check("an intent without extras is not a press", !ForeignIntents.isPress(null, 0, null));
         check("a link opened is not a press",
-                !ForeignIntents.isPress("android.intent.action.VIEW", 0, PAYLOAD));
+                !ForeignIntents.isPress("android.intent.action.VIEW", 0, PAYLOAD)
+                        && !ForeignIntents.isPress(LinkIntents.ACTION_ARC_VIEW, 0, PAYLOAD));
         check("a share is not a press",
                 !ForeignIntents.isPress("android.intent.action.SEND", 0, PAYLOAD));
         check("Recents opening the task again is not a press",

@@ -35,18 +35,24 @@ for (const platform of ["ios", "macos"] as const) {
   });
 }
 
-// A sheet of iOS leaves the page usable up to its `largestUndimmedDetent`.
+// A sheet of iOS leaves the page above it usable up to its
+// `largestUndimmedDetent`.
 for (const [platform, detent, usable] of [
   ["ios", "medium", true],
   ["ios", "large", false],
   ["macos", "medium", false],
 ] as const) {
-  test(`typing behind a ${detent} sheet on ${platform} ${usable ? "works" : "fails"}`, async () => {
-    const app = await open("./App.tsx", { platform });
+  test(`the page above a ${detent} sheet on ${platform} is ${usable ? "usable" : "covered"}`, async () => {
+    const app = await open("./App.tsx", { platform, width: 400, height: 800 });
     await app.press(`id:${detent}`);
-    const type = () => app.type("id:input", "x");
-    if (usable) await type();
-    else await expect(type).rejects.toMatchObject({ code: "ERR_NSH_TEST_COVERED" });
+    const covered = { code: "ERR_NSH_TEST_COVERED" };
+    for (const step of [() => app.type("id:input", "x"), () => app.press("id:at-200")]) {
+      if (usable) await step();
+      else await expect(step).rejects.toMatchObject(covered);
+    }
+    // The sheet itself is over the lower half.
+    await expect(() => app.press("id:at-700")).rejects.toMatchObject(covered);
     expect(app.value("id:input")).toBe(usable ? "x" : "");
+    expect(app.shows(`Pressed: ${usable ? 200 : 0}`)).toBe(true);
   });
 }

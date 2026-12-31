@@ -24,7 +24,7 @@ what is ported. A module ported from one names its source in its module doc; kee
 | `extensions/` | optional behavior as plugins: `history`, `keymap`, `input_rules`, `markdown` (Markdown shortcuts as you type, Markdown paste and copy, mapped by `MarkdownNames`); `starter`, the optional starter schema (paragraphs, headings, quotes, code, lists, images, the common marks) with its keymap and input rules |
 | `tables/` | prosemirror-tables: `TableMap`, `CellSelection`, `fix_tables`, the `table_editing` plugin, the table commands and Tiptap's table node specs (see "Tables") |
 | `details` | a foldable block (`details`): Tiptap's `details` / `detailsSummary` / `detailsContent`, the summary a block edited in place, the fold kept by the view (`extensions::kit::details_kit`, not in the starter) |
-| `formats/` | `DocFormat`: `JsonFormat`, `PlainTextFormat`, `MarkdownFormat` (names mapped by `MarkdownNames`; GFM task items read as `taskList` / `taskItem`, a run of them splitting a bullet list, and write as `- [x]` / `- [ ]`; Markdown read to 64 levels of blocks and inline content, deeper content as its text, so a paste of thousands of nested quotes cannot run the stack out), the clipboard's `slice_to_text` / `slice_from_text` |
+| `formats/` | `DocFormat`: `JsonFormat`, `PlainTextFormat`, `MarkdownFormat` (names mapped by `MarkdownNames`; GFM task items read as `taskList` / `taskItem`, a run of them splitting a bullet list, and write as `- [x]` / `- [ ]`; schemas with `details`, `detailsSummary`, `detailsContent` and `open` read paired `<details>` / `</details>` blocks around Markdown and single complete `<details>...</details>` HTML blocks, write `<details>` or `<details open>` with a single-line `<summary>` HTML element and Markdown body, omit them from `losses()`, leave `part_ends` unchanged, and pair `<details>` blocks across 16 KiB parts and adjacent `</details>` / `<details>` lines in a single linear pass; Markdown read to 64 levels of blocks and inline content, deeper content as its text, so a paste of thousands of nested quotes cannot run the stack out), the clipboard's `slice_to_text` / `slice_from_text` |
 
 The starter schema requires a paragraph at the start of each list item. When the reader fills in an empty
 paragraph before another block, the writer puts that block on the indented line immediately below the marker.
@@ -33,6 +33,11 @@ A blank line there would end the item.
 Blank lines can separate items in one Markdown list. The writer alternates `.` and `)` between adjacent ordered lists
 and `-` and `+` between adjacent bullet or task lists of the same type. Each container starts its own sequence.
 
+The Markdown reader takes its syntax tree from `TextView`'s (`text_view::markdown::read_tree`): emphasis beside
+Chinese, Japanese and Korean text follows the CJK-friendly rule, a bare URL ends where such text starts, and
+strikethrough takes two tildes. So what `TextView` shows bold is bold in the editor too, and stays so when the writer's
+Markdown is read again.
+
 The Markdown writer uses backtick fences for code blocks. It writes backticks and ASCII whitespace in a
 language as character references. This keeps the language in one token and line endings out of the code.
 
@@ -40,6 +45,8 @@ At the start of a paragraph line, the writer encodes the first space or tab as `
 The reference prevents Markdown from consuming the indentation or starting a new block. At the end of a
 paragraph or before a soft break, it encodes the last space or tab so Markdown keeps the whitespace and
 does not turn the soft break into a hard break. These rules also apply to copied inline content.
+At the start of a line, the writer encodes a soft break as a character reference. This keeps
+blank lines inside the paragraph and preserves its marks. A CRLF pair counts as one break.
 Explicit hard breaks and code keep their usual Markdown forms.
 
 Markdown trims both ends of a heading. After closing the inline marks, the writer encodes the outermost
@@ -89,7 +96,9 @@ keystroke, a paste, a command, an IME commit. `EditorState::apply_transaction` a
 
 Positions are ProseMirror's linear positions: a text counts its length, a leaf node one, a node with content its two
 boundaries. Text lengths are UTF-16 code units, as the platforms' text systems and JS count them (texts are stored as
-UTF-8; `model::utf16_to_byte` converts). Commands and the view move by grapheme clusters, never inside one, and never
+UTF-8; `model::utf16_to_byte` converts). A single logical step keeps the UTF-16 offset
+at the converted byte boundary and counts only the units between it and the new stop. The grapheme cursor
+still sees the whole paragraph for context. Commands and the view move by grapheme clusters, never inside one, and never
 split a surrogate pair. An exception is a Backspace key in a script typed a code point per key (Hebrew,
 Arabic and the scripts beside them up to U+08FF, the Indic scripts from Devanagari to Sinhala, Thai, Lao,
 Tibetan, Myanmar, Khmer): it takes the code point before the caret alone (a vowel sign, a virama, the last
@@ -295,7 +304,8 @@ when the caret moves and once it holds 256 bytes; on iOS it is set to the text o
 instead (`sink_context`, 128 bytes at most), as UIKit's keyboard repeats a held Delete (and speeds up to words) only
 over text it sees before the input's caret; on macOS to the last 8 bytes of it (whole characters), what input methods
 that put a space between Chinese and Latin text read before the caret, and no more: the sink is a point wide, so each
-character it holds is a line of it, and the candidates open where its text ends. Because `empty_sink` can run more than
+character it holds is a line of it, and the candidates open where its text ends. The sink holds that context from the
+moment the view is made, as the keyboard `auto_focus` opens reads there whether a sentence begins. Because `empty_sink` can run more than
 once before the platform's next text report (for example a caret move or 8-byte context refill applied by AppKit,
 followed by a `Backspace` whose replacement `InputValue` is dropped when the next character lands first), `Sink::emptied`
 keeps both the text the platform last reported and any intermediate context values until the next `sink_edited`, matching
@@ -362,7 +372,8 @@ passes the key on to the binding below the editor's (`KeyBindingHandle::pass_on`
 runs (Escape stays bound for the plugins' own, a suggestion's). With no such binding, an Escape inside a dialog goes
 back in its window (`Command::Back` to the window's root, from the core's `pass_key`), as one nothing used would: the
 platform took the key for the editor's. Any other key left at the end goes on to the app's bindings the same way, an app's
-Command+S, unless it repeats while held (`Rv::pass_on`). What follows the plugins is `key_default`. A key a JS plugin
+Command+S, unless it repeats while held (`Rv::pass_on`), then to the application menu: `pass_key` chooses its item with
+that shortcut, as the platforms do with a key nothing binds. What follows the plugins is `key_default`. A key a JS plugin
 captured (`captureKeys`) is taken at once, so the press never waits for JS; `hand_back_later` awaits the handler's
 answer and, when it is `false` (ProseMirror's `handleKeyDown` returning `false`), runs `key_default` for the key in
 the focused view, outside a composition, unless the document or selection changed meanwhile (a key typed after it):
@@ -729,7 +740,8 @@ not.
   `^` / `$` per line). Unless `literal`, `\n` `\r` `\t` `\\` in a plain `search` and in `replace` are the
   characters. A replacement expands `$&` (the match), `$1`..`$9` (a regexp's groups) and `$$`, one digit as
   `prosemirror-search`'s `parseReplacement`. Empty matches (`^`) are found for
-  replacement and get no decoration.
+  replacement and get no decoration. The caret selects an empty match at its position. Navigation skips that
+  match on both passes, including the scan after wrapping. A nonempty match at the caret remains eligible.
 - State: `apply` rebuilds the matches and decorations when the meta sets a query, and when a transaction changes
   the document or sets the selection (the range mapped through it), as `prosemirror-search` does: the match equal to
   the selection gets the active class. The plugin finds matches once per such transaction; a find bar showing

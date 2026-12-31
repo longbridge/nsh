@@ -125,6 +125,7 @@ pub(crate) fn apply(surface: &Rc<Surface>, items: &[MountItem]) {
     for item in items {
         surface.mounter.borrow_mut().apply(surface, item);
     }
+    surface.mounter.borrow().forget_placed();
 }
 
 /// The view of node `id`.

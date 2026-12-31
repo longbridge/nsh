@@ -229,7 +229,7 @@ impl RustApp {
         } else {
             apply_fast_linker(&mut cmd);
         }
-        apply_rustc_cache(&mut cmd);
+        let cache_dir = apply_rustc_cache(&mut cmd);
         if let Some(profile) = profile {
             cmd.args(["--profile", profile]);
         } else if release {
@@ -294,8 +294,23 @@ impl RustApp {
         } else {
             Vec::new()
         };
-        if let Err(error) = ui::cargo(&mut cmd, what) {
+        let dev_dylib = extra.contains(&DEV_DYLIB_FEATURE);
+        let mut output = String::new();
+        let built = if dev_dylib {
+            ui::cargo_read(&mut cmd, what, &mut output)
+        } else {
+            ui::cargo(&mut cmd, what)
+        };
+        if let Some(dir) = cache_dir {
+            crate::rustc_cache::trim(&dir, crate::rustc_cache::LIMIT);
+        }
+        if let Err(error) = built {
             put_back(&aside);
+            // Before a session waits for a fix below: the app's code may
+            // have none to make.
+            if dev_dylib && undefined_symbols(&output, package) {
+                return Err(error.context(UndefinedInDevDylib));
+            }
             // An nshm built for another nsh fails on mismatched types deep
             // in its build: say which one instead.
             if let Some(message) = workspace_stale_nsh_core(workspace, triple) {
@@ -320,26 +335,19 @@ impl RustApp {
         if let Some(message) = linked_twice(workspace, triple) {
             bail!("{message}");
         }
-        let target = self.target_dir()?;
-        // A cargo that keeps its own target directory (a wrapper ignoring
-        // CARGO_TARGET_DIR) built it elsewhere: Cargo says where, or it is
-        // the generated workspace's own `target` (a cargo that always uses
-        // `./target`, whatever its metadata reports).
-        let root = if place(target.clone()).exists() {
-            target
-        } else {
-            cargo_target_directory(workspace)
-                .into_iter()
-                .chain([workspace.join("target")])
-                .find(|root| place(root.clone()).exists())
-                .with_context(|| {
-                    format!(
-                        "Cargo built {package} but {} is missing (another build \
-                         in the same target directory may have replaced it)",
-                        place(target).display()
-                    )
-                })?
-        };
+        let root = built_root(
+            self.target_dir()?,
+            workspace.join("target"),
+            |root| place(root.to_path_buf()).exists(),
+            |target| cargo_target_directory_with(workspace, Some(target)),
+        )
+        .map_err(|target| {
+            anyhow::anyhow!(
+                "Cargo built {package} but {} is missing (another build \
+                 in the same target directory may have replaced it)",
+                place(target).display()
+            )
+        })?;
         let path = place(root.clone());
         if let Some(once) = once {
             // A cross build runs build scripts and builds proc-macros for
@@ -403,6 +411,19 @@ impl RustApp {
         self.host(platform, false, platform.triple())
     }
 
+    /// Whether a development host or the headless runner, `what` of the build
+    /// step, builds with `--release` when `asked` to ([`release_hosts`]), and
+    /// what the step then says it builds. A shared workspace's `dev` profile
+    /// is optimized as `release` already (`write_workspace_manifest`): one
+    /// build serves both.
+    pub(super) fn development_build(&self, asked: bool, what: String) -> (bool, String) {
+        if asked {
+            (!self.shared, format!("{what} (release build)"))
+        } else {
+            (false, what)
+        }
+    }
+
     /// The development host (`runner` false) or release runner for
     /// `platform` with the app's crates, built for `triple`.
     pub(super) fn host(
@@ -462,14 +483,10 @@ impl RustApp {
             )?;
         }
         let package = self.bin(name);
-        let asked = RELEASE_HOSTS.load(std::sync::atomic::Ordering::Relaxed);
-        // A shared workspace's development host is optimized as a release
-        // one already (`write_workspace_manifest`): one build serves both.
-        let release = runner || asked && !self.shared;
-        let what = if asked && !runner {
-            format!("{what} (release build)")
+        let (release, what) = if runner {
+            (true, what)
         } else {
-            what
+            self.development_build(release_hosts(), what)
         };
         let what = format!("{what}{}", crate::runtime::other_triple(platform, triple));
         let profile = runner.then_some(RUNNER_PROFILE);
@@ -510,21 +527,46 @@ impl RustApp {
             if release { "" } else { " (debug)" },
             crate::runtime::other_triple(platform, triple)
         );
-        let mut features = self.rust_runner_args(platform, release);
-        if use_rust_dev_dylib(platform, release, self.shared, triple) {
-            features.push("--features".into());
-            features.push("dev-dylib".into());
+        let package = self.bin(dir);
+        let features = self.rust_runner_args(platform, release);
+        let build = |features: &[String]| {
+            let features: Vec<&str> = features.iter().map(String::as_str).collect();
+            self.build_profiled(
+                &self.workspace,
+                &package,
+                triple,
+                release,
+                release.then_some(RUNNER_PROFILE),
+                &features,
+                &what,
+            )
+        };
+        let link = StaticLink {
+            workspace: &self.workspace,
+            dir,
+            hack: &self.bin("hack"),
+            features: &features,
+        };
+        if !use_rust_dev_dylib(platform, release, self.shared, triple) || link.remembered() {
+            return build(&features);
         }
-        let features: Vec<&str> = features.iter().map(String::as_str).collect();
-        self.build_profiled(
-            &self.workspace,
-            &self.bin(dir),
-            triple,
-            release,
-            release.then_some(RUNNER_PROFILE),
-            &features,
-            &what,
-        )
+        let mut with_dylib = features.clone();
+        with_dylib.extend(["--features".into(), DEV_DYLIB_FEATURE.into()]);
+        match build(&with_dylib) {
+            Err(error) if error.is::<UndefinedInDevDylib>() => {
+                ui::debug(format!("{what}: {error}"));
+                // Undefined here too: a mistake in the app's code, which
+                // this build reports.
+                let path = build(&features)?;
+                link.remember();
+                ui::note(
+                    "linked without NSH's development library, which hides C code this app \
+                     uses: a change to the Rust code takes longer to link",
+                );
+                Ok(path)
+            }
+            built => built,
+        }
     }
 
     /// The features [`Self::rust_runner`] builds with, as cargo arguments.
@@ -577,35 +619,11 @@ impl RustApp {
     /// Waits until `stop` returns true (or the user stops the command);
     /// a change to the app's Rust code ends it with [`Restart`] (a Rust
     /// app's `nsh run`: `nsh` builds the app again and runs it anew).
-    pub(crate) fn watch(
-        &self,
-        mut stop: impl FnMut() -> anyhow::Result<bool>,
-    ) -> anyhow::Result<()> {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let mut watcher =
-            notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-                if let Ok(event) = event {
-                    let _ = tx.send(event);
-                }
-            })?;
-        self.watch_with(&mut watcher)?;
-        loop {
-            if ui::stop_requested() || stop()? {
-                return Ok(());
-            }
-            let Ok(event) = rx.recv_timeout(std::time::Duration::from_millis(200)) else {
-                continue;
-            };
-            // Reads (inotify reports them) change nothing.
-            if !matches!(event.kind, notify::EventKind::Access(_))
-                && event
-                    .paths
-                    .iter()
-                    .any(|p| self.is_rust(p) && !self.in_watch_ignore(p))
-            {
-                return Err(Restart.into());
-            }
+    pub(crate) fn watch(&self, stop: impl FnMut() -> anyhow::Result<bool>) -> anyhow::Result<()> {
+        if self.wait_for_change(stop)? {
+            return Err(Restart.into());
         }
+        Ok(())
     }
 
     /// The Android runtime of the app: the prebuilt runtime's `classes.dex`
@@ -651,9 +669,10 @@ impl RustApp {
         abis: &[String],
     ) -> anyhow::Result<PathBuf> {
         let sdk = crate::android::Sdk::find()?;
+        let optimized = dev && self.development_build(release_hosts(), String::new()).0;
         let out = self
             .workspace
-            .join(android_runtime_dir(rust, dev, development));
+            .join(android_runtime_dir(rust, dev, development, optimized));
         fs::create_dir_all(&out)?;
         install(&prebuilt.join("classes.dex"), &out.join("classes.dex"))?;
         // Only what the APK takes: each ABI is a build of its own,
@@ -685,11 +704,21 @@ impl RustApp {
             };
             let package = self.bin(if rust { "rust-android" } else { "android" });
             let artifact = format!("lib{}.so", self.android_lib(rust));
+            let what = match self.packages() {
+                // A TSX app's own library (`runner_only`) has no crates.
+                p if p.is_empty() => format!("libnsh.so for {abi}"),
+                p => format!("libnsh.so of {p} for {abi}"),
+            };
+            let (release, what) = if dev {
+                self.development_build(release_hosts(), what)
+            } else {
+                (true, what)
+            };
             let build = Build {
                 workspace: &self.workspace,
                 package: &package,
                 triple: Some(triple),
-                release: !dev,
+                release,
                 // A release library is a runner like the desktop ones: fat
                 // LTO over one codegen unit. `release` alone has neither, and
                 // made an app's library far larger than its desktop runner.
@@ -699,11 +728,7 @@ impl RustApp {
                 profile: android_lib_profile(dev, development),
                 extra: features,
                 artifact: &artifact,
-                what: &match self.packages() {
-                    // A TSX app's own library (`runner_only`) has no crates.
-                    p if p.is_empty() => format!("libnsh.so for {abi}"),
-                    p => format!("libnsh.so of {p} for {abi}"),
-                },
+                what: &what,
             };
             let mut cargo = sdk.ndk_cargo(triple)?;
             // The runner profile strips, but `symbols/<abi>` below keeps the
@@ -1043,20 +1068,61 @@ pub(super) fn put_back(aside: &[(PathBuf, PathBuf)]) {
     }
 }
 
+/// The target directory a build asked to write to `asked` wrote to, of those
+/// that hold its artifact (`holds`); `asked` as the error when none does.
+///
+/// A cargo that keeps its own target directory (a wrapper ignoring
+/// `CARGO_TARGET_DIR`) builds elsewhere: where it says (`reported`), or in
+/// the generated workspace's `own` target. An artifact in `asked` can then
+/// be one another cargo left there, of an older nsh or an older app, so with
+/// one in both places Cargo says which is this build's. With one in `asked`
+/// alone, the usual case, Cargo is not asked.
+pub(super) fn built_root(
+    asked: PathBuf,
+    own: PathBuf,
+    holds: impl Fn(&Path) -> bool,
+    reported: impl Fn(&Path) -> Option<PathBuf>,
+) -> Result<PathBuf, PathBuf> {
+    let in_asked = holds(&asked);
+    if in_asked && (own == asked || !holds(&own)) {
+        return Ok(asked);
+    }
+    if let Some(root) = reported(&asked).filter(|root| holds(root)) {
+        return Ok(root);
+    }
+    if in_asked {
+        Ok(asked)
+    } else if holds(&own) {
+        Ok(own)
+    } else {
+        Err(asked)
+    }
+}
+
 /// The target directory Cargo reports for the workspace at `workspace`.
 pub(crate) fn cargo_target_directory(workspace: &Path) -> Option<PathBuf> {
-    cargo_metadata_dir(workspace, "target_directory")
+    cargo_target_directory_with(workspace, None)
+}
+
+/// [`cargo_target_directory`] of a build whose `CARGO_TARGET_DIR` is `asked`
+/// (`None`: this process's).
+fn cargo_target_directory_with(workspace: &Path, asked: Option<&Path>) -> Option<PathBuf> {
+    cargo_metadata_dir(workspace, "target_directory", asked)
 }
 
 /// The build directory Cargo reports for the workspace at `workspace`
 /// (`build_directory` in `cargo metadata`, used when `build.build-dir` or a
 /// custom Cargo wrapper stores intermediate units outside `target_directory`).
 pub(crate) fn cargo_build_directory(workspace: &Path) -> Option<PathBuf> {
-    cargo_metadata_dir(workspace, "build_directory")
+    cargo_metadata_dir(workspace, "build_directory", None)
 }
 
-fn cargo_metadata_dir(workspace: &Path, key: &str) -> Option<PathBuf> {
-    let out = cargo_command()
+fn cargo_metadata_dir(workspace: &Path, key: &str, target: Option<&Path>) -> Option<PathBuf> {
+    let mut cargo = cargo_command();
+    if let Some(target) = target {
+        cargo.env("CARGO_TARGET_DIR", target);
+    }
+    let out = cargo
         .args([
             "metadata",
             "--format-version",
@@ -1143,6 +1209,19 @@ impl BuiltOnce {
         package: &str,
         cmd: &Command,
         home: Option<&Path>,
+    ) -> Option<Self> {
+        let process_env: Vec<_> = env::vars_os().collect();
+        Self::of_in_env(workspace, package, cmd, home, &process_env)
+    }
+
+    /// [`Self::of_in`] with an explicit snapshot of the parent process
+    /// environment `process_env`.
+    pub(super) fn of_in_env(
+        workspace: &Path,
+        package: &str,
+        cmd: &Command,
+        home: Option<&Path>,
+        process_env: &[(std::ffi::OsString, std::ffi::OsString)],
     ) -> Option<Self> {
         use sha2::Digest as _;
         let installed =
@@ -1332,12 +1411,17 @@ impl BuiltOnce {
         let mut envs: Vec<_> = cmd.get_envs().collect();
         envs.sort();
         for (key, value) in envs {
-            hash.update(b"\0");
-            hash.update(key.as_encoded_bytes());
-            hash.update(b"=");
-            hash.update(value.map(portable).unwrap_or_default().as_bytes());
+            // `env_remove` yields `None`; skipping it matches a process where
+            // the variable was never set, while still suppressing the parent
+            // process's value below and in [`Self::var`].
+            if let Some(value) = value {
+                hash.update(b"\0");
+                hash.update(key.as_encoded_bytes());
+                hash.update(b"=");
+                hash.update(portable(value).as_bytes());
+            }
         }
-        for (key, value) in env::vars_os() {
+        for (key, value) in process_env {
             let key_text = key.to_string_lossy();
             let read = key_text.starts_with("CARGO_")
                 || key_text.starts_with("RUST")
@@ -1347,7 +1431,7 @@ impl BuiltOnce {
                 hash.update(b"\0");
                 hash.update(key.as_encoded_bytes());
                 hash.update(b"=");
-                hash.update(portable(&value).as_bytes());
+                hash.update(portable(value).as_bytes());
             }
         }
         let fingerprint = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
@@ -1374,9 +1458,18 @@ impl BuiltOnce {
     /// The value of `name` in Cargo's environment: the command's, else
     /// this process's.
     pub(super) fn var(&self, name: &std::ffi::OsStr) -> Option<std::ffi::OsString> {
+        self.var_in(name, &|key| env::var_os(key))
+    }
+
+    /// [`Self::var`] with `process_env` in place of this process's environment.
+    pub(super) fn var_in(
+        &self,
+        name: &std::ffi::OsStr,
+        process_env: &dyn Fn(&std::ffi::OsStr) -> Option<std::ffi::OsString>,
+    ) -> Option<std::ffi::OsString> {
         match self.envs.iter().find(|(k, _)| k == name) {
             Some((_, value)) => value.clone(),
-            None => env::var_os(name),
+            None => process_env(name),
         }
     }
 
@@ -2212,6 +2305,95 @@ pub(super) fn use_rust_dev_dylib_with(
         && !opt_out.is_some_and(|v| v == "0")
 }
 
+/// The generated runners' feature that links `<ws>/rust-dev-dylib`.
+const DEV_DYLIB_FEATURE: &str = "dev-dylib";
+
+/// Context of a failed build with [`DEV_DYLIB_FEATURE`]: the runner's link
+/// left symbols undefined ([`undefined_symbols`]).
+///
+/// A crate the dylib contains is not linked into the runner again, nor is the
+/// C library it bundles, and a dylib exports only Rust symbols. An app's crate
+/// that inlined a generic function of the first (`zstd`'s decoder) then calls
+/// C code nothing gives it. Linked without the dylib, it finds it.
+#[derive(Debug)]
+pub(super) struct UndefinedInDevDylib;
+
+impl std::fmt::Display for UndefinedInDevDylib {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("undefined symbols when linked with NSH's development library")
+    }
+}
+
+/// Whether Cargo's `output` says that linking the program of `package` failed
+/// on undefined symbols, in the words of any linker (`Undefined symbols for
+/// architecture`, `undefined reference to`, `undefined symbol: `).
+pub(super) fn undefined_symbols(output: &str, package: &str) -> bool {
+    let output = ui::strip_ansi(output);
+    let words = output.to_lowercase();
+    output.contains(&format!("could not compile `{package}` (bin"))
+        && output.contains("error: linking with ")
+        && (words.contains("undefined symbol") || words.contains("undefined reference to"))
+}
+
+/// An app's runner that links only without `rust-dev-dylib`
+/// ([`UndefinedInDevDylib`]), remembered in `<ws>/.built` so that later builds
+/// do not try the dylib first. It holds for the crates and features it was
+/// found with: any other may link with the dylib again.
+pub(super) struct StaticLink<'a> {
+    pub(super) workspace: &'a Path,
+    /// The runner's directory in the workspace (`rust-macos`).
+    pub(super) dir: &'a str,
+    /// The package of the workspace hack, which the runner does not use.
+    pub(super) hack: &'a str,
+    /// The cargo arguments naming its features.
+    pub(super) features: &'a [String],
+}
+
+impl StaticLink<'_> {
+    fn record(&self) -> PathBuf {
+        let name = format!("{}-static-link", self.dir);
+        self.workspace.join(".built").join(name)
+    }
+
+    /// A digest of what decides which crates the runner and the dylib share.
+    fn crates(&self) -> Option<String> {
+        use sha2::Digest as _;
+        let mut hash = sha2::Sha256::new();
+        let lock = fs::read_to_string(self.workspace.join("Cargo.lock")).ok()?;
+        for entry in lock_without_hack(&lock, self.hack) {
+            hash.update(entry);
+        }
+        for file in [
+            Path::new("rust-dev-dylib/Cargo.toml"),
+            &Path::new(self.dir).join("Cargo.toml"),
+        ] {
+            hash.update(fs::read(self.workspace.join(file)).ok()?);
+            hash.update(b"\0");
+        }
+        for feature in self.features {
+            hash.update(feature.as_bytes());
+            hash.update(b"\0");
+        }
+        Some(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    }
+
+    /// Whether this runner was [remembered](Self::remember) with the crates
+    /// it has now.
+    pub(super) fn remembered(&self) -> bool {
+        // Most apps have no record: nothing is hashed for them.
+        fs::read_to_string(self.record()).is_ok_and(|kept| Some(kept) == self.crates())
+    }
+
+    pub(super) fn remember(&self) {
+        // Not written, the next build only tries the dylib again.
+        if let Some(crates) = self.crates()
+            && fs::create_dir_all(self.workspace.join(".built")).is_ok()
+        {
+            let _ = write(&self.record(), &crates);
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct SessionBuildKey {
     workspace: PathBuf,
@@ -2263,23 +2445,23 @@ fn cargo_has_shared_deps_cache(program: &std::ffi::OsStr) -> bool {
 /// (`RUSTC_WRAPPER=<current_exe>`) when the user has not configured their own
 /// `RUSTC_WRAPPER`, disabled caching via `NSH_RUSTC_CACHE=0`, or uses
 /// `huacnlee/cargo` (which already provides native global `shared-deps`
-/// caching; set `NSH_RUSTC_CACHE=1` to force-enable).
-pub(super) fn apply_rustc_cache(cmd: &mut Command) {
+/// caching; set `NSH_RUSTC_CACHE=1` to force-enable). Returns the cache's
+/// directory where it did.
+pub(super) fn apply_rustc_cache(cmd: &mut Command) -> Option<PathBuf> {
     if env::var_os("RUSTC_WRAPPER").is_some()
         || env::var_os("NSH_RUSTC_CACHE").is_some_and(|v| v == "0")
     {
-        return;
+        return None;
     }
     let forced = env::var_os("NSH_RUSTC_CACHE").is_some_and(|v| v == "1");
     if !forced && cargo_has_shared_deps_cache(cmd.get_program()) {
-        return;
+        return None;
     }
-    if let Ok(exe) = env::current_exe()
-        && let Some(dir) = crate::rustc_cache::cache_dir()
-    {
-        cmd.env("RUSTC_WRAPPER", exe)
-            .env(crate::rustc_cache::ACTIVE_ENV, dir);
-    }
+    let exe = env::current_exe().ok()?;
+    let dir = crate::rustc_cache::cache_dir()?;
+    cmd.env("RUSTC_WRAPPER", exe)
+        .env(crate::rustc_cache::ACTIVE_ENV, &dir);
+    Some(dir)
 }
 
 /// Configures a faster native linker (`wild`, `mold`, `ld.lld` on Linux;
@@ -2348,16 +2530,17 @@ pub(super) fn fast_linker_config_linux(
             }
         }
     }
-    if let Some(lld) = bundled_lld.filter(|p| p.is_file()) {
-        let escaped = lld
-            .to_string_lossy()
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"");
-        return Some(format!(
-            "target.{host}.rustflags=[\"-C\", \"link-arg=-fuse-ld={escaped}\"]"
-        ));
-    }
-    None
+    // GCC takes only a linker's name in `-fuse-ld` (clang takes a path, too), so
+    // `-B` adds the directory to where both look for it. A rustc that brings its
+    // own `ld.lld` names that directory first, and its linker runs.
+    let dir = bundled_lld.filter(|p| p.is_file())?.parent()?;
+    let dir = dir
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    Some(format!(
+        "target.{host}.rustflags=[\"-C\", \"link-arg=-B{dir}\", \"-C\", \"link-arg=-fuse-ld=lld\"]"
+    ))
 }
 
 /// Selects `lld-link.exe` on Windows when present on `PATH`.
@@ -2500,9 +2683,19 @@ pub(super) const RUNNER_PROFILE: &str = "runner";
 /// The directory an Android runtime is written to: a Rust app's library
 /// (`rust`) has no development support, and a development session rebuilds
 /// it on every change, so it gets a directory of its own — `nsh run` and
-/// `nsh package` never invalidate each other's build.
-pub(super) fn android_runtime_dir(rust: bool, dev: bool, development: bool) -> &'static str {
+/// `nsh package` never invalidate each other's build. So does a development
+/// library built `optimized` (`--release`): an installed library is replaced
+/// only by a newer one ([`install_stripped`]), so in one directory a run
+/// without `--release` would keep the optimized one.
+pub(super) fn android_runtime_dir(
+    rust: bool,
+    dev: bool,
+    development: bool,
+    optimized: bool,
+) -> &'static str {
     match (rust, dev, development) {
+        (true, true, _) if optimized => "android-rust-dev-optimized",
+        (false, true, _) if optimized => "android-dev-optimized",
         // A debug build (`dev`) and a development session's plain-release one
         // never share a directory: alternating them would swap a debug library
         // and a release one in place, rebuilding both each time.

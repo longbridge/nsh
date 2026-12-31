@@ -208,7 +208,9 @@ number (`row` only) or a title (`column` only). Until the next press, the cell a
 `cellActive` part, or its row the `rowActive` part where cells do not select.
 
 Screen readers get a grid (named by `accessibilityLabel`) whose header and body rows hold their group labels,
-column headers and cells, the selected ones said to be selected.
+column headers and cells, the selected ones said to be selected. The table's stop of Tab says the table's name too. A sort
+button is named `Sort by` and its column's title, with `ascending` or `descending` as its value while the column is sorted. The resize
+handles only take a pointer's drag, so screen readers pass over them.
 
 ### Dragging a range of cells
 
@@ -224,7 +226,7 @@ that active cell. Set a range through `selection` or `select()`. Arrow keys move
 
 The copy shortcut and `copy()` copy up to the first 100,000 rows of the rectangle. Each copied row includes
 every selected column in displayed order. Tabs separate cells and line breaks separate rows. In a multi-cell range, text containing tabs, line breaks or quotes is quoted for pasting
-into a spreadsheet. Copy uses the table's supplied `data`, including cells outside the viewport. Missing values
+into a spreadsheet, and an HTML `<table>` is written alongside the plain text (up to 10,000 cells and 1 MiB of HTML) so rich-text editors and spreadsheets preserve rows, columns, whitespace and multiline breaks (using `mso-data-placement:same-cell` for Excel). Larger ranges, single cells, rows, columns and terminals copy as plain text; GPUI keeps plain text. Copy uses the table's supplied `data`, including cells outside the viewport. Missing values
 are empty fields.
 
 Style the range with `selectionFill` and `selectionOutline`. The table uses `rowHeaderHighlighted` and
@@ -437,11 +439,12 @@ own. In Rust, set `column.render_cell = Some(Renderer::new(|cell: &DataTableCell
 `dump()` use the cell text, not what a renderer draws.
 
 A view with `onPress` in a cell (a copy button) gets the presses on it, and the table then neither selects the row nor
-reports `onRowPress`; a press elsewhere in the cell selects as usual. Such a view gets `onPress`, without hover or
-pressed styles.
+reports `onRowPress`; a press elsewhere in the cell selects as usual. While the pointer is down on it, its `active:`
+classes apply, and the `group-active:` classes in it; they end when a scroll or a range selection takes the pointer.
 
 `fontFamily` and `fontSize` (default `14`) set the font of the cells, which the table also measures texts in to fit
-columns.
+columns. Where a column's `cellClass`, `positiveClass`, `negativeClass` or the `cellClasses` change how the text looks
+(`tabular-nums`, `font-bold`), it is measured that way; `fitPadding` makes room for the paddings of those classes.
 
 ## The ref
 
@@ -461,7 +464,7 @@ and logs a warning naming the method and the value; `fitColumn` rejects with a `
 | `setColumnWidth(key, width)` | Sets a column's width, within its limits. |
 | `fitColumn(key)` | Sets a column as wide as its widest text and its title need, among the rows in view and up to a thousand more around them. It returns the width. |
 | `dump(start?, end?)` | The texts of the rows given (default all those held) and of the titles, as shown: `{ headers, rows }`, for export. |
-| `copy()` | Puts the selection's text on the clipboard. Tabs separate columns and line breaks separate rows. |
+| `copy()` | Puts the selection's text on the clipboard. Tabs separate columns and line breaks separate rows; multi-cell ranges also include an HTML `<table>`. |
 | `focus()`, `blur()` | Gives the keyboard to the table or takes it. |
 | `menuTarget()`, `clearMenuTarget()` | What the last context menu was asked for at (`{ row?, column? }`, marked by `cellActive` / `rowActive`), and dropping that mark when the app's menu closes. |
 

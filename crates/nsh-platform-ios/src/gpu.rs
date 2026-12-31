@@ -28,13 +28,12 @@ use nsh_core::{
 use nsh_engine::{EngineControl, gpu::GpuViews, shader::PixelFormat};
 use objc2::{Message, rc::Retained, sel};
 use objc2_core_foundation::CGFloat;
-use objc2_foundation::{NSRunLoop, NSRunLoopCommonModes};
-use objc2_quartz_core::{CADisplayLink, CALayer, CAShapeLayer};
+use objc2_quartz_core::{CALayer, CAShapeLayer};
 use objc2_ui_kit::UIView;
 use rustc_hash::FxHashMap;
 
 use crate::{
-    animation::Animator,
+    animation::{Animator, Link},
     component::BoundProps,
     decor::{clip_to_box, quiet},
     shader::{SHADER_Z, frames_layer, show_pixels, show_surface},
@@ -64,23 +63,16 @@ pub(crate) struct SurfaceGpu {
     shown: FxHashMap<NodeId, GpuState>,
     /// The screen's pixels per point.
     scale: CGFloat,
-    link: Retained<CADisplayLink>,
-    /// The link is unpaused; shared with [`GpuViews::on_ready`] to avoid
+    link: Link,
+    /// The link runs; shared with [`GpuViews::on_ready`] to avoid
     /// dispatching to the main queue while the display link already ticks.
     ticking: Arc<AtomicBool>,
 }
 
 impl SurfaceGpu {
     pub(crate) fn new(target: &EventTarget, mounter: &crate::mount::SharedMounter) -> Self {
-        // SAFETY: `gpuFrame:` is implemented by `EventTarget`, which
-        // outlives the link (it is invalidated in `Drop`).
-        let link =
-            unsafe { CADisplayLink::displayLinkWithTarget_selector(target, sel!(gpuFrame:)) };
-        crate::animation::full_rate(&link);
-        link.setPaused(true);
-        // SAFETY: the main run loop and standard modes. Common modes keep
-        // the views rendering while a scroll view is tracking.
-        unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
+        // SAFETY: `gpuFrame:` is implemented by `EventTarget`.
+        let link = unsafe { Link::new(target, sel!(gpuFrame:)) };
         Self {
             views: None,
             mounter: std::sync::Arc::downgrade(mounter),
@@ -172,15 +164,16 @@ impl SurfaceGpu {
         true
     }
 
-    /// Hands view `id`'s renderer its bound props that moved.
+    /// Hands view `id`'s renderer its bound props that moved; returns whether
+    /// any prop changed.
     pub(crate) fn animated(
         &mut self,
         id: NodeId,
         bindings: &[(AnimationProp, AnimationNode)],
         animator: &Animator,
-    ) {
+    ) -> bool {
         let (Some(state), Some(views)) = (self.shown.get_mut(&id), self.views.as_mut()) else {
-            return;
+            return false;
         };
         let mut any = false;
         state.bound.moved(bindings, animator, |name, value| {
@@ -190,6 +183,7 @@ impl SurfaceGpu {
         if any {
             self.start();
         }
+        any
     }
 
     /// View `id`'s bindings changed: what is bound is handed over again.
@@ -262,11 +256,28 @@ impl SurfaceGpu {
 
     /// Runs the display link while a view wants a frame.
     fn start(&mut self) {
-        if self.ticking.load(Ordering::SeqCst) || !self.sync() {
+        if self.link.suspended() || self.ticking.load(Ordering::SeqCst) || !self.sync() {
             return;
         }
+        self.run();
+    }
+
+    fn run(&self) {
         self.ticking.store(true, Ordering::SeqCst);
-        self.link.setPaused(false);
+        self.link.set_running(true);
+    }
+
+    /// The scene went to the background, or came back ([`Link::suspend`]).
+    /// Meanwhile the link counts as idle, so that what a renderer reports
+    /// still reaches the app ([`SurfaceGpu::ready`]); once back it runs if a
+    /// view wants a frame.
+    pub(crate) fn suspend(&mut self, suspended: bool) {
+        self.link.suspend(suspended);
+        if suspended {
+            self.pause();
+        } else {
+            self.reveal();
+        }
     }
 
     /// A tick of the display link: asks for the frames due, shows those
@@ -302,15 +313,14 @@ impl SurfaceGpu {
                 .unwrap_or_default();
             send_events(control, trailing);
             if self.views.as_ref().is_some_and(GpuViews::wants_frame) {
-                self.ticking.store(true, Ordering::SeqCst);
-                self.link.setPaused(false);
+                self.run();
             }
         }
     }
 
     fn pause(&mut self) {
         self.ticking.store(false, Ordering::SeqCst);
-        self.link.setPaused(true);
+        self.link.set_running(false);
     }
 
     /// Views may be back in a window (a page shown again, the surface
@@ -365,8 +375,6 @@ fn send_events(control: &EngineControl, events: Vec<(NodeId, EventKind, EventPay
 
 impl Drop for SurfaceGpu {
     fn drop(&mut self) {
-        // The link retains its target; invalidating breaks the cycle.
-        self.link.invalidate();
         for state in self.shown.values() {
             state.layer.removeFromSuperlayer();
         }

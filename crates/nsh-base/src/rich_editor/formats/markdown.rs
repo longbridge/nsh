@@ -2,12 +2,15 @@
 //! the `markdown` crate's syntax tree and written as prosemirror-markdown
 //! writes: escaped text, marks opened and closed around runs, whitespace
 //! moved outside delimiters, fences longer than the code's backtick runs.
+//! Emphasis and bare URLs beside Chinese, Japanese and Korean text and
+//! single tildes read as in `TextView` (`text_view::markdown::read_tree`).
 //! Backticks and ASCII whitespace in a code block's language are written as
 //! character references.
 //! A character reference keeps the first space or tab on a paragraph
 //! line from turning its indentation into block syntax.
 //! A reference for the last space or tab keeps it from being trimmed
 //! or turning a soft break into a hard break.
+//! References for consecutive soft breaks keep a blank line inside its paragraph.
 //! A URL in a link label keeps the enclosing link's destination and title.
 //! URLs in link text and image alt text keep their literal punctuation.
 //! A reference link or image uses the first matching definition in the
@@ -33,10 +36,19 @@
 //! cells, no merged cells, each cell one paragraph without line breaks)
 //! is written as a pipe table; any other is written as its HTML, which
 //! reads back as it was.
+//!
+//! Collapsible details blocks (`details` with `detailsSummary`,
+//! `detailsContent` and `open`, `rich_editor::details`) read from paired
+//! `<details>` / `</details>` HTML blocks wrapping Markdown and from
+//! single complete `<details>...</details>` HTML blocks, and write as
+//! `<details>` (or `<details open>`) with a single-line `<summary>` HTML
+//! element and a Markdown body. When the schema lacks full `Details`
+//! support, they stay literal HTML text and are reported by
+//! [`MarkdownFormat::losses`].
 
 use std::{
     borrow::Cow,
-    cell::Cell,
+    cell::{Cell, OnceCell},
     collections::{BTreeSet, HashMap},
     fmt::Write as _,
     ops::Range,
@@ -47,12 +59,14 @@ use serde_json::Value;
 
 use super::{DocFormat, DomParser, DomSerializer, FormatError, ParseOptions, block_image};
 use crate::{
-    mdast_parse::{html_end, is_punctuation, to_mdast},
+    mdast_parse::{html_end, is_punctuation},
     mdast_tree::{Mdast, plain_text},
     rich_editor::{
-        model::{Attrs, Fragment, Mark, Node, Schema},
+        details,
+        model::{Attrs, Fragment, Mark, Node, NodeType, Schema},
         tables::{TableMap, TableRole, colspan, rowspan, table_node_types, table_role},
     },
+    text_view::markdown::read_tree,
 };
 
 /// The schema's names for what Markdown expresses. The defaults are the
@@ -175,17 +189,25 @@ impl MarkdownFormat {
     /// has no syntax for and whitespace it collapses.
     pub fn losses(&self, doc: &Node) -> Vec<String> {
         let mut lost = BTreeSet::new();
-        self.collect_losses(doc, &mut lost);
+        let has_details = details_node_types(doc.ty().schema()).is_some();
+        self.collect_losses(doc, has_details, &mut lost);
         lost.into_iter().collect()
     }
 
-    fn collect_losses(&self, node: &Node, lost: &mut BTreeSet<String>) {
+    fn collect_losses(&self, node: &Node, has_details: bool, lost: &mut BTreeSet<String>) {
         for i in 0..node.child_count() {
             let child = node.child(i);
             let name = child.ty().name();
             // Tables are written as GFM tables or as HTML.
             let in_table = table_role(child.ty()).is_some();
-            if !child.is_text() && !in_table && !self.names.node_names().contains(&name) {
+            // Details blocks are written as `<details>` HTML around Markdown.
+            let in_details =
+                has_details && matches!(name, DETAILS_TAG | details::SUMMARY | details::CONTENT);
+            if !child.is_text()
+                && !in_table
+                && !in_details
+                && !self.names.node_names().contains(&name)
+            {
                 lost.insert(name.to_string());
             }
             for mark in child.marks() {
@@ -194,7 +216,7 @@ impl MarkdownFormat {
                     lost.insert(m.to_string());
                 }
             }
-            self.collect_losses(child, lost);
+            self.collect_losses(child, has_details, lost);
         }
     }
 }
@@ -204,7 +226,15 @@ impl MarkdownFormat {
     /// without a trailing newline: what a copied slice puts on the
     /// clipboard.
     pub fn serialize_fragment(&self, fragment: &Fragment) -> String {
-        Writer { names: &self.names }.fragment(fragment)
+        let details = fragment
+            .first_child()
+            .map(|n| n.ty().schema())
+            .and_then(details_node_types);
+        Writer {
+            names: &self.names,
+            details,
+        }
+        .fragment(fragment)
     }
 
     /// Reads Markdown into the blocks of a document of `schema`.
@@ -217,11 +247,33 @@ impl DocFormat for MarkdownFormat {
     type Error = FormatError;
 
     fn parse(&self, schema: &Schema, input: &str) -> Result<Node, FormatError> {
-        let roots = read_mdast(input)?;
+        let mut roots = read_mdast(input)?;
+        let details = details_node_types(schema);
+        let definitions = if roots.len() > 1 && details.is_some() {
+            // `part_ends` splits inside a long `<details>` block so `markdown-rs`
+            // stays near-linear; join top-level nodes so open and close tags pair
+            // across part boundaries. (`read_mdast` returns multiple parts only
+            // when none has definitions.)
+            let mut all_nodes = Vec::new();
+            for root in &mut roots {
+                if let Some(children) = root.children_mut() {
+                    all_nodes.append(children);
+                }
+            }
+            roots = vec![Mdast(mdast::Node::Root(mdast::Root {
+                children: all_nodes,
+                position: None,
+            }))];
+            HashMap::new()
+        } else {
+            link_definitions(&roots)
+        };
         let reader = Reader {
             schema,
             names: &self.names,
-            definitions: link_definitions(&roots),
+            definitions,
+            details,
+            empty_details_content: OnceCell::new(),
             depth: Cell::new(0),
         };
         let mut blocks = Vec::new();
@@ -239,7 +291,10 @@ impl DocFormat for MarkdownFormat {
     }
 
     fn serialize(&self, doc: &Node) -> Result<String, FormatError> {
-        let writer = Writer { names: &self.names };
+        let writer = Writer {
+            names: &self.names,
+            details: details_node_types(doc.ty().schema()),
+        };
         let mut out = writer.blocks(doc);
         if !out.is_empty() {
             out.push('\n');
@@ -269,11 +324,7 @@ const PART: usize = 16 * 1024;
 /// footnote definitions apply to the whole text, so a text whose parts
 /// define any is parsed again as a whole.
 fn read_mdast(input: &str) -> Result<Vec<Mdast>, FormatError> {
-    let parse = |text: &str| {
-        to_mdast(text, markdown::ParseOptions::gfm())
-            .map(Mdast)
-            .map_err(FormatError::Markdown)
-    };
+    let parse = |text: &str| read_tree(text).map_err(FormatError::Markdown);
     let ends = part_ends(input, PART);
     if ends.len() > 1 {
         let mut start = 0;
@@ -429,6 +480,10 @@ struct Reader<'a> {
     schema: &'a Schema,
     names: &'a MarkdownNames,
     definitions: HashMap<&'a str, &'a mdast::Definition>,
+    details: Option<DetailsTypes>,
+    /// Default empty `detailsContent` filled by the schema, built once per
+    /// parse when a `<details>` block is read.
+    empty_details_content: OnceCell<Option<Node>>,
     /// How many `blocks` / `inlines` are being read around the current
     /// node ([`MAX_DEPTH`]).
     depth: Cell<usize>,
@@ -440,7 +495,22 @@ struct Reader<'a> {
 /// way).
 const MAX_DEPTH: usize = 64;
 
+/// Maximum nesting depth passed to `DomParser` for a single `<details>` HTML
+/// block, matching `formats::html::MAX_DEPTH`. Deeper one-line nesting stays
+/// literal text instead of hitting quadratic HTML parsing.
+const MAX_HTML_DETAILS_DEPTH: usize = 256;
+
 impl Reader<'_> {
+    fn empty_details_content(&self) -> Option<&Node> {
+        let types = self.details.as_ref()?;
+        self.empty_details_content
+            .get_or_init(|| {
+                types
+                    .content
+                    .create_and_fill(None, Fragment::empty(), Vec::new())
+            })
+            .as_ref()
+    }
     fn has_node(&self, name: &str) -> bool {
         self.schema.node_type(name).is_some()
     }
@@ -514,16 +584,235 @@ impl Reader<'_> {
     }
 
     fn blocks(&self, nodes: &[mdast::Node]) -> Result<Vec<Node>, FormatError> {
+        let has_details_html = self.details.is_some()
+            && nodes
+                .iter()
+                .any(|node| matches!(node, mdast::Node::Html(h) if mentions_details_tag(&h.value)));
+        if !has_details_html {
+            if self.depth.get() >= MAX_DEPTH {
+                let text = plain_text(nodes);
+                let inline = self.text(text.trim(), Vec::new());
+                return Ok(vec![self.paragraph(inline)?]);
+            }
+            self.depth.set(self.depth.get() + 1);
+            let mut out = Vec::new();
+            let read = nodes.iter().try_for_each(|node| self.block(node, &mut out));
+            self.depth.set(self.depth.get() - 1);
+            return read.map(|()| out);
+        }
+        let has_tables = table_node_types(self.schema).is_some();
+        let mut items = Vec::with_capacity(nodes.len());
+        for (node_idx, node) in nodes.iter().enumerate() {
+            if let mdast::Node::Html(h) = node {
+                if has_tables && is_html_table(&h.value) {
+                    items.push(BlockItem::Html {
+                        node_idx,
+                        range: 0..h.value.len(),
+                        text: &h.value,
+                    });
+                } else {
+                    for range in split_html_details(&h.value) {
+                        items.push(BlockItem::Html {
+                            node_idx,
+                            range: range.clone(),
+                            text: &h.value[range],
+                        });
+                    }
+                }
+            } else {
+                items.push(BlockItem::Node(node));
+            }
+        }
+        let pairs = pair_details(&items, has_tables);
+        self.blocks_items(nodes, &items, &pairs, 0..items.len(), has_tables)
+    }
+
+    fn blocks_items(
+        &self,
+        nodes: &[mdast::Node],
+        items: &[BlockItem<'_>],
+        pairs: &[Option<usize>],
+        range: Range<usize>,
+        has_tables: bool,
+    ) -> Result<Vec<Node>, FormatError> {
         if self.depth.get() >= MAX_DEPTH {
-            let text = plain_text(nodes);
+            let mut text = String::new();
+            for item in &items[range] {
+                match item {
+                    BlockItem::Node(node) => {
+                        text.push_str(&plain_text(std::slice::from_ref(node)));
+                    }
+                    BlockItem::Html { text: html, .. } => text.push_str(html),
+                }
+            }
             let inline = self.text(text.trim(), Vec::new());
             return Ok(vec![self.paragraph(inline)?]);
         }
         self.depth.set(self.depth.get() + 1);
         let mut out = Vec::new();
-        let read = nodes.iter().try_for_each(|node| self.block(node, &mut out));
+        let read = (|| {
+            let mut i = range.start;
+            while i < range.end {
+                match &items[i] {
+                    BlockItem::Node(node) => {
+                        self.block(node, &mut out)?;
+                        i += 1;
+                    }
+                    BlockItem::Html {
+                        node_idx,
+                        range: span,
+                        text,
+                    } => {
+                        if let Some(close) = pairs[i]
+                            && self.details_block(
+                                nodes, items, pairs, i, close, text, has_tables, &mut out,
+                            )?
+                        {
+                            i = close + 1;
+                            continue;
+                        }
+                        if (has_tables && is_html_table(text)) || is_complete_html_details(text) {
+                            let parsed = DomParser::from_schema(self.schema)
+                                .parse(text, &ParseOptions::default());
+                            for k in 0..parsed.child_count() {
+                                out.push(parsed.child(k).clone());
+                            }
+                            i += 1;
+                        } else {
+                            // Coalesce consecutive unmatched segments from the same
+                            // HTML node so stray tags match `main` verbatim.
+                            let mut end = span.end;
+                            let mut j = i + 1;
+                            while j < range.end {
+                                let BlockItem::Html {
+                                    node_idx: next_idx,
+                                    range: next_span,
+                                    text: next_text,
+                                } = &items[j]
+                                else {
+                                    break;
+                                };
+                                if *next_idx != *node_idx
+                                    || pairs[j].is_some()
+                                    || (has_tables && is_html_table(next_text))
+                                    || is_complete_html_details(next_text)
+                                {
+                                    break;
+                                }
+                                end = next_span.end;
+                                j += 1;
+                            }
+                            let raw = match &nodes[*node_idx] {
+                                mdast::Node::Html(h) => &h.value[span.start..end],
+                                _ => text,
+                            };
+                            let inline = self.text(raw, Vec::new());
+                            out.push(self.paragraph(inline)?);
+                            i = j;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })();
         self.depth.set(self.depth.get() - 1);
         read.map(|()| out)
+    }
+
+    /// Reads a paired multi-node `<details> ... </details>` block spanning
+    /// `items[at..=close]`, returning `false` if the schema's `DomParser` did
+    /// not produce a `details` node.
+    #[allow(clippy::too_many_arguments)]
+    fn details_block(
+        &self,
+        nodes: &[mdast::Node],
+        items: &[BlockItem<'_>],
+        pairs: &[Option<usize>],
+        at: usize,
+        close: usize,
+        open_text: &str,
+        has_tables: bool,
+        out: &mut Vec<Node>,
+    ) -> Result<bool, FormatError> {
+        let Some(types) = &self.details else {
+            return Ok(false);
+        };
+        let trimmed = open_text.trim_start();
+        let Some(open_end) = open_tag_end(trimmed, DETAILS_TAG) else {
+            return Ok(false);
+        };
+        let mut header_html = Cow::Borrowed(trimmed);
+        let mut body_start = at + 1;
+        let after_open = &trimmed[open_end..];
+        if after_open.trim().is_empty()
+            && at + 1 < close
+            && let BlockItem::Html { text: sum_text, .. } = &items[at + 1]
+            && pairs[at + 1].is_none()
+            && open_tag_end(sum_text.trim_start(), SUMMARY_TAG).is_some()
+            && !mentions_details_tag(sum_text)
+        {
+            header_html = Cow::Owned(format!("{trimmed}\n{sum_text}"));
+            body_start = at + 2;
+        }
+        let parsed = DomParser::from_schema(self.schema).parse(
+            &format!("{header_html}\n</details>"),
+            &ParseOptions::default(),
+        );
+        let Some(first) = (parsed.child_count() > 0).then(|| parsed.child(0)) else {
+            return Ok(false);
+        };
+        if *first.ty() != types.details || first.child_count() < 2 {
+            return Ok(false);
+        }
+        let attrs = first.attrs().clone();
+        let summary_node = first.child(0).clone();
+        let mut content_blocks = Vec::new();
+        let header_content = first.child(1);
+        let is_default_empty = self
+            .empty_details_content()
+            .is_some_and(|empty| *header_content == *empty);
+        if !is_default_empty {
+            content_blocks.extend(header_content.content().iter().cloned());
+        }
+        // Blocks `DomParser` cannot place inside `details` land after it.
+        content_blocks.extend(parsed.content().iter().skip(1).cloned());
+        content_blocks.extend(self.blocks_items(
+            nodes,
+            items,
+            pairs,
+            body_start..close,
+            has_tables,
+        )?);
+        let content_node = if content_blocks.is_empty() {
+            self.empty_details_content().cloned().ok_or_else(|| {
+                FormatError::Schema(format!("cannot fill {}", types.content.name()))
+            })?
+        } else {
+            let fragment = Fragment::from(content_blocks);
+            if types.content.valid_content(&fragment) {
+                types
+                    .content
+                    .create(None, fragment, Vec::new())
+                    .map_err(|e| FormatError::Schema(e.to_string()))?
+            } else {
+                types
+                    .content
+                    .create_and_fill(None, fragment, Vec::new())
+                    .ok_or_else(|| {
+                        FormatError::Schema(format!("cannot fill {}", types.content.name()))
+                    })?
+            }
+        };
+        let node = types
+            .details
+            .create(
+                Some(attrs),
+                Fragment::from(vec![summary_node, content_node]),
+                Vec::new(),
+            )
+            .map_err(|e| FormatError::Schema(e.to_string()))?;
+        out.push(node);
+        Ok(true)
     }
 
     fn block(&self, node: &mdast::Node, out: &mut Vec<Node>) -> Result<(), FormatError> {
@@ -644,6 +933,16 @@ impl Reader<'_> {
                 if is_html_table(&h.value) && table_node_types(self.schema).is_some() =>
             {
                 // A table written as HTML: read with the schema's rules.
+                let parsed =
+                    DomParser::from_schema(self.schema).parse(&h.value, &ParseOptions::default());
+                for i in 0..parsed.child_count() {
+                    out.push(parsed.child(i).clone());
+                }
+            }
+            mdast::Node::Html(h)
+                if self.details.is_some() && is_complete_html_details(&h.value) =>
+            {
+                // A complete `<details>` block with no blank lines inside.
                 let parsed =
                     DomParser::from_schema(self.schema).parse(&h.value, &ParseOptions::default());
                 for i in 0..parsed.child_count() {
@@ -871,9 +1170,346 @@ impl Reader<'_> {
     }
 }
 
-// An HTML block holding a table.
 // The paragraph attribute a table column's alignment reads and writes.
 const TEXT_ALIGN: &str = "textAlign";
+
+const DETAILS_TAG: &str = "details";
+const SUMMARY_TAG: &str = "summary";
+
+struct DetailsTypes {
+    details: NodeType,
+    content: NodeType,
+    summary: NodeType,
+}
+
+/// Returns the schema's `details`, `detailsSummary`, and `detailsContent`
+/// types when `details` defines `open` and accepts `(detailsSummary, detailsContent)`.
+fn details_node_types(schema: &Schema) -> Option<DetailsTypes> {
+    let details = schema.node_type(DETAILS_TAG)?;
+    let summary = schema.node_type(details::SUMMARY)?;
+    let content = schema.node_type(details::CONTENT)?;
+    let has_open = details
+        .spec()
+        .attrs
+        .iter()
+        .any(|(name, _)| name == details::OPEN);
+    (has_open
+        && details
+            .content_match()
+            .match_type(&summary)
+            .and_then(|m| m.match_type(&content))
+            .is_some_and(|m| m.valid_end()))
+    .then_some(DetailsTypes {
+        details,
+        summary,
+        content,
+    })
+}
+
+fn has_tag_prefix(s: &str, name: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.first() == Some(&b'<')
+        && s.get(1..1 + name.len())
+            .is_some_and(|tag| tag.eq_ignore_ascii_case(name))
+        && matches!(
+            bytes.get(1 + name.len()),
+            None | Some(b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r' | b'\x0c')
+        )
+}
+
+enum BlockItem<'a> {
+    Node(&'a mdast::Node),
+    Html {
+        node_idx: usize,
+        range: Range<usize>,
+        text: &'a str,
+    },
+}
+
+enum OpenTagScan {
+    NotTag,
+    Closed(usize),
+    /// Self-closing or malformed `<name...`; advance to this offset so no byte
+    /// is rescanned.
+    Skipped(usize),
+}
+
+fn scan_open_tag(s: &str, name: &str) -> OpenTagScan {
+    if !has_tag_prefix(s, name) {
+        return OpenTagScan::NotTag;
+    }
+    let bytes = s.as_bytes();
+    let mut i = 1 + name.len();
+    let mut quote: Option<u8> = None;
+    let mut last_non_ws = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) => {
+                if b == q {
+                    quote = None;
+                    last_non_ws = Some(b);
+                }
+            }
+            None => match b {
+                b'"' | b'\'' => {
+                    quote = Some(b);
+                    last_non_ws = Some(b);
+                }
+                b'<' => return OpenTagScan::Skipped(i),
+                b'>' => {
+                    return if last_non_ws != Some(b'/') {
+                        OpenTagScan::Closed(i + 1)
+                    } else {
+                        OpenTagScan::Skipped(i + 1)
+                    };
+                }
+                b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' => {}
+                _ => last_non_ws = Some(b),
+            },
+        }
+        i += 1;
+    }
+    OpenTagScan::Skipped(bytes.len())
+}
+
+/// If `s` starts with an opening `<name ...>` tag (not self-closing), returns
+/// the byte offset right after its closing `>`, respecting quoted attributes.
+fn open_tag_end(s: &str, name: &str) -> Option<usize> {
+    match scan_open_tag(s, name) {
+        OpenTagScan::Closed(end) => Some(end),
+        OpenTagScan::NotTag | OpenTagScan::Skipped(_) => None,
+    }
+}
+
+/// If `s` starts with a closing `</name>` tag, returns the byte offset right
+/// after its closing `>`.
+fn close_tag_end(s: &str, name: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.get(..2) != Some(b"</")
+        || !s
+            .get(2..2 + name.len())
+            .is_some_and(|tag| tag.eq_ignore_ascii_case(name))
+    {
+        return None;
+    }
+    let mut i = 2 + name.len();
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | b'\x0c') {
+        i += 1;
+    }
+    (bytes.get(i) == Some(&b'>')).then_some(i + 1)
+}
+
+/// Whether `s` contains `<details` or `</details` (ASCII case-insensitive)
+/// with a valid tag-name boundary.
+fn mentions_details_tag(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while let Some(rel) = bytes[i..].iter().position(|&b| b == b'<') {
+        i += rel;
+        let rest = &bytes[i + 1..];
+        let after = rest.strip_prefix(b"/").unwrap_or(rest);
+        if after
+            .get(..DETAILS_TAG.len())
+            .is_some_and(|tag| tag.eq_ignore_ascii_case(DETAILS_TAG.as_bytes()))
+            && matches!(
+                after.get(DETAILS_TAG.len()),
+                None | Some(b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r' | b'\x0c')
+            )
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// `<details>` (`true`) and `</details>` (`false`) tags in `s`, in order,
+/// ignoring tags inside quoted attribute values. Runs in `O(s.len())`.
+fn details_tags(s: &str) -> Vec<bool> {
+    let mut tags = Vec::new();
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let Some(rel) = s[i..].find('<') else {
+            break;
+        };
+        i += rel;
+        let rest = &s[i..];
+        match scan_open_tag(rest, DETAILS_TAG) {
+            OpenTagScan::Closed(end) => {
+                tags.push(true);
+                i += end;
+            }
+            OpenTagScan::Skipped(adv) => {
+                i += adv;
+            }
+            OpenTagScan::NotTag => {
+                if let Some(end) = close_tag_end(rest, DETAILS_TAG) {
+                    tags.push(false);
+                    i += end;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+    tags
+}
+
+fn is_details_closing_tag(html: &str) -> bool {
+    let trimmed = html.trim();
+    close_tag_end(trimmed, DETAILS_TAG) == Some(trimmed.len())
+}
+
+fn details_html_depth(trimmed: &str, tags: &[bool]) -> Option<usize> {
+    if tags.is_empty() || open_tag_end(trimmed, DETAILS_TAG).is_none() {
+        return None;
+    }
+    let mut depth = 0isize;
+    let mut max_depth = 0usize;
+    for &is_open in tags {
+        depth += if is_open { 1 } else { -1 };
+        if depth < 0 {
+            return None;
+        }
+        max_depth = max_depth.max(depth as usize);
+    }
+    (depth == 0).then_some(max_depth)
+}
+
+fn is_balanced_details_html(trimmed: &str, tags: &[bool]) -> bool {
+    details_html_depth(trimmed, tags).is_some()
+}
+
+fn is_complete_html_details(html: &str) -> bool {
+    let trimmed = html.trim_start();
+    if open_tag_end(trimmed, DETAILS_TAG).is_none() {
+        return false;
+    }
+    let tags = details_tags(trimmed);
+    details_html_depth(trimmed, &tags).is_some_and(|depth| depth <= MAX_HTML_DETAILS_DEPTH)
+}
+
+fn trim_end_line_break(s: &str, start: usize, mut end: usize) -> usize {
+    if end > start && s.as_bytes()[end - 1] == b'\n' {
+        end -= 1;
+    }
+    if end > start && s.as_bytes()[end - 1] == b'\r' {
+        end -= 1;
+    }
+    end
+}
+
+/// Splits a raw HTML node into line-aligned segments whenever a line (with at
+/// most 3 leading spaces) is a standalone `</details>` closing tag or starts a
+/// new `<details` tag after previous non-empty content.
+fn split_html_details(value: &str) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut seg_start: Option<usize> = None;
+    let mut at = 0;
+    while at < value.len() {
+        let line_end = value[at..].find('\n').map_or(value.len(), |i| at + i);
+        let raw_line = &value[at..line_end];
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let indent = line.bytes().take_while(|&b| b == b' ').count();
+        let rest = &line[indent..];
+        let is_close = indent <= 3 && is_details_closing_tag(rest);
+        let is_open = indent <= 3 && has_tag_prefix(rest, DETAILS_TAG);
+        if is_close {
+            if let Some(start) = seg_start.take() {
+                let end = trim_end_line_break(value, start, at);
+                if end > start {
+                    ranges.push(start..end);
+                }
+            }
+            ranges.push(at..line_end);
+        } else if is_open && let Some(start) = seg_start.take() {
+            let end = trim_end_line_break(value, start, at);
+            if end > start {
+                ranges.push(start..end);
+            }
+            seg_start = Some(at);
+        } else if seg_start.is_none() && !line.is_empty() {
+            seg_start = Some(at);
+        }
+        at = if line_end < value.len() {
+            line_end + 1
+        } else {
+            line_end
+        };
+    }
+    if let Some(start) = seg_start {
+        ranges.push(start..value.len());
+    }
+    if ranges.len() == 1 {
+        ranges[0] = 0..value.len();
+    }
+    ranges
+}
+
+/// Pairs `<details>` and `</details>` HTML items in a single `O(N)` stack pass.
+fn pair_details(items: &[BlockItem<'_>], has_tables: bool) -> Vec<Option<usize>> {
+    let mut stack: Vec<usize> = Vec::new();
+    let mut pairs = vec![None; items.len()];
+    for (idx, item) in items.iter().enumerate() {
+        let BlockItem::Html { text, .. } = item else {
+            continue;
+        };
+        if has_tables && is_html_table(text) {
+            continue;
+        }
+        if is_details_closing_tag(text) {
+            if let Some(open_idx) = stack.pop()
+                && open_idx != usize::MAX
+            {
+                pairs[open_idx] = Some(idx);
+            }
+            continue;
+        }
+        let trimmed = text.trim_start();
+        if !mentions_details_tag(trimmed) {
+            continue;
+        }
+        let tags = details_tags(trimmed);
+        if tags.is_empty() || is_balanced_details_html(trimmed, &tags) {
+            continue;
+        }
+        if open_tag_end(trimmed, DETAILS_TAG).is_some() && tags == [true] {
+            stack.push(idx);
+        } else {
+            // Unpairable opener sentinel or non-standalone closer (e.g.
+            // `</details> x`) keeps stack depth consistent in O(N) without
+            // pairing malformed tags.
+            for is_open in tags {
+                if is_open {
+                    stack.push(usize::MAX);
+                } else {
+                    stack.pop();
+                }
+            }
+        }
+    }
+    pairs
+}
+
+/// Serializes `detailsSummary` as a single-line `<summary>...</summary>` HTML
+/// element so raw line endings cannot split the CommonMark HTML block.
+fn details_summary_html(summary: &Node) -> String {
+    let html = DomSerializer::from_schema(summary.ty().schema()).serialize_node(summary);
+    if !html.contains(['\r', '\n']) {
+        return html;
+    }
+    let mut out = String::with_capacity(html.len());
+    for c in html.chars() {
+        match c {
+            '\r' => out.push_str("&#13;"),
+            '\n' => out.push_str(LINE_FEED_REFERENCE),
+            _ => out.push(c),
+        }
+    }
+    out
+}
 
 // An HTML block holding a table.
 fn is_html_table(html: &str) -> bool {
@@ -915,6 +1551,7 @@ fn is_block(node: &mdast::Node) -> bool {
 /// Writes documents as Markdown.
 struct Writer<'a> {
     names: &'a MarkdownNames,
+    details: Option<DetailsTypes>,
 }
 
 impl Writer<'_> {
@@ -1000,6 +1637,13 @@ impl Writer<'_> {
             self.list(node, alternate_list_marker)
         } else if table_role(node.ty()) == Some(TableRole::Table) {
             self.table(node)
+        } else if self.details.as_ref().is_some_and(|t| {
+            *node.ty() == t.details
+                && node.child_count() == 2
+                && *node.child(0).ty() == t.summary
+                && *node.child(1).ty() == t.content
+        }) {
+            self.details(node)
         } else if node.is_textblock() {
             self.inline(node.content(), None)
         } else if name == n.image {
@@ -1008,6 +1652,21 @@ impl Writer<'_> {
             String::new()
         } else {
             self.blocks(node)
+        }
+    }
+
+    fn details(&self, node: &Node) -> String {
+        let open_tag = if details::is_open(node.attrs()) {
+            "<details open>"
+        } else {
+            "<details>"
+        };
+        let summary = details_summary_html(node.child(0));
+        let body = self.blocks(node.child(1));
+        if body.is_empty() {
+            format!("{open_tag}\n{summary}\n\n</details>")
+        } else {
+            format!("{open_tag}\n{summary}\n\n{body}\n\n</details>")
         }
     }
 
@@ -1957,6 +2616,12 @@ fn escape(
         }
         match c {
             '\r' | '\n' if !in_label => {
+                // Another break at line start would end the paragraph.
+                // Keep line_start set for the rest of the run. CRLF is one break.
+                if line_start && (c != '\n' || !out.ends_with('\r')) {
+                    out.push_str(line_ending_reference(c).unwrap());
+                    continue;
+                }
                 // Do not leave the opening delimiter against a soft break.
                 if out.len() == start
                     && let Some(c) = out.chars().next_back().filter(|&c| unicode_space(c))
@@ -2487,6 +3152,8 @@ mod tests {
             schema: &schema,
             names: &f.names,
             definitions: HashMap::new(),
+            details: None,
+            empty_details_content: OnceCell::new(),
             depth: Cell::new(0),
         };
         let blocks = reader.blocks(&[task_mdast]).unwrap();
@@ -2709,6 +3376,135 @@ mod tests {
         let doc = f.parse(&schema, "*__Note__: save*").unwrap();
         let out = f.serialize(&doc).unwrap();
         assert!(doc.eq(&f.parse(&schema, &out).unwrap()), "{out:?}");
+    }
+
+    #[test]
+    fn marks_beside_cjk_punctuation_and_urls_are_read() {
+        for (md, mark, marked) in [
+            ("**注意：**请看", "bold", &["注意："][..]),
+            ("这是*「重点」*吗", "italic", &["「重点」"]),
+            ("~~删除：~~了", "strike", &["删除："]),
+            // Around a URL.
+            (
+                "见 **https://a.dev/文档**, ok",
+                "bold",
+                &["https://a.dev/文档"],
+            ),
+            (
+                "见 *https://a.dev/文档*, ok",
+                "italic",
+                &["https://a.dev/文档"],
+            ),
+            (
+                "见 ~~https://a.dev/文档~~, ok",
+                "strike",
+                &["https://a.dev/文档"],
+            ),
+            (
+                "[**https://a.dev/文档**](https://a.dev/文档)",
+                "bold",
+                &["https://a.dev/文档"],
+            ),
+            // After a URL in code or a link.
+            ("`https://a.dev`**重点**", "bold", &["重点"]),
+            ("`https://a.dev`**「重点」**", "bold", &["「重点」"]),
+            (
+                "[https://a.dev](https://a.dev)**「重点」**",
+                "bold",
+                &["「重点」"],
+            ),
+            (
+                "[**https://a.dev**](https://a.dev)**，请看**",
+                "bold",
+                &["https://a.dev", "，请看"],
+            ),
+            // After a URL inside a destination or a title.
+            (
+                "[跳转](/go?to=https://a.dev)**「重点」**",
+                "bold",
+                &["「重点」"],
+            ),
+            (
+                "[**跳转**](/go?to=https://a.dev)*「重点」*",
+                "italic",
+                &["「重点」"],
+            ),
+            (
+                "![图](/img?src=https://a.dev/b.png)**「重点」**",
+                "bold",
+                &["「重点」"],
+            ),
+            (
+                "[跳转](/go \"见 https://a.dev\")**「重点」**",
+                "bold",
+                &["「重点」"],
+            ),
+            // After code over two lines.
+            ("`a\nb`**注意：**请看`c`", "bold", &["注意："]),
+            (
+                "`a\nb` 和 `https://a.dev`**「重点」**",
+                "bold",
+                &["「重点」"],
+            ),
+        ] {
+            let (doc, _) = round_trip_inline(md);
+            let texts: Vec<_> = doc
+                .child(0)
+                .content()
+                .children()
+                .iter()
+                .filter(|n| n.marks().iter().any(|m| m.ty.name() == mark))
+                .map(|n| n.text().unwrap())
+                .collect();
+            assert_eq!(texts, marked, "{md}");
+        }
+    }
+
+    #[test]
+    fn a_url_ends_with_its_table_cell() {
+        let row = "| https://a.dev | **「重点」** |";
+        for md in [
+            format!("{row}\n| --- | --- |\n"),
+            format!("| a | b |\n| --- | --- |\n{row}\n"),
+        ] {
+            let schema = crate::rich_editor::tables::test_util::schema();
+            let (doc, _) = round_trip_in(schema, &md);
+            let rows = doc.child(0);
+            let cell = rows.child(rows.child_count() - 1).child(1);
+            let text = cell.child(0).child(0);
+            assert_eq!(text.text(), Some("「重点」"), "{md}");
+            assert!(text.marks().iter().any(|m| m.ty.name() == "bold"), "{md}");
+        }
+    }
+
+    #[test]
+    fn single_tildes_are_text() {
+        let (doc, _) = round_trip("1~3天或5~7天");
+        let text = doc.child(0).child(0);
+        assert_eq!(text.text(), Some("1~3天或5~7天"));
+        assert!(text.marks().is_empty());
+    }
+
+    #[test]
+    fn bare_urls_end_where_cjk_text_starts() {
+        let (doc, _) = round_trip("见 https://example.com。下一句");
+        let paragraph = doc.child(0).content();
+        let texts: Vec<_> = paragraph.children().iter().map(Node::text).collect();
+        assert_eq!(texts, ["见 ", "https://example.com", "。下一句"].map(Some));
+    }
+
+    #[test]
+    fn cjk_text_is_read_the_same_after_every_line_ending() {
+        for br in ["\n", "\r", "\r\n"] {
+            let (doc, _) = round_trip(&format!("**注意：**请看{br}www.a.dev很好"));
+            let paragraph = doc.child(0).content();
+            let texts: Vec<_> = paragraph.children().iter().map(Node::text).collect();
+            let between = format!("请看{br}");
+            assert_eq!(
+                texts,
+                ["注意：", between.as_str(), "www.a.dev", "很好"].map(Some)
+            );
+        }
     }
 
     #[test]
@@ -3050,6 +3846,16 @@ mod tests {
     }
 
     #[test]
+    fn a_tab_that_indents_a_line_is_not_its_text() {
+        let schema = starter::schema();
+        let f = MarkdownFormat::default();
+        for md in ["- a\n\tb", "> a\n>\tb"] {
+            let doc = f.parse(&schema, md).unwrap();
+            assert_eq!(doc.text_content(), "a\nb", "{md:?}");
+        }
+    }
+
+    #[test]
     fn paragraph_trailing_whitespace_in_copied_inline_content() {
         let schema = starter::schema();
         let f = MarkdownFormat::default();
@@ -3131,6 +3937,25 @@ mod tests {
     }
 
     #[test]
+    fn consecutive_soft_breaks_stay_in_one_paragraph() {
+        for md in [
+            "**Plan\n&#10;Next**",
+            "*one\r&#13;two*",
+            "~~one\r\n&#13;&#10;two~~",
+            "one\n&#13;&#10;two",
+            "> **one\n> &#10;&#10;two**",
+            "- *one\n  &#10;two*",
+            "&#10;&#10;first",
+            "last\n&#10;",
+            "first\\\n&#10;second",
+            "**first\r\nsecond**",
+            "**first**\n\n**second**",
+        ] {
+            assert_eq!(round_trip(md).1, format!("{md}\n"));
+        }
+    }
+
+    #[test]
     fn soft_breaks_keep_continuing_marks_and_line_escapes() {
         let schema = starter::schema();
         let f = MarkdownFormat::default();
@@ -3142,6 +3967,7 @@ mod tests {
         for (runs, expected) in [
             (vec![both("A\n"), strong("B")], "***A*\nB**"),
             (vec![strong("A"), both("\nB")], "**A\n*B***"),
+            (vec![strong("A\n"), plain("\nB")], "**A**\n&#10;B"),
             (vec![plain("A"), strong("\n\t\n"), plain("B")], "A\n&#9;\nB"),
             (
                 vec![plain("A"), strong("\nB\u{a0}\n"), plain("C")],
@@ -3674,6 +4500,541 @@ mod tests {
         let doc = MarkdownFormat::default().parse(&schema, "").unwrap();
         assert_eq!(doc.child_count(), 1);
     }
+
+    fn details_schema() -> Schema {
+        let mut spec = starter::schema_spec();
+        spec.nodes.extend([
+            (DETAILS_TAG.into(), details::details()),
+            (details::SUMMARY.into(), details::summary()),
+            (details::CONTENT.into(), details::content()),
+        ]);
+        Schema::new(spec).unwrap()
+    }
+
+    fn details_with_tables_schema() -> Schema {
+        use crate::rich_editor::extensions::{ExtensionManager, kit};
+        ExtensionManager::with_core(vec![
+            kit::starter_kit(),
+            kit::table_kit(),
+            kit::details_kit(),
+        ])
+        .unwrap()
+        .schema()
+        .clone()
+    }
+
+    #[test]
+    fn details_round_trip_open_and_closed() {
+        let schema = details_schema();
+        let f = MarkdownFormat::default();
+
+        for (input, open, expected) in [
+            (
+                "<details>\n<summary>运行日志</summary>\n\n- Build succeeded\n- Tests passed\n\n</details>\n",
+                false,
+                "<details>\n<summary>运行日志</summary>\n\n- Build succeeded\n- Tests passed\n\n</details>\n",
+            ),
+            (
+                "<details open>\n<summary>Logs</summary>\n\nBody\n\n</details>\n",
+                true,
+                "<details open>\n<summary>Logs</summary>\n\nBody\n\n</details>\n",
+            ),
+            (
+                "<details open=\"false\">\n<summary>Attr</summary>\n\nBody\n\n</details>\n",
+                true,
+                "<details open>\n<summary>Attr</summary>\n\nBody\n\n</details>\n",
+            ),
+            (
+                "<details>\n\n<summary>Spaced</summary>\n\nBody\n\n</details>\n",
+                false,
+                "<details>\n<summary>Spaced</summary>\n\nBody\n\n</details>\n",
+            ),
+            (
+                "<details>\n<summary>Empty</summary>\n\n</details>\n",
+                false,
+                "<details>\n<summary>Empty</summary>\n\n</details>\n",
+            ),
+        ] {
+            let doc = f.parse(&schema, input).unwrap();
+            let node = doc.child(0);
+            assert_eq!(node.ty().name(), DETAILS_TAG, "{input:?}");
+            assert_eq!(node.attrs().get(details::OPEN), Some(&Value::Bool(open)));
+            assert!(f.losses(&doc).is_empty(), "{input:?}");
+            let out = f.serialize(&doc).unwrap();
+            assert_eq!(out, expected, "{input:?}");
+            let again = f.parse(&schema, &out).unwrap();
+            assert!(doc.eq(&again), "not stable: {input:?} -> {out:?}");
+        }
+
+        // Omitted `open` in JSON defaults to `true`.
+        let doc = schema
+            .node_from_json(&serde_json::json!({
+                "type": "doc",
+                "content": [{
+                    "type": "details",
+                    "content": [
+                        { "type": "detailsSummary", "content": [{ "type": "text", "text": "Default" }] },
+                        { "type": "detailsContent", "content": [{ "type": "paragraph" }] }
+                    ]
+                }]
+            }))
+            .unwrap();
+        assert_eq!(
+            f.serialize(&doc).unwrap(),
+            "<details open>\n<summary>Default</summary>\n\n</details>\n"
+        );
+    }
+
+    #[test]
+    fn details_summary_keeps_inline_marks_and_escapes() {
+        let schema = details_schema();
+        let f = MarkdownFormat::default();
+        let md = "<details>\n<summary><strong>Log</strong> <em>#1</em> <code>ok</code> &lt;b&gt;&amp;&lt;/b&gt;</summary>\n\nBody\n\n</details>\n";
+        let (doc, out) = round_trip_in(schema.clone(), md);
+        assert_eq!(out, md);
+        assert_eq!(doc.child(0).child(0).text_content(), "Log #1 ok <b>&</b>");
+
+        // Literal newlines in a summary stay on one HTML line.
+        let summary = schema
+            .node(
+                details::SUMMARY,
+                None,
+                Fragment::from(vec![schema.text("a\nb\rc", Vec::new())]),
+                Vec::new(),
+            )
+            .unwrap();
+        let content = schema
+            .node(
+                details::CONTENT,
+                None,
+                Fragment::from(vec![
+                    schema
+                        .node("paragraph", None, Fragment::empty(), Vec::new())
+                        .unwrap(),
+                ]),
+                Vec::new(),
+            )
+            .unwrap();
+        let fold = schema
+            .node(
+                DETAILS_TAG,
+                None,
+                Fragment::from(vec![summary, content]),
+                Vec::new(),
+            )
+            .unwrap();
+        let doc = schema
+            .node("doc", None, Fragment::from(vec![fold]), Vec::new())
+            .unwrap();
+        let out = f.serialize(&doc).unwrap();
+        assert_eq!(
+            out,
+            "<details open>\n<summary>a&#10;b&#13;c</summary>\n\n</details>\n"
+        );
+        let back = f.parse(&schema, &out).unwrap();
+        // HTML collapses decoded CR/LF inside `<summary>` to spaces, while the
+        // character references keep the serialized summary on one line.
+        assert_eq!(back.child(0).child(0).text_content(), "a b c");
+    }
+
+    #[test]
+    fn details_body_holds_blocks_fences_and_nested_details() {
+        let schema = details_with_tables_schema();
+        let md = "\
+<details>
+<summary>Outer</summary>
+
+## Heading
+
+- one
+- two
+
+> quote
+
+| a | b |
+| --- | --- |
+| 1 | 2 |
+
+```html
+</details>
+```
+
+<details open>
+<summary>Inner</summary>
+
+Nested text
+
+</details>
+
+</details>
+";
+        let (doc, out) = round_trip_in(schema, md);
+        assert_eq!(out, md);
+        let outer = doc.child(0);
+        assert_eq!(outer.ty().name(), DETAILS_TAG);
+        assert_eq!(outer.attrs().get(details::OPEN), Some(&Value::Bool(false)));
+        let content = outer.child(1);
+        assert_eq!(content.child(0).ty().name(), "heading");
+        assert_eq!(content.child(1).ty().name(), "bulletList");
+        assert_eq!(content.child(2).ty().name(), "blockquote");
+        assert_eq!(content.child(3).ty().name(), "table");
+        assert_eq!(content.child(4).ty().name(), "codeBlock");
+        assert_eq!(content.child(4).text_content(), "</details>");
+        assert_eq!(content.child(5).ty().name(), DETAILS_TAG);
+        assert_eq!(
+            content.child(5).attrs().get(details::OPEN),
+            Some(&Value::Bool(true))
+        );
+    }
+
+    #[test]
+    fn details_single_html_block_and_missing_summary() {
+        let schema = details_schema();
+        let f = MarkdownFormat::default();
+
+        // Single HTML block (no blank lines inside).
+        let single = "<details open><summary>One</summary><div><p>Body</p></div></details>\n";
+        let doc = f.parse(&schema, single).unwrap();
+        assert_eq!(doc.child(0).ty().name(), DETAILS_TAG);
+        assert_eq!(doc.child(0).child(0).text_content(), "One");
+        assert_eq!(doc.child(0).child(1).text_content(), "Body");
+
+        // Header HTML content after `</summary>` stays before Markdown body.
+        let mixed = "<details>\n<summary>Mix</summary>\n<p>First</p>\n\nSecond\n\n</details>\n";
+        let doc = f.parse(&schema, mixed).unwrap();
+        let content = doc.child(0).child(1);
+        assert_eq!(content.child_count(), 2);
+        assert_eq!(content.child(0).text_content(), "First");
+        assert_eq!(content.child(1).text_content(), "Second");
+
+        // Outer `<details>` without a summary does not steal the nested summary.
+        let nested = "<details>\n\n<details>\n<summary>Inner</summary>\n\nBody\n\n</details>\n\n</details>\n";
+        let doc = f.parse(&schema, nested).unwrap();
+        let outer = doc.child(0);
+        assert_eq!(outer.child(0).text_content(), "");
+        let inner = outer.child(1).child(0);
+        assert_eq!(inner.ty().name(), DETAILS_TAG);
+        assert_eq!(inner.child(0).text_content(), "Inner");
+        assert_eq!(inner.child(1).text_content(), "Body");
+    }
+
+    #[test]
+    fn details_fallbacks_and_schema_gating() {
+        let schema = details_schema();
+        let starter = starter::schema();
+        let f = MarkdownFormat::default();
+
+        for literal in [
+            "<details>\n<summary>Unclosed</summary>\n\nBody\n",
+            "<details>\n<summary>Unclosed</summary>\n",
+            "</details>\n",
+            "<detailsx>\n<summary>No</summary>\n\nBody\n\n</detailsx>\n",
+            "<div>\nHello\n</div>\n",
+        ] {
+            let doc = f.parse(&schema, literal).unwrap();
+            assert_eq!(doc.child(0).ty().name(), "paragraph", "{literal:?}");
+            assert!(
+                doc.text_content().contains(literal.lines().next().unwrap()),
+                "{literal:?}"
+            );
+        }
+
+        // Without `Details` in the schema, `<details>` stays literal text.
+        let paired = "<details>\n<summary>T</summary>\n\nBody\n\n</details>\n";
+        let plain = f.parse(&starter, paired).unwrap();
+        assert_eq!(plain.child(0).ty().name(), "paragraph");
+        assert!(plain.text_content().contains("<details>"));
+
+        // A schema with `details` but without `detailsSummary`/`detailsContent`
+        // keeps reporting `details` as a loss.
+        let mut partial_spec = starter::schema_spec();
+        partial_spec.nodes.push((
+            DETAILS_TAG.into(),
+            crate::rich_editor::model::NodeSpec {
+                content: Some("block+".into()),
+                group: Some("block".into()),
+                ..Default::default()
+            },
+        ));
+        let partial = Schema::new(partial_spec).unwrap();
+        let fold = partial
+            .node(
+                DETAILS_TAG,
+                None,
+                Fragment::from(vec![
+                    partial
+                        .node("paragraph", None, Fragment::empty(), Vec::new())
+                        .unwrap(),
+                ]),
+                Vec::new(),
+            )
+            .unwrap();
+        let doc = partial
+            .node("doc", None, Fragment::from(vec![fold]), Vec::new())
+            .unwrap();
+        assert_eq!(f.losses(&doc), vec![DETAILS_TAG.to_string()]);
+    }
+
+    #[test]
+    fn details_neighboring_and_trailing_lines() {
+        let schema = details_schema();
+        let f = MarkdownFormat::default();
+
+        // Adjacent multi-paragraph `<details>` blocks with no blank line between.
+        let spaced = "<details>\n<summary>A</summary>\n\nBody A\n\n</details>\n<details open>\n<summary>B</summary>\n\nBody B\n\n</details>\n";
+        let doc = f.parse(&schema, spaced).unwrap();
+        assert_eq!(doc.child_count(), 2);
+        assert_eq!(doc.child(0).ty().name(), DETAILS_TAG);
+        assert_eq!(doc.child(0).child(0).text_content(), "A");
+        assert_eq!(doc.child(0).child(1).text_content(), "Body A");
+        assert_eq!(
+            doc.child(0).attrs().get(details::OPEN),
+            Some(&Value::Bool(false))
+        );
+        assert_eq!(doc.child(1).ty().name(), DETAILS_TAG);
+        assert_eq!(doc.child(1).child(0).text_content(), "B");
+        assert_eq!(doc.child(1).child(1).text_content(), "Body B");
+        assert_eq!(
+            doc.child(1).attrs().get(details::OPEN),
+            Some(&Value::Bool(true))
+        );
+
+        // Adjacent compact single-block `<details>` blocks with no blank line between.
+        let compact = "<details><summary>A</summary><div><p>Body A</p></div></details>\n<details open><summary>B</summary><div><p>Body B</p></div></details>\n";
+        let doc = f.parse(&schema, compact).unwrap();
+        assert_eq!(doc.child_count(), 2);
+        assert_eq!(doc.child(0).ty().name(), DETAILS_TAG);
+        assert_eq!(doc.child(0).child(0).text_content(), "A");
+        assert_eq!(doc.child(0).child(1).text_content(), "Body A");
+        assert_eq!(doc.child(1).ty().name(), DETAILS_TAG);
+        assert_eq!(doc.child(1).child(0).text_content(), "B");
+        assert_eq!(doc.child(1).child(1).text_content(), "Body B");
+
+        // Text immediately after a closing `</details>` becomes its own paragraph.
+        let trailing = "<details>\n<summary>S</summary>\n\nBody\n\n</details>\nTrailing text\n";
+        let doc = f.parse(&schema, trailing).unwrap();
+        assert_eq!(doc.child_count(), 2);
+        assert_eq!(doc.child(0).ty().name(), DETAILS_TAG);
+        assert_eq!(doc.child(0).child(0).text_content(), "S");
+        assert_eq!(doc.child(0).child(1).text_content(), "Body");
+        assert_eq!(doc.child(1).ty().name(), "paragraph");
+        assert_eq!(doc.child(1).text_content(), "Trailing text");
+
+        // A stray unmatched `</details>` with trailing text stays a single paragraph.
+        let stray = "</details>\nTrailing text\n";
+        let doc = f.parse(&schema, stray).unwrap();
+        assert_eq!(doc.child_count(), 1);
+        assert_eq!(doc.child(0).ty().name(), "paragraph");
+        assert_eq!(doc.child(0).text_content(), "</details>\nTrailing text");
+    }
+
+    #[test]
+    fn details_blocks_the_parser_places_after_the_fold_are_preserved() {
+        // `DomParser` puts what does not fit into the fold behind it.
+        for (header, kept) in [
+            ("<details>\n<p>one</p>", vec!["one", "body"]),
+            ("<details><h3>one</h3>", vec!["one", "body"]),
+            (
+                "<details>\n<summary><a href=\"https://example.com\">A</a><div>B</div></summary>\ntext",
+                // The line break after a block is a space, as in ProseMirror.
+                vec!["B", " text", "body"],
+            ),
+        ] {
+            let source = format!("{header}\n\nbody\n\n</details>\n");
+            let (doc, out) = round_trip_in(details_schema(), &source);
+            assert_eq!(doc.child_count(), 1, "{source}");
+            let content = doc.child(0).child(1);
+            let texts: Vec<_> = content.content().iter().map(|n| n.text_content()).collect();
+            assert_eq!(texts, kept, "{source}");
+            let again = MarkdownFormat::default()
+                .parse(&details_schema(), &out)
+                .unwrap();
+            assert_eq!(
+                again.child(0).child(1).text_content(),
+                content.text_content(),
+                "{out}"
+            );
+        }
+        let img = "<details>\n<img src=\"https://example.com/a.png\" alt=\"Logo\">\n\nbody\n\n</details>\n";
+        let (doc, _) = round_trip_in(details_schema(), img);
+        assert_eq!(doc.child(0).child(1).child(0).ty().name(), "image");
+    }
+
+    #[test]
+    fn details_summary_block_content_is_preserved() {
+        let schema = details_schema();
+        let f = MarkdownFormat::default();
+
+        // Heading inside `<summary>` moves into `detailsContent` instead of being dropped.
+        let heading = "<details>\n<summary><h3>Head</h3></summary>\n\nbody\n\n</details>\n";
+        let (doc, out) = round_trip_in(schema.clone(), heading);
+        let content = doc.child(0).child(1);
+        assert_eq!(content.child_count(), 2);
+        assert_eq!(content.child(0).ty().name(), "heading");
+        assert_eq!(content.child(0).attrs().get("level"), Some(&Value::from(3)));
+        assert_eq!(content.child(0).text_content(), "Head");
+        assert_eq!(content.child(1).ty().name(), "paragraph");
+        assert_eq!(content.child(1).text_content(), "body");
+        assert!(out.contains("### Head"));
+        assert!(out.contains("body"));
+
+        // Image inside `<summary>` moves into `detailsContent`.
+        let img = "<details>\n<summary><img src=\"https://example.com/a.png\" alt=\"Logo\"></summary>\n\nbody\n\n</details>\n";
+        let doc = f.parse(&schema, img).unwrap();
+        let content = doc.child(0).child(1);
+        assert_eq!(content.child_count(), 2);
+        assert_eq!(content.child(0).ty().name(), "image");
+        assert_eq!(
+            content.child(0).attrs().get("src"),
+            Some(&Value::from("https://example.com/a.png"))
+        );
+        assert_eq!(
+            content.child(0).attrs().get("alt"),
+            Some(&Value::from("Logo"))
+        );
+        assert_eq!(content.child(1).text_content(), "body");
+
+        // Paragraph inside `<summary>` moves into `detailsContent`.
+        let para = "<details>\n<summary><p>Intro</p></summary>\n\nbody\n\n</details>\n";
+        let doc = f.parse(&schema, para).unwrap();
+        let content = doc.child(0).child(1);
+        assert_eq!(content.child_count(), 2);
+        assert_eq!(content.child(0).ty().name(), "paragraph");
+        assert_eq!(content.child(0).text_content(), "Intro");
+        assert_eq!(content.child(1).text_content(), "body");
+
+        // List inside `<summary>` moves into `detailsContent`.
+        let list = "<details>\n<summary><ul><li>Item</li></ul></summary>\n\nbody\n\n</details>\n";
+        let doc = f.parse(&schema, list).unwrap();
+        let content = doc.child(0).child(1);
+        assert_eq!(content.child_count(), 2);
+        assert_eq!(content.child(0).ty().name(), "bulletList");
+        assert_eq!(content.child(0).text_content(), "Item");
+        assert_eq!(content.child(1).text_content(), "body");
+
+        // Nested inline mark wrapping a heading inside `<summary>`.
+        let strong_h2 = "<details>\n<summary><strong><h2>BoldHead</h2></strong></summary>\n\nbody\n\n</details>\n";
+        let doc = f.parse(&schema, strong_h2).unwrap();
+        let content = doc.child(0).child(1);
+        assert_eq!(content.child_count(), 2);
+        assert_eq!(content.child(0).ty().name(), "heading");
+        assert_eq!(content.child(0).attrs().get("level"), Some(&Value::from(2)));
+        assert_eq!(content.child(0).text_content(), "BoldHead");
+        assert!(
+            content
+                .child(0)
+                .child(0)
+                .marks()
+                .iter()
+                .any(|m| m.ty.name() == "bold")
+        );
+        assert_eq!(content.child(1).text_content(), "body");
+
+        // Mixed text and heading inside `<summary>` keeps all parts.
+        let mixed = "<details>\n<summary>Text <h3>Head</h3> tail</summary>\n\nbody\n\n</details>\n";
+        let doc = f.parse(&schema, mixed).unwrap();
+        let summary = doc.child(0).child(0);
+        let content = doc.child(0).child(1);
+        assert_eq!(summary.text_content().trim(), "Text");
+        assert_eq!(content.child_count(), 3);
+        assert_eq!(content.child(0).ty().name(), "heading");
+        assert_eq!(content.child(0).attrs().get("level"), Some(&Value::from(3)));
+        assert_eq!(content.child(0).text_content(), "Head");
+        assert_eq!(content.child(1).ty().name(), "paragraph");
+        assert_eq!(content.child(1).text_content().trim(), "tail");
+        assert_eq!(content.child(2).ty().name(), "paragraph");
+        assert_eq!(content.child(2).text_content(), "body");
+
+        // No `<summary>` tag does not prepend a spurious empty paragraph before the body.
+        let no_summary = "<details>\nSome text\n\nbody\n\n</details>\n";
+        let doc = f.parse(&schema, no_summary).unwrap();
+        assert_eq!(doc.child(0).child(0).text_content(), "Some text");
+        let content = doc.child(0).child(1);
+        assert_eq!(content.child_count(), 1);
+        assert_eq!(content.child(0).ty().name(), "paragraph");
+        assert_eq!(content.child(0).text_content(), "body");
+
+        // Heading inside `<summary>` with an empty Markdown body keeps only the heading.
+        let heading_only = "<details>\n<summary><h3>Head</h3></summary>\n\n</details>\n";
+        let doc = f.parse(&schema, heading_only).unwrap();
+        let content = doc.child(0).child(1);
+        assert_eq!(content.child_count(), 1);
+        assert_eq!(content.child(0).ty().name(), "heading");
+        assert_eq!(content.child(0).attrs().get("level"), Some(&Value::from(3)));
+        assert_eq!(content.child(0).text_content(), "Head");
+    }
+
+    #[test]
+    fn details_malformed_and_non_standalone_closers_stay_linear() {
+        let with_details = details_schema();
+        let starter = starter::schema();
+        let f = MarkdownFormat::default();
+
+        // 256 KB single line of unclosed `<details ` sequences.
+        let line = format!("{}'>", "<details ".repeat(28_000));
+        assert!(line.len() > 250_000);
+        assert_eq!(part_ends(&line, PART), vec![line.len()]);
+        for schema in [&with_details, &starter] {
+            let doc = f.parse(schema, &line).unwrap();
+            assert_eq!(doc.child_count(), 1);
+            assert_eq!(doc.child(0).ty().name(), "paragraph");
+        }
+
+        // 4,000 `<details>` followed by 4,000 `</details> x` stay unpaired literal text.
+        let mut many = String::new();
+        for _ in 0..4_000 {
+            many.push_str("<details>\n\n");
+        }
+        for _ in 0..4_000 {
+            many.push_str("</details> x\n\n");
+        }
+        let doc = f.parse(&with_details, &many).unwrap();
+        assert_eq!(doc.child_count(), 8_000);
+        assert_eq!(doc.child(0).ty().name(), "paragraph");
+        assert_eq!(doc.child(7_999).ty().name(), "paragraph");
+
+        // 16,000 nested `<details>` on one line stay literal text instead of hitting DomParser.
+        let deep_line = format!(
+            "{}{}",
+            "<details>".repeat(16_000),
+            "</details>".repeat(16_000)
+        );
+        let doc = f.parse(&with_details, &deep_line).unwrap();
+        assert_eq!(doc.child_count(), 1);
+        assert_eq!(doc.child(0).ty().name(), "paragraph");
+        assert_eq!(doc.child(0).text_content(), deep_line);
+    }
+
+    #[test]
+    fn deeply_nested_details_is_read_without_running_the_stack_out() {
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                let schema = details_schema();
+                let f = MarkdownFormat::default();
+                let depth = 150;
+                let with_blanks = format!(
+                    "{}deep\n\n{}",
+                    "<details>\n<summary>S</summary>\n\n".repeat(depth),
+                    "</details>\n\n".repeat(depth)
+                );
+                let doc = f.parse(&schema, &with_blanks).unwrap();
+                assert!(doc.text_content().contains("deep"));
+                f.serialize(&doc).unwrap();
+
+                let compact = format!(
+                    "{}<p>deep</p>{}",
+                    "<details><summary>S</summary>".repeat(depth),
+                    "</details>".repeat(depth)
+                );
+                let doc = f.parse(&schema, &compact).unwrap();
+                assert!(doc.text_content().contains("deep"));
+                f.serialize(&doc).unwrap();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -3688,6 +5049,8 @@ mod part_tests {
             schema: &schema,
             names: &MarkdownNames::default(),
             definitions: link_definitions(std::slice::from_ref(&root)),
+            details: None,
+            empty_details_content: OnceCell::new(),
             depth: Cell::new(0),
         };
         let blocks = reader.blocks(root.children().unwrap()).unwrap();
@@ -3747,6 +5110,71 @@ mod part_tests {
         assert!(doc.eq(&whole(&md)));
         let markdown = MarkdownFormat::default().serialize(&doc).unwrap();
         assert!(markdown.starts_with("See [docs](https://nsh.dev)"));
+    }
+
+    fn whole_in(schema: &Schema, md: &str) -> Node {
+        let root = Mdast(markdown::to_mdast(md, &markdown::ParseOptions::gfm()).unwrap());
+        let reader = Reader {
+            schema,
+            names: &MarkdownNames::default(),
+            definitions: link_definitions(std::slice::from_ref(&root)),
+            details: details_node_types(schema),
+            empty_details_content: OnceCell::new(),
+            depth: Cell::new(0),
+        };
+        let blocks = reader.blocks(root.children().unwrap()).unwrap();
+        schema
+            .node("doc", None, Fragment::from(blocks), Vec::new())
+            .unwrap()
+    }
+
+    fn details_schema() -> Schema {
+        let mut spec = starter::schema_spec();
+        spec.nodes.extend([
+            (DETAILS_TAG.into(), details::details()),
+            (details::SUMMARY.into(), details::summary()),
+            (details::CONTENT.into(), details::content()),
+        ]);
+        Schema::new(spec).unwrap()
+    }
+
+    /// A long `<details>` block still splits into multiple `part_ends` parts
+    /// (keeping `markdown-rs` near-linear) and pairs back into a single
+    /// `details` node across part boundaries.
+    #[test]
+    fn details_crossing_chunk_boundary_pairs_across_parts() {
+        let prefix = "before paragraph.\n\n".repeat(100);
+        let mut fold = String::from("<details>\n<summary>Large</summary>\n\n");
+        fold += &"alpha **bold** text.\n\n".repeat(4_500);
+        fold += "```html\n</details>\n```\n\n";
+        fold += "<details open>\n<summary>Inner</summary>\n\ninside\n\n</details>\n\n";
+        fold += "</details>\n\n";
+        let suffix = "after paragraph.\n\n".repeat(900);
+        let md = format!("{prefix}{fold}{suffix}");
+        assert!(fold.len() > 64 * 1024);
+
+        let ends = part_ends(&md, PART);
+        assert!(ends.len() > 4, "expected multiple parts, got {ends:?}");
+
+        let schema = details_schema();
+        let expected = whole_in(&schema, &md);
+        let doc = MarkdownFormat::default().parse(&schema, &md).unwrap();
+        assert!(doc.eq(&expected));
+        assert_eq!(doc.child(100).ty().name(), DETAILS_TAG);
+        assert_eq!(doc.child(100).child(0).text_content(), "Large");
+    }
+
+    /// An unclosed `<details>` at the top of a large document still chunks.
+    #[test]
+    fn unclosed_details_still_chunks_long_documents() {
+        let mut md = String::from("<details>\n<summary>Open</summary>\n\n");
+        md += &"paragraph filler text.\n\n".repeat(3000);
+        assert!(md.len() > 64 * 1024);
+        let ends = part_ends(&md, PART);
+        assert!(ends.len() > 1, "expected chunking, got {ends:?}");
+        let schema = details_schema();
+        let doc = MarkdownFormat::default().parse(&schema, &md).unwrap();
+        assert_eq!(doc.child(0).ty().name(), "paragraph");
     }
 
     /// Reading grows about linearly with the text (#3949).

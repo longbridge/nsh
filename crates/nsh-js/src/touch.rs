@@ -509,6 +509,7 @@ fn grant(
     cx: *mut JsContext,
     id: NodeId,
     e: JsValue,
+    phase: TouchPhase,
     granted: &mut Option<Grant>,
 ) -> Result<(), JsValue> {
     let t = touches(cx);
@@ -518,6 +519,11 @@ fn grant(
     let block = asks(cx, id, index("onResponderGrant"), &mut [e])?;
     // A nested dispatch may already have released or replaced this grant.
     if current_grant(t) == *granted {
+        // One as a finger goes down leaves the presses inside be, as they
+        // would have won the negotiation in React Native.
+        if phase == TouchPhase::Move {
+            command(cx, id, Command::EndPresses)?;
+        }
         command(cx, id, Command::SetJsResponder { block })?;
     }
     Ok(())
@@ -531,11 +537,35 @@ fn release(cx: *mut JsContext) -> Result<(), JsValue> {
     Ok(())
 }
 
-pub(crate) fn on_removed(cx: *mut JsContext, subtree: NodeId, notify: bool) -> Result<(), JsValue> {
+/// A responder whose view was removed, and the last point its
+/// `onResponderTerminate` gets.
+pub(crate) struct Terminated {
+    id: NodeId,
+    point: TouchPoint,
+    timestamp: f64,
+    modifiers: Modifiers,
+}
+
+/// Whether a finger or a responder is followed: else a removed view means
+/// nothing here ([`on_removed`]).
+#[inline]
+pub(crate) fn following(cx: *mut JsContext) -> bool {
     let t = touches(cx);
-    if t.responder.get().is_none() && t.paths.borrow().is_empty() {
-        return Ok(());
-    }
+    t.responder.get().is_some() || !t.paths.borrow().is_empty()
+}
+
+/// View `subtree` was removed while [`following`]: the fingers' paths leave
+/// it, and a responder in it is released. Its handler is not called here, in
+/// the middle of a change to the tree: `terminated` is set for [`terminate`].
+/// Not for a removal that failed (`notify`).
+#[cold]
+pub(crate) fn on_removed(
+    cx: *mut JsContext,
+    subtree: NodeId,
+    notify: bool,
+    terminated: &mut Option<Box<Terminated>>,
+) -> Result<(), JsValue> {
+    let t = touches(cx);
     let removed = |id| dom::is_ancestor_of(cx, subtree, id);
     for path in t.paths.borrow_mut().values_mut() {
         path.retain(|&id| !removed(id));
@@ -549,13 +579,63 @@ pub(crate) fn on_removed(cx: *mut JsContext, subtree: NodeId, notify: bool) -> R
     }
     let last = t.last_point.borrow().clone();
     release(cx)?;
-    let Some((point, timestamp, modifiers)) = last else {
-        return Ok(());
+    *terminated = last.map(|(point, timestamp, modifiers)| {
+        Box::new(Terminated {
+            id,
+            point,
+            timestamp,
+            modifiers,
+        })
+    });
+    Ok(())
+}
+
+/// Calls the `onResponderTerminate` of a responder [`on_removed`] released
+/// (its view still alive) by a change that gave `result`, whose own error
+/// stays the one thrown. What the handler reads is not tracked: the effect
+/// that made the change does not follow it.
+#[inline]
+pub(crate) fn terminate(
+    cx: *mut JsContext,
+    terminated: Option<Box<Terminated>>,
+    result: Result<(), JsValue>,
+) -> Result<(), JsValue> {
+    match terminated {
+        Some(t) => terminate_responder(cx, &t, result),
+        None => result,
+    }
+}
+
+#[cold]
+fn terminate_responder(
+    cx: *mut JsContext,
+    t: &Terminated,
+    result: Result<(), JsValue>,
+) -> Result<(), JsValue> {
+    let call = || {
+        let e = event(cx, &t.point, &[], &[&t.point], t.timestamp, &t.modifiers)?;
+        let result =
+            reactive::untracked_with(cx, || run(cx, t.id, index("onResponderTerminate"), e));
+        free(cx, e);
+        result
     };
-    let e = event(cx, &point, &[], &[&point], timestamp, &modifiers)?;
-    let result = run(cx, id, index("onResponderTerminate"), e);
-    free(cx, e);
-    result
+    let Err(thrown) = result else {
+        return call();
+    };
+    // SAFETY: takes the pending exception (owned), thrown again below.
+    let mut pending = unsafe { qjs::JS_GetException(cx) };
+    if call().is_err() {
+        // SAFETY: takes the handler's own exception (owned).
+        let mut dropped = unsafe { qjs::JS_GetException(cx) };
+        // The runtime stopping the script comes before an app's error.
+        if reactive::is_interrupt(dropped) {
+            std::mem::swap(&mut pending, &mut dropped);
+        }
+        free(cx, dropped);
+    }
+    // SAFETY: the context takes `pending` back as the pending exception.
+    unsafe { qjs::JS_Throw(cx, pending) };
+    Err(thrown)
 }
 
 /// [`release`] after a handler threw: what it threw stays the pending
@@ -598,17 +678,22 @@ fn gesture_state(cx: *mut JsContext) -> JsValue {
     o
 }
 
-/// Asks `path` whether a view wants to become the responder (`kind`:
-/// `onStartShouldSetResponder` or `onMoveShouldSetResponder`), from the
+/// Asks `path` whether a view wants to become the responder (as `phase`
+/// is: `onStartShouldSetResponder` or `onMoveShouldSetResponder`), from the
 /// views around both the target and the current responder, the responder
 /// itself and views waiting for their pan excluded.
 fn negotiate(
     cx: *mut JsContext,
-    kind: &str,
+    phase: TouchPhase,
     path: &[NodeId],
     e: JsValue,
     granted: &mut Option<Grant>,
 ) -> Result<(), JsValue> {
+    let kind = if phase == TouchPhase::Start {
+        "onStartShouldSetResponder"
+    } else {
+        "onMoveShouldSetResponder"
+    };
     let responder = touches(cx).responder.get();
     let mut from = 0;
     if let Some(r) = responder {
@@ -667,7 +752,7 @@ fn negotiate(
     free(cx, gs);
     result?;
     match wanting {
-        Some(wanting) if Some(wanting) != responder => take_over(cx, wanting, e, granted),
+        Some(wanting) if Some(wanting) != responder => take_over(cx, wanting, e, phase, granted),
         _ => Ok(()),
     }
 }
@@ -678,6 +763,7 @@ fn take_over(
     cx: *mut JsContext,
     wanting: NodeId,
     e: JsValue,
+    phase: TouchPhase,
     granted: &mut Option<Grant>,
 ) -> Result<(), JsValue> {
     if let Some(r) = touches(cx).responder.get() {
@@ -697,7 +783,7 @@ fn take_over(
         release(cx)?;
         run(cx, r, index("onResponderTerminate"), e)?;
     }
-    grant(cx, wanting, e, granted)
+    grant(cx, wanting, e, phase, granted)
 }
 
 /// Delivers a touch event to the JS handlers along its path.
@@ -786,11 +872,10 @@ pub(crate) fn dispatch(cx: *mut JsContext, touch: &TouchEvent) -> Result<(), JsV
             && dom::listens_to_touches(cx, id)
             && touches(cx).responder.get() != Some(id)
         {
-            take_over(cx, id, e, &mut ours)?;
+            take_over(cx, id, e, phase, &mut ours)?;
         }
         match phase {
-            TouchPhase::Start => negotiate(cx, "onStartShouldSetResponder", &path, e, &mut ours)?,
-            TouchPhase::Move => negotiate(cx, "onMoveShouldSetResponder", &path, e, &mut ours)?,
+            TouchPhase::Start | TouchPhase::Move => negotiate(cx, phase, &path, e, &mut ours)?,
             _ => {}
         }
         if let Some(r) = touches(cx).responder.get() {
@@ -1408,6 +1493,45 @@ mod tests {
                 command: nsh_core::Command::ClearJsResponder
             }
         )));
+    }
+
+    #[test]
+    fn a_responder_granted_on_a_move_ends_the_presses_inside_it() {
+        let ends = |claims: &str| {
+            let host = Host::new().unwrap();
+            host.eval_source(&format!(
+                r#"
+                import {{ element, spread }} from "nsh:rt";
+                globalThis.keep = element("view");
+                spread(globalThis.keep, {{ {claims}: () => true }});
+                "#
+            ))
+            .unwrap();
+            host.take_ops();
+            let mut on = Vec::new();
+            for (at, phase) in [TouchPhase::Start, TouchPhase::Move, TouchPhase::Move]
+                .into_iter()
+                .enumerate()
+            {
+                let x = 10.0 + 20.0 * at as f32;
+                host.dispatch_event(
+                    2,
+                    EventKind::Touch,
+                    &touch(phase, x, 10.0, 16.0 * at as f64),
+                );
+                on.extend(host.take_ops().ops.into_iter().filter_map(|o| match o {
+                    Op::Command {
+                        command: nsh_core::Command::EndPresses,
+                        ..
+                    } => Some(at),
+                    _ => None,
+                }));
+            }
+            on
+        };
+        assert_eq!(ends("onMoveShouldSetResponder"), [1]);
+        // As the finger goes down: the presses inside go on.
+        assert!(ends("onStartShouldSetResponder").is_empty());
     }
 
     #[test]

@@ -55,8 +55,9 @@
 //! - **Layout**: the grid fills the width it is given, as a table's
 //!   columns do: the months share the body, and the weekdays, the days and
 //!   the months and years to pick share their rows equally (`flex: 1`), so
-//!   a calendar in a sheet as wide as a phone spans it, and one in a popup
-//!   that fits its content keeps the items' own widths. The app's
+//!   a calendar in a sheet as wide as a phone spans it, and in one that
+//!   fits its content (a popup) every column is as wide as its widest item
+//!   needs. The app's
 //!   `itemClass` / `monthClass` (`flex-none`) take that back.
 //! - **In a terminal** (`cal`'s month): each day column is two Cells, its
 //!   number right-aligned, the columns two blank Cells apart (the
@@ -70,13 +71,16 @@
 //!   in the days' width, so the calendar, and a date picker's popup, keeps
 //!   its width as the view changes.
 
-use std::{collections::HashSet, rc::Rc};
+use std::{
+    collections::{HashSet, VecDeque},
+    rc::Rc,
+};
 
 use chrono::{Datelike, Days, Months, NaiveDate};
 use nsh_core::{
     element::{
         Arg, Callback, JsHost, JsIn, JsKind, JsOwned, JsValue, PropError, Style, TextPartStyle,
-        TsTypes, layout_rtl,
+        TsTypes, after_answer, layout_rtl, render_round,
     },
     keymap::When,
     prelude::*,
@@ -844,7 +848,9 @@ pub(crate) struct Grid {
     /// opening on the desktops puts it on today).
     reach: Signal<Option<NaiveDate>>,
     /// The day to give the focus to once it is made.
-    focus_to: Signal<Option<NaiveDate>>,
+    focus_to: Stored<Option<NaiveDate>>,
+    /// Changes with each request of `focus_to`: taking one notifies no day.
+    focus_asked: Signal<u64>,
     /// The days' stop of Tab as each day reads it ([`Grid::is_stop`]).
     stop_lit: Stored<[Signal<Option<NaiveDate>>; LIT]>,
     /// A day has the keyboard focus.
@@ -852,9 +858,15 @@ pub(crate) struct Grid {
     /// The cell with the keyboard focus (its month's offset times
     /// [`CELLS`], plus its place).
     focused_cell: Stored<Option<usize>>,
-    /// A day asked for the focus while another has it: the other's blur is
-    /// the keyboard moving, not leaving the days.
-    moving: Stored<bool>,
+    /// The cells the keyboard is on its way to, in order: each was given
+    /// the focus while another had it, and the platform did not report it
+    /// yet. A blur meanwhile is the keyboard moving, not leaving the days,
+    /// and `cursor` is ahead of the focus of all of them.
+    moving: Stored<VecDeque<usize>>,
+    /// The round ([`render_round`]) and the cell of the last move put in
+    /// `moving`. Further keys in that round can pass the cell, and the app
+    /// can take it away: no focus comes from one the round ends as no stop.
+    moved: Stored<Option<(u64, usize)>>,
     /// The month (its number) or the year the keyboard is on while an item
     /// of the month or the year view has the focus.
     pick_cursor: Signal<Option<i32>>,
@@ -872,6 +884,17 @@ pub(crate) struct Grid {
     js_disabled: Stored<HashSet<NaiveDate>>,
     /// Changes when the app's JS function's answers change.
     js_answered: Signal<u64>,
+    /// The days the app's JS function answered about.
+    js_known: Stored<HashSet<NaiveDate>>,
+    /// Where the keyboard came from, and by how many days it steps on, as
+    /// it went to a day the app's JS function did not answer about yet.
+    came: Stored<Option<(NaiveDate, i64)>>,
+    /// The days Return picked before the app's JS function answered about
+    /// them: one, or in a range each.
+    waiting: Signal<VecDeque<NaiveDate>>,
+    /// The app did not handle every event from before the last of them yet:
+    /// a value it sets now came first.
+    waiting_new: Stored<bool>,
     /// The calendar shows its terminal form ([`is_terminal`]).
     terminal: bool,
 }
@@ -902,11 +925,13 @@ impl Grid {
             today,
             cursor: signal(None),
             reach: signal(None),
-            focus_to: signal(None),
+            focus_to: stored(None),
+            focus_asked: signal(0),
             stop_lit: stored(std::array::from_fn(|_| signal(None))),
             days_focused: signal(false),
             focused_cell: stored(None),
-            moving: stored(false),
+            moving: stored(VecDeque::new()),
+            moved: stored(None),
             pick_cursor: signal(None),
             pick_focus_to: signal(None),
             picker_focused: signal(false),
@@ -914,6 +939,10 @@ impl Grid {
             picker_moving: stored(false),
             js_disabled: stored(HashSet::new()),
             js_answered: signal(0),
+            js_known: stored(HashSet::new()),
+            came: stored(None),
+            waiting: signal(VecDeque::new()),
+            waiting_new: stored(false),
             terminal: is_terminal(),
         };
         let first = stored(true);
@@ -924,14 +953,22 @@ impl Grid {
             }
             untracked(|| {
                 grid.draft.set(None);
+                let waits = grid.waiting.with(|days| !days.is_empty());
                 match grid.picked.replace(None) {
                     Some((value, day)) if value == date => grid.show(day),
-                    _ => grid.turn_to(date),
+                    // The app set it before it heard of the last of them:
+                    // in answer to an earlier pick, say.
+                    _ if waits && grid.waiting_new.get() => {}
+                    _ => {
+                        if waits {
+                            grid.waiting.set(VecDeque::new());
+                        }
+                        grid.turn_to(date);
+                    }
                 }
             });
         });
         grid.light_stop();
-        grid.ask_js();
         grid
     }
 
@@ -1030,12 +1067,19 @@ impl Grid {
     /// about yet, all in the next JS turn: a turn of the months asks only
     /// the days that came. The function is pure, so its answers stay while
     /// it does; a new function is asked again.
-    fn ask_js(self) {
+    fn ask_js(self, changed: Rc<dyn Fn(Date)>) {
         effect(move || {
-            let Some(Matcher::Js(f)) = self.config.disabled_matcher.get() else {
+            let matcher = self.config.disabled_matcher.get();
+            self.js_known.with(HashSet::clear);
+            let Some(Matcher::Js(f)) = matcher else {
                 self.js_disabled.with(HashSet::clear);
+                untracked(|| {
+                    self.keyboard_answered();
+                    self.waiting_answered(&*changed);
+                });
                 return;
             };
+            let changed = changed.clone();
             // What this function was asked, and whether it answered yet:
             // its first answers replace the last function's.
             let asked = stored(HashSet::<NaiveDate>::new());
@@ -1050,6 +1094,8 @@ impl Grid {
                     (0..months)
                         .flat_map(|m| weeks(page + Months::new(m), first))
                         .flatten()
+                        // The months can turn before their days are asked.
+                        .chain(self.waiting.get())
                         .filter(|d| asked.insert(*d))
                         .collect()
                 });
@@ -1057,23 +1103,133 @@ impl Grid {
                     return;
                 }
                 let answers: Vec<_> = days.iter().map(|d| f.call_async(iso(*d))).collect();
+                let changed = changed.clone();
                 owner.run(|| {
                     spawn(async move {
                         let mut disabled = Vec::new();
-                        for (day, answer) in days.into_iter().zip(answers) {
+                        for (day, answer) in days.iter().zip(answers) {
                             if answer.await.unwrap_or(false) {
-                                disabled.push(day);
+                                disabled.push(*day);
                             }
                         }
+                        self.js_known.with(|known| known.extend(days));
                         let cleared = fresh.replace(false)
                             && !self.js_disabled.with(std::mem::take).is_empty();
-                        if cleared || !disabled.is_empty() {
-                            self.js_disabled.with(|d| d.extend(disabled));
-                            self.js_answered.update(|n| *n += 1);
-                        }
+                        batch(|| {
+                            if cleared || !disabled.is_empty() {
+                                self.js_disabled.with(|d| d.extend(disabled));
+                                self.js_answered.update(|n| *n += 1);
+                            }
+                            self.keyboard_answered();
+                        });
+                        self.waiting_answered(&*changed);
                     });
                 });
             });
+        });
+    }
+
+    /// Whether the app's JS function did not answer about `day` yet.
+    fn unanswered(self, day: NaiveDate) -> bool {
+        self.config
+            .disabled_matcher
+            .with_untracked(|m| matches!(m, Some(Matcher::Js(_))))
+            && !self.js_known.with(|known| known.contains(&day))
+    }
+
+    /// The keyboard goes on from a day the matcher's answers disable, which
+    /// would lose the focus and the days' keys with it.
+    fn keyboard_answered(self) {
+        let came = self.came.get();
+        if self.days_focused.get_untracked() || came.is_some() {
+            let (home, skip) = came.unwrap_or_else(|| (untracked(|| self.stop()), 1));
+            let day = self.cursor.get_untracked().unwrap_or(home);
+            if !self.unanswered(day) {
+                self.came.replace(None);
+                if self.shows(day)
+                    && untracked(|| self.disabled(day))
+                    && let Some(to) = self.answered_toward(day, home, skip)
+                {
+                    self.move_to(to);
+                }
+            }
+        }
+    }
+
+    /// Picks the days that waited for the answers, up to one that still
+    /// does, if they leave it enabled.
+    fn waiting_answered(self, changed: &dyn Fn(Date)) {
+        let mut later = self.waiting.get_untracked();
+        let ready = later
+            .iter()
+            .take_while(|day| !self.unanswered(**day))
+            .count();
+        if ready == 0 {
+            return;
+        }
+        let days: Vec<NaiveDate> = later.drain(..ready).collect();
+        if !later.is_empty() {
+            self.waiting_came_last();
+        }
+        self.waiting.set(later);
+        // The months stay where the user is by now.
+        let page = self.page.get_untracked();
+        for day in days {
+            // A pick can take the calendar away.
+            if self.picked.try_with(|_| ()).is_none() {
+                return;
+            }
+            self.pick_on(day, page, changed);
+        }
+    }
+
+    /// Where the keyboard goes on from `day`, disabled only once it was
+    /// there: to the next enabled day, stepping on by `skip` days, else the
+    /// one before, neither further than a year, else back `home`. Only over
+    /// the days the app's JS function answered about: going on to one that
+    /// waits could turn the months one after another, as far as it disables
+    /// them.
+    fn answered_toward(self, day: NaiveDate, home: NaiveDate, skip: i64) -> Option<NaiveDate> {
+        let enabled = |day: &NaiveDate| !untracked(|| self.disabled(*day));
+        let first = |skip: i64| {
+            std::iter::successors(Some(day), |day| {
+                day.checked_add_signed(chrono::TimeDelta::days(skip))
+            })
+            .take(366 / skip.unsigned_abs() as usize + 1)
+            .take_while(|day| !self.unanswered(*day))
+            .find(enabled)
+        };
+        first(skip)
+            .or_else(|| first(-skip))
+            .or(Some(home).filter(enabled))
+    }
+
+    /// The user picks `day`: now, or, while it `waits`, once the app's JS
+    /// function answered about it. A later pick replaces those waiting,
+    /// except in a range, where it follows them.
+    fn pick_next(self, day: NaiveDate, waits: bool, changed: &dyn Fn(Date)) {
+        let mut days = self.waiting.get_untracked();
+        if !days.is_empty() {
+            self.waiting.set(VecDeque::new());
+        }
+        if matches!(self.shown_untracked(), Date::Single(_)) {
+            days.clear();
+        }
+        if days.is_empty() && !waits {
+            self.pick(day, changed);
+            return;
+        }
+        days.push_back(day);
+        self.waiting.set(days);
+        self.waiting_came_last();
+    }
+
+    /// What the app sets in answer to the events so far came before the
+    /// days that wait ([`Grid::waiting_new`]).
+    fn waiting_came_last(self) {
+        self.waiting_new.replace(true);
+        after_answer(move || {
+            self.waiting_new.replace(false);
         });
     }
 
@@ -1081,14 +1237,19 @@ impl Grid {
     /// whether complete (`CalendarState::activate_date`) or a range's
     /// start.
     fn pick(self, day: NaiveDate, changed: &dyn Fn(Date)) {
+        self.pick_on(day, day, changed);
+    }
+
+    /// [`Grid::pick`], turning the months to `show`.
+    fn pick_on(self, day: NaiveDate, show: NaiveDate, changed: &dyn Fn(Date)) {
         if untracked(|| self.disabled(day)) {
             return;
         }
         let next = self.shown_untracked().picked(day);
-        self.picked.replace(Some((next, day)));
+        self.picked.replace(Some((next, show)));
         if !next.is_complete() {
             self.draft.set(Some(next));
-            self.show(day);
+            self.show(show);
             changed(next);
             return;
         }
@@ -1097,7 +1258,7 @@ impl Grid {
             // `value` unchanged so the value effect does not turn: turn here
             // before `changed` can close and dispose a DatePicker popup.
             if self.value.get_untracked() == next {
-                self.show(day);
+                self.show(show);
             }
             self.draft.set(None);
             changed(next);
@@ -1159,7 +1320,17 @@ impl Grid {
     /// Gives the days' stop the keyboard focus once it is made (a date
     /// picker's popup opening on the desktops).
     pub(crate) fn focus_days(self) {
-        self.focus_to.set(Some(untracked(|| self.stop())));
+        let day = untracked(|| self.stop());
+        if self.unanswered(day) {
+            self.came.replace(Some((day, 1)));
+        }
+        self.ask_focus(day);
+    }
+
+    /// Asks the cell of `day` to take the focus once it is the stop.
+    fn ask_focus(self, day: NaiveDate) {
+        self.focus_to.replace(Some(day));
+        self.focus_asked.update(|n| *n += 1);
     }
 
     /// Moves the keyboard to `day`, turning the months to it.
@@ -1175,7 +1346,7 @@ impl Grid {
                 });
             }
             self.cursor.set(Some(day));
-            self.focus_to.set(Some(day));
+            self.ask_focus(day);
         });
     }
 
@@ -1199,6 +1370,14 @@ impl Grid {
                     if let Some(day) =
                         f(from, first_day).and_then(|to| self.enabled_toward(to, from, skip))
                     {
+                        // Several moves can come before the answers: back is
+                        // where the first was from.
+                        if self.unanswered(day) {
+                            let home = self.came.get().map_or(from, |(home, _)| home);
+                            self.came.replace(Some((home, skip)));
+                        } else {
+                            self.came.replace(None);
+                        }
                         self.move_to(day);
                     }
                 }
@@ -1260,7 +1439,7 @@ impl Grid {
                     },
                     move |_| {
                         let day = untracked(|| self.stop());
-                        self.pick(day, &*changed);
+                        self.pick_next(day, self.unanswered(day), &*changed);
                     },
                 );
             }
@@ -1483,6 +1662,7 @@ impl Grid {
 /// ([`Date::is_complete`] tells them apart).
 pub(crate) fn calendar_view(grid: Grid, changed: Rc<dyn Fn(Date)>) -> Vec<AnyElement> {
     let config = grid.config;
+    grid.ask_js(changed.clone());
     grid.bind_keys(changed.clone());
     grid.bind_pick_keys();
     // A change of view tears down the previous view's items without firing
@@ -1495,12 +1675,13 @@ pub(crate) fn calendar_view(grid: Grid, changed: Rc<dyn Fn(Date)>) -> Vec<AnyEle
             grid.picker_cell.replace(None);
             grid.picker_moving.replace(false);
             grid.focused_cell.replace(None);
-            grid.moving.replace(false);
+            grid.moving.with(VecDeque::clear);
             batch(|| {
                 grid.pick_focus_to.set(None);
                 grid.picker_focused.set(false);
                 if view != Mode::Day {
-                    grid.focus_to.set(None);
+                    grid.focus_to.replace(None);
+                    grid.came.replace(None);
                 }
                 grid.days_focused.set(false);
             });
@@ -1566,19 +1747,27 @@ pub(crate) fn calendar_view(grid: Grid, changed: Rc<dyn Fn(Date)>) -> Vec<AnyEle
         let months = grid.months() as usize;
         untracked(|| {
             let limit = months.saturating_mul(CELLS);
-            let dropped_focus = grid.focused_cell.get().is_some_and(|id| id >= limit);
-            let dropped_target = grid
-                .focus_to
-                .get_untracked()
-                .is_some_and(|day| !grid.shows(day));
+            // No focus comes from a cell that went: the days lost it when the
+            // cell it left has reported so.
+            let awaited = grid.moving.with(|cells| {
+                let any = !cells.is_empty();
+                cells.retain(|id| *id < limit);
+                any && cells.is_empty()
+            });
+            let dropped_focus = match grid.focused_cell.get() {
+                Some(id) => id >= limit,
+                None => awaited,
+            };
+            let dropped_target = grid.focus_to.get().is_some_and(|day| !grid.shows(day));
             if dropped_focus {
                 grid.focused_cell.replace(None);
-                grid.moving.replace(false);
+                grid.moving.with(VecDeque::clear);
+                grid.came.replace(None);
             }
             if dropped_focus || dropped_target {
                 batch(|| {
                     if dropped_target {
-                        grid.focus_to.set(None);
+                        grid.focus_to.replace(None);
                     }
                     if dropped_focus {
                         grid.days_focused.set(false);
@@ -1649,6 +1838,7 @@ pub(crate) fn calendar_view(grid: Grid, changed: Rc<dyn Fn(Date)>) -> Vec<AnyEle
             let changed = changed.clone();
             view()
                 .flex_row()
+                .intrinsic_flex_fraction()
                 .when(grid.terminal, |v| v.gap(cells(MONTH_GAP)))
                 .app_class(config.body_class)
                 .inline_style(config.body_style)
@@ -1707,6 +1897,7 @@ fn rows(grid: Grid, items: Vec<AnyElement>, per_row: usize) -> AnyElement {
         rows.push(
             view()
                 .flex_row()
+                .intrinsic_flex_fraction()
                 .when(grid.terminal, |v| v.gap(cells(1)))
                 .app_class(config.row_class)
                 .inline_style(config.row_style)
@@ -1743,6 +1934,7 @@ fn year_view(grid: Grid) -> AnyElement {
         let first = r * per_row;
         view()
             .flex_row()
+            .intrinsic_flex_fraction()
             .app_class(config.row_class)
             .inline_style(config.row_style)
             .children(
@@ -2209,6 +2401,7 @@ fn month(grid: Grid, offset: u32, changed: Rc<dyn Fn(Date)>) -> AnyElement {
     let row = move || {
         view()
             .flex_row()
+            .intrinsic_flex_fraction()
             .app_class(config.row_class)
             .inline_style(config.row_style)
     };
@@ -2366,6 +2559,21 @@ struct Cell {
     shown: Option<Memo<bool>>,
 }
 
+/// Waits no longer for the focus of `cell` if this round moved to it: the
+/// round ends it as no stop, or a further key passed it.
+///
+/// Not a method of [`Grid`]: each day's effect calls it, and would keep a
+/// copy of the whole of it.
+fn forget_move(moving: Stored<VecDeque<usize>>, moved: Stored<Option<(u64, usize)>>, cell: usize) {
+    if moved.get() == Some((render_round(), cell)) {
+        moving.with(|cells| {
+            if cells.back() == Some(&cell) {
+                cells.pop_back();
+            }
+        });
+    }
+}
+
 /// A day cell: the date at its place of its month's weeks, whichever month
 /// shows.
 fn day(grid: Grid, cell: Cell, changed: Rc<dyn Fn(Date)>) -> AnyElement {
@@ -2419,18 +2627,45 @@ fn day(grid: Grid, cell: Cell, changed: Rc<dyn Fn(Date)>) -> AnyElement {
     // view only once it is made, and a popup's only once it is placed.
     // Only the stop reads the request.
     effect(move || {
-        if !laid_out.get() || !is_stop.get() || grid.focus_to.get() != Some(date.get_untracked()) {
+        let stop = is_stop.get();
+        if !stop || disabled.get() {
+            forget_move(grid.moving, grid.moved, id);
+        }
+        if !stop || !laid_out.get() {
+            return;
+        }
+        grid.focus_asked.get();
+        if grid.focus_to.get() != Some(date.get_untracked()) {
             return;
         }
         untracked(|| {
-            grid.focus_to.set(None);
-            let held = grid.focused_cell.get();
+            grid.focus_to.replace(None);
+            // The keys of one round can ask for several cells. All but the
+            // last are no stop once it is made, so no focus comes from them,
+            // nor from the one that has it.
+            let round = render_round();
+            let passed = match grid.moved.get() {
+                Some((at, cell)) if at == round => {
+                    forget_move(grid.moving, grid.moved, cell);
+                    true
+                }
+                _ => false,
+            };
+            let held = grid
+                .moving
+                .with(|cells| cells.back().copied())
+                .or_else(|| grid.focused_cell.get());
             if held == Some(id) {
-                // The months turned under the cell with the focus.
+                // Back to it, or the months turned under the cell with the
+                // focus.
+                if passed {
+                    me.focus();
+                }
                 return;
             }
             if held.is_some() && !disabled.get() {
-                grid.moving.replace(true);
+                grid.moving.with(|cells| cells.push_back(id));
+                grid.moved.replace(Some((round, id)));
             }
             me.focus();
         });
@@ -2474,11 +2709,23 @@ fn day(grid: Grid, cell: Cell, changed: Rc<dyn Fn(Date)>) -> AnyElement {
     })
     .focusable(move || is_stop.get() && !disabled.get())
     .on_focus(move || {
-        grid.moving.replace(false);
         grid.focused_cell.replace(Some(id));
+        // A move's focus comes after its cursor, which later keys may have
+        // moved on, and the months turned under the cell.
+        let moved = grid.moving.with(|cells| {
+            let at = match grid.terminal {
+                // Updates drawn at once report the focus of the last only.
+                true => cells.iter().rposition(|cell| *cell == id),
+                false => cells.iter().position(|cell| *cell == id),
+            };
+            cells.drain(..at.map_or(cells.len(), |at| at + 1));
+            at.is_some()
+        });
         batch(|| {
             grid.days_focused.set(true);
-            grid.cursor.set(Some(date.get_untracked()));
+            if !moved {
+                grid.cursor.set(Some(date.get_untracked()));
+            }
         });
     })
     .on_blur(move || {
@@ -2489,9 +2736,10 @@ fn day(grid: Grid, cell: Cell, changed: Rc<dyn Fn(Date)>) -> AnyElement {
         };
         // The keyboard moves to another day, whose focus comes next: the
         // keys stay bound.
-        if grid.moving.replace(false) {
+        if grid.moving.with(|cells| !cells.is_empty()) {
             return;
         }
+        grid.came.replace(None);
         grid.days_focused.set(false);
     })
     // Where a half range's preview reaches: a move rather than an entry,
@@ -2504,7 +2752,7 @@ fn day(grid: Grid, cell: Cell, changed: Rc<dyn Fn(Date)>) -> AnyElement {
             grid.reach.set(Some(day));
         }
     })
-    .on_press(move || grid.pick(date.get_untracked(), &*changed))
+    .on_press(move || grid.pick_next(date.get_untracked(), false, &*changed))
     .into_element()
 }
 /// A month's days to pick a date or a range from (`gpui-base`'s
@@ -2707,11 +2955,13 @@ mod tests {
             today,
             cursor: signal(None),
             reach: signal(None),
-            focus_to: signal(None),
+            focus_to: stored(None),
+            focus_asked: signal(0),
             stop_lit: stored(std::array::from_fn(|_| signal(None))),
             days_focused: signal(false),
             focused_cell: stored(None),
-            moving: stored(false),
+            moving: stored(VecDeque::new()),
+            moved: stored(None),
             pick_cursor: signal(None),
             pick_focus_to: signal(None),
             picker_focused: signal(false),
@@ -2719,6 +2969,10 @@ mod tests {
             picker_moving: stored(false),
             js_disabled: stored(HashSet::new()),
             js_answered: signal(0),
+            js_known: stored(HashSet::new()),
+            came: stored(None),
+            waiting: signal(VecDeque::new()),
+            waiting_new: stored(false),
             terminal: false,
         };
         grid.light_stop();

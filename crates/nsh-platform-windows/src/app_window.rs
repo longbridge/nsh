@@ -599,18 +599,23 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
     // uses premultiplied alpha even when `background` clears it opaque.
     let compose_normal = options.kind == WindowKind::Normal
         && crate::shell::system_backdrop(Backdrop::Window) != Backdrop::None;
-    let composed = compose_normal
-        || resolved.transparent
+    let see_through = resolved.transparent
         || crate::shell::system_backdrop(resolved.backdrop) != Backdrop::None
         || resolved.click_through
         || resolved.box_none;
+    let composed = compose_normal || see_through;
+    // The system draws a menu bar with GDI, into the redirection bitmap: a
+    // window made without one shows an empty strip in its place (#8769).
+    // The composition covers the client area either way.
+    let redirected =
+        !see_through && crate::chrome::opens_with_bar(surface, options.kind, &resolved);
     let hwnd = match crate::window::create_app_window(
         surface,
         id,
         options.kind,
         &attributes,
         owner,
-        composed,
+        composed && !redirected,
     ) {
         Ok(hwnd) => hwnd,
         Err(err) => return log::error!("window: cannot create a window: {err}"),
@@ -669,7 +674,7 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
     crate::navigation::window_opened(surface, id);
     crate::file_drop::window_opened(surface, id, hwnd);
     crate::shell::sync(surface, hwnd, None, resolved);
-    place(&window, open);
+    place(surface, &window, open);
     window.positioned.set(true);
     hold_owner(surface, &window);
     resized(surface, &window);
@@ -697,7 +702,7 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
 /// Sizes and places a window opening: the placement the core kept, else
 /// its default size (its content's), position and display; the mode it
 /// opens in waits until it shows.
-fn place(window: &AppWindow, open: &OpenWindow) {
+fn place(surface: &Surface, window: &AppWindow, open: &OpenWindow) {
     let hwnd = window.hwnd;
     let options = &open.options;
     if let Some(placement) = open.placement {
@@ -711,27 +716,45 @@ fn place(window: &AppWindow, open: &OpenWindow) {
         .default_size
         .filter(|s| s.width.0 >= 1.0 && s.height.0 >= 1.0)
         .unwrap_or(Size::new(Points(480.0), Points(360.0)));
+    let keep_size = surface.keep_size.get();
     let position = options.default_position.or_else(|| {
         // Dialogs open over their parent, as the system's do.
         (options.kind == WindowKind::Dialog && window.owner.is_some())
             .then_some(WindowPosition::ParentCenter)
     });
-    let (origin, center_on) = match position {
-        Some(WindowPosition::At(at)) => (Some(at), None),
+    let host_display = || {
+        surface
+            .display
+            .get()
+            .and_then(crate::window_state::resolve_display)
+    };
+    let (origin, center_on, display) = match position {
+        Some(WindowPosition::At(at)) => (Some(at), None, options.display),
         Some(WindowPosition::ParentCenter) => {
-            (None, window.owner.and_then(crate::window_state::bounds_of))
+            let parent = window.owner.and_then(crate::window_state::bounds_of);
+            let display = if parent.is_none() {
+                options.display.or_else(host_display)
+            } else {
+                options.display
+            };
+            (None, parent, display)
         }
-        Some(WindowPosition::Center) => (None, None),
-        None if options.display.is_some() => (None, None),
-        // Where the system places it, unless that leaves it outside the
-        // work area (a default size larger than a small or scaled display).
+        Some(WindowPosition::Center) => (None, None, options.display.or_else(host_display)),
+        None if options.display.is_some() => (None, None, options.display),
         None => {
-            crate::window_state::size_content(hwnd, content);
-            crate::window_state::open_in_work_area(hwnd, content);
-            return;
+            if let Some(display) = host_display() {
+                (None, None, Some(display))
+            } else {
+                // Where the system places it, unless that leaves it outside
+                // the work area (a default size larger than a small or scaled
+                // display).
+                crate::window_state::size_content(hwnd, content);
+                crate::window_state::open_in_work_area(hwnd, content, keep_size);
+                return;
+            }
         }
     };
-    crate::window_state::open_at(hwnd, content, origin, center_on, options.display);
+    crate::window_state::open_at(hwnd, content, origin, center_on, display, keep_size);
 }
 
 /// A modal window takes the input from its owner while it shows, leaving
@@ -1079,12 +1102,14 @@ pub(crate) fn background(surface: &Surface, id: NodeId) -> Color {
     }
 }
 
-/// Fills the redirection surface of window `hwnd` (root `id`) with its
-/// background, unless it is see-through.
+/// Fills the redirection surface of window `hwnd` (root `id`), if it has
+/// one, with its background.
 fn fill_background(surface: &Surface, id: NodeId, hwnd: HWND) {
     let color = background(surface, id);
     if color.0 & 0xff != 0 {
         crate::window::fill(hwnd, color);
+    } else if !crate::window::is_unredirected(hwnd) {
+        crate::window::fill_clear(hwnd);
     }
 }
 
@@ -1804,6 +1829,23 @@ pub(crate) fn enter(surface: &Surface, id: NodeId) -> Option<InputRoot<'_>> {
     Some(InputRoot { surface, outer })
 }
 
+/// [`enter`] for window `id`, the main one too: the input then goes to
+/// its views wherever it went before. `None` when the window is gone.
+#[cfg(feature = "webview")]
+pub(crate) fn enter_any(surface: &Surface, id: NodeId) -> Option<InputRoot<'_>> {
+    if id == ROOT_ID {
+        return Some(enter_main(surface));
+    }
+    enter(surface, id)
+}
+
+/// A synchronous message to the main HWND can interrupt an app window.
+/// Clear its input root for the duration of the main window's handling.
+pub(crate) fn enter_main(surface: &Surface) -> InputRoot<'_> {
+    let outer = surface.input_root.replace(None);
+    InputRoot { surface, outer }
+}
+
 /// Restores the surface's input root when dropped ([`enter`]).
 pub(crate) struct InputRoot<'a> {
     surface: &'a Surface,
@@ -1844,6 +1886,15 @@ pub(crate) fn primary(surface: &Surface) -> Option<(Size<Points>, f32)> {
         .borrow()
         .iter()
         .find_map(|w| w.reported.get().map(|size| (size, w.scale.get())))
+}
+
+/// The native window of [`primary`].
+pub(crate) fn primary_hwnd(surface: &Surface) -> Option<HWND> {
+    surface
+        .windows
+        .borrow()
+        .iter()
+        .find_map(|w| w.reported.get().map(|_| w.hwnd))
 }
 
 /// Closes every window of the app's own (the app stopped).
@@ -3407,6 +3458,7 @@ pub(crate) mod tests {
             items: vec![item],
             icon: None,
             symbol: None,
+            subtitle: None,
             inline: false,
         };
         crate::chrome::command(surface, &DesktopCommand::SetMenu(Some(vec![menu].into())));
@@ -3450,6 +3502,16 @@ pub(crate) mod tests {
         let second = open_test_window(surface, 4, None);
         assert!(!menu_bar(second).is_invalid(), "a window opening shows it");
         assert_ne!(menu_bar(first), menu_bar(second), "each its own menu");
+        assert!(
+            !crate::window::is_unredirected(second),
+            "its bar has a surface to show on"
+        );
+        let window = get(surface, 4).unwrap();
+        assert_eq!(
+            window.composition.is_some(),
+            crate::shell::system_backdrop(Backdrop::Window) != Backdrop::None,
+            "its content is composed as without a bar"
+        );
 
         // A title bar of the app's own has no menu bar; the system's again
         // shows it.
@@ -3480,6 +3542,88 @@ pub(crate) mod tests {
         crate::chrome::command(surface, &DesktopCommand::SetMenu(None));
         assert!(menu_bar(first).is_invalid());
         assert!(crate::chrome::bar_windows(surface).is_empty());
+
+        close_all(surface);
+        // SAFETY: the test app host window.
+        let _ = unsafe { DestroyWindow(app.hwnd()) };
+    }
+
+    /// The system draws a window's menu bar into its redirection bitmap,
+    /// which only a window being made can have (#8769): one opening in the
+    /// batch that sets the menu, before or after it, has it, one that shows
+    /// no bar goes without.
+    #[test]
+    fn a_window_opening_with_a_menu_bar_has_a_redirection_bitmap() {
+        use nsh_core::{
+            Command, MountBatch, MountItem,
+            desktop::{MenuItem, WindowKind, WindowOptions},
+        };
+        if crate::shell::system_backdrop(Backdrop::Window) == Backdrop::None {
+            // No normal window is composed there.
+            return;
+        }
+        let menu = |items: Option<Vec<MenuItem>>| MountItem::Command {
+            id: ROOT_ID,
+            command: Command::Desktop(Box::new(DesktopCommand::SetMenu(items.map(Into::into)))),
+        };
+        let file = || {
+            Some(vec![MenuItem::Submenu {
+                label: "File".into(),
+                enabled: true,
+                items: Vec::new(),
+                icon: None,
+                symbol: None,
+                subtitle: None,
+                inline: false,
+            }])
+        };
+        let open = |id: NodeId, style: TitleBarStyle| {
+            let mut opts = OpenWindow::default();
+            opts.options = WindowOptions::new(format!("window-{id}"));
+            opts.options.attributes = WindowAttributes::for_kind(WindowKind::Normal);
+            let mut title_bar = TitleBarOptions::default();
+            title_bar.style = style;
+            opts.options.attributes.title_bar = Some(title_bar);
+            [
+                MountItem::Create {
+                    id,
+                    kind: ViewKind::Modal,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: id,
+                    before: None,
+                },
+                MountItem::Command {
+                    id,
+                    command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(opts)))),
+                },
+            ]
+        };
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let apply = |items: Vec<MountItem>| surface.apply(&MountBatch { items });
+        let shows = |id| {
+            let hwnd = hwnd_of(surface, id).unwrap();
+            (
+                !crate::window::is_unredirected(hwnd),
+                !menu_bar(hwnd).is_invalid(),
+            )
+        };
+        let default = TitleBarStyle::Default;
+
+        apply(open(2, default).into());
+        assert_eq!(shows(2), (false, false), "no menu");
+        apply(open(3, default).into_iter().chain([menu(file())]).collect());
+        assert_eq!(shows(3), (true, true), "the menu comes after the window");
+        apply(open(4, default).into());
+        assert_eq!(shows(4), (true, true), "the menu was set before");
+        apply(open(5, TitleBarStyle::Hidden).into());
+        assert_eq!(shows(5), (false, false), "a title bar of the app's own");
+        apply(open(6, default).into_iter().chain([menu(None)]).collect());
+        assert_eq!(shows(6), (false, false), "the menu goes with the batch");
+        apply([menu(file())].into_iter().chain(open(7, default)).collect());
+        assert_eq!(shows(7), (true, true), "the menu comes before the window");
 
         close_all(surface);
         // SAFETY: the test app host window.
@@ -5127,5 +5271,135 @@ pub(crate) mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn background_app_window_on_chosen_display_keeps_background_focus_and_size() {
+        use nsh_core::{
+            Command, MountItem,
+            desktop::{WindowKind, WindowOptions},
+            geometry::{point, px, size},
+        };
+
+        // Run on a dedicated thread so `run_in_background()` isolates thread-local
+        // focus state from other unit tests.
+        std::thread::spawn(|| {
+            crate::window::run_in_background();
+            let displays = crate::window_state::displays();
+            let Some(target_id) =
+                crate::window_state::resolve_display(crate::WindowDisplay::Secondary)
+            else {
+                return;
+            };
+            let Some(target) = displays.iter().find(|d| d.id == target_id) else {
+                return;
+            };
+            let oversized_h = (target.visible_bounds.size.height.0 + 160.0).ceil();
+
+            let app = crate::app::AppView::new(
+                None,
+                crate::AppOptions {
+                    display: Some(crate::WindowDisplay::Secondary),
+                    keep_size: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let surface = app.surface();
+
+            let open_with = |id: NodeId, opts: OpenWindow| -> HWND {
+                let mut m = surface.mounter.borrow_mut();
+                for item in [
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::Modal,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: id,
+                        before: None,
+                    },
+                    MountItem::Command {
+                        id,
+                        command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(
+                            opts,
+                        )))),
+                    },
+                ] {
+                    m.apply(surface, &item);
+                }
+                m.end_batch(surface);
+                hwnd_of(surface, id).unwrap()
+            };
+
+            let mut default_open = OpenWindow::default();
+            default_open.options = WindowOptions::new("default-display-window");
+            default_open.options.kind = WindowKind::Normal;
+            default_open.options.attributes = WindowAttributes::for_kind(WindowKind::Normal);
+            default_open.options.default_size = Some(size(px(420.0), px(oversized_h)));
+            let hwnd = open_with(70, default_open);
+            let window = get(surface, 70).unwrap();
+
+            first_show(surface, &window);
+            assert!(window.is_opened());
+            // SAFETY: plain style and foreground queries on the live test window.
+            let visible = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0 };
+            // SAFETY: plain query.
+            let os_foreground = unsafe { GetForegroundWindow() };
+            let shown_state = crate::window_state::state(hwnd).expect("window state");
+
+            assert!(visible, "app window should show on first_show");
+            assert_eq!(
+                crate::window::background_key(),
+                Some(hwnd),
+                "background mode tracks the app window as focused without activating it"
+            );
+            assert_ne!(
+                os_foreground, hwnd,
+                "opening an app window on a chosen display in background mode must not steal foreground focus"
+            );
+            assert_eq!(
+                shown_state.display,
+                Some(target_id),
+                "app window opens on the resolved host display"
+            );
+            assert!(
+                (shown_state.content_bounds.size.width.0 - 420.0).abs() <= 1.0
+                    && (shown_state.content_bounds.size.height.0 - oversized_h).abs() <= 1.0,
+                "keep_size preserves oversized content size 420x{oversized_h}, got {:?}",
+                shown_state.content_bounds.size
+            );
+
+            // An explicit `At` position still wins over the host display default.
+            if let Some(primary) = displays.iter().find(|d| d.primary)
+                && primary.visible_bounds.size.width.0 > 400.0
+                && primary.visible_bounds.size.height.0 > 340.0
+            {
+                let explicit = point(
+                    px(primary.visible_bounds.origin.x.0 + 40.0),
+                    px(primary.visible_bounds.origin.y.0 + 50.0),
+                );
+                let mut at_open = OpenWindow::default();
+                at_open.options = WindowOptions::new("explicit-at-window");
+                at_open.options.kind = WindowKind::Normal;
+                at_open.options.attributes = WindowAttributes::for_kind(WindowKind::Normal);
+                at_open.options.default_size = Some(size(px(320.0), px(240.0)));
+                at_open.options.default_position = Some(WindowPosition::At(explicit));
+                let at_hwnd = open_with(71, at_open);
+                let at_state = crate::window_state::state(at_hwnd).expect("at window state");
+                assert!(
+                    (at_state.bounds.origin.x.0 - explicit.x.0).abs() <= 2.0
+                        && (at_state.bounds.origin.y.0 - explicit.y.0).abs() <= 2.0,
+                    "explicit WindowPosition::At must win over host display centering: expected {explicit:?}, got {:?}",
+                    at_state.bounds.origin
+                );
+            }
+
+            close_all(surface);
+            // SAFETY: destroying the test app host window.
+            let _ = unsafe { DestroyWindow(app.hwnd()) };
+        })
+        .join()
+        .unwrap();
     }
 }

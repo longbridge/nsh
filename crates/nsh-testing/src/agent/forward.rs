@@ -92,10 +92,7 @@ impl Forwarder {
             method: request.method.clone(),
             url: request.url.clone(),
             headers: request.headers.clone(),
-            body: match &request.body {
-                HttpBody::Bytes(bytes) => bytes.clone(),
-                HttpBody::Empty | HttpBody::Stream => Vec::new(),
-            },
+            body: request.body.as_bytes().unwrap_or_default().to_vec(),
             follow_redirects: request.follow_redirects,
             cache: match request.cache {
                 nsh_engine::HttpCache::Default => String::new(),

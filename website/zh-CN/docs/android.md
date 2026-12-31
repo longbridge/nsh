@@ -53,8 +53,19 @@ APK 用 SDK 的 build tools 构建，不需要 Gradle；除非传入发布用的
 
 NSH 以 16 KB ELF 对齐构建 `libnsh.so`。发布版 APK 中的原生库经过压缩，由 Android 在安装应用时解出；开发版 APK 和 App Bundle
 中的原生库不压缩，按 16 KB ZIP 边界存放。
-release APK 中的 `libnsh.so` 不带符号表和调试信息。完整的库位于运行时旁的 `symbols/<abi>/libnsh.so`（Rust 应用的在
-`.nsh/rust/android-rust-release/symbols/<abi>/`）：把它交给 `ndk-stack`，或作为原生调试符号上传到 Play Console，即可还原原生崩溃堆栈。
+
+TSX 应用的 `libnsh.so` 只包含应用导入的 `nsh/base` 部分：`nsh package` 用预先编好的目标文件（`android-link-kit`
+[组件](./installation.md#组件)）重新链接 nsh 的发布版库，去掉其余部分。这一步只要几秒，不需要 Rust 或 NDK；第一次打包时会下载该组件。
+如果链接失败，应用会使用包含全部部分的预编译库。
+
+release APK 中的 `libnsh.so` 不带符号表和调试信息。要还原原生崩溃堆栈，把完整的库交给 `ndk-stack`，或作为原生调试符号上传到 Play Console：
+
+| 应用 | 完整的库 |
+|---|---|
+| TSX | `.nsh/android/symbols/<abi>/libnsh.so` |
+| 使用预编译库的 TSX | nsh 的 `runtime/android/release/symbols/<abi>/libnsh.so`，来自 `android-symbols` 组件 |
+| 带 Rust crate 的 TSX | `.nsh/rust/android-release/symbols/<abi>/libnsh.so` |
+| Rust | `.nsh/rust/android-rust-release/symbols/<abi>/libnsh.so` |
 
 ## 上传到 Google Play
 
@@ -213,6 +224,28 @@ ViewCompat.setOnApplyWindowInsetsListener(webView, (v, insets) -> {
 });
 ```
 
+### 折叠屏
+
+Android 只通过 Jetpack 库 WindowManager（`androidx.window:window`，Java 另需 `androidx.window:window-java`）告知折痕。NSH 不自带这个库：由自带它的宿主把分隔显示屏的折痕传给 `setWindowFold`，应用再用 `reservedRegions()` 避开折痕布局（[保留区域](./device-and-environment.md#保留区域)）。折痕属于整个窗口，应用拿到的是穿过其视图的那一段，所以位于折痕旁边的视图读不到折痕。NSH 单独打包的应用没有宿主来传，在 Android 上读不到折痕。
+
+`FoldingFeature.isSeparating()` 为真时折痕分隔显示屏：显示屏折到一半，或者两块屏幕之间有铰链，即使展平也是如此。它的范围就是折痕本身，不含 UIKit 加上的边距：显示屏无缝折叠时它是一条线。宿主可以传一个更宽的矩形，让应用的内容离折痕远一些。
+
+```java
+WindowInfoTrackerCallbackAdapter tracker =
+        new WindowInfoTrackerCallbackAdapter(WindowInfoTracker.getOrCreate(activity));
+Consumer<WindowLayoutInfo> folds = info -> {
+    Rect fold = null;
+    for (DisplayFeature feature : info.getDisplayFeatures()) {
+        if (feature instanceof FoldingFeature && ((FoldingFeature) feature).isSeparating()) {
+            fold = feature.getBounds(); // 窗口坐标的像素
+        }
+    }
+    nshView.setWindowFold(fold);
+};
+// 在 onStart 中注册；在 onStop 中调用 tracker.removeWindowLayoutInfoListener(folds)。
+tracker.addWindowLayoutInfoListener(activity, ContextCompat.getMainExecutor(activity), folds);
+```
+
 ## `NshView`
 
 | 方法 | 说明 |
@@ -226,6 +259,7 @@ ViewCompat.setOnApplyWindowInsetsListener(webView, (v, insets) -> {
 | `setFontScale(float scale)` | 代替系统字体大小的文字大小（1 为默认）：文字和输入框按它重新排版，`fontScale()` 读到它，立即生效，此后加载的应用也一样；长度保持原样。`0` 跟随系统。 |
 | `setUiScale(float scale)` | 界面缩放（1 为默认，范围 0.5 到 3）：文字、间距、尺寸、边框和图片一起放大，应用在相应缩小的视图中布局，立即生效，此后加载的应用也一样（[界面缩放](./device-and-environment.md#界面缩放)）。 |
 | `setAdditionalSafeAreaInsets(int left, int top, int right, int bottom)` | 宿主为自己悬浮在视图上方的界面（如盖在内容上的底部标签栏）额外加到安全区的像素，类似 UIKit 的 `additionalSafeAreaInsets`：`safeAreaInsets()` 读到的是系统栏覆盖部分加上它，内容可以滚到这些界面下方、末尾仍不被遮挡；修改后已显示的页面也会跟着更新。全部传 `0` 即移除。须在 UI 线程调用。 |
+| `setWindowFold(Rect bounds)` | 分隔显示屏的折痕（`FoldingFeature.isSeparating()`），窗口坐标的像素，来自宿主自带的 Jetpack 库 WindowManager；没有这样的折痕时传 `null`。范围就是折痕本身，不含边距；宿主可以传一个更宽的矩形。折痕穿过视图时，应用会在 `reservedRegions()` 中读到一个 `"division"`，不穿过时没有；视图移动时会跟着更新（[折叠屏](#折叠屏)）。须在 UI 线程调用。 |
 | `setThemeOverrides(String json)` | 把宿主的品牌加在应用的[主题](./tailwind.md#主题-token)之上：格式与 `nsh.json` 的 `"theme"` 相同的主题文件。其中的 token 在浅色和深色模式下都覆盖应用的同名 token，应用的其他 token 保持不变。立即生效，并作用于之后加载的应用；`null` 恢复应用自己的主题。文件无法解析时抛出 `IllegalArgumentException`。 |
 | `registerFont(byte[] data)` | 注册宿主自带的字体文件（TrueType、OpenType、WOFF 或 WOFF2）。应用在 `fontFamily` 里写它的字体族名，不必把文件打进 bundle。加载前注册的字体在该应用的第一帧就可用；应用运行中注册的，从下一次排版开始使用。`data` 不是字体时抛出 `IllegalArgumentException`。同一文件再注册一次不会重复加入。 |
 | `setStorageDirectory(File dir)` | 接下来加载的应用保存其[存储](../modules/nsh.md#storage)的目录；`null`：应用私有目录内的 `files/nsh/<app id>`，按应用自己的 id。 |
@@ -405,6 +439,22 @@ let application = unsafe { jni::objects::JObject::from_raw(context.context().cas
 `ndk_context::initialize_android_context`。要从前台的 activity 显示系统界面，通过下面的 `activity` 启动并取回结果，或通过上面的
 `permissions` 申请权限。
 
+有些 crate 要你把 context 交给它。`rustls-platform-verifier` 按系统信任的根证书校验 TLS 证书，`reqwest` 从 0.13 起默认使用它；没有拿到
+context 之前，它在第一次连接时就会 panic。在你的 Rust 代码发起任何连接之前交给它：
+
+```rust
+let android = ndk_context::android_context();
+// SAFETY: VM 与进程同寿。
+let vm = unsafe { jni::JavaVM::from_raw(android.vm().cast()) }; // jni 0.22，与该 crate 一致
+vm.attach_current_thread(|env| {
+    // SAFETY: NSH 在进程的整个生命周期内保留的全局引用。
+    let application = unsafe { jni::objects::JObject::from_raw(env, android.context().cast()) };
+    rustls_platform_verifier::android::init_with_env(env, application)
+})?;
+```
+
+每个 NSH 应用都带有 `rustls-platform-verifier` 0.7 的 Java 部分，所以它的 README 里 Gradle 和 ProGuard 的步骤可以跳过。
+
 ## 在 Rust 中启动 activity
 
 需要启动另一个应用并取回结果（相机应用、文档选择器）的 Rust 代码，使用同一个 crate 的 `activity`。`start_for_result(env, &intent)`
@@ -538,7 +588,7 @@ if (BuildConfig.DEBUG) {
 adb reverse tcp:8790 tcp:8790
 ```
 
-否则使用 `nsh dev` 打印的局域网地址。资源通过明文 HTTP 从开发服务器获取，因此 `nsh-dev.aar` 声明了
+否则使用 `nsh dev --server-only` 打印的局域网地址，连同其中的令牌（`ws://192.168.1.20:8790/ws?token=…`），同一应用的令牌保持不变。资源通过明文 HTTP 从开发服务器获取，因此 `nsh-dev.aar` 声明了
 `android:usesCleartextTraffic="true"`，manifest 合并时会把它应用到你的应用上（应用自己的网络安全配置可以覆盖它）。release 版
 `nsh.aar` 没有这项声明。
 
@@ -560,6 +610,8 @@ adb reverse tcp:8790 tcp:8790
   inset。如需全面屏（edge-to-edge）内容，请在系统栏后方绘制，并让应用使用 `env(safe-area-inset-*)` 内边距 / `safeAreaInsets()`（Rust 中是 `safe_area()`）。
 - **隐藏的系统栏。** 应用的弹窗或提示框打开时，宿主隐藏的状态栏和导航栏仍然隐藏。应用自己设置了
   [`statusBar`](../modules/nsh-base.md#status-bar) 时，状态栏由应用决定。
+- **应用停止后的状态栏。** 调用 `destroy()` 后，或视图里换成了不设置状态栏的应用后，宿主原来的状态栏会恢复。
+  如果移除视图时要换成别的状态栏，请在 `destroy()` 之后设置。
 - **配置变更。** 旋转屏幕或切换主题时，Activity 被重建会销毁该视图，应用随之从头启动。若要让它保持运行，请声明由
   Activity 自行处理的配置变更；打包出的 NSH 应用使用的是：
 

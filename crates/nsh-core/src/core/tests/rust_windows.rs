@@ -318,6 +318,117 @@ fn opened_title(c: &mut Core<FakeEngine>) -> Option<String> {
     title
 }
 
+#[test]
+fn closing_an_old_ref_does_not_close_the_next_window_with_its_id() {
+    use crate::element::desktop::open_window;
+    for (mount, commit_close) in [(true, true), (true, false), (false, false)] {
+        let mut c = core();
+        c.set_environment(crate::element::Environment {
+            os: crate::platform::Os::MacOs,
+            ..Default::default()
+        });
+        c.mount_root(&Root::of::<Empty>());
+        c.commit().unwrap();
+        let closes = Rc::new(std::cell::Cell::new(0));
+        let open = |title| {
+            let closes = closes.clone();
+            open_window(window().id("doc").title(title).on_open_change(move |_| {
+                closes.set(closes.get() + 1);
+            }))
+            .unwrap()
+        };
+        let first = {
+            let _entered = c.components.runtime.enter();
+            open("First")
+        };
+        if mount {
+            assert_eq!(opened_title(&mut c).as_deref(), Some("First"));
+        }
+        {
+            let _entered = c.components.runtime.enter();
+            first.close();
+            if !mount {
+                assert!(first.dialog_root().unwrap().target().is_none());
+            }
+        }
+        if commit_close {
+            opened_title(&mut c);
+        }
+        let second = {
+            let _entered = c.components.runtime.enter();
+            open("Second")
+        };
+        assert_eq!(opened_title(&mut c).as_deref(), Some("Second"));
+        {
+            let _entered = c.components.runtime.enter();
+            first.close();
+        }
+        assert_eq!(closes.get(), 1);
+        opened_title(&mut c);
+        {
+            let _entered = c.components.runtime.enter();
+            second.focus();
+        }
+        assert!(matches!(
+            &window_commands(&c.commit().unwrap())[..],
+            [(_, DesktopCommand::Request(WindowRequest::Focus))]
+        ));
+    }
+}
+
+#[test]
+fn replacing_the_last_window_in_one_batch_opens_the_next_without_quitting() {
+    use crate::element::desktop::open_window;
+    for id in ["doc", "other"] {
+        let mut c = core();
+        c.set_environment(crate::element::Environment {
+            os: crate::platform::Os::Linux,
+            ..Default::default()
+        });
+        let mut access = crate::access::Access::all();
+        access.declared.windows = Some(crate::access::WindowsGrant {
+            max: Some(1),
+            ..Default::default()
+        });
+        c.set_access(std::sync::Arc::new(access));
+        c.apply(Op::Command {
+            id: crate::ROOT_ID,
+            command: Command::Desktop(Box::new(DesktopCommand::SetQuitMode(
+                crate::desktop::QuitMode::LastWindowClosed,
+            ))),
+        })
+        .unwrap();
+        c.mount_root(&Root::of::<Empty>());
+        c.commit().unwrap();
+        let first = {
+            let _entered = c.components.runtime.enter();
+            open_window(window().id("doc").title("First").content(view)).unwrap()
+        };
+        assert_eq!(opened_title(&mut c).as_deref(), Some("First"));
+        {
+            let _entered = c.components.runtime.enter();
+            crate::element::batch(|| {
+                first.close();
+                open_window(window().id(id).title("Second").content(view)).unwrap();
+            });
+        }
+        let mut opened = Vec::new();
+        let mut quit = false;
+        while let Some(batch) = c.commit() {
+            quit |= app_commands(&batch).contains(&DesktopCommand::Quit);
+            for (_, command) in window_commands(&batch) {
+                if let DesktopCommand::OpenWindow(open) = command {
+                    opened.push((open.options.id, open.options.attributes.title));
+                }
+            }
+        }
+        assert_eq!(
+            (opened, quit),
+            (vec![(id.into(), Some("Second".into()))], false)
+        );
+    }
+}
+
 // #2759: what the ref `open_window` returns is asked for in the same
 // turn follows the opening, in order; attributes join its options.
 #[test]
@@ -1178,7 +1289,8 @@ fn a_component_in_a_js_window_is_made_again_only_for_another_context() {
     assert_eq!(all, [provided, provided, provided, "gone", "gone", "gone"]);
 }
 
-/// The root's desktop commands that are not about a window.
+/// The root's desktop commands that are not about a window, without the menu
+/// labels every desktop gets with the first commit.
 fn app_commands(batch: &MountBatch) -> Vec<DesktopCommand> {
     batch
         .items
@@ -1190,6 +1302,7 @@ fn app_commands(batch: &MountBatch) -> Vec<DesktopCommand> {
             } if !command.is_window_command() => Some((**command).clone()),
             _ => None,
         })
+        .filter(|command| !matches!(command, DesktopCommand::SetMenuLabels(_)))
         .collect()
 }
 
@@ -1685,6 +1798,138 @@ fn a_window_replacing_the_first_one_inherits_the_launch_defaults_again() {
     close(&mut c, 30);
     open(&mut c, 40, "main");
     assert_eq!(opened(&mut c), [("main".to_owned(), false)]);
+}
+
+/// The implicit first window opens whatever the app declares, without the
+/// attributes that need a grant it does not have.
+#[test]
+fn the_implicit_window_opens_without_ungranted_attributes() {
+    use crate::{
+        access::{Access, Capabilities},
+        desktop::{MainWindowOptions, WindowLevel, WindowPointerEvents as Pointer},
+    };
+
+    let caps = |json: &str| Capabilities::from_json(&serde_json::from_str(json).unwrap()).unwrap();
+    let narrow = r#"{ "windows": { "levels": ["normal"] } }"#;
+    let overlay = r#"{ "windows": { "overlay": true } }"#;
+    let (floating, normal) = (WindowLevel::Floating, WindowLevel::Normal);
+    // From nsh.json's `window` or from the app's own first render.
+    for launch in [true, false] {
+        for builtin in [false, true] {
+            for (declared, granted, asked, expected, denied) in [
+                // Click-through needs `overlay`; the level the main window
+                // always had does not need `windows`.
+                (
+                    "{}",
+                    None,
+                    (floating, Pointer::None),
+                    (floating, Pointer::Auto),
+                    1,
+                ),
+                (
+                    "{}",
+                    None,
+                    (floating, Pointer::BoxNone),
+                    (floating, Pointer::Auto),
+                    1,
+                ),
+                (
+                    overlay,
+                    None,
+                    (floating, Pointer::None),
+                    (floating, Pointer::None),
+                    0,
+                ),
+                // The host's grant narrows the app's.
+                (
+                    overlay,
+                    Some("{}"),
+                    (floating, Pointer::None),
+                    (floating, Pointer::Auto),
+                    1,
+                ),
+                // A list of levels holds for it too.
+                (
+                    narrow,
+                    None,
+                    (floating, Pointer::Auto),
+                    (normal, Pointer::Auto),
+                    1,
+                ),
+                (
+                    overlay,
+                    Some(narrow),
+                    (floating, Pointer::Auto),
+                    (normal, Pointer::Auto),
+                    1,
+                ),
+            ] {
+                let mut c = core();
+                c.set_access(Arc::new(Access {
+                    declared: caps(declared),
+                    granted: granted.map(caps),
+                }));
+                c.set_environment(crate::element::Environment {
+                    os: crate::platform::Os::MacOs,
+                    ..Default::default()
+                });
+                let attributes = WindowAttributes {
+                    title: Some("Notes".into()),
+                    level: Some(asked.0),
+                    pointer_events: Some(asked.1),
+                    ..Default::default()
+                };
+                let mut open = OpenWindow {
+                    implicit: !builtin,
+                    ..OpenWindow::default()
+                };
+                open.options.builtin = builtin;
+                open.options.id = "main".into();
+                if launch {
+                    c.set_main_window(&MainWindowOptions {
+                        attributes,
+                        ..Default::default()
+                    });
+                } else {
+                    open.options.attributes = attributes;
+                }
+                c.apply(Op::Create {
+                    id: 2,
+                    tag: Tag::Modal,
+                })
+                .unwrap();
+                c.apply(Op::Insert {
+                    parent: crate::ROOT_ID,
+                    child: 2,
+                    before: None,
+                })
+                .unwrap();
+                c.apply(Op::Command {
+                    id: 2,
+                    command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(open)))),
+                })
+                .unwrap();
+                let commands = window_commands(&c.commit().unwrap());
+                let opened = commands
+                    .iter()
+                    .find_map(|(_, command)| match command {
+                        DesktopCommand::OpenWindow(window) => Some(&window.options.attributes),
+                        _ => None,
+                    })
+                    .expect("the window opens");
+                let case = format!("{declared} {granted:?} {asked:?} {launch} {builtin}");
+                assert_eq!(opened.title.as_deref(), Some("Notes"), "{case}");
+                assert_eq!(
+                    (opened.level, opened.pointer_events),
+                    (Some(expected.0), Some(expected.1)),
+                    "{case}"
+                );
+                // The host's own record of the launch attributes says its part.
+                let said = c.denied.iter().filter(|m| m.contains("opens without"));
+                assert_eq!(said.count(), denied, "{case}: {:?}", c.denied);
+            }
+        }
+    }
 }
 
 #[test]

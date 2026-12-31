@@ -220,6 +220,8 @@ esac
         .args(["test", "--coverage", "Run.test.ts"])
         .env("CARGO", cargo)
         .env("CARGO_TARGET_DIR", root.join("target"))
+        // A build trims the compiler cache in it.
+        .env("NSH_HOME", root.join("home"))
         .env("FIXTURE", root)
         .output()
         .unwrap()
@@ -330,6 +332,50 @@ fn coverage_keeps_top_level_return_in_bundled_scripts() {
             .unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(0), "{flags:?}: {stderr}");
+    }
+}
+
+/// What an app and its tests print reaches the terminal without the controls
+/// it would act on (a window's title, clearing the screen, returning to the
+/// line's start); colors stay.
+#[test]
+fn test_output_carries_no_terminal_controls() {
+    let directory = Directory::new("test-controls");
+    let root = &directory.0;
+    fs::write(root.join("nsh.json"), "{}").unwrap();
+    fs::write(root.join("App.tsx"), "export {};").unwrap();
+    fs::write(
+        root.join("Check.test.ts"),
+        r#"import { test } from "nsh/test";
+console.log("log\x1b]0;title\x07-\x1b[2Jplain\r\x9bK");
+console.warn("warn\x1b]0;title\x07-\x1b[2Jplain\r\x9bK");
+console.log("\x1b[31mred\x1b[0m");
+test("na\x1b[2Jme", () => {
+  throw new Error("fail\x1b]0;title\x07-\x1b[2Jplain\r\x9bK");
+});
+"#,
+    )
+    .unwrap();
+    for args in [&["test"][..], &["-v", "test"]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_nsh"))
+            .current_dir(root)
+            .args(args)
+            .arg("Check.test.ts")
+            .output()
+            .unwrap();
+        let terminal = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{terminal:?}");
+        for shown in ["log-plain", "warn-plain", "fail-plain", "name"] {
+            assert!(terminal.contains(shown), "{shown}: {terminal:?}");
+        }
+        assert!(terminal.contains("\x1b[31mred\x1b[0m"), "{terminal:?}");
+        let left = terminal.replace("\x1b[31m", "").replace("\x1b[0m", "");
+        assert!(
+            !left
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\n' | '\t')),
+            "{left:?}"
+        );
     }
 }
 

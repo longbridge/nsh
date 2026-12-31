@@ -220,7 +220,7 @@ In Rust, each prop is a method of `input()` named in snake case (`.placeholder(.
 | `keyboardType` | `KeyboardType` | `"default"` | The keyboard layout. |
 | `returnKeyType` | `ReturnKeyType` | `"default"` | The return key's label. |
 | `autoCapitalize` | `"none" \| "sentences" \| "words" \| "characters"` | `"sentences"` | Automatic capitalization. |
-| `autoCorrect` | `boolean` | `true` | The system's autocorrection and, on iOS and macOS, smart quotes, dashes and text replacement. Turn it off for code and identifiers. Spelling is `spellCheck`'s. |
+| `autoCorrect` | `boolean` | `true` | The system's autocorrection and, on iOS and macOS, smart quotes, dashes and text replacement; on iOS also the spaces the system adds or removes around a cut or a paste. Turn it off for code and identifiers. Spelling is `spellCheck`'s. |
 | `spellCheck` | `boolean` | platform default | Whether misspelled words are underlined, with the system's suggestions. When unset, it follows `autoCorrect` on Android, Windows, the web and macOS multiline fields. On iOS the system decides, and it underlines nothing while `autoCorrect` is off. macOS single-line fields keep AppKit's own state. Linux ignores it and draws no underline. Passwords and read-only Windows fields never check. |
 | `autoComplete` | `AutoComplete` | | What the input holds, for autofill. |
 | `multiline` | `boolean` | `false` | Several lines; return inserts a line break unless `submitBehavior` says otherwise. |
@@ -293,6 +293,7 @@ The keyboard type (`.keyboard_type(..)`, TSX `keyboardType`) picks the layout:
 | `KeyboardType::Numeric` | `"numeric"` | As React Native: iOS's decimal pad; on Android digits with a sign and a decimal separator. |
 | `KeyboardType::NumbersAndPunctuation` | `"numbers-and-punctuation"` | Digits, a minus sign and punctuation (iOS's numbers and punctuation keyboard; on Android digits with a sign and a decimal separator). Use it for negative numbers on iOS. |
 | `KeyboardType::Phone` | `"phone-pad"` | A phone dial pad. |
+| `KeyboardType::AsciiCapable` | `"ascii-capable"` | Latin letters and digits, for codes and commands: a keyboard that composes (Pinyin, Kana) shows its Latin layout. In a browser, the text keyboard. |
 
 On iOS, `.keyboard_appearance(KeyboardAppearance::Dark)` (TSX `ios={{ keyboardAppearance: "dark" }}`; or light, default) gives the keyboard a light or dark look regardless of the system's appearance, for a dark app in light mode. Android's keyboards always follow the system's theme.
 
@@ -337,7 +338,7 @@ The return key type (`.return_key_type(ReturnKeyType::Next)`, TSX `returnKeyType
 | `SubmitBehavior::Submit` | `"submit"` | fires the submit event; the input keeps focus | |
 | `SubmitBehavior::Newline` | `"newline"` | inserts a line break (multiline inputs only) | multiline inputs |
 
-A multiline input with `"submit"` or `"blurAndSubmit"` sends on return, as chat composers do, and still wraps its lines; on a hardware keyboard (desktops, a Mac, a tablet's keyboard) Shift+Return or Option / Alt+Return inserts a line break. A return that commits an input method's composition (Chinese or Japanese input, say) only commits it and never submits.
+A multiline input with `"submit"` or `"blurAndSubmit"` sends on return, as chat composers do, and still wraps its lines; on a hardware keyboard (desktops, a Mac, a tablet's keyboard) Shift+Return or Option / Alt+Return inserts a line break. On Android, the on-screen keyboard's action key sends, and a line break the keyboard types (Shift and return, in keyboards that have it) is inserted. A return that commits an input method's composition (Chinese or Japanese input, say) only commits it and never submits.
 
 To move to the next field, keep refs to the inputs (`element_ref()` and `.element_ref(&r)` in Rust, `ref` in TSX) and call `focus()`:
 
@@ -725,7 +726,7 @@ The reported height is the text's (at the input's width), so add the vertical pa
 
 ### Inside scroll views: automatic
 
-When the keyboard appears over a focused input that is inside a scroll view or a list, NSH gives the scroll view a bottom inset as tall as the part of it the keyboard covers once the app has laid out for the keyboard, and scrolls the input into view. A scroll view the app already lifts above the keyboard (a page padded by `env(keyboard-inset-height)`, below) gets no inset. On iOS the scroll view then follows the caret as the user types or moves it: an input that [grows with its text](#multiline-inputs-that-grow) stays above the keyboard where the user writes, and one taller than the room above the keyboard shows the part its caret is in. This is native and needs no code. A long form is simply a scroll view of inputs:
+When the keyboard appears over a focused input that is inside a scroll view or a list, NSH gives the scroll view a bottom inset as tall as the part of it the keyboard covers once the app has laid out for the keyboard, and scrolls the input into view. A scroll view the app already lifts above the keyboard (a page padded by `env(keyboard-inset-height)`, below) gets no inset. On iOS and Android the scroll view then follows the caret as the user types or moves it: an input that [grows with its text](#multiline-inputs-that-grow) stays above the keyboard where the user writes, and one taller than the room above the keyboard shows the part its caret is in. This is native and needs no code. A long form is simply a scroll view of inputs:
 
 ```tsx tabs
 <Scroll style={{ flex: 1 }} keyboardDismissMode="on-drag" keyboardShouldPersistTaps="handled">

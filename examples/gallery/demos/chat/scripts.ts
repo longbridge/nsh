@@ -1,282 +1,280 @@
-import type { Tone } from "../../ui";
+// What the scripted assistant says. Its claims about NSH come from the
+// guides on the project's site (`website/docs`): change them together.
+import { platform } from "nsh";
+import { photoUrl } from "../../../nsh-gallery-ui/photos";
+import { at, type CardKind, COLD, DAY, FOCUS, spell, total, WET } from "./cards";
+import { type Feature } from "./timerCode";
 
-/** Fictional models: the picker changes the voice and whether the reply thinks first. */
-export type Model = "Swift" | "Deep" | "Vision";
+export type StepState = "waiting" | "running" | "done" | "stopped";
+export type StepId = "plan" | "write" | "run" | "search" | "read";
 
-export type ToolState = "pending" | "running" | "done" | "cancelled";
-export type Source = { title: string; site: string; tone: Tone };
-export type Tool =
-  | { id: string; kind: "search"; state: ToolState; query: string; sources: Source[] }
-  | { id: string; kind: "weather"; state: ToolState; city: string; temp: number; condition: string; high: number; low: number; hours: number[] }
-  | { id: string; kind: "code"; state: ToolState; lang: string; code: string; output: string; ms: number };
-
-export type FileRef = { name: string; size: string };
-export type Reasoning = { text: string; seconds: number; open: boolean };
-export type Status = "done" | "stopped" | "error";
-
-export type Msg =
-  | { kind: "date"; id: string; label: string }
-  | { kind: "user"; id: string; text: string; image?: string; file?: FileRef; waiting?: boolean }
-  | {
-      kind: "assistant";
-      id: string;
-      model: Model;
-      script: string;
-      reasoning?: Reasoning;
-      tools: Tool[];
-      md: string;
-      status: Status;
-      error?: string;
-      rating?: "up" | "down";
-    };
-
-export type Step =
+/** One thing a scripted reply does, in order. */
+export type Beat =
+  /** Thinks aloud: one quiet line, its text behind it. */
   | { think: string }
-  | { tool: Tool; ms: number }
+  /** Builds the next version of the focus timer, step by step. */
+  | { build: Feature | null }
+  /** Puts a live card in the reply. */
+  | { show: CardKind }
+  /** Searches the documentation: the pages come in one by one. */
+  | { search: string }
+  /** Writes Markdown. */
   | { say: string }
-  | { fail: string }
+  /** The connection drops: what was written stays, Retry goes on from there. */
+  | { drop: string }
+  /** The message waits this long for a connection first. */
   | { offline: number };
 
 export type Scenario = {
   id: string;
-  /** The suggestion chip. */
-  chip: string;
+  /** The words after the `/` of the command list. */
+  command: string;
+  /** What the command list says it does. */
+  note: string;
   /** What the user "sends". */
   prompt: string;
-  model: Model;
-  image?: string;
-  file?: FileRef;
-  steps: Step[];
+  /** The conversation's title, once the reply starts. */
+  title: string;
+  /** A photo that goes with the prompt. */
+  attachment?: { image: string; name: string; size: string };
+  beats: Beat[];
 };
 
-export const photo = "https://pbs.twimg.com/media/HS6UIKjWcAAIFCz?format=jpg&name=small";
+const list = `A list costs about as much with a million items as with thirty. Three things keep it that way:
 
-const guide = `## Rendering a long list
-A list only keeps the rows **near the viewport** alive; the rest exist as *data*. Three ideas make it fast:
-
-1. **Windowing**: rows outside the window are not built at all.
-2. **Recycling**: a row that scrolls out is reused for the one scrolling in.
-3. **Measuring once**: heights are cached per item, so scrolling never lays out twice.
-
-### What it costs
-| Approach | Views | Memory |
-| --- | --- | --- |
-| Plain scroll view | 10,000 | 412 MB |
-| Windowed list | 24 | 18 MB |
-
-Keep per-row state in your data, never inside the row:
+1. **Only the rows near the screen exist.** Which rows those are is computed natively, not in your code.
+2. **Cells are reused.** A row that scrolls far away gives its cell to another item, and only what reads \`item()\` changes.
+3. **No JS while it moves.** Scrolling is the platform's own scroll view; your code only fills the cells it is asked for.
 
 \`\`\`tsx
-<List each={photos()} estimatedItemSize={76}>
-  {(photo) => <Row photo={photo()} />}
+<List each={photos()} estimatedItemSize={76} style={{ flex: 1 }}>
+  {(photo) => <PhotoRow photo={photo()} />}
 </List>
 \`\`\`
 
-> A recycled row shows another item tomorrow. Anything it remembers on its own goes with it.
+Because cells move between items, keep what belongs to an item, such as whether it is open or liked, in your data and not in a signal inside the row.`;
 
-- Use \`keyExtractor\` when items have no \`id\`.
-- Prefer fixed heights for rows you can predict.`;
+const reloadStart = `\`nsh run App.tsx\` builds the app, opens it and keeps watching your files. On each save:
 
-const story = `The lighthouse keeper had not spoken to anyone in eleven days when the radio crackled back to life. It was not a voice at first, only a pattern: three short bursts, a pause, then three again, as if someone on the other side of the fog were knocking politely on a door.
+1. The app is built again, and only the modules that changed are sent.
+2. A phone, a browser or a terminal takes them in place at once. A desktop window waits: it shows `;
 
-She wrote the pattern down in the margin of the logbook, next to the tide tables and the price of lamp oil. By morning the knocking had become a sentence, and by noon the sentence had become a question she had been waiting her whole life to be asked.
+const reloadRest = `**Update ready · Reload**, so a save never interrupts what you are doing in the app.
+3. A build that fails shows its error over the app at once. The last build that worked goes on running.
 
-*Is the light still on?* it said.
+Prefer it without the question? Run with \`--auto-reload\`.`;
 
-She looked up at the great lens turning slowly above her, throwing its beam across a sea nobody sailed anymore, and she smiled for the first time in eleven days. **Yes,** she answered. **It always is.**`;
+const computedValue = `When a signal it read changes, and only then. In between it keeps its result, however often you read it.
+
+\`\`\`tsx
+const price = signal(12);
+const quantity = signal(2);
+const total = computed(() => price() * quantity());
+\`\`\`
+
+Set \`price\` and \`total\` is worked out again. Set anything it does not read and it is not.`;
+
+const motion = `Everything you would call an animation. You describe it once and the platform plays it, frame by frame:
+
+- **Transitions** ease a style from one value to the next.
+- **Animated values** drive springs, drags, scroll-linked effects and drawings.
+- **Layout animations** move what an update rearranged.
+
+${platform.os === "web"
+    ? "Play the two dots: a signal moves the second one, frame by frame. In an app on a phone or a desktop the first goes on while your code is busy, and only the second waits."
+    : "Play the two dots, then keep the code busy. The one that a signal moves waits for your code; the other does not notice."}`;
+
+const warmest = DAY.reduce((a, b) => (b.temp > a.temp ? b : a));
+const wettest = DAY.reduce((a, b) => (b.rain > a.rain ? b : a));
+const weather = `**Yes, take one.** On this sample day it is still ${warmest.temp}°C at ${at(warmest.hour)}, but ${DAY[wettest.hour].temp}° by ${at(wettest.hour)}, when rain is most likely at ${wettest.rain}%.
+
+Drag the time to see another hour. I say jacket below ${COLD}°C or from a ${WET}% chance of rain.`;
+
+/** Numbers that stay with their units where a line ends. */
+const kept = (minutes: number) => spell(minutes).replace(/ /g, "\u00a0");
+const best = FOCUS.this.indexOf(Math.max(...FOCUS.this));
+const LONG = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+const more = total("this") - total("last");
+const plot = `You focused for **${kept(total("this"))}**, ${kept(Math.abs(more))} ${more > 0 ? "more" : "less"} than the week before. ${LONG[best]} was the longest day, with ${kept(FOCUS.this[best])}.
+
+The numbers are made up, the chart is not: point at a day, or compare the weeks.`;
+
+const search = `Four things, from the documentation:
+
+- **Use a list.** It costs about the same with a million items as with thirty.[1]
+- **Keep the row light.** Its code runs each time a cell changes items.[2]
+- **Tie looks to the scroll natively.** Fade a header with \`scrollValue\`, not \`onScroll\`.[3]
+- **Animate with animated values,** so a busy moment in your code does not show.[4]`;
+
+const photo = `A rocket has just gone up at night, and the camera kept its shutter open for the whole climb. What you see as one bright arc is the path of its flame.
+
+In front stands a booster on its four legs, in the light of a lamp on the left. On the right, a trailer and a few parked trucks give you its size.`;
+
+const puzzle = `The ball costs **$0.05**.
+
+The answer that comes first is ten cents. But then the bat is $1.10, and the two make $1.20. Move the price down until they fit.`;
 
 export const scenarios: Scenario[] = [
   {
-    id: "story",
-    chip: "Tell me a short story",
-    prompt: "Tell me a short story about a lighthouse.",
-    model: "Swift",
-    steps: [{ say: story }],
-  },
-  {
-    id: "guide",
-    chip: "Explain list virtualization",
-    prompt: "How do recycled lists stay fast? Use a table and an example.",
-    model: "Swift",
-    steps: [{ say: guide }],
-  },
-  {
-    id: "reason",
-    chip: "Think it through",
-    prompt: "A bat and a ball cost 1.10 in total. The bat costs 1.00 more than the ball. How much is the ball?",
-    model: "Deep",
-    steps: [
-      {
-        think:
-          "The quick answer is 0.10, but let me check it. If the ball were 0.10, the bat would be 1.10 and the total 1.20, which is too much. Call the ball x. Then the bat is x + 1.00, so x + x + 1.00 = 1.10, which gives 2x = 0.10 and x = 0.05. Check: 0.05 + 1.05 = 1.10, and the difference is exactly 1.00. That works.",
-      },
-      {
-        say: `The ball costs **0.05**.
-
-If the ball is *x*, the bat is *x* + 1.00, so 2*x* + 1.00 = 1.10 and *x* = 0.05. The intuitive answer, 0.10, would make the total 1.20.`,
-      },
+    id: "timer",
+    command: "timer",
+    note: "Build an app that runs in the reply",
+    prompt: "Build me a focus timer",
+    title: "Focus timer",
+    beats: [
+      { think: "A focus timer is one number counting down, a ring that shows it, and a way to start and stop. The ring can be a single animated value, so it moves without JS; a signal holds the seconds for the text." },
+      { build: null },
+      { say: "Here is your focus timer, running. Press **Start** and the ring empties natively; JS only counts the seconds.\n\nAsk for a change and it happens to the timer you see, without losing its time." },
     ],
   },
   {
-    id: "search",
-    chip: "Search the web",
-    prompt: "What changed in the latest release of the Harbor runtime?",
-    model: "Swift",
-    steps: [
-      {
-        tool: {
-          id: "search",
-          kind: "search",
-          state: "pending",
-          query: "Harbor runtime release notes",
-          sources: [
-            { title: "Harbor 4.2 release notes", site: "harbor.dev", tone: "accent" },
-            { title: "What's new in the Harbor scheduler", site: "blog.harbor.dev", tone: "info" },
-            { title: "Benchmarks: Harbor 4.1 vs 4.2", site: "perfweekly.io", tone: "warn" },
-            { title: "Migrating to the new config format", site: "docs.harbor.dev", tone: "up" },
-          ],
-        },
-        ms: 1600,
-      },
-      {
-        say: `Harbor **4.2** shipped last week. The highlights, from the release notes and two write-ups:
-
-- A new **work-stealing scheduler** that cuts tail latency by about 30 %.
-- Configuration moved to a single \`harbor.toml\`; the old flags still work for one more release.
-- Cold starts are roughly **2× faster** thanks to lazy module loading.
-
-The benchmark post notes the gains are smallest on single-core machines.`,
-      },
-    ],
+    id: "list",
+    command: "list",
+    note: "Ten thousand rows to scroll",
+    prompt: "Why is an NSH list fast?",
+    title: "Why lists are fast",
+    beats: [{ think: "The question is about scrolling long data. What matters is how many rows exist, what happens to one that leaves the screen, and what runs while the finger moves. A list to scroll shows it better than words." }, { show: "rows" }, { say: list }],
+  },
+  {
+    id: "plot",
+    command: "plot",
+    note: "A chart that answers the pointer",
+    prompt: "Plot my focus time",
+    title: "A week of focus",
+    beats: [{ show: "plot" }, { say: plot }],
+  },
+  {
+    id: "docs",
+    command: "docs",
+    note: "An answer with its sources",
+    prompt: "Search the docs: how do I keep scrolling smooth?",
+    title: "Smooth scrolling",
+    beats: [{ search: "smooth scrolling" }, { say: search }],
+  },
+  {
+    id: "photo",
+    command: "photo",
+    note: "A photo to point into",
+    prompt: "What is in this photo?",
+    title: "A launch at night",
+    attachment: { image: photoUrl("booster", "360x360"), name: "launch-at-night.jpg", size: "33 KB" },
+    beats: [{ show: "photo" }, { say: photo }],
   },
   {
     id: "weather",
-    chip: "Weather in Lisbon",
-    prompt: "Do I need a jacket in Lisbon this evening?",
-    model: "Swift",
-    steps: [
-      {
-        tool: { id: "weather", kind: "weather", state: "pending", city: "Lisbon", temp: 21, condition: "Partly cloudy", high: 24, low: 16, hours: [22, 23, 24, 23, 21, 19, 17, 16] },
-        ms: 1000,
-      },
-      { say: "It's **21°** now and drops to about **16°** after sunset, with a breeze off the river. A light jacket is a good idea for the evening." },
+    command: "weather",
+    note: "A day, hour by hour",
+    prompt: "Do I need a jacket in Lisbon tonight?",
+    title: "A jacket in Lisbon",
+    beats: [{ show: "weather" }, { say: weather }],
+  },
+  {
+    id: "think",
+    command: "think",
+    note: "Thinks before it answers",
+    prompt: "A bat and a ball cost $1.10. The bat costs $1 more than the ball. What does the ball cost?",
+    title: "The bat and the ball",
+    beats: [
+      { think: "Ten cents comes to mind first. Check it: then the bat is $1.10 and the two make $1.20. That is ten cents too much, so no. Call the ball x. The bat is x + 1.00, and together 2x + 1.00 = 1.10. So 2x is 0.10 and x is 0.05. Check again: 0.05 + 1.05 = 1.10, and 1.05 is exactly 1.00 more than 0.05. Five cents it is." },
+      { show: "puzzle" },
+      { say: puzzle },
     ],
   },
   {
-    id: "code",
-    chip: "Run some code",
-    prompt: "How many primes are there below 10,000?",
-    model: "Deep",
-    steps: [
-      { think: "Counting by hand is error-prone. A sieve of Eratosthenes up to 10,000 is quick to run, so I will run one and report the count." },
-      {
-        tool: {
-          id: "code",
-          kind: "code",
-          state: "pending",
-          lang: "python",
-          code: "n = 10_000\nsieve = [True] * n\nsieve[0] = sieve[1] = False\nfor i in range(2, int(n ** 0.5) + 1):\n    if sieve[i]:\n        sieve[i*i::i] = [False] * len(sieve[i*i::i])\nprint(sum(sieve))",
-          output: "1229",
-          ms: 38,
-        },
-        ms: 1800,
-      },
-      { say: "There are **1,229** primes below 10,000. I counted them with a sieve of Eratosthenes, which runs in a few milliseconds." },
-    ],
+    id: "motion",
+    command: "motion",
+    note: "Animation while the code is busy",
+    prompt: "What can I animate without JS?",
+    title: "Animation without JS",
+    beats: [{ show: "motion" }, { say: motion }],
   },
   {
-    id: "vision",
-    chip: "Describe a photo",
-    prompt: "What's in this photo? And summarize the attached notes.",
-    model: "Vision",
-    image: photo,
-    file: { name: "trip-notes.pdf", size: "2.4 MB" },
-    steps: [
-      {
-        say: `**The photo** shows a harbor at dusk: a few moored boats, low warm light on the water and a line of buildings along the far shore.
-
-**trip-notes.pdf** (4 pages) is an itinerary:
-- Day 1: arrive, walk the old town.
-- Day 2: boat tour of the harbor, the one in your photo.
-- Day 3: museum, then the evening train back.`,
-      },
-    ],
+    id: "reload",
+    command: "retry",
+    note: "A reply that loses its connection",
+    prompt: "What happens when I save a file?",
+    title: "Saving a file",
+    beats: [{ say: reloadStart }, { drop: "The connection dropped before I finished." }, { say: reloadRest }],
   },
   {
-    id: "error",
-    chip: "Fail a reply",
-    prompt: "Summarize this week's meeting notes.",
-    model: "Swift",
-    steps: [{ say: "Here's a summary of the four meetings this week. The planning session agreed on" }, { fail: "The model is overloaded right now (error 529)." }],
-  },
-  {
-    id: "offline",
-    chip: "Go offline",
-    prompt: "Remind me what we decided about the launch date.",
-    model: "Swift",
-    steps: [{ offline: 2600 }, { say: "You decided to launch on **Tuesday, November 3**, after the final review on Monday afternoon." }],
+    id: "computed",
+    command: "offline",
+    note: "A message that waits for the network",
+    prompt: "When does a computed value run again?",
+    title: "Computed values",
+    beats: [{ offline: 2600 }, { say: computedValue }],
   },
 ];
 
-/** What a retried reply says. */
-export const retried: Scenario = {
-  id: "retry",
-  chip: "",
-  prompt: "",
-  model: "Swift",
-  steps: [
-    {
-      say: `Here's a summary of the four meetings this week:
+export const scenario = (id: string) => scenarios.find((s) => s.id === id)!;
 
-1. **Planning**: the launch moves to November 3.
-2. **Design review**: the new onboarding is approved with two copy changes.
-3. **Infra sync**: the database migration runs on Saturday night.
-4. **Retro**: fewer meetings next sprint.`,
-    },
-  ],
+/** What each follow-up of the timer asks, does and says when it is done. */
+export const followUps: Record<Feature, { prompt: string; plan: string; done: string; version: string }> = {
+  break: {
+    prompt: "Add a 5-minute break",
+    plan: "A second mode with its own length",
+    done: "The timer has a **Break** now. When a focus session ends it moves to five minutes of break, and back.",
+    version: "5-minute break",
+  },
+  calm: {
+    prompt: "Use a calmer color",
+    plan: "One token, in the ring and the button",
+    done: "The ring and the button are blue now. It is one theme token, `chart-2`, so it follows light and dark.",
+    version: "Calmer color",
+  },
+  sessions: {
+    prompt: "Show today's sessions",
+    plan: "A count, and a dot for each of four",
+    done: "Finished sessions fill the dots at the bottom, four to a day. Only a session you see through counts.",
+    version: "Today's sessions",
+  },
 };
 
-/** A free-form prompt: the model echoes it in its own voice. */
-export function freeform(prompt: string, model: Model): Scenario {
-  const quote = prompt.length > 60 ? `${prompt.slice(0, 57)}…` : prompt;
-  const steps: Step[] = [];
-  if (model === "Deep") steps.push({ think: `The user asked: "${quote}". This is a simulated assistant, so I will explain that and show what a structured answer would look like.` });
-  steps.push({
-    say: `You asked: *${quote}*
+export const FEATURES = Object.keys(followUps) as Feature[];
 
-This assistant is simulated, so here is the shape a ${model === "Deep" ? "careful" : model === "Vision" ? "visual" : "quick"} answer would take:
+const known = `- **Build me a focus timer**, then change it
+- **Plot my focus time**
+- **Why is an NSH list fast?**
+- **What is in this photo?**
 
-- **A direct answer** in the first sentence.
-- **The reasoning** behind it, kept short.
-- **A next step** you can take.
+Type \`/\` to see them all.`;
+const freeform = `I am a scripted demo, so I only know a few conversations, and yours is not one of them yet. These I know well:
 
-Try the suggestions for streaming, tools, reasoning and errors.`,
-  });
-  return { id: "free", chip: "", prompt, model, steps };
+${known}`;
+const unseen = `I am a scripted demo, so I cannot open what you attached. It has not left your device. These I know well:
+
+${known}`;
+
+/** What `text` asks for: a follow-up of the running timer, a scenario, or neither. The network behaves: only the commands lose it. */
+export function understand(text: string, features: readonly Feature[] | null, attached = false): Scenario {
+  const other = (say: string): Scenario => ({ id: "freeform", command: "", note: "", prompt: text, title: "", beats: [{ say }] });
+  // Its answers are about its own photo, never about one of the user's.
+  if (attached) return other(unseen);
+  const t = text.toLowerCase();
+  if (features) {
+    const wanted: Feature | null = /\b(break|rest|pause between)\b/.test(t) ? "break" : /colou?r|calm|blue/.test(t) ? "calm" : /session|today|count/.test(t) ? "sessions" : null;
+    if (wanted && !features.includes(wanted)) {
+      const f = followUps[wanted];
+      return { id: `timer:${wanted}`, command: "", note: "", prompt: text, title: "Focus timer", beats: [{ build: wanted }, { say: f.done }] };
+    }
+    if (wanted) return { id: `timer:${wanted}`, command: "", note: "", prompt: text, title: "Focus timer", beats: [{ say: "The timer already does that. Pick an earlier version under it to go back to one that does not." }] };
+  }
+  if (/timer|pomodoro/.test(t)) return scenario("timer");
+  if (/\bplot|chart|graph/.test(t)) return scenario("plot");
+  if (/\bdocs?\b|documentation/.test(t)) return scenario("docs");
+  if (/photo|picture/.test(t)) return scenario("photo");
+  if (/weather|jacket|lisbon/.test(t)) return scenario("weather");
+  if (/\bbat\b.*\bball\b/.test(t)) return scenario("think");
+  if (/\blists?\b|scroll/.test(t)) return scenario("list");
+  if (/animat|motion/.test(t)) return scenario("motion");
+  if (/computed/.test(t)) return { ...scenario("computed"), beats: [{ say: computedValue }] };
+  if (/\bsave|reload|dev server/.test(t)) return { ...scenario("reload"), beats: [{ say: reloadStart + reloadRest }] };
+  return other(freeform);
 }
 
-const pastPrompts = [
-  ["Can you suggest a name for a hiking club?", "How about **Switchback Society**, **Trail Mix** or **The Ridge Walkers**? The first one sounds the friendliest."],
-  ["What's a quick dinner with eggs and spinach?", "A **frittata**: sauté the spinach, pour in six beaten eggs, cook on low for 8 minutes, then finish under the grill for 3."],
-  ["Convert 3 cups of flour to grams.", "About **375 g** of all-purpose flour (125 g per cup, spooned and leveled)."],
-  ["Is it 'affect' or 'effect' here: the rain will ___ the game?", "**Affect**: it's the verb. *Effect* is usually the noun, as in *the effect of the rain*."],
-  ["Give me a one-line summary of photosynthesis.", "Plants use sunlight to turn water and carbon dioxide into sugar, releasing oxygen."],
-  ["How do I center a view in a flex container?", "Set `alignItems: \"center\"` and `justifyContent: \"center\"` on the container."],
-  ["What's the capital of Australia?", "**Canberra**, not Sydney: it was chosen as a compromise between Sydney and Melbourne."],
-  ["Write a haiku about Mondays.", "*Alarm sings too soon*\n\n*coffee steams against the glass*\n\n*the week opens slow*"],
-];
-
-/** A long conversation over three days, for scrolling. */
-export function history(nextId: () => string): Msg[] {
-  const out: Msg[] = [];
-  const days = ["Monday, October 12", "Yesterday", "Today"];
-  days.forEach((label, day) => {
-    out.push({ kind: "date", id: nextId(), label });
-    for (let i = 0; i < 20; i++) {
-      const [q, a] = pastPrompts[(day * 20 + i) % pastPrompts.length];
-      out.push({ kind: "user", id: nextId(), text: q });
-      out.push({ kind: "assistant", id: nextId(), model: "Swift", script: "history", tools: [], md: a, status: "done" });
-    }
-  });
-  return out;
+/** A title from the message's own words, until the reply names the conversation. */
+export function titleOf(text: string): string {
+  const line = text.trim().split("\n")[0];
+  if (line.length <= 40) return line;
+  return `${line.slice(0, 40).replace(/\s+\S*$/, "")}…`;
 }

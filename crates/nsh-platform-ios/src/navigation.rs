@@ -403,7 +403,7 @@ fn scroll_under_header(root: &UIView) -> Option<Retained<UIScrollView>> {
     best.map(|(_, scroll)| scroll)
 }
 
-fn first_responder(view: &UIView) -> Option<Retained<UIView>> {
+pub(crate) fn first_responder(view: &UIView) -> Option<Retained<UIView>> {
     if view.isFirstResponder() {
         return Some(view.retain());
     }
@@ -412,23 +412,37 @@ fn first_responder(view: &UIView) -> Option<Retained<UIView>> {
         .find_map(|child| first_responder(&child))
 }
 
+/// What is presented last over `window`'s app, if that is a modal.
+fn front_modal(window: &objc2_ui_kit::UIWindow) -> Option<Retained<ModalController>> {
+    let mut top = window.rootViewController()?;
+    while let Some(next) = top.presentedViewController() {
+        top = next;
+    }
+    top.downcast::<ModalController>().ok()
+}
+
 // During a focus handoff the scrub can reach the presenter. Consume it
 // only when the top modal actually blocks what is behind it (leaving
 // undimmed sheets at or below largestUndimmedDetent to let the page
 // behind handle escape).
 pub(crate) fn escape_modal(view: &UIView) -> bool {
-    let Some(mut top) = view.window().and_then(|window| window.rootViewController()) else {
-        return false;
-    };
-    while let Some(next) = top.presentedViewController() {
-        top = next;
-    }
-    let Some(modal) = top.downcast_ref::<ModalController>() else {
+    let Some(modal) = view.window().and_then(|window| front_modal(&window)) else {
         return false;
     };
     if !modal.blocks_behind() {
         return false;
     }
+    modal.cancel();
+    true
+}
+
+/// Closes the overlay open in the modal in front (a menu in a sheet) that
+/// hears the escape gesture before the modal; false without one.
+#[cfg(feature = "dev")]
+pub(crate) fn escape_overlay(window: &objc2_ui_kit::UIWindow) -> bool {
+    let Some(modal) = front_modal(window).filter(|modal| modal.ivars().hears_back.get()) else {
+        return false;
+    };
     modal.cancel();
     true
 }
@@ -551,6 +565,9 @@ pub(crate) struct ModalIvars {
     /// `closeOnEscape`: the Escape key (and VoiceOver's escape gesture)
     /// closes it natively.
     close_on_escape: Cell<bool>,
+    /// An overlay open in it (a menu) takes those first: the core listens
+    /// to `BackPress` on it.
+    hears_back: Cell<bool>,
     /// It appears and leaves with an animation.
     animated: Cell<bool>,
     /// The user closed it natively; the app has not hidden it yet.
@@ -565,6 +582,9 @@ pub(crate) struct ModalIvars {
     /// a picker, a share sheet) to close ([`hold_under_system_ui`]): a
     /// modal presented over it meanwhile would go with it once it runs.
     held: Cell<bool>,
+    /// Runs when it is gone after the user closed it natively
+    /// ([`ModalController::when_closed_natively`]).
+    closed_natively: RefCell<Option<Box<dyn Fn()>>>,
     /// The identifiers of the sheet's UIKit detents, the configured detent to
     /// report to JS, and the effective detent kind UIKit uses (for iOS 15
     /// medium/large fallback).
@@ -682,6 +702,11 @@ define_class!(
             crate::system::prefers_status_bar_hidden()
         }
 
+        #[unsafe(method(prefersHomeIndicatorAutoHidden))]
+        fn prefers_home_indicator_auto_hidden(&self) -> bool {
+            crate::system::prefers_home_indicator_auto_hidden()
+        }
+
         #[unsafe(method(preferredStatusBarUpdateAnimation))]
         fn preferred_status_bar_update_animation(&self) -> objc2_ui_kit::UIStatusBarAnimation {
             crate::system::status_bar_animation()
@@ -773,11 +798,13 @@ impl ModalController {
             orientations: Cell::new(UIInterfaceOrientationMask::empty()),
             close_on_swipe: Cell::new(false),
             close_on_escape: Cell::new(false),
+            hears_back: Cell::new(false),
             animated: Cell::new(true),
             closed: Cell::new(false),
             dismissing: Cell::new(false),
             deferred: Cell::new(false),
             held: Cell::new(false),
+            closed_natively: RefCell::new(None),
             detents: RefCell::new(Vec::new()),
             screen: Cell::new(0.0),
             detent_metrics: Cell::new(None),
@@ -965,8 +992,13 @@ impl ModalController {
         }
     }
 
-    /// Escape: reported as `cancel`, and closed natively with
-    /// `closeOnEscape` (reported when done).
+    /// Whether an overlay open in it takes Escape before it does.
+    pub(crate) fn set_hears_back(&self, hears: bool) {
+        self.ivars().hears_back.set(hears);
+    }
+
+    /// Escape: for an overlay open in it, else reported as `cancel`, and
+    /// closed natively with `closeOnEscape` (reported when done).
     fn cancel(&self) {
         let ivars = self.ivars();
         // Not presented, already dismissing, or under another modal (the top one handles it).
@@ -978,6 +1010,10 @@ impl ModalController {
             return;
         }
         let (id, control) = (ivars.id, ivars.control.clone());
+        if ivars.hears_back.get() {
+            control.dispatch_event(id, EventKind::BackPress, EventPayload::None);
+            return;
+        }
         control.dispatch_event(id, EventKind::RequestClose, close_reason("cancel"));
         if !ivars.close_on_escape.get() {
             return;
@@ -987,8 +1023,19 @@ impl ModalController {
         let block = block2::RcBlock::new(move || {
             dismissed.restore_focus();
             control.dispatch_event(id, EventKind::Dismiss, EventPayload::None);
+            if let Some(done) = dismissed.ivars().closed_natively.take() {
+                done();
+            }
         });
         self.dismissViewControllerAnimated_completion(ivars.animated.get(), Some(&block));
+    }
+
+    /// Runs `done` when it is gone, if the user closed it natively
+    /// ([`ModalController::cancel`]): the app's own dismissal
+    /// ([`ModalHost::dismiss`]) tells nothing then, and may have come (and
+    /// cleared `closed`) in an earlier batch.
+    pub(crate) fn when_closed_natively(&self, done: impl Fn() + 'static) {
+        *self.ivars().closed_natively.borrow_mut() = Some(Box::new(done));
     }
 
     /// Lays the modal's content out at the size it is presented at.
@@ -1293,6 +1340,15 @@ pub(crate) fn back_swipes(nav: &UINavigationController) -> Vec<Retained<UIGestur
         .collect()
 }
 
+/// The way a drag goes back in `view`.
+fn back_direction(view: &UIView) -> nsh_core::PanDirection {
+    if view.effectiveUserInterfaceLayoutDirection() == UIUserInterfaceLayoutDirection::RightToLeft {
+        nsh_core::PanDirection::Left
+    } else {
+        nsh_core::PanDirection::Right
+    }
+}
+
 /// Whether a `panActivation` can recognize a mid-page drag in `back_dir`,
 /// so iOS 26's content pop recognizer should wait for it to fail first.
 /// Edge pans defer to back swipes instead; vertical-only pans and pans
@@ -1310,10 +1366,21 @@ fn activation_competes_with_content_pop(
     }
 }
 
-/// Whether `recognizer` is a stack's iOS 26 content pop recognizer and
-/// `other` is a descendant view's horizontal pan that should win over a
-/// mid-page swipe back.
-fn content_pop_defers_to(
+/// Which of a stack's two swipes back.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BackSwipe {
+    /// The screen edge's (`interactivePopGestureRecognizer`).
+    Edge,
+    /// iOS 26's, from anywhere in the page.
+    Content,
+}
+
+/// Whether `recognizer` is a stack's `swipe` and `other` a descendant
+/// view's pan, not one from an edge, that a drag in the swipe's direction
+/// can start: the content's swipe waits for that pan to fail, and that pan
+/// waits for the edge's, which fails at once for a drag from elsewhere.
+fn swipe_meets_pan(
+    swipe: BackSwipe,
     recognizer: &UIGestureRecognizer,
     other: &UIGestureRecognizer,
     is_plain_horizontal_pan: impl FnOnce() -> bool,
@@ -1333,18 +1400,14 @@ fn content_pop_defers_to(
     else {
         return false;
     };
-    let is_content_pop = content_back_swipe(&nav)
-        .is_some_and(|r| std::ptr::eq::<UIGestureRecognizer>(&*r, recognizer));
-    if !is_content_pop {
+    let own = match swipe {
+        BackSwipe::Edge => nav.interactivePopGestureRecognizer(),
+        BackSwipe::Content => content_back_swipe(&nav),
+    };
+    if !own.is_some_and(|r| std::ptr::eq::<UIGestureRecognizer>(&*r, recognizer)) {
         return false;
     }
-    let back_dir = if nav_view.effectiveUserInterfaceLayoutDirection()
-        == UIUserInterfaceLayoutDirection::RightToLeft
-    {
-        nsh_core::PanDirection::Left
-    } else {
-        nsh_core::PanDirection::Right
-    };
+    let back_dir = back_direction(&nav_view);
     if let Some(pan) = other.downcast_ref::<crate::touch::ActivatedPan>() {
         return activation_competes_with_content_pop(pan.activation(), back_dir);
     }
@@ -1371,6 +1434,36 @@ pub(crate) fn is_back_swipe(view: &UIView, other: &UIGestureRecognizer) -> bool 
             .iter()
             .any(|r| std::ptr::eq::<UIGestureRecognizer>(&**r, other))
         {
+            return true;
+        }
+        nav = n.navigationController();
+    }
+    false
+}
+
+/// Whether the finger on `view` may still become, or is, the swipe back from
+/// the screen's edge of a stack around it, and `activation` could take that
+/// drag: it activates once the swipe fails (at once for a finger that went
+/// down elsewhere, and as it would begin on a page with nothing to go back
+/// to or without `popOnSwipe`).
+pub(crate) fn edge_swipe_goes_first(view: &UIView, activation: nsh_core::PanActivation) -> bool {
+    if !activation_competes_with_content_pop(activation, back_direction(view)) {
+        return false;
+    }
+    let Some(controller) = controller_of(view) else {
+        return false;
+    };
+    let mut nav = match controller.clone().downcast::<UINavigationController>() {
+        Ok(nav) => Some(nav),
+        Err(_) => controller.navigationController(),
+    };
+    while let Some(n) = nav {
+        if n.interactivePopGestureRecognizer().is_some_and(|r| {
+            use objc2_ui_kit::UIGestureRecognizerState as State;
+            r.isEnabled()
+                && r.numberOfTouches() > 0
+                && matches!(r.state(), State::Possible | State::Began | State::Changed)
+        }) {
             return true;
         }
         nav = n.navigationController();
@@ -1785,7 +1878,11 @@ impl NavController {
         compensating.set(false);
     }
 
-    fn new(mtm: MainThreadMarker, stack: NodeId, mounter: SharedMounter) -> Retained<Self> {
+    pub(crate) fn new(
+        mtm: MainThreadMarker,
+        stack: NodeId,
+        mounter: SharedMounter,
+    ) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(NavIvars {
             stack,
             mounter,
@@ -1973,14 +2070,21 @@ define_class!(
             recognizer: &UIGestureRecognizer,
             other: &UIGestureRecognizer,
         ) -> bool {
-            let mtm = self.mtm();
-            content_pop_defers_to(recognizer, other, || {
-                self.ivars()
-                    .mounter
-                    .get(mtm)
-                    .try_borrow()
-                    .ok()
-                    .is_some_and(|m| m.as_ref().is_some_and(|m| m.is_horizontal_plain_pan(other)))
+            swipe_meets_pan(BackSwipe::Content, recognizer, other, || {
+                self.is_plain_horizontal_pan(other)
+            })
+        }
+
+        /// Without this the two race: a pan with a small `activeOffsetX`
+        /// recognized first and took the drags from the screen's edge.
+        #[unsafe(method(gestureRecognizer:shouldBeRequiredToFailByGestureRecognizer:))]
+        fn required_to_fail_by(
+            &self,
+            recognizer: &UIGestureRecognizer,
+            other: &UIGestureRecognizer,
+        ) -> bool {
+            swipe_meets_pan(BackSwipe::Edge, recognizer, other, || {
+                self.is_plain_horizontal_pan(other)
             })
         }
     }
@@ -2146,12 +2250,12 @@ fn make_bar_button(
 }
 
 /// An SF Symbol image, or `None` when the name is unknown.
-fn system_image(name: &str) -> Option<Retained<UIImage>> {
+pub(crate) fn system_image(name: &str) -> Option<Retained<UIImage>> {
     UIImage::systemImageNamed(&NSString::from_str(name))
 }
 
 /// Dispatches a menu / press id as the root's `Menu` event.
-fn menu_select(
+pub(crate) fn menu_select(
     mounter: &SharedMounter,
     mtm: MainThreadMarker,
     id: u32,
@@ -2249,6 +2353,7 @@ fn menu_element(
             items,
             icon: _,
             symbol,
+            subtitle: _,
             inline,
         } => {
             let child_enabled = enabled && *submenu_enabled;
@@ -2681,6 +2786,51 @@ fn make_header_item(
     button
 }
 
+/// For each of the `new` items, the one of `old` whose button it keeps where
+/// the lists are not the [same](same_buttons): its index, each used once. An
+/// item added, removed or moved leaves the other buttons as they are, with
+/// the menu open in one of them.
+fn kept_buttons(old: &[HeaderItem], new: &[HeaderItem]) -> Vec<Option<usize>> {
+    let mut used = vec![false; old.len()];
+    new.iter()
+        .map(|item| {
+            let at = (0..old.len())
+                .find(|&i| !used[i] && same_buttons(&old[i..=i], std::slice::from_ref(item)))?;
+            used[at] = true;
+            Some(at)
+        })
+        .collect()
+}
+
+/// The buttons of `items`: those of `old` whose items stay, updated, and new
+/// ones for the others.
+fn made_buttons(
+    mtm: MainThreadMarker,
+    old: Option<ItemsBar>,
+    items: &[HeaderItem],
+    mounter: &SharedMounter,
+    words: &StateWords,
+) -> ItemsBar {
+    let (cached, old_buttons, old_targets) = old.unwrap_or_default();
+    let mut targets = Vec::with_capacity(items.len());
+    let buttons = items
+        .iter()
+        .zip(kept_buttons(&cached, items))
+        .map(|(item, from)| {
+            let Some(from) = from else {
+                return make_header_item(mtm, item, mounter.clone(), &mut targets, words);
+            };
+            let (button, target) = (old_buttons[from].clone(), old_targets[from].clone());
+            if cached[from] != *item {
+                update_header_item(mtm, item, &button, target.as_deref(), mounter, words);
+            }
+            targets.push(target);
+            button
+        })
+        .collect();
+    (items.to_vec(), buttons, targets)
+}
+
 /// The accessibility label of the first labelled view in `view` (itself
 /// first): what VoiceOver reads for the bar button standing in for it.
 fn first_label(view: &UIView) -> Option<Retained<NSString>> {
@@ -2964,6 +3114,15 @@ impl StackDelegate {
         if let Some((page, closing, _)) = pending {
             screen_transition_event(&page, EventKind::TransitionEnd, closing);
         }
+    }
+
+    fn is_plain_horizontal_pan(&self, pan: &UIGestureRecognizer) -> bool {
+        self.ivars()
+            .mounter
+            .get(self.mtm())
+            .try_borrow()
+            .ok()
+            .is_some_and(|m| m.as_ref().is_some_and(|m| m.is_horizontal_plain_pan(pan)))
     }
 
     fn with_mounter(&self, f: impl FnOnce(&mut crate::mount::Mounter)) {
@@ -3454,12 +3613,15 @@ pub(crate) struct ScreenHost {
     /// (UIKit keeps a bar button's target weakly).
     left_system: RefCell<Option<SystemBarItem>>,
     right_system: RefCell<Option<SystemBarItem>>,
-    /// `ios.headerLeftItems` / `ios.headerRightItems`: rebuilt when the
-    /// buttons change ([`same_buttons`]), updated in place otherwise.
+    /// `ios.headerLeftItems` / `ios.headerRightItems`: the buttons of items
+    /// that stay are updated in place ([`same_buttons`], [`kept_buttons`]),
+    /// the others made.
     left_items: RefCell<Option<ItemsBar>>,
     right_items: RefCell<Option<ItemsBar>>,
     /// The screen's root view, placed by the core.
     pub(crate) view: Retained<NshView>,
+    /// The page's own background color, behind it as well.
+    background: Cell<Color>,
     pub(crate) config: ScreenConfig,
     /// A pop UIKit makes of this page moves its heroes
     /// ([`crate::mount::Mounter::hero_flights`]): its `Dismiss` comes after
@@ -3468,6 +3630,23 @@ pub(crate) struct ScreenHost {
 }
 
 impl ScreenHost {
+    /// Shows the page's opaque `color` where its content does not reach yet:
+    /// UIKit sizes the controller's view at once (as the keyboard goes away),
+    /// the core the page at its next layout.
+    pub(crate) fn set_background(&self, color: Color) {
+        if self.background.replace(color) == color {
+            return;
+        }
+        if let Some(root) = self.controller.view() {
+            let shown = if color.0 & 0xff == 0xff {
+                ui_color(color)
+            } else {
+                UIColor::systemBackgroundColor()
+            };
+            root.setBackgroundColor(Some(&shown));
+        }
+    }
+
     pub(crate) fn new(mtm: MainThreadMarker, id: NodeId, control: EngineControl) -> Self {
         let controller = ScreenController::new(mtm, id, control);
         let view = NshView::new(mtm);
@@ -3477,6 +3656,7 @@ impl ScreenHost {
         }
         Self {
             controller,
+            background: Cell::new(Color::TRANSPARENT),
             view,
             config: ScreenConfig::default(),
             heroes_flying: Cell::new(false),
@@ -3540,21 +3720,15 @@ impl ScreenHost {
         // the bar.
         let items = |kept: &RefCell<Option<ItemsBar>>, items: &[HeaderItem]| {
             let mut kept = kept.borrow_mut();
-            // Rebuild only when the buttons themselves change; a menu's
-            // `checked` state would otherwise flash the bar on every choice.
+            // A button is made only for an item that is new or changes kind: a
+            // menu's `checked` state would otherwise flash the bar on every
+            // choice, and another item's coming close the menu open here.
             let rebuild = kept
                 .as_ref()
                 .is_none_or(|(cached, ..)| !same_buttons(cached, items));
             if rebuild {
                 if let Some(mounter) = press.clone() {
-                    let mut targets = Vec::new();
-                    let buttons: Vec<_> = items
-                        .iter()
-                        .map(|item| {
-                            make_header_item(mtm, item, mounter.clone(), &mut targets, words)
-                        })
-                        .collect();
-                    *kept = Some((items.to_vec(), buttons, targets));
+                    *kept = Some(made_buttons(mtm, kept.take(), items, &mounter, words));
                 } else {
                     *kept = None;
                 }
@@ -3932,6 +4106,7 @@ impl ModalHost {
         // Kept under system UI last time it went (`hold_under_system_ui`).
         if let Some(view) = self.controller.view() {
             view.setUserInteractionEnabled(true);
+            view.setHidden(false);
         }
         let Some(mut presenter) = controller_of(from) else {
             return log::warn!("cannot present a modal: no view controller shows the app");
@@ -3968,10 +4143,7 @@ impl ModalHost {
                 (size.height - 60.0).max(0.0),
             ));
         }
-        controller.setModalTransitionStyle(match c.animation {
-            ModalAnimation::Fade => UIModalTransitionStyle::CrossDissolve,
-            _ => UIModalTransitionStyle::CoverVertical,
-        });
+        controller.setModalTransitionStyle(transition_style(c.animation));
         controller.ivars().return_focus.set(voice_over_focus());
         if let Some(view) = controller.view() {
             let color = if sheet {
@@ -4024,6 +4196,11 @@ impl ModalHost {
         if self.presented && !self.controller.ivars().closed.get() {
             self.controller.apply_sheet(&config, Some(&self.config));
         }
+        // UIKit reads it again as the modal goes.
+        if config.animation != self.config.animation {
+            self.controller
+                .setModalTransitionStyle(transition_style(config.animation));
+        }
         self.config = config;
     }
 
@@ -4052,6 +4229,14 @@ impl ModalHost {
         // modal together). The presenter dismisses this modal and every
         // controller above it.
         dismiss_settled(self.controller.clone(), animated, block, false);
+    }
+}
+
+/// How UIKit brings a modal of `animation` in and takes it away.
+fn transition_style(animation: ModalAnimation) -> UIModalTransitionStyle {
+    match animation {
+        ModalAnimation::Fade => UIModalTransitionStyle::CrossDissolve,
+        _ => UIModalTransitionStyle::CoverVertical,
     }
 }
 
@@ -4157,7 +4342,8 @@ fn system_ui_over(controller: &UIViewController) -> bool {
 /// milliseconds.
 const HELD_LOOK_MS: u64 = 250;
 
-/// Keeps `controller` presented, its content gone and taking no touches,
+/// Keeps `controller` presented and taking no touches, a sheet with what
+/// it still shows and a full-screen modal (which has no look of its own) hidden,
 /// until the system UI over it closes, then dismisses it. Dismissed through
 /// its presenter now, it would take that UI along, and UIKit tells no one:
 /// an alert's actions, a picker's delegate, a share sheet's completion
@@ -4174,6 +4360,7 @@ fn hold_under_system_ui(
     controller.ivars().held.set(true);
     if let Some(view) = controller.view() {
         view.setUserInteractionEnabled(false);
+        view.setHidden(!controller.ivars().is_sheet.get());
     }
     let mtm = controller.mtm();
     let bound = MainThreadBound::new((controller, done), mtm);
@@ -4455,6 +4642,102 @@ mod tests {
         DefinedClass, SharedMounter, StackDelegate, UINavigationController,
         activation_competes_with_content_pop, badge_symbol,
     };
+
+    /// A list that grows, shrinks or changes order keeps the buttons of the
+    /// items still in it.
+    #[test]
+    fn an_item_keeps_its_button_wherever_it_moves() {
+        use std::sync::Arc;
+
+        use nsh_core::{HeaderItem, HeaderItemContent, HeaderSystemItem};
+
+        use super::kept_buttons;
+
+        let item = |key: Option<&str>, content, menu: bool| {
+            HeaderItem::from_parts(
+                key.map(Arc::from),
+                content,
+                None,
+                false,
+                1,
+                menu.then(Vec::new),
+            )
+        };
+        let named = |name: &str| HeaderItemContent::Symbol(Arc::from(name));
+        let symbol = |key: &str| item(Some(key), named(key), false);
+        let unkeyed = |name: &str| item(None, named(name), false);
+        let (more, mail) = (item(Some("more"), named("more"), true), symbol("mail"));
+        let pair = [more.clone(), mail.clone()];
+        assert_eq!(
+            kept_buttons(std::slice::from_ref(&more), &pair),
+            [Some(0), None]
+        );
+        assert_eq!(kept_buttons(&pair, std::slice::from_ref(&mail)), [Some(1)]);
+        assert_eq!(
+            kept_buttons(&pair, &[mail.clone(), more.clone()]),
+            [Some(1), Some(0)]
+        );
+        // A button that gets a menu, or shows another system item, is new.
+        assert_eq!(
+            kept_buttons(&pair, &[symbol("more"), mail]),
+            [None, Some(1)]
+        );
+        let system = |kind| item(Some("s"), HeaderItemContent::SystemItem(kind), false);
+        let (add, done) = (
+            system(HeaderSystemItem::Add),
+            system(HeaderSystemItem::Done),
+        );
+        assert_eq!(kept_buttons(&[add], &[done, more]), [None, None]);
+        // Without keys, by what they show, each button once.
+        assert_eq!(
+            kept_buttons(
+                &[unkeyed("a"), unkeyed("b")],
+                &[unkeyed("b"), unkeyed("b"), unkeyed("a")]
+            ),
+            [Some(1), None, Some(0)]
+        );
+    }
+
+    /// A button that comes beside another leaves it the same object, so the
+    /// menu open in it stays.
+    #[test]
+    fn a_new_header_button_leaves_the_others_as_they_are() {
+        use std::{cell::RefCell, sync::Arc};
+
+        use dispatch2::MainThreadBound;
+        use nsh_core::{HeaderItem, HeaderItemContent};
+        use objc2::{MainThreadMarker, rc::Retained};
+
+        // SAFETY: the buttons are made, read and dropped on this test thread.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let mounter = SharedMounter::new(MainThreadBound::new(RefCell::new(None), mtm));
+        // Kept: see `a_stack_shown_with_no_page_is_left_alone`.
+        std::mem::forget(mounter.clone());
+        let item = |key: &str, symbol: &str, menu: bool| {
+            let content = HeaderItemContent::Symbol(Arc::from(symbol));
+            HeaderItem::from_parts(
+                Some(Arc::from(key)),
+                content,
+                None,
+                false,
+                1,
+                menu.then(Vec::new),
+            )
+        };
+        let words = crate::state_words::for_language("en");
+        let made =
+            |old, items: &[HeaderItem]| super::made_buttons(mtm, old, items, &mounter, words);
+        let more = || item("more", "ellipsis.circle", true);
+        let first = made(None, &[more()]);
+        let kept = first.1[0].clone();
+        let both = made(Some(first), &[item("mail", "envelope", false), more()]);
+        assert_eq!(Retained::as_ptr(&both.1[1]), Retained::as_ptr(&kept));
+        assert!(both.2[0].is_some() && both.2[1].is_none(), "targets follow");
+        let mail = both.1[0].clone();
+        let one = made(Some(both), &[item("mail", "envelope.open", false)]);
+        assert_eq!(Retained::as_ptr(&one.1[0]), Retained::as_ptr(&mail));
+        assert!(one.2[0].is_some());
+    }
 
     /// UIKit tells a stack laid out with no page that it shows nil (a column
     /// of a split that expands, before its pages come back).

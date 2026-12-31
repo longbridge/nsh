@@ -106,14 +106,15 @@ impl MountSink for ChannelSink {
     }
 }
 
-/// Waits until `ready`, 5 seconds at most. An app's first batch can take
-/// longer on a busy machine than a test waits for the batches after it: a
-/// test that takes what comes within a moment waits for that one first.
+/// Waits until `ready`, 30 seconds at most: some apps take a second of CPU
+/// time to start, several times that on a busy machine. An app's first batch
+/// can take longer there than a test waits for the batches after it: a test
+/// that takes what comes within a moment waits for that one first.
 #[track_caller]
 fn wait_until(ready: impl Fn() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while !ready() {
-        assert!(Instant::now() < deadline, "the app sent nothing in 5 s");
+        assert!(Instant::now() < deadline, "the app sent nothing in 30 s");
         std::thread::sleep(Duration::from_millis(1));
     }
 }

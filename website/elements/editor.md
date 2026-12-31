@@ -703,10 +703,18 @@ it near the bottom of the window):
   or firing `onCompletionAccept`. Typing filters these items in place. The editor shifts the ranges to follow what
   you type and cancels acceptance if you edit inside an extra replacement.
 - An item of kind `"snippet"` inserts an LSP snippet at the primary caret: `$n` and `${n}` are empty placeholders,
-  `${n:default}` a placeholder with text, `${n|one,two|}` a choice (the first text), `${VAR:default}` a variable (`$VAR` and
+  `${n:default}` a placeholder with text, `${n|one,two|}` a choice (the first text, opening a list of its options while
+  on that stop), `${VAR:default}` a variable (`$VAR` and
   `${VAR}` insert nothing), `$0` the final stop, and `\$`, `\}` and `\\` escapes.
   Within a choice, use `\,` for a literal comma and `\|` for a literal pipe. In TypeScript, for example,
-  `insertText: "${1|a\\,b,c|}"` inserts `a,b`. A nested placeholder inserts its default text.
+  `insertText: "${1|a\\,b,c|}"` inserts `a,b`. When a choice stop has multiple options, use Up and Down
+  (or Control+P / Control+N), Page Up and Page Down, and Enter or click (tap on touch screens) to replace the stop
+  and its linked placeholders in one undo step without firing `onCompletionAccept` or `additionalTextEdits` again
+  and move on to the next stop; Tab commits an option after you highlight one and moves on, or just moves on when
+  none is highlighted (for example when the current text is not one of the options). Shift+Tab reopens a previous
+  stop's choices. The first Escape (or pressing outside the list)
+  closes only the choice list while keeping snippet navigation active; a second Escape ends the walk.
+  A nested placeholder inserts its default text.
   The first placeholder is selected, Tab and Shift+Tab walk the stops, and placeholders with the same
   number are selected and edited together. `$0` (else the snippet's end) is last; Escape or an edit outside the
   placeholders ends the walk. Only `"snippet"` items are expanded; another item inserts its text as it is.
@@ -966,7 +974,8 @@ let editor!: EditorRef;
 | `sortLinesAscending`, `sortLinesDescending` | Sort the selected lines (every line with only a caret). |
 | `transformToUppercase`, `transformToLowercase`, `transformToTitleCase` | Change the case of the selections (a caret: its word). |
 | `trimTrailingWhitespace` | Remove the whitespace at the end of every line. |
-| `moveLinesUp`, `moveLinesDown`, `duplicateLinesUp`, `duplicateLinesDown`, `joinLines`, `transposeCharacters` | Rearrange. |
+| `moveLinesUp`, `moveLinesDown`, `duplicateLinesUp`, `duplicateLinesDown`, `joinLines` | Rearrange lines. |
+| `transposeCharacters` | Swap the characters around each caret, or the last two at a line end. The editor works from left to right and swaps each character at most once. |
 | `undo`, `redo` | Undo and redo. |
 | `fold`, `unfold`, `foldAll`, `unfoldAll` | Fold at the caret's line, or everything. |
 | `foldRecursive`, `unfoldRecursive` | Fold the caret's fold and every fold inside it, or unfold them. |

@@ -548,6 +548,12 @@ pub struct MouseEvent {
     pub tilt_x: f32,
     /// The pen's tilt in degrees, as [`TouchPoint::tilt_y`].
     pub tilt_y: f32,
+    /// Whether the mouse rests (for platforms:
+    /// [`MouseRest`](crate::input::MouseRest)): since it last moved, the
+    /// content under it did, so a view it enters came to the mouse, and what
+    /// it moves is a modifier key. A tooltip waits for the mouse's own move.
+    #[doc(hidden)]
+    pub at_rest: bool,
 }
 
 impl Default for MouseEvent {
@@ -562,6 +568,7 @@ impl Default for MouseEvent {
             pressure: 0.0,
             tilt_x: 0.0,
             tilt_y: 0.0,
+            at_rest: false,
         }
     }
 }
@@ -1343,10 +1350,10 @@ fn image_type(data: &[u8]) -> (&'static str, &'static str) {
     }
 }
 
-// Every kind has a bit of [`EventMask`].
-const _: () = assert!(EventKind::ALL.len() <= 128, "EventMask has 128 bits");
+// Every kind has a bit of [`EventMask`], whose last one is `first_move`'s.
+const _: () = assert!(EventKind::ALL.len() < 128, "EventMask has 128 bits");
 
-/// A set of [`EventKind`]s: one bit per kind, room for 128. Two words, not
+/// A set of [`EventKind`]s: one bit per kind, room for 127. Two words, not
 /// a `u128`: views keep it in Objective-C ivars, which take no 16-byte
 /// alignment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1384,6 +1391,23 @@ impl EventMask {
         } else {
             self.0[k / 64] &= !(1 << (k % 64));
         }
+    }
+
+    /// Whether the view's tooltip waits for the mouse's first move on it once
+    /// the content brought it under the mouse (for platforms:
+    /// [`MouseRest::first_move`](crate::input::MouseRest::first_move)), so it
+    /// hears that move also when it does not listen to moves.
+    #[doc(hidden)]
+    #[inline]
+    pub const fn first_move(self) -> bool {
+        self.0[1] & (1 << 63) != 0
+    }
+
+    /// Sets [`Self::first_move`].
+    #[doc(hidden)]
+    #[inline]
+    pub fn set_first_move(&mut self, enabled: bool) {
+        self.0[1] = self.0[1] & !(1 << 63) | (enabled as u64) << 63;
     }
 
     /// Returns true if no event is set.
@@ -1933,6 +1957,11 @@ pub enum KeyboardType {
     /// keyboard (the closest it has).
     #[prop(rename = "numbers-and-punctuation")]
     NumbersAndPunctuation,
+    /// Letters and digits of the Latin alphabet (`ascii-capable`): codes,
+    /// commands. An input method that composes (Pinyin, Kana) shows its
+    /// Latin layout.
+    #[prop(rename = "ascii-capable")]
+    AsciiCapable,
     /// E-mail addresses (`email-address`).
     #[prop(rename = "email-address")]
     Email,
@@ -2046,8 +2075,8 @@ pub enum HeaderItemContent {
 pub struct HeaderItem {
     /// Optional key for keeping a `UIBarButtonItem` across updates: a kept
     /// button takes the new title, symbol, label, menu and state in place.
-    /// Without a key, a button is kept only while its position and its
-    /// content are unchanged; any other change makes a new one. It is also
+    /// Without a key, a button is kept only while its content is
+    /// unchanged; any other change makes a new one. It is also
     /// the button's accessibility identifier, as a view's `testID` is:
     /// tests name it by `id:<key>`.
     pub key: Option<Arc<str>>,
@@ -2765,6 +2794,15 @@ pub enum ScreenProp {
     /// and dialogs share it.
     #[prop(js = "statusBar", on = SCREEN | MODAL)]
     StatusBar(Option<StatusBarSetting>),
+    /// `systemBarsHidden`: the page or dialog fills the screen (iOS and
+    /// Android; ignored on the desktops and the web): `true` hides the status
+    /// bar whatever its `statusBar` says, and with it Android's navigation
+    /// bar, which a swipe from the edge shows for a moment, and iOS's home
+    /// indicator, which shows again on a touch. Not set, it is what the page
+    /// or dialog below says, as the fields of `statusBar`; the bars come back
+    /// when the page or dialog that hid them goes.
+    #[prop(js = "systemBarsHidden", on = SCREEN | MODAL)]
+    SystemBarsHidden(Option<bool>),
     /// `ios={{ supportedOrientations }}` / `android={{ supportedOrientations }}`:
     /// the orientations the screen may take while the page is shown
     /// (default: the app's). Of the pages in the tree and displayed (not
@@ -3411,6 +3449,13 @@ pub enum Command {
     /// core handles it; platforms never see it.
     #[doc(hidden)]
     CancelPress,
+    /// This view became the responder on a move: the presses on it and
+    /// inside it end without `onPress` or `onLongPress`, reporting
+    /// `onPressUp`. Android and iOS act on it. The desktops do so on
+    /// [`Command::SetJsResponder`] and the web once a press moves, so they
+    /// ignore it.
+    #[doc(hidden)]
+    EndPresses,
     /// Select a range of an input (UTF-16 units; equal for a caret).
     /// Platforms drop it when the same batch brought the input a value
     /// they dropped as stale (`MountItem::InputValue`'s `count`): its
@@ -3801,6 +3846,10 @@ pub struct StatusBarConfig {
     pub hidden: bool,
     /// Animate the change.
     pub animated: bool,
+    /// The page or dialog shown fills the screen (`systemBarsHidden`): the
+    /// status bar is hidden, and with it Android's navigation bar and iOS's
+    /// home indicator.
+    pub full_screen: bool,
 }
 
 /// A status bar setting: what it sets; the fields it leaves out keep the
@@ -4296,7 +4345,8 @@ pub enum Prop {
     /// unfocuses), `"newline"` (inserts a line break; multiline inputs
     /// only). Default: `"blurAndSubmit"` for one line, `"newline"` for
     /// several. A multiline input that submits still takes line breaks
-    /// from Shift+Return or Option / Alt+Return on desktops.
+    /// from Shift+Return or Option / Alt+Return on hardware keyboards,
+    /// and on Android those the on-screen keyboard types.
     #[prop(js = "submitBehavior", on = INPUT)]
     SubmitBehavior(Option<SubmitBehavior>),
     /// `pasteBehavior`: what a paste does: `"insert"` (default) inserts its
@@ -4535,6 +4585,12 @@ pub enum Prop {
     /// layout, rather than laid out through (a holder of the app's JSX is).
     #[prop(js = "ownBox", internal)]
     OwnBox(bool),
+    /// Set by Rust components whose flex rows share their room equally (a
+    /// calendar's weeks): where its content gives the view's main size, it
+    /// is what its items need to flex by the same fraction, so equal shares
+    /// are each as wide as the widest item. Not a JS prop.
+    #[doc(hidden)]
+    IntrinsicFlexFraction(bool),
     /// An accessibility property.
     #[prop(nested)]
     Accessibility(AccessibilityProp),

@@ -1,0 +1,5 @@
+{
+  "name": "Host status bar",
+  "id": "com.longbridge.nsh.hostbarchecks",
+  "capabilities": { "statusBar": true }
+}

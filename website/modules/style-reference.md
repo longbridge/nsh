@@ -174,8 +174,8 @@ view()
 |---|---|---|---|
 | `width` | `DimensionValue` | `.w(…)`, `.w_full()`, `.size(…)` | Width. |
 | `height` | `DimensionValue` | `.h(…)`, `.h_full()` | Height. |
-| `minWidth` | `LengthValue` | `.min_w(…)` | Minimum width. |
-| `minHeight` | `LengthValue` | `.min_h(…)` | Minimum height. |
+| `minWidth` | `DimensionValue` | `.min_w(…)` | Minimum width, 0 by default. `"auto"` is CSS's automatic minimum: a flex item does not shrink below its content's smallest width. |
+| `minHeight` | `DimensionValue` | `.min_h(…)` | Minimum height, 0 by default. `"auto"` as for `minWidth`. |
 | `maxWidth` | `LengthValue` | `.max_w(…)`, `.max_w_full()` | Maximum width. |
 | `maxHeight` | `LengthValue` | `.max_h(…)`, `.max_h_full()` | Maximum height. |
 | `aspectRatio` | `number \| "auto" \| "16 / 9"` | `.aspect_ratio(r)`, `.aspect_square()` | Width divided by height, a number (`1.5`) or CSS's ratio (`"16 / 9"`); the missing dimension is computed from the other one. `"auto"` sets none. |
@@ -308,7 +308,7 @@ view().p_4().rounded(px(12.0)).bg(white()).shadow([
 |---|---|---|---|
 | `opacity` | `number \| AnimatedNode` | `.opacity(o)`, `.bind_opacity(&value)` | 0 (invisible) to 1. Takes a native animated value. |
 | `visibility` | `"visible" \| "hidden" \| "collapse"` | | Hidden views keep their space in layout (unlike `display: "none"`). On a span, its characters keep their place and are left out of copies and screen readers. |
-| `overflow` | `"visible" \| "hidden"` | `.overflow_hidden()` | `"hidden"` clips children to the view's bounds (and corners). |
+| `overflow` | `"visible" \| "hidden"` | `.overflow_hidden()`, `.overflow_visible()` | `"hidden"` clips children to the view's bounds (and corners). On Android, a native component's view is clipped to its box by default. An explicit `"visible"` lets the view draw past the box. |
 | `clipPath` | `string` | `.clip_path("polygon(…)")`, `.clip_path(ClipInset::new()…)`, `.clip_path_none()` | CSS's `clip-path`: the view and its children are drawn only inside a shape, and presses outside it reach what is behind. `inset(<top> <right> <bottom> <left> round <radius>)` is a rounded rectangle: one to four edges, then one to four lengths after `round`. `polygon(0 0, calc(100% - 16px) 0, 100% 16px, 100% 100%, 0 100%)` joins points, each its horizontal and vertical position; `nonzero,` (the default) or `evenodd,` before them is the fill rule, and `evenodd` leaves a hole where the outline runs around an area twice. Edges and points take lengths, percentages (of the view's width for left, right and horizontal positions, its height for the others) or a `calc()` of both. `"none"` (the default) draws the whole view. Rust takes the same text, and `ClipInset` builds an `inset()` from values. A transition animates it (`transitionProperty: "clip-path"`, `.transition_clip_path()`), from one inset to another, or between polygons with the same fill rule and number of points; any other change applies at once, as in CSS. The GPUI backend draws a polygon inside the rectangle around it; a terminal draws and takes presses inside that rectangle, for an inset too, with square corners. |
 | `backfaceVisibility` | `"visible" \| "hidden"` | `.backface_hidden()`, `.backface_visible()` | `"hidden"`: invisible while a 3D rotation turns it away. |
 | `verticalAlign` | `"baseline" \| "text-top" \| "text-bottom" \| "middle" \| "sub" \| "super" \| number \| string` | `.align_baseline()`, `.align_text_top()`, `.align_text_bottom()`, `.align_middle()`, `.align_sub()`, `.align_super()` | Where a view or image inside a `<Text>` sits in its line, as CSS's `vertical-align`: its bottom on the baseline (default), its top or bottom at the text font's top or bottom, or its middle half the x height above the baseline. `"sub"`, `"super"` and a length (points, `"0.25rem"`; a percentage is of the line height) move the baseline down or up: on a nested `<Text>`, its characters (`<sub>`, `<sup>`). The line grows to hold it. |
@@ -370,6 +370,7 @@ const angle = createAnimatedValue(0);
 > Platform limits:
 > - iOS applies only `opacity()`, `brightness()` up to 1 and `drop-shadow()` to views. `<Image>` takes every color filter and `blur()`, applied while the image is decoded.
 > - iOS `backdropFilter` blur uses a system material at a fraction, an approximation of the exact radius.
+> - `backdropFilter` applies color filters, such as `saturate()` and `grayscale()`, on Android, Windows and the web; iOS and macOS apply its `blur()`.
 > - Android needs API 31 for `blur()`, `drop-shadow()` and `backdropFilter`; below that only color filters apply. Blend modes need API 29.
 
 ### Transitions

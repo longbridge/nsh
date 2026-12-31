@@ -27,6 +27,8 @@ mod context;
 mod dev;
 mod encode;
 mod fps;
+#[cfg(feature = "link-gates")]
+mod gates;
 mod gpu;
 mod host;
 mod image_cache;
@@ -38,6 +40,8 @@ pub mod notifications;
 #[cfg(feature = "js")]
 mod package;
 pub mod permissions;
+#[doc(hidden)]
+pub mod picked_video;
 pub mod picker;
 mod pixels;
 mod presenting;
@@ -143,9 +147,15 @@ pub(crate) fn host_profile() -> nsh_engine::package::HostProfile {
 /// which make components by name. A Rust app always exports its sets
 /// ([`ui_sets!`]), so without `js` only the core part is registered and the
 /// linker can drop the components the app never makes.
-#[cfg(feature = "js")]
+#[cfg(all(feature = "js", not(feature = "link-gates")))]
 fn fallback_sets() -> Vec<nsh_core::element::Registry> {
     vec![nsh_base::registry()]
+}
+
+/// The parts of `nsh/base` this link of the library has ([`gates`]).
+#[cfg(feature = "link-gates")]
+fn fallback_sets() -> Vec<nsh_core::element::Registry> {
+    vec![gates::registry()]
 }
 
 #[cfg(not(feature = "js"))]
@@ -240,6 +250,8 @@ use jni::{JavaVM, sys::jint};
 #[unsafe(no_mangle)]
 pub extern "system" fn JNI_OnLoad(vm: JavaVM, _: *mut c_void) -> jint {
     logger::log_panics();
+    #[cfg(feature = "link-gates")]
+    gates::install();
     match java::init(vm) {
         // Chinese and Japanese words for long presses and double taps.
         Ok(()) => {

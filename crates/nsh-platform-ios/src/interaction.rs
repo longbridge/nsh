@@ -13,20 +13,22 @@ use nsh_core::{
     AttributedText, BlendMode, Cursor, KeyframeAnimation, Keyframes, Transition, TransitionProps,
     ViewStyle, element::Spring, transition,
 };
+use nsh_platform_apple::animated_path;
 use objc2::{
     MainThreadMarker, MainThreadOnly, Message, msg_send, rc::Retained, runtime::AnyObject, sel,
 };
-use objc2_core_foundation::CGFloat;
-use objc2_foundation::{NSArray, NSNumber, NSRunLoop, NSRunLoopCommonModes, NSString, ns_string};
+use objc2_core_foundation::{CFRetained, CGFloat};
+use objc2_core_graphics::CGPath;
+use objc2_foundation::{NSArray, NSNumber, NSString, ns_string};
 use objc2_quartz_core::{
-    CABasicAnimation, CADisplayLink, CAKeyframeAnimation, CALayer, CAMediaTiming,
-    CAMediaTimingFunction, CASpringAnimation, CATransaction, kCAFillModeBackwards,
+    CABasicAnimation, CAKeyframeAnimation, CALayer, CAMediaTiming, CAMediaTimingFunction,
+    CASpringAnimation, CATransaction, kCAFillModeBackwards,
 };
 use objc2_ui_kit::{
     UIAxis, UIPointerEffect, UIPointerShape, UIPointerStyle, UITargetedPreview, UIView,
 };
 
-use crate::{target::EventTarget, text_view::TextView};
+use crate::{animation::Link, target::EventTarget, text_view::TextView};
 
 /// An `NSArray` of numbers, as the untyped arrays keyframe values are.
 fn numbers(values: &[f64]) -> Retained<NSArray> {
@@ -98,24 +100,52 @@ pub(crate) fn value(layer: &CALayer, key: &NSString) -> Option<Retained<AnyObjec
     unsafe { msg_send![layer, valueForKey: key] }
 }
 
+/// `from` and `to`, two values of a property, for an animation between them.
+/// Two outlines of boxes get the same segments, which Core Animation needs to
+/// move one to the other.
+pub(crate) fn between(
+    from: Retained<AnyObject>,
+    to: Retained<AnyObject>,
+) -> (Retained<AnyObject>, Retained<AnyObject>) {
+    let path = |value| crate::spring::foundation(value).downcast_ref::<CGPath>();
+    let paths = path(&from).zip(path(&to));
+    let Some((a, b)) = paths.and_then(|(a, b)| animated_path::matched(a, b)) else {
+        return (from, to);
+    };
+    let object = |path: CFRetained<CGPath>| {
+        // SAFETY: a path is an Objective-C object, and its reference moves.
+        unsafe { Retained::from_raw(CFRetained::into_raw(path).as_ptr().cast()) }.expect("a path")
+    };
+    (object(a), object(b))
+}
+
 /// A press and its release can arrive before the first frame. Even if
 /// the layer already shows the new value, an earlier transition may still
-/// be headed elsewhere. Additive animations have relative destinations.
+/// be headed elsewhere.
 fn needs_change(layer: &CALayer, key: &NSString, from: &AnyObject, to: &AnyObject) -> bool {
-    // SAFETY: NSObject's equality test on values of the same property.
-    let at_target = |value: &AnyObject| -> bool { unsafe { msg_send![value, isEqual: to] } };
-    if !at_target(from) {
+    if !is_equal(from, to) {
         return true;
     }
-    // SAFETY: only reads the animation installed for this property.
-    let pending = unsafe { layer.animationForKey(key) }
-        .and_then(|a| a.downcast::<CABasicAnimation>().ok())
-        .filter(|a| !a.isAdditive())
-        .and_then(|a| a.toValue());
-    if pending.is_some_and(|end| !at_target(&end)) {
+    if is_headed_elsewhere(layer, key, to) {
         layer.removeAnimationForKey(key);
     }
     false
+}
+
+/// Whether an animation of `layer`'s `key` ends at another value than `to`.
+/// Additive animations have relative destinations.
+pub(crate) fn is_headed_elsewhere(layer: &CALayer, key: &NSString, to: &AnyObject) -> bool {
+    // SAFETY: only reads the animation installed for this property.
+    let end = unsafe { layer.animationForKey(key) }
+        .and_then(|a| a.downcast::<CABasicAnimation>().ok())
+        .filter(|a| !a.isAdditive())
+        .and_then(|a| a.toValue());
+    end.is_some_and(|end| !is_equal(&end, to))
+}
+
+fn is_equal(a: &AnyObject, b: &AnyObject) -> bool {
+    // SAFETY: NSObject's equality test on values of the same property.
+    unsafe { msg_send![a, isEqual: b] }
 }
 
 /// One property's change as an animation from `from` to `to`.
@@ -182,6 +212,7 @@ pub(crate) fn animate_geometry(layer: &CALayer, key: &NSString, apply: impl FnOn
     if !needs_change(layer, key, &from, &to) {
         return;
     }
+    let (from, to) = between(from, to);
     let animation = match SPRING.get() {
         Some(spring) => {
             let velocity = crate::spring::carried(layer, key, &from, &to);
@@ -294,21 +325,14 @@ pub(crate) fn coverage_animation(layer: &CALayer) -> Option<CoverageAnimation> {
 /// The texts whose color transitions (`transition-colors`), stepped on a
 /// display link that runs only while one does.
 pub(crate) struct TextColors {
-    link: Retained<CADisplayLink>,
+    link: Link,
     texts: Vec<Retained<TextView>>,
 }
 
 impl TextColors {
     pub(crate) fn new(target: &EventTarget) -> Self {
-        // SAFETY: `textColorFrame:` is implemented by `EventTarget`, which
-        // outlives the link (it is invalidated in `Drop`).
-        let link =
-            unsafe { CADisplayLink::displayLinkWithTarget_selector(target, sel!(textColorFrame:)) };
-        crate::animation::full_rate(&link);
-        link.setPaused(true);
-        // SAFETY: the main run loop and standard modes. Common modes keep
-        // the colors moving while a scroll view is tracking.
-        unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
+        // SAFETY: `textColorFrame:` is implemented by `EventTarget`.
+        let link = unsafe { Link::new(target, sel!(textColorFrame:)) };
         Self {
             link,
             texts: Vec::new(),
@@ -325,8 +349,12 @@ impl TextColors {
         old: &AttributedText,
         text: &AttributedText,
         style: &ViewStyle,
+        previews: Option<&crate::system_context_menu::ActivePreviews>,
     ) {
-        let recolor = if style.transition.is_some() && view.window().is_some() {
+        let recolor = if style.transition.is_some()
+            && view.window().is_some()
+            && !previews.is_some_and(|previews| previews.contains_view(view))
+        {
             let reduce_motion = objc2_ui_kit::UIAccessibilityIsReduceMotionEnabled();
             transition::recolor(old, text, style, reduce_motion)
         } else {
@@ -334,25 +362,34 @@ impl TextColors {
         };
         if view.recolor(recolor) && !self.texts.iter().any(|t| std::ptr::eq(&**t, view)) {
             self.texts.push(view.retain());
-            self.link.setPaused(false);
+            self.link.set_running(true);
         }
     }
 
     /// A tick of the display link: the next color of every text that
     /// transitions; the link pauses once none does.
     pub(crate) fn frame(&mut self) {
-        let now = self.link.targetTimestamp() * 1000.0;
-        self.texts.retain(|t| t.step_color(now));
+        let now = self.link.target_timestamp() * 1000.0;
+        let previews = crate::system_context_menu::active_previews();
+        self.texts.retain(|t| {
+            let running = t.step_color(now);
+            if !running && let Some(previews) = previews.as_ref() {
+                previews.mark_view_dirty(t);
+            }
+            running
+        });
+        if let Some(previews) = previews.as_ref() {
+            previews.flush();
+        }
         if self.texts.is_empty() {
-            self.link.setPaused(true);
+            self.link.set_running(false);
         }
     }
-}
 
-impl Drop for TextColors {
-    fn drop(&mut self) {
-        // The link retains its target; invalidating breaks the cycle.
-        self.link.invalidate();
+    /// Its link rests while the scene is in the background
+    /// ([`Link::suspend`]).
+    pub(crate) fn suspend(&self, suspended: bool) {
+        self.link.suspend(suspended);
     }
 }
 

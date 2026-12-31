@@ -677,6 +677,12 @@ impl AppView {
         deadline
     }
 
+    /// Waits `timeout`, or until the pictures to encode are encoded.
+    #[cfg(feature = "run-app")]
+    pub(crate) fn wait(&self, timeout: std::time::Duration) {
+        self.surface.wake.wait(timeout);
+    }
+
     /// Whether app code requested exit. Standalone loops close; embedders decide their own response.
     pub fn exit_requested(&self) -> bool {
         self.tree.exit
@@ -1206,8 +1212,8 @@ impl AppView {
         // shortcuts (such as terminal interrupt), and Escape / Ctrl+G cancels
         // a page selection while an unselected input holds focus. Other Copy
         // aliases check explicit app shortcuts first, then copy if unhandled.
-        let editing_field = self.editing_field();
-        let field_selected = editing_field
+        let focused_field = self.focused_field();
+        let field_selected = focused_field
             .and_then(|id| self.tree.get(id)?.field.as_ref())
             .is_some_and(|f| f.model.has_selection());
         if let Some(stroke) = stroke
@@ -1216,7 +1222,7 @@ impl AppView {
                     && self.selection.pre_shortcut_key(
                         key,
                         modifiers,
-                        editing_field.is_some(),
+                        focused_field.is_some(),
                         &self.tree,
                         &self.geometry,
                         self.clipboard.as_ref(),
@@ -1298,6 +1304,10 @@ impl AppView {
             Handled::Yes
         } else if let Some(stroke) = stroke
             && let Some(action) = crate::key_scheme::terminal(stroke)
+            // Return and Space press controls, not the read-only field that
+            // left them unused.
+            && !(matches!(action, crate::key_scheme::Action::Activate)
+                && self.focused_field().is_some())
         {
             self.keyboard
                 .action(action, &mut self.tree, &self.geometry, &control)
@@ -1320,11 +1330,11 @@ impl AppView {
         &self,
         stroke: Option<&nsh_core::keymap::Keystroke>,
     ) -> Option<(nsh_core::NodeId, bool)> {
-        if self.minibuffer.is_open() || self.editing_field().is_some() {
+        if self.minibuffer.is_open() || self.focused_field().is_some() {
             return None;
         }
         let id = key_event::target(&self.tree, self.keyboard.focused)?;
-        if !key_event::listens(&self.tree, id) {
+        if crate::keyboard::focus_disabled(&self.tree, id) || !key_event::listens(&self.tree, id) {
             return None;
         }
         Some((id, key_event::captures(&self.tree, id, stroke)))
@@ -1429,15 +1439,25 @@ impl AppView {
         Some(result)
     }
 
-    fn editing_field(&self) -> Option<nsh_core::NodeId> {
+    /// The focused field that takes the field keys: one being edited, or a
+    /// read-only one made `focusable` (caret moves, selection, copy, blur).
+    fn focused_field(&self) -> Option<nsh_core::NodeId> {
         if !self.focused {
             return None;
         }
         let id = self.keyboard.focused?;
         let view = self.tree.get(id)?;
-        (view.input.as_ref().is_some_and(|config| config.editable)
-            && !view.props.accessibility.state.disabled)
-            .then_some(id)
+        (view.takes_field_input() && !crate::keyboard::focus_disabled(&self.tree, id)).then_some(id)
+    }
+
+    /// The focused field whose text can be edited.
+    fn editing_field(&self) -> Option<nsh_core::NodeId> {
+        self.focused_field().filter(|&id| {
+            self.tree
+                .get(id)
+                .and_then(|view| view.input.as_ref())
+                .is_some_and(|config| config.editable)
+        })
     }
 
     fn handle_field_copy(
@@ -1456,7 +1476,7 @@ impl AppView {
         if !ctrl_c {
             return false;
         }
-        let Some(id) = self.editing_field() else {
+        let Some(id) = self.focused_field() else {
             return false;
         };
         let view = self.tree.get_mut(id).unwrap();
@@ -1485,7 +1505,7 @@ impl AppView {
         stroke: nsh_core::keymap::Keystroke,
         control: &nsh_engine::EngineControl,
     ) -> bool {
-        let Some(id) = self.editing_field() else {
+        let Some(id) = self.focused_field() else {
             return false;
         };
         let view = self.tree.get_mut(id).unwrap();
@@ -1507,6 +1527,11 @@ impl AppView {
             crate::key_scheme::editing(stroke, config.multiline)
         };
         if let Some(action) = action {
+            // A read-only field has no use for an editing key, which keeps
+            // its meaning outside a field (Ctrl+V pages) or goes unused.
+            if !config.editable && crate::text_input::mutates_field(action) {
+                return false;
+            }
             let extend = match action {
                 crate::key_scheme::EditAction::Document(_) if stroke.modifiers.alt => false,
                 _ => stroke.modifiers.shift,
@@ -1525,7 +1550,8 @@ impl AppView {
                 self.keyboard.focus(None, &mut self.tree, control);
             }
             true
-        } else if !stroke.modifiers.ctrl
+        } else if config.editable
+            && !stroke.modifiers.ctrl
             && !stroke.modifiers.alt
             && !stroke.modifiers.cmd
             && matches!(stroke.key, nsh_core::keymap::Key::Char(_))
@@ -1659,8 +1685,7 @@ impl AppView {
         });
         let id = hit.map(|hit| hit.node).filter(|&id| {
             self.tree.get(id).is_some_and(|view| {
-                view.input.as_ref().is_some_and(|config| config.editable)
-                    && !view.props.accessibility.state.disabled
+                view.takes_field_input() && !crate::keyboard::disabled_in_tree(&self.tree, id)
             })
         });
         self.press_focus = None;
@@ -1737,7 +1762,7 @@ impl AppView {
                         .pressed_stop(hit.node, &self.tree, &self.geometry)
                 });
             self.press_focus = stop;
-            if stop.is_none() && self.editing_field().is_some() {
+            if stop.is_none() && self.focused_field().is_some() {
                 self.keyboard.focus(None, &mut self.tree, &control);
                 self.surface.wake.notify();
             }
@@ -2084,7 +2109,7 @@ impl AppView {
         // Everything is drawn: no wide character is left cut by what was
         // drawn over its second half (a menu's line, an overlay's frame).
         crate::render::keep_wide_glyphs_whole(buffer, drawn);
-        self.tree.images.finish(buffer);
+        *self.output.carrier.borrow_mut() = self.tree.images.finish(buffer);
         self.report_images();
         let painted = if self.options.capabilities.hyperlinks {
             &self.tree.links

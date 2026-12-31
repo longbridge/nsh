@@ -1,5 +1,6 @@
 //! Click-through tooltip `PopupPanel`s stay `ignoresMouseEvents = true` from
-//! open without letting their tracking-area exits clear root hover, and app or
+//! open without letting their tracking-area exits clear root hover, a trigger
+//! that comes under the resting pointer waits for it to move, and app or
 //! window deactivation clears retained pointer ownership so subsequent commits
 //! (`content_moved` / `repick`) cannot re-hover stale coordinates.
 
@@ -29,16 +30,19 @@ static HOVERED: AtomicBool = AtomicBool::new(false);
 static ENTERS: AtomicUsize = AtomicUsize::new(0);
 static LEAVES: AtomicUsize = AtomicUsize::new(0);
 static PULSE: AtomicBool = AtomicBool::new(false);
+static ASIDE: AtomicBool = AtomicBool::new(false);
 static POPOVER_OPEN: AtomicBool = AtomicBool::new(false);
 static FOCUS_POPOVER_ITEM: AtomicBool = AtomicBool::new(false);
 
 #[component]
 fn Scene() -> impl IntoElement {
     let pulse = signal(false);
+    let aside = signal(false);
     let popover_open = signal(false);
     let popover_item = element_ref();
     set_interval(Duration::from_millis(5), move || {
         pulse.set(PULSE.load(Ordering::SeqCst));
+        aside.set(ASIDE.load(Ordering::SeqCst));
         popover_open.set(POPOVER_OPEN.load(Ordering::SeqCst));
         if FOCUS_POPOVER_ITEM.swap(false, Ordering::SeqCst) {
             popover_item.focus();
@@ -58,6 +62,7 @@ fn Scene() -> impl IntoElement {
         .child(
             view()
                 .test_id("tooltip-trigger")
+                .ml(move || px(if aside.get() { 200.0 } else { 0.0 }))
                 .w(px(120.0))
                 .h(px(32.0))
                 .bg(rgb(0xe2e8f0))
@@ -200,6 +205,7 @@ pub(super) fn run() {
     ENTERS.store(0, Ordering::SeqCst);
     LEAVES.store(0, Ordering::SeqCst);
     PULSE.store(false, Ordering::SeqCst);
+    ASIDE.store(false, Ordering::SeqCst);
     POPOVER_OPEN.store(false, Ordering::SeqCst);
     FOCUS_POPOVER_ITEM.store(false, Ordering::SeqCst);
 
@@ -272,7 +278,27 @@ pub(super) fn run() {
         "Tooltip must remain shown after its click-through panel receives mouseExited"
     );
 
-    // 2. App deactivation clears retained hover/pointer so subsequent UI
+    // 2. The trigger goes from under the resting pointer and comes back: it
+    //    is hovered, and its tooltip waits for the pointer's own move.
+    ASIDE.store(true, Ordering::SeqCst);
+    until("the trigger leaving the pointer hid the tooltip", || {
+        !HOVERED.load(Ordering::SeqCst) && child_panels(&window).is_empty()
+    });
+    ASIDE.store(false, Ordering::SeqCst);
+    until("the trigger came back under the pointer", || {
+        HOVERED.load(Ordering::SeqCst)
+    });
+    pump(180);
+    assert!(
+        child_panels(&window).is_empty(),
+        "a trigger that comes under the resting pointer must not show its tooltip"
+    );
+    root.mouseMoved(&mouse_move(&window, trigger_center));
+    until("the pointer's move showed the tooltip", || {
+        !child_panels(&window).is_empty()
+    });
+
+    // 3. App deactivation clears retained hover/pointer so subsequent UI
     //    commits (content_moved / repick) do not re-hover stale coordinates.
     let enters_before_resign = ENTERS.load(Ordering::SeqCst);
     let center = NSNotificationCenter::defaultCenter();
@@ -299,7 +325,7 @@ pub(super) fn run() {
         "tooltip must not reopen during commits after app deactivation"
     );
 
-    // 3. Window resigning key clears retained hover/tooltip when no popup panel
+    // 4. Window resigning key clears retained hover/tooltip when no popup panel
     //    of that window owns key focus, and commits do not re-hover.
     root.mouseMoved(&mouse_move(&window, trigger_center));
     until("tooltip re-opened on fresh hover", || {
@@ -325,7 +351,7 @@ pub(super) fn run() {
         "repick after windowDidResignKey must not emit MouseEnter"
     );
 
-    // 4. When key focus moves to an interactive PopupPanel owned by the same
+    // 5. When key focus moves to an interactive PopupPanel owned by the same
     //    window, windowDidResignKey on the owner must NOT clear root hover.
     POPOVER_OPEN.store(true, Ordering::SeqCst);
     until("interactive popover opened", || {

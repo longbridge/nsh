@@ -7,16 +7,11 @@ export type GlyphName =
   | "thumb-up"
   | "thumb-down"
   | "stop"
-  | "globe"
-  | "sun"
-  | "terminal"
-  | "clip"
   | "close"
   | "caret-down"
-  | "alert"
   | "offline"
   | "check"
-  | "brain"
+  | "circle"
   | "file";
 
 type Draw = (cx: CanvasRenderingContext2D) => void;
@@ -59,53 +54,19 @@ const glyphs: Record<GlyphName, Draw> = {
     thumb(c);
   },
   stop: (c) => rect(c, 5, 5, 10, 10, 2.5, true),
-  globe: (c) => {
-    arc(c, 10, 10, 7);
-    c.beginPath();
-    c.ellipse(10, 10, 3, 7, 0, 0, Math.PI * 2);
-    c.stroke();
-    line(c, [3, 10, 17, 10]);
-  },
-  sun: (c) => {
-    arc(c, 10, 10, 3.5);
-    for (let i = 0; i < 8; i++) {
-      const a = (i * Math.PI) / 4;
-      line(c, [10 + Math.cos(a) * 6, 10 + Math.sin(a) * 6, 10 + Math.cos(a) * 8, 10 + Math.sin(a) * 8]);
-    }
-  },
-  terminal: (c) => {
-    rect(c, 2.5, 4, 15, 12, 2.5);
-    line(c, [6, 8, 8.5, 10, 6, 12]);
-    line(c, [10.5, 12.5, 14, 12.5]);
-  },
-  clip: (c) => line(c, [13.5, 6.5, 7.5, 12.5, 7.5, 14, 9, 14.5, 15.5, 8, 15.5, 5, 13, 3.5, 11, 3.5, 4.5, 10, 4, 13, 5, 15.5, 8, 16.5, 11, 15.5, 16, 10.5]),
   close: (c) => {
     line(c, [5.5, 5.5, 14.5, 14.5]);
     line(c, [14.5, 5.5, 5.5, 14.5]);
   },
   "caret-down": (c) => line(c, [6, 8, 10, 12, 14, 8]),
-  alert: (c) => {
-    arc(c, 10, 10, 7);
-    line(c, [10, 6, 10, 11]);
-    line(c, [10, 13.8, 10, 14]);
-  },
   offline: (c) => {
     arc(c, 10, 16, 9, -Math.PI * 0.78, -Math.PI * 0.22);
     arc(c, 10, 16, 5.2, -Math.PI * 0.75, -Math.PI * 0.25);
     line(c, [10, 15.5, 10, 15.6]);
     line(c, [3.5, 3.5, 16.5, 16.5]);
   },
+  circle: (c) => arc(c, 10, 10, 7.6),
   check: (c) => line(c, [4.5, 10.5, 8.5, 14, 15.5, 6]),
-  brain: (c) => {
-    c.beginPath();
-    c.moveTo(10, 4.5);
-    c.bezierCurveTo(5, 2.5, 2.5, 7, 4.5, 10);
-    c.bezierCurveTo(2.5, 13.5, 6, 17, 10, 15.5);
-    c.bezierCurveTo(14, 17, 17.5, 13.5, 15.5, 10);
-    c.bezierCurveTo(17.5, 7, 15, 2.5, 10, 4.5);
-    c.stroke();
-    line(c, [10, 4.5, 10, 15.5]);
-  },
   file: (c) => {
     line(c, [5, 3, 12, 3, 15.5, 6.5, 15.5, 17, 5, 17, 5, 3]);
     line(c, [12, 3, 12, 6.5, 15.5, 6.5]);

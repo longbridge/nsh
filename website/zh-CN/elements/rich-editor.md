@@ -214,11 +214,15 @@ const editor = createRichEditor({ schema, doc: schema.parse("Hello") });
 
 `RichSchema` 读写文档：`parse(content, format?)`（默认纯文本，也可以是 `"markdown"`、`"html"` 或 JSON）、`parseMarkdown(markdown)`、`serialize(doc, format?)`（默认 Markdown，也可以是 `"text"`、`"html"`、`"json"`）以及 `check(doc)`，它返回填好属性默认值的文档。`nodes`、`marks` 和 `topNode` 列出它的类型。Markdown 对应起步 schema 的名称（`paragraph`、`heading`、`blockquote`、`codeBlock`、`bulletList`、`orderedList`、`listItem`、`bold`、`italic`、`code`、`link`、`strike`）。
 
+中日韩文字旁的 Markdown 与 [`TextView`](./text-view.md#文档内容) 的读法一致。`**注意：**请看` 会加粗到冒号为止，导出后再导入仍是粗体。`https://example.com。下一句` 只链接 `https://example.com`。删除线使用双波浪线（`~~旧价~~`）。单个波浪线按原样显示，例如 `1~3天`。
+
 粗体和斜体可以从同一处开始，在不同位置结束。例如，`**_重要_：请保存**` 导出为 Markdown 再导入后，整句仍为粗体，只有“重要”两个字同时为斜体。
 
 导出 Markdown 时，文字首尾的 Unicode 空格会移到粗体、斜体和删除线标记外。例如，`**&#160;计划**` 会导出为一个不换行空格，后面紧跟 `**计划**`。
 
 粗体、斜体和删除线可以从软换行处开始或结束。例如，取消同一段落中第二行的加粗后，RichEditor 会把结束标记 `**` 写在软换行之前。重新导入后，第一行仍是粗体。
+
+同一段中的空行也会保留。例如，`**计划&#10;&#10;下一步**` 导出为 Markdown 再导入后仍是一个段落，两行文字都保持粗体，中间保留一个空行。
 
 选中的标点也会保留粗体、斜体和删除线。例如，在 `点击“保存”继续` 中加粗 `“保存”`，导出 Markdown 再导入后，“保存”这两个字和两侧的引号仍是粗体，前后的文字保持原样。
 
@@ -318,7 +322,7 @@ editor.run(command("toggleBold"));
 
 `StarterKit` 包含 `Document`、`Paragraph`、文本节点、`Heading`、`Blockquote`、`BulletList`、`OrderedList`、`ListItem`、`TaskList`、`TaskItem`、`CodeBlock`、`CodeBlockHighlight`、`HardBreak`、`HorizontalRule`、`RichImage`（Tiptap 的 `Image`）、`Bold`、`Italic`、`Strike`、`Code`、`Underline`、`RichLink`（Tiptap 的 `Link`）、`Highlight`、`Subscript`、`Superscript`、`RichTextStyle`（Tiptap 的 `TextStyle`）、`TextAlign`、`History`、`TrailingNode`、`Typography` 和 `ListKeymap`。以某个扩展命名的选项设为 `false` 即不包含它，设为对象则配置它（`heading: { levels }`、`history: { depth }`、`textAlign: { types }`、`codeBlock: { enableTabIndentation }`、`image: { inline }`）。每个类的 `configure(options)` 与 `extend({...})` 生成 `RichExtension`，它有 `name`、`type`、`priority` 和 `options`。每个编辑器还带有核心键位（Enter、Backspace、Delete、全选）。
 
-图片是块，与 Tiptap 相同：`<p>a</p><img src="a.png"><p>b</p>` 里的图片留在两个段落之间。JSON、HTML 和 Markdown 里写在段落中间的图片会把段落分开，读成图片前的文字、图片和图片后的文字；带链接的图片会失去链接。`RichImage.configure({ inline: true })` 或 `StarterKit.configure({ image: { inline: true } })` 让图片和周围的文字在同一段里。Rust 里是 `kit::image().configure(json!({ "inline": true }))`。
+图片是块，与 Tiptap 相同：`<p>a</p><img src="a.png"><p>b</p>` 里的图片留在两个段落之间。JSON、HTML 和 Markdown 里写在段落中间的图片会把段落分开，读成图片前的文字、图片和图片后的文字；带链接的图片会失去链接。图片的 `width` 和 `height` 从 HTML 读入，`getHTML()` 也会写出。`RichImage.configure({ inline: true })` 或 `StarterKit.configure({ image: { inline: true } })` 让图片和周围的文字在同一段里。Rust 里是 `kit::image().configure(json!({ "inline": true }))`。
 
 写明语言的代码块（` ```rust `、`toggleCodeBlock({ language: "rust" })`）会按 `TextView` 给围栏代码着色的方式着色，语法库和配色都相同：这由 `CodeBlockHighlight` 负责，相当于 Tiptap 的 `CodeBlockLowlight`，只是不用传入高亮器。`StarterKit.configure({ codeBlockHighlight: false })` 让代码不着色。在长代码块里打字不用等着色：颜色在引擎线程之外算出，稍后显示。Web 上语法库在第一次需要时从页面下载一次，与 `TextView` 共用，不在首屏下载里。没有开启平台的 feature `highlight` 时，代码不着色。代码块的 `language` 认得 highlight.js 和 lowlight 用的语言名（`objectivec`、`plist`、`shellsession` 等），整段围栏信息按第一个词取语言（`ts title="a.ts"`、`rust,ignore`），从其他编辑器迁移来的文档也能保持着色。
 
@@ -419,6 +423,8 @@ const editor = createRichEditor({ extensions: [StarterKit, richExtension("mentio
 | `starterKit()` | 起步的输入规则和键位、基础键位和历史 |
 
 插件在列表中的位置就是它的优先级：列表中靠前的键位和输入规则先处理按键或文字。输入规则来自 `markdownRules()`（标题、引用、列表、代码围栏、分隔线、常用标记）、`typographyRules()`（智能引号、省略号、破折号）、`textRule(match, replacement)`、`markRule(match, mark)`、`wrappingRule(match, node)` 和 `textblockRule(match, node)`。规则的 `match` 是以 `$` 结尾的正则表达式，与光标前的文字匹配。
+
+插件和编辑器都没有用到的快捷键会继续传给应用：先是 [`keymap`](../modules/nsh.md#keymap) 的绑定，再是[应用菜单的快捷键](../modules/nsh-desktop.md#菜单项)。回车、退格、删除、方向键、Page Up 和 Page Down 例外，带修饰键时也留在编辑器里：需要 Command+回车时，用 `keymap` 插件绑定 `"Mod-Enter"`。`StarterKit` 中的 `Subscript`（下标）占用 `Mod-,`，要把它留给“设置”菜单项，用 `StarterKit.configure({ subscript: false })` 去掉下标。
 
 ### 应用的插件
 
@@ -608,6 +614,7 @@ editor.run(replaceAll()); // 全部替换，一次撤销
 - `setSearchState(query, range?)` 设置查询：`search`（文本；`regexp: true` 时是正则表达式）、`caseSensitive`、`wholeWord`、`replace`，以及 `literal`。不设 `literal` 时，`search` 和 `replace` 里的 `\n`、`\t`、`\\` 分别是换行、制表符和反斜杠。`replace` 里 `$&` 表示整个匹配，`$1`..`$9` 表示正则表达式的分组。`range`（`{ from, to }`）只搜索文档的这一部分。空查询或无效的正则表达式找不到任何内容。
 - 匹配只在一个段落（或其他块）之内，可以跨过粗体、链接等标记，但不会跨过图片或提及。
 - `findNext()` / `findPrev()` 选中下一个 / 上一个匹配，到头后回绕；`findNextNoWrap()` / `findPrevNoWrap()` 到头即停。`replaceNext()` 替换选中的匹配并选中下一个（`replaceNextNoWrap()` 不回绕）；`replaceCurrent()` 替换后保持新文本选中；`replaceAll()` 作为一次修改替换全部匹配。什么都没做时返回 `false`。
+- 正则表达式（如 `$`）可以在光标处匹配空字符串。继续查找会跳过当前位置的空匹配，替换会在这里插入替换文本。空匹配没有高亮。
 - `editor.getSearchState()` 返回 `{ query, range }`（没有插件时为 `null`）；`editor.getMatchHighlights()` 按顺序返回各匹配的范围，「第 3 个，共 12 个」就是选区在其中的位置。在 `transaction` 事件里读取。
 - 匹配用 `matchClass`（`bg-amber-400/30`）绘制，选中的匹配用 `activeMatchClass`（`bg-amber-400/70`）：`search({ matchClass, activeMatchClass })`。`search({ initialQuery, initialRange })` 可以带初始查询。
 
@@ -668,6 +675,8 @@ editor.run(insertContent({
 三个节点，和 Tiptap 的 Details 一样：`details` 里先是 `detailsSummary`（标题行，行内内容就地编辑，标记和撤销都和普通文本一样），再是 `detailsContent`（它收起的块，一个 `<div>`）。
 
 `open`（默认 `true`）是这个块第一次画出来时的状态：从文档里读（`<details open>`），之后的收合由视图自己记着。按标题行前面的三角开合；收合不是编辑，不是一步撤销、不会把文档标成改过，只读的编辑器也能开合。收起时内容不画，光标也就进不去——里面的光标会移到标题行末尾，想往里走的方向键停在标题行上。
+
+启用 `Details` 时，Markdown 导入和导出会保留折叠块：写成 `<details>` 或 `<details open>`，加上一行的 `<summary>` HTML 元素和 Markdown 正文，`TextView` 也会照常渲染。在视图中展开或收起不会改动文档的 `open` 属性，因此 `getMarkdown()` 导出的仍是初始展开状态。摘要中的行内格式和转义字符会保留，换行会写成 `&#13;` 和 `&#10;`。未闭合的 `<details>`、孤立的 `</details>`，以及未启用 `Details` 的 schema 会将其保留为普通文字。
 
 ## 表格
 

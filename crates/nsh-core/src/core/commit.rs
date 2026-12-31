@@ -6,7 +6,12 @@ impl<M: TextEngine> Core<M> {
     /// Finishes a turn: rebuilds text, runs layout, updates lists and
     /// returns the mount items, or `None` when nothing changed.
     pub fn commit(&mut self) -> Option<MountBatch> {
+        self.components.committing = true;
+        if !self.components.slots_waiting.is_empty() {
+            self.settle_slots();
+        }
         let batch = self.commit_items();
+        self.components.committing = false;
         // The hosts the children left have rendered: an entry left (a host
         // that made no element for the child) must not spare a later one.
         self.components.left_each.clear();
@@ -69,9 +74,13 @@ impl<M: TextEngine> Core<M> {
         self.measure_runs.clear();
         for _ in 0..MAX_VIRTUAL_ROUNDS {
             let watched = self.sync_watches();
+            // Stopping, texts have no height, and more rounds would only make
+            // the rows that seem to fit.
+            //
             // A built-in bar asked for while this round rendered (the app
             // set its theme) is made in this batch too.
-            settled = !self.bind_virtual_lists()
+            settled = self.text_engine.stopping()
+                || !self.bind_virtual_lists()
                 && !std::mem::take(&mut self.extent_changed)
                 && !watched
                 && !std::mem::take(&mut self.cull_made)
@@ -142,11 +151,8 @@ impl<M: TextEngine> Core<M> {
         }
         self.split_scoped_frames();
         self.mark_shader_inputs();
-        if !self.transition_starts.is_empty() {
-            // Before the changes they are about: the platform pictures what
-            // showed before them.
-            let starts = std::mem::take(&mut self.transition_starts);
-            self.mount.splice(0..0, starts);
+        if !self.transition_values.is_empty() {
+            self.start_transitions();
         }
         if std::mem::take(&mut self.tab_places_stale)
             && !self.overlay_state.shown_overlays.is_empty()
@@ -192,6 +198,9 @@ impl<M: TextEngine> Core<M> {
         }
         self.drop_superseded_keymaps();
         self.end_laps(Phase::Mount);
+        if !self.pace.in_turn {
+            self.pace.turn += 1;
+        }
         if self.mount.is_empty() || matches!(self.mount[..], [MountItem::LayoutAnimation(_)]) {
             self.mount.clear();
             None
@@ -253,6 +262,9 @@ impl<M: TextEngine> Core<M> {
         // Pointers components pass on, onto the layout they were over.
         if !self.components.hovers.is_empty() {
             self.pass_hovers();
+        }
+        if !self.components.presses_down.is_empty() {
+            self.pass_presses_down();
         }
         // The built-in scroll bars that come, rendered with the rest.
         if !self.scrollbars_pending.is_empty() {
@@ -501,6 +513,15 @@ impl<M: TextEngine> Core<M> {
         // the cancel commands go out with this batch.
         self.sync_download_listeners();
         self.focus_opened_modals();
+        // Views made since this round's flush, as they waited for their
+        // frames, have only marked what they were made with. It goes out
+        // before the commands, as it does for the others: a platform builds
+        // a scroll view again for its axis, which loses a scroll applied
+        // before, zooms only within the limits it knows and focuses only
+        // what takes the focus. One of them may take it itself (`autoFocus`).
+        if !self.queue.is_empty() && (!self.commands.is_empty() || self.focus_back.is_some()) {
+            self.flush_dirty();
+        }
         // A focus given back yields to one moved out of the popup anywhere
         // in this commit (in this round, or an earlier one's items),
         // whichever came first: the app's choice outranks a popup's
@@ -569,7 +590,8 @@ impl<M: TextEngine> Core<M> {
         let mut kept = Vec::new();
         // The views a `ScrollBy` of this batch asked something of.
         let mut by_asked: Vec<Key> = Vec::new();
-        for (id, mut command) in std::mem::take(&mut self.commands) {
+        let mut commands = std::mem::take(&mut self.commands).into_iter();
+        while let Some((id, mut command)) = commands.next() {
             // Answered here, with this commit's layout (null for views that
             // are gone or not shown).
             if let Command::Measure { call } = command {
@@ -586,16 +608,30 @@ impl<M: TextEngine> Core<M> {
                 // silence as the writer having stopped.
                 continue;
             };
-            // A culled view is made for it.
-            if !self.nodes[key as usize].created && !self.uncull(key) {
+            // Not for a view taken out and kept: Android would hold the focus
+            // for it, and give it if the view came back soon.
+            if matches!(command, Command::Focus) && !self.in_tree(key) {
                 continue;
+            }
+            // A culled view is made for it.
+            if !self.nodes[key as usize].created {
+                if !self.uncull(key) {
+                    continue;
+                }
+                self.uncull_for(commands.as_slice());
+                self.flush_dirty();
             }
             let node = &self.nodes[key as usize];
             if id != crate::ROOT_ID
                 && let Some(backend) = &self.window_backend
-                && let Command::Desktop(desktop) = &command
+                && let Command::Desktop(desktop) = &mut command
                 && desktop.is_window_command()
             {
+                // It does not leave with the batch, which is converted as a
+                // whole ([`Core::scale_mount`]).
+                if self.ui_scale != 1.0 {
+                    super::ui_scale::desktop_command(desktop, self.ui_scale);
+                }
                 backend.command(id, desktop);
                 continue;
             }
@@ -753,6 +789,10 @@ impl<M: TextEngine> Core<M> {
                     self.deny("trusted web view input is not granted: add `\"input\": true` to capabilities.webview in nsh.json".into());
                     continue;
                 }
+                Command::Load(load) if crate::access::is_script_address(&load.src) => {
+                    self.deny(SCRIPT_ADDRESS.into());
+                    continue;
+                }
                 // As a `src` the capability does not allow: the page is
                 // not loaded, so its headers go nowhere.
                 Command::Load(load)
@@ -878,5 +918,21 @@ impl<M: TextEngine> Core<M> {
         }
         self.commands.append(&mut kept);
         self.lap(Phase::Commands);
+    }
+
+    /// Makes the culled views the rest of a round's `commands` are for, so
+    /// that one flush does for all of them.
+    #[inline(never)]
+    fn uncull_for(&mut self, commands: &[(NodeId, Command)]) {
+        for (id, command) in commands {
+            if !matches!(
+                command,
+                Command::Measure { .. } | Command::MeasureScrollPosition { .. }
+            ) && let Ok(key) = self.key(*id)
+                && !self.nodes[key as usize].created
+            {
+                self.uncull(key);
+            }
+        }
     }
 }

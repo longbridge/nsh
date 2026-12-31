@@ -1155,6 +1155,44 @@ pub(crate) struct ResolvedFamily {
 }
 
 impl ResolvedFamily {
+    /// Whether the family RichEdit draws with has Chinese, Japanese or Korean
+    /// glyphs in its regular face, or cannot be found. Looked up once per
+    /// family and set of registered fonts.
+    pub(crate) fn has_cjk(&self) -> bool {
+        thread_local! {
+            static KNOWN: RefCell<(u64, Vec<(String, bool)>)> = const { RefCell::new((0, Vec::new())) };
+        }
+        let generation = font_generation();
+        KNOWN.with_borrow_mut(|(seen, known)| {
+            if *seen != generation {
+                known.clear();
+                *seen = generation;
+            }
+            if let Some((_, cjk)) = known.iter().find(|(name, _)| *name == self.gdi_name) {
+                return *cjk;
+            }
+            let font = if self.gdi_custom {
+                let name = self.name.to_string_lossy();
+                self.collection
+                    .as_ref()
+                    .and_then(|c| find_matching_font(c, &name, 400, false))
+            } else {
+                let mut system = None;
+                // SAFETY: a COM call with a local out value.
+                let _ = unsafe { crate::gfx::dwrite().GetSystemFontCollection(&mut system, false) };
+                system.and_then(|c| find_matching_font(&c, &self.gdi_name, 400, false))
+            };
+            // A Han character, a kana and a Hangul syllable.
+            let cjk = font.is_none_or(|font| {
+                [0x4E2D, 0x3042, 0xAC00]
+                    .into_iter()
+                    .any(|c| font_has_char(&font, c))
+            });
+            known.push((self.gdi_name.clone(), cjk));
+            cjk
+        })
+    }
+
     pub(crate) fn apply_canvas_presentation(
         &self,
         layout: &IDWriteTextLayout,
@@ -5799,8 +5837,9 @@ struct Painter<'a> {
     /// their colors and decorations to the text's own pass.
     fill: Option<&'a ID2D1Brush>,
     res: &'a Resources,
-    /// Context world transform, to snap glyph baselines and decorations to
-    /// device pixels under axis-aligned transforms.
+    /// The transform to snap line origins, baselines and decorations to
+    /// device pixels in ([`DrawCx::text_transform`]): the context's world
+    /// transform, less the scales that move.
     transform: Matrix3x2,
     /// Pixels per point.
     scale: f32,
@@ -5965,10 +6004,21 @@ impl Painter<'_> {
                 let rtl = run.rtl();
                 let n = run.glyphs.len();
                 if let (Some(layers), None) = (&run.layers, over) {
+                    // Fixed-palette color emoji layers keep their own colors
+                    // in the main text pass rather than receiving the clipped
+                    // background (avoiding halos and stacked alpha under COLR
+                    // layers); foreground-colored layers (`l.color.is_none()`)
+                    // still paint the clipped background.
+                    if self.fill.is_some() && layers.iter().all(|l| l.color.is_some()) {
+                        continue;
+                    }
                     let first = run.indices.first().copied().unwrap_or(0);
                     let s = style(first);
                     let draw_layers = |s: &ResolvedTextStyle| {
                         for l in layers.iter() {
+                            if self.fill.is_some() && l.color.is_some() {
+                                continue;
+                            }
                             self.glyphs(
                                 &l.face.0,
                                 l.size,
@@ -6726,7 +6776,7 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, state: &ViewState) {
             dc: cx.dc,
             brush: &brush,
             res: &res,
-            transform: cx.transform.to_3x2(),
+            transform: cx.text_transform(),
             scale,
             px: 1.0 / scale,
         };
@@ -6887,6 +6937,9 @@ fn draw_clipped_background(
     layout: &WinLayout,
     y_clip: Option<&YClip>,
 ) {
+    if layout.runs.is_empty() {
+        return;
+    }
     let Some(fill) = crate::decor::text_clip_brush(cx, state) else {
         return;
     };
@@ -6898,7 +6951,7 @@ fn draw_clipped_background(
         dc: cx.dc,
         brush: &brush,
         res: &res,
-        transform: cx.transform.to_3x2(),
+        transform: cx.text_transform(),
         scale,
         px: 1.0 / scale,
     };

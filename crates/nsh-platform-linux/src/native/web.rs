@@ -139,6 +139,9 @@ fn handler_name() -> Result<&'static str, String> {
 /// `scrollable: false`: the top document does not scroll.
 const NO_SCROLL: &str = "html, body { overflow: hidden !important; }";
 
+/// What loads a page into its web view.
+type PendingLoad = Box<dyn FnOnce(&WebView)>;
+
 /// What a web view's signal handlers share.
 pub(super) struct Shared {
     emitter: Emitter,
@@ -173,6 +176,10 @@ pub(super) struct Shared {
     next_download: Cell<u64>,
     /// The page's `evaluate` requests (set once the page is made).
     evaluations: std::cell::OnceCell<Rc<super::web_evaluation::Evaluations>>,
+    /// The latest load, until the web view can show it ([`WebHost::load`]).
+    pending: RefCell<Option<PendingLoad>>,
+    /// The first page is still pending: no web process runs yet.
+    unstarted: Cell<bool>,
 }
 
 impl Shared {
@@ -289,8 +296,6 @@ pub(super) struct WebHost {
     props: Option<WebProps>,
     /// WebKit's own background (white), for views without an opaque one.
     default_background: gdk::RGBA,
-    /// A page to load once the web view is mapped ([`WebHost::load`]).
-    pending: Rc<RefCell<Option<WebSource>>>,
     /// Serves the URL schemes of the first props while the web view is
     /// here (held for its drop).
     _schemes: Option<super::web_scheme::SchemeServer>,
@@ -324,6 +329,8 @@ impl WebHost {
             downloads: RefCell::default(),
             next_download: Cell::new(0),
             evaluations: std::cell::OnceCell::new(),
+            pending: RefCell::default(),
+            unstarted: Cell::new(false),
         });
         let content = UserContentManager::new()?;
         let handler = handler_name()?;
@@ -404,16 +411,9 @@ impl WebHost {
                 }
             }),
         ];
-        let pending: Rc<RefCell<Option<WebSource>>> = Rc::default();
         handlers.push(web.connect_map({
-            let pending = pending.clone();
             let shared = shared.clone();
-            move |web| {
-                let source = pending.borrow_mut().take();
-                if let Some(source) = source {
-                    load(web, &shared, &source);
-                }
-            }
+            move |web| load_when_sized(web, &shared)
         }));
         history_keys(&web, surface);
         presses(&web, surface, view.id());
@@ -426,7 +426,6 @@ impl WebHost {
             handlers,
             download_started: Some(download_started),
             message: Some(message),
-            pending,
             props: None,
             default_background,
             _schemes: schemes,
@@ -503,19 +502,53 @@ impl WebHost {
 }
 
 impl WebHost {
-    /// Loads `source`, once the web view is mapped. With WebKit's DMA-BUF
-    /// renderer, a page loaded before its web view is mapped sometimes
-    /// never shows (about one in six, on X11 and Wayland alike): it
-    /// loads, but the view stays blank for good, whatever happens to it
-    /// later. Loaded once mapped, as WebKit's MiniBrowser does, it always
-    /// shows.
+    /// Loads `source`, once the web view is mapped and has a size. The
+    /// first load starts the page's web process with the size the view has
+    /// then. At 0 × 0 WebKit's compositor may begin a frame before the real
+    /// size reaches it, and never ends that one (`renderLayerTree` leaves
+    /// its state in progress when the viewport is empty): the page loads
+    /// and runs, but the view stays blank for good, whatever happens to it
+    /// later. A widget is mapped before its first allocation.
     fn load(&self, source: &WebSource) {
-        if self.web.is_mapped() {
-            self.pending.borrow_mut().take();
-            load(&self.web, &self.shared, source);
-        } else {
-            *self.pending.borrow_mut() = Some(source.clone());
+        let source = source.clone();
+        if !matches!(source, WebSource::None) {
+            self.shared.unstarted.set(self.web.uri().is_none());
         }
+        let shared = self.shared.clone();
+        *self.shared.pending.borrow_mut() = Some(Box::new(move |web| load(web, &shared, &source)));
+        load_when_sized(&self.web, &self.shared);
+    }
+}
+
+fn sized(web: &WebView) -> bool {
+    web.is_mapped() && web.width() > 0 && web.height() > 0
+}
+
+/// Loads the pending page if the web view can show it now, on a later
+/// frame if it is mapped but not allocated yet, else once it is mapped.
+fn load_when_sized(web: &WebView, shared: &Rc<Shared>) {
+    let run = |web: &WebView, shared: &Shared| {
+        let load = shared.pending.borrow_mut().take();
+        if let Some(load) = load {
+            shared.unstarted.set(false);
+            load(web);
+        }
+    };
+    if sized(web) {
+        run(web, shared);
+    } else if web.is_mapped() && shared.pending.borrow().is_some() {
+        let shared = Rc::downgrade(shared);
+        web.add_tick_callback(move |web, _| {
+            let Some(shared) = shared.upgrade().filter(|s| s.live.get()) else {
+                return glib::ControlFlow::Break;
+            };
+            if sized(web) {
+                run(web, &shared);
+            } else if web.is_mapped() {
+                return glib::ControlFlow::Continue;
+            }
+            glib::ControlFlow::Break
+        });
     }
 }
 
@@ -566,7 +599,16 @@ impl Drop for WebHost {
 
 /// `reload()`, `goBack()`, `goForward()`, `stopLoading()`,
 /// `injectJavaScript()`, `postMessage()` and `load()`.
-pub(super) fn command(web: &WebView, shared: &Shared, command: &Command) {
+pub(super) fn command(web: &WebView, shared: &Rc<Shared>, command: &Command) {
+    // Before the first page: a script would run in the blank page that one
+    // replaces, and like a reload start the web process before the view has
+    // a size ([`WebHost::load`]).
+    if shared.unstarted.get() && !matches!(command, Command::Load(_)) {
+        if matches!(command, Command::StopLoading) {
+            shared.pending.borrow_mut().take();
+        }
+        return;
+    }
     let script = match command {
         Command::InjectJavaScript(js) => Some(js.clone()),
         Command::PostMessage(data) => Some(post_message(data)),
@@ -597,7 +639,8 @@ pub(super) fn command(web: &WebView, shared: &Shared, command: &Command) {
                 }
             }
             *shared.app_page.borrow_mut() = AppPage::opened(&load.src, &shared.url_schemes);
-            web.load_request(&request);
+            *shared.pending.borrow_mut() = Some(Box::new(move |web| web.load_request(&request)));
+            load_when_sized(web, shared);
         }
         _ => {}
     }
@@ -1201,6 +1244,25 @@ fn go(web: &WebView, surface: &std::rc::Weak<Surface>, way: History) -> bool {
         History::Forward => return false,
     }
     true
+}
+
+/// Navigates `widget` (`WebKitWebView`) back or forward in its own history when
+/// it can move that way.
+#[cfg(feature = "dev")]
+pub(crate) fn navigate_history(widget: &gtk::Widget, forward: bool) -> bool {
+    let Some(web) = widget.downcast_ref::<WebView>() else {
+        return false;
+    };
+    if forward {
+        if web.can_go_forward() {
+            web.go_forward();
+            return true;
+        }
+    } else if web.can_go_back() {
+        web.go_back();
+        return true;
+    }
+    false
 }
 
 /// History keys and mouse buttons over the page, before WebKit sees them

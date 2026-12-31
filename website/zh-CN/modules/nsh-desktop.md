@@ -6,7 +6,7 @@ order: 12.5
 
 # nsh/desktop
 
-`nsh/desktop` 包含只有桌面才有的东西：应用的窗口和它们的标题栏、显示器、应用菜单和右键菜单、托盘和全局快捷键。它在 macOS、Windows 和 Linux 上可用。Rust 代码在 `nsh_core::element::desktop` 中有同样的功能：应用自己的窗口（`window()`）、组件所在的窗口（`current_window()`，一个 `WindowRef`）、显示器（`displays`）、`quit`、`restart`、登录时打开（`launch_at_login`、`set_launch_at_login`）、应用菜单和右键菜单（`set_application_menu`、`popup_menu`，由 `MenuItem` 组成）、托盘（`set_tray`）和全局快捷键（`register_global_shortcut`），并用 `.window_drag(true)` 标记可拖动的视图；TSX 导入 `nsh/desktop`。这个模块在所有平台上都可以导入，因此同一个 bundle 可以在所有平台运行：在 iOS 和 Android 上它的函数什么也不做，`isAvailable` 告诉你当前是否有它的窗口和菜单。声明了能力的应用需要 `"application": true` 才能使用应用菜单、托盘、全局快捷键、`quit` 和退出请求、`restart`、退出模式和登录时打开（[能力](../docs/sandbox-and-capabilities.md#application)），否则它们什么也不做。右键菜单和应用打开的窗口（由 `windows` 授权）不需要 `application`。
+`nsh/desktop` 包含只有桌面才有的东西：应用的窗口和它们的标题栏、显示器、应用菜单和右键菜单、托盘和全局快捷键。它在 macOS、Windows 和 Linux 上可用。Rust 代码在 `nsh_core::element::desktop` 中有同样的功能：应用自己的窗口（`window()`）、组件所在的窗口（`current_window()`，一个 `WindowRef`）、显示器（`displays`）、`quit`、`restart`、登录时打开（`launch_at_login`、`set_launch_at_login`）、应用菜单和右键菜单（`set_application_menu`、`popup_menu`，由 `MenuItem` 组成）、托盘（`set_tray`）和全局快捷键（`register_global_shortcut`），并用 `.window_drag(true)` 标记可拖动的视图；TSX 导入 `nsh/desktop`。这个模块在所有平台上都可以导入，因此同一个 bundle 可以在所有平台运行：在 iOS 和 Android 上它的函数什么也不做（iPad 会显示[应用菜单](#标准菜单)），`isAvailable` 告诉你当前是否有它的窗口和菜单。声明了能力的应用需要 `"application": true` 才能使用应用菜单、托盘、全局快捷键、`quit` 和退出请求、`restart`、退出模式和登录时打开（[能力](../docs/sandbox-and-capabilities.md#application)），否则它们什么也不做。右键菜单和应用打开的窗口（由 `windows` 授权）不需要 `application`。
 
 ```tsx tabs
 import {
@@ -34,7 +34,7 @@ use nsh_core::{
 };
 ```
 
-在 AppKit 和 Win32 后端中，NSH 创建的菜单及未指定标签的角色菜单项会跟随 `nsh/i18n` 选择的语言，运行时切换语言也会更新。内置菜单翻译支持英语、日语、简体中文、繁体中文、韩语、西班牙语、法语、德语、葡萄牙语、俄语和意大利语，其他语言回退为英语；菜单项显式指定的 `label` 始终优先。
+在桌面平台上，NSH 创建的菜单及未指定标签的角色菜单项会跟随 `nsh/i18n` 选择的语言，运行时切换语言也会更新。内置菜单翻译支持英语、日语、简体中文、繁体中文、韩语、西班牙语、法语、德语、葡萄牙语、俄语和意大利语，其他语言回退为英语；菜单项显式指定的 `label` 始终优先。
 
 ## isAvailable
 
@@ -197,7 +197,7 @@ let Some(doc) = open_window(
 | 分组 | 属性 | 说明 |
 |---|---|---|
 | 窗口外框 | `title` | 显示在标题栏、任务栏、窗口切换器中，也提供给辅助技术。浏览器中没有窗口：页面的标题来自 [`Head`](./nsh-web.md#head)，显示在标签页上。 |
-| | `titleBar` | `{ style: "default" \| "hidden"; height?; controlsOffset?; controls?: "system" \| "app" }`：系统标题栏，或应用自己的标题栏（[见下](#自定义标题栏)）。`controls: "app"` 在隐藏的标题栏中不显示系统窗口按钮，供自己绘制按钮的应用使用（[见下](#自定义窗口按钮)）；`"system"`（默认）保留系统按钮。`controlsOffset`（`{ x, y }`）设置隐藏标题栏中 macOS 红绿灯的位置；在 Windows 上把标题按钮从右上角向左移 `x`、向下移 `y`，下方留同样的间距，让 hover 背景留在内缩的标题区里；在 Linux（GTK 按桌面的按钮布局摆放）上不生效。 |
+| | `titleBar` | `{ style: "default" \| "hidden"; height?; controlsOffset?; controls?: "system" \| "app" }`：系统标题栏，或应用自己的标题栏（[见下](#自定义标题栏)）。`controls: "app"` 在隐藏的标题栏中不显示系统窗口按钮，供自己绘制按钮的应用使用（[见下](#自定义窗口按钮)）；`"system"`（默认）保留系统按钮。`controlsOffset`（`{ x, y }`）设置隐藏标题栏中 macOS 红绿灯的位置；在 Windows 上把标题按钮从右上角向左移 `x`、向下移 `y`，下方留同样的间距，让 hover 背景留在内缩的标题区里，按钮高度减到 24 点时 `y` 不再增加；在 Linux（GTK 按桌面的按钮布局摆放）上不生效。 |
 | | `frame` | `"default"`，或 `"none"`：没有标题栏和边框，由应用绘制全部内容。 |
 | 尺寸 | `minSize`、`maxSize` | 用户或 `sizeToContent` 能调整到的最小和最大内容尺寸，`{ width, height }`，单位为点；`null` 清除。 |
 | | `aspectRatio` | 用户调整大小时内容保持的比例：宽除以高（`16 / 9`），用户拖动边或角时视频、画布始终铺满窗口。`null` 清除。只限制用户的调整：`setBounds`、`sizeToContent` 和最大化不受它约束；设置后窗口保持当前尺寸，直到用户调整。Windows 和 macOS 支持（GPUI 应用只有 macOS）；Linux 暂不支持（[见下文](#宽高比)）。 |
@@ -209,7 +209,7 @@ let Some(doc) = open_window(
 | 关闭 | `closeOnPress` | 按下关闭按钮或关闭快捷键时立即关闭（`true`，默认）；`false`：应用收到 `closePress`，由应用决定何时关闭（[关闭](#关闭)）。 |
 | | `closeOnEscape`、`closeOnBlur` | 按 Escape 或失去焦点时关闭。 |
 | 层级 | `level` | `"normal"`、`"floating"`（在普通窗口之上）、`"aboveDock"`（在 Dock 和任务栏之上）、`"desktopIcon"`（macOS 上位于所有空间的桌面图标层级，Windows 上移到 z 序底部）或 `"screenSaver"`（在 macOS 弹出菜单之上）。 |
-| | `taskbar` | 它在任务栏上有按钮（Windows）。 |
+| | `taskbar` | 它在任务栏上有按钮（Windows，以及 Linux X11）。 |
 | | `workspaces` | `"current"` 或 `"all"`：它出现在哪些工作区（macOS 的空间）。在 macOS 上，只有不激活应用的窗口（所有 `"popup"`，以及 `activate: false` 的 `"panel"` 或 `"overlay"`，二者默认如此）才会显示在其他应用的全屏空间里；`"normal"` 窗口和 `"dialog"` 只留在桌面的空间。 |
 | | `pointerEvents` | `"auto"`；`"none"`：点击穿透它到达下面的内容；或 `"box-none"`：它的根视图如同视图的 `box-none`，点在它的视图上的点击由它接收，其余的穿透下去，适合放在较大透明窗口里的小面板（[见下文](#点击穿过空白区域)）。`"none"` 和 `"box-none"` 需要 `windows` 权限的 `overlay`。 |
 | 外观 | `transparent` | 背景透明：只显示应用的视图。 |
@@ -222,7 +222,7 @@ let Some(doc) = open_window(
 macOS 使用 `NSScreenSaverWindowLevel`（1000）。Windows 上的置顶效果与 `"aboveDock"` 相同。
 `"overlay"` 默认使用 `"aboveDock"`，点击会穿透。要让浮层接收点击，请设置 `pointerEvents: "auto"`。
 
-平台的窗口没有的属性会被保留，在那里不起作用：Linux 上由窗口管理器放置窗口和安排层叠，因此位置、层级和 `taskbar` 由它决定。
+平台的窗口没有的属性会被保留，在那里不起作用：Linux Wayland 上由合成器放置窗口和安排层叠，而在 X11 上位置、层级和 `taskbar` 通过 EWMH 提示请求。
 
 ### 宽高比
 
@@ -485,6 +485,9 @@ macOS 的 Dock/访达重新打开，Windows/Linux 上的再次启动，或 Linux
 总会退出。最后一个 listener 停止后，「退出」项和快捷键恢复立即退出。默认情况下，系统结束应用（用户注销、关机）时会先执行清理，再退出。
 它适用于 macOS、Windows 和 Linux 的独立应用；拥有窗口的 GPUI 应用以 `CloseRequest::Quit` 收到这个请求。
 
+在 macOS 上，请求应用退出的脚本（`osascript -e 'quit app "Notes"'`）同样等待应用的答复：应用退出后，脚本成功返回；应用调用
+`Application.cancelQuitRequest()`，或 110 秒内没有答复时，脚本得到「用户已取消」的错误。
+
 macOS、Windows 和 Linux 独立应用可以把系统退出请求纳入同一个确认流程：
 
 ```tsx
@@ -604,7 +607,7 @@ Application.on("openFiles", ({ paths }) => {
 | macOS | `Info.plist` 中的 `CFBundleDocumentTypes`；Launch Services 打开应用，或把文件交给正在运行的应用 |
 | iOS、Mac Catalyst | `Info.plist` 中的 `CFBundleDocumentTypes`（按 `contentTypes`）；系统把文件的副本交给应用 |
 | Windows | 应用每次启动时写在 `HKEY_CURRENT_USER\\Software\\Classes` 下：每种类型一个 ProgID，列在各扩展名的 `OpenWithProgids` 中；[MSIX](../docs/packaging.md#msix) 包则由清单声明（`windows.fileTypeAssociation`）。带文件的第二次启动把文件交给正在运行的应用 |
-| Linux | 桌面条目的 `MimeType`，`Exec … %U`；应用只运行一份，第二次启动把文件交给正在运行的应用 |
+| Linux | 桌面条目的 `MimeType`，`Exec … %U`；已经在打开该类型的应用仍是默认应用。应用只运行一份，第二次启动把文件交给正在运行的应用 |
 | Android | 分享面板和“打开方式”（文件管理器、邮件附件、下载内容）：为 `mimeTypes` 声明 `SEND` 与 `SEND_MULTIPLE` intent filter，以及一个 `content:` URI 的 `VIEW` filter；只有 `extensions` 的类型不会列出。`AppActivity` 把每个分享或打开的流复制到应用缓存，再把副本的路径交给应用 |
 | Web | 不声明；它的包不包含 `fileTypes` |
 
@@ -1052,10 +1055,10 @@ const Menu: {
 
 | 成员 | 说明 |
 |---|---|
-| `setApplicationMenu(items)` | 设置应用菜单：每个顶层项是一个子菜单（`File`、`Edit`……）。在 macOS 上是菜单栏，第一个菜单是应用菜单（AppKit 以应用名作为标题）。在 Windows 上是每个普通窗口的菜单栏（对话框、面板、弹出窗口和浮层窗口没有），窗口隐藏标题栏或处于全屏时不显示；`close` 等窗口角色作用于使用了其菜单或快捷键的那个窗口。窗口模型 v2 尚未在 Linux 上显示它：菜单发往应用宿主，因此请绘制应用自己的控件（用 `⋯` 按钮打开 `Menu.popup`），并用 `keymap` 绑定它们的快捷键。`null` 恢复平台默认菜单。 |
+| `setApplicationMenu(items)` | 设置应用菜单：每个顶层项是一个子菜单（`File`、`Edit`……）。在 macOS 上是菜单栏，第一个菜单是应用菜单（AppKit 以应用名作为标题）。在 Windows 上是每个普通窗口的菜单栏（对话框、面板、弹出窗口和浮层窗口没有），窗口隐藏标题栏或处于全屏时不显示；`close` 等窗口角色作用于使用了其菜单或快捷键的那个窗口。窗口模型 v2 尚未在 Linux 上显示它：菜单发往应用宿主，因此请绘制应用自己的控件（用 `⋯` 按钮打开 `Menu.popup`），并用 `keymap` 绑定它们的快捷键。在 iPad 上它是应用的主菜单：iPadOS 26 及以上显示为菜单栏，更早的版本在硬件键盘上按住 Command 时列出其中的快捷键。`null` 恢复平台默认菜单。 |
 | `setDockMenu(items)` | 设置 macOS 上应用 Dock 图标的菜单，显示在系统添加的条目（选项、显示所有窗口、隐藏、退出）上方，例如多窗口应用的「New Window」。条目与应用菜单相同，选中后在正在运行的应用里执行它的 `onSelect`。`null` 移除它。其他平台没有这种菜单，调用不起作用。Rust：`set_dock_menu(items)`。 |
 | `setMenuBar(mode)` | 在 GPUI 应用的 Windows 和 Linux 上，窗口把应用菜单绘制成应用上方的菜单栏：`"shown"`（默认）始终显示；`"autoHide"` 在单独按下并松开 Alt 后显示，再次单独按 Alt 时隐藏，与 Windows 和 GNOME 应用一致。两种模式下 F10 和 Alt 加菜单首字母都会打开菜单，菜单打开期间菜单栏显示。macOS 的菜单栏是系统的。Rust：`set_menu_bar(mode)`。 |
-| `perform(role)` | 像应用菜单中该角色的菜单项一样执行 `role`：`"copy"`、`"paste"` 等编辑角色作用于获得焦点的输入框，窗口角色作用于当前窗口，`"quit"` 与退出菜单项一样先询问。用于应用自己绘制的菜单。适用于独立运行的桌面应用，其他环境不执行任何操作。Rust：`perform_menu_role(role)`。 |
+| `perform(role)` | 像应用菜单中该角色的菜单项一样执行 `role`：`"copy"`、`"paste"` 等编辑角色作用于获得焦点的输入框，窗口角色作用于当前窗口，`"quit"` 与退出菜单项一样先询问。用于应用自己绘制的菜单。适用于独立运行的桌面应用；在终端中只有 `"quit"` 和 `"close"` 有效，会结束应用；其他环境不执行任何操作。Rust：`perform_menu_role(role)`。 |
 | `popup(items, at?)` | 显示右键菜单，左上角在 `at`（窗口坐标，单位为点：`onContextMenu` 的 `e.pagePosition`），省略时在指针处。菜单关闭时（无论是否选中了菜单项）返回的 Promise 会 resolve：打开它的按钮可以在此之前一直保持按下样式。 |
 
 在 Rust 中，`set_application_menu(items)` 接受 `Vec<MenuItem>`（`None` 恢复平台默认菜单），`popup_menu(items)`（在指针处）和 `popup_menu_at(items, at)` 返回一个 `Answer<()>`，菜单关闭时得到结果（可以不 await）。菜单项的处理函数在设置菜单的 owner 下运行，只在该 owner 存活期间有效。
@@ -1065,6 +1068,8 @@ const Menu: {
 ### 标准菜单
 
 每个应用菜单都会补上平台的标准菜单，应用只需列出自己的菜单：macOS 上，最前面是应用菜单（关于、隐藏、隐藏其他、全部显示、退出），应用第一个菜单之后是编辑菜单，最后是窗口菜单（最小化、缩放、全屏、关闭）；Windows 和 Linux 上，第一个菜单之后是编辑菜单，第一个菜单末尾是退出。编辑角色把撤销、重做、剪切、复制、粘贴和全选交给获得焦点的文本框，补上的菜单项由平台按应用语言显示标签。菜单已有的部分保持不变：任意位置有编辑角色就不再添加编辑菜单，第一个菜单含关于或隐藏就作为应用菜单，有窗口角色就作为窗口菜单。在 macOS 上，其他菜单中的 `quit` 角色（跨平台 File 菜单里的退出）会移到应用菜单。不调用 `setApplicationMenu` 时，macOS 显示标准菜单栏，Windows 和 Linux 不显示菜单栏。
+
+在 iPad 上，应用的菜单会加入系统主菜单，系统主菜单已有编辑命令和关闭。标题与系统菜单相同的菜单（File、View）并入该菜单，含编辑角色的菜单并入编辑菜单。带 `role` 的菜单项不显示，带 `onSelect` 的 `about` 除外。应用的快捷键会取代系统菜单中相同的快捷键（`mod+f`、`mod+,`）；两个菜单项使用同一快捷键时，第一个保留它。`keymap` 绑定了同一个键时，只执行该绑定。文本框保留自己的编辑键，输入法组字时不会选中任何菜单项。在 iPhone 上，快捷键在硬件键盘上有效，但没有列出它们的界面。嵌入其他 iOS 应用时，不会向那个应用的菜单添加内容。
 
 ### 标题栏中的菜单栏
 
@@ -1107,13 +1112,13 @@ type MenuItem =
 | 字段 | 说明 |
 |---|---|
 | `label` | 菜单项显示的文字。带 role 的菜单项省略时使用自己的默认文字。 |
-| `onSelect` | 菜单项被选中时调用，无论是点击还是快捷键。 |
+| `onSelect` | 菜单项被选中时调用，无论是点击还是快捷键。带 `role` 的菜单项先执行 role；在 macOS 上只执行 role。 |
 | `shortcut` | 快捷键：修饰键和一个按键用 `+` 连接，例如 `"mod+n"`、`"mod+shift+z"`、`"alt+f4"` 或 `"f11"`。修饰键见下表。按键可以是字母、数字和标点，写作它在美式键盘上不按 Shift 时输入的字符（`,`、`/`；`?` 写作 `"shift+/"`），也可以是名称：`plus`（`=` / `+` 键，也可写 `=`）、`minus`（也可写 `-`）、`space`、`enter`（`return`）、`escape`（`esc`）、`tab`、`backspace`、`delete`（`del`）、`insert`、方向键 `up`、`down`、`left`、`right`（`arrowup` 等）、`home`、`end`、`pageup`、`pagedown`、`f1`–`f24`。大小写不影响（`"Mod+Shift+N"` 就是 `"mod+shift+n"`；大写字母表示同一个键，并不意味着 Shift），推荐全小写的写法。无效的快捷键（`"mod-n"`、`"mod++"`、`"mod+?"`）会抛出错误并给出正确的写法。`keymap` 使用同样的按键写法。菜单按各平台自己的样式显示快捷键（macOS 上是 `⇧⌘N`，Windows 上是 `Ctrl+Shift+N`）。 |
-| `when` | 在 GPUI 后端上，输入框获得键盘焦点时快捷键何时选中该菜单项：`"always"`（默认）、`"auto"`（除非输入框自己使用这个按键：输入字符、移动光标或删除的键，以及编辑快捷键，和 [`keymap`](./nsh.md#keymap) 的绑定相同）或 `"notEditing"`。菜单项让出的键交给输入框。 |
+| `when` | 在 GPUI 后端和 iPad 上，输入框获得键盘焦点时快捷键何时选中该菜单项：`"always"`（默认）、`"auto"`（除非输入框自己使用这个按键：输入字符、移动光标或删除的键，以及编辑快捷键，和 [`keymap`](./nsh.md#keymap) 的绑定相同）或 `"notEditing"`。菜单项让出的键交给输入框；在 iPad 上，这时菜单栏中的该项也会变灰。 |
 | `disabled` | `true` 时菜单项变灰（默认 `false`）。 |
 | `checked` | 设置（为 `true` 或 `false`）后菜单项带勾选标记。 |
 | `icon` | 标签旁的图片，写法与 `<Image>` 的 `src` 相同（导入的文件或 URL）。会适配到菜单的图标尺寸；各平台细节见 TypeScript 声明。iOS 标题栏菜单的 SF Symbol 名称请用 `symbol`。 |
-| `symbol` | iOS 标题栏菜单和 macOS 菜单中标签旁的 SF Symbol 名称（名称无效时显示 `icon`，如果有）；其他平台忽略。与 `icon` 同时设置时以它为准。 |
+| `symbol` | iOS 标题栏菜单、iPad 应用菜单和 macOS 菜单中标签旁的 SF Symbol 名称（名称无效时显示 `icon`，如果有）；其他平台忽略。与 `icon` 同时设置时以它为准。 |
 | `destructive` | `true` 表示破坏性操作：iOS 显示为红色（`UIMenuElementAttributesDestructive`）。桌面端忽略。 |
 | `submenu` | 让菜单项成为子菜单（需要 `label`）。配合 `inline: true` 成为内联分组：在 iOS 上是带 `label` 为分组标题的 `UIMenuOptions.displayInline`；在桌面上是夹在分隔线之间的条目，不显示 `label`。 |
 | `inline` | 在设置了 `submenu` 时表示内联分组（见 `submenu`）。 |
@@ -1139,7 +1144,9 @@ Role：
 
 | Role | 作用 | 平台 |
 |---|---|---|
-| `about`、`hide`、`hideOthers`、`showAll` | 应用菜单的标准项 | macOS（其他平台忽略） |
+| `about` | 显示“关于”面板 | macOS；在 Windows 和 Linux 上只调用该项的 `onSelect`，由应用显示自己的面板 |
+| `hide` | 隐藏应用 | macOS；在 Windows 和 Linux 上最小化窗口 |
+| `hideOthers`、`showAll` | 隐藏其他应用、显示全部应用 | macOS（其他平台忽略） |
 | `quit` | 退出应用 | 全部 |
 | `undo`、`redo`、`cut`、`copy`、`paste`、`selectAll` | 编辑获得焦点的文本框（快捷键仍归文本框自己） | 全部 |
 | `minimize`、`zoom`、`toggleFullScreen`、`close` | 窗口操作 | macOS（key window）；Windows 和 Linux 在当前版本仍作用于宿主 |
@@ -1148,7 +1155,7 @@ Role：
 
 带 role 的菜单项默认使用平台的文字和快捷键，除非自己设置（macOS 会在 `about`、`hide` 和 `quit` 中加上应用名）。
 
-菜单快捷键的优先级最高，和原生应用一样：菜单项占用的按键不会再传给获得焦点的输入框，也不会触发 NSH 自己的按键处理。只有 [`keymap`](./nsh.md#keymap) 中相同按键组合的绑定排在它们前面。所以编辑快捷键（`mod+c`、`mod+v`、`mod+x`、`mod+a`、`mod+z`）只交给编辑类 role（它们会把按键转给输入框），也不要使用不带修饰键的键（`escape`、方向键、字母），否则输入框和返回导航就收不到它们了。在 GPUI 后端上，`when: "auto"` 让菜单项和输入框共用按键：没有输入框获得焦点时，`delete` 或 `mod+z` 选中菜单项；有输入框获得焦点时，它们编辑文本。
+菜单快捷键的优先级最高，和原生应用一样：菜单项占用的按键不会再传给获得焦点的输入框，也不会触发 NSH 自己的按键处理。排在它们前面的只有两类按键：[`keymap`](./nsh.md#keymap) 中相同按键组合的绑定，以及获得焦点的 `Editor`、`RichEditor` 或 `Terminal` 自己要用的键（如加粗的 `mod+b`）。所以编辑快捷键（`mod+c`、`mod+v`、`mod+x`、`mod+a`、`mod+z`）只交给编辑类 role（它们会把按键转给输入框），也不要使用不带修饰键的键（`escape`、方向键、字母），否则输入框和返回导航就收不到它们了。在 GPUI 后端上，`when: "auto"` 让菜单项和输入框共用按键：没有输入框获得焦点时，`delete` 或 `mod+z` 选中菜单项；有输入框获得焦点时，它们编辑文本。
 
 在 GPUI 后端上，拥有键盘焦点的原生组件先看到每个按键。它自己处理的按键不会到达快捷键表或菜单。它放过的按键按输入框获得焦点时的规则进入 `keymap` 的快捷键，然后再到菜单。
 
@@ -1301,7 +1308,7 @@ set_tray(tray().icon(icon).title([
 
 ### 在图标旁打开窗口
 
-`onClick` 的 `bounds` 是点击时图标在屏幕上的框，单位是点，坐标系与 `displays()`、`setBounds` 相同：从主显示器左上角算起，`y` 向下。在 macOS 上它是状态项在菜单栏里的位置，在 Windows 上是图标在通知区域或其溢出区里的位置。在 Linux 上它是 `null`，因为那里由窗口管理器摆放应用的窗口；系统报告的点击不带框时，它也是 `null`。据此打开的弹出窗口出现在图标旁边：屏幕顶部是菜单栏时在图标下方，底部是任务栏时在图标上方。
+`onClick` 的 `bounds` 是点击时图标在屏幕上的框，单位是点，坐标系与 `displays()`、`setBounds` 相同：从主显示器左上角算起，`y` 向下。在 macOS 上它是状态项在菜单栏里的位置，在 Windows 上是图标在通知区域或其溢出区里的位置。在 Linux X11 上它根据 StatusNotifierItem 点击坐标（或指针位置）与显示器面板边距估算；在 Wayland 上它是 `null`，因为那里由合成器摆放应用的窗口；系统报告的点击不带框时，它也是 `null`。据此打开的弹出窗口出现在图标旁边：屏幕顶部是菜单栏时在图标下方，底部是任务栏时在图标上方。
 
 ```tsx
 import type { Bounds, Point, Size } from "nsh";

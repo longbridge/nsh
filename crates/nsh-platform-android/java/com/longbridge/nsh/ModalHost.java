@@ -388,6 +388,21 @@ final class ModalHost {
         if (dialog != null && !closing) SystemUi.statusBar(dialog.getWindow(), style, hidden, night);
     }
 
+    /** The navigation bar while the dialog is up, as its {@link #statusBar}. */
+    void navigationBar(boolean hidden) {
+        if (dialog != null && !closing) SystemUi.navigationBar(dialog.getWindow(), hidden);
+    }
+
+    /** The navigation bar as the activity's window has it, the host's own: hidden with what a swipe does there. */
+    void matchNavigationBar() {
+        if (dialog == null || closing || dialog.getWindow() == null) return;
+        if (SystemUi.navigationBarHidden(mounter.host)) {
+            SystemUi.matchNavigationBar(mounter.host, dialog.getWindow());
+        } else {
+            SystemUi.navigationBar(dialog.getWindow(), false);
+        }
+    }
+
     /** The dialog's bar icons as the activity's again (they changed with the appearance), then its status bar. */
     void systemBars(int style, boolean hidden, boolean night) {
         if (dialog == null || closing) return;
@@ -409,8 +424,8 @@ final class ModalHost {
             to.setSystemBarsAppearance(from.getSystemBarsAppearance() & mask, mask);
         } else {
             int mask = LegacySystemBars.LIGHT_BARS;
-            int own = LegacySystemBars.lightBars(activity.getWindow().getDecorView(), mask);
-            LegacySystemBars.setLightBars(window.getDecorView(), own, mask);
+            int own = LegacySystemBars.flags(activity.getWindow().getDecorView(), mask);
+            LegacySystemBars.setFlags(window.getDecorView(), own, mask);
         }
     }
 
@@ -450,11 +465,21 @@ final class ModalHost {
         if (closing) return;
         // A page in full screen (in this dialog's window, as a rule) leaves it first, as in the activity.
         if (mounter.leaveWebFullScreen()) return;
+        // So does an overlay open in this dialog, such as a menu.
+        if (overlayTakesBack()) {
+            mounter.event(id, Native.BACK_PRESS);
+            return;
+        }
         mounter.requestClose(id, "cancel");
         if (closeOnEscape) {
             dismiss();
             mounter.modalClosed(this);
         }
+    }
+
+    /** Whether going back is for an overlay in this dialog: the core listens to it here while one takes it. */
+    private boolean overlayTakesBack() {
+        return mounter.wants(id, Native.BACK_PRESS);
     }
 
     /**
@@ -498,9 +523,10 @@ final class ModalHost {
         }
     }
 
-    /** The running gesture at `progress`: the content follows it. */
+    /** The running gesture at `progress`: the content follows it, unless an overlay in it goes instead. */
     private void applyBackPreview(float progress) {
         if (dialog == null || closing || backPreview.leaving() || !ValueAnimator.areAnimatorsEnabled()) return;
+        if (overlayTakesBack()) return;
         backPreview.follow(progress);
         applyBackTransform();
     }
@@ -624,6 +650,7 @@ final class ModalHost {
             BackPanel panel = panels.get(i);
             panel.pivot();
             panel.follow(translationY, scale, alpha);
+            mounter.transformed(panel.view);
         }
     }
 
@@ -688,7 +715,10 @@ final class ModalHost {
     private void resetBackTransform() {
         cancelBackSettle();
         backPreview.reset();
-        for (int i = 0; i < backHeld.size(); i++) backHeld.get(i).follow(0, 1, 1);
+        for (int i = 0; i < backHeld.size(); i++) {
+            backHeld.get(i).follow(0, 1, 1);
+            mounter.transformed(backHeld.get(i).view);
+        }
         backHeld.clear();
         mounter.backPreviews.remove(this);
     }
@@ -806,6 +836,7 @@ final class ModalHost {
 
         @Override
         public boolean dispatchTouchEvent(android.view.MotionEvent e) {
+            mounter.landPops(this, e);
             if (mounter.contextClick(this, e)) return true;
             android.view.MotionEvent t = mounter.keyboardTap(e);
             boolean tracking = touches.onTouch(t);

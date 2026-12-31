@@ -25,7 +25,8 @@
 //! green, amber or red as the frames' 95th percentile cost is within half
 //! the frame budget, within it, or over it (as the trace colors frames);
 //! another click expands it again. The panel takes only its own clicks:
-//! the rest of the view gets the mouse as without it. The app sets how it
+//! the rest of the view gets the mouse as without it. Test agent input
+//! passes through the entire panel to the app. The app sets how it
 //! shows (`setFpsMode`, [`crate::AppView::set_fps_mode`], `NSH_FPS=collapsed`
 //! or `hidden` at launch): `hidden` shows nothing and measures and logs all
 //! the same. It measures nothing while turned off: the surface's monitor is
@@ -154,7 +155,8 @@ define_class!(
                 && point.x < frame.origin.x + frame.size.width
                 && point.y >= frame.origin.y
                 && point.y < frame.origin.y + frame.size.height;
-            (inside && !self.isHidden()).then(|| Retained::into_super(self.retain()))
+            (inside && !self.isHidden() && !for_agent(self.mtm()))
+                .then(|| Retained::into_super(self.retain()))
         }
 
         /// A click in a window that is not key acts at once.
@@ -178,6 +180,24 @@ define_class!(
         }
     }
 );
+
+/// Whether the hit test is for the test agent's mouse, which aims at the
+/// app's content even where the panel covers it. A direct hit test (the
+/// inactive web view's) runs under `scripted()`; a posted mouse event is the
+/// application's current event.
+#[cfg(feature = "dev")]
+fn for_agent(mtm: MainThreadMarker) -> bool {
+    crate::view::scripted_type().is_some()
+        || objc2_app_kit::NSApplication::sharedApplication(mtm)
+            .currentEvent()
+            .is_some_and(|event| crate::synth::from_agent(&event))
+}
+
+/// No test drives an app without the development support.
+#[cfg(not(feature = "dev"))]
+fn for_agent(_: MainThreadMarker) -> bool {
+    false
+}
 
 /// Attaches any active HUD belonging to `surface` once a new `<Window>` opens.
 pub(crate) fn attach_for_surface(surface: &Surface) {

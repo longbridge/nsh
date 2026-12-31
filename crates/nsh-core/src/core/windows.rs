@@ -14,7 +14,7 @@ impl<M: TextEngine> Core<M> {
         launch: bool,
     ) {
         use crate::desktop::{
-            DesktopCommand, WindowLevel, WindowPlacement, WindowRequest,
+            DesktopCommand, WindowPlacement, WindowRequest,
             window::{WindowRecord, placement_key},
         };
         match command {
@@ -133,15 +133,17 @@ impl<M: TextEngine> Core<M> {
                     }
                 }
                 // The implicit first window and NSH's own windows can open
-                // without a grant, but an inherited ScreenSaver level needs one.
+                // without a grant, but not with every attribute, their own or
+                // inherited from the launch defaults.
                 if open.implicit || options.builtin {
-                    if let Some(level @ WindowLevel::ScreenSaver) = options.attributes.level
-                        && !self.access.allows_window_level(level)
-                    {
-                        options.attributes.level = None;
-                        self.deny(
-                            "nsh/desktop: `screenSaver` requires a grant in capabilities.windows.levels".into(),
-                        );
+                    let denied = self
+                        .access
+                        .deny_exempt_window_attributes(&mut options.attributes);
+                    if !denied.is_empty() {
+                        self.deny(format!(
+                            "nsh/desktop: the window attributes {} are not granted by capabilities.windows: the window opens without them",
+                            denied.join(", ")
+                        ));
                     }
                 } else if let Err(message) =
                     self.access
@@ -317,8 +319,9 @@ impl<M: TextEngine> Core<M> {
 
     /// A window that fits its content (`sizeToContent`), the main one or
     /// one of the app's own: its root was laid out at its content's size on
-    /// those sides; the window is sized to it when it changes. The platforms do nothing for
-    /// it but carry out the request.
+    /// those sides; the window is sized to it when it changes, in the
+    /// screen's points (the content's times the UI scale). The platforms do
+    /// nothing for it but carry out the request.
     pub(super) fn fit_window(&mut self, key: Key, layout: LayoutId) {
         let id = self.nodes[key as usize].id;
         let Some(record) = self.windows.get_mut(&id) else {
@@ -330,10 +333,17 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         let laid_out = self.layout.unrounded_layout(layout).size;
-        let size = crate::geometry::size(
-            Points(laid_out.width.ceil()),
-            Points(laid_out.height.ceil()),
-        );
+        // Whole points of the screen that hold the content, rounded once:
+        // 25.1 at 2.0 is 51, and 25 at 1.2, `30.000002` in `f32`, is 30.
+        let scale = self.ui_scale;
+        let whole = |length: f32| {
+            if scale == 1.0 {
+                return Points(length.ceil());
+            }
+            let drawn = length * scale;
+            Points((drawn - drawn * 4.0 * f32::EPSILON).ceil())
+        };
+        let size = crate::geometry::size(whole(laid_out.width), whole(laid_out.height));
         if record.fitted == Some(size) {
             return;
         }
@@ -347,6 +357,48 @@ impl<M: TextEngine> Core<M> {
                 },
             ))),
         ));
+    }
+
+    /// Whether window `id`, one of the app's own, is open: what the core
+    /// keeps of it goes with its root (the engine's reports of it too).
+    #[doc(hidden)]
+    pub fn window_open(&self, id: NodeId) -> bool {
+        self.windows.contains_key(&id)
+    }
+
+    /// Sends each window again what it was given in the app's points, whose
+    /// size changed with the UI scale ([`Core::set_ui_scale`]): the height
+    /// and the controls' place in the app's own title bar, and, with the
+    /// layout that follows, the size of the content it fits. Nothing else
+    /// would send them: they are the same to the app.
+    pub(super) fn resend_window_lengths(&mut self) {
+        use crate::desktop::{DesktopCommand, WindowAttributes};
+        let mut ids: Vec<NodeId> = self.windows.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            let Some(record) = self.windows.get_mut(&id) else {
+                continue;
+            };
+            if record.fits() != (false, false) {
+                record.fitted = None;
+            }
+            let Some(bar) = record
+                .sent
+                .title_bar
+                .filter(|bar| bar.height.is_some() || bar.controls_offset.is_some())
+            else {
+                continue;
+            };
+            self.commands.push((
+                id,
+                Command::Desktop(Box::new(DesktopCommand::SetAttributes(Box::new(
+                    WindowAttributes {
+                        title_bar: Some(bar),
+                        ..WindowAttributes::default()
+                    },
+                )))),
+            ));
+        }
     }
 
     /// The size of modal `key`'s root view: what the platform reported
@@ -369,7 +421,9 @@ impl<M: TextEngine> Core<M> {
             return Some(size);
         }
         if self.window_ids.values().any(|(id, _)| *id == node.id) {
-            return self.windows.get(&node.id).and_then(|r| r.fitted.or(r.size));
+            // Windows are sized in the screen's points, laid out in the app's.
+            let size = self.windows.get(&node.id).and_then(|r| r.fitted.or(r.size));
+            return size.map(|size| size / self.ui_scale);
         }
         let window = self.window_of(key);
         if window != crate::ROOT_ID

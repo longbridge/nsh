@@ -451,6 +451,7 @@ fn run(
     }
     let mut response = match (request.body, body) {
         (HttpBody::Bytes(bytes), _) => send(agent, &request.url, builder.body(bytes)?)?,
+        (HttpBody::Shared(bytes), _) => send(agent, &request.url, builder.body(bytes.bytes())?)?,
         (HttpBody::Stream, Some(chunks)) => {
             let reader = BodyReader {
                 chunks,
@@ -869,6 +870,24 @@ mod tests {
         drop(task);
         assert!(closes(&mut peer), "the connection stayed open");
         ends(&rx);
+    }
+
+    #[test]
+    fn shared_bytes_are_sent_at_their_length() {
+        use std::io::Read as _;
+        let (tx, received) = channel();
+        let base = serve(move |s, _, headers| {
+            let length = (headers.iter()).find(|(name, _)| name == "content-length");
+            let mut body = vec![0; length.map_or(0, |(_, n)| n.parse().expect("length"))];
+            s.read_exact(&mut body).expect("body");
+            let _ = tx.send(body);
+            respond(s, "200 OK", b"");
+        });
+        let bytes: Vec<u8> = (0..200_000u32).map(|n| n as u8).collect();
+        let mut r = request("PUT", &base);
+        r.body = HttpBody::Shared(bytes.clone().into());
+        let (_task, _rx) = start(r);
+        assert!(received.recv_timeout(WAIT).expect("no request") == bytes);
     }
 
     #[test]

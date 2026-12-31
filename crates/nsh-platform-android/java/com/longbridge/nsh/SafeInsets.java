@@ -118,6 +118,18 @@ final class SafeInsets {
     }
 
     /**
+     * How far the software keyboard covers the window from its bottom edge (px), the system bars under it included:
+     * {@code 0} for one that covers no more than the bars do. A floating keyboard lies over the content like a window
+     * of its own, and its inset is only the navigation bar its window keeps at the bottom. That bar can be taller than
+     * the system's (48 dp over 24 dp on an Android 15 phone with gesture navigation), and nothing in the insets tells
+     * it from a docked keyboard that low, so it still counts as one there. {@code bars}: the system bars' height,
+     * hidden or not, as the keyboard brings a hidden navigation bar back.
+     */
+    static int keyboard(int ime, int bars) {
+        return ime > bars ? ime : 0;
+    }
+
+    /**
      * How far the software keyboard reaches up the window of {@code in} (px,
      * from the window's bottom edge) by {@code insets}, 0 while it is hidden
      * or {@code insets} is null.
@@ -125,7 +137,10 @@ final class SafeInsets {
     @SuppressWarnings("deprecation")
     static int keyboard(View in, WindowInsets insets) {
         if (insets == null) return 0;
-        if (hasTypedInsets(Build.VERSION.SDK_INT)) return insets.getInsets(WindowInsets.Type.ime()).bottom;
+        if (hasTypedInsets(Build.VERSION.SDK_INT)) {
+            return keyboard(insets.getInsets(WindowInsets.Type.ime()).bottom,
+                    insets.getInsetsIgnoringVisibility(WindowInsets.Type.systemBars()).bottom);
+        }
         WindowInsets root = root(in, insets);
         DisplayCutout cutout = hasDisplayCutout(Build.VERSION.SDK_INT) ? root.getDisplayCutout() : null;
         return keyboard(insets.getSystemWindowInsetBottom(), root.getStableInsetBottom(),

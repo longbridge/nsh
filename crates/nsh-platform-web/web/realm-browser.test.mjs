@@ -87,7 +87,8 @@ test('a sandboxed page reaching its own frame gets a SecurityError', { skip: !ch
 });
 
 // The frame of a web view's HTML may go to a page of another site (a link of the HTML). Such a page is in the frame
-// the player posts the bridge's port to, and must neither send the app messages nor get the scripts the app injects.
+// the player posts the bridge's port to, and must neither send the app messages nor get the scripts the app injects or
+// the messages it posts.
 for (const byUrl of [false, true]) {
   test(`only the HTML of a web view gets its bridge${byUrl ? ', loaded by URL' : ''}`, { skip: !chromium }, async () => {
     const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
@@ -96,13 +97,14 @@ for (const byUrl of [false, true]) {
     // It answers every port with all it was sent, says it is ready, and tells the test page of what it is sent then.
     const other = `<body><script>addEventListener('message', (e) => {
       const port = e.ports[0];
-      if (!port) return;
+      if (!port) return top.postMessage({ stolen: e.data }, '*');
       for (const data of [e.data, 'spoofed']) port.postMessage(data);
       port.onmessage = (m) => top.postMessage({ stolen: m.data }, '*');
     }); top.postMessage({ other: true }, '*');<\/script></body>`.replace('<\\/', '</');
     const page = (body) => `<!doctype html><body><script>nsh.postMessage('hello');</script>${body}</body>`;
     const goes = page(`<script>addEventListener('message', (e) => {
-      if (e.data === 'go') location.href = ${JSON.stringify('data:text/html,' + encodeURIComponent(other))};
+      if (e.data !== 'go') nsh.postMessage([e.data, e.source === parent, e.origin].join('|'));
+      else location.href = ${JSON.stringify('data:text/html,' + encodeURIComponent(other))};
     });</script>`);
     // Gone before its own `load`: the first page to load in the frame is the other one.
     const gone = page(`<script>location.replace(${JSON.stringify('data:text/html,' + encodeURIComponent(other))});</script>`);
@@ -123,37 +125,92 @@ for (const byUrl of [false, true]) {
         const open = (html) => {
           const got = [];
           let loads = 0;
-          p.event = (_, name, payload) => { if (name === 'onMessage') got.push(payload.data); if (name === 'onLoad') loads++; };
-          p.op_c(['c', ++id, 'web']);
+          const own = ++id;
+          p.event = (view, name, payload) => {
+            if (view !== own) return;
+            if (name === 'onMessage') got.push(payload.data);
+            if (name === 'onLoad') loads++;
+          };
+          p.op_c(['c', own, 'web']);
           const el = p.view(id);
           el._id = id;
           el._events = new Set(['onMessage', 'onLoad']);
           document.body.append(el);
           p.op_web(['web', id, null, html, null, null, null, true, true]);
-          return { el, got, loads: () => loads, run: (js) => p.op_cmd(['cmd', el._id, 'injectJavaScript', js]) };
+          return { el, got, loads: () => loads, run: (js) => p.op_cmd(['cmd', el._id, 'injectJavaScript', js]),
+            post: (data) => p.op_cmd(['cmd', el._id, 'postMessage', data]) };
         };
         const others = () => told.filter((d) => d.other).length;
         const stolen = () => JSON.stringify(told.filter((d) => d.stolen !== undefined));
 
+        const from = (data) => [data, true, location.protocol === 'file:' ? 'null' : location.origin].join('|');
         const web = open(${text(goes)});
+        // Before the HTML has loaded: kept for it.
+        web.post('early');
         await until(() => web.loads() === 1, 'the HTML');
         // As an app does in its onLoad, before the page has answered.
         web.run("nsh.postMessage('injected')");
-        await until(() => web.got.length === 2, 'the messages of the HTML');
-        check(web.got.join() === 'hello,injected', 'the HTML sent ' + web.got);
-        web.el._frameEl.contentWindow.postMessage('go', '*');
-        await until(() => web.loads() === 2 && others() === 1, 'the other page');
+        await until(() => web.got.length === 3, 'the messages of the HTML');
+        const all = ['hello', from('early'), 'injected'];
+        check(web.got.join() === all.join(), 'the HTML sent ' + web.got);
+        web.post('');
+        await until(() => web.got.length === 4, 'an empty message');
+        all.push(from(''));
+        // Loaded again: kept for the new page as well.
+        p.op_cmd(['cmd', web.el._id, 'reload']);
+        web.post('again');
+        await until(() => web.loads() === 2 && web.got.length === 6, 'the HTML again');
+        all.push('hello', from('again'));
+        check(web.got.join() === all.join(), 'the HTML loaded again sent ' + web.got);
+        web.post('go');
+        await until(() => web.loads() === 3 && others() === 1, 'the other page');
         web.run("nsh.postMessage('secret')");
+        for (let i = 0; i < 1100; i++) web.post('secret');
+        check(web.el._port.held.length === 1000, 'kept ' + web.el._port.held.length);
         await new Promise((r) => setTimeout(r, 200));
-        check(web.got.join() === 'hello,injected', 'the other page sent ' + web.got);
+        check(web.got.join() === all.join(), 'the other page sent ' + web.got);
         check(stolen() === '[]', 'the other page got ' + stolen());
+        // Back at the HTML: it gets the messages kept, not the scripts.
+        web.got.length = 0;
+        p.op_cmd(['cmd', web.el._id, 'reload']);
+        await until(() => web.got.length >= 1001, 'the kept messages');
+        check(web.got[0] === 'hello' && web.got.slice(1).every((data) => data === from('secret')), 'kept: ' + web.got.slice(0, 3));
+
+        // HTML replaced as it loads: what is posted then is the last one's, whichever load comes first.
+        const twice = open(${text(page('first'))});
+        await until(() => twice.got.length === 1, 'the first HTML');
+        const give = (html, js = true) => p.op_web(['web', twice.el._id, null, html, null, null, null, true, js]);
+        give(${text(page('second'))});
+        give(${text(goes)});
+        twice.post('last');
+        p.webLoaded(twice.el);
+        await until(() => twice.got.includes(from('last')), 'the message to the last HTML');
+        // Without scripts nothing hears a message, and none is kept.
+        give(${text(page('silent'))}, false);
+        twice.post('unheard');
+        check(!twice.el._early && !twice.el._port, 'kept for a page without scripts');
 
         const left = open(${text(gone)});
+        left.post('secret');
         await until(() => left.loads() === 1 && others() === 2, 'the other page alone');
         left.run("nsh.postMessage('secret')");
+        left.post('secret');
         await new Promise((r) => setTimeout(r, 200));
         check(!left.got.includes('spoofed'), 'the other page alone sent ' + left.got);
         check(stolen() === '[]', 'the other page alone got ' + stolen());
+
+        // A page of a URL has no bridge: it gets the app's messages as they are.
+        told.length = 0;
+        p.op_c(['c', ++id, 'web']);
+        const page = p.view(id);
+        document.body.append(page);
+        let there = false;
+        p.event = () => {};
+        page._frameEl.addEventListener('load', () => { there = true; });
+        p.op_web(['web', id, ${text('data:text/html,' + encodeURIComponent(other))}, null, null, null, null, true, true]);
+        await until(() => there && others() === 1, 'the page of a URL');
+        p.op_cmd(['cmd', id, 'postMessage', 'to the page']);
+        await until(() => stolen() === '[{"stolen":"to the page"}]', 'the message to the page of a URL');
         document.body.dataset.result = 'passed';
       } catch (e) { document.body.dataset.result = 'failed: ' + e.message.replaceAll('"', "'"); }
       </script></body>`;

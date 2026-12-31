@@ -27,6 +27,8 @@ final class TouchTracker {
     // Reused for every event that maps a touch into a feedback view.
     private final Matrix toView = new Matrix();
     private final float[] point = new float[2];
+    /** Where a report finds the root and a finger's view in the window (px): kept, as it runs for every move. */
+    private final int[] rootAt = new int[2], at = new int[2];
 
     private static final class Feedback {
         View view;
@@ -57,6 +59,12 @@ final class TouchTracker {
          * the root), pressure, tiltX, tiltY and time (uptime ms); empty once reported.
          */
         double[] history = NO_HISTORY;
+        /** Takes a point of the root into {@code view}, set by a report that says {@link #mapped}. */
+        final Matrix into = new Matrix();
+        boolean mapped;
+        /** Whether a transform is around {@code view}, as of {@link Mounter#transformChanges} {@link #asked}. */
+        boolean transformed;
+        int asked = -1;
     }
 
     /** Doubles per merged sample in {@link Tracked#history}. */
@@ -83,7 +91,9 @@ final class TouchTracker {
                 if (action == MotionEvent.ACTION_DOWN) {
                     tracked.clear();
                     endGate();
-                    mounter.touchDown(e.getRawX(), e.getRawY());
+                    mounter.touchDown(root, e);
+                    View focus = root.findFocus();
+                    if (focus instanceof Box) ((Box) focus).customTouchDown();
                 } else {
                     // Two fingers may zoom or scroll what is under them: nothing waits for an edge pan then.
                     if (tracked.isEmpty() && gateState == 0) endGate();
@@ -93,7 +103,7 @@ final class TouchTracker {
                 Tracked t = mounter.touchListeners == 0 ? null : hit(e.getX(i), e.getY(i));
                 if (t == null) {
                     if (action == MotionEvent.ACTION_DOWN && mounter.hasPanActivations()) {
-                        findGate(deepest(root, e.getX(), e.getY()), false, e);
+                        findGate(target(root, e.getX(), e.getY()), false, e);
                     }
                     return observing;
                 }
@@ -158,8 +168,7 @@ final class TouchTracker {
         int action = e.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN) {
             cancelFeedback();
-            View target = deepest(root, e.getX(), e.getY());
-            for (View v = target; v != null; ) {
+            for (View v = target(root, e.getX(), e.getY()); v != null; ) {
                 if (v instanceof Node) {
                     int id = ((Node) v).nodeId();
                     // The first real handler owns its feedback, as a text's
@@ -213,8 +222,7 @@ final class TouchTracker {
      * when the view is no longer under this root.
      */
     private boolean toView(View view, MotionEvent e) {
-        toView.reset();
-        if (!toRoot(view, toView) || !toView.invert(toView)) return false;
+        if (!into(root, view, toView)) return false;
         point[0] = e.getX();
         point[1] = e.getY();
         toView.mapPoints(point);
@@ -222,13 +230,38 @@ final class TouchTracker {
         return true;
     }
 
-    /** Maps a descendant's coordinates to this root using APIs available on Android 9. */
-    private boolean toRoot(View view, Matrix transform) {
+    /**
+     * Sets {@code into} to what takes a point of {@code root} into {@code view}, through the scrolls and transforms
+     * between them; false when the view is not under that root, or a transform flattens it.
+     */
+    private static boolean into(View root, View view, Matrix into) {
+        into.reset();
+        return toRoot(root, view, into) && into.invert(into);
+    }
+
+    /** Takes {@code point} of {@code root} into {@code view} ({@link #into}), or leaves it and returns false. */
+    static boolean toLocal(View root, View view, float[] point) {
+        Matrix into = new Matrix();
+        if (!into(root, view, into)) return false;
+        into.mapPoints(point);
+        return true;
+    }
+
+    /** Takes {@code point} of {@code view} into {@code root} around it, or leaves it and returns false. */
+    static boolean fromLocal(View root, View view, float[] point) {
+        Matrix out = new Matrix();
+        if (!toRoot(root, view, out)) return false;
+        out.mapPoints(point);
+        return true;
+    }
+
+    /** Maps a descendant's coordinates to {@code root}'s using APIs available on Android 9. */
+    static boolean toRoot(View root, View view, Matrix transform) {
         if (view == root) return true;
         ViewParent parent = view.getParent();
         if (!(parent instanceof View)) return false;
         View p = (View) parent;
-        if (!toRoot(p, transform)) return false;
+        if (!toRoot(root, p, transform)) return false;
         transform.preTranslate(view.getLeft() - p.getScrollX(), view.getTop() - p.getScrollY());
         transform.preConcat(Skew.matrix(view));
         return true;
@@ -241,6 +274,11 @@ final class TouchTracker {
         for (Feedback f : feedback) f.press.onTouchEvent(cancel);
         cancel.recycle();
         feedback.clear();
+    }
+
+    /** A responder took the touches on {@code v} as they moved: the pressed styles and ripples in it end. */
+    void endFeedback(View v) {
+        for (Feedback f : feedback) if (Mounter.within(f.view, v)) f.press.cancel();
     }
 
     /** A native gesture took the touches: JS gets a cancel and no more of them. */
@@ -256,6 +294,14 @@ final class TouchTracker {
         report(3, all, false, -1, android.os.SystemClock.uptimeMillis());
         tracked.clear();
         endGate();
+    }
+
+    /** {@code page} is on its way out: the touches end if a finger went down in it. */
+    void cancelIn(View page) {
+        endFeedback(page);
+        boolean in = gate != null && Mounter.within(gate, page);
+        for (int i = 0; i < tracked.size() && !in; i++) in = Mounter.within(tracked.get(i).view, page);
+        if (in) cancelAll();
     }
 
     /**
@@ -516,8 +562,8 @@ final class TouchTracker {
         float[] coords = new float[n * 10];
         int pathTotal = 0, sampleTotal = 0;
         float d = mounter.density;
-        int[] rootAt = new int[2], at = new int[2];
         root.getLocationInWindow(rootAt);
+        boolean placed = false;
         for (int i = 0; i < n; i++) {
             Tracked t = tracked.get(i);
             ids[i] = t.id;
@@ -527,11 +573,19 @@ final class TouchTracker {
                 pathLengths[i] = t.path.length;
                 pathTotal += t.path.length;
             }
-            t.view.getLocationInWindow(at);
+            // This runs for every move: a view's corner says where a finger is in it, and the matrices only where a
+            // transform is around it.
+            if (t.asked != mounter.transformChanges) {
+                t.asked = mounter.transformChanges;
+                t.transformed = mounter.transformedIn(t.view, root);
+            }
+            t.mapped = t.transformed && place(t);
+            placed |= t.mapped;
+            if (!t.mapped) t.view.getLocationInWindow(at);
             coords[i * 10] = t.x / d;
             coords[i * 10 + 1] = t.y / d;
-            coords[i * 10 + 2] = (t.x + rootAt[0] - at[0]) / d;
-            coords[i * 10 + 3] = (t.y + rootAt[1] - at[1]) / d;
+            coords[i * 10 + 2] = (t.mapped ? point[0] : t.x + rootAt[0] - at[0]) / d;
+            coords[i * 10 + 3] = (t.mapped ? point[1] : t.y + rootAt[1] - at[1]) / d;
             coords[i * 10 + 4] = t.pressure;
             coords[i * 10 + 5] = t.tiltX;
             coords[i * 10 + 6] = t.tiltY;
@@ -541,12 +595,13 @@ final class TouchTracker {
             if (isChanged[i]) sampleTotal += t.history.length / SAMPLE;
         }
         // Each changed finger's merged samples, oldest first: its index, pageX, pageY (dp), pressure, tiltX, tiltY
-        // and time (uptime ms, as doubles: floats lose the milliseconds).
-        double[] samples = new double[sampleTotal * 7];
+        // and time (uptime ms, as doubles: floats lose the milliseconds), and with `placed` locationX and locationY.
+        int stride = placed ? 9 : 7;
+        double[] samples = new double[sampleTotal * stride];
         for (int i = 0, k = 0; i < n; i++) {
             Tracked t = tracked.get(i);
             if (isChanged[i]) {
-                for (int s = 0; s < t.history.length; s += SAMPLE, k += 7) {
+                for (int s = 0; s < t.history.length; s += SAMPLE, k += stride) {
                     samples[k] = i;
                     samples[k + 1] = t.history[s] / d;
                     samples[k + 2] = t.history[s + 1] / d;
@@ -555,6 +610,8 @@ final class TouchTracker {
                     samples[k + 5] = t.history[s + 4];
                     samples[k + 6] = t.history[s + 5];
                 }
+                if (placed) placeSamples(t, samples, k, coords[i * 10 + 2] - coords[i * 10],
+                        coords[i * 10 + 3] - coords[i * 10 + 1]);
             }
             t.history = NO_HISTORY;
         }
@@ -564,16 +621,45 @@ final class TouchTracker {
             System.arraycopy(tracked.get(i).path, 0, flat, k, pathLengths[i]);
             k += pathLengths[i];
         }
-        mounter.touches(phase, ids, targets, pathLengths, flat, coords, samples, isChanged, time, activated);
+        mounter.touches(phase, ids, targets, pathLengths, flat, coords, samples, placed, isChanged, time, activated);
+    }
+
+    /**
+     * Sets {@link #point} to where {@code t}'s finger is in its view, through the transforms between; false when the
+     * view left the root under the finger: its corner says it then, as without transforms.
+     */
+    private boolean place(Tracked t) {
+        if (!into(root, t.view, t.into)) return false;
+        point[0] = t.x;
+        point[1] = t.y;
+        t.into.mapPoints(point);
+        return true;
+    }
+
+    /**
+     * Writes locationX and locationY (dp) of {@code t}'s merged samples, the last ones in {@code samples} before
+     * {@code end}: ({@code dx}, {@code dy}) from the page's for a finger whose view no transform places.
+     */
+    private void placeSamples(Tracked t, double[] samples, int end, float dx, float dy) {
+        int n = t.history.length / SAMPLE;
+        float[] in = new float[n * 2];
+        for (int s = 0; s < n; s++) {
+            in[s * 2] = (float) t.history[s * SAMPLE];
+            in[s * 2 + 1] = (float) t.history[s * SAMPLE + 1];
+        }
+        if (t.mapped && n > 0) t.into.mapPoints(in);
+        float d = mounter.density;
+        for (int s = 0, k = end - n * 9; s < n; s++, k += 9) {
+            samples[k + 7] = in[s * 2] / d + (t.mapped ? 0 : dx);
+            samples[k + 8] = in[s * 2 + 1] / d + (t.mapped ? 0 : dy);
+        }
     }
 
     /** The node view under ({@code x}, {@code y}) of the root and the nodes around it listening to touches. */
     private Tracked hit(float x, float y) {
-        View target = deepest(root, x, y);
-        if (target == null) return null;
         ArrayList<Integer> path = new ArrayList<>();
         View node = null;
-        for (View v = target; v != null; ) {
+        for (View v = target(root, x, y); v != null; ) {
             if (v instanceof Node) {
                 int id = ((Node) v).nodeId();
                 if (node == null) node = v;
@@ -600,7 +686,46 @@ final class TouchTracker {
         if (v instanceof InputBox) return ((InputBox) v).pointerEvents;
         if (v instanceof ScrollBox) return ((ScrollBox) v).retired ? 1 : 0;
         if (v instanceof StackBox) return ((StackBox) v).retired ? 1 : 0;
+        if (v instanceof StackBox.ScreenBox) return ((StackBox.ScreenBox) v).leaves ? 3 : 0;
         return 0;
+    }
+
+    /** Takes ({@code x}, {@code y}) of {@code g} into its child {@code c} ({@code pt}); returns whether it is in it. */
+    private static boolean inChild(ViewGroup g, View c, float x, float y, float[] pt) {
+        pt[0] = x + g.getScrollX() - c.getLeft();
+        pt[1] = y + g.getScrollY() - c.getTop();
+        Matrix m = Skew.matrix(c);
+        if (!m.isIdentity()) {
+            Matrix inverse = new Matrix();
+            if (m.invert(inverse)) inverse.mapPoints(pt);
+        }
+        return pt[0] >= 0 && pt[1] >= 0 && pt[0] < c.getWidth() && pt[1] < c.getHeight();
+    }
+
+    /**
+     * Whether ({@code x}, {@code y}) of {@code v} is on a control Android draws in it (a header's button, a tab):
+     * a clickable view that is no node. Fields and web pages have a selection of their own, and are none.
+     */
+    static boolean onNativeControl(View v, float x, float y) {
+        if (!(v instanceof ViewGroup)) return false;
+        ViewGroup g = (ViewGroup) v;
+        float[] pt = new float[2];
+        for (int i = g.getChildCount() - 1; i >= 0; i--) {
+            View c = g.getChildAt(i);
+            if (c instanceof Node || c.getVisibility() != View.VISIBLE || !inChild(g, c, x, y, pt)) continue;
+            if (c instanceof android.widget.EditText || c instanceof android.webkit.WebView) return false;
+            if (c.isClickable() || onNativeControl(c, pt[0], pt[1])) return true;
+        }
+        return false;
+    }
+
+    /**
+     * The innermost node view that hears of what the user does at ({@code x}, {@code y}) of {@code root}, the ones
+     * around it after it. None on a page on its way out: that takes it ({@link #deepest}) and tells no one.
+     */
+    static View target(View root, float x, float y) {
+        View v = deepest(root, x, y);
+        return v instanceof StackBox.ScreenBox && ((StackBox.ScreenBox) v).leaves ? null : v;
     }
 
     /** The innermost node view that can take a touch at ({@code x}, {@code y}) of {@code v}. */
@@ -612,14 +737,7 @@ final class TouchTracker {
             float[] pt = new float[2];
             for (int i = g.getChildCount() - 1; i >= 0; i--) {
                 View c = g.getChildAt(i);
-                pt[0] = x + g.getScrollX() - c.getLeft();
-                pt[1] = y + g.getScrollY() - c.getTop();
-                Matrix m = Skew.matrix(c);
-                if (!m.isIdentity()) {
-                    Matrix inverse = new Matrix();
-                    if (m.invert(inverse)) inverse.mapPoints(pt);
-                }
-                boolean inside = pt[0] >= 0 && pt[1] >= 0 && pt[0] < c.getWidth() && pt[1] < c.getHeight();
+                boolean inside = inChild(g, c, x, y, pt);
                 // Outside the child, a descendant placed outside it may
                 // still be there (`MountItem::Overflow`).
                 if (!inside && !(c instanceof Box && ((Box) c).overflow != null && !((Box) c).clip
@@ -636,6 +754,8 @@ final class TouchTracker {
         if (pointerEvents == 2) return null;
         // Reached through its overflow area: only its descendants count.
         if (x < 0 || y < 0 || x >= v.getWidth() || y >= v.getHeight()) return null;
+        View out = v instanceof StackBox ? ((StackBox) v).shadedOut() : null;
+        if (out != null) return out;
         return v instanceof Node ? v : null;
     }
 }

@@ -64,6 +64,15 @@ struct Click {
     count: isize,
 }
 
+/// The window and click count of an active [`Native::drag_and_hold`], kept so
+/// [`Native::drop_at`] releases the same button press in the same window even
+/// if another step changes `target` meanwhile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HeldDrag {
+    target: NodeId,
+    clicks: isize,
+}
+
 /// The surface the agent acts on, by key (its calls must be `Send`).
 pub(crate) struct MacNative {
     key: u64,
@@ -71,6 +80,8 @@ pub(crate) struct MacNative {
     last_click: Mutex<Option<Click>>,
     /// The window pointer input goes to, by its root node.
     target: Mutex<NodeId>,
+    /// The button press held by `drag_and_hold` until `drop_at`.
+    held_drag: Mutex<Option<HeldDrag>>,
 }
 
 impl MacNative {
@@ -79,6 +90,7 @@ impl MacNative {
             key,
             last_click: Mutex::new(None),
             target: Mutex::new(ROOT_ID),
+            held_drag: Mutex::new(None),
         }
     }
 
@@ -271,6 +283,136 @@ impl MacNative {
             std::thread::sleep(Duration::from_millis(50));
         }
     }
+    fn drag_to(
+        &self,
+        from: Point<Points>,
+        to: Point<Points>,
+        options: nsh_testing::DragOptions,
+        held: bool,
+    ) -> Result<(), String> {
+        self.activate();
+        let target = self.target();
+        let hold = options.hold.unwrap_or(nsh_testing::agent::LANDING);
+        run_drag(
+            &self.held_drag,
+            target,
+            from,
+            to,
+            hold,
+            held,
+            |target, at| {
+                let (x, y) = (f64::from(at.x.0), f64::from(at.y.0));
+                self.on_window(Which::Target(target), move |_, window| {
+                    let clicks = self.click_count(window, x, y);
+                    synth::mouse(window, NSEventType::MouseMoved, x, y, 0);
+                    mouse(window, NSEventType::LeftMouseDown, x, y, clicks);
+                    clicks
+                })
+                .ok_or_else(|| "the window is gone".to_owned())
+            },
+            |target, at, clicks| {
+                let (x, y) = (f64::from(at.x.0), f64::from(at.y.0));
+                self.on_window(Which::Target(target), move |_, window| {
+                    mouse(window, NSEventType::LeftMouseDragged, x, y, clicks);
+                })
+                .ok_or_else(|| "the window is gone".to_owned())
+            },
+            |target| {
+                self.on_window(Which::Target(target), |_, _| ())
+                    .ok_or_else(|| "the window is gone".to_owned())
+            },
+            |target, at, clicks| {
+                let (x, y) = (f64::from(at.x.0), f64::from(at.y.0));
+                self.on_window(Which::Target(target), move |_, window| {
+                    mouse(window, NSEventType::LeftMouseUp, x, y, clicks);
+                })
+                .ok_or_else(|| "the window is gone".to_owned())
+            },
+            |target| {
+                self.on_surface(move |surface| clear_lost_press(surface, target));
+            },
+        )
+    }
+}
+
+/// Clears synthetic held-press references and cancels any retained pointer
+/// session owned by `target` when its window closed before a release could be
+/// posted.
+fn clear_lost_press(surface: &Rc<Surface>, target: NodeId) {
+    synth::clear_pressed();
+    WEB_PRESS.set(None);
+    crate::input::cancel_pointer_in(surface, target);
+}
+
+/// Runs the pointer down, optional hold, drag steps, and release or held-drag
+/// handoff. Separated from AppKit dispatch so ownership and stationary-hold
+/// edge cases can be unit-tested without starting the main run loop.
+#[allow(clippy::too_many_arguments)]
+fn run_drag(
+    held_drag: &Mutex<Option<HeldDrag>>,
+    target: NodeId,
+    from: Point<Points>,
+    to: Point<Points>,
+    hold: Duration,
+    held: bool,
+    down: impl FnOnce(NodeId, Point<Points>) -> Result<isize, String>,
+    mut moved: impl FnMut(NodeId, Point<Points>, isize) -> Result<(), String>,
+    still_alive: impl FnOnce(NodeId) -> Result<(), String>,
+    up: impl FnOnce(NodeId, Point<Points>, isize) -> Result<(), String>,
+    abort: impl FnOnce(NodeId),
+) -> Result<(), String> {
+    let clicks = down(target, from)?;
+    let outcome = (|| {
+        if !hold.is_zero() {
+            std::thread::sleep(hold);
+        }
+        let mut last = from;
+        // A stationary press-and-hold stays on `LeftMouseDown` without a
+        // spurious zero-displacement drag event or an extra frame wait.
+        if from != to {
+            for at in nsh_testing::agent::drag_path(from, to) {
+                std::thread::sleep(nsh_testing::agent::FRAME);
+                moved(target, at, clicks)?;
+                last = at;
+            }
+        }
+        if held {
+            // Confirm the window did not close while resting on a stationary hold
+            // before recording an owner that later releases cannot reach.
+            if from == to {
+                still_alive(target)?;
+            }
+            *held_drag.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(HeldDrag { target, clicks });
+        } else {
+            up(target, last, clicks)?;
+        }
+        Ok(())
+    })();
+    if outcome.is_err() {
+        abort(target);
+        // A drag can close its own window (a panel swiped away). It ended
+        // there. Only a hold needs a window that `drop_at` can still reach.
+        if !held {
+            return Ok(());
+        }
+    }
+    outcome
+}
+
+/// Releases the held drag recorded in `held_drag`, keeping the owner intact if
+/// `release` fails so a subsequent retry can release the same window and click
+/// count.
+fn release_held_drag(
+    held_drag: &Mutex<Option<HeldDrag>>,
+    fallback_target: NodeId,
+    release: impl FnOnce(NodeId, isize) -> Result<(), String>,
+) -> Result<(), String> {
+    let held = *held_drag.lock().unwrap_or_else(|e| e.into_inner());
+    let (target, clicks) = held.map_or((fallback_target, 1), |h| (h.target, h.clicks));
+    release(target, clicks)?;
+    *held_drag.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    Ok(())
 }
 
 thread_local! {
@@ -419,7 +561,7 @@ fn host_rect(view: &crate::view::NshView, rect: NSRect) -> Option<(Retained<NSVi
             if cur.ns().isHidden() {
                 return None;
             }
-            let o = cur.ns().frame().origin;
+            let o = cur.view_frame().origin;
             at.origin.x += o.x;
             at.origin.y += o.y;
             cur = cur.parent_view()?;
@@ -460,23 +602,12 @@ fn mapped(view: &crate::view::NshView, rect: NSRect) -> Option<Bounds<Points>> {
     ))
 }
 
-/// Where `frame` goes to lie within `area` (both in screen coordinates,
-/// from the bottom), moved as little as it takes; one wider or taller than
-/// the area keeps its left edge and its top (the title bar) in it.
-fn within(frame: NSRect, area: NSRect) -> NSPoint {
-    let right = area.origin.x + area.size.width - frame.size.width;
-    let x = frame.origin.x.min(right).max(area.origin.x);
-    let top = area.origin.y + area.size.height - frame.size.height;
-    let y = frame.origin.y.max(area.origin.y).min(top);
-    NSPoint::new(x, y)
-}
-
 impl Native for MacNative {
     fn bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
         self.on_main(|surface, _| {
             let mounter = surface.mounter.borrow();
             let view = mounter.views.get(&id)?;
-            mapped(view, view.ns().bounds())
+            mapped(view, view.view_bounds())
         })
         .flatten()
     }
@@ -485,7 +616,7 @@ impl Native for MacNative {
         self.on_main(|surface, _| {
             let mounter = surface.mounter.borrow();
             let view = mounter.views.get(&id)?;
-            layout_box(view, view.ns().bounds())
+            layout_box(view, view.view_bounds())
         })
         .flatten()
     }
@@ -585,30 +716,34 @@ impl Native for MacNative {
         to: Point<Points>,
         options: nsh_testing::DragOptions,
     ) -> Result<(), String> {
-        nsh_testing::agent::refuse_custom_drag("drag", options)?;
-        self.activate();
-        let (x, y) = (f64::from(from.x.0), f64::from(from.y.0));
-        let clicks = self
-            .on_target(move |_, window| {
-                let clicks = self.click_count(window, x, y);
-                synth::mouse(window, NSEventType::MouseMoved, x, y, 0);
-                mouse(window, NSEventType::LeftMouseDown, x, y, clicks);
-                clicks
+        self.drag_to(from, to, options, false)
+    }
+
+    fn drag_and_hold(
+        &self,
+        from: Point<Points>,
+        to: Point<Points>,
+        options: nsh_testing::DragOptions,
+    ) -> Result<(), String> {
+        self.drag_to(from, to, options, true)
+    }
+
+    fn drop_at(&self, at: Point<Points>) -> Result<(), String> {
+        let (x, y) = (f64::from(at.x.0), f64::from(at.y.0));
+        release_held_drag(&self.held_drag, self.target(), |target, clicks| {
+            self.on_surface(move |surface| {
+                if let Some(window) = window(surface, Which::Target(target)) {
+                    mouse(&window, NSEventType::LeftMouseUp, x, y, clicks);
+                } else {
+                    // The window owning the held press closed while the surface
+                    // stayed alive: cancel any retained pointer session for
+                    // that root and clear synthetic press references without
+                    // posting a release to another window.
+                    clear_lost_press(surface, target);
+                }
             })
-            .unwrap_or(1);
-        std::thread::sleep(nsh_testing::agent::LANDING);
-        let mut last = from;
-        for at in nsh_testing::agent::drag_path(from, to) {
-            std::thread::sleep(nsh_testing::agent::FRAME);
-            let (x, y) = (f64::from(at.x.0), f64::from(at.y.0));
-            self.on_target(move |_, window| {
-                mouse(window, NSEventType::LeftMouseDragged, x, y, clicks);
-            });
-            last = at;
-        }
-        let (x, y) = (f64::from(last.x.0), f64::from(last.y.0));
-        self.on_target(move |_, window| mouse(window, NSEventType::LeftMouseUp, x, y, clicks));
-        Ok(())
+            .ok_or_else(|| "the window is gone".to_owned())
+        })
     }
 
     fn type_text(&self, text: &str) {
@@ -835,7 +970,7 @@ impl Native for MacNative {
             let top_left = NSPoint::new(old.origin.x, old.origin.y + old.size.height - size.height);
             let mut frame = NSRect::new(top_left, size);
             if let Some(screen) = window.screen() {
-                frame.origin = within(frame, screen.visibleFrame());
+                frame.origin = crate::window_state::within(frame, screen.visibleFrame());
             }
             // One change: a resize, then a move, left the screenshots that
             // followed misplaced on the window (its title bar in, its right
@@ -912,8 +1047,8 @@ mod tests {
     fn hidden_leaf_layers_report_no_host_rect() {
         use nsh_core::{MountItem, ViewKind, ViewStyle};
         use nsh_engine::Environment;
-        // SAFETY: detached hierarchy with no windows or event monitors, on this thread.
-        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let _appkit = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
         let surface = crate::surface::Surface::detached_for_tests(mtm, Environment::default());
         let apply = |items: &[MountItem]| {
             let mut mounter = surface.mounter.borrow_mut();
@@ -991,10 +1126,13 @@ mod tests {
         assert!(leaf_box.is_leaf_layer(), "box is a leaf layer");
         assert!(leaf_text.is_leaf_layer(), "text is a leaf layer");
 
-        let (host, rect) = host_rect(&leaf_text, leaf_text.ns().bounds()).expect("visible leaf");
+        let (host, rect) = host_rect(&leaf_text, leaf_text.view_bounds()).expect("visible leaf");
         assert_eq!(&*host, &*surface.root.container());
         assert_eq!(rect.origin.x, 15.0);
         assert_eq!(rect.origin.y, 26.0);
+        assert_eq!((rect.size.width, rect.size.height), (50.0, 20.0));
+        let (_, rect) = host_rect(&leaf_box, leaf_box.view_bounds()).expect("visible leaf box");
+        assert_eq!((rect.size.width, rect.size.height), (100.0, 40.0));
 
         // Hiding the leaf text itself must suppress its bounds.
         apply(&[MountItem::ViewStyle {
@@ -1009,7 +1147,7 @@ mod tests {
             "hidden text remains a leaf layer"
         );
         assert!(
-            host_rect(&leaf_text, leaf_text.ns().bounds()).is_none(),
+            host_rect(&leaf_text, leaf_text.view_bounds()).is_none(),
             "visibility: hidden leaf text must not report bounds"
         );
 
@@ -1029,8 +1167,131 @@ mod tests {
         ]);
         assert!(leaf_box.is_leaf_layer(), "hidden box remains a leaf layer");
         assert!(
-            host_rect(&leaf_text, leaf_text.ns().bounds()).is_none(),
+            host_rect(&leaf_text, leaf_text.view_bounds()).is_none(),
             "leaf inside visibility: hidden leaf box must not report bounds"
         );
+    }
+
+    #[test]
+    fn held_drag_state_handles_stationary_hold_window_loss_and_retries() {
+        let slot = Mutex::new(None);
+        let at = point(Points(10.0), Points(20.0));
+        let to = point(Points(30.0), Points(20.0));
+        let mut dragged = 0usize;
+        let mut ups = Vec::new();
+        let mut aborted = Vec::new();
+
+        // Stationary hold skips drag events and records the window and click count.
+        run_drag(
+            &slot,
+            42,
+            at,
+            at,
+            Duration::ZERO,
+            true,
+            |_, _| Ok(2),
+            |_, _, _| {
+                dragged += 1;
+                Ok(())
+            },
+            |_| Ok(()),
+            |target, _, clicks| {
+                ups.push((target, clicks));
+                Ok(())
+            },
+            |target| aborted.push(target),
+        )
+        .unwrap();
+        assert_eq!(dragged, 0);
+        assert!(ups.is_empty());
+        assert!(aborted.is_empty());
+        assert_eq!(
+            *slot.lock().unwrap(),
+            Some(HeldDrag {
+                target: 42,
+                clicks: 2,
+            })
+        );
+
+        // Failed release keeps the owner intact; a subsequent retry releases
+        // the original window even if the agent now targets another window.
+        assert_eq!(
+            release_held_drag(&slot, 99, |target, clicks| {
+                assert_eq!((target, clicks), (42, 2));
+                Err("transient failure".into())
+            }),
+            Err("transient failure".into())
+        );
+        assert_eq!(
+            *slot.lock().unwrap(),
+            Some(HeldDrag {
+                target: 42,
+                clicks: 2,
+            })
+        );
+        release_held_drag(&slot, 99, |target, clicks| {
+            ups.push((target, clicks));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(ups, [(42, 2)]);
+        assert_eq!(*slot.lock().unwrap(), None);
+
+        // If the window closes during a stationary hold or mid-drag, run_drag
+        // fails without recording an unreachable owner and cleans up the press.
+        assert_eq!(
+            run_drag(
+                &slot,
+                42,
+                at,
+                at,
+                Duration::ZERO,
+                true,
+                |_, _| Ok(1),
+                |_, _, _| Ok(()),
+                |_| Err("the window is gone".into()),
+                |_, _, _| Ok(()),
+                |target| aborted.push(target),
+            ),
+            Err("the window is gone".into())
+        );
+        assert_eq!(*slot.lock().unwrap(), None);
+        assert_eq!(aborted, [42]);
+
+        assert_eq!(
+            run_drag(
+                &slot,
+                77,
+                at,
+                to,
+                Duration::ZERO,
+                true,
+                |_, _| Ok(1),
+                |_, _, _| Err("the window is gone".into()),
+                |_| Ok(()),
+                |_, _, _| Ok(()),
+                |target| aborted.push(target),
+            ),
+            Err("the window is gone".into())
+        );
+        assert_eq!(*slot.lock().unwrap(), None);
+        assert_eq!(aborted, [42, 77]);
+
+        // A drag that closes its own window ends there, without an error.
+        let ended = run_drag(
+            &slot,
+            88,
+            at,
+            to,
+            Duration::ZERO,
+            false,
+            |_, _| Ok(1),
+            |_, _, _| Err("the window is gone".into()),
+            |_| Ok(()),
+            |_, _, _| Ok(()),
+            |target| aborted.push(target),
+        );
+        assert_eq!(ended, Ok(()));
+        assert_eq!(aborted, [42, 77, 88]);
     }
 }

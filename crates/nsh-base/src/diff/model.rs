@@ -10,6 +10,7 @@
 use std::ops::Range;
 
 use imara_diff::{Algorithm, Diff, InternedInput};
+use rustc_hash::FxHashMap;
 use unicode_segmentation::UnicodeSegmentation;
 
 /// One hunk: lines `old.start..old.end` of the old text became `new.start..new.end` of the new one (either may be
@@ -507,8 +508,18 @@ fn splice(into: &str, lines: Range<usize>, from: &str, from_lines: Range<usize>)
 /// the most total similarity (a weighted longest common subsequence).
 fn align(a: &[&str], b: &[&str]) -> Vec<(usize, usize)> {
     let (n, m) = (a.len(), b.len());
-    let ta: Vec<Vec<&str>> = a.iter().map(|line| content_tokens(line)).collect();
-    let tb: Vec<Vec<&str>> = b.iter().map(|line| content_tokens(line)).collect();
+    // Both sides must use the same ordering. Assign each distinct token
+    // an id once so the pairwise comparisons only merge integers.
+    let mut ids = FxHashMap::default();
+    let mut ranges = Vec::new();
+    let ta: Vec<_> = a
+        .iter()
+        .map(|line| content_tokens(line, &mut ids, &mut ranges))
+        .collect();
+    let tb: Vec<_> = b
+        .iter()
+        .map(|line| content_tokens(line, &mut ids, &mut ranges))
+        .collect();
     let width = m + 1;
     let mut score = vec![0.0_f32; (n + 1) * width];
     // 0: paired, 1: skip the old line, 2: skip the new line.
@@ -556,7 +567,7 @@ fn align(a: &[&str], b: &[&str]) -> Vec<(usize, usize)> {
 /// and suffix over the longer (ignoring indentation), which finds an edit in
 /// place, and the share of word tokens they have in common, which finds
 /// words moved.
-fn similarity(a: &str, b: &str, ta: &[&str], tb: &[&str]) -> f32 {
+fn similarity(a: &str, b: &str, ta: &[u32], tb: &[u32]) -> f32 {
     let (a, b) = (a.trim().as_bytes(), b.trim().as_bytes());
     if a == b {
         return 1.0;
@@ -596,13 +607,23 @@ fn similarity(a: &str, b: &str, ta: &[&str], tb: &[&str]) -> f32 {
     affix.max(dice)
 }
 
-/// A line's non-whitespace tokens in sorted order, including repeats.
-fn content_tokens(line: &str) -> Vec<&str> {
-    let mut tokens: Vec<_> = word_tokens(line)
-        .into_iter()
-        .map(|range| &line[range])
-        .filter(|token| !token.trim().is_empty())
-        .collect();
+/// A line's non-whitespace token ids in sorted order, including repeats.
+/// `ranges` is scratch space the lines share, so only the ids stay.
+fn content_tokens<'a>(
+    line: &'a str,
+    ids: &mut FxHashMap<&'a str, u32>,
+    ranges: &mut Vec<Range<usize>>,
+) -> Vec<u32> {
+    ranges.clear();
+    push_word_tokens(line, ranges);
+    let mut tokens = Vec::with_capacity(ranges.len());
+    for range in ranges.iter() {
+        let token = &line[range.clone()];
+        if !token.trim().is_empty() {
+            let next = ids.len() as u32;
+            tokens.push(*ids.entry(token).or_insert(next));
+        }
+    }
     tokens.sort_unstable();
     tokens
 }
@@ -614,8 +635,7 @@ enum Class {
     Other,
 }
 
-fn class_of(grapheme: &str) -> Class {
-    let c = grapheme.chars().next().unwrap_or(' ');
+fn class_of(c: char) -> Class {
     if c.is_whitespace() {
         Class::Space
     } else if (c.is_alphanumeric() || c == '_') && !is_wide_script(c) {
@@ -639,18 +659,37 @@ fn is_wide_script(c: char) -> bool {
 
 /// Words: runs of word graphemes, runs of whitespace, any other grapheme alone.
 fn word_tokens(line: &str) -> Vec<Range<usize>> {
-    let mut out: Vec<Range<usize>> = Vec::new();
+    let mut out = Vec::new();
+    push_word_tokens(line, &mut out);
+    out
+}
+
+/// Adds the [`word_tokens`] of `line` to `out`, which is empty.
+fn push_word_tokens(line: &str, out: &mut Vec<Range<usize>>) {
     let mut last = Class::Other;
-    for (at, grapheme) in line.grapheme_indices(true) {
-        let class = class_of(grapheme);
-        let end = at + grapheme.len();
+    let mut push = |at, end, c| {
+        let class = class_of(c);
         match out.last_mut() {
             Some(range) if class == last && class != Class::Other => range.end = end,
             _ => out.push(at..end),
         }
         last = class;
+    };
+    // The only multi-byte grapheme in ASCII is CRLF, already joined
+    // by the whitespace rule.
+    if line.is_ascii() {
+        for (at, byte) in line.bytes().enumerate() {
+            push(at, at + 1, char::from(byte));
+        }
+    } else {
+        for (at, grapheme) in line.grapheme_indices(true) {
+            push(
+                at,
+                at + grapheme.len(),
+                grapheme.chars().next().unwrap_or(' '),
+            );
+        }
     }
-    out
 }
 
 fn grapheme_tokens(line: &str) -> Vec<Range<usize>> {
@@ -846,12 +885,42 @@ mod tests {
 
     #[test]
     fn similarity_counts_each_repeated_word_only_as_often_as_both_lines_have_it() {
-        let score = |a: &str, b: &str| similarity(a, b, &content_tokens(a), &content_tokens(b));
+        let score = |a: &str, b: &str| {
+            let mut ids = FxHashMap::default();
+            similarity(
+                a,
+                b,
+                &content_tokens(a, &mut ids, &mut Vec::new()),
+                &content_tokens(b, &mut ids, &mut Vec::new()),
+            )
+        };
         // No common prefix or suffix. One x and one y are shared, even
         // when the other line has several copies of one of them.
         assert_eq!(score("a x x x y b", "c y y x d"), 4.0 / 11.0);
         assert_eq!(score("c y y x d", "a x x x y b"), 4.0 / 11.0);
         assert_eq!(score("a 甲甲乙 b", "c 乙甲甲 d"), 6.0 / 10.0);
+    }
+
+    #[test]
+    fn ascii_word_ranges_match_grapheme_segmentation() {
+        // A non-ASCII suffix forces the grapheme path. Its separate token
+        // leaves the ranges in the ASCII prefix unchanged.
+        for a in 0..=127u8 {
+            for b in 0..=127u8 {
+                let bytes = [a, b];
+                let line = std::str::from_utf8(&bytes).unwrap();
+                let mut expected = word_tokens(&format!("{line}中"));
+                assert_eq!(expected.pop(), Some(2..5));
+                assert_eq!(word_tokens(line), expected, "{line:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn alignment_shares_ids_across_lines_and_keeps_repeats() {
+        let old = ["one two", "red red blue", "甲乙丙"];
+        let new = ["unrelated words", "two one", "blue red red", "丙乙甲"];
+        assert_eq!(align(&old, &new), [(0, 1), (1, 2), (2, 3)]);
     }
 
     #[test]

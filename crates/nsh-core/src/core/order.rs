@@ -2,6 +2,44 @@
 
 use super::*;
 
+/// The made views of some parents in native order, which are taken out one by
+/// one ([`Core::put_below_there`]).
+#[derive(Default)]
+struct Siblings {
+    /// The views of each parent, then [`NO_KEY`].
+    order: Vec<Key>,
+    /// Where in `order` a parent's view is.
+    at: rustc_hash::FxHashMap<(Key, Key), usize>,
+    /// For each place in `order`, itself or a later one, up to the first a
+    /// view in its parent goes below, and up to the first a root does (a
+    /// screen, a modal). The [`NO_KEY`] at the end of a parent is one.
+    next: [Vec<usize>; 2],
+}
+
+impl Siblings {
+    /// The first place from `at` that a root (`root`) or another view goes
+    /// below. The places passed on the way are shortened for the next time.
+    /// `looked` hears of each.
+    fn next(&mut self, root: bool, mut at: usize, looked: impl Fn(usize)) -> usize {
+        let next = &mut self.next[usize::from(root)];
+        while next[at] != at {
+            looked(1);
+            next[at] = next[next[at]];
+            at = next[at];
+        }
+        at
+    }
+
+    /// No other view goes below the one at `at` any more.
+    fn take_out(&mut self, at: usize) {
+        for next in &mut self.next {
+            if next[at] == at {
+                next[at] = at + 1;
+            }
+        }
+    }
+}
+
 impl<M: TextEngine> Core<M> {
     pub(super) fn is_ancestor(&self, ancestor: Key, mut key: Key) -> bool {
         while key != NO_KEY {
@@ -61,8 +99,12 @@ impl<M: TextEngine> Core<M> {
         }
         let z = self.nodes[child as usize].stack_rank();
         let in_parent = !self.nodes[child as usize].kind.is_root();
+        // Another view in a stack is a component's that has yet to become
+        // its screen, which is put in its place then (`Core::retag`).
+        let among_screens = !in_parent && self.nodes[parent as usize].kind == Kind::Stack;
         let anchors = |n: &Node| {
             n.created
+                && (n.kind.is_root() || !among_screens)
                 && n.layout.is_some()
                 && !n.is_overlay()
                 && !(n.kind.is_root() && (in_parent || n.root.as_ref().is_some_and(|r| r.held)))
@@ -178,6 +220,182 @@ impl<M: TextEngine> Core<M> {
         } else {
             None
         }
+    }
+
+    /// Puts what the mount items put below a view whose items there go
+    /// (`goes`, by view and item) below the next sibling there at that item
+    /// that stays, and so the others in the same parent.
+    ///
+    /// Siblings keep their order while components render, so that is the
+    /// next one in the order they have now which an item before put in, or
+    /// an earlier batch. Going through the items from the last, each sibling
+    /// is taken out of the order at the item that first put it in, which
+    /// leaves the ones there: one pass, however many are looked for.
+    pub(super) fn put_below_there(&mut self, goes: &impl Fn(NodeId, usize) -> bool) {
+        let mut siblings = Siblings::default();
+        let mut parents = rustc_hash::FxHashSet::default();
+        let mut last = None;
+        for i in 0..self.mount.len() {
+            if let MountItem::Insert {
+                parent,
+                child,
+                before: Some(b),
+            } = self.mount[i]
+                && last != Some(parent)
+                && goes(b, i)
+                && !goes(child, i)
+            {
+                if self.is_last_there(parent, child) {
+                    self.set_before(i, None);
+                    continue;
+                }
+                last = Some(parent);
+                if parents.insert(parent)
+                    && let Ok(key) = self.key(parent)
+                {
+                    self.add_siblings(key, &mut siblings);
+                }
+            }
+        }
+        if parents.is_empty() {
+            return;
+        }
+        self.retagging(self.mount.len());
+        // The items that put a sibling in first, or below a view not there.
+        let mut puts = Vec::new();
+        let mut put = vec![false; siblings.order.len()];
+        for i in 0..self.mount.len() {
+            let MountItem::Insert {
+                parent,
+                child,
+                before,
+            } = self.mount[i]
+            else {
+                continue;
+            };
+            if last != Some(parent) {
+                if !parents.contains(&parent) {
+                    continue;
+                }
+                last = Some(parent);
+            }
+            if goes(child, i) {
+                continue;
+            }
+            let place = |id: NodeId| {
+                let (parent, id) = (self.key(parent).ok()?, self.key(id).ok()?);
+                siblings.at.get(&(parent, id)).copied()
+            };
+            // Below a sibling a later item takes away, too: it is not in
+            // the order, and one put below it, before others put below the
+            // next one that stays, would end up on the wrong side of them.
+            let looks = before.is_some_and(|b| goes(b, i) || place(b).is_none());
+            let at = place(child);
+            if let Some(at) = at {
+                let first = !std::mem::replace(&mut put[at], true);
+                if first || looks {
+                    puts.push((i, at, first, looks));
+                }
+            } else if looks {
+                // It left its parent in a later item.
+                self.set_before(i, None);
+            }
+        }
+        for (i, at, first, looks) in puts.into_iter().rev() {
+            if looks {
+                let key = siblings.order[at];
+                let root = self.nodes[key as usize].kind.is_root();
+                let next = siblings.next(root, at + 1, |n| self.retagging(n));
+                let next = siblings.order[next];
+                let before = (next != NO_KEY).then(|| self.nodes[next as usize].id);
+                self.set_before(i, before);
+            }
+            if first {
+                siblings.take_out(at);
+            }
+        }
+    }
+
+    /// Whether no made view stands after `child` in `parent`, found without
+    /// looking at the siblings: as the text before a tooltip in a row, it is
+    /// put last, whatever was there at its item.
+    fn is_last_there(&mut self, parent: NodeId, child: NodeId) -> bool {
+        let (Ok(parent), Ok(child)) = (self.key(parent), self.key(child)) else {
+            return false;
+        };
+        self.flush_detached_node(parent);
+        let node = &self.nodes[parent as usize];
+        parent != self.root
+            && node.kind != Kind::Modal
+            && node.list.is_none()
+            && !node.has_ranked_children()
+            && (node.created_end as usize)
+                .checked_sub(1)
+                .is_some_and(|at| node.children.get(at) == Some(&child))
+    }
+
+    /// Mount item `i`, an insert, puts its view below `below`.
+    fn set_before(&mut self, i: usize, below: Option<NodeId>) {
+        if let MountItem::Insert { before, .. } = &mut self.mount[i] {
+            *before = below;
+        }
+    }
+
+    /// Adds the views in `parent` to `siblings` in native order: those
+    /// [`Self::native_before_at`] puts others below, and the made ones it
+    /// does not.
+    fn add_siblings(&mut self, parent: Key, siblings: &mut Siblings) {
+        self.flush_detached_node(parent);
+        let node = &self.nodes[parent as usize];
+        let from = siblings.order.len();
+        // The cells a list in its parent's viewport raised are on top.
+        let raised: Vec<Key> = (node.list.iter())
+            .filter(|list| list.parent)
+            .flat_map(|list| &list.sent_sticky)
+            .filter_map(|r| self.key(r.cell).ok())
+            .filter(|&k| self.nodes[k as usize].parent == parent)
+            .collect();
+        let ranked = node.has_ranked_children();
+        let limit = if ranked || !raised.is_empty() {
+            node.children.len()
+        } else {
+            (node.created_end as usize).min(node.children.len())
+        };
+        let children = node.children[..limit].iter().copied();
+        (siblings.order)
+            .extend(children.filter(|k| self.nodes[*k as usize].created && !raised.contains(k)));
+        if ranked {
+            siblings.order[from..].sort_by_key(|&k| self.nodes[k as usize].stack_rank());
+        }
+        let cells = siblings.order.len();
+        siblings.order.extend(&raised);
+        let views = siblings.order.len();
+        if parent == self.root || node.kind == Kind::Modal {
+            let shown = self.overlay_state.shown_overlays.iter().copied();
+            (siblings.order).extend(
+                shown.filter(|&k| self.overlay(k).is_some_and(|o| o.host == Some(node.id))),
+            );
+        }
+        for at in from..siblings.order.len() {
+            let key = siblings.order[at];
+            siblings.at.insert((parent, key), at);
+            let n = &self.nodes[key as usize];
+            let below = if at >= views {
+                [true; 2]
+            } else if n.layout.is_none() || n.is_overlay() || (at < cells && !raised.is_empty()) {
+                [false; 2]
+            } else if n.kind.is_root() {
+                [false, !n.root.as_ref().is_some_and(|r| r.held)]
+            } else {
+                [true, node.kind != Kind::Stack]
+            };
+            for (next, there) in siblings.next.iter_mut().zip(below) {
+                next.push(at + usize::from(!there));
+            }
+        }
+        siblings.next.iter_mut().for_each(|n| n.push(n.len()));
+        siblings.order.push(NO_KEY);
+        self.retagging(siblings.order.len() - from);
     }
 
     /// Finds the earliest anchored sibling in `parent`'s `ranked_children`

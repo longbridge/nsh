@@ -180,6 +180,8 @@ pub(crate) struct Input {
     /// Where the pointer last was (root coordinates), for events GTK
     /// gives no position (wheels, touchpad gestures).
     last: Cell<Option<(f32, f32)>>,
+    /// Whether the content moved since the mouse did ([`dispatch`]).
+    rest: input::MouseRest,
     /// The modifier and button state of the last pointer or modifier key
     /// event, for the mouse events of views the pointer comes over or
     /// leaves.
@@ -790,7 +792,15 @@ fn dispatch(surface: &Rc<Surface>, event: &gdk::Event, hit: Option<Hit>) -> glib
     // happen where the pointer is.
     let point = match root_point(&event_root(surface), event) {
         Some(p) => {
-            surface.input.last.set(Some(p));
+            // After a layout GTK sends a motion to where the pointer is
+            // already, for what came under it. A pen's moves are touches, so
+            // none would end its rest.
+            let last = surface.input.last.replace(Some(p));
+            if last == Some(p) && moves_mouse(event) {
+                surface.input.rest.rest();
+            } else {
+                surface.input.rest.moved();
+            }
             Some(p)
         }
         None if matches!(ty, T::Scroll | T::TouchpadPinch | T::TouchpadHold) => {
@@ -950,16 +960,7 @@ fn dispatch(surface: &Rc<Surface>, event: &gdk::Event, hit: Option<Hit>) -> glib
             // browsers; `onMouseMove` then goes to the views hovered.
             hover(surface, x, y, hit);
             motion(surface, Key::Mouse, x, y, time);
-            if event.device_tool().is_none()
-                && !event.device().is_some_and(|device| {
-                    matches!(
-                        device.source(),
-                        gdk::InputSource::Pen
-                            | gdk::InputSource::Touchscreen
-                            | gdk::InputSource::TabletPad
-                    )
-                })
-            {
+            if moves_mouse(event) {
                 mouse_moved(surface, x, y, state);
             }
         }
@@ -1642,6 +1643,10 @@ pub(crate) enum Simulated {
     Hover(f32, f32),
     /// The secondary button pressed at `(x, y)` (a context menu).
     ContextMenu(f32, f32),
+    /// A mouse button pressed at `(x, y)`.
+    ButtonDown(f32, f32, MouseButton),
+    /// A mouse button released at `(x, y)`.
+    ButtonUp(f32, f32, MouseButton),
 }
 
 #[cfg(feature = "dev")]
@@ -1738,9 +1743,15 @@ pub(crate) fn simulate(surface: &Rc<Surface>, action: Simulated) {
     | Simulated::Move(x, y)
     | Simulated::Wheel(x, y, ..)
     | Simulated::Hover(x, y)
-    | Simulated::ContextMenu(x, y)) = action;
+    | Simulated::ContextMenu(x, y)
+    | Simulated::ButtonDown(x, y, _)
+    | Simulated::ButtonUp(x, y, _)) = action;
     surface.input.last.set(Some((x, y)));
-    if matches!(action, Simulated::Down(..) | Simulated::ContextMenu(..)) {
+    surface.input.rest.moved();
+    if matches!(
+        action,
+        Simulated::Down(..) | Simulated::ContextMenu(..) | Simulated::ButtonDown(..)
+    ) {
         pointer_input(surface);
     }
     match action {
@@ -1806,6 +1817,78 @@ pub(crate) fn simulate(surface: &Rc<Surface>, action: Simulated) {
             mouse_up(surface, x, y, held, MouseButton::Right);
             if unused {
                 aux_click_up(surface, x, y, held, AuxClickButton::Right);
+            }
+        }
+        Simulated::ButtonDown(x, y, button) => {
+            surface.input.button.set(Some(button));
+            surface
+                .input
+                .last_state
+                .set(Some(held | button_mask(button)));
+            match button {
+                MouseButton::Left => down(surface, Key::Mouse, x, y, time, held),
+                MouseButton::Right => {
+                    if context_menu(surface, x, y, held) == SecondaryMenu::Unused {
+                        aux_click_down(surface, x, y, AuxClickButton::Right);
+                    } else {
+                        surface.input.aux_clicks.borrow_mut().cancel_button(
+                            &event_root(surface).state().id,
+                            &0,
+                            AuxClickButton::Right,
+                        );
+                    }
+                }
+                MouseButton::Middle | MouseButton::Back | MouseButton::Forward => {
+                    if matches!(button, MouseButton::Back | MouseButton::Forward)
+                        && let Some(native) =
+                            pick(&event_root(surface), x, y).and_then(|hit| hit.native)
+                        && crate::native::web_history(&native, button == MouseButton::Forward)
+                    {
+                        if let Some(aux) = mouse_to_aux(button) {
+                            surface.input.aux_clicks.borrow_mut().cancel_button(
+                                &event_root(surface).state().id,
+                                &0,
+                                aux,
+                            );
+                        }
+                        return;
+                    }
+                    if button == MouseButton::Back
+                        && crate::navigation::go_back_in(surface, event_root(surface).state().id)
+                    {
+                        surface.input.aux_clicks.borrow_mut().cancel_button(
+                            &event_root(surface).state().id,
+                            &0,
+                            AuxClickButton::Back,
+                        );
+                        return;
+                    }
+                    if let Some(aux) = mouse_to_aux(button) {
+                        aux_click_down(surface, x, y, aux);
+                    }
+                }
+            }
+        }
+        Simulated::ButtonUp(x, y, button) => {
+            release_buttons(surface);
+            mouse_up(surface, x, y, held, button);
+            match button {
+                MouseButton::Left => {
+                    up(surface, Key::Mouse, x, y, time, false);
+                    if let Some(native) =
+                        pick(&event_root(surface), x, y).and_then(|hit| hit.native)
+                    {
+                        focus_native(&native);
+                    }
+                }
+                MouseButton::Right
+                | MouseButton::Middle
+                | MouseButton::Back
+                | MouseButton::Forward => {
+                    if let Some(aux) = mouse_to_aux(button) {
+                        aux_click_up(surface, x, y, held, aux);
+                    }
+                }
             }
         }
     }
@@ -2181,7 +2264,9 @@ fn within(r: graphene::Rect, limit: Option<graphene::Rect>) -> Option<graphene::
 
 /// `view` and its ancestors, innermost first.
 fn chain(view: &NshView) -> Vec<NshView> {
-    let mut out = vec![view.clone()];
+    // Every move of the mouse asks: no growing for the first few.
+    let mut out = Vec::with_capacity(8);
+    out.push(view.clone());
     let mut current = view.parent_view();
     while let Some(v) = current {
         current = v.parent_view();
@@ -2251,12 +2336,13 @@ fn hover_link(surface: &Surface, link: Option<(NshView, nsh_core::TextLink)>, x:
             && listens(&l)
         {
             let (lx, ly) = local(surface, &view, x, y);
-            let event = nsh_core::MouseEvent::new(
+            let mut event = nsh_core::MouseEvent::new(
                 point(Points(lx), Points(ly)),
                 point(Points(x), Points(y)),
                 modifiers(state),
                 pressed_button(surface, state),
             );
+            event.at_rest = input.rest.is_at_rest();
             surface.event(l.node, kind, EventPayload::Mouse(with_pen(event)));
         }
     }
@@ -2699,6 +2785,18 @@ struct Pen {
 
 thread_local! {
     static PEN: std::cell::Cell<Option<Pen>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether `event`'s motion is the mouse's, for `onMouseMove`: those of pens
+/// and fingers are touches.
+fn moves_mouse(event: &gdk::Event) -> bool {
+    event.device_tool().is_none()
+        && !event.device().is_some_and(|device| {
+            matches!(
+                device.source(),
+                gdk::InputSource::Pen | gdk::InputSource::Touchscreen | gdk::InputSource::TabletPad
+            )
+        })
 }
 
 /// Keeps the pen state of `event`, when it is a mouse event: a tablet's
@@ -3540,8 +3638,13 @@ fn thumb_cursor(surface: &Surface, view: Option<&NshView>, on_thumb: bool) {
 /// those it came over from the outside in, as with the DOM's
 /// `pointerleave` / `pointerenter`.
 fn set_hovered(surface: &Surface, views: Vec<NshView>, x: f32, y: f32) {
-    let old = std::mem::replace(&mut *surface.input.hovered.borrow_mut(), views.clone());
-    let (left, entered) = input::hover_changes(&old, &views);
+    let mut hovered = surface.input.hovered.borrow_mut();
+    if *hovered == views {
+        return;
+    }
+    let old = std::mem::replace(&mut *hovered, views.clone());
+    drop(hovered);
+    let (left, entered) = surface.input.rest.hover_changes(&old, &views);
     let state = surface
         .input
         .last_state
@@ -3712,6 +3815,15 @@ pub(crate) fn removed(surface: &Rc<Surface>, view: &NshView) {
 /// position just before (listening to `onMouseMove` makes a view
 /// hoverable), so a move does not pick again.
 fn mouse_moved(surface: &Surface, x: f32, y: f32, state: gdk::ModifierType) {
+    let input = &surface.input;
+    if input.rest.is_first_move() {
+        let brought = input
+            .rest
+            .first_move(&input.hovered.borrow(), |v| v.state().events);
+        for view in &brought {
+            tell_mouse(surface, view, EventKind::MouseMove, x, y, state);
+        }
+    }
     if surface.input.mouse_tracked.borrow().is_empty() {
         return;
     }
@@ -3873,15 +3985,24 @@ fn mouse_event(
     y: f32,
     state: gdk::ModifierType,
 ) {
-    let (id, listens) = {
-        let s = view.state();
-        (s.id, s.events.contains(kind))
-    };
-    if !listens {
-        return;
+    let listens = view.state().events.contains(kind);
+    if listens {
+        tell_mouse(surface, view, kind, x, y, state);
     }
+}
+
+fn tell_mouse(
+    surface: &Surface,
+    view: &NshView,
+    kind: EventKind,
+    x: f32,
+    y: f32,
+    state: gdk::ModifierType,
+) {
     let button = pressed_button(surface, state);
-    let event = mouse_at(&event_root(surface), view, (x, y), modifiers(state), button);
+    let mut event = mouse_at(&event_root(surface), view, (x, y), modifiers(state), button);
+    event.at_rest = surface.input.rest.is_at_rest();
+    let id = view.state().id;
     surface.event(id, kind, EventPayload::Mouse(with_pen(event)));
 }
 
@@ -3944,6 +4065,17 @@ fn aux_button(button: u32) -> Option<AuxClickButton> {
     })
 }
 
+#[cfg(feature = "dev")]
+fn mouse_to_aux(button: MouseButton) -> Option<AuxClickButton> {
+    match button {
+        MouseButton::Middle => Some(AuxClickButton::Middle),
+        MouseButton::Right => Some(AuxClickButton::Right),
+        MouseButton::Back => Some(AuxClickButton::Back),
+        MouseButton::Forward => Some(AuxClickButton::Forward),
+        MouseButton::Left => None,
+    }
+}
+
 /// The mask of `button` in GDK's modifier state (none for the side
 /// buttons).
 fn button_mask(button: MouseButton) -> gdk::ModifierType {
@@ -3985,7 +4117,7 @@ fn record_button(surface: &Surface, event: &gdk::Event) {
 
 /// Forgets the mouse buttons held (the window lost the grab, or a
 /// simulated press ended).
-fn release_buttons(surface: &Surface) {
+pub(crate) fn release_buttons(surface: &Surface) {
     let input = &surface.input;
     input.button.set(None);
     if let Some(mut state) = input.last_state.get() {

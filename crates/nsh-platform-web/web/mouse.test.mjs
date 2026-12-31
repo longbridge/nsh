@@ -7,7 +7,8 @@ const { Player } = await import('data:text/javascript;base64,' + Buffer.from(sou
 
 // A mouse's pointer fields: no tilt, and the pressure the DOM gives a mouse
 // (0.5 with a button held, else 0).
-const pointer = (pressedButton) => ({ pointerType: 'mouse', pressure: pressedButton ? 0.5 : 0, tiltX: 0, tiltY: 0 });
+const pointer = (pressedButton, atRest = false) =>
+  ({ pointerType: 'mouse', pressure: pressedButton ? 0.5 : 0, tiltX: 0, tiltY: 0, atRest });
 
 test('mouse motion visits nested listeners inside out, including with buttons down, with MouseEvent payloads', () => {
   const root = { parentNode: null, contains: (el) => el === child };
@@ -67,8 +68,8 @@ test('entering and leaving carry the mouse where it is, and a modifier key moves
   player.event = (...args) => sent.push(args);
   player.point = (e) => [e.clientX, e.clientY];
   const none = { control: false, alt: false, shift: false, platform: false };
-  const mouse = (x, y, modifiers = none, pressedButton = null) =>
-    ({ position: { x: x - 10, y: y - 20 }, pagePosition: { x, y }, modifiers, pressedButton, ...pointer(pressedButton) });
+  const mouse = (x, y, modifiers = none, pressedButton = null, atRest = false) =>
+    ({ position: { x: x - 10, y: y - 20 }, pagePosition: { x, y }, modifiers, pressedButton, ...pointer(pressedButton, atRest) });
   player.installMouse(view);
   // Touches neither enter nor leave.
   listeners.pointerenter({ pointerType: 'touch', clientX: 15, clientY: 25, buttons: 1 });
@@ -81,7 +82,7 @@ test('entering and leaving carry the mouse where it is, and a modifier key moves
   player.hover = [30, 40];
   player.hoverButtons = 0;
   player.modifiersChanged({ key: 'Shift', shiftKey: true });
-  assert.deepEqual(sent, [[4, 'onMouseMove', mouse(30, 40, { ...none, shift: true })]]);
+  assert.deepEqual(sent, [[4, 'onMouseMove', mouse(30, 40, { ...none, shift: true }, null, true)]]);
   sent.length = 0;
   // Not while a button is down, nor for other keys or repeats.
   player.hoverButtons = 1;
@@ -96,6 +97,23 @@ test('entering and leaving carry the mouse where it is, and a modifier key moves
   // Once it left, a modifier key moves nothing there.
   player.modifiersChanged({ key: 'Shift', shiftKey: false });
   assert.equal(sent.length, 0);
+  // A scroll or an update brings the view under the mouse where it rests: with
+  // a tooltip it hears the mouse's first move, listening or not.
+  view._events.delete('onMouseMove');
+  player.mouseTracked.clear();
+  let x = 30;
+  for (const tooltip of [false, true]) {
+    if (tooltip) view._events.add('firstMove');
+    listeners.pointerenter({ pointerType: 'mouse', clientX: x, clientY: 40, buttons: 0 });
+    assert.deepEqual(sent, [[4, 'onMouseEnter', mouse(x, 40, none, null, true)]]);
+    sent.length = 0;
+    for (const clientX of [x, x + 1, x + 2]) player.mouseMoved({ pointerType: 'mouse', clientX, clientY: 40, buttons: 0 });
+    assert.deepEqual(sent, tooltip ? [[4, 'onMouseMove', mouse(x + 1, 40)]] : []);
+    sent.length = 0;
+    listeners.pointerleave({ pointerType: 'mouse', clientX: 5, clientY: 50, buttons: 0 });
+    sent.length = 0;
+    player.hover = [x, 40];
+  }
   delete globalThis.document;
   delete globalThis.getComputedStyle;
 });

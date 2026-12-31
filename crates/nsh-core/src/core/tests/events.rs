@@ -2034,6 +2034,79 @@ fn a_click_that_focuses_the_trigger_leaves_its_tooltip_to_the_pointer() {
 }
 
 #[test]
+fn a_tooltip_the_content_brings_under_the_pointer_waits_for_it_to_move() {
+    use StyleValue::Number;
+    let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::Linux,
+        idiom: crate::platform::Idiom::Desktop,
+        ..crate::element::Environment::default()
+    });
+    add(&mut c, 2, Tag::View, ROOT_ID, &[("height", Number(40.0))]);
+    // Asked for with the listeners themselves, not once it comes under the pointer.
+    let asks = |c: &mut Core<FakeEngine>| {
+        let items = c.commit().map(|batch| batch.items).unwrap_or_default();
+        items
+            .iter()
+            .any(|item| matches!(item, MountItem::Events { id: 2, events } if events.first_move()))
+    };
+    assert!(!asks(&mut c));
+    give_tooltip(&mut c, 2, 4, "Saves it");
+    assert!(asks(&mut c));
+    let still = EventPayload::Mouse(crate::MouseEvent {
+        at_rest: true,
+        ..Default::default()
+    });
+    let moved = EventPayload::Mouse(crate::MouseEvent::default());
+    let press = touch_down(vec![2, ROOT_ID]);
+    use EventKind::{MouseEnter, MouseLeave, MouseMove, PressDown, Touch};
+    // Whether the tooltip shows `wait` ms after the event.
+    let shows = |c: &mut Core<FakeEngine>, kind, event, wait| {
+        // The platforms tell touches on the root.
+        c.component_event(if kind == Touch { ROOT_ID } else { 2 }, kind, event);
+        clock.advance_to(crate::time::now() + std::time::Duration::from_millis(wait));
+        c.run_component_tasks();
+        c.commit();
+        tooltip_shown(c, 2)
+    };
+    // A scroll that takes the trigger through under the pointer mounts nothing.
+    for (kind, event) in [(MouseEnter, &still), (MouseLeave, &still)] {
+        c.component_event(2, kind, event);
+        assert!(c.commit().is_none());
+    }
+    // A modifier key is told as a move where the pointer rests, and it may
+    // press something elsewhere.
+    for (kind, event, wait, shown) in [
+        (MouseEnter, &still, 500, false),
+        (MouseMove, &still, 500, false),
+        (PressDown, &EventPayload::None, 500, false),
+        (MouseMove, &moved, 400, false),
+        // Put back in the page under the pointer: no leave comes first.
+        (MouseEnter, &still, 100, true),
+        (MouseEnter, &still, 500, true),
+        (MouseLeave, &moved, 1000, false),
+        (MouseEnter, &moved, 100, false),
+        (MouseEnter, &still, 100, false),
+        (MouseLeave, &moved, 1000, false),
+        // Gone before the pointer moved, or pressed: nothing waits for it.
+        (MouseEnter, &still, 500, false),
+        (MouseLeave, &still, 500, false),
+        (MouseMove, &moved, 500, false),
+        (MouseEnter, &still, 500, false),
+        (Touch, &press, 500, false),
+        (MouseMove, &moved, 500, false),
+    ] {
+        assert_eq!(
+            shows(&mut c, kind, event, wait),
+            shown,
+            "{kind:?} {event:?}"
+        );
+    }
+}
+
+#[test]
 fn a_click_into_a_field_shows_its_focus_but_leaves_its_tooltip_to_the_pointer() {
     use crate::{platform::InputModality, tailwind::state::FOCUSED};
     let mut c = core();
@@ -2362,7 +2435,9 @@ fn js_turning_its_back_listener_off_leaves_back_to_a_shown_overlay() {
     c.commit();
     let root_hears_back = |c: &Core<FakeEngine>| {
         let root = c.key(ROOT_ID).unwrap();
-        c.nodes[root as usize].events.contains(EventKind::BackPress)
+        c.nodes[root as usize]
+            .mounted_events()
+            .contains(EventKind::BackPress)
     };
     assert!(root_hears_back(&c), "the popover hears back");
 

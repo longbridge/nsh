@@ -80,7 +80,7 @@ Apps whose Rust crates depend on NSH through Git use the checkout Cargo resolves
 ## nsh run
 
 ```sh
-nsh run [ENTRY] [--target macos|linux|windows|ios|android|gpui|tui|web|catalyst] [--device <DEVICE>] [--port <PORT>] [--release] [--auto-reload] [--limits [<LIMITS>]] [--trace] [--fps] [--name <NAME>] [--points-per-cell <WIDTHxHEIGHT>] [--window-size <WIDTHxHEIGHT>] [--display <N>] [--background] [--headless] [--sign <IDENTITY>] [--extension <ENTRY>]... [-- <ARG>...]
+nsh run [ENTRY] [--target macos|linux|windows|ios|android|gpui|tui|web|catalyst] [--device <DEVICE>] [--port <PORT>] [--release] [--auto-reload] [--without-token] [--limits [<LIMITS>]] [--trace] [--fps] [--name <NAME>] [--points-per-cell <WIDTHxHEIGHT>] [--window-size <WIDTHxHEIGHT>] [--display <N>] [--silent] [--headless] [--sign <IDENTITY>] [--extension <ENTRY>]... [-- <ARG>...]
 ```
 
 ```sh
@@ -101,6 +101,7 @@ On the native window and mobile targets, a Rust app (`nsh.json` `"root"`, [Build
 | `--port <PORT>` | The app's last port, else the first free one from `8790` | Dev server port. Replaces the previous NSH development session on this port after its cleanup completes. |
 | `--release` | | Minify and strip debug info. Release bundles have no hot module replacement: every save reloads the app. An app with a Rust crate also gets an optimized (`--release`) development host, with its crates and NSH's built as in a package. |
 | `--auto-reload` | Off; `NSH_AUTO_RELOAD=1` turns it on | Apply each build as soon as it is ready instead of showing **Update ready · Reload** ([Reloading on your terms](./dev-server-and-debugging.md#reloading-on-your-terms)): a change to the app's Rust code restarts the app at once too. A way out when the prompt gets in the way, such as a window whose title bar covers it. The desktop hosts; the others already apply each build. |
+| `--without-token` | | Lets every device on the network connect to the dev server without the app's token, the `?token=…` of the addresses it prints ([Devices on your network](./dev-server-and-debugging.md#devices-on-your-network)). Anyone on the network can then read the app's source and connect as one of its hosts: only on a network you trust. `--target ios`, `android` and `web`. |
 | `--limits [<LIMITS>]` | | Runs the app as an app embedded in another one, within the limits its host app sets: `memory` and `stack` (in `KB`, `MB` or `GB`), `load` and `call` (in `ms` or `s`) and `nodes`, such as `--limits memory=128MB,call=500ms`. The ones left out keep the embedding defaults, which `--limits` alone runs with ([Sandbox and capabilities](./sandbox-and-capabilities.md#limits)). Without it the app runs on its own, as a packaged app does. TSX entries. |
 | `--trace` | | The host logs the timing of every commit (JS, layout, mount items) to the terminal. |
 | `--fps` | | The performance monitor: frame rate, what frames and commits cost, CPU, GPU and memory, shown over the app on macOS ([macOS](./macos.md#performance-monitor)) and logged once a second on macOS, Linux, Windows, iOS and Android, shown with `-v`. On `tui`, a corner line shows FPS/idle, frame p95, apply/draw/flush times, bytes and changed Cells; `C-h p` toggles it. |
@@ -108,7 +109,7 @@ On the native window and mobile targets, a Rust app (`nsh.json` `"root"`, [Build
 | `--points-per-cell <WIDTHxHEIGHT>` | `nsh.json` `tui.pointsPerCell`, otherwise `8x16` | Terminal Cell width and height in points (`--target tui`). |
 | `--window-size <WIDTHxHEIGHT>` | Host default | Initial window size in points, such as `800x600` (`--target macos`, `linux`, `windows` and `gpui`, TSX entries). |
 | `--display <N>` | The main display | The display the window opens on, centered: `1` is the primary display (the one with the menu bar), `2` the next, and so on; a number with no display opens it on the main one (`--target macos`, TSX entries). |
-| `--background` | | The app never becomes the active app, as `nsh test` runs its apps: its window shows, the keyboard stays with the app you type in, and input sent to its windows (an agent driving it, a UI test) still reaches it. On macOS it has no Dock icon or menu bar while it runs. For a run you do not watch, such as an agent checking a change while you work (`--target macos`, `linux`, `windows` and `gpui`, TSX entries). |
+| `--silent` | | The app never becomes the active app, as `nsh test` runs its apps: its window and its logs show, the keyboard stays with the app you type in, and input sent to its windows (an agent driving it, a UI test) still reaches it. On macOS it has no Dock icon or menu bar while it runs. With `--target ios`, the simulator's window stays behind the app you use when the run starts and each time it builds native code again. For a run you do not watch, such as an agent checking a change while you work (`--target macos`, `linux`, `windows` and `gpui`, TSX entries; `ios`, in a simulator). |
 | `--headless` | | Nothing of the app shows on this machine's screen, and what the run started ends with it: the app runs as `nsh test --target <TARGET> --headless` runs its apps ([Without a window](./testing-and-trace.md#without-a-window)), for an agent or a script that drives it (`nsh test --attach`, where the host takes it) or reads its logs (`--target macos`, `linux`, `windows`, `gpui`, `ios` and `android`, TSX entries). |
 | `--sign <IDENTITY>` | Signed ad hoc | The code signing identity the macOS host is signed with, as `nsh package --sign` takes it, such as `"Apple Development: …"`. The host's signature then stays the same from one build to the next, so the app keeps access to its keychain items when its Rust code is rebuilt ([macOS](./macos.md#signing-the-development-host)) (`--target macos`). |
 | `--extension <ENTRY>` | | An [extension package](./extensions.md)'s entry or directory to run on top of the app, as an installed one runs. It is built and served with the app; a change to it reloads the app. Repeatable. The app declares the API it offers (`nsh.json` `"extensions"`). TSX entries. |
@@ -123,7 +124,7 @@ On Unix, the terminal host exits on SIGHUP, SIGTERM, SIGINT or terminal disconne
 ## nsh dev
 
 ```sh
-nsh dev [ENTRY] [--target macos|linux|windows|ios|android|gpui|tui|web|catalyst] [--device <DEVICE>] [--server-only] [--port <PORT>] [--host <HOST>] [--release] [--auto-reload] [--limits [<LIMITS>]]
+nsh dev [ENTRY] [--target macos|linux|windows|ios|android|gpui|tui|web|catalyst] [--device <DEVICE>] [--server-only] [--port <PORT>] [--host <HOST>] [--release] [--auto-reload] [--without-token] [--limits [<LIMITS>]]
 ```
 
 Starts the dev server and opens this system’s native host: AppKit on macOS, GTK on Linux, Win32 on Windows. Choose `--target ios` or `--target android` explicitly for mobile development. `--server-only` serves hosts you start yourself. The server builds the app, watches the entry’s directory and the app’s `nsh.json`, theme and translations, and pushes every rebuild to connected hosts. With `--server-only`, it prints the URL for hosts on this machine and, unless bound to loopback, one per LAN address for devices, and, when the web runtime is there, the page browsers open to run the app ([Web](./web.md#develop-in-the-browser)):
@@ -132,11 +133,11 @@ Starts the dev server and opens this system’s native host: AppKit on macOS, GT
 ✓ Built App.tsx (3.2 KB js, 9.8 KB bytecode, 21ms)
 → dev server ws://127.0.0.1:8790/ws
   browsers: http://127.0.0.1:8790/
-  devices on this network: ws://192.168.1.20:8790/ws
-  browsers on this network: http://192.168.1.20:8790/
+  devices on this network: ws://192.168.1.20:8790/ws?token=4f1d…
+  browsers on this network: http://192.168.1.20:8790/?token=4f1d…
 ```
 
-Use `nsh dev --server-only` with an app that embeds the development SDK (`NativeShellDev.xcframework`, `nsh-dev.aar`). `--target`, `--device`, `--port`, `--release`, `--limits` and `--auto-reload` work as for `nsh run`; `--server-only` selects a server without a launched host. `--host <HOST>` binds the dev server to a specific IPv4 address instead of the default (`0.0.0.0` for `--server-only` and `--target ios`, `android`, or `web`; `127.0.0.1` for local targets), for example `nsh dev App.tsx --server-only --host 127.0.0.1` to listen on loopback only. With `--target android`, `--host` must be `127.0.0.1` or `0.0.0.0` because `adb reverse` forwards the device's `127.0.0.1` to this machine's `127.0.0.1`.
+Use `nsh dev --server-only` with an app that embeds the development SDK (`NativeShellDev.xcframework`, `nsh-dev.aar`). `--target`, `--device`, `--port`, `--release`, `--limits`, `--auto-reload` and `--without-token` work as for `nsh run`; `--server-only` selects a server without a launched host. `--host <HOST>` binds the dev server to a specific IPv4 address instead of the default (`0.0.0.0` for `--server-only` and `--target ios`, `android`, or `web`; `127.0.0.1` for local targets), for example `nsh dev App.tsx --server-only --host 127.0.0.1` to listen on loopback only. With `--target android`, `--host` must be `127.0.0.1` or `0.0.0.0` because `adb reverse` forwards the device's `127.0.0.1` to this machine's `127.0.0.1`.
 
 ## nsh test
 
@@ -168,7 +169,7 @@ Runs the app's tests headless ([Testing](./testing-and-trace.md)): the test file
 | `--target <TARGET>` | Runs the apps the tests open on this platform's development host instead of headless (`macos`, `linux`, `windows`, `gpui`, `tui`, `web`, `ios` and `android`; `tui` runs them in an in-memory terminal, `web` in a headless Chrome, Edge or Chromium): the steps act with the platform's own input ([Testing](./testing-and-trace.md#on-a-real-platform)), and `open` checks its options against the platform, rejecting one it cannot honor (`ERR_NSH_TEST_UNSUPPORTED`: `width` and `height` on iOS and Android, a `platform` of another kind of device). The crates' Rust tests run on this machine, in runs without `--target`. |
 | `--browser <PATH>` | The Chrome, Edge or Chromium executable `--target web` runs the apps in (default: the one installed on this machine). |
 | `--device <DEVICE>` | With `--target ios`: the simulator the apps run in, by name (`"iPhone 16 Pro"`) or UDID. Default: a booted one, else the newest iPhone, which is booted. With `--target android`: the device or emulator, by its serial (as `adb devices` lists it). Default: the one `ANDROID_SERIAL` names, else the first one. With `--attach`: the session's host that takes the steps, by its name as the session's terminal shows it or by its platform as `--target` names it (`gpui`). Default: the one that connected last. |
-| `--display <N>` | With `--target macos` or `gpui`: the display the apps' windows open on, centered: `1` is the primary display (on macOS the one with the menu bar), `2` the next, and so on; a number with no display opens them on the main one. By default they open on a secondary display (the first besides the primary one, not a mirror of it), so a test run keeps to a screen of its own, and on the primary one when it is the only one. The tests run the same on every display. |
+| `--display <N>` | With `--target macos`, `windows` or `gpui`: the display the apps' windows open on, centered: `1` is the primary display (on macOS the one with the menu bar), `2` the next, and so on; a number with no display opens them on the primary one. By default they open on a secondary display (the first besides the primary one, not a mirror of it), so a test run keeps to a screen of its own, and on the primary one when it is the only one. The tests run the same on every display. |
 | `--foreground` | With `--target macos`, `windows`, `gpui` or `linux`: the apps become the active app, as they do for a user. By default they run in the background: their windows show, the keyboard stays with the app you type in, and the tests' clicks, keys and shortcuts go to the windows directly. On a Linux desktop the background keys are typed into the widgets, as on Wayland; a test of Tab, the arrow keys or an input method runs with `--foreground` there. On a display nobody types on (Xvfb), Linux apps run as in the foreground either way. A test that depends on the app being active (`lifecycle()` follows whether the app is active) or a measurement such as `examples/gallery/tools/perf.py` (which passes it) should run with it. |
 | `--headless` | With `--target`: nothing of the apps shows on this machine's screen, and nothing the run started is left running after it. The host, its input and its pictures are the platform's own, as with windows ([Without a window](./testing-and-trace.md#without-a-window)). On iOS and Android the apps run in a simulator or an emulator of NSH's own: one like the device `--device` names, else the newest iPhone, or the newest Android system image installed. Runs without `--target`, and on `web` and `tui`, show nothing either way. Not with `--foreground` or `--attach`. |
 | `--attach[=<PORT>]` | Drives the app of a running `nsh run` or `nsh dev` session in its window, as it is, instead of opening one: the session on `PORT`, else the one running on this machine (this app's, when several run). Takes the steps of standard input, or a test file whose `open` attaches to the app; the app keeps running after. From this machine only ([Driving a running session](./testing-and-trace.md#driving-a-running-session)). |
@@ -190,7 +191,7 @@ The report includes local `.tsx`, `.ts`, `.jsx` and `.js` modules loaded by the 
 nsh check [ENTRY] [--tsc <TSC>] [--format <FORMAT>] [-- <TSC ARGS>...]
 ```
 
-Type checks the app. An app with Rust crates of its own (`nsh.json` `"rust"`) has each crate checked first with `cargo check --all-targets` in the crate's directory, its tests included; Cargo's errors make it exit with a non-zero code. A Rust app (`"root"`) is then checked as far as it has TypeScript: with a `tsconfig.json` (the one `nsh init --template rust` writes for `App.test.tsx`) its test files are type checked too. The TypeScript check refreshes `.nsh/types` and `.nsh/tsconfig.json`, then runs `tsc -p <app directory> --noEmit` with the app's `tsconfig.json`. It uses TypeScript 7, the native compiler, which needs no Node: the first run downloads it from the npm registry (about 9 MB), checks it against the checksum NSH records, and keeps it in NSH's cache (`~/Library/Caches/nsh` on macOS, `~/.cache/nsh` on Linux, `%LOCALAPPDATA%\nsh` on Windows, or `NSH_CACHE`). Type errors make it exit with a non-zero code. It warns when `tsconfig.json` does not extend `./.nsh/tsconfig.json`, where NSH keeps its TypeScript settings ([Project structure](./project-structure.md#tsconfigjson-and-nshtypes)). It also warns when `nsh.json` accepts a version of a Rust nshm that lacks what the app uses of it, by the [API record](./nshm.md#recording-its-api) the locked version ships.
+Type checks the app. An app with Rust crates of its own (`nsh.json` `"rust"`) has each crate checked first with `cargo check --all-targets` in the crate's directory, its tests included; Cargo's errors make it exit with a non-zero code. A Rust app (`"root"`) is then checked as far as it has TypeScript: with a `tsconfig.json` (the one `nsh init --template rust` writes for `App.test.tsx`) its test files are type checked too. The TypeScript check refreshes `.nsh/types` and `.nsh/tsconfig.json`, then runs `tsc -p <app directory> --noEmit` with the app's `tsconfig.json`. It uses TypeScript 7, the native compiler, which needs no Node: the first run downloads it from the npm registry (about 11 MB), checks it against the checksum NSH records, and keeps it in NSH's cache (`~/Library/Caches/nsh` on macOS, `~/.cache/nsh` on Linux, `%LOCALAPPDATA%\nsh` on Windows, or `NSH_CACHE`). Type errors make it exit with a non-zero code. It warns when `tsconfig.json` does not extend `./.nsh/tsconfig.json`, where NSH keeps its TypeScript settings ([Project structure](./project-structure.md#tsconfigjson-and-nshtypes)). It also warns when `nsh.json` accepts a version of a Rust nshm that lacks what the app uses of it, by the [API record](./nshm.md#recording-its-api) the locked version ships.
 
 | Flag | Description |
 |---|---|
@@ -255,7 +256,7 @@ Builds the app. For a Rust app (`nsh.json` `"root"`), it builds and describes th
 
 | Flag | Default | Description |
 |---|---|---|
-| `-o, --out <OUT>` | `.nsh/out` | Output directory. |
+| `-o, --out <OUT>` | `.nsh/out` | Output directory. The default is a real directory inside the project: to write through a symbolic link, name it here. NSH writes to no symbolic link below it. |
 | `--release` | | Minify and strip debug info. |
 | `--split` | | Put what `import()` loads into chunk files of its own, downloaded when first imported (web apps, see [Split bundles](./web.md#split-bundles)). Without it, the bundle holds the whole app. |
 
@@ -281,7 +282,7 @@ Builds an installable app in release mode. A Rust app (`nsh.json` `"root"`) is p
 | Flag | Description |
 |---|---|
 | `--target <TARGET>` | Required. `ios`: iOS devices, a signed `.ipa` (or an unsigned `.app` without `--sign`). `ios-simulator`: an ad hoc signed `.app`. `android`: a signed `.apk`. `macos`: a signed `.app` and its update archive (an unsigned `.app` without `--sign`; `--sign -` signs it ad hoc) ([macOS](./macos.md#packaging)). `linux`: a directory `<Name>/` (the executable, `nsh/`, a `.desktop` file) and `<Name>.tar.gz` ([Linux](./linux.md#packaging)). `windows`: a directory `<Name>\` (`<Name>.exe`, `nsh\`), `<Name>.zip`, an Inno Setup script `<Name>.iss` and, with Inno Setup installed, the installer `<Name>-setup.exe` ([Windows](./windows.md#packaging)). `web`: a directory `<Name>/`, a static site (`index.html` and files named by their content) ([Web](./web.md#publish-an-app)). `tui`: a directory `<Name>/` (the terminal executable, `nsh/`) and `<Name>.tar.gz`, for this machine ([TUI](./tui.md#packaging)). Any other name packages for the platform of that name built outside NSH ([External targets](#external-targets)). |
-| `-o, --out <OUT>` | Output directory (default `.nsh/out`). |
+| `-o, --out <OUT>` | Output directory (default `.nsh/out`, a real directory inside the project: to package through a symbolic link, name it here). NSH writes to no symbolic link below it. |
 | `--name <NAME>` | Display name. |
 | `--id <ID>` | Bundle identifier, e.g. `com.example.app`. |
 | `--app-version <VERSION>` | Version, e.g. `1.2.0`. |
@@ -326,12 +327,15 @@ A name is lower-case letters, digits and dashes, starting with a letter. With no
 
 ## nsh upgrade
 
-Updates an installed `nsh` to the latest build of its channel; naming one, as `rustup update nightly`
-does, switches channels ([Installation](./installation.md#updating)).
+Updates an installed `nsh` to the latest build of its channel; `--stable` or `--nightly` switches channels ([Installation](./installation.md#updating)).
 
 ```sh
-nsh upgrade [stable|nightly]
+nsh upgrade             # the latest build of the current channel
+nsh upgrade --stable    # the latest release
+nsh upgrade --nightly   # the latest nightly build
 ```
+
+Each channel keeps its own installation, components included, so switching back downloads only what is newer. `nsh upgrade stable` and `nsh upgrade nightly` do the same.
 
 The command reports a timeout if the release server or proxy stops responding.
 
@@ -353,7 +357,7 @@ It lists the nshm in `nsh.json` `"dependencies"` under its package name (the cra
 
 `--features` turns on Cargo features of a Rust nshm, the modules of it the app uses, besides those already listed (`nsh add nsh-extra --features push` after `camera` keeps `camera`); a name the crate does not define stops `nsh add`. To turn one off, remove it from `nsh.json` and from the dependency in the app crate's `Cargo.toml`. What the crates declare under `[package.metadata.nsh]` for the features on goes into the packages, and all but the entitlements into the development hosts ([What the packaged app needs](./nshm.md#what-the-packaged-app-needs)).
 
-Versions are semver requirements with Cargo's meaning: `1.2` and `^1.2` take any 1.x from 1.2.0, and `~1.2`, `=1.2.3`, `>=1.2, <2` and `*` work as in `Cargo.toml` (quote them in the shell: `nsh add "acme-gauge@>=1.2, <2"`). A Git nshm's versions are its tags (`v1.4.0` or `1.4.0`). `nsh.json` says what is acceptable, `nsh.lock` what was resolved: every command builds with the locked versions while they still meet the requirements, without the network; a changed requirement resolves anew. One version of each package is resolved for the whole app, the newest every requirement on it accepts; when none fits, the error names who requires what. The NSH versions an nshm works with are its `nsh.json` `"nsh"` requirement and, for a Rust nshm, its `nsh-core` requirement, checked against the running `nsh`.
+Versions are semver requirements with Cargo's meaning: `1.2` and `^1.2` take any 1.x from 1.2.0, and `~1.2`, `=1.2.3`, `>=1.2, <2` and `*` work as in `Cargo.toml` (quote them in the shell: `nsh add "acme-gauge@>=1.2, <2"`). A Git nshm's versions are its tags (`v1.4.0` or `1.4.0`). `nsh.json` says what is acceptable, `nsh.lock` what was resolved: every command builds with the locked versions while they still meet the requirements, without the network; a changed requirement resolves anew. One version of each package is resolved for the whole app, the newest every requirement on it accepts; when none fits, the error names who requires what. The NSH versions an nshm works with are its `nsh.json` `"nsh"` requirement and, for a Rust nshm, its `nsh-core` requirement. One written for an earlier NSH builds with the running `nsh`; one that needs a later NSH stops, with an error that asks for `nsh upgrade`. An nshm from crates.io or Git that only the app crate's `Cargo.toml` names has to accept the running `nsh`: list it in `nsh.json` too (`nsh add`), at the same version, or take a release for this NSH.
 
 Build scripts and procedural macros of an nshm run when the app builds, and its code runs with the app's permissions: review its source and `nsh.lock` changes like the app's own code.
 
@@ -388,7 +392,7 @@ Run it with a network once, and again after changing the app's crates, its nshm 
 
 ## nsh component
 
-Adds, removes or lists the runtimes installed next to an installed `nsh`: those of the platforms other than the one it runs on (`android`, `android-symbols`, `ios`, `web`, `gpui`, `tui`), and on Windows, Apple silicon Macs and Linux the linker `nsh package` uses (`windows-linker`, `macos-linker`, `linux-linker`). A command that needs one adds it itself the first time ([Installation](./installation.md#components)).
+Adds, removes or lists the runtimes installed next to an installed `nsh`: those of the platforms other than the one it runs on (`android`, `android-link-kit`, `android-symbols`, `ios`, `web`, `gpui`, `tui`), and on Windows, Apple silicon Macs and Linux the linker `nsh package` uses (`windows-linker`, `macos-linker`, `linux-linker`). A command that needs one adds it itself the first time ([Installation](./installation.md#components)).
 
 ```sh
 nsh component list

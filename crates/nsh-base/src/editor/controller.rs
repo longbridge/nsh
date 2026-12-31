@@ -23,7 +23,10 @@ use super::{
     state::{Composing, Font, State},
     types::{Selection, Selections},
 };
-use crate::sink_text::{COMPOSITION_END_WAIT, HeldPress, sink_edit, utf16_to_byte};
+use crate::{
+    sink_place::Scrolling,
+    sink_text::{COMPOSITION_END_WAIT, HeldPress, sink_edit, utf16_to_byte},
+};
 
 /// The sink is emptied once it holds this many bytes (and no composition
 /// is in progress).
@@ -143,6 +146,8 @@ pub(crate) struct Ed {
     pub(crate) scroll_y: Signal<Points>,
     /// The horizontal scroll view's offset.
     pub(crate) scroll_x: Signal<Points>,
+    /// Whether either scrolls: the sink waits for it to end.
+    pub(crate) scrolling: Scrolling,
     /// The vertical scroll view's size.
     pub(crate) viewport: Signal<Size<Points>>,
     /// The width the text area shows (wrapping and horizontal scrolling).
@@ -264,6 +269,7 @@ impl Ed {
             composing: signal(None),
             scroll_y: signal(px(0.0)),
             scroll_x: signal(px(0.0)),
+            scrolling: Scrolling::new(Owner::current()),
             applied_value: Rc::default(),
             viewport: signal(Size::default()),
             text_width: signal(px(0.0)),
@@ -415,6 +421,8 @@ impl Ed {
             ed.bump_text();
         });
         let ed = self.clone();
+        // The language the widths measured so far are in.
+        let measured_in = Cell::new(untracked(nsh_core::element::shaping_locale));
         effect(move || {
             // The user's text size (`fontScale`) too: the texts grow with it.
             let font = drawn_font(
@@ -423,10 +431,15 @@ impl Ed {
                 ed.props.line_height.get(),
             );
             let scaling = font_scaling();
+            let language = nsh_core::element::shaping_locale();
+            let language_changed = measured_in.replace(language) != language;
             let mut st = ed.st.borrow_mut();
             st.display.set_cells(crate::terminal::is_terminal());
-            if st.font != font || st.font_scaling != scaling {
+            if st.font != font || st.font_scaling != scaling || language_changed {
                 st.display.set_measure(measurer(&font));
+                if language_changed {
+                    st.display.forget_face_widths();
+                }
                 st.font = font;
                 st.font_scaling = scaling;
                 st.relayout();
@@ -716,17 +729,22 @@ impl Ed {
 
     /// Runs `command` at the selections.
     pub(crate) fn run(&self, command: Command) {
+        let from_history = matches!(command, Command::Undo | Command::Redo);
         let outcome = {
             let mut st = self.st.borrow_mut();
             let page = st.page_rows(self.viewport.get_untracked().height);
             st.editing(page, |e| e.run(command))
         };
-        self.after(outcome);
+        self.after_with_history(outcome, from_history);
     }
 
     /// What follows a command: the state brought up to date, the view
     /// told, the app told, the caret shown.
     pub(crate) fn after(&self, outcome: Outcome) {
+        self.after_with_history(outcome, false);
+    }
+
+    fn after_with_history(&self, outcome: Outcome, from_history: bool) {
         match outcome {
             Outcome::Nothing => {}
             Outcome::Moved => {
@@ -770,7 +788,7 @@ impl Ed {
                 self.schedule_highlight();
                 self.show_caret();
                 self.completion_edited(&changes);
-                self.snippet_edited(&changes);
+                self.snippet_edited(&changes, from_history);
             }
         }
         self.restart_blink();
@@ -1000,7 +1018,7 @@ impl Ed {
             self.report_search();
             self.schedule_highlight();
             self.show_caret();
-            self.snippet_edited(&changes);
+            self.snippet_edited(&changes, false);
             self.restart_blink();
         }
     }
@@ -1203,6 +1221,7 @@ impl Ed {
         if started {
             self.hide_completions();
             self.hide_inline_completion();
+            self.hide_choice_menu();
         }
         if let Some(held) = held {
             self.without_completions(|| self.sink_edited(&held));
@@ -1982,7 +2001,19 @@ impl Ed {
         {
             self.drop_owed();
         }
+        // Not one the editor made, which it follows at once.
+        if self.scroll_y.get_untracked() != y {
+            self.scrolling.moved();
+        }
         self.scroll_y.set(y);
+    }
+
+    /// The horizontal scroll view is at `x`.
+    pub(crate) fn on_scroll_x(&self, x: Points) {
+        if self.scroll_x.get_untracked() != x {
+            self.scrolling.moved();
+        }
+        self.scroll_x.set(x);
     }
 
     fn drop_top_line(&self) {
@@ -2387,12 +2418,18 @@ const COPIES: usize = 64;
 /// The width of `text` in `css` (a CSS `font`), exact enough to sum: text
 /// engines round a measured width up to a whole point, so a char measured
 /// alone is up to a point wider than it draws, and a row of them drifts
-/// right of the text. A short text is measured as `COPIES` copies of it.
+/// right of the text. A short text is measured as `COPIES` copies of it,
+/// shaped in the app's resolved text locale so widths match drawn `Text`.
+///
+/// Reads the language untracked: the font effect measures again when it
+/// changes. An effect that happens to measure a char for the first time, as
+/// the one setting the app's decorations does, must not run again for it.
 pub(crate) fn text_width(css: &str, text: &str) -> Points {
+    let measure = |text: &str| untracked(|| nsh_core::element::measure_text_in_locale(css, text));
     if text.is_empty() || text.len() > 8 {
-        return measure_text(css, text);
+        return measure(text);
     }
-    measure_text(css, &text.repeat(COPIES)) / COPIES as f32
+    measure(&text.repeat(COPIES)) / COPIES as f32
 }
 
 /// The app's fold range as the editor's lines.

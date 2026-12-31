@@ -1,19 +1,51 @@
 //! What the reader inserts into a Markdown part before parsing it (`cjk.rs`'s
-//! marks, `autolink.rs`'s ends of URLs, the escapes of prose `$`), and the
-//! parsed tree brought back to the text given: its values without the
-//! characters inserted, its positions offsets in that text. So nothing
-//! inserted shows to plugins, which slice the source by positions.
+//! marks and `autolink.rs`'s ends of URLs, where `walk.rs` says, and the escapes
+//! of prose `$`), and the parsed tree brought back to the text given: its values
+//! without the characters inserted, its positions offsets in that text. So
+//! nothing inserted shows to plugins, which slice the source by positions.
+
+use std::borrow::Cow;
 
 use markdown::{
+    Constructs,
     mdast::{AttributeContent, AttributeValue, Node},
     unist::Point,
 };
 
-use super::{autolink, cjk};
+use super::{
+    autolink, cjk,
+    walk::{Found, walk},
+};
 
 /// The characters inserted that values may hold (escapes are read by the
 /// parser).
 const INSERTED: [char; 2] = [cjk::MARK, autolink::END];
+
+/// Markdown `text` as the parser is given it with `constructs`, with what makes
+/// it read text beside CJK characters as this module says: marks beside emphasis
+/// (`cjk.rs`) and, with `urls`, the ends of bare URLs (`autolink.rs`). And what
+/// the parser need not look for in it.
+pub(super) fn beside_cjk_text<'t>(
+    text: &'t str,
+    urls: bool,
+    constructs: &Constructs,
+) -> (Cow<'t, str>, Inserted, Found) {
+    let mut inserted = Inserted::default();
+    let (places, found) = walk(text, urls, constructs);
+    if places.is_empty() {
+        return (Cow::Borrowed(text), inserted, found);
+    }
+    let mut out = String::with_capacity(text.len() + places.len() * cjk::MARK.len_utf8());
+    let mut copied = 0;
+    for (at, c) in places {
+        out.push_str(&text[copied..at]);
+        inserted.at.push((out.len(), c.len_utf8()));
+        out.push(c);
+        copied = at;
+    }
+    out.push_str(&text[copied..]);
+    (Cow::Owned(out), inserted, found)
+}
 
 /// Insertions into a text, in order: where each starts in the text as
 /// parsed (with every insertion) and how many bytes it is.
@@ -100,9 +132,7 @@ pub(super) fn restore(root: &mut Node, parsed: &str, inserted: &Inserted, strip:
         point.column -= removed - map.removed(line);
         point.offset -= removed;
     };
-    // A stack, not recursion: the tree may be as deep as the input nests.
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
+    each_node(root, |node| {
         if strip {
             strip_node(node);
         }
@@ -110,6 +140,22 @@ pub(super) fn restore(root: &mut Node, parsed: &str, inserted: &Inserted, strip:
             point(&mut position.start);
             point(&mut position.end);
         }
+    });
+}
+
+/// The characters inserted taken out of the values of the tree at `root`, for
+/// a reader that uses no positions: they stay offsets in the text as parsed.
+#[cfg(feature = "rich-editor")]
+pub(super) fn strip_tree(root: &mut Node) {
+    each_node(root, strip_node);
+}
+
+/// Calls `f` with `root` and each node under it.
+fn each_node(root: &mut Node, mut f: impl FnMut(&mut Node)) {
+    // A stack, not recursion: the tree may be as deep as the input nests.
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        f(node);
         if let Some(children) = node.children_mut() {
             stack.extend(children.iter_mut());
         }
@@ -203,8 +249,25 @@ fn strip_attributes(attributes: &mut [AttributeContent]) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::Inserted;
+pub(super) mod tests {
+    use super::{super::github, Inserted, beside_cjk_text};
+
+    /// Checks that the parser is given `input` with `inserted` at each `|` of
+    /// `expected`, and that these come out of the text again.
+    #[track_caller]
+    pub(in super::super) fn check_inserted(input: &str, expected: &str, inserted: char) {
+        let (text, places, _) = beside_cjk_text(input, true, &github().constructs);
+        assert_eq!(
+            text,
+            expected.replace('|', inserted.encode_utf8(&mut [0; 4]))
+        );
+        let len = inserted.len_utf8();
+        let at: Vec<_> = text
+            .match_indices(inserted)
+            .map(|(at, _)| (at, len))
+            .collect();
+        assert_eq!(places.at, at);
+    }
 
     #[test]
     fn offsets_map_back_past_insertions() {

@@ -477,7 +477,8 @@ impl Out {
     }
 }
 
-/// `events` as the names of their props: `["onPress", ...]`.
+/// `events` as the names of their props: `["onPress", ...]`, and
+/// `"firstMove"` ([`EventMask::first_move`]).
 fn push_events(s: &mut String, events: EventMask) {
     s.push('[');
     let mut first = true;
@@ -489,6 +490,13 @@ fn push_events(s: &mut String, events: EventMask) {
             first = false;
             push_str(s, kind.prop_name());
         }
+    }
+    if events.first_move() {
+        s.push_str(if first {
+            "\"firstMove\""
+        } else {
+            ",\"firstMove\""
+        });
     }
     s.push(']');
 }
@@ -752,8 +760,18 @@ pub(crate) fn view_css(s: &ViewStyle) -> (String, Option<String>) {
         let _ = write!(css, "box-shadow:{};", shadows.join(","));
     }
     let o = s.transform_origin;
-    if o.x != relative(0.5) || o.y != relative(0.5) {
-        let _ = write!(css, "transform-origin:{} {};", origin(o.x), origin(o.y));
+    if o.x != relative(0.5) || o.y != relative(0.5) || o.z.0 != 0.0 {
+        if o.z.0 != 0.0 {
+            let _ = write!(
+                css,
+                "transform-origin:{} {} {}px;",
+                origin(o.x),
+                origin(o.y),
+                o.z.0
+            );
+        } else {
+            let _ = write!(css, "transform-origin:{} {};", origin(o.x), origin(o.y));
+        }
     }
     if s.backface_hidden {
         css.push_str("backface-visibility:hidden;");
@@ -804,6 +822,9 @@ pub(crate) fn view_css(s: &ViewStyle) -> (String, Option<String>) {
         }
         if p.has(TransitionProps::FILTER) {
             props.push("filter");
+        }
+        if p.has(TransitionProps::MASK) {
+            props.extend(["mask-image", "-webkit-mask-image"]);
         }
         let easing = match t.spring {
             // It times itself: its progress over the time it settles in.
@@ -1106,6 +1127,9 @@ fn props_json(p: &ViewProps) -> String {
     if let Some(o) = a.orientation {
         let _ = write!(s, ",\"orientation\":{}", json_str(enum_name(&o)));
     }
+    if p.disabled {
+        s.push_str(",\"viewDisabled\":true");
+    }
     if a.state.disabled {
         s.push_str(",\"disabled\":true");
     }
@@ -1126,6 +1150,9 @@ fn props_json(p: &ViewProps) -> String {
     }
     if a.state.invalid {
         s.push_str(",\"invalid\":true");
+    }
+    if a.state.required {
+        s.push_str(",\"required\":true");
     }
     if let Some(p) = a.state.pressed {
         let _ = write!(s, ",\"pressed\":{}", json_str(&kebab(&format!("{p:?}"))));
@@ -1216,9 +1243,15 @@ fn props_json(p: &ViewProps) -> String {
         s.push_str(",\"continuesText\":true");
     }
     // A shown overlay's place in the Tab order: after this view
-    // (`overlayTab`).
-    if let Some(after) = p.tab_after {
-        let _ = write!(s, ",\"tabAfter\":{after}");
+    // (`overlayTab`), a list with all in it.
+    match p.tab_after {
+        Some(nsh_core::TabAfter::View(id)) => {
+            let _ = write!(s, ",\"tabAfter\":{id}");
+        }
+        Some(nsh_core::TabAfter::List(id)) => {
+            let _ = write!(s, ",\"tabAfter\":{id},\"tabAfterList\":true");
+        }
+        None => {}
     }
     // A list in its parent's viewport: its cells are read in screen order.
     match p.screen_order {
@@ -2116,6 +2149,7 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
         }
         MountItem::Keymap(_)
         | MountItem::ProjectStates { .. }
+        | MountItem::Directions(_)
         | MountItem::Overflow { .. }
         | MountItem::AnimationBindings { .. }
         | MountItem::Animation(_) => {}
@@ -2214,6 +2248,8 @@ fn encode_command(out: &mut Out, id: u32, command: &Command) {
                 .bool(*block)
                 .end();
         }
+        // `nsh.js` ends a press once it moves.
+        Command::EndPresses => {}
         Command::ClearJsResponder => out.item("cmd").num(id).str("clearResponder").end(),
         Command::Reload => out.item("cmd").num(id).str("reload").end(),
         Command::GoBack => out.item("cmd").num(id).str("goBack").end(),
@@ -2443,9 +2479,12 @@ fn encode_command(out: &mut Out, id: u32, command: &Command) {
                 .str(format.mime())
                 .end();
         }
-        // A browser's bars are the browser's; the browser's own developer
-        // tools measure the page.
-        Command::StatusBar(_) | Command::PerfMonitor(_) | Command::PerfMonitorMode(_) => {}
+        // A browser's bars are the browser's, and it turns no screen for a
+        // page; the browser's own developer tools measure the page.
+        Command::StatusBar(_)
+        | Command::Orientations(_)
+        | Command::PerfMonitor(_)
+        | Command::PerfMonitorMode(_) => {}
         // The app's design tokens, for the platform's own controls (Linux's
         // menus, iOS's and Android's alerts). The page has none that take
         // them: the app's views already have them resolved in the core, and
@@ -3045,8 +3084,11 @@ mod tests {
     fn a_shown_overlays_place_in_the_tab_order_reaches_the_player() {
         let mut props = ViewProps::default();
         assert!(!props_json(&props).contains("tabAfter"));
-        props.tab_after = Some(6);
-        assert!(props_json(&props).contains(r#","tabAfter":6"#));
+        props.tab_after = Some(nsh_core::TabAfter::View(6));
+        let json = props_json(&props);
+        assert!(json.contains(r#","tabAfter":6"#) && !json.contains("tabAfterList"));
+        props.tab_after = Some(nsh_core::TabAfter::List(6));
+        assert!(props_json(&props).contains(r#","tabAfter":6,"tabAfterList":true"#));
     }
 
     #[test]
@@ -3108,6 +3150,38 @@ mod tests {
         assert!(css.contains("filter:grayscale(0.5) blur(2px);"), "{css}");
         assert!(
             css.contains("backdrop-filter:blur(8px) saturate(1.5);"),
+            "{css}"
+        );
+    }
+
+    #[test]
+    fn transform_origin_preserves_depth() {
+        let mut style = nsh_core::Style::default();
+        style
+            .set(
+                "transformOrigin",
+                nsh_core::StyleValue::Str("50% 50% -120px"),
+            )
+            .unwrap();
+        let (css, _) = view_css(&style.view);
+        assert!(css.contains("transform-origin:50% 50% -120px;"), "{css}");
+
+        let mut flat = nsh_core::Style::default();
+        flat.set("transformOrigin", nsh_core::StyleValue::Str("0% 100%"))
+            .unwrap();
+        let (css, _) = view_css(&flat.view);
+        assert!(css.contains("transform-origin:0% 100%;"), "{css}");
+    }
+
+    #[test]
+    fn mask_transition_encodes_mask_image_properties() {
+        let mut style = nsh_core::Style::default();
+        style
+            .set("transitionProperty", nsh_core::StyleValue::Str("mask"))
+            .unwrap();
+        let (css, _) = view_css(&style.view);
+        assert!(
+            css.contains("transition-property:mask-image,-webkit-mask-image;"),
             "{css}"
         );
     }
@@ -3468,5 +3542,23 @@ mod tests {
         encode(&mut out, &colored(3, (1, 2, 3)));
         page.apply(out);
         assert_eq!(page.defined, 2 * first, "the class is defined again");
+    }
+
+    #[test]
+    fn props_json_separates_view_disabled_from_accessibility_state_disabled() {
+        let mut announced = ViewProps::default();
+        announced.accessibility.state.disabled = true;
+        let announced_json = props_json(&announced);
+        assert!(announced_json.contains("\"disabled\":true"));
+        assert!(!announced_json.contains("\"viewDisabled\":true"));
+
+        let mut real = ViewProps {
+            disabled: true,
+            ..Default::default()
+        };
+        real.accessibility.state.disabled = true;
+        let real_json = props_json(&real);
+        assert!(real_json.contains("\"disabled\":true"));
+        assert!(real_json.contains("\"viewDisabled\":true"));
     }
 }

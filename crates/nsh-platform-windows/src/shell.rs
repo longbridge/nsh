@@ -970,7 +970,18 @@ fn set_material(hwnd: HWND, attrs: &Attrs) {
     let zoomed = bare_when_zoomed(attrs) && unsafe { IsZoomed(hwnd) }.as_bool();
     // A frameless window's shadow is the frame's, extended by a pixel;
     // a backdrop shows through the whole client area.
-    let margin = if frameless && attrs.shadow && !attrs.transparent && !zoomed {
+    // A window made with a redirection bitmap for its menu bar takes a
+    // backdrop later: DWM shows it past that bitmap only where the frame is
+    // extended (-1: everywhere).
+    let over_bitmap = !frameless
+        && system_backdrop(attrs.backdrop) != Backdrop::None
+        && crate::window::app_window_root(hwnd).is_some()
+        && crate::window::shell(hwnd).is_some_and(|s| s.kind.get() == WindowKind::Normal)
+        && !crate::window::is_unredirected(hwnd);
+    let margin = if over_bitmap {
+        crate::window::fill_clear(hwnd);
+        -1
+    } else if frameless && attrs.shadow && !attrs.transparent && !zoomed {
         1
     } else {
         0
@@ -1324,7 +1335,10 @@ pub(crate) fn set_content_size(hwnd: HWND, width: Option<Points>, height: Option
     let bottom_extra = b.max(0);
     let (_, mt, _, mb) = crate::window_state::margins(hwnd, rect);
     let attrs = crate::window::shell(hwnd).map(|s| s.attrs());
-    let work = crate::window_state::resize_area_of(hwnd);
+    let keep_size = crate::window::surface_of(hwnd).is_some_and(|s| s.keep_size.get());
+    let work = (!keep_size)
+        .then(|| crate::window_state::resize_area_of(hwnd))
+        .flatten();
     let next = clamp_content_resize_frame(
         rect,
         (

@@ -52,6 +52,9 @@ user-facing page is `website/elements/editor.md`; how each module works inside i
   lines. The JS API speaks positions (`EditorPosition`: a line and a UTF-16 column from 0, as JS strings and LSP's
   `Position` do), converted at the edge (`Buffer::position` / `offset_of`, clamped), so a language server's
   diagnostics pass through as they come.
+- **Subword moves** scan the rope in the direction of travel until the next part of the identifier. A run of
+  underscores goes with the following part when moving right and the preceding one when moving left. The
+  capital in `HTML|Parser` starts a part because a lowercase letter follows it, even across the caret.
 - **An edit is a change list.** `Buffer::edit` takes the edits of one command at once (ranges of the text as it is,
   sorted, not overlapping) with the selections before and after, and returns the `Change`s applied; everything that
   follows the text (the display map, the highlighter, marks, matches) is brought up to date from them in
@@ -68,6 +71,7 @@ user-facing page is `website/elements/editor.md`; how each module works inside i
   to the smallest unit around it that is larger, without a syntax tree: the word, a string's contents (the language's
   `string_quotes`, paired on the line), the string, a bracket pair's contents, the pair, the line's text, the whole
   lines, the text; `shrinkSelection` retraces those steps while nothing else moved the selections.
+  `transposeCharacters` takes pairs in text order and skips a pair that shares a grapheme with the previous swap.
 - **The text is controlled or the editor's own.** `value` replaces the text as one undoable edit that changes only
   what differs (the common prefix and suffix stay, so carets and folds away from the change stay with their text); the
   value `onChange` just reported is recognized and costs nothing. `defaultValue` is the first text of an uncontrolled
@@ -196,7 +200,10 @@ belong to the visible text area. It takes no pointer (`pointer_events(None)`, wh
 mobile platforms honor on inputs too): over the caret it would take the touches of the selection's end handle. It lies over the scroll views, not in them, placed in the
 editor's box (`Ed::in_editor`) and held inside it: the platforms scroll the scroll views around a focused field to
 show it, which the editor does itself for its caret, and doing it again moved the text under the caret by a margin,
-animated, when the editor took the focus. It holds only what was just typed: each `onChange` is
+animated, when the editor took the focus. While the text scrolls it stays where it is, from the second move on, and
+goes to the caret when the scroll ends, the caret moves or an input method starts to compose (`sink_place.rs`, which
+`RichEditor`'s sink uses too): in its parent it moves, unlike the text, and on macOS a view that moves has AppKit lay
+out the whole window and update its tracking areas on that frame. It holds only what was just typed: each `onChange` is
 compared with what it held around the place in it the caret stands for, and the difference becomes Backspaces,
 forward deletions (one per grapheme deleted) and typed text at every selection (`sink_changed`, `sink_text.rs`), which is how autocorrection and
 input methods that replace their text work. The caret stands for the sink's end until the platform moves the sink's
@@ -282,7 +289,7 @@ at the tap). Accepting replaces the item's `range` (default from the query's sta
 Code does; the others stay), without asking again, then reports `onCompletionAccept`. An item of kind `snippet` is
 inserted at the primary caret as its LSP snippet (`snippet.rs`): `$n`, `${n}`, `${n:default}`, `${n|one,two|}`,
 variables, `$0` and the escapes `\$`, `\}`, `\\`. In a choice, `\,` and `\|` also stand for literal characters.
-A choice inserts its first option. A nested placeholder or variable inserts its default text, empty if omitted.
+A choice inserts its first option and keeps every option parsed with choice escapes on its tab stop (`Placeholder::choices`). When `start_snippet` or `snippet_tab` lands on a stop with more than one option while the editor is editable, focused, and has no app completion list open, the editor opens the completion overlay anchored to that stop's start (`choice_open`, without the `kind` column or `documentation` pane), pre-highlighting the option matching the current stop text across its non-empty linked ranges (`None` when the text is not one of the options). While it shows, bindings registered after the snippet walk handle `up`/`down`/`ctrl+p`/`ctrl+n` (wrapping; from no highlight, forward or non-wrapping selects `0` and backward-wrapping selects the last option), `pageup`/`pagedown`, `enter`, `tab`, and `escape`. Picking an option (`pick_snippet_choice`, by `enter`, pointer down on desktop, tap on touch, or `tab` after moving or hovering onto an option) replaces every range of the current stop in one undo step without going through `accept_completion`, so `onCompletionAccept` and `additionalTextEdits` run only once; it leaves `inner.inserting` false so `snippet_edited` keeps stop ranges aligned across picks and undo (and syncs `snippet.at` when undo restores an earlier stop's selections, including from an implicit final stop), skips creating an edit when every range already matches the option, and advances to the next stop via `snippet_tab(false)`. When nothing is highlighted (`enter`) or no option has been highlighted by the user (`tab`), advancing leaves the current text untouched. The first `escape` or an outside press closes the choice list while keeping `SnippetSession` active; a direct edit, a move outside `select_snippet`, IME composition, opening the app completion menu, or scrolling the caret out of view also closes it, while a second `escape`, losing focus, `readOnly`, or editing outside the placeholders ends the walk. A nested placeholder or variable inserts its default text, empty if omitted.
 The editor selects the first stop. Tab and Shift+Tab walk the stops by number. Placeholders with the same
 number are selected and edited together. The last stop is `$0` or the end of the text. Tab past it, Escape,
 losing focus or an edit outside the placeholders ends the walk (`SnippetSession`).
@@ -446,7 +453,11 @@ the edited lines).
 
 `diagnostics` and `decorations` are resolved into byte ranges once when the app sets them (`diagnostics::resolve`)
 and carried through every edit (`adjust`, through `map_offset`), so a mark stays on its text while the user types and
-the linter has not answered yet. A diagnostic underlines its text with a 1 point wavy line in its severity's part, as GPUI
+the linter has not answered yet. For many marks and a batch of separated changes, `change_index` records where each
+change starts before and after earlier edits. Each endpoint then needs only the last change starting at or before it.
+Undo visits the changes in reverse. Small batches and changes sharing a boundary use the original replay order.
+
+A diagnostic underlines its text with a 1 point wavy line in its severity's part, as GPUI
 Kit draws it: the spans are cut at its bounds and carry the most serious severity over them (`SpanTags`), so the text
 engine draws the line; an empty range marks the character after it (the one before it at a line's end), and on an
 empty line a short line a space wide is drawn under the row (`diagnostic_rects`). A decoration's `class` / `style` style its text (the spans are cut at its
@@ -526,7 +537,9 @@ moves past a block as past no row, selections and copies leave it out, and the g
 anchored to their lines and carried through edits with the text, as decorations are, until the app sets new ones; a
 fold hides those of the lines it hides.
 
-The view makes the blocks of the rows it makes and no others. They lie in the scroll view, so a wheel or a finger over
+The view makes the blocks of the rows it makes and no others. `DisplayMap::blocks_in` starts at the first line in
+view in the anchor-sorted blocks and skips folded lines together. It checks the actual row on each side because a
+wrapped line can start above the view or end below it. Blocks lie in the scroll view, so a wheel or a finger over
 one scrolls the text, beside the rows' box rather than in it, so a press or a drag over one with content is its
 content's and never moves the caret. Blank blocks (no `renderBlock`) take no pointer: a press or a drag reaches the
 rows and lands on the row whose slot holds it, at the pointer's x (above a line, its first row; below, its last), as on

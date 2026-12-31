@@ -421,7 +421,7 @@ public final class TouchRoutingRegression extends Instrumentation {
             Effects fx = new Effects();
             fx.glass = 1;
             fx.glassInteractive = true;
-            box.decor.setBackdrop(box, fx, dp);
+            box.decor.setBackdrop(box, fx, dp, false);
             Box.Frame f = Box.frame(box);
             f.left = left * dp;
             f.top = top * dp;

@@ -34,6 +34,8 @@
 //!   any process, as on a system menu's shadow ([`pass_around`]). A press beyond
 //!   both (the window's frame, another app) reaches the core as
 //!   `EngineControl::press_beyond_root_of`, for that window's overlays only.
+//! - **Closing**: a popup that closes while a press is held is hidden at
+//!   once, and its window goes when the press ends ([`close`]).
 //! - **Screenshots**: a test's picture of the window ([`crate::synth`]) has
 //!   them as the screen has. The system composes the popup windows over the
 //!   window, and a picture of the window alone leaves them out: the picture
@@ -58,7 +60,7 @@ use windows::{
             MONITORINFO, MonitorFromWindow, PAINTSTRUCT, ScreenToClient,
         },
         System::Threading::GetCurrentThreadId,
-        UI::WindowsAndMessaging::*,
+        UI::{Input::KeyboardAndMouse::GetCapture, WindowsAndMessaging::*},
     },
     core::{PCWSTR, w},
 };
@@ -86,7 +88,10 @@ thread_local! {
     /// The popups that show, with their surfaces: what the cursor's timer
     /// looks at ([`pass_around`]).
     static SHOWN: RefCell<Vec<(isize, Weak<Surface>)>> = const { RefCell::new(Vec::new()) };
-    /// The cursor's timer, while a popup shows.
+    /// The popup windows closed during a press: hidden, destroyed once it
+    /// ends ([`destroy_closed`]).
+    static CLOSED: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
+    /// The cursor's timer, while a popup shows or waits in [`CLOSED`].
     static TIMER: Cell<usize> = const { Cell::new(0) };
     #[cfg(test)]
     static PRESS_BEYOND_LOG: RefCell<Vec<NodeId>> = const { RefCell::new(Vec::new()) };
@@ -97,9 +102,10 @@ pub(crate) fn take_press_beyond_for_test() -> Vec<NodeId> {
     PRESS_BEYOND_LOG.with_borrow_mut(std::mem::take)
 }
 
-/// Starts the cursor's timer while a popup shows, stops it otherwise.
+/// Starts the cursor's timer while a popup shows or a closed one waits for
+/// a press to end, stops it otherwise.
 fn follow_cursor() {
-    let any = SHOWN.with_borrow(|s| !s.is_empty());
+    let any = SHOWN.with_borrow(|s| !s.is_empty()) || CLOSED.with_borrow(|c| !c.is_empty());
     let timer = TIMER.get();
     if any && timer == 0 {
         // SAFETY: a thread timer (no window) with a callback of the right
@@ -114,7 +120,30 @@ fn follow_cursor() {
 }
 
 unsafe extern "system" fn tick(_: HWND, _: u32, _: usize, _: u32) {
+    destroy_closed();
     pass_around();
+}
+
+/// Whether a press is under way on this thread: a mouse button is down, or
+/// a window still has the capture its press took. The second outlasts the
+/// first while the release waits in the message queue.
+fn press_held() -> bool {
+    // SAFETY: a plain query of this thread's capture.
+    crate::box_none::button_held() || !unsafe { GetCapture() }.is_invalid()
+}
+
+/// Destroys the popup windows closed during a press, once it ended.
+fn destroy_closed() {
+    if CLOSED.with_borrow(|c| c.is_empty()) || press_held() {
+        return;
+    }
+    // Out of the list first: `WM_NCDESTROY` looks there.
+    for key in CLOSED.take() {
+        // SAFETY: a popup window of this thread; one that went with its
+        // owner left the list then.
+        let _ = unsafe { DestroyWindow(HWND(key as _)) };
+    }
+    follow_cursor();
 }
 
 /// Each popup that shows takes the pointer over its overlay's frame and
@@ -1024,18 +1053,33 @@ pub(crate) fn capture_changed(surface: &Surface, hwnd: HWND) {
     }
 }
 
+/// Closes `popup`: off the screen at once, its window destroyed now, or when
+/// the press under way ends. A press around the overlay goes through the
+/// popup to the window below it, which captures the mouse. Destroying the
+/// popup then breaks that capture without a word: `GetCapture` still names
+/// the window, but over another process's window the moves and the release
+/// go there (#8720). Hiding it does not.
 fn close(popup: &Popup) {
     OPEN.with(|o| o.set(o.get().saturating_sub(1)));
     let key = popup.hwnd.0 as isize;
     SHOWN.with_borrow_mut(|s| s.retain(|(h, _)| *h != key));
+    // SAFETY: plain calls on the popup window, of this thread (gone already
+    // when its owner went first).
+    let waits = press_held() && unsafe { IsWindow(Some(popup.hwnd)) }.as_bool();
+    if waits {
+        // SAFETY: as above.
+        let _ = unsafe { ShowWindow(popup.hwnd, SW_HIDE) };
+        CLOSED.with_borrow_mut(|c| c.push(key));
+    }
     follow_cursor();
     // Its window draws it again while it is still in its tree, no longer
     // beyond it.
     popup.view.changed();
     popup.swap.borrow_mut().take();
-    // SAFETY: the popup window, of this thread (gone already when its
-    // owner went first: the call fails then).
-    let _ = unsafe { DestroyWindow(popup.hwnd) };
+    if !waits {
+        // SAFETY: as above; the call fails when the window is gone.
+        let _ = unsafe { DestroyWindow(popup.hwnd) };
+    }
 }
 
 fn register() {
@@ -1074,6 +1118,8 @@ unsafe extern "system" fn popup_proc(
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
     if msg == WM_NCDESTROY {
+        // Closed during a press, it went with its owner before that ended.
+        CLOSED.with_borrow_mut(|c| c.retain(|key| *key != hwnd.0 as isize));
         // SAFETY: frees the box `open` stored, once.
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -1590,5 +1636,77 @@ mod tests {
         clear(&surface, view.hwnd());
         // SAFETY: destroys the test host window owned by this thread.
         unsafe { DestroyWindow(view.hwnd()).unwrap() };
+    }
+
+    // Destroying a popup during a press breaks the capture of the window
+    // the press went to: past it, moves and the release go to the window
+    // under the pointer (#8720). It hides, and goes when the press ends.
+    #[test]
+    fn a_popup_closed_during_a_press_hides_and_goes_when_the_press_ends() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+
+        let view = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = view.surface().clone();
+        // SAFETY: shows the test host window without stealing focus so `popup::sync` opens popups.
+        unsafe {
+            let _ = ShowWindow(view.hwnd(), SW_SHOWNOACTIVATE);
+        }
+        let overlay = NshView::new(46, nsh_core::ViewKind::View);
+        overlay.state_mut().frame = crate::geom::rect(10.0, 10.0, 80.0, 40.0);
+        overlay.insert_before(&surface.root, None);
+        let open = || {
+            overlay.state_mut().props.beyond_root = true;
+            sync(&surface);
+            let hwnd = surface.popups.list.borrow()[0].hwnd;
+            // SAFETY: shows the test's own popup without stealing focus.
+            let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+            hwnd
+        };
+        let close = || {
+            overlay.state_mut().props.beyond_root = false;
+            sync(&surface);
+            assert!(surface.popups.list.borrow().is_empty());
+        };
+        // SAFETY: plain queries.
+        let exists = |hwnd: HWND| unsafe { IsWindow(Some(hwnd)) }.as_bool();
+        // SAFETY: plain queries.
+        let visible = |hwnd: HWND| unsafe { IsWindowVisible(hwnd) }.as_bool();
+
+        // No press: gone at once.
+        let first = open();
+        close();
+        assert!(!exists(first));
+
+        // SAFETY: the capture a press on the window takes.
+        unsafe { SetCapture(view.hwnd()) };
+        let second = open();
+        close();
+        assert!(exists(second) && !visible(second));
+        // Another overlay may open and close during the same press.
+        let third = open();
+        assert!(visible(third) && !visible(second));
+        close();
+        destroy_closed();
+        assert!(exists(second) && exists(third));
+        // The timer that waits runs with no popup shown.
+        assert!(TIMER.get() != 0);
+        // SAFETY: the press ends.
+        unsafe { ReleaseCapture().unwrap() };
+        destroy_closed();
+        assert!(!exists(second) && !exists(third));
+        assert_eq!(TIMER.get(), 0);
+
+        // The window goes during the press: so does its closed popup, and
+        // nothing waits for it.
+        // SAFETY: as above.
+        unsafe { SetCapture(view.hwnd()) };
+        let last = open();
+        close();
+        assert!(exists(last));
+        clear(&surface, view.hwnd());
+        // SAFETY: destroys the test host window owned by this thread.
+        unsafe { DestroyWindow(view.hwnd()).unwrap() };
+        assert!(!exists(last));
+        assert!(CLOSED.with_borrow(|c| c.is_empty()));
     }
 }

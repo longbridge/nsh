@@ -67,6 +67,8 @@ mod select;
 mod sheet;
 mod shortcut_input;
 #[cfg(any(feature = "editor", feature = "rich-editor"))]
+mod sink_place;
+#[cfg(any(feature = "editor", feature = "rich-editor"))]
 mod sink_text;
 mod slider;
 mod sort;

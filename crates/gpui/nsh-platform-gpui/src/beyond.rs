@@ -90,6 +90,16 @@ pub(crate) fn room(origin: (f32, f32), size: (f32, f32), viewport: (f32, f32)) -
     (!fills).then_some([-origin.0, -origin.1, viewport.0, viewport.1])
 }
 
+/// The part of its window the surface shows in, in window coordinates: its
+/// bounds as last drawn, less what the views around it clip. `None` before
+/// its first frame.
+#[cfg(feature = "dev")]
+pub(crate) fn surface_area(surface: &Surface) -> Option<Bounds<Pixels>> {
+    let main = surface.beyond.main.borrow();
+    let hitbox = main.as_ref()?;
+    Some(hitbox.bounds.intersect(&hitbox.content_mask.bounds))
+}
+
 /// In the surface element's prepaint, its bounds and hitbox known: tells
 /// the core the area, and defers the layer when overlays show beyond the
 /// root view.

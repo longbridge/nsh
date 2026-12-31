@@ -126,18 +126,13 @@ use windows::{
             Gdi::{ANSI_CHARSET, ClientToScreen},
         },
         System::{
-            LibraryLoader::{
-                GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
-            },
+            LibraryLoader::{GetModuleHandleW, GetProcAddress},
             Registry::{
                 HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, RRF_RT_ANY, RRF_RT_REG_BINARY,
                 RRF_RT_REG_DWORD, RegGetValueW,
             },
             SystemInformation::OSVERSIONINFOW,
             Threading::GetCurrentProcessId,
-            Time::{
-                DYNAMIC_TIME_ZONE_INFORMATION, GetDynamicTimeZoneInformation, TIME_ZONE_ID_INVALID,
-            },
         },
         UI::{
             Controls::RichEdit::{
@@ -235,7 +230,7 @@ struct Settings {
     screen_reader: bool,
     keyboard_cues: Option<bool>,
     locale: Locale,
-    /// All but the time zone, which [`update`] reads ([`time_zone`]).
+    /// All but the time zone, which [`update`] reads with [`TimeZone::windows`].
     locale_settings: LocaleSettings,
 }
 
@@ -588,7 +583,7 @@ fn update(surface: &Surface, settings: Settings) {
         .map(|(light, dark)| AdaptiveColor::new(light, dark));
     env.locale = settings.locale;
     env.locale_settings = settings.locale_settings;
-    env.locale_settings.time_zone = time_zone();
+    env.locale_settings.time_zone = TimeZone::windows().unwrap_or_default();
     env.font_scale = settings.font_scale;
     env.reduce_motion = settings.reduce_motion;
     env.rtl = settings.rtl;
@@ -599,66 +594,10 @@ fn update(surface: &Surface, settings: Settings) {
     }
     env.os_version = os_version();
     env.safe_area = Edges::default();
-    env.keyboard_height = px(0.0);
+    env.keyboard_height = px(surface.touch_keyboard.height());
     env.lifecycle = lifecycle(surface, env.lifecycle);
     env.network = crate::network::current();
     surface.set_environment(env);
-}
-
-/// The system's time zone: the setting's Windows zone by its
-/// IANA name.
-fn time_zone() -> TimeZone {
-    let mut info = DYNAMIC_TIME_ZONE_INFORMATION::default();
-    // SAFETY: an out structure of the size the call writes.
-    if unsafe { GetDynamicTimeZoneInformation(&mut info) } == TIME_ZONE_ID_INVALID {
-        return TimeZone::UTC;
-    }
-    let key = &info.TimeZoneKeyName;
-    let len = key.iter().position(|&c| c == 0).unwrap_or(key.len());
-    iana_name(&key[..len])
-        .and_then(|name| TimeZone::parse(&name))
-        .unwrap_or_default()
-}
-
-/// The IANA name of the Windows zone `key` (`W. Europe Standard Time`:
-/// `Europe/Berlin`), from the ICU Windows ships (`icu.dll` since Windows 10
-/// 1903, `icuin.dll` before), loaded at run time so that apps start where
-/// it is missing.
-fn iana_name(key: &[u16]) -> Option<String> {
-    type ToIana = unsafe extern "C" fn(*const u16, i32, *const u8, *mut u16, i32, *mut i32) -> i32;
-    // Looked up once for the process, not once per thread that asks (each
-    // surface's own, when they run on several).
-    static TO_IANA: std::sync::OnceLock<Option<ToIana>> = std::sync::OnceLock::new();
-    let to_iana = (*TO_IANA.get_or_init(|| {
-        // SAFETY: system libraries by name, from System32 only; the
-        // function, if there, has the signature above (ICU's C API).
-        unsafe {
-            [w!("icu.dll"), w!("icuin.dll")]
-                .into_iter()
-                .find_map(|name| LoadLibraryExW(name, None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok())
-                .and_then(|icu| GetProcAddress(icu, s!("ucal_getTimeZoneIDForWindowsID")))
-                .map(|proc| std::mem::transmute::<_, ToIana>(proc))
-        }
-    }))?;
-    let mut name = [0u16; 64];
-    let mut status = 0i32;
-    // SAFETY: `key` and `name` hold the lengths given; no region (ICU's
-    // default mapping, `001`).
-    let len = unsafe {
-        to_iana(
-            key.as_ptr(),
-            key.len() as i32,
-            std::ptr::null(),
-            name.as_mut_ptr(),
-            name.len() as i32,
-            &mut status,
-        )
-    };
-    // ICU's errors are positive codes, its warnings negative.
-    if status > 0 || len <= 0 {
-        return None;
-    }
-    String::from_utf16(name.get(..len as usize)?).ok()
 }
 
 /// A `REG_DWORD` value, if it is set.
@@ -969,14 +908,7 @@ pub(crate) fn command(surface: &Rc<Surface>, id: NodeId, command: &Command) {
             set_clipboard_image(surface.hwnd(), uri);
         }
         Command::ReadClipboardImage { id, has_only } => {
-            let has = clipboard_has_image();
-            let bytes = (has && !*has_only).then(clipboard_image).flatten();
-            let image = bytes.as_deref().and_then(clipboard::Image::sniff);
-            surface.event(
-                ROOT_ID,
-                EventKind::Clipboard,
-                clipboard::image_answer(*id, has, image),
-            );
+            read_clipboard_image(surface, *id, *has_only);
         }
         Command::ReadClipboardFiles { id } => surface.event(
             ROOT_ID,
@@ -1035,12 +967,15 @@ pub(crate) fn command(surface: &Rc<Surface>, id: NodeId, command: &Command) {
             })
         }
         Command::Desktop(command) => crate::chrome::command(surface, command),
-        // The status bar is a phone's; layout animations arrive as mount
-        // items.
+        // The status bar and the screen's orientations are a phone's; layout
+        // animations arrive as mount items.
         Command::StatusBar(_)
         | Command::SetStatusBar(_)
+        | Command::Orientations(_)
         | Command::LayoutAnimation(_)
         | Command::CancelPress
+        // `SetJsResponder` ends them.
+        | Command::EndPresses
         // The app's address: this platform keeps none.
         | Command::SetAppUrl(_)
         | Command::PushAppUrl(_) => {}
@@ -1289,9 +1224,15 @@ fn add_overlay(surface: &Rc<Surface>, serial: u64, kind: OverlayKind) {
             kind: kind.clone(),
         })
     });
+    // Leave the covered drop target now, even if the pointer rests. Keep
+    // the offer so DragOver can pick a target again after dismissal.
+    if let Some(root) = window_root(surface, window) {
+        crate::file_drop::invalidate_subtree(surface, &root);
+    }
     // Suspend any focused background text field so RichEdit/TSF has one active
     // editor in `window` while the modal dialog shows.
     crate::text_input::suspend_for_dialog(surface, window);
+    crate::input::interrupt_wheel(surface, window);
     // Its keys (Return, Escape) are the window's, not a page's.
     crate::native::take_keyboard(surface, window);
     d.activate_field(surface);
@@ -2150,6 +2091,12 @@ impl DialogField {
         );
         if let Some(e) = &editor {
             crate::text_input::configure_editor(e);
+            let family = crate::text::resolve_family(None, 400, false);
+            crate::text_input::set_lang_options(
+                e,
+                crate::text_input::latin_font_option(&family),
+                0,
+            );
             e.show_in(shown_hwnd(surface, window));
         } else {
             log::error!("windows: no RichEdit for alert dialog input");
@@ -2280,15 +2227,7 @@ impl DialogField {
     }
 
     fn selected_text(&self) -> Option<String> {
-        let (start, end) = self.selection();
-        let (start, end) = (start as usize, end as usize);
-        if start >= end {
-            return None;
-        }
-        let units = self.utf16();
-        let start = start.min(units.len());
-        let end = end.min(units.len());
-        (start < end).then(|| String::from_utf16_lossy(&units[start..end]))
+        self.editor.as_ref()?.selected_text()
     }
 
     fn replace_selection(&self, text: &str) {
@@ -3480,6 +3419,23 @@ impl DialogItem {
     }
 }
 
+// Both drawing and UI Automation project the input through this transform.
+fn card_transform(cards: &[Bounds<Points>], opacity: f32) -> Mat4 {
+    let Some(first) = cards.first().filter(|_| opacity < 1.0) else {
+        return Mat4::new();
+    };
+    let last = cards.last().unwrap_or(first);
+    let (mx, my) = (
+        first.origin.x.0 + first.size.width.0 / 2.0,
+        (first.origin.y.0 + last.origin.y.0 + last.size.height.0) / 2.0,
+    );
+    let s = 1.0 + 0.04 * (1.0 - opacity);
+    Mat4::new()
+        .translate(mx, my)
+        .scale(s, s)
+        .translate(-mx, -my)
+}
+
 impl Hosted for DialogItem {
     fn draw(&self, cx: &mut DrawCx<'_>, size: (f32, f32)) {
         use metrics::*;
@@ -3499,22 +3455,8 @@ impl Hosted for DialogItem {
         };
         // Opening and closing scale the cards a little around their middle.
         let world = cx.transform;
-        if opacity < 1.0
-            && let Some(first) = g.cards.first()
-        {
-            let last = g.cards.last().unwrap_or(first);
-            let (mx, my) = (
-                first.origin.x.0 + first.size.width.0 / 2.0,
-                (first.origin.y.0 + last.origin.y.0 + last.size.height.0) / 2.0,
-            );
-            let s = 1.0 + 0.04 * (1.0 - opacity);
-            cx.set_transform(
-                Mat4::new()
-                    .translate(mx, my)
-                    .scale(s, s)
-                    .translate(-mx, -my)
-                    .then(&world),
-            );
+        if opacity < 1.0 {
+            cx.set_transform(card_transform(&g.cards, opacity).then(&world));
         }
         for card in &g.cards {
             draw_shadow(cx, *card, RADIUS, 8.0, if cx.dark { 0.6 } else { 0.25 });
@@ -3925,6 +3867,7 @@ pub(crate) struct DialogAccess {
     pub(crate) order: Vec<usize>,
     /// Laid-out card rectangles in window root points.
     pub(crate) cards: Vec<Bounds<Points>>,
+    opacity: f32,
     /// Laid-out title rectangle in window root points.
     pub(crate) title_rect: Option<Bounds<Points>>,
     /// Laid-out message rectangle in window root points.
@@ -3934,6 +3877,10 @@ pub(crate) struct DialogAccess {
 }
 
 impl DialogAccess {
+    pub(crate) fn card_transform(&self) -> Mat4 {
+        card_transform(&self.cards, self.opacity)
+    }
+
     pub(crate) fn button_enabled(&self, index: usize) -> bool {
         self.enabled.get(index).copied().unwrap_or(false)
     }
@@ -4002,6 +3949,7 @@ fn dialog_snapshot(surface: &Surface, d: &DialogItem) -> DialogAccess {
         focus: d.focus.get(),
         order: focus_order(d.styles.len(), d.cancel, d.sheet),
         cards: geometry.cards,
+        opacity: d.opacity.get(),
         title_rect: geometry.title,
         message_rect: geometry.message,
         buttons: geometry.buttons,
@@ -4019,6 +3967,31 @@ pub(crate) fn active_dialog(surface: &Surface, window: NodeId) -> Option<DialogA
 pub(crate) fn dialog_access(surface: &Surface, serial: u64) -> Option<DialogAccess> {
     let d = dialog_if_active(surface.key(), serial)?;
     Some(dialog_snapshot(surface, &d))
+}
+
+/// Reuse the live single-line layout, including its horizontal scroll offset.
+/// The dialog may have moved since the last paint (e.g. after a resize).
+pub(crate) fn with_dialog_input_layout<R>(
+    surface: &Surface,
+    serial: u64,
+    read: impl FnOnce(&Editor, Bounds<Points>, (i32, i32), f32) -> R,
+) -> Option<R> {
+    let dialog = dialog_if_active(surface.key(), serial)?;
+    let field = dialog.field.as_ref()?;
+    let editor = field.editor.as_ref()?;
+    let content = dialog.sync_field_geometry(surface)?;
+    Some(read(editor, content, field.origin.get(), field.scale.get()))
+}
+
+/// Read the caret on demand, without querying TOM for every dialog snapshot.
+pub(crate) fn dialog_input_caret(surface: &Surface, serial: u64) -> Option<(u32, bool)> {
+    let dialog = dialog_if_active(surface.key(), serial)?;
+    let field = dialog.field.as_ref()?;
+    let at = match &field.editor {
+        Some(editor) => editor.caret_offset()?,
+        None => field.selection().1,
+    };
+    Some((at, field.active.get()))
 }
 
 /// Moves focus to the text field of active drawn dialog `serial` (UIA `SetFocus`).
@@ -4223,7 +4196,14 @@ pub(crate) fn context_menu(surface: &Rc<Surface>, x: f32, y: f32) -> bool {
     true
 }
 
-/// Characters typed (`WM_CHAR`, test agent `type_text`): routes into an active
+/// Identity of the dialog receiving characters, and whether its input has
+/// focus. A modal with a focused button also blocks the field behind it.
+pub(crate) fn dialog_character_target(surface: &Surface, window: NodeId) -> Option<(u64, bool)> {
+    let d = topmost_dialog_in(surface.key(), window)?;
+    Some((d.serial, d.focus.get() == Some(DialogFocus::Input)))
+}
+
+/// Characters typed (`WM_CHAR`, `WM_UNICHAR`, test agent `type_text`): routes into an active
 /// drawn dialog's focused text field and swallows typing while any modal dialog
 /// covers the window so background inputs never receive it.
 pub(crate) fn char_input(surface: &Rc<Surface>, text: &str) -> bool {
@@ -4500,6 +4480,44 @@ pub(crate) fn clipboard_text() -> Option<String> {
     }
 }
 
+/// `Clipboard.readImage`, request `id`: the image is copied out of the
+/// clipboard here, which is closed again at once, and its answer is made on a
+/// thread of its own: the `data:` URI of a 4K screenshot, a BMP file of 33 MB,
+/// takes many frames.
+fn read_clipboard_image(surface: &Rc<Surface>, id: u32, has_only: bool) {
+    let has = clipboard_has_image();
+    let Some(file) = (has && !has_only).then(clipboard_image).flatten() else {
+        surface.event(
+            ROOT_ID,
+            EventKind::Clipboard,
+            clipboard::image_answer(id, has, None),
+        );
+        return;
+    };
+    let mut control = None;
+    surface.control(|c| control = Some(c.clone()));
+    // No engine is there to answer.
+    let Some(control) = control else { return };
+    let spawned = std::thread::Builder::new()
+        .name("nsh-clipboard".into())
+        .spawn(move || {
+            let image = clipboard::Image::sniff(&file);
+            control.dispatch_event(
+                ROOT_ID,
+                EventKind::Clipboard,
+                clipboard::image_answer(id, true, image),
+            );
+        });
+    if let Err(e) = spawned {
+        log::warn!("cannot read the clipboard's image: {e}");
+        surface.event(
+            ROOT_ID,
+            EventKind::Clipboard,
+            clipboard::image_answer(id, has, None),
+        );
+    }
+}
+
 /// The clipboard format browsers, Office and the Snipping Tool put PNG
 /// images in.
 fn png_format() -> u32 {
@@ -4510,6 +4528,12 @@ fn png_format() -> u32 {
 
 /// The bytes of clipboard `format`, if it holds that format.
 fn clipboard_bytes(format: u32) -> Option<Vec<u8>> {
+    clipboard_bytes_after(format, 0)
+}
+
+/// [`clipboard_bytes`] after `room` zeros, where a header can go without
+/// another copy of them.
+fn clipboard_bytes_after(format: u32, room: usize) -> Option<Vec<u8>> {
     use windows::Win32::{
         Foundation::HGLOBAL,
         System::{
@@ -4530,7 +4554,10 @@ fn clipboard_bytes(format: u32) -> Option<Vec<u8>> {
             if ptr.is_null() {
                 return None;
             }
-            let bytes = std::slice::from_raw_parts(ptr, GlobalSize(memory)).to_vec();
+            let data = std::slice::from_raw_parts(ptr, GlobalSize(memory));
+            let mut bytes = Vec::with_capacity(room.checked_add(data.len())?);
+            bytes.resize(room, 0);
+            bytes.extend_from_slice(data);
             let _ = GlobalUnlock(memory);
             Some(bytes)
         });
@@ -5099,31 +5126,47 @@ pub(crate) fn clipboard_has_image() -> bool {
 }
 
 /// Picks the first registered image format whose bytes decode as a recognized
-/// image (`PNG`, `JPEG`, `GIF`, `BMP`, `WebP`), else falls back to `CF_DIB` as BMP.
+/// image (`PNG`, `JPEG`, `GIF`, `BMP`, `WebP`), else falls back to `CF_DIB` as
+/// the BMP file `bitmap` makes of it.
 fn select_clipboard_image(
     formats: &[u32],
     read: impl Fn(u32) -> Option<Vec<u8>>,
-    dib: impl FnOnce() -> Option<Vec<u8>>,
+    bitmap: impl FnOnce() -> Option<Vec<u8>>,
 ) -> Option<Vec<u8>> {
     formats
         .iter()
         .copied()
         .filter(|&format| format != 0)
         .find_map(|format| read(format).filter(|bytes| clipboard::Image::sniff(bytes).is_some()))
-        .or_else(|| dib().and_then(|dib| bmp_file(&dib)))
+        .or_else(bitmap)
 }
 
-/// The clipboard's image: an encoded image format, else its bitmap as a BMP file.
+/// The clipboard's image: an encoded image format, else its bitmap as a BMP
+/// file. The bitmap is read after room for the file's header, so that its
+/// pixels (33 MB of a 4K screenshot) are copied once.
 pub(crate) fn clipboard_image() -> Option<Vec<u8>> {
     use windows::Win32::System::Ole::CF_DIB;
     select_clipboard_image(&registered_image_formats(), clipboard_bytes, || {
-        clipboard_bytes(u32::from(CF_DIB.0))
+        clipboard_bytes_after(u32::from(CF_DIB.0), BMP_HEADER).and_then(bmp_in_place)
     })
 }
+
+/// The size of a BMP file's header, before its packed bitmap.
+const BMP_HEADER: usize = 14;
 
 /// A BMP file of a packed device-independent bitmap (`CF_DIB` or `CF_DIBV5`):
 /// the file header, which says where the pixels start, before it.
 pub(crate) fn bmp_file(dib: &[u8]) -> Option<Vec<u8>> {
+    let mut file = Vec::with_capacity(BMP_HEADER.checked_add(dib.len())?);
+    file.resize(BMP_HEADER, 0);
+    file.extend_from_slice(dib);
+    bmp_in_place(file)
+}
+
+/// The BMP file of `file`, a packed bitmap after [`BMP_HEADER`] bytes of room:
+/// its header written there.
+fn bmp_in_place(mut file: Vec<u8>) -> Option<Vec<u8>> {
+    let dib = file.get(BMP_HEADER..)?;
     let u32_at = |i: usize| Some(u32::from_le_bytes(dib.get(i..i + 4)?.try_into().ok()?));
     let header = u32_at(0)? as usize;
     if header < 40 || header > dib.len() {
@@ -5147,20 +5190,21 @@ pub(crate) fn bmp_file(dib: &[u8]) -> Option<Vec<u8>> {
         0 if bit_count > 0 && bit_count <= 8 => (1usize << bit_count) * 4,
         n => n.checked_mul(4)?,
     };
-    let offset = 14usize
+    let offset = BMP_HEADER
         .checked_add(header)?
         .checked_add(masks)?
         .checked_add(palette)?;
-    let size = 14usize.checked_add(dib.len())?;
+    let size = file.len();
     if offset > size {
         return None;
     }
-    let mut file = Vec::with_capacity(size);
-    file.extend_from_slice(b"BM");
-    file.extend_from_slice(&u32::try_from(size).ok()?.to_le_bytes());
-    file.extend_from_slice(&[0; 4]);
-    file.extend_from_slice(&u32::try_from(offset).ok()?.to_le_bytes());
-    file.extend_from_slice(dib);
+    let size = u32::try_from(size).ok()?.to_le_bytes();
+    let offset = u32::try_from(offset).ok()?.to_le_bytes();
+    let room = &mut file[..BMP_HEADER];
+    room[..2].copy_from_slice(b"BM");
+    room[2..6].copy_from_slice(&size);
+    room[6..10].fill(0);
+    room[10..].copy_from_slice(&offset);
     Some(file)
 }
 
@@ -5369,7 +5413,7 @@ mod tests {
         let picked = select_clipboard_image(
             &formats,
             |fmt| (fmt == jpeg_fmt).then(|| b"not a jpeg".to_vec()),
-            || Some(dib.clone()),
+            || bmp_file(&dib),
         )
         .expect("fallback to CF_DIB BMP");
         assert_eq!(&picked[..2], b"BM");
@@ -5388,10 +5432,182 @@ mod tests {
                     None
                 }
             },
-            || Some(dib.clone()),
+            || bmp_file(&dib),
         )
         .expect("select valid encoded image");
         assert_eq!(picked, gif);
+    }
+
+    /// What `Clipboard.readImage` and a paste the app hears cost for a bitmap
+    /// on the clipboard, against the way `main` made them: how long the UI
+    /// thread is held, and how long until the answer is there. Each picture
+    /// is put on the system clipboard as a `CF_DIB`, as `PrtScn` and photo
+    /// viewers put one, and its file is checked to be `main`'s.
+    #[test]
+    #[ignore = "a benchmark of the system clipboard: run alone, in release, with --ignored --nocapture"]
+    fn bench_reading_bitmaps_from_the_clipboard() {
+        use std::time::{Duration, Instant};
+
+        use windows::{
+            Win32::{
+                System::Ole::CF_DIB,
+                UI::WindowsAndMessaging::{
+                    CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP,
+                },
+            },
+            core::w,
+        };
+
+        /// A packed bitmap of `bits` per pixel: a window's flat areas with
+        /// lines of text, or a photo (a gradient with noise) all over.
+        fn bitmap(width: usize, height: usize, bits: u16, photo: bool) -> Vec<u8> {
+            let row = (width * usize::from(bits) / 8 + 3) & !3;
+            let mut dib = Vec::with_capacity(40 + row * height);
+            dib.extend_from_slice(&40u32.to_le_bytes());
+            dib.extend_from_slice(&(width as i32).to_le_bytes());
+            dib.extend_from_slice(&(height as i32).to_le_bytes());
+            dib.extend_from_slice(&1u16.to_le_bytes());
+            dib.extend_from_slice(&bits.to_le_bytes());
+            dib.extend_from_slice(&0u32.to_le_bytes());
+            dib.extend_from_slice(&((row * height) as u32).to_le_bytes());
+            dib.extend_from_slice(&[0; 16]);
+            let mut noise = 0x9E37_79B9u32;
+            for y in 0..height {
+                let start = dib.len();
+                for x in 0..width {
+                    noise ^= noise << 13;
+                    noise ^= noise >> 17;
+                    noise ^= noise << 5;
+                    let n = (noise & 31) as u8;
+                    let pixel = if photo {
+                        [
+                            (x * 255 / width) as u8 ^ n,
+                            (y * 255 / height) as u8 ^ n,
+                            96 ^ n,
+                        ]
+                    } else if y % 24 < 12 && x % 1200 < 900 && noise & 3 == 0 {
+                        [40, 40, 40]
+                    } else {
+                        [250, 250, 250]
+                    };
+                    dib.extend_from_slice(&pixel);
+                    if bits == 32 {
+                        dib.push(0);
+                    }
+                }
+                dib.resize(start + row, 0);
+            }
+            dib
+        }
+        fn median(mut time: impl FnMut() -> Duration) -> Duration {
+            let mut times: Vec<_> = (0..7).map(|_| time()).collect();
+            times.sort();
+            times[times.len() / 2]
+        }
+        let ms = |time: Duration| time.as_secs_f64() * 1000.0;
+
+        let dib_format = u32::from(CF_DIB.0);
+        // `main`'s bitmap: copied out, then copied again after its header.
+        let main_bitmap = || clipboard_bytes(dib_format).and_then(|dib| bmp_file(&dib));
+        let main_image =
+            || select_clipboard_image(&registered_image_formats(), clipboard_bytes, main_bitmap);
+        let before = clipboard_text();
+        // SAFETY: creates, and below destroys, a hidden window on this thread.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("owner window")
+        };
+        println!(
+            "| Picture | BMP | `readImage`, `main` (UI thread) | `readImage`, UI thread | \
+             `readImage`, until the answer | `onPaste`, `main` | `onPaste` |"
+        );
+        for (name, width, height, bits, photo) in [
+            ("4K screenshot", 3840, 2160, 32, false),
+            ("4K photo", 3840, 2160, 32, true),
+            ("1000 x 1000 screenshot", 1000, 1000, 32, false),
+            ("1000 x 1000 photo", 1000, 1000, 32, true),
+            ("4K screenshot, 24-bit", 3840, 2160, 24, false),
+        ] {
+            let dib = bitmap(width, height, bits, photo);
+            assert!(
+                set_clipboard_formats(hwnd, &[(dib_format, &dib)]),
+                "{name} on the clipboard"
+            );
+            let file = clipboard_image().expect("a BMP file");
+            assert_eq!(Some(&file), main_image().as_ref(), "{name}: main's file");
+
+            let main_read = median(|| {
+                let started = Instant::now();
+                let has = clipboard_has_image();
+                let file = main_image();
+                let image = file.as_deref().and_then(clipboard::Image::sniff);
+                std::hint::black_box(clipboard::image_answer(1, has, image));
+                started.elapsed()
+            });
+            // As `read_clipboard_image` answers: the UI thread copies the
+            // image out, a thread of its own makes the answer.
+            let mut held = Vec::new();
+            let read = median(|| {
+                let started = Instant::now();
+                let has = clipboard_has_image();
+                let file = clipboard_image();
+                held.push(started.elapsed());
+                let answered = std::thread::spawn(move || {
+                    let image = file.as_deref().and_then(clipboard::Image::sniff);
+                    std::hint::black_box(clipboard::image_answer(1, has, image));
+                })
+                .join();
+                assert!(answered.is_ok());
+                started.elapsed()
+            });
+            held.sort();
+            let held = held[held.len() / 2];
+            // `onPaste`, all on the UI thread in both.
+            let main_paste = median(|| {
+                let started = Instant::now();
+                let paths = clipboard_paths();
+                let (_, image) = if paths.is_empty() || clipboard_has_image() {
+                    select_paste_files(paths, main_image)
+                } else {
+                    (paths, None)
+                };
+                std::hint::black_box(image.map(nsh_core::PastedFile::image));
+                started.elapsed()
+            });
+            let paste = median(|| {
+                let started = Instant::now();
+                let (_, image) = clipboard_paste_files();
+                std::hint::black_box(image.map(nsh_core::PastedFile::image));
+                started.elapsed()
+            });
+            println!(
+                "| {name} | {} KB | {:.1} ms | {:.1} ms | {:.1} ms | {:.1} ms | {:.1} ms |",
+                file.len() / 1024,
+                ms(main_read),
+                ms(held),
+                ms(read),
+                ms(main_paste),
+                ms(paste),
+            );
+        }
+        // SAFETY: `hwnd` is this test's own window.
+        unsafe { DestroyWindow(hwnd) }.expect("destroy the owner window");
+        if let Some(before) = before {
+            set_clipboard_text(HWND::default(), &before);
+        }
     }
 
     #[test]

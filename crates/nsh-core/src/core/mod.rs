@@ -17,6 +17,8 @@ mod fonts;
 mod frames;
 mod helpers;
 mod hot_focus;
+#[cfg(not(target_arch = "wasm32"))]
+mod icons;
 mod input;
 mod layout;
 mod layout_cache;
@@ -92,7 +94,7 @@ pub use self::apply::{PropRuns, TakenOps};
 #[doc(hidden)]
 pub use self::components::set_part_requester;
 use self::{
-    layout_tree::LayoutTree,
+    layout_tree::{InlineMargin, LayoutTree},
     list::{ExtraKind, Follow, ListState, PendingScroll, PinTarget},
     phases::{Phase, PhaseClock},
 };
@@ -227,6 +229,8 @@ mod dirty {
     pub(super) const INPUT_MEASURE: u32 = 1 << 21;
     /// The screen's pending config changes its pop transition.
     pub(super) const SCREEN_ANIMATION: u32 = 1 << 22;
+    /// Tell which way it is laid out ([`crate::MountItem::Directions`]).
+    pub(super) const DIRECTION: u32 = 1 << 23;
 }
 
 /// What a node's props say in a bit each (`Node::prop_bits`).
@@ -240,6 +244,9 @@ mod prop_bit {
     /// setting any prop writes: in [`super::ScrollState`] it would be one
     /// more cache line.
     pub(super) const OWN_SMOOTH_WHEEL: u8 = 2;
+    /// The platform was told which way it is laid out
+    /// ([`crate::MountItem::Directions`]).
+    pub(super) const TOLD_DIRECTION: u8 = 4;
 }
 
 /// What a node's `pointer-events-*` classes and style say in a bit each
@@ -302,7 +309,7 @@ struct RootState {
     insets: EdgeInsets,
     /// Height of the header the platform measured above the content
     /// (screens; until then, estimated from the bar's height and the safe
-    /// area).
+    /// area), in the platform's points ([`Core::set_screen_header`]).
     header: Option<f32>,
     /// The size and header height the root was last laid out with.
     laid_out: Option<(Size<Points>, f32)>,
@@ -337,8 +344,10 @@ struct RootState {
     native_id: Option<Box<str>>,
     /// `statusBar` (screens and modals).
     status_bar: Option<crate::StatusBarSetting>,
-    /// Its entry in the surface's status bars, while the node is in the
-    /// tree ([`Core::sync_status_bars`]).
+    /// `systemBarsHidden` (screens and modals).
+    system_bars_hidden: Option<bool>,
+    /// The entry of both in the surface's status bars, while the node is in
+    /// the tree ([`Core::sync_status_bars`]).
     status_bar_entry: Option<crate::element::status_bar::StatusBarEntry>,
     /// Placement and root view (overlays).
     overlay: Option<Box<overlay::OverlayState>>,
@@ -841,6 +850,13 @@ impl SharedDefault for TextStyle {
 }
 
 impl<T: SharedDefault + Clone> Sparse<T> {
+    fn make_mut(&mut self) -> &mut T {
+        let rc = self
+            .0
+            .get_or_insert_with(|| Rc::new(T::shared_default().clone()));
+        Rc::make_mut(rc)
+    }
+
     fn set(&mut self, value: T) {
         // Mutate in place when uniquely owned; clear to `None` or replace
         // with a new `Rc` when shared with a cached resolved style.
@@ -919,6 +935,9 @@ impl Positional {
     /// It only wraps its content: a view that passes its position on, or a
     /// render's placeholder.
     const WRAPS: Self = Self(Self::PASS.0 | Self::RENDER_PLACE.0);
+    /// A placement watch has recorded it as the container of its elements,
+    /// or it leads to one that is out of the tree.
+    const PLACEMENT: Self = Self(128);
 
     fn has(self, flag: Self) -> bool {
         self.0 & flag.0 != 0
@@ -973,10 +992,11 @@ struct Node {
     /// States it shows as a part of a control (`Prop::ProjectedStates`):
     /// its classes read them with its own, nothing else does.
     projected: u16,
-    /// `HOVERED` while a component's hit layer passes a pointer on to it
-    /// (`ElementRef::hover_at`): its classes and the `group-hover:`
-    /// classes inside it read it with its own states.
-    passed_hover: bool,
+    /// `HOVERED` and `PRESSED` while a component's hit layer passes a
+    /// pointer on to it (`ElementRef::hover_at`, `press_down_at`): its
+    /// classes and the `group-*:` classes inside it read them with its own
+    /// states. A byte holds both: every node has one.
+    passed: u8,
     /// How many nodes inside it (not itself) read a group's states: their
     /// classes have `group-*:` variants or they show a group's press
     /// (`classes.rs` `count_group_readers`). A group whose subtree has none
@@ -1187,9 +1207,9 @@ struct Rare {
     sticky: Option<Box<taffy::Rect<taffy::LengthPercentageAuto>>>,
     /// The element its frame follows (`View::follow`, `follow.rs`).
     follow: Option<Box<follow::Following>>,
-    /// `objectFit` (and the `object-*` classes): how its image or video
-    /// fits its box.
-    object_fit: Option<ResizeMode>,
+    /// `objectFit` (and the `object-*` classes) and `imageRendering`: how
+    /// its image or video is drawn in its box.
+    image_fit: crate::style::ImageFit,
     /// Keyboard ancestry for a portaled view: its logical parent, when the
     /// native parent it is inserted into differs (`sync_key_parents`).
     key_parent: Option<NodeId>,
@@ -1282,7 +1302,7 @@ impl Default for Rare {
             beside: NO_KEY,
             sticky: None,
             follow: None,
-            object_fit: None,
+            image_fit: crate::style::ImageFit::default(),
             key_parent: None,
             copy_text: None,
             clears_keyboard: false,
@@ -1435,8 +1455,11 @@ impl Node {
         {
             events.set(EventKind::PressOutside, false);
         }
-        // A text that can be cut only hears the pointer.
-        if self.overlay_watched & !overlay::watch::CUT != 0 || self.drag_source {
+        // A text that can be cut only hears the pointer, a root view may
+        // only hear the back button.
+        if self.overlay_watched & !(overlay::watch::CUT | overlay::watch::BACK) != 0
+            || self.drag_source
+        {
             events.set(EventKind::Touch, true);
         }
         if self.input.as_ref().is_some_and(|i| i.reports_selection) {
@@ -1449,6 +1472,9 @@ impl Node {
         if self.overlay_watched & overlay::watch::HOST != 0 {
             events.set(EventKind::PressOutside, true);
         }
+        if self.overlay_watched & overlay::watch::BACK != 0 {
+            events.set(EventKind::BackPress, true);
+        }
         if self.states & crate::tailwind::state::DISABLED != 0 {
             for e in DISABLED_OFF {
                 events.set(e, false);
@@ -1458,6 +1484,7 @@ impl Node {
         if self.overlay_watched & (overlay::watch::HINT | overlay::watch::CUT) != 0 {
             events.set(EventKind::MouseEnter, true);
             events.set(EventKind::MouseLeave, true);
+            events.set_first_move(true);
         }
         // A list that follows its end listens to the scroll lifecycle
         // itself (`ListState::scroll_lifecycle`), whether JS subscribed
@@ -1561,6 +1588,25 @@ impl Node {
             && self.scroll.as_ref().is_some_and(|scroll| scroll.horizontal)
     }
 
+    /// What [`MountItem::Directions`] says of it: its direction (`None`: as
+    /// what it shows in), and whether its children go from the left all the
+    /// same. It is the view's own, not next to the view around it, so a view
+    /// with a `direction` has nothing to say when that one turns. What shows
+    /// apart from the view it is in has another around it on screen, so it
+    /// says its direction once some view has a `direction` (`directed`).
+    #[inline]
+    fn told_direction(&self, directed: bool) -> (Option<bool>, bool) {
+        let from_left = self.rtl && self.list.as_ref().is_some_and(|l| l.cells_from_left());
+        let own = directed
+            && (self.direction.is_some() || self.shows_apart())
+            // Nothing in them for Tab to order (a text's inline views aside).
+            && !matches!(
+                self.kind,
+                Kind::Text | Kind::RawText | Kind::Input | Kind::Image
+            );
+        ((from_left || own).then_some(self.rtl), from_left)
+    }
+
     /// The touch, accessibility and test properties as platforms take
     /// them: the `pointer-events-*` classes around it apply unless a prop
     /// says otherwise, a `disabled` view is so for screen readers too (as a
@@ -1629,7 +1675,7 @@ impl Node {
                 0
             },
             projected: 0,
-            passed_hover: false,
+            passed: 0,
             group_inside: 0,
             group_seen: 0,
             parts: None,
@@ -1717,6 +1763,9 @@ struct TextContext<P> {
     /// The widths known to break its lines as the last measurement did
     /// ([`TextEngine::breaks_lines_greedily`]).
     same_lines: Option<SameLines>,
+    /// The width it takes with no width to break its lines at, once measured
+    /// so (up to a pixel more when another text measured it); zero until then.
+    whole: f32,
     /// Measuring ahead found a line taking another word: a long text finds
     /// one nearly every time, and would be typeset twice per width.
     no_ahead: bool,
@@ -1875,6 +1924,10 @@ fn wrap_over(node: &Node, inherited: Wrap) -> Wrap {
 /// The final text can have fitted font sizes, so retain it with its layout.
 struct LaidText {
     content: Bounds<Points>,
+    /// The width its lines were typeset in ([`typeset_width`]), up to a pixel
+    /// less or more than that of `content`; infinite when no width would show
+    /// more of it.
+    width: Points,
     layout: TextLayout,
     text: Arc<AttributedText>,
     /// `(layout_hash, box_size)` when the layout is shareable: put back in
@@ -1898,6 +1951,7 @@ impl<P> TextContext<P> {
             text,
             prepared: None,
             same_lines: None,
+            whole: 0.0,
             no_ahead: false,
             near_screen: 0,
             held: false,
@@ -1933,6 +1987,7 @@ impl<P> TextContext<P> {
             cache: self.cache,
             baseline: self.baseline,
             same_lines: self.same_lines,
+            whole: self.whole,
             no_ahead: self.no_ahead,
             near_screen: self.near_screen,
             held: false,
@@ -1954,6 +2009,18 @@ impl<P> TextContext<P> {
         if self.estimated_at == 0 {
             self.estimated_at = commit_seq.max(1);
         }
+    }
+
+    /// Whether its last layout was typeset in less than its whole width and
+    /// a content box `width` wide, not rounded to device pixels, has room for
+    /// it: cut or wrapped by a fraction of a pixel, it can have the frame of
+    /// the whole text already.
+    #[inline]
+    fn whole_again(&self, width: impl FnOnce() -> f32) -> bool {
+        // What insets leave of a width in `f32`.
+        const SLACK: f32 = 1.0e-3;
+        matches!(&self.laid_out, Some(l) if l.width.0 + SLACK < self.whole)
+            && width() + SLACK >= self.whole
     }
 
     /// Remount metadata in the same box, keeping any fitted font sizes.
@@ -2017,7 +2084,8 @@ impl<P> LeafContext<P> {
 pub struct ListBind {
     /// The list.
     pub list: NodeId,
-    /// `(slot, item index)` pairs.
+    /// `(slot, item index)` pairs; none for a list the core binds itself
+    /// ([`Core::take_list_binds`]).
     pub binds: Vec<(u32, u32)>,
 }
 
@@ -2176,13 +2244,16 @@ impl ApplyError {
 /// which only grows at its end until the round is over.
 #[derive(Default)]
 struct Retags {
-    /// The views whose `Create` is among the items looked at.
-    made: rustc_hash::FxHashSet<NodeId>,
+    /// The views whose `Create` is among the items looked at, and where.
+    made: rustc_hash::FxHashMap<NodeId, u32>,
     /// The items looked at.
     seen: usize,
-    /// The views that took another kind, with the number of items then:
-    /// their `Create` and `Insert` before that go.
-    retagged: rustc_hash::FxHashMap<NodeId, usize>,
+    /// The views that took another kind and left their place, or wait to be
+    /// made again, with the number of items then: their `Create` and
+    /// `Insert` before that go.
+    unmade: rustc_hash::FxHashMap<NodeId, usize>,
+    /// Where the `Create`s that go are.
+    gone: Vec<u32>,
     /// Last `(parent, pos)` looked up during in-place retags: sequential
     /// sibling retags find their index in O(1) without allocating a map.
     last_pos: Option<(Key, usize)>,
@@ -2375,6 +2446,21 @@ pub struct Core<M: TextEngine> {
     sticky_nodes: Vec<Key>,
     /// The scroll views their ranges were last sent to.
     sticky_scrollers: Vec<Key>,
+    /// How many scroll views hold views or rows in place
+    /// ([`parent_viewport::holds_any`]): while none does and no view is styled
+    /// sticky, overlays do not look for what holds their anchors.
+    pinning_scrolls: usize,
+    /// Moves on when the views around an overlay's anchor, or which of them
+    /// may stick, may be others than before
+    /// ([`Core::anchor_path_changed`]), or one of them got or lost its sticky
+    /// range ([`Core::holds_others`]). A
+    /// view put in the tree does not move it, as what is around an anchor
+    /// already there stays the same, nor does a range that only moves: it is
+    /// read as an overlay is placed.
+    anchor_paths_epoch: u64,
+    /// The anchors looked up in this epoch and the views around them
+    /// ([`Core::anchor_path`]).
+    anchor_paths: std::cell::RefCell<measure::AnchorPaths>,
     /// What makes the views' bars when the app draws them with the
     /// built-in one ([`Core::set_builtin_scrollbars`]).
     builtin_scrollbars: Option<(crate::element::ScrollbarSource, crate::element::AnyValue)>,
@@ -2404,6 +2490,9 @@ pub struct Core<M: TextEngine> {
     font_sized_pending: Vec<Key>,
     /// Live canvases with [`Rare::canvas_font_size`] set.
     font_sized_readers: usize,
+    /// A view got a `direction` of its own: until then every view is laid
+    /// out in the root's, and what shows apart need not say so.
+    directed: bool,
     /// Scroll views and lists that show a built-in bar.
     decorated: Vec<Key>,
     /// Sticky views came, went or moved: their ranges are worked out
@@ -2440,9 +2529,9 @@ pub struct Core<M: TextEngine> {
     /// `url_scheme` that serves a URL of the app's own scheme, so they are
     /// checked when their props go out ([`Self::settle_web_urls`]).
     web_unchecked: rustc_hash::FxHashSet<(Key, NodeId)>,
-    /// Shader transitions this commit starts ([`MountItem::ShaderTransition`]),
-    /// put first in its batch.
-    transition_starts: Vec<MountItem>,
+    /// Shader transitions whose `value` was set since the last commit, which
+    /// starts them ([`Core::start_transitions`]).
+    transition_values: Vec<NodeId>,
     /// The shader views whose layers read pictures (`sample_content`, ...).
     pictured: rustc_hash::FxHashSet<NodeId>,
     /// The parents views left this commit, while any shader reads
@@ -2572,6 +2661,12 @@ pub struct Core<M: TextEngine> {
     resized: Vec<Key>,
     /// Nodes that lost a child while `scoped_layout` waits.
     restructured: Vec<Key>,
+    /// Nodes this commit inserted from outside the tree with a view made
+    /// before: a scoped layout animation may be asked for after them.
+    put_back: Vec<NodeId>,
+    /// Those nodes while a commit places its frames, empty between commits
+    /// (`layout_scope.rs`).
+    put_back_keys: layout_scope::Keys,
     /// The nodes whose padding or margin uses `env()` (`Node::env`).
     env_styled: rustc_hash::FxHashSet<NodeId>,
     /// The nodes whose corners follow their parent's (`Node::parent_corners`).
@@ -2591,6 +2686,9 @@ pub struct Core<M: TextEngine> {
     /// The pages with a `supportedOrientations` (their
     /// [`crate::ModalConfig::PORTRAIT`] bits), in the order they got it.
     orientation_pages: Vec<(Key, u8)>,
+    /// The app's own setting ([`crate::mobile::set_supported_orientations`]),
+    /// under every page's (0: none).
+    app_orientations: u8,
     /// What [`Command::Orientations`] last said (0: the app's own).
     orientations_shown: u8,
     /// Nodes whose classes say `pointer-events-none`: without any, moving
@@ -2688,6 +2786,9 @@ pub struct Core<M: TextEngine> {
     /// The views a pointer passed on into an element is over
     /// (`ElementRef::hover_at`), by element, innermost first.
     passed_hovers: rustc_hash::FxHashMap<NodeId, Vec<NodeId>>,
+    /// The views a pointer passed on into an element went down over
+    /// (`ElementRef::press_down_at`), by element: those that read `active:`.
+    passed_presses: rustc_hash::FxHashMap<NodeId, Vec<NodeId>>,
     /// Nodes whose `position: fixed` changed: made overlays (or views again)
     /// as the commit starts ([`Core::sync_fixed`]).
     fixed_changed: Vec<(Key, NodeId)>,
@@ -2871,6 +2972,22 @@ impl<M: TextEngine + 'static> Core<M> {
             .set_measure(Rc::new(move |font, text| {
                 crate::canvas::line_metrics(&*engine, font, text)
             }));
+        let locale_engine = core.text_engine.clone();
+        core.components
+            .runtime
+            .set_measure_in_locale(Rc::new(move |font, text, locale| {
+                crate::canvas::measure_line_in_locale(&*locale_engine, font, text, locale)
+            }));
+        core.components
+            .runtime
+            .set_shaping_locale(core.components.shaping_locale);
+        let engine = core.text_engine.clone();
+        core.components
+            .runtime
+            .set_measure_styled(Rc::new(move |style, text| {
+                crate::canvas::styled_advance(&*engine, style, text, None)
+            }));
+        core.share_classes();
         core
     }
 }

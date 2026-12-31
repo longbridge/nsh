@@ -342,6 +342,8 @@ impl PartialEq for ImageData {
     }
 }
 
+impl Eq for ImageData {}
+
 impl fmt::Debug for ImageData {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.rgba() {

@@ -112,6 +112,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
     let last_id = signal(0u32);
     let last_inline_id = signal(0u32);
     let accepted = signal(String::from("-"));
+    let accept_count = signal(0u32);
     let inline = signal(String::from("-"));
     let inline_delay = signal(props.inline_delay);
     let read_only = signal(false);
@@ -207,6 +208,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
             }
         })
         .on_completion_accept(move |e: &EditorCompletionAcceptEvent| {
+            accept_count.update(|n| *n += 1);
             accepted.set(e.item.label.to_string())
         })
         .on_inline_completion_request(move |e: &EditorInlineCompletionRequest| {
@@ -230,6 +232,9 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         .child(text(move || format!("Request {}", last.get())))
         .child(text(move || format!("Trigger {}", character.get())))
         .child(text(move || format!("Accepted {}", accepted.get())))
+        .child(text(move || {
+            format!("AcceptedCount {}", accept_count.get())
+        }))
         .child(text(move || format!("Selected {}", selected.get())))
         .child(text(move || format!("Inline {}", inline.get())))
         .child(text(move || format!("ReadOnly {}", read_only.get())))
@@ -259,6 +264,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
                     "show",
                     Box::new(|a| a.run(EditorCommand::ShowCompletions)),
                 ))
+                .child(button("blur", Box::new(|a| a.blur())))
                 .child(button(
                     "edit",
                     Box::new(|a| {
@@ -1272,7 +1278,8 @@ fn linked_placeholders_are_selected_and_edited_together() {
     });
     typed_at_end(&mut app, ".");
     app.press_key("enter").unwrap();
-    see(&mut app, "Selected 0:3-0:7 0:12-0:16");
+    // The first linked placeholder is primary, so the event lists it last.
+    see(&mut app, "Selected 0:12-0:16 0:3-0:7");
     typed(&mut app, "x");
     see(&mut app, &value("x .x and x"));
 }
@@ -1290,10 +1297,312 @@ fn a_snippet_selects_the_whole_choice_with_escaped_separators() {
     app.press_key("enter").unwrap();
     see(&mut app, &value("x .Map<K, V> | null name"));
     see(&mut app, "Selected 0:3-0:19");
+    see(&mut app, "string");
     typed(&mut app, "int");
+    gone(&mut app, "string");
     app.press_key("tab").unwrap();
     see(&mut app, &value("x .int name"));
     see(&mut app, "Selected 0:7-0:11");
+
+    // Picking an option from the choice list advances to the next stop.
+    let mut app = start(HarnessProps {
+        items: Some(vec![snippet(
+            "type",
+            r"${1|Map<K\, V> \| null,string|} ${2:name}$0",
+        )]),
+        ..props("x ")
+    });
+    typed_at_end(&mut app, ".");
+    app.press_key("enter").unwrap();
+    see(&mut app, &value("x .Map<K, V> | null name"));
+    see(&mut app, "string");
+    app.press_key("down").unwrap();
+    app.press_key("enter").unwrap();
+    see(&mut app, &value("x .string name"));
+    see(&mut app, "Selected 0:10-0:14");
+    app.press_key("tab").unwrap();
+    see(&mut app, "Selected 0:14");
+}
+
+#[test]
+fn snippet_choice_picker_supports_enter_tab_wrap_and_press() {
+    let fetch = || {
+        snippet(
+            "fetch",
+            r#"fetch(${1:url}, { method: "${2|GET,POST,PATCH|}" })$0"#,
+        )
+    };
+
+    // Tab -> Down -> Enter replaces the choice and advances to `$0`.
+    let mut app = start(HarnessProps {
+        items: Some(vec![fetch()]),
+        ..props("x ")
+    });
+    typed_at_end(&mut app, ".");
+    app.press_key("enter").unwrap();
+    see(&mut app, &value(r#"x .fetch(url, { method: "GET" })"#));
+    see(&mut app, "Selected 0:9-0:12");
+    app.press_key("tab").unwrap();
+    see(&mut app, "Selected 0:25-0:28");
+    see(&mut app, "POST");
+    see(&mut app, "PATCH");
+    app.press_key("down").unwrap();
+    app.press_key("enter").unwrap();
+    see(&mut app, &value(r#"x .fetch(url, { method: "POST" })"#));
+    see(&mut app, "Selected 0:33");
+    gone(&mut app, "PATCH");
+
+    // Tab -> Down -> Tab applies the highlighted choice before advancing.
+    let mut app = start(HarnessProps {
+        items: Some(vec![fetch()]),
+        ..props("x ")
+    });
+    typed_at_end(&mut app, ".");
+    app.press_key("enter").unwrap();
+    app.press_key("tab").unwrap();
+    see(&mut app, "POST");
+    app.press_key("down").unwrap();
+    app.press_key("tab").unwrap();
+    see(&mut app, &value(r#"x .fetch(url, { method: "POST" })"#));
+    see(&mut app, "Selected 0:33");
+    gone(&mut app, "PATCH");
+
+    // Pointer press picks a choice directly and advances to `$0`.
+    let mut app = start(HarnessProps {
+        items: Some(vec![fetch()]),
+        ..props("x ")
+    });
+    typed_at_end(&mut app, ".");
+    app.press_key("enter").unwrap();
+    app.press_key("tab").unwrap();
+    see(&mut app, "POST");
+    app.press("text:POST").unwrap();
+    see(&mut app, &value(r#"x .fetch(url, { method: "POST" })"#));
+    see(&mut app, "Selected 0:33");
+    gone(&mut app, "PATCH");
+
+    // Wrap-around via Up reaches PATCH, replaces on Enter, and advances to `$0`.
+    let mut app = start(HarnessProps {
+        items: Some(vec![fetch()]),
+        ..props("x ")
+    });
+    typed_at_end(&mut app, ".");
+    app.press_key("enter").unwrap();
+    app.press_key("tab").unwrap();
+    see(&mut app, "PATCH");
+    app.press_key("up").unwrap();
+    app.press_key("enter").unwrap();
+    see(&mut app, &value(r#"x .fetch(url, { method: "PATCH" })"#));
+    see(&mut app, "Selected 0:34");
+    gone(&mut app, "POST");
+}
+
+#[test]
+fn linked_snippet_choices_replace_and_undo_in_one_step() {
+    let mut app = start(HarnessProps {
+        items: Some(vec![snippet(
+            "decl",
+            "${1|let,const|} a = 1; $1 b = 2; ${2:ok}",
+        )]),
+        ..props("x ")
+    });
+    typed_at_end(&mut app, ".");
+    app.press_key("enter").unwrap();
+    see(&mut app, &value("x .let a = 1;  b = 2; ok"));
+    see(&mut app, "Selected 0:14 0:3-0:6");
+    see(&mut app, "const");
+    app.press_key("down").unwrap();
+    app.press_key("enter").unwrap();
+    see(&mut app, &value("x .const a = 1; const b = 2; ok"));
+    see(&mut app, "Selected 0:29-0:31");
+    gone(&mut app, "const");
+    app.press_key("ctrl+z").unwrap();
+    see(&mut app, &value("x .let a = 1;  b = 2; ok"));
+    see(&mut app, "Selected 0:14 0:3-0:6");
+    app.press_key("tab").unwrap();
+    see(&mut app, "Selected 0:22-0:24");
+}
+
+#[test]
+fn picking_a_snippet_choice_does_not_repeat_accept_or_additional_edits() {
+    let mut item = snippet("decl", "${1|let,const|} v = 1;$0");
+    item.additional_text_edits = Some(vec![EditorEdit::new(EditorRange::default(), "use io;\n")]);
+    let mut app = start(HarnessProps {
+        items: Some(vec![item]),
+        ..props("x ")
+    });
+    typed_at_end(&mut app, ".");
+    app.press_key("enter").unwrap();
+    see(&mut app, &value("use io;\nx .let v = 1;"));
+    see(&mut app, "Accepted decl");
+    see(&mut app, "AcceptedCount 1");
+    see(&mut app, "const");
+    app.press_key("down").unwrap();
+    app.press_key("enter").unwrap();
+    see(&mut app, &value("use io;\nx .const v = 1;"));
+    see(&mut app, "Selected 1:15");
+    assert!(app.shows("Accepted decl"));
+    assert!(app.shows("AcceptedCount 1"));
+}
+
+#[test]
+fn snippet_choice_escape_dismisses_list_before_ending_walk() {
+    let mut app = start(HarnessProps {
+        items: Some(vec![snippet("req", "${1|GET,POST|} ${2:url}")]),
+        ..props("x ")
+    });
+    typed_at_end(&mut app, ".");
+    app.press_key("enter").unwrap();
+    see(&mut app, "POST");
+    app.press_key("down").unwrap();
+    // First Escape closes only the choice list; snippet walk remains active.
+    app.press_key("escape").unwrap();
+    gone(&mut app, "POST");
+    see(&mut app, &value("x .GET url"));
+    app.press_key("tab").unwrap();
+    see(&mut app, "Selected 0:7-0:10");
+
+    // A second Escape after closing the choice list ends the snippet walk so
+    // Tab indents instead of advancing to the next stop.
+    app.press_key("shift+tab").unwrap();
+    see(&mut app, "POST");
+    app.press_key("escape").unwrap();
+    gone(&mut app, "POST");
+    app.press_key("escape").unwrap();
+    app.press_key("tab").unwrap();
+    see(&mut app, &value("x .  url"));
+}
+
+#[test]
+fn shift_tab_reopens_previous_snippet_stop_choices() {
+    let mut app = start(HarnessProps {
+        items: Some(vec![snippet("pair", "${1|GET,POST|} ${2|json,text|}")]),
+        ..props("x ")
+    });
+    typed_at_end(&mut app, ".");
+    app.press_key("enter").unwrap();
+    see(&mut app, "POST");
+    app.press_key("down").unwrap();
+    app.press_key("tab").unwrap();
+    see(&mut app, &value("x .POST json"));
+    see(&mut app, "text");
+    gone(&mut app, "POST");
+    // Going back reopens stop 0 with POST highlighted (Enter keeps POST and advances).
+    app.press_key("shift+tab").unwrap();
+    see(&mut app, "POST");
+    gone(&mut app, "text");
+    app.press_key("enter").unwrap();
+    see(&mut app, &value("x .POST json"));
+    see(&mut app, "Selected 0:8-0:12");
+    see(&mut app, "text");
+    gone(&mut app, "POST");
+}
+
+#[test]
+fn unmatched_snippet_choice_highlights_nothing_and_tab_preserves_text() {
+    // Custom text typed into a choice stop stays intact on Shift+Tab -> Tab
+    // until the user explicitly highlights an option.
+    let mut app = start(HarnessProps {
+        items: Some(vec![snippet("req", "${1|GET,POST|} ${2:url}")]),
+        ..props("x ")
+    });
+    typed_at_end(&mut app, ".");
+    app.press_key("enter").unwrap();
+    see(&mut app, &value("x .GET url"));
+    see(&mut app, "Selected 0:3-0:6");
+    typed(&mut app, "PUT");
+    see(&mut app, &value("x .PUT url"));
+    gone(&mut app, "POST");
+    app.press_key("tab").unwrap();
+    see(&mut app, "Selected 0:7-0:10");
+    app.press_key("shift+tab").unwrap();
+    see(&mut app, "Selected 0:3-0:6");
+    see(&mut app, "POST");
+    app.press_key("tab").unwrap();
+    see(&mut app, &value("x .PUT url"));
+    see(&mut app, "Selected 0:7-0:10");
+    gone(&mut app, "POST");
+    app.press_key("shift+tab").unwrap();
+    see(&mut app, "Selected 0:3-0:6");
+    see(&mut app, "POST");
+    app.press_key("down").unwrap();
+    app.press_key("tab").unwrap();
+    see(&mut app, &value("x .GET url"));
+    see(&mut app, "Selected 0:7-0:10");
+    gone(&mut app, "POST");
+
+    // Mismatched linked default text leaves nothing highlighted; Tab advances
+    // without overwriting either placeholder.
+    let mut app = start(HarnessProps {
+        items: Some(vec![snippet("mix", "${1:a} ${1|b,c|} ${2:end}")]),
+        ..props("x ")
+    });
+    typed_at_end(&mut app, ".");
+    app.press_key("enter").unwrap();
+    see(&mut app, &value("x .a b end"));
+    see(&mut app, "Selected 0:5-0:6 0:3-0:4");
+    see(&mut app, "c");
+    app.press_key("tab").unwrap();
+    see(&mut app, &value("x .a b end"));
+    see(&mut app, "Selected 0:7-0:10");
+    gone(&mut app, "c");
+
+    // Picking a choice before `$0` moves to `$0`, so subsequent typing appends.
+    let mut app = start(HarnessProps {
+        items: Some(vec![snippet("req", "${1|GET,POST|}$0")]),
+        ..props("x ")
+    });
+    typed_at_end(&mut app, ".");
+    app.press_key("enter").unwrap();
+    see(&mut app, &value("x .GET"));
+    app.press_key("down").unwrap();
+    app.press_key("enter").unwrap();
+    see(&mut app, &value("x .POST"));
+    see(&mut app, "Selected 0:7");
+    typed(&mut app, ";");
+    see(&mut app, &value("x .POST;"));
+}
+
+#[test]
+fn blur_read_only_and_composition_close_snippet_choice_picker() {
+    // Blur closes the picker and ends the snippet walk.
+    let mut app = start(HarnessProps {
+        items: Some(vec![snippet("req", "${1|GET,POST|} ${2:url}")]),
+        ..props("x ")
+    });
+    typed_at_end(&mut app, ".");
+    app.press_key("enter").unwrap();
+    see(&mut app, "POST");
+    app.press("id:blur").unwrap();
+    gone(&mut app, "POST");
+    see(&mut app, &value("x .GET url"));
+
+    // Read-only closes the picker and blocks picking.
+    let mut app = start(HarnessProps {
+        items: Some(vec![snippet("req", "${1|GET,POST|} ${2:url}")]),
+        ..props("x ")
+    });
+    typed_at_end(&mut app, ".");
+    app.press_key("enter").unwrap();
+    see(&mut app, "POST");
+    app.press("id:read-only-on").unwrap();
+    see(&mut app, "ReadOnly true");
+    gone(&mut app, "POST");
+    app.press_key("down").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert!(app.shows(&value("x .GET url")));
+
+    // IME composition closes the picker.
+    let mut app = start(HarnessProps {
+        items: Some(vec![snippet("req", "${1|GET,POST|} ${2:url}")]),
+        ..props("x ")
+    });
+    typed_at_end(&mut app, ".");
+    app.press_key("enter").unwrap();
+    see(&mut app, "POST");
+    compose(&mut app, true, "da");
+    gone(&mut app, "POST");
 }
 
 #[test]
@@ -1612,6 +1921,43 @@ fn typing_while_an_incomplete_completion_is_in_flight_re_requests_on_answer() {
 }
 
 #[test]
+fn explicit_completion_range_only_grows_by_the_typing_at_its_own_caret() {
+    let mut item = EditorCompletionItem::new("print");
+    item.range = Some(first_line(0, 1));
+    let mut app = start(HarnessProps {
+        items: Some(vec![item]),
+        ..props("x, x;")
+    });
+    typed(&mut app, "");
+    app.press_key("ctrl+home").unwrap();
+    app.press_key("mod+shift+l").unwrap();
+    typed(&mut app, "p");
+    see(&mut app, "Request 1 [p] typing at 1 from 0");
+    typed(&mut app, "r");
+    see(&mut app, &value("pr, pr;"));
+    see(&mut app, "Requests 1");
+    app.press_key("enter").unwrap();
+    see(&mut app, &value("print, print;"));
+    app.press_key("ctrl+z").unwrap();
+    see(&mut app, &value("pr, pr;"));
+}
+
+#[test]
+fn explicit_completion_range_without_extra_edits_still_clamps_utf16_columns() {
+    let mut item = EditorCompletionItem::new("print");
+    item.range = Some(first_line(99, 2));
+    let mut app = start(HarnessProps {
+        items: Some(vec![item]),
+        ..props("😀")
+    });
+    typed_at_end(&mut app, "p");
+    see(&mut app, "print");
+    typed(&mut app, "r");
+    app.press_key("enter").unwrap();
+    see(&mut app, &value("😀print"));
+}
+
+#[test]
 fn explicit_completion_range_carries_across_characters_typed_since_request() {
     let mut item = EditorCompletionItem::new("print");
     item.insert_text = Some(".print".into());
@@ -1803,4 +2149,115 @@ fn programmatic_text_replacement_dismisses_inline_completion() {
     assert!(app.shows(&value("other")));
     assert!(app.shows("Inline -"));
     assert!(!app.shows("ln!()"));
+}
+
+#[test]
+fn typing_before_empty_stops_keeps_the_active_stop() {
+    // 1. `let ${1:name}$0`: typing `foo` stays on stop 0; Tab -> Shift+Tab selects `foo`.
+    let mut app = start(HarnessProps {
+        items: Some(vec![snippet("let", "let ${1:name}$0")]),
+        ..props("x ")
+    });
+    typed_at_end(&mut app, ".");
+    app.press_key("enter").unwrap();
+    see(&mut app, &value("x .let name"));
+    see(&mut app, "Selected 0:7-0:11");
+    typed(&mut app, "foo");
+    see(&mut app, &value("x .let foo"));
+    see(&mut app, "Selected 0:10");
+    app.press_key("tab").unwrap();
+    see(&mut app, "Selected 0:10");
+    app.press_key("shift+tab").unwrap();
+    see(&mut app, "Selected 0:7-0:10");
+
+    // 1b. On stop 0 after typing `foo`, Shift+Tab stays on stop 0 (does not select `f`).
+    let mut app = start(HarnessProps {
+        items: Some(vec![snippet("let", "let ${1:name}$0")]),
+        ..props("x ")
+    });
+    typed_at_end(&mut app, ".");
+    app.press_key("enter").unwrap();
+    see(&mut app, &value("x .let name"));
+    typed(&mut app, "foo");
+    see(&mut app, &value("x .let foo"));
+    see(&mut app, "Selected 0:10");
+    app.press_key("shift+tab").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert!(app.shows(&value("x .let foo")));
+    assert!(app.shows("Selected 0:10"));
+
+    // 2. `f($1$2)$0`: typing `foo` stays on `$1`; Tab lands at `$2` inside `)`, not after it.
+    let mut app = start(HarnessProps {
+        items: Some(vec![snippet("call", "f($1$2)$0")]),
+        ..props("x ")
+    });
+    typed_at_end(&mut app, ".");
+    app.press_key("enter").unwrap();
+    see(&mut app, &value("x .f()"));
+    see(&mut app, "Selected 0:5");
+    typed(&mut app, "foo");
+    see(&mut app, &value("x .f(foo)"));
+    see(&mut app, "Selected 0:8");
+    app.press_key("tab").unwrap();
+    see(&mut app, "Selected 0:8");
+    app.press_key("shift+tab").unwrap();
+    see(&mut app, "Selected 0:5-0:8");
+
+    // 3. `${1|GET,POST|}$0`: typing `PUT` stays on stop 0; revisiting keeps `PUT`.
+    let mut app = start(HarnessProps {
+        items: Some(vec![snippet("req", "${1|GET,POST|}$0")]),
+        ..props("x ")
+    });
+    typed_at_end(&mut app, ".");
+    app.press_key("enter").unwrap();
+    see(&mut app, &value("x .GET"));
+    see(&mut app, "Selected 0:3-0:6");
+    typed(&mut app, "PUT");
+    see(&mut app, &value("x .PUT"));
+    gone(&mut app, "POST");
+    app.press_key("tab").unwrap();
+    see(&mut app, "Selected 0:6");
+    app.press_key("shift+tab").unwrap();
+    see(&mut app, "Selected 0:3-0:6");
+    see(&mut app, "POST");
+    app.press_key("tab").unwrap();
+    see(&mut app, &value("x .PUT"));
+    see(&mut app, "Selected 0:6");
+    gone(&mut app, "POST");
+
+    // 4. `let ${1:name}` (implicit final): Backspace after Tab to end exits the walk.
+    let mut app = start(HarnessProps {
+        items: Some(vec![snippet("let", "let ${1:name}")]),
+        ..props("x ")
+    });
+    typed_at_end(&mut app, ".");
+    app.press_key("enter").unwrap();
+    see(&mut app, &value("x .let name"));
+    app.press_key("tab").unwrap();
+    see(&mut app, "Selected 0:11");
+    app.press_key("backspace").unwrap();
+    see(&mut app, &value("x .let nam"));
+    app.press_key("tab").unwrap();
+    see(&mut app, &value("x .let nam  "));
+    see(&mut app, "Selected 0:12");
+
+    // 5. `${1|GET,POST|}` (implicit final): Undo after picking restores stop 0 and syncs `at`.
+    let mut app = start(HarnessProps {
+        items: Some(vec![snippet("req", "${1|GET,POST|}")]),
+        ..props("x ")
+    });
+    typed_at_end(&mut app, ".");
+    app.press_key("enter").unwrap();
+    see(&mut app, &value("x .GET"));
+    see(&mut app, "POST");
+    app.press_key("down").unwrap();
+    app.press_key("enter").unwrap();
+    see(&mut app, &value("x .POST"));
+    see(&mut app, "Selected 0:7");
+    gone(&mut app, "POST");
+    app.press_key("ctrl+z").unwrap();
+    see(&mut app, &value("x .GET"));
+    see(&mut app, "Selected 0:3-0:6");
+    app.press_key("tab").unwrap();
+    see(&mut app, "Selected 0:6");
 }

@@ -1,0 +1,5 @@
+{
+  "name": "fetch-quiet",
+  "id": "com.longbridge.nsh.fetchquiet",
+  "capabilities": { "network": { "hosts": ["127.0.0.1"] } }
+}

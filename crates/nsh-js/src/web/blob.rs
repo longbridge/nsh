@@ -59,8 +59,9 @@ impl Blob {
         self.end - self.start
     }
 
-    /// The blob's bytes for an image source: shared with the blob, not
-    /// copied, so revoking its URL or collecting it leaves the image whole.
+    /// The blob's bytes for an image source or a request body: shared with
+    /// the blob, not copied, so revoking its URL or collecting it leaves them
+    /// whole.
     pub(crate) fn image_data(&self) -> nsh_core::ImageData {
         if self.start == 0 && self.end == self.bytes.len() {
             return self.bytes.clone();

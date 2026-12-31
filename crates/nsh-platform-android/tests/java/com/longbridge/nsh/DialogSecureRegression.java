@@ -13,6 +13,7 @@ import android.view.inspector.WindowInspector;
 import java.io.File;
 import java.io.InputStream;
 import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.util.List;
 import java.util.function.BooleanSupplier;
 
@@ -34,7 +35,7 @@ public final class DialogSecureRegression extends Instrumentation {
         try {
             for (String name : new String[] {"bundle.js", "capabilities.json"}) {
                 try (InputStream asset = getTargetContext().getAssets().open(name)) {
-                    Files.write(new File(getTargetContext().getFilesDir(), name).toPath(), asset.readAllBytes());
+                    Files.copy(asset, new File(getTargetContext().getFilesDir(), name).toPath(), StandardCopyOption.REPLACE_EXISTING);
                 }
             }
             check(false, false, failures);

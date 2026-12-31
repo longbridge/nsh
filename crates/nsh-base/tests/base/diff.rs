@@ -2244,6 +2244,78 @@ fn distinct_colors(runs: &[(String, String)]) -> usize {
 }
 
 #[test]
+fn changing_a_patch_language_keeps_the_line_selection() {
+    const PATCH: &str = concat!(
+        "diff --git a/main.rs b/main.rs\n--- a/main.rs\n+++ b/main.rs\n",
+        "@@ -1 +1 @@\n-fn before() {}\n+fn after() {}\n",
+        "diff --git a/notes.txt b/notes.txt\n--- a/notes.txt\n+++ b/notes.txt\n",
+        "@@ -10 +42 @@\n-let value = 1;\n+let value = 2;\n",
+        "@@ -20,0 +53 @@\n+let other = 3;\n",
+    );
+    const OTHER: &str = "--- a/main.rs\n+++ b/main.rs\n@@ -1 +1 @@\n-old\n+changed\n";
+
+    #[component]
+    fn PatchLanguage() -> impl IntoElement {
+        let step = signal(0usize);
+        let selected = signal(String::from("-"));
+        view()
+            .child(
+                view().w(px(800.0)).h(px(300.0)).child(
+                    diff_view()
+                        .layout(DiffLayout::Unified)
+                        .inline(DiffInline::None)
+                        .patch(move || {
+                            SharedString::from(if step.get() < 3 { PATCH } else { OTHER })
+                        })
+                        .language(move || (step.get() == 1).then(|| SharedString::from("rs")))
+                        .on_line_selection_change(move |r: &Option<DiffLineRange>| {
+                            selected.set(range_text(*r));
+                        })
+                        .size_full(),
+                ),
+            )
+            .child(text(move || format!("Selected {}", selected.get())))
+            .child(
+                view()
+                    .test_id("next")
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .on_press(move || step.update(|s| *s += 1)),
+            )
+    }
+
+    let config = EngineConfig {
+        viewport: Size::new(px(800.0), px(400.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<PatchLanguage>())
+    };
+    let mut app = Headless::start(config).expect("the engine starts");
+    see(&mut app, "let value = 2;");
+    app.press("text:42").unwrap();
+    see(&mut app, "Selected New 1-1");
+    // Only the second file changes language when overriding both with Rust.
+    for rust in [true, false] {
+        app.press("id:next").unwrap();
+        app.wait_until(
+            "both sides follow the language override and return to their files' languages",
+            Duration::from_secs(5),
+            |s| {
+                syntax_runs(s, "fn after() {}").is_some_and(|runs| distinct_colors(&runs) >= 2)
+                    && ["let value = 1;", "let value = 2;", "let other = 3;"]
+                        .iter()
+                        .all(|line| {
+                            syntax_runs(s, line)
+                                .is_some_and(|runs| (distinct_colors(&runs) >= 2) == rust)
+                        })
+            },
+        )
+        .unwrap();
+        see(&mut app, "Selected New 1-1");
+    }
+    app.press("id:next").unwrap();
+    see(&mut app, "Selected none");
+}
+
+#[test]
 fn syntax_colors_follow_a_switch_between_a_patch_and_two_texts_with_a_language() {
     // One line changed, the same in the patch, in Rust and in Python. Each
     // step waits for the line to show its colors again after the switch, and
@@ -4292,4 +4364,696 @@ fn a_culled_diff_numbers_every_line_it_scrolls_to() {
         (first..=last).collect::<Vec<_>>(),
         "every line between {first} and {last} has its number"
     );
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct StopsProps {
+    patch: Option<SharedString>,
+}
+
+/// A diff of one change (or `patch`) before a view that says when it has the
+/// focus.
+#[component]
+fn Stops(props: StopsProps) -> impl IntoElement {
+    let past = signal(false);
+    let old = numbered(20);
+    let mut new = old.clone();
+    new[9] = "line ten".into();
+    let mut diff = diff_view().w(px(800.0)).h(px(600.0));
+    diff = match &props.patch {
+        Some(patch) => diff.patch(patch.clone()),
+        None => diff.old_value(old.join("\n")).new_value(new.join("\n")),
+    };
+    view()
+        .child(view().test_id("diff").child(diff))
+        .child(
+            view()
+                .focusable(true)
+                .on_focus(move || past.set(true))
+                .size(px(20.0)),
+        )
+        .child(text(move || format!("past:{}", past.get())))
+}
+
+/// The presses of Tab from the top until the view after the diff has the
+/// focus, and the labels of the diff's buttons.
+fn tab_stops(props: StopsProps, shown: &str) -> (usize, Vec<String>) {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(900.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<Stops>(move || {
+            props.clone()
+        }))
+    };
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    see(&mut app, shown);
+    let nodes = app.screen().accessibility(Some("id:diff")).unwrap();
+    let buttons = nodes
+        .expect("the diff")
+        .children
+        .into_iter()
+        .filter(|n| n.role == Some(AccessibilityRole::Button))
+        .map(|n| n.label.unwrap_or_default())
+        .collect();
+    for presses in 1..10 {
+        app.press_key("tab").unwrap();
+        app.wait(Duration::from_millis(50)).unwrap();
+        if app.shows("past:true") {
+            return (presses, buttons);
+        }
+    }
+    panic!("Tab never left the diff");
+}
+
+/// On a desktop only the marks of hidden lines are stops of Tab, buttons that
+/// say what they show; the line numbers, which the mouse presses, are none
+/// (#8659).
+#[test]
+fn the_marks_of_hidden_lines_are_the_only_stops_and_have_names() {
+    let (presses, buttons) = tab_stops(StopsProps::default(), "line ten");
+    assert_eq!(buttons, ["Show 6 hidden lines", "Show 7 hidden lines"]);
+    assert_eq!(presses, 3, "the two marks, then the view after the diff");
+}
+
+/// A patch does not have the lines its hunk headers stand for: they are no
+/// buttons and no stops.
+#[test]
+fn a_patchs_hunk_headers_are_no_stops() {
+    let patch = "--- a/a\n+++ b/a\n@@ -10,2 +10,2 @@ fn main() {\n a\n-b\n+c\n";
+    let patch = Some(patch.into());
+    let (presses, buttons) = tab_stops(StopsProps { patch }, "fn main() {");
+    assert!(buttons.is_empty(), "{buttons:?}");
+    assert_eq!(presses, 1);
+}
+
+#[test]
+fn patch_updates_reuse_unchanged_headers_and_separators() {
+    use nsh_core::element::{EventKind, EventPayload};
+
+    fn collect_texts(
+        core: &mut nsh_core::Core<nsh_core::ApproxTextEngine>,
+        texts: &mut std::collections::HashMap<nsh_core::NodeId, String>,
+    ) -> BatchCounts {
+        let mut counts = BatchCounts::default();
+        while let Some(batch) = core.commit() {
+            counts.total += batch.items.len();
+            for item in &batch.items {
+                match item {
+                    MountItem::Create { .. } => counts.creates += 1,
+                    MountItem::Delete { id } => {
+                        counts.deletes += 1;
+                        texts.remove(id);
+                    }
+                    MountItem::Text { id, text, .. } => {
+                        counts.texts += 1;
+                        texts.insert(*id, text.text.clone());
+                    }
+                    MountItem::Frame { .. } => counts.frames += 1,
+                    MountItem::ViewStyle { .. } => counts.styles += 1,
+                    _ => {}
+                }
+            }
+        }
+        counts
+    }
+
+    // 1. Custom renderers: shifting rows below file 0 must not recreate or
+    // re-render unchanged headers or separators.
+    REUSE_CUSTOM.set(true);
+    REUSE_HEADER_RENDERS.set(0);
+    REUSE_SEP_RENDERS.set(0);
+    let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, Size::new(px(800.), px(4_000.)));
+    core.mount_root(&nsh_core::element::Root::of::<ReuseHarness>());
+    let mut texts = std::collections::HashMap::new();
+    let (mut to1, mut to2) = (None, None);
+    while let Some(batch) = core.commit() {
+        for item in &batch.items {
+            match item {
+                MountItem::ViewProps { id, props } => match props.test_id.as_deref() {
+                    Some("to1") => to1 = Some(*id),
+                    Some("to2") => to2 = Some(*id),
+                    _ => {}
+                },
+                MountItem::Text { id, text, .. } => {
+                    texts.insert(*id, text.text.clone());
+                }
+                MountItem::Delete { id } => {
+                    texts.remove(id);
+                }
+                _ => {}
+            }
+        }
+    }
+    let (to1, to2) = (to1.unwrap(), to2.unwrap());
+    let header_ids_before: std::collections::HashMap<String, nsh_core::NodeId> = texts
+        .iter()
+        .filter(|(_, t)| t.starts_with("hdr:src/file_"))
+        .map(|(id, t)| (t.clone(), *id))
+        .collect();
+    let sep_ids_before: std::collections::HashMap<String, nsh_core::NodeId> = texts
+        .iter()
+        .filter(|(_, t)| t.starts_with("sep:") && !t.ends_with("part_0"))
+        .map(|(id, t)| (t.clone(), *id))
+        .collect();
+    assert!(header_ids_before.len() >= 10);
+    assert!(sep_ids_before.len() >= 10);
+    REUSE_HEADER_RENDERS.set(0);
+    REUSE_SEP_RENDERS.set(0);
+
+    // Adding a line to file 0 updates only file 0's header; every other header
+    // and separator stays mounted with the exact same NodeId.
+    assert!(core.component_event(to1, EventKind::Press, &EventPayload::None));
+    let _ = collect_texts(&mut core, &mut texts);
+    assert_eq!(REUSE_HEADER_RENDERS.replace(0), 1);
+    assert_eq!(REUSE_SEP_RENDERS.replace(0), 0);
+    for (label, id) in &header_ids_before {
+        if label != "hdr:src/file_000.rs" {
+            assert_eq!(texts.get(id), Some(label), "{label} kept its node");
+        }
+    }
+    for (label, id) in &sep_ids_before {
+        assert_eq!(texts.get(id), Some(label), "{label} kept its node");
+    }
+
+    // Adding a hunk to file 0 updates shifted metadata (first_hunk, gap) for
+    // custom renderers without dropping the outer separator/header nodes.
+    assert!(core.component_event(to2, EventKind::Press, &EventPayload::None));
+    let _ = collect_texts(&mut core, &mut texts);
+    assert!(texts.values().any(|t| t == "sep:1:fn second"));
+    assert!(texts.values().any(|t| t == "sep:2:fn part_1"));
+
+    // 2. Default headers & separators: even adding a hunk to file 0 reuses
+    // every unchanged default header and separator NodeId.
+    REUSE_CUSTOM.set(false);
+    let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, Size::new(px(800.), px(4_000.)));
+    core.mount_root(&nsh_core::element::Root::of::<ReuseHarness>());
+    let mut texts = std::collections::HashMap::new();
+    let (mut to1, mut to2) = (None, None);
+    while let Some(batch) = core.commit() {
+        for item in &batch.items {
+            match item {
+                MountItem::ViewProps { id, props } => match props.test_id.as_deref() {
+                    Some("to1") => to1 = Some(*id),
+                    Some("to2") => to2 = Some(*id),
+                    _ => {}
+                },
+                MountItem::Text { id, text, .. } => {
+                    texts.insert(*id, text.text.clone());
+                }
+                MountItem::Delete { id } => {
+                    texts.remove(id);
+                }
+                _ => {}
+            }
+        }
+    }
+    let (to1, to2) = (to1.unwrap(), to2.unwrap());
+    let default_headers: std::collections::HashMap<String, nsh_core::NodeId> = texts
+        .iter()
+        .filter(|(_, t)| t.starts_with("src/file_") && t.as_str() != "src/file_000.rs")
+        .map(|(id, t)| (t.clone(), *id))
+        .collect();
+    let default_seps: std::collections::HashMap<String, nsh_core::NodeId> = texts
+        .iter()
+        .filter(|(_, t)| {
+            t.starts_with("fn part_") && t.as_str() != "fn part_0" && t.as_str() != "fn part_16"
+        })
+        .map(|(id, t)| (t.clone(), *id))
+        .collect();
+    assert!(default_headers.len() >= 10);
+    assert!(default_seps.len() >= 10);
+
+    assert!(core.component_event(to1, EventKind::Press, &EventPayload::None));
+    let _ = collect_texts(&mut core, &mut texts);
+    for (label, id) in &default_headers {
+        assert_eq!(texts.get(id), Some(label), "{label} kept its node");
+    }
+    for (label, id) in &default_seps {
+        assert_eq!(texts.get(id), Some(label), "{label} kept its node");
+    }
+
+    assert!(core.component_event(to2, EventKind::Press, &EventPayload::None));
+    let _ = collect_texts(&mut core, &mut texts);
+    for (label, id) in &default_headers {
+        assert_eq!(texts.get(id), Some(label), "{label} kept its node");
+    }
+    for (label, id) in &default_seps {
+        assert_eq!(texts.get(id), Some(label), "{label} kept its node");
+    }
+    assert!(texts.values().any(|t| t == "fn second"));
+}
+
+#[test]
+fn duplicate_patch_paths_and_collapsing_keep_headers_working() {
+    let patch = "\
+diff --git a/dup.rs b/dup.rs
+--- a/dup.rs
++++ b/dup.rs
+@@ -1,2 +1,2 @@ fn first
+-a
++b
+ c
+diff --git a/dup.rs b/dup.rs
+--- a/dup.rs
++++ b/dup.rs
+@@ -1,2 +1,2 @@ fn second
+-x
++y
+ z
+diff --git a/other.rs b/other.rs
+--- a/other.rs
++++ b/other.rs
+@@ -1,2 +1,2 @@ fn third
+-m
++n
+ o
+";
+    let mut app = start(HarnessProps {
+        patch: Some(patch.into()),
+        ..texts("", "")
+    });
+    see(&mut app, "fn first");
+    see(&mut app, "fn second");
+    see(&mut app, "fn third");
+    assert_eq!(count(&app, "dup.rs"), 2);
+    assert_eq!(count(&app, "other.rs"), 1);
+    assert_eq!(count(&app, "▾"), 3);
+
+    // A collapsed path collapses both of its files, and shows both again.
+    app.press("text:dup.rs >> nth=0").unwrap();
+    see(&mut app, "▸");
+    assert_eq!(count(&app, "▸"), 2);
+    assert_eq!(count(&app, "dup.rs"), 2);
+    assert_eq!(count(&app, "▾"), 1);
+    assert!(!app.shows("fn first") && !app.shows("fn second"));
+    assert!(app.shows("fn third"));
+    app.press("text:dup.rs >> nth=0").unwrap();
+    see(&mut app, "fn first");
+    see(&mut app, "fn second");
+    assert_eq!(count(&app, "dup.rs"), 2);
+    assert_eq!(count(&app, "▾"), 3);
+}
+
+#[test]
+fn default_header_updates_counts_chevron_and_rename_in_place() {
+    #[component]
+    fn DynamicPatch() -> impl IntoElement {
+        let step = signal(0u32);
+        let patch = computed(move || {
+            SharedString::from(match step.get() {
+                0 => {
+                    "\
+diff --git a/a.rs b/a.rs
+--- a/a.rs
++++ b/a.rs
+@@ -1,2 +1,2 @@ fn a
+-old
++new
+ keep
+diff --git a/b.rs b/b.rs
+--- a/b.rs
++++ b/b.rs
+@@ -1,2 +1,2 @@ fn b
+-x
++y
+ z
+"
+                }
+                _ => {
+                    "\
+diff --git a/a.rs b/a.rs
+--- a/a.rs
++++ b/a.rs
+@@ -1,2 +1,3 @@ fn a
+-old
++new
++extra
+ keep
+diff --git a/old_b.rs b/b.rs
+similarity index 80%
+rename from old_b.rs
+rename to b.rs
+--- a/old_b.rs
++++ b/b.rs
+@@ -1,2 +1,2 @@ fn b
+-x
++y
+ z
+"
+                }
+            })
+        });
+        view()
+            .size_full()
+            .child(diff_view().patch(move || Some(patch.get())).h(px(400.)))
+            .child(
+                view()
+                    .test_id("next")
+                    .w(px(10.))
+                    .h(px(10.))
+                    .on_press(move || step.set(1)),
+            )
+    }
+
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.), px(600.)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<DynamicPatch>())
+    };
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("engine starts");
+    see(&mut app, "a.rs");
+    see(&mut app, "b.rs");
+    assert_eq!(count(&app, "+1"), 2);
+    assert_eq!(count(&app, "▾"), 2);
+    app.press("text:a.rs").unwrap();
+    see(&mut app, "▸");
+    assert!(!app.shows("new"));
+    app.press("id:next").unwrap();
+    see(&mut app, "old_b.rs → b.rs");
+    see(&mut app, "+2");
+    assert_eq!(count(&app, "▸"), 1, "texts: {:?}", app.screen().texts());
+    assert_eq!(count(&app, "▾"), 1, "texts: {:?}", app.screen().texts());
+}
+
+#[test]
+fn expanding_an_upper_separator_keeps_lower_separators_functional() {
+    let (old, new) = two_changes();
+    let mut app = start(texts(&old, &new));
+    see(&mut app, "⋯ 5");
+    see(&mut app, "⋯ 2");
+    // Expand the gap between the two hunks first; verify the lower separator
+    // shifts down and still expands its own lines afterward.
+    app.press("text:⋯ 5").unwrap();
+    see(&mut app, "line 10");
+    app.press("text:⋯ 2").unwrap();
+    see(&mut app, "line 20");
+    assert_eq!(count_starting(&app, "⋯"), 0);
+}
+
+thread_local! {
+    static REUSE_CUSTOM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static REUSE_HEADER_RENDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static REUSE_SEP_RENDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn synthetic_multi_file_patch(
+    files: usize,
+    extra_line_in_first: bool,
+    extra_hunk_in_first: bool,
+) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(files * 220);
+    for i in 0..files {
+        let _ = write!(
+            out,
+            "diff --git a/src/file_{i:03}.rs b/src/file_{i:03}.rs\n\
+--- a/src/file_{i:03}.rs\n\
++++ b/src/file_{i:03}.rs\n\
+@@ -1,3 +1,{new_len} @@ fn part_{i}\n\
+\x20let a = {i};\n\
+-let b = 1;\n\
++let b = 2;\n",
+            new_len = if i == 0 && extra_line_in_first { 4 } else { 3 }
+        );
+        if i == 0 && extra_line_in_first {
+            out.push_str("+let extra = 3;\n");
+        }
+        out.push_str(" let c = 4;\n");
+        if i == 0 && extra_hunk_in_first {
+            out.push_str("@@ -20,2 +21,3 @@ fn second\n let x = 0;\n+let y = 1;\n let z = 2;\n");
+        }
+    }
+    out
+}
+
+#[component]
+fn ReuseHarness() -> impl IntoElement {
+    let custom = REUSE_CUSTOM.get();
+    let p0: SharedString = synthetic_multi_file_patch(60, false, false).into();
+    let p1: SharedString = synthetic_multi_file_patch(60, true, false).into();
+    let p2: SharedString = synthetic_multi_file_patch(60, true, true).into();
+    let version = signal(0u32);
+    let patch = computed(move || match version.get() {
+        0 => p0.clone(),
+        1 => p1.clone(),
+        _ => p2.clone(),
+    });
+    let mut dv = diff_view()
+        .patch(move || Some(patch.get()))
+        .layout(DiffLayout::Unified)
+        .size_full();
+    if custom {
+        dv = dv
+            .render_file_header(|file: &DiffFile| {
+                REUSE_HEADER_RENDERS.with(|c| c.set(c.get() + 1));
+                text(format!("hdr:{}", file.path))
+            })
+            .render_separator(|sep: &nsh_base::DiffSeparator| {
+                REUSE_SEP_RENDERS.with(|c| c.set(c.get() + 1));
+                text(format!(
+                    "sep:{}:{}",
+                    sep.gap,
+                    sep.header.as_deref().unwrap_or("")
+                ))
+            });
+    }
+    view()
+        .size_full()
+        .child(dv)
+        .child(
+            view()
+                .test_id("to1")
+                .w(px(10.))
+                .h(px(10.))
+                .on_press(move || version.set(1)),
+        )
+        .child(
+            view()
+                .test_id("to2")
+                .w(px(10.))
+                .h(px(10.))
+                .on_press(move || version.set(2)),
+        )
+        .child(
+            view()
+                .test_id("toggle01")
+                .w(px(10.))
+                .h(px(10.))
+                .on_press(move || version.update(|v| *v = if *v == 0 { 1 } else { 0 })),
+        )
+}
+
+#[derive(Default, Debug)]
+struct BatchCounts {
+    creates: usize,
+    deletes: usize,
+    texts: usize,
+    frames: usize,
+    styles: usize,
+    total: usize,
+}
+
+fn settle_counts(core: &mut nsh_core::Core<nsh_core::ApproxTextEngine>) -> BatchCounts {
+    let mut counts = BatchCounts::default();
+    while let Some(batch) = core.commit() {
+        counts.total += batch.items.len();
+        for item in &batch.items {
+            match item {
+                MountItem::Create { .. } => counts.creates += 1,
+                MountItem::Delete { .. } => counts.deletes += 1,
+                MountItem::Text { .. } => counts.texts += 1,
+                MountItem::Frame { .. } => counts.frames += 1,
+                MountItem::ViewStyle { .. } => counts.styles += 1,
+                _ => {}
+            }
+        }
+    }
+    counts
+}
+
+fn find_buttons(
+    core: &mut nsh_core::Core<nsh_core::ApproxTextEngine>,
+) -> (nsh_core::NodeId, nsh_core::NodeId, nsh_core::NodeId) {
+    let (mut to1, mut to2, mut toggle01) = (None, None, None);
+    while let Some(batch) = core.commit() {
+        for item in &batch.items {
+            if let MountItem::ViewProps { id, props } = item {
+                match props.test_id.as_deref() {
+                    Some("to1") => to1 = Some(*id),
+                    Some("to2") => to2 = Some(*id),
+                    Some("toggle01") => toggle01 = Some(*id),
+                    _ => {}
+                }
+            }
+        }
+    }
+    (to1.unwrap(), to2.unwrap(), toggle01.unwrap())
+}
+
+/// `cargo test --release -p nsh-base --test base bench_diff_header_and_separator_reuse -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn bench_diff_header_and_separator_reuse() {
+    use nsh_core::element::{EventKind, EventPayload};
+
+    for custom in [false, true] {
+        REUSE_CUSTOM.set(custom);
+        REUSE_HEADER_RENDERS.set(0);
+        REUSE_SEP_RENDERS.set(0);
+        let mut core =
+            nsh_core::Core::new(nsh_core::ApproxTextEngine, Size::new(px(800.), px(4_000.)));
+        core.mount_root(&nsh_core::element::Root::of::<ReuseHarness>());
+        let (to1, to2, toggle01) = find_buttons(&mut core);
+        let _ = settle_counts(&mut core);
+        REUSE_HEADER_RENDERS.set(0);
+        REUSE_SEP_RENDERS.set(0);
+
+        // Update 1: add 1 line to file 0 (shifts rows of files 1..59, keeps all hunks).
+        assert!(core.component_event(to1, EventKind::Press, &EventPayload::None));
+        let t0 = Instant::now();
+        let c1 = settle_counts(&mut core);
+        let d1 = t0.elapsed();
+        let h1 = REUSE_HEADER_RENDERS.replace(0);
+        let s1 = REUSE_SEP_RENDERS.replace(0);
+
+        // Update 2: add 1 hunk to file 0 (shifts rows, first_hunk, and gap of files 1..59).
+        assert!(core.component_event(to2, EventKind::Press, &EventPayload::None));
+        let t1 = Instant::now();
+        let c2 = settle_counts(&mut core);
+        let d2 = t1.elapsed();
+        let h2 = REUSE_HEADER_RENDERS.replace(0);
+        let s2 = REUSE_SEP_RENDERS.replace(0);
+
+        println!(
+            "custom={custom} line_shift: creates={} deletes={} texts={} frames={} styles={} total={} hdr={} sep={} ms={:.3}",
+            c1.creates,
+            c1.deletes,
+            c1.texts,
+            c1.frames,
+            c1.styles,
+            c1.total,
+            h1,
+            s1,
+            d1.as_secs_f64() * 1000.0
+        );
+        println!(
+            "custom={custom} hunk_shift: creates={} deletes={} texts={} frames={} styles={} total={} hdr={} sep={} ms={:.3}",
+            c2.creates,
+            c2.deletes,
+            c2.texts,
+            c2.frames,
+            c2.styles,
+            c2.total,
+            h2,
+            s2,
+            d2.as_secs_f64() * 1000.0
+        );
+
+        // Timing loop (60 files, 120 row-shifting patch updates alternating 0/1 extra line in file 0).
+        let mut total_creates = 0usize;
+        let mut total_deletes = 0usize;
+        let start = Instant::now();
+        for _ in 0..120 {
+            assert!(core.component_event(toggle01, EventKind::Press, &EventPayload::None));
+            let c = settle_counts(&mut core);
+            total_creates += c.creates;
+            total_deletes += c.deletes;
+        }
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "custom={custom} loop_ms: {elapsed_ms:.3} creates={total_creates} deletes={total_deletes}"
+        );
+    }
+}
+
+/// Long lines in the split layout, with a button for each layout.
+#[component]
+fn Layouts() -> impl IntoElement {
+    let layout = signal(DiffLayout::Split);
+    let long = |word: &str| format!("start {}\n", format!("{word} ").repeat(80));
+    let button = |id: &'static str, to: DiffLayout| {
+        view()
+            .test_id(id)
+            .size(px(20.0))
+            .on_press(move || layout.set(to))
+    };
+    view()
+        .child(
+            view().w(px(800.0)).h(px(300.0)).child(
+                diff_view()
+                    .test_id("diff")
+                    .layout(move || layout.get())
+                    .old_value(long("old"))
+                    .new_value(long("new"))
+                    .size_full(),
+            ),
+        )
+        .child(button("split", DiffLayout::Split))
+        .child(button("unified", DiffLayout::Unified))
+}
+
+/// Where the code of the old and the new line starts, scrolled as it is.
+fn code_starts(app: &Headless) -> Vec<f32> {
+    let mut starts: Vec<f32> = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .filter(|n| {
+            n.text.as_ref().is_some_and(|t| {
+                t.text.text.starts_with("start old") || t.text.text.starts_with("start new")
+            })
+        })
+        .map(|n| n.bounds.origin.x.0)
+        .collect();
+    starts.sort_by(f32::total_cmp);
+    starts
+}
+
+#[test]
+fn the_split_sides_stay_in_step_after_another_layout() {
+    let mut app =
+        Headless::start(EngineConfig::new(nsh_testing::windowed_root::<Layouts>())).unwrap();
+    app.wait_for("id:diff").unwrap();
+    app.wait(Duration::from_millis(100)).unwrap();
+    let at_start = code_starts(&app);
+    assert_eq!(at_start.len(), 2, "{at_start:?}");
+    let apart = at_start[1] - at_start[0];
+    let scroll = |app: &mut Headless, by: f32| {
+        app.scroll("text:/^start old/", px(by)).unwrap();
+        app.wait(Duration::from_millis(100)).unwrap();
+    };
+    let press = |app: &mut Headless, id: &str| {
+        app.press(id).unwrap();
+        app.wait(Duration::from_millis(100)).unwrap();
+    };
+    // Both sides scrolled by `by`.
+    let assert_scrolled = |app: &Headless, by: f32, when: &str| {
+        let old = at_start[0] - by;
+        assert_eq!(code_starts(app), [old, old + apart], "{when}");
+    };
+    scroll(&mut app, 200.0);
+    assert_scrolled(&app, 200.0, "the new side follows");
+    press(&mut app, "id:unified");
+    press(&mut app, "id:split");
+    assert_scrolled(&app, 200.0, "where they were");
+    scroll(&mut app, 100.0);
+    assert_scrolled(&app, 300.0, "in step again");
+    // The unified text goes on from there, and the sides from it.
+    press(&mut app, "id:unified");
+    scroll(&mut app, 50.0);
+    press(&mut app, "id:split");
+    assert_scrolled(&app, 350.0, "scrolled while unified");
+    // The end of the sides is past the end of the wider unified text.
+    scroll(&mut app, 5000.0);
+    press(&mut app, "id:unified");
+    press(&mut app, "id:split");
+    let ended = code_starts(&app);
+    assert_eq!(ended[1] - ended[0], apart, "from the end: {ended:?}");
+    // Back at the start, a new side starts there too.
+    scroll(&mut app, -5000.0);
+    press(&mut app, "id:unified");
+    press(&mut app, "id:split");
+    assert_scrolled(&app, 0.0, "back at the start");
 }

@@ -396,6 +396,10 @@ impl Dom {
                 let value = value.call0()?;
                 self.flatten(value, previous, out, depth + 1)?;
             }
+            // An object (a tab's `<Icon>` outside its bar) or a symbol.
+            7 | 8 => self.warnings.borrow_mut().warn(
+                "a child that is not an element, text, array or function is not rendered".into(),
+            ),
             _ => {
                 let text = Value::checked(invoke(43, value.0, 0, 0, 0.0))?
                     .as_string()

@@ -3,7 +3,7 @@ use serde_json::json;
 use super::*;
 use crate::{
     Prop,
-    element::{Children, Event, Props, Registry, Slot},
+    element::{Children, Event, Props, Registry, Root, Slot},
     prelude::*,
 };
 
@@ -1533,6 +1533,741 @@ fn a_slots_props_go_live_to_the_apps_element() {
     assert_eq!(props_of(&c, 6).accessibility.state.expanded, Some(true));
 }
 
+/// Passes its trigger on to a disclosure, as a styled popover does to the
+/// one it is built on.
+#[component]
+fn PassedOn(props: DisclosureProps) -> impl IntoElement {
+    disclosure()
+        .disabled(props.disabled)
+        .trigger(props.trigger.place(|t| t))
+        .into_element()
+}
+
+thread_local! {
+    /// Presses [`PassedOnHeard`] heard.
+    static HEARD: Cell<u32> = const { Cell::new(0) };
+    /// Whether [`PassedOnHeard`] shows its trigger.
+    static PLACED: Cell<Option<Signal<bool>>> = const { Cell::new(None) };
+}
+
+/// [`PassedOn`], hearing the trigger's presses and describing it too,
+/// while [`PLACED`].
+#[component]
+fn PassedOnHeard(props: DisclosureProps) -> impl IntoElement {
+    let placed = signal(true);
+    PLACED.with(|p| p.set(Some(placed)));
+    view().child(when(
+        move || placed.get(),
+        move || {
+            disclosure().trigger(props.trigger.place(|t| {
+                t.role(crate::AccessibilityRole::Link)
+                    .accessibility_description("passed on")
+                    .on_press(|| HEARD.with(|h| h.set(h.get() + 1)))
+            }))
+        },
+    ))
+}
+
+/// Whether the disclosure's own part is on node `id`: its role, focus and
+/// presses.
+fn is_trigger(c: &Core<FakeEngine>, id: NodeId) -> bool {
+    let props = props_of(c, id);
+    let on = [
+        props.accessibility.role == crate::AccessibilityRole::Button,
+        props.accessibility.state.expanded.is_some(),
+        props.focusable == Some(true),
+    ];
+    assert!(
+        on.iter().all(|o| *o == on[0]),
+        "a part of it on {id}: {on:?}"
+    );
+    on[0]
+}
+
+/// The native parent of node `id`.
+fn native_parent(c: &Core<FakeEngine>, id: NodeId) -> NodeId {
+    let parent = c.nodes[c.key(id).unwrap() as usize].parent;
+    c.nodes[parent as usize].id
+}
+
+/// A plain view `id` of the app's.
+fn app_view(id: NodeId) -> Op {
+    Op::Create { id, tag: Tag::View }
+}
+
+/// A slot the app fills from TSX that its component passes on to another
+/// one's slot: what that one gives it goes to the app's element, through
+/// the holders of both, and follows it as the app changes what it passes.
+#[test]
+fn a_slot_passed_on_gives_its_props_to_the_apps_element() {
+    let mut c = mount_host::<PassedOn>();
+    apply(&mut c, fill_trigger());
+    c.commit().unwrap();
+    let holders = |c: &Core<FakeEngine>| [4, native_parent(c, 4)];
+    let on_holders = |c: &Core<FakeEngine>| holders(c).map(|h| is_trigger(c, h));
+    assert!(is_trigger(&c, 6));
+    assert_eq!(on_holders(&c), [false; 2]);
+    let trigger = props_of(&c, 6);
+    assert_eq!(trigger.accessibility.label.as_deref(), Some("Open"));
+    assert!(
+        trigger.accessibility.state.selected,
+        "the app's state stays"
+    );
+    for h in holders(&c) {
+        assert!(!events_of(&c, h).contains(EventKind::Press));
+    }
+
+    // Its presses reach the disclosure, and go on to JS.
+    for expanded in [true, false] {
+        assert!(!c.component_event(6, EventKind::Press, &EventPayload::None));
+        c.commit();
+        assert_eq!(props_of(&c, 6).accessibility.state.expanded, Some(expanded));
+    }
+
+    // Two elements: the holder around them takes it, until one is left.
+    let insert = |child| Op::Insert {
+        parent: 4,
+        child,
+        before: None,
+    };
+    let remove = |child| Op::Remove { parent: 4, child };
+    apply(&mut c, vec![app_view(8), insert(8)]);
+    c.commit();
+    assert!(!is_trigger(&c, 6) && !is_trigger(&c, 8));
+    assert_eq!(on_holders(&c), [false, true]);
+    let app = props_of(&c, 6);
+    assert_eq!(app.accessibility.label.as_deref(), Some("Open"));
+    assert_eq!(app.focusable, None);
+    assert!(events_of(&c, 6).contains(EventKind::Press), "JS's own");
+    apply(&mut c, vec![remove(6), Op::Release { id: 6 }]);
+    c.commit();
+    assert!(is_trigger(&c, 8));
+    assert_eq!(on_holders(&c), [false; 2]);
+    c.component_event(8, EventKind::Press, &EventPayload::None);
+    c.commit();
+    assert_eq!(props_of(&c, 8).accessibility.state.expanded, Some(true));
+
+    // The app stops passing it, then passes another.
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 2,
+                child: 4,
+            },
+            Op::Release { id: 4 },
+        ],
+    );
+    c.commit();
+    assert!(!is_trigger(&c, 8));
+    assert!(!events_of(&c, 8).contains(EventKind::Press));
+    let again = fill_trigger();
+    apply(&mut c, again);
+    c.commit();
+    assert!(is_trigger(&c, 6));
+}
+
+/// A pressable with a label of its own.
+#[component]
+fn PlainButton() -> impl IntoElement {
+    view()
+        .label("Open")
+        .on_press(|| HEARD.with(|h| h.set(h.get() + 10)))
+}
+
+/// A component whose view's root is another one's, as a styled button's.
+#[component]
+fn StyledButton() -> impl IntoElement {
+    plain_button()
+}
+
+/// The app's element may be a component whose view's root is another
+/// component, made after the slot was placed: every part it takes moves to
+/// the id that one makes the node under.
+#[test]
+fn a_slot_passed_on_gives_its_props_to_a_component_built_on_another() {
+    let mut registry = Registry::new();
+    registry.register::<PassedOnHeard>();
+    registry.register::<StyledButton>();
+    let mut c = core();
+    c.set_components(registry);
+    HEARD.with(|h| h.set(0));
+    let component = |id, name: &str| Op::SetProp {
+        id,
+        prop: Prop::Component(name.into()),
+    };
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    apply(
+        &mut c,
+        vec![
+            app_view(2),
+            component(2, std::any::type_name::<PassedOnHeard>()),
+            insert(ROOT_ID, 2),
+            app_view(4),
+            Op::SetProp {
+                id: 4,
+                prop: Prop::ComponentSlot("trigger".into()),
+            },
+            app_view(6),
+            component(6, std::any::type_name::<StyledButton>()),
+            insert(4, 6),
+            insert(2, 4),
+        ],
+    );
+    c.commit().unwrap();
+    assert!(is_trigger(&c, 6));
+    let trigger = props_of(&c, 6).accessibility;
+    assert_eq!(trigger.label.as_deref(), Some("Open"));
+    assert_eq!(trigger.description.as_deref(), Some("passed on"));
+
+    let node = c.nodes[c.key(6).unwrap() as usize].id;
+    c.component_event(node, EventKind::Press, &EventPayload::None);
+    c.commit();
+    assert_eq!(props_of(&c, 6).accessibility.state.expanded, Some(true));
+    assert_eq!(HEARD.with(Cell::get), 11);
+
+    // The parts go: its own is left.
+    let placed = PLACED.with(Cell::get).expect("placed");
+    {
+        let _entered = c.components.runtime.enter();
+        placed.set(false);
+    }
+    c.commit();
+    assert!(!is_trigger(&c, 6));
+    let own = props_of(&c, 6).accessibility;
+    assert_eq!(own.label.as_deref(), Some("Open"));
+    assert_eq!(own.description, None);
+    c.component_event(node, EventKind::Press, &EventPayload::None);
+    assert_eq!(HEARD.with(Cell::get), 21);
+}
+
+/// The component passing a slot on may listen to it and describe it
+/// itself: the app's element takes both parts, the one's it is passed on
+/// to over the other's, and both hear its events.
+#[test]
+fn a_slot_passed_on_takes_the_props_of_every_component_it_goes_through() {
+    let mut c = mount_host::<PassedOnHeard>();
+    HEARD.with(|h| h.set(0));
+    apply(&mut c, fill_trigger());
+    c.commit().unwrap();
+    let describes = |c: &Core<FakeEngine>, id| {
+        let description = props_of(c, id).accessibility.description;
+        description.as_deref() == Some("passed on")
+    };
+    let press = |c: &mut Core<FakeEngine>, id| {
+        c.component_event(id, EventKind::Press, &EventPayload::None);
+        c.commit();
+    };
+    assert!(is_trigger(&c, 6), "over the other's role");
+    assert!(describes(&c, 6));
+    press(&mut c, 6);
+    assert_eq!(props_of(&c, 6).accessibility.state.expanded, Some(true));
+    assert_eq!(HEARD.with(Cell::get), 1);
+
+    // JS's own props still join them.
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: 6,
+            prop: Prop::Accessibility(crate::AccessibilityProp::Label(Some("Shut".into()))),
+        }],
+    );
+    c.commit();
+    let trigger = props_of(&c, 6);
+    assert_eq!(trigger.accessibility.label.as_deref(), Some("Shut"));
+    assert!(is_trigger(&c, 6) && describes(&c, 6));
+
+    // Another element in its place takes both.
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 4,
+                child: 6,
+            },
+            app_view(8),
+            Op::Insert {
+                parent: 4,
+                child: 8,
+                before: None,
+            },
+        ],
+    );
+    c.commit();
+    assert!(is_trigger(&c, 8) && describes(&c, 8));
+    assert!(!is_trigger(&c, 6) && !describes(&c, 6));
+    assert!(props_of(&c, 6).accessibility.state.selected);
+    press(&mut c, 8);
+    assert_eq!(HEARD.with(Cell::get), 2);
+    assert_eq!(props_of(&c, 8).accessibility.state.expanded, Some(false));
+
+    // The disclosure goes: the element is the app's alone, until it is
+    // placed again.
+    let placed = PLACED.with(Cell::get).expect("placed");
+    for on in [false, true] {
+        {
+            let _entered = c.components.runtime.enter();
+            placed.set(on);
+        }
+        c.commit();
+        assert_eq!((is_trigger(&c, 8), describes(&c, 8)), (on, on));
+        assert_eq!(events_of(&c, 8).contains(EventKind::Press), on);
+    }
+    press(&mut c, 8);
+    assert_eq!(HEARD.with(Cell::get), 3);
+    assert_eq!(props_of(&c, 8).accessibility.state.expanded, Some(true));
+}
+
+thread_local! {
+    /// The refs of [`PassedOnAnchored`] and of the one it passes its trigger to.
+    static ANCHORS: Cell<[Option<crate::element::ElementRef>; 2]> = const { Cell::new([None; 2]) };
+}
+
+/// Places its trigger with ref `at` of [`ANCHORS`].
+fn anchored(trigger: crate::element::Prop<Option<Slot>>, at: usize) -> AnyElement {
+    let anchor = element_ref();
+    let mut anchors = ANCHORS.with(Cell::get);
+    anchors[at] = Some(anchor);
+    ANCHORS.with(|a| a.set(anchors));
+    trigger
+        .place(move |t| t.element_ref(&anchor))
+        .into_element()
+}
+
+#[component]
+fn AnchoredInner(props: DisclosureProps) -> impl IntoElement {
+    view().child(anchored(props.trigger, 1))
+}
+
+/// Passes a trigger with a ref on to one that gives it another, while
+/// [`PLACED`].
+#[component]
+fn PassedOnAnchored(props: DisclosureProps) -> impl IntoElement {
+    let placed = signal(true);
+    PLACED.with(|p| p.set(Some(placed)));
+    view().child(when(
+        move || placed.get(),
+        move || anchored_inner().trigger(anchored(props.trigger, 0)),
+    ))
+}
+
+/// Each component's ref is on the app's element, also as the parts of the
+/// others join it and leave it one by one.
+#[test]
+fn a_slot_passed_on_has_the_ref_of_every_component_it_goes_through() {
+    let mut c = mount_host::<PassedOnAnchored>();
+    apply(&mut c, fill_trigger());
+    c.commit().unwrap();
+    let nodes = |c: &Core<FakeEngine>, refs: [Option<crate::element::ElementRef>; 2]| {
+        let _entered = c.components.runtime.enter();
+        refs.map(|r| r.and_then(|r| r.node()))
+    };
+    let refs = |c: &Core<FakeEngine>| nodes(c, ANCHORS.with(Cell::get));
+    assert_eq!(refs(&c), [Some(6); 2]);
+
+    // Another element in its place.
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 4,
+                child: 6,
+            },
+            app_view(8),
+            Op::Insert {
+                parent: 4,
+                child: 8,
+                before: None,
+            },
+        ],
+    );
+    c.commit();
+    assert_eq!(refs(&c), [Some(8); 2]);
+
+    // Two elements: each holder has its own component's, until one is left.
+    let insert = Op::Insert {
+        parent: 4,
+        child: 6,
+        before: None,
+    };
+    apply(&mut c, vec![insert]);
+    c.commit();
+    assert_eq!(refs(&c), [Some(4), Some(native_parent(&c, 4))]);
+    let remove = Op::Remove {
+        parent: 4,
+        child: 8,
+    };
+    apply(&mut c, vec![remove]);
+    c.commit();
+    assert_eq!(refs(&c), [Some(6); 2]);
+
+    // Rust code JS calls in the turn it changes the slot finds them too.
+    let insert = Op::Insert {
+        parent: 4,
+        child: 8,
+        before: None,
+    };
+    let seen = std::rc::Rc::new(Cell::new([None; 2]));
+    let see = seen.clone();
+    let run = move |_: &mut _| {
+        see.set(ANCHORS.with(Cell::get).map(|r| r.and_then(|r| r.node())));
+        Err("seen".into())
+    };
+    let holder = native_parent(&c, 4);
+    let call = Op::Rust(crate::element::RustOp {
+        call: 1,
+        run: crate::element::RustCall::Op(Box::new(run)),
+    });
+    let remove = Op::Remove {
+        parent: 4,
+        child: 8,
+    };
+    apply(&mut c, vec![insert, call, remove]);
+    c.commit();
+    assert_eq!(seen.get(), [Some(4), Some(holder)]);
+    assert_eq!(refs(&c), [Some(6); 2]);
+
+    // Both go, and are placed again.
+    let placed = PLACED.with(Cell::get).expect("placed");
+    for on in [false, true] {
+        {
+            let _entered = c.components.runtime.enter();
+            placed.set(on);
+        }
+        c.commit();
+        assert_eq!(refs(&c), [on.then_some(6); 2]);
+    }
+}
+
+/// A Rust app's [`PassedOnHeard`], its trigger a view with a label and a
+/// listener of its own.
+#[component]
+fn FillsPassedOn() -> impl IntoElement {
+    view().child(
+        passed_on_heard().trigger(
+            view()
+                .label("Open")
+                .on_press(|| HEARD.with(|h| h.set(h.get() + 10)))
+                .child(text("go")),
+        ),
+    )
+}
+
+/// A slot passed on that the app empties shows again once it is filled,
+/// with the component's part.
+#[test]
+fn a_slot_passed_on_shows_again_once_it_is_filled_again() {
+    fn check<C: Component>() {
+        let mut c = mount_host::<C>();
+        apply(&mut c, fill_trigger());
+        c.commit().unwrap();
+        for _ in 0..2 {
+            let (parent, child) = (4, 6);
+            apply(&mut c, vec![Op::Remove { parent, child }]);
+            c.commit();
+            assert!(!is_trigger(&c, 6));
+            let before = None;
+            apply(
+                &mut c,
+                vec![Op::Insert {
+                    parent,
+                    child,
+                    before,
+                }],
+            );
+            c.commit();
+            assert!(c.nodes[c.key(4).unwrap() as usize].parent != NO_KEY);
+            assert!(is_trigger(&c, 6));
+        }
+    }
+    check::<Disclosure>();
+    check::<PassedOn>();
+    check::<PassedOnHeard>();
+}
+
+/// What a slot's element or its holders show of the parts they take.
+type Shown = Vec<(crate::ViewProps, EventMask, bool)>;
+
+/// `op` again, of those the test below makes.
+fn again(op: &Op) -> Op {
+    match *op {
+        Op::Create { id, tag } => Op::Create { id, tag },
+        Op::Release { id } => Op::Release { id },
+        Op::Remove { parent, child } => Op::Remove { parent, child },
+        Op::Insert {
+            parent,
+            child,
+            before,
+        } => Op::Insert {
+            parent,
+            child,
+            before,
+        },
+        Op::Listen { id, event, enabled } => Op::Listen { id, event, enabled },
+        Op::SetProp { id, ref prop } => Op::SetProp {
+            id,
+            prop: prop.clone(),
+        },
+        _ => unreachable!("no other op"),
+    }
+}
+
+/// Whatever JS does to the elements in a slot between two commits, they and
+/// the holders around them end as they do when each step is committed: a
+/// holder whose element goes waits for the commit to take the component's
+/// part. And as when the app passes them with the props they have then,
+/// each prop combined with the component's or going past it.
+#[test]
+fn a_slots_props_do_not_depend_on_what_was_committed_between() {
+    fn check<C: Component>() {
+        for seed in 0..150u64 {
+            let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            let mut random = |below: u64| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 20) % below
+            };
+            let [mut batched, mut stepped] = [(); 2].map(|()| {
+                let mut c = mount_host::<C>();
+                apply(&mut c, fill_trigger());
+                c.commit();
+                c
+            });
+            // JS's children of the holder, and what it set on each element.
+            let mut children = vec![6];
+            let mut set: Vec<(NodeId, Op)> = fill_trigger()
+                .into_iter()
+                .filter(|op| matches!(op, Op::SetProp { id: 6, .. } | Op::Listen { id: 6, .. }))
+                .map(|op| (6, op))
+                .collect();
+            let mut made = vec![6];
+            for _ in 0..12 {
+                let id = [6, 8][random(2) as usize];
+                let mut ops = Vec::new();
+                let here = children.iter().position(|c| *c == id);
+                match random(6) {
+                    0 | 1 => {
+                        if !made.contains(&id) {
+                            made.push(id);
+                            ops.push(app_view(id));
+                        }
+                        if let Some(at) = here {
+                            children.remove(at);
+                            ops.push(Op::Remove {
+                                parent: 4,
+                                child: id,
+                            });
+                        } else {
+                            children.push(id);
+                            ops.push(Op::Insert {
+                                parent: 4,
+                                child: id,
+                                before: None,
+                            });
+                        }
+                    }
+                    2 if made.contains(&id) => {
+                        if let Some(at) = here {
+                            children.remove(at);
+                            ops.push(Op::Remove {
+                                parent: 4,
+                                child: id,
+                            });
+                        }
+                        made.retain(|m| *m != id);
+                        set.retain(|(on, _)| *on != id);
+                        ops.push(Op::Release { id });
+                    }
+                    3 if here.is_some() => {
+                        for c in [&mut batched, &mut stepped] {
+                            c.component_event(id, EventKind::Press, &EventPayload::None);
+                        }
+                    }
+                    _ if made.contains(&id) => {
+                        let some = random(3) > 0;
+                        let text = some.then(|| format!("{}", random(9)));
+                        let op = if random(8) == 0 {
+                            Op::Listen {
+                                id,
+                                event: EventKind::Press,
+                                enabled: some,
+                            }
+                        } else {
+                            Op::SetProp {
+                                id,
+                                prop: app_prop(random(9), some, text),
+                            }
+                        };
+                        set.push((id, again(&op)));
+                        ops.push(op);
+                    }
+                    _ => {}
+                }
+                apply(&mut batched, ops.iter().map(again).collect());
+                apply(&mut stepped, ops);
+                stepped.commit();
+            }
+            batched.commit();
+            let shown = |c: &Core<FakeEngine>| -> Shown {
+                let mut ids = vec![4];
+                // An empty slot is in no view.
+                if c.nodes[c.key(4).unwrap() as usize].parent != NO_KEY {
+                    ids.push(native_parent(c, 4));
+                }
+                ids.extend(&made);
+                ids.iter()
+                    .map(|id| {
+                        let states = c.nodes[c.key(*id).unwrap() as usize].states;
+                        let disabled = states & crate::tailwind::state::DISABLED != 0;
+                        (props_of(c, *id), events_of(c, *id), disabled)
+                    })
+                    .collect()
+            };
+            let end = shown(&batched);
+            assert_eq!(end, shown(&stepped), "seed {seed}");
+
+            let mut fresh = mount_host::<C>();
+            let mut ops: Vec<Op> = fill_trigger().drain(..2).collect();
+            ops.extend(made.iter().copied().map(app_view));
+            ops.extend(set.iter().map(|(_, op)| again(op)));
+            ops.extend(children.iter().map(|id| Op::Insert {
+                parent: 4,
+                child: *id,
+                before: None,
+            }));
+            ops.push(Op::Insert {
+                parent: 2,
+                child: 4,
+                before: None,
+            });
+            apply(&mut fresh, ops);
+            fresh.commit();
+            // The presses are not repeated.
+            let but_open = |mut shown: Shown| {
+                for (props, ..) in &mut shown {
+                    let open = &mut props.accessibility.state.expanded;
+                    *open = open.map(|_| false);
+                }
+                shown
+            };
+            assert_eq!(but_open(end), but_open(shown(&fresh)), "seed {seed}");
+        }
+    }
+    check::<Disclosure>();
+    check::<PassedOn>();
+    check::<PassedOnHeard>();
+}
+
+/// Prop `at` of those an app's element shares with a component, set or not.
+fn app_prop(at: u64, some: bool, text: Option<String>) -> Prop {
+    use crate::{AccessibilityProp as A, AccessibilityRole, AccessibilityState};
+    match at {
+        0 => Prop::Accessibility(A::Label(text.map(Into::into))),
+        1 => Prop::Accessibility(A::Hint(text.map(Into::into))),
+        2 => Prop::Accessibility(A::Description(text.map(Into::into))),
+        3 => Prop::Accessibility(A::Role(if some {
+            AccessibilityRole::Image
+        } else {
+            AccessibilityRole::None
+        })),
+        4 => Prop::PointerEvents(if some {
+            crate::PointerEvents::BoxOnly
+        } else {
+            crate::PointerEvents::default()
+        }),
+        5 => Prop::Accessibility(A::State(AccessibilityState {
+            selected: some,
+            ..AccessibilityState::default()
+        })),
+        6 => Prop::Native(crate::NativeProp::Disabled(some)),
+        7 => Prop::Focusable(some.then_some(false)),
+        _ => Prop::Accessibility(A::Accessible(some.then_some(true))),
+    }
+}
+
+/// The app replaces its element in one turn: the
+/// holder never gets what the component gives the element.
+#[test]
+fn a_replaced_slot_element_leaves_its_props_off_the_holder() {
+    let mut c = mount_host::<Disclosure>();
+    apply(&mut c, fill_trigger());
+    c.commit().unwrap();
+    let on_holder = |batch: Option<MountBatch>| {
+        batch.is_some_and(|b| {
+            b.items.iter().any(|i| {
+                matches!(
+                    i,
+                    MountItem::Events { id: 4, .. } | MountItem::ViewProps { id: 4, .. }
+                )
+            })
+        })
+    };
+    let remove = |parent, child| Op::Remove { parent, child };
+    let insert = |child| Op::Insert {
+        parent: 4,
+        child,
+        before: None,
+    };
+    let release = Op::Release { id: 6 };
+    let replace = vec![remove(4, 6), release, app_view(8), insert(8)];
+    apply(&mut c, replace);
+    assert!(is_trigger(&c, 8) && !is_trigger(&c, 4));
+    assert!(!on_holder(c.commit()));
+
+    // Beside another element the holder has it once committed.
+    apply(&mut c, vec![app_view(6), insert(6)]);
+    c.commit();
+    assert!(is_trigger(&c, 4) && !is_trigger(&c, 6) && !is_trigger(&c, 8));
+}
+
+/// So it is for what a Rust app passes: both components and the app hear
+/// its element.
+#[test]
+fn a_fill_passed_on_takes_the_props_of_every_component_it_goes_through() {
+    let mut c = core();
+    HEARD.with(|h| h.set(0));
+    c.mount_root(&Root::new::<FillsPassedOn>(|| ()));
+    let batch = c.commit().unwrap();
+    let text = batch.items.iter().find_map(|i| match i {
+        MountItem::Text { id, text, .. } if text.text == "go" => Some(*id),
+        _ => None,
+    });
+    let trigger = native_parent(&c, text.expect("shown"));
+    let shows = |c: &Core<FakeEngine>, expanded| {
+        let props = props_of(c, trigger).accessibility;
+        assert!(is_trigger(c, trigger));
+        assert_eq!(props.description.as_deref(), Some("passed on"));
+        assert_eq!(props.label.as_deref(), Some("Open"));
+        assert_eq!(props.state.expanded, Some(expanded));
+    };
+    shows(&c, false);
+    c.component_event(trigger, EventKind::Press, &EventPayload::None);
+    c.commit();
+    shows(&c, true);
+    assert_eq!(HEARD.with(Cell::get), 11);
+
+    // Its disclosure goes: the element is the app's alone, until it is
+    // placed again.
+    let placed = PLACED.with(Cell::get).expect("placed");
+    for (on, heard) in [(false, 21), (true, 32)] {
+        {
+            let _entered = c.components.runtime.enter();
+            placed.set(on);
+        }
+        c.commit();
+        assert_eq!(is_trigger(&c, trigger), on);
+        c.component_event(trigger, EventKind::Press, &EventPayload::None);
+        c.commit();
+        assert_eq!(HEARD.with(Cell::get), heard);
+    }
+    shows(&c, true);
+}
+
 #[derive(Clone, Copy, PartialEq, Props)]
 struct UndescribedTriggerProps {
     trigger: crate::element::Prop<Option<Slot>>,
@@ -1673,8 +2408,11 @@ fn a_tsx_slots_element_anchors_overlays_by_its_own_box() {
     );
     c.commit().unwrap();
     assert_eq!(
-        c.components.adopted.get(&6),
-        Some(&4),
+        c.components
+            .adopted
+            .get(&6)
+            .map(|a| a.holders().collect::<Vec<_>>()),
+        Some(vec![4]),
         "the app's element takes the slot's ref"
     );
     let trigger = c.measure(6).expect("laid out");
@@ -5154,6 +5892,61 @@ fn virtual_lists_drop_rows_that_are_gone() {
     assert!(shown.iter().all(|t| !t.starts_with("failed")), "{shown:?}");
 }
 
+/// Rows far shorter than estimated.
+#[component]
+fn ShortRows() -> impl IntoElement {
+    list(200, |at| {
+        text(move || format!("row {}", at.index())).h(px(20.0))
+    })
+    .estimated_item_size(px(230.0))
+    .flex_1()
+}
+
+/// A commit that ran out of rounds keeps the binds its last round asked
+/// for, tells its caller to commit again, and the next one makes them.
+#[test]
+fn virtual_lists_keep_the_binds_a_commit_left_over() {
+    let mut c = core();
+    c.mount_root(&crate::element::Root::new::<ShortRows>(|| ()));
+    let batch = c.commit().unwrap();
+    let list = batch
+        .items
+        .iter()
+        .find_map(|i| match i {
+            MountItem::Create { id, kind } if *kind == ViewKind::Scroll => Some(*id),
+            _ => None,
+        })
+        .expect("a list");
+    let mut binds = Vec::new();
+    let mut commits = 0;
+    let mut settle = |c: &mut Core<FakeEngine>| {
+        loop {
+            commits += 1;
+            assert!(commits < 20, "the list never settles");
+            let _ = c.commit();
+            binds.clear();
+            c.take_list_binds(&mut binds);
+            if binds.is_empty() {
+                return;
+            }
+            // Nothing for the caller to bind.
+            assert!(binds.iter().all(|b| b.list == list && b.binds.is_empty()));
+        }
+    };
+    settle(&mut c);
+    c.set_scroll_offset(list, point(px(0.0), px(900.0)), 0);
+    settle(&mut c);
+    assert!(commits > 2, "no commit ran out of rounds");
+    let key = c.key(list).unwrap();
+    let state = c.nodes[key as usize].list.as_ref().unwrap();
+    let first = 900 / 20;
+    let last = first + (c.nodes[key as usize].frame.size.height.0 / 20.0) as u32;
+    let missing: Vec<u32> = (first..last)
+        .filter(|&n| !state.slots.iter().any(|s| s.rendered == Some(n)))
+        .collect();
+    assert_eq!(missing, [0; 0]);
+}
+
 // A list of wrapping texts beside a panel shown while `narrow`; a
 // press toggles the panel inside `animate_layout` when `animated`.
 thread_local! {
@@ -5588,6 +6381,95 @@ fn replaced_keyed_rows_are_measured_before_the_rows_after_them_are_placed() {
     assert_eq!(names, ["r0", "n1", "n2", "r3", "r4", "r5"], "{cells:?}");
     for w in cells.windows(2) {
         assert_eq!(w[0].1 + w[0].2, w[1].1, "{cells:?}");
+    }
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct GrownRowsProps {
+    /// In the viewport of a scroll view around it, else in its own.
+    parent: bool,
+}
+
+/// Forty keyed rows of 40 points, `r0`..; rows named `n...` are taller than
+/// the estimate. A press replaces row `r5` with three of those.
+#[component]
+fn GrownRows(props: GrownRowsProps) -> impl IntoElement {
+    let rows = signal((0..40).map(|i| format!("r{i}")).collect::<Vec<_>>());
+    let list = list(
+        move || rows.with(Vec::len),
+        move |at| {
+            let tall = move || rows.with(|r| r.get(at.index()).is_some_and(|r| r.starts_with('n')));
+            view()
+                .h(move || px(if tall() { 100.0 } else { 40.0 }))
+                .child(text(move || {
+                    rows.with(|r| r.get(at.index()).cloned().unwrap_or_default())
+                }))
+        },
+    )
+    .keys(move || rows.get())
+    .estimated_item_size(px(40.0));
+    let page = view()
+        .flex_1()
+        .child(view().h(px(20.0)).on_press(move |_: &()| {
+            rows.update(|r| {
+                r.splice(5..6, ["n1", "n2", "n3"].map(String::from));
+            })
+        }));
+    if props.parent {
+        page.child(
+            scroll()
+                .flex_1()
+                .child(list.viewport(crate::ListViewport::Parent)),
+        )
+    } else {
+        page.child(list.flex_1())
+    }
+}
+
+/// A row above the viewport replaced by taller ones: the cell that takes
+/// back the new row at its index is measured without a render, and its
+/// growth past the estimate scrolls the list as the others' does. Without
+/// it, the rows being read moved down by 60 points (#8866).
+#[test]
+fn rows_replaced_by_taller_ones_above_the_viewport_leave_the_rows_being_read_in_place() {
+    // Row `r10` at the viewport's start, and 8 points below it.
+    for (parent, from_top) in [(false, 0.0), (false, 8.0), (true, 0.0), (true, 8.0)] {
+        let mut c = core();
+        c.mount_root(&crate::element::Root::new::<GrownRows>(move || {
+            GrownRowsProps { parent }
+        }));
+        while c.commit().is_some() {}
+        let of = |of: &dyn Fn(&super::super::Node) -> bool| {
+            let found = c.nodes.iter().find(|(_, n)| of(n));
+            found.map(|(k, n)| (k as Key, n.id)).expect("the node")
+        };
+        let (list, _) = of(&|n| n.list.is_some());
+        let (_, button) = of(&|n| n.events.contains(EventKind::Press));
+        let (_, scrolls) = of(&|n| n.scroll.is_some() && n.list.is_none() == parent);
+        let mut y = 400.0 - from_top;
+        c.set_scroll_offset(scrolls, point(px(0.0), px(y)), 0);
+        while c.commit().is_some() {}
+        assert!(c.component_event(button, EventKind::Press, &EventPayload::None));
+        while let Some(batch) = c.commit() {
+            for item in &batch.items {
+                if let MountItem::ScrollBy { id, dy, .. } = item
+                    && *id == scrolls
+                {
+                    y += dy.0;
+                }
+            }
+        }
+        let l = c.nodes[list as usize].list.as_ref().unwrap();
+        let at = (l.slots.iter())
+            .filter(|s| s.ready().is_some())
+            .find(|s| texts_in(&c, s.cell) == "r10")
+            .map(|s| c.nodes[s.cell as usize].frame.origin.y.0);
+        // Three rows of 100 points where one of 40 was.
+        assert_eq!(
+            (at, y),
+            (Some(660.0), 660.0 - from_top),
+            "in its parent's viewport: {parent}, {from_top} from the top"
+        );
     }
 }
 
@@ -6292,6 +7174,89 @@ fn virtual_lists_follow_their_end() {
     assert_eq!(scrolled(&c.commit().unwrap()), 0.0);
     assert!(c.component_event(button, EventKind::Press, &EventPayload::None));
     assert_eq!(scrolled(&c.commit().unwrap()), 0.0);
+}
+
+thread_local! {
+    /// How tall [`Working`]'s new rows turn out.
+    static NEW_ROW: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
+}
+
+/// A chat over a bar that shows while the answer is written: a press shows
+/// it, the next one takes it away as the answer arrives.
+#[component]
+fn Working() -> impl IntoElement {
+    let rows = signal(40usize);
+    let bar = signal(0.0f32);
+    view()
+        .flex_1()
+        .child(
+            list(
+                move || rows.get(),
+                move |at| view().h(move || px(if at.index() < 40 { 50.0 } else { NEW_ROW.get() })),
+            )
+            .estimated_item_size(px(64.0))
+            .alignment(crate::ListAlignment::Bottom)
+            .follow_end(px(40.0))
+            .flex_1(),
+        )
+        .child(view().h(move || px(bar.get())).on_press(|_: &()| ()))
+        .child(view().h(px(20.0)).on_press(move |_: &()| {
+            if bar.get_untracked() == 0.0 {
+                bar.set(68.0);
+            } else {
+                bar.set(0.0);
+                rows.update(|n| *n += 1);
+            }
+        }))
+}
+
+/// The answer arrives as the bar goes away: the row is measured a round
+/// after the viewport grew, in the same commit. A platform that clamps the
+/// offset as the frame grows must not have it moved from there again.
+#[test]
+fn a_row_measured_after_the_viewport_grew_leaves_the_list_at_its_end() {
+    for new_row in [10.0, 53.0, 64.0, 68.0, 80.0, 200.0] {
+        NEW_ROW.set(new_row);
+        let mut c = core();
+        c.mount_root(&crate::element::Root::new::<Working>(|| ()));
+        let mut batch = c.commit().unwrap();
+        let list = batch
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::Create {
+                    id,
+                    kind: ViewKind::Scroll,
+                } => Some(*id),
+                _ => None,
+            })
+            .expect("a list");
+        let button = batch
+            .items
+            .iter()
+            .rev()
+            .find_map(|i| match i {
+                MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+                _ => None,
+            })
+            .expect("the button");
+        let mut platform = ClampingScroll::of(list);
+        for step in 0..4 {
+            platform.apply(&batch);
+            for _ in 0..5 {
+                c.set_scroll_offset(list, point(px(0.0), px(platform.offset)), platform.applied);
+                let Some(next) = c.commit() else { break };
+                platform.apply(&next);
+            }
+            assert_eq!(
+                platform.offset,
+                platform.content - platform.viewport,
+                "new rows of {new_row}, step {step}"
+            );
+            assert!(c.component_event(button, EventKind::Press, &EventPayload::None));
+            batch = c.commit().expect("the bar changes");
+        }
+    }
 }
 
 #[component]
@@ -7378,6 +8343,54 @@ fn picks_need_the_capability() {
     );
     let shown = run_until(&mut c, |s| s.iter().any(|t| t.starts_with("picked 0")));
     assert_eq!(shown.last().unwrap(), "picked 0 []");
+}
+
+/// Sets the app's orientations, and gives them back, from Rust.
+#[component]
+fn OrientationSetter() -> impl IntoElement {
+    use crate::{element::Orientation, mobile::set_supported_orientations};
+    let turned = signal(false);
+    view().child(view().h(px(10.0)).on_press(move |_: &()| {
+        turned.update(|t| *t = !*t);
+        if turned.get_untracked() {
+            set_supported_orientations([Orientation::Landscape]);
+        } else {
+            set_supported_orientations([]);
+        }
+    }))
+}
+
+#[test]
+fn rust_sets_the_apps_orientations() {
+    let mut c = core();
+    c.mount_root(&crate::element::Root::new::<OrientationSetter>(|| ()));
+    let batch = c.commit().unwrap();
+    let button = batch
+        .items
+        .iter()
+        .find_map(|i| match i {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .expect("the button");
+    let landscape = ModalConfig::LANDSCAPE_LEFT | ModalConfig::LANDSCAPE_RIGHT;
+    for expected in [landscape, 0] {
+        assert!(c.component_event(button, EventKind::Press, &EventPayload::None));
+        c.run_component_tasks();
+        let batch = c.commit().expect("the orientations are sent");
+        let sent: Vec<_> = batch
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                MountItem::Command {
+                    id: ROOT_ID,
+                    command: Command::Orientations(bits),
+                } => Some(*bits),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent, [expected]);
+    }
 }
 
 /// Asks whether the app's settings page opens here and opens it when
@@ -8700,6 +9713,432 @@ fn a_components_root_draws_as_any_shader_element() {
     }
 }
 
+#[test]
+fn shader_transition_skips_when_reduce_motion_is_enabled() {
+    for element in [shader_transition, screen_transition] {
+        ROOT_SHADER.set(element);
+        let mut c = core();
+        let root = crate::element::Root::new::<RootShader>(|| ());
+        c.mount_root(&root);
+        let batch = c.commit().unwrap();
+        let [(id, _)] = layers(&batch)[..] else {
+            panic!("expected one shader layer");
+        };
+        let value = ROOT_VALUE.get().unwrap();
+
+        c.set_class_environment(crate::tailwind::ClassEnvironment {
+            reduce_motion: true,
+            ..Default::default()
+        });
+        {
+            let _entered = c.components.runtime.enter();
+            value.set(1);
+        }
+        let runs_reduced = c.commit().is_some_and(|batch| {
+            batch
+                .items
+                .iter()
+                .any(|item| matches!(item, MountItem::ShaderTransition { id: at, .. } if *at == id))
+        });
+        assert!(!runs_reduced, "reduce_motion should suppress transitions");
+
+        c.set_class_environment(crate::tailwind::ClassEnvironment {
+            reduce_motion: false,
+            ..Default::default()
+        });
+        {
+            let _entered = c.components.runtime.enter();
+            value.set(2);
+        }
+        let runs_normal = c.commit().is_some_and(|batch| {
+            batch.items.iter().any(|item| {
+                matches!(
+                    item,
+                    MountItem::ShaderTransition {
+                        id: at,
+                        reverse: false,
+                        ..
+                    } if *at == id
+                )
+            })
+        });
+        assert!(
+            runs_normal,
+            "transition should resume cleanly once reduce_motion is off"
+        );
+
+        // Changing back while reduce_motion is enabled must not emit a reversal either.
+        c.set_class_environment(crate::tailwind::ClassEnvironment {
+            reduce_motion: true,
+            ..Default::default()
+        });
+        {
+            let _entered = c.components.runtime.enter();
+            value.set(1);
+        }
+        let runs_reversal = c.commit().is_some_and(|batch| {
+            batch
+                .items
+                .iter()
+                .any(|item| matches!(item, MountItem::ShaderTransition { id: at, .. } if *at == id))
+        });
+        assert!(
+            !runs_reversal,
+            "reduce_motion should suppress transition reversals too"
+        );
+    }
+}
+
+/// A transition node `tag` with these props, committed, and its later
+/// batches of props: the starts each one has, `(duration in ms, reverse)`.
+fn transition_starts(
+    tag: Tag,
+    first: Vec<Prop>,
+    batches: Vec<Vec<Prop>>,
+) -> Vec<Vec<(u128, bool)>> {
+    let set = |props: Vec<Prop>| {
+        props
+            .into_iter()
+            .map(|prop| Op::SetProp { id: 2, prop })
+            .collect::<Vec<_>>()
+    };
+    let mut c = core();
+    let mut ops = vec![
+        Op::Create { id: 2, tag },
+        Op::Insert {
+            parent: ROOT_ID,
+            child: 2,
+            before: None,
+        },
+    ];
+    ops.extend(set(first));
+    let mut starts = Vec::new();
+    for ops in std::iter::once(ops).chain(batches.into_iter().map(set)) {
+        apply(&mut c, ops);
+        let items = c.commit().map(|batch| batch.items).unwrap_or_default();
+        let of = |item: &MountItem| match item {
+            MountItem::ShaderTransition {
+                id: 2,
+                duration,
+                reverse,
+            } => Some((duration.as_millis(), *reverse)),
+            _ => None,
+        };
+        let found: Vec<_> = items.iter().filter_map(of).collect();
+        assert!(
+            items.iter().take(found.len()).all(|i| of(i).is_some()),
+            "first in the batch: {items:?}"
+        );
+        starts.push(found);
+    }
+    assert_eq!(starts.remove(0), [], "the first value starts nothing");
+    starts
+}
+
+fn page(n: u64) -> Prop {
+    Prop::TransitionValue(Some(crate::shader::TransitionKey::Number(n)))
+}
+
+/// A run takes the props of the batch its `value` changes in, set before it
+/// or after it (attributes are set in the order they are written in).
+#[test]
+fn a_transition_takes_the_props_set_with_its_value_in_any_order() {
+    use crate::TransitionFallback::{Cut, Fade};
+    let source = || {
+        Prop::ShaderSource(Some(
+            "fn shade(uv: vec2f) -> vec4f { return mix(sample_from(uv), sample_to(uv), nsh.progress); }"
+                .into(),
+        ))
+    };
+    let cases = [
+        (
+            "a longer duration",
+            Prop::TransitionDuration(Some(100.0)),
+            Prop::TransitionDuration(Some(500.0)),
+            vec![(500, false)],
+        ),
+        (
+            "no duration",
+            Prop::TransitionDuration(Some(100.0)),
+            Prop::TransitionDuration(Some(0.0)),
+            vec![],
+        ),
+        (
+            "the default duration",
+            Prop::TransitionDuration(Some(100.0)),
+            Prop::TransitionDuration(None),
+            vec![(300, false)],
+        ),
+        (
+            "a cut",
+            Prop::TransitionFallback(Fade),
+            Prop::TransitionFallback(Cut),
+            vec![],
+        ),
+        (
+            "a fade",
+            Prop::TransitionFallback(Cut),
+            Prop::TransitionFallback(Fade),
+            vec![(300, false)],
+        ),
+        (
+            "a shader",
+            Prop::TransitionFallback(Cut),
+            source(),
+            vec![(300, false)],
+        ),
+    ];
+    for tag in [Tag::ShaderTransition, Tag::ScreenTransition] {
+        for (name, first, then, want) in &cases {
+            for value_first in [true, false] {
+                let mut batch = vec![page(2), then.clone()];
+                if !value_first {
+                    batch.reverse();
+                }
+                assert_eq!(
+                    transition_starts(tag, vec![first.clone(), page(1)], vec![batch]),
+                    std::slice::from_ref(want),
+                    "{tag:?}, {name}, value first: {value_first}"
+                );
+            }
+        }
+    }
+}
+
+/// What a batch leaves is what counts: one run for a value set twice, none
+/// for one set back, and a run under way goes on or turns around as if the
+/// values between had not been.
+#[test]
+fn a_transition_starts_once_for_the_value_its_batch_leaves() {
+    let long = || Prop::TransitionDuration(Some(60_000.0));
+    for tag in [Tag::ShaderTransition, Tag::ScreenTransition] {
+        assert_eq!(
+            transition_starts(
+                tag,
+                vec![long(), page(0), page(1)],
+                vec![
+                    vec![page(2), page(1)],
+                    vec![page(3), page(2)],
+                    vec![page(3), page(2)],
+                    vec![page(3), page(1)],
+                    vec![page(3)],
+                ],
+            ),
+            [
+                vec![],
+                vec![(60_000, false)],
+                vec![],
+                vec![(60_000, true)],
+                vec![(60_000, false)],
+            ],
+            "{tag:?}"
+        );
+    }
+}
+
+/// The view went in the batch its value changed in.
+#[test]
+fn a_removed_transition_starts_nothing() {
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::ShaderTransition,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+            Op::SetProp {
+                id: 2,
+                prop: page(1),
+            },
+        ],
+    );
+    c.commit().unwrap();
+    apply(
+        &mut c,
+        vec![
+            Op::SetProp {
+                id: 2,
+                prop: page(2),
+            },
+            Op::Remove {
+                parent: ROOT_ID,
+                child: 2,
+            },
+            Op::Release { id: 2 },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert!(
+        !batch
+            .items
+            .iter()
+            .any(|item| matches!(item, MountItem::ShaderTransition { .. })),
+        "{batch:?}"
+    );
+}
+
+#[derive(Clone, Copy)]
+struct ReactiveTransitionSignals {
+    value: crate::element::Signal<u64>,
+    duration: crate::element::Signal<std::time::Duration>,
+    fallback: crate::element::Signal<crate::TransitionFallback>,
+}
+
+thread_local! {
+    static REACTIVE_TRANSITION: Cell<Option<ReactiveTransitionSignals>> = const { Cell::new(None) };
+}
+
+#[component]
+fn ReactiveTransitionHost() -> impl IntoElement {
+    let value = signal(0u64);
+    let duration = signal(std::time::Duration::from_millis(120));
+    let fallback = signal(crate::TransitionFallback::Fade);
+    REACTIVE_TRANSITION.set(Some(ReactiveTransitionSignals {
+        value,
+        duration,
+        fallback,
+    }));
+    shader_transition()
+        .value(move || crate::shader::TransitionKey::Number(value.get()))
+        .duration(move || duration.get())
+        .fallback(move || fallback.get())
+}
+
+#[test]
+fn shader_transition_duration_and_fallback_update_reactively() {
+    use std::time::Duration;
+
+    // Static values remain source-compatible alongside reactive bindings.
+    let _static_check = shader_transition()
+        .duration(Duration::from_millis(200))
+        .fallback(crate::TransitionFallback::Fade);
+
+    let mut c = core();
+    let root = crate::element::Root::new::<ReactiveTransitionHost>(|| ());
+    c.mount_root(&root);
+    let batch = c.commit().unwrap();
+    let [(id, _)] = layers(&batch)[..] else {
+        panic!("expected one fallback transition layer");
+    };
+    let ReactiveTransitionSignals {
+        value,
+        duration,
+        fallback,
+    } = REACTIVE_TRANSITION.get().unwrap();
+
+    let transition_duration = |batch: Option<MountBatch>| -> Option<Duration> {
+        batch?.items.into_iter().find_map(|item| match item {
+            MountItem::ShaderTransition {
+                id: at, duration, ..
+            } if at == id => Some(duration),
+            _ => None,
+        })
+    };
+
+    {
+        let _entered = c.components.runtime.enter();
+        value.set(1);
+    }
+    assert_eq!(
+        transition_duration(c.commit()),
+        Some(Duration::from_millis(120))
+    );
+
+    {
+        let _entered = c.components.runtime.enter();
+        duration.set(Duration::from_millis(450));
+        value.set(2);
+    }
+    assert_eq!(
+        transition_duration(c.commit()),
+        Some(Duration::from_millis(450))
+    );
+
+    {
+        let _entered = c.components.runtime.enter();
+        fallback.set(crate::TransitionFallback::Cut);
+        value.set(3);
+    }
+    assert_eq!(transition_duration(c.commit()), None);
+
+    {
+        let _entered = c.components.runtime.enter();
+        fallback.set(crate::TransitionFallback::Fade);
+        duration.set(Duration::ZERO);
+        value.set(4);
+    }
+    assert_eq!(transition_duration(c.commit()), None);
+
+    {
+        let _entered = c.components.runtime.enter();
+        duration.set(Duration::from_millis(300));
+        value.set(5);
+    }
+    assert_eq!(
+        transition_duration(c.commit()),
+        Some(Duration::from_millis(300))
+    );
+}
+
+thread_local! {
+    static ONE_SIGNAL: Cell<Option<crate::element::Signal<u64>>> = const { Cell::new(None) };
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct OneSignalTransitionProps {
+    value_first: bool,
+}
+
+/// A transition whose value and duration both read one signal, set in either
+/// order.
+#[component]
+fn OneSignalTransition(props: OneSignalTransitionProps) -> impl IntoElement {
+    let page = signal(0u64);
+    ONE_SIGNAL.set(Some(page));
+    let value = move || crate::shader::TransitionKey::Number(page.get());
+    let duration =
+        move || std::time::Duration::from_millis(if page.get() % 2 == 1 { 500 } else { 100 });
+    if props.value_first {
+        shader_transition().value(value).duration(duration)
+    } else {
+        shader_transition().duration(duration).value(value)
+    }
+}
+
+/// The builders bind in the order they are called: a run takes the duration
+/// its signal gives now, not the one of the value before.
+#[test]
+fn a_transition_takes_the_duration_bound_to_the_signal_of_its_value() {
+    for value_first in [true, false] {
+        let mut c = core();
+        let root = crate::element::Root::new::<OneSignalTransition>(move || {
+            OneSignalTransitionProps { value_first }
+        });
+        c.mount_root(&root);
+        c.commit().unwrap();
+        let page = ONE_SIGNAL.get().unwrap();
+        let mut runs = Vec::new();
+        for n in 1..=4 {
+            {
+                let _entered = c.components.runtime.enter();
+                page.set(n);
+            }
+            let batch = c.commit().unwrap();
+            runs.extend(batch.items.iter().filter_map(|item| match item {
+                MountItem::ShaderTransition { duration, .. } => Some(duration.as_millis()),
+                _ => None,
+            }));
+        }
+        assert_eq!(runs, [500, 100, 500, 100], "value first: {value_first}");
+    }
+}
+
 /// JS makes the host, and gives it a style: in the batch the component is
 /// made in, or in one sent before, where the host stays a view with the
 /// shader inside it.
@@ -9528,6 +10967,7 @@ fn StatefulSpans() -> impl IntoElement {
                 text("the docs")
                     .on_press(|_: &()| {})
                     .hover(|s| s.underline())
+                    .focus(|s| s.italic())
                     .active(|s| s.text_color(rgb(0xff0000))),
             )
             .child(" or ")
@@ -9599,6 +11039,16 @@ fn a_span_takes_its_hover_and_press_styles_where_the_pointer_is() {
     assert!(style_at(&t, 5).decoration.underline);
     assert!(!style_at(&t, 4).decoration.underline, "only the span's run");
     assert!(!style_at(&t, 17).decoration.underline);
+    // The keyboard focus coming and going under the pointer: nothing else
+    // of a platform's report counts for a link.
+    c.set_states(docs.node, crate::tailwind::state::FOCUSED);
+    let t = paragraph(&mut c).expect("the span focused");
+    assert!(style_at(&t, 5).decoration.underline);
+    assert!(style_at(&t, 5).italic);
+    c.set_states(docs.node, 0);
+    let t = paragraph(&mut c).expect("the focus moved on");
+    assert!(style_at(&t, 5).decoration.underline);
+    assert!(!style_at(&t, 5).italic);
 
     let press = EventPayload::Press(crate::PressEvent::default());
     c.component_event(docs.node, EventKind::PressDown, &press);

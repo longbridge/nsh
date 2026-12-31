@@ -1208,18 +1208,10 @@ impl Cx {
 
     fn block_content(&self, block: &Block, key: &str, tail: bool, before: Before) -> AnyElement {
         match block {
-            Block::Paragraph { content, align } => match only_images(content) {
-                // Images with no text around them are blocks: as wide as
-                // they ask, at most the text's width.
-                Some(images) => {
-                    let column = self.image_column(&images, key);
-                    let column = match align {
-                        ColumnAlign::Center => column.items_center(),
-                        ColumnAlign::Right => column.items_end(),
-                        ColumnAlign::Left | ColumnAlign::None => column,
-                    };
-                    self.part(column, Part::Paragraph).into_element()
-                }
+            Block::Paragraph { content, align } => match lone_image(content) {
+                Some((image, link)) => self
+                    .part(self.lone_image(image, link, *align, key), Part::Paragraph)
+                    .into_element(),
                 None => self
                     .part(
                         aligned(self.paragraph(content, key, tail), *align),
@@ -1523,6 +1515,14 @@ impl Cx {
         ) -> E {
             marker.when_some(press, |m, (label, press)| m.label(label).on_press(press))
         }
+        // A bullet or a number takes no room, so an item with nothing else in
+        // it would be 0 tall, the next item's marker over its own (#9171).
+        // The marker is in the flow there and its line is the item's; with
+        // the streaming caret, the line is the caret's.
+        let empty = item.children.is_empty() && item.checked.is_none() && !terminal;
+        let caret_line = (empty && tail && self.caret.is_some())
+            .then(|| self.caret_after(self.chrome(text("\u{200b}")), true));
+        let holds_line = empty && caret_line.is_none();
         let marker = match item.checked {
             // A ballot box and a space before the content.
             Some(checked) if terminal => {
@@ -1618,8 +1618,13 @@ impl Cx {
                 let marker_box = MARKER_BOX.max(list_indent(ordered, start, i + 1));
                 let marker = self
                     .chrome(text(marker))
-                    .absolute()
-                    .top(px(0.0))
+                    .map(|marker| {
+                        if holds_line {
+                            marker.self_end()
+                        } else {
+                            marker.absolute().top(px(0.0))
+                        }
+                    })
                     .end(relative(1.0))
                     .w(px(marker_box))
                     .pe(px(MARKER_GAP))
@@ -1670,7 +1675,7 @@ impl Cx {
         // Inside, it is the content's first child: a selection takes
         // the texts in tree order, and a marker comes before the
         // item's text and its nested lists, as it reads.
-        let content = content.child(inside);
+        let content = content.child(inside).child(caret_line);
         let in_done = self.in_done.replace(done);
         let content = self.blocks(content, &item.children, key, tail);
         self.in_done.set(in_done);
@@ -2427,7 +2432,7 @@ impl Cx {
         if self.caret.is_none() {
             return grid;
         }
-        // A last cell of images alone has no text to carry the caret. As in
+        // A last cell of an image alone has no text to carry the caret. As in
         // the general renderer it goes on a line after the table; the tail
         // cell's content decides this, so no render-pass state can race it.
         let image_tail = computed(move || {
@@ -2436,7 +2441,7 @@ impl Cx {
                     r.tail
                         && r.cells
                             .get(columns.saturating_sub(1))
-                            .is_some_and(|cell| only_images(&cell.content).is_some())
+                            .is_some_and(|cell| lone_image(&cell.content).is_some())
                 })
             })
         });
@@ -2554,16 +2559,8 @@ impl Cx {
         end: bool,
         align: ColumnAlign,
     ) -> AnyElement {
-        match only_images(content) {
-            Some(images) => {
-                let column = self.image_column(&images, key);
-                match align {
-                    ColumnAlign::Center => column.items_center(),
-                    ColumnAlign::Right => column.items_end(),
-                    ColumnAlign::Left | ColumnAlign::None => column,
-                }
-                .into_element()
-            }
+        match lone_image(content) {
+            Some((image, link)) => self.lone_image(image, link, align, key).into_element(),
             None => {
                 let t = self.paragraph(content, key, end);
                 // A stretched paragraph typesets at the final width before its animated
@@ -2958,21 +2955,27 @@ impl Cx {
         out
     }
 
-    /// Images that stand alone (a paragraph or a cell with no text), one
-    /// under another.
-    fn image_column(&self, images: &[(&Image, Option<LinkRef<'_>>)], key: &str) -> View {
-        view()
-            .flex_col()
-            .items_start()
-            .children(images.iter().enumerate().map(|(i, (image, link))| {
-                let link = link.map(|(url, title)| {
-                    (
-                        SharedString::from(url.to_owned()),
-                        title.map(|t| SharedString::from(t.to_owned())),
-                    )
-                });
-                self.image(image, link, ImageFlow::Block, &format!("{key}.{i}"))
-            }))
+    /// An image that is all of a paragraph or a cell, aligned as that is.
+    fn lone_image(
+        &self,
+        image: &Image,
+        link: Option<LinkRef<'_>>,
+        align: ColumnAlign,
+        key: &str,
+    ) -> View {
+        let link = link.map(|(url, title)| {
+            (
+                SharedString::from(url.to_owned()),
+                title.map(|t| SharedString::from(t.to_owned())),
+            )
+        });
+        let column = view().flex_col();
+        match align {
+            ColumnAlign::Center => column.items_center(),
+            ColumnAlign::Right => column.items_end(),
+            ColumnAlign::Left | ColumnAlign::None => column.items_start(),
+        }
+        .child(self.image(image, link, ImageFlow::Block, &format!("{key}.0")))
     }
 
     /// Image `image`, in a link to `link` (its URL and title) if it is in
@@ -3056,18 +3059,19 @@ impl Cx {
         // blocks or with kitty graphics); one that cannot shows its alt text
         // in brackets in its box instead.
         let (width, height) = (image.width, image.height);
+        let in_line = matches!(flow, ImageFlow::Inline(_));
         // It failed to load: it takes no room, and its alt text shows.
         let failed = signal(false);
+        let says_both = match (width, height) {
+            (Some(ImageLength::Points(_)), Some(ImageLength::Points(_))) => true,
+            // On its own, its height follows from its share of the text's width.
+            (Some(ImageLength::Fraction(_)), Some(ImageLength::Points(_))) => in_line,
+            _ => false,
+        };
         // Its natural size (a pixel a point, as a browser takes it), once
-        // known, for what its own size leaves to its aspect ratio.
-        let natural = signal(None::<Size<Points>>);
-        let sized =
-            matches!(
-                (width, height),
-                (Some(ImageLength::Points(_)), Some(ImageLength::Points(_)))
-            ) || matches!(flow, ImageFlow::Inline(_)) && width.is_some() && height.is_some();
-        if !sized {
-            let src = image.src.clone();
+        // known, for what it does not say itself.
+        let natural = (!says_both).then(|| {
+            let (natural, src) = (signal(None::<Size<Points>>), image.src.clone());
             spawn(async move {
                 if let Ok(size) = image_size(src).await {
                     natural.set(Some(Size::new(
@@ -3076,77 +3080,50 @@ impl Cx {
                     )));
                 }
             });
-        }
-        let aspect = move || {
             natural
-                .get()
-                .filter(|s| s.width > px(0.0) && s.height > px(0.0))
-                .map(|s| s.width / s.height)
+        });
+        let natural = move || natural.and_then(|size| size.get());
+        // Until then: on its own nothing, or a square of the size it asks
+        // for; in a line most of the line, or as tall as the line.
+        let (blank, blank_ratio) = match (flow, width) {
+            (ImageFlow::Block, _) => (px(0.0), 1.0),
+            (ImageFlow::Inline(line), Some(ImageLength::Points(w))) if w > px(0.0) => {
+                (px(0.0), w / px(line))
+            }
+            (ImageFlow::Inline(line), _) => (px(line * 0.75), 1.0),
+        };
+        let aspect = move || match natural() {
+            Some(s) if s.width > px(0.0) && s.height > px(0.0) => s.width / s.height,
+            _ => blank_ratio,
+        };
+        // As wide as it asks, else as it is, and at most as the text; the
+        // height follows.
+        let asked = move || -> Length {
+            match (width, height) {
+                (Some(w), _) => DefiniteLength::from(w).into(),
+                (None, Some(ImageLength::Points(h))) => (h * aspect()).into(),
+                (None, _) => natural().map_or(blank, |s| s.width).into(),
+            }
         };
         let el = nsh_core::element::image(image.src.clone())
             .on_error(move |_: &str| failed.set(true))
             .object_fit(ResizeMode::Contain)
             .label(SharedString::from(image.alt.clone()))
             .when_some(image.title.clone(), |el, title| el.hint(title));
-        let el = match flow {
-            // At most as wide as the text: as wide as it asks, the height
-            // following (at its natural size when it asks for nothing). The
-            // width is a box's around it, so the image's height follows
-            // the width it ends up with, not the one it asked for.
-            ImageFlow::Block => {
-                let ratio = match (width, height) {
-                    (Some(ImageLength::Points(w)), Some(ImageLength::Points(h))) if h > px(0.0) => {
-                        Some(w / h)
-                    }
-                    _ => None,
-                };
-                let box_width = move || -> Length {
-                    if failed.get() {
-                        return Length::Auto;
-                    }
-                    match (width, height) {
-                        (Some(w), _) => DefiniteLength::from(w).into(),
-                        (None, Some(ImageLength::Points(h))) => {
-                            (h * aspect().unwrap_or(1.0)).into()
-                        }
-                        (None, _) => natural.get().map_or(px(0.0), |s| s.width).into(),
-                    }
-                };
-                let el = el
-                    .rounded(px(8.0))
-                    .w(move || -> Length {
-                        match failed.get() {
-                            true => px(0.0).into(),
-                            false => relative(1.0).into(),
-                        }
-                    })
-                    .aspect_ratio(move || ratio.or_else(aspect).unwrap_or(1.0));
-                let el = match press {
-                    Some(press) => el.role(role).on_press(press),
-                    None => el.role(AccessibilityRole::Image),
-                };
-                let el = el
-                    .when_some(link_menu, |el, menu| el.on_context_menu(menu))
-                    .when_some(hint, |el, hint| el.tooltip(hint));
-                let alt = image.alt.clone();
-                return view()
-                    .w(box_width)
-                    .max_w(relative(1.0))
-                    .child(self.part(el, Part::Image))
-                    .child(when(failed, move || alt_text(alt.clone())))
-                    .into_element();
+        let el = match (width, height) {
+            (Some(ImageLength::Points(w)), Some(ImageLength::Points(h)))
+                if w > px(0.0) && h > px(0.0) =>
+            {
+                el.aspect_ratio(w / h)
             }
-            // In a line of text: its size, else as tall as most of the
-            // line, as gpui-kit's text flow sizes images.
-            ImageFlow::Inline(line) => {
-                let size = move || match failed.get() {
-                    true => Size::new(px(0.0), px(0.0)),
-                    false => inline_image_size(width, height, aspect(), line),
-                };
-                el.w(move || size().width)
-                    .h(move || size().height)
-                    .translate_y(move || inline_image_shift(size().height, line))
+            // A side is zero, or the width a share: the height is as it says.
+            (_, Some(ImageLength::Points(h))) if says_both && in_line => {
+                el.h(move || match failed.get() {
+                    true => px(0.0),
+                    false => h,
+                })
             }
+            _ => el.aspect_ratio(aspect),
         };
         let el = match press {
             Some(press) => el.role(role).on_press(press),
@@ -3155,9 +3132,60 @@ impl Cx {
         let el = el
             .when_some(link_menu, |el, menu| el.on_context_menu(menu))
             .when_some(hint, |el, hint| el.tooltip(hint));
+        let around = view().max_w(relative(1.0));
+        let (el, around) = match flow {
+            ImageFlow::Block => (el.rounded(px(8.0)), around),
+            ImageFlow::Inline(line) => {
+                // How far it moves down follows from the height it asks for.
+                // One narrowed to the text's width is lower than that and
+                // sits nearer to the bottom of its line, which is all its own.
+                let shift = move |height| inline_image_shift(height, line);
+                let el = match (width, height) {
+                    (_, Some(ImageLength::Points(h))) => el.translate_y(shift(h)),
+                    (Some(ImageLength::Points(w)), _) => {
+                        el.translate_y(move || shift(w / aspect()))
+                    }
+                    (None, _) => {
+                        el.translate_y(move || shift(natural().map_or(blank, |s| s.height)))
+                    }
+                    // As tall as it is laid out.
+                    (Some(ImageLength::Fraction(_)), _) => {
+                        let tall = signal(px(line));
+                        el.on_layout(move |b: &Bounds<Points>| {
+                            tall.set(b.size.height.min(px(line)));
+                        })
+                        .translate_y(move || shift(tall.get()))
+                    }
+                };
+                (el, around.flex_row())
+            }
+        };
+        let (el, around) = match width {
+            None | Some(ImageLength::Points(_)) if in_line => {
+                let el = el.max_w(relative(1.0)).w(move || match failed.get() {
+                    true => px(0.0).into(),
+                    false => asked(),
+                });
+                (el, around)
+            }
+            // The width is that of the box around it: a share is of the
+            // text's, and on its own the image's height follows the width it
+            // ends up with, not the one it asked for.
+            _ => (
+                el.w(move || -> Length {
+                    match failed.get() {
+                        true => px(0.0).into(),
+                        false => relative(1.0).into(),
+                    }
+                }),
+                around.w(move || match failed.get() {
+                    true => Length::Auto,
+                    false => asked(),
+                }),
+            ),
+        };
         let alt = image.alt.clone();
-        view()
-            .flex_row()
+        around
             .child(self.part(el, Part::Image))
             .child(when(failed, move || alt_text(alt.clone())))
             .into_element()
@@ -3312,57 +3340,24 @@ fn aligned(t: Text, align: ColumnAlign) -> Text {
     }
 }
 
-/// The images of content that is only images (each in a link or not), with
-/// their links (URL and title): shown as blocks, as gpui-kit shows a
-/// paragraph of images with no text.
-fn only_images(content: &[Inline]) -> Option<Vec<(&Image, Option<LinkRef<'_>>)>> {
-    fn walk<'a>(
-        content: &'a [Inline],
-        link: Option<LinkRef<'a>>,
-        out: &mut Vec<(&'a Image, Option<LinkRef<'a>>)>,
-    ) -> bool {
-        content.iter().all(|inline| match inline {
-            Inline::Image(image) => {
-                out.push((image, link));
-                true
-            }
+/// The image of content that is one image and nothing else, with its link
+/// (URL and title) if it is in one: shown as a block. Several share the
+/// text's lines, as in a browser.
+fn lone_image(content: &[Inline]) -> Option<(&Image, Option<LinkRef<'_>>)> {
+    match content {
+        [Inline::Image(image)] => Some((image, None)),
+        [
             Inline::Link {
                 url,
                 title,
                 content,
-            } => walk(content, Some((url.as_str(), title.as_deref())), out),
-            _ => false,
-        })
-    }
-    let mut out = Vec::new();
-    (walk(content, None, &mut out) && !out.is_empty()).then_some(out)
-}
-
-/// The size of an image in text with lines `line` tall, as gpui-kit's text
-/// flow sizes it: its width and height, one of them and the other from its
-/// aspect ratio (`aspect`, once known; a line until then), or neither and
-/// three quarters of a line tall. A percentage is of the line's height,
-/// the length gpui-kit resolves it against in text.
-fn inline_image_size(
-    width: Option<ImageLength>,
-    height: Option<ImageLength>,
-    aspect: Option<f32>,
-    line: f32,
-) -> Size<Points> {
-    let resolve = |length: ImageLength| match length {
-        ImageLength::Points(points) => points,
-        ImageLength::Fraction(fraction) => fraction.of(px(line)),
-    };
-    let (w, h) = match (width.map(resolve), height.map(resolve)) {
-        (Some(w), Some(h)) => (w, h),
-        (Some(w), None) => (w, aspect.map_or(px(line), |a| w / a)),
-        (None, Some(h)) => (aspect.map_or(h, |a| h * a), h),
-        (None, None) => {
-            let h = px(line * 0.75);
-            (h * aspect.unwrap_or(1.0), h)
+            },
+        ] => {
+            let (image, inner) = lone_image(content)?;
+            Some((image, inner.or(Some((url.as_str(), title.as_deref())))))
         }
-    };
-    Size::new(w.max(px(1.0)), h.max(px(1.0)))
+        _ => None,
+    }
 }
 
 #[module]
@@ -4191,7 +4186,7 @@ fn annotated(code: &CodeBlock) -> Option<&[Inline]> {
 
 #[cfg(test)]
 mod tests {
-    use nsh_core::geometry::{Percentage, Points};
+    use nsh_core::geometry::Points;
 
     use super::*;
 
@@ -4287,68 +4282,33 @@ mod tests {
     }
 
     #[test]
-    fn content_of_images_alone_is_shown_as_blocks() {
+    fn an_image_that_is_all_of_its_content_is_a_block() {
         let link = |content| Inline::Link {
             url: "https://x.y".into(),
             title: Some("X".into()),
             content,
         };
-        let content = [image("a.png"), link(vec![image("b.png")])];
-        let images = only_images(&content).unwrap();
-        let found: Vec<_> = images.iter().map(|(i, l)| (i.src.as_str(), *l)).collect();
+        let found = |content: &[Inline]| {
+            lone_image(content).map(|(i, l)| {
+                let l = l.map(|(url, title)| (url.to_owned(), title.map(str::to_owned)));
+                (i.src.clone(), l)
+            })
+        };
+        assert_eq!(found(&[image("a.png")]), Some(("a.png".into(), None)));
         // The link's title too: the image's hint shows it.
+        let x = Some(("https://x.y".to_owned(), Some("X".to_owned())));
         assert_eq!(
-            found,
-            [("a.png", None), ("b.png", Some(("https://x.y", Some("X"))))]
+            found(&[link(vec![image("b.png")])]),
+            Some(("b.png".into(), x))
         );
-        // Text, even a space, puts the images in its lines, as gpui-kit's
-        // text flow does.
-        assert!(only_images(&[image("a.png"), Inline::text(" "), image("b.png")]).is_none());
-        assert!(only_images(&[link(vec![image("a.png"), Inline::text("x")])]).is_none());
-        assert!(only_images(&[]).is_none());
-    }
-
-    #[test]
-    fn images_in_text_are_sized_as_gpui_kits_flow_sizes_them() {
-        let pt = |p: f32| Some(ImageLength::Points(Points(p)));
-        let size = |w: f32, h: f32| Size::new(px(w), px(h));
-        let line = 24.0;
-        // Both given.
+        // Several, or one with text beside it, even a space, are in lines.
+        assert_eq!(found(&[image("a.png"), link(vec![image("b.png")])]), None);
+        assert_eq!(found(&[image("a.png"), Inline::text(" ")]), None);
         assert_eq!(
-            inline_image_size(pt(32.0), pt(20.0), Some(2.0), line),
-            size(32.0, 20.0)
+            found(&[link(vec![image("a.png"), Inline::text("x")])]),
+            None
         );
-        // One given: the other from the aspect ratio, a line until known.
-        assert_eq!(
-            inline_image_size(pt(40.0), None, Some(2.0), line),
-            size(40.0, 20.0)
-        );
-        assert_eq!(
-            inline_image_size(pt(40.0), None, None, line),
-            size(40.0, 24.0)
-        );
-        assert_eq!(
-            inline_image_size(None, pt(10.0), Some(2.0), line),
-            size(20.0, 10.0)
-        );
-        assert_eq!(
-            inline_image_size(None, pt(10.0), None, line),
-            size(10.0, 10.0)
-        );
-        // Neither: three quarters of the line tall.
-        assert_eq!(
-            inline_image_size(None, None, Some(2.0), line),
-            size(36.0, 18.0)
-        );
-        assert_eq!(inline_image_size(None, None, None, line), size(18.0, 18.0));
-        // A percentage is of the line's height.
-        let half = Some(ImageLength::Fraction(Percentage(0.5)));
-        assert_eq!(inline_image_size(half, half, None, line), size(12.0, 12.0));
-        // Never below a point.
-        assert_eq!(
-            inline_image_size(pt(0.0), pt(0.0), None, line),
-            size(1.0, 1.0)
-        );
+        assert_eq!(found(&[]), None);
     }
 
     /// An inline image as tall as its line or less is centered on it; a

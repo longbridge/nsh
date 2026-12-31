@@ -159,12 +159,16 @@ struct Shown {
 /// The focus to restore when an alert closes ([`Shown::focus_before`]).
 struct FocusBefore {
     window: objc2::rc::Weak<objc2_app_kit::NSWindow>,
-    view: Option<objc2::rc::Weak<NSView>>,
+    /// The view that had it, and which of its stops of Tab that was.
+    view: Option<(objc2::rc::Weak<NSView>, crate::links::Stop)>,
 }
 
 /// Where an alert shows ([`show_dialog`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Shows {
+    /// Nowhere yet: a sheet once the batch that raised it is applied
+    /// ([`show_sheet`]).
+    Opening,
     /// As a sheet of a window the user sees.
     Sheet,
     /// On its own, after the alert shown on its own now ([`run_alone`]).
@@ -1143,12 +1147,15 @@ pub(crate) fn command(surface: &Rc<Surface>, id: NodeId, command: &Command) {
                 }
             });
         }
-        // The status bar is a phone's; layout animations arrive as mount
-        // items.
+        // The status bar and the screen's orientations are a phone's; layout
+        // animations arrive as mount items.
         Command::StatusBar(_)
         | Command::SetStatusBar(_)
+        | Command::Orientations(_)
         | Command::LayoutAnimation(_)
-        | Command::CancelPress => {}
+        | Command::CancelPress
+        // `SetJsResponder` ends them.
+        | Command::EndPresses => {}
         // The app's design tokens, for the platform's own controls: here
         // they are AppKit's (`NSAlert`, `NSMenu`), drawn in the system's
         // look, and the app's views already have the tokens resolved.
@@ -1233,7 +1240,7 @@ fn end_dialogs(surface: &Surface, only: Option<u32>) {
                     log::warn!("macos: an alert stays up under another app-modal window");
                 }
             }
-            Shows::Waiting => {}
+            Shows::Opening | Shows::Waiting => {}
         }
     }
 }
@@ -1497,6 +1504,7 @@ fn show_dialog(surface: &Rc<Surface>, dialog: &AlertDialogRequest) {
     // The window the user is in (a window of the app's own when it has the
     // keyboard) while they see it; `None`: on its own, the app activated.
     let window = crate::window::panel_window(surface);
+    let id = dialog.id;
     SYSTEM.with(|s| {
         s.borrow_mut().dialogs.push(Shown {
             surface: Rc::downgrade(surface),
@@ -1505,21 +1513,63 @@ fn show_dialog(surface: &Rc<Surface>, dialog: &AlertDialogRequest) {
             order,
             focus_before: focus_before(surface),
             shows: if window.is_some() {
-                Shows::Sheet
+                Shows::Opening
             } else {
                 Shows::Waiting
             },
         })
     });
     match window {
-        Some(window) => {
+        // Not now: a batch is applied in a transaction of Core Animation's
+        // (`surface::quiet`), and AppKit runs a sheet's opening animation
+        // before `beginSheetModalForWindow:` returns. Begun in the batch, no
+        // frame of the animation reached the screen: the alert showed only
+        // once it was over, some 270 ms late (#8700).
+        Some(_) => {
+            let surface = Rc::downgrade(surface);
+            crate::surface::after_batch(move || {
+                if let Some(surface) = surface.upgrade() {
+                    show_sheet(&surface, id);
+                }
+            });
+        }
+        None => schedule_alone(),
+    }
+}
+
+/// Begins the sheet of `surface`'s dialog `id`, unless it was answered or
+/// taken back since [`show_dialog`]; on its own if its window went out of
+/// sight meanwhile.
+fn show_sheet(surface: &Rc<Surface>, id: u32) {
+    let opening = |d: &Shown| {
+        d.shows == Shows::Opening
+            && d.answer.id == id
+            && d.surface.upgrade().is_some_and(|s| Rc::ptr_eq(&s, surface))
+    };
+    if !SYSTEM.with(|s| s.borrow().dialogs.iter().any(opening)) {
+        return;
+    }
+    let window = crate::window::panel_window(surface);
+    let alert = SYSTEM.with(|s| {
+        let mut s = s.borrow_mut();
+        let shown = s.dialogs.iter_mut().find(|d| opening(d))?;
+        shown.shows = if window.is_some() {
+            Shows::Sheet
+        } else {
+            Shows::Waiting
+        };
+        Some(shown.alert.clone())
+    });
+    match (alert, window) {
+        (Some(alert), Some(window)) => {
             let handler = {
                 let alert = alert.clone();
                 RcBlock::new(move |response: NSModalResponse| closed(&alert, response))
             };
             alert.beginSheetModalForWindow_completionHandler(&window, Some(&handler));
         }
-        None => schedule_alone(),
+        (Some(_), None) => schedule_alone(),
+        (None, _) => {}
     }
 }
 
@@ -1563,10 +1613,15 @@ fn focused_view(window: &objc2_app_kit::NSWindow) -> Option<Retained<NSView>> {
 fn focus_before(surface: &Surface) -> Option<FocusBefore> {
     let window = surface.root.ns().window()?;
     let root = crate::input::root_in(surface, &window);
-    let view = focused_view(&window).filter(|v| !std::ptr::eq(&**v, root.ns()));
+    let view = focused_view(&window)
+        .filter(|v| !std::ptr::eq(&**v, root.ns()))
+        .and_then(|v| crate::view::NshView::from_ns(&v));
     Some(FocusBefore {
         window: objc2::rc::Weak::from_retained(&window),
-        view: view.map(|v| objc2::rc::Weak::from_retained(&v)),
+        view: view.map(|v| {
+            let stop = crate::links::focused_stop(&v);
+            (objc2::rc::Weak::new(v.ns()), stop)
+        }),
     })
 }
 
@@ -1582,14 +1637,16 @@ fn restore_focus(surface: &Surface, before: &FocusBefore) {
     let previous = before
         .view
         .as_ref()
-        .and_then(|w| w.load())
-        .filter(|v| {
+        .and_then(|(view, stop)| Some((view.load()?, *stop)))
+        .filter(|(v, _)| {
+            // A text can be only a layer again, in no window of its own.
+            let v = crate::access::hosting(v);
             v.window().is_some_and(|w| std::ptr::eq(&*w, &*window))
                 && !v.isHiddenOrHasHiddenAncestor()
         })
-        .and_then(|v| crate::view::NshView::from_ns(&v));
+        .and_then(|(v, stop)| Some((crate::view::NshView::from_ns(&v)?, stop)));
     let now = focused_view(&window);
-    if let Some(view) = previous {
+    if let Some((view, stop)) = previous {
         if now.as_deref().is_some_and(|n| std::ptr::eq(n, view.ns())) {
             return;
         }
@@ -1598,8 +1655,8 @@ fn restore_focus(surface: &Surface, before: &FocusBefore) {
                 crate::text_input::focus(&view);
                 return;
             }
-        } else if crate::input::is_key_stop(&view)
-            && crate::popup::make_first_responder(&window, Some(view.ns()))
+        } else if crate::links::takes(&view, stop)
+            && crate::links::move_to(&window, view.ns(), stop)
         {
             return;
         }
@@ -1755,7 +1812,9 @@ pub(crate) fn answer_dialog(surface: &Rc<Surface>, button: Option<&str>) -> Resu
         None => None,
     };
     match (shows, pressed) {
-        (Shows::Waiting, pressed) => {
+        // As a click on it: a disabled button does nothing.
+        (Shows::Opening | Shows::Waiting, Some((button, _))) if !button.isEnabled() => {}
+        (Shows::Opening | Shows::Waiting, pressed) => {
             let response = pressed.map_or(objc2_app_kit::NSModalResponseCancel, |(_, n)| {
                 NSAlertFirstButtonReturn + n as NSModalResponse
             });
@@ -2146,7 +2205,7 @@ mod tests {
 
     #[test]
     fn alerts_on_their_own_show_one_at_a_time_oldest_first() {
-        use Shows::{Alone, Sheet, Waiting};
+        use Shows::{Alone, Opening, Sheet, Waiting};
         // The oldest waiting one shows; sheets are no turn of theirs.
         assert_eq!(next_alone([Sheet, Waiting, Waiting]), Some(1));
         assert_eq!(next_alone([Waiting, Sheet, Waiting]), Some(0));
@@ -2157,6 +2216,9 @@ mod tests {
         assert_eq!(next_alone([Sheet, Alone, Waiting, Waiting]), None);
         // Nothing to show.
         assert_eq!(next_alone([Sheet, Sheet]), None);
+        // One about to be a sheet is no turn of theirs either.
+        assert_eq!(next_alone([Opening, Waiting]), Some(1));
+        assert_eq!(next_alone([Opening]), None);
         assert_eq!(next_alone([]), None);
     }
 
@@ -2185,8 +2247,7 @@ mod tests {
 
     /// A private pasteboard holding `bytes` as `kind`.
     fn board(kind: &str, bytes: &[u8]) -> objc2::rc::Retained<NSPasteboard> {
-        let board = NSPasteboard::pasteboardWithUniqueName();
-        board.clearContents();
+        let board = crate::test_appkit::pasteboard();
         board.setData_forType(Some(&NSData::with_bytes(bytes)), &NSString::from_str(kind));
         board
     }
@@ -2256,12 +2317,14 @@ mod tests {
 
     #[test]
     fn html_as_browsers_copy_it() {
+        let _appkit = crate::test_appkit::lock();
         let board = board("public.html", b"<p>a <b>b</b></p>");
         assert_eq!(pasted_html(&board).as_deref(), Some("<p>a <b>b</b></p>"));
     }
 
     #[test]
     fn web_archive_main_resource() {
+        let _appkit = crate::test_appkit::lock();
         let html = "<p>caf\u{e9} <b>b</b></p>";
         let main = NSDictionary::<NSString, AnyObject>::from_slices(
             &[
@@ -2293,6 +2356,7 @@ mod tests {
 
     #[test]
     fn rtf_as_html_with_inline_styles() {
+        let _appkit = crate::test_appkit::lock();
         let rtf = br"{\rtf1\ansi{\fonttbl\f0 Helvetica;}\f0 a \b bold\b0  \i it\i0\par}";
         let board = board("public.rtf", rtf);
         let html = pasted_html(&board).unwrap();
@@ -2303,15 +2367,16 @@ mod tests {
 
     #[test]
     fn no_formatted_content() {
+        let _appkit = crate::test_appkit::lock();
         let board = board("public.utf8-plain-text", b"plain");
         assert_eq!(pasted_html(&board), None);
     }
 
     #[test]
     fn pasted_falls_back_to_inline_image_when_file_url_is_unreadable() {
+        let _appkit = crate::test_appkit::lock();
         let board_of = |entries: &[(&str, &[u8])]| {
-            let board = NSPasteboard::pasteboardWithUniqueName();
-            board.clearContents();
+            let board = crate::test_appkit::pasteboard();
             let item = NSPasteboardItem::new();
             for (kind, bytes) in entries {
                 let _ = item.setData_forType(&NSData::with_bytes(bytes), &NSString::from_str(kind));
@@ -2362,8 +2427,8 @@ mod tests {
 
     #[test]
     fn pasteboard_types_include_custom_and_exclude_empty() {
-        let empty = NSPasteboard::pasteboardWithUniqueName();
-        empty.clearContents();
+        let _appkit = crate::test_appkit::lock();
+        let empty = crate::test_appkit::pasteboard();
         assert!(!has_pasted_types(&empty));
 
         let custom = board("com.example.custom-content", br#"{"text":"hi"}"#);

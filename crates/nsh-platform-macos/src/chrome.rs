@@ -79,9 +79,9 @@ use objc2_app_kit::{
     NSApplication, NSButton, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSImage,
     NSMenu, NSMenuItem, NSRunningApplication, NSScreen, NSView, NSViewFrameDidChangeNotification,
     NSWindow, NSWindowButton, NSWindowDidMoveNotification, NSWindowDidResizeNotification,
-    NSWindowStyleMask, NSWindowTitleVisibility,
+    NSWindowLevel, NSWindowStyleMask, NSWindowTitleVisibility,
 };
-use objc2_core_graphics::CGImage;
+use objc2_core_graphics::{CGImage, kCGMainMenuWindowLevel};
 use objc2_foundation::{
     NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize,
     NSString, NSUserDefaults, ns_string,
@@ -1312,6 +1312,21 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
         DesktopCommand::Restart => crate::app::restart_app(),
         DesktopCommand::SetMenu(items) => set_menu(surface, items.clone()),
         DesktopCommand::SetMenuLabels(labels) => relabel(surface, labels),
+        // A background test can have no AppKit key window. Keep the action
+        // on its own responder chain even then, as the test keyboard does.
+        #[cfg(feature = "dev")]
+        DesktopCommand::PerformMenuRole(
+            role @ (MenuRole::Copy | MenuRole::Cut | MenuRole::Paste),
+        ) if surface.testing() => {
+            let action = role_action(*role);
+            if let Some(window) = crate::window::key_window(surface)
+                && let Some(responder) = crate::popup::focus_window(&window).firstResponder()
+                && !crate::text_input::secure_clipboard(&responder, action)
+            {
+                // SAFETY: a standard editing action with no sender.
+                unsafe { responder.tryToPerform_with(action, None) };
+            }
+        }
         DesktopCommand::PerformMenuRole(role) => perform(*role),
         // The menu bar is the system's.
         DesktopCommand::SetMenuBar(_) => {}
@@ -1590,7 +1605,8 @@ pub(crate) fn mouse_down(surface: &Surface, event: &NSEvent, x: f32, y: f32) -> 
             _ => window.zoom(None),
         }
     } else {
-        drag_window(surface, &window, event);
+        let pressed = crate::input::ScreenPress::new(surface, &window, event, x, y);
+        drag_window(surface, &window, event, pressed);
     }
     true
 }
@@ -1598,7 +1614,12 @@ pub(crate) fn mouse_down(surface: &Surface, event: &NSEvent, x: f32, y: f32) -> 
 /// Moves `window` with the pointer from `event`, a press on a drag region or its
 /// first drag past the slop: the window server does it, as it moves one by its
 /// title bar (snapping, Spaces, below the menu bar unless its level is above it).
-pub(crate) fn drag_window(surface: &Surface, window: &NSWindow, event: &NSEvent) {
+pub(crate) fn drag_window(
+    surface: &Surface,
+    window: &NSWindow,
+    event: &NSEvent,
+    pressed: crate::input::ScreenPress,
+) {
     // The window server also moves a window that is not movable. A panel stays put.
     let panel = window
         .styleMask()
@@ -1607,7 +1628,105 @@ pub(crate) fn drag_window(surface: &Surface, window: &NSWindow, event: &NSEvent)
         return;
     }
     crate::input::window_drag_started(surface, window);
+    let caught_up = catch_up_with_pointer(window, pressed);
+    surface.input.late_drag.set(caught_up);
     window.performWindowDragWithEvent(event);
+}
+
+/// Moves `window` by what the pointer covered since `pressed`. The window
+/// server drags a window from where the pointer is when `performWindowDragWithEvent:`
+/// is called, whatever the event says: what the pointer covered while the main thread
+/// was busy would stay between them for the whole drag (#8527). It has to go in the same
+/// transaction as the native drag: once flushed, the drag starts from the old place again.
+fn catch_up_with_pointer(
+    window: &NSWindow,
+    pressed: crate::input::ScreenPress,
+) -> Option<LateDrag> {
+    // It may have entered full screen while the button was held.
+    if full_screen(window) {
+        return None;
+    }
+    let missed = pressed.pointer_since();
+    let at = NSEvent::mouseLocation();
+    // As in the native drag, a window above the menu bar's level may cover it.
+    let ceiling = if window.level() > kCGMainMenuWindowLevel as NSWindowLevel {
+        None
+    } else {
+        NSScreen::screens(MainThreadMarker::from(window))
+            .iter()
+            .find(|screen| {
+                // A pointer in the top row is at the frame's top edge, which is also
+                // the bottom edge of a display above (as in `NSMouseInRect`).
+                let frame = screen.frame();
+                at.x >= frame.origin.x
+                    && at.x < frame.origin.x + frame.size.width
+                    && at.y > frame.origin.y
+                    && at.y <= frame.origin.y + frame.size.height
+            })
+            .map(|screen| {
+                let visible = screen.visibleFrame();
+                visible.origin.y + visible.size.height
+            })
+    };
+    let frame = window.frame();
+    let origin = caught_up_origin(frame, missed, ceiling);
+    if origin == frame.origin {
+        return None;
+    }
+    window.setFrameOrigin(origin);
+    Some(LateDrag {
+        pointer: at,
+        from: frame.origin,
+        origin,
+    })
+}
+
+/// A native drag whose window [`catch_up_with_pointer`] moved first.
+#[derive(Clone, Copy)]
+pub(crate) struct LateDrag {
+    pointer: NSPoint,
+    /// Where the press found the window, and where it was moved to.
+    from: NSPoint,
+    origin: NSPoint,
+}
+
+impl LateDrag {
+    /// The button went up. A pointer that did not move during the native drag leaves the
+    /// window where the press found it: the window server puts it back there. It goes to
+    /// its place again, by way of another one, since AppKit may still have it there and would
+    /// not send the same place. A window the app moved meanwhile is left to the window server,
+    /// as in a drag that started on time.
+    pub(crate) fn released(self, window: &NSWindow) {
+        // AppKit may have heard of the way back by now, or not yet.
+        let at = window.frame().origin;
+        if NSEvent::mouseLocation() != self.pointer
+            || (at != self.origin && at != self.from)
+            || full_screen(window)
+        {
+            return;
+        }
+        window.setFrameOrigin(NSPoint::new(self.origin.x + 1.0, self.origin.y));
+        window.setFrameOrigin(self.origin);
+    }
+}
+
+/// Where a window of `frame` goes for a pointer that covered `(dx, dy)` (Cocoa screen
+/// coordinates, `y` up) before its drag began. The drag's slop is left out, so a drag
+/// that begins on time does not start with a jump. The window's top goes no higher than
+/// `ceiling`, the menu bar's bottom, unless it is above it already. In whole points, so
+/// the window stays on the pixel grid.
+fn caught_up_origin(frame: NSRect, (dx, dy): (f64, f64), ceiling: Option<f64>) -> NSPoint {
+    let distance = dx.hypot(dy);
+    if distance <= crate::input::WINDOW_DRAG_SLOP {
+        return frame.origin;
+    }
+    let part = 1.0 - crate::input::WINDOW_DRAG_SLOP / distance;
+    let (dx, mut dy) = ((dx * part).round(), (dy * part).round());
+    if let Some(ceiling) = ceiling {
+        let room = ceiling - (frame.origin.y + frame.size.height);
+        dy = dy.min(room.max(0.0));
+    }
+    NSPoint::new(frame.origin.x + dx, frame.origin.y + dy)
 }
 
 /// Whether `rect` holds `point`, its edges included.
@@ -1899,6 +2018,11 @@ fn standard_windows_menu(bar: &NSMenu) -> Option<Retained<NSMenu>> {
 /// Until the core's labels arrive, the bundle's language labels it, so the
 /// first bar does not show in English before them (#3770).
 pub(crate) fn show_standard_menu(surface: &Surface) {
+    // If the app already installed its own menu bar (or the standard menu is
+    // already shown) before the deferred post-launch pass ran, leave it alone.
+    if surface.chrome.menu.borrow().is_some() || surface.chrome.standard_menu.borrow().is_some() {
+        return;
+    }
     if *surface.chrome.labels.borrow() == MenuLabels::default() {
         let localizations = objc2_foundation::NSBundle::mainBundle().preferredLocalizations();
         let first = localizations.firstObject().map(|l| l.to_string());
@@ -2188,13 +2312,7 @@ fn build_menu(
                 if let Some(checked) = action.checked {
                     ns.setState(if checked { 1 } else { 0 });
                 }
-                // `NSMenuItem.subtitle` is macOS 14.4's; earlier systems
-                // show the label alone.
-                if let Some(subtitle) = &action.subtitle
-                    && ns.respondsToSelector(sel!(setSubtitle:))
-                {
-                    ns.setSubtitle(Some(&NSString::from_str(subtitle)));
-                }
+                set_subtitle(&ns, action.subtitle.as_deref());
                 set_icon(
                     surface,
                     &ns,
@@ -2211,11 +2329,13 @@ fn build_menu(
                 items,
                 icon,
                 symbol,
+                subtitle,
                 ..
             } => {
                 // Inline sections are expanded in the core / nsh-js before
                 // any menu reaches the desktops.
                 let ns = holder(surface, label, *enabled, items, loads, dispatch);
+                set_subtitle(&ns, subtitle.as_deref());
                 set_icon(surface, &ns, icon.as_ref(), symbol.as_deref(), loads);
                 menu.addItem(&ns);
                 last_separator = false;
@@ -2223,6 +2343,16 @@ fn build_menu(
         }
     }
     menu
+}
+
+/// The second line of `item`. `NSMenuItem.subtitle` is macOS 14.4's;
+/// earlier systems show the label alone.
+fn set_subtitle(item: &NSMenuItem, subtitle: Option<&str>) {
+    if let Some(subtitle) = subtitle
+        && item.respondsToSelector(sel!(setSubtitle:))
+    {
+        item.setSubtitle(Some(&NSString::from_str(subtitle)));
+    }
 }
 
 /// An item holding a submenu of `items`.
@@ -2541,6 +2671,30 @@ mod tests {
     }
 
     #[test]
+    fn a_late_drag_catches_up_with_the_pointer() {
+        let point = NSPoint::new;
+        let frame = NSRect::new(point(300.0, 400.0), NSSize::new(240.0, 120.0));
+        let moved = |dx: f64, dy: f64, ceiling| {
+            let origin = caught_up_origin(frame, (dx, dy), ceiling);
+            (origin.x - frame.origin.x, origin.y - frame.origin.y)
+        };
+        // A drag that begins on time, right past the slop, does not jump.
+        assert_eq!(moved(0.0, 0.0, None), (0.0, 0.0));
+        assert_eq!(moved(3.0, 0.0, None), (0.0, 0.0));
+        assert_eq!(moved(2.5, -2.0, None), (0.0, 0.0));
+        // A late one makes up for what the pointer covered, less the slop.
+        assert_eq!(moved(107.0, 0.0, None), (104.0, 0.0));
+        assert_eq!(moved(-60.0, 80.0, None), (-58.0, 78.0));
+        // The top (520) stops at the menu bar, and only going up.
+        assert_eq!(moved(-60.0, 80.0, Some(550.0)), (-58.0, 30.0));
+        assert_eq!(moved(-60.0, -80.0, Some(550.0)), (-58.0, -78.0));
+        assert_eq!(moved(0.0, 80.0, Some(520.0)), (0.0, 0.0));
+        // A window already over the menu bar is not pushed back down.
+        assert_eq!(moved(53.0, 0.0, Some(500.0)), (50.0, 0.0));
+        assert_eq!(moved(0.0, 80.0, Some(500.0)), (0.0, 0.0));
+    }
+
+    #[test]
     fn full_screen_reveal_keeps_the_app_offset_on_a_second_display() {
         let offset = Some((16.0, 15.0));
         let position = |left, close| full_screen_position(offset, left, close, 48.0, 14.0);
@@ -2683,6 +2837,7 @@ mod tests {
             items: vec![role(MenuRole::About), hide, role(MenuRole::Quit)],
             icon: None,
             symbol: None,
+            subtitle: None,
             inline: false,
         };
         let mut bar = nsh_core::desktop::menu_bar(&[app], true);

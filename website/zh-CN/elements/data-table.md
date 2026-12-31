@@ -173,7 +173,7 @@ const page = signal({ start: 0, rows: load(0) });
 
 行从数据中的 0 开始计数，列是它在 `columns` 中的索引，不受用户移动后顺序的影响。`onSelectionChange` 报告用户的选择（没有选择时为 `null`）。`selection` 属性由应用设置选择，从某个选择变为 `null` 会清除选择；始终不设置时由表格自己保存。`onDoublePress` 报告一行、一个单元格或一个标题被连按两次，`onContextMenu` 报告次要按下或长按，并给出应用打开 [`Menu`](./menu.md) 的位置。两者都指出指针下的单元格（`row` 和 `column`）、行号（只有 `row`）或标题（只有 `column`）。在下一次按下之前，请求菜单的单元格带有 `cellActive` 部件；单元格不可选时，则是它所在的行带有 `rowActive` 部件。
 
-屏幕阅读器得到一个网格（名称来自 `accessibilityLabel`），其表头和表体中的每一行都包含自己的分组标签、列标题和单元格；被选中的会读出为已选中。
+屏幕阅读器得到一个网格（名称来自 `accessibilityLabel`），其表头和表体中的每一行都包含自己的分组标签、列标题和单元格；被选中的会读出为已选中。表格的 Tab 停靠点也会读出表格的名称。排序按钮的名称是 `Sort by` 加所在列的标题，已排序时值为 `ascending` 或 `descending`。调整列宽的手柄只能用指针拖动，屏幕阅读器会跳过它们。
 
 ### 拖选单元格区域
 
@@ -181,7 +181,7 @@ const page = signal({ start: 0, rows: load(0) });
 
 `onSelectionChange` 和表格引用的 `selection()` 都会返回 `{ row, column, range: { start, end, active? } }`。区域包含起点和终点，每个坐标包含零起始的行索引和列定义索引，区间内的列按屏幕上的顺序计算，包含夹在中间的 `selectable: false` 列。鼠标框选的起点和终点都在可选列上。`active` 缺省时使用 `start`，外层的 `row` 和 `column` 指向活动单元格。应用也可以通过 `selection` 或 `select()` 设置该区域。方向键从活动单元格移动。
 
-复制快捷键和 `copy()` 从选区顶部开始，最多复制前 100,000 行。每行都按显示顺序复制选中的全部列。单元格以制表符分隔，行以换行分隔。选中多个单元格时，包含制表符、换行或引号的文本加引号，便于粘贴到电子表格。复制使用表格收到的 `data`，包括视口以外的单元格。缺少的值留空。
+复制快捷键和 `copy()` 从选区顶部开始，最多复制前 100,000 行。每行都按显示顺序复制选中的全部列。单元格以制表符分隔，行以换行分隔。选中多个单元格时，包含制表符、换行或引号的文本加引号，便于粘贴到电子表格，同时在不超过 10,000 个单元格且 HTML 不超过 1 MiB 时附带一份 HTML `<table>`，让富文本编辑器和电子表格保留行列结构、空白和多行换行（换行使用 `mso-data-placement:same-cell` 以保持在 Excel 的同一单元格内）。超出上限的选区、单个单元格、整行、整列以及终端中只复制纯文本；GPUI 仅保留纯文本。复制使用表格收到的 `data`，包括视口以外的单元格。缺少的值留空。
 
 用 `selectionFill` 和 `selectionOutline` 设置选区样式。表格自动为选区内的行号应用 `rowHeaderHighlighted`，为列标题应用 `headerCellSelected`。
 
@@ -357,9 +357,9 @@ const status: DataTableColumn = {
 
 列自己的 `renderCell` 只绘制这一列；其他列保留原生文本、对齐、字体和正负号样式，也不调用 JavaScript。表格的 `renderCell` 绘制所有没有自己 `renderCell` 的列。Rust 中设置 `column.render_cell = Some(Renderer::new(|cell: &DataTableCell| ...))`。`autoFit`、复制和 `dump()` 使用单元格原文，不使用渲染出的内容。
 
-单元格里带 `onPress` 的视图（例如复制按钮）会收到按在它上面的按下，这时表格不会选中该行，也不会触发 `onRowPress`；按在单元格其他位置照常选中行。这类视图只收到 `onPress`，不显示悬停和按下状态的样式。
+单元格里带 `onPress` 的视图（例如复制按钮）会收到按在它上面的按下，这时表格不会选中该行，也不会触发 `onRowPress`；按在单元格其他位置照常选中行。指针按在它上面时，它的 `active:` 类和其中的 `group-active:` 类生效；滚动或拖选接管指针时，按下样式随即取消。
 
-`fontFamily` 和 `fontSize`（默认 `14`）设置单元格的字体，表格也用它来测量文字以适配列宽。
+`fontFamily` 和 `fontSize`（默认 `14`）设置单元格的字体，表格也用它来测量文字以适配列宽。列的 `cellClass`、`positiveClass`、`negativeClass` 和 `cellClasses` 改变文字样式时（例如 `tabular-nums`、`font-bold`），按改变后的样式测量；这些类的内边距用 `fitPadding` 补上。
 
 <a id="the-ref"></a>
 
@@ -380,7 +380,7 @@ const status: DataTableColumn = {
 | `setColumnWidth(key, width)` | 在限制范围内设置列宽。 |
 | `fitColumn(key)` | 把列设为其最宽文字和标题所需的宽度，范围是视野中的行及其周围最多一千行。返回宽度。 |
 | `dump(start?, end?)` | 给定行（默认全部已持有的行）和标题的文字，与显示一致：`{ headers, rows }`，用于导出。 |
-| `copy()` | 把选中内容的文字放到剪贴板，列以制表符分隔，行以换行分隔。 |
+| `copy()` | 把选中内容的文字放到剪贴板，列以制表符分隔，行以换行分隔；多单元格选区同时附带 HTML `<table>`。 |
 | `focus()`、`blur()` | 让表格获得或交出键盘。 |
 | `menuTarget()`、`clearMenuTarget()` | 上一次请求上下文菜单的位置（`{ row?, column? }`，由 `cellActive` / `rowActive` 标记），以及在应用的菜单关闭时清除该标记。 |
 

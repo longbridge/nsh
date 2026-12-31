@@ -12,7 +12,7 @@ use nsh_core::{
 };
 
 use super::{
-    Agent, DragOptions, Key, LANDING, Native, RemoteScene, StepOutcome, TestStep,
+    Agent, DragOptions, HeldPointer, Key, LANDING, Native, RemoteScene, StepOutcome, TestStep,
     refuse_custom_drag,
 };
 
@@ -96,7 +96,10 @@ fn agent(input: Input) -> Agent {
         Box::new(input),
     );
     *agent.viewport.lock().unwrap() = Some(size);
-    *agent.held.lock().unwrap() = Some(position());
+    *agent.held.lock().unwrap() = Some(HeldPointer {
+        at: position(),
+        rest_ms: 0,
+    });
     agent
 }
 
@@ -123,7 +126,13 @@ fn failed_up_keeps_the_owner_and_blocks_new_down_until_a_retry_succeeds() {
     fail.store(true, Ordering::Relaxed);
     let agent = agent(input);
     assert_eq!(agent.drop_held(), Err("Up failed".into()));
-    assert_eq!(*agent.held.lock().unwrap(), Some(position()));
+    assert_eq!(
+        *agent.held.lock().unwrap(),
+        Some(HeldPointer {
+            at: position(),
+            rest_ms: 0,
+        })
+    );
     assert_eq!(
         agent.drag("id:any", 10.0, 0.0, DragOptions::default()),
         Err("Up failed".into())
@@ -152,4 +161,151 @@ fn closing_releases_the_held_finger_before_quitting() {
     );
     assert_eq!(*agent.held.lock().unwrap(), None);
     assert_eq!(*events.lock().unwrap(), ["up", "quit"]);
+}
+
+struct UnsupportedDrag;
+
+impl Native for UnsupportedDrag {
+    fn bounds(&self, _: NodeId) -> Option<Bounds<Points>> {
+        None
+    }
+    fn viewport(&self) -> Size<Points> {
+        Size::new(Points(100.0), Points(100.0))
+    }
+    fn press(&self, _: Point<Points>) {}
+    fn long_press(&self, _: Point<Points>, _: Duration) {}
+    fn scroll(&self, _: Point<Points>, _: Point<Points>) {}
+    fn drag(&self, _: Point<Points>, _: Point<Points>, _: DragOptions) -> Result<(), String> {
+        Ok(())
+    }
+    fn type_text(&self, _: &str) {}
+    fn key(&self, _: Key) {}
+    fn input_text(&self, _: NodeId) -> Option<String> {
+        None
+    }
+    fn back(&self) -> Result<(), String> {
+        Ok(())
+    }
+    fn answer_dialog(&self, _: Option<&str>) -> Result<(), String> {
+        Ok(())
+    }
+    fn animating(&self) -> bool {
+        false
+    }
+    fn screenshot(&self) -> Result<Vec<u8>, String> {
+        Ok(Vec::new())
+    }
+    fn resize(&self, _: Points, _: Points) -> Result<(), String> {
+        Ok(())
+    }
+    fn set_dark(&self, _: bool) -> Result<(), String> {
+        Ok(())
+    }
+    fn quit(&self) {}
+}
+
+#[test]
+fn default_drag_and_hold_and_drop_report_unsupported_here() {
+    let native = UnsupportedDrag;
+    let at = position();
+    let hold_err = native
+        .drag_and_hold(at, at, DragOptions::default())
+        .unwrap_err();
+    let drop_err = native.drop_at(at).unwrap_err();
+    assert!(
+        hold_err.starts_with("`dragAndHold` is unsupported here: "),
+        "{hold_err}"
+    );
+    assert!(
+        drop_err.starts_with("`drop` is unsupported here: "),
+        "{drop_err}"
+    );
+    #[cfg(feature = "js")]
+    {
+        assert_eq!(
+            crate::failure::code_of(&hold_err),
+            Some(crate::failure::UNSUPPORTED)
+        );
+        assert_eq!(
+            crate::failure::code_of(&drop_err),
+            Some(crate::failure::UNSUPPORTED)
+        );
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+#[test]
+fn paused_clock_release_rests_moved_drags_once_and_skips_stationary_holds() {
+    use nsh_core::prelude::*;
+    use nsh_dev::protocol::{ClockChange, TestEnvironment};
+    use nsh_engine::EngineConfig;
+
+    #[component]
+    fn Empty() -> impl IntoElement {
+        view().flex_1()
+    }
+
+    let model = Arc::new(super::Model::default());
+    let mut environment = TestEnvironment::default();
+    environment.clock = Some(0.0);
+    model.set_up(Vec::new(), false, environment, Arc::new(|_| {}));
+    let mut config = EngineConfig::new(crate::windowed_root::<Empty>());
+    model.set_up_engine(&mut config);
+    let clock = config.clock.clone();
+    let (engine, batches) = crate::start(config).unwrap();
+    model.engine_started(engine.control());
+    let feeding = model.clone();
+    std::thread::spawn(move || {
+        while let Ok(batch) = batches.recv() {
+            feeding.apply(&batch);
+        }
+    });
+
+    let input = input();
+    let fail = input.fail_up.clone();
+    let size = input.viewport();
+    let agent = Agent::new(model.clone(), Box::new(input));
+    *agent.viewport.lock().unwrap() = Some(size);
+    model.move_clock(ClockChange::Pause).unwrap();
+    assert!(model.clock_held());
+
+    // Stationary hold (`rest_ms: 0`) must not advance a paused clock on drop.
+    let before = clock.now();
+    *agent.held.lock().unwrap() = Some(HeldPointer {
+        at: position(),
+        rest_ms: 0,
+    });
+    assert_eq!(agent.release_held(), Ok(true));
+    assert_eq!(clock.now(), before);
+
+    // A moved drag deducts elapsed app time from explicit clock advances,
+    // intervening `play()` gestures, and resumed `next_frame()` steps, then
+    // rests only the remainder once even across a failed release retry.
+    let before = clock.now();
+    *agent.held.lock().unwrap() = Some(HeldPointer {
+        at: position(),
+        rest_ms: nsh_core::input::VELOCITY_WINDOW as u64,
+    });
+    agent.advance_clock(ClockChange::RunFor { ms: 25 }).unwrap();
+    agent
+        .play(|| std::thread::sleep(Duration::from_millis(20)))
+        .unwrap();
+    agent.advance_clock(ClockChange::Resume).unwrap();
+    agent.next_frame(0, Duration::from_millis(16)).unwrap();
+    agent.advance_clock(ClockChange::Pause).unwrap();
+    let elapsed_before_drop = clock.now() - before;
+    let expected_rest = (nsh_core::input::VELOCITY_WINDOW as u64)
+        .saturating_sub(elapsed_before_drop.as_millis() as u64);
+    fail.store(true, Ordering::Relaxed);
+    assert_eq!(agent.release_held(), Err("Up failed".into()));
+    assert_eq!(
+        clock.now() - before,
+        elapsed_before_drop + Duration::from_millis(expected_rest)
+    );
+    fail.store(false, Ordering::Relaxed);
+    assert_eq!(agent.release_held(), Ok(true));
+    assert_eq!(
+        clock.now() - before,
+        elapsed_before_drop + Duration::from_millis(expected_rest)
+    );
 }

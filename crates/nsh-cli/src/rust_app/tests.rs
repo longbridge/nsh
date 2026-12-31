@@ -457,13 +457,15 @@ use super::{AppCrate, BuiltOnce, HACK_KEY, Link, Nsh, RootConfig, RustApp, binar
 
 /// An app's own `libnsh.so` links as nsh's prebuilt one does: the
 /// generated Android build script passes the same cdylib link arguments
-/// as `nsh-platform-android`'s, packed relocations among them.
+/// as `nsh-platform-android`'s, packed relocations among them. The gates of
+/// the link kit are the prebuilt library's alone.
 #[test]
 fn android_runtimes_link_as_nsh_s_own() {
     let link_args = |script: &str| -> Vec<String> {
         script
             .lines()
             .filter(|line| line.contains("cargo:rustc-link-arg-cdylib="))
+            .filter(|line| !line.contains("--defsym="))
             .map(|line| line.trim().to_owned())
             .collect()
     };
@@ -1954,6 +1956,66 @@ fn a_watch_ignore_takes_its_events_out() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A file saved while the app builds is a change for the wait after that
+/// build, which starts watching only then: the build may have read the file
+/// before the save.
+#[test]
+fn an_edit_during_a_build_is_seen_after_it() {
+    let dir = std::env::temp_dir().join(format!("nsh-edit-in-build-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("native/src")).unwrap();
+    let lib = dir.join("native/src/lib.rs");
+    std::fs::write(&lib, "fn a() {}").unwrap();
+    let app = app(&dir, &[("app_native", dir.join("native"))], None);
+    let seen = |app: &RustApp| {
+        // Past the events of what was written before the watcher.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        app.wait_for_change(|| Ok(std::time::Instant::now() > until))
+            .unwrap()
+    };
+    app.before_build();
+    std::fs::write(&lib, "fn b() {}").unwrap();
+    assert!(seen(&app));
+    // Written again as it was, by a `build.rs` say: no edit.
+    app.before_build();
+    std::fs::write(&lib, "fn b() {}").unwrap();
+    assert!(!seen(&app));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A build that writes another content into the sources each time does not
+/// make the session build forever; an edit beside it still counts.
+#[test]
+fn what_every_build_writes_is_no_edit() {
+    use std::collections::HashMap;
+    let files = |generated: u64, lib: u64| {
+        HashMap::from([
+            (PathBuf::from("gen.rs"), generated),
+            (PathBuf::from("lib.rs"), lib),
+        ])
+    };
+    let build = |edits: &mut super::BuildEdits, before, after| {
+        edits.before = Some(before);
+        edits.edited(&after)
+    };
+    let mut edits = super::BuildEdits::default();
+    let writes = u64::from(super::BUILD_WRITES);
+    for n in 1..writes {
+        assert!(build(&mut edits, files(n - 1, 0), files(n, 0)));
+    }
+    for n in writes..writes + 3 {
+        assert!(!build(&mut edits, files(n - 1, 0), files(n, 0)));
+    }
+    assert!(build(&mut edits, files(98, 0), files(99, 1)));
+    // A file made or removed is one too.
+    let mut edits = super::BuildEdits::default();
+    assert!(build(&mut edits, HashMap::new(), files(5, 1)));
+    assert!(build(&mut edits, files(5, 1), HashMap::new()));
+    // Nothing was built.
+    assert!(!edits.edited(&files(9, 9)));
+}
+
 /// The app's Rust code keeps the web view, sound and media features by
 /// the names it spells; what it does not spell leaves them out.
 #[test]
@@ -2137,6 +2199,148 @@ fn apple_builds_set_the_deployment_target_the_user_has_not() {
     let mut cmd = Command::new("cargo");
     super::set_deployment_target(&mut cmd, Some("wasm32-unknown-unknown"), &raised, |_| false);
     assert!(cmd.get_envs().next().is_none());
+}
+
+/// Stripping a host macOS `SDKROOT` for an iOS cross-build leaves `BuiltOnce`'s
+/// fingerprint and `rerun-if-env-changed=SDKROOT` digest identical to a build
+/// with `SDKROOT` unset, while an explicit non-macOS `SDKROOT` (or a macOS
+/// build keeping its `SDKROOT`) still hashes its value and invalidates on change.
+#[test]
+fn built_once_hash_matches_effective_sdkroot_after_ios_sanitization() {
+    use std::{
+        ffi::{OsStr, OsString},
+        process::Command,
+    };
+
+    let base = std::env::temp_dir().join(format!("nsh-built-ios-sdkroot-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let ws = base.join("ws");
+    let ios_app = ws.join("ios-app");
+    std::fs::create_dir_all(&ios_app).unwrap();
+    std::fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"ios-app\"]\n",
+    )
+    .unwrap();
+    std::fs::write(ws.join("Cargo.lock"), "").unwrap();
+    std::fs::write(
+        ios_app.join("Cargo.toml"),
+        "[package]\nname = \"ios-app\"\n",
+    )
+    .unwrap();
+    let profile = ws.join("target").join("aarch64-apple-ios").join("release");
+    let binary = profile.join("ios-app");
+    std::fs::create_dir_all(profile.join("build").join("apple-01")).unwrap();
+    std::fs::write(&binary, b"ios binary").unwrap();
+    std::fs::write(
+        profile.join("build").join("apple-01").join("output"),
+        "cargo:rerun-if-env-changed=SDKROOT\n",
+    )
+    .unwrap();
+    let canon = |p: &Path| dunce::canonicalize(p).unwrap();
+
+    let make_once = |triple: Option<&str>, sdkroot: Option<&str>| {
+        let process_env: Vec<(OsString, OsString)> = sdkroot
+            .map(|v| (OsString::from("SDKROOT"), OsString::from(v)))
+            .into_iter()
+            .collect();
+        let mut cmd = Command::new("cargo");
+        crate::runtime::clear_macos_sdkroot_for_ios(&mut cmd, triple, |name| {
+            process_env
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.clone())
+        });
+        cmd.arg("build")
+            .arg("--manifest-path")
+            .arg(ws.join("Cargo.toml"))
+            .args(["-p", "ios-app"]);
+        if let Some(triple) = triple {
+            cmd.args(["--target", triple]);
+        }
+        let once = BuiltOnce::of_in_env(&ws, "ios-app", &cmd, None, &process_env).unwrap();
+        (once, process_env)
+    };
+    fn lookup<'a>(
+        process_env: &'a [(OsString, OsString)],
+    ) -> impl Fn(&OsStr) -> Option<OsString> + 'a {
+        move |name: &OsStr| {
+            process_env
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.clone())
+        }
+    }
+
+    let (unset, unset_env) = make_once(Some("aarch64-apple-ios"), None);
+    let (clt, clt_env) = make_once(
+        Some("aarch64-apple-ios"),
+        Some("/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk"),
+    );
+    let (xcode_macos, xcode_macos_env) = make_once(
+        Some("aarch64-apple-ios"),
+        Some(
+            "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX15.2.sdk",
+        ),
+    );
+    let (ios_sdk, ios_sdk_env) = make_once(
+        Some("aarch64-apple-ios"),
+        Some(
+            "/Applications/Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.2.sdk",
+        ),
+    );
+
+    // Stripped macOS SDKROOT values produce the same fingerprint and effective
+    // `SDKROOT` (`None`) as an unset environment, so the cache hits cleanly.
+    assert_eq!(clt.fingerprint, unset.fingerprint);
+    assert_eq!(xcode_macos.fingerprint, unset.fingerprint);
+    assert_eq!(clt.var_in(OsStr::new("SDKROOT"), &lookup(&clt_env)), None);
+    assert_eq!(
+        xcode_macos.var_in(OsStr::new("SDKROOT"), &lookup(&xcode_macos_env)),
+        None
+    );
+
+    unset.record_in(&binary, std::slice::from_ref(&profile), &|k| {
+        unset.var_in(k, &lookup(&unset_env))
+    });
+    assert_eq!(
+        clt.built_in(&|k| clt.var_in(k, &lookup(&clt_env))),
+        Some(canon(&binary))
+    );
+    assert_eq!(
+        xcode_macos.built_in(&|k| xcode_macos.var_in(k, &lookup(&xcode_macos_env))),
+        Some(canon(&binary))
+    );
+
+    // An explicit iOS SDKROOT is preserved in the fingerprint and tracked env,
+    // so it misses the unset cache record instead of returning a stale binary.
+    assert_ne!(ios_sdk.fingerprint, unset.fingerprint);
+    assert_eq!(
+        ios_sdk.var_in(OsStr::new("SDKROOT"), &lookup(&ios_sdk_env)),
+        Some(OsString::from(
+            "/Applications/Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.2.sdk"
+        ))
+    );
+    assert_eq!(
+        ios_sdk.built_in(&|k| ios_sdk.var_in(k, &lookup(&ios_sdk_env))),
+        None
+    );
+
+    // A native macOS build keeps its macOS SDKROOT in the fingerprint.
+    let (macos_unset, _) = make_once(None, None);
+    let (macos_clt, macos_clt_env) = make_once(
+        None,
+        Some("/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk"),
+    );
+    assert_ne!(macos_clt.fingerprint, macos_unset.fingerprint);
+    assert_eq!(
+        macos_clt.var_in(OsStr::new("SDKROOT"), &lookup(&macos_clt_env)),
+        Some(OsString::from(
+            "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk"
+        ))
+    );
+
+    std::fs::remove_dir_all(&base).unwrap();
 }
 
 #[test]
@@ -3345,6 +3549,77 @@ fn a_rust_app_s_web_runtime_gates_a_set_made_of_parts() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// What `nsh package`, `nsh build` and `nsh check` build a Rust app in has
+/// no member that depends on the JS engine, so Cargo resolves none of its
+/// crates (#9079). `nsh test` runs TypeScript, and an app with a TSX entry
+/// runs on the JS engine: their workspaces keep every member.
+#[test]
+fn a_rust_apps_package_workspace_has_no_js_members() {
+    let dir = std::env::temp_dir().join(format!("nsh-rust-no-js-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let members = |root: bool, unify: bool| {
+        let dir = dir.join(format!("{root}-{unify}"));
+        let mut app = app(
+            &dir,
+            &[("app-native", dir.join("native"))],
+            root.then(|| super::RootConfig {
+                component: "App".into(),
+                theme: None,
+                appearance: None,
+                app_id: None,
+                status_bar: None,
+                url_schemes: Vec::new(),
+                links: None,
+                window: None,
+                application: None,
+                capabilities: None,
+                translations: None,
+                app_info: "{}".into(),
+            }),
+        );
+        app.unify = unify;
+        app.write_workspace().unwrap();
+        let text = std::fs::read_to_string(app.workspace.join("Cargo.toml")).unwrap();
+        let members: Vec<String> = text
+            .lines()
+            .find_map(|line| line.strip_prefix("members = "))
+            .map(|list| serde_json::from_str(list).unwrap())
+            .unwrap();
+        // Each is written, and nothing else is.
+        for dir in super::JS_MEMBERS {
+            assert_eq!(
+                app.workspace.join(dir).join("Cargo.toml").is_file(),
+                members.iter().any(|m| m == dir),
+                "{dir}"
+            );
+        }
+        members
+    };
+    let has_js = |members: &[String]| super::JS_MEMBERS.map(|js| members.iter().any(|m| m == js));
+    let package = members(true, false);
+    assert_eq!(has_js(&package), [false; 11], "{package:?}");
+    for member in &package {
+        let manifest = dir
+            .join("true-false/.nsh/rust")
+            .join(member)
+            .join("Cargo.toml");
+        let manifest = std::fs::read_to_string(manifest).unwrap();
+        for name in ["nsh-js", "nsh-testing", "nsh-dev"] {
+            assert!(
+                !manifest.contains(name),
+                "{member} names {name}: {manifest}"
+            );
+        }
+    }
+    for member in ["describe", "rust-macos", "rust-android", "rust-web"] {
+        assert!(package.iter().any(|m| m == member), "{package:?}");
+    }
+    assert_eq!(has_js(&members(true, true)), [true; 11]);
+    assert_eq!(has_js(&members(false, false)), [true; 11]);
+    assert_eq!(has_js(&members(false, true)), [true; 11]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_tsx_app_has_no_rust_runners() {
     let dir = std::env::temp_dir().join(format!("nsh-rust-tsx-{}", std::process::id()));
@@ -3749,6 +4024,33 @@ fn builds_go_to_cargo_target_dir_else_the_app_s_target() {
     assert_eq!(shared, Path::new(absolute));
     let relative = super::target_dir(ws, Some("build".into())).unwrap();
     assert_eq!(relative, std::env::current_dir().unwrap().join("build"));
+}
+
+#[test]
+fn a_build_s_artifact_is_the_one_its_cargo_wrote() {
+    let (asked, own) = (PathBuf::from("/home/target"), PathBuf::from("/ws/target"));
+    let root = |held: &[&PathBuf], reported: Option<&PathBuf>| {
+        super::built_root(
+            asked.clone(),
+            own.clone(),
+            |root| held.iter().any(|h| *h == root),
+            |_| reported.cloned(),
+        )
+    };
+    // Cargo builds where it is asked to, and is not asked where that is.
+    let known = super::built_root(asked.clone(), own.clone(), |r| r == asked, |_| panic!());
+    assert_eq!(known, Ok(asked.clone()));
+    // One that ignores CARGO_TARGET_DIR leaves another cargo's artifact
+    // there: it is not this build's.
+    assert_eq!(root(&[&asked, &own], Some(&own)), Ok(own.clone()));
+    // One that does not, beside what such a cargo left in the workspace.
+    assert_eq!(root(&[&asked, &own], Some(&asked)), Ok(asked.clone()));
+    // Built elsewhere altogether, or where only its metadata is wrong.
+    let elsewhere = PathBuf::from("/cache/target");
+    assert_eq!(root(&[&elsewhere], Some(&elsewhere)), Ok(elsewhere.clone()));
+    assert_eq!(root(&[&own], Some(&asked)), Ok(own.clone()));
+    assert_eq!(root(&[&own], None), Ok(own.clone()));
+    assert_eq!(root(&[], Some(&asked)), Err(asked.clone()));
 }
 
 #[test]
@@ -4308,7 +4610,7 @@ fn a_patched_crates_io_dependency_uses_the_patched_checkout() {
         ],
         vec!["tag", "nightly"],
     ] {
-        let output = std::process::Command::new("git")
+        let output = crate::git::command()
             .args(args)
             .current_dir(&repo)
             .output()
@@ -4381,7 +4683,7 @@ fn unresolved_git_dependencies_do_not_count_as_crates_io() {
             "fixture",
         ],
     ] {
-        let output = std::process::Command::new("git")
+        let output = crate::git::command()
             .args(args)
             .current_dir(&repo)
             .output()
@@ -4441,7 +4743,7 @@ fn git_dependencies_use_the_locked_checkout_and_patch_both_sources() {
             "fixture",
         ],
     ] {
-        let output = std::process::Command::new("git")
+        let output = crate::git::command()
             .args(args)
             .current_dir(&repo)
             .output()
@@ -4823,6 +5125,39 @@ fn release_runners_build_with_fat_lto_and_no_symbols_in_a_profile_of_their_own()
     assert!(!manifest.contains("[profile.release]"), "{manifest}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+/// `--release` optimizes every program a development command runs the app in
+/// (#8807), except in a shared workspace, whose `dev` profile is optimized.
+#[test]
+fn release_hosts_build_with_release_unless_the_workspace_is_shared() {
+    let dir = std::env::temp_dir().join(format!("nsh-rust-dev-rel-{}", std::process::id()));
+    let mut app = app(&dir, &[("app-native", dir.join("native"))], None);
+    let build = |app: &RustApp, asked| app.development_build(asked, "the runner".into());
+    assert_eq!(build(&app, false), (false, "the runner".into()));
+    assert_eq!(
+        build(&app, true),
+        (true, "the runner (release build)".into())
+    );
+    app.shared = true;
+    assert_eq!(
+        build(&app, true),
+        (false, "the runner (release build)".into())
+    );
+}
+
+/// An optimized development library and a debug one never share a directory:
+/// the older of the two would not replace the other.
+#[test]
+fn an_optimized_android_development_library_has_its_own_directory() {
+    for rust in [false, true] {
+        for development in [false, true] {
+            assert_ne!(
+                super::android_runtime_dir(rust, true, development, true),
+                super::android_runtime_dir(rust, true, development, false)
+            );
+        }
+    }
+}
+
 #[test]
 fn a_development_session_links_the_android_library_without_the_runner_profile() {
     // `nsh run --target android`: rebuilt on every Rust change.
@@ -4840,20 +5175,23 @@ fn a_development_session_links_the_android_library_without_the_runner_profile() 
 #[test]
 fn a_development_session_writes_the_android_runtime_where_packaging_will_not() {
     assert_eq!(
-        super::android_runtime_dir(true, false, true),
+        super::android_runtime_dir(true, false, true, false),
         "android-rust-run"
     );
     assert_eq!(
-        super::android_runtime_dir(true, false, false),
+        super::android_runtime_dir(true, false, false, false),
         "android-rust-release"
     );
     assert_eq!(
-        super::android_runtime_dir(true, true, true),
+        super::android_runtime_dir(true, true, true, false),
         "android-rust-dev"
     );
-    assert_eq!(super::android_runtime_dir(false, true, true), "android-dev");
     assert_eq!(
-        super::android_runtime_dir(false, false, false),
+        super::android_runtime_dir(false, true, true, false),
+        "android-dev"
+    );
+    assert_eq!(
+        super::android_runtime_dir(false, false, false, false),
         "android-release"
     );
 }
@@ -6094,7 +6432,7 @@ fn fast_linker_selection_prefers_wild_then_mold_then_lld_then_bundled() {
         Some(&bundled),
     )
     .unwrap();
-    assert!(cfg.contains("-fuse-ld="), "{cfg}");
+    assert!(cfg.contains("-fuse-ld=lld"), "{cfg}");
     assert!(cfg.contains("bundled"), "{cfg}");
 
     // ld.lld on PATH beats bundled.
@@ -6144,6 +6482,57 @@ fn fast_linker_selection_prefers_wild_then_mold_then_lld_then_bundled() {
             .as_deref(),
         Some("target.x86_64-pc-windows-msvc.linker=\"lld-link.exe\"")
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// GCC and clang read `-fuse-ld` differently, so both link a program with the
+/// flags for the bundled linker. A stand-in for it notes that it ran and calls
+/// the system's `ld`. Naming the compiler keeps rustc from adding a linker of
+/// its own.
+#[cfg(target_os = "linux")]
+#[test]
+fn bundled_linker_links_with_gcc_and_clang() {
+    use std::process::Command;
+
+    let dir = std::env::temp_dir().join(format!("nsh bundled linker {}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let lld = dir.join("linker/bin/ld.lld");
+    std::fs::create_dir_all(lld.parent().unwrap()).unwrap();
+    // A shell writes the script: were it open for writing here, a process that
+    // another test starts meanwhile would inherit it ("Text file busy").
+    let written = Command::new("sh")
+        .args(["-c", r#"printf '%s\n' "$2" > "$1" && chmod 755 "$1""#, "sh"])
+        .arg(&lld)
+        .arg("#!/bin/sh\n: > \"$0.ran\"\nexec ld \"$@\"")
+        .status()
+        .unwrap();
+    assert!(written.success());
+    std::fs::write(dir.join("main.rs"), "fn main() {}\n").unwrap();
+
+    let config = super::fast_linker_config_linux("host", None, Some(&lld)).unwrap();
+    let flags: Vec<String> =
+        serde_json::from_str(config.strip_prefix("target.host.rustflags=").unwrap()).unwrap();
+    let ran = dir.join("linker/bin/ld.lld.ran");
+    let mut linked = 0;
+    for cc in ["gcc", "clang"] {
+        if Command::new(cc).arg("--version").output().is_err() {
+            eprintln!("skipped {cc}: not installed");
+            continue;
+        }
+        let out = Command::new("rustc")
+            .current_dir(&dir)
+            .args(["main.rs", "-o", cc, "-C", &format!("linker={cc}")])
+            .args(&flags)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{cc}: {stderr}");
+        assert!(ran.is_file(), "{cc} did not run the bundled linker");
+        std::fs::remove_file(&ran).unwrap();
+        assert!(Command::new(dir.join(cc)).status().unwrap().success());
+        linked += 1;
+    }
+    assert!(linked > 0, "neither gcc nor clang is installed");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -6323,6 +6712,124 @@ fn pure_rust_desktop_runners_wire_optional_dev_dylib_and_respect_opt_out() {
         assert!(main.contains("#[cfg(feature = \"dev-dylib\")]"), "{main}");
         let build = std::fs::read_to_string(app.workspace.join(runner).join("build.rs")).unwrap();
         assert!(build.contains("CARGO_FEATURE_DEV_DYLIB"), "{build}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn only_undefined_symbols_of_the_runner_drop_the_dev_dylib() {
+    let output = |linker: &str, package: &str| {
+        format!(
+            "\u{1b}[1m\u{1b}[91merror\u{1b}[0m: linking with `cc` failed: exit status: 1\n  = note: {linker}\n\n\
+             \u{1b}[1m\u{1b}[91merror\u{1b}[0m: could not compile `{package}` (bin \"{package}\") due to 1 previous error\n"
+        )
+    };
+    let runner = "nsh-app-a-rust-macos";
+    let undefined = |linker| super::undefined_symbols(&output(linker, runner), runner);
+    assert!(undefined(
+        "Undefined symbols for architecture arm64:\n  \"_ZSTD_decompressStream\", referenced from:"
+    ));
+    assert!(undefined(
+        "/usr/bin/ld: zstd.rs:(.text+0x1): undefined reference to `ZSTD_decompressStream'"
+    ));
+    assert!(undefined(
+        "rust-lld: error: undefined symbol: ZSTD_decompressStream"
+    ));
+    assert!(undefined(
+        "wild: error: Undefined symbol ZSTD_decompressStream, referenced by zstd.o"
+    ));
+    // Another link error, another crate's, or the app's code not compiling.
+    assert!(!undefined("ld: library 'missing' not found"));
+    let other = output("Undefined symbols for architecture arm64:", "app");
+    assert!(!super::undefined_symbols(&other, runner));
+    let code = format!(
+        "error[E0425]: undefined symbol: x\nerror: could not compile `{runner}` (bin \"{runner}\")"
+    );
+    assert!(!super::undefined_symbols(&code, runner));
+}
+
+/// The runner is linked again only when the dylib may be why it failed.
+#[cfg(unix)]
+#[test]
+fn a_build_with_the_dev_dylib_tells_undefined_symbols_apart() {
+    let dir = std::env::temp_dir().join(format!("nsh-undefined-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let app = app(&dir, &[], None);
+    std::fs::create_dir_all(&app.workspace).unwrap();
+    let build = |linker: &str, extra: &[&str]| {
+        let cargo = dir.join("cargo.sh");
+        let script = format!(
+            "echo 'error: linking with `cc` failed: exit status: 1' >&2\necho '{linker}' >&2\n\
+             echo 'error: could not compile `runner` (bin \"runner\") due to 1 previous error' >&2\nexit 101\n"
+        );
+        std::fs::write(&cargo, script).unwrap();
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg(&cargo);
+        let build = super::Build {
+            workspace: &app.workspace,
+            package: "runner",
+            triple: None,
+            release: false,
+            profile: None,
+            extra,
+            artifact: "runner",
+            what: "the runner",
+        };
+        app.build_with(cmd, &build).unwrap_err()
+    };
+    let undefined = "Undefined symbols for architecture arm64:";
+    let dylib = ["--features", "dev-dylib"];
+    assert!(build(undefined, &dylib).is::<super::UndefinedInDevDylib>());
+    assert!(!build(undefined, &[]).is::<super::UndefinedInDevDylib>());
+    let error = build("ld: library not found", &dylib);
+    assert!(!error.is::<super::UndefinedInDevDylib>());
+    assert!(crate::ui::with_details(&error).contains("library not found"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_static_link_is_remembered_until_the_apps_crates_change() {
+    let dir = std::env::temp_dir().join(format!("nsh-static-link-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for member in ["rust-dev-dylib", "rust-macos"] {
+        std::fs::create_dir_all(dir.join(member)).unwrap();
+        std::fs::write(dir.join(member).join("Cargo.toml"), member).unwrap();
+    }
+    let math = [
+        "--features".to_owned(),
+        "nsh-platform-macos/math".to_owned(),
+    ];
+    let link = |features| super::StaticLink {
+        workspace: &dir,
+        dir: "rust-macos",
+        hack: "hack",
+        features,
+    };
+    // Cargo has not resolved the crates yet.
+    link(&math).remember();
+    assert!(!link(&math).remembered());
+    std::fs::write(dir.join("Cargo.lock"), "zstd").unwrap();
+    assert!(!link(&math).remembered());
+    link(&math).remember();
+    assert!(link(&math).remembered());
+    assert!(!link(&[]).remembered());
+    // The workspace hack is made again without the runner's crates changing.
+    std::fs::write(
+        dir.join("Cargo.lock"),
+        "zstd[[package]]\nname = \"hack\"\ndependencies = []\n",
+    )
+    .unwrap();
+    assert!(link(&math).remembered());
+    for file in [
+        "Cargo.lock",
+        "rust-dev-dylib/Cargo.toml",
+        "rust-macos/Cargo.toml",
+    ] {
+        let before = std::fs::read(dir.join(file)).unwrap();
+        std::fs::write(dir.join(file), "changed").unwrap();
+        assert!(!link(&math).remembered(), "{file}");
+        std::fs::write(dir.join(file), before).unwrap();
+        assert!(link(&math).remembered(), "{file}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

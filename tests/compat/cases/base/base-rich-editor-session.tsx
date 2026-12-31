@@ -75,6 +75,11 @@ function App() {
       const runs = schema.parseMarkdown(md).content?.[0].content;
       return runs?.map((run) => `${run.text}[${run.marks?.map((mark) => mark.type).sort().join(",")}]`).join("") ?? "";
     });
+    step("Beside CJK text", () => {
+      const md = schema.serialize(schema.parseMarkdown("**注意：**1~3天或5~7天"));
+      const runs = schema.parseMarkdown(md).content?.[0].content;
+      return runs?.map((run) => `${run.text}[${run.marks?.map((mark) => mark.type).join(",") ?? ""}]`).join("") ?? "";
+    });
     step("Unicode spaces", () => {
       const md = schema.serialize(schema.parseMarkdown("**&#160;Plan&#12288;**"));
       const runs = schema.parseMarkdown(md).content?.[0].content;
@@ -87,6 +92,15 @@ function App() {
       const md = lines.getMarkdown();
       const runs = schema.parseMarkdown(md).content?.[0].content;
       return `${md === "**Plan**\nNext\n"} ${runs?.[0]?.marks?.[0]?.type} ${runs?.[1]?.text === "\nNext"}`;
+    });
+    step("Blank line in a paragraph", () => {
+      const editor = createRichEditor({ schema });
+      editor.run(insertText("Plan\n\nNext"));
+      editor.run(selectAll());
+      editor.run(setMark("bold"));
+      const blocks = schema.parseMarkdown(editor.getMarkdown()).content;
+      const run = blocks?.[0].content?.[0];
+      return `${blocks?.length} ${run?.text === "Plan\n\nNext"} ${run?.marks?.[0]?.type}`;
     });
     step("Marked punctuation", () => {
       const editor = createRichEditor({ schema, content: "点击“保存”继续" });

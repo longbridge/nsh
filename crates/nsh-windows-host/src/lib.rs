@@ -9,6 +9,15 @@
 //!   rate, frame phases, commits, CPU and memory; target `nsh::fps`).
 //! - `--window-size 390x844` sets the window size in points (default 1200x800,
 //!   wide enough for desktop layouts such as the gallery's sidebar).
+//! - `--display <n>` centers the windows on display `n`: 1 is the primary
+//!   display, 2 the next in the system's list, and so on; the primary one when
+//!   there is no such display. `--display secondary` (what `nsh test` passes
+//!   unless told a display) centers them on the first display besides the
+//!   primary one that does not mirror or overlap it, or the primary one when
+//!   there is no other.
+//! - `--keep-window-size` keeps the windows at their requested content size
+//!   even when they do not fit on their display (what `nsh test` passes: a
+//!   test's window is the size the test asks for).
 //! - `--data-dir <dir>` keeps the apps' data there instead of the system's
 //!   data directory (`nsh test --target` gives each app a fresh one).
 //! - `--app-id <id>` sets the application id (`com.example.app`); `nsh run`
@@ -97,6 +106,13 @@ pub fn main() -> std::process::ExitCode {
                 Some(size) => options.size = size,
                 None => log::warn!("--window-size takes <width>x<height> in points, as 390x844"),
             },
+            // One-based, as `nsh test --display` counts them.
+            "--display" => match args.next().as_deref().and_then(parse_display) {
+                Some(display) => options.display = Some(display),
+                None => log::warn!("--display takes a display's number, from 1, or `secondary`"),
+            },
+            // A test's windows keep the size they ask for on a smaller display.
+            "--keep-window-size" => options.keep_size = true,
             other => log::warn!("unknown argument {other}"),
         }
     }
@@ -117,6 +133,18 @@ fn parse_size(s: &str) -> Option<(i32, i32)> {
     (w > 0 && h > 0).then_some((w, h))
 }
 
+/// `secondary` or a 1-based display number (`1` → index `0`).
+#[cfg(windows)]
+fn parse_display(s: &str) -> Option<nsh_platform_windows::WindowDisplay> {
+    match s {
+        "secondary" => Some(nsh_platform_windows::WindowDisplay::Secondary),
+        n => match n.parse::<usize>() {
+            Ok(n) if n > 0 => Some(nsh_platform_windows::WindowDisplay::Index(n - 1)),
+            _ => None,
+        },
+    }
+}
+
 /// Not on Windows: says so and exits.
 #[cfg(not(windows))]
 pub fn main() -> std::process::ExitCode {
@@ -135,5 +163,22 @@ mod tests {
         assert_eq!(parse_size("390"), None);
         assert_eq!(parse_size("0x10"), None);
         assert_eq!(parse_size("ax10"), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn displays() {
+        use nsh_platform_windows::WindowDisplay;
+
+        use super::parse_display;
+
+        assert_eq!(parse_display("secondary"), Some(WindowDisplay::Secondary));
+        assert_eq!(parse_display("1"), Some(WindowDisplay::Index(0)));
+        assert_eq!(parse_display("2"), Some(WindowDisplay::Index(1)));
+        assert_eq!(parse_display("0"), None);
+        assert_eq!(parse_display("-1"), None);
+        assert_eq!(parse_display("abc"), None);
+        assert_eq!(parse_display(""), None);
+        assert_eq!(None::<&str>.and_then(parse_display), None);
     }
 }

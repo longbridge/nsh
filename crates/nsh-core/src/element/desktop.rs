@@ -62,7 +62,7 @@ use crate::{
     },
     geometry::{Bounds, Edges, Point, Points, Size},
     keymap::When,
-    platform::Os,
+    platform::{Idiom, Os},
 };
 
 /// The current window's ([`current_window`]) custom title bar: its height
@@ -163,6 +163,12 @@ struct Early {
     commands: Vec<DesktopCommand>,
     /// It closed: nothing more is kept.
     closed: bool,
+}
+
+impl Early {
+    fn closed(early: Signal<Self>) -> bool {
+        !early.is_live() || early.with_untracked(|e| e.closed)
+    }
 }
 
 impl fmt::Debug for WindowRef {
@@ -275,7 +281,14 @@ impl WindowRef {
         }
     }
 
+    fn closed(&self) -> bool {
+        self.early.is_some_and(Early::closed)
+    }
+
     fn command(&self, command: DesktopCommand) {
+        if self.closed() {
+            return;
+        }
         match self.target {
             Target::Main => {
                 // The host is not a user window: a request would act on the
@@ -296,11 +309,7 @@ impl WindowRef {
             // the other commands follow its opening, in order.
             Target::Own(element) => match self.early {
                 Some(early) if element.node().is_none() => {
-                    if !early.is_live() {
-                        return;
-                    }
                     early.update(|e| match command {
-                        _ if e.closed => {}
                         DesktopCommand::SetAttributes(attributes) => {
                             e.attributes.merge(&attributes)
                         }
@@ -363,6 +372,9 @@ impl WindowRef {
     /// last-window policy decides whether the app ends (an embedding host
     /// decides).
     pub fn close(&self) {
+        if self.closed() {
+            return;
+        }
         match &self.close {
             Some(close) => close(WindowCloseCause::Close),
             None => self.command(DesktopCommand::Request(WindowRequest::Close)),
@@ -906,11 +918,12 @@ impl LiveWindows {
 
     /// The open window with `id`.
     fn get(id: &str) -> Option<WindowRef> {
-        super::global::<Self>().with_untracked(|l| l.0.iter().find(|w| &*w.id == id).cloned())
+        super::global::<Self>()
+            .with_untracked(|l| l.0.iter().find(|w| &*w.id == id && !w.closed()).cloned())
     }
 
     fn count() -> usize {
-        super::global::<Self>().with_untracked(|l| l.0.len())
+        super::global::<Self>().with_untracked(|l| l.0.iter().filter(|w| !w.closed()).count())
     }
 }
 
@@ -1042,34 +1055,42 @@ pub fn open_window(mut window: Window) -> Option<WindowRef> {
         }
     }
     let builtin = window.options.builtin;
+    let (owner, early) =
+        Owner::detached().run(|| super::create_root(|| super::signal(Early::default())));
     let user = window.on_open_change.take();
     let on_open_change: OpenChangeFn = {
         let id = id.clone();
         Rc::new(move |change: &OpenChange| {
-            opened.update(|o| o.0.retain(|w| w.id != id));
+            if !opened.is_live() || Early::closed(early) {
+                return;
+            }
+            let pending = LiveWindows::get(&id).is_none();
+            early.update(|e| e.closed = true);
+            opened.update(|o| o.0.retain(|w| w.owner != owner));
+            if pending {
+                owner.dispose();
+            }
             if let Some(f) = &user {
                 f(change);
             }
         })
     };
-    let (owner, this) = Owner::detached().run(|| {
-        super::create_root(|| WindowRef {
-            id: id.clone(),
-            target: Target::Own(super::element_ref()),
-            state: Some(super::signal(None)),
-            title_bar: Some(super::signal(Edges::default())),
-            close: Some({
-                let on_open_change = on_open_change.clone();
-                Rc::new(move |reason| {
-                    on_open_change(&OpenChange {
-                        open: false,
-                        reason,
-                    })
+    let this = owner.run(|| WindowRef {
+        id: id.clone(),
+        target: Target::Own(super::element_ref()),
+        state: Some(super::signal(None)),
+        title_bar: Some(super::signal(Edges::default())),
+        close: Some({
+            let on_open_change = on_open_change.clone();
+            Rc::new(move |reason| {
+                on_open_change(&OpenChange {
+                    open: false,
+                    reason,
                 })
-            }),
-            close_press: Some(super::signal((0, CloseReason::default()))),
-            early: Some(super::signal(Early::default())),
-        })
+            })
+        }),
+        close_press: Some(super::signal((0, CloseReason::default()))),
+        early: Some(early),
     });
     window.on_open_change = Some(on_open_change);
     window.open = None;
@@ -1096,7 +1117,7 @@ impl super::Component for OpenedWindowsHost {
     fn view(_: (), _: super::Scope<super::NoEvent>) -> impl IntoElement {
         super::each(
             move || super::global::<OpenedWindows>().get().0,
-            |w: &Opened| w.id.clone(),
+            |w: &Opened| w.owner,
             |w, _| {
                 let w = w.get_untracked();
                 // The ref's signals go once the window closes (its row goes).
@@ -1176,10 +1197,11 @@ pub fn set_quit_request_options(options: desktop::QuitRequestOptions) {
 /// (TS: `Application.cancelQuitRequest`). For an intercepted system
 /// request, this cancels logout or shutdown too (on Windows, the user can
 /// still end the session anyway). Call [`quit`] to approve instead.
+/// On macOS, a script that asked the app to quit waits for the same answer.
 /// Repeated requests share the pending confirmation until answered.
-/// System requests left unanswered are cancelled after 110 seconds (on
-/// macOS, before AppKit's logout timeout). Removing the last listener also
-/// cancels them.
+/// Requests of the system or a script left unanswered are cancelled after
+/// 110 seconds (on macOS, before AppKit's logout timeout). Removing the last
+/// listener also cancels them.
 /// Nothing happens without a pending request or on other platforms.
 pub fn cancel_quit_request() {
     super::desktop_command(DesktopCommand::CancelQuitRequest);
@@ -1196,43 +1218,57 @@ pub fn application_menu() -> Vec<desktop::MenuItem> {
     if !desktop_os() || super::os() == Os::MacOs {
         return Vec::new();
     }
-    let menu = super::menus::app_menu(&super::view_menus()).get();
-    let Some(items) = menu.items else {
-        return Vec::new();
+    super::menus::app_menu(&super::view_menus())
+        .get()
+        .bar(false)
+}
+
+/// The item of the application menu whose shortcut is `keystroke`, for a
+/// key the bindings pass on, as the platform finds it for one no binding
+/// takes. None on Android and the web, which show no such menu.
+pub(crate) fn application_menu_shortcut(
+    keystroke: crate::keymap::Keystroke,
+) -> Option<desktop::MenuAction> {
+    let pressed = desktop::Shortcut::pressed(keystroke);
+    let (os, terminal) = (super::os(), super::idiom() == Idiom::Terminal);
+    // AppKit and UIKit leave a shortcut to the first item that has it, also
+    // while that one is disabled or edits text.
+    let first_keeps = !terminal && matches!(os, Os::MacOs | Os::Ios);
+    // Each platform leaves out the items of the roles it has no use for.
+    let shown = |item: &desktop::MenuAction| match item.role {
+        Some(role) if terminal => matches!(role, MenuRole::Quit | MenuRole::Close),
+        Some(role) if os == Os::Ios => role == MenuRole::About && item.id != 0,
+        Some(MenuRole::HideOthers | MenuRole::ShowAll) => os == Os::MacOs,
+        _ => true,
     };
-    let mut bar = desktop::menu_bar(&items, false);
-    menu.labels.title_menus(&mut bar);
-    // A role's item shows the label and shortcut the platform gives it.
-    fn roles(items: &mut [desktop::MenuItem], labels: &desktop::MenuLabels) {
-        for item in items {
-            match item {
-                desktop::MenuItem::Action(action) => {
-                    if let Some(role) = action.role {
-                        if action.label.is_empty() {
-                            action.label = labels.label(role).to_owned();
-                        }
-                        if action.shortcut.is_none() {
-                            action.shortcut = role.shortcut(false);
-                        }
-                    }
-                }
-                desktop::MenuItem::Submenu { items, .. } => roles(items, labels),
-                desktop::MenuItem::Separator => {}
-            }
-        }
-    }
-    roles(&mut bar, &menu.labels);
-    bar
+    let find = |items: &[_]| {
+        let (item, chosen) =
+            desktop::MenuItem::find_shortcut_among(items, true, &pressed, &|item, chosen| {
+                (chosen || first_keeps) && shown(item)
+            })?;
+        chosen.then(|| item.clone())
+    };
+    super::menus::app_menu(&super::view_menus()).with_untracked(|menu| match os {
+        // A terminal and iPadOS add nothing to the app's menu.
+        _ if terminal || os == Os::Ios => find(menu.items.as_deref()?),
+        Os::MacOs | Os::Windows | Os::Linux => find(&menu.bar(os == Os::MacOs)),
+        _ => None,
+    })
 }
 
 /// Chooses `item` of [`application_menu`], as the platform's menu bar does:
-/// its role ([`perform_menu_role`]) or its handler (the app's `onSelect`,
-/// in Rust or JS).
+/// its role ([`perform_menu_role`]) and its handler (the app's `onSelect`,
+/// in Rust or JS). In macOS's own menu bar an item with a role runs no
+/// handler.
 pub fn choose_application_menu_item(item: &desktop::MenuAction) {
-    match item.role {
-        Some(role) => perform_menu_role(role),
-        None if item.id != 0 => super::act(super::task::Action::ChooseMenuItem(item.id)),
-        None => {}
+    if let Some(role) = item.role {
+        perform_menu_role(role);
+        if super::os() == Os::MacOs && super::idiom() != Idiom::Terminal {
+            return;
+        }
+    }
+    if item.id != 0 {
+        super::act(super::task::Action::ChooseMenuItem(item.id));
     }
 }
 
@@ -1240,7 +1276,8 @@ pub fn choose_application_menu_item(item: &desktop::MenuAction) {
 /// paste and the other edit roles act on the focused view, window roles on
 /// the focused window, `quit` asks as the Quit item does (TS:
 /// `Menu.perform`). For menus the app draws itself (`MenuBar`). Standalone
-/// apps on macOS, Windows and Linux; elsewhere it does nothing.
+/// apps on macOS, Windows and Linux; in a terminal only `quit` and `close`,
+/// which end the app. Elsewhere it does nothing.
 pub fn perform_menu_role(role: crate::desktop::MenuRole) {
     if desktop_os() {
         super::desktop_command(DesktopCommand::PerformMenuRole(role));
@@ -1452,7 +1489,7 @@ pub fn set_launch_at_login(
 pub struct MenuItem {
     kind: Kind,
     label: String,
-    /// A second line under an action's label; see [`Self::subtitle`].
+    /// A second line under its label; see [`Self::subtitle`].
     subtitle: Option<String>,
     role: Option<MenuRole>,
     /// The keystroke as written, checked.
@@ -1527,7 +1564,7 @@ impl MenuItem {
         self
     }
 
-    /// A second line under an action's label, on macOS 14.4 and later
+    /// A second line under an action's or a submenu's label, on macOS 14.4 and later
     /// (`NSMenuItem.subtitle`): how `nsh/base`'s `MenuButtonItem.subtitle`
     /// reaches the desktops' context menu. Not part of `nsh/desktop`'s
     /// menus; other desktops show the label alone.
@@ -1614,7 +1651,8 @@ impl MenuItem {
     }
 
     /// Runs `f` when it is chosen, by a click or its shortcut, under the
-    /// owner that showed the menu.
+    /// owner that showed the menu. An item with a [`role`](Self::role) runs
+    /// the role first; on macOS it runs only the role.
     pub fn on_select(mut self, f: impl Fn() + 'static) -> Self {
         self.on_select = Some(Rc::new(f));
         self
@@ -1628,6 +1666,7 @@ impl fmt::Debug for MenuItem {
             Kind::Submenu(items) => f
                 .debug_struct("Submenu")
                 .field("label", &self.label)
+                .field("subtitle", &self.subtitle)
                 .field("items", items)
                 .finish_non_exhaustive(),
             Kind::Action => f
@@ -1670,6 +1709,7 @@ fn decode(
                 items: decode(items, mac, owner, handlers),
                 icon: item.icon.as_ref().and_then(ImageSrc::menu_icon),
                 symbol: item.symbol,
+                subtitle: item.subtitle,
                 inline: item.inline,
             },
             Kind::Action => {
@@ -1736,13 +1776,16 @@ fn desktop_os() -> bool {
 /// bar of each normal [`window`], not shown while its title bar is hidden
 /// (its shortcuts still work: a title bar of the app's own shows its menus
 /// with [`popup_menu`]), whose window roles act on that window. Linux does
-/// not show it yet: it belongs to the hidden app host. Call it again to change it; in an [`effect`] it follows
+/// not show it yet: it belongs to the hidden app host. On an iPad it is the
+/// app's main menu: the menu bar (iPadOS 26 and later), or the shortcuts
+/// listed while Command is held on a hardware keyboard. Call it again to change it; in an [`effect`] it follows
 /// the signals it reads. The items' handlers run while the current owner
 /// lives: the menu stays after it, inert, until it is set again.
 ///
 /// [`effect`]: super::effect
 pub fn set_application_menu(items: impl Into<Option<Vec<MenuItem>>>) {
-    if !desktop_os() {
+    // iOS shows it on an iPad.
+    if !desktop_os() && super::os() != Os::Ios {
         return;
     }
     let menus = super::view_menus();
@@ -1759,7 +1802,7 @@ pub fn set_application_menu(items: impl Into<Option<Vec<MenuItem>>>) {
     let mut handlers = Vec::new();
     let items = desktop::MenuItem::with_inline_expanded(&decode(
         items,
-        super::os() == Os::MacOs,
+        crate::keymap::apple_keys(super::os(), false),
         &owner,
         &mut handlers,
     ));
@@ -1867,7 +1910,7 @@ pub struct TrayClickEvent {
     /// The icon's frame on the screen, in points, in the coordinates of
     /// [`displays`] and [`WindowRef::set_bounds`]: where to place a window
     /// beside it. `None` when the system does not say where the icon is
-    /// (always on Linux).
+    /// (Linux on Wayland).
     pub bounds: Option<Bounds<Points>>,
 }
 

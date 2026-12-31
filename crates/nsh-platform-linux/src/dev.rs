@@ -24,7 +24,7 @@ use std::{
 use gtk4::{self as gtk, gdk, glib, prelude::*};
 use nsh_dev::{
     DevClient, DevEvent, HostInfo,
-    protocol::{BundleFormat, HostPlatform},
+    protocol::{BundleFormat, HostPlatform, shown_url},
 };
 use nsh_engine::{App, BYTECODE_VERSION, Bundle, HotUpdate, Limits, Policy};
 use rustc_hash::FxHashMap;
@@ -104,7 +104,7 @@ pub(crate) fn start(view: &Rc<AppView>, url: String) {
         held: true,
     }));
     SESSIONS.with(|s| s.borrow_mut().insert(key, ui.clone()));
-    show_status(&ui, &format!("Connecting to {url}…"));
+    show_status(&ui, &format!("Connecting to {}…", shown_url(&url)));
     install_reload_key(view, key);
 
     let surface = view.surface();

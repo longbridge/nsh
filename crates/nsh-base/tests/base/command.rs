@@ -930,3 +930,88 @@ fn switching_to_searchable_clears_root_focus() {
     key(&mut auto_app, "down");
     see(&mut auto_app, "highlighted:calendar");
 }
+
+#[derive(Clone, PartialEq, Props)]
+struct PaddedProps {}
+
+/// 40 commands in a 200 pt box whose list has a padding of 8 pt.
+#[component]
+fn Padded(_props: PaddedProps) -> impl IntoElement {
+    view().child(
+        command()
+            .items(
+                (0..40)
+                    .map(|i| CommandItem::new(format!("{i}"), format!("Item {i}")))
+                    .collect::<Vec<_>>(),
+            )
+            .searchable(false)
+            .accessibility_label("Commands")
+            .list_class("py-2")
+            .w(px(300.0))
+            .h(px(200.0)),
+    )
+}
+
+/// The keys reach the first and the last row with the list's padding, as a
+/// wheel to the end does.
+#[test]
+fn the_first_and_last_rows_come_into_view_with_the_lists_padding() {
+    let mut app = launch(nsh_testing::windowed_root_with::<Padded>(|| PaddedProps {}));
+    app.wait_for("role:option[Item 0]").unwrap();
+    let bounds = |s: &nsh_testing::Screen, selector: &str| {
+        s.layout(selector).unwrap().map(|layout| layout.bounds)
+    };
+    key(&mut app, "tab");
+    // Up wraps around to the last row, Down back to the first.
+    key(&mut app, "up");
+    app.wait_until(
+        "the padding under the last row",
+        Duration::from_secs(5),
+        |s| {
+            let list = bounds(s, "role:listbox").unwrap();
+            bounds(s, "role:option[Item 39]").is_some_and(|row| {
+                let gap = list.origin.y + list.size.height - row.origin.y - row.size.height;
+                (gap.0 - 8.0).abs() < 0.5
+            })
+        },
+    )
+    .unwrap();
+    key(&mut app, "down");
+    app.wait_until(
+        "the padding over the first row",
+        Duration::from_secs(5),
+        |s| {
+            let list = bounds(s, "role:listbox").unwrap();
+            bounds(s, "role:option[Item 0]")
+                .is_some_and(|row| (row.origin.y.0 - list.origin.y.0 - 8.0).abs() < 0.5)
+        },
+    )
+    .unwrap();
+}
+
+/// Without a search field the keyboard's focus is on the command itself,
+/// which is then the list box with the name: it holds the header too, and
+/// there is no second one inside it (#8659).
+#[test]
+fn without_a_search_field_the_view_with_the_focus_is_the_named_list_box() {
+    for searchable in [false, true] {
+        let mut app = start(HarnessProps {
+            searchable,
+            loading: true,
+            ..props()
+        });
+        see(&mut app, "Header");
+        let screen = app.screen();
+        assert_eq!(screen.count("role:listbox"), Ok(1));
+        let of = |selector: &str| screen.layout(selector).unwrap().unwrap().bounds;
+        let list = of("role:listbox[Commands]");
+        let header = of("text:Header");
+        assert_eq!(
+            list.origin.y <= header.origin.y,
+            !searchable,
+            "searchable: {searchable}"
+        );
+        let state = screen.accessibility_state("role:listbox").unwrap();
+        assert!(state.busy);
+    }
+}

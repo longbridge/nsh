@@ -466,6 +466,8 @@ struct PlotContext {
     marks: Signal<Vec<Mark>>,
     /// The next mark's key.
     next: Stored<u64>,
+    /// The plot goes: its marks need not leave the lists here.
+    going: Stored<bool>,
     /// The appear's time and curve.
     appear: Appear,
     /// The appear runs: the lines and areas clip to it, the bars grow, a
@@ -592,8 +594,10 @@ impl PlotContext {
     }
 
     /// Appends `entry` to `list` once the child's component body has run
-    /// and removes matching entries when the child's owner ends.
+    /// and removes matching entries when the child's owner ends, unless the
+    /// plot goes too.
     fn register_entry<T: Clone + 'static>(
+        &self,
         list: Signal<Vec<T>>,
         entry: T,
         matches: impl Fn(&T) -> bool + 'static,
@@ -607,7 +611,12 @@ impl PlotContext {
                 untracked(|| list.update(|all| all.push(entry)));
             }
         });
+        let going = self.going;
         cleanup(move || {
+            // Those a `when` or an `each` made go after the plot.
+            if going.try_with(|going| *going).unwrap_or(true) {
+                return;
+            }
             if let Some(mut all) = list.try_get() {
                 let before = all.len();
                 all.retain(|item| !matches(item));
@@ -622,7 +631,7 @@ impl PlotContext {
     fn add(&self, make: impl FnOnce(u64) -> Mark) -> u64 {
         let key = self.next.get();
         self.next.replace(key + 1);
-        Self::register_entry(self.marks, make(key), move |m| m.key == key);
+        self.register_entry(self.marks, make(key), move |m| m.key == key);
         key
     }
 
@@ -632,19 +641,19 @@ impl PlotContext {
     fn add_inset(&self, need: Memo<[f32; 2]>) {
         let key = self.next.get();
         self.next.replace(key + 1);
-        Self::register_entry(self.insets, (key, need), move |(k, _)| *k == key);
+        self.register_entry(self.insets, (key, need), move |(k, _)| *k == key);
     }
 
     /// Adds a bar series entry while the current owner lives.
     fn add_bar(&self, entry: BarEntry, matches: impl Fn(&BarEntry) -> bool + 'static) {
-        Self::register_entry(self.bars, entry, matches);
+        self.register_entry(self.bars, entry, matches);
     }
 
     /// Adds a cell series entry while the current owner lives; its key.
     fn add_cell(&self, make: impl FnOnce(u64) -> CellEntry) -> u64 {
         let key = self.next.get();
         self.next.replace(key + 1);
-        Self::register_entry(self.cells, make(key), move |c| c.key == key);
+        self.register_entry(self.cells, make(key), move |c| c.key == key);
         key
     }
 
@@ -669,7 +678,7 @@ impl PlotContext {
     ) {
         let key = self.next.get();
         self.next.replace(key + 1);
-        Self::register_entry(
+        self.register_entry(
             self.hits,
             Hit {
                 key,
@@ -1145,6 +1154,10 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
     let keyed = stored(false);
     let hits = signal(Vec::<Hit>::new());
     let bars = signal(Vec::<BarEntry>::new());
+    let going = stored(false);
+    cleanup(move || {
+        going.replace(true);
+    });
     provide_context(PlotContext {
         rows: data,
         x_values,
@@ -1159,6 +1172,7 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
         size,
         marks,
         next: stored(0),
+        going,
         appear,
         appearing,
         motion,

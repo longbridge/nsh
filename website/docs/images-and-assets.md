@@ -165,7 +165,8 @@ Windows, Linux and GPUI, and in the browser the browser's own HTTP cache does th
 
 The cache follows the server's HTTP caching headers:
 
-- An image is kept unless the response says `Cache-Control: no-store`.
+- An image is kept unless the response says `Cache-Control: no-store`. That includes one downloaded with the user's
+  cookies (macOS, iOS): send `no-store` with a picture that is not to stay on the disk after the user signs out.
 - It is used without a request while it is fresh: for `max-age`, else until `Expires`, else for a tenth of the time
   since `Last-Modified` (at most a week).
 - After that it is checked with the server (`If-None-Match` with its `ETag`, `If-Modified-Since` with its

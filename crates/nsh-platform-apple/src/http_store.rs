@@ -5,14 +5,15 @@
 //! shared stores. An app embedded in another gets stores of its own
 //! ([`EmbeddedApp`]): cookies and credentials in memory, and an HTTP cache in
 //! its cache directory. Whichever stores they are, a response that belongs to
-//! a signed-in user is kept as long as the process runs only ([`MemoryOnly`]).
+//! a signed-in user is kept as long as the process runs only ([`MemoryOnly`],
+//! and [`GuardedCache`] for redirects).
 
 use std::{
     path::PathBuf,
     ptr,
     sync::{
-        Arc, Mutex, MutexGuard, OnceLock,
-        atomic::{AtomicU32, Ordering},
+        Arc, Mutex, MutexGuard, Once, OnceLock,
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::Duration,
 };
@@ -21,13 +22,13 @@ use block2::DynBlock;
 use dispatch2::{DispatchQoS, DispatchQueue, DispatchTime, GlobalQueueIdentifier};
 use nsh_engine::CacheOptions;
 use objc2::{
-    AnyThread, Message, msg_send,
+    AnyThread, DefinedClass, Message, define_class, msg_send,
     rc::{Retained, autoreleasepool},
 };
 use objc2_foundation::{
     NSCachedURLResponse, NSData, NSHTTPCookieStorage, NSHTTPURLResponse, NSObjectProtocol,
     NSString, NSURL, NSURLCache, NSURLCacheStoragePolicy, NSURLRequest, NSURLRequestCachePolicy,
-    NSURLSession, NSURLSessionConfiguration, NSURLSessionDataTask, NSURLSessionTask, ns_string,
+    NSURLResponse, NSURLSession, NSURLSessionConfiguration, NSURLSessionDataTask, ns_string,
 };
 use rustc_hash::FxHashMap;
 
@@ -87,27 +88,117 @@ impl EmbeddedApp {
 /// Sessions share the stores of the configuration they are made with.
 pub fn configuration(app: Option<&EmbeddedApp>) -> Retained<NSURLSessionConfiguration> {
     let Some(app) = app else {
+        shared_cache_guarded();
         return NSURLSessionConfiguration::defaultSessionConfiguration();
     };
     // Its cookies and credentials are its own; its cache is, too, but in
     // memory only.
     let configuration = NSURLSessionConfiguration::ephemeralSessionConfiguration();
     if let Some(directory) = &app.cache {
-        let cache = NSURLCache::initWithMemoryCapacity_diskCapacity_directoryURL(
-            NSURLCache::alloc(),
-            MEMORY_CAPACITY,
-            DISK_CAPACITY,
-            Some(&NSURL::fileURLWithPath_isDirectory(
-                &NSString::from_str(&directory.to_string_lossy()),
-                true,
-            )),
+        let directory = NSURL::fileURLWithPath_isDirectory(
+            &NSString::from_str(&directory.to_string_lossy()),
+            true,
         );
+        let cookies = configuration.HTTPCookieStorage();
+        let cache = GuardedCache::new(MEMORY_CAPACITY, DISK_CAPACITY, Some(&directory), cookies);
         configuration.setURLCache(Some(&cache));
     } else if let Some(cache) = configuration.URLCache() {
         // Public responses have no disk to be on, either.
         cache.setMemoryCapacity(NO_DISK_MEMORY_CAPACITY);
     }
     configuration
+}
+
+define_class!(
+    /// An HTTP cache that has the redirects a signed-in user got in memory
+    /// only. A session stores a permanent one (301, 308) as it arrives, with
+    /// the request's headers, and before it asks its delegate; only the cache
+    /// can still say where it goes.
+    #[unsafe(super(NSURLCache))]
+    #[name = "NshUrlCache"]
+    #[ivars = Option<Retained<NSHTTPCookieStorage>>]
+    struct GuardedCache;
+
+    impl GuardedCache {
+        // (Every response that is stored comes here.)
+        #[unsafe(method(storeCachedResponse:forRequest:))]
+        fn store(&self, proposed: &NSCachedURLResponse, request: &NSURLRequest) {
+            let response = proposed.response();
+            let private = (status(&response).is_some_and(|status| (300..400).contains(&status))
+                && is_signed_in(request, &response, self.ivars().as_deref()))
+                .then(|| in_memory(proposed, &proposed.data()));
+            if let Some(private) = &private {
+                // One from before the sign-in would stay on the disk, and
+                // answer again after a restart.
+                self.removeCachedResponseForRequest(request);
+                if private.data().length() + ENTRY_OVERHEAD > self.memoryCapacity() / IN_MEMORY {
+                    // The memory does not take it, and it is not to go elsewhere.
+                    return;
+                }
+            }
+            let proposed = private.as_deref().unwrap_or(proposed);
+            // SAFETY: the method overridden, with arguments of its types.
+            unsafe { msg_send![super(self), storeCachedResponse: proposed, forRequest: request] }
+        }
+    }
+);
+
+impl GuardedCache {
+    /// In `directory` (`None`: where the system keeps the shared one), for
+    /// sessions that keep their cookies in `cookies`.
+    fn new(
+        memory: usize,
+        disk: usize,
+        directory: Option<&NSURL>,
+        cookies: Option<Retained<NSHTTPCookieStorage>>,
+    ) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(cookies);
+        // SAFETY: NSURLCache's designated initializer.
+        unsafe {
+            msg_send![
+                super(this),
+                initWithMemoryCapacity: memory,
+                diskCapacity: disk,
+                directoryURL: directory
+            ]
+        }
+    }
+}
+
+/// Whether this process is the app's own ([`guard_shared_cache`]).
+static OWN_PROCESS: AtomicBool = AtomicBool::new(false);
+
+/// Makes the system's shared cache a [`GuardedCache`], over the same files.
+/// For a process that is the app's own, before its first request: a session
+/// keeps the cache it was made with. (In a host's process the shared cache is
+/// the host's.) It loads the system's HTTP stack, which takes milliseconds,
+/// so another thread does it while the app starts.
+pub fn guard_shared_cache() {
+    OWN_PROCESS.store(true, Ordering::Release);
+    ahead(shared_cache_guarded);
+}
+
+/// Returns once the shared cache is the one it is to be.
+fn shared_cache_guarded() {
+    static GUARD: Once = Once::new();
+    if !OWN_PROCESS.load(Ordering::Acquire) {
+        return;
+    }
+    GUARD.call_once(|| {
+        let shared = NSURLCache::sharedURLCache();
+        NSURLCache::setSharedURLCache(&GuardedCache::new(
+            shared.memoryCapacity(),
+            shared.diskCapacity(),
+            None,
+            Some(NSHTTPCookieStorage::sharedHTTPCookieStorage()),
+        ));
+    });
+}
+
+/// The system's shared session, which has the shared cache.
+pub fn shared_session() -> Retained<NSURLSession> {
+    shared_cache_guarded();
+    NSURLSession::sharedSession()
 }
 
 /// Runs `prepare` on another thread, soon: an app that was just loaded has
@@ -372,39 +463,36 @@ impl MemoryOnly {
         }
     }
 
-    /// What `keep` comes to, now that the response to `task` starts with
-    /// `answer`. Called once the app has the head: it looks at the cookies (a
-    /// microsecond or two) while the body is on its way.
-    pub fn settle(&self, keep: Keep, task: &NSURLSessionTask, answer: Answer) -> Keep {
+    /// What `keep` comes to, now that `response` starts with `answer`. Called
+    /// once the app has the head: it looks at the cookies (a microsecond or
+    /// two) while the body is on its way.
+    pub fn settle(&self, keep: Keep, response: &NSURLResponse, answer: Answer) -> Keep {
         if answer.sets_cookie {
             self.changes.fetch_add(1, Ordering::Relaxed);
         }
         let in_memory = Keep::InMemory {
             again: answer.again,
         };
+        if matches!(status(response), Some(301 | 308)) {
+            // The cache has it already ([`GuardedCache`]).
+            return Keep::Nothing;
+        }
         match keep {
             Keep::Nothing => keep,
             Keep::InMemory { .. } => in_memory,
             _ if answer.sets_cookie => in_memory,
             Keep::Unknown(changes) if answer.may_be_stored => {
-                let url = task.currentRequest().and_then(|request| request.URL());
+                let url = response.URL();
                 // Cookies that came or went while it was under way: it may
                 // have gone with some that are no longer there.
                 let changed = self.changes.load(Ordering::Relaxed) != changes;
-                match changed || url.is_none_or(|url| self.has_cookies(&url)) {
+                match changed || url.is_none_or(|url| has_cookies(self.cookies.as_deref(), &url)) {
                     true => in_memory,
                     false => Keep::Allowed,
                 }
             }
             _ => keep,
         }
-    }
-
-    /// Whether cookies are kept for `url`.
-    fn has_cookies(&self, url: &NSURL) -> bool {
-        (self.cookies.as_ref())
-            .and_then(|cookies| cookies.cookiesForURL(url))
-            .is_some_and(|cookies| !cookies.is_empty())
     }
 
     /// What a session stores of `proposed`, the answer of `task`, where
@@ -423,14 +511,20 @@ impl MemoryOnly {
             // (Where the URL is known, its answers have only the memory.)
             Keep::Allowed => (false, true),
             // (An image's: NSH has a cache of its own for those.)
-            Keep::Unknown(_) => (self.is_signed_in(task, proposed), false),
+            Keep::Unknown(_) => {
+                let cookies = self.cookies.as_deref();
+                let signed_in = task
+                    .currentRequest()
+                    .is_none_or(|request| is_signed_in(&request, &proposed.response(), cookies));
+                (signed_in, false)
+            }
         };
         let mut urls = lock(&self.urls);
         if !signed_in && urls.last.is_empty() {
             return Some(proposed.retain());
         }
-        // (A task without a URL has no answer.)
-        let url = task.currentRequest()?.URL()?.hash();
+        // (The request's, too, but that would be copied to be looked at.)
+        let url = proposed.response().URL()?.hash();
         let last = urls.last.get(&url).copied();
         let public = !signed_in && last.is_none_or(|last| last.public);
         if public && !urls.grown {
@@ -553,29 +647,42 @@ impl MemoryOnly {
             When::Now => ahead(all),
         }
     }
+}
 
-    /// Whether `task`'s request went with credentials, or was answered with
-    /// a cookie: asked of the task itself.
-    fn is_signed_in(&self, task: &NSURLSessionDataTask, proposed: &NSCachedURLResponse) -> bool {
-        let Some(request) = task.currentRequest() else {
-            return true;
-        };
-        let named = [
-            ns_string!("Authorization"),
-            ns_string!("Cookie"),
-            ns_string!("Proxy-Authorization"),
-        ];
-        named
-            .iter()
-            .any(|name| request.valueForHTTPHeaderField(name).is_some())
-            // The session adds the cookies it keeps without showing them.
-            || (request.HTTPShouldHandleCookies()
-                && request.URL().is_some_and(|url| self.has_cookies(&url)))
-            || (proposed.response().downcast_ref::<NSHTTPURLResponse>()).is_some_and(|http| {
-                http.valueForHTTPHeaderField(ns_string!("Set-Cookie"))
-                    .is_some()
-            })
-    }
+/// The status of `response`, if it is an HTTP one.
+fn status(response: &NSURLResponse) -> Option<isize> {
+    (response.downcast_ref::<NSHTTPURLResponse>()).map(|http| http.statusCode())
+}
+
+/// Whether `request` went with credentials, those kept in `cookies` included,
+/// or `response` sets a cookie.
+fn is_signed_in(
+    request: &NSURLRequest,
+    response: &NSURLResponse,
+    cookies: Option<&NSHTTPCookieStorage>,
+) -> bool {
+    let named = [
+        ns_string!("Authorization"),
+        ns_string!("Cookie"),
+        ns_string!("Proxy-Authorization"),
+    ];
+    named
+        .iter()
+        .any(|name| request.valueForHTTPHeaderField(name).is_some())
+        // The session adds the cookies it keeps without showing them.
+        || (request.HTTPShouldHandleCookies()
+            && request.URL().is_some_and(|url| has_cookies(cookies, &url)))
+        || (response.downcast_ref::<NSHTTPURLResponse>()).is_some_and(|http| {
+            http.valueForHTTPHeaderField(ns_string!("Set-Cookie"))
+                .is_some()
+        })
+}
+
+/// Whether `cookies` has any for `url`.
+fn has_cookies(cookies: Option<&NSHTTPCookieStorage>, url: &NSURL) -> bool {
+    cookies
+        .and_then(|cookies| cookies.cookiesForURL(url))
+        .is_some_and(|cookies| !cookies.is_empty())
 }
 
 /// Lets `cache` keep a response that takes `takes` in memory, and `all` of

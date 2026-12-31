@@ -648,7 +648,7 @@ impl TextEngine for SplitSensitiveEngine {
 
 #[test]
 fn split_sensitive_typewriter_remeasures_on_span_boundary_changes() {
-    let mut c = Core::new(SplitSensitiveEngine::default(), size_pt(320.0, 480.0));
+    let mut c = Core::any(SplitSensitiveEngine::default(), size_pt(320.0, 480.0));
     let word = "AVAVAVAV";
     let mut ops = vec![
         Op::Create {
@@ -723,7 +723,7 @@ fn split_sensitive_typewriter_remeasures_on_span_boundary_changes() {
 
 #[test]
 fn split_sensitive_static_texts_do_not_share_measure_cache_across_span_cuts() {
-    let mut c = Core::new(SplitSensitiveEngine::default(), size_pt(320.0, 480.0));
+    let mut c = Core::any(SplitSensitiveEngine::default(), size_pt(320.0, 480.0));
     apply(
         &mut c,
         vec![
@@ -817,7 +817,7 @@ fn split_sensitive_static_texts_do_not_share_measure_cache_across_span_cuts() {
 
 #[test]
 fn draws_colors_from_text_without_shapes_across_paint_spans_keeps_separate_cache_keys() {
-    let mut c = Core::new(
+    let mut c = Core::any(
         SplitSensitiveEngine {
             draws_colors_from_text: true,
             ..Default::default()
@@ -915,13 +915,16 @@ fn draws_colors_from_text_without_shapes_across_paint_spans_keeps_separate_cache
     assert_eq!(content_of(20).unwrap().size, size_pt(74.0, 16.0));
 
     // In-place color changes on one block still take the `same_but_colors` fast path.
-    let measures_before = c.text_engine.measures.get();
+    let measures_before = c.text_engine.get::<SplitSensitiveEngine>().measures.get();
     apply(
         &mut c,
         vec![style_op(10, &[("color", StyleValue::Str("#00ff00"))])],
     );
     c.commit().unwrap();
-    assert_eq!(c.text_engine.measures.get(), measures_before);
+    assert_eq!(
+        c.text_engine.get::<SplitSensitiveEngine>().measures.get(),
+        measures_before
+    );
 }
 
 /// A GPU view named from JS gets its registered renderer's source with its
@@ -3963,6 +3966,85 @@ fn hovers_passed_on_reach_the_views_under_the_pointer() {
     assert_eq!(opacity(&batch, 8), Some(1.0));
     assert!(mouse_events(&mut c).is_empty());
     assert!(c.passed_hovers.is_empty());
+}
+
+/// A pointer down passed on into an element (`ElementRef::press_down_at`)
+/// presses the views under it that read `active:`, while it is over them,
+/// and the `group-active:` classes in them; none it was not over at first.
+#[test]
+fn pointers_down_passed_on_press_the_views_under_them() {
+    use crate::props::PointerEvents;
+    let mut c = core();
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    let create = |id| Op::Create { id, tag: Tag::View };
+    let size = |id, w: f32, h: f32, row: bool| {
+        let mut style = vec![
+            ("width", StyleValue::Number(w)),
+            ("height", StyleValue::Number(h)),
+        ];
+        if row {
+            style.push(("flexDirection", StyleValue::Str("row")));
+        }
+        style_op(id, &style)
+    };
+    apply(
+        &mut c,
+        vec![
+            create(2),
+            create(4),
+            create(6),
+            create(8),
+            size(2, 200.0, 50.0, true),
+            Op::SetProp {
+                id: 2,
+                prop: Prop::PointerEvents(PointerEvents::None),
+            },
+            size(4, 40.0, 40.0, false),
+            class_op(4, "group active:opacity-50"),
+            size(6, 10.0, 10.0, false),
+            class_op(6, "group-active:opacity-25"),
+            size(8, 40.0, 40.0, false),
+            class_op(8, "active:opacity-75"),
+            insert(4, 6),
+            insert(2, 4),
+            insert(2, 8),
+            insert(ROOT_ID, 2),
+        ],
+    );
+    c.commit().unwrap();
+    let down = |c: &mut Core<FakeEngine>, at: Option<(f32, f32)>| {
+        c.components
+            .presses_down
+            .push((2, at.map(|(x, y)| point(px(x), px(y)))));
+        let batch = c.commit();
+        [4, 6, 8].map(|id| {
+            batch
+                .as_ref()
+                .and_then(|b| view_style_of(b, id))
+                .map(|s| s.opacity)
+        })
+    };
+    assert_eq!(
+        down(&mut c, Some((20.0, 20.0))),
+        [Some(0.5), Some(0.25), None]
+    );
+    assert_eq!(down(&mut c, Some((21.0, 20.0))), [None; 3], "still on it");
+    // Over 8, which it did not go down on.
+    assert_eq!(
+        down(&mut c, Some((60.0, 20.0))),
+        [Some(1.0), Some(1.0), None]
+    );
+    assert_eq!(
+        down(&mut c, Some((20.0, 20.0))),
+        [Some(0.5), Some(0.25), None]
+    );
+    assert_eq!(down(&mut c, None), [Some(1.0), Some(1.0), None]);
+    assert!(c.passed_presses.is_empty());
+    assert_eq!(down(&mut c, Some((60.0, 20.0))), [None, None, Some(0.75)]);
 }
 
 /// `reveal` becomes a `ScrollTo` of the scroll view around, placed

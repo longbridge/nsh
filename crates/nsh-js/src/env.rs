@@ -1451,8 +1451,10 @@ export interface ReservedRegion {
    * (a camera); `"division"`, the display divides there (a fold), so keep
    * content on either side of it. */
   readonly kind: "occlusion" | "division";
-  /** Where it is, in the surface's points (as layout places views), with
-   * the margin interactive content keeps from it. */
+  /** Where it is, in the surface's points (as layout places views). On iOS
+   * it takes in the margin interactive content keeps from it; on Android it
+   * is the fold as the host gives it, without a margin: a line, one pixel
+   * wide, on a display that folds without a gap. */
   readonly bounds: Bounds;
 }
 

@@ -77,7 +77,9 @@ const PATCH = `diff --git a/src/total.rs b/src/total.rs
 
 ## 补丁中的文件
 
-指定文件时，请使用 `files()` 返回的路径。`path` 和 `oldPath` 会去掉 Git 添加的 `a/` 和 `b/` 前缀。如果用 `git diff --no-prefix` 生成补丁，路径中原有的 `a` 和 `b` 目录会保留。
+指定文件时，请使用 `files()` 返回的路径。`path` 和 `oldPath` 会去掉 Git 添加的 `a/` 和 `b/` 前缀。如果用 `git diff --no-prefix` 生成补丁，路径中原有的 `a` 和 `b` 目录会保留；应用这样的补丁要用 `git apply -p0`。
+
+视图会列出 `git apply` 会改动的每个文件。如果 `git format-patch` 邮件的提交说明里有一段完整的 diff，Git 也会应用它，所以其中的文件会一起列出。
 
 包含多个文件的补丁把每个文件显示在一个标题行之下：默认显示它的路径（重命名时为 `旧 → 新`）、新增和删除的行数，以及 `▾`；点击标题会把文件折叠到只剩标题（`▸`），或重新展开。`renderFileHeader` 按应用的方式绘制标题（只有一个文件的补丁也会显示标题），并告诉它这个文件（`DiffFile`）：`index`、`path`、`oldPath`（重命名或复制的来源）、`status`（`"modified"`、`"added"`、`"deleted"`、`"renamed"`、`"copied"`）、`binary`（补丁中没有它的行）、`added`、`deleted`、`hunks`、`firstHunk` 和 `collapsed`。应用的标题调用 ref 的 `toggleFile(path)`；`collapseFile` 和 `expandFile` 设置折叠状态，每次变化都由 `onFileToggle({ file })` 报告。新的 `patch` 仍包含某个已折叠的文件时，它保持折叠。
 
@@ -240,7 +242,7 @@ function decorate({ visibleRange }: { visibleRange: DiffVisibleRange }) {
 
 ## 折叠的行
 
-每处改动周围显示 `contextLines` 行未改动的行（默认 3 行）；改动之间、第一处改动之前和最后一处改动之后未改动的行折叠成一个分隔行，标明它隐藏了多少行。点击它会显示全部。`expandAll` 显示所有行；ref 的 `expand`、`expandAll()` 和 `collapseAll()` 由应用展开和折叠它们。
+每处改动周围显示 `contextLines` 行未改动的行（默认 3 行）；改动之间、第一处改动之前和最后一处改动之后未改动的行折叠成一个分隔行，标明它隐藏了多少行。点击它会显示全部；对屏幕阅读器它是一个按钮（`Show 17 hidden lines`），也是 Tab 停靠点。`expandAll` 显示所有行；ref 的 `expand`、`expandAll()` 和 `collapseAll()` 由应用展开和折叠它们。
 
 `renderSeparator` 按应用的方式绘制分隔行。它得到分隔行的信息（`DiffSeparator`）：`gap`，折叠段的序号（第一处改动之前为 0，改动 `i - 1` 和 `i` 之间为 `i`）；`lines`，隐藏的行数；`first` 和 `last`；补丁的话还有 hunk 的 `header`。`expand(gap, direction, lines)` 显示 `"all"`，即全部行（默认），或者 `lines` 行（默认 20 行）：`"up"` 是分隔行下方那处改动紧上方的行，`"down"` 是分隔行上方那处改动紧下方的行。第一个分隔行向上展开，最后一个向下展开。
 

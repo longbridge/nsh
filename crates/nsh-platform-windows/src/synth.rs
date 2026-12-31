@@ -92,6 +92,8 @@ pub(crate) fn pointer_clicks(
     clicks: u32,
 ) {
     BUTTONS.with(|b| b.set(held));
+    // Its moves are moves, also to where the pointer is already.
+    surface.input.rest.moved();
     crate::input::pointer(
         surface,
         PointerEvent {

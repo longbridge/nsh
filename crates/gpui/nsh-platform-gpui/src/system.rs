@@ -866,15 +866,12 @@ mod os {
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn GetDynamicTimeZoneInformation(info: *mut DynamicTimeZoneInformation) -> u32;
         fn GetUserPreferredUILanguages(
             flags: u32,
             count: *mut u32,
             names: *mut u16,
             len: *mut u32,
         ) -> i32;
-        fn LoadLibraryExW(name: *const u16, file: isize, flags: u32) -> isize;
-        fn GetProcAddress(module: isize, name: *const std::ffi::c_char) -> *mut c_void;
         fn GetUserDefaultLocaleName(name: *mut u16, len: i32) -> i32;
         fn GetLocaleInfoEx(name: *const u16, kind: u32, data: *mut u16, len: i32) -> i32;
         fn GetUserDefaultUILanguage() -> u16;
@@ -929,7 +926,7 @@ mod os {
             locale_settings: super::locale_settings(
                 regional_preferences(name.as_deref()),
                 preferred_languages(locale),
-                time_zone(),
+                TimeZone::windows().unwrap_or_default(),
             ),
             os_version: os_version(),
         }
@@ -1010,79 +1007,6 @@ mod os {
         let names = String::from_utf16_lossy(&names);
         nsh_engine::Languages::parse(names.split('\0'))
             .unwrap_or(nsh_engine::Languages::one(locale))
-    }
-
-    /// `DYNAMIC_TIME_ZONE_INFORMATION`.
-    #[repr(C)]
-    struct DynamicTimeZoneInformation {
-        bias: i32,
-        standard_name: [u16; 32],
-        standard_date: [u16; 8],
-        standard_bias: i32,
-        daylight_name: [u16; 32],
-        daylight_date: [u16; 8],
-        daylight_bias: i32,
-        key_name: [u16; 128],
-        dynamic_daylight_time_disabled: u8,
-    }
-
-    /// The setting's Windows zone by its IANA name (`W. Europe Standard
-    /// Time`: `Europe/Berlin`), from the ICU Windows ships, loaded at run
-    /// time so that apps start where it is missing (then `UTC`).
-    fn time_zone() -> TimeZone {
-        // SAFETY: zeroes are a valid value of the plain C structure the call
-        // fills.
-        let mut info: DynamicTimeZoneInformation = unsafe { std::mem::zeroed() };
-        // SAFETY: an out structure of the layout the call writes.
-        if unsafe { GetDynamicTimeZoneInformation(&mut info) } == u32::MAX {
-            return TimeZone::UTC;
-        }
-        let key = &info.key_name;
-        let len = key.iter().position(|&c| c == 0).unwrap_or(key.len());
-        iana_name(&key[..len])
-            .and_then(|name| TimeZone::parse(&name))
-            .unwrap_or_default()
-    }
-
-    fn iana_name(key: &[u16]) -> Option<String> {
-        type ToIana =
-            unsafe extern "C" fn(*const u16, i32, *const u8, *mut u16, i32, *mut i32) -> i32;
-        const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
-        // Looked up once for the process, not once per thread that asks.
-        static TO_IANA: std::sync::OnceLock<Option<ToIana>> = std::sync::OnceLock::new();
-        let to_iana = (*TO_IANA.get_or_init(|| {
-            // SAFETY: system libraries by name, from System32 only; the
-            // function, if there, has the signature above (ICU's C API).
-            unsafe {
-                ["icu.dll", "icuin.dll"]
-                    .into_iter()
-                    .map(wide)
-                    .map(|name| LoadLibraryExW(name.as_ptr(), 0, LOAD_LIBRARY_SEARCH_SYSTEM32))
-                    .find(|module| *module != 0)
-                    .map(|icu| GetProcAddress(icu, c"ucal_getTimeZoneIDForWindowsID".as_ptr()))
-                    .filter(|proc| !proc.is_null())
-                    .map(|proc| std::mem::transmute::<*mut c_void, ToIana>(proc))
-            }
-        }))?;
-        let mut name = [0u16; 64];
-        let mut status = 0i32;
-        // SAFETY: `key` and `name` hold the lengths given; no region (ICU's
-        // default mapping, `001`).
-        let len = unsafe {
-            to_iana(
-                key.as_ptr(),
-                key.len() as i32,
-                std::ptr::null(),
-                name.as_mut_ptr(),
-                name.len() as i32,
-                &mut status,
-            )
-        };
-        // ICU's errors are positive codes, its warnings negative.
-        if status > 0 || len <= 0 {
-            return None;
-        }
-        String::from_utf16(name.get(..len as usize)?).ok()
     }
 
     fn wide(s: &str) -> Vec<u16> {
@@ -1546,14 +1470,17 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
                 // GPUI hands it to the system's opener (`NSWorkspace`,
                 // `ShellExecuteW`, the desktop portal / `xdg-open`) and
                 // reports nothing back: it went out.
-                cx.open_url(&url);
+                let opened = has_opener(&url);
+                if opened {
+                    cx.open_url(&url);
+                }
                 if let Some(surface) = Surface::by_key(key) {
                     surface.event(
                         ROOT_ID,
                         EventKind::OpenUrl,
                         EventPayload::Map(vec![
                             ("id", PayloadValue::Number(id as f64)),
-                            ("opened", PayloadValue::Bool(true)),
+                            ("opened", PayloadValue::Bool(opened)),
                         ]),
                     );
                 }
@@ -1614,12 +1541,16 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
         }
         Command::Announce(text) => crate::access::announce(surface, text),
         Command::PerfMonitor(on) => surface.set_stats(*on),
-        // The status bar is a phone's; layout animations arrive as mount
-        // items. `Back` and `Desktop` are routed by the mounter.
+        // The status bar and the screen's orientations are a phone's; layout
+        // animations arrive as mount items. `Back` and `Desktop` are routed by
+        // the mounter.
         Command::StatusBar(_)
         | Command::SetStatusBar(_)
+        | Command::Orientations(_)
         | Command::LayoutAnimation(_)
         | Command::CancelPress
+        // `SetJsResponder` ends them.
+        | Command::EndPresses
         // The caret stays where the focus before it put it.
         | Command::SetSelectionAt(_)
         // The app's address: this platform keeps none.
@@ -1729,6 +1660,56 @@ fn pick_files(surface: &Rc<Surface>, id: u32, request: nsh_core::picker::FilePic
         })
         .detach();
     });
+}
+
+/// Whether the system's opener takes `url` as a URL. The URL passed
+/// `nsh_core::open_url`'s check; `ShellExecuteW` also tries one whose scheme
+/// no app registered as a name of the shell's, so on Windows only registered
+/// schemes reach it, as in the Win32 backend.
+#[cfg(not(windows))]
+fn has_opener(_url: &str) -> bool {
+    true
+}
+
+#[cfg(windows)]
+fn has_opener(url: &str) -> bool {
+    let scheme = url.split_once(':').map_or("", |(scheme, _)| scheme);
+    let registered = is_url_scheme(scheme);
+    if !registered {
+        log::debug!("gpui: no app opens `{scheme}:` URLs");
+    }
+    registered
+}
+
+/// Whether an app, installed or packaged, registered `scheme` for its URLs:
+/// Windows marks the scheme's class with a value named `URL Protocol`.
+#[cfg(windows)]
+fn is_url_scheme(scheme: &str) -> bool {
+    use windows_sys::{
+        Win32::{
+            Foundation::ERROR_SUCCESS,
+            System::Registry::{HKEY_CLASSES_ROOT, RRF_RT_ANY, RegGetValueW},
+        },
+        w,
+    };
+    if scheme.is_empty() {
+        return false;
+    }
+    let scheme: Vec<u16> = scheme.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: plain call with valid NUL-terminated strings; it only asks
+    // whether the value is there.
+    let found = unsafe {
+        RegGetValueW(
+            HKEY_CLASSES_ROOT,
+            scheme.as_ptr(),
+            w!("URL Protocol"),
+            RRF_RT_ANY,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    found == ERROR_SUCCESS
 }
 
 /// A request on local paths ([`nsh_core::file_dialog`]): GPUI's open and
@@ -1940,6 +1921,9 @@ fn overlays_of(surface: &Surface) -> Vec<OverlayKind> {
 /// The batch is applied: overlays stay over items hosted on the root
 /// since (they are drawn in the order hosted).
 pub(crate) fn end_batch(surface: &Surface) {
+    if surface.root.state().natives.is_empty() {
+        return;
+    }
     let ours: Vec<Rc<dyn Hosted>> = overlays_of(surface).iter().map(|k| k.item()).collect();
     if ours.is_empty() {
         return;
@@ -3084,6 +3068,18 @@ pub(crate) fn set_clipboard_text(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn only_registered_schemes_reach_the_opener() {
+        // Others depend on the apps installed.
+        for url in ["http://example.com", "HTTPS://example.com"] {
+            assert!(has_opener(url), "{url}");
+        }
+        for url in ["nsh-unregistered:x", "calc.exe:x", "txtfile:x", "shell:x"] {
+            assert!(!has_opener(url), "{url}");
+        }
+    }
 
     /// The engine hears the system's scheme, not the one the app forces,
     /// and a window the app's appearance was given to is not the system's.

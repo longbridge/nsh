@@ -112,6 +112,7 @@ nsh component remove gpui
 | 组件 | 内容 | 适用平台 |
 |---|---|---|
 | `android`、`android-symbols` | Android 运行时（`--target android`）与崩溃符号 | 全平台 |
+| `android-link-kit` | 打包 Android 的 TSX 应用时按需裁剪 | 全平台 |
 | `ios` | iOS 与 Mac Catalyst 运行时（Intel Mac 仅含基于 Xcode 16.4 / iOS 18 SDK 的模拟器与 Catalyst，真机 `nsh package --target ios` 需 Apple silicon） | macOS |
 | `web` | Web 运行时（`--target web`） | 全平台 |
 | `gpui`、`tui` | [GPUI](./gpui.md) 与终端（`--target tui`）开发宿主 | 全平台 |
@@ -145,7 +146,16 @@ irm https://huacnlee.github.io/cargo/install.ps1 | iex
 nsh upgrade
 ```
 
-使用 `nsh upgrade nightly` 或 `nsh upgrade stable` 切换发布通道。通过 Homebrew、Scoop 或 mise 安装的版本请使用各自包管理器更新（`brew upgrade nsh`、`scoop update nsh`、`mise upgrade`）。跨版本升级说明见[升级指南](https://nsh.dev/releases/upgrade)。
+切换发布渠道：
+
+```sh
+nsh upgrade --nightly   # 最新 nightly 构建
+nsh upgrade --stable    # 最新正式版
+```
+
+切换后，原渠道的安装连同组件保留在 `~/.nsh/channels`（Windows 为 `%LOCALAPPDATA%\nsh\channels`），切换回来时只下载更新的内容。删除该目录可释放空间。
+
+通过 Homebrew、Scoop 或 mise 安装的版本请使用各自包管理器更新（`brew upgrade nsh`、`scoop update nsh`、`mise upgrade`）。跨版本升级说明见[升级指南](https://nsh.dev/releases/upgrade)。
 
 <details>
 <summary>从 macOS 0.7.1 或 0.7.2 升级（#4002）</summary>
