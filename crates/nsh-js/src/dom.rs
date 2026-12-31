@@ -124,6 +124,8 @@ pub(crate) struct Dom {
     merge_live: Cell<Option<JsValue>>,
     /// The atoms of [`ELEMENT_PROPS`] (owned).
     element_atoms: [qjs::JSAtom; ELEMENT_PROPS.len()],
+    /// The atoms of [`STATE_FIELDS`], only held (owned).
+    state_atoms: [qjs::JSAtom; STATE_FIELDS.len()],
 }
 
 #[derive(Clone, Copy)]
@@ -469,6 +471,10 @@ impl Dom {
             element_atoms: ELEMENT_PROPS.map(|name| unsafe {
                 qjs::JS_NewAtomLen(raw, name.as_ptr().cast(), name.len() as _)
             }),
+            // SAFETY: as above.
+            state_atoms: STATE_FIELDS.map(|name| unsafe {
+                qjs::JS_NewAtomLen(raw, name.as_ptr().cast(), name.len() as _)
+            }),
         })
     }
 
@@ -482,6 +488,10 @@ impl Dom {
         }
         for atom in std::mem::take(&mut self.element_atoms) {
             // SAFETY: made in `new`; the null atom it leaves needs no free.
+            unsafe { qjs::JS_FreeAtom(raw, atom) };
+        }
+        for atom in std::mem::take(&mut self.state_atoms) {
+            // SAFETY: as above.
             unsafe { qjs::JS_FreeAtom(raw, atom) };
         }
         for page in self.departing.take() {
@@ -2716,6 +2726,14 @@ fn set_prop(
 /// read with the others, the element would be built again each time any of
 /// them changed, and a `Tooltip` on screen would go with the one replaced.
 const ELEMENT_PROPS: [&str; 2] = ["tooltip", "dragPreview"];
+
+/// The fields of `accessibilityState`, which decoding one looks up by name.
+/// Most are not there, and the atom of a name nothing else in the app uses
+/// would be made and freed again at each lookup, for each view.
+const STATE_FIELDS: [&str; 10] = [
+    "disabled", "selected", "checked", "busy", "expanded", "pressed", "current", "hasPopup",
+    "invalid", "required",
+];
 
 /// Whether prop `name` is one of [`ELEMENT_PROPS`].
 pub(crate) fn takes_element(name: &str) -> bool {

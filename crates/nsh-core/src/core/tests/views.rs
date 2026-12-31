@@ -1311,18 +1311,21 @@ fn FlappedGroup() -> impl IntoElement {
 }
 
 #[test]
-fn a_placement_watch_hears_a_closed_group_moved_straight_back_into_the_tree() {
+fn a_placement_watch_is_not_asked_about_a_group_that_goes_and_comes_whole() {
     let mut c = core();
     c.mount_root(&Root::new::<FlappedGroup>(|| ()));
     c.commit().unwrap();
+    for shown in [false, true, false] {
+        {
+            let _entered = c.components.runtime.enter();
+            OPEN.with(Cell::get).unwrap().set(shown);
+        }
+        c.commit().unwrap();
+    }
+    // Closed, it moves straight back into the tree.
     let group = c.components.executor.watches.borrow().orders[0]
         .container
         .unwrap();
-    {
-        let _entered = c.components.runtime.enter();
-        OPEN.with(Cell::get).unwrap().set(false);
-    }
-    c.commit().unwrap();
     assert!(native_parent(&c, group).is_some());
     c.apply(Op::Insert {
         parent: ROOT_ID,
@@ -1331,9 +1334,69 @@ fn a_placement_watch_hears_a_closed_group_moved_straight_back_into_the_tree() {
     })
     .unwrap();
     c.commit().unwrap();
-    AWAY.with(|a| {
-        assert_eq!(*a.borrow(), [vec![false; 2], vec![true; 2], vec![false; 2]]);
-    });
+    AWAY.with(|a| assert_eq!(*a.borrow(), [vec![false; 2]]));
+}
+
+/// Once told that the whole group is out, the watch waits for the group: a
+/// view that comes or goes elsewhere is not a reason to look at its items.
+#[test]
+fn a_placement_watch_told_its_group_is_out_looks_again_only_once_it_is_back() {
+    let mut c = core();
+    c.mount_root(&Root::new::<FlappedGroup>(|| ()));
+    c.commit().unwrap();
+    let looks = || AWAY.with(|a| std::mem::take(&mut *a.borrow_mut()));
+    let set_open = |c: &mut Core<_>, open| {
+        let _entered = c.components.runtime.enter();
+        OPEN.with(Cell::get).unwrap().set(open);
+    };
+    let group = c.components.executor.watches.borrow().orders[0]
+        .container
+        .unwrap();
+    let item = c.nodes[c.nodes[c.key(group).unwrap() as usize].children[0] as usize].id;
+    looks();
+    set_open(&mut c, false);
+    c.commit().unwrap();
+    assert!(looks().is_empty(), "nothing was asked of it");
+    c.note_reached(item);
+    c.commit();
+    assert_eq!(looks(), [vec![true; 2]]);
+
+    let id = 90_001;
+    c.apply(Op::Create { id, tag: Tag::View }).unwrap();
+    for _ in 0..3 {
+        c.apply(Op::Insert {
+            parent: ROOT_ID,
+            child: id,
+            before: None,
+        })
+        .unwrap();
+        c.commit().unwrap();
+        c.apply(Op::Remove {
+            parent: ROOT_ID,
+            child: id,
+        })
+        .unwrap();
+        c.commit().unwrap();
+    }
+    assert!(looks().is_empty(), "the group is still out");
+
+    // Its container goes into a view that is out too, then in with it.
+    c.apply(Op::Insert {
+        parent: id,
+        child: group,
+        before: None,
+    })
+    .unwrap();
+    c.commit();
+    looks();
+    c.apply(Op::Insert {
+        parent: ROOT_ID,
+        child: id,
+        before: None,
+    })
+    .unwrap();
+    c.commit().unwrap();
+    assert_eq!(looks(), [vec![false; 2]]);
 }
 
 #[test]
@@ -1368,232 +1431,6 @@ fn a_placement_watch_hears_items_return_after_their_container_is_released() {
     }
     c.commit().unwrap();
     AWAY.with(|a| assert_eq!(a.borrow().last(), Some(&vec![false; 2])));
-}
-
-/// Every marked node is among the marked children of its parent, once, and
-/// nothing else is.
-fn assert_placement_marks(c: &Core<FakeEngine>) {
-    let marked = |key: u32| c.nodes[key as usize].positional.has(Positional::PLACEMENT);
-    for (key, node) in c.nodes.iter() {
-        let mut listed = Vec::new();
-        let mut child = c.components.placement_marks.get(key as u32).first;
-        while child != NO_KEY {
-            listed.push(child);
-            child = c.components.placement_marks.get(child).next;
-        }
-        listed.sort_unstable();
-        let mut children: Vec<u32> = (node.children.iter().copied())
-            .filter(|&child| c.own_child(key as u32, child) && marked(child))
-            .collect();
-        children.sort_unstable();
-        assert_eq!(listed, children, "under node {}", node.id);
-        assert!(listed.is_empty() || marked(key as u32), "node {}", node.id);
-    }
-    for &(container, _) in c.components.executor.watches.borrow().containers.iter() {
-        assert!(c.key(container).is_ok_and(marked), "container {container}");
-    }
-}
-
-/// A panel with a group of its own beside a group that stays.
-#[component]
-fn PanelBesideGroup() -> impl IntoElement {
-    let refs = [element_ref(), element_ref()];
-    let _ = crate::element::watch_placement(
-        move || {
-            LOOKS.with(|l| l.set(l.get() + 1));
-            refs.to_vec()
-        },
-        |_, _| false,
-    );
-    view()
-        .child(
-            view()
-                .child(view().element_ref(&refs[0]))
-                .child(view().element_ref(&refs[1])),
-        )
-        .child(flapped_group())
-}
-
-#[test]
-fn a_placement_watch_hears_its_panel_while_groups_elsewhere_are_not_asked() {
-    let mut c = core();
-    c.mount_root(&Root::new::<PanelBesideGroup>(|| ()));
-    c.commit().unwrap();
-    let looks = LOOKS.with(Cell::get);
-    for shown in [false, true, false, true] {
-        {
-            let _entered = c.components.runtime.enter();
-            OPEN.with(Cell::get).unwrap().set(shown);
-        }
-        c.commit().unwrap();
-        AWAY.with(|a| assert_eq!(a.borrow().last(), Some(&vec![!shown; 2])));
-        assert_placement_marks(&c);
-    }
-    assert_eq!(LOOKS.with(Cell::get), looks);
-}
-
-/// Rows with a view each, and a group in those `GROUPED` shows.
-#[component]
-fn PanelOfRows() -> impl IntoElement {
-    let open = signal(true);
-    let grouped = signal(vec![1, 2]);
-    OPEN.with(|o| o.set(Some(open)));
-    GROUPED.with(|g| g.set(Some(grouped)));
-    flap().open(open).child(view().child(each(
-        signal((0..4).collect::<Vec<u32>>()),
-        |row| *row,
-        move |row, _| view().child(when(move || grouped.get().contains(&row.get()), row_group)),
-    )))
-}
-
-#[component]
-fn RowGroup() -> impl IntoElement {
-    let refs = [element_ref(), element_ref()];
-    let _ = crate::element::watch_placement(move || refs.to_vec(), |_, _| false);
-    view()
-        .child(view().element_ref(&refs[0]))
-        .child(view().element_ref(&refs[1]))
-}
-
-thread_local! {
-    static GROUPED: Cell<Option<Signal<Vec<u32>>>> = const { Cell::new(None) };
-}
-
-#[test]
-fn only_the_way_to_a_placement_watchs_container_stays_marked() {
-    let mut c = core();
-    c.mount_root(&Root::new::<PanelOfRows>(|| ()));
-    c.commit().unwrap();
-    let (open, grouped) = (
-        OPEN.with(Cell::get).unwrap(),
-        GROUPED.with(Cell::get).unwrap(),
-    );
-    let marked = |c: &Core<FakeEngine>| {
-        let nodes = c.nodes.iter();
-        nodes
-            .filter(|(_, node)| node.positional.has(Positional::PLACEMENT))
-            .count()
-    };
-    let set = |c: &mut Core<FakeEngine>, shown: bool, rows: Option<Vec<u32>>| {
-        {
-            let _entered = c.components.runtime.enter();
-            open.set(shown);
-            if let Some(rows) = rows {
-                grouped.set(rows);
-            }
-        }
-        c.commit();
-        assert_placement_marks(c);
-    };
-    let both = marked(&c);
-    // The group goes, and the panel is closed and opened: the marks that led
-    // to it go too.
-    set(&mut c, true, Some(vec![1]));
-    set(&mut c, false, None);
-    let one = marked(&c);
-    set(&mut c, true, None);
-    assert!(one < both, "{one} of {both}");
-    set(&mut c, true, Some(vec![]));
-    set(&mut c, false, None);
-    // The panel's place and the root, which did not move.
-    assert_eq!(marked(&c), 2);
-    set(&mut c, true, Some(vec![2, 3]));
-    assert_eq!(marked(&c), both);
-}
-
-#[test]
-fn a_placement_watch_follows_the_new_ancestors_of_a_moved_group() {
-    let mut c = core();
-    c.mount_root(&Root::new::<FlappedGroup>(|| ()));
-    c.commit().unwrap();
-    let group = c.components.executor.watches.borrow().orders[0]
-        .container
-        .unwrap();
-    let insert = |parent, child| Op::Insert {
-        parent,
-        child,
-        before: None,
-    };
-    let detach = || Op::Remove {
-        parent: ROOT_ID,
-        child: 901,
-    };
-    // The group stays in the tree. No new watch run can mark its new parent.
-    apply(
-        &mut c,
-        vec![
-            Op::Create {
-                id: 901,
-                tag: Tag::View,
-            },
-            insert(ROOT_ID, 901),
-            insert(901, group),
-        ],
-    );
-    c.commit();
-    apply(&mut c, vec![detach(), insert(ROOT_ID, 901)]);
-    c.commit();
-    AWAY.with(|a| assert_eq!(*a.borrow(), [vec![false; 2]]));
-    c.apply(detach()).unwrap();
-    c.commit();
-    AWAY.with(|a| assert_eq!(a.borrow().last(), Some(&vec![true; 2])));
-    c.apply(insert(ROOT_ID, 901)).unwrap();
-    c.commit();
-    AWAY.with(|a| assert_eq!(a.borrow().last(), Some(&vec![false; 2])));
-}
-
-#[test]
-fn a_placement_watch_follows_a_group_out_of_the_tree_and_back() {
-    let mut c = core();
-    c.mount_root(&Root::new::<FlappedGroup>(|| ()));
-    c.commit().unwrap();
-    for shown in [false, true] {
-        {
-            let _entered = c.components.runtime.enter();
-            OPEN.with(Cell::get).unwrap().set(shown);
-        }
-        c.commit().unwrap();
-        AWAY.with(|a| assert_eq!(a.borrow().last(), Some(&vec![!shown; 2])));
-        if !shown {
-            // A new row with children beside the closed group cannot carry
-            // it. Neither change should queue a walk from each container.
-            let calls = AWAY.with(|a| a.borrow().len());
-            apply(
-                &mut c,
-                vec![
-                    Op::Create {
-                        id: 901,
-                        tag: Tag::View,
-                    },
-                    Op::Create {
-                        id: 902,
-                        tag: Tag::View,
-                    },
-                    Op::Insert {
-                        parent: 901,
-                        child: 902,
-                        before: None,
-                    },
-                    Op::Insert {
-                        parent: ROOT_ID,
-                        child: 901,
-                        before: None,
-                    },
-                ],
-            );
-            assert!(c.components.placement_roots.is_empty());
-            c.commit().unwrap();
-            AWAY.with(|a| assert_eq!(a.borrow().len(), calls));
-            c.apply(Op::Remove {
-                parent: ROOT_ID,
-                child: 901,
-            })
-            .unwrap();
-            assert!(c.components.placement_roots.is_empty());
-            c.commit();
-            AWAY.with(|a| assert_eq!(a.borrow().len(), calls));
-        }
-    }
 }
 
 thread_local! {

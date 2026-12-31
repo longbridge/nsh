@@ -631,6 +631,35 @@ mod tests {
         assert!(DROPPED.get());
     }
     #[test]
+    fn service_transport_drops_messages_after_close() {
+        let host = host();
+        host.eval_source(
+            r#"
+            globalThis.received = [];
+            globalThis.socket = new WebSocket('ws://127.0.0.1/', ['chat']);
+            socket.onmessage = e => { received.push(e.data, socket.readyState); socket.close(); };
+            socket.onclose = e => received.push(e.code, socket.readyState);
+        "#,
+        )
+        .unwrap();
+        event(WebSocketEvent::Open {
+            protocol: "chat".into(),
+        });
+        for text in ["first", "second"] {
+            event(WebSocketEvent::Message(WebSocketData::Text(text.into())));
+        }
+        host.run_jobs();
+        // Also one the peer sent before it saw the close frame.
+        event(WebSocketEvent::Message(WebSocketData::Text("late".into())));
+        event(WebSocketEvent::Close {
+            code: 1000,
+            reason: String::new(),
+            was_clean: true,
+        });
+        host.run_jobs();
+        host.eval_source(r#"if (JSON.stringify(received) !== '["first",1,1000,3]') throw Error(JSON.stringify(received));"#).unwrap();
+    }
+    #[test]
     fn service_transport_bounds_incoming_queue_and_reports_abnormal_close() {
         let host = host();
         host.eval_source(r#"globalThis.errors=[];globalThis.socket=new WebSocket('ws://127.0.0.1/',['chat']);socket.onerror=e=>errors.push(e.message);socket.onclose=e=>errors.push(e.code);"#).unwrap();

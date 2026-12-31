@@ -2823,6 +2823,42 @@ mod tests {
         (surface, views)
     }
 
+    /// A deleted view keeps nothing of being measured in a popup, and the
+    /// views it was in are measured again without it, whichever of them stay
+    /// and whether it is gone at once or animates out.
+    #[test]
+    fn a_popup_does_not_count_what_was_deleted_in_it() {
+        use nsh_core::overlay::room;
+        let _guard = detached_views_lock();
+        for ids in [&[12][..], &[11, 12], &[12, 11]] {
+            for fades in [false, true] {
+                let case = format!("{ids:?}, fades {fades}");
+                let (surface, views) = panel_to_remove();
+                let [panel, card, dot] = &views;
+                dot.state_mut().frame.origin.x = Points(50.0);
+                assert_eq!(room::drawn(panel).rest.right, Points(70.0), "{case}");
+                assert!(views.iter().all(|v| v.measured().is_kept()), "{case}");
+                let start = objc2_quartz_core::CACurrentMediaTime();
+                let mut batch = deletes(ids);
+                if fades {
+                    batch.items.splice(0..0, fade_out(&ids[..1]).items);
+                }
+                surface.apply(&batch);
+                assert!(!dot.measured().is_kept(), "{case}");
+                assert!(!panel.measured().is_kept(), "{case}");
+                if fades {
+                    for n in 1..=30 {
+                        // As a batch does while it is open.
+                        room::drawn(panel);
+                        surface.frame(start + f64::from(n) / 60.0, 1.0 / 60.0, true);
+                    }
+                }
+                assert_eq!(room::drawn(panel).rest.right, Points(20.0), "{case}");
+                assert_eq!(card.has_parent(), ids.len() == 1, "{case}");
+            }
+        }
+    }
+
     fn fade_out(ids: &[NodeId]) -> MountBatch {
         let mut items = vec![MountItem::LayoutAnimation(LayoutAnimation {
             delete: Some(LayoutTransition::new(LayoutCurve::Linear, 100.0)),

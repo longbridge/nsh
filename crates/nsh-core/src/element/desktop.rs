@@ -1453,7 +1453,7 @@ pub fn set_launch_at_login(
 pub struct MenuItem {
     kind: Kind,
     label: String,
-    /// A second line under an action's label; see [`Self::subtitle`].
+    /// A second line under its label; see [`Self::subtitle`].
     subtitle: Option<String>,
     role: Option<MenuRole>,
     /// The keystroke as written, checked.
@@ -1528,7 +1528,7 @@ impl MenuItem {
         self
     }
 
-    /// A second line under an action's label, on macOS 14.4 and later
+    /// A second line under an action's or a submenu's label, on macOS 14.4 and later
     /// (`NSMenuItem.subtitle`): how `nsh/base`'s `MenuButtonItem.subtitle`
     /// reaches the desktops' context menu. Not part of `nsh/desktop`'s
     /// menus; other desktops show the label alone.
@@ -1629,6 +1629,7 @@ impl fmt::Debug for MenuItem {
             Kind::Submenu(items) => f
                 .debug_struct("Submenu")
                 .field("label", &self.label)
+                .field("subtitle", &self.subtitle)
                 .field("items", items)
                 .finish_non_exhaustive(),
             Kind::Action => f
@@ -1671,6 +1672,7 @@ fn decode(
                 items: decode(items, mac, owner, handlers),
                 icon: item.icon.as_ref().and_then(ImageSrc::menu_icon),
                 symbol: item.symbol,
+                subtitle: item.subtitle,
                 inline: item.inline,
             },
             Kind::Action => {

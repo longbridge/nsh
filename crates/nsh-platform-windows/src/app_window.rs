@@ -3458,6 +3458,7 @@ pub(crate) mod tests {
             items: vec![item],
             icon: None,
             symbol: None,
+            subtitle: None,
             inline: false,
         };
         crate::chrome::command(surface, &DesktopCommand::SetMenu(Some(vec![menu].into())));
@@ -3572,6 +3573,7 @@ pub(crate) mod tests {
                 items: Vec::new(),
                 icon: None,
                 symbol: None,
+                subtitle: None,
                 inline: false,
             }])
         };

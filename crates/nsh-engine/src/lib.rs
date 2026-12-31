@@ -6429,8 +6429,8 @@ impl<M: TextEngine> State<M> {
                 || self.core.wants_frame()
                 || self.core.has_paced_mounts()
                 || self.work_left_over(script)
-                || (script.is_some()
-                    && (self.core.has_paced_list_binds() || !self.binds.is_empty())))
+                || !self.binds.is_empty()
+                || (script.is_some() && self.core.has_paced_list_binds()))
         {
             self.frame_requested = true;
             sink.request_frame();
@@ -6572,8 +6572,8 @@ impl<M: TextEngine> State<M> {
         for _ in 0..MAX_LIST_ROUNDS {
             // Requests from the previous round (or frame) first.
             let js_start = start.is_some().then(Instant::now);
-            // Without JS, lists bind nowhere (Rust components' lists bind in
-            // the core).
+            // Rust components' lists bind in the core: theirs come without
+            // cells, for the commit below to go on with them.
             let binds = self.binds.drain(..);
             if let Some(script) = script {
                 // What JS queued before this round (a timer, a handler) may
@@ -6583,7 +6583,7 @@ impl<M: TextEngine> State<M> {
                 // cell would be bound to an item that is gone.
                 script.take_ops(&mut self.ops, &mut self.op_runs);
                 let unapplied = !self.ops.is_empty();
-                for bind in binds {
+                for bind in binds.filter(|bind| !bind.binds.is_empty()) {
                     script.bind_list(bind.list, &bind.binds);
                 }
                 script.take_ops(&mut self.ops, &mut self.op_runs);
