@@ -266,6 +266,27 @@ fn a_menu_button_mounted_later_promotes_the_flat_box_around_it() {
 }
 
 #[test]
+fn a_flat_node_several_items_are_about_is_promoted_once() {
+    let mut f = Flattener::new();
+    mount_row(&mut f);
+    let events = || MountItem::Events {
+        id: 3,
+        events: EventMask::default(),
+    };
+    let mut items = vec![events(), events()];
+    items.extend([
+        create(6, ViewKind::Native),
+        component(6, MENU_BUTTON_COMPONENT),
+        insert(3, 6, None),
+    ]);
+    let out = show(&run(&mut f, items));
+    assert_eq!(out.iter().filter(|item| *item == "create 3").count(), 1);
+    // Nor does the next batch.
+    let out = show(&run(&mut f, vec![events()]));
+    assert_eq!(out, ["events 3"]);
+}
+
+#[test]
 fn direct_children_of_unknown_or_non_view_parents_stay_real() {
     let mut f = Flattener::new();
     run(
@@ -817,6 +838,74 @@ fn a_released_subtree_deletes_children_before_the_parent() {
         ["delete 4", "delete 5", "delete 2"]
     );
     assert!(f.nodes.is_empty());
+}
+
+/// Root ← 2 (Stack) ← 3, 4 (pages); on 4 a box, 5, with a text, 6.
+fn mount_pages(f: &mut Flattener) {
+    run(
+        f,
+        vec![
+            create(2, ViewKind::Stack),
+            create(3, ViewKind::Screen),
+            create(4, ViewKind::Screen),
+            create(5, ViewKind::View),
+            create(6, ViewKind::Text),
+            insert(5, 6, None),
+            insert(4, 5, None),
+            insert(2, 3, None),
+            insert(2, 4, None),
+            insert(ROOT_ID, 2, None),
+        ],
+    );
+}
+
+#[test]
+fn a_page_leaves_its_stack_before_what_is_in_it_is_deleted() {
+    let released = [6, 5, 4].map(|id| MountItem::Delete { id });
+    let taken_out = [MountItem::Remove { id: 4 }];
+    for items in [released.to_vec(), [&taken_out[..], &released].concat()] {
+        let mut f = Flattener::new();
+        mount_pages(&mut f);
+        assert_eq!(
+            show(&run(&mut f, items)),
+            ["remove 4", "delete 6", "delete 5", "delete 4"]
+        );
+    }
+}
+
+#[test]
+fn a_page_put_below_one_that_goes_is_below_the_page_over_that() {
+    let mut f = Flattener::new();
+    mount_pages(&mut f);
+    run(
+        &mut f,
+        vec![create(7, ViewKind::Screen), insert(2, 7, None)],
+    );
+    let mut items = vec![create(8, ViewKind::Screen), insert(2, 8, Some(4))];
+    items.extend([6, 5, 4].map(|id| MountItem::Delete { id }));
+    assert_eq!(
+        show(&run(&mut f, items)),
+        [
+            "remove 4",
+            "create 8",
+            "insert 8 in 2 below 7",
+            "delete 6",
+            "delete 5",
+            "delete 4"
+        ]
+    );
+    assert_eq!(f.nodes[&2].children, [3, 8, 7]);
+}
+
+#[test]
+fn a_stack_deleted_with_its_pages_takes_none_out_first() {
+    let mut f = Flattener::new();
+    mount_pages(&mut f);
+    let released = [3, 6, 5, 4, 2].map(|id| MountItem::Delete { id });
+    assert_eq!(
+        show(&run(&mut f, released.into())),
+        ["delete 3", "delete 6", "delete 5", "delete 4", "delete 2"]
+    );
 }
 
 #[test]

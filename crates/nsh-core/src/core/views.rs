@@ -767,8 +767,8 @@ impl<M: TextEngine> Core<M> {
                 let Some(node) = inst.bound.get_mut(&id) else {
                     return;
                 };
-                let attrs = *attrs;
-                let old = std::mem::replace(&mut node.attrs, attrs.clone());
+                // Put back once applied, so that nothing is copied.
+                let old = std::mem::take(&mut node.attrs);
                 // The app's classes changed: the styles go again.
                 let restyle = (attrs.class != old.class).then(|| {
                     (
@@ -777,26 +777,35 @@ impl<M: TextEngine> Core<M> {
                         attrs.class.clone(),
                     )
                 });
-                let (attrs, old) = match &cx {
+                let (over, old) = match &cx {
                     Some(cx) => {
                         let mut old = old;
                         old.set_insets(inst.root_insets_applied);
                         let old = super::components::with_host(old, &inst.root_host_applied);
-                        let attrs = cx.over(attrs);
-                        inst.root_insets_applied = attrs.insets();
+                        let over = cx.over((*attrs).clone());
+                        inst.root_insets_applied = over.insets();
                         inst.root_host_applied = cx.host.clone();
-                        (attrs, old)
+                        (Some(over), old)
                     }
-                    None => (attrs, old),
+                    None => (None, old),
                 };
+                let new = over.as_ref().unwrap_or(&attrs);
                 if self.components.slot_hosts.get(&id) == Some(&host)
                     || self.components.fill_holders.contains(&id)
                 {
                     // An app's slot, or a node around a fill: what is not a
                     // style goes to its target (`super::slots`).
-                    self.apply_slot_attrs(id, host, &attrs, &old, None);
-                } else if !self.apply_target_attrs(id, &attrs, &old, app.as_ref()) {
-                    self.apply_attrs_over(id, &attrs, &old, app.as_ref());
+                    self.apply_slot_attrs(id, host, new, &old, None);
+                } else if !self.apply_target_attrs(id, new, &old, app.as_ref()) {
+                    self.apply_attrs_over(id, new, &old, app.as_ref());
+                }
+                if let Some(node) = self
+                    .components
+                    .instances
+                    .get_mut(&host)
+                    .and_then(|i| i.bound.get_mut(&id))
+                {
+                    node.attrs = *attrs;
                 }
                 if let Some((style, classes, class)) = restyle {
                     let outer = cx.and_then(|cx| cx.user);

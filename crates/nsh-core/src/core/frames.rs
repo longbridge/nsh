@@ -258,20 +258,27 @@ impl<M: TextEngine> Core<M> {
         }
         if kind == Kind::Text {
             // Its padding or border can change where its lines go in a frame
-            // that stays (a box of a fixed width), which `set_frame` leaves.
+            // that stays (a box of a fixed width), which `set_frame` leaves,
+            // and a box that rounds to the same frame can have room for all
+            // of it now.
             if let Some(LeafContext::Text(cx)) = self.layout.get_node_context(layout)
-                && cx.content_box != content_box(&l)
+                && (cx.content_box != content_box(&l)
+                    || cx.whole_again(|| content_box(&unrounded).size.width.0))
             {
                 self.queue_text(key);
             }
-            if self.nodes[key as usize].rare().selection_margins != selection_margins {
+            let rare = self.nodes[key as usize].rare();
+            let attached = !rare.attached.is_empty();
+            if rare.selection_margins != selection_margins {
                 let node = &mut self.nodes[key as usize];
                 node.rare_mut().selection_margins = selection_margins;
                 let id = node.id;
                 let props = node.mounted_props();
                 self.mount.push(MountItem::ViewProps { id, props });
             }
-            self.emit_attached_frames(key, false);
+            if attached {
+                self.emit_attached_frames(key, false);
+            }
         }
         if kind == Kind::Scroll {
             let (horizontal, centers) = self.nodes[key as usize]

@@ -135,6 +135,7 @@ web_view("https://example.com").on_download_pending(|event: &WebDownloadPending|
 | `stopLoading()` | `stop_loading()` | 停止加载。 |
 | `injectJavaScript(script)` | `inject_java_script(script)` | 在页面中执行 JavaScript。 |
 | `postMessage(data)` | `post_message(data)` | 向页面发送一个字符串，页面会在 `window` 上收到 `message` 事件。 |
+| `focus()` / `blur()` | `focus()` / `blur()` | iOS 与 Android 上把实体键盘交给页面，或收回：按键送给页面自己聚焦着的元素。没接实体键盘时，页面里聚焦着输入框会弹出软键盘。设了 `focusable={false}`，或位于禁用视图中的 web view 不会拿到键盘（[指南](../docs/web-view-and-video.md#把键盘交给页面)）。 |
 | `load({ src, headers })` | `load(WebLoad::new(src, headers)?)` | 加载 `src`，只给页面自身的请求带上 `headers`（如 `Authorization`），子资源和之后的导航不带（[指南](../docs/web-view-and-video.md#已登录的页面请求头)）。 |
 
 ## 通信
@@ -215,8 +216,9 @@ fn bridge() -> impl IntoElement {
 
 ## 平台说明
 
-- iOS 在第一次创建 web view 时才加载 WebKit，应用在显示 web view 时才为此付出开销。
+- iOS 在第一次创建 web view 时才加载 WebKit，应用在显示 web view 时才为此付出开销。最后一个 web view 关闭后，下一个会提前创建好，因此紧接着打开的页面能更快显示。它会保留 WebKit 的进程和它们占用的内存，10 秒内没有打开新页面、应用进入后台或内存不足时就会释放。
 - 在 macOS 上，`onDownload` 通过 WebKit 的 `WKDownload` 保存下载内容。
 - 在 Android 上，页面的 `postMessage` 调用会到达后台线程，再按顺序转发给应用。
 - 在 Android 上，页面的 `prefers-color-scheme` 与应用显示的外观一致：跟随系统，或 `setColorScheme` 设置的外观。
+- 页面绘制之前，web view 显示它不透明的 `backgroundColor`（`bg-*` 类），没有设置时是系统的白色：设成与页面相同的颜色，深色页面打开时就不会先闪一下白。在 iOS、Android、Windows 和 Linux 上，页面自己没有背景时也显示这个颜色。
 - 要给 web view 加圆角，设置圆角半径和 `overflow: "hidden"`（`.overflow_hidden()`）。

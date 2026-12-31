@@ -3,7 +3,10 @@ package com.longbridge.nsh;
 import android.annotation.SuppressLint;
 import android.content.Context;
 
-/** The box of a registered native component: laid out by the core, filled by the component's view. */
+/**
+ * The box of a registered native component: laid out by the core, filled by the component's view. The view is clipped
+ * to the box unless the element sets {@code overflow: "visible"}.
+ */
 @SuppressLint("ViewConstructor")
 final class ComponentBox extends Box {
     NshComponent component;
@@ -15,9 +18,23 @@ final class ComponentBox extends Box {
     private Frozen frozen;
     /** Deleted while it showed nothing ({@link #draw}), its page still showing leaving: the box shows nothing either. */
     private boolean frozenUnseen;
+    /** Explicit {@code overflow: "visible"}. */
+    private boolean overflowVisible;
 
     ComponentBox(Context context, Mounter mounter, int id) {
         super(context, mounter, id);
+    }
+
+    void setOverflowVisible(boolean visible) {
+        if (overflowVisible == visible) return;
+        overflowVisible = visible;
+        clipChildren();
+        invalidate();
+    }
+
+    @Override
+    boolean shouldClipChildren() {
+        return !overflowVisible;
     }
 
     /**
