@@ -54,10 +54,11 @@ use nsh_core::{
     shader::{PROGRESS_WORD, Shader, ShaderInput, ShaderLayer, ShaderRole, SlotKind, builtins},
 };
 use rustc_hash::FxHashMap;
+use wgpu::util::StagingBelt;
 
-use crate::frames::{FrameTarget, Submission, Writes, texture_format};
+use crate::frames::{FrameTarget, Submission, texture_format};
 #[cfg(target_os = "android")]
-use crate::frames::{WindowFrame, write};
+use crate::frames::{WindowFrame, Writes, write};
 #[cfg(windows)]
 pub use crate::shader_frame::SharedTexture;
 pub use crate::shader_frame::{Frame, MAX_SIDE, PixelFormat, SizeChange};
@@ -129,6 +130,8 @@ struct Job {
 /// shaders it has drawn.
 pub struct Renderer {
     device: wgpu::Device,
+    /// Shared by the views encoding frames, never by the submitting thread.
+    uploads: Mutex<StagingBelt>,
     queue: wgpu::Queue,
     format: PixelFormat,
     /// The bind group layouts: the built-ins alone, with the uniforms,
@@ -546,6 +549,7 @@ impl Renderer {
             })
         });
         Some(Renderer {
+            uploads: Mutex::new(StagingBelt::new(device.clone(), 32)),
             device,
             queue,
             format,
@@ -1061,6 +1065,10 @@ struct Picture {
 
 /// The buffers of a view's uniforms and the bind group naming them.
 struct Bindings {
+    /// Bytes left by earlier frames in submission order: built-ins then uniforms.
+    written: Vec<u8>,
+    #[cfg(test)]
+    last_upload: Option<(wgpu::Buffer, u64)>,
     builtins: wgpu::Buffer,
     uniforms: Option<wgpu::Buffer>,
     group: wgpu::BindGroup,
@@ -1116,6 +1124,7 @@ pub struct ShaderView {
     words: Vec<u32>,
     /// The uniforms' bytes the last frame was written with
     /// ([`frame_uniform_bytes`]).
+    #[cfg(any(target_os = "android", test))]
     uniform_bytes: Option<Arc<[u8]>>,
     /// `None` until the platform first supplies its geometry.
     layout: Option<(Size<Points>, f32)>,
@@ -1178,7 +1187,10 @@ impl ShaderView {
             Some(l) => self.words = l.uniforms.to_vec(),
             None => {
                 self.words.clear();
-                self.uniform_bytes = None;
+                #[cfg(any(target_os = "android", test))]
+                {
+                    self.uniform_bytes = None;
+                }
                 self.frames.clear_frame();
                 self.compiling = false;
             }
@@ -1758,31 +1770,26 @@ impl ShaderView {
         {
             self.bindings = Some(bindings(renderer, size, layout, &self.pictures));
         }
-        let bindings = self.bindings.as_ref().expect("bindings");
+        let bindings = self.bindings.as_mut().expect("bindings");
         let overflow = layer.overflow;
         let scale = width as f32 / (box_size.width.0 + 2.0 * overflow.0).max(f32::MIN_POSITIVE);
         let time = self.clock.elapsed(now).as_secs_f32();
-        // Written with the frame, wherever it is submitted.
-        let writes = Writes {
-            builtins: Some((
-                bindings.builtins.clone(),
-                builtin_bytes(builtins(
-                    box_size,
-                    time,
-                    scale,
-                    Percentage(progress),
-                    overflow,
-                )),
-            )),
-            uniforms: bindings.uniforms.as_ref().map(|buffer| {
-                let bytes = frame_uniform_bytes(&mut self.uniform_bytes, &self.words);
-                (buffer.clone(), bytes)
-            }),
-        };
+        let head = builtin_bytes(builtins(
+            box_size,
+            time,
+            scale,
+            Percentage(progress),
+            overflow,
+        ));
         if let Some(destination) = destination {
             let mut encoder = renderer
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            if !bindings.upload(renderer, &mut encoder, &head, &self.words) {
+                self.frames.abandon();
+                self.dirty = true;
+                return collected;
+            }
             let view = self.frames.view(destination);
             draw(&mut encoder, view, &pipeline, &bindings.group);
             self.frames.submit_on(
@@ -1790,11 +1797,18 @@ impl ShaderView {
                 Some(&|frame| renderer.submit(frame)),
                 destination,
                 encoder,
-                writes,
             );
         } else {
             #[cfg(target_os = "android")]
             if let Some(window) = window {
+                bindings.written.clear();
+                let writes = Writes {
+                    builtins: Some((bindings.builtins.clone(), head)),
+                    uniforms: bindings.uniforms.as_ref().map(|buffer| {
+                        let bytes = frame_uniform_bytes(&mut self.uniform_bytes, &self.words);
+                        (buffer.clone(), bytes)
+                    }),
+                };
                 let frame = ShaderFrame {
                     window,
                     pipeline,
@@ -1977,6 +1991,9 @@ fn bindings(
             entries: &entries,
         });
     Bindings {
+        written: Vec::new(),
+        #[cfg(test)]
+        last_upload: None,
         builtins,
         uniforms,
         group,
@@ -1985,6 +2002,81 @@ fn bindings(
     }
 }
 
+impl Bindings {
+    fn upload(
+        &mut self,
+        renderer: &Renderer,
+        encoder: &mut wgpu::CommandEncoder,
+        head: &[u8; 32],
+        words: &[u32],
+    ) -> bool {
+        #[cfg(test)]
+        {
+            self.last_upload = None;
+        }
+        let builtins = self.written.get(..32) != Some(head.as_slice());
+        let uniforms = self.uniforms.is_some()
+            && !words.is_empty()
+            && self
+                .written
+                .get(32..)
+                .is_none_or(|bytes| !same_words(bytes, words));
+        if !builtins && !uniforms {
+            return true;
+        }
+        let len = std::mem::size_of_val(words);
+        self.written.resize(32 + len, 0);
+        if builtins {
+            self.written[..32].copy_from_slice(head);
+        }
+        if uniforms {
+            write_words(&mut self.written[32..], words);
+        }
+        let start = if builtins { 0 } else { 32 };
+        let end = if uniforms { self.written.len() } else { 32 };
+        let bytes = &self.written[start..end];
+        let size = wgpu::BufferSize::new(bytes.len() as u64).expect("a changed block");
+        // Unlike write_buffer, allocate lets us handle a failed map.
+        let mut belt = renderer
+            .uploads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let source = belt.allocate(size, wgpu::BufferSize::MIN);
+        let Ok(mut mapped) = source.get_mapped_range_mut() else {
+            self.written.clear();
+            *belt = StagingBelt::new(renderer.device.clone(), 32);
+            return false;
+        };
+        mapped.copy_from_slice(bytes);
+        drop(mapped);
+        let mut offset = source.offset();
+        if builtins {
+            encoder.copy_buffer_to_buffer(source.buffer(), offset, &self.builtins, 0, 32);
+            offset += 32;
+        }
+        if let Some(buffer) = self.uniforms.as_ref().filter(|_| uniforms) {
+            encoder.copy_buffer_to_buffer(source.buffer(), offset, buffer, 0, len as u64);
+        }
+        #[cfg(test)]
+        {
+            self.last_upload = Some((source.buffer().clone(), size.get()));
+        }
+        belt.finish_and_recall_on_submit(encoder);
+        true
+    }
+}
+
+fn same_words(bytes: &[u8], words: &[u32]) -> bool {
+    bytes.len() == std::mem::size_of_val(words)
+        && bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(words)
+            .all(|(b, w)| *b == w.to_ne_bytes())
+}
+
+#[cfg(any(target_os = "android", test))]
 fn words_bytes(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|w| w.to_ne_bytes()).collect()
 }
@@ -2005,9 +2097,9 @@ fn builtin_bytes(words: [u32; 8]) -> [u8; 32] {
 
 /// The bytes of a frame's uniforms `words`, kept in `last` for the next
 /// frame: the last frame's bytes written again in place once no frame on
-/// its way holds them (Apple's submitting thread lets go of a frame's once
-/// it wrote them), shared while they stay the same, else new ones. A frame
+/// its way holds them, shared while they stay the same, else new ones. A frame
 /// on its way keeps the values it was encoded with.
+#[cfg(any(target_os = "android", test))]
 fn frame_uniform_bytes(last: &mut Option<Arc<[u8]>>, words: &[u32]) -> Arc<[u8]> {
     if let Some(bytes) = last
         && bytes.len() == std::mem::size_of_val(words)
@@ -2016,13 +2108,7 @@ fn frame_uniform_bytes(last: &mut Option<Arc<[u8]>>, words: &[u32]) -> Arc<[u8]>
             write_words(unique, words);
             return bytes.clone();
         }
-        if bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(words)
-            .all(|(b, w)| *b == w.to_ne_bytes())
-        {
+        if same_words(bytes, words) {
             return bytes.clone();
         }
     }
@@ -2317,6 +2403,112 @@ mod tests {
         view.set_slot(0, AnimationValue::Color(0x00ff00ff));
         let f = frame(&mut view, &renderer);
         assert_eq!(pixel(&f, 3, 1), [0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn frames_reuse_their_staging_and_rewrite_what_changed() {
+        let Some(renderer) = Renderer::new(PixelFormat::Rgba) else {
+            eprintln!("no GPU: skipped");
+            return;
+        };
+        let mut view = ShaderView::default();
+        view.set_size(size(px(4.0), px(2.0)), 1.0);
+        // Red from an animated uniform, green from the box's width, blue from the scale.
+        view.set_layer(Some(layer(
+            "struct Uniforms { red: f32 }
+             fn shade(uv: vec2f) -> vec4f {
+               return vec4f(uniforms.red, nsh.size.x / 8.0, nsh.scale / 4.0, 1.0);
+             }",
+            &[("red", UniformValue::Animated(3))],
+        )));
+        let shown = |view: &mut ShaderView, red: f32| {
+            view.set_slot(0, AnimationValue::Number(red));
+            let f = frame(view, &renderer);
+            (f.width, f.height, pixel(&f, 0, 0))
+        };
+        let near =
+            |got: [u8; 4], want: [u8; 4]| got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 1);
+        let (w, h, p) = shown(&mut view, 1.0);
+        assert_eq!((w, h), (4, 2));
+        assert!(near(p, [255, 128, 64, 255]), "{p:?}");
+        let uploaded =
+            |view: &ShaderView| view.bindings.as_ref().unwrap().last_upload.clone().unwrap();
+        let (first, bytes) = uploaded(&view);
+        assert_eq!(
+            bytes,
+            32 + std::mem::size_of_val(view.words.as_slice()) as u64
+        );
+        let (_, _, p) = shown(&mut view, 0.5);
+        assert!(near(p, [128, 128, 64, 255]), "{p:?}");
+        assert_eq!(uploaded(&view).0, first, "second frame allocated");
+        // Only the uniforms change: each frame shows its own value, from staging it reuses.
+        for i in 0..30 {
+            let red = if i % 2 == 0 { 0.0 } else { 1.0 };
+            let (_, _, p) = shown(&mut view, red);
+            assert!(
+                near(p, [(red * 255.0) as u8, 128, 64, 255]),
+                "frame {i}: {p:?}"
+            );
+        }
+        // A resize rewrites the built-ins...
+        view.set_size(size(px(2.0), px(2.0)), 1.0);
+        let (w, h, p) = shown(&mut view, 1.0);
+        assert_eq!((w, h), (2, 2));
+        assert!(near(p, [255, 64, 64, 255]), "{p:?}");
+        assert_eq!(uploaded(&view).1, 32, "unchanged uniform was copied");
+        // ...and so does a new scale, with the uniforms as they were.
+        view.set_size(size(px(2.0), px(2.0)), 2.0);
+        let (w, h, p) = shown(&mut view, 1.0);
+        assert_eq!((w, h), (4, 4));
+        assert!(near(p, [255, 64, 128, 255]), "{p:?}");
+    }
+
+    #[test]
+    fn an_identical_frame_needs_no_upload_and_keeps_the_clock() {
+        let Some(renderer) = Renderer::new(PixelFormat::Rgba) else {
+            eprintln!("no GPU: skipped");
+            return;
+        };
+        let mut view = ShaderView::default();
+        view.set_size(size(px(1.0), px(1.0)), 1.0);
+        let fill = layer(
+            "fn shade(uv: vec2f) -> vec4f {
+                let globals = nsh;
+                return vec4f(globals.time / 1000.0, 0.0, 0.0, 1.0);
+            }",
+            &[],
+        );
+        view.set_layer(Some(fill.clone()));
+        let now = Instant::now() + Duration::from_secs(500);
+        let first = frame_at(&mut view, &renderer, now);
+        assert!((120..=135).contains(&pixel(&first, 0, 0)[0]));
+        view.set_layer(Some(fill));
+        let next = frame_at(&mut view, &renderer, now);
+        assert!(next.serial > first.serial);
+        assert_eq!(pixel(&next, 0, 0), pixel(&first, 0, 0));
+        assert!(view.bindings.as_ref().unwrap().last_upload.is_none());
+    }
+
+    #[test]
+    fn a_failed_upload_leaves_a_still_shader_due() {
+        let Some(renderer) = Renderer::new(PixelFormat::Rgba) else {
+            eprintln!("no GPU: skipped");
+            return;
+        };
+        let mut view = ShaderView::default();
+        view.set_size(size(px(1.0), px(1.0)), 1.0);
+        view.set_layer(Some(layer(
+            "fn shade(uv: vec2f) -> vec4f { return vec4f(1.0, 0.0, 0.0, 1.0); }",
+            &[],
+        )));
+        prepare(&mut view, &renderer);
+        let device = &renderer.device;
+        let too_big = device.limits().max_buffer_size + 4;
+        *renderer.uploads.lock().unwrap() = StagingBelt::new(device.clone(), too_big);
+        assert!(!view.render(&renderer, Instant::now()));
+        assert!(view.wants_frame());
+        assert_eq!(pixel(&frame(&mut view, &renderer), 0, 0), [255, 0, 0, 255]);
+        assert!(!view.wants_frame());
     }
 
     #[test]

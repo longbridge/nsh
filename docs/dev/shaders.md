@@ -177,11 +177,12 @@ pass between them.
   at most: the next waits for a later tick, and so does configuring the window for a new size. A window that had no
   texture is rendered again, `collect` (and the view's first frame) follows the present, and letting go of a window
   waits for the frame being presented. GPU views present from their own render thread, as before.
-- **A frame's writes.** The built-ins (32 bytes) go inline with the frame and the uniforms as bytes it shares
-  (`frames::Writes`), written into their buffers just before its commands, on whichever thread submits it (Apple's
-  submitting thread, Android's presenting one), so a frame keeps the values it was encoded with. The view writes the last frame's uniform bytes
-  again in place once no frame on its way holds them and shares them while they stay the same, and an animated slot
-  compares only the words it writes: an animated frame's writes allocate nothing as a rule.
+- **A frame's writes.** A view remembers the last built-ins (32 bytes) and uniform bytes sent to its bindings.
+  The frame copies changed blocks from the renderer's `StagingBelt` before its draw. Usually only the built-ins
+  change as time advances. The copies travel with the frame's own commands even when another thread submits them.
+  After submission wgpu maps the staging buffer again for any view to reuse. The belt keeps chunks it has needed,
+  not a pool per view. If a mapping fails, the frame is skipped and stays due for the next tick. Android window
+  frames keep their own bytes (`frames::Writes`) for the presenting thread to write just before drawing.
 - **Memory.** The device asks for wgpu's `MemoryUsage` hints: on Direct3D 12 and Vulkan its allocator takes blocks of
   8 MB and more where the default (`Performance`) takes 128 MB, which a few views' targets and read-back buffers never
   fill. Metal and OpenGL do not read the hints. It asks for room for 65,536 live bindings, not wgpu's million, which

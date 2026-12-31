@@ -36,19 +36,16 @@ pub(crate) fn track_device_loss(device: &wgpu::Device) -> Arc<AtomicBool> {
     lost
 }
 
-/// Bytes to write into buffers just before a frame's commands run: a
-/// shader's built-ins and uniforms. They go with the frame, so they are
-/// written in the order the frames are submitted, on whichever thread
-/// submits them, and each frame keeps the bytes it was encoded with.
-#[derive(Default)]
+/// Android: bytes to write into buffers just before a window's frame is
+/// drawn on the thread that presents it: a shader's built-ins and uniforms.
+#[cfg(target_os = "android")]
 pub(crate) struct Writes {
-    /// The built-ins, inline: new with every frame.
     pub(crate) builtins: Option<(wgpu::Buffer, [u8; 32])>,
-    /// The uniforms, shared with the frames before while they are the same.
     pub(crate) uniforms: Option<(wgpu::Buffer, Arc<[u8]>)>,
 }
 
 /// Writes `writes` into their buffers.
+#[cfg(target_os = "android")]
 pub(crate) fn write(queue: &wgpu::Queue, writes: &Writes) {
     if let Some((buffer, bytes)) = &writes.builtins {
         queue.write_buffer(buffer, 0, bytes);
@@ -60,7 +57,6 @@ pub(crate) fn write(queue: &wgpu::Queue, writes: &Writes) {
 
 /// A draw or texture transfer, to finish and submit in order.
 pub(crate) struct Submission {
-    writes: Writes,
     encoder: wgpu::CommandEncoder,
     completion: Completion,
 }
@@ -77,15 +73,13 @@ impl Submission {
     #[cfg(any(target_vendor = "apple", windows))]
     pub(crate) fn transfer(encoder: wgpu::CommandEncoder) -> Self {
         Self {
-            writes: Writes::default(),
             encoder,
             completion: Completion::Transfer,
         }
     }
 
-    /// Writes its bytes, finishes and submits its commands.
+    /// Finishes and submits its commands.
     pub(crate) fn run(self, queue: &wgpu::Queue) {
-        write(queue, &self.writes);
         queue.submit([self.encoder.finish()]);
         match self.completion {
             #[cfg(any(target_vendor = "apple", windows))]
@@ -707,10 +701,10 @@ impl FrameTarget {
         destination: Destination,
         encoder: wgpu::CommandEncoder,
     ) {
-        self.submit_on(queue, None, destination, encoder, Writes::default());
+        self.submit_on(queue, None, destination, encoder);
     }
 
-    /// As [`Self::submit`], after writing `writes`. When using `send`, the
+    /// As [`Self::submit`]. When using `send`, the
     /// destination is busy as soon as the frame is queued, before the
     /// submitting thread finishes the encoder and sends it to the GPU.
     pub(crate) fn submit_on(
@@ -719,7 +713,6 @@ impl FrameTarget {
         send: Option<&dyn Fn(Submission)>,
         destination: Destination,
         mut encoder: wgpu::CommandEncoder,
-        writes: Writes,
     ) {
         self.serial += 1;
         let completion = match destination {
@@ -732,7 +725,6 @@ impl FrameTarget {
             ),
             #[cfg(windows)]
             Destination::Surface(i) => {
-                write(queue, &writes);
                 queue.submit([encoder.finish()]);
                 self.surfaces
                     .as_mut()
@@ -749,7 +741,6 @@ impl FrameTarget {
                 let window = self.window.as_mut().expect("window");
                 let (texture, view) = window.current.take().expect("an acquired texture");
                 drop(view);
-                write(queue, &writes);
                 queue.submit([encoder.finish()]);
                 queue.present(texture);
                 window.presented = true;
@@ -787,7 +778,6 @@ impl FrameTarget {
             }
         };
         let submission = Submission {
-            writes,
             encoder,
             completion,
         };
@@ -1088,7 +1078,6 @@ pub(crate) mod tests {
                 Some(&|submission| queued.set(Some(submission))),
                 destination,
                 encoder,
-                Writes::default(),
             );
             queued.into_inner().unwrap()
         };
@@ -1136,7 +1125,6 @@ pub(crate) mod tests {
                     Some(&|submission| queued.set(Some(submission))),
                     destination,
                     encoder,
-                    Writes::default(),
                 );
                 queued.into_inner().expect("a submission")
             };
