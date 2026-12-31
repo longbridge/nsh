@@ -5178,6 +5178,11 @@ final class Mounter {
     /** A view of the touch reported a long press: it is no tap. */
     private boolean longPressed;
 
+    /** Whether a long press of the current touch was reported: its release is no tap. */
+    boolean longPressed() {
+        return longPressed;
+    }
+
     void startTapOnly(ScrollBox s) {
         tapScroll = s;
     }
@@ -6209,7 +6214,12 @@ final class Mounter {
 
     /** Listens to taps: a press listener other than `onLongPress`, which alone leaves the taps to the views around. */
     boolean handlesTap(int id) {
-        return wants(id, Native.PRESS) || wants(id, Native.PRESS_IN) || wants(id, Native.PRESS_OUT);
+        return hasTap(events.get(id));
+    }
+
+    /** Whether event mask {@code events} holds a tap listener ({@link #handlesTap}). */
+    static boolean hasTap(long events) {
+        return (events & (1L << Native.PRESS | 1L << Native.PRESS_IN | 1L << Native.PRESS_OUT)) != 0;
     }
 
     boolean hasPan(int id) {

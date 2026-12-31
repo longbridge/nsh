@@ -71,14 +71,20 @@ thread_local! {
     static QUITTING: Cell<bool> = const { Cell::new(false) };
     /// What the app's launcher entry shows.
     static LAUNCHER: RefCell<Launcher> = RefCell::default();
-    /// Counts the windows shown activated ([`AppWindow::shown`]).
-    static SHOWN: Cell<u64> = const { Cell::new(0) };
+    /// Counts the activations of windows ([`AppWindow::activated`]).
+    static ACTIVATIONS: Cell<u64> = const { Cell::new(0) };
     /// How many of the app's own windows opened so far: the oldest still
     /// open is its primary one ([`primary`]).
     static OPENED: Cell<u64> = const { Cell::new(0) };
     /// The XDG activation token for the next window activation, and when it
     /// came ([`give_activation_token`]).
     static ACTIVATION_TOKEN: RefCell<Option<(String, Instant)>> = const { RefCell::new(None) };
+}
+
+/// The count for a window activated now ([`AppWindow::activated`]).
+fn next_activation() -> u64 {
+    ACTIVATIONS.set(ACTIVATIONS.get() + 1);
+    ACTIVATIONS.get()
 }
 
 /// Keeps `token`, an XDG activation token a system surface handed over with
@@ -327,7 +333,7 @@ fn key_changed(surface: &Rc<Surface>, window: &gtk::Window) {
     let focused = is_focused(window);
     if main_window(surface).as_ref() == Some(window) {
         if focused {
-            launcher_urgent(surface, false);
+            main_activated(surface);
         }
         main_state_changed(surface);
         return;
@@ -613,9 +619,9 @@ pub(crate) struct AppWindow {
     active_once: bool,
     /// It lets the pointer through somewhere (an input region of its own).
     no_input: bool,
-    /// When it last showed activated (a count): the newest is the key
-    /// window when the system tells none.
-    shown: u64,
+    /// When it was last activated, by the app or the user (a count): the
+    /// newest is the key window when the system tells none.
+    activated: u64,
     /// The title bar area reported last (`WindowEvent::TitleBar`).
     title_bar: Option<EdgeInsets>,
     settling: Settling,
@@ -637,6 +643,8 @@ pub(crate) struct MainWindow {
     last_displays: Option<Vec<Display>>,
     /// It lets the pointer through somewhere (an input region of its own).
     no_input: bool,
+    /// When it was last active ([`AppWindow::activated`]).
+    activated: u64,
     /// Its state when GTK last had a size for it: where a hidden window
     /// was left, as GTK drops a hidden widget's size (and on X11 the window
     /// manager its maximized state). Forgotten when the app sets a hidden
@@ -654,6 +662,7 @@ impl Default for MainWindow {
             displays_watched: false,
             last_displays: None,
             no_input: false,
+            activated: 0,
             seen: None,
         }
     }
@@ -1053,7 +1062,7 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
             tracker,
             active_once: false,
             no_input: false,
-            shown: 0,
+            activated: 0,
             title_bar: None,
             settling: Settling::default(),
             opened: OPENED.with(|n| {
@@ -1523,8 +1532,7 @@ fn show(surface: &Rc<Surface>, id: NodeId) {
         let activates =
             std::mem::take(&mut w.focus_on_show) || w.attributes.activate != Some(false);
         if activates {
-            SHOWN.set(SHOWN.get() + 1);
-            w.shown = SHOWN.get();
+            w.activated = next_activation();
         }
         (w.window.clone(), activates)
     }) else {
@@ -2335,8 +2343,7 @@ fn request(surface: &Rc<Surface>, id: NodeId, request: &WindowRequest) {
                     w.focus_on_show = true;
                     return;
                 }
-                SHOWN.set(SHOWN.get() + 1);
-                w.shown = SHOWN.get();
+                w.activated = next_activation();
             }
             forget_minimized(&window);
             activate(surface, &window);
@@ -2668,6 +2675,7 @@ fn active_changed(surface: &Surface, id: NodeId, active: bool) {
         };
         if active {
             w.active_once = true;
+            w.activated = next_activation();
             false
         } else {
             w.active_once && w.window.is_visible() && w.attributes.close_on_blur == Some(true)
@@ -3238,6 +3246,12 @@ fn hiding(surface: &Surface, id: NodeId, window: &gtk::Window) {
     });
 }
 
+/// The main window became active.
+fn main_activated(surface: &Surface) {
+    launcher_urgent(surface, false);
+    surface.main_window.borrow_mut().activated = next_activation();
+}
+
 /// Follows the main window's state (once per window: `chrome`'s watch).
 pub(crate) fn watch_main(surface: &Rc<Surface>, window: &gtk::Window) {
     let changed = move |surface: &Rc<Surface>| {
@@ -3258,7 +3272,7 @@ pub(crate) fn watch_main(surface: &Rc<Surface>, window: &gtk::Window) {
                 if in_background() {
                     became_key(&surface, window);
                 }
-                launcher_urgent(&surface, false);
+                main_activated(&surface);
             } else {
                 crate::input::window_deactivated(&surface, nsh_core::ROOT_ID);
             }
@@ -3723,8 +3737,8 @@ pub(crate) fn native_window(surface: &Surface, id: NodeId) -> Option<gtk::Window
     gtk_window(surface, id)
 }
 
-/// The window keys go to: the active one, else the window of the app's
-/// own shown activated last that still shows, else the main window.
+/// The window keys go to: the active one, else the one activated last that
+/// still shows, else the main window.
 pub(crate) fn key_window(surface: &Surface) -> Option<gtk::Window> {
     let main = main_window(surface);
     if main.as_ref().is_some_and(is_focused) {
@@ -3735,16 +3749,20 @@ pub(crate) fn key_window(surface: &Surface) -> Option<gtk::Window> {
     if let Some(active) = shown.clone().find(|w| is_focused(&w.window)) {
         return Some(active.window.clone());
     }
+    let main_activated = match &main {
+        Some(main) if main.is_visible() => surface.main_window.borrow().activated,
+        _ => 0,
+    };
     shown
-        .filter(|w| w.shown > 0)
-        .max_by_key(|w| w.shown)
+        .filter(|w| w.activated > main_activated)
+        .max_by_key(|w| w.activated)
         .map(|w| w.window.clone())
         .or(main)
 }
 
 /// The visible window to present system UI from
 /// ([`crate::presenting_window`]): the one with the focus, else the window
-/// the surface is in, else the app's own window shown activated last.
+/// the surface is in, else the app's own window activated last.
 pub(crate) fn presenting_window(surface: &Surface) -> Option<gtk::Window> {
     let main = main_window(surface).filter(|window| window.is_visible());
     if main.as_ref().is_some_and(is_focused) {
@@ -3755,7 +3773,11 @@ pub(crate) fn presenting_window(surface: &Surface) -> Option<gtk::Window> {
     if let Some(active) = shown().find(|w| is_focused(&w.window)) {
         return Some(active.window.clone());
     }
-    main.or_else(|| shown().max_by_key(|w| w.shown).map(|w| w.window.clone()))
+    main.or_else(|| {
+        shown()
+            .max_by_key(|w| w.activated)
+            .map(|w| w.window.clone())
+    })
 }
 
 /// A key pressed in `window` (one of the app's own) that nothing in it
@@ -5079,6 +5101,86 @@ mod tests {
             let found = window.activate_action("win.fullscreen", None).is_ok();
             window.destroy();
             assert!(found, "F11's action is in the app's window");
+        });
+    }
+
+    /// The host window never shows: a menu's roles act on the window of the
+    /// app's own with the focus, and on the field with the focus in it.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn menu_roles_act_on_the_focused_window() {
+        use nsh_core::desktop::MenuRole;
+
+        use crate::{gtk_test::wait_until, xtest::Xtest};
+
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            let views = [40, 41].map(|id| {
+                let view = NshView::new(id, nsh_core::ViewKind::View);
+                open(&surface, &view, &OpenWindow::default());
+                show(&surface, id);
+                view
+            });
+            let windows = [40, 41].map(|id| surface.windows.borrow()[&id].window.clone());
+            let field = gtk::Text::new();
+            field.set_text("text");
+            field.set_parent(&views[0]);
+            assert!(wait_until(|| windows.iter().all(|w| w.is_mapped())));
+            Xtest::with(|x| x.focus(&windows[0])).expect("real XTest is required");
+            assert!(wait_until(|| windows[0].is_active()));
+            field.grab_focus_without_selecting();
+            assert_eq!(field.selection_bounds(), None);
+            let perform = |role| {
+                crate::chrome::command(&surface, &DesktopCommand::PerformMenuRole(role));
+            };
+            perform(MenuRole::SelectAll);
+            assert!(wait_until(|| field.selection_bounds() == Some((0, 4))));
+            perform(MenuRole::Close);
+            assert!(wait_until(|| !windows[0].is_visible()));
+            assert!(windows[1].is_visible());
+            for view in &views {
+                assert!(removed(&surface, view));
+            }
+        });
+    }
+
+    /// While another app has the focus, a menu's roles (chosen in the tray) are
+    /// for the window that had it last, however it got it.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn the_key_window_is_the_one_active_last() {
+        use crate::{gtk_test::wait_until, xtest::Xtest};
+
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            let main = crate::gtk_test::show(&surface);
+            watch_main(&surface, &main);
+            let views = [40, 41].map(|id| {
+                let view = NshView::new(id, nsh_core::ViewKind::View);
+                open(&surface, &view, &OpenWindow::default());
+                show(&surface, id);
+                view
+            });
+            let [first, second] = [40, 41].map(|id| surface.windows.borrow()[&id].window.clone());
+            let another_app = gtk::Window::new();
+            another_app.present();
+            let focus = |window: &gtk::Window| {
+                assert!(wait_until(|| window.is_mapped()));
+                Xtest::with(|x| x.focus(window)).expect("real XTest is required");
+                assert!(wait_until(|| window.is_active()));
+            };
+            // The last one shown: what showing them all did is over.
+            focus(&another_app);
+            for window in [&first, &main, &second, &first] {
+                focus(window);
+                focus(&another_app);
+                assert_eq!(key_window(&surface).as_ref(), Some(window));
+            }
+            for view in &views {
+                assert!(removed(&surface, view));
+            }
+            another_app.destroy();
+            main.destroy();
         });
     }
 

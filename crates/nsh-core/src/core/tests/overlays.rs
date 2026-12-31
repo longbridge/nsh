@@ -4304,6 +4304,142 @@ fn a_tooltip_shows_at_once_after_the_pointer_left_one_it_showed() {
     assert!(!tooltip_shown(&c, 2), "the innermost alone shows");
 }
 
+/// A popup opened against a tool with no press on it (a shortcut, hover or
+/// the app opens it) and the tool's tooltip: the tooltip would cover it.
+#[test]
+fn a_popup_and_its_views_tooltip_do_not_show_together() {
+    use crate::overlay::OverlayAnchor;
+
+    const TOOL: NodeId = 2;
+    const POPUP: NodeId = 30;
+    let mouse = EventPayload::Mouse(crate::MouseEvent::default());
+    let popup_shown = |c: &Core<FakeEngine>| {
+        let key = c.key(POPUP).ok();
+        key.and_then(|k| c.overlay(k))
+            .is_some_and(|s| s.host.is_some())
+    };
+    // How the popup names the tool: its anchor, or the trigger of one placed
+    // against something else.
+    for prop in [
+        crate::OverlayProp::Anchor(OverlayAnchor::Node(TOOL)),
+        crate::OverlayProp::Trigger(Some(Some(TOOL))),
+    ] {
+        let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let _clock = clock.enter();
+        let mut c = toolbar_core(&[TOOL, 8]);
+        // The keyboard's focus shows a tooltip there, not on macOS.
+        c.set_environment(crate::element::Environment {
+            os: crate::platform::Os::Windows,
+            idiom: crate::platform::Idiom::Desktop,
+            ..crate::element::Environment::default()
+        });
+        give_tooltip(&mut c, TOOL, 4, "Move");
+        give_tooltip(&mut c, 8, 10, "Pen");
+        c.commit();
+        let wait = |c: &mut Core<FakeEngine>, ms: u64| {
+            clock.advance_to(crate::time::now() + std::time::Duration::from_millis(ms));
+            c.run_component_tasks();
+            c.commit();
+        };
+        let open = |c: &mut Core<FakeEngine>| {
+            apply(
+                c,
+                vec![
+                    Op::Create {
+                        id: POPUP,
+                        tag: Tag::Overlay,
+                    },
+                    overlay_prop(POPUP, prop),
+                    Op::Insert {
+                        parent: ROOT_ID,
+                        child: POPUP,
+                        before: None,
+                    },
+                ],
+            );
+            c.commit();
+            assert!(popup_shown(c), "{prop:?}");
+        };
+        let close = |c: &mut Core<FakeEngine>| {
+            apply(
+                c,
+                vec![
+                    Op::Remove {
+                        parent: ROOT_ID,
+                        child: POPUP,
+                    },
+                    Op::Release { id: POPUP },
+                ],
+            );
+            c.commit();
+        };
+
+        // It opens while the tooltip waits: the tooltip never shows.
+        c.component_event(TOOL, EventKind::MouseEnter, &mouse);
+        wait(&mut c, 300);
+        open(&mut c);
+        wait(&mut c, 1000);
+        assert!(!tooltip_shown(&c, TOOL), "{prop:?}: the delay ran out");
+        // Nor once it closed, with the pointer still there.
+        close(&mut c);
+        wait(&mut c, 1000);
+        assert!(!tooltip_shown(&c, TOOL), "{prop:?}: closed");
+
+        // It opens with the tooltip up: the tooltip hides in that commit.
+        c.component_event(TOOL, EventKind::MouseLeave, &mouse);
+        wait(&mut c, 1000);
+        c.component_event(TOOL, EventKind::MouseEnter, &mouse);
+        wait(&mut c, 500);
+        assert!(tooltip_shown(&c, TOOL), "{prop:?}: the pointer came anew");
+        open(&mut c);
+        assert!(!tooltip_shown(&c, TOOL), "{prop:?}: up as it opened");
+
+        // Another tool's tooltip is not in its way.
+        c.component_event(TOOL, EventKind::MouseLeave, &mouse);
+        c.component_event(8, EventKind::MouseEnter, &mouse);
+        wait(&mut c, 500);
+        assert!(tooltip_shown(&c, 8), "{prop:?}: another tool's");
+        close(&mut c);
+
+        c.component_event(8, EventKind::MouseLeave, &mouse);
+        wait(&mut c, 1000);
+
+        // One open elsewhere comes to the tool as its tooltip waits.
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: POPUP,
+                    tag: Tag::Overlay,
+                },
+                overlay_prop(POPUP, crate::OverlayProp::Anchor(OverlayAnchor::Node(8))),
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: POPUP,
+                    before: None,
+                },
+            ],
+        );
+        c.commit();
+        c.component_event(TOOL, EventKind::MouseEnter, &mouse);
+        wait(&mut c, 300);
+        apply(&mut c, vec![overlay_prop(POPUP, prop)]);
+        c.commit();
+        wait(&mut c, 1000);
+        assert!(!tooltip_shown(&c, TOOL), "{prop:?}: it moved there");
+        close(&mut c);
+        c.component_event(TOOL, EventKind::MouseLeave, &mouse);
+
+        // The keyboard's focus shows one too, until the popup it opens.
+        c.set_input_modality(crate::platform::InputModality::Keyboard);
+        c.set_states(TOOL, crate::tailwind::state::FOCUSED);
+        c.commit();
+        assert!(tooltip_shown(&c, TOOL), "{prop:?}: the focus shows it");
+        open(&mut c);
+        assert!(!tooltip_shown(&c, TOOL), "{prop:?}: the focus stays");
+    }
+}
+
 /// A row with a tooltip and an item in it with its own: only the innermost
 /// shows. The row's waits while the pointer is on the item, and comes back
 /// when the pointer returns to the row.

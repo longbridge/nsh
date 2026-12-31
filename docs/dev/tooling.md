@@ -1419,7 +1419,9 @@ program that describes them, builds the hosts and runners with them, and does ev
   On macOS and Linux, debug `nsh run` builds of `rust-macos` / `rust-linux` link dynamically against `rust-dev-dylib`
   (`--features dev-dylib`, with `-Wl,-rpath` embedded by `build.rs`; `NSH_DEV_DYLIB=0` opts out) so incremental Rust
   edits link a ~200 KB binary instead of a 100+ MB static executable, while `nsh package` and `--release` stay
-  statically linked. `RustApp::runtime`, `android` and `web` build those
+  statically linked. An app that inlines calls into a C library the dylib contains (`zstd`, with `math`) finds
+  them undefined, since a dylib exports only Rust symbols: `rust_runner` then links it again without the dylib, and
+  `StaticLink` (`.nsh/rust/.built/rust-<os>-static-link`) skips the dylib until the app's crates or features change. `RustApp::runtime`, `android` and `web` build those
   instead; `nsh package` ships no bundle (`build::rust_root`: the crates' assets only); `nsh run` runs the desktops'
   runner in debug in place (`NSH_APP_DIR`: its `nsh` directory, and the app's logs on stderr; a release build ignores
   it), Catalyst's in an app

@@ -61,8 +61,17 @@ pub(crate) fn request(surface: &Rc<Surface>, id: u32, request: &FileRequest) {
             control.dispatch_event(ROOT_ID, EventKind::FileRequest, answer);
         });
     if let Err(e) = spawned {
-        log::warn!("cannot carry out a file request: {e}");
+        request_not_started(surface, id, e);
     }
+}
+
+fn request_not_started(surface: &Surface, id: u32, e: std::io::Error) {
+    log::warn!("cannot carry out a file request: {e}");
+    surface.event(
+        ROOT_ID,
+        EventKind::FileRequest,
+        EventPayload::file_failed(id, e.to_string()),
+    );
 }
 
 /// Runs `f` in a single-threaded COM apartment of this thread.
@@ -314,7 +323,7 @@ pub(crate) fn pick_files(surface: &Rc<Surface>, id: u32, request: &FilePickReque
             control.dispatch_event(ROOT_ID, EventKind::Pick, EventPayload::Picked { id, files });
         });
     if let Err(e) = spawned {
-        log::warn!("cannot show the file dialog: {e}");
+        crate::picker::pick_not_started(surface, id, e);
     }
 }
 
@@ -493,6 +502,21 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn a_file_request_is_answered_when_its_thread_cannot_start() {
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        request_not_started(&surface, 7, std::io::Error::other("cannot start thread"));
+        assert_eq!(
+            surface.take_events(),
+            [(
+                ROOT_ID,
+                EventKind::FileRequest,
+                EventPayload::file_failed(7, "cannot start thread")
+            )]
+        );
+    }
 
     #[test]
     fn shell_execute_reports_its_own_result() {

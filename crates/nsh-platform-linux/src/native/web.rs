@@ -1253,6 +1253,25 @@ fn go(web: &WebView, surface: &std::rc::Weak<Surface>, way: History) -> bool {
     true
 }
 
+/// Navigates `widget` (`WebKitWebView`) back or forward in its own history when
+/// it can move that way.
+#[cfg(feature = "dev")]
+pub(crate) fn navigate_history(widget: &gtk::Widget, forward: bool) -> bool {
+    let Some(web) = widget.downcast_ref::<WebView>() else {
+        return false;
+    };
+    if forward {
+        if web.can_go_forward() {
+            web.go_forward();
+            return true;
+        }
+    } else if web.can_go_back() {
+        web.go_back();
+        return true;
+    }
+    false
+}
+
 /// History keys and mouse buttons over the page, before WebKit sees them
 /// (it keeps arrow keys, used or not).
 fn history_keys(web: &WebView, surface: &Rc<Surface>) {
