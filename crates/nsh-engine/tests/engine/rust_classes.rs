@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crossbeam_channel::Receiver;
 use nsh_core::{ApproxTextEngine, MountBatch, MountItem, Size, element::Registry, prelude::*};
-use nsh_engine::{Bundle, Engine, EngineConfig, Environment, MountSink};
+use nsh_engine::{Engine, EngineConfig, Environment, MountSink};
 
 use crate::ChannelSink;
 
