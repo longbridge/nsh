@@ -2552,7 +2552,7 @@ final class ScrollBox extends FrameLayout implements Node {
         // above took never comes here, and leaves the time of an older one.
         if (action == MotionEvent.ACTION_DOWN) downTime = handled ? e.getDownTime() : -1;
         forwardPress(e, handled, gliding);
-        if (action == MotionEvent.ACTION_UP && tapMode == 2 && !dragging && !tapMoved
+        if (action == MotionEvent.ACTION_UP && tapMode == 2 && !dragging && !tapMoved && !mounter.longPressed()
                 && !handlesTap(this, e.getDownTime(), e.getX(), e.getY())) {
             hideKeyboard();
         }
@@ -2747,12 +2747,21 @@ final class ScrollBox extends FrameLayout implements Node {
             } else if (lx < 0 || ly < 0 || lx >= c.getWidth() || ly >= c.getHeight()) {
                 continue;
             }
-            if (c.isClickable() || c.isLongClickable() || c instanceof InputBox || c instanceof android.widget.SeekBar) {
-                return true;
-            }
+            if (takesTap(c, lx, ly)) return true;
             return c instanceof ViewGroup && handlesTap((ViewGroup) c, downTime, lx, ly);
         }
         return false;
+    }
+
+    /**
+     * Whether {@code c} itself handles a tap at ({@code x}, {@code y}) of it. NSH's views do where they listen to
+     * taps: a long press alone leaves the tap to the views around, though it makes a text or an image clickable.
+     */
+    private static boolean takesTap(View c, float x, float y) {
+        if (c instanceof Box) return ((Box) c).mounter.handlesTap(((Box) c).id);
+        if (c instanceof ImageBox) return ((ImageBox) c).mounter.handlesTap(((ImageBox) c).id);
+        if (c instanceof TextBox) return ((TextBox) c).takesTap(x, y);
+        return c.isClickable() || c instanceof InputBox || c instanceof android.widget.SeekBar;
     }
 
     private static float localX(ViewGroup group, View child, float x) {
