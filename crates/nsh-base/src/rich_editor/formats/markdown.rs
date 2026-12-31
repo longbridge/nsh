@@ -3846,6 +3846,16 @@ mod tests {
     }
 
     #[test]
+    fn a_tab_that_indents_a_line_is_not_its_text() {
+        let schema = starter::schema();
+        let f = MarkdownFormat::default();
+        for md in ["- a\n\tb", "> a\n>\tb"] {
+            let doc = f.parse(&schema, md).unwrap();
+            assert_eq!(doc.text_content(), "a\nb", "{md:?}");
+        }
+    }
+
+    #[test]
     fn paragraph_trailing_whitespace_in_copied_inline_content() {
         let schema = starter::schema();
         let f = MarkdownFormat::default();
