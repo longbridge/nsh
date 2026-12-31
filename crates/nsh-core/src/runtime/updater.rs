@@ -760,10 +760,10 @@ mod gate {
                 }));
             }
 
-            $(pub(super) async fn $name($($arg: $ty),*) -> $out {
+            $(pub(super) fn $name($($arg: $ty),*) -> Work<$out> {
                 match OPS.get() {
-                    Some(ops) => (ops.$name)($($arg),*).await,
-                    None => off::$name($($arg),*).await,
+                    Some(ops) => (ops.$name)($($arg),*),
+                    None => Box::pin(off::$name($($arg),*)),
                 }
             })*
         };
@@ -6507,11 +6507,12 @@ mod off {
     /// update" forever. Without one (a development run, an app without
     /// `"updater"`) there is nothing to check, as with the feature.
     #[cfg(not(target_arch = "wasm32"))]
-    async fn configured(sys: &System) -> Result<(), JsError> {
-        let Some(host) = sys.updater.clone() else {
-            return Ok(());
-        };
-        if super::super::fs::blocking(move || Ok(host.config().is_some())).await? {
+    fn configured(sys: &System) -> Result<(), JsError> {
+        if sys
+            .updater
+            .as_ref()
+            .is_some_and(|host| host.config().is_some())
+        {
             return Err(JsError::Error(
                 "this runtime has no updater: keep it with `\"features\": [\"updater\"]` in `nsh.json`, \
                  or build with the NSH platform crate's feature `updater`"
@@ -6523,7 +6524,7 @@ mod off {
     }
 
     #[cfg(target_arch = "wasm32")]
-    async fn configured(_: &System) -> Result<(), JsError> {
+    fn configured(_: &System) -> Result<(), JsError> {
         Ok(())
     }
 
@@ -6549,7 +6550,7 @@ mod off {
         sys: System,
         _: UpdateCheckOptions,
     ) -> Result<Option<AppUpdate>, JsError> {
-        configured(&sys).await?;
+        configured(&sys)?;
         Ok(None)
     }
 
@@ -6585,7 +6586,7 @@ mod off {
         _: Option<String>,
         _: Option<String>,
     ) -> Result<Option<PackageUpdate>, JsError> {
-        configured(&sys).await?;
+        configured(&sys)?;
         Ok(None)
     }
 
@@ -6606,7 +6607,7 @@ mod off {
         _: Option<String>,
         _: Option<String>,
     ) -> Result<Option<ExtensionUpdate>, JsError> {
-        configured(&sys).await?;
+        configured(&sys)?;
         Ok(None)
     }
 
