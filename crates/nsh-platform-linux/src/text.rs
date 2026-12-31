@@ -6521,7 +6521,7 @@ mod tests {
     fn double_click_and_drag_select_dictionary_words() {
         nsh_core::words::install(crate::words::word_at);
         let s = "𠀀选择这一句话";
-        crate::words::prepare(&text(&[(s, Default::default())]));
+        crate::words::start();
         crate::words::wait_for_dictionary();
         assert_eq!(unit_at(s, 3, Unit::Word), (2, 4));
         // On by words, and back.
@@ -7454,6 +7454,7 @@ mod word_selection_tests {
             let first = at(EDITOR, 0);
             down(first);
             up(first);
+            assert!(wait_until(crate::words::is_started), "the press loads it");
             crate::words::wait_for_dictionary();
 
             // The paragraph's text starts at position 1.

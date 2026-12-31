@@ -3,16 +3,17 @@
 //! needed to build or to start an app. Pango's own word boundaries use no
 //! dictionary.
 //!
-//! The first press in text with an ideograph or kana ([`prepare`]) opens it
-//! and reads its dictionary on a thread of its own. Until that is done, and
+//! After the first press in text with an ideograph or kana ([`prepare`]), a
+//! thread of its own opens it and reads its dictionary. Until that is done, and
 //! without ICU, there is no word here and each caller keeps its own rule.
 
 use std::{
     ffi::{CString, c_char, c_int, c_void},
     ops::Range,
-    sync::{Once, OnceLock},
+    sync::{Arc, Once, OnceLock},
 };
 
+use gtk4::glib;
 use nsh_core::text_edit::{byte_to_utf16, utf16_to_byte};
 
 type Open = unsafe extern "C" fn(c_int, *const c_char, *const u16, i32, *mut c_int) -> *mut c_void;
@@ -100,28 +101,50 @@ static ICU: OnceLock<Option<Icu>> = OnceLock::new();
 /// A press in `text`, which a double click may follow: loads the dictionary
 /// in the background when the text has Chinese or Japanese. The whole text
 /// counts, not the character pressed, which would take a second hit test.
-pub(crate) fn prepare(text: &nsh_core::AttributedText) {
+pub(crate) fn prepare(text: &Arc<nsh_core::AttributedText>) {
     // Equal byte and UTF-16 lengths mean ASCII.
     if START.is_completed() || text.text.len() == text.len_utf16() as usize {
         return;
     }
-    if contains_spaceless(&text.text) {
-        start();
-    }
-}
-
-// As on Windows, rule out Latin and Hangul by UTF-8 lead byte in blocks
-// the compiler can vectorise, then check candidates against core's ranges.
-fn contains_spaceless(text: &str) -> bool {
-    let candidate = text.as_bytes().chunks(64).any(|block| {
-        block.iter().fold(false, |any, b| {
-            any | matches!(b, 0xE3..=0xE9) | (*b >= 0xEF)
-        })
+    // Once the press is handled: in an app without Chinese or Japanese the
+    // check never ends in a start, so every press would pay for it.
+    let text = text.clone();
+    glib::idle_add_local_once(move || {
+        if !START.is_completed() && contains_spaceless(&text.text) {
+            start();
+        }
     });
-    candidate && text.chars().any(nsh_core::words::is_spaceless)
 }
 
-fn start() {
+/// Whether `text` has a character of `nsh_core::words::is_spaceless`. Looks
+/// for the UTF-8 lead bytes of its ranges in blocks the compiler can
+/// vectorise, and decodes only the candidates.
+fn contains_spaceless(text: &str) -> bool {
+    const BLOCK: usize = 64;
+    // F0 9F leads emoji, F0 A0 and on the ideographs.
+    let candidate =
+        |(b, next): (&u8, &u8)| matches!(b, 0xE3..=0xE9 | 0xEF) | ((*b == 0xF0) & (*next != 0x9F));
+    let bytes = text.as_bytes();
+    // The last byte has no next one, and is never a lead byte of these.
+    let nexts = bytes.get(1..).unwrap_or_default();
+    bytes
+        .chunks(BLOCK)
+        .zip(nexts.chunks(BLOCK))
+        .enumerate()
+        .any(|(k, (block, nexts))| {
+            let pairs = || block.iter().zip(nexts);
+            pairs().fold(false, |any, pair| any | candidate(pair))
+                && pairs().enumerate().any(|(i, pair)| {
+                    candidate(pair)
+                        && text[k * BLOCK + i..]
+                            .chars()
+                            .next()
+                            .is_some_and(nsh_core::words::is_spaceless)
+                })
+        })
+}
+
+pub(crate) fn start() {
     START.call_once(|| {
         let worker = std::thread::Builder::new()
             .name("nsh-words".into())
@@ -152,10 +175,15 @@ pub(crate) fn word_at(text: &str, at: usize) -> Option<Range<usize>> {
     ICU.get()?.as_ref()?.word(text, at)
 }
 
-/// Waits for the dictionary a press before this began to load.
+#[cfg(test)]
+pub(crate) fn is_started() -> bool {
+    START.is_completed()
+}
+
+/// Waits for the dictionary, which something before this began to load.
 #[cfg(test)]
 pub(crate) fn wait_for_dictionary() {
-    assert!(START.is_completed(), "nothing began to load the dictionary");
+    assert!(is_started(), "nothing began to load the dictionary");
     assert!(
         ICU.wait().is_some(),
         "this test needs the system's ICU (libicuuc.so.N) on the library path"
@@ -191,6 +219,27 @@ mod tests {
         }
         for text in ["中文", "かな", "ｶﾅ", "𠀀", "한글 漢字"] {
             assert!(contains_spaceless(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_check_agrees_with_core_on_every_character() {
+        let mut buffer = [0; 4];
+        for c in '\0'..=char::MAX {
+            assert_eq!(
+                contains_spaceless(c.encode_utf8(&mut buffer)),
+                nsh_core::words::is_spaceless(c),
+                "{c:?}"
+            );
+        }
+        // Across the edge of a block, and after a candidate that is none.
+        for before in 56..=72 {
+            let pad = "a".repeat(before);
+            for (c, spaceless) in [("择", true), ("𠀀", true), ("😀", false), ("，", false)] {
+                assert_eq!(contains_spaceless(&format!("{pad}{c}")), spaceless);
+                assert_eq!(contains_spaceless(&format!("{pad}{c}b")), spaceless);
+                assert!(contains_spaceless(&format!("，{pad}{c}择")));
+            }
         }
     }
 
