@@ -1664,6 +1664,10 @@ pub(crate) enum Simulated {
     Hover(f32, f32),
     /// The secondary button pressed at `(x, y)` (a context menu).
     ContextMenu(f32, f32),
+    /// A mouse button pressed at `(x, y)`.
+    ButtonDown(f32, f32, MouseButton),
+    /// A mouse button released at `(x, y)`.
+    ButtonUp(f32, f32, MouseButton),
 }
 
 #[cfg(feature = "dev")]
@@ -1760,10 +1764,15 @@ pub(crate) fn simulate(surface: &Rc<Surface>, action: Simulated) {
     | Simulated::Move(x, y)
     | Simulated::Wheel(x, y, ..)
     | Simulated::Hover(x, y)
-    | Simulated::ContextMenu(x, y)) = action;
+    | Simulated::ContextMenu(x, y)
+    | Simulated::ButtonDown(x, y, _)
+    | Simulated::ButtonUp(x, y, _)) = action;
     surface.input.last.set(Some((x, y)));
     surface.input.rest.moved();
-    if matches!(action, Simulated::Down(..) | Simulated::ContextMenu(..)) {
+    if matches!(
+        action,
+        Simulated::Down(..) | Simulated::ContextMenu(..) | Simulated::ButtonDown(..)
+    ) {
         pointer_input(surface);
     }
     match action {
@@ -1831,6 +1840,78 @@ pub(crate) fn simulate(surface: &Rc<Surface>, action: Simulated) {
             mouse_up(surface, x, y, held, MouseButton::Right);
             if unused {
                 aux_click_up(surface, x, y, held, AuxClickButton::Right);
+            }
+        }
+        Simulated::ButtonDown(x, y, button) => {
+            surface.input.button.set(Some(button));
+            surface
+                .input
+                .last_state
+                .set(Some(held | button_mask(button)));
+            match button {
+                MouseButton::Left => down(surface, Key::Mouse, x, y, time, held),
+                MouseButton::Right => {
+                    if context_menu(surface, x, y, held) == SecondaryMenu::Unused {
+                        aux_click_down(surface, x, y, AuxClickButton::Right);
+                    } else {
+                        surface.input.aux_clicks.borrow_mut().cancel_button(
+                            &event_root(surface).state().id,
+                            &0,
+                            AuxClickButton::Right,
+                        );
+                    }
+                }
+                MouseButton::Middle | MouseButton::Back | MouseButton::Forward => {
+                    if matches!(button, MouseButton::Back | MouseButton::Forward)
+                        && let Some(native) =
+                            pick(&event_root(surface), x, y).and_then(|hit| hit.native)
+                        && crate::native::web_history(&native, button == MouseButton::Forward)
+                    {
+                        if let Some(aux) = mouse_to_aux(button) {
+                            surface.input.aux_clicks.borrow_mut().cancel_button(
+                                &event_root(surface).state().id,
+                                &0,
+                                aux,
+                            );
+                        }
+                        return;
+                    }
+                    if button == MouseButton::Back
+                        && crate::navigation::go_back_in(surface, event_root(surface).state().id)
+                    {
+                        surface.input.aux_clicks.borrow_mut().cancel_button(
+                            &event_root(surface).state().id,
+                            &0,
+                            AuxClickButton::Back,
+                        );
+                        return;
+                    }
+                    if let Some(aux) = mouse_to_aux(button) {
+                        aux_click_down(surface, x, y, aux);
+                    }
+                }
+            }
+        }
+        Simulated::ButtonUp(x, y, button) => {
+            release_buttons(surface);
+            mouse_up(surface, x, y, held, button);
+            match button {
+                MouseButton::Left => {
+                    up(surface, Key::Mouse, x, y, time, false);
+                    if let Some(native) =
+                        pick(&event_root(surface), x, y).and_then(|hit| hit.native)
+                    {
+                        focus_native(&native);
+                    }
+                }
+                MouseButton::Right
+                | MouseButton::Middle
+                | MouseButton::Back
+                | MouseButton::Forward => {
+                    if let Some(aux) = mouse_to_aux(button) {
+                        aux_click_up(surface, x, y, held, aux);
+                    }
+                }
             }
         }
     }
@@ -4077,6 +4158,17 @@ fn aux_button(button: u32) -> Option<AuxClickButton> {
     })
 }
 
+#[cfg(feature = "dev")]
+fn mouse_to_aux(button: MouseButton) -> Option<AuxClickButton> {
+    match button {
+        MouseButton::Middle => Some(AuxClickButton::Middle),
+        MouseButton::Right => Some(AuxClickButton::Right),
+        MouseButton::Back => Some(AuxClickButton::Back),
+        MouseButton::Forward => Some(AuxClickButton::Forward),
+        MouseButton::Left => None,
+    }
+}
+
 /// The mask of `button` in GDK's modifier state (none for the side
 /// buttons).
 fn button_mask(button: MouseButton) -> gdk::ModifierType {
@@ -4118,7 +4210,7 @@ fn record_button(surface: &Surface, event: &gdk::Event) {
 
 /// Forgets the mouse buttons held (the window lost the grab, or a
 /// simulated press ended).
-fn release_buttons(surface: &Surface) {
+pub(crate) fn release_buttons(surface: &Surface) {
     let input = &surface.input;
     input.button.set(None);
     release_lost(surface, None);
