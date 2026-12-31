@@ -3772,7 +3772,8 @@ pub(crate) fn set_cursor(hwnd: HWND, cursor: crate::input::Cursor) {
         }
         Cursor::ZoomIn if crate::cursor::set(Made::ZoomIn, dpi(hwnd)) => return,
         Cursor::ZoomOut if crate::cursor::set(Made::ZoomOut, dpi(hwnd)) => return,
-        Cursor::Arrow | Cursor::ZoomIn | Cursor::ZoomOut => IDC_ARROW,
+        Cursor::Cell if crate::cursor::set(Made::Cell, dpi(hwnd)) => return,
+        Cursor::Arrow | Cursor::ZoomIn | Cursor::ZoomOut | Cursor::Cell => IDC_ARROW,
         Cursor::Hand => IDC_HAND,
         Cursor::VerticalText if crate::cursor::set(Made::VerticalText, dpi(hwnd)) => return,
         Cursor::Text | Cursor::VerticalText => IDC_IBEAM,

@@ -1,7 +1,7 @@
 //! The cursors Windows has none of. For `vertical-text` the I-beam of the
 //! user's scheme is turned a quarter turn. Turning theirs, rather than
 //! shipping an image, keeps the color they chose. For `zoom-in` and
-//! `zoom-out`, which no scheme has anything like, a magnifier is drawn. The
+//! `zoom-out` a magnifier is drawn, for `cell` a thick plus. The
 //! system sizes its own cursors for each display and for the pointer size of
 //! the accessibility settings but shows an app's as it was made, so each is
 //! made at that size. Made on first use, then kept for the thread.
@@ -41,6 +41,8 @@ pub(crate) enum Made {
     ZoomIn,
     /// A magnifier with a minus.
     ZoomOut,
+    /// A thick plus for selecting cells.
+    Cell,
 }
 
 /// What a cursor is made from.
@@ -68,7 +70,7 @@ struct Kept {
 
 thread_local! {
     /// By [`Made`].
-    static KEPT: RefCell<[Option<Kept>; 3]> = const { RefCell::new([None, None, None]) };
+    static KEPT: RefCell<[Option<Kept>; 4]> = const { RefCell::new([const { None }; 4]) };
 }
 
 /// Shows `made` at `dpi`. False when it could not be made.
@@ -81,7 +83,7 @@ pub(crate) fn set(made: Made, dpi: u32) -> bool {
         base: base_size(),
         file: match made {
             Made::VerticalText => beam_file(),
-            Made::ZoomIn | Made::ZoomOut => None,
+            Made::ZoomIn | Made::ZoomOut | Made::Cell => None,
         },
     };
     KEPT.with_borrow_mut(|kept| {
@@ -131,6 +133,7 @@ fn make(made: Made, from: &Source) -> Option<HCURSOR> {
         }),
         Made::ZoomIn => create(&magnifier(side as usize, true)),
         Made::ZoomOut => create(&magnifier(side as usize, false)),
+        Made::Cell => create(&cell(side as usize)),
     }
     .inspect_err(|e| log::warn!("the {made:?} cursor could not be made: {e}"))
     .ok()
@@ -146,6 +149,37 @@ fn magnifier(side: usize, plus: bool) -> Images {
     const HANDLE: (f32, f32) = (17.0, 21.5);
     const EDGE: f32 = 1.0;
 
+    draw(side, (CENTER, CENTER), |x, y| {
+        let (dx, dy) = ((x - CENTER).abs(), (y - CENTER).abs());
+        let lens = dx.hypot(dy) - RADIUS;
+        // The handle runs down the diagonal: the nearest point of it.
+        let along = ((x + y) / 2.0).clamp(HANDLE.0, HANDLE.1);
+        let handle = (x - along).hypot(y - along) - 1.4;
+        let bar = |along: f32, across: f32| (along - 3.0).max(across - 0.75);
+        let mut sign = bar(dx, dy);
+        if plus {
+            sign = sign.min(bar(dy, dx));
+        }
+        (
+            (lens.abs() - 0.75).min(handle).min(sign),
+            (lens - 0.75).min(handle) - EDGE,
+        )
+    })
+}
+
+/// A white plus outlined in black, with a white rim on dark backgrounds.
+fn cell(side: usize) -> Images {
+    draw(side, (16.0, 16.0), |x, y| {
+        let (dx, dy) = ((x - 16.0).abs(), (y - 16.0).abs());
+        // The longer distance runs along the arm, the shorter across it.
+        let edge = (dx.max(dy) - 9.0).max(dx.min(dy) - 3.0);
+        (edge.abs() - 1.0, edge - 2.0)
+    })
+}
+
+/// In the units of a 32-pixel cursor, `shape` gives the signed distances
+/// to the black ink and to the outer edge of the white backing.
+fn draw(side: usize, hot: (f32, f32), shape: impl Fn(f32, f32) -> (f32, f32)) -> Images {
     let scale = side as f32 / 32.0;
     // How much of a pixel a shape covers whose edge is `distance` away.
     let cover = |distance: f32| (0.5 - distance * scale).clamp(0.0, 1.0);
@@ -153,18 +187,9 @@ fn magnifier(side: usize, plus: bool) -> Images {
         .map(|i| {
             let x = ((i % side) as f32 + 0.5) / scale;
             let y = ((i / side) as f32 + 0.5) / scale;
-            let (dx, dy) = ((x - CENTER).abs(), (y - CENTER).abs());
-            let lens = dx.hypot(dy) - RADIUS;
-            // The handle runs down the diagonal: the nearest point of it.
-            let along = ((x + y) / 2.0).clamp(HANDLE.0, HANDLE.1);
-            let handle = (x - along).hypot(y - along) - 1.4;
-            let bar = |along: f32, across: f32| (along - 3.0).max(across - 0.75);
-            let mut sign = bar(dx, dy);
-            if plus {
-                sign = sign.min(bar(dy, dx));
-            }
-            let ink = cover((lens.abs() - 0.75).min(handle).min(sign));
-            let alpha = cover((lens - 0.75).min(handle) - EDGE);
+            let (ink, edge) = shape(x, y);
+            let ink = cover(ink);
+            let alpha = cover(edge);
             let gray = (255.0 * (1.0 - ink)).round() as u32;
             ((255.0 * alpha).round() as u32) << 24 | gray << 16 | gray << 8 | gray
         })
@@ -178,7 +203,7 @@ fn magnifier(side: usize, plus: bool) -> Images {
             .map(|c| if c >> 24 >= 128 { 0 } else { 0x00FF_FFFF })
             .collect(),
         color: Some(color),
-        hot_spot: ((CENTER * scale) as usize, (CENTER * scale) as usize),
+        hot_spot: ((hot.0 * scale) as usize, (hot.1 * scale) as usize),
     }
 }
 
@@ -670,15 +695,47 @@ mod tests {
     }
 
     #[test]
+    fn cell_cursor_points_with_the_center_of_a_thick_plus() {
+        for side in [32usize, 48, 64, 96, 128] {
+            let cursor = create(&cell(side)).unwrap();
+            let images = read(cursor).unwrap();
+            assert_eq!((images.width, images.height), (side, side));
+            assert_eq!(images.hot_spot, (side / 2, side / 2));
+            for gray in [0u32, 0x80, 0xFF] {
+                let shown = drawn(cursor, side, gray);
+                let at = |x: f32, y: f32| {
+                    let at = |v: f32| (v * side as f32 / 32.0) as usize;
+                    shown[at(y) * side + at(x)] & 0xFF
+                };
+                assert_eq!(at(16.0, 16.0), 0xFF);
+                assert_eq!(at(9.0, 9.0), gray, "between the arms");
+                for dir in [-1.0, 1.0] {
+                    let arm = 16.0 + dir * 6.0;
+                    let end = 16.0 + dir * 9.0;
+                    assert_eq!(at(arm, 17.0), 0xFF);
+                    assert_eq!(at(17.0, arm), 0xFF);
+                    assert_eq!(at(end, 16.0), 0, "horizontal outline");
+                    assert_eq!(at(16.0, end), 0, "vertical outline");
+                }
+                assert_eq!(at(26.5, 16.0), 0xFF, "white rim");
+            }
+            // SAFETY: a cursor made here, not on show.
+            unsafe { DestroyCursor(cursor) }.unwrap();
+        }
+    }
+
+    #[test]
     fn each_cursor_is_kept_beside_the_others() {
         // SAFETY: reads this thread's cursor.
         let shown = |made| {
             assert!(set(made, 96));
             unsafe { GetCursor() }
         };
-        let all = [Made::ZoomIn, Made::ZoomOut, Made::VerticalText];
+        let all = [Made::ZoomIn, Made::ZoomOut, Made::VerticalText, Made::Cell];
         let first = all.map(shown);
-        assert!(first[0] != first[1] && first[1] != first[2] && first[0] != first[2]);
+        for (i, cursor) in first.iter().enumerate() {
+            assert!(!first[..i].contains(cursor));
+        }
         assert_eq!(all.map(shown), first);
     }
 }

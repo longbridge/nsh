@@ -4218,22 +4218,25 @@ mod tests {
         assert_ne!(info.flags.0 & CURSOR_SHOWING.0, 0);
         assert_ne!(info.hCursor, upright, "vertical text kept the I-beam");
 
-        // So do the zoom cursors, not a system one in their place.
+        // The magnifiers and the cell selection cursor are NSH's too.
         let system = [IDC_ARROW, IDC_HAND, IDC_CROSS].map(|id| {
             // SAFETY: loads a shared system cursor.
             unsafe { LoadCursorW(None, id) }.unwrap()
         });
-        let [zoom_in, zoom_out] = [Cursor::ZoomIn, Cursor::ZoomOut].map(|cursor| {
-            apply_cursor(&surface, cursor);
-            let info = cursor_info();
-            assert_ne!(info.flags.0 & CURSOR_SHOWING.0, 0);
-            assert!(
-                !system.contains(&info.hCursor),
-                "{cursor:?} shows a system cursor"
-            );
-            info.hCursor
-        });
+        let [zoom_in, zoom_out, cell] =
+            [Cursor::ZoomIn, Cursor::ZoomOut, Cursor::Cell].map(|cursor| {
+                apply_cursor(&surface, cursor);
+                let info = cursor_info();
+                assert_ne!(info.flags.0 & CURSOR_SHOWING.0, 0);
+                assert!(
+                    !system.contains(&info.hCursor),
+                    "{cursor:?} shows a system cursor"
+                );
+                info.hCursor
+            });
         assert_ne!(zoom_in, zoom_out);
+        assert_ne!(cell, zoom_in);
+        assert_ne!(cell, zoom_out);
     }
 
     /// The opacity the animator has written into view `id`.
