@@ -1453,7 +1453,10 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
         }
     }
     if let Editor::Area { view, .. } = &editor {
-        input.lines.borrow_mut().configure(view, &config.style);
+        let composition = input.composition.borrow();
+        let preedit = composition.as_deref().unwrap_or_default();
+        let mut lines = input.lines.borrow_mut();
+        lines.configure(view, &config.style, preedit);
     }
     let label = &input.placeholder;
     label.set_label(&crate::text::sanitize_nul(&config.placeholder));
@@ -1763,7 +1766,7 @@ impl Default for LineBoxes {
 
 impl LineBoxes {
     /// Measures the boxes for `style`, unless they are measured already.
-    fn configure(&mut self, view: &gtk::TextView, style: &ResolvedTextStyle) {
+    fn configure(&mut self, view: &gtk::TextView, style: &ResolvedTextStyle, preedit: &str) {
         let font = crate::text::main_font_description(style);
         let height = style.line_height.0;
         // The fallback fonts go by the language.
@@ -1796,7 +1799,7 @@ impl LineBoxes {
         view.set_pixels_below_lines(main.below);
         view.set_pixels_inside_wrap(main.inside);
         self.measured = Some(measured);
-        self.apply(view, 0, view.buffer().line_count() - 1, "");
+        self.apply(view, 0, view.buffer().line_count() - 1, preedit);
     }
 
     /// The box of the lines without a tag. The empty line at the end of a text
@@ -3185,7 +3188,7 @@ mod tests {
             provider.load_from_string("textview { font-size: 15px; }");
             add_provider(&view, &provider);
             let mut lines = LineBoxes::default();
-            lines.configure(&view, &style);
+            lines.configure(&view, &style, "");
             let window = gtk::Window::new();
             window.set_child(Some(&view));
             window.present();
@@ -3220,7 +3223,7 @@ mod tests {
                 window.present();
                 crate::gtk_test::wait_until(|| view.height() > 0);
                 let mut lines = LineBoxes::default();
-                lines.configure(&view, &style);
+                lines.configure(&view, &style, "");
                 let font = crate::text::main_font_description(&style);
                 let buffer = view.buffer();
                 let mut set = |text: &str| {
@@ -3429,7 +3432,7 @@ mod tests {
                         add_provider(&view, &provider);
                         column.append(&view);
                         let mut boxes = LineBoxes::default();
-                        boxes.configure(&view, &style);
+                        boxes.configure(&view, &style, "");
                         let buffer = view.buffer();
                         buffer.set_text(text);
                         boxes.apply(&view, 0, buffer.line_count() - 1, "");
@@ -3568,7 +3571,7 @@ mod tests {
                         add_provider(&view, &provider);
                         column.append(&view);
                         let mut boxes = LineBoxes::default();
-                        boxes.configure(&view, &style);
+                        boxes.configure(&view, &style, "");
                         view.buffer().set_text(&text);
                         boxes.apply(&view, 0, 0, "");
                         views.push((family, font_size, text, view));
@@ -3639,7 +3642,7 @@ mod tests {
             }));
             add_provider(&view, &provider);
             let boxes = Rc::new(RefCell::new(LineBoxes::default()));
-            boxes.borrow_mut().configure(&view, &style);
+            boxes.borrow_mut().configure(&view, &style, "");
             // As `preedit_changed` does, before the view shows the text.
             let b = boxes.clone();
             view.connect_preedit_changed(move |view, text| {
@@ -3697,6 +3700,29 @@ mod tests {
                 let grown = if preedit.is_ascii() { 0.0 } else { taller };
                 assert!(((during - before) as f32 - grown).abs() <= 1.0, "{name}");
             }
+        });
+    }
+
+    /// Lines measured again for another language have the composition in the
+    /// caret's, as its own changes give it.
+    #[test]
+    fn lines_measured_again_keep_the_composition() {
+        crate::gtk_test::run(|| {
+            if !has_chinese_font() {
+                return;
+            }
+            let mut area = Area::new();
+            let shown = |area: &Area| boxes(&area.view(), &area.input.lines.borrow());
+            let without = shown(&area);
+            let preedit = "\u{4f60}";
+            *area.input.composition.borrow_mut() = Some(preedit.into());
+            area.input.composed_line(preedit);
+            assert_ne!(shown(&area), without);
+            area.config.locale = nsh_core::platform::Locale::parse("ja");
+            area.configure(&area.config);
+            let measured = shown(&area);
+            area.input.composed_line(preedit);
+            assert_eq!(measured, shown(&area));
         });
     }
 
@@ -3787,7 +3813,7 @@ mod tests {
             add_providers(&view, &self.input);
             view.buffer().set_text(&self.input.editor.borrow().text());
             let mut lines = LineBoxes::default();
-            lines.configure(&view, &self.input.config.borrow().style);
+            lines.configure(&view, &self.input.config.borrow().style, "");
             let got = boxes(&self.view(), &self.input.lines.borrow());
             assert_eq!(got, boxes(&view, &lines), "{name}");
         }
