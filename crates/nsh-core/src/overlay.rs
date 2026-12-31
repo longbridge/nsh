@@ -29,6 +29,9 @@ use crate::{
     ops::NodeId,
 };
 
+#[doc(hidden)]
+pub mod room;
+
 /// What an overlay is placed against (`anchor`).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum OverlayAnchor {
