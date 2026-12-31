@@ -45,6 +45,28 @@ test("getters preserve thrown errors across the Wasm boundary", () => {
   assert.equal(values.retained, 0);
 });
 
+test("a field is read by the name its bytes spell now", () => {
+  const values = new Values();
+  const memory = new WebAssembly.Memory({ initial: 1 });
+  const { value } = values.imports(() => memory);
+  const object = { busy: 1, bush: 2, bus: 3, "né": 4, "abc": 5, "Ã©": 6, "é": 7 };
+  const id = values.put(object);
+  const read = name => {
+    const { written } = new TextEncoder().encodeInto(name, new Uint8Array(memory.buffer, 64));
+    return values.result(value(9, id, 64, written, 1));
+  };
+  for (const name of ["busy", "busy", "bush", "bus", "né", "né", "Ã©", "é", "abc", "busy", "gone", "gone"]) {
+    assert.equal(read(name), object[name], name);
+  }
+  // Grown memory is another buffer; the old one reads as empty.
+  memory.grow(1);
+  assert.equal(read("gone"), undefined);
+  assert.equal(read("bush"), 2);
+  assert.equal(read("bush"), 2);
+  values.release(id);
+  assert.equal(values.retained, 0);
+});
+
 test("memory growth refreshes the view and property writes cannot change prototypes", () => {
   const values = new Values();
   const memory = new WebAssembly.Memory({ initial: 1 });

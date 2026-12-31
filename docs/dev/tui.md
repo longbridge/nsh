@@ -30,7 +30,9 @@ leaves the mouse to the terminal) and, where the terminal answers its query, the
 apart from Tab, Enter and Esc, repeats and releases are reported, and Super arrives as Cmd
 (`TerminalCapabilities::command_key`). The flags are not pushed in Apple Terminal, VS Code's terminal, VTE
 terminals (`VTE_VERSION`) or tmux before 3.3, whose answers are not to be relied on. Without the protocol on
-macOS, a Ctrl keystroke no app binding matches is matched again as Cmd, so `cmd+` bindings stay reachable.
+macOS, a Ctrl keystroke no app binding matches is matched again as Cmd, so `cmd+` bindings stay reachable;
+the core does the same with one an editor passes on (`pass_key`), first among the bindings, then in the menu. It looks
+there among the app's own items alone: a terminal shows none of the standard menus that `menu_bar` adds on a desktop.
 There the environment's `ctrl_for_command` is set, and labels show such shortcuts with Ctrl, the key to press
 (`Keystroke::pressed`: `keymap.label`, `Command`'s hints, the menus' right column).
 Every mode is restored on exit, on errors, on a panic and on a stop signal, the kitty flags popped first.
@@ -583,8 +585,8 @@ pictures keep their colors at the terminal's `ColorDepth` (true color, the neare
 ramp entry, or the nearest of the 16 standard colors). A view's opacity changes no color.
 
 **Text** keeps its weight (bold from 600), italic, underline and strike-through; its color is the meaning of the
-run's color. A run with its own accent background (a highlight) is reversed in that accent; other run backgrounds
-draw nothing.
+run's color. A run with its own accent background (a highlight) is a band in that accent, its text too unless its
+color is an accent of its own; other run backgrounds draw nothing.
 
 **State** comes from the view's interaction states and accessibility state, not from the app's state styles.
 With surfaces (`render::mark_surface`) states are bands and bold; a band replaces only the Cells on the view's
@@ -626,8 +628,8 @@ own background, so what its children filled stays, and it is at least one step a
   (the chosen swatch) keeps its fill, and one with no glyph shows a `✓` in its middle, black on a light fill and
   white on a dark one (`palette::mark_on`), focused or not;
 - a trigger whose popup or menu is open (`expanded`) stands on a raised band;
-- an `adjustable` view (a slider's track, a resize handle's line) shows focus its own way and takes no focus
-  marks; a slider's thumb `●` and a color area's picked Cell `◆` are reversed while it has the focus;
+- an `adjustable` or `splitter` view (a slider's track, a resize handle's line) shows focus its own way and takes no
+  focus marks; a slider's thumb `●` and a color area's picked Cell `◆` are reversed while it has the focus;
 - a divider (a row of `─` alone, as a menu's separator draws, or a resize handle's column of `│`) is a line of
   the box it splits: in the frame's color (a popup's line color in a popup), lit only in its accent, its box's
   fill (the app's line color on a hairline) no band; where it ends on another line (a frame's side, another
@@ -777,15 +779,16 @@ Before drawing, attached, visible screens report their stack's point size and ze
 also sends the core's Insets event. A hidden screen, including one inside a concealed outer screen, is not
 reported until it becomes visible.
 
-`Esc` and `C-g` use `navigation::back_target`. Without a modal, the app's `onBackPress` hears the request first;
-a declined request returns as `Command::Back`, which proceeds directly to navigation. Otherwise the innermost
-stack takes it: its top screen receives BackRequest when listened for, `prevent_back` keeps it in place, and a
-native pop sends Dismiss immediately. The shared Stack remembers native pops until the app removes those screens.
-Each screen remembers its last focused control when another screen covers it. On back or an app-driven pop,
-that control regains focus if it still exists, is focusable and shows; otherwise the screen's first focusable
-control is selected and revealed. Covered screens stay mounted, including their Scroll states, so returning to
-a valid saved control keeps both focus and scroll offsets. Only a fallback that needs revealing moves a Scroll.
-Modal focus restoration takes precedence over page history and retains its separate invalid-opener policy.
+`Esc` and `C-g` go to the root view in front first while it listens to `onBackPress`: the newest modal's, for an
+overlay open in it, or without a modal the app's. A declined request returns as `Command::Back`, which proceeds
+directly to navigation. Otherwise `navigation::back_target` decides, and the innermost stack takes it: its top
+screen receives BackRequest when listened for, `prevent_back` keeps it in place, and a native pop sends Dismiss
+immediately. The shared Stack remembers native pops until the app removes those screens. Each screen remembers
+its last focused control when another screen covers it. On back or an app-driven pop, that control regains focus
+if it still exists, is focusable and shows; otherwise the screen's first focusable control is selected and
+revealed. Covered screens stay mounted, including their Scroll states, so returning to a valid saved control
+keeps both focus and scroll offsets. Only a fallback that needs revealing moves a Scroll. Modal focus
+restoration takes precedence over page history and retains its separate invalid-opener policy.
 
 Modals cover the surface and paint above the page. A batch's new modals follow the completed tree's order (core
 sibling insertions may arrive in reverse); a modal presented in a later batch goes above the existing ones.

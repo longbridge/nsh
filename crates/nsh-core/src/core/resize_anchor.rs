@@ -119,9 +119,9 @@ impl<M: TextEngine> Core<M> {
             else {
                 continue;
             };
-            let node = &mut self.nodes[entry.view as usize];
+            let node = &self.nodes[entry.view as usize];
             let viewport = node.frame.size.height.0;
-            let Some(scroll) = node.scroll.as_deref_mut() else {
+            let Some(scroll) = node.scroll.as_deref() else {
                 continue;
             };
             let content = scroll.content.map_or(0.0, |c| c.height.0);
@@ -139,10 +139,7 @@ impl<M: TextEngine> Core<M> {
                 continue;
             }
             entry.applied_by += delta;
-            // Reports of the platform follow; what the next commit picks
-            // should not wait for them.
-            scroll.offset.1 = to;
-            self.ask_outer(entry.view, None, delta);
+            self.scroll_ahead(entry.view, to);
         }
     }
 }

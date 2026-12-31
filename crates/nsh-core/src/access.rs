@@ -76,6 +76,7 @@
 use std::{
     borrow::Cow,
     path::{Component, Path, PathBuf},
+    sync::LazyLock,
 };
 
 use serde_json::{Map, Value};
@@ -2509,8 +2510,9 @@ impl Access {
 
     /// True when nothing is restricted (no check needed).
     pub fn is_unrestricted(&self) -> bool {
-        let all = Capabilities::all();
-        self.declared == all && self.granted.as_ref().is_none_or(|g| *g == all)
+        // Asked for each prop that is set: not made anew each time.
+        static ALL: LazyLock<Capabilities> = LazyLock::new(Capabilities::all);
+        self.declared == *ALL && self.granted.as_ref().is_none_or(|g| *g == *ALL)
     }
 
     /// Whether an exact command is declared and granted. These capabilities
@@ -2579,6 +2581,12 @@ impl Access {
                     .is_ok_and(|root| resolved.starts_with(root))
             })
         });
+        #[cfg(not(target_arch = "wasm32"))]
+        if write && crate::runtime::fs::is_kept(data_dir, &resolved, false) {
+            return Err(FileRefusal::NotGranted(
+                "installed updates are not the app's to change".into(),
+            ));
+        }
         if allowed {
             Ok(resolved)
         } else {
@@ -2920,6 +2928,25 @@ impl Access {
             ));
         }
         Ok(())
+    }
+
+    /// Leaves out of `attributes` what the implicit first window and NSH's own
+    /// windows, which open without a `windows` grant, may not have, and
+    /// returns their names, for a warning. They keep the levels a main window
+    /// always had, unless a `windows` grant of the app or its host lists
+    /// others; what is never granted by default (the `screenSaver` level,
+    /// click-through) needs its grant as in any window.
+    pub(crate) fn deny_exempt_window_attributes(
+        &self,
+        attributes: &mut crate::desktop::WindowAttributes,
+    ) -> Vec<&'static str> {
+        let level = attributes.level.take_if(|level| {
+            *level != crate::desktop::WindowLevel::ScreenSaver
+                && self.each(|c| c.windows.as_ref().is_none_or(|w| w.allows_level(*level)))
+        });
+        let denied = self.deny_window_attributes(attributes);
+        attributes.level = attributes.level.or(level);
+        denied
     }
 
     /// Leaves out of `attributes` what the app's capabilities do not grant
@@ -3830,6 +3857,7 @@ mod tests {
         assert!(!access.allows_application());
         assert!(!access.allows_home_dir());
         assert!(!access.allows_host("getUserInfo"));
+        assert!(!access.is_unrestricted());
         assert!(Access::all().is_unrestricted());
     }
 

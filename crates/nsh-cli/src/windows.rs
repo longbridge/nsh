@@ -375,7 +375,8 @@ pub(crate) fn package(
 /// compiles it to `<out>/<stem>-setup.exe` with `ISCC.exe` when Inno Setup
 /// is installed (a warning says how otherwise).
 ///
-/// The installer installs for the current user, without elevation, in
+/// The installer speaks the user's language, where that Inno Setup has it,
+/// and installs for the current user, without elevation, in
 /// `%LOCALAPPDATA%\Programs\<stem>`, with a Start menu shortcut (carrying
 /// the app id as its AppUserModelID, which the taskbar and notifications
 /// use) and an entry in Installed apps that uninstalls it. Its AppId is the
@@ -430,7 +431,7 @@ fn installer(
     crate::output_dir::write(out, script_path, script)?;
     let Some(iscc) = find_iscc() else {
         ui::warn(format!(
-            "wrote {} but not the installer: install Inno Setup 6 (https://jrsoftware.org/isinfo.php, or `winget install JRSoftware.InnoSetup`) and package again, or run ISCC.exe on it",
+            "wrote {} but not the installer: install Inno Setup (https://jrsoftware.org/isinfo.php, or `winget install JRSoftware.InnoSetup.7`) and package again, or run ISCC.exe on it",
             ui::path(script_path)
         ));
         return Ok(());
@@ -457,7 +458,8 @@ fn installer(
 }
 
 /// `ISCC.exe`, Inno Setup's compiler: on `PATH`, else where its installer
-/// (and winget's, per user) puts it.
+/// (and winget's, per user) puts it. 7 goes before 6, as it has more
+/// languages (Chinese).
 fn find_iscc() -> Option<std::path::PathBuf> {
     if let Some(path) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path) {
@@ -469,17 +471,20 @@ fn find_iscc() -> Option<std::path::PathBuf> {
             }
         }
     }
-    let dirs = ["ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"];
-    dirs.iter()
-        .filter_map(std::env::var_os)
-        .flat_map(|base| {
-            let base = std::path::PathBuf::from(base);
-            [
-                base.join("Inno Setup 6").join("ISCC.exe"),
-                base.join("Programs").join("Inno Setup 6").join("ISCC.exe"),
-            ]
-        })
-        .find(|p| p.is_file())
+    for version in ["Inno Setup 7", "Inno Setup 6"] {
+        for base in ["ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"] {
+            let Some(base) = std::env::var_os(base).map(PathBuf::from) else {
+                continue;
+            };
+            for dir in [base.join("Programs"), base] {
+                let candidate = dir.join(version).join("ISCC.exe");
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// The paths `nsh.json` `windows.removeOnUninstall` names in the app's data
@@ -605,7 +610,9 @@ fn inno_script(app: &InnoApp<'_>) -> anyhow::Result<String> {
     let id = esc(app.id);
     let exe = esc(app.exe);
     let mut s = String::new();
-    s.push_str("; Made by `nsh package --target windows`; compile with Inno Setup 6 (ISCC.exe).\n");
+    s.push_str(
+        "; Made by `nsh package --target windows`; compile with Inno Setup 6 or 7 (ISCC.exe).\n",
+    );
     s.push_str("[Setup]\n");
     s.push_str(&format!("AppId={id}\n"));
     s.push_str(&format!("AppName={name}\n"));
@@ -632,11 +639,16 @@ fn inno_script(app: &InnoApp<'_>) -> anyhow::Result<String> {
     s.push_str(&format!("OutputBaseFilename={}\n", esc(app.setup)));
     s.push_str("Compression=lzma2\nSolidCompression=yes\nWizardStyle=modern\n");
     s.push_str("CloseApplications=force\n");
+    // The language Windows is in, asked anew by each version's installer.
+    s.push_str("ShowLanguageDialog=no\nUsePreviousLanguage=no\n");
     s.push_str(&format!("UninstallDisplayIcon={{app}}\\{exe}\n"));
     s.push_str(&format!("UninstallDisplayName={name}\n"));
     if let Some(icon) = &app.icon {
         s.push_str(&format!("SetupIconFile={}\n", esc(icon)));
     }
+    // English and what this Inno Setup has in its `Languages` folder. Before
+    // 6.7.1 it did not list them itself, and the installer is in English.
+    s.push_str("\n#if Ver >= EncodeVer(6, 7, 1)\n#expr EmitLanguagesSection\n#endif\n");
     s.push_str("\n[Tasks]\n");
     s.push_str("Name: \"desktopicon\"; Description: \"{cm:CreateDesktopIcon}\"; GroupDescription: \"{cm:AdditionalIcons}\"; Flags: unchecked\n");
     // What a version has besides its executable: the bundle and assets, and
@@ -1541,6 +1553,7 @@ mod tests {
         assert!(script.contains("AppName=Hopper {{Lab}\n"));
         assert!(script.contains("AppPublisher=\"Example \"Lab\" {{Inc}\"\n"));
         assert!(script.contains("PrivilegesRequired=lowest\n"));
+        assert!(script.contains("\n#expr EmitLanguagesSection\n"));
         assert!(script.contains(r"DefaultDirName={autopf}\Hopper {{Lab}"));
         assert!(script.contains(r#"Source: "Hopper {{Lab}\*""#));
         assert!(script.contains(r#"AppUserModelID: "com.example.hopper""#));

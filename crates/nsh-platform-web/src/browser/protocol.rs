@@ -356,7 +356,7 @@ impl<'js> HostInput for Js<'js> {
     }
 
     fn field(&self, key: &str) -> Option<Self> {
-        let value: Value = self.0.as_object()?.get(key).ok()?;
+        let value = self.0.as_object()?.field(key).ok()?;
         (!value.is_undefined()).then_some(Js(value))
     }
 
@@ -453,10 +453,10 @@ pub(crate) fn decode_prop<'js>(
     // platform follows Apple's conventions, which this bridge knows from
     // the environment the page sent, not from an engine's ambient one.
     let decoded = if name == "captureKeys" {
-        Some(
-            nsh_core::js::host::decode_capture_keys(&input, &mut cx, super::apple_keyboard())
-                .map(Prop::KeyCapture),
-        )
+        // A value that names no keys restores the default, as for other props.
+        let keys =
+            nsh_core::js::host::decode_capture_keys(&input, &mut cx, super::apple_keyboard());
+        Some(Some(Prop::KeyCapture(keys.unwrap_or_default())))
     } else {
         <Prop as HostProps>::decode(name, &input, &mut cx)
     };
