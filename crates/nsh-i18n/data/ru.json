@@ -28,6 +28,7 @@
     "weekdayFirst": true,
     "weekdaySep": ", ",
     "dateTimeSep": ", ",
+    "dateTimeAt": " в ",
     "names": {
       "months": [
         "января",

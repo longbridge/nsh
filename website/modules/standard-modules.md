@@ -135,7 +135,7 @@ Browser storage is scoped to the page's origin and the app's own namespace, with
 
 An app runs the programs it ships ([Programs and other files](../docs/packaging.md#programs-and-other-files)) without a grant: `process.run("asset:/worker/worker")`. Any other command matches `process.execute` exactly: `git` and `/usr/bin/git` are separate grants. Bare commands resolve through the absolute directories of the host's `PATH`; on Windows a bare command also finds `<name>.com` and `<name>.exe` there. A batch file (`.cmd`, `.bat`) runs through `cmd.exe`: grant its absolute path (`C:\Windows\System32\cmd.exe`) and pass `/d`, `/c` and the script as arguments. A child's environment is `PATH`, `HOME`, `USERPROFILE`, `SystemRoot`, `TEMP`, `TMP`, `TMPDIR`, `LANG`, `LC_*`, `APPDATA`, `LOCALAPPDATA`, `PATHEXT`, `ComSpec` and `ProgramFiles` from the host (the Windows names are set only there), plus the names `process.env` grants (matched exactly, ignoring case only on Windows, whose environment does). A child runs in the app's data directory (created when missing), or in `cwd`, an existing directory within an `fs.write` root, since the child may write where it runs. An embedding host can narrow the grants.
 
-A command or an argument written as `asset:/<path>` is a file the app ships, whose path the program gets: `process.run("node", ["asset:/daemon/main.mjs"])` runs a script of the app's. A program that came with an [OTA update](../docs/ota-updates.md) or an extension, or one an embedded app runs, needs a grant of that URL. One the app does not ship fails with `ENOENT`, as does any under `nsh run`, which serves the app's files over HTTP: run the packaged app.
+A command or an argument written as `asset:/<path>` is a file the app ships, whose path the program gets: `process.run("node", ["asset:/daemon/main.mjs"])` runs a script of the app's. A program that came with an [OTA update](../docs/ota-updates.md) or an extension, or one an embedded app runs, needs a grant of that URL. If a file of the update or the extension was changed on disk, none of its files run: they fail with `EACCES`, and the app's next start restores them. One the app does not ship fails with `ENOENT`, as does any under `nsh run`, which serves the app's files over HTTP: run the packaged app.
 
 ```tsx tabs
 import process from "process";
@@ -183,6 +183,31 @@ spawn(async move {
 | Output in flight per VM | 8 MiB; readers wait for JS to take it |
 | Pending stdin per child | 1 MiB; `write` throws `ERR_NSH_QUOTA_EXCEEDED` past it |
 | Listeners | 64 per event per child |
+
+To send a child more than 1 MiB, write it in pieces and retry a piece that does not fit. A `write` that throws `ERR_NSH_QUOTA_EXCEEDED` has queued nothing, so writing the same piece again loses and repeats no data:
+
+```tsx
+import process from "process";
+
+const rows = Array.from({ length: 20_000 }, (_, i) => `${i} ${"x".repeat(1000)}`);
+const child = process.spawn("wc", ["-l"], { stdin: "pipe" });
+child.on("stdout", (text) => console.log(text));
+
+for (const row of rows) {
+  for (;;) {
+    try {
+      child.write(`${row}\n`);
+      break;
+    } catch (error) {
+      if ((error as { code?: string }).code !== "ERR_NSH_QUOTA_EXCEEDED") throw error;
+      await new Promise((resolve) => setTimeout(resolve, 4));
+    }
+  }
+}
+child.end();
+```
+
+Keep each piece under 1 MiB of UTF-8, since a larger one never fits. Any other error means the child no longer takes input, for example because it has exited. Pass it on, as the example does.
 
 `process.exit(code?)` requests that the host close this app surface. Grant it with `"exit": true` in `capabilities.process`; the engine forwards the request through the platform's app-exit command. A call the grant does not cover throws `ERR_ACCESS_DENIED` (`permission` `"process"`, `resource` `"exit"`). Hosts take exit requests through an exit handler they install; elsewhere the call throws `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`. On macOS, this closes the surface window. In a browser, it stops the app and clears its surface while keeping the host page open. An embedding host controls how its surface handles the request. Gallery denies this capability so its **Request host exit** action demonstrates permission handling and keeps the demo open.
 

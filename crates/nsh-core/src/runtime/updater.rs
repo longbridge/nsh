@@ -2989,14 +2989,15 @@ mod native {
         Ok(())
     }
 
-    /// As `Application.restart()`.
+    /// As `Application.restart()`, without the `application` capability
+    /// that the app's own restarts need.
     #[cfg(any(
         all(target_os = "linux", not(target_env = "ohos")),
         target_os = "macos",
         windows
     ))]
     async fn restart_app() -> Result<(), JsError> {
-        crate::element::desktop::restart();
+        crate::element::desktop::restart_for_updater();
         std::future::pending().await
     }
 
@@ -3239,8 +3240,7 @@ mod native {
         // As `Application.restart()`: the app quits as the user's quit does
         // (storage written, windows closed), and the new version starts
         // once this process has exited (`crate::restart`).
-        crate::element::desktop::restart();
-        std::future::pending().await
+        restart_app().await
     }
 
     #[cfg(target_os = "android")]
