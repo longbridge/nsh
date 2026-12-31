@@ -2373,11 +2373,12 @@ const log = signal("log");
 const push = (entry: string) => log.update((l) => `${l} ${entry}`);
 mount(() => <View style={{ flex: 1 }}>
   <View
+    focusable={false}
     onMouseDown={(e) => push(`a:down:${e.button}`)}
     onMouseUp={(e) => push(`a:up:${e.button}:${Math.round(e.position.x)}`)}
     style={{ height: 40 }}
   />
-  <View onMouseUp={(e) => push(`b:up:${e.button}`)} style={{ height: 40 }} />
+  <View focusable={false} onMouseUp={(e) => push(`b:up:${e.button}`)} style={{ height: 40 }} />
   <Input autoFocus value={log()} style={{ height: 30 }} />
 </View>);
 "#;
