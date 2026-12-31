@@ -4,7 +4,7 @@
 //! to change, the split sides scrolling sideways together, and the text
 //! box's width that soft wrap follows.
 
-use std::{cell::RefCell, ops::Range, rc::Rc, time::Duration};
+use std::{cell::RefCell, collections::VecDeque, ops::Range, rc::Rc, time::Duration};
 
 use nsh_core::prelude::*;
 
@@ -1155,41 +1155,69 @@ impl Dv {
         })
     }
 
+    /// Tells `side` to scroll horizontally to `x` and records it in
+    /// `hscroll_told` so a late report does not pull the other side back.
+    pub(crate) fn scroll_hscroll(&self, side: DiffSide, x: Points) {
+        record_hscroll_told(&mut self.hscroll_told.borrow_mut()[side as usize], x);
+        self.hscroll[side as usize].scroll_to(point(x, px(0.0)), false);
+    }
+
     /// The text scrolled sideways to `x`: with sides (split), the other
     /// than `side` follows.
     pub(crate) fn side_scrolled(&self, side: Option<DiffSide>, x: Points) {
         if self.st.borrow().split != side.is_some() {
             return;
         }
-        let there = |at: Points| (x - at).abs() < px(0.5);
-        let side = side.map(|side| side as usize);
-        // Where it followed the other, which may be further on by now: that
-        // one would be pulled back.
-        if let Some(side) = side {
-            let told = &mut self.hscroll_told.borrow_mut()[side];
-            if let Some(at) = told.iter().position(|&at| there(at)) {
-                told.drain(..=at);
-                return;
-            }
+        let mut cur = self.hscroll_x.get();
+        let follower = apply_hscroll(&mut cur, &mut self.hscroll_told.borrow_mut(), side, x);
+        self.hscroll_x.set(cur);
+        if let Some(follower) = follower {
+            self.hscroll[follower as usize].scroll_to(point(x, px(0.0)), false);
         }
-        if there(self.hscroll_x.get()) {
-            return;
-        }
-        self.hscroll_x.set(x);
-        let Some(side) = side else {
-            return;
-        };
-        let follower = 1 - side;
-        {
-            let told = &mut self.hscroll_told.borrow_mut()[follower];
-            // One held at its end reports none of them.
-            if told.len() == 16 {
-                told.pop_front();
-            }
-            told.push_back(x);
-        }
-        self.hscroll[follower].scroll_to(point(x, px(0.0)), false);
     }
+}
+
+fn record_hscroll_told(told: &mut VecDeque<Points>, x: Points) {
+    // One held at its end reports none of them.
+    if told.len() == 16 {
+        told.pop_front();
+    }
+    told.push_back(x);
+}
+
+/// Applies a sideways scroll report `x` from `side` (`None` in unified layout),
+/// returning the follower side to scroll to `x` if the other side must follow.
+fn apply_hscroll(
+    hscroll_x: &mut Points,
+    hscroll_told: &mut [VecDeque<Points>; 2],
+    side: Option<DiffSide>,
+    x: Points,
+) -> Option<DiffSide> {
+    let there = |at: Points| (x - at).abs() < px(0.5);
+    // Where it followed the other, which may be further on by now: that
+    // one would be pulled back.
+    if let Some(side) = side {
+        let told = &mut hscroll_told[side as usize];
+        if let Some(at) = told.iter().position(|&at| there(at)) {
+            told.drain(..=at);
+            return None;
+        }
+        // Any earlier target that was never reported (for example, a bounce
+        // back to 0 while the follower was already at 0) is stale once this
+        // side reports a real offset of its own.
+        told.clear();
+    }
+    if there(*hscroll_x) {
+        return None;
+    }
+    *hscroll_x = x;
+    let side = side?;
+    let follower = match side {
+        DiffSide::Old => DiffSide::New,
+        DiffSide::New => DiffSide::Old,
+    };
+    record_hscroll_told(&mut hscroll_told[follower as usize], x);
+    Some(follower)
 }
 
 #[cfg(test)]
@@ -1354,5 +1382,45 @@ mod tests {
         // Not laid out, or no rows.
         assert_eq!(rows_in_view(&geometry, px(0.0), px(0.0)), 0..0);
         assert_eq!(rows_in_view(&Geometry::default(), px(0.0), px(100.0)), 0..0);
+    }
+
+    #[test]
+    fn unreported_follower_targets_are_cleared_before_a_later_scroll_back() {
+        let mut x = px(0.0);
+        let mut told = [VecDeque::new(), VecDeque::new()];
+
+        // Old bounces past its start and back to 0 while New is already at 0
+        // and never reports either target.
+        assert_eq!(
+            apply_hscroll(&mut x, &mut told, Some(DiffSide::Old), px(-10.0)),
+            Some(DiffSide::New)
+        );
+        assert_eq!(
+            apply_hscroll(&mut x, &mut told, Some(DiffSide::Old), px(0.0)),
+            Some(DiffSide::New)
+        );
+        assert_eq!(told[DiffSide::New as usize], [px(-10.0), px(0.0)]);
+
+        // User scrolls New to 30: not in `told`, so stale targets clear and
+        // Old follows.
+        assert_eq!(
+            apply_hscroll(&mut x, &mut told, Some(DiffSide::New), px(30.0)),
+            Some(DiffSide::Old)
+        );
+        assert_eq!(x, px(30.0));
+        assert!(told[DiffSide::New as usize].is_empty());
+
+        // Old acknowledges 30 (ignored).
+        assert_eq!(
+            apply_hscroll(&mut x, &mut told, Some(DiffSide::Old), px(30.0)),
+            None
+        );
+
+        // User scrolls New back to 0: must not be swallowed by the stale 0.
+        assert_eq!(
+            apply_hscroll(&mut x, &mut told, Some(DiffSide::New), px(0.0)),
+            Some(DiffSide::Old)
+        );
+        assert_eq!(x, px(0.0));
     }
 }

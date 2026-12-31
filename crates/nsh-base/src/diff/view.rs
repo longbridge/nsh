@@ -568,20 +568,35 @@ fn content(dv: Dv, column: Column, rows: Memo<Vec<usize>>) -> impl IntoElement {
     let lh = line_height(&dv);
     let (scrolled, laid_out) = (dv.clone(), dv.clone());
     let side = column.side();
-    let mut el = scroll()
-        .horizontal()
-        .flex_1()
-        .on_scroll(move |e: &ScrollEvent| scrolled.side_scrolled(side, e.offset.x));
+    let mut el = scroll().horizontal().flex_1();
     if let Some(side) = side {
-        el = el.element_ref(&dv.hscroll[side as usize]);
+        el = el
+            .element_ref(&dv.hscroll[side as usize])
+            .on_scroll(move |e: &ScrollEvent| scrolled.side_scrolled(Some(side), e.offset.x));
         dv.hscroll_told.borrow_mut()[side as usize].clear();
+    } else {
+        el = el.on_scroll_end(move |at: &Point<Points>| scrolled.side_scrolled(None, at.x));
     }
     // Another layout goes on where the text is scrolled. The unified text
     // and the old side are one scroll view, which keeps its place
-    // ([`when`]); the new side is made anew.
+    // ([`when`]); the new side is made anew. If the wider unified text was
+    // held at its earlier end without emitting `on_scroll_end`, the reused
+    // old side needs `scroll_to` once split is mounted.
     let x = dv.hscroll_x.get();
     if x != px(0.0) {
-        el = el.content_offset(point(x, px(0.0)));
+        if side == Some(DiffSide::Old) {
+            let dv = dv.clone();
+            nsh_core::element::after_render(move || {
+                if dv.viewport.try_get().is_some() && dv.st.borrow().split {
+                    let x = dv.hscroll_x.get();
+                    if x != px(0.0) {
+                        dv.scroll_hscroll(DiffSide::Old, x);
+                    }
+                }
+            });
+        } else {
+            el = el.content_offset(point(x, px(0.0)));
+        }
     }
     // One side's box tells the width lines wrap at (the split sides are
     // as wide).
