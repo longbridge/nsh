@@ -65,9 +65,6 @@ pub(crate) fn fires(surface: &Rc<Surface>, event: &NSEvent) -> bool {
 /// ([`nsh_core::keymap::KeyMatch::Notify`]) without consuming it. Runs in
 /// [`crate::keyboard`]'s monitor, before the raw key and the menus.
 pub(crate) fn pressed(surface: &Rc<Surface>, event: &NSEvent) -> bool {
-    let Some(table) = surface.keymap.table.borrow().clone() else {
-        return false;
-    };
     // The monitor sees the key before any view: the window it is in (the
     // main one or a window of the app's own) is the one picked in.
     let Some(window) = event.window(surface.mtm) else {
@@ -76,11 +73,16 @@ pub(crate) fn pressed(surface: &Rc<Surface>, event: &NSEvent) -> bool {
     let Some(root) = crate::window::root_in(surface, &window) else {
         return false;
     };
-    // Before a binding acts: the focus it moves shows (`focus-visible:`),
-    // unless the key is a shortcut (held with Command, Control or Option).
+    // Before the key acts, in an app without bindings too: a field takes the
+    // key, and its Tab moves the focus, with no view hearing it. The focus it
+    // moves shows (`focus-visible:`), unless the key is a shortcut (held with
+    // Command, Control or Option).
     if !crate::input::modifiers(event.modifierFlags()).holds_shortcut() {
         surface.control(|c| c.set_input_modality(nsh_core::platform::InputModality::Keyboard));
     }
+    let Some(table) = surface.keymap.table.borrow().clone() else {
+        return false;
+    };
     let control = || crate::input::control_activation_target(surface, event).is_some();
     let around = {
         let root = root.clone();
