@@ -888,6 +888,33 @@ fn a_scroll_view_goes_where_the_app_scrolls_it() {
     }
 }
 
+/// A reveal in the turn starts from the offset the view keeps, not from a
+/// scroll of the app's the platform had not reported when the scale changed.
+#[test]
+fn a_reveal_starts_from_the_offset_a_scroll_view_keeps() {
+    for row in (5..ROWS).step_by(5) {
+        let mut page = ZoomedPage::new(false, 1000.0);
+        let (x, y, animated) = (px(0.0), px(3000.0), false);
+        let command = Command::ScrollTo { x, y, animated };
+        page.c.apply(Op::Command { id: 2, command }).unwrap();
+        page.c.commit().unwrap();
+        page.c.set_ui_scale(1.25);
+        page.c.set_viewport(size_pt(320.0, 480.0) / 1.25);
+        let id = 10 + row * 2;
+        let nearest = crate::RevealOptions::default().vertical(crate::ScrollAlignment::Nearest);
+        let command = Command::Reveal(nearest);
+        page.c.apply(Op::Command { id, command }).unwrap();
+        let batch = page.c.commit().unwrap();
+        page.apply(&batch);
+        let at = page.row_at(row);
+        assert!(
+            at > -0.05 && at < 480.0 / 1.25,
+            "row {row}: {at} {:?}",
+            page.sent
+        );
+    }
+}
+
 /// Nor by a plain resize in its turn.
 #[test]
 fn a_scroll_of_the_apps_wins_over_a_resize() {

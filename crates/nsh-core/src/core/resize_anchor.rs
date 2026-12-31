@@ -247,6 +247,12 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// Where [`Core::send_kept_scrolls`] is going to scroll the views.
+    pub(super) fn kept_offsets(&mut self, anchors: &[ResizeAnchor]) -> Vec<(NodeId, (f32, f32))> {
+        let offset = |k| self.kept_scroll(k).map(|s| (k.ids.0, s.offset));
+        anchors.iter().filter_map(offset).collect()
+    }
+
     /// Scrolls the views a change of the UI scale left elsewhere on the
     /// platform to their offsets, with what the layout moved them by.
     pub(super) fn send_kept_scrolls(&mut self, anchors: &mut [ResizeAnchor]) {

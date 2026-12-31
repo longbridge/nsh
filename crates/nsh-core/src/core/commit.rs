@@ -486,7 +486,11 @@ impl<M: TextEngine> Core<M> {
             .iter()
             .any(|(_, c)| matches!(c, Command::Reveal(_)))
         {
-            let mut projected = Vec::new();
+            // The offsets a change of the UI scale keeps go out before them all.
+            let mut projected = match rescaled {
+                true => self.kept_offsets(commit_anchors),
+                false => Vec::new(),
+            };
             for (id, command) in std::mem::take(&mut self.commands) {
                 let commands = match command {
                     Command::Reveal(options) => self.reveal_scrolls(id, options, &projected),
