@@ -298,7 +298,8 @@ design and its reasons: `reactive-components.md`.
   nothing. A computation let go while it runs stops at its next read of what went, unwinding unseen; the web, whose
   panics abort, cannot stop a run in Rust: there it goes on to its end, side effects included. What goes from then on
   (what it still makes, too) stays readable until the round ends, or the next one if the run began outside any; what went
-  before does not, and `use_context` finds nothing, as under any disposed owner (`reactive::finishes_runs`).
+  earlier does not (`reactive::finishes_runs`). `use_context` finds what the computation saw as it was let go.
+  Providing a context there does nothing, as under any disposed owner.
   An owner put back after a nested run that was disposed meanwhile is `DISPOSED` too
   (`Graph::enter_owner` / `leave_owner` keep its generation).
 - **What comes and goes is a region** (`element/flow.rs`): `when(cond, || el).otherwise(|| el)` (TSX `<If when={..} else={..}>`) makes a branch when the condition flips to it and drops the other; `dynamic(move || ..)` (an element, an `Option`, a `Vec` or an array) is made

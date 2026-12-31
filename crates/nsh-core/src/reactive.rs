@@ -487,6 +487,9 @@ pub struct Graph<H: Host> {
     /// ([`dispose_during_run`]).
     #[cfg(any(panic = "abort", test))]
     let_go: Vec<SlotRef>,
+    /// The runs let go that did not end yet, the innermost last.
+    #[cfg(any(panic = "abort", test))]
+    gone_runs: Vec<GoneRun<H>>,
     exec: u64,
     runs: u64,
     /// Monotonic per-run counter used to ignore superseded failure rollbacks.
@@ -550,6 +553,8 @@ impl<H: Host> Graph<H> {
             kept: Vec::new(),
             #[cfg(any(panic = "abort", test))]
             let_go: Vec::new(),
+            #[cfg(any(panic = "abort", test))]
+            gone_runs: Vec::new(),
             exec: 1,
             runs: 0,
             run_seq: 0,
@@ -743,9 +748,30 @@ impl<H: Host> Graph<H> {
         self.slot(owner).and_then(|n| n.context.clone())
     }
 
-    /// The context frames the current owner sees, innermost first.
+    /// The context frames the current owner sees, innermost first. Under
+    /// [`DISPOSED`] these are what the innermost run saw that was let go and
+    /// goes on.
     pub fn context(&self) -> Option<Rc<Frame<H>>> {
-        self.context_of(self.owner)
+        // No node has that id: asked only then, a read under a live owner
+        // pays nothing.
+        let Some(n) = self.slot(self.owner) else {
+            #[cfg(any(panic = "abort", test))]
+            return self.gone_context();
+            #[cfg(not(any(panic = "abort", test)))]
+            return None;
+        };
+        n.context.clone()
+    }
+
+    #[cfg(any(panic = "abort", test))]
+    #[cold]
+    #[inline(never)]
+    fn gone_context(&self) -> Option<Rc<Frame<H>>> {
+        // A live run inside that one, under an owner that is gone, sees none.
+        if self.owner != DISPOSED || self.running != DISPOSED {
+            return None;
+        }
+        self.gone_runs.last()?.context.clone()
     }
 
     /// Sets a context frame on the current owner: it and what is made under
@@ -1371,7 +1397,10 @@ impl<H: Host> Graph<H> {
         self.companions.clear();
         self.edits.clear();
         #[cfg(any(panic = "abort", test))]
-        self.let_go.clear();
+        {
+            self.let_go.clear();
+            self.gone_runs.clear();
+        }
     }
 
     /// Makes live root `root` go with live owner `owner` ([`dispose_with`]).
@@ -1937,6 +1966,8 @@ fn run_computation<H: Host>(h: H, id: u32, time: u64) {
     // run, and no two runs share a token, so `last_run` tells both. A slot
     // that is only free still has the token: both ways on below look for that.
     if graph.slot(id).is_none_or(|n| n.last_run != run) {
+        #[cfg(any(panic = "abort", test))]
+        end_gone_run(h, run);
         if let Some(next) = result {
             h.free(next);
         }
@@ -2252,7 +2283,7 @@ fn clean_owner<H: Host>(h: H, id: u32) {
         && finishes_runs::<H>()
         && stops_a_run(graph, id)
     {
-        return keep_for_run(h, || clean_owner(h, id));
+        return keep_for_run(h, id, || clean_owner(h, id));
     }
     let mut last = (owns && !graph.holds).then(|| Holding::new(h, graph));
     if owns {
@@ -2921,6 +2952,87 @@ fn runs_within<H: Host>(graph: &Graph<H>, id: u32) -> bool {
     false
 }
 
+/// A run that goes on although its computation went ([`keep_for_run`]).
+#[cfg(any(panic = "abort", test))]
+struct GoneRun<H: Host> {
+    /// Its token ([`Node::last_run`]), which no two runs share.
+    run: u64,
+    /// The computation that runs around it, or [`NONE`].
+    around: u32,
+    context: Option<Rc<Frame<H>>>,
+}
+
+/// Notes the runs that `id` is around, with the context each saw, for what is
+/// left of them once `id` was cleaned. A run takes its own off as it ends
+/// ([`end_gone_run`]), so nothing is paid by one that is not let go. Returns
+/// the computations and runs noted now, for [`forget_live_runs`].
+#[cfg(any(panic = "abort", test))]
+fn note_gone_runs<H: Host>(graph: &mut Graph<H>, id: u32) -> Vec<(u32, u64)> {
+    let mut noted = Vec::new();
+    // One let go before may have no node any more: it says what is around it.
+    let mut from = vec![(graph.running, u64::MAX)];
+    from.extend(graph.gone_runs.iter().map(|gone| (gone.around, gone.run)));
+    for (mut at, mut inner) in from {
+        // Runs further out are older: not so for one that ran again inside
+        // its own run, nor for a slot used again since. What is around those
+        // is not known any more, and does not find its own context if it goes.
+        while let Some(n) = graph.slot(at).filter(|n| n.is_live() && n.is_computation())
+            && 0 < n.last_run
+            && n.last_run < inner
+        {
+            let gone = GoneRun {
+                run: n.last_run,
+                around: n.linked,
+                context: n.context.clone(),
+            };
+            (at, inner) = if is_around(graph, id, at) {
+                let next = (gone.around, gone.run);
+                let place = graph.gone_runs.partition_point(|g| g.run < gone.run);
+                if graph.gone_runs.get(place).is_none_or(|g| g.run != gone.run) {
+                    noted.push((at, gone.run));
+                    graph.gone_runs.insert(place, gone);
+                }
+                next
+            } else {
+                (gone.around, gone.run)
+            };
+        }
+    }
+    noted
+}
+
+/// Takes off again what [`note_gone_runs`] noted for `id` and did not go: a
+/// root made under an owner need not go with it ([`is_around`]). `id` itself
+/// may be live, about to run again inside the run that was noted.
+#[cfg(any(panic = "abort", test))]
+fn forget_live_runs<H: Host>(h: H, id: u32, noted: &[(u32, u64)]) {
+    for &(at, run) in noted {
+        let graph = g(h);
+        let goes_on = |n: &Node<H>| n.is_live() && n.last_run == run;
+        if at != id
+            && graph.slot(at).is_some_and(goes_on)
+            && let Ok(place) = graph.gone_runs.binary_search_by_key(&run, |gone| gone.run)
+        {
+            graph.gone_runs.remove(place);
+        }
+    }
+}
+
+/// Run `run` ended, and its node went meanwhile or runs again.
+#[cfg(any(panic = "abort", test))]
+#[cold]
+#[inline(never)]
+fn end_gone_run<H: Host>(h: H, run: u64) {
+    let graph = g(h);
+    let from = graph.gone_runs.partition_point(|gone| gone.run < run);
+    let gone = graph.gone_runs.split_off(from);
+    // Dropped with the graph no longer borrowed: a context may run any code,
+    // which is not what the run around this one reads.
+    if !gone.is_empty() {
+        untracked(h, || drop(gone));
+    }
+}
+
 /// Node `id` was disposed while it ran (its owner ran again), and gives
 /// `next`: no one's, but on its first run where runs go on
 /// ([`finishes_runs`]). What made it reads it. Where its slot is free the
@@ -2930,12 +3042,16 @@ fn runs_within<H: Host>(graph: &Graph<H>, id: u32) -> bool {
 #[inline(never)]
 fn ended_disposed<H: Host>(h: H, id: u32, time: u64, next: H::Value) {
     let n = &mut g(h).nodes[id as usize];
+    // Still this run's, as its caller saw.
+    let run = n.last_run;
     let next = if !n.is_free() && n.updated_at == 0 && finishes_runs::<H>() {
         n.updated_at = time;
         std::mem::replace(&mut n.value, next)
     } else {
         next
     };
+    // After the slot was looked at: it may run any code, which may reuse it.
+    end_gone_run(h, run);
     h.free(next);
 }
 
@@ -2988,16 +3104,17 @@ fn dispose_during_run<H: Host>(h: H, id: u32) {
         let slot = SlotRef::new(id, n.generation);
         graph.let_go.push(slot);
     }
-    keep_for_run(h, || dispose(h, id));
+    keep_for_run(h, id, || dispose(h, id));
 }
 
-/// Runs `f`, which cleans an owner: the values that go stay until the round
-/// ends.
+/// Runs `f`, which cleans owner `id`: the values that go stay until the round
+/// ends, and the runs within it still see their context.
 #[cfg(any(panic = "abort", test))]
 #[cold]
 #[inline(never)]
-fn keep_for_run<H: Host>(h: H, f: impl FnOnce()) {
+fn keep_for_run<H: Host>(h: H, id: u32, f: impl FnOnce()) {
     let graph = g(h);
+    let noted = note_gone_runs(graph, id);
     let from = graph.kept.len();
     let held = std::mem::replace(&mut graph.holds, true);
     // Also where nothing is kept: a run goes on ([`stops_a_run`]).
@@ -3006,6 +3123,7 @@ fn keep_for_run<H: Host>(h: H, f: impl FnOnce()) {
     let graph = g(h);
     graph.holds = held;
     graph.let_go.extend(graph.kept.drain(from..));
+    forget_live_runs(h, id, &noted);
 }
 
 /// Leaves node `id`, made by what goes on after its owner was disposed, to
@@ -3017,6 +3135,11 @@ pub(crate) fn goes_with_run<H: Host>(h: H, id: u32) -> bool {
     if goes {
         let generation = graph.generation(id);
         graph.let_go.push(SlotRef::new(id, generation));
+        // Made under no owner, it saw no context.
+        let context = graph.context();
+        if let Some(n) = graph.slot_mut(id).filter(|n| n.is_computation()) {
+            n.context = context;
+        }
     }
     goes
 }

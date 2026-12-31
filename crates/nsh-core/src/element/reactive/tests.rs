@@ -312,6 +312,285 @@ fn a_pulled_memo_that_lets_its_readers_go_leaves_their_values_for_the_round() {
     outer.dispose();
 }
 
+/// What was provided to a run is still found after it was let go: by a memo
+/// and by an effect, let go by what they read or by themselves, by what they
+/// make then, and after another owner went inside them. It goes with the
+/// round. A run that is not stopped but reads nothing that went (a native
+/// one) finds nothing, as before.
+#[test]
+fn a_run_that_goes_on_finds_the_context_it_had() {
+    #[derive(Clone)]
+    struct Theme(Rc<String>);
+    let theme = || use_context::<Theme>().map_or("none".into(), |t| t.0.to_string());
+    for finishes in [true, false] {
+        let runtime = Runtime::default();
+        let _entered = runtime.enter();
+        r::FINISHES_RUNS.set(finishes);
+        let before = runtime.slots_in_use();
+        for case in 0..5 {
+            let (outer, (rows, go)) = create_root(|| (signal(2), signal(false)));
+            let cell: Rc<Cell<Option<Owner>>> = Rc::default();
+            let lets_go = cell.clone();
+            let list = outer.run(|| {
+                computed(move || {
+                    if rows.get() == 1
+                        && let Some(row) = lets_go.take()
+                    {
+                        row.dispose();
+                    }
+                })
+            });
+            let seen: Rc<RefCell<Vec<String>>> = Rc::default();
+            let value = Rc::new("row".to_string());
+            let held = Rc::downgrade(&value);
+            let (log, own) = (seen.clone(), cell.clone());
+            let (row, label) = outer.run(|| {
+                provide_context(Theme(Rc::new("outer".into())));
+                create_root(move || {
+                    provide_context(Theme(value));
+                    let see = move || log.borrow_mut().push(theme());
+                    let one = move || rows.get_untracked() == 1;
+                    match case {
+                        // A memo, and an effect, that a read lets go.
+                        0 => computed(move || {
+                            rows.get();
+                            list.get();
+                            see();
+                        }),
+                        1 => {
+                            effect(move || {
+                                if go.get() {
+                                    rows.set(1);
+                                }
+                                list.get_untracked();
+                                see();
+                            });
+                            computed(|| ())
+                        }
+                        // One that lets itself go, and what it provided.
+                        2 => computed(move || {
+                            rows.get();
+                            provide_context(Theme(Rc::new("run".into())));
+                            if one() {
+                                own.take().expect("the row").dispose();
+                            }
+                            see();
+                        }),
+                        // What it makes then.
+                        3 => computed(move || {
+                            rows.get();
+                            list.get();
+                            let see = see.clone();
+                            computed(see);
+                        }),
+                        // Another owner that goes inside it, with its own.
+                        _ => computed(move || {
+                            rows.get();
+                            list.get();
+                            let see = see.clone();
+                            let (other, ()) = Owner::detached().run(|| create_root(|| ()));
+                            other.run(|| {
+                                provide_context(Theme(Rc::new("other".into())));
+                                let see = see.clone();
+                                computed(move || {
+                                    other.dispose();
+                                    see();
+                                });
+                            });
+                            see();
+                        }),
+                    }
+                })
+            });
+            cell.set(Some(row));
+            seen.borrow_mut().clear();
+            crate::reactive::handler_batch(Rust, || {
+                if case == 1 {
+                    go.set(true);
+                } else {
+                    rows.set(1);
+                }
+                label.get();
+            });
+            let found = seen.take();
+            if finishes {
+                let expected: &[&str] = match case {
+                    2 => &["run"],
+                    4 => &["other", "row"],
+                    _ => &["row"],
+                };
+                assert_eq!(found, expected, "case {case}");
+            } else {
+                // What is made then does not run at all.
+                let expected: &[&str] = match case {
+                    3 => &[],
+                    4 => &["none", "none"],
+                    _ => &["none"],
+                };
+                assert_eq!(found, expected, "native, case {case}");
+            }
+            assert!(!row.is_live());
+            assert!(
+                held.upgrade().is_none(),
+                "case {case}: it went with the round"
+            );
+            outer.dispose();
+            assert_eq!(runtime.slots_in_use(), before, "case {case}");
+            assert!(runtime.take_failures().is_empty());
+        }
+    }
+}
+
+/// A run in a root of its own, made under an owner it does not go with, is
+/// not let go with that owner: it leaves no context to what runs later.
+#[test]
+fn a_run_that_stays_leaves_no_context_behind() {
+    #[derive(Clone)]
+    struct Theme(&'static str);
+    let theme = || use_context::<Theme>().map_or("none", |t| t.0);
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    r::FINISHES_RUNS.set(true);
+    let (x, (go, stays)) = create_root(|| {
+        provide_context(Theme("x"));
+        let (x, go) = (Owner::current(), signal(false));
+        let stays = create_root(|| {
+            computed(move || {
+                if go.get() {
+                    x.dispose();
+                }
+                use_context::<Theme>().map_or("none", |t| t.0)
+            })
+        })
+        .1;
+        (go, stays)
+    });
+    batch(|| {
+        go.set(true);
+        assert_eq!(stays.get(), "x");
+        assert_eq!(x.run(theme), "none", "its run ended");
+    });
+}
+
+/// A live memo that a run reads after it was let go is not part of it: under
+/// an owner that is gone it finds no context, whoever reads it first.
+#[test]
+fn a_live_run_does_not_see_the_context_of_one_that_went_around_it() {
+    #[derive(Clone)]
+    struct Theme(&'static str);
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    r::FINISHES_RUNS.set(true);
+    let (early, ()) = create_root(|| ());
+    early.dispose();
+    let runs = Rc::new(Cell::new(0));
+    let (count, (go, other)) = (runs.clone(), {
+        let go = signal(false);
+        let other = computed(move || {
+            go.get();
+            early.run(|| use_context::<Theme>().map_or("none", |t| t.0))
+        });
+        (go, other)
+    });
+    let (_, label) = create_root(|| {
+        provide_context(Theme("row"));
+        let row = Owner::current();
+        computed(move || {
+            if go.get() {
+                row.dispose();
+                assert_eq!(other.get(), "none");
+                assert_eq!(use_context::<Theme>().expect("its own").0, "row");
+                count.set(count.get() + 1);
+            }
+        })
+    });
+    crate::reactive::handler_batch(Rust, || {
+        go.set(true);
+        label.get();
+    });
+    assert_eq!(runs.get(), 1);
+    assert_eq!(other.get(), "none");
+}
+
+/// What was provided to a run is dropped as that run ends, and may make
+/// nodes then: they take no slot the run still writes to.
+#[test]
+fn a_context_that_makes_a_signal_as_it_drops_gets_a_slot_of_its_own() {
+    thread_local!(static MADE: RefCell<Option<Signal<i32>>> = const { RefCell::new(None) });
+    struct Makes;
+    impl Drop for Makes {
+        fn drop(&mut self) {
+            let made = Owner::detached().run(|| create_root(|| signal(7)).1);
+            MADE.with(|m| m.replace(Some(made)));
+        }
+    }
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    r::FINISHES_RUNS.set(true);
+    let (row, ()) = create_root(|| {
+        provide_context(Rc::new(Makes));
+        let row = Owner::current();
+        effect(move || row.dispose());
+    });
+    assert!(!row.is_live());
+    assert_eq!(MADE.take().expect("it was dropped").get(), 7);
+}
+
+/// Two runs, one inside the other, let go one by one from the inner: each
+/// sees its own context to its end. Under an owner that is gone the run's is
+/// seen, and once the runs ended none.
+#[test]
+fn runs_let_go_one_by_one_each_see_their_own_context() {
+    #[derive(Clone)]
+    struct Theme(&'static str);
+    let theme = || use_context::<Theme>().map_or("none", |t| t.0);
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    r::FINISHES_RUNS.set(true);
+    let themed = |name| {
+        create_root(move || {
+            provide_context(Theme(name));
+            Owner::current()
+        })
+        .0
+    };
+    let early = themed("early");
+    early.dispose();
+    let seen: Rc<RefCell<Vec<&str>>> = Rc::default();
+    let (outer, inner) = (themed("outer"), themed("inner"));
+    let log = seen.clone();
+    batch(|| {
+        outer.run(|| {
+            computed(move || {
+                let see = || log.borrow_mut().push(theme());
+                let log_inner = log.clone();
+                inner.run(|| {
+                    computed(move || {
+                        let see = || log_inner.borrow_mut().push(theme());
+                        inner.dispose();
+                        see();
+                        outer.dispose();
+                        see();
+                        early.run(see);
+                    })
+                });
+                see();
+                early.scope(see);
+            })
+        });
+        // Its run ended, the round did not.
+        early.run(|| seen.borrow_mut().push(theme()));
+        outer.run(|| seen.borrow_mut().push(theme()));
+        seen.borrow_mut().push(theme());
+    });
+    assert_eq!(
+        *seen.borrow(),
+        [
+            "inner", "inner", "inner", "outer", "outer", "none", "none", "none"
+        ]
+    );
+}
+
 /// The other ways a run is let go where it cannot be unwound; each reads on.
 #[test]
 fn what_goes_on_after_its_owner_reads_all_it_made_or_had() {
