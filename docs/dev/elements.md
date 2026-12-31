@@ -1148,11 +1148,14 @@ for an event without one. What no US key types is committed through the focused 
 
 `scrollable={false}` stops only the user scrolling the page's viewport: the page still
 gets every touch (its own drag handlers, sliders and sortable lists work) and its scripts
-still scroll it, as a `UIScrollView` with `scrollEnabled` off on iOS. Android and Windows
-put `html { overflow: hidden !important; }` in each document (Android from `WebBox.java`
-as the document starts and when the prop changes, never by keeping moves from the
-WebView), Linux a user style sheet hiding the top document's overflow; macOS keeps wheel
-and trackpad scrolls from the page.
+still scroll it, as a `UIScrollView` with `scrollEnabled` off on iOS. Android, Windows and
+Linux put `html { overflow: hidden !important; }` in each document (Android from
+`WebBox.java` as the document starts and when the prop changes, never by keeping moves from
+the WebView; Linux as a user style sheet). The viewport takes that, and no longer the body's
+overflow: a body with one becomes a box, which the user could still scroll. So Windows and
+Linux add `body { overflow: visible !important; }`; `hidden` would cut the page off at the
+body's edges and hide its size from its scripts. macOS keeps wheel and trackpad scrolls from
+the page.
 
 Inside an app scroll view, a drag the page does not use is that scroll view's, as WebKit
 leaves it to an enclosing `UIScrollView` on iOS. Android's `WebBox` keeps enclosing scroll

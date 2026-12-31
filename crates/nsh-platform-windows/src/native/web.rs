@@ -73,8 +73,10 @@
 //!   (`super::web_scheme`).
 //! - `scrollable={false}`: the wheel goes to the scroll views around the
 //!   web view instead of the page, and a style keeps the page's viewport
-//!   from scrolling (`overflow: hidden` on `html` and `body`) while scripts
-//!   still may, as a `UIScrollView` with scrolling disabled.
+//!   from scrolling while scripts still may, as a `UIScrollView` with
+//!   scrolling disabled. The viewport takes the `overflow: hidden` of `html`,
+//!   so the body's own would make the body a box that scrolls or cuts the
+//!   page off: it is `visible`.
 //! - `desktop={{ allowsBackForwardNavigationGestures }}`: WebView2's swipe navigation
 //!   (`IsSwipeNavigationEnabled`, touch swipes).
 //! - Color scheme: pages follow the surface's color scheme (`prefers-color-scheme`,
@@ -5219,7 +5221,8 @@ fn scroll_style(enabled: bool) -> String {
          function apply() {{ var s = document.getElementById(id); \
          if (on) {{ if (s) s.remove(); return; }} \
          if (!s && document.documentElement) {{ s = document.createElement('style'); s.id = id; \
-         s.textContent = 'html, body {{ overflow: hidden !important; }}'; document.documentElement.appendChild(s); }} }} \
+         s.textContent = 'html {{ overflow: hidden !important; }} body {{ overflow: visible !important; }}'; \
+         document.documentElement.appendChild(s); }} }} \
          if (document.documentElement) apply(); else document.addEventListener('readystatechange', apply, {{ once: true }}); }})(); }}"
     )
 }
@@ -6464,11 +6467,12 @@ mod tests {
     }
 
     #[test]
-    fn scroll_style_disabled_locks_html_and_body_overflow() {
+    fn scroll_style_disabled_locks_the_viewport_alone() {
         let script = scroll_style(false);
         assert!(script.contains("var on = false;"));
         assert!(script.contains("var id = 'nsh-no-scroll';"));
-        assert!(script.contains("html, body { overflow: hidden !important; }"));
+        assert!(script.contains("html { overflow: hidden !important; }"));
+        assert!(script.contains("body { overflow: visible !important; }"));
     }
 
     #[test]

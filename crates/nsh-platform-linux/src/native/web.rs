@@ -136,8 +136,11 @@ fn handler_name() -> Result<&'static str, String> {
     name.as_deref().map_err(Clone::clone)
 }
 
-/// `scrollable: false`: the top document does not scroll.
-const NO_SCROLL: &str = "html, body { overflow: hidden !important; }";
+/// `scrollable: false`: the top document does not scroll for the user. The
+/// viewport takes the root's `overflow`, so the body's own would make the
+/// body a box that scrolls or cuts the page off.
+const NO_SCROLL: &str =
+    "html { overflow: hidden !important; } body { overflow: visible !important; }";
 
 /// What loads a page into its web view.
 type PendingLoad = Box<dyn FnOnce(&WebView)>;
@@ -1504,6 +1507,52 @@ mod tests {
             assert_eq!(heard.len(), 1, "{heard:?}");
             assert!(heard[0].starts_with("bridge undefined [] "), "{heard:?}");
             assert!(!heard[0].contains(handler), "{heard:?}");
+        });
+    }
+
+    /// `scrollable: false` keeps only the user from scrolling the page: a body
+    /// that scrolls does not, and scripts read the page's size and scroll it.
+    #[test]
+    fn a_page_the_user_cannot_scroll_keeps_its_size() {
+        crate::gtk_test::run(|| {
+            let content = match UserContentManager::new() {
+                Ok(content) => content,
+                Err(err) => {
+                    eprintln!("{err}: skipped");
+                    return;
+                }
+            };
+            content.add_style_sheet(NO_SCROLL);
+            let session = NetworkSession::new_ephemeral().unwrap();
+            let web = WebView::new(&session, &content).unwrap();
+            let told = Rc::new(RefCell::new(None));
+            web.connect_load_changed({
+                let told = told.clone();
+                move |web, event| {
+                    if event != LoadEvent::Finished {
+                        return;
+                    }
+                    let told = told.clone();
+                    web.evaluate_javascript(
+                        "scrollTo(30, 40);\
+                         const { documentElement: root, body } = document;\
+                         const style = [root, body].map((e) => getComputedStyle(e).overflow);\
+                         [...style, root.scrollWidth, root.scrollHeight, scrollX, scrollY].join(' ')",
+                        move |result| *told.borrow_mut() = result.unwrap(),
+                    );
+                }
+            });
+            web.load_html(
+                "<!doctype html><style>html, body { height: 100%; margin: 0 }\
+                 body { overflow: auto }</style>\
+                 <div style='width: 3000px; height: 4000px'></div>",
+                None,
+            );
+            assert!(crate::gtk_test::wait_until(|| told.borrow().is_some()));
+            assert_eq!(
+                told.borrow().as_deref(),
+                Some("hidden visible 3000 4000 30 40")
+            );
         });
     }
 
