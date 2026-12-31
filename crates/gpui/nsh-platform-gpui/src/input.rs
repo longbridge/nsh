@@ -662,7 +662,11 @@ pub(crate) fn events_changed(surface: &Rc<Surface>, view: &NshView) {
     // moves; hover handlers have the view hovered (from the next pick).
     update_hover_tracking(surface, view);
     let events = view.state().events;
-    surface.input.mouse_downs.borrow_mut().events_changed(events);
+    surface
+        .input
+        .mouse_downs
+        .borrow_mut()
+        .events_changed(events);
 }
 
 /// The view's props changed.
@@ -3428,9 +3432,12 @@ fn mouse_down(
         surface.event(view.id(), EventKind::MouseDown, EventPayload::Mouse(event));
     }
     let at = nsh_core::geometry::point(Points(x), Points(y));
-    surface.input.mouse_downs.borrow_mut().press(button, at, heard);
+    surface
+        .input
+        .mouse_downs
+        .borrow_mut()
+        .press(button, at, heard);
 }
-
 
 /// Cancels tracked secondary and middle mouse presses in the active input root
 /// when GPUI reports a move with no pressed buttons (X11 motion masks only
