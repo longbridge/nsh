@@ -738,7 +738,8 @@ not.
   `^` / `$` per line). Unless `literal`, `\n` `\r` `\t` `\\` in a plain `search` and in `replace` are the
   characters. A replacement expands `$&` (the match), `$1`..`$9` (a regexp's groups) and `$$`, one digit as
   `prosemirror-search`'s `parseReplacement`. Empty matches (`^`) are found for
-  replacement and get no decoration.
+  replacement and get no decoration. The caret selects an empty match at its position. Navigation skips that
+  match on both passes, including the scan after wrapping. A nonempty match at the caret remains eligible.
 - State: `apply` rebuilds the matches and decorations when the meta sets a query, and when a transaction changes
   the document or sets the selection (the range mapped through it), as `prosemirror-search` does: the match equal to
   the selection gets the active class. The plugin finds matches once per such transaction; a find bar showing
