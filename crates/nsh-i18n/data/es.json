@@ -17,7 +17,11 @@
     "MX": {"EUR": ["EUR", "€"], "MXN": "$", "THB": ["THB", "฿"], "USD": ["USD", "$"], "VND": ["VND", "₫"]},
     "US": {"EUR": ["EUR", "€"], "JPY": "¥", "THB": ["THB", "฿"], "USD": "$", "VND": ["VND", "₫"]},
     "419": {"EUR": ["EUR", "€"], "THB": ["THB", "฿"], "USD": ["USD", "$"], "VND": ["VND", "₫"]},
-    "CO": {"COP": "$", "EUR": ["EUR", "€"], "THB": ["THB", "฿"], "VND": ["VND", "₫"]}
+    "CO": {"COP": "$", "EUR": ["EUR", "€"], "THB": ["THB", "฿"], "VND": ["VND", "₫"]},
+    "CU": {"EUR": ["EUR", "€"], "THB": ["THB", "฿"], "VND": ["VND", "₫"]},
+    "DO": {"EUR": ["EUR", "€"], "THB": ["THB", "฿"], "VND": ["VND", "₫"]},
+    "PR": {"EUR": ["EUR", "€"], "THB": ["THB", "฿"], "USD": "$", "VND": ["VND", "₫"]},
+    "SV": {"EUR": ["EUR", "€"], "THB": ["THB", "฿"], "USD": "$", "VND": ["VND", "₫"]}
   },
   "dates": {
     "hour12": false,

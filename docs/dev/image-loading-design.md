@@ -161,6 +161,9 @@ its image.
   trigger when available, else nothing.
 - When the app goes to the background (mobile) or all its windows are hidden
   (desktop): trim unleased entries.
+- When one window of several closes (macOS): rest the unleased entries only
+  closed windows showed, so they leave the footprint, but show again without a decode unless
+  the system took them back.
 
 Done so far: Linux trims the budget when the app is in the background, macOS
 trims the budget and marks idle text-raster surfaces volatile in the background

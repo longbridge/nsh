@@ -263,11 +263,10 @@ incremental = false
             .collect::<Vec<_>>()
             .join(", ");
         // (`nsh package --nshs`; the development library runs apps on either
-        // VM.)
-        let (nshs, dev) = if has_nshs {
-            ("nshs = [\"nsh-platform-android/nshs\"]\n", ", \"nshs\"")
-        } else {
-            ("", "")
+        // VM where nshs has the ABI: [`RustApp::android_runtime`].)
+        let nshs = match has_nshs {
+            true => "nshs = [\"nsh-platform-android/nshs\"]\n",
+            false => "",
         };
         let off = ", default-features = false";
         write(
@@ -275,7 +274,7 @@ incremental = false
             &format!(
                 "[package]\nname = {:?}\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n\
                  [lib]\nname = {:?}\npath = \"lib.rs\"\ncrate-type = [\"cdylib\"]\n\n\
-                 [features]\ndefault = [{default}]\ndev = [\"nsh-platform-android/dev\"{dev}]\n{forward}{nshs}\n\
+                 [features]\ndefault = [{default}]\ndev = [\"nsh-platform-android/dev\"]\n{forward}{nshs}\n\
                  [dependencies]\nnsh-core = {}\nnsh-platform-android = {}\nnsh-base = {}\n{app}\n",
                 self.bin("android"),
                 self.android_lib(false),
