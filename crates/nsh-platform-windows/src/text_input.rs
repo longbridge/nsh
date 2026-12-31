@@ -1212,6 +1212,29 @@ impl InputState {
         });
     }
 
+    fn visible_typing_position(&self, e: &Editor, resizing: bool) -> Option<u32> {
+        if !resizing || !self.focused.get() || !self.multiline() || self.is_composing() {
+            return None;
+        }
+        let (start, end) = e.try_selection(e.text_len()?)?;
+        let client = e.props().client;
+        (start == end && (client.top..client.bottom).contains(&e.position(end).y)).then_some(end)
+    }
+
+    fn keep_typing_line_in_view(&self, e: &Editor, at: u32) {
+        let client = e.props().client;
+        let line = (line_pitch(&self.config.borrow().style) * self.scale.get()).ceil() as i32;
+        let last = client.bottom.saturating_sub(line.max(1)).max(client.top);
+        let y = e.position(at).y;
+        let dy = y.saturating_sub(y.clamp(client.top, last));
+        if dy != 0 {
+            let mut scroll = e.scroll_pos();
+            scroll.y = scroll.y.saturating_add(dy).max(0);
+            e.set_scroll_pos(scroll);
+            e.mark_visual_dirty();
+        }
+    }
+
     /// Tells RichEdit its client rectangle and transform if either changed, and
     /// whether the text wraps, which changes as the field becomes narrow or
     /// stops being narrow.
@@ -1264,10 +1287,14 @@ impl InputState {
             } else {
                 0
             };
+            let typing = self.visible_typing_position(e, resized != 0);
             if old != RECT::default() {
                 e.shift_caret(client.left - old.left, client.top - old.top);
             }
             e.update(|p| p.client = client, TXTBIT_CLIENTRECTCHANGE | resized);
+            if let Some(at) = typing {
+                self.keep_typing_line_in_view(e, at);
+            }
         } else if transform_changed {
             // The client rectangle stayed put (e.g. a zoom around the field's
             // origin), but client-to-screen mapping changed for TSF/IME.
@@ -1677,6 +1704,16 @@ impl InputState {
         if shrink_client.is_some() {
             notify |= TXTBIT_CLIENTRECTCHANGE | TXTBIT_EXTENTCHANGE;
         }
+        let height = (style.font_size.0 * s * twips).round() as i32;
+        let line = if config.multiline {
+            line_pitch(style)
+        } else {
+            self.font_line().height
+        };
+        let spacing = (line * s * twips).round() as i32;
+        let resizing = e.props().char_format.Base.yHeight != height
+            || e.props().para_format.dyLineSpacing != spacing;
+        let typing = self.visible_typing_position(e, resizing);
         e.update(
             |p| {
                 let cf = &mut p.char_format;
@@ -1698,7 +1735,7 @@ impl InputState {
                     | CFM_COLOR
                     | CFM_SPACING
                     | CFM_LCID;
-                cf.Base.yHeight = (style.font_size.0 * s * twips).round() as i32;
+                cf.Base.yHeight = height;
                 // The weight alone: with CFM_BOLD in the mask too, RichEdit
                 // takes the bold effect over wWeight, and no CFE_BOLD meant
                 // every weight drew at 400 (#4715).
@@ -1733,13 +1770,8 @@ impl InputState {
                 // own is taller for some fonts (Maple Mono NF CN), which put
                 // the text and the caret below the center, cut off at the
                 // bottom, while the placeholder drawn here stayed centered.
-                let line = if config.multiline {
-                    line_pitch(style)
-                } else {
-                    self.font_line().height
-                };
                 pf.bLineSpacingRule = 4;
-                pf.dyLineSpacing = (line * s * twips).round() as i32;
+                pf.dyLineSpacing = spacing;
                 p.bits = bits;
                 if let Some(client) = shrink_client {
                     p.client = client;
@@ -1788,6 +1820,9 @@ impl InputState {
         self.clear_fallback_faces();
         let text = Self::editor_units(e);
         self.apply_fallback_faces_to(e, resolved, &text, had_fallback);
+        if let Some(at) = typing {
+            self.keep_typing_line_in_view(e, at);
+        }
     }
 
     /// The selection's background and text RichEdit draws with
@@ -6883,6 +6918,47 @@ mod tests {
         assert!(inside(&input), "characters past the field's right edge");
         resize(&view, (300.0, 100.0));
         assert_eq!(line_count(&input), wide);
+    }
+
+    #[test]
+    fn a_shorter_field_keeps_the_typing_line_in_view() {
+        let surface = Surface::new(Default::default());
+        let (view, input) = multiline(&surface, 20.0, (300.0, 120.0));
+        focus(&view);
+        replace_selection(&input, "one\ntwo\nthree\nfour\nfive\nsix");
+        process(&surface, &view, &input);
+        let end = input.selection().1;
+        let visible = || {
+            let client = input.client();
+            (client.top..client.bottom).contains(&editor(&input).position(end).y)
+        };
+        assert!(visible());
+        resize(&view, (300.0, 40.0));
+        assert!(visible());
+        scroll_to(&view, Points(0.0));
+        assert!(!visible());
+        resize(&view, (300.0, 60.0));
+        assert!(!visible());
+        destroyed(&surface);
+    }
+
+    #[test]
+    fn larger_text_keeps_the_typing_line_in_view_in_an_inactive_window() {
+        let surface = Surface::new(Default::default());
+        let (view, input) = multiline(&surface, 20.0, (300.0, 120.0));
+        focus(&view);
+        replace_selection(&input, "one\ntwo\nthree\nfour\nfive\nsix");
+        process(&surface, &view, &input);
+        window_focus(&surface, false);
+        let end = input.selection().1;
+        let client = input.client();
+        assert!((client.top..client.bottom).contains(&editor(&input).position(end).y));
+        let mut cfg = input.config.borrow().clone();
+        cfg.style.font_size = Points(24.0);
+        cfg.style.line_height = Points(30.0);
+        config(&surface, &view, &cfg);
+        assert!((client.top..client.bottom).contains(&editor(&input).position(end).y));
+        destroyed(&surface);
     }
 
     /// A composer that grows a line as its text wraps: RichEdit scrolled its
