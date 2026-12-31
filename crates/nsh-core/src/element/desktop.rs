@@ -1389,6 +1389,7 @@ pub(crate) fn add_quit_listener(
 /// asks the user first, then calls this. Standalone apps on macOS, Windows
 /// and Linux; a view embedded in another app leaves the app's lifecycle to
 /// that app, and on other platforms this has no effect.
+/// macOS does not relaunch the app while it is logging out or shutting down.
 pub fn restart() {
     super::desktop_command(DesktopCommand::Restart);
 }
