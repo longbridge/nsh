@@ -420,7 +420,7 @@ fn RichWithMenu() -> impl IntoElement {
             MenuItem::new("Save")
                 .shortcut("mod+s")
                 .on_select(move || chosen.set("Save")),
-            MenuItem::role(MenuRole::Close).shortcut("mod+g"),
+            MenuItem::role(MenuRole::Quit).shortcut("mod+g"),
         ],
     )]);
     view()
@@ -445,10 +445,13 @@ fn control_is_a_rich_editors_shortcut_or_else_the_application_menus() {
     assert_eq!(view.handle(shift("Home")), Handled::Yes);
     assert_eq!(view.handle(ctrl("b")), Handled::Yes);
     draw_until(&mut view, &mut terminal, &rx, "changes 2");
+    // The menu has no Close for Ctrl+W, as macOS's own menu bar would.
+    assert_eq!(view.handle(ctrl("w")), Handled::Yes);
     assert_eq!(view.handle(ctrl("s")), Handled::Yes);
     draw_until(&mut view, &mut terminal, &rx, "chose Save");
     draw_until(&mut view, &mut terminal, &rx, "changes 2");
-    // The Close role ends the app.
+    assert!(!view.exit_requested());
+    // The Quit role ends the app.
     assert_eq!(view.handle(ctrl("g")), Handled::Yes);
     let deadline = Instant::now() + Duration::from_secs(5);
     while !view.exit_requested() {

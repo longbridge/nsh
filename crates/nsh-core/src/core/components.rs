@@ -9725,21 +9725,22 @@ impl<M: TextEngine> Core<M> {
             editing: focused.is_some_and(|(key, _)| self.nodes[key as usize].kind == Kind::Input),
             ..KeyFocus::default()
         };
-        let mut rounds = vec![(keystroke, Some(binding))];
         // A terminal that cannot report Command sends Ctrl for it: the key
-        // may be one with Command, for any binding.
-        if self.components.environment.ctrl_for_command
-            && keystroke.modifiers.ctrl
-            && !keystroke.modifiers.cmd
-        {
-            let mut command = keystroke;
+        // is first the one with Ctrl, then the one with Command, for the
+        // bindings as for the menu.
+        let ctrl_for_command = self.components.environment.ctrl_for_command;
+        let pressed = keystroke.pressed(ctrl_for_command);
+        let mut keystrokes = vec![pressed];
+        if ctrl_for_command && pressed.modifiers.ctrl && !pressed.modifiers.cmd {
+            let mut command = pressed;
             command.modifiers.ctrl = false;
             command.modifiers.cmd = true;
-            rounds.push((command, None));
+            keystrokes.push(command);
         }
-        for (keystroke, mut below) in rounds {
+        let mut below = Some(binding);
+        for &keystroke in keystrokes.iter().skip_while(|&&k| k != keystroke) {
             loop {
-                let found = match below {
+                let found = match below.take() {
                     Some(below) => keymap.find_below(below, window, keystroke, focus, false),
                     None => keymap.find_with(window, keystroke, focus, false),
                 };
@@ -9760,18 +9761,19 @@ impl<M: TextEngine> Core<M> {
                 }
                 below = Some(id);
             }
-            // The platform took the key as used, so what it does with one no
-            // binding takes runs from here. First the item with that shortcut
-            // in the application menu, which an app needs `application` to
-            // show.
-            if self.access.allows_application()
-                && let Some(item) =
-                    crate::element::desktop::application_menu_shortcut(keystroke, focus.editing)
-            {
-                crate::element::desktop::choose_application_menu_item(&item);
-                self.apply_actions();
-                return;
-            }
+        }
+        // The platform took the key as used, so what it does with one no
+        // binding takes runs from here. First the item with that shortcut in
+        // the application menu, which an app needs `application` to show.
+        if self.access.allows_application()
+            && let Some(item) = keystrokes
+                .into_iter()
+                .find_map(crate::element::desktop::application_menu_shortcut)
+            && (!focus.editing || item.fires_while_editing())
+        {
+            crate::element::desktop::choose_application_menu_item(&item);
+            self.apply_actions();
+            return;
         }
         // An Escape in a dialog, which closes it unused, goes back, in the
         // dialog's window.

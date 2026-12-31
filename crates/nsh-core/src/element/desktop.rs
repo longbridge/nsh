@@ -62,7 +62,7 @@ use crate::{
     },
     geometry::{Bounds, Edges, Point, Points, Size},
     keymap::When,
-    platform::Os,
+    platform::{Idiom, Os},
 };
 
 /// The current window's ([`current_window`]) custom title bar: its height
@@ -1204,30 +1204,33 @@ pub fn application_menu() -> Vec<desktop::MenuItem> {
 
 /// The item of the application menu whose shortcut is `keystroke`, for a
 /// key the bindings pass on, as the platform finds it for one no binding
-/// takes: not one that leaves the key to a text field being edited
-/// (`editing`). None on Android and the web, which show no such menu.
+/// takes. None on Android and the web, which show no such menu.
 pub(crate) fn application_menu_shortcut(
     keystroke: crate::keymap::Keystroke,
-    editing: bool,
 ) -> Option<desktop::MenuAction> {
-    let os = super::os();
-    if !os.is_desktop() && os != Os::Ios {
-        return None;
-    }
-    let bar = super::menus::app_menu(&super::view_menus())
-        .with_untracked(|menu| menu.bar(crate::keymap::apple_keys(os, false)));
-    desktop::MenuItem::find_shortcut(&bar, &desktop::Shortcut::pressed(keystroke))
-        .filter(|item| !editing || item.fires_while_editing())
-        .cloned()
+    let pressed = desktop::Shortcut::pressed(keystroke);
+    let find = |items: &[_]| desktop::MenuItem::find_shortcut(items, &pressed).cloned();
+    let terminal = super::idiom() == Idiom::Terminal;
+    super::menus::app_menu(&super::view_menus()).with_untracked(|menu| match super::os() {
+        // A terminal and iPadOS add nothing to the app's menu, and leave out
+        // the items of the roles they have no use for.
+        _ if terminal => find(menu.items.as_deref()?)
+            .filter(|item| matches!(item.role, None | Some(MenuRole::Quit | MenuRole::Close))),
+        Os::Ios => find(menu.items.as_deref()?)
+            .filter(|item| matches!(item.role, None | Some(MenuRole::About))),
+        os @ (Os::MacOs | Os::Windows | Os::Linux) => find(&menu.bar(os == Os::MacOs)),
+        Os::Android | Os::Web => None,
+    })
 }
 
 /// Chooses `item` of [`application_menu`], as the platform's menu bar does:
 /// its role ([`perform_menu_role`]) and its handler (the app's `onSelect`,
-/// in Rust or JS). On macOS an item with a role runs no handler.
+/// in Rust or JS). In macOS's own menu bar an item with a role runs no
+/// handler.
 pub fn choose_application_menu_item(item: &desktop::MenuAction) {
     if let Some(role) = item.role {
         perform_menu_role(role);
-        if super::os() == Os::MacOs {
+        if super::os() == Os::MacOs && super::idiom() != Idiom::Terminal {
             return;
         }
     }
