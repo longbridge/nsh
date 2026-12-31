@@ -316,11 +316,34 @@ pub(crate) fn append_clipped(
     }
 }
 
+/// Whether the view clips its content with a path, not a rounded node.
+pub(crate) fn clips_to_path(state: &ViewState) -> bool {
+    state.clips() && Shape::of(state).is_some()
+}
+
 /// Clips what follows to the view's rounded bounds, until the matching pop.
 pub(crate) fn push_clip(snapshot: &gtk::Snapshot, state: &ViewState) {
+    push_clip_with_room(snapshot, state, (0.0, 0.0));
+}
+
+/// [`push_clip`] with the top edge `above` higher and the bottom one `below`
+/// lower, their corners moved along.
+pub(crate) fn push_clip_with_room(
+    snapshot: &gtk::Snapshot,
+    state: &ViewState,
+    (above, below): (f32, f32),
+) {
+    let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
+    let (y, h) = (-above, h + above + below);
     match Shape::of(state) {
-        Some(shape) => snapshot.push_fill(&shape.path(), gsk::FillRule::Winding),
-        None => snapshot.push_rounded_clip(&state.rounded_bounds()),
+        Some(shape) => {
+            let shape = Shape { y, h, ..shape };
+            snapshot.push_fill(&shape.path(), gsk::FillRule::Winding);
+        }
+        None => {
+            let bounds = graphene::Rect::new(0.0, y, w, h);
+            snapshot.push_rounded_clip(&rounded(bounds, state.radii()));
+        }
     }
 }
 
@@ -373,9 +396,20 @@ pub(crate) fn push_mask(snapshot: &gtk::Snapshot, state: &ViewState) -> bool {
         return false;
     };
     let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
+    // It hides what is past the box, but for the row hinting adds to glyphs,
+    // where nothing else of the view would show.
+    let alone = state
+        .style
+        .effects
+        .as_deref()
+        .is_none_or(|e| e.box_shadows.is_empty())
+        && !state.style.outline.is_visible();
+    let room = alone.then(|| crate::text::clip_room(state)).flatten();
+    let (above, below) = room.unwrap_or_default();
     snapshot.push_mask(gsk::MaskMode::Alpha);
     if w > 0.0 && h > 0.0 {
-        draw_gradient(snapshot, mask, w, h);
+        let area = graphene::Rect::new(0.0, -above, w, h + above + below);
+        draw_gradient(snapshot, mask, w, h, &area);
     }
     snapshot.pop();
     true
@@ -809,7 +843,7 @@ pub(crate) fn draw_background(
             snapshot.append_color(&rgba(bg), &rect);
         }
         for g in gradients.iter().rev() {
-            draw_gradient(snapshot, g, w, h);
+            draw_gradient(snapshot, g, w, h, &rect);
         }
         if round || shape.is_some() {
             snapshot.pop();
@@ -869,12 +903,15 @@ pub(crate) fn draw_text_background(snapshot: &gtk::Snapshot, state: &ViewState) 
     if w <= 0.0 || h <= 0.0 || (bg.is_transparent() && gradients.is_empty()) {
         return;
     }
+    // As far as the glyphs: hinted ones may end a pixel past the box.
+    let (above, below, beside) = crate::text::overflow(state);
+    let area = graphene::Rect::new(-beside, -above, w + 2.0 * beside, h + above + below);
     crate::text::draw_clipped_background(snapshot, state, |snapshot| {
         if !bg.is_transparent() {
-            snapshot.append_color(&rgba(bg), &graphene::Rect::new(0.0, 0.0, w, h));
+            snapshot.append_color(&rgba(bg), &area);
         }
         for g in gradients.iter().rev() {
-            draw_gradient(snapshot, g, w, h);
+            draw_gradient(snapshot, g, w, h, &area);
         }
     });
 }
@@ -1184,8 +1221,8 @@ thread_local! {
     };
 }
 
-/// Draws one gradient over the `w` × `h` box.
-fn draw_gradient(snapshot: &gtk::Snapshot, g: &Gradient, w: f32, h: f32) {
+/// Fills `bounds` with a gradient of the `w` × `h` box.
+fn draw_gradient(snapshot: &gtk::Snapshot, g: &Gradient, w: f32, h: f32, bounds: &graphene::Rect) {
     if g.stops.len() < 2 {
         return;
     }
@@ -1208,7 +1245,6 @@ fn draw_gradient(snapshot: &gtk::Snapshot, g: &Gradient, w: f32, h: f32) {
         let first = resolved[0].1;
         let last = resolved[resolved.len() - 1].1;
         let repeating = g.repeating && last - first > 1e-4;
-        let bounds = graphene::Rect::new(0.0, 0.0, w, h);
         match g.kind {
             GradientKind::Radial {
                 circle,
@@ -1239,10 +1275,10 @@ fn draw_gradient(snapshot: &gtk::Snapshot, g: &Gradient, w: f32, h: f32) {
                 let start = lo / hi;
                 if repeating {
                     snapshot.append_node(gsk::RepeatingRadialGradientNode::new(
-                        &bounds, &center, rx, ry, start, 1.0, out,
+                        bounds, &center, rx, ry, start, 1.0, out,
                     ));
                 } else {
-                    snapshot.append_radial_gradient(&bounds, &center, rx, ry, start, 1.0, out);
+                    snapshot.append_radial_gradient(bounds, &center, rx, ry, start, 1.0, out);
                 }
             }
             GradientKind::Conic { from, x, y } => {
@@ -1257,7 +1293,7 @@ fn draw_gradient(snapshot: &gtk::Snapshot, g: &Gradient, w: f32, h: f32) {
                 gsk_stops(fitted, out);
                 let center = graphene::Point::new(x.0 * w, y.0 * h);
                 // GSK takes the start angle in degrees.
-                snapshot.append_conic_gradient(&bounds, &center, from.to_degrees(), out);
+                snapshot.append_conic_gradient(bounds, &center, from.to_degrees(), out);
             }
             kind => {
                 let angle = kind.linear_angle(size).unwrap_or(deg(180.0));
@@ -1276,9 +1312,9 @@ fn draw_gradient(snapshot: &gtk::Snapshot, g: &Gradient, w: f32, h: f32) {
                     |t: f32| graphene::Point::new(a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
                 let (start, end) = (at(lo), at(hi));
                 if repeating {
-                    snapshot.append_repeating_linear_gradient(&bounds, &start, &end, out);
+                    snapshot.append_repeating_linear_gradient(bounds, &start, &end, out);
                 } else {
-                    snapshot.append_linear_gradient(&bounds, &start, &end, out);
+                    snapshot.append_linear_gradient(bounds, &start, &end, out);
                 }
             }
         }

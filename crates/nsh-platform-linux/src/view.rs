@@ -531,14 +531,6 @@ impl ViewState {
         Some(m.translate(&graphene::Point::new(-ox, -oy)))
     }
 
-    /// The rounded rectangle of its bounds.
-    pub(crate) fn rounded_bounds(&self) -> gsk::RoundedRect {
-        rounded(
-            graphene::Rect::new(0.0, 0.0, self.frame.size.width.0, self.frame.size.height.0),
-            self.radii(),
-        )
-    }
-
     /// Its transform (static entries, overridden by animated ones) around
     /// its transform origin, or `None` when it has none.
     pub(crate) fn transform(&self) -> Option<gsk::Transform> {
@@ -923,7 +915,7 @@ impl Drop for ScaleScope {
 /// text node by the glyphs' unhinted ink, while the cairo renderer draws
 /// them hinted, with the baseline rounded to the pixel grid, a pixel or so
 /// beyond. Damage that follows the bounds misses those pixels.
-const TEXT_OVERHANG: f32 = 2.0;
+pub(crate) const TEXT_OVERHANG: f32 = 2.0;
 
 struct OrderedReadingChildren {
     ordered: Vec<glib::WeakRef<gtk::Widget>>,
@@ -1162,8 +1154,10 @@ mod imp {
             crate::decor::draw_background(snapshot, &state, soft, obj.upcast_ref());
             // A continuous-cornered clip is drawn in pieces from a node of
             // what it clips ([`crate::decor::append_clipped`]), not as a
-            // path mask over all of it.
-            let piecewise = if clip {
+            // path mask over all of it. Glyphs with room past it have a clip of
+            // their own: such a text's view is masked whole.
+            let room = clip.then(|| crate::text::clip_room(&state)).flatten();
+            let piecewise = if clip && room.is_none() {
                 crate::decor::piecewise_clip(obj.upcast_ref(), &state)
             } else {
                 None
@@ -1183,8 +1177,23 @@ mod imp {
             }
             crate::shader::draw(snapshot, &state);
             crate::gpu::draw(snapshot, &state);
-            crate::decor::draw_text_background(snapshot, &state);
-            crate::text::draw(snapshot, &state, shadow.map(|_| content));
+            let glyphs = |draw: &dyn Fn()| {
+                if let Some(room) = room {
+                    snapshot.pop();
+                    crate::decor::push_clip_with_room(snapshot, &state, room);
+                }
+                draw();
+                if room.is_some() {
+                    snapshot.pop();
+                    crate::decor::push_clip(snapshot, &state);
+                }
+            };
+            glyphs(&|| crate::decor::draw_text_background(snapshot, &state));
+            crate::text::draw_behind(snapshot, &state);
+            if clip {
+                crate::text::draw_cast(snapshot, &state);
+            }
+            glyphs(&|| crate::text::draw(snapshot, &state, shadow.map(|_| content)));
             // The surface's own scale, fractional ones included.
             let scale = inherited_scale(&obj, self.resized.borrow().is_some()) as f64;
             crate::image::draw(snapshot, &state, scale as f32);

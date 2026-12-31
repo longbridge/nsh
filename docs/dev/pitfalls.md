@@ -1527,9 +1527,16 @@ Things that were found the hard way. Read the section of the area you change bef
   draws the glyphs hinted with the baseline on the pixel grid, a pixel or so beyond. A view with text (or a text field)
   adds a clear node `TEXT_OVERHANG` around its bounds that changes with each `NshView::changed`, so its damage covers
   that (`ViewState::draw_overhang`).
+- **GSK cuts hinted glyphs whose metrics are not hinted**: its GPU renderers keep of a glyph what its extents hold, and
+  cairo reports the unhinted ones with `HintMetrics::Off`, GTK's automatic font rendering included. FreeType's hinter
+  moves the strokes of CFF fonts (Noto Sans CJK) out of them, so characters lose their top or bottom row. Fonts that
+  draw hinted glyphs have hinted metrics (`text::font_options`). A text node's bounds may miss a row of
+  a glyph on a fractional baseline: where GSK draws a text into an image of them (color matrix, mask, shadow),
+  `text::append_whole` makes room.
 - **Glyphs reach past their text's frame**: with a `lineHeight` shorter than the font, in a taller fallback font, or in a
   frame that rounding made a pixel shorter than the text. A browser draws them, so `text::overflow` widens the
-  view's clip and damage by as much; lines past the frame of a box too short for its text are still cut.
+  view's clip and damage by as much; the lines not in the frame of a box too short for its text are cut
+  at the frame itself (`text::split_lines`).
 - **WebKitGTK hands back keys a page did not use, except arrows**: `PageClientImpl::doneWithKeyEvent` puts unused key
   presses back into GTK (so the window's bubble-phase controllers see Escape), but always keeps arrow keys, so Alt+Left
   never reaches the window from a focused page. `native/web.rs` takes the history keys in a capture-phase controller on
