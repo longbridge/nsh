@@ -49,8 +49,8 @@ echo 'await app.screenshot("a.png"); await app.press("label:Navigation"); await 
 ./target/debug/nsh run examples/gallery --target gpui                      # in a GPUI window (macOS, Windows, Linux), as GPUI apps embed it
 ./target/debug/nsh run examples/gallery --target web                       # in the browser (the dev server serves the page)
 ./target/debug/nsh package examples/gallery --target web --run             # a static site (files named by content), served on this machine
-./target/debug/nsh run examples/gallery --nshs                            # the app compiled by nshs in place of QuickJS (also test, package, publish, dev; every target); needs `cargo build -p nsh-cli --features nshs`
-./target/debug/nsh run examples/gallery --nshs --target web               # the app checked by nshs first (also build, package); needs `cargo build -p nsh-cli --features nshs` (docs/dev/web.md "nshs")
+./target/debug/nsh run examples/gallery --nshs                            # the app compiled by nshs in place of QuickJS (also test, package, publish, dev; every target)
+./target/debug/nsh run examples/gallery --nshs --target web               # the app checked by nshs first (also build, package) (docs/dev/web.md "nshs")
 ./target/debug/nsh package examples/gallery --target ios-simulator --run   # installable app (.app / .ipa / .apk)
 cargo xtask android [--release] [--dev]                                            # Android runtime into target/android/<profile>[-dev]
 cargo xtask android-embed [--no-dev] [--abi <abi>]                                 # nsh.aar and nsh-dev.aar into dist/nsh/embed/android

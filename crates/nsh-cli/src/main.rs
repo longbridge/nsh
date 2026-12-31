@@ -1782,7 +1782,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             nshs,
         } => {
             if nshs {
-                nshs::check_builds()?;
+                nshs::check_builds();
             }
             check::advise(&entry);
             build::build(&entry, &out, release, split)
@@ -1822,11 +1822,11 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
         } => {
             ios_device::set_signing(sign, profile);
             if nshs {
-                nshs::run_tests()?;
+                nshs::run_tests();
                 match target {
                     // The browser runs the app: nshs checks it.
-                    Some(run::Target::Web) => nshs::check_builds()?,
-                    Some(_) => nshs::package_apps()?,
+                    Some(run::Target::Web) => nshs::check_builds(),
+                    Some(_) => nshs::package_apps(),
                     None => {}
                 }
             }
@@ -1870,9 +1870,9 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             no_limits_for_rust(&entry, limits)?;
             if on_nshs(&entry, nshs) {
                 if target == run::Target::Web && !server_only {
-                    nshs::check_builds()?;
+                    nshs::check_builds();
                 } else {
-                    nshs::package_apps()?;
+                    nshs::package_apps();
                 }
             }
             dev::set_auto_reload(auto_reload);
@@ -1927,8 +1927,8 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             } = *args;
             if on_nshs(&entry, nshs) {
                 match target {
-                    package::PackageTarget::Web => nshs::check_builds()?,
-                    _ => nshs::package_apps()?,
+                    package::PackageTarget::Web => nshs::check_builds(),
+                    _ => nshs::package_apps(),
                 }
             }
             check::advise(&entry);
@@ -1992,10 +1992,10 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             }
             dev::set_auto_reload(auto_reload);
             if nshs && target == run::Target::Web {
-                nshs::check_builds()?;
+                nshs::check_builds();
             } else if nshs {
                 // Its hosts take the app compiled, from the dev server.
-                nshs::package_apps()?;
+                nshs::package_apps();
             }
             extension::set_dev_entries(
                 extensions
@@ -2114,7 +2114,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             nshs,
         } => {
             if on_nshs(&entry, nshs) {
-                nshs::package_apps()?;
+                nshs::package_apps();
             }
             let mut config = package::read_config(&entry)?;
             config.id = id.or(config.id);

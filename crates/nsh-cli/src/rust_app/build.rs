@@ -401,7 +401,6 @@ impl RustApp {
     /// (`nsh package --nshs`): the bytes its runner reads. `info`: what
     /// `appInfo()` reports, as JSON (`None`: what `nsh.json` says, as a
     /// development build).
-    #[cfg(feature = "nshs")]
     pub(crate) fn nshs_package(&self, entry: &Path, info: Option<&str>) -> anyhow::Result<Vec<u8>> {
         let (_, bytes) = self.nshs_compile(entry, info.map(std::ffi::OsStr::new))?;
         Ok(bytes)
@@ -409,7 +408,6 @@ impl RustApp {
 
     /// [`Self::nshs_package`] for an update over the air, with the app's
     /// sources (`nsh_nshs::App::publish`).
-    #[cfg(feature = "nshs")]
     pub(crate) fn nshs_publish(
         &self,
         entry: &Path,
@@ -428,7 +426,6 @@ impl RustApp {
     /// Compiles extension `id` with entry module `entry` for apps with this
     /// one's crates: its code (`nsh_nshs::extensions::ExtensionCode`) and the
     /// files it was compiled from.
-    #[cfg(feature = "nshs")]
     pub(crate) fn nshs_extension(
         &self,
         entry: &Path,
@@ -443,7 +440,6 @@ impl RustApp {
     /// development host: whether one running the build before can go on with
     /// it, and the bytes; `None` when nothing changed since. `restart`: the
     /// build is no update of the one before.
-    #[cfg(feature = "nshs")]
     pub(crate) fn nshs_dev_build(
         &self,
         entry: &Path,
@@ -465,7 +461,6 @@ impl RustApp {
 
     /// Runs the app's compiler (`nsh_nshs::package_main`): what it printed and
     /// wrote.
-    #[cfg(feature = "nshs")]
     fn nshs_compile(
         &self,
         entry: &Path,

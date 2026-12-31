@@ -14,8 +14,7 @@ pub(crate) fn checker() -> Option<Checker> {
 }
 
 /// Has the builds of this command check the app with nshs.
-#[cfg(feature = "nshs")]
-pub(crate) fn check_builds() -> anyhow::Result<()> {
+pub(crate) fn check_builds() {
     use nsh_bundler::{Checked, CheckedSource};
 
     let canonical = |path: std::path::PathBuf| dunce::canonicalize(&path).unwrap_or(path);
@@ -42,16 +41,6 @@ pub(crate) fn check_builds() -> anyhow::Result<()> {
             .into(),
         })
     }));
-    Ok(())
-}
-
-/// Has the builds of this command check the app with nshs.
-#[cfg(not(feature = "nshs"))]
-pub(crate) fn check_builds() -> anyhow::Result<()> {
-    anyhow::bail!(
-        "this nsh is built without nshs: build it from a checkout with \
-         `cargo build -p nsh-cli --features nshs`"
-    )
 }
 
 /// Whether this command's test files, and the apps they open headless, run
@@ -60,16 +49,8 @@ static TESTS: OnceLock<()> = OnceLock::new();
 
 /// Has the test files of this command run on nshs, and the apps they open
 /// on no platform's host.
-#[cfg(feature = "nshs")]
-pub(crate) fn run_tests() -> anyhow::Result<()> {
+pub(crate) fn run_tests() {
     let _ = TESTS.set(());
-    Ok(())
-}
-
-/// Has the test files of this command run on nshs.
-#[cfg(not(feature = "nshs"))]
-pub(crate) fn run_tests() -> anyhow::Result<()> {
-    check_builds()
 }
 
 /// Whether this command's test files run on nshs ([`run_tests`]).
@@ -78,7 +59,6 @@ pub(crate) fn runs_tests() -> bool {
 }
 
 /// The app of `entry`, what `kind` says, to run on nshs in this process.
-#[cfg(feature = "nshs")]
 pub(crate) fn test_bundle(
     entry: &std::path::Path,
     kind: nsh_testing::Entry,
@@ -88,17 +68,6 @@ pub(crate) fn test_bundle(
     nsh_testing::nshs::bundle(entry, kind, crate::own_sets(), app_dir, coverage)
 }
 
-/// The app of `entry` on nshs: this nsh has none.
-#[cfg(not(feature = "nshs"))]
-pub(crate) fn test_bundle(
-    _: &std::path::Path,
-    _: nsh_testing::Entry,
-    _: &std::path::Path,
-    _: Option<&std::path::Path>,
-) -> Result<nsh_engine::Bundle, String> {
-    Err("built without nshs".into())
-}
-
 /// Whether this command's hosts and runners run the app as nshs compiled
 /// it ([`package_apps`]).
 static PACKAGE_APPS: OnceLock<()> = OnceLock::new();
@@ -106,16 +75,8 @@ static PACKAGE_APPS: OnceLock<()> = OnceLock::new();
 /// Has this command compile apps with nshs, and the runners it packages
 /// them with and the hosts it runs them in (from the dev server) built with
 /// it.
-#[cfg(feature = "nshs")]
-pub(crate) fn package_apps() -> anyhow::Result<()> {
+pub(crate) fn package_apps() {
     let _ = PACKAGE_APPS.set(());
-    Ok(())
-}
-
-/// Has this command package apps compiled by nshs.
-#[cfg(not(feature = "nshs"))]
-pub(crate) fn package_apps() -> anyhow::Result<()> {
-    check_builds()
 }
 
 /// Whether this command's hosts and runners are nshs's
@@ -127,7 +88,6 @@ pub(crate) fn packages_apps() -> bool {
 /// The version of the compiled apps this command's dev server offers, which
 /// the hosts running them name too.
 pub(crate) fn code_version() -> &'static str {
-    #[cfg(feature = "nshs")]
     if packages_apps() {
         return nsh_nshs::PACKAGE_VERSION;
     }
@@ -137,7 +97,6 @@ pub(crate) fn code_version() -> &'static str {
 /// The app of entry `entry` compiled by nshs, as the release `release`
 /// (`None`: a development build): what its runner reads in place of
 /// QuickJS's bytecode.
-#[cfg(feature = "nshs")]
 pub(crate) fn package(
     entry: &std::path::Path,
     release: Option<nsh_bundler::AppInfo>,
@@ -158,7 +117,6 @@ pub(crate) fn package(
 }
 
 /// The entry module `entry`, as nshs names it, and its text.
-#[cfg(feature = "nshs")]
 fn entry_module(entry: &std::path::Path) -> anyhow::Result<(String, String)> {
     use anyhow::Context as _;
 
@@ -168,7 +126,6 @@ fn entry_module(entry: &std::path::Path) -> anyhow::Result<(String, String)> {
     Ok((entry.to_string_lossy().replace('\\', "/"), source))
 }
 
-#[cfg(feature = "nshs")]
 fn app_info(release: nsh_bundler::AppInfo) -> nsh_core::platform::AppInfo {
     let mut info = nsh_core::platform::AppInfo::default();
     info.id = release.id;
@@ -180,7 +137,6 @@ fn app_info(release: nsh_bundler::AppInfo) -> nsh_core::platform::AppInfo {
 
 /// [`package`] of the release `release` for its update over the air, and its
 /// sources, for a runtime of another version.
-#[cfg(feature = "nshs")]
 pub(crate) fn publish(
     entry: &std::path::Path,
     release: nsh_bundler::AppInfo,
@@ -195,19 +151,9 @@ pub(crate) fn publish(
     Ok((package.to_bytes(), sources))
 }
 
-/// [`publish`]: this nsh cannot.
-#[cfg(not(feature = "nshs"))]
-pub(crate) fn publish(
-    _: &std::path::Path,
-    _: nsh_bundler::AppInfo,
-) -> anyhow::Result<(Vec<u8>, String)> {
-    anyhow::bail!("built without nshs")
-}
-
 /// The code of extension `id` with entry module `entry`, for apps on nshs
 /// (its sources, once they compile), the version a package names it with, and
 /// the files it was compiled from.
-#[cfg(feature = "nshs")]
 pub(crate) fn extension(
     entry: &std::path::Path,
     id: &str,
@@ -225,34 +171,13 @@ pub(crate) fn extension(
     Ok((code, EXTENSION_VERSION, files))
 }
 
-/// The code of an extension for apps on nshs: this nsh has none.
-#[cfg(not(feature = "nshs"))]
-pub(crate) fn extension(
-    _: &std::path::Path,
-    _: &str,
-) -> anyhow::Result<(Vec<u8>, &'static str, Vec<std::path::PathBuf>)> {
-    anyhow::bail!("built without nshs")
-}
-
 /// The versions of the code a package may carry for nshs: an app's, an
 /// extension's.
 pub(crate) fn code_versions() -> &'static [&'static str] {
-    #[cfg(feature = "nshs")]
-    return &[
+    &[
         nsh_nshs::PACKAGE_VERSION,
         nsh_nshs::extensions::EXTENSION_VERSION,
-    ];
-    #[cfg(not(feature = "nshs"))]
-    &[]
-}
-
-/// The app of entry `entry` compiled by nshs: this nsh has none.
-#[cfg(not(feature = "nshs"))]
-pub(crate) fn package(
-    _: &std::path::Path,
-    _: Option<nsh_bundler::AppInfo>,
-) -> anyhow::Result<Vec<u8>> {
-    anyhow::bail!("built without nshs")
+    ]
 }
 
 /// A development build of an app compiled by nshs ([`DevApp`]).
@@ -268,13 +193,10 @@ pub(crate) struct DevBuild {
 #[derive(Default)]
 pub(crate) struct DevApp {
     /// The build before's code, for a build with nothing new.
-    #[cfg(feature = "nshs")]
     code: Vec<u8>,
-    #[cfg(feature = "nshs")]
     builder: Option<nsh_nshs::hot::Builder>,
 }
 
-#[cfg(feature = "nshs")]
 impl DevApp {
     /// Compiles the app of entry `entry` as its files are now; `restart`: for
     /// hosts that start it again whatever changed.
@@ -309,12 +231,5 @@ impl DevApp {
         };
         self.code.clone_from(&code);
         Ok(DevBuild { code, update })
-    }
-}
-
-#[cfg(not(feature = "nshs"))]
-impl DevApp {
-    pub(crate) fn build(&mut self, _: &std::path::Path, _: bool) -> anyhow::Result<DevBuild> {
-        anyhow::bail!("built without nshs")
     }
 }
