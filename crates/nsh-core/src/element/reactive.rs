@@ -206,8 +206,6 @@ crate::pooled_thread_local! {
 /// its result is no one's, so it stops quietly rather than as a failure.
 struct DisposedRun;
 
-// SAFETY: the graph is the one entered on this thread; the graph's
-// functions and the handles here take only short borrows of it.
 /// Out of line: every read of a signal asks for the graph.
 #[cold]
 #[inline(never)]
@@ -216,6 +214,8 @@ fn no_runtime() -> ! {
     panic!("no reactive runtime: signals are used on the engine thread, while components run");
 }
 
+// SAFETY: the graph is the one entered on this thread; the graph's
+// functions and the handles here take only short borrows of it.
 unsafe impl r::Host for Rust {
     type Value = Value;
     type Func = Func;
