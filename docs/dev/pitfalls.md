@@ -437,11 +437,12 @@ Things that were found the hard way. Read the section of the area you change bef
   `lineHeight`. A text area as tall as its text (`onContentSizeChange`) held a line a point taller than its box, so an
   empty composer's placeholder scrolled and bounced under a quick swipe (8 points on the iOS 18.6 simulator), and a
   `lineHeight` left the lines packed at the top of the box. `Area` gives its text a paragraph style of the core's lines
-  (`AreaLines`: each as tall as the core's first, less the font's leading that TextKit adds below it) and insets its
-  text container by the core's space around the glyphs. A negative inset lifts the glyphs but counts for nothing in the
-  content size, and spacing between lines also goes under an empty text view's line, so where the core steps later
-  lines further apart than its first (a font with a leading, such as Hiragino Sans, without a `lineHeight`) TextKit's
-  lines stay closer instead.
+  (`AreaLines`: each as tall as the core's first, less the font's leading that TextKit adds below it) and insets it by
+  the core's space around the glyphs. TextKit sets the glyphs on the bottom of a line taller than the font, so the space
+  above them is negative, and that is the scroll view's `contentInset`: UIKit counts a negative `textContainerInset` as
+  none (iOS 27.3), and a baseline offset takes from TextKit 2's lines (28 points became 26). Spacing between lines also
+  goes under an empty text view's line, so where the core steps later lines further apart than its first (a font with a
+  leading, such as Hiragino Sans, without a `lineHeight`) TextKit's lines stay closer instead.
 - **A TextKit 2 `UITextView` scrolls back to its first line whenever its text container takes a new width**, focused
   or not (verified on the iOS 26.5 simulator, and by `tests/text_area` on 18.6; a height change keeps the offset, and
   so does TextKit 1, which touching `layoutManager` would switch a text view to for good): a text area that narrows as

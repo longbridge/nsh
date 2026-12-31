@@ -1835,19 +1835,21 @@ pub(crate) fn report_scroll(view: &UIView, control: &EngineControl) {
     if !ivars.scroll_reports.get() {
         return;
     }
-    let offset = area.contentOffset();
+    // Where the text rests is its start: the inset lifts it ([`AreaLines`]).
+    let inset = area.contentInset().top;
+    let offset = area.contentOffset().y + inset;
     let content = area.contentSize();
     let viewport = area.bounds().size;
     // A short text still fills the viewport, so the bar has no room to move.
-    let height = content.height.max(viewport.height);
+    let height = (content.height + inset).max(viewport.height);
     let width = content.width.max(viewport.width);
-    let now = [offset.y, width, height, viewport.width, viewport.height];
+    let now = [offset, width, height, viewport.width, viewport.height];
     if ivars.scroll_reported.replace(Some(now)) == Some(now) {
         return;
     }
     control.input_scroll(
         view.tag() as NodeId,
-        point(Points::ZERO, px(offset.y as f32)),
+        point(Points::ZERO, px(offset as f32)),
         size(px(width as f32), px(height as f32)),
         size(px(viewport.width as f32), px(viewport.height as f32)),
     );
@@ -2915,7 +2917,7 @@ impl Input {
             (view.contentSize().height + inset.bottom - view.bounds().size.height).max(-inset.top);
         let offset = CGPoint::new(
             view.contentOffset().x,
-            (y.0 as CGFloat).clamp(-inset.top, max),
+            (y.0 as CGFloat - view.contentInset().top).clamp(-inset.top, max),
         );
         // A change of width the text is not laid out for yet keeps where
         // the app scrolls to; an animated scroll goes through offsets it
@@ -3128,9 +3130,16 @@ impl Input {
                     ),
                 ));
                 // [`AreaLines`]' space above the first line and below the
-                // last.
-                view.setTextContainerInset(UIEdgeInsets {
+                // last. A negative one is the scroll view's: UIKit counts
+                // a text container's as none.
+                view.setContentInset(UIEdgeInsets {
                     top: self.lines.top,
+                    left: 0.0,
+                    bottom: 0.0,
+                    right: 0.0,
+                });
+                view.setTextContainerInset(UIEdgeInsets {
+                    top: 0.0,
                     left: 0.0,
                     bottom: self.lines.bottom,
                     right: 0.0,
@@ -3157,7 +3166,7 @@ impl Input {
         placeholder.sizeToFit();
         let size = placeholder.frame().size;
         placeholder.setFrame(CGRect::new(
-            CGPoint::new(0.0, self.lines.top),
+            CGPoint::new(0.0, 0.0),
             CGSize::new(width, size.height),
         ));
     }
@@ -3497,17 +3506,16 @@ fn apply_field_attributes(field: &UITextField, config: &InputConfig, kern: Optio
 /// view's line and make it outgrow its box.
 ///
 /// TextKit sets the glyphs on the bottom of their fragment, where the core
-/// centers them in their line: the text container's `top` (negative) lifts
-/// them by half the line's space over the font's (the text view's content
-/// size leaves a negative inset out), and `bottom` is what the core's first
-/// line has over its pitch. A `lineHeight` below the font's clips the
-/// glyphs at the top, as AppKit's text view does, where the core centers
-/// them.
+/// centers them in their line: `top` (negative) lifts them by half the
+/// line's space over the font's, and `bottom` gives the last line that space
+/// back, with what the core's first line has over its pitch. A `lineHeight`
+/// below the font's clips the glyphs at the top, as AppKit's text view does,
+/// where the core centers them.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 struct AreaLines {
     /// A line fragment's height.
     fragment: CGFloat,
-    /// The text container's inset above the first line.
+    /// The scroll view's inset above the first line.
     top: CGFloat,
     /// The text container's inset below the last line.
     bottom: CGFloat,
@@ -3544,7 +3552,9 @@ impl AreaLines {
         AreaLines {
             fragment: line - leading,
             top: -lift,
-            bottom: first - line,
+            // In whole points, as UIKit rounds the content size up to them: a
+            // text as tall as its box would scroll by the rest.
+            bottom: first - line + lift.floor(),
         }
     }
 }
@@ -4513,6 +4523,8 @@ mod tests {
     /// unrounded pitch made one line a point taller, so it scrolled and
     /// bounced under a swipe), by more (Helvetica) and with a leading (Times
     /// New Roman), empty, and at a `lineHeight`, which TextKit did not take.
+    /// The glyphs are in the middle of that, where TextKit sets them on its
+    /// bottom.
     #[test]
     #[allow(clippy::field_reassign_with_default)]
     fn a_text_area_lays_its_lines_out_as_the_core_measures_them() {
@@ -4576,27 +4588,39 @@ mod tests {
         let laid: Vec<_> = laid
             .into_iter()
             .map(|(family, line_height, value, style)| {
-                let mut text = AttributedText::default();
+                let measure = |value, style| {
+                    let mut text = AttributedText::default();
+                    text.push(value, style);
+                    text_engine
+                        .measure(&text_engine.prepare(&text), Some(Points(width)))
+                        .height
+                        .0 as CGFloat
+                };
                 // An empty input measures as a line (`mount.rs`).
-                text.push(if value.is_empty() { " " } else { value }, style);
-                let measured = text_engine
-                    .measure(&text_engine.prepare(&text), Some(Points(width)))
-                    .height
-                    .0 as CGFloat;
+                let measured = measure(if value.is_empty() { " " } else { value }, style);
+                let natural = ResolvedTextStyle {
+                    line_height: Points::ZERO,
+                    ..style
+                };
+                let space = (line_height as CGFloat - measure(" ", natural)).max(0.0);
 
                 let mut config = InputConfig::default();
                 config.multiline = true;
-                config.style = style;
+                config.scrollbar_visible = false;
                 let mut input = Input::new(mtm, 6, &target);
-                input.configure(config, &target, mtm);
+                input.configure(config.clone(), &target, mtm);
                 let Editor::Area { view, .. } = &input.editor else {
                     panic!("a multiline input has a text area");
                 };
                 let view = view.clone();
-                // Its selection callbacks reach for the main thread's
-                // mounter, which this test has none of.
+                // Its scroll and selection callbacks reach for the main
+                // thread's mounter, which this test has none of.
                 // SAFETY: `None` clears the delegate.
                 unsafe { view.setDelegate(None) };
+                // UIKit makes scroll indicators on the main thread alone.
+                view.setShowsHorizontalScrollIndicator(false);
+                config.style = style;
+                input.configure(config, &target, mtm);
                 // Replacing other text, as an input cleared after a send:
                 // an empty text view's line is its typing attributes'.
                 input.set_value("Earlier\ntext", 0);
@@ -4606,9 +4630,17 @@ mod tests {
                     size(px(width), px(measured as f32)),
                 ));
                 view.layoutIfNeeded();
-                let content = view.contentSize().height;
+                let content = view.contentSize().height + view.contentInset().top;
+                // The last line's caret ends where its glyphs do.
+                // SAFETY: UITextView adopts UITextInput.
+                let caret: CGRect = unsafe {
+                    let end: Retained<AnyObject> = msg_send![&view, endOfDocument];
+                    msg_send![&view, nshCaretRectForPosition: &*end]
+                };
+                let bottom = caret.origin.y + caret.size.height - view.contentOffset().y;
                 drop(input);
-                (family, line_height, value, measured, content)
+                let low = bottom - (measured - space / 2.0);
+                (family, line_height, value, measured, content, low)
             })
             .collect();
 
@@ -4622,11 +4654,14 @@ mod tests {
 
         let off: Vec<_> = laid
             .iter()
-            .filter(|(.., measured, content)| (content - measured).abs() >= 0.5)
-            .map(|(family, line_height, value, measured, content)| {
+            .filter(|(.., measured, content, low)| {
+                !(-1.0..0.5).contains(&(content - measured)) || low.abs() > 1.0
+            })
+            .map(|(family, line_height, value, measured, content, low)| {
                 format!(
                     "{value:?} in {family:?} at lineHeight {line_height}: the text view's \
-                     text is {content} tall, the core measured {measured}"
+                     text is {content} tall, the core measured {measured}, and it ends {low} \
+                     too low"
                 )
             })
             .collect();
