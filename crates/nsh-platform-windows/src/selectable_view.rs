@@ -1089,7 +1089,7 @@ pub(crate) fn has_selection(surface: &Surface) -> bool {
         c.as_ref().is_some_and(|c| {
             c.surface == surface.key()
                 && !c.model.is_empty()
-                && crate::navigation::in_input_scope(surface, &c.area)
+                && crate::navigation::receives_selection_keys(surface, &c.area)
         })
     })
 }
@@ -1136,7 +1136,7 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     }) else {
         return false;
     };
-    if !crate::navigation::in_input_scope(surface, &area) {
+    if !crate::navigation::receives_selection_keys(surface, &area) {
         return false;
     }
     if let Some((movement, direction)) = extend_key(event) {
@@ -1448,6 +1448,67 @@ mod tests {
         })
         .join()
         .expect("isolated selectable_view scoping thread panicked");
+    }
+
+    #[test]
+    fn a_hidden_ancestor_keeps_selection_keys_out_of_a_mounted_area() {
+        use nsh_core::{MountItem, ViewKind, ViewProps, ViewStyle};
+        let surface = Surface::new(Default::default());
+        surface.resized((500, 400), 1.0);
+        let engine = crate::text::DWriteTextEngine::default();
+        let mut text = AttributedText::default();
+        text.push("Selected area text", Default::default());
+        let mut props = Box::<ViewProps>::default();
+        props.selectable_view = true;
+        let mut batch = Vec::new();
+        for (parent, id, kind) in [
+            (nsh_core::ROOT_ID, 70, ViewKind::View),
+            (70, 71, ViewKind::View),
+            (71, 72, ViewKind::Text),
+        ] {
+            batch.push(MountItem::Create { id, kind });
+            batch.push(frame_item(id, 0.0, 0.0, 300.0, 60.0));
+            batch.push(MountItem::Insert {
+                parent,
+                child: id,
+                before: None,
+            });
+        }
+        batch.push(MountItem::ViewProps { id: 71, props });
+        batch.push(make_text_item(&engine, 72, Arc::new(text), 300.0).0);
+        apply_batch(&surface, batch);
+        let area = surface.view(71).unwrap();
+        let key_down = |vk, ctrl| KeyEvent {
+            vk,
+            down: true,
+            repeat: false,
+            modifiers: crate::input::Modifiers {
+                ctrl,
+                ..Default::default()
+            },
+            scan: 0,
+            extended: false,
+            sys: false,
+            translated: false,
+            time: None,
+        };
+        CURRENT.set(Some(Current::new(surface.key(), area.clone())));
+        assert!(key(&surface, &key_down(0x41, true)));
+        assert!(has_selection(&surface));
+        let hide = |hidden| {
+            let mut style = Box::<ViewStyle>::default();
+            style.hidden = hidden;
+            apply_batch(&surface, vec![MountItem::ViewStyle { id: 70, style }]);
+        };
+        hide(true);
+        assert!(area.attached() && area.parent_view().unwrap().state().style.hidden);
+        let copy = has_selection(&surface);
+        let escape = key(&surface, &key_down(0x1b, false));
+        let all = key(&surface, &key_down(0x41, true));
+        hide(false);
+        assert_eq!((copy, escape, all), (false, false, false));
+        assert!(has_selection(&surface));
+        clear();
     }
 
     fn apply_batch(surface: &Rc<Surface>, items: Vec<nsh_core::MountItem>) {

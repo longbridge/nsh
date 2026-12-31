@@ -18,7 +18,7 @@ pub(crate) const MAX_SENT: usize = 1 << 30;
 /// holds it to the lockfile.
 macro_rules! nshs_version {
     () => {
-        "0.0.1"
+        "0.0.2"
     };
 }
 

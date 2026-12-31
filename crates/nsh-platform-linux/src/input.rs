@@ -577,38 +577,7 @@ pub(crate) fn command(surface: &Rc<Surface>, responder: Option<&NshView>, comman
 
 /// The CSS name of the pointer over a view, `None` to inherit its parent's.
 fn cursor_name(cursor: Cursor) -> Option<&'static str> {
-    Some(match cursor {
-        Cursor::Auto => return None,
-        Cursor::Default => "default",
-        Cursor::Pointer => "pointer",
-        Cursor::Text => "text",
-        Cursor::Wait => "wait",
-        Cursor::Progress => "progress",
-        Cursor::Help => "help",
-        Cursor::Crosshair => "crosshair",
-        Cursor::Move => "move",
-        Cursor::Grab => "grab",
-        Cursor::Grabbing => "grabbing",
-        Cursor::NotAllowed => "not-allowed",
-        Cursor::ZoomIn => "zoom-in",
-        Cursor::ZoomOut => "zoom-out",
-        Cursor::ColResize => "col-resize",
-        Cursor::RowResize => "row-resize",
-        Cursor::NwseResize => "nwse-resize",
-        Cursor::NeswResize => "nesw-resize",
-        Cursor::EwResize => "ew-resize",
-        Cursor::NsResize => "ns-resize",
-        Cursor::NResize => "n-resize",
-        Cursor::EResize => "e-resize",
-        Cursor::SResize => "s-resize",
-        Cursor::WResize => "w-resize",
-        Cursor::NeResize => "ne-resize",
-        Cursor::NwResize => "nw-resize",
-        Cursor::SeResize => "se-resize",
-        Cursor::SwResize => "sw-resize",
-        Cursor::VerticalText => "vertical-text",
-        Cursor::None => "none",
-    })
+    (cursor != Cursor::Auto).then(|| cursor.name())
 }
 
 fn update_cursor(view: &NshView) {
@@ -4742,6 +4711,12 @@ mod tests {
         assert_eq!(cursor_name(Cursor::NwseResize), Some("nwse-resize"));
         assert_eq!(cursor_name(Cursor::NeswResize), Some("nesw-resize"));
         assert_eq!(cursor_name(Cursor::VerticalText), Some("vertical-text"));
+        assert_eq!(cursor_name(Cursor::ContextMenu), Some("context-menu"));
+        assert_eq!(cursor_name(Cursor::Alias), Some("alias"));
+        assert_eq!(cursor_name(Cursor::Copy), Some("copy"));
+        assert_eq!(cursor_name(Cursor::Cell), Some("cell"));
+        assert_eq!(cursor_name(Cursor::AllScroll), Some("all-scroll"));
+        assert_eq!(cursor_name(Cursor::NoDrop), Some("no-drop"));
     }
 
     #[test]
