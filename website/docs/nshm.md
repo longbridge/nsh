@@ -607,8 +607,8 @@ function closeConversation(threadId: string) {
   is a `press` too: `action` is the identifier the button was registered with, `null` for the notification itself, and
   `text` what the user typed into it, `null` for a button that takes none. Check `action` before opening anything: the
   button may have been "Mark as read". A button registered without the `foreground` option leaves the app in the
-  background, where the system may suspend it before a request the listener starts is done; register one whose work must
-  finish, such as a reply, with `foreground`. On Android `action` and `text` are `null`.
+  background, where it has up to 20 seconds for a request the listener starts; register one whose work takes longer with
+  `foreground`. On Android `action` and `text` are `null`.
 - `background` reports a delivery that woke the app or reached it in front (on iOS one with `content-available`; a
   visible one with `content-available` arriving in front is reported to `notification` too; on Android one the
   binding hands over). The system waits for its listeners: return a promise for the work and what it gave, within 25

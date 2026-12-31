@@ -63,6 +63,8 @@ use std::{
 
 use block2::{DynBlock, RcBlock};
 use dispatch2::{DispatchQueue, DispatchQueueGlobalPriority, GlobalQueueIdentifier};
+#[cfg(target_os = "ios")]
+use dispatch2::{DispatchTime, MainThreadBound};
 use nsh_core::{
     EventKind, EventPayload, ImageSource, JsonValue, PayloadValue, ROOT_ID,
     canvas::render::ImageFormat,
@@ -384,6 +386,49 @@ impl Done {
     }
 }
 
+/// How long a press keeps an app in the background running: within the about
+/// 30 seconds the system gives.
+#[cfg(target_os = "ios")]
+const AWAKE: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Keeps the app running for [`AWAKE`] should it be in the background, or go
+/// there, so a request the press starts (a reply sent from TSX, which hears
+/// it later) can finish. On the main thread.
+#[cfg(target_os = "ios")]
+fn stay_awake() {
+    use objc2_ui_kit::{UIApplication, UIBackgroundTaskInvalid};
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = UIApplication::sharedApplication(mtm);
+    // Ended once, by whichever comes first; both run on the main thread.
+    let task = Rc::new(Cell::new(None));
+    let end = {
+        let (app, task) = (app.clone(), task.clone());
+        move || {
+            if let Some(task) = task.take() {
+                app.endBackgroundTask(task);
+            }
+        }
+    };
+    let expired = RcBlock::new(end.clone());
+    let name = NSString::from_str("nsh.notification-press");
+    let begun = app.beginBackgroundTaskWithName_expirationHandler(Some(&name), Some(&expired));
+    // SAFETY: reading an immutable UIKit constant.
+    if begun == unsafe { UIBackgroundTaskInvalid } {
+        return;
+    }
+    task.set(Some(begun));
+    let end = MainThreadBound::new(end, mtm);
+    let at = DispatchTime::NOW.time(i64::try_from(AWAKE.as_nanos()).unwrap_or(i64::MAX));
+    let _ = DispatchQueue::main().after(at, move || {
+        if let Some(mtm) = MainThreadMarker::new() {
+            (end.into_inner(mtm))();
+        }
+    });
+}
+
 /// The text of `response`, when it is a `UNTextInputNotificationResponse`.
 fn typed(response: &AnyObject) -> Option<String> {
     let class = AnyClass::get(c"UNTextInputNotificationResponse")?;
@@ -535,9 +580,12 @@ define_class!(
             };
             // The system may suspend the app once it is told the response is
             // handled, so the handler runs first: an action may have woken
-            // the app in the background.
+            // the app in the background. What the handler started goes on
+            // for a while after that.
             let done = Done(done.copy());
             main(move || {
+                #[cfg(target_os = "ios")]
+                stay_awake();
                 press.report();
                 done.call();
             });

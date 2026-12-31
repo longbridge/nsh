@@ -525,7 +525,7 @@ function closeConversation(threadId: string) {
 ```
 
 - `register()` 以 `{ token }` 完成，`token` 是推送服务要的字符串（iOS 上是十六进制）；设备未能注册时以服务给出的原因拒绝。服务要能连上才会答复，离线时这个 Promise 会一直等待：可靠的做法是 `on("token")`，token 变了它也会报告。每次启动都注册一次，`token()` 读取最近的一个。
-- `press` 报告用户点按的通知，包括启动应用的那一条，它会等到第一个监听者。`notification` 报告应用在前台时到达的通知。两者都带它的 `id`、`threadId` 和推送服务发来的 `payload`。payload 是不可信输入。iOS 上点按通知的某个按钮也会报告 `press`：`action` 是注册按钮时的标识，点按通知本身时为 `null`；`text` 是用户在按钮里输入的文字，按钮不接受文字时为 `null`。打开内容前先检查 `action`，用户按的可能是“标为已读”。注册时没有 `foreground` 选项的按钮会让应用留在后台，监听函数发起的请求还没完成，系统就可能挂起应用；必须完成的工作（例如回复）请用带 `foreground` 的按钮。Android 上 `action` 和 `text` 都是 `null`。
+- `press` 报告用户点按的通知，包括启动应用的那一条，它会等到第一个监听者。`notification` 报告应用在前台时到达的通知。两者都带它的 `id`、`threadId` 和推送服务发来的 `payload`。payload 是不可信输入。iOS 上点按通知的某个按钮也会报告 `press`：`action` 是注册按钮时的标识，点按通知本身时为 `null`；`text` 是用户在按钮里输入的文字，按钮不接受文字时为 `null`。打开内容前先检查 `action`，用户按的可能是“标为已读”。注册时没有 `foreground` 选项的按钮会让应用留在后台，监听函数发起的请求最多有 20 秒完成；需要更久的工作请用带 `foreground` 的按钮。Android 上 `action` 和 `text` 都是 `null`。
 - `background` 报告唤醒应用或在前台到达的投递（iOS 上是带 `content-available` 的那种，可见且带 `content-available` 的推送在前台到达时，也会报告给 `notification`；Android 上是绑定交来的投递）。系统会等它的监听者：返回一个 Promise 表示这项工作及其结果，须在投递到达后 25 秒内完成。到达时没有监听者的投递，最多等到到达后 5 秒。
 - `setForegroundPresentation(presentation)` 决定应用在前台时通知怎么显示，`setForegroundPresentation(presentation, { threadId })` 决定某个 thread 的通知怎么显示；传 `null` 撤销。它们要在通知到达前设好（系统会立即询问），并对应用的所有界面生效。Android 上由绑定按它们发出通知。
 - `closeThread(threadId)` 移除某个 thread（Android 上是通知分组）里已送达的通知，`Notifications.show` 显示的除外；`Notifications.close(id)` 移除单条。
