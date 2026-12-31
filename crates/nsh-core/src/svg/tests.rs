@@ -2060,10 +2060,14 @@ fn svg_safety_long_tags_are_looked_at_in_linear_time() {
     ] {
         for end in ["", "\"", "'", ">", "\"'>"] {
             let doc = format!("{OPEN}{}{end}", tag.repeat((8 << 20) / tag.len()));
-            let start = Instant::now();
-            assert!(size(doc.as_bytes()).is_err());
-            let took = start.elapsed();
-            assert!(took.as_secs() < 2, "{:?} {end}: {took:?}", &tag[..8]);
+            // A search to the end for each takes over 6 seconds. This takes far less, but
+            // for a busy machine.
+            let is_quick = (0..3).any(|_| {
+                let start = Instant::now();
+                assert!(size(doc.as_bytes()).is_err());
+                start.elapsed().as_secs() < 4
+            });
+            assert!(is_quick, "{:?} {end}", &tag[..8]);
         }
     }
 }

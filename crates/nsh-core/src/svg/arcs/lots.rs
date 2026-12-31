@@ -645,7 +645,7 @@ impl<const HAS_EXPONENT: bool, const HAS_POWER: bool> Look for Uneven<'_, HAS_EX
         // The numbers of the arc before the first letter, then those of each arc.
         let count = |from: u64, letters: u64| {
             // All up to the next letter.
-            let until = letters & letters.wrapping_neg();
+            let until = letters.isolate_lowest_one();
             (firsts & from & until.wrapping_sub(1)).count_ones()
         };
         if let Some(open) = self.open {

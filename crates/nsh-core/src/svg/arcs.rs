@@ -4,10 +4,7 @@
 
 use std::{cell::OnceCell, f64::consts::PI};
 
-use resvg::usvg::{
-    self,
-    roxmltree::{Attribute, Document, Node},
-};
+use resvg::usvg::roxmltree::{Attribute, Document, Node};
 use svgtypes::{FontShorthand, Length, LengthUnit, PathParser, PathSegment, ViewBox};
 
 use super::{Error, MAX_DEPTH, nesting::Copies};
@@ -23,6 +20,9 @@ const MAX_RADIUS: f64 = 1e14;
 
 /// The points of the longest unit, an inch.
 const INCH: f64 = 96.0;
+
+/// The font size of a document that sets none, in points: that of `usvg::Options`.
+const FONT: f64 = 12.0;
 
 /// The digits before the point of a radius that is not large, unless its unit is.
 const SHORT: usize = 6;
@@ -201,7 +201,7 @@ fn is_plain_radius(value: &str) -> bool {
 struct Radii {
     /// Whether one is large by itself.
     are_large: bool,
-    /// The most font sizes and sides, in percent, that one is.
+    /// The most font sizes and sides, in percent, that one is, or more.
     fonts: f64,
     sides: f64,
 }
@@ -209,6 +209,17 @@ struct Radii {
 impl Radii {
     #[cold]
     fn add(&mut self, value: &str) {
+        // The parser takes longer than a short number is worth. `check` reads all again if
+        // it may be large.
+        for (unit, most) in [("em", &mut self.fonts), ("%", &mut self.sides)] {
+            if let Some(number) = value.strip_suffix(unit)
+                && is_plain_radius(number)
+            {
+                let digits = number.find('.').unwrap_or(number.len());
+                *most = most.max(10f64.powi(digits as i32));
+                return;
+            }
+        }
         let Ok(length) = value.parse::<Length>() else {
             return;
         };
@@ -224,7 +235,9 @@ impl Radii {
     fn may_be_large(&self, doc: &Document<'_>) -> bool {
         let units = Units::new(doc);
         self.are_large
-            || (self.fonts > 0.0 && self.fonts * units.font() > MAX_RADIUS)
+            || (self.fonts > 0.0
+                && !units.has_only_fonts_of(MAX_RADIUS / self.fonts)
+                && self.fonts * units.font() > MAX_RADIUS)
             || (self.sides > 0.0 && self.sides / 100.0 * units.side() > MAX_RADIUS)
     }
 }
@@ -965,6 +978,7 @@ fn has_large_radius(node: Node<'_, '_>, units: &Units<'_, '_>) -> bool {
 /// them, with the same crates.
 struct Units<'a, 'input> {
     doc: &'a Document<'input>,
+    fonts: OnceCell<Fonts>,
     font: OnceCell<f64>,
     side: OnceCell<f64>,
     copies: OnceCell<Copies>,
@@ -974,6 +988,7 @@ impl<'a, 'input> Units<'a, 'input> {
     fn new(doc: &'a Document<'input>) -> Self {
         Self {
             doc,
+            fonts: OnceCell::new(),
             font: OnceCell::new(),
             side: OnceCell::new(),
             copies: OnceCell::new(),
@@ -1053,38 +1068,85 @@ impl<'a, 'input> Units<'a, 'input> {
         length.number.abs() * unit
     }
 
+    /// Whether no font size is more than `most` points, told without what refers to what.
+    fn has_only_fonts_of(&self, most: f64) -> bool {
+        let fonts = self.fonts();
+        // Copies in a cycle take a part more often than it is written.
+        let times = |depth: u64| depth.min(fonts.sizes.count);
+        fonts
+            .sizes
+            .largest(FONT, || fonts.depth.map_or(u64::MAX, times))
+            <= most
+    }
+
     fn largest_font(&self) -> f64 {
-        let initial = usvg::Options::default().font_size.into();
-        let mut fonts = Chain::default();
-        for node in self.doc.descendants() {
+        let sizes = &self.fonts().sizes;
+        sizes.largest(FONT, || {
+            let copies = self.copies();
+            match copies.cyclic {
+                true => copies.depth,
+                false => copies.depth.min(sizes.count),
+            }
+        })
+    }
+
+    fn fonts(&self) -> &Fonts {
+        self.fonts.get_or_init(|| Fonts::of(self.doc))
+    }
+}
+
+/// The font sizes of a document.
+struct Fonts {
+    sizes: Chain,
+    /// No fewer than the elements in each other. None with a `<use>`, which copies some
+    /// into others.
+    depth: Option<u64>,
+}
+
+impl Fonts {
+    fn of(doc: &Document<'_>) -> Self {
+        let mut sizes = Chain::default();
+        let mut depth = Some(1);
+        // Only an entity takes the word apart, or what is in the text of a stylesheet.
+        let text = doc.input_text();
+        if !["font", "&", "style"]
+            .iter()
+            .any(|part| text.contains(part))
+        {
+            return Self { sizes, depth };
+        }
+        for node in doc.descendants().filter(Node::is_element) {
             for attribute in node.attributes() {
                 match attribute.name() {
-                    "font-size" => fonts.add_font(attribute.value()),
+                    "font-size" => sizes.add_font(attribute.value()),
                     "style" => {
                         let style = simplecss::DeclarationTokenizer::from(attribute.value());
-                        style.for_each(|declaration| fonts.add_declaration(&declaration));
+                        style.for_each(|declaration| sizes.add_declaration(&declaration));
                     }
                     _ => {}
                 }
             }
-            if node.tag_name().name() == "style" {
-                let texts = node.children().filter(Node::is_text);
-                let text: String = texts.filter_map(|text| text.text()).collect();
-                let sheet = simplecss::StyleSheet::parse(&text);
-                for declaration in sheet.rules.iter().flat_map(|rule| &rule.declarations) {
-                    fonts.add_declaration(declaration);
-                    // It may be of any number of elements.
-                    fonts.count = u64::MAX;
+            // All but the innermost hold another.
+            depth = depth.map(|depth| depth + u64::from(node.has_children()));
+            match node.tag_name().name() {
+                "use" => depth = None,
+                "style" => {
+                    let texts = node.children().filter(Node::is_text);
+                    let text: String = texts.filter_map(|text| text.text()).collect();
+                    if !text.contains("font") {
+                        continue;
+                    }
+                    let sheet = simplecss::StyleSheet::parse(&text);
+                    for declaration in sheet.rules.iter().flat_map(|rule| &rule.declarations) {
+                        sizes.add_declaration(declaration);
+                        // It may be of any number of elements.
+                        sizes.count = u64::MAX;
+                    }
                 }
+                _ => {}
             }
         }
-        fonts.largest(initial, || {
-            let copies = self.copies();
-            match copies.cyclic {
-                true => copies.depth,
-                false => copies.depth.min(fonts.count),
-            }
-        })
+        Self { sizes, depth }
     }
 }
 
@@ -1539,6 +1601,14 @@ mod tests {
                 r#"<g font-size="30em">{}</g>"#,
                 nested(r#"<g font-size="inherit">"#, "</g>", em)
             ),
+            // The word is taken apart.
+            &format!("<style>g{{fo<!-- -->nt-size:1e30px}}</style><g>{em}</g>"),
+            &format!("<style>g{{&#102;ont-size:1e30px}}</style><g>{em}</g>"),
+            &format!("<style>g{{fo<![CDATA[nt-size:1e30px]]>}}</style><g>{em}</g>"),
+            &format!("<style>g{{fo<?a?>nt-size:1e30px}}</style><g>{em}</g>"),
+            &format!("<style>g{{fo<b/>nt-size:1e30px}}</style><g>{em}</g>"),
+            // Copies that hold themselves take the part again each time.
+            &format!(r##"<g id="a" font-size="30em"><use href="#a" font-size="30em"/></g>{em}"##),
             &format!(r#"<svg viewBox="0 0 1e30 1e30">{percent}</svg>"#),
             &format!(r#"<svg viewBox="0 0 1e30+1e30 a">{percent}</svg>"#),
             &format!(r#"<svg width="1e30" height="1e30">{percent}</svg>"#),
@@ -1566,6 +1636,8 @@ mod tests {
             r##"<pattern id="p" width="9" height="9"><rect width="9" height="9" fill="url(#p)"/></pattern><g font-size="1.2em"><circle r="1em"/></g>"##,
             // Nothing has the unit.
             r#"<g font-size="1e30"/><circle r="9.5px"/>"#,
+            // The style is of no font.
+            r#"<style>g{fill:red}</style><g font-size="1e5em"><circle r="1em"/></g>"#,
         ]);
     }
 
