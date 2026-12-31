@@ -6432,7 +6432,7 @@ fn fast_linker_selection_prefers_wild_then_mold_then_lld_then_bundled() {
         Some(&bundled),
     )
     .unwrap();
-    assert!(cfg.contains("-fuse-ld="), "{cfg}");
+    assert!(cfg.contains("-fuse-ld=lld"), "{cfg}");
     assert!(cfg.contains("bundled"), "{cfg}");
 
     // ld.lld on PATH beats bundled.
@@ -6482,6 +6482,57 @@ fn fast_linker_selection_prefers_wild_then_mold_then_lld_then_bundled() {
             .as_deref(),
         Some("target.x86_64-pc-windows-msvc.linker=\"lld-link.exe\"")
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// GCC and clang read `-fuse-ld` differently, so both link a program with the
+/// flags for the bundled linker. A stand-in for it notes that it ran and calls
+/// the system's `ld`. Naming the compiler keeps rustc from adding a linker of
+/// its own.
+#[cfg(target_os = "linux")]
+#[test]
+fn bundled_linker_links_with_gcc_and_clang() {
+    use std::process::Command;
+
+    let dir = std::env::temp_dir().join(format!("nsh bundled linker {}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let lld = dir.join("linker/bin/ld.lld");
+    std::fs::create_dir_all(lld.parent().unwrap()).unwrap();
+    // A shell writes the script: were it open for writing here, a process that
+    // another test starts meanwhile would inherit it ("Text file busy").
+    let written = Command::new("sh")
+        .args(["-c", r#"printf '%s\n' "$2" > "$1" && chmod 755 "$1""#, "sh"])
+        .arg(&lld)
+        .arg("#!/bin/sh\n: > \"$0.ran\"\nexec ld \"$@\"")
+        .status()
+        .unwrap();
+    assert!(written.success());
+    std::fs::write(dir.join("main.rs"), "fn main() {}\n").unwrap();
+
+    let config = super::fast_linker_config_linux("host", None, Some(&lld)).unwrap();
+    let flags: Vec<String> =
+        serde_json::from_str(config.strip_prefix("target.host.rustflags=").unwrap()).unwrap();
+    let ran = dir.join("linker/bin/ld.lld.ran");
+    let mut linked = 0;
+    for cc in ["gcc", "clang"] {
+        if Command::new(cc).arg("--version").output().is_err() {
+            eprintln!("skipped {cc}: not installed");
+            continue;
+        }
+        let out = Command::new("rustc")
+            .current_dir(&dir)
+            .args(["main.rs", "-o", cc, "-C", &format!("linker={cc}")])
+            .args(&flags)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{cc}: {stderr}");
+        assert!(ran.is_file(), "{cc} did not run the bundled linker");
+        std::fs::remove_file(&ran).unwrap();
+        assert!(Command::new(dir.join(cc)).status().unwrap().success());
+        linked += 1;
+    }
+    assert!(linked > 0, "neither gcc nor clang is installed");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
