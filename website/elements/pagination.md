@@ -78,11 +78,12 @@ each run of pages left out:
 
 | `page` of 20, `visiblePages={7}` | Shown |
 |---|---|
-| 1 | `1 2 3 4 5 … 20` |
+| 1 | `1 2 3 4 5 6 … 20` |
 | 6 | `1 … 4 5 6 7 8 … 20` |
-| 20 | `1 … 16 17 18 19 20` |
+| 20 | `1 … 15 16 17 18 19 20` |
 
-Ten thousand pages show the same seven items. An odd `visiblePages` centers the current page.
+An odd `visiblePages` centers the current page in the middle of the range. When the row can show two ellipses,
+it keeps room for both near the ends. Give each item the same width to keep Previous and Next in place.
 
 ## Items
 

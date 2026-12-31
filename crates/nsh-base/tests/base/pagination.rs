@@ -591,6 +591,32 @@ fn start_counted(props: CountedProps) -> (Headless, Arc<Cost>) {
     (app, cost)
 }
 
+#[test]
+fn a_second_ellipsis_does_not_move_next() {
+    // With one omitted page there can never be a second ellipsis.
+    for (total, visible, slots) in [(5, 5, 5), (6, 5, 6), (10, 5, 7), (10, 6, 7), (24, 7, 9)] {
+        let (mut app, _) = start_counted(CountedProps {
+            total,
+            visible,
+            drawn: false,
+            noted: false,
+        });
+        for page in 1..=total {
+            if page > 1 {
+                app.press("role:button[Next]").unwrap();
+                app.wait_for(&format!("text:page {page}")).unwrap();
+            }
+            let screen = app.screen();
+            let x = |name| screen.layout(name).unwrap().unwrap().bounds.origin.x;
+            assert_eq!(
+                x("role:button[Next]") - x("role:button[Previous]"),
+                px(32.0 * (slots + 1) as f32),
+                "page {page} of {total}, {visible} visible"
+            );
+        }
+    }
+}
+
 /// Pages from the first to the last of 20 with Next, `visible` pages
 /// shown, the items plain (`itemClass` only) or `drawn`: the ellipses come
 /// and go, the current page moves through every place. Checks each page

@@ -23,7 +23,8 @@
 //!   numbers, their states, the one of the two they show), and makes and
 //!   drops no view. `renderItem` renders each place under its own key, so
 //!   only the places whose item changed render again; hidden places don't
-//!   call it.
+//!   call it. With fixed-size items, the unused ellipsis keeps its space
+//!   near either end so Previous and Next stay put.
 //! - **The keyboard**: each page, Previous and Next is a stop of the
 //!   keyboard focus (the current page too), Return and Space press it, as
 //!   `gpui-component`'s buttons. A page pressed from the keyboard keeps the
@@ -103,6 +104,19 @@ pub fn pagination_items(page: u32, total_pages: u32, visible_pages: u32) -> Vec<
 /// pages and two ellipses.
 fn places(visible_pages: u32) -> usize {
     visible_pages.max(MIN_VISIBLE) as usize + 2
+}
+
+/// When the middle can show two ellipses, leave the extra place beside
+/// the single ellipsis at either end. Keep both boundary pages in place
+/// without adding a page beyond `visiblePages` or asking `renderItem` for it.
+fn reserved_place(items: &[PaginationItem]) -> Option<usize> {
+    use PaginationItem::{Ellipsis, Page};
+
+    match items {
+        [_, Ellipsis(range), .., Page(_), _] if range.len() > 1 => Some(2),
+        [_, Page(_), .., Ellipsis(range), _] if range.len() > 1 => Some(items.len() - 2),
+        _ => None,
+    }
 }
 
 /// What a pagination's item is.
@@ -212,6 +226,8 @@ struct Pager {
     current: Memo<u32>,
     /// What the places show.
     items: Memo<Vec<PaginationItem>>,
+    /// An empty place laid out like an ellipsis.
+    reserved: Memo<Option<usize>>,
     /// The item with the keyboard focus.
     focused: Stored<Option<Focus>>,
     /// A press from the keyboard asked for this page: the focus goes to the
@@ -377,7 +393,14 @@ fn place_view(props: PaginationProps, shown: Memo<bool>) -> View {
 /// holds, if any.
 fn place(pager: Pager, at: usize, cx: Scope<PaginationEvent>) -> Vec<AnyElement> {
     let props = pager.props;
-    let item = computed(move || pager.items.with(|items| items.get(at).cloned()));
+    let item = computed(move || {
+        let index = match pager.reserved.get() {
+            Some(slot) if at == slot => return None,
+            Some(slot) if at > slot => at - 1,
+            _ => at,
+        };
+        pager.items.with(|items| items.get(index).cloned())
+    });
     let compact = props.compact;
     let number = computed(move || match item.get() {
         Some(PaginationItem::Page(page)) => Some(page),
@@ -460,7 +483,9 @@ fn place(pager: Pager, at: usize, cx: Scope<PaginationEvent>) -> Vec<AnyElement>
             ..PaginationItemState::default()
         }
     });
-    let ellipsis = place_view(props, ellipsis_shown)
+    let laid_out = computed(move || ellipsis_shown.get() || pager.reserved.get() == Some(at));
+    let ellipsis = place_view(props, laid_out)
+        .style_when(move || pager.reserved.get() == Some(at), |s| s.invisible())
         // Ellipsis is not an interactive button, so project `disabled:`
         // styling without adding button/accessibility disabled semantics.
         .project_disabled(props.disabled)
@@ -503,11 +528,18 @@ pub fn Pagination(props: PaginationProps, cx: Scope<PaginationEvent>) -> impl In
     let current = computed(move || props.page.get().clamp(1, total.get()));
     let visible = props.visible_pages;
     let items = computed(move || pagination_items(current.get(), total.get(), visible.get()));
+    let reserved = computed(move || {
+        if props.compact.get() || is_terminal() {
+            return None;
+        }
+        items.with(|items| reserved_place(items))
+    });
     let pager = Pager {
         props,
         total,
         current,
         items,
+        reserved,
         focused: stored(None),
         follow: signal(None),
     };
