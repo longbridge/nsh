@@ -227,18 +227,10 @@ fn inline_rem_inside_a_value_follows() {
 fn one_inline_length_in_rem_is_the_points_it_stands_for() {
     use StyleValue::Str;
     for (key, rem, at_16, at_20) in [
-        ("width", "2.5rem", "40px", "50px"),
-        ("width", " 2.5REM ", "40px", "50px"),
-        ("flexBasis", "2rem", "32px", "40px"),
-        ("minHeight", "2rem", "32px", "40px"),
-        ("maxWidth", "2rem", "32px", "40px"),
-        ("marginTop", "-0.5rem", "-8px", "-10px"),
-        ("marginStart", "0.5rem", "8px", "10px"),
-        ("padding", "0.5rem", "8px", "10px"),
-        ("paddingEnd", "0.5rem", "8px", "10px"),
-        ("gap", "0.5rem", "8px", "10px"),
         ("strokeWidth", "0.125rem", "2px", "2.5px"),
         ("fontSize", "1.25rem", "20px", "25px"),
+        ("fontSize", " 1.25REM ", "20px", "25px"),
+        ("textIndent", "-0.5rem", "-8px", "-10px"),
         ("lineHeight", "1.5rem", "24px", "30px"),
         ("letterSpacing", "0.125rem", "2px", "2.5px"),
         ("verticalAlign", "0.5rem", "8px", "10px"),

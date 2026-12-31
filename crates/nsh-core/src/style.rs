@@ -2963,7 +2963,7 @@ pub enum PropertyValue {
     /// the base font size when that is not the default, and its value at
     /// the default.
     Rem(Box<str>, Box<PropertyValue>),
-    /// One length written in `rem` (`width: "2rem"`), as most are: as
+    /// One length written in `rem` (`fontSize: "2rem"`), as most are: as
     /// [`PropertyValue::Rem`], without anything to allocate.
     Rems(crate::geometry::Rems),
     /// `borderStyle`, `outlineStyle`: the style and whether it hides the
@@ -3255,19 +3255,18 @@ impl PropertyValue {
         *self = PropertyValue::Rem(s.into(), Box::new(value));
     }
 
-    /// The points of a value that is one length, for the properties whose
-    /// [`StyleKey::length_value`] makes the same value of it.
+    /// The points of a value that is one length, for the properties that take
+    /// one as a string; [`StyleKey::length_value`] makes the same value of it.
     fn one_length(&self) -> Option<f32> {
-        let raw = match self {
-            PropertyValue::Dimension(d) => d.into_raw(),
-            PropertyValue::Lpa(l) | PropertyValue::OptLpa(Some(l)) => l.into_raw(),
-            PropertyValue::Lp(l) | PropertyValue::OptLp(Some(l)) => l.into_raw(),
-            PropertyValue::OptPoints(Some(p)) | PropertyValue::FontSize(Some(p), None) => {
-                return Some(p.0);
-            }
-            _ => return None,
-        };
-        (raw.tag() == taffy::CompactLength::LENGTH_TAG).then(|| raw.value())
+        match self {
+            PropertyValue::OptPoints(Some(p))
+            | PropertyValue::FontSize(Some(p), None)
+            | PropertyValue::LetterSpacing(Some(p), None)
+            | PropertyValue::TextIndent(Some(p), None)
+            | PropertyValue::LineHeight(LineHeight::Points(p))
+            | PropertyValue::VerticalAlign(VerticalAlign::Length(p)) => Some(p.0),
+            _ => None,
+        }
     }
 
     /// A value with lengths in `rem`, at the base font size `rem`; `None`
