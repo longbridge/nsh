@@ -127,7 +127,7 @@ use windows::{
                 EM_SETTYPOGRAPHYOPTIONS, EM_STOPGROUPTYPING, ENM_CHANGE, ENM_ENDCOMPOSITION,
                 ENM_SELCHANGE, ENM_STARTCOMPOSITION, IMF_DUALFONT, IMF_IMEALWAYSSENDNOTIFY,
                 IMF_SPELLCHECKING, IMF_TKBPREDICTION, PFA_CENTER, PFA_JUSTIFY, PFA_LEFT, PFA_RIGHT,
-                PFM_ALIGNMENT, PFM_LINESPACING, PFM_RTLPARA, SCF_ALL, SCF_DEFAULT,
+                PFM_ALIGNMENT, PFM_LINESPACING, PFM_RTLPARA, SCF_ALL, SCF_DEFAULT, SCF_SELECTION,
                 SES_EX_NOACETATESELECTION, SES_USECTF, TM_MULTICODEPAGE, TM_MULTILEVELUNDO,
                 TM_RICHTEXT, TO_ADVANCEDTYPOGRAPHY, TXTBIT_CHARFORMATCHANGE,
                 TXTBIT_CLIENTRECTCHANGE, TXTBIT_D2DDWRITE, TXTBIT_DISABLEDRAG, TXTBIT_EXTENTCHANGE,
@@ -1638,6 +1638,8 @@ impl InputState {
         let config = self.config.borrow();
         let style = &config.style;
         let color = self.anim_color.get().unwrap_or(style.color);
+        let color_changed =
+            self.configured.get() && e.props().char_format.Base.crTextColor != colorref(color);
         let bits = self.bits();
         let target_lcid = locale_to_lcid(config.locale);
         let composing = self.is_composing();
@@ -1774,6 +1776,17 @@ impl InputState {
             apply_lcid_to(e, target_lcid.unwrap_or(0));
             self.applied_lcid.set(target_lcid);
             self.pending_inserted.set(None);
+        }
+        if color_changed && !composing && e.is_empty() {
+            let mut cf = e.props().char_format;
+            cf.Base.dwMask = CFM_COLOR;
+            e.without_undo(|| {
+                e.send(
+                    EM_SETCHARFORMAT,
+                    SCF_SELECTION as usize | SCF_NOKBUPDATE,
+                    &cf as *const _ as isize,
+                );
+            });
         }
         let mut options = latin_font_option(resolved);
         self.dual_font.set(options != 0);
@@ -2331,6 +2344,8 @@ fn metrics(layout: &IDWriteTextLayout) -> DWRITE_TEXT_METRICS {
     m
 }
 
+const SCF_NOKBUPDATE: usize = 0x0020;
+
 /// Applies `CFM_LCID` to both RichEdit's default format and existing runs
 /// without triggering keyboard-layout auto-switching (`SCF_NOKBUPDATE`) or
 /// polluting the user's undo stack. Keeps `ANSI_CHARSET` on `SCF_DEFAULT` so
@@ -2339,7 +2354,6 @@ fn metrics(layout: &IDWriteTextLayout) -> DWRITE_TEXT_METRICS {
 /// typed ASCII runs under `IMF_DUALFONT`, while leaving existing runs' bound
 /// charsets intact on `SCF_ALL`.
 fn apply_lcid_to(e: &Editor, lcid: u32) {
-    const SCF_NOKBUPDATE: usize = 0x0020;
     let mut def = CHARFORMAT2W::default();
     def.Base.cbSize = size_of::<CHARFORMAT2W>() as u32;
     def.Base.dwMask = CFM_LCID | CFM_CHARSET;
@@ -11029,7 +11043,34 @@ mod tests {
         destroyed(&surface);
     }
 
-    fn selection_face_at(input: &InputState, pos: usize) -> String {
+    #[test]
+    fn an_emptied_input_types_in_its_new_color() {
+        let surface = Surface::new(Default::default());
+        let (view, input) = multiline(&surface, 20.0, (460.0, 120.0));
+        let mut cfg = input.config.borrow().clone();
+        cfg.locale = Some(nsh_core::platform::Locale::EN_US);
+        cfg.style.color = Color(0xf5f3_ffff);
+        config(&surface, &view, &cfg);
+        focus(&view);
+        char_input(&surface, "a");
+        send_key(&input, VK_BACK.0, Modifiers::default());
+        process(&surface, &view, &input);
+        assert_eq!(input.text(), "");
+
+        window_focus(&surface, false);
+        cfg.style.color = Color(0x1b1a_2bff);
+        config(&surface, &view, &cfg);
+        window_focus(&surface, true);
+        char_input(&surface, "b");
+        assert_eq!(input.text(), "b");
+        assert_eq!(
+            selection_format_at(&input, 0).Base.crTextColor,
+            colorref(cfg.style.color)
+        );
+        destroyed(&surface);
+    }
+
+    fn selection_format_at(input: &InputState, pos: usize) -> CHARFORMAT2W {
         use windows::Win32::UI::Controls::RichEdit::{
             CHARFORMAT2W, EM_GETCHARFORMAT, SCF_SELECTION,
         };
@@ -11041,7 +11082,11 @@ mod tests {
             SCF_SELECTION as usize,
             &mut cf as *mut _ as isize,
         );
-        let face = &cf.Base.szFaceName;
+        cf
+    }
+
+    fn selection_face_at(input: &InputState, pos: usize) -> String {
+        let face = &selection_format_at(input, pos).Base.szFaceName;
         let len = face.iter().position(|&u| u == 0).unwrap_or(face.len());
         String::from_utf16_lossy(&face[..len])
     }
