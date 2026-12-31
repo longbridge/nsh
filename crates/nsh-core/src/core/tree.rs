@@ -317,6 +317,7 @@ impl<M: TextEngine> Core<M> {
         self.dirty_overlay_listeners();
         self.rust_rows.remove(&old_id);
         self.group_readers_linked(old_key, false);
+        self.anchor_path_changed(old_key);
         self.nodes[old_key as usize].parent = NO_KEY;
 
         // Swap the slot in place in both logical and layout child vectors.
@@ -526,6 +527,7 @@ impl<M: TextEngine> Core<M> {
         self.list_motion.taken_from = None;
         if old_parent != NO_KEY {
             if old_parent != parent {
+                self.anchor_path_changed(child);
                 self.unlink_placement(child);
             }
             self.unlink_inner(
@@ -834,6 +836,7 @@ impl<M: TextEngine> Core<M> {
         if !self.lists.is_empty() {
             self.note_taken_out(key);
         }
+        self.anchor_path_changed(key);
         self.unlink_inner(key, emit_remove, false, true)
     }
 
@@ -1281,6 +1284,8 @@ impl<M: TextEngine> Core<M> {
             self.release_relator(key);
         }
         if let Some(scroll) = node.scroll.as_ref() {
+            self.pinning_scrolls -=
+                usize::from(super::parent_viewport::holds_any(&scroll.page_sticky));
             if !scroll.dependents.is_empty() {
                 self.outer_released(&scroll.dependents);
             }
@@ -1325,15 +1330,20 @@ impl<M: TextEngine> Core<M> {
         }
         // Children are released by their own ops (the whole subtree became
         // unreachable in JS); orphan them so they never point at a dead key.
+        let mut around_anchor = false;
         for &c in &node.children {
             if let Some(child) = self.nodes.get_mut(c as usize)
                 && child.parent == key
             {
                 child.parent = NO_KEY;
+                around_anchor |= self.anchor_paths.get_mut().contains(c);
                 if marked && child.positional.has(Positional::PLACEMENT) {
                     self.components.placement_roots.push(child.id);
                 }
             }
+        }
+        if around_anchor {
+            self.forget_anchor_paths();
         }
         if node.states & crate::tailwind::state::FOCUS_WITHIN != 0 {
             // The focus went with it, or is inside a child no longer in
