@@ -221,7 +221,8 @@ Everything drawn by a view. All keys of `LayoutStyle` apply too.
 | Key | Type | Rust | Description |
 |---|---|---|---|
 | `backgroundColor` | `ColorValue \| AnimatedNode` | `.bg(color)`, `.bind_background(&node)` | The fill color. Takes a native animated color. |
-| `backgroundImage` | `string` | `.bg_linear(angle)`, `.bg_radial()`, `.bg_conic()` with `.gradient_from` / `_via` / `_to` | CSS gradients drawn over the background color: `linear-gradient(...)`, `radial-gradient(...)`, `conic-gradient(...)`, several separated by commas. |
+| `backgroundImage` | `string` | `.bg_linear(angle)`, `.bg_radial()`, `.bg_conic(angle)` with `.gradient_from` / `_via` / `_to` | CSS gradients drawn over the background color: `linear-gradient(...)`, `radial-gradient(...)`, `conic-gradient(...)`, several separated by commas. The `repeating-` form of each repeats its stops along the gradient: `repeating-linear-gradient(45deg, #6366f1 0 10px, #ec4899 10px 20px)` draws stripes. Rust has no method for the `repeating-` forms. |
+| `backgroundClip` | `"border-box" \| "text"` | `.bg_clip_text()` | Where `backgroundColor` and `backgroundImage` are drawn. `"border-box"`, the default, fills the box. `"text"` (`bg-clip-text`) fills only the glyphs of a `<Text>`. Set it on the `<Text>` itself, with `color: "transparent"` to show a gradient as the text's color. GPUI draws the text in one color, the gradient's first visible stop, or `backgroundColor` without one. |
 
 ```tsx tabs
 <View style={{ height: 120, borderRadius: 16, backgroundImage: "linear-gradient(135deg, #6366f1, #ec4899)" }} />
@@ -364,6 +365,7 @@ const angle = createAnimatedValue(0);
 | `backdropFilter` | `string` | `.backdrop_blur(r)`, `.backdrop_brightness(…)`, ... | CSS filters of what is behind the view, such as `"blur(10px)"` for frosted glass. |
 | `maskImage` | `string` | `.mask_linear(angle, stops)`, `.mask_radial(stops)`, `.mask_none()` | A CSS gradient whose alpha decides how much of the view is drawn, fully where opaque and not at all where transparent: `linear-gradient(...)`, `radial-gradient(...)`, `conic-gradient(...)`. Masks everything the view draws, its backdrop filter included, whose blur then draws without the system material's tint. A transition animates it (`transitionProperty: "mask-image"`, `.transition_mask()`) between gradients of the same kind and number of stops, stop by stop; any other change, and to or from `"none"`, applies at once, as in CSS. Not drawn on GPUI. |
 | `glassEffect` | `"none" \| "regular" \| "clear" \| "regular interactive" \| "clear interactive"` | `.glass_effect(GlassEffect::Regular)` | Liquid Glass behind the view's content on iOS 26 and macOS 26 and later, and a matching glass material on Android 13 and later. `"regular"` uses the standard material; `"clear"` takes less color from the background. `"none"` is the default. `interactive` (Rust `GlassEffect::Regular.interactive()`) lets the glass react to presses on iOS 26, macOS 27 and Android 13 and later and clips its content to the glass shape; elsewhere it is the plain material. Pair with `backdropFilter` for the blur shown on earlier systems and other platforms. |
+| `glassTintColor` | `ColorValue` | `.glass_tint_color(c)` | The tint of the `glassEffect` material on iOS 26, macOS 26 and Android 13 and later. `null` (Rust `None`) restores the system default, and a transparent color still counts as a tint. It has no effect without `glassEffect`, and does not change the `backdropFilter` fallback. |
 | `mixBlendMode` | `"normal" \| "multiply" \| "screen" \| "overlay" \| "darken" \| "lighten" \| "color-dodge" \| "color-burn" \| "hard-light" \| "soft-light" \| "difference" \| "exclusion" \| "hue" \| "saturation" \| "color" \| "luminosity" \| "plus-darker" \| "plus-lighter"` | `.mix_blend_mode(mode)` | How the view blends with what is behind it. |
 
 > [!WARNING]
@@ -424,6 +426,22 @@ For animations driven by values, gestures or springs, use [`nsh`'s animation API
 | `pointerEvents` | `"auto" \| "none" \| "box-none" \| "box-only"` | `.pointer_events(PointerEvents::BoxNone)` | Which touches the view and the views in it take (`pointer-events-none`, `pointer-events-auto`, `pointer-events-box-none`). `"none"`: none, for the views in it too unless one sets `"auto"`, inherited as in CSS. `"box-none"`: none on the view itself, the views in it take theirs; `"box-only"`: the view itself takes them, the views in it none (both React Native's, for the view only). Default `"auto"`. See [touch and gestures](../docs/touch-and-gestures.md#pointerevents). |
 | `userSelect` | `"auto" \| "none" \| "text"` | `.select_text()`, `.select_none()` | Whether a `<Text>` can be selected and copied (`"text"`, `select-text`) or not (`"none"`, `select-none`); a view's reaches the texts in it that set none. `"auto"` (`select-auto`), the default, leaves it to the view around it, else to the platform. See [text](../elements/text.md). |
 
+`cursor-cell` shows where you can select cells, `cursor-all-scroll` where you can pan in any direction and
+`cursor-context-menu` where you can open a context menu. During a drag, use `copy` to suggest a copy and
+`alias` to suggest a shortcut. Use `no-drop` where you can't drop the item. The cursor only changes the
+pointer's appearance. Set [`canDrop`](../elements/drag-and-drop.md#candrop) to decide what a target accepts.
+
+The web, Linux and Android use their own shapes for these keywords. macOS and GPUI have context menu, copy
+and shortcut cursors. Windows adds a small menu (`context-menu`), shortcut arrow (`alias`) or plus sign
+(`copy`) to your pointer. For `cell` it shows a thick white plus with a black outline. The center of the plus
+points to the cell.
+
+### System controls
+
+| Key | Type | Rust | Description |
+|---|---|---|---|
+| `accentColor` | `ColorValue` | `.accent_color(c)` | CSS's `accent-color` (`accent-*`): the color a system control shows its state in, such as a system switch's track when on. A native component receives it as its `accentColor` prop. Set it on the control itself, because it is not inherited. When unset, the control keeps its own color. |
+
 ### SVG paint
 
 CSS's paint properties of SVG shapes, which any element takes and the elements inside it inherit, as in a browser.
@@ -461,6 +479,7 @@ Text styles apply to `<Text>` and `<Input>`. They are also inherited, as in CSS:
 | `lineHeight` | `number` | `.line_height(h)` | Line height in points. |
 | `letterSpacing` | `number` | `.letter_spacing(s)` | Extra space between characters, in points. |
 | `textAlign` | `"auto" \| "left" \| "center" \| "right" \| "justify" \| "start" \| "end"` | `.text_left()`, `.text_center()`, `.text_right()`, `.text_justify()` | Horizontal alignment. `"left"` and `"right"` keep their sides in right-to-left layouts; `"start"` and `"end"` follow the direction. |
+| `textIndent` | ``number \| `${number}em` `` | `.text_indent(l)` | How far the first line of each paragraph of a `<Text>` starts from the leading edge (`indent-*`): points, or `em` of the font size (`"2em"`). The Rust method takes no `em`. Inherited. The default is 0, and a negative value counts as 0. |
 | `writingDirection` | `"auto" \| "ltr" \| "rtl"` | `.writing_direction(d)` | Base direction of the text; `"auto"` takes it from the content. |
 | `textTransform` | `"none" \| "uppercase" \| "lowercase" \| "capitalize"` | `.uppercase()`, `.lowercase()`, `.capitalize()`, `.normal_case()` | Case transformation. |
 
@@ -516,7 +535,7 @@ text("Title").text_shadow([TextShadow {
 ```
 
 > [!NOTE]
-> iOS draws no gradients (`backgroundImage`) or inset box shadows on `<Text>`.
+> iOS draws no gradients (`backgroundImage`) or inset box shadows on `<Text>`. With `backgroundClip: "text"`, it does draw the gradient inside the glyphs.
 
 ## ImageStyle
 

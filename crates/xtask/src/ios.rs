@@ -169,7 +169,11 @@ pub(crate) fn xcframeworks(
         for platform in &platforms {
             let mut binaries = Vec::new();
             for arch in &platform.archs {
-                let features: &[&str] = if dev { &["embed", "dev"] } else { &["embed"] };
+                let features: &[&str] = if dev {
+                    &["embed", "zlib", "crypto", "dev"]
+                } else {
+                    &["embed"]
+                };
                 let rust_lib = rust_runtime(runtime, arch, features, name)?;
                 let dir = work.join(name).join(arch.rust);
                 fs::create_dir_all(&dir)?;

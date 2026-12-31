@@ -282,8 +282,12 @@ fn type_text(window: &NSWindow, text: &str) {
     pump(50);
 }
 
+/// Tolerance for native/layer geometry checks in points: on a 1x display,
+/// backing-store alignment can round each edge by up to 0.5 pt (~1 pt width).
+const GEOMETRY_TOLERANCE: f64 = 1.1;
+
 fn near(a: f64, b: f64, what: &str) {
-    assert!((a - b).abs() < 0.6, "{what}: {a} is not {b}");
+    assert!((a - b).abs() < GEOMETRY_TOLERANCE, "{what}: {a} is not {b}");
 }
 
 static DIALOG_STEP: AtomicUsize = AtomicUsize::new(0);
@@ -468,6 +472,14 @@ fn animated_dialog(surface: &platform::AppView, window: &NSWindow) {
         );
         (shown - full).abs() < 0.001
     });
+    // Native geometry commits on the display frame after the last sample.
+    until("the dialog settling native geometry at full size", || {
+        if pad.frame() != last {
+            last = pad.frame();
+            frames += 1;
+        }
+        (pad.frame().size.width - full).abs() < GEOMETRY_TOLERANCE
+    });
     assert!(
         moving > 4 && frames * 2 < moving,
         "{frames} native frame changes for {moving} steps"
@@ -534,9 +546,14 @@ fn animated_dialog(surface: &platform::AppView, window: &NSWindow) {
         "composing native width",
     );
 
-    // A non-identity endpoint must commit even for an untouched editor.
+    // A non-identity endpoint commits native geometry on the display frame
+    // after the last sample, even for an untouched editor.
     until("the dialog settling at 98%", || {
         (drawn(window, &scrolls[2]).size.width - full * 0.98).abs() < 0.001
+            && scrolls[..4].iter().all(|scroll| {
+                (scroll.convertRect_toView(scroll.bounds(), None).size.width - full * 0.98).abs()
+                    < GEOMETRY_TOLERANCE
+            })
     });
     for scroll in &scrolls[..4] {
         near(
@@ -572,12 +589,13 @@ fn animated_dialog(surface: &platform::AppView, window: &NSWindow) {
             settled_98,
             "opacity-only frame resized lifted pad early"
         );
-        (drawn(window, &scrolls[0]).size.width - full * 0.97).abs() < 0.6 && pad.alphaValue() < 0.85
+        (drawn(window, &scrolls[0]).size.width - full * 0.97).abs() < GEOMETRY_TOLERANCE
+            && pad.alphaValue() < 0.85
     });
     until("the dialog settling at 96% after plateau", || {
         (drawn(window, &scrolls[0]).size.width - full * 0.96).abs() < 0.001
             && (pad.alphaValue() - 0.5).abs() < 0.0001
-            && (pad.frame().size.width - full * 0.96).abs() < 0.6
+            && (pad.frame().size.width - full * 0.96).abs() < GEOMETRY_TOLERANCE
     });
     near(
         pad.frame().size.width,
@@ -837,8 +855,12 @@ fn check_static_auto_focus(surface: &platform::AppView, window: &NSWindow) {
     SHOW_STATIC_AUTO_FOCUS.store(false, Ordering::SeqCst);
     surface.set_fps_monitor(false);
     surface.load(platform::App::Rust(platform::Root::of::<StaticAutoFocus>()));
-    until("static auto-focus root mounted, key, and idle", || {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
         if !window.isKeyWindow() {
+            #[allow(deprecated)]
+            app.activateIgnoringOtherApps(true);
+            window.makeKeyAndOrderFront(None);
             window.makeKeyWindow();
         }
         let mounted = view_with_id(&root, "static-auto-focus-root").is_some();
@@ -846,8 +868,18 @@ fn check_static_auto_focus(surface: &platform::AppView, window: &NSWindow) {
         let idle = !surface.display_link_running();
         #[cfg(not(feature = "dev"))]
         let idle = true;
-        mounted && window.isKeyWindow() && idle
-    });
+        if mounted && window.isKeyWindow() && idle {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "static auto-focus root mounted, key, and idle never happened (mounted={mounted}, key={}, active={}, idle={idle}, root_subviews={})",
+            window.isKeyWindow(),
+            app.isActive(),
+            root.subviews().count(),
+        );
+        pump(10);
+    }
     assert!(
         window.isKeyWindow(),
         "static auto-focus window did not become key"
@@ -915,7 +947,14 @@ pub(super) fn run() {
     window.setContentView(Some(&surface.view()));
     surface.load(platform::App::Rust(platform::Root::of::<Page>()));
     window.makeKeyAndOrderFront(None);
-    app.activate();
+    #[allow(deprecated)]
+    app.activateIgnoringOtherApps(true);
+    // Activation completes asynchronously; wait before synthetic clicks and
+    // key-window checks so the window starts active and key.
+    let wait = Instant::now() + Duration::from_secs(2);
+    while !(app.isActive() && window.isKeyWindow()) && Instant::now() < wait {
+        pump(10);
+    }
     let root = surface.view();
     let failures = RefCell::new(Vec::new());
     let fail = |what: String| failures.borrow_mut().push(what);
@@ -930,8 +969,8 @@ pub(super) fn run() {
     // at and converts presses at that scale.
     let frame = pad.frame().size;
     let bounds = pad.bounds().size;
-    if (frame.width - bounds.width * SCALE).abs() > 0.6
-        || (frame.height - bounds.height * SCALE).abs() > 0.6
+    if (frame.width - bounds.width * SCALE).abs() > GEOMETRY_TOLERANCE
+        || (frame.height - bounds.height * SCALE).abs() > GEOMETRY_TOLERANCE
     {
         fail(format!(
             "the pad's frame {frame:?} is not {SCALE} times its bounds {bounds:?}"

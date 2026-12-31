@@ -2694,7 +2694,7 @@ mod tests {
 
     #[test]
     fn inline_root_and_detached_root_do_not_throw_in_window_accessors() {
-        let context = crate::with_inline_root(nsh_core::element::EngineContext::default());
+        let context = nsh_core::element::EngineContext::default().with_inline_root();
         let _context = context.enter();
         let host = desktop_host();
         host.eval_source(

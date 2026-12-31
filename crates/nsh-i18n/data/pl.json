@@ -27,6 +27,7 @@
     "weekdayFirst": true,
     "weekdaySep": ", ",
     "dateTimeSep": ", ",
+    "dateTimeAt": " ",
     "names": {
       "months": [
         "stycznia",

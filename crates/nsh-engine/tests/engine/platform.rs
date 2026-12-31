@@ -14,7 +14,7 @@ use nsh_core::{
     desktop::{DesktopCommand, WindowEvent, WindowRequest},
     geometry::px,
 };
-use nsh_engine::{Bundle, Engine, EngineConfig, Environment, Idiom, Os};
+use nsh_engine::{Engine, EngineConfig, Environment, Idiom, Os};
 
 use crate::ChannelSink;
 
@@ -58,7 +58,7 @@ fn first_frame_in(
     std::fs::create_dir_all(&dir).unwrap();
     let entry = dir.join("App.tsx");
     std::fs::write(&entry, app).unwrap();
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundle = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,
         split: false,
@@ -68,7 +68,7 @@ fn first_frame_in(
     .unwrap();
     let (tx, rx) = crossbeam_channel::unbounded();
     let config = EngineConfig {
-        app: nsh_engine::App::Js(Bundle::source(bundle.code)),
+        app: nsh_engine::App::Js(crate::vm::source(bundle.code)),
         viewport: Size::new(px(320.0), px(480.0)),
         trace: false,
         content_culling: false,
@@ -290,7 +290,7 @@ fn js_reads_the_window_and_the_displays_and_restores_bounds() {
     std::fs::create_dir_all(&dir).unwrap();
     let entry = dir.join("App.tsx");
     std::fs::write(&entry, WINDOW_APP).unwrap();
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundle = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,
         split: false,
@@ -315,7 +315,7 @@ fn js_reads_the_window_and_the_displays_and_restores_bounds() {
             idiom: Idiom::Desktop,
             ..Environment::default()
         },
-        ..EngineConfig::new(nsh_engine::App::Js(Bundle::source(bundle.code)))
+        ..EngineConfig::new(nsh_engine::App::Js(crate::vm::source(bundle.code)))
     };
     let engine = Engine::start_with(
         config,
@@ -382,7 +382,7 @@ fn js_turns_the_performance_monitor_on_and_follows_it() {
     std::fs::create_dir_all(&dir).unwrap();
     let entry = dir.join("App.tsx");
     std::fs::write(&entry, FPS_APP).unwrap();
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundle = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,
         split: false,
@@ -391,7 +391,7 @@ fn js_turns_the_performance_monitor_on_and_follows_it() {
     })
     .unwrap();
     let (tx, rx) = crossbeam_channel::unbounded();
-    let config = EngineConfig::new(nsh_engine::App::Js(Bundle::source(bundle.code)));
+    let config = EngineConfig::new(nsh_engine::App::Js(crate::vm::source(bundle.code)));
     let engine = Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap();
     // The text's node and what it shows, and whether the app asked for the
     // monitor, until it shows `until`.
@@ -447,7 +447,7 @@ mount(() => <Text>{`reading ${perfStats()?.fps ?? "none"} ${perfStats()?.memory 
 "#,
     )
     .unwrap();
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundle = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,
         split: false,
@@ -456,7 +456,7 @@ mount(() => <Text>{`reading ${perfStats()?.fps ?? "none"} ${perfStats()?.memory 
     })
     .unwrap();
     let (tx, rx) = crossbeam_channel::unbounded();
-    let config = EngineConfig::new(nsh_engine::App::Js(Bundle::source(bundle.code)));
+    let config = EngineConfig::new(nsh_engine::App::Js(crate::vm::source(bundle.code)));
     let engine = Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap();
     // The text it shows, until `done` holds of it.
     let read = |done: &dyn Fn(&str) -> bool| -> String {
@@ -527,7 +527,7 @@ mount(() => (
 "#,
     )
     .unwrap();
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundle = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,
         split: false,
@@ -536,7 +536,7 @@ mount(() => (
     })
     .unwrap();
     let (tx, rx) = crossbeam_channel::unbounded();
-    let config = EngineConfig::new(nsh_engine::App::Js(Bundle::source(bundle.code)));
+    let config = EngineConfig::new(nsh_engine::App::Js(crate::vm::source(bundle.code)));
     let engine = Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap();
     // `Choose`'s node, and the texts shown until all of `wanted` were.
     let choose = std::cell::Cell::new(None);
@@ -589,7 +589,7 @@ mount(() => <View>{Array.from({ length: 50 }, (_, i) => <Text>{`row ${i}`}</Text
 "#,
     )
     .unwrap();
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundle = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,
         split: false,
@@ -598,7 +598,7 @@ mount(() => <View>{Array.from({ length: 50 }, (_, i) => <Text>{`row ${i}`}</Text
     })
     .unwrap();
     let (tx, rx) = crossbeam_channel::unbounded();
-    let config = EngineConfig::new(nsh_engine::App::Js(Bundle::source(bundle.code)));
+    let config = EngineConfig::new(nsh_engine::App::Js(crate::vm::source(bundle.code)));
     let engine = Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap();
     let monitor = std::sync::Arc::new(nsh_engine::perf::PerfMonitor::new());
     engine.control().set_perf_monitor(Some(monitor.clone()));
@@ -675,7 +675,7 @@ fn js_windows_open_with_their_kinds_defaults_and_report_back() {
     std::fs::create_dir_all(&dir).unwrap();
     let entry = dir.join("App.tsx");
     std::fs::write(&entry, WINDOWS_APP).unwrap();
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundle = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,
         split: false,
@@ -690,7 +690,7 @@ fn js_windows_open_with_their_kinds_defaults_and_report_back() {
             idiom: Idiom::Desktop,
             ..Environment::default()
         },
-        ..EngineConfig::new(nsh_engine::App::Js(Bundle::source(bundle.code)))
+        ..EngineConfig::new(nsh_engine::App::Js(crate::vm::source(bundle.code)))
     };
     let engine = Engine::start_with(config, || ApproxTextEngine, ChannelSink(tx), |_| {}).unwrap();
     let mut texts = Vec::new();
@@ -814,7 +814,7 @@ fn js_popovers_in_a_window_are_placed_in_it() {
     std::fs::create_dir_all(&dir).unwrap();
     let entry = dir.join("App.tsx");
     std::fs::write(&entry, WINDOW_POPOVER_APP).unwrap();
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundle = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,
         split: false,
@@ -829,7 +829,7 @@ fn js_popovers_in_a_window_are_placed_in_it() {
             idiom: Idiom::Desktop,
             ..Environment::default()
         },
-        ..EngineConfig::new(nsh_engine::App::Js(Bundle::source(bundle.code)))
+        ..EngineConfig::new(nsh_engine::App::Js(crate::vm::source(bundle.code)))
     };
     let _engine = Engine::start_with(config, || ApproxTextEngine, ChannelSink(tx), |_| {}).unwrap();
     let mut texts = Vec::new();
@@ -918,7 +918,7 @@ fn a_window_resize_is_reported_after_its_layout() {
     std::fs::create_dir_all(&dir).unwrap();
     let entry = dir.join("App.tsx");
     std::fs::write(&entry, WINDOW_RESIZE_APP).unwrap();
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundle = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,
         split: false,
@@ -933,7 +933,7 @@ fn a_window_resize_is_reported_after_its_layout() {
             idiom: Idiom::Desktop,
             ..Environment::default()
         },
-        ..EngineConfig::new(nsh_engine::App::Js(Bundle::source(bundle.code)))
+        ..EngineConfig::new(nsh_engine::App::Js(crate::vm::source(bundle.code)))
     };
     let engine =
         Engine::start_with(config, || ApproxTextEngine, RootResizeSink(tx), |_| {}).unwrap();
@@ -1035,7 +1035,7 @@ fn js_dialogs_mounted_in_an_open_window_name_it_before_they_show() {
     std::fs::create_dir_all(&dir).unwrap();
     let entry = dir.join("App.tsx");
     std::fs::write(&entry, WINDOW_LATE_DIALOG_APP).unwrap();
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundle = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,
         split: false,
@@ -1051,7 +1051,7 @@ fn js_dialogs_mounted_in_an_open_window_name_it_before_they_show() {
             ..Environment::default()
         },
         ui_sets: vec![nsh_base::registry()],
-        ..EngineConfig::new(nsh_engine::App::Js(Bundle::source(bundle.code)))
+        ..EngineConfig::new(nsh_engine::App::Js(crate::vm::source(bundle.code)))
     };
     let _engine = Engine::start_with(config, || ApproxTextEngine, ChannelSink(tx), |_| {}).unwrap();
     let mut window: Option<NodeId> = None;
@@ -1317,7 +1317,7 @@ fn platform_select_matches_the_platform_name_before_the_os() {
     std::fs::create_dir_all(&dir).unwrap();
     let entry = dir.join("App.tsx");
     std::fs::write(&entry, SELECT_NAME_APP).unwrap();
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundle = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,
         split: false,
@@ -1329,7 +1329,7 @@ fn platform_select_matches_the_platform_name_before_the_os() {
         let (tx, rx) = crossbeam_channel::unbounded();
         let config = EngineConfig {
             environment,
-            ..EngineConfig::new(nsh_engine::App::Js(Bundle::source(bundle.code.clone())))
+            ..EngineConfig::new(nsh_engine::App::Js(crate::vm::source(bundle.code.clone())))
         };
         let _engine = Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap();
         rx.recv_timeout(Duration::from_secs(5))
@@ -1385,7 +1385,7 @@ mount(() => <Text>{`${horizontalSizeClass()} ${verticalSizeClass()}`}</Text>);
 "#,
     )
     .unwrap();
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundle = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,
         split: false,
@@ -1401,7 +1401,7 @@ mount(() => <Text>{`${horizontalSizeClass()} ${verticalSizeClass()}`}</Text>);
     let config = EngineConfig {
         viewport: environment.window,
         environment,
-        ..EngineConfig::new(nsh_engine::App::Js(Bundle::source(bundle.code)))
+        ..EngineConfig::new(nsh_engine::App::Js(crate::vm::source(bundle.code)))
     };
     let engine = Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap();
     let read =
@@ -1449,7 +1449,7 @@ mount(() => <Text>{`reserved [${show()}]`}</Text>);
 "#,
     )
     .unwrap();
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundle = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,
         split: false,
@@ -1465,7 +1465,7 @@ mount(() => <Text>{`reserved [${show()}]`}</Text>);
     let config = EngineConfig {
         viewport: environment.window,
         environment,
-        ..EngineConfig::new(nsh_engine::App::Js(Bundle::source(bundle.code)))
+        ..EngineConfig::new(nsh_engine::App::Js(crate::vm::source(bundle.code)))
     };
     let engine = Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap();
     let read =

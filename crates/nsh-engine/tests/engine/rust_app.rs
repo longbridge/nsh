@@ -819,3 +819,24 @@ fn a_rust_app_reads_its_app_info() {
     let (text, _) = shown(&rx, Duration::from_secs(5), "unknown").unwrap();
     assert_eq!(text, "unknown");
 }
+
+/// Shows what `runtime_info()` answers.
+#[component]
+fn RuntimeVersion() -> impl IntoElement {
+    let info = runtime_info();
+    view().child(text(format!("{} {:?}", info.version, info.engine)))
+}
+
+#[test]
+fn a_rust_app_reads_its_runtime() {
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let _engine = Engine::start(
+        EngineConfig::new(Root::of::<RuntimeVersion>()),
+        || ApproxTextEngine,
+        ChannelSink(tx),
+    )
+    .unwrap();
+    let expected = format!("{} None", env!("CARGO_PKG_VERSION"));
+    let (text, _) = shown(&rx, Duration::from_secs(5), &expected).unwrap();
+    assert_eq!(text, expected);
+}

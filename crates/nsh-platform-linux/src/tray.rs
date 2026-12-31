@@ -270,14 +270,7 @@ pub(crate) fn set(surface: &std::rc::Rc<Surface>, tray: Option<&Tray>) {
                 return;
             }
         };
-        let Some(shown) = publish(
-            &bus,
-            surface,
-            tray,
-            generation,
-            &app_id,
-            &app_name,
-        ) else {
+        let Some(shown) = publish(&bus, surface, tray, generation, &app_id, &app_name) else {
             return;
         };
         TRAY.with(|t| *t.borrow_mut() = Some(shown));

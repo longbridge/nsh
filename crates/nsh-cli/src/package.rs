@@ -2920,7 +2920,29 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
         let split = matches!(options.target, PackageTarget::Web);
         let mut built = crate::build::compile_package(&entry, split, config)
             .map_err(|e| e.into_error(&entry))?;
-        ui::done(format!("built {} {}", ui::path(&entry), built.summary("")));
+        // (An app that runs on nshs is compiled with it below.)
+        let checked = match split {
+            true => crate::nshs::built_note(),
+            false => "",
+        };
+        ui::done(format!(
+            "built {}{checked} {}",
+            ui::path(&entry),
+            built.summary("")
+        ));
+        // nshs's code in place of QuickJS's; the bundler's build is for
+        // what the app ships and declares. (Its errors name the sources'
+        // lines without a map.)
+        if crate::nshs::packages_apps() {
+            let step = ui::Step::start("compiling with nshs");
+            let info = crate::build::app_info(&entry, config);
+            built.bytecode = crate::nshs::package(&entry, Some(info))?;
+            built.source_map = None;
+            step.done(format!(
+                "compiled with nshs, {} KB",
+                built.bytecode.len() / 1024
+            ));
+        }
         // Beside the package, never in it: it holds the app's sources. A
         // browser reports positions in the site's own files, not in this
         // bundle, so a web app gets none.
@@ -2967,6 +2989,7 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
     // web), which links them where used, not by the set. What that code
     // calls by name counts as well (`prompt_for_update`'s window).
     if !crate::rust_app::is_root(&entry)
+        && !crate::nshs::packages_apps()
         && let Some(uses) = built.native_use.as_ref()
     {
         crate::rust_app::set_runner_parts(&crate::native_features::part_gates(
@@ -2987,6 +3010,7 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
     let mut own_runner = false;
     if options.target != PackageTarget::Web
         && !crate::rust_app::is_root(&entry)
+        && !crate::nshs::packages_apps()
         && (has_crates
             || (needs_source_trimmed_runner(&options) && trimmed_runner(&entry, options.target)))
     {
@@ -3265,11 +3289,21 @@ struct App<'a> {
 /// The ABIs of an APK: `requested`, else [`android::DEFAULT_ABIS`] and the
 /// preferred ABI of the device it is installed on (`device`: its ABIs,
 /// preferred first), when the runtime is built for it: an emulator's
-/// `x86_64`.
+/// `x86_64`. For an app on nshs (`nshs`) those it runs on
+/// ([`android::has_nshs`]).
 ///
 /// [`android::DEFAULT_ABIS`]: crate::android::DEFAULT_ABIS
-fn apk_abis(requested: &[String], device: Option<&[String]>) -> anyhow::Result<Vec<String>> {
-    use crate::android::{ABIS, DEFAULT_ABIS};
+/// [`android::has_nshs`]: crate::android::has_nshs
+fn apk_abis(
+    requested: &[String],
+    device: Option<&[String]>,
+    nshs: bool,
+) -> anyhow::Result<Vec<String>> {
+    use crate::android::{ABIS, DEFAULT_ABIS, has_nshs};
+    let runs = |abi: &str| !nshs || has_nshs(abi);
+    if let Some(abi) = requested.iter().find(|abi| !runs(abi)) {
+        bail!("--nshs does not support {abi}: leave it out of --abi, or package without --nshs");
+    }
     if !requested.is_empty() {
         let mut abis = Vec::new();
         for abi in requested {
@@ -3287,14 +3321,25 @@ fn apk_abis(requested: &[String], device: Option<&[String]>) -> anyhow::Result<V
         }
         return Ok(abis);
     }
-    let mut abis: Vec<String> = DEFAULT_ABIS.iter().map(|abi| abi.to_string()).collect();
+    let mut abis: Vec<String> = (DEFAULT_ABIS.iter().filter(|abi| runs(abi)))
+        .map(|abi| abi.to_string())
+        .collect();
     if let Some(abi) = device
         .unwrap_or_default()
         .iter()
-        .find(|abi| ABIS.contains(&abi.as_str()))
+        .find(|abi| ABIS.contains(&abi.as_str()) && runs(abi))
         && !abis.contains(abi)
     {
         abis.push(abi.clone());
+    }
+    if let Some(device) = device
+        && nshs
+        && !device.iter().any(|abi| abis.contains(abi))
+    {
+        bail!(
+            "the device runs {}, which --nshs does not support",
+            device.join(", ")
+        );
     }
     Ok(abis)
 }
@@ -3319,7 +3364,11 @@ fn package_android(
         Some(serial) => Some(android::device_abis(&sdk, serial)?),
         None => None,
     };
-    let abis = apk_abis(options.abis, device.as_deref())?;
+    let abis = apk_abis(
+        options.abis,
+        device.as_deref(),
+        crate::nshs::packages_apps(),
+    )?;
     // A TSX app's own library is a saving, never a requirement
     // (`trimmed_runner`): a failure (no NDK, a Rust target, crates.io)
     // leaves it the prebuilt library, with every native feature.
@@ -4248,6 +4297,14 @@ fn macos_signing(
 ) -> anyhow::Result<(Option<Profile>, plist::Dictionary)> {
     let mut entitlements = config.macos.entitlements()?;
     config.web_media_entitlements(&mut entitlements);
+    // nshs makes native code as the app runs, which Hardened Runtime
+    // forbids without this.
+    if crate::nshs::packages_apps() {
+        entitlements.insert(
+            "com.apple.security.cs.allow-unsigned-executable-memory".into(),
+            true.into(),
+        );
+    }
     let Some(path) = options.profiles.first() else {
         return Ok((None, entitlements));
     };
@@ -4537,6 +4594,9 @@ fn link_macos_runner(
     let [runner] = runners else {
         return Ok(None);
     };
+    if crate::nshs::packages_apps() {
+        return Ok(None);
+    }
     if runner.fat || crate::rust_app::current().is_some() {
         return Ok(None);
     }
@@ -6262,24 +6322,45 @@ pub(crate) mod tests {
     fn an_apk_takes_the_phones_abis_and_the_devices() {
         let abis = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
         let phones = abis(&["arm64-v8a", "armeabi-v7a"]);
-        assert_eq!(apk_abis(&[], None).unwrap(), phones);
+        assert_eq!(apk_abis(&[], None, false).unwrap(), phones);
         // A phone: nothing more.
         assert_eq!(
-            apk_abis(&[], Some(&abis(&["arm64-v8a", "armeabi-v7a", "armeabi"]))).unwrap(),
+            apk_abis(
+                &[],
+                Some(&abis(&["arm64-v8a", "armeabi-v7a", "armeabi"])),
+                false
+            )
+            .unwrap(),
             phones
         );
         // An emulator: its own, first of those the runtime has.
         assert_eq!(
-            apk_abis(&[], Some(&abis(&["x86_64", "arm64-v8a"]))).unwrap(),
+            apk_abis(&[], Some(&abis(&["x86_64", "arm64-v8a"])), false).unwrap(),
             abis(&["arm64-v8a", "armeabi-v7a", "x86_64"])
         );
         // --abi, once each.
         let only = abis(&["arm64-v8a", "arm64-v8a"]);
-        assert_eq!(apk_abis(&only, None).unwrap(), abis(&["arm64-v8a"]));
-        let error = apk_abis(&only, Some(&abis(&["x86_64"])))
+        assert_eq!(apk_abis(&only, None, false).unwrap(), abis(&["arm64-v8a"]));
+        let error = apk_abis(&only, Some(&abis(&["x86_64"])), false)
             .unwrap_err()
             .to_string();
         assert!(error.contains("x86_64"), "{error}");
+    }
+
+    /// nshs has no 32-bit ARM support, which a package asks for by default.
+    #[test]
+    fn an_apk_on_nshs_has_no_32_bit_abi() {
+        let abis = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        assert_eq!(apk_abis(&[], None, true).unwrap(), abis(&["arm64-v8a"]));
+        // A device with nothing else, and --abi.
+        let error = apk_abis(&[], Some(&abis(&["armeabi-v7a", "armeabi"])), true)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("armeabi-v7a"), "{error}");
+        let error = apk_abis(&abis(&["arm64-v8a", "armeabi-v7a"]), None, true)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("armeabi-v7a"), "{error}");
     }
 
     #[test]
