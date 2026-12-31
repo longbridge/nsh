@@ -936,7 +936,9 @@ reaches it and it would hold the first values (an image's pixels) for as long as
   writes in one event, task or JS turn coalesce into one run of each binding (the graph's batch), and their changes
   go out in one `MountBatch`.
 - **Regions** are effects too (`Patch::Region`): the core reconciles that region's nodes alone, in place among its
-  parent's other children before the region's anchor (the next static node, or the next region's first node);
+  parent's other children before the region's anchor (the next static node, the next region's first node, or the
+  first of the view's JS children: `Anchor`, resolved when the nodes are put in, as a region's rows and the children
+  come and go without the view);
   keyed elements (an `Each`'s rows) match by key and stay. Each element of a region is made under an owner of its
   own (the run of a `dynamic`, `when` or `catch_error`, the row of an `each`), disposed with what it made when the
   element leaves: a region that runs again disposes its last run's; a region in a nested component's content joins

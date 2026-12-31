@@ -233,9 +233,9 @@ appears and goes at once; the sheet of touch screens slides in and out on its ow
 
 ## Search
 
-`searchable` puts a search field above the items: typing filters them by title and `keywords`, ignoring case, and a
-section with no match goes with its header. The highlight moves to the first match, the keys keep moving it while the
-field has the keyboard, and Return chooses it. `empty` is what the list shows while nothing matches:
+`searchable` puts a search field above the items: typing filters them by title and `keywords`, ignoring case and the
+spaces around what was typed, and a section with no match goes with its header. The highlight moves to the first
+match, the keys keep moving it while the field has the keyboard, and Return chooses it. `empty` is what the list shows while nothing matches:
 
 ```tsx
 <Select
@@ -275,7 +275,7 @@ const split = (title: string, q: string) => {
   onQueryChange={({ query: q }) => query.set(q)}
   onClose={() => query.set("")}
   renderItem={(item) => {
-    const parts = computed(() => split(item.title, query()));
+    const parts = computed(() => split(item.title, query().trim()));
     return (
       <Text class="px-2 py-1.5 text-sm">
         {parts()[0]}

@@ -5892,6 +5892,61 @@ fn virtual_lists_drop_rows_that_are_gone() {
     assert!(shown.iter().all(|t| !t.starts_with("failed")), "{shown:?}");
 }
 
+/// Rows far shorter than estimated.
+#[component]
+fn ShortRows() -> impl IntoElement {
+    list(200, |at| {
+        text(move || format!("row {}", at.index())).h(px(20.0))
+    })
+    .estimated_item_size(px(230.0))
+    .flex_1()
+}
+
+/// A commit that ran out of rounds keeps the binds its last round asked
+/// for, tells its caller to commit again, and the next one makes them.
+#[test]
+fn virtual_lists_keep_the_binds_a_commit_left_over() {
+    let mut c = core();
+    c.mount_root(&crate::element::Root::new::<ShortRows>(|| ()));
+    let batch = c.commit().unwrap();
+    let list = batch
+        .items
+        .iter()
+        .find_map(|i| match i {
+            MountItem::Create { id, kind } if *kind == ViewKind::Scroll => Some(*id),
+            _ => None,
+        })
+        .expect("a list");
+    let mut binds = Vec::new();
+    let mut commits = 0;
+    let mut settle = |c: &mut Core<FakeEngine>| {
+        loop {
+            commits += 1;
+            assert!(commits < 20, "the list never settles");
+            let _ = c.commit();
+            binds.clear();
+            c.take_list_binds(&mut binds);
+            if binds.is_empty() {
+                return;
+            }
+            // Nothing for the caller to bind.
+            assert!(binds.iter().all(|b| b.list == list && b.binds.is_empty()));
+        }
+    };
+    settle(&mut c);
+    c.set_scroll_offset(list, point(px(0.0), px(900.0)), 0);
+    settle(&mut c);
+    assert!(commits > 2, "no commit ran out of rounds");
+    let key = c.key(list).unwrap();
+    let state = c.nodes[key as usize].list.as_ref().unwrap();
+    let first = 900 / 20;
+    let last = first + (c.nodes[key as usize].frame.size.height.0 / 20.0) as u32;
+    let missing: Vec<u32> = (first..last)
+        .filter(|&n| !state.slots.iter().any(|s| s.rendered == Some(n)))
+        .collect();
+    assert_eq!(missing, [0; 0]);
+}
+
 // A list of wrapping texts beside a panel shown while `narrow`; a
 // press toggles the panel inside `animate_layout` when `animated`.
 thread_local! {

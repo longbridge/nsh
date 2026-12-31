@@ -590,7 +590,8 @@ impl<M: TextEngine> Core<M> {
         let mut kept = Vec::new();
         // The views a `ScrollBy` of this batch asked something of.
         let mut by_asked: Vec<Key> = Vec::new();
-        for (id, mut command) in std::mem::take(&mut self.commands) {
+        let mut commands = std::mem::take(&mut self.commands).into_iter();
+        while let Some((id, mut command)) = commands.next() {
             // Answered here, with this commit's layout (null for views that
             // are gone or not shown).
             if let Command::Measure { call } = command {
@@ -612,6 +613,7 @@ impl<M: TextEngine> Core<M> {
                 if !self.uncull(key) {
                     continue;
                 }
+                self.uncull_for(commands.as_slice());
                 self.flush_dirty();
             }
             let node = &self.nodes[key as usize];
@@ -911,5 +913,21 @@ impl<M: TextEngine> Core<M> {
         }
         self.commands.append(&mut kept);
         self.lap(Phase::Commands);
+    }
+
+    /// Makes the culled views the rest of a round's `commands` are for, so
+    /// that one flush does for all of them.
+    #[inline(never)]
+    fn uncull_for(&mut self, commands: &[(NodeId, Command)]) {
+        for (id, command) in commands {
+            if !matches!(
+                command,
+                Command::Measure { .. } | Command::MeasureScrollPosition { .. }
+            ) && let Ok(key) = self.key(*id)
+                && !self.nodes[key as usize].created
+            {
+                self.uncull(key);
+            }
+        }
     }
 }

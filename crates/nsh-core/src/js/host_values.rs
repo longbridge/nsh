@@ -721,6 +721,7 @@ fn decode_menu_item<I: HostInput>(input: &I, cx: &mut HostCx) -> Option<crate::d
             items,
             icon,
             symbol,
+            subtitle: None,
             inline: flag("inline").unwrap_or(false),
         });
     }

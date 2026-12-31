@@ -2079,7 +2079,8 @@ impl<P> LeafContext<P> {
 pub struct ListBind {
     /// The list.
     pub list: NodeId,
-    /// `(slot, item index)` pairs.
+    /// `(slot, item index)` pairs; none for a list the core binds itself
+    /// ([`Core::take_list_binds`]).
     pub binds: Vec<(u32, u32)>,
 }
 
