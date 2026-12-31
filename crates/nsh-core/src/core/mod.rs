@@ -253,6 +253,10 @@ mod prop_bit {
     /// The platform has its `transition` with no time
     /// ([`super::Core::show_new_items`]).
     pub(super) const STILL: u8 = 16;
+    /// A native component, a GPU view, a web view or a video that was sent
+    /// a command, or the first two that reported an event: it may show
+    /// more than its props ([`super::Core::item_held`]).
+    pub(super) const BEYOND_PROPS: u8 = 32;
 }
 
 /// What a node's `pointer-events-*` classes and style say in a bit each

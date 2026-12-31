@@ -315,6 +315,44 @@ fn only_views_that_hold_something_are_made_anew() {
 }
 
 #[test]
+fn a_native_component_is_taken_over_until_it_has_more_than_its_props() {
+    let reported = |c: &mut Core<FakeEngine>, id| press(c, id, &[EventKind::NativeEvent]);
+    let chart = |item| {
+        let row = serde_json::json!(item);
+        native("chart")
+            .prop("row", row)
+            .test_id("held")
+            .into_element()
+    };
+    assert_eq!(taken_over(chart, reported), [true, false]);
+    let told = |c: &mut Core<FakeEngine>, id| {
+        let command = Command::Native {
+            name: "zoomTo".into(),
+            args: serde_json::json!(2),
+        };
+        c.apply(Op::Command { id, command }).unwrap();
+    };
+    assert_eq!(taken_over(chart, told), [true, false]);
+    let gpu = |_| gpu_view().test_id("held").into_element();
+    assert_eq!(taken_over(gpu, reported), [true, false]);
+    let clip = |item| {
+        let url = format!("https://example.com/{item}.mp4");
+        crate::element::video(url).test_id("held").into_element()
+    };
+    let sought = |c: &mut Core<FakeEngine>, id| {
+        let command = Command::Seek(3.0);
+        c.apply(Op::Command { id, command }).unwrap();
+    };
+    assert_eq!(taken_over(clip, sought), [true, false]);
+    let page = |item| {
+        let url = format!("https://example.com/{item}");
+        web_view(url).test_id("held").into_element()
+    };
+    let focused = |c: &mut Core<FakeEngine>, id| c.set_states(id, FOCUSED);
+    assert_eq!(taken_over(page, focused), [true, false]);
+}
+
+#[test]
 fn a_pan_ends_with_the_item_it_began_on() {
     // Only its end is listened to: the core asks for its start.
     let panned = |_| {

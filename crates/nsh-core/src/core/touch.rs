@@ -464,8 +464,15 @@ impl<T: TextEngine> Core<T> {
         }
     }
 
-    /// A press went in or out of view `id`, or a gesture began or ended.
+    /// A press went in or out of view `id`, or a gesture began or ended, or
+    /// its native component reported an event.
     pub(super) fn note_gesture(&mut self, id: NodeId, kind: EventKind) {
+        if kind == EventKind::NativeEvent
+            && let Ok(key) = self.key(id)
+        {
+            self.nodes[key as usize].prop_bits |= super::prop_bit::BEYOND_PROPS;
+            return;
+        }
         let press = (EventKind::PressDown, EventKind::PressUp);
         let Some(&(start, _)) = std::iter::once(&press)
             .chain(&GESTURES)
@@ -485,8 +492,12 @@ impl<T: TextEngine> Core<T> {
     /// Whether what shows an item in view `outer` holds something of that
     /// item, which another must not take over: the keyboard focus, a press,
     /// a gesture, a drag, a finger a listener follows, an end of the
-    /// selected text, a draft, a scroll offset, or what only the platform
-    /// knows of (a web page, a playing video, a native component).
+    /// selected text, a draft or a scroll offset. A web view, a video, a
+    /// native component or a GPU view is taken to show its props alone until
+    /// it is sent a command or, the last two, reports an event. What it
+    /// changes by itself is not known here, and made anew for each item it
+    /// would cost the platform's view each time (a web view: milliseconds
+    /// of the main thread).
     pub(super) fn item_held(&self, outer: NodeId) -> bool {
         let Ok(outer) = self.key(outer) else {
             return false;
@@ -522,7 +533,9 @@ impl<T: TextEngine> Core<T> {
             Kind::Scroll | Kind::List => {
                 (node.scroll.as_ref()).is_none_or(|scroll| scroll.offset != (0.0, 0.0))
             }
-            Kind::WebView | Kind::Video | Kind::Native | Kind::GpuView => true,
+            Kind::WebView | Kind::Video | Kind::Native | Kind::GpuView => {
+                node.prop_bits & super::prop_bit::BEYOND_PROPS != 0
+            }
             _ => false,
         };
         let pressed = node.states & crate::tailwind::state::PRESSED != 0;
