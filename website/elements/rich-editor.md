@@ -624,6 +624,12 @@ first. Input rules come from `markdownRules()` (headings, quotes, lists, code fe
 `wrappingRule(match, node)` and `textblockRule(match, node)`. A rule's `match` is a regular expression ending in `$`,
 matched against the text before the cursor.
 
+A shortcut that neither a plugin nor the editor uses goes on to the app's [`keymap`](../modules/nsh.md#keymap) bindings,
+then to its [menu shortcuts](../modules/nsh-desktop.md#menu-items). Enter, Backspace, Delete, the arrows, Page Up and
+Page Down stay in the editor whatever modifiers are held: for Command+Enter, give a `keymap` plugin `"Mod-Enter"`.
+The starter kit's `Subscript` uses `Mod-,`: `StarterKit.configure({ subscript: false })` leaves the key to a Settings
+item.
+
 ### The app's plugins
 
 `new RichEditorPlugin(key)` makes a plugin whose behavior is the app's, set with chained calls:
@@ -1064,7 +1070,8 @@ The commands, each a helper of `nsh/base`:
 
 Tables read from and write to HTML (`<table>` with `<th>` / `<td>`, `colspan`, `rowspan` and `data-colwidth`) and
 Markdown: a table with a header row whose cells are each one paragraph is a GFM pipe table, and any other table is
-written as its HTML, which reads back the same. In plain text a row is a line of its cells separated by tabs.
+written as its HTML. Code blocks in cells keep their line breaks when you save and reopen the Markdown.
+In plain text a row is a line of its cells separated by tabs.
 
 ## Accessibility
 

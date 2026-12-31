@@ -266,6 +266,10 @@ export default function BaseDiff() {
         patch={"diff --git a/old.ts b/new.ts\nsimilarity index 100%\nrename from old.ts\nrename to new.ts\n"}
         style={{ width: 390, height: 20 }}
       />
+      <DiffView
+        patch={"diff --git before/docs/start here.sh after/docs/start here.sh\nold mode 100644\nnew mode 100755\n"}
+        style={{ width: 390, height: 20 }}
+      />
     </View>
   );
 }

@@ -514,6 +514,17 @@ impl Shortcut {
         };
         Some(Keystroke { modifiers, key })
     }
+
+    /// The shortcut a pressed key stands for.
+    pub(crate) fn pressed(Keystroke { modifiers, key }: Keystroke) -> Shortcut {
+        Shortcut {
+            key: menu_key(key),
+            ctrl: modifiers.ctrl,
+            alt: modifiers.alt,
+            shift: modifiers.shift,
+            meta: modifiers.cmd,
+        }
+    }
 }
 
 /// Why a shortcut's text is not one.
@@ -532,7 +543,12 @@ fn parse_key(text: &str, key: &str) -> Result<Key, keymap::KeystrokeError> {
     if matches!(key, "printscreen" | "print" | "prtsc") {
         return Ok(Key::PrintScreen);
     }
-    Ok(match keymap::parse_key(text, key)? {
+    Ok(menu_key(keymap::parse_key(text, key)?))
+}
+
+/// A key of `nsh/keymap` as a menu shortcut's.
+fn menu_key(key: keymap::Key) -> Key {
+    match key {
         keymap::Key::Char(' ') => Key::Space,
         keymap::Key::Char(c) => Key::Char(c),
         keymap::Key::Enter => Key::Enter,
@@ -550,7 +566,7 @@ fn parse_key(text: &str, key: &str) -> Result<Key, keymap::KeystrokeError> {
         keymap::Key::PageUp => Key::PageUp,
         keymap::Key::PageDown => Key::PageDown,
         keymap::Key::F(n) => Key::F(n),
-    })
+    }
 }
 
 /// A standard menu item: the platform carries it out (and labels it when
@@ -1077,28 +1093,34 @@ impl MenuItem {
     /// The action of `items` (or their submenus) that `shortcut` chooses:
     /// enabled, with an id or a role that is not a text field's own.
     pub fn find_shortcut<'a>(items: &'a [MenuItem], shortcut: &Shortcut) -> Option<&'a MenuAction> {
-        for item in items {
-            match item {
-                MenuItem::Action(action)
-                    if action.enabled
-                        && action.shortcut.as_ref() == Some(shortcut)
-                        && !action.role.is_some_and(MenuRole::edits_text) =>
-                {
-                    return Some(action);
-                }
-                MenuItem::Submenu {
-                    enabled: true,
-                    items,
-                    ..
-                } => {
-                    if let Some(found) = MenuItem::find_shortcut(items, shortcut) {
-                        return Some(found);
-                    }
-                }
-                _ => {}
+        MenuItem::find_shortcut_among(items, true, shortcut, &|_, chosen| chosen)
+            .map(|(action, _)| action)
+    }
+
+    /// The first item with `shortcut` that `takes` accepts, and whether the
+    /// shortcut chooses it, which `takes` is told too: it does unless the item,
+    /// a menu it is in or the whole of `items` (`enabled`) is disabled, or its
+    /// role is a text field's own.
+    pub(crate) fn find_shortcut_among<'a>(
+        items: &'a [MenuItem],
+        enabled: bool,
+        shortcut: &Shortcut,
+        takes: &impl Fn(&MenuAction, bool) -> bool,
+    ) -> Option<(&'a MenuAction, bool)> {
+        items.iter().find_map(|item| match item {
+            MenuItem::Action(action) => {
+                let chosen =
+                    enabled && action.enabled && !action.role.is_some_and(MenuRole::edits_text);
+                (action.shortcut.as_ref() == Some(shortcut) && takes(action, chosen))
+                    .then_some((action, chosen))
             }
-        }
-        None
+            MenuItem::Submenu {
+                enabled: own,
+                items,
+                ..
+            } => MenuItem::find_shortcut_among(items, enabled && *own, shortcut, takes),
+            MenuItem::Separator => None,
+        })
     }
 }
 

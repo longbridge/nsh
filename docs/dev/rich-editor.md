@@ -372,7 +372,8 @@ passes the key on to the binding below the editor's (`KeyBindingHandle::pass_on`
 runs (Escape stays bound for the plugins' own, a suggestion's). With no such binding, an Escape inside a dialog goes
 back in its window (`Command::Back` to the window's root, from the core's `pass_key`), as one nothing used would: the
 platform took the key for the editor's. Any other key left at the end goes on to the app's bindings the same way, an app's
-Command+S, unless it repeats while held (`Rv::pass_on`). What follows the plugins is `key_default`. A key a JS plugin
+Command+S, unless it repeats while held (`Rv::pass_on`), then to the application menu: `pass_key` chooses its item with
+that shortcut, as the platforms do with a key nothing binds. What follows the plugins is `key_default`. A key a JS plugin
 captured (`captureKeys`) is taken at once, so the press never waits for JS; `hand_back_later` awaits the handler's
 answer and, when it is `false` (ProseMirror's `handleKeyDown` returning `false`), runs `key_default` for the key in
 the focused view, outside a composition, unless the document or selection changed meanwhile (a key typed after it):
@@ -832,7 +833,8 @@ view reads: `cellMinWidth`, `resizable`, `lastColumnResizable`, `fullWidth`), `t
 - Formats: Markdown reads GFM pipe tables (the first row as header cells, short rows filled) and HTML blocks
   starting with `<table` (through `DomParser`); it writes a pipe table when the table has a header row of header
   cells only, no merged cells and one paragraph of text per cell, and the table's HTML on one line otherwise, which
-  reads back as it was (tables are not among `MarkdownFormat::losses`). Plain text writes a row as a line of
+  reads back as it was (tables are not among `MarkdownFormat::losses`). As in a details summary, character
+  references preserve line breaks in the HTML, including blank lines in code blocks. Plain text writes a row as a line of
   tab-separated cells.
 
 Not ported yet: pasting cells into tables (prosemirror-tables' `clipCells` / `insertCells`; pasting into a cell
