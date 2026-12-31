@@ -1325,9 +1325,36 @@ pub(crate) fn file_array(cx: Ctx, copy: FileBytes) -> R<V> {
     new_view(cx, Some(kind), buffer.raw(), 0, len)
 }
 
+/// The bytes of an ArrayBuffer or a view as they are now, when it is one of
+/// the large files `files` ([`file_array`]'s): not read here, but by whoever
+/// uses them, so this thread does not wait for the disk (where the system can:
+/// `FileCopy::part`). With the file, for what it takes of the quota. `None`:
+/// copy them.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn file_part(
+    cx: Ctx,
+    files: &[std::rc::Weak<(nsh_core::runtime::FileCopy, nsh_core::element::Held)>],
+    v: Raw,
+) -> Option<(nsh_core::ImageData, FileBytes)> {
+    /// Copying less than this costs less than mapping it.
+    const LEAST: usize = 64 * 1024;
+    let (at, len) = raw_bytes(cx, v)?;
+    if len < LEAST {
+        return None;
+    }
+    files
+        .iter()
+        .filter_map(std::rc::Weak::upgrade)
+        .find_map(|file| {
+            let start = (at.as_ptr() as usize).checked_sub(file.0.as_ptr() as usize)?;
+            let part = file.0.part(start..start.checked_add(len)?)?;
+            Some((part, file))
+        })
+}
+
 /// A large file's bytes and what they take of the app's quota.
 #[cfg(not(target_arch = "wasm32"))]
-type FileBytes = std::rc::Rc<(nsh_core::runtime::FileCopy, nsh_core::element::Held)>;
+pub(crate) type FileBytes = std::rc::Rc<(nsh_core::runtime::FileCopy, nsh_core::element::Held)>;
 
 /// A new typed array of `kind` over `buffer[offset..]` with `length`
 /// elements (`kind` `None`: a DataView of `length` bytes).
@@ -1446,6 +1473,58 @@ mod tests {
             assert_eq!(shown, "57,0,14,48,57,0");
             assert!(held.upgrade().is_none());
             ctx.eval::<(), _>("kept = null").unwrap();
+        });
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A body of a large file's array has its bytes, and keeps the file's
+    /// place in the quota.
+    #[test]
+    fn a_part_of_a_file_array_keeps_the_file() {
+        use std::rc::Rc;
+
+        let path = std::env::temp_dir().join(format!("nsh-file-part-{}", std::process::id()));
+        let content: Vec<u8> = (0..200_000u32).map(|n| (n / 3) as u8).collect();
+        std::fs::write(&path, &content).unwrap();
+        let host = crate::Host::new().unwrap();
+        host.with_raw(|cx| {
+            // SAFETY: the host's live context.
+            let ctx = unsafe { rquickjs::Ctx::from_raw(NonNull::new(cx).unwrap()) };
+            let file = std::fs::File::open(&path).unwrap();
+            let copy = nsh_core::runtime::FileCopy::of(&file, &std::env::temp_dir(), 1 << 20);
+            let quota = nsh_core::element::Quotas::default().take("test", 1);
+            let copy = Rc::new((copy.unwrap().unwrap(), quota.unwrap()));
+            let files = [Rc::downgrade(&copy)];
+            let array = file_array(cx, copy).ok().unwrap();
+            define(cx, global(cx).raw(), "a", array, true).ok().unwrap();
+            let part = |of: &str| {
+                let v: rquickjs::Value<'_> = ctx.eval(of).unwrap();
+                file_part(cx, &files, v.as_raw())
+            };
+            for (of, range) in [
+                ("a", 0..200_000),
+                ("a.buffer", 0..200_000),
+                ("a.subarray(70001)", 70_001..200_000),
+                ("new DataView(a.buffer, 9, 100000)", 9..100_009),
+            ] {
+                let (bytes, _) = part(of).unwrap();
+                assert!(bytes.bytes() == &content[range], "{of}");
+            }
+            for of in [
+                "a.subarray(0, 100)",
+                "a.slice()",
+                "new Uint8Array(100000)",
+                "'text'",
+                "({})",
+            ] {
+                assert!(part(of).is_none(), "{of}");
+            }
+            let kept = part("a").unwrap();
+            ctx.eval::<(), _>("a[5] = 200; a = null").unwrap();
+            assert_eq!(files[0].strong_count(), 1);
+            assert!(kept.0.bytes() == content);
+            drop(kept);
+            assert_eq!(files[0].strong_count(), 0);
         });
         std::fs::remove_file(&path).unwrap();
     }

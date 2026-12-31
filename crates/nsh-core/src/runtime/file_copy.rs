@@ -6,10 +6,17 @@ use std::{
     fs::{File, OpenOptions},
     io::{self, Read},
     mem::ManuallyDrop,
+    ops::Range,
     path::{Path, PathBuf},
     ptr::NonNull,
     sync::atomic::{AtomicU64, Ordering},
 };
+
+use crate::image::ImageData;
+
+/// Where a part of a copy may be mapped from: a multiple of every system's
+/// page size, and what Windows asks for.
+const STEP: usize = 64 * 1024;
 
 /// A private copy of a file, mapped: writable memory of this process only,
 /// that goes back to the system with the last holder.
@@ -29,9 +36,10 @@ pub struct FileCopy(ManuallyDrop<Map>);
 struct Map {
     at: NonNull<c_void>,
     len: usize,
-    /// Holds the file, which goes with its last handle.
-    #[cfg(windows)]
-    _file: File,
+    /// What a part is mapped from again. On Windows the file goes with its
+    /// last handle, so every mapping holds one.
+    #[cfg(any(windows, target_os = "linux"))]
+    file: std::sync::Arc<File>,
 }
 
 // SAFETY: memory of its own, which only its one user reads and writes.
@@ -65,52 +73,197 @@ impl FileCopy {
     pub fn len(&self) -> usize {
         self.0.len
     }
+
+    /// The bytes of `range` as they are now, whatever is written to this
+    /// copy later. Without reading one: whoever reads them waits for the
+    /// disk, on its own thread. Copied here where the system cannot do that
+    /// (Android; Linux and Windows once one was written to). `None`: not in
+    /// this copy. Called on the thread that writes to it.
+    pub fn part(&self, range: Range<usize>) -> Option<ImageData> {
+        if range.is_empty() || range.end > self.0.len {
+            return None;
+        }
+        let from = range.start / STEP * STEP;
+        Some(match self.0.again(from..range.end) {
+            Some(map) => ImageData::new(Part {
+                map: Self(ManuallyDrop::new(map)),
+                start: range.start - from,
+            }),
+            // SAFETY: bytes of this copy, which nothing writes to meanwhile.
+            None => ImageData::new(unsafe {
+                std::slice::from_raw_parts(self.as_ptr().add(range.start), range.len()).to_vec()
+            }),
+        })
+    }
+}
+
+/// Some of a copy's bytes, which nothing writes to.
+struct Part {
+    map: FileCopy,
+    start: usize,
+}
+
+impl AsRef<[u8]> for Part {
+    fn as_ref(&self) -> &[u8] {
+        // SAFETY: mapped until this drops, and only ever read.
+        let mapped = unsafe { std::slice::from_raw_parts(self.map.as_ptr(), self.map.len()) };
+        &mapped[self.start..]
+    }
 }
 
 #[cfg(unix)]
 fn map(file: File) -> io::Result<Option<FileCopy>> {
-    use std::os::fd::AsRawFd;
     let len = usize::try_from(file.metadata()?.len()).map_err(io::Error::other)?;
     if len == 0 {
         return Ok(None);
     }
+    let at = map_at(&file, 0, len, libc::PROT_READ | libc::PROT_WRITE)?;
+    Ok(Some(FileCopy(ManuallyDrop::new(Map {
+        at,
+        len,
+        #[cfg(target_os = "linux")]
+        file: file.into(),
+    }))))
+}
+
+/// Maps `len` bytes of `file` at `offset`, a multiple of [`STEP`].
+#[cfg(unix)]
+fn map_at(
+    file: &File,
+    offset: usize,
+    len: usize,
+    protection: libc::c_int,
+) -> io::Result<NonNull<c_void>> {
+    use std::os::fd::AsRawFd;
+    let offset = libc::off_t::try_from(offset).map_err(io::Error::other)?;
     // SAFETY: a new mapping of an open file.
     let at = unsafe {
         libc::mmap(
             std::ptr::null_mut(),
             len,
-            libc::PROT_READ | libc::PROT_WRITE,
+            protection,
             libc::MAP_PRIVATE,
             file.as_raw_fd(),
-            0,
+            offset,
         )
     };
     match NonNull::new(at) {
-        Some(at) if at.as_ptr() != libc::MAP_FAILED => {
-            Ok(Some(FileCopy(ManuallyDrop::new(Map { at, len }))))
-        }
+        Some(at) if at.as_ptr() != libc::MAP_FAILED => Ok(at),
         _ => Err(io::Error::last_os_error()),
+    }
+}
+
+impl Map {
+    /// `range` (from a multiple of [`STEP`]) mapped a second time, with the
+    /// bytes it has now.
+    #[cfg(target_vendor = "apple")]
+    fn again(&self, range: Range<usize>) -> Option<Self> {
+        // The kernel's own copy of the mapping, what was written included.
+        let at = apple::remap(self.at.as_ptr().wrapping_byte_add(range.start), range.len())?;
+        Some(Self {
+            at,
+            len: range.len(),
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn again(&self, range: Range<usize>) -> Option<Self> {
+        let from = self.at.as_ptr() as usize + range.start;
+        if !linux::unwritten(from, range.len()) {
+            return None;
+        }
+        let at = map_at(&self.file, range.start, range.len(), libc::PROT_READ).ok()?;
+        Some(Self {
+            at,
+            len: range.len(),
+            file: self.file.clone(),
+        })
+    }
+
+    #[cfg(windows)]
+    fn again(&self, range: Range<usize>) -> Option<Self> {
+        use windows_sys::Win32::System::Memory::{FILE_MAP_READ, PAGE_READONLY};
+        if !self.unwritten(range.clone()) {
+            return None;
+        }
+        let at = map_at(&self.file, range.clone(), PAGE_READONLY, FILE_MAP_READ).ok()?;
+        Some(Self {
+            at,
+            len: range.len(),
+            file: self.file.clone(),
+        })
+    }
+
+    /// Android has the kernel's `pagemap` for debuggable apps only: a
+    /// released one may not open it, and `smaps` takes 30 ms.
+    #[cfg(not(any(windows, target_vendor = "apple", target_os = "linux")))]
+    fn again(&self, _: Range<usize>) -> Option<Self> {
+        None
+    }
+
+    /// Whether `range` still has the file's bytes: the first write to a page
+    /// makes it an ordinary one.
+    #[cfg(windows)]
+    fn unwritten(&self, range: Range<usize>) -> bool {
+        use windows_sys::Win32::System::Memory::{
+            MEMORY_BASIC_INFORMATION, PAGE_WRITECOPY, VirtualQuery,
+        };
+        let base = self.at.as_ptr() as usize;
+        let (mut at, end) = (base + range.start, base + range.end);
+        while at < end {
+            let mut pages = MEMORY_BASIC_INFORMATION::default();
+            // SAFETY: a place for the answer about any address.
+            let got = unsafe {
+                VirtualQuery(
+                    at as *const c_void,
+                    &mut pages,
+                    size_of::<MEMORY_BASIC_INFORMATION>(),
+                )
+            };
+            if got == 0 || pages.Protect != PAGE_WRITECOPY {
+                return false;
+            }
+            at = pages.BaseAddress as usize + pages.RegionSize;
+        }
+        true
     }
 }
 
 #[cfg(windows)]
 fn map(file: File) -> io::Result<Option<FileCopy>> {
-    use std::os::windows::io::AsRawHandle;
-
-    use windows_sys::Win32::{
-        Foundation::CloseHandle,
-        System::Memory::{CreateFileMappingW, FILE_MAP_COPY, MapViewOfFile, PAGE_WRITECOPY},
-    };
+    use windows_sys::Win32::System::Memory::{FILE_MAP_COPY, PAGE_WRITECOPY};
     let len = usize::try_from(file.metadata()?.len()).map_err(io::Error::other)?;
     if len == 0 {
         return Ok(None);
     }
+    let at = map_at(&file, 0..len, PAGE_WRITECOPY, FILE_MAP_COPY)?;
+    Ok(Some(FileCopy(ManuallyDrop::new(Map {
+        at,
+        len,
+        file: file.into(),
+    }))))
+}
+
+/// Maps `range` of `file`, from a multiple of [`STEP`].
+#[cfg(windows)]
+fn map_at(
+    file: &File,
+    range: Range<usize>,
+    protection: u32,
+    access: u32,
+) -> io::Result<NonNull<c_void>> {
+    use std::os::windows::io::AsRawHandle;
+
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        System::Memory::{CreateFileMappingW, MapViewOfFile},
+    };
     // SAFETY: an open file, and no name or attributes.
     let mapping = unsafe {
         CreateFileMappingW(
             file.as_raw_handle(),
             std::ptr::null(),
-            PAGE_WRITECOPY,
+            protection,
             0,
             0,
             std::ptr::null(),
@@ -119,16 +272,21 @@ fn map(file: File) -> io::Result<Option<FileCopy>> {
     if mapping.is_null() {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: the mapping from above, all of it.
-    let view = unsafe { MapViewOfFile(mapping, FILE_MAP_COPY, 0, 0, 0) };
+    let from = range.start as u64;
+    // SAFETY: the mapping from above, bytes the file has.
+    let view = unsafe {
+        MapViewOfFile(
+            mapping,
+            access,
+            (from >> 32) as u32,
+            from as u32,
+            range.len(),
+        )
+    };
     let at = NonNull::new(view.Value).ok_or_else(io::Error::last_os_error);
     // SAFETY: the handle from above, once; the view keeps the mapping.
     unsafe { CloseHandle(mapping) };
-    Ok(Some(FileCopy(ManuallyDrop::new(Map {
-        at: at?,
-        len,
-        _file: file,
-    }))))
+    at
 }
 
 impl Drop for FileCopy {
@@ -233,17 +391,109 @@ fn unnamed(directory: &Path) -> io::Result<File> {
         .open(unnamed_path(directory))
 }
 
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::{fs::File, os::unix::fs::FileExt};
+
+    /// Whether the pages of a private mapping of a file, `len` bytes from
+    /// `from`, still are the file's: the first write to one makes it the
+    /// process's own. `false` where the kernel does not say.
+    pub(super) fn unwritten(from: usize, len: usize) -> bool {
+        /// What `/proc/self/pagemap` has for a page (`pagemap.rst`): it is in
+        /// memory, is swapped out, or is a file's.
+        const PRESENT: u64 = 1 << 63;
+        const SWAPPED: u64 = 1 << 62;
+        const OF_FILE: u64 = 1 << 61;
+        // SAFETY: asks for a number.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let (Ok(page), Ok(map)) = (usize::try_from(page), File::open("/proc/self/pagemap")) else {
+            return false;
+        };
+        let (mut at, end) = (from / page, (from + len).div_ceil(page));
+        let mut entries = vec![0; (end - at).min(8 * 1024) * 8];
+        while at < end {
+            let some = (end - at) * 8;
+            let entries = match entries.len() {
+                all if all <= some => &mut entries[..],
+                _ => &mut entries[..some],
+            };
+            if map.read_exact_at(entries, at as u64 * 8).is_err() {
+                return false;
+            }
+            let files = entries.as_chunks::<8>().0.iter().all(|entry| {
+                let entry = u64::from_ne_bytes(*entry);
+                // Neither: never used, or the kernel took a file's back.
+                entry & SWAPPED == 0 && (entry & PRESENT == 0 || entry & OF_FILE != 0)
+            });
+            if !files {
+                return false;
+            }
+            at += entries.len() / 8;
+        }
+        true
+    }
+}
+
 #[cfg(target_vendor = "apple")]
 mod apple {
     use std::{
-        ffi::CString,
+        ffi::{CString, c_int, c_void},
         fs::File,
         os::{
             fd::AsRawFd,
             unix::{ffi::OsStrExt, fs::PermissionsExt},
         },
         path::Path,
+        ptr::NonNull,
     };
+
+    // `<mach/vm_map.h>`
+    unsafe extern "C" {
+        static mach_task_self_: u32;
+        fn vm_remap(
+            target: u32,
+            at: *mut usize,
+            size: usize,
+            mask: usize,
+            flags: c_int,
+            source: u32,
+            from: usize,
+            copy: u32,
+            protection: *mut c_int,
+            most: *mut c_int,
+            inheritance: u32,
+        ) -> c_int;
+    }
+
+    /// `len` mapped bytes at `from` (the start of a page) mapped again, each
+    /// page shared until one of the two is written to.
+    pub(super) fn remap(from: *mut c_void, len: usize) -> Option<NonNull<c_void>> {
+        const VM_FLAGS_ANYWHERE: c_int = 1;
+        const VM_INHERIT_NONE: u32 = 2;
+        let (mut at, mut protection, mut most) = (0, 0, 0);
+        // SAFETY: a new mapping, of memory of this process, which the system
+        // checks, and places for the answers.
+        let failed = unsafe {
+            let task = mach_task_self_;
+            vm_remap(
+                task,
+                &mut at,
+                len,
+                0,
+                VM_FLAGS_ANYWHERE,
+                task,
+                from as usize,
+                1,
+                &mut protection,
+                &mut most,
+                VM_INHERIT_NONE,
+            )
+        };
+        if failed != 0 {
+            return None;
+        }
+        NonNull::new(at as *mut c_void)
+    }
 
     /// `<sys/stat.h>`
     pub(super) const UF_COMPRESSED: u32 = 0x20;
@@ -305,6 +555,7 @@ mod tests {
         dir
     }
 
+    #[expect(clippy::mut_from_ref, reason = "a copy gives out its address only")]
     fn bytes(copy: &FileCopy) -> &mut [u8] {
         // SAFETY: the copy's bytes, which only this test uses.
         unsafe { std::slice::from_raw_parts_mut(copy.as_ptr(), copy.len()) }
@@ -350,6 +601,48 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A part has the bytes of when it was made, and outlives the copy.
+    #[test]
+    fn a_part_is_what_the_copy_was() {
+        let dir = scratch("part");
+        let (path, copies) = (dir.join("file"), dir.join("copies"));
+        let mut content: Vec<u8> = (0..1_000_003u32).map(|n| (n / 7) as u8).collect();
+        std::fs::write(&path, &content).unwrap();
+        let copy = FileCopy::of(&File::open(&path).unwrap(), &copies, 1 << 30);
+        let copy = copy.unwrap().unwrap();
+        for range in [0..1, 0..content.len(), 65_536..131_072, 70_001..1_000_003] {
+            let part = copy.part(range.clone()).unwrap();
+            assert!(part.bytes() == &content[range.clone()], "{range:?}");
+        }
+        assert!(copy.part(5..5).is_none());
+        assert!(copy.part(5..content.len() + 1).is_none());
+
+        // Written to after, and before: never the file's old byte.
+        let range = 300_000..700_000;
+        let before = copy.part(range.clone()).unwrap();
+        bytes(&copy)[500_000] ^= 0xff;
+        assert!(before.bytes() == &content[range.clone()]);
+        let old = content.clone();
+        content[500_000] ^= 0xff;
+        let after = copy.part(range.clone()).unwrap();
+        bytes(&copy)[500_000] ^= 0x0f;
+        assert!(after.bytes() == &content[range.clone()]);
+
+        // Which of them are mapped, so not read.
+        let maps = cfg!(any(windows, target_vendor = "apple", target_os = "linux"));
+        let mapped = |range| copy.0.again(range).is_some();
+        assert_eq!(mapped(0..300_000), maps);
+        assert_eq!(mapped(0..700_000), cfg!(target_vendor = "apple"));
+
+        drop(copy);
+        std::fs::remove_file(&path).unwrap();
+        assert!(before.bytes() == &old[range.clone()]);
+        assert!(after.bytes() == &content[range]);
+        drop((before, after));
+        until(|| std::fs::read_dir(&copies).unwrap().count() == 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Without a clone: the bytes themselves, one past the limit at most.
     #[test]
     fn a_plain_copy_stops_past_the_limit() {
@@ -374,7 +667,7 @@ mod tests {
         let (path, copies) = (dir.join("file"), dir.join("copies"));
         std::fs::write(&path, b"locked").unwrap();
         let file = File::open(&path).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0)).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
         let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
         let flag = |flags| {
             // SAFETY: a path ending in NUL.

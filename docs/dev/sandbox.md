@@ -168,7 +168,7 @@ trusted: every limit and check is enforced in Rust, never in JS.
   64 MiB of file data in flight (`nsh_core::runtime::fs`, counted in the VM's `Quotas`). A file past 64 MiB read as
   bytes is not of that: `runtime::file_copy` clones or copies it into a file without a name in the app's cache
   directory (else its data directory) and maps that, never the file itself, which another process could shorten. A VM's arrays stand for
-  at most 4 GiB of such copies. `${dataDir}`, `${pluginDir}`,
+  at most 4 GiB of such copies, those only a body or a request under way still needs included. `${dataDir}`, `${pluginDir}`,
   `${homeDir}` and `${cacheDir}` are resolved from trusted host configuration; `${cacheDir}` is the
   directory `nsh_core::cache_dir()` reports, and is unconfigured (so grants nothing) where the app keeps no disk cache:
   the web, or disk caching off. On Windows the root `/` stands for every local drive (`access::fs_roots`, expanded

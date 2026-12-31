@@ -125,7 +125,7 @@ async function loadSettings(): Promise<string> {
 ```tsx
 import { readFile } from "fs/promises";
 
-const PART = 64 * 1024 * 1024;
+const PART = 8 * 1024 * 1024;
 
 async function upload(path: string, put: (part: Uint8Array, index: number) => Promise<void>) {
   const bytes = await readFile(path);
@@ -133,7 +133,7 @@ async function upload(path: string, put: (part: Uint8Array, index: number) => Pr
 }
 ```
 
-请用 `subarray`，不要用 `slice`，后者会把这一段复制到内存；一次用到整个数组的操作也是如此，例如 `new Blob([bytes])`。文件之后的改动不影响数组，改写数组也不影响文件。数组和它的切片都不再使用时，副本随之释放。文件在同一个 APFS 卷上时（macOS、iOS）副本不占空间，在其他地方占用与文件同样大的空间，除非文件系统能共享数据块（Btrfs、XFS）；磁盘已满时以 `ENOSPC` 拒绝。大文件不计入进行中的 64 MiB：一个 VM 的这类数组合计最多对应 4 GiB，超出的读取以 `ERR_NSH_QUOTA_EXCEEDED` 拒绝。在 Windows 上，数组还会按自身长度预留系统内存（物理内存加页面文件）。更大的文件，以及超过 64 MiB 而按文本读取或在浏览器中读取的文件，以 `ERR_FS_FILE_TOO_LARGE` 拒绝。
+以这样的一段作为请求体时，`fetch` 会立即返回：数据在发送过程中从磁盘读取，不占用应用线程，也不会读进内存。其他用到这些字节的操作（循环、`writeFile`、`new Blob([part])`）会在应用线程上等待磁盘，因此每次只处理几 MiB。切分请用 `subarray`，不要用会复制数据的 `slice`。在 Android 上，`fetch` 会先在应用线程上复制这一段，因此每段请控制在 8 MiB 左右；在 Linux 和 Windows 上，只有代码改写过的一段才会这样。文件之后的改动不影响数组，改写数组也不影响文件。数组和它的切片都不再使用时，副本随之释放。文件在同一个 APFS 卷上时（macOS、iOS）副本不占空间，在其他地方占用与文件同样大的空间，除非文件系统能共享数据块（Btrfs、XFS）；磁盘已满时以 `ENOSPC` 拒绝。大文件不计入进行中的 64 MiB：一个 VM 的这类数组合计最多对应 4 GiB，超出的读取以 `ERR_NSH_QUOTA_EXCEEDED` 拒绝。在 Windows 上，数组还会按自身长度预留系统内存（物理内存加页面文件）。更大的文件，以及超过 64 MiB 而按文本读取或在浏览器中读取的文件，以 `ERR_FS_FILE_TOO_LARGE` 拒绝。
 
 浏览器存储按页面来源和应用命名空间隔离，文件授权与大小限制同样由 Rust 检查。OPFS 需要 HTTPS 或 localhost 等安全上下文。文件修改时间来自浏览器元数据；未知的访问时间、创建时间和权限模式为零。`rename` 使用浏览器句柄的原子移动操作，浏览器未提供该操作时返回 `ENOTSUP`。浏览器条目为普通文件或目录，`readlink` 返回 `EINVAL`。
 

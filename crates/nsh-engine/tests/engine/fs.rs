@@ -1168,9 +1168,14 @@ const code = (p) => p.then(() => "read", (e) => `${e.code} ${e.message.match(/ov
   await fs.unlink("large");
   let sum = 0;
   for (let i = 0; i < bytes.length; i += mib) sum += bytes[i];
+  // A body is what its part was when it was made, written to before or not.
+  const bodies = [0, 100].map((at) => new Response(bytes.subarray(at * mib, (at + 1) * mib)));
+  bytes[1] = bytes[100 * mib + 1] = 88;
+  const sent = await Promise.all(bodies.map(async (body) => text(new Uint8Array(await body.arrayBuffer(), 0, 6))));
   report([
     Object.getPrototypeOf(bytes) === Uint8Array.prototype, bytes.length, kept, shortened, sum,
     text(bytes.subarray(0, 5)), text(bytes.subarray(100 * mib, 100 * mib + 6)), text(bytes.subarray(-4)),
+    sent.join().replace("\0", "."),
     await code(fs.readFile("too-large")), await code(fs.readFile("too-large", "utf8")),
     (await fs.readdir(".")).join(),
   ].join("|"));
@@ -1183,7 +1188,7 @@ const code = (p) => p.then(() => "read", (e) => `${e.code} ${e.message.match(/ov
     assert_eq!(
         shown(&rx, "done"),
         format!(
-            "done true|{size}|true|true|{}|First|middle|last|\
+            "done true|{size}|true|true|{}|FXrst|mXddle|last|First.,middle|\
              ERR_FS_FILE_TOO_LARGE 2147483647|ERR_FS_FILE_TOO_LARGE 67108864|too-large",
             // The last whole MiB ends in the file's last word.
             u32::from(b'F') + u32::from(b'm') + u32::from(b'a')
@@ -1207,9 +1212,13 @@ import fs from "fs/promises";
 (async () => {
   const read = () => fs.readFile("largest");
   const held = [await read(), await read()];
-  const third = await read().then(() => "read", (e) => e.code);
-  held.pop();
-  report([held[0].length, third, (await read()).length].join());
+  const more = () => read().then((bytes) => bytes.length, (e) => e.code);
+  const third = await more();
+  // A part a body has keeps the file's place.
+  let body = new Response(held.pop().subarray(0, 1024 * 1024));
+  const kept = `${await more()} ${body.status}`;
+  body = null;
+  report([held[0].length, third, kept, await more()].join());
 })().catch((e) => report(String(e)));
 "#,
         DATA_GRANT,
@@ -1218,7 +1227,7 @@ import fs from "fs/promises";
     );
     assert_eq!(
         shown(&rx, "done"),
-        "done 2147483647,ERR_NSH_QUOTA_EXCEEDED,2147483647"
+        "done 2147483647,ERR_NSH_QUOTA_EXCEEDED,ERR_NSH_QUOTA_EXCEEDED 200,2147483647"
     );
     let _ = std::fs::remove_dir_all(root);
 }

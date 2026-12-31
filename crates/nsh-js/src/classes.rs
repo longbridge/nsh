@@ -1198,6 +1198,9 @@ impl JsHost for CallHost<'_> {
         &self,
         copy: std::rc::Rc<(nsh_core::runtime::FileCopy, nsh_core::element::Held)>,
     ) -> Result<JsRaw, PropError> {
+        let files = &mut crate::web::web(self.cx).files;
+        files.retain(|file| file.strong_count() > 0);
+        files.push(std::rc::Rc::downgrade(&copy));
         self.checked(js::file_array(self.cx, copy))
     }
 

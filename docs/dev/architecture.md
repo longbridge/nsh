@@ -91,7 +91,10 @@ Input                        native gestures -> EngineControl::dispatch_event ->
   then body chunks as they arrive (`FetchEvent`), and JS can pause reading (back pressure); a streamed request body is
   sent in chunks the stack asks for one at a time (`FetchEvent::BodyWanted`, chunked transfer encoding). A `Blob` or
   `File` body goes to the stack as the bytes the app holds (`HttpBody::Shared`), which may be a file mapped into memory:
-  no stack copies them whole (Android's asks for them in parts, as they would not fit the Java heap). ureq
+  no stack copies them whole (Android's asks for them in parts, as they would not fit the Java heap). So does a part of
+  a file past 64 MiB that `readFile` returned: `FileCopy::part` maps it a second time, as it is at the call, and the
+  stack's thread waits for the disk, not the engine's (Android's part is copied: a released app has no way to tell
+  that nothing wrote to it). ureq
   reads the environment's proxy only; on Windows `nsh_core::system_proxy` gives `nsh_engine::net` and the image
   loader the one set in the system (`nsh test` does not use it).
 

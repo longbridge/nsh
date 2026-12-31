@@ -352,6 +352,13 @@ enum BodyBytes {
     /// A `Blob`'s, shared with it: a `File`'s may be a file mapped into
     /// memory, which a copy would load whole.
     Blob(nsh_core::ImageData),
+    /// Of a large file's array: read from the disk by whoever sends them.
+    #[cfg(not(target_arch = "wasm32"))]
+    File {
+        bytes: nsh_core::ImageData,
+        /// Its copy, of the app's quota while anything needs it.
+        copy: js::FileBytes,
+    },
 }
 
 impl Deref for BodyBytes {
@@ -361,6 +368,8 @@ impl Deref for BodyBytes {
         match self {
             BodyBytes::Own(b) => b,
             BodyBytes::Blob(b) => b,
+            #[cfg(not(target_arch = "wasm32"))]
+            BodyBytes::File { bytes, .. } => bytes,
         }
     }
 }
@@ -409,8 +418,15 @@ fn extract_body(cx: Ctx, init: Raw) -> R<(Body, Option<String>)> {
         let mime = (!b.mime.is_empty()).then(|| b.mime.clone());
         return Ok((Body::known(BodyBytes::Blob(b.image_data())), mime));
     }
-    if let Some(bytes) = js::buffer_source(cx, init) {
-        return Ok((Body::bytes(bytes), None));
+    #[cfg(not(target_arch = "wasm32"))]
+    if !super::web(cx).files.is_empty()
+        && let Some((bytes, copy)) = js::file_part(cx, &super::web(cx).files, init)
+    {
+        return Ok((Body::known(BodyBytes::File { bytes, copy }), None));
+    }
+    // SAFETY: copied before any JS runs.
+    if let Some(bytes) = unsafe { js::bytes_of(cx, init) } {
+        return Ok((Body::known(BodyBytes::Own(bytes.into())), None));
     }
     if blob::is_form_data(cx, init) {
         let (bytes, mime) = blob::encode_multipart(cx, init)?;
@@ -1335,6 +1351,9 @@ pub(crate) struct Inflight {
     body_reader: V,
     signal: V,
     abort_algorithm: u32,
+    /// The large file the body is of ([`BodyBytes::File`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    _file: Option<js::FileBytes>,
     /// The response has no body (HEAD, 204, ...).
     null_body: bool,
     redirect_error: bool,
@@ -1535,6 +1554,8 @@ fn start_fetch(cx: Ctx, input: Raw, init: Raw) -> R<V> {
     if !list.iter().any(|(n, _)| n == "accept") {
         list.push(("accept".to_owned(), "*/*".to_owned()));
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut file = None;
     let http_body = if !body_stream.is_undefined() {
         if readable::is_disturbed(cx, body_stream.raw())?
             || readable::is_locked(cx, body_stream.raw())?
@@ -1547,6 +1568,11 @@ fn start_fetch(cx: Ctx, input: Raw, init: Raw) -> R<V> {
             Some(b) if b.is_empty() => HttpBody::Empty,
             Some(BodyBytes::Own(b)) => HttpBody::Bytes(b.to_vec()),
             Some(BodyBytes::Blob(b)) => HttpBody::Shared(b),
+            #[cfg(not(target_arch = "wasm32"))]
+            Some(BodyBytes::File { bytes, copy }) => {
+                file = Some(copy);
+                HttpBody::Shared(bytes)
+            }
             None => HttpBody::Empty,
         }
     };
@@ -1576,6 +1602,8 @@ fn start_fetch(cx: Ctx, input: Raw, init: Raw) -> R<V> {
             body_reader,
             signal,
             abort_algorithm,
+            #[cfg(not(target_arch = "wasm32"))]
+            _file: file,
             null_body: method == "HEAD",
             redirect_error: redirect == "error",
             paused: false,

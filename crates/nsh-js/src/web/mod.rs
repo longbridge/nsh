@@ -267,6 +267,9 @@ pub(crate) struct Web {
     /// The requests in flight.
     pub(crate) fetches: rustc_hash::FxHashMap<crate::net::RequestId, fetch::Inflight>,
     pub(crate) next_fetch: crate::net::RequestId,
+    /// The large files JS has arrays of ([`js::file_part`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) files: Vec<std::rc::Weak<(nsh_core::runtime::FileCopy, nsh_core::element::Held)>>,
     /// What relative request URLs resolve against ([`crate::HostOptions`]
     /// `base_url`).
     pub(crate) base_url: Option<::url::Url>,
