@@ -397,6 +397,10 @@ impl<M: TextEngine> Core<M> {
     /// the header it shows (`None`: estimate it from the bar's height and
     /// the safe area). Used for screens that lay their content out below
     /// the header (not large titles or transparent headers).
+    ///
+    /// `height` is in the platform's points, unlike the other sizes the core
+    /// is given: the header does not grow with the UI scale, and a platform
+    /// reports it only when it changes ([`Core::set_ui_scale`]).
     pub fn set_screen_header(&mut self, id: NodeId, height: Option<Points>) {
         let Ok(key) = self.key(id) else { return };
         let height = height.map(|h| h.0).filter(|h| h.is_finite() && *h >= 0.0);
