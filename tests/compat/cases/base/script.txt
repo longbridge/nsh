@@ -2231,6 +2231,7 @@ absent 8
 # Each item is as wide as `itemClass` says, in a row with the app's gap:
 # the current page after Previous, 1, the ellipsis, 3 and 4.
 frame parent:text:5 160 0 30 30
+frame parent:text:20 288 0 30 30
 style text:5 fontSize 12
 # The current page is selected for screen readers (`selected:` styles
 # it); every page is a button that takes presses, and so are Previous
@@ -2264,6 +2265,8 @@ expect Page 6 of 20
 # press, so it is nothing to tap.
 tap text:20
 expect Page 20 of 20
+# The last page stays put when only one ellipsis is visible.
+frame parent:text:20 288 0 30 30
 prop label:Next accessibilityState disabled=true
 style label:Next opacity 0.5
 prop label:Previous accessibilityState {}
@@ -2287,18 +2290,18 @@ tap id:disable
 prop label:Previous accessibilityState {}
 # `renderItem` draws every item from its state: its kind and page, the
 # current one, what takes no press, the pages an ellipsis leaves out.
-# As many pages show near either end as in the middle.
+# Near either end one more page takes the place of the second ellipsis.
 expect previous 1 off
 expect page 1 now
 expect page 3
-expect page 4
-expect 5-9999 hidden
+expect page 5
+expect 6-9999 hidden
 expect page 10000
 expect next 2
 tap text:page 10000
 expect page 10000 now
-expect 2-9996 hidden
-expect page 9997
+expect 2-9995 hidden
+expect page 9996
 expect next 10000 off
 expect previous 9999
 covers [nsh/base] Pagination
