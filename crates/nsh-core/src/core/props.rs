@@ -2387,13 +2387,6 @@ impl<M: TextEngine> Core<M> {
                     flags |= dirty::VIEW_PROPS;
                 }
             }
-            Prop::ScrolledPlace(place) => {
-                let props = node.props.get_or_insert_default();
-                if props.scrolled_place.as_deref() != place.as_ref() {
-                    props.scrolled_place = place.map(Box::new);
-                    flags |= dirty::VIEW_PROPS;
-                }
-            }
             Prop::ContinuesText(value) => {
                 let props = node.props.get_or_insert_default();
                 if props.continues_text != value {
@@ -2893,6 +2886,13 @@ impl<M: TextEngine> Core<M> {
                 };
                 let c = &mut input.config;
                 let remeasure = match prop {
+                    Prop::ScrolledPlace(place) => {
+                        if input.scrolled_place.as_deref() != place.as_ref() {
+                            input.scrolled_place = place.map(Box::new);
+                            self.mark(key, dirty::INPUT_PLACE);
+                        }
+                        return Ok(());
+                    }
                     Prop::Placeholder(text) => {
                         c.placeholder = text;
                         true

@@ -526,6 +526,11 @@ fn scale_item(item: &mut MountItem, s: f32, ratio: f32) {
         M::ViewProps { props, .. } => view_props(props, s, ratio),
         M::Input { config, .. } => input_config(config, s),
         M::InputContent { content, .. } => *content *= s,
+        M::ScrolledPlace { place, .. } => {
+            if let Some(place) = place {
+                place.origin *= s;
+            }
+        }
         M::ScreenConfig { config, .. } => screen_config(config, s),
         M::ModalConfig { config, .. } => {
             for d in &mut config.detents {

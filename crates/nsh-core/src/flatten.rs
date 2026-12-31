@@ -690,6 +690,7 @@ fn subject(item: &MountItem) -> Option<NodeId> {
         | M::Input { id, .. }
         | M::InputValue { id, .. }
         | M::InputContent { id, .. }
+        | M::ScrolledPlace { id, .. }
         | M::ScreenConfig { id, .. }
         | M::NativeProps { id, .. }
         | M::ModalConfig { id, .. }

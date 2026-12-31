@@ -590,7 +590,8 @@ impl Mounter {
             | MountItem::ComponentPropSlots { .. }
             | MountItem::TreeOrder(_)
             | MountItem::ProjectStates { .. }
-            | MountItem::Directions(_) => {}
+            | MountItem::Directions(_)
+            | MountItem::ScrolledPlace { .. } => {}
         }
     }
 

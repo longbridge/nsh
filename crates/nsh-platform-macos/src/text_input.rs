@@ -412,6 +412,9 @@ pub(crate) struct InputState {
     configured: Cell<bool>,
     /// Content box; the whole view until the core sends one.
     content: Cell<Option<Bounds<Points>>>,
+    /// The point of scrolled content it follows from outside
+    /// ([`scrolled_on`]).
+    pub(crate) scrolled_place: Cell<Option<nsh_core::ScrolledPlace>>,
     /// Where the pad is hosted while the transforms above the input cannot
     /// show an AppKit view where it is ([`lifted`]); `None` while it is
     /// hosted on the input's own view.
@@ -4750,6 +4753,7 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
             config: RefCell::new(InputConfig::default()),
             configured: Cell::new(false),
             content: Cell::new(None),
+            scrolled_place: Cell::new(None),
             lift: RefCell::new(None),
             clips: RefCell::new(Vec::new()),
             count: Cell::new(0),
@@ -7057,16 +7061,14 @@ fn commit_for_input_method(area: &TextArea) {
 }
 
 /// How far right and down of `area` the place it follows in scroll views
-/// beside it is by now ([`ViewProps::scrolled_place`]): its editor's caret.
+/// beside it is by now ([`MountItem::ScrolledPlace`]): its editor's caret.
 /// The scroll views are ahead of what the core last placed.
 ///
-/// [`ViewProps::scrolled_place`]: nsh_core::ViewProps::scrolled_place
+/// [`MountItem::ScrolledPlace`]: nsh_core::MountItem::ScrolledPlace
 fn scrolled_on(area: &TextArea) -> (f64, f64) {
     let on = || {
-        let ns = area.ivars().get()?.view.load()?;
-        let view = NshView::from_ns(&ns)?;
-        let place = *view.state().props().scrolled_place.as_deref()?;
-        let surface = view.surface()?;
+        let (surface, view, input) = area.ivars().get()?.get()?;
+        let place = input.scrolled_place.get()?;
         // Not while a batch is being applied, whose frames are the core's.
         let mounter = surface.mounter.try_borrow().ok()?;
         let offset = |id: Option<NodeId>| {

@@ -2146,6 +2146,7 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
         | MountItem::Directions(_)
         | MountItem::Overflow { .. }
         | MountItem::AnimationBindings { .. }
+        | MountItem::ScrolledPlace { .. }
         | MountItem::Animation(_) => {}
     }
 }

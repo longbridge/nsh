@@ -709,7 +709,9 @@ impl Mounter {
                 MountItem::Overflow { .. }
                 | MountItem::LayoutDirection { .. }
                 | MountItem::Directions(_)
-                | MountItem::FrameFrom { .. } => {}
+                | MountItem::FrameFrom { .. }
+                // No input method asks for it.
+                | MountItem::ScrolledPlace { .. } => {}
                 other => {
                     if self.unhandled.insert(discriminant(&other)) {
                         log::warn!("terminal: mount operation not implemented: {other:?}");

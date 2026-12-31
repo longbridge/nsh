@@ -1287,9 +1287,10 @@ pub trait Element: IntoElement + Sized {
         self
     }
 
-    /// The point of scrolled content the view follows from outside its
-    /// scroll views ([`crate::ViewProps::scrolled_place`]). Internal: only
-    /// the base components' editors use it; not part of the public API.
+    /// The point of scrolled content the input follows from outside its
+    /// scroll views ([`crate::MountItem::ScrolledPlace`]); nothing on other
+    /// views. Internal: only the base components' editors use it; not part
+    /// of the public API.
     #[doc(hidden)]
     fn __scrolled_place(mut self, place: impl IntoReactive<Option<crate::ScrolledPlace>>) -> Self {
         super::host::bind_prop(self.node(), place, Prop::ScrolledPlace);

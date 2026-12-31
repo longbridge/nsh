@@ -1358,6 +1358,17 @@ pub enum MountItem {
         /// Content box relative to the view.
         content: Bounds<Points>,
     },
+    /// The point of scrolled content an input follows from outside its
+    /// scroll views, for the platform to work out where the input belongs
+    /// between the core's frames (`Element::__scrolled_place`). Hidden: only
+    /// components set it.
+    #[doc(hidden)]
+    ScrolledPlace {
+        /// Input view.
+        id: NodeId,
+        /// The point; `None` once it follows none.
+        place: Option<crate::ScrolledPlace>,
+    },
     /// Configure a screen: in the batch that inserts it into its stack, and
     /// in each batch that changes its options. Its place in the batch is not
     /// fixed (it may come after the screen's `Insert`, at the end of the

@@ -162,7 +162,8 @@ pub(crate) fn encode(
         match item {
             MountItem::TreeOrder(_)
             | MountItem::ProjectStates { .. }
-            | MountItem::Directions(_) => {}
+            | MountItem::Directions(_)
+            | MountItem::ScrolledPlace { .. } => {}
             MountItem::Create { id, kind } => {
                 e.int(CREATE);
                 e.int(id as i32);

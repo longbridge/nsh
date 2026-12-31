@@ -1432,6 +1432,7 @@ impl Mounter {
             | MountItem::LayoutAnimation(_)
             | MountItem::Animation(_)
             | MountItem::Directions(_)
+            | MountItem::ScrolledPlace { .. }
             | MountItem::ScreenConfig { .. }
             | MountItem::ModalConfig { .. } => {}
         }
@@ -2891,7 +2892,8 @@ impl Mounter {
             MountItem::Keymap(keymap) => self.target.keymap().set(keymap),
             MountItem::TreeOrder(_)
             | MountItem::ProjectStates { .. }
-            | MountItem::Directions(_) => {}
+            | MountItem::Directions(_)
+            | MountItem::ScrolledPlace { .. } => {}
         }
         false
     }

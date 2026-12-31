@@ -440,6 +440,9 @@ impl<M: TextEngine> Core<M> {
             if !input.value.is_empty() {
                 flags |= dirty::INPUT_VALUE;
             }
+            if input.scrolled_place.is_some() {
+                flags |= dirty::INPUT_PLACE;
+            }
         }
         if let Some(component) = node.rare.as_deref_mut().and_then(|r| r.component.as_mut()) {
             // The new component gets every property, and its slots' names.
@@ -940,6 +943,10 @@ impl<M: TextEngine> Core<M> {
                         count: input.count,
                     });
                 }
+                if flags & dirty::INPUT_PLACE != 0 {
+                    let place = input.scrolled_place.as_deref().copied();
+                    self.mount.push(MountItem::ScrolledPlace { id, place });
+                }
             }
             if flags & dirty::TEXT_MOUNT != 0 {
                 self.queue_text(key);
@@ -1044,7 +1051,10 @@ impl<M: TextEngine> Core<M> {
         // A size measured with a composition does not stand for the one
         // measured once it ended ([`InputState::composed_size`]); what a
         // commit shows before the composition ends is the value already.
-        let composing = input.composing.as_ref().is_some_and(|c| *c != input.value);
+        let composing = input
+            .composing
+            .as_ref()
+            .is_some_and(|c| **c != *input.value);
         if input.content_size == Some(size) && (composing || !input.composed_size) {
             return;
         }

@@ -1824,3 +1824,39 @@ fn multiline_input_rounds_line_height_through_text_engine_and_remounts() {
             .borrow()
     );
 }
+
+/// Told once, again only when it changes, and to a view made again: in the
+/// platform's points, as the frames it is compared with.
+#[test]
+fn an_input_tells_the_scrolled_place_it_follows() {
+    let places = |batch: Option<MountBatch>| -> Vec<_> {
+        let items = batch.map(|b| b.items).unwrap_or_default();
+        let place = |i: &MountItem| match i {
+            MountItem::ScrolledPlace { id, place } => Some((*id, place.map(|p| p.origin))),
+            _ => None,
+        };
+        items.iter().filter_map(place).collect()
+    };
+    let origin = crate::geometry::point(px(3.0), px(40.0));
+    let follow = |c: &mut Core<_>, id, place| {
+        let prop = Prop::ScrolledPlace(place);
+        c.apply(Op::SetProp { id, prop }).unwrap();
+    };
+    let place = Some(crate::ScrolledPlace {
+        vertical: Some(ROOT_ID),
+        horizontal: None,
+        origin,
+    });
+    let mut c = input_core();
+    follow(&mut c, 2, place);
+    follow(&mut c, ROOT_ID, place);
+    assert_eq!(places(c.commit()), [(2, Some(origin))], "only the input");
+    follow(&mut c, 2, place);
+    assert_eq!(places(c.commit()), []);
+
+    c.set_ui_scale(2.0);
+    let scaled = crate::geometry::point(px(6.0), px(80.0));
+    assert_eq!(places(c.commit()), [(2, Some(scaled))]);
+    follow(&mut c, 2, None);
+    assert_eq!(places(c.commit()), [(2, None)]);
+}
