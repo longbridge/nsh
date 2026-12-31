@@ -1493,22 +1493,17 @@ fn pair_details(items: &[BlockItem<'_>], has_tables: bool) -> Vec<Option<usize>>
     pairs
 }
 
-/// Serializes `detailsSummary` as a single-line `<summary>...</summary>` HTML
-/// element so raw line endings cannot split the CommonMark HTML block.
-fn details_summary_html(summary: &Node) -> String {
-    let html = DomSerializer::from_schema(summary.ty().schema()).serialize_node(summary);
-    if !html.contains(['\r', '\n']) {
-        return html;
+/// A blank line would end the Markdown HTML block. Character references
+/// keep line endings in preformatted text and attributes on a single line.
+fn single_line_html(node: &Node) -> String {
+    let mut html = DomSerializer::from_schema(node.ty().schema()).serialize_node(node);
+    if html.contains('\n') {
+        html = html.replace('\n', LINE_FEED_REFERENCE);
     }
-    let mut out = String::with_capacity(html.len());
-    for c in html.chars() {
-        match c {
-            '\r' => out.push_str("&#13;"),
-            '\n' => out.push_str(LINE_FEED_REFERENCE),
-            _ => out.push(c),
-        }
+    if html.contains('\r') {
+        html = html.replace('\r', "&#13;");
     }
-    out
+    html
 }
 
 // An HTML block holding a table.
@@ -1661,7 +1656,7 @@ impl Writer<'_> {
         } else {
             "<details>"
         };
-        let summary = details_summary_html(node.child(0));
+        let summary = single_line_html(node.child(0));
         let body = self.blocks(node.child(1));
         if body.is_empty() {
             format!("{open_tag}\n{summary}\n\n</details>")
@@ -1675,9 +1670,7 @@ impl Writer<'_> {
     fn table(&self, table: &Node) -> String {
         match self.pipe_table(table) {
             Some(text) => text,
-            None => DomSerializer::from_schema(table.ty().schema())
-                .serialize_node(table)
-                .replace('\n', " "),
+            None => single_line_html(table),
         }
     }
 
@@ -3846,6 +3839,16 @@ mod tests {
     }
 
     #[test]
+    fn a_tab_that_indents_a_line_is_not_its_text() {
+        let schema = starter::schema();
+        let f = MarkdownFormat::default();
+        for md in ["- a\n\tb", "> a\n>\tb"] {
+            let doc = f.parse(&schema, md).unwrap();
+            assert_eq!(doc.text_content(), "a\nb", "{md:?}");
+        }
+    }
+
+    #[test]
     fn paragraph_trailing_whitespace_in_copied_inline_content() {
         let schema = starter::schema();
         let f = MarkdownFormat::default();
@@ -4461,6 +4464,15 @@ mod tests {
             (large.child_count(), large.child(1).child_count()),
             (1001, 1)
         );
+    }
+
+    #[test]
+    fn markdown_keeps_line_breaks_in_a_table_code_block() {
+        let schema = crate::rich_editor::tables::test_util::schema();
+        let md = "<table><tr><td><pre><code>one&#10;&#10;  two</code></pre></td></tr></table>";
+        let (doc, out) = round_trip_in(schema, md);
+        assert_eq!(doc.text_content(), "one\n\n  two");
+        assert_eq!(out.lines().count(), 1);
     }
 
     #[test]

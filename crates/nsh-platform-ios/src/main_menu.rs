@@ -159,7 +159,8 @@ fn focused(mtm: MainThreadMarker) -> Option<Retained<UIView>> {
 
 /// `buildMenuWithBuilder:` of the app delegate: adds the app's menu to the
 /// system's main menu. A menu titled as one of the system's (File, View) adds
-/// to it, as does one that has a role's items: Edit's, or About.
+/// to it, whatever language each is in, as does one that has a role's items:
+/// Edit's, or About.
 pub(crate) fn build(builder: &ProtocolObject<dyn UIMenuBuilder>) {
     let mtm = builder.mtm();
     if !builder
@@ -215,11 +216,19 @@ pub(crate) fn build(builder: &ProtocolObject<dyn UIMenuBuilder>) {
         }
     }
     for (label, nested, elements) in menus {
-        let titled = system.into_iter().find(|id| {
-            builder
-                .menuForIdentifier(id)
-                .is_some_and(|menu| menu.title().to_string() == label)
-        });
+        let titled = system
+            .into_iter()
+            .find(|id| {
+                builder
+                    .menuForIdentifier(id)
+                    .is_some_and(|menu| menu.title().to_string() == label)
+            })
+            .or_else(|| {
+                let id = standard_menu(label)?;
+                let menu = builder.menuForIdentifier(id)?;
+                retitle(builder, &menu, label);
+                Some(id)
+            });
         let into = titled.or_else(|| {
             if label.is_empty() || has_role(nested, |role| role == MenuRole::About) {
                 Some(application)
@@ -249,6 +258,46 @@ pub(crate) fn build(builder: &ProtocolObject<dyn UIMenuBuilder>) {
             menu.built = commands.built;
         }
     });
+}
+
+/// The system's menu that `title` names in one of the languages NSH
+/// translates its own menus to (`nsh-core`'s `desktop/menu.json`), as Apple
+/// or Microsoft words it: the app's language need not be the iPad's.
+fn standard_menu(title: &str) -> Option<&'static UIMenuIdentifier> {
+    // SAFETY: UIKit's constants.
+    unsafe {
+        Some(match &*title.to_lowercase() {
+            "file" | "ファイル" | "文件" | "檔案" | "파일" | "archivo" | "fichier" | "ablage"
+            | "datei" | "arquivo" | "файл" => UIMenuFile,
+            "edit" | "編集" | "编辑" | "編輯" | "편집" | "edición" | "editar" | "édition"
+            | "bearbeiten" | "правка" | "modifica" => UIMenuEdit,
+            "format" | "フォーマット" | "書式" | "格式" | "포맷" | "서식" | "formato"
+            | "formatar" | "формат" => UIMenuFormat,
+            "view" | "表示" | "显示" | "查看" | "顯示方式" | "檢視" | "보기" | "visualización"
+            | "ver" | "présentation" | "affichage" | "darstellung" | "ansicht" | "visualizar"
+            | "exibir" | "вид" | "vista" | "visualizza" => UIMenuView,
+            "window" | "ウインドウ" | "窗口" | "視窗" | "윈도우" | "ventana" | "fenêtre"
+            | "fenster" | "janela" | "окно" | "finestra" => UIMenuWindow,
+            "help" | "ヘルプ" | "帮助" | "輔助說明" | "說明" | "도움말" | "ayuda" | "aide"
+            | "hilfe" | "ajuda" | "справка" | "aiuto" | "guida" => UIMenuHelp,
+            _ => return None,
+        })
+    }
+}
+
+/// Gives the system's `menu` the app's title for it, so that the bar reads in
+/// the app's language.
+fn retitle(builder: &ProtocolObject<dyn UIMenuBuilder>, menu: &UIMenu, title: &str) {
+    let id = menu.identifier();
+    let titled = UIMenu::menuWithTitle_image_identifier_options_children(
+        &NSString::from_str(title),
+        menu.image().as_deref(),
+        Some(&id),
+        menu.options(),
+        &menu.children(),
+        builder.mtm(),
+    );
+    builder.replaceMenuForIdentifier_withMenu(&id, &titled);
 }
 
 /// Whether an item of `items`, or of a menu in them, has a role `is` takes.
@@ -529,6 +578,23 @@ mod tests {
         assert!(same_key(&shortcut("mod+shift+["), "{", command));
         assert!(same_key(&shortcut("mod+plus"), "+", command));
         assert!(!same_key(&shortcut("mod+["), "{", command));
+    }
+
+    #[test]
+    fn a_title_names_the_systems_menu_in_any_language() {
+        // SAFETY: UIKit's constants.
+        let (file, view) = unsafe { (UIMenuFile, UIMenuView) };
+        for (title, menu) in [
+            ("File", Some(file)),
+            ("文件", Some(file)),
+            ("Ablage", Some(file)),
+            ("查看", Some(view)),
+            ("Présentation", Some(view)),
+            ("Go", None),
+            ("", None),
+        ] {
+            assert_eq!(standard_menu(title), menu, "{title}");
+        }
     }
 
     #[test]

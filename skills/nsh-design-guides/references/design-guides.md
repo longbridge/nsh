@@ -244,8 +244,9 @@ first design how the object enters the user's mental model.
 
 Use Liquid Glass deliberately for floating surfaces over content. On supported Apple platforms, use the native material
 and provide an appropriate fallback elsewhere. Inspect it over light and dark moving content: an opaque fill can hide
-the effect, while too little tint can make controls unreadable. The material supplies its own edge, so add borders or
-shadows only when the result needs them. Ordinary settings lists may be clearer with solid grouped surfaces; follow the
+the effect, while too little tint can make controls unreadable. The color goes in `glassTintColor`, never in a fill over
+the glass. A border doubles the material's own rim; a surface on a white page still needs a hairline shadow to show an
+edge. Ordinary settings lists may be clearer with solid grouped surfaces; follow the
 product's design and the user's preference rather than applying glass everywhere.
 
 ### Hierarchy
@@ -1633,9 +1634,9 @@ Decide what each platform draws from the window down, and gate fallbacks on OS v
 
 | Platform | Window chrome / behind-window glass | Floating surfaces (popovers, composers, sheets, pills) |
 | --- | --- | --- |
-| **macOS 26+** | Transparent window (`transparent: true`) with `glassEffect: "regular"` and calibrated `glassTintColor` + wash, or system `backdrop: "sidebar"` | `glassEffect: "regular"` (or `"regular interactive"` on controls) + `backdropFilter` fallback; light wash on dense lists, bare on floating pills |
+| **macOS 26+** | Plain fills, opaque: a window-sized glass or material is composited again on every frame (see [Where glass belongs](#where-glass-belongs-chrome-floating-panes-and-content)). A window that must show the desktop: `backdrop: "sidebar"` | `glassEffect: "regular"` (`"regular interactive"` on controls) + `glassTintColor`, `backgroundColor: "transparent"`, a hairline and one soft shadow of its own |
 | **macOS 14–15** | Transparent window + `macos={{ backdrop: { material: "underWindowBackground", blending: "behindWindow", state: "active" } }}` under a denser theme wash (~0.75–0.85) | `backdropFilter: "blur(24px) saturate(1.4)"` + tinted wash (`glassEffect` draws nothing before macOS 26) |
-| **iOS 26+** | Native `NavPage` chrome | **Bare native glass**: `glassEffect: "regular"`, `backgroundColor: "transparent"`, `borderWidth: 0`, `boxShadow: "none"` (plus `backdropFilter` fallback) |
+| **iOS 26+** | Native `NavPage` chrome | `glassEffect: "regular"` + `glassTintColor`, `backgroundColor: "transparent"`, `borderWidth: 0`; a hairline shadow where the page behind is white |
 | **iOS < 26** | Native `NavPage` chrome | `backdropFilter: "blur(20px)"` with a light tint on floating composers (~0.25) or near-opaque fill (~0.90) + 1 pt hairline on menus and sheets |
 | **Android 13+ (API 33+)** | Solid or lightly tinted theme surface | `glassEffect` + `glassTintColor` + `backdropFilter` (NSH renders a matching frosted glass material with refracting edge) |
 | **Android < 12 (API < 31)** | Opaque theme surface | **Opaque** fill (no backdrop blur is available) |
@@ -1654,9 +1655,9 @@ Key rules that prevent broken translucency across platforms:
   `parseInt(platform.version, 10) < 26` and apply an explicit `behindWindow` `macos.backdrop` (`.macos_backdrop(...)` in
   Rust) only on those older versions. Leave `macos.backdrop` `undefined` (`None`) on macOS 26+, because an explicit
   backdrop overrides `glassEffect`.
-- **Keep iOS 26+ floating glass bare.** iOS draws a view's `backgroundColor` *over* its glass material. Even a 30–50%
-  fill veils Liquid Glass on floating composers, menus, and sheets. On iOS 26+, set `backgroundColor: "transparent"`,
-  `borderWidth: 0`, and `boxShadow: "none"` on those surfaces and let the material supply its own rim and elevation.
+- **Never fill over the glass.** iOS and macOS draw a view's `backgroundColor` *over* its glass material. Even a 30–50%
+  fill turns a composer, a menu or a button into a flat grey slab. Set `backgroundColor: "transparent"` and
+  `borderWidth: 0`, and put the color, and the contrast the text needs, in `glassTintColor`.
 - **Reproduce the translucent window cleanly on Windows 11.** Use Acrylic (`backdrop: "popover"`) rather than Mica when
   you want the desktop behind the window to show through—Mica only tints with the wallpaper. Turn off `NavPage`'s
   `contentBackground={false}` on pages that should expose the material. For popups and overlays over native canvases on
@@ -1668,10 +1669,19 @@ Key rules that prevent broken translucency across platforms:
 ```tsx tabs
 import { platform, type MacOsBackdrop, type ViewStyle } from "nsh";
 
+const version = Number.parseInt(platform.version, 10);
 const isMac = platform.os === "macos";
-const preLiquidMac = isMac && parseInt(platform.version, 10) < 26;
-const isIosGlass = platform.os === "ios" && parseFloat(platform.version) >= 26;
-const noBlur = platform.os === "linux" || (platform.os === "android" && Number(platform.version) < 31);
+const preLiquidMac = isMac && version < 26;
+
+/** What this system draws behind a floating surface: Liquid Glass, a blur, or a plain fill. */
+export type Material = "liquid" | "blur" | "opaque";
+const material: Material =
+  (isMac || platform.os === "ios") && version >= 26 ? "liquid"
+  : platform.os === "android" ? (version >= 33 ? "liquid" : version >= 31 ? "blur" : "opaque")
+  : platform.os === "linux" ? "opaque"
+  : "blur";
+// Windows cannot be relied on to blur what is behind a popup: nearly opaque there.
+const blurFill = platform.os === "windows" ? 0.96 : 0.78;
 
 /** Behind-window blur fallback on macOS 14–15 only (an explicit backdrop overrides glassEffect on macOS 26+). */
 export function glassWindowBackdrop(): MacOsBackdrop | undefined {
@@ -1680,28 +1690,46 @@ export function glassWindowBackdrop(): MacOsBackdrop | undefined {
     : undefined;
 }
 
-/** Floating panel or menu surface across Apple Liquid Glass, Windows, Android, and Linux. */
-export function floatingGlassSurface(tint: string, radius: number): ViewStyle {
-  if (isIosGlass) {
-    return {
-      borderRadius: radius,
-      borderCurve: "continuous",
-      borderWidth: 0,
-      backgroundColor: "transparent",
-      boxShadow: "none",
-      glassEffect: "regular",
-      backdropFilter: "blur(20px)",
-    };
+/**
+ * A floating surface: a composer, a menu, a bar. `material` is a parameter so that a headless test, whose system has no
+ * version, can check each one. The colors are the app's own; name them in its theme. The tints lie
+ * between a menu's and a composer's in the table below.
+ */
+export function floatingGlass(radius: number, dark: boolean, on = material): ViewStyle {
+  const shape = { borderRadius: radius, borderWidth: 0 } as const;
+  // The dark surface's light line is an inset: outside the edge, the glass refracts it into bright smears.
+  const boxShadow = dark
+    ? "0 0 0 0.5px rgba(0,0,0,0.48), 0 6px 20px rgba(0,0,0,0.42), inset 0 0 0 0.5px rgba(255,255,255,0.14)"
+    : "0 0 0 0.5px rgba(0,0,0,0.16), 0 6px 20px rgba(0,0,0,0.10)";
+  switch (on) {
+    case "liquid":
+      return {
+        ...shape,
+        boxShadow,
+        backgroundColor: "transparent", // the color is the tint: a fill over the glass hides it
+        glassEffect: "regular",
+        glassTintColor: dark ? "rgba(14, 18, 24, 0.55)" : "rgba(255, 255, 255, 0.34)",
+      };
+    case "blur":
+      return {
+        ...shape,
+        boxShadow,
+        backgroundColor: dark ? `rgba(18, 22, 29, ${blurFill})` : `rgba(255, 255, 255, ${blurFill})`,
+        backdropFilter: "blur(24px) saturate(1.6)",
+      };
+    case "opaque":
+      return { ...shape, boxShadow, backgroundColor: dark ? "#12161d" : "#ffffff" };
   }
-  if (noBlur || platform.os === "windows") {
-    return { borderRadius: radius, borderCurve: "continuous", backgroundColor: tint };
-  }
+}
+
+/** A round main action on glass (a composer's send): black glass, white in dark. Its icon is in the page's color. */
+export function glassMainAction(dark: boolean, disabled = false, on = material): ViewStyle {
+  const color = dark ? "255, 255, 255" : "0, 0, 0";
+  if (on !== "liquid") return { backgroundColor: `rgb(${color})` };
   return {
-    borderRadius: radius,
-    borderCurve: "continuous",
-    glassEffect: "regular",
-    backdropFilter: "blur(24px) saturate(1.6)",
-    backgroundColor: tint, // pass translucent tint token (e.g. ~0.72 alpha on macOS)
+    backgroundColor: "transparent",
+    glassEffect: disabled ? "regular" : "regular interactive",
+    glassTintColor: `rgba(${color}, 0.88)`,
   };
 }
 ```
@@ -1710,6 +1738,7 @@ export function floatingGlassSurface(tint: string, radius: number): ViewStyle {
 use nsh_core::effects::{
     GlassEffect, MacOsBackdrop, MacOsBackdropBlending, MacOsBackdropMaterial, MacOsBackdropState,
 };
+use nsh_core::prelude::*;
 use nsh_core::style::BorderCurve;
 
 fn macos_pre_liquid_backdrop(pre_liquid_mac: bool) -> Option<MacOsBackdrop> {
@@ -1723,37 +1752,40 @@ fn macos_pre_liquid_backdrop(pre_liquid_mac: bool) -> Option<MacOsBackdrop> {
     Some(b)
 }
 
-fn interactive_glass_pill<E: StyleBuilder>(el: E, is_mac_glass: bool) -> E {
+/// The color is the glass's tint, with no fill over it: `tint` has the alpha the table below gives.
+fn interactive_glass_pill<E: Styled>(el: E, liquid: bool, tint: AdaptiveColor, fill: AdaptiveColor) -> E {
     let el = el.rounded_full().border_curve(BorderCurve::Circular);
-    if is_mac_glass {
+    if liquid {
         el.glass_effect(GlassEffect::Regular.interactive())
-            .backdrop_blur(px(24.0))
+            .glass_tint_color(Some(tint))
     } else {
-        el
+        el.bg(fill)
     }
 }
 ```
 
 ### Where glass belongs: chrome, floating panes, and content
 
-Choose one of two proven desktop compositions rather than making every container translucent:
+Glass is for small parts that float over content that moves: a composer, a menu, a pill, a toolbar's buttons, the
+selected tab. The page itself, its cards and its settings groups are plain fills.
 
-1. **Glass chrome + opaque work canvas.** Put Liquid Glass on the window ground (sidebar, toolbar, gutters between
-   panes) and floating overlays (command palette, popovers, dialogs, toasts). Keep the primary work surface (editor,
-   terminal, document canvas) **opaque** in its theme's exact background color so text contrast never fights the
-   wallpaper and light themes never wash out.
-2. **Floating clear-glass pane on system material.** Put the window on the system sidebar material (`backdrop: "sidebar"`
-   on macOS, `"popover"` Acrylic on Windows) and float the primary content pane inset from the window edges with
-   `glassEffect: "clear"` and `backgroundColor: "transparent"` on macOS, marked by a faint hairline rim and **no drop
-   shadow** (a shadow under a large translucent pane both reads as a smudge and forces extra mask redraws while resizing).
-   On Windows, give the window tint one strong layer and let the inset pane add only a thin wash (~0.25–0.30 alpha)—or
-   match the window and pane opacity—so the sidebar and content read as one continuous sheet of glass rather than two
-   competing greys.
+- **No glass as large as the window or a pane.** The system composites glass, and blurs what is behind a window's
+  material, again on every frame. In one app on an M3 MacBook, a window material under a window-sized and a pane-sized
+  glass held scrolling at about 55 frames a second on a 120 Hz display while the main thread was nearly idle; plain fills
+  in the same colors gave about 115, with the glass of the composer and the buttons kept. Pick the fills by sampling what
+  the glass showed. The main thread's frame time does not show this cost: count the frames that reach the screen.
+- **A window that must show the desktop** takes one system material (`backdrop: "sidebar"` on macOS, `"popover"` Acrylic
+  on Windows) at that cost, with nothing opaque over it and no glass pane on top. Measure scrolling with it on the slowest
+  Mac you support. On Windows, give the window tint one strong layer and let an inset pane add only a thin wash
+  (~0.25–0.30 alpha), so the sidebar and content read as one continuous sheet rather than two competing greys.
+- **Keep reading and editing surfaces opaque** (an editor, a terminal, a document), in the theme's exact background color.
 
 Keep glass to **one layer per region**:
 
 - **Never stack `glassEffect` inside `glassEffect`.** Do not put a glass sidebar inside a glass window root, or a glass
   active tab inside a glass tab strip. Nested glass doubles tinting, muddies vibrancy, and collides two specular rims.
+  The one exception is a surface's single main action, strongly tinted (a composer's send button); its quiet buttons are
+  bare icons or low-alpha washes.
 - **Part adjacent glass regions with a two-line bevel divider.** In split windows where two sibling regions each carry
   glass (such as a Settings sidebar next to a detail canvas), separate them with a 1 px specular highlight next to a
   1 px dark hairline (for example, `rgba(255,255,255,0.10)` beside `rgba(0,0,0,0.50)` in dark mode, and
@@ -1763,11 +1795,32 @@ Keep glass to **one layer per region**:
 
 Small calibration mistakes are what make Liquid Glass look either muddy or unreadable:
 
-- **Calibrate light and dark glass separately.** Light Liquid Glass needs a gentle `glassTintColor` (~0.25–0.30 alpha)
-  and an airy, brightened wash (mixing the chrome token toward white) so it stays luminous rather than turning beige or
-  grey. Dark Liquid Glass takes a stronger `glassTintColor` (~0.55–0.65) and denser wash (~0.55–0.66) so bright
-  wallpaper highlights diffuse cleanly behind sidebar labels while ambient depth remains. When an app offers a "tint
-  with theme" toggle, fall back to neutral white/black tint and wash when off.
+- **Calibrate the tint by what lies on it, light and dark apart.** Start from these `glassTintColor` alphas, then look at
+  it over the app's own content:
+
+  | On the glass | Light | Dark |
+  | --- | --- | --- |
+  | A menu, a toast (short rows, large hit areas) | 0.34 of white | 0.42 of the dark surface color |
+  | A composer or a bar with muted text | 0.32 of white, 0.50 while typing | 0.58, 0.64 while typing |
+  | A quiet button | 0.56 of white | 0.08 of white |
+  | A colored button with a label in that color (Merge in green) | 0.20 | 0.26 |
+  | A colored pill with a white label (unread messages) | 0.78 | 0.72 |
+  | A main action, pure black (in dark, white) | 0.88 | 0.88 |
+
+  Below these, dark glass lets the text behind compete with a placeholder. Above about 0.8, a surface's
+  glass is a flat fill again, and over a white page light glass already is from about 0.55, which suits a quiet button
+  and not a menu. Only a small main action goes higher: at 0.80 the white surface behind turns its black into dark grey,
+  while at 0.88 it is black and the material's rim still shows.
+- **Use `"regular"` under text, not `"clear"`.** With Reduce Transparency on, macOS draws `"clear"` as an opaque dark grey,
+  in light mode too, which leaves dark text on grey; `"regular"` turns into a plain light or dark fill. Keep `"clear"` for
+  iOS pills over photos and video.
+- **Give a glass surface its own edge.** The material shows no edge on a white page, and a popup's window on macOS has no
+  shadow, so a menu lies flat like a grey patch. Draw one 0.5 px hairline and one soft shadow
+  (`0 6px 20px` at about 0.10 in light, 0.42 in dark). In dark mode the light line is an `inset`: outside the edge the
+  glass refracts it into bright smears inside the menu.
+- **Let an iOS sheet's own glass show.** From iOS 26 a sheet below full height is Liquid Glass, which an opaque popup
+  background hides. Draw a wash of the popover color over it (about 0.5 in light, 0.6 in dark), opaque again at full
+  height, and use a stronger muted color for small labels: they lose about a quarter of their contrast on it.
 - **Do not dim light panes by mixing black.** Darkening an inactive light pane by mixing black turns warm or tinted
   light themes muddy grey. Keep inactive light panes on their clean theme background and signal focus through dimmed
   headers, content, or edge contrast instead.
@@ -1775,7 +1828,9 @@ Small calibration mistakes are what make Liquid Glass look either muddy or unrea
   (`GlassEffect::Regular.interactive()`) for active sidebar/toolbar tabs, back/forward navigation capsules, active
   segmented-control pills, and floating toolbar buttons. Do **not** paint an opaque `backgroundColor`, solid `border`,
   or heavy `boxShadow` on top of them—they block Liquid Glass's lensing, specular rim, and pointer highlight. Apply at
-  most a faint `glassTintColor` (~0.06 white in dark mode, ~0.22 in light) and let the material draw its own edge. When
+  most a `glassTintColor`, and let the material draw its own edge. Put the glass on the pressable view itself: on iOS and
+  macOS interactive glass takes the touches that land on it, so glass on a child can keep a press from the view around it.
+  A disabled control is plain `"regular"`: it must not swell under the finger. When
   switching a tab or pill from bordered (unselected or Classic) to borderless glass (selected), add the 1 pt border
   width into its horizontal padding so icons and labels never shift by a pixel.
 - **Keep corners on one curve.** Use `borderCurve: "continuous"` (`.border_curve(BorderCurve::Continuous)`,
@@ -1790,11 +1845,24 @@ Small calibration mistakes are what make Liquid Glass look either muddy or unrea
 - **Handle inactive windows intentionally.** When a desktop window loses focus (`window.state()?.focused === false`),
   painting the glass ground opaque in the theme's chrome color keeps background windows calm and legible instead of
   letting unrelated desktop clutter bleed through inactive chrome.
-- **Keep floating overlays legible over busy content.** Give dense lists and dialogs a stronger wash (~0.72 alpha on
-  macOS) and brief toasts a clearer wash (~0.48) with a subtle specular edge. Behind modal dialogs over dense text or
+- **Keep floating overlays legible over busy content.** A phone's sidebar or another whole page of rows needs a wash of
+  about 0.8 over a blur: a tint alone leaves the text behind readable between the lines. Behind modal dialogs over dense text or
   terminals, dim the underlying content or scrim so background letters do not read through the dialog. On macOS 26+
   under Glass, compact confirmation alerts fit a softly rounded glass card (~22 pt radius) with the symbol above
   left-aligned text and equal-width full-row capsule buttons rather than a separate shaded footer bar.
+
+### Look at the glass, then hold it with a test
+
+Glass that looked right is easily lost again: a later change adds a fill for contrast, or removes a shadow with it.
+
+- **Look at it where it is drawn.** A headless test does not draw the material, `app.screenshot` in the iOS simulator
+  leaves out its blur, and a locked Mac draws it plain grey. In the simulator hold the scene still and take
+  `xcrun simctl io booted screenshot glass.png`; on macOS look at a window in use.
+- **Over the content it will float on**: text lines and an image passing behind, light and dark, at rest and while typing,
+  pressed and disabled, with Reduce Transparency on.
+- **Hold the rule in a test.** Export the styles of the glass surfaces for each material, and check that `liquid` has a
+  transparent `backgroundColor` and a tint of at most 0.8 (a main action 0.9), that `blur` has a
+  `backdropFilter` and a fill of at most 0.8, and that a menu keeps its hairline and its shadow, in both appearances.
 
 ### macOS window geometry, settings, and controls
 
@@ -2011,12 +2079,17 @@ report each group as passed or as what was fixed. A group not checked is not pas
 **Liquid Glass and translucent surfaces** (when the app uses glass or window materials)
 - [ ] Window `transparent` (macOS) / `backdrop` (Windows) is configured at creation; no opaque fill or default
   `NavPage` `contentBackground` sits between the material and content.
-- [ ] Glass is single-layer per region (no `glassEffect` nested inside `glassEffect`); interactive glass controls
-  (`"regular interactive"`) have no opaque fill, solid border, or heavy drop shadow smothering them.
-- [ ] Fallbacks verified per platform: `behindWindow` `macos.backdrop` on macOS 14–15 (unset on macOS 26+), bare glass
-  on iOS 26+ with blur fallback on earlier iOS, near-opaque popups on Windows, and opaque surfaces on Linux and
+- [ ] Every glass surface has a transparent `backgroundColor`: its color is `glassTintColor`, at most 0.8, a main
+  action's 0.9 (an iOS sheet's own glass takes a wash instead). No glass or material is as large as the window or a pane, unless the desktop must show and its scrolling was measured.
+- [ ] Glass is single-layer per region, but for a surface's one main action; interactive glass (`"regular interactive"`)
+  is on the pressable view, with no fill, solid border or heavy shadow, and plain `"regular"` while disabled.
+- [ ] A floating surface shows its edge over a white page: a hairline and one soft shadow, the light line an `inset` in
+  dark mode. Text lies on `"regular"`, and stays readable with Reduce Transparency on.
+- [ ] Fallbacks verified per platform: `behindWindow` `macos.backdrop` on macOS 14–15 (unset on macOS 26+), tinted
+  glass on iOS 26+ with blur fallback on earlier iOS, near-opaque popups on Windows, and opaque surfaces on Linux and
   Android < 12.
-- [ ] Checked active and inactive, in light and dark, over a busy wallpaper; primary reading/editing content remains
+- [ ] Looked at on a system that draws the material (`simctl io`, a Mac in use), over moving content and, for a window
+  material, a busy wallpaper, active and inactive, in light and dark; primary reading/editing content remains
   legible and hover/selected washes stay translucent rather than flat grey slabs.
 
 **Platforms and states of content**

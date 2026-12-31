@@ -6547,10 +6547,10 @@ mod tests {
                 {
                     let mut s = icon.state_mut();
                     s.style.tint_color = Some(Color(0xff0000ff));
-                    s.image = Some(crate::image::ImageState::loaded_for_test(
+                    s.image = Some(Box::new(crate::image::ImageState::loaded_for_test(
                         (18.0 * scale).ceil() as u32,
                         18.0,
-                    ));
+                    )));
                 }
                 let into = target(&gfx, size);
                 draw_into(&surface, &gfx, &into, scale, false, None, None, None).unwrap();

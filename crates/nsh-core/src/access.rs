@@ -741,7 +741,7 @@ impl MediaFiles {
                 // Not resolved by the check ([`Self::readable`]).
                 let relative = inside(&path, &root).ok_or_else(refused)?;
                 let dir = crate::runtime::fs::confined::open_root(&root)?;
-                let relative = crate::runtime::fs::through_links(&root, &relative, true)?;
+                let (relative, _) = crate::runtime::fs::through_links(&root, &relative, true)?;
                 let file = crate::runtime::fs::confined::open_file(&dir, &relative, false)?;
                 Ok(file.into_std())
             })());
@@ -2736,6 +2736,12 @@ impl Access {
                     .is_ok_and(|root| resolved.starts_with(root))
             })
         });
+        #[cfg(not(target_arch = "wasm32"))]
+        if write && crate::runtime::fs::is_kept(data_dir, &resolved, false) {
+            return Err(FileRefusal::NotGranted(
+                "installed updates are not the app's to change".into(),
+            ));
+        }
         if allowed {
             Ok(resolved)
         } else {

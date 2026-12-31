@@ -173,7 +173,9 @@ trusted: every limit and check is enforced in Rust, never in JS.
   them from the registry, for a path that names one only. A path `"/"` grants this way is opened as `\\wsl$\<name>\`, whichever name
   the path has: `wsl.localhost` is a valid host name, which Windows asks the DNS server for, to log in over SMB to
   the address in the answer, when no distribution answers. Calls that resolve a path as written on the engine thread (`openPath`,
-  `revealPath`, `moveToTrash`, `System::readable_file`) refuse these paths (`fs::grant_with`). Relative roots are anchored at the host plugin
+  `revealPath`, `moveToTrash`, `System::readable_file`) refuse these paths (`fs::grant_with`). Whatever write roots grant,
+  `updates` in the app's data directory, where NSH keeps installed updates, is read-only to the app, also through a
+  distribution's mount of the drive (`/mnt/c`). Relative roots are anchored at the host plugin
   directory; an unconfigured anchor grants nothing. Read and write grants are separate. Environment visibility
   uses the default metadata-name list in `default-env` (language, time zone, terminal and desktop kind only: no
   identity, paths or proxies, which can carry credentials), plus explicit `process.env` names (matched exactly, ignoring case only on Windows)

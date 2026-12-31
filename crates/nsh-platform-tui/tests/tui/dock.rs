@@ -4,7 +4,10 @@
 //! land, over what is there.
 
 use nsh_base::{
-    dock::{DockAreaLayout, DockLayout, DockNode, DockPlacement, DockRegion, DockTab, dock_area},
+    dock::{
+        BottomDockSpan, DockAreaLayout, DockLayout, DockNode, DockPlacement, DockRegion, DockTab,
+        dock_area,
+    },
     h_resizable, resizable_panel,
 };
 use nsh_core::prelude::*;
@@ -613,6 +616,50 @@ fn a_bottom_dock_keeps_its_size_in_rows() {
     // The center takes the rest above it.
     assert!(center < tab, "{}", dump(&terminal));
     assert!(find(&terminal, "more").is_some_and(|(_, y)| y == center + 1));
+}
+
+/// `BottomDocked` with a dock `l` of 160 points (20 columns) on the left,
+/// which the bottom dock sits beneath too.
+#[component]
+fn BottomSpanning() -> impl IntoElement {
+    let region = |panel: &'static str| {
+        let mut region = DockRegion::new(DockLayout::tabs().panel(panel));
+        region.size = Some(px(160.0));
+        region
+    };
+    view().flex_1().child(
+        dock_area()
+            .default_layout(
+                DockAreaLayout::new(DockLayout::tabs().panel("c"))
+                    .with_dock(DockPlacement::Left, region("l"))
+                    .with_dock(DockPlacement::Bottom, region("t")),
+            )
+            .compact(false)
+            .bottom_dock_span(BottomDockSpan::LeftAndCenter)
+            .render_tab(|tab: &DockTab| text(format!("Tab {}", tab.panel)))
+            .render_panel(|panel: &nsh_base::dock::DockPanel| text(format!("Panel {}", panel.id)))
+            .size_full(),
+    )
+}
+
+#[test]
+fn a_bottom_dock_beneath_the_left_dock_keeps_its_rows_and_starts_at_the_edge() {
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    view.load(App::Rust(Root::new::<BottomSpanning>(|| ())))
+        .unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "Panel t");
+    let at = |word| find(&terminal, word).unwrap_or_else(|| panic!("{word}: {}", dump(&terminal)));
+    assert_eq!(at("Tab l"), (0, 0), "{}", dump(&terminal));
+    assert_eq!(at("Tab c"), (20, 0), "{}", dump(&terminal));
+    // Its line on row 14 runs from the area's left edge; its tab below it.
+    assert_eq!(
+        terminal.backend().buffer()[(5, 14)].symbol(),
+        "─",
+        "{}",
+        dump(&terminal)
+    );
+    assert_eq!(at("Tab t"), (0, 15), "{}", dump(&terminal));
 }
 
 /// A surface on a dark terminal whose own colors are known, so its frames
