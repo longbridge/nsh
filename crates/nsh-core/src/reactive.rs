@@ -382,6 +382,12 @@ impl<H: Host> Node<H> {
             self.failed = false;
         }
     }
+
+    /// Whether its last run failed.
+    #[inline(always)]
+    fn has_failed(&self) -> bool {
+        !finishes_runs::<H>() && self.failed
+    }
 }
 
 /// What a freed node held, released by [`Held::free`] once the graph is no
@@ -821,7 +827,7 @@ impl<H: Host> Graph<H> {
     #[inline]
     pub(crate) fn needs_update(&self, id: u32) -> bool {
         self.slot(id).is_some_and(|n| {
-            n.kind == Kind::Memo && n.is_live() && (n.state != DirtyState::Clean || n.failed)
+            n.kind == Kind::Memo && n.is_live() && (n.state != DirtyState::Clean || n.has_failed())
         })
     }
 
@@ -1927,7 +1933,12 @@ fn run_computation<H: Host>(h: H, id: u32, time: u64) {
     // If this node was freed/reused OR a newer re-entrant execution of this
     // same node already started while `h.call` was on the stack, discard this
     // stale run's outcome without touching its value, `failed`, or `owned`.
-    if !graph.has_slot(slot) || graph.nodes[id as usize].last_run != run {
+    // A slot made another node starts with no run, and no two runs share a
+    // token, so `last_run` tells both.
+    if graph
+        .slot(id)
+        .is_none_or(|n| n.is_free() || n.last_run != run)
+    {
         if let Some(next) = result {
             h.free(next);
         }
@@ -2151,13 +2162,13 @@ pub fn read<H: Host>(h: H, id: u32) -> H::Value {
         return H::empty();
     };
     if n.is_live() {
-        if n.kind == Kind::Memo && (n.state != DirtyState::Clean || n.failed) {
+        if n.kind == Kind::Memo && (n.state != DirtyState::Clean || n.has_failed()) {
             if graph.holds {
                 return apart(h, || read(h, id));
             }
             let (slot, stale_or_failed, last) = (
                 SlotRef::new(id, n.generation),
-                n.state == DirtyState::Stale || n.failed,
+                n.state == DirtyState::Stale || n.has_failed(),
                 h.dup(&n.value),
             );
             if stale_or_failed {
@@ -2329,7 +2340,7 @@ fn dispose_owned<H: Host>(h: H, child: SlotRef, holds: bool) -> bool {
             return holds;
         }
         // One whose last run failed may hold no value to keep.
-        Kind::Memo if holds && !n.handle && !n.failed => {
+        Kind::Memo if holds && !n.handle && !n.has_failed() => {
             n.handle = true;
             graph.kept.push(child);
         }
