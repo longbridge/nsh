@@ -1134,13 +1134,13 @@ impl DisplayLease {
     }
 
     fn shown_in_window_of(&self, view: &NshView) {
-        // The number is not positive for a window never on screen (the
-        // host's before an app shows its main window).
-        if let Self::Static { _lease } = self
-            && let Some(window) = view.key_window()
-            && let number @ 1.. = window.windowNumber()
-        {
-            _lease.shown_in(number);
+        if let Self::Static { _lease } = self {
+            // The number is not positive for a window never on screen (the
+            // host's before an app shows its main window). Such a view, or
+            // one in no window yet, counts as in one that never closes: its
+            // image does not rest.
+            let number = view.key_window().map_or(0, |w| w.windowNumber());
+            _lease.shown_in(number.max(0));
         }
     }
 
@@ -1235,15 +1235,17 @@ thread_local! {
     static IN_BATCH: RefCell<Option<Vec<NshView>>> = const { RefCell::new(None) };
 }
 
-/// A batch starts: the images its views take wait for [`batch_applied`].
-pub(crate) fn begin_batch() {
-    IN_BATCH.set(Some(Vec::new()));
+/// A batch starts: the images its views take wait for [`batch_applied`],
+/// which is handed the result (what an outer batch, of another surface, has).
+#[must_use]
+pub(crate) fn begin_batch() -> Option<Vec<NshView>> {
+    IN_BATCH.replace(Some(Vec::new()))
 }
 
 /// The batch is applied, its windows are open: their views' images are
 /// theirs.
-pub(crate) fn batch_applied() {
-    for view in IN_BATCH.take().unwrap_or_default() {
+pub(crate) fn batch_applied(outer: Option<Vec<NshView>>) {
+    for view in IN_BATCH.replace(outer).unwrap_or_default() {
         let state = view.state();
         if let Some(image) = &state.image {
             image.lease.shown_in_window_of(&view);

@@ -208,6 +208,11 @@ impl Budget {
         }
     }
 
+    fn all_closed(&self, windows: &[isize]) -> bool {
+        let closed = self.closed();
+        windows.iter().all(|w| closed.contains(w))
+    }
+
     fn closed(&self) -> std::sync::MutexGuard<'_, HashSet<isize>> {
         self.closed.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -298,17 +303,6 @@ enum Contents {
     Lost,
 }
 
-/// The windows that showed an entry.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Shown {
-    /// None that said so (one prefetched).
-    Nowhere,
-    /// Only this one, and closed ones.
-    In(isize),
-    /// Several that were open at once.
-    Several,
-}
-
 struct Inner<K, V> {
     budget: Arc<Budget>,
     state: Mutex<State<K, V>>,
@@ -331,7 +325,9 @@ struct Entry<V> {
     /// When it was last used (its place in `unused` while not in use).
     stamp: u64,
     contents: Contents,
-    shown: Shown,
+    /// The windows that showed it ([`Lease::shown_in`]), without those
+    /// closed when the last was noted. Empty for one only prefetched.
+    shown: Vec<isize>,
 }
 
 impl<K, V> MemoryCache<K, V>
@@ -426,7 +422,7 @@ where
         let stamp = budget.tick();
         let old = {
             let mut state = self.inner.state();
-            let old = state.entries.remove(&key);
+            let mut old = state.entries.remove(&key);
             let leases = match &old {
                 Some(old) if old.leases == 0 => {
                     state.unused.remove(&old.stamp);
@@ -435,7 +431,7 @@ where
                 Some(old) => old.leases,
                 None => 0,
             };
-            let shown = old.as_ref().map_or(Shown::Nowhere, |old| old.shown);
+            let shown = old.as_mut().map(|old| std::mem::take(&mut old.shown));
             state.entries.insert(
                 key.clone(),
                 Entry {
@@ -445,7 +441,7 @@ where
                     transient,
                     stamp,
                     contents: Contents::Kept,
-                    shown,
+                    shown: shown.unwrap_or_default(),
                 },
             );
             old
@@ -657,8 +653,8 @@ impl<K: Hash + Eq + Clone + Send, V: Send> Evict for Inner<K, V> {
             last = *stamp;
             if let Some(entry) = entries.get_mut(key)
                 && entry.contents == Contents::Kept
-                && let Shown::In(window) = entry.shown
-                && self.budget.closed().contains(&window)
+                && !entry.shown.is_empty()
+                && self.budget.all_closed(&entry.shown)
                 && rest(&entry.value)
             {
                 entry.contents = Contents::Resting;
@@ -754,13 +750,14 @@ where
         let Some(entry) = state.entries.get_mut(&self.key) else {
             return;
         };
-        entry.shown = match entry.shown {
-            Shown::In(old) if old != window && !self.inner.budget.closed().contains(&old) => {
-                Shown::Several
-            }
-            Shown::Several => Shown::Several,
-            _ => Shown::In(window),
-        };
+        if entry.shown.contains(&window) {
+            return;
+        }
+        if !entry.shown.is_empty() {
+            let closed = self.inner.budget.closed();
+            entry.shown.retain(|w| !closed.contains(w));
+        }
+        entry.shown.push(window);
     }
 
     fn again(&self) -> Box<dyn Release> {
@@ -890,6 +887,18 @@ mod tests {
         budget.rest();
         assert_eq!(state(&away), KEPT);
         budget.window_closed(again);
+        budget.rest();
+        assert_eq!(state(&away), RESTING);
+
+        // Two windows showed it at once: it rests when both have closed.
+        let (_, used) = cache.get(&"away").unwrap();
+        used.shown_in(4);
+        used.shown_in(5);
+        drop(used);
+        budget.window_closed(5);
+        budget.rest();
+        assert_eq!(state(&away), KEPT);
+        budget.window_closed(4);
         budget.rest();
         assert_eq!(state(&away), RESTING);
 
