@@ -541,6 +541,22 @@ fn release(cx: *mut JsContext) -> Result<(), JsValue> {
     Ok(())
 }
 
+/// Whether an active responder or touch path currently lies inside `subtree`.
+/// O(1) fast path when no touch is active.
+pub(crate) fn has_active_under(cx: *mut JsContext, subtree: NodeId) -> bool {
+    let t = touches(cx);
+    if let Some(id) = t.responder.get()
+        && dom::is_ancestor_of(cx, subtree, id)
+    {
+        return true;
+    }
+    let paths = t.paths.borrow();
+    !paths.is_empty()
+        && paths
+            .values()
+            .any(|path| path.iter().any(|&id| dom::is_ancestor_of(cx, subtree, id)))
+}
+
 /// A responder whose view was removed, and the last point its
 /// `onResponderTerminate` gets.
 pub(crate) struct Terminated {

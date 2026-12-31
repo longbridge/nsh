@@ -867,6 +867,8 @@ Things that were found the hard way. Read the section of the area you change bef
   So the removal of a new map goes in `Mounter.forget`, which both share. What is held outside those maps goes in
   `forgetViews` itself: the sticky cells a list finds by id, the root's listeners, the dialogs' touch trackers, the
   focus. The old page leaves the root with the new app's first views. `tests/stopped-app/run.py` checks these.
+- **Android, an animation left in its map as it ends**: it keeps its view after the `DELETE`, and `Mounter.finishMotion`
+  plays it to its end again. Each takes itself out in `onAnimationEnd`; `tests/layout-move-forgets/run.py` checks a move.
 - **Android, a view moved among its siblings**: `removeView` cancels the touch the view is under, at 0, 0. A card whose
   `zIndex` rises as its drag starts lost the drag there. `Mounter.insert` moves a view under a finger with
   `Box.moveChild`, which changes the order with `bringChildToFront` and keeps the view in the window. The other views
@@ -1631,6 +1633,10 @@ Things that were found the hard way. Read the section of the area you change bef
 
 ## macOS, AppKit
 
+- **A view can drop after NSH's thread locals**: a Rust host that keeps its `AppView` in a thread local and exits with
+  it alive drops it while the main thread's locals are destroyed, last registered first, so NSH's are gone. `with`
+  panics then, and a panic there aborts the process (exit 134). Code a drop reaches uses `try_with`
+  (`tests/native/host_exit.rs`).
 - **AppKit clears the shadow of a view's own layer when the appearance changes**: a `setAppearance:` on the window or the application
   (a theme change) sets `shadowOpacity` to 0 on every view under it. `drop-shadow()` lives there, so each view sets it again in
   `viewDidChangeEffectiveAppearance` (`decor::apply_drop_shadow`, `tests/native/image_drop_shadow.rs`). Box shadows have layers of their
@@ -1700,6 +1706,9 @@ Things that were found the hard way. Read the section of the area you change bef
   candidates at the screen's bottom-left corner (macOS 27.2, a standalone probe). A point-wide input, as the editors'
   sinks, wraps a line per character and soon holds such text. `TextArea` answers its visible part instead
   (`text_input.rs`).
+- **Pinyin keeps its candidates where its first question put them**: `NSTextView` calls
+  `invalidateCharacterCoordinates` on every `setMarkedText:`, and with the right answer from the second key on the
+  window still stayed at the first one's (macOS 27.2, Pinyin - Simplified, up to the fourth key). The first answer has to be right.
 
 - **`NSTextView::setDefaultParagraphStyle:` updates neither `typingAttributes` nor existing `textStorage` attributes**:
   a multiline input sets all three so typing into an empty view or at index 0 keeps its line height. Undo and redo

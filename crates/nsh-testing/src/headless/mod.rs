@@ -1818,9 +1818,10 @@ impl Headless {
             let target = match self.screen.back_target_in(window) {
                 // A press no listener took names the app's root. An app
                 // whose windows are all its own (`<Window>`) has nothing
-                // there: it goes back on the whole screen, as the press
-                // would have without a listener (#9242).
-                Back::Nothing if window == ROOT_ID => self.screen.back_target(),
+                // there: it goes back where the press would have without a
+                // listener, on a desktop in the window the keys go to
+                // (#9242).
+                Back::Nothing if window == ROOT_ID => self.back_target(),
                 target => target,
             };
             self.go_back_to(target);
@@ -2554,9 +2555,10 @@ impl Headless {
     /// app window dismiss first, matching those native hosts (and TUI); on the
     /// web, the real host runs `history.back()`, not Escape, so `back` goes
     /// straight to navigation. Otherwise, in the newest modal, else the whole
-    /// screen, the innermost stack that can go back tells its top page
-    /// (`onBackPress`, when it listens) and pops it (`onDismiss`) unless the
-    /// page keeps the user (`popOnBack={false}`); without one, the newest
+    /// screen (on a desktop, the window the keys go to), the innermost stack
+    /// that can go back tells its top page (`onBackPress`, when it listens)
+    /// and pops it (`onDismiss`) unless the page keeps the user
+    /// (`popOnBack={false}`); without one, the newest
     /// dialog gets a close attempt (`onCancel`, reason `"cancel"`) and closes
     /// when `closeOnEscape`. Fails when there is nothing to go back from.
     pub fn back(&mut self) -> Result<(), String> {
@@ -2613,11 +2615,12 @@ impl Headless {
         self.done()
     }
 
-    /// Goes back as a platform does; false when nothing could. The root
-    /// view in front hears it first when it listens: the newest dialog's or
-    /// the key window's for the overlays in it (`onCancel`), else the
-    /// app's, for its overlays and `BackHandler`. What none takes comes
-    /// back as the app's `Command::Back`, which goes back without asking.
+    /// Goes back as a platform does, where [`Self::back_target`] says;
+    /// false when nothing could. The root view in front hears it first
+    /// when it listens: the newest dialog's or the key window's for the
+    /// overlays in it (`onCancel`), else the app's, for its overlays and
+    /// `BackHandler`. What none takes comes back as the app's
+    /// `Command::Back`, which goes back without asking, in the same window.
     fn go_back(&mut self) -> bool {
         let hears = |id: &NodeId| self.screen.hears(*id, EventKind::BackPress);
         let front = self
@@ -2631,7 +2634,16 @@ impl Headless {
                 .dispatch_event(front, EventKind::BackPress, EventPayload::None);
             return true;
         }
-        self.go_back_to(self.screen.back_target())
+        self.go_back_to(self.back_target())
+    }
+
+    /// What going back acts on now: on a desktop in the window the keys go
+    /// to, elsewhere on the whole screen.
+    pub(super) fn back_target(&self) -> Back {
+        match self.windows {
+            Some(_) => self.screen.back_target_in(self.screen.key_window()),
+            None => self.screen.back_target(),
+        }
     }
 
     fn go_back_to(&mut self, target: Back) -> bool {
