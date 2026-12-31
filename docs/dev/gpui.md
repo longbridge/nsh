@@ -572,7 +572,9 @@ reported per window, moves and resizes once they settle. `pointerEvents: "box-no
 (`input::pointer_rects`) where the system takes an input shape; `window/box_none.rs` lets the pointer through
 elsewhere on each desktop. A host's window an embedded surface draws in is left as it is. A hidden title bar gets the main window's drawn controls
 on Windows and Linux. Views with `windowDrag`, `windowControl` and `windowResize` act as the title bar, the system's
-buttons and the frame's edges.
+buttons and the frame's edges. `colorScheme` has no call here: the core resolves the window's
+content in it (its classes, `dark()`, the theme), while its frame, title bar and what GPUI draws itself keep the
+appearance GPUI gives the window.
 
 Window and display rectangles mean what they do on the other desktop backends: points from the primary display's
 top left corner. GPUI measures them from each display's own corner on macOS, so `window/screen.rs` converts what is

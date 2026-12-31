@@ -110,6 +110,8 @@ go elsewhere under these rules rather than into them.
   `RichEditor.onCompositionChange({ composing })` uses `Input`'s composition name for the view's boolean state
   transitions. The editor owns the transient marked text; apps observe the start/end state through the session's
   existing `composing` value, with the event emitted after the state settles.
+  `Editor.onCompositionChange({ composing })` (Rust `EditorEvent::CompositionChange(bool)`) is the same event: one name
+  for the three text inputs rather than Monaco's pair `onDidCompositionStart` / `onDidCompositionEnd`.
   `RichEditor.onReadonlyInput()` (Rust `RichEditorEvent::ReadonlyInput`) is Monaco's
   `onDidAttemptReadOnlyEdit` named after the act, with the state word `readonly` (below) rather than Monaco's
   `readOnly`; like Monaco's it carries no payload, since the text never enters the document.
@@ -451,7 +453,7 @@ them yet (`compatibility.md`). The frozen RN-shaped modules keep their names. A 
 | `Window.setTitle`, `setTitleBar`, `setLevel`, `minimize`, `toggleMaximize`, `toggleFullScreen`, `setFrame`, `setBounds`, `setSkipTaskbar`, `orderFront`, `close` (static, the main window only) | the methods of `WindowRef` (`currentWindow()`, `Window.get("main")`, any window of the app's own) | Where names come from | 2026-11-06: one handle type for every window. Rust: `WindowRef`'s methods; `set_title`, `set_title_bar`, `set_level`, `set_skip_taskbar`, `toggle_maximize`, `toggle_full_screen`, `set_frame`, `set_window_bounds`, `order_front`, `close_window` are gone. 2026-11-17: `main_window()` is the app root's ref, not a user window |
 | `Window.setTitle(t)`, `setTitleBar(o)`, `setLevel(l)` | `set({ title, titleBar, level })` | Shapes that can grow | One `set(partial)` for every attribute, no per-attribute setters |
 | Rust `WindowHandle`, `window().handle(slot)` | `WindowRef` (one name in Rust and TS); `open_window(window()...) -> Option<WindowRef>` | Where names come from | 2026-11-07: GPUI's `WindowHandle` is another type in the same process; Rust opens windows imperatively as GPUI's `cx.open_window` and TS's `Window.open` do |
-| `aspectRatio`, `colorScheme`, `contentProtected`, `edited`, `representedFile`, `tabGroup` (window attributes), `capabilities.windows.contentProtected` | removed | Speculative configuration | 2026-11-07: single-platform or without a use case yet; the app's `setColorScheme` covers every window. Added back when an app needs one |
+| `aspectRatio`, `colorScheme`, `contentProtected`, `edited`, `representedFile`, `tabGroup` (window attributes), `capabilities.windows.contentProtected` | removed | Speculative configuration | 2026-11-07: single-platform or without a use case yet; the app's `setColorScheme` covers every window. Added back when an app needs one; `colorScheme` came back with one (a dark viewer or terminal beside a light main window, #8932) |
 | `Window.toggleMaximize()`, `toggleFullScreen()` | `setMode("maximized" \| "fullScreen" \| "normal")`, `minimize()`, `restore()` | States | Intents, not toggles; minimized is apart from the mode |
 | `Window.setFrame(frame)` | `WindowRef.setBounds({ origin?, size?, animated? })` | Where names come from | It moves and sizes the window's bounds |
 | `Window.setBounds(bounds)` | `WindowRef.setPlacement(placement)` | Where names come from | It restores a saved placement (Win32's `WINDOWPLACEMENT`) |

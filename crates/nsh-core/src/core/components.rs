@@ -1640,6 +1640,11 @@ pub(super) struct Components {
     /// Windows JS opened (`<Window>`) -> the ref of the Rust components
     /// inside them ([`Core::js_window_owner`]).
     js_windows: FxHashMap<NodeId, JsWindow>,
+    /// The window that has the keyboard focus, by its root node, as the
+    /// platform last reported (`None`: none of the app's): the window whose
+    /// color scheme the handlers of the app's shortcuts and menus read
+    /// ([`Core::app_window`]).
+    pub(super) focused_window: Option<NodeId>,
     /// What the platform last reported of the windows of the app's own:
     /// their state and title bar area, for the refs made after it.
     window_reports: FxHashMap<
@@ -1919,6 +1924,7 @@ impl Default for Components {
             environment: Environment::default(),
             executor,
             js_windows: FxHashMap::default(),
+            focused_window: None,
             window_reports: FxHashMap::default(),
             status_bars: Default::default(),
             dialogs: FxHashMap::default(),
@@ -8614,6 +8620,7 @@ impl<M: TextEngine> Core<M> {
     pub fn component_event(&mut self, id: NodeId, kind: EventKind, payload: &EventPayload) -> bool {
         let _entered = self.components.runtime.enter();
         self.flush_js_children();
+        let _window = self.event_window(id);
         // A Rust text block's final layout, for its `on_text_layout`.
         let _geometry = (kind == EventKind::TextLayout)
             .then(|| self.geometries.remove(&id))
@@ -8885,6 +8892,7 @@ impl<M: TextEngine> Core<M> {
                 .any(|(kind, current)| *kind == EventKind::Layout && current.ptr_eq(listener))
         });
         if installed {
+            let _window = self.event_window(id);
             self.run_listener(host, listener, &EventPayload::Layout(frame));
             self.flush_component_emits();
         }
@@ -9273,7 +9281,10 @@ impl<M: TextEngine> Core<M> {
                 state.next = id.wrapping_add(1);
                 let icon = notification.icon.as_ref().and_then(|i| i.data.clone());
                 state.shows.insert(id, (answer, icon));
-                NotificationCommand::Show { id, notification }
+                NotificationCommand::Show {
+                    id,
+                    notification: Box::new(notification),
+                }
             }
             NotificationRequest::Close(id) => {
                 if !available {
@@ -9720,10 +9731,17 @@ impl<M: TextEngine> Core<M> {
     /// Runs the handler of a view's binding, with the text typed or else the
     /// keystroke as written.
     fn run_view_key(&mut self, binding: u32, typed: Option<String>) {
-        let found = self.components.executor.keys.borrow().handler(binding);
+        let (found, app) = {
+            let keys = self.components.executor.keys.borrow();
+            let app = keys.list.iter().any(|k| k.binding.id == binding && k.app);
+            (keys.handler(binding), app)
+        };
         // A binding removed since the platform matched it.
         if let Some((text, handler)) = found {
             let text = typed.map_or(text, Rc::from);
+            // One of every window's reads the focused window's scheme; a
+            // window's own runs under its owner, in that window.
+            let _window = app.then(|| self.app_window()).flatten();
             let result = caught(|| handler(&text));
             self.apply_actions();
             if let Err(message) = result {
@@ -11020,7 +11038,18 @@ impl<M: TextEngine> Core<M> {
                     }
                     match event.as_ref() {
                         crate::desktop::WindowEvent::State(state) => {
+                            let focused = &mut self.components.focused_window;
+                            if state.focused {
+                                *focused = Some(id);
+                            } else if *focused == Some(id) {
+                                *focused = None;
+                            }
                             self.keep_window_placement(id, state);
+                        }
+                        crate::desktop::WindowEvent::Closed { .. }
+                            if self.components.focused_window == Some(id) =>
+                        {
+                            self.components.focused_window = None;
                         }
                         // Rust listeners of the main window's; JS's hear it
                         // from the event.
@@ -11130,6 +11159,14 @@ impl<M: TextEngine> Core<M> {
                     return true;
                 }
                 let click = menus.borrow().tray_click(item);
+                // The app's menus read the focused window's scheme; a
+                // context menu's items run under the owner that made them,
+                // in its window.
+                let _window = menus
+                    .borrow()
+                    .app_level(item)
+                    .then(|| self.app_window())
+                    .flatten();
                 if let Some(click) = click {
                     let bounds = match payload {
                         EventPayload::Map(entries) => entries.iter().find_map(|(k, v)| match v {

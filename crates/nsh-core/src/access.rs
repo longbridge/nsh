@@ -2581,6 +2581,12 @@ impl Access {
                     .is_ok_and(|root| resolved.starts_with(root))
             })
         });
+        #[cfg(not(target_arch = "wasm32"))]
+        if write && crate::runtime::fs::is_kept(data_dir, &resolved, false) {
+            return Err(FileRefusal::NotGranted(
+                "installed updates are not the app's to change".into(),
+            ));
+        }
         if allowed {
             Ok(resolved)
         } else {

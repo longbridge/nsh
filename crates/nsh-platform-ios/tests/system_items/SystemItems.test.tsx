@@ -101,3 +101,11 @@ test("going back in a sheet pops its pushed page, then closes it", async () => {
   await app.back();
   await app.waitFor("text:Sheet page: Sheet root", { state: "gone" });
 });
+
+test("going back closes a dialog", async () => {
+  const app = await open("./App.tsx");
+  await app.press("id:open-dialog");
+  await app.waitFor("text:In the dialog");
+  await app.back();
+  await app.waitFor("text:In the dialog", { state: "gone" });
+});
