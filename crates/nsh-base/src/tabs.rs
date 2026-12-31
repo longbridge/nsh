@@ -65,6 +65,12 @@ pub enum TabEvent {
     /// before anything changes: the tab shows the `selected` the app passes
     /// back.
     Press,
+    /// A press went down on it (for the app's own press feedback, such as
+    /// an indicator that grows while the selected tab is held). The arrow
+    /// keys, Home and End press nothing down.
+    PressDown,
+    /// The press ended: released, moved away or cancelled.
+    PressUp,
 }
 
 /// One tab of a tab list (a section of a page, a view of a document), in
@@ -73,8 +79,10 @@ pub enum TabEvent {
 /// screen readers) and leaves its look to the app: no colors, sizes,
 /// indicator or label of its own. The app's `class` and `style` style it,
 /// `selected:` and `disabled:` classes (or `selectedStyle` and
-/// `disabledStyle`) its states, and its children are its content, whose
-/// `group-selected:` classes follow the tab under `group` in its `class`.
+/// `disabledStyle`) its states, `active:` the press in progress
+/// (`onPressDown` and `onPressUp` for feedback the state styles do not
+/// express), and its children are its content, whose `group-selected:`
+/// classes follow the tab under `group` in its `class`.
 /// In a [`Tabs`], it is a stop of the keyboard focus only while it is the
 /// tab Tab enters the list at (see [`Tabs`]).
 #[component]
@@ -97,6 +105,8 @@ pub fn Tab(props: TabProps, cx: Scope<TabEvent>) -> impl IntoElement {
         .selected_style(props.selected_style)
         .hit_slop(props.hit_slop)
         .on_press(move |_: &()| cx.emit(TabEvent::Press))
+        .on_press_down(move |_: &()| cx.emit(TabEvent::PressDown))
+        .on_press_up(move |_: &()| cx.emit(TabEvent::PressUp))
         .child(props.children)
 }
 
