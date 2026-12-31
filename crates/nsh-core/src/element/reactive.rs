@@ -525,8 +525,10 @@ impl Handle {
 fn disposed_handle(running_disposed: bool, what: &str) -> ! {
     // A read in a computation that a read before it disposed (a list
     // letting the row go while one of the row's memos catches up):
-    // its sibling handles are gone with it. The run stops, unseen.
-    if running_disposed {
+    // its sibling handles are gone with it. The run stops, unseen. Where a
+    // panic aborts nothing can stop it, and what it reads is still there
+    // ([`r::finishes_runs`]).
+    if running_disposed && !r::finishes_runs::<Rust>() {
         std::panic::resume_unwind(Box::new(DisposedRun));
     }
     panic!("{what} read or written after its owner was disposed");
@@ -929,13 +931,19 @@ fn make_signal<T: 'static>(value: T, equals: Equals<Compare>) -> Signal<T> {
 }
 
 /// A signal node of the current owner; under [`DISPOSED`] one disposed at
-/// once, its handle naming nothing.
+/// once, its handle naming nothing (in a run that cannot be stopped, at the
+/// round's end: [`r::goes_with_run`]).
 #[inline(never)]
 fn owned_signal(value: Value, equals: Equals<Compare>) -> Handle {
     let graph = graph();
     let id = graph.owned_signal(value, equals);
     let handle = Handle::of(graph, id);
     if graph.owner() == DISPOSED {
+        // The rest of the run that made it may use it where it goes on.
+        #[cfg(any(panic = "abort", test))]
+        if r::goes_with_run(Rust, id) {
+            return handle;
+        }
         r::dispose(Rust, id);
     }
     handle

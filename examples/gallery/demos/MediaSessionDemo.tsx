@@ -19,12 +19,12 @@ const TRACKS: Track[] = [
  * `MediaSession` of `nsh`: publishes what plays (`metadata` and
  * `playbackState`) to the system's media controls (Lock Screen / Control
  * Center, notification shade, Windows SMTC, Linux MPRIS, `navigator.mediaSession`)
- * and lets hardware or system play / pause / stop controls drive the app.
+ * and lets hardware or system transport controls drive the app.
  */
 export function MediaSessionDemo() {
   const index = signal(0);
   const state = signal<MediaSessionPlaybackState>("none");
-  const lastAction = signal("Waiting for play, pause or stop");
+  const lastAction = signal("Waiting for a media command");
   const handlersEnabled = signal(true);
 
   let player: AudioPlayer | null = null;
@@ -64,6 +64,7 @@ export function MediaSessionDemo() {
 
   const selectTrack = (nextIndex: number) => {
     index.set(nextIndex);
+    syncTrackHandlers();
     const current = state() === "none" ? "playing" : state();
     state.set(current);
     MediaSession.metadata = currentMetadata(nextIndex);
@@ -74,8 +75,16 @@ export function MediaSessionDemo() {
     lastAction.set(`Published "${TRACKS[nextIndex].title}" (${current})`);
   };
 
+  const syncTrackHandlers = () => {
+    const i = index();
+    const on = handlersEnabled();
+    MediaSession.setActionHandler("nexttrack", on && i + 1 < TRACKS.length ? () => selectTrack(i + 1) : null);
+    MediaSession.setActionHandler("previoustrack", on && i > 0 ? () => selectTrack(i - 1) : null);
+  };
+
   const syncHandlers = (on: boolean) => {
     handlersEnabled.set(on);
+    syncTrackHandlers();
     MediaSession.setActionHandler("play", on ? () => applyState("playing", "System sent play") : null);
     MediaSession.setActionHandler("pause", on ? () => applyState("paused", "System sent pause") : null);
     MediaSession.setActionHandler("stop", on ? () => applyState("none", "System sent stop") : null);
@@ -84,9 +93,7 @@ export function MediaSessionDemo() {
   syncHandlers(true);
 
   cleanup(() => {
-    MediaSession.setActionHandler("play", null);
-    MediaSession.setActionHandler("pause", null);
-    MediaSession.setActionHandler("stop", null);
+    syncHandlers(false);
     MediaSession.playbackState = "none";
     MediaSession.metadata = null;
     player?.dispose();
