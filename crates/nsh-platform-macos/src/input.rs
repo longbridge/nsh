@@ -388,8 +388,13 @@ fn hoverable(view: &NshView) -> bool {
     input::hoverable(s.tracked, s.events)
 }
 
-fn update_hover_tracking(surface: &Surface, view: &NshView) {
-    let id = view.state().id;
+/// Whether the mouse over `view` is followed, by its styles and listeners;
+/// returns the listeners, read once for the caller too.
+fn update_hover_tracking(surface: &Surface, view: &NshView) -> nsh_core::EventMask {
+    let (id, events) = {
+        let state = view.state();
+        (state.id, state.events)
+    };
     let mut tracked = surface.input.hover_tracked.borrow_mut();
     if hoverable(view) {
         tracked.insert(id);
@@ -399,6 +404,7 @@ fn update_hover_tracking(surface: &Surface, view: &NshView) {
         // matters again under the pointer.
         surface.input.hovered.borrow_mut().retain(|v| v != view);
     }
+    events
 }
 
 /// `view` leaves the tree (`Remove`, `Delete`): it and the views inside it
@@ -551,9 +557,8 @@ pub(crate) fn gestures(surface: &Rc<Surface>, view: &NshView, values: GestureVal
 /// have it hovered). A handler added under the mouse hears it on the
 /// batch's pick (`content_moved`).
 pub(crate) fn events_changed(surface: &Rc<Surface>, view: &NshView) {
-    update_hover_tracking(surface, view);
+    let events = update_hover_tracking(surface, view);
     surface.input.cursor_dirty.set(true);
-    let events = view.state().events;
     surface
         .input
         .mouse_downs
@@ -4301,9 +4306,14 @@ fn mouse_moved(surface: &Surface, x: f32, y: f32, mouse: Mouse) {
 /// the button that was released, and of those that heard it go down
 /// ([`input::MouseDownTracker`]).
 fn mouse_up(surface: &Surface, x: f32, y: f32, mouse: Mouse, button: MouseButton) {
-    let over = pick(&event_root(surface), x, y)
-        .map(|hit| chain(&hit.view))
-        .unwrap_or_default();
+    let mut over = Vec::new();
+    let mut current = pick(&event_root(surface), x, y).map(|hit| hit.view);
+    while let Some(view) = current {
+        current = view.parent_view();
+        if view.state().events.contains(EventKind::MouseUp) {
+            over.push(view);
+        }
+    }
     let views = surface.input.mouse_downs.borrow_mut().release(button, over);
     for view in &views {
         tell_mouse_up(surface, view, x, y, mouse, button);
