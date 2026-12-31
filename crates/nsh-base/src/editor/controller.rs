@@ -421,6 +421,8 @@ impl Ed {
             ed.bump_text();
         });
         let ed = self.clone();
+        // The language the widths measured so far are in.
+        let measured_in = Cell::new(untracked(nsh_core::element::shaping_locale));
         effect(move || {
             // The user's text size (`fontScale`) too: the texts grow with it.
             let font = drawn_font(
@@ -429,10 +431,15 @@ impl Ed {
                 ed.props.line_height.get(),
             );
             let scaling = font_scaling();
+            let language = nsh_core::element::shaping_locale();
+            let language_changed = measured_in.replace(language) != language;
             let mut st = ed.st.borrow_mut();
             st.display.set_cells(crate::terminal::is_terminal());
-            if st.font != font || st.font_scaling != scaling {
+            if st.font != font || st.font_scaling != scaling || language_changed {
                 st.display.set_measure(measurer(&font));
+                if language_changed {
+                    st.display.forget_face_widths();
+                }
                 st.font = font;
                 st.font_scaling = scaling;
                 st.relayout();
@@ -2411,12 +2418,18 @@ const COPIES: usize = 64;
 /// The width of `text` in `css` (a CSS `font`), exact enough to sum: text
 /// engines round a measured width up to a whole point, so a char measured
 /// alone is up to a point wider than it draws, and a row of them drifts
-/// right of the text. A short text is measured as `COPIES` copies of it.
+/// right of the text. A short text is measured as `COPIES` copies of it,
+/// shaped in the app's resolved text locale so widths match drawn `Text`.
+///
+/// Reads the language untracked: the font effect measures again when it
+/// changes. An effect that happens to measure a char for the first time, as
+/// the one setting the app's decorations does, must not run again for it.
 pub(crate) fn text_width(css: &str, text: &str) -> Points {
+    let measure = |text: &str| untracked(|| nsh_core::element::measure_text_in_locale(css, text));
     if text.is_empty() || text.len() > 8 {
-        return measure_text(css, text);
+        return measure(text);
     }
-    measure_text(css, &text.repeat(COPIES)) / COPIES as f32
+    measure(&text.repeat(COPIES)) / COPIES as f32
 }
 
 /// The app's fold range as the editor's lines.

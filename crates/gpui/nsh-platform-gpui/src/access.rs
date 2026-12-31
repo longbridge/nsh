@@ -544,6 +544,9 @@ fn describe(
     if state.invalid {
         node.set_invalid(Invalid::True);
     }
+    if state.required {
+        node.set_required();
+    }
     let range = range_of(a, role);
     if let Some((min, max, now)) = range {
         node.set_min_numeric_value(min);
@@ -1928,6 +1931,7 @@ mod tests {
             Accessibility {
                 state: AccessibilityState {
                     invalid: true,
+                    required: true,
                     ..Default::default()
                 },
                 ..labelled("Password")
@@ -1951,6 +1955,7 @@ mod tests {
         assert_eq!(s.description(), Some("Volume"));
         assert!(s.is_busy());
         assert_eq!(s.invalid(), None);
+        assert!(!s.is_required());
         assert_eq!(s.live(), Some(Live::Assertive));
         assert!(s.supports_action(Action::Increment));
         assert!(!s.supports_action(Action::Decrement));
@@ -1972,6 +1977,8 @@ mod tests {
         assert!(f.supports_action(Action::SetValue));
         // Its content rejected by the app (ARIA's `aria-invalid`).
         assert_eq!(f.invalid(), Some(Invalid::True));
+        // Required before submission (ARIA's `aria-required`).
+        assert!(f.is_required());
     }
 
     /// `visibility: hidden` takes the view and its subtree out of the tree,

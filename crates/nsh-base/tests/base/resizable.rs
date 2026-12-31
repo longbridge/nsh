@@ -10,7 +10,7 @@ use nsh_base::{
     resize_handle, v_resizable,
 };
 use nsh_core::{
-    Bounds, Command, EventKind, EventPayload, Size,
+    Bounds, Command, Cursor, EventKind, EventPayload, Size,
     geometry::{Along, Axis, point},
     keymap::When,
     prelude::*,
@@ -259,8 +259,8 @@ fn a_double_click_restores_the_declared_width_after_a_drag() {
     app.wait_for("Count 1/1").unwrap();
 
     app.press("id:lock").unwrap();
-    app.press(handle).unwrap();
-    app.press(handle).unwrap();
+    // A locked group's handles are disabled: they take no press.
+    assert!(app.press(handle).is_err());
     assert!(app.shows("Widths 180 219 0"));
     assert!(app.shows("Count 1/1"));
     app.press("id:lock").unwrap();
@@ -1041,6 +1041,88 @@ fn DisabledStandaloneHandleHarness() -> impl IntoElement {
         .child(text(move || format!("Width {}", width.get().round())))
         .child(text(move || format!("Ends {:?}", ends.get())))
         .child(text(move || format!("States {:?}", states.get())))
+}
+
+/// A locked group in a card that takes presses.
+#[component]
+fn LockedGroupInCard() -> impl IntoElement {
+    let presses = signal(0);
+    view()
+        .on_press(move || presses.update(|n| *n += 1))
+        .child(
+            h_resizable()
+                .w(px(400.0))
+                .h(px(100.0))
+                .disabled(true)
+                .handle_accessibility_label("Locked divider")
+                .child(resizable_panel())
+                .child(resizable_panel()),
+        )
+        .child(text(move || format!("Presses {}", presses.get())))
+}
+
+#[test]
+fn a_touch_on_a_locked_handle_does_not_press_the_view_around_it() {
+    let mut app = start::<LockedGroupInCard>();
+    app.wait_for("Presses 0").unwrap();
+    app.touch(&[TouchPointer::new(
+        1,
+        vec![
+            TouchAction::Down {
+                target: "label:Locked divider".into(),
+                position: Some(point(px(4.0), px(50.0))),
+            },
+            TouchAction::Up,
+        ],
+    )])
+    .unwrap();
+    app.idle(Duration::from_millis(50)).unwrap();
+    assert!(app.shows("Presses 0"));
+}
+
+/// The cursor of view `handle` of `C` before `f8` disables it, after, and
+/// once it is enabled again.
+fn cursors_as_disabled_flips<C: Component>(handle: &str) -> [Cursor; 3]
+where
+    C::Props: Default,
+{
+    use std::{
+        collections::HashMap,
+        sync::{Arc, Mutex},
+    };
+
+    use nsh_core::MountItem;
+
+    let mut app = start::<C>();
+    let seen = Arc::new(Mutex::new(HashMap::new()));
+    let log = seen.clone();
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            if let MountItem::ViewStyle { id, style } = item {
+                log.lock().unwrap().insert(*id, style.cursor);
+            }
+        }
+    });
+    ["Disabled false", "Disabled true", "Disabled false"].map(|shown| {
+        app.wait_for(shown).unwrap();
+        let id = app.screen().id(handle).unwrap();
+        let cursor = seen.lock().unwrap()[&id];
+        app.press_key("f8").unwrap();
+        cursor
+    })
+}
+
+#[test]
+fn a_handle_has_the_resize_cursor_only_while_it_is_enabled() {
+    let expected = [Cursor::ColResize, Cursor::Default, Cursor::ColResize];
+    assert_eq!(
+        cursors_as_disabled_flips::<DisabledGroupHarness>("label:Group divider"),
+        expected
+    );
+    assert_eq!(
+        cursors_as_disabled_flips::<DisabledStandaloneHandleHarness>("label:Sidebar edge"),
+        expected
+    );
 }
 
 #[test]

@@ -1170,7 +1170,7 @@ test("a selected button is aria-pressed, and says it is not once it has been", (
 });
 
 test("a role that can be selected keeps aria-selected", () => {
-  for (const role of ["tab", "option", "row", "cell", "columnheader", "treeitem", "radio", "link", "none"]) {
+  for (const role of ["tab", "option", "row", "cell", "columnheader", "treeitem", "link", "none"]) {
     const aria = pressedAndSelected();
     assert.deepEqual(aria({ role, selected: true }), [null, "true"], role);
     assert.deepEqual(aria({ role }), [null, null], role);
@@ -1180,6 +1180,26 @@ test("a role that can be selected keeps aria-selected", () => {
   assert.deepEqual(aria({ role: "button", selected: true }), ["true", null]);
   assert.deepEqual(aria({ role: "tab", selected: true }), [null, "true"]);
   assert.deepEqual(aria({ role: "button" }), [null, null]);
+});
+
+test("a selected radio is aria-checked alone", () => {
+  const { player } = fakePlayer();
+  const attrs = new Map();
+  const el = {
+    getAttribute: (name) => attrs.get(name) ?? null,
+    setAttribute: (name, value) => attrs.set(name, value),
+    removeAttribute: (name) => attrs.delete(name),
+  };
+  const aria = (props) => {
+    el._props = props;
+    player.updateAria(el);
+    return [attrs.get("aria-checked") ?? null, attrs.get("aria-selected") ?? null];
+  };
+  assert.deepEqual(aria({ role: "radio", checked: "true", selected: true }), ["true", null]);
+  assert.deepEqual(aria({ role: "radio", checked: "false" }), ["false", null]);
+  // An option can be both.
+  assert.deepEqual(aria({ role: "option", checked: "true", selected: true }), ["true", "true"]);
+  assert.deepEqual(aria({ role: "radio", checked: "true", selected: true }), ["true", null]);
 });
 
 test("a pagination's page is the current one, no toggle button", () => {
@@ -1233,6 +1253,63 @@ test("an invalid view is aria-invalid, and so is the field of an input", () => {
   el._props.invalid = true;
   player.updateAria(el);
   assert.equal(field.attrs.get("aria-invalid"), "true");
+});
+
+test("aria-required is set only on ARIA roles that support it and on an input's field", () => {
+  const { player } = fakePlayer();
+  const element = () => {
+    const attrs = new Map();
+    return {
+      attrs,
+      classList: { toggle() {} },
+      getAttribute: (name) => attrs.get(name) ?? null,
+      setAttribute: (name, value) => attrs.set(name, value),
+      removeAttribute: (name) => attrs.delete(name),
+    };
+  };
+
+  // Supported roles receive aria-required="true" and clear it when false.
+  for (const role of ["textbox", "search", "combobox", "spinbutton", "checkbox", "switch", "listbox", "radiogroup", "tree", "columnheader"]) {
+    const el = { ...element(), _props: { role, required: true } };
+    player.updateAria(el);
+    assert.equal(el.attrs.get("aria-required"), "true", `role=${role}`);
+    el._props.required = false;
+    player.updateAria(el);
+    assert.equal(el.attrs.has("aria-required"), false, `cleared role=${role}`);
+  }
+
+  // Unsupported roles (buttons, links, headings, landmarks, generic views) never receive aria-required.
+  for (const [label, extra] of [
+    ["button", { _props: { role: "button", required: true } }],
+    ["implicit pressable button", { _button: true, _props: { required: true } }],
+    ["link", { _props: { role: "link", required: true } }],
+    ["header", { _props: { role: "header", required: true } }],
+    ["region", { _props: { role: "region", required: true } }],
+    ["generic view", { _props: { required: true } }],
+  ]) {
+    const el = { ...element(), ...extra };
+    player.updateAria(el);
+    assert.equal(el.attrs.has("aria-required"), false, label);
+  }
+
+  // An input places aria-required on its field (clearing any wrapper attribute when props arrived first).
+  const el = { ...element(), _props: { role: "textbox", required: true } };
+  const field = { ...element(), tagName: "INPUT" };
+  player.updateAria(el);
+  assert.equal(el.attrs.get("aria-required"), "true");
+  el._field = field;
+  player.view = () => el;
+  player.op_in(["in", 1, { multiline: false }, null]);
+  assert.equal(field.attrs.get("aria-required"), "true");
+  assert.equal(el.attrs.has("aria-required"), false);
+  el._props.required = false;
+  player.updateAria(el);
+  assert.equal(field.attrs.has("aria-required"), false);
+  // Default input with no explicit role also receives aria-required on its field.
+  el._props = { required: true };
+  player.updateAria(el);
+  assert.equal(field.attrs.get("aria-required"), "true");
+  assert.equal(el.attrs.has("aria-required"), false);
 });
 
 for (const multiline of [false, true]) {
@@ -9981,6 +10058,32 @@ test("a push drops the browser's forward entries, and the address shown makes no
   // The address the entry has already: no entry.
   player.setPageUrl("?tab=mine", true);
   assert.deepEqual(calls.splice(0), [["replace", 0, 1, "https://a.test/inbox?tab=mine"]]);
+});
+
+test("the browser's back goes to a menu open in a sheet before the sheet, each with its entry", (t) => {
+  const { player, calls, user } = sheetPlayer(t);
+  Object.assign(player, {
+    mouseTracked: new Set(),
+    wheelTracked: new Set(),
+    updateFocusable() {},
+    updateTouchAction() {},
+  });
+  // The core listens on the sheet while a menu in it shows, and closes the
+  // menu for a back press.
+  const menu = (open) => player.op_e([, 2, open ? ["onBackPress"] : []]);
+  const heard = [];
+  player.event = (id, name) => {
+    if (name !== "onUrlScheme") heard.push([id, name]);
+    if (name === "onBackPress") menu(false);
+  };
+  menu(true);
+  assert.deepEqual(calls.splice(0), [["push", 2, 2]], "the menu's entry, over the sheet's");
+  user(-1);
+  assert.deepEqual(heard.splice(0), [[2, "onBackPress"]]);
+  assert.deepEqual(calls.splice(0), [], "the sheet has its entry still");
+  assert.equal(player.historyDepth, 1);
+  user(-1);
+  assert.deepEqual(heard.splice(0), [[2, "onRequestClose"]]);
 });
 
 /** `historyPlayer` whose back depth is the real one (`backDepth`): no

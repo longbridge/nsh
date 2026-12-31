@@ -1,5 +1,5 @@
 import { mount, signal, Text, View } from "nsh";
-import { Input } from "nsh/base";
+import { Input, RichEditor } from "nsh/base";
 import { Window, Menu } from "nsh/desktop";
 
 function App() {
@@ -19,6 +19,7 @@ function App() {
     <View style={{ flex: 1 }}>
       <Text>{`Chosen: ${chosen()}`}</Text>
       <Input testID="field" value={typed()} onChange={({ value }) => typed.set(value)} />
+      <RichEditor accessibilityLabel="Notes" style={{ height: 80 }} />
     </View>
   );
 }

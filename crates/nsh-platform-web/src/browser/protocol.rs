@@ -356,7 +356,7 @@ impl<'js> HostInput for Js<'js> {
     }
 
     fn field(&self, key: &str) -> Option<Self> {
-        let value: Value = self.0.as_object()?.get(key).ok()?;
+        let value = self.0.as_object()?.field(key).ok()?;
         (!value.is_undefined()).then_some(Js(value))
     }
 

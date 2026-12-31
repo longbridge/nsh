@@ -240,10 +240,13 @@ pub(crate) struct ImageCaches {
 
 impl ImageCaches {
     /// Lets go of the decoded images, and under memory pressure of the
-    /// fetched bytes too. `NSCache` evicts on its own only as and when the
-    /// system decides; going to the background and memory warnings release
-    /// it here at once. A view showing an image holds it itself: nothing on
-    /// screen changes, and a view that asks again decodes again.
+    /// fetched bytes too. An `NSCache` does nothing by itself on a memory
+    /// warning, so it is emptied here at once. When the app goes to the
+    /// background it does empty itself, the fetched bytes included (not on
+    /// Mac Catalyst): a view that shows a prefetched image after that gets
+    /// it as one never prefetched, from the disk cache while it is fresh
+    /// there. A view showing an image holds it itself: nothing on screen
+    /// changes, and a view that asks again decodes again.
     pub(crate) fn trim(&self, trim: Trim) {
         // SAFETY: plain NSCache calls.
         unsafe {
@@ -320,7 +323,8 @@ pub(crate) type ImageSession = Box<dyn Fn() -> Retained<NSURLSession>>;
 pub(crate) struct ImageLoader {
     cache: Retained<NSCache<NSString, CachedImage>>,
     /// Encoded images fetched by `Image.prefetch` / `Image.getSize`, until
-    /// a view decodes them (purged under memory pressure).
+    /// a view decodes them (purged under memory pressure, and by `NSCache`
+    /// in the background).
     data: Retained<NSCache<NSString, NSData>>,
     inflight: FxHashMap<String, Inflight>,
     downloads: FxHashMap<String, Download>,
