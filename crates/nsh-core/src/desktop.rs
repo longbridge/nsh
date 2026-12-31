@@ -706,8 +706,7 @@ pub struct MenuLabels {
     pub delete: Option<String>,
 }
 
-/// NSH's translations of the menus it builds and of the titles by which it
-/// knows an app's ([`StandardMenu::titled`]) (`desktop/menu.json`).
+/// NSH's translations of the menus it builds (`desktop/menu.json`).
 fn menu_texts() -> &'static crate::i18n::Translations {
     static TEXTS: std::sync::OnceLock<crate::i18n::Translations> = std::sync::OnceLock::new();
     TEXTS.get_or_init(|| {
@@ -716,54 +715,24 @@ fn menu_texts() -> &'static crate::i18n::Translations {
     })
 }
 
-/// A menu that most menu bars have, which the platform may have already.
-#[doc(hidden)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StandardMenu {
-    File,
-    Edit,
-    Format,
-    View,
-    Window,
-    Help,
-}
-
-impl StandardMenu {
-    /// Every menu, by the key of its title (`desktop/menu.json`).
-    const ALL: [(&str, Self); 6] = [
-        ("File", Self::File),
-        ("Edit", Self::Edit),
-        ("Format", Self::Format),
-        ("View", Self::View),
-        ("Window", Self::Window),
-        ("Help", Self::Help),
-    ];
-
-    /// The menu `label` titles in one of the languages NSH translates its
-    /// menus to (`"Edit"`, `"编辑"`, `"&Edit"`), ignoring case and Windows
-    /// mnemonics: an app's language need not be the system's. AppKit finds
-    /// the Edit menu it adds Dictation and Emoji & Symbols to by its title,
-    /// too.
-    pub fn titled(label: &str) -> Option<Self> {
-        static TITLES: std::sync::OnceLock<std::collections::HashMap<String, StandardMenu>> =
-            std::sync::OnceLock::new();
-        let plain = |title: &str| title.replace('&', "").trim().to_lowercase();
-        let titles = TITLES.get_or_init(|| {
-            let texts = menu_texts();
-            let mut titles = std::collections::HashMap::new();
-            for (key, menu) in Self::ALL {
-                for locale in texts.locales() {
-                    for key in [key, &format!("Windows {key}")] {
-                        if let Some(title) = texts.lookup(locale, key) {
-                            titles.insert(plain(&title), menu);
-                        }
-                    }
-                }
-            }
-            titles
-        });
-        titles.get(&plain(label)).copied()
+/// Whether `label` titles an Edit menu in one of the languages NSH
+/// translates its menus to (`"Edit"`, `"编辑"`, `"&Edit"`), ignoring case
+/// and Windows mnemonics. AppKit finds the Edit menu it adds Dictation and
+/// Emoji & Symbols to by its title, too.
+fn is_edit_title(label: &str) -> bool {
+    let title = label.replace('&', "");
+    let title = title.trim();
+    if title.is_empty() {
+        return false;
     }
+    let texts = menu_texts();
+    texts.locales().iter().any(|locale| {
+        ["Edit", "Windows Edit"].iter().any(|key| {
+            texts.lookup(locale, key).is_some_and(|edit| {
+                edit.replace('&', "").trim().to_lowercase() == title.to_lowercase()
+            })
+        })
+    })
 }
 
 impl MenuLabels {
@@ -1273,7 +1242,7 @@ pub fn menu_bar(items: &[MenuItem], mac: bool) -> Vec<MenuItem> {
     }
     let titled_edit = out
         .iter()
-        .any(|item| matches!(item, MenuItem::Submenu { label, inline: false, .. } if StandardMenu::titled(label) == Some(StandardMenu::Edit)));
+        .any(|item| matches!(item, MenuItem::Submenu { label, inline: false, .. } if is_edit_title(label)));
     if !has(&out, EDIT) && !titled_edit {
         let at = if out.len() > first {
             first + 1
@@ -1674,35 +1643,6 @@ mod tests {
                 &MenuLabels::default(),
             ));
             assert!(out.iter().any(|(t, _)| t == "Edit"), "mac: {mac}");
-        }
-    }
-
-    #[test]
-    fn a_standard_menu_is_known_by_its_title_in_every_language() {
-        use super::StandardMenu as M;
-        for (title, menu) in [
-            ("File", M::File),
-            ("文件", M::File),
-            ("Ablage", M::File),
-            ("&edit", M::Edit),
-            ("フォーマット", M::Format),
-            ("显示", M::View),
-            ("查看", M::View),
-            (" Fenêtre ", M::Window),
-            ("輔助說明", M::Help),
-        ] {
-            assert_eq!(M::titled(title), Some(menu), "{title}");
-        }
-        for title in ["", "&", "Go", "邮件"] {
-            assert_eq!(M::titled(title), None, "{title}");
-        }
-        // No title is another menu's in another language.
-        let texts = super::menu_texts();
-        for locale in texts.locales() {
-            for (key, menu) in M::ALL {
-                let title = texts.lookup(locale, key).expect(key);
-                assert_eq!(M::titled(&title), Some(menu), "{locale} {title}");
-            }
         }
     }
 
