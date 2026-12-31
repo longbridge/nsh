@@ -80,7 +80,7 @@
 //! their ranges are in its offsets, and the last one stops at the end of
 //! the list's content, as CSS `position: sticky` stops at its container's.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, ops::RangeInclusive};
 
 use rustc_hash::FxHashMap;
 
@@ -1756,7 +1756,14 @@ impl ListState {
             }
             && self.viewport_measured()
         {
-            self.pin = None;
+            // The row it scrolled to may be out of the viewport and not
+            // measured yet: followed from here as after a landing.
+            let measured = self.unmeasured_target().is_none();
+            self.dirty |= !measured;
+            self.pin = (!measured).then_some(Pin {
+                animating: false,
+                ..pin
+            });
         }
     }
 
@@ -2077,8 +2084,8 @@ impl ListState {
 
     /// After measurements: where a pinned list goes for its target, which
     /// moved as estimated sizes became real ones. The pin ends once the
-    /// list is there and every item in the viewport is measured (nothing
-    /// visible can move it any more).
+    /// list is there and every item in the viewport and the target's row
+    /// are measured (nothing visible can move it any more).
     pub(super) fn follow_pin(&mut self, anchored: f32) -> Follow {
         let Some(mut pin) = self.pin else {
             return Follow::Stay;
@@ -2109,7 +2116,7 @@ impl ListState {
             self.jump(target);
         }
         pin.at = target;
-        self.pin = (!self.viewport_measured()).then_some(pin);
+        self.pin = (!self.viewport_measured() || self.unmeasured_target().is_some()).then_some(pin);
         if delta == 0.0 {
             Follow::Stay
         } else {
@@ -2120,6 +2127,20 @@ impl ListState {
     /// Whether a scroll command's target is still followed.
     pub(super) fn pinned(&self) -> bool {
         self.pin.is_some()
+    }
+
+    /// The items of the row `scrollToIndex` went to while one of them is
+    /// not measured. `viewOffset` may put the viewport far into a row, and
+    /// the row's estimate then ends above all that the window renders: it is
+    /// bound wherever it is, or its size would never be known.
+    fn unmeasured_target(&self) -> Option<RangeInclusive<u32>> {
+        let PinTarget::Index { index, .. } = self.pin?.target else {
+            return None;
+        };
+        let first = self.row_of(index.min(self.count.checked_sub(1)?)) * self.columns;
+        let last = first.saturating_add(self.columns).min(self.count) - 1;
+        let measured = self.sizes.items.range(first..=last).count();
+        (measured < (last - first + 1) as usize).then_some(first..=last)
     }
 
     /// Whether every item overlapping the viewport has its measured size.
@@ -3461,6 +3482,10 @@ impl ListState {
                 .copied()
         });
         let kept = std::mem::take(&mut self.kept);
+        // An animated scroll goes by the estimate and is corrected as it
+        // lands.
+        let target = (self.pin.filter(|pin| !pin.animating)).and_then(|_| self.unmeasured_target());
+        let targeted = |i: u32| target.as_ref().is_some_and(|t| t.contains(&i));
         let mut shown = 0;
         for slot in 0..self.slots.len() as u32 {
             let Some(i) = self.slots[slot as usize].index else {
@@ -3468,7 +3493,7 @@ impl ListState {
             };
             if range.is_some_and(|(f, l)| (f..=l).contains(&i)) {
                 shown += 1;
-            } else if sticky != Some(i) && before != Some(i) && !kept.contains(&i) {
+            } else if sticky != Some(i) && before != Some(i) && !kept.contains(&i) && !targeted(i) {
                 self.unbind(slot);
             }
         }
@@ -3575,6 +3600,9 @@ impl ListState {
             for &i in kept.iter().filter(|&&i| i < count) {
                 bind(self, i, own);
             }
+            for i in target.iter().cloned().flatten() {
+                bind(self, i, own);
+            }
         }
         let (start, end) = self.urgent_span(at);
         // A list that costs its rows first binds its first window's
@@ -3595,6 +3623,7 @@ impl ListState {
                 || sticky == Some(i)
                 || before == Some(i)
                 || kept.contains(&i)
+                || targeted(i)
                 || self.item_overlaps(i, start, end)
             {
                 self.slots[slot].requested = Some(i);
