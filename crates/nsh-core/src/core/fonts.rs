@@ -200,6 +200,7 @@ impl<M: TextEngine> Core<M> {
             // right to left one at its right end). A new size from the
             // layout below replaces it ([`Self::set_scroll_content`]).
             let id = node.id;
+            let scrolls = node.scroll.is_some();
             if let Some(scroll) = node.scroll.as_mut()
                 && let Some(size) = scroll.content
             {
@@ -210,10 +211,16 @@ impl<M: TextEngine> Core<M> {
                 // Every frame is sent again.
                 self.layout.mark_dirty(layout);
             }
+            if !scrolls {
+                continue;
+            }
             // Replay pixel-based sticky state without clearing the lists'
             // bookkeeping (which would restack their existing cells).
             // If layout changes the logical ranges, its later item wins.
-            let ranges = self.sticky_ranges(key);
+            let ranges = match scrolls {
+                true => self.sticky_ranges(key),
+                false => Vec::new(),
+            };
             if !ranges.is_empty() {
                 self.mount.push(MountItem::StickyCells {
                     id,

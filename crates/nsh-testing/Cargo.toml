@@ -28,6 +28,9 @@ agent = ["dep:nsh-dev", "dep:serde", "dep:serde_json", "dep:base64"]
 # which test files and apps use whether or not they import `websocket`, and
 # `nsh/updater`, which a TSX app may import (a no-op on the web).
 js = ["live", "nsh-engine/js", "nsh-engine/websocket", "nsh-engine/updater", "dep:nsh-dev", "dep:base64", "dep:dunce", "dep:rquickjs", "dep:serde", "dep:serde_json", "dep:tokio"]
+# Test files and the apps they open on nshs (`nsh test --nshs`), beside
+# QuickJS.
+nshs = ["js", "nsh-engine/nshs"]
 # Building entries in this process (`compile_tsx`, `tsx`, `compiler`): nsh's
 # bundler. Off in apps' headless runners, which `nsh` builds the entries for.
 bundle = ["js", "dep:nsh-bundler", "dep:nsh-js"]

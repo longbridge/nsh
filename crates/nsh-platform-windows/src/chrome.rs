@@ -511,6 +511,9 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
     match command {
         DesktopCommand::SetAttributes(diff) => crate::shell::apply(surface, hwnd, diff),
         DesktopCommand::Request(request) => {
+            if surface.hidden_host.get() && !matches!(request, WindowRequest::Close) {
+                return;
+            }
             if crate::app_window::deferred(surface, ROOT_ID, hwnd, request) {
                 return;
             }
@@ -2817,12 +2820,12 @@ fn append(
 }
 
 /// Whether window `hwnd` shows the application menu as its menu bar: the
-/// surface's own top-level window and the app's normal windows (not its
-/// dialogs, panels, popups or overlays), unless the title bar is the app's
-/// or the window is in full screen.
+/// surface's own showable top-level window and the app's normal windows
+/// (not a hidden standalone host, dialogs, panels, popups or overlays),
+/// unless the title bar is the app's or the window is in full screen.
 fn shows_bar(surface: &Surface, hwnd: HWND) -> bool {
     let eligible = if hwnd == surface.hwnd() {
-        top_level(hwnd)
+        !surface.hidden_host.get() && top_level(hwnd)
     } else {
         crate::window::app_window_root(hwnd).is_some()
             && crate::window::shell(hwnd).is_some_and(|s| s.kind.get() == WindowKind::Normal)

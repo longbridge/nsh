@@ -1,4 +1,4 @@
-import { Canvas, computed, effect, LayoutAnimation, platform, signal, Text, untracked, View } from "nsh";
+import { Canvas, computed, LayoutAnimation, platform, signal, Text, untracked, View } from "nsh";
 import { Select } from "nsh/base";
 import { Chevron, colors, finish, focusRing, Legend, listboxProps, OptionRow, radius, TERMINAL_COLUMN, TERMINAL_GAP, TERMINAL_ROW, terminal } from "../../ui";
 import { compact, type Level, LEVELS, type Market, price, type Stock } from "./market";
@@ -30,10 +30,7 @@ function cumulative(levels: Level[]) {
  * holds the chart takes the height left in its column.
  */
 export function Depth(props: { market: Market; stock: Stock; grow?: boolean }) {
-  const frame = signal(0, { equals: false });
-  effect(() => {
-    if (props.market.ticks() % 5 === 0) frame.set(0);
-  });
+  const frame = computed(() => Math.floor(props.market.ticks() / 5));
   const book = () => {
     frame();
     return untracked(() => props.market.book());
