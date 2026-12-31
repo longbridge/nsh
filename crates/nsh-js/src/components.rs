@@ -2160,7 +2160,7 @@ impl Renders {
                 let mut terminated = None;
                 // A lone text is written in place, as a reactive child does.
                 let lone_text = dom::lone_text(ctx, holder.1).map(|v| Owned(ctx, v));
-                let (pass, mut next_state, old_children) = if lone_text.is_some() {
+                let (pass, mut next_state, mut old_children) = if lone_text.is_some() {
                     (
                         dom::SlotPass::Untracked,
                         dom::SLOT_STATE_UNTESTED,
@@ -2177,7 +2177,16 @@ impl Renders {
                                 Some(text) => {
                                     dom::update_lone_text(ctx, holder.1, text.1, content.1)
                                 }
-                                None => dom::insert_value_at(ctx, holder.1, content.1, None),
+                                None => {
+                                    if matches!(pass, dom::SlotPass::Untracked) {
+                                        old_children = dom::detach_children_deferred(
+                                            ctx,
+                                            holder.1,
+                                            &mut terminated,
+                                        )?;
+                                    }
+                                    dom::insert_value_at(ctx, holder.1, content.1, None)
+                                }
                             }
                         });
                         (handle, r)
@@ -2301,6 +2310,16 @@ impl Renders {
                                 dom::abort_arming(ctx, holder.1);
                             }
                             dom::SlotPass::Untracked => {
+                                // The function threw with the old content
+                                // still shown: a responder in it is told.
+                                if old_children.is_empty() && terminated.is_none() {
+                                    old_children = dom::detach_children_deferred(
+                                        ctx,
+                                        holder.1,
+                                        &mut terminated,
+                                    )
+                                    .unwrap_or_default();
+                                }
                                 dom::discard_children_silent(ctx, holder.1);
                             }
                         }

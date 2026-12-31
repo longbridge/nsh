@@ -1795,7 +1795,9 @@ pub(crate) fn abort_arming(cx: *mut JsContext, holder: JsValue) {
 }
 
 /// Prepares an existing render slot for an update pass, disarming non-plain or
-/// oversized (`> 64`-node) slots onto the untracked path immediately.
+/// oversized (`> 64`-node) slots onto the untracked path immediately. On that
+/// path the old children stay in `holder`: the caller takes them out once the
+/// new content is made, as a reactive child does.
 pub(crate) fn prepare_slot_update(
     cx: *mut JsContext,
     holder: JsValue,
@@ -1803,8 +1805,7 @@ pub(crate) fn prepare_slot_update(
     terminated: &mut Option<Box<crate::touch::Terminated>>,
 ) -> Result<(SlotPass, i32, Vec<JsValue>), JsValue> {
     if state == SLOT_STATE_DISABLED {
-        let old = detach_children_deferred(cx, holder, terminated)?;
-        return Ok((SlotPass::Untracked, SLOT_STATE_DISABLED, old));
+        return Ok((SlotPass::Untracked, SLOT_STATE_DISABLED, Vec::new()));
     }
     let d = dom(cx);
     let hp = node_ptr(cx, holder);
@@ -1821,8 +1822,7 @@ pub(crate) fn prepare_slot_update(
             // SAFETY: `hp` is live `NodeData`.
             unsafe { purge_node_subtree_meta(d, hp) };
         }
-        let old = detach_children_deferred(cx, holder, terminated)?;
-        return Ok((SlotPass::Untracked, SLOT_STATE_UNTESTED, old));
+        return Ok((SlotPass::Untracked, SLOT_STATE_UNTESTED, Vec::new()));
     }
     match check_slot_subtree_ptr(hp) {
         SlotCheck::Empty => Ok((SlotPass::Untracked, SLOT_STATE_UNTESTED, Vec::new())),
@@ -1831,8 +1831,7 @@ pub(crate) fn prepare_slot_update(
                 // SAFETY: `hp` is live `NodeData`.
                 unsafe { purge_node_subtree_meta(d, hp) };
             }
-            let old = detach_children_deferred(cx, holder, terminated)?;
-            Ok((SlotPass::Untracked, SLOT_STATE_DISABLED, old))
+            Ok((SlotPass::Untracked, SLOT_STATE_DISABLED, Vec::new()))
         }
         SlotCheck::Plain(_) if state == SLOT_STATE_UNTESTED => {
             let old = detach_children_deferred(cx, holder, terminated)?;
@@ -15030,6 +15029,10 @@ mod tests {
                     .unwrap();
             assert_eq!(pass as u8, super::SlotPass::Untracked as u8);
             assert_eq!(next_state, super::SLOT_STATE_DISABLED);
+            assert!(old.is_empty());
+            let old = super::detach_children_deferred(cx, h, &mut term)
+                .ok()
+                .unwrap();
             assert!(super::finish_detached_children(cx, old, term, Ok(())).is_ok());
             unsafe { qjs::JS_FreeValue(cx, h) };
         });
@@ -15580,6 +15583,11 @@ mod tests {
                         .unwrap();
                 assert_eq!(pass as u8, super::SlotPass::Untracked as u8);
                 assert_eq!(super::dom(cx).slot_mode.get(), super::SLOT_OFF);
+                // The caller takes the old content out before it inserts.
+                assert!(old.is_empty() && term.is_none());
+                let old = super::detach_children_deferred(cx, h, &mut term)
+                    .ok()
+                    .unwrap();
                 unsafe { qjs::JS_FreeValue(cx, h) };
                 (old, term)
             });
@@ -15623,9 +15631,15 @@ mod tests {
             let (pass, mut next_state, old_children, terminated) = host.with_raw(|cx| {
                 let h = global_holder(cx);
                 let mut term = None;
-                let (pass, next_state, old) = super::prepare_slot_update(cx, h, state, &mut term)
-                    .ok()
-                    .unwrap();
+                let (pass, next_state, mut old) =
+                    super::prepare_slot_update(cx, h, state, &mut term)
+                        .ok()
+                        .unwrap();
+                if pass == SlotPass::Untracked {
+                    old = super::detach_children_deferred(cx, h, &mut term)
+                        .ok()
+                        .unwrap();
+                }
                 unsafe { qjs::JS_FreeValue(cx, h) };
                 (pass, next_state, old, term)
             });
