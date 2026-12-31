@@ -812,30 +812,28 @@ impl Flattener {
     }
 }
 
-/// Where `id` is in `ids`, looked for from the end.
+/// Where `id` is in `ids`, looked for from the end: four at a time, so
+/// that a list of thousands costs less and one of a few no more.
 #[inline(always)]
 fn last_position(ids: &[NodeId], id: NodeId) -> Option<usize> {
-    if ids.len() < 8 {
-        return ids.iter().rposition(|c| *c == id);
-    }
-    last_position_by_eights(ids, id)
-}
-
-/// [`last_position`] in a list that can have thousands of views: eight at a
-/// time.
-#[inline(never)]
-fn last_position_by_eights(ids: &[NodeId], id: NodeId) -> Option<usize> {
-    let mut end = ids.len();
-    while let Some(start) = end.checked_sub(8) {
-        if ids[start..end]
-            .iter()
-            .fold(false, |any, c| any | (*c == id))
-        {
-            break;
+    let mut left = ids;
+    while let [before @ .., a, b, c, d] = left {
+        let at = before.len();
+        if *d == id {
+            return Some(at + 3);
         }
-        end = start;
+        if *c == id {
+            return Some(at + 2);
+        }
+        if *b == id {
+            return Some(at + 1);
+        }
+        if *a == id {
+            return Some(at);
+        }
+        left = before;
     }
-    ids[..end].iter().rposition(|c| *c == id)
+    left.iter().rposition(|c| *c == id)
 }
 
 /// Whether `b` is `a` but for the rounding of its sides ([`ROUNDING`]).
