@@ -241,9 +241,18 @@ add` installs nshm), with each name's version kept and new names dated after tha
 check` read the record of the version an app locks to hold a package's `requires` and the app's `nsh.json` to the
 versions that offer what it uses (docs/dev/signed-packages.md).
 
-The Linux workflow checks the official `nsh-extra` crate with all its features. When its declarations
-change, run `cargo run -p nsh-cli -- compat record crates/nsh-extra` and commit the updated `nsh-api/`
-with the change. Run `cargo run -p nsh-cli -- compat check crates/nsh-extra` to check what will ship.
+For the official `nsh-extra` crate, update the record in the **Prepare version** PR. Between
+releases, `main` still carries the last published workspace version. Recording a new name then
+would date it to a release that lacks it, and a check against a published record at the same
+version requires identical records. Leave the record unchanged in PRs that add API.
+
+After raising the workspace version, run these commands in order and commit the resulting
+`crates/nsh-extra/nsh-api/` with the version bump.
+
+```sh
+cargo run -p nsh-cli -- compat record crates/nsh-extra
+cargo run -p nsh-cli -- compat check crates/nsh-extra
+```
 
 ## What the checks do not see
 

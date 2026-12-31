@@ -223,10 +223,6 @@ jobs:
         if: ${{ !cancelled() && steps.cargo.outcome == 'success' }}
         run: '[[ -x target/debug/nsh ]] || cargo build -p nsh-cli'
 
-      - name: Check the API record of nsh-extra
-        if: ${{ !cancelled() && steps.cli.outcome == 'success' }}
-        run: ./target/debug/nsh compat check crates/nsh-extra
-
       # The apps with Rust crates build a host of their own.
       - name: Run the Rust examples' tests in GTK windows
         if: ${{ !cancelled() && steps.cli.outcome == 'success' }}
