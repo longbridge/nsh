@@ -165,6 +165,12 @@ struct Early {
     closed: bool,
 }
 
+impl Early {
+    fn closed(early: Signal<Self>) -> bool {
+        !early.is_live() || early.with_untracked(|e| e.closed)
+    }
+}
+
 impl fmt::Debug for WindowRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WindowRef")
@@ -275,7 +281,14 @@ impl WindowRef {
         }
     }
 
+    fn closed(&self) -> bool {
+        self.early.is_some_and(Early::closed)
+    }
+
     fn command(&self, command: DesktopCommand) {
+        if self.closed() {
+            return;
+        }
         match self.target {
             Target::Main => {
                 // The host is not a user window: a request would act on the
@@ -296,11 +309,7 @@ impl WindowRef {
             // the other commands follow its opening, in order.
             Target::Own(element) => match self.early {
                 Some(early) if element.node().is_none() => {
-                    if !early.is_live() {
-                        return;
-                    }
                     early.update(|e| match command {
-                        _ if e.closed => {}
                         DesktopCommand::SetAttributes(attributes) => {
                             e.attributes.merge(&attributes)
                         }
@@ -363,6 +372,9 @@ impl WindowRef {
     /// last-window policy decides whether the app ends (an embedding host
     /// decides).
     pub fn close(&self) {
+        if self.closed() {
+            return;
+        }
         match &self.close {
             Some(close) => close(WindowCloseCause::Close),
             None => self.command(DesktopCommand::Request(WindowRequest::Close)),
@@ -906,11 +918,12 @@ impl LiveWindows {
 
     /// The open window with `id`.
     fn get(id: &str) -> Option<WindowRef> {
-        super::global::<Self>().with_untracked(|l| l.0.iter().find(|w| &*w.id == id).cloned())
+        super::global::<Self>()
+            .with_untracked(|l| l.0.iter().find(|w| &*w.id == id && !w.closed()).cloned())
     }
 
     fn count() -> usize {
-        super::global::<Self>().with_untracked(|l| l.0.len())
+        super::global::<Self>().with_untracked(|l| l.0.iter().filter(|w| !w.closed()).count())
     }
 }
 
@@ -1042,34 +1055,42 @@ pub fn open_window(mut window: Window) -> Option<WindowRef> {
         }
     }
     let builtin = window.options.builtin;
+    let (owner, early) =
+        Owner::detached().run(|| super::create_root(|| super::signal(Early::default())));
     let user = window.on_open_change.take();
     let on_open_change: OpenChangeFn = {
         let id = id.clone();
         Rc::new(move |change: &OpenChange| {
-            opened.update(|o| o.0.retain(|w| w.id != id));
+            if !opened.is_live() || Early::closed(early) {
+                return;
+            }
+            let pending = LiveWindows::get(&id).is_none();
+            early.update(|e| e.closed = true);
+            opened.update(|o| o.0.retain(|w| w.owner != owner));
+            if pending {
+                owner.dispose();
+            }
             if let Some(f) = &user {
                 f(change);
             }
         })
     };
-    let (owner, this) = Owner::detached().run(|| {
-        super::create_root(|| WindowRef {
-            id: id.clone(),
-            target: Target::Own(super::element_ref()),
-            state: Some(super::signal(None)),
-            title_bar: Some(super::signal(Edges::default())),
-            close: Some({
-                let on_open_change = on_open_change.clone();
-                Rc::new(move |reason| {
-                    on_open_change(&OpenChange {
-                        open: false,
-                        reason,
-                    })
+    let this = owner.run(|| WindowRef {
+        id: id.clone(),
+        target: Target::Own(super::element_ref()),
+        state: Some(super::signal(None)),
+        title_bar: Some(super::signal(Edges::default())),
+        close: Some({
+            let on_open_change = on_open_change.clone();
+            Rc::new(move |reason| {
+                on_open_change(&OpenChange {
+                    open: false,
+                    reason,
                 })
-            }),
-            close_press: Some(super::signal((0, CloseReason::default()))),
-            early: Some(super::signal(Early::default())),
-        })
+            })
+        }),
+        close_press: Some(super::signal((0, CloseReason::default()))),
+        early: Some(early),
     });
     window.on_open_change = Some(on_open_change);
     window.open = None;
@@ -1096,7 +1117,7 @@ impl super::Component for OpenedWindowsHost {
     fn view(_: (), _: super::Scope<super::NoEvent>) -> impl IntoElement {
         super::each(
             move || super::global::<OpenedWindows>().get().0,
-            |w: &Opened| w.id.clone(),
+            |w: &Opened| w.owner,
             |w, _| {
                 let w = w.get_untracked();
                 // The ref's signals go once the window closes (its row goes).

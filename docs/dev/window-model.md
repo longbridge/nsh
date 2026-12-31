@@ -241,7 +241,9 @@ the registry's app windows. This avoids a second rendering model.
   unmounts or `open` becomes false.
 - Imperative: `Window.open(Component, options)` creates a window root and
   returns its `WindowRef`. The open window of the same id is returned; the
-  call focuses it.
+  call focuses it. Rust's `open_window` keys the rendered root by its owner:
+  closing and reopening an id in one turn creates a new root. A ref to the
+  old one cannot close the new one.
 - `Window.get(id)`, `windows()` and `focusedWindow()` read the registry.
 - A window can open before any other window and while no window is visible.
   The app host does not depend on a visible window.
