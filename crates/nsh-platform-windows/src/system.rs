@@ -5053,6 +5053,22 @@ fn set_clipboard_image(owner: HWND, uri: &str) -> bool {
 /// becomes the clipboard's owner: `EmptyClipboard` takes it from the window
 /// that opened the clipboard, and with none `SetClipboardData` fails.
 fn set_clipboard_formats(owner: HWND, formats: &[(u32, &[u8])]) -> bool {
+    let mut total = 0u64;
+    for &(format, bytes) in formats {
+        if format == 0 {
+            return false;
+        }
+        total = total.saturating_add(bytes.len().max(1) as u64);
+    }
+    // Asking Windows takes time a short text would notice, and a copy this
+    // small does not run out of memory.
+    let reserve = total >= 1024 * 1024 && !has_room_for_two_copies(total);
+    write_clipboard_formats(owner, formats, reserve)
+}
+
+/// Whether this process can still commit twice `bytes`; not when Windows
+/// does not say.
+fn has_room_for_two_copies(bytes: u64) -> bool {
     use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
     let mut status = MEMORYSTATUSEX {
@@ -5060,15 +5076,13 @@ fn set_clipboard_formats(owner: HWND, formats: &[(u32, &[u8])]) -> bool {
         ..Default::default()
     };
     // SAFETY: the output buffer has the size specified in dwLength.
-    let available = if unsafe { GlobalMemoryStatusEx(&mut status) }.is_ok() {
-        status.ullAvailPageFile.min(status.ullAvailVirtual)
-    } else {
-        0
-    };
-    write_clipboard_formats(owner, formats, available)
+    unsafe { GlobalMemoryStatusEx(&mut status) }.is_ok()
+        && status.ullAvailPageFile.min(status.ullAvailVirtual) / 2 >= bytes
 }
 
-fn write_clipboard_formats(owner: HWND, formats: &[(u32, &[u8])], available: u64) -> bool {
+/// Writes formats that are all registered. With `reserve`, every block is
+/// allocated before the previous copy is released.
+fn write_clipboard_formats(owner: HWND, formats: &[(u32, &[u8])], reserve: bool) -> bool {
     use windows::{
         Win32::{
             Foundation::HANDLE,
@@ -5079,13 +5093,6 @@ fn write_clipboard_formats(owner: HWND, formats: &[(u32, &[u8])], available: u64
         },
         core::Owned,
     };
-    let mut total = 0u64;
-    for &(format, bytes) in formats {
-        if format == 0 {
-            return false;
-        }
-        total = total.saturating_add(bytes.len().max(1) as u64);
-    }
     // SAFETY: each locked block fits its bytes. Owned frees every block
     // not transferred to the clipboard by a successful SetClipboardData.
     unsafe {
@@ -5094,11 +5101,12 @@ fn write_clipboard_formats(owner: HWND, formats: &[(u32, &[u8])], available: u64
                 .ok()
                 .map(|memory| Owned::new(memory))
         };
-        // Best effort: a missing format or, when memory is short, a failed
-        // allocation leaves the previous copy intact. With room for two copies
-        // we empty first, so running out after the check can still lose it.
+        // Best effort: when memory is short, a failed allocation leaves the
+        // previous copy intact. Otherwise the clipboard is emptied first, so
+        // that both copies are not held at once, and running out of memory
+        // after that can still lose it.
         let mut prepared = Vec::new();
-        if available / 2 < total {
+        if reserve {
             for &(_, bytes) in formats {
                 let Some(memory) = allocate(bytes) else {
                     return false;
@@ -5752,10 +5760,10 @@ mod tests {
         });
         assert_eq!(text.as_deref(), Some("previous text"));
 
-        for available in [0, 8] {
+        for reserve in [true, false] {
             let (hwnd, owner, text) = owner_after(|hwnd| {
                 let unicode = u32::from(windows::Win32::System::Ole::CF_UNICODETEXT.0);
-                write_clipboard_formats(hwnd, &[(unicode, b"x\0\0\0")], available)
+                write_clipboard_formats(hwnd, &[(unicode, b"x\0\0\0")], reserve)
             });
             assert_eq!(owner, hwnd);
             assert_eq!(text.as_deref(), Some("x"));
