@@ -3743,8 +3743,13 @@ fn draw_backgrounds(
                 ),
                 CGSize::new(b.width.0 as CGFloat, (b.ascent + b.descent).0 as CGFloat),
             );
-            let path = crate::decor::rounded(rect, nsh_core::CornerRadii::all(b.radius()));
             CGContext::set_fill_color_with_color(c, Some(&cg_color(b.background.color)));
+            // A path costs more to make than a rectangle to fill.
+            if b.radius() <= Points::ZERO {
+                CGContext::fill_rect(c, rect);
+                return;
+            }
+            let path = crate::decor::rounded(rect, nsh_core::CornerRadii::all(b.radius()));
             CGContext::add_path(c, Some(&path));
             CGContext::fill_path(c);
         });
