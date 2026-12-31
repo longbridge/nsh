@@ -385,6 +385,10 @@ impl Marker {
             self.cursor += custom_units(node);
         } else if !node.content.is_empty() {
             self.inlines(&mut node.content);
+            if node.content.is_empty() {
+                // Without content it would show its `text`.
+                node.content.push(Inline::text(""));
+            }
         } else if !node.children.is_empty() {
             self.blocks(&mut node.children, 2);
         } else {
@@ -609,6 +613,20 @@ mod tests {
         assert_eq!(kept, doc);
         let around = super::mark(&doc, &find(&doc, "two"), None, false);
         assert_eq!(matches(&around), [(0, false, "two".into())]);
+    }
+
+    #[test]
+    fn a_custom_node_with_empty_content_does_not_show_its_text() {
+        let hidden = CustomNode::new("hidden")
+            .with_text("raw")
+            .with_content(vec![Inline::text("")]);
+        let doc: Parsed = Document::new(vec![Block::paragraph(vec![
+            Inline::text("one"),
+            Inline::Custom(hidden),
+        ])])
+        .into();
+        let marked = mark(&doc, &find(&doc, "one"), None);
+        assert_eq!(marked.document().plain_text(), "one");
     }
 
     #[test]
