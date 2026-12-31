@@ -234,11 +234,13 @@ server client, log forwarding, the error overlay: `dev.rs`). The host turns on `
   that awareness and a Common-Controls 6.0 dependency, so system dialogs are themed and Windows can resolve
   imports such as `GetWindowSubclass` by name before any code runs.
   The standalone development host links the manifest as a `.res` (`build.rs`, MSVC).
-  Cargo limits `rustc-link-arg-bins` to that package's binaries. On Windows the CLI checks the generated
-  `windows-host` after each Cargo build and embeds the default manifest only if the app didn't link one,
-  just as `nsh package` does for the runner. This preserves the app's settings in any resource language.
-  The resource update API is only available on Windows. When cross-building a generated host on another
-  system, the app must link its own manifest to get Common Controls 6.0 and PerMonitorV2.
+  Cargo limits `rustc-link-arg-bins` to that package's binaries, so the generated `windows-host`
+  reserves `RT_MANIFEST` ID 1000 for the MSVC fallback. The app's process manifest (ID 1) wins,
+  regardless of language. If it is missing, the CLI promotes the fallback to ID 1 in the PE
+  resource directory before caching the host. The usual edit is four bytes and keeps Cargo's
+  hard link intact. The CLI uses file I/O for this step, so cross-builds targeting Windows MSVC
+  need no `mt.exe`. When packaging on Windows, `nsh package` uses the resource update API on a separate
+  copy of the runner and preserves an existing manifest.
   The app host is made and never shown: the windows the app declares with `<Window>` are what shows, and a launch
   shows no window until the app opens one. nsh.json `window.defaultVisible` is ignored with a build warning. A
   development host opens the app root as the runner does; an error still reports through the app, and a reload

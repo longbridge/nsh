@@ -455,6 +455,12 @@ use std::{
 
 use super::{AppCrate, BuiltOnce, HACK_KEY, Link, Nsh, RootConfig, RustApp, binary_stamp, write};
 
+#[test]
+fn the_generated_windows_host_never_uses_the_test_harness_as_rustc() {
+    let mut cmd = Command::new(env!("CARGO"));
+    assert!(super::apply_rustc_cache(&mut cmd).is_none());
+}
+
 /// Link the generated package with just the app crate. A library's build
 /// script can supply the process manifest to the final link (#9283).
 #[cfg(all(windows, target_env = "msvc"))]
@@ -499,26 +505,19 @@ fn the_generated_windows_host_keeps_the_apps_manifest_or_gets_nshs() {
 unsafe extern "system" {
     fn GetWindowSubclass(hwnd: *mut (), callback: *const (), id: usize, data: *mut usize) -> i32;
 }
+unsafe extern "system" {
+    fn GetACP() -> u32;
+}
 pub fn probe() {
     std::hint::black_box(GetWindowSubclass as *const ());
+    // SAFETY: GetACP takes no arguments and has no preconditions.
+    println!("{}", unsafe { GetACP() });
 }
 "#,
         )
         .unwrap();
         if let Some(lang) = language {
-            // A .res with the empty header, then RT_MANIFEST #1, without
-            // depending on rc.exe being on PATH.
-            let mut res = Vec::new();
-            for (kind, id, language, data) in [(0u16, 0u16, 0, ""), (24, 1, lang, custom.as_str())]
-            {
-                res.extend((data.len() as u32).to_le_bytes());
-                res.extend(32u32.to_le_bytes());
-                for word in [0xffff, kind, 0xffff, id, 0, 0, 0x30, language, 0, 0, 0, 0] {
-                    res.extend(word.to_le_bytes());
-                }
-                res.extend(data.as_bytes());
-                res.resize(res.len().next_multiple_of(4), 0);
-            }
+            let res = crate::windows::manifest_res(1, lang, &custom);
             fs::write(native.join("own.res"), res).unwrap();
             write(
                 &native.join("build.rs"),
@@ -534,9 +533,14 @@ pub fn probe() {
         let bytes = fs::read(&exe).unwrap();
         let has = |s: &str| bytes.windows(s.len()).any(|w| w == s.as_bytes());
         assert!(has("GetWindowSubclass"));
-        assert_eq!(has(default), language.is_none(), "{language:?}");
+        assert!(has(default));
         assert_eq!(has(&custom), language.is_some(), "{language:?}");
-        assert!(Command::new(&exe).status().unwrap().success());
+        let output = Command::new(&exe).output().unwrap();
+        assert!(output.status.success());
+        // The fallback is also in the image. The app's code page must win.
+        if language.is_some() {
+            assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "65001");
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -351,8 +351,11 @@ impl RustApp {
         let path = place(root.clone());
         // Cargo can replace the host on any build. Finish its resources
         // before recording the binary's stamp and content hash.
-        #[cfg(windows)]
-        if package == self.bin("windows-host") {
+        if package == self.bin("windows-host")
+            && triple.map_or(cfg!(all(windows, target_env = "msvc")), |t| {
+                t.ends_with("-windows-msvc")
+            })
+        {
             crate::windows::ensure_host_manifest(&path)?;
         }
         if let Some(once) = once {
@@ -2454,7 +2457,9 @@ fn cargo_has_shared_deps_cache(program: &std::ffi::OsStr) -> bool {
 /// caching; set `NSH_RUSTC_CACHE=1` to force-enable). Returns the cache's
 /// directory where it did.
 pub(super) fn apply_rustc_cache(cmd: &mut Command) -> Option<PathBuf> {
-    if env::var_os("RUSTC_WRAPPER").is_some()
+    // The unit test harness replaces main(), including its rustc wrapper dispatch.
+    if cfg!(test)
+        || env::var_os("RUSTC_WRAPPER").is_some()
         || env::var_os("NSH_RUSTC_CACHE").is_some_and(|v| v == "0")
     {
         return None;

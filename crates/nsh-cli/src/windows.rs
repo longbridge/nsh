@@ -21,6 +21,12 @@ use std::{
 
 use anyhow::Context as _;
 
+mod resources;
+#[cfg(all(test, windows, target_env = "msvc"))]
+pub(crate) use resources::manifest_res;
+use resources::resource_types;
+pub(crate) use resources::{ensure_host_manifest, host_manifest_res};
+
 use crate::{
     package::{AppConfig, PackageOptions},
     runtime::{self, Platform},
@@ -307,7 +313,14 @@ pub(crate) fn package(
             config.build.unwrap_or(1),
         ),
     )];
-    embedded.extend(manifest_if_missing(exe)?);
+    // A manifest the app linked (a `build.rs` resource script) stays.
+    let has_manifest = fs::read(exe)
+        .ok()
+        .and_then(|bytes| resource_types(&bytes))
+        .is_some_and(|types| types.contains(&RT_MANIFEST));
+    if !has_manifest {
+        embedded.push((RT_MANIFEST, MANIFEST_ID, MANIFEST.as_bytes().to_vec()));
+    }
     if let Some(icon) = config.icon(crate::package::PackageTarget::Windows) {
         let images = icon_images(icon)?;
         fs::write(resources.join("icon.ico"), icon_file(&images))?;
@@ -1162,26 +1175,6 @@ fn version_block(
     block
 }
 
-/// A native crate can link its own manifest in any language. Adding a
-/// neutral one alongside it could mask settings such as the UTF-8 code page.
-fn manifest_if_missing(exe: &Path) -> anyhow::Result<Option<(u16, u16, Vec<u8>)>> {
-    let bytes = fs::read(exe).with_context(|| format!("read {}", exe.display()))?;
-    let types =
-        resource_types(&bytes).with_context(|| format!("read resources of {}", exe.display()))?;
-    Ok((!types.contains(&RT_MANIFEST))
-        .then(|| (RT_MANIFEST, MANIFEST_ID, MANIFEST.as_bytes().to_vec())))
-}
-
-/// Give a generated development host the same default as a packaged runner.
-#[cfg(windows)]
-pub(crate) fn ensure_host_manifest(exe: &Path) -> anyhow::Result<()> {
-    if let Some(manifest) = manifest_if_missing(exe)? {
-        set_resources(exe, &[manifest])
-            .with_context(|| format!("embed the manifest in {}", exe.display()))?;
-    }
-    Ok(())
-}
-
 /// Writes `resources` (type, id, data) into the executable `exe`.
 #[cfg(windows)]
 fn set_resources(exe: &Path, resources: &[(u16, u16, Vec<u8>)]) -> anyhow::Result<()> {
@@ -1261,51 +1254,6 @@ fn set_resources(exe: &Path, resources: &[(u16, u16, Vec<u8>)]) -> anyhow::Resul
         ui::path(exe)
     ));
     Ok(())
-}
-
-/// The resource types in the root resource directory of the PE image `bytes`,
-/// or `None` when it is not a PE image nsh can read.
-fn resource_types(bytes: &[u8]) -> Option<Vec<u16>> {
-    let u16_at = |at: usize| Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?));
-    let u32_at = |at: usize| Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
-    if bytes.get(..2)? != b"MZ" {
-        return None;
-    }
-    let pe = u32_at(0x3c)? as usize;
-    if bytes.get(pe..pe + 4)? != b"PE\0\0" {
-        return None;
-    }
-    let file_header = pe + 4;
-    let sections = u16_at(file_header + 2)? as usize;
-    let optional_size = u16_at(file_header + 16)? as usize;
-    let optional = file_header + 20;
-    // The data directories start at 96 (PE32) or 112 (PE32+); resources are the third.
-    let directories = match u16_at(optional)? {
-        0x10b => optional + 96,
-        0x20b => optional + 112,
-        _ => return None,
-    };
-    let rva = u32_at(directories + 2 * 8)?;
-    if rva == 0 {
-        return Some(Vec::new());
-    }
-    let table = optional + optional_size;
-    let offset = (0..sections).find_map(|index| {
-        let section = table + index * 40;
-        let size = u32_at(section + 8)?.max(u32_at(section + 16)?);
-        let address = u32_at(section + 12)?;
-        let raw = u32_at(section + 20)?;
-        (rva >= address && rva < address.checked_add(size)?)
-            .then(|| raw as usize + (rva - address) as usize)
-    })?;
-    let named = u16_at(offset + 12)? as usize;
-    let ids = u16_at(offset + 14)? as usize;
-    (named..named + ids)
-        .map(|index| {
-            let id = u32_at(offset + 16 + index * 8)?;
-            Some(id as u16)
-        })
-        .collect()
 }
 
 /// Zips `dir` into `archive` in the output directory `out`, its entries
@@ -1451,6 +1399,8 @@ mod tests {
         bytes[optional..optional + 2].copy_from_slice(&0x20bu16.to_le_bytes());
         let resource_directory = optional + 112 + 16;
         bytes[resource_directory..resource_directory + 4].copy_from_slice(&0x1000u32.to_le_bytes());
+        bytes[resource_directory + 4..resource_directory + 8]
+            .copy_from_slice(&0x200u32.to_le_bytes());
         let section = optional + 240;
         bytes[section..section + 5].copy_from_slice(b".rsrc");
         bytes[section + 8..section + 12].copy_from_slice(&0x200u32.to_le_bytes());
@@ -1476,6 +1426,72 @@ mod tests {
         );
         assert_eq!(resource_types(&pe_with_resources(&[])), Some(vec![]));
         assert_eq!(resource_types(b"not an executable"), None);
+    }
+
+    #[test]
+    fn the_generated_windows_host_promotes_only_the_fallback_in_place() {
+        let dir = std::env::temp_dir().join(format!("nsh-pe-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("host.exe");
+        let link = dir.join("cargo.exe");
+        let mut image = pe_with_resources(&[RT_MANIFEST]);
+        // The manifest type points at a directory with one numeric name.
+        image[0x214..0x218].copy_from_slice(&0x80000020u32.to_le_bytes());
+        image[0x22e..0x230].copy_from_slice(&1u16.to_le_bytes());
+        image[0x230..0x234].copy_from_slice(&1000u32.to_le_bytes());
+        image[0x234..0x238].copy_from_slice(&0x80000060u32.to_le_bytes());
+        fs::write(&exe, &image).unwrap();
+        fs::hard_link(&exe, &link).unwrap();
+        ensure_host_manifest(&exe).unwrap();
+        image[0x230..0x234].copy_from_slice(&1u32.to_le_bytes());
+        assert!(fs::read(&link).unwrap() == image);
+        let modified = fs::metadata(&exe).unwrap().modified().unwrap();
+        ensure_host_manifest(&exe).unwrap();
+        assert_eq!(fs::metadata(&exe).unwrap().modified().unwrap(), modified);
+        assert!(fs::read(&exe).unwrap() == image);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_generated_windows_host_respects_other_resource_ids() {
+        let dir = std::env::temp_dir().join(format!("nsh-pe-ids-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("host.exe");
+        let mut image = pe_with_resources(&[RT_MANIFEST]);
+        image[0x214..0x218].copy_from_slice(&0x80000020u32.to_le_bytes());
+        image[0x22e..0x230].copy_from_slice(&2u16.to_le_bytes());
+        let entry =
+            |id: u32, offset: u32| [id.to_le_bytes(), (offset | 0x80000000).to_le_bytes()].concat();
+        image[0x230..0x238].copy_from_slice(&entry(1, 0x60));
+        image[0x238..0x240].copy_from_slice(&entry(1000, 0x80));
+        fs::write(&exe, &image).unwrap();
+        {
+            // The running app may still hold the executable open.
+            #[cfg(windows)]
+            let _held = {
+                use std::os::windows::fs::OpenOptionsExt as _;
+                fs::File::options()
+                    .read(true)
+                    .share_mode(1)
+                    .open(&exe)
+                    .unwrap()
+            };
+            ensure_host_manifest(&exe).unwrap();
+            assert!(fs::read(&exe).unwrap() == image);
+        }
+        // Other IDs stay sorted and point at the same language directories.
+        image[0x230..0x238].copy_from_slice(&entry(2, 0x60));
+        fs::write(&exe, &image).unwrap();
+        ensure_host_manifest(&exe).unwrap();
+        image[0x230..0x238].copy_from_slice(&entry(1, 0x80));
+        image[0x238..0x240].copy_from_slice(&entry(2, 0x60));
+        assert!(fs::read(&exe).unwrap() == image);
+        // A corrupt directory offset must never turn into a write.
+        image[0x214..0x218].copy_from_slice(&u32::MAX.to_le_bytes());
+        fs::write(&exe, &image).unwrap();
+        assert!(ensure_host_manifest(&exe).is_err());
+        assert!(fs::read(&exe).unwrap() == image);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// The runner's manifest asks for the themed common controls and the
