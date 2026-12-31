@@ -1553,9 +1553,10 @@ fn clipped_paste(view: &UIView, range: NSRange, text: Retained<NSString>) -> Ret
     }
 }
 
-/// What VoiceOver reads after an input's name and value: that it is invalid,
-/// its description and its hint. The value stays what the user typed, so the
-/// state is said here, in the language the app's text shows in by then.
+/// What VoiceOver reads after an input's name and value: that it is invalid
+/// or required, its description and its hint. The value stays what the user
+/// typed, so the states are said here, in the language the app's text shows
+/// in by then.
 fn hint(ivars: &InputIvars) -> Option<Retained<NSString>> {
     let help = ivars.help.borrow();
     let words = ivars
@@ -1563,7 +1564,13 @@ fn hint(ivars: &InputIvars) -> Option<Retained<NSString>> {
         .borrow()
         .load()
         .map_or(crate::state_words::DEFAULT, |target| target.state_words());
-    help.help_text(help.state.invalid.then_some(words.invalid))
+    let state = match (help.state.invalid, help.state.required) {
+        (true, true) => Some(format!("{}, {}", words.invalid, words.required)),
+        (true, false) => Some(words.invalid.to_owned()),
+        (false, true) => Some(words.required.to_owned()),
+        (false, false) => None,
+    };
+    help.help_text(state.as_deref())
         .as_deref()
         .map(NSString::from_str)
 }
@@ -3854,6 +3861,7 @@ impl Input {
                 ..Default::default()
             };
             help.state.invalid = from.state.invalid;
+            help.state.required = from.state.required;
             ivars.help.replace(help);
         }
     }

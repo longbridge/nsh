@@ -153,6 +153,14 @@ const ARIA_ROLES = {
  * and `aria-valuemax` on (ARIA 1.2, range widgets). */
 const RANGE_ROLES = new Set(["slider", "scrollbar", "spinbutton", "progressbar", "meter", "separator"]);
 
+/** The roles ARIA allows `aria-required` on (ARIA 1.2): a button or generic
+ * container does not take it. */
+const REQUIRED_ROLES = new Set([
+  "checkbox", "columnheader", "combobox", "gridcell", "listbox",
+  "radiogroup", "rowheader", "searchbox", "spinbutton", "switch",
+  "textbox", "tree", "treegrid",
+]);
+
 /** Reconcile accessibility props with the element's current attributes. */
 function setAriaAttribute(el, name, value) {
   const next = value == null || value === false ? null : String(value);
@@ -6678,6 +6686,12 @@ class Player {
     set("aria-pressed", p.pressed ?? toggled);
     set("aria-current", p.current);
     set("aria-invalid", p.invalid && "true");
+    // Asked of the DOM only for a view that is required or has been: most
+    // never are, and this runs for each at every change.
+    if (!el._field && (p.required || el._required)) {
+      el._required = p.required;
+      set("aria-required", p.required && REQUIRED_ROLES.has(role) && "true");
+    }
     if (el._field) this.fieldAria(el, el._field);
     set("aria-level", p.level);
     const [min, max, now, text] = p.value ?? [];
@@ -6843,6 +6857,13 @@ class Player {
     setAriaAttribute(el, "aria-label", null);
     setAriaAttribute(el, "aria-description", null);
     set("aria-invalid", p.invalid && "true");
+    // As in `updateAria`; the wrapper may hold it from before the field.
+    if (p.required || el._required) {
+      el._required = p.required;
+      const takes = !p.role || p.role === "none" || REQUIRED_ROLES.has(ARIA_ROLES[p.role] ?? p.role);
+      set("aria-required", p.required && takes && "true");
+      setAriaAttribute(el, "aria-required", null);
+    }
     // A combo box's field is the combo box: the focus stays in it while
     // its list is open, and its active descendant is the highlighted row.
     const combobox = p.role === "combobox";

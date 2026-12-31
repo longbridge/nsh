@@ -10709,11 +10709,12 @@ mod tests {
             crate::component::Components::default(),
         );
 
-        let props = |id, description: Option<&str>, hint: Option<&str>, invalid| {
+        let props = |id, description: Option<&str>, hint: Option<&str>, invalid, required| {
             let mut props = ViewProps::default();
             props.accessibility.description = description.map(Into::into);
             props.accessibility.hint = hint.map(Into::into);
             props.accessibility.state.invalid = invalid;
+            props.accessibility.state.required = required;
             MountItem::ViewProps {
                 id,
                 props: Box::new(props),
@@ -10753,7 +10754,13 @@ mod tests {
                         child: id,
                         before: None,
                     },
-                    props(id, Some("Enter an email."), Some("Work address"), true),
+                    props(
+                        id,
+                        Some("Enter an email."),
+                        Some("Work address"),
+                        true,
+                        false,
+                    ),
                     MountItem::Input {
                         id,
                         config: Box::new(config.clone()),
@@ -10814,11 +10821,31 @@ mod tests {
             );
 
             mounter.apply(MountBatch {
-                items: vec![props(id, None, Some("Work address"), false)],
+                items: vec![props(
+                    id,
+                    Some("Enter an email."),
+                    Some("Work address"),
+                    true,
+                    true,
+                )],
+            });
+            assert_eq!(
+                read(&mounter, id).as_deref(),
+                Some("invalid data, required. Enter an email. Work address")
+            );
+            mounter.apply(MountBatch {
+                items: vec![props(id, None, Some("Work address"), false, true)],
+            });
+            assert_eq!(
+                read(&mounter, id).as_deref(),
+                Some("required. Work address")
+            );
+            mounter.apply(MountBatch {
+                items: vec![props(id, None, Some("Work address"), false, false)],
             });
             assert_eq!(read(&mounter, id).as_deref(), Some("Work address"));
             mounter.apply(MountBatch {
-                items: vec![props(id, None, None, false)],
+                items: vec![props(id, None, None, false, false)],
             });
             assert_eq!(read(&mounter, id), None);
         }

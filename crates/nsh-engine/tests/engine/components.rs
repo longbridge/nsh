@@ -8141,7 +8141,7 @@ function App() {
         items={items}
         defaultValue="rice"
         accessibilityLabel="Own"
-        trigger={<View accessibilityState={{ invalid: true }}><Text>Own</Text></View>}
+        trigger={<View accessibilityState={{ invalid: true, required: true }}><Text>Own</Text></View>}
       />
       <Text>{`Changes: ${changes().join(",")}`}</Text>
     </View>
@@ -8201,11 +8201,13 @@ fn a_base_select_reads_null_as_nothing_chosen_and_renders_the_apps_rows() {
     );
     let state = own.accessibility.state;
     assert!(state.invalid, "the app's invalid state");
+    assert!(state.required, "the app's required state");
     assert!(
         state.has_popup && state.expanded == Some(false),
         "{state:?}"
     );
     assert!(!trigger.accessibility.state.invalid);
+    assert!(!trigger.accessibility.state.required);
 
     // The list, its rows drawn by the app.
     engine

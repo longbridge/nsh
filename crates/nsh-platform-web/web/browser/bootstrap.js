@@ -3050,6 +3050,24 @@
 			const decoder = new TextDecoder();
 			const bytes = (ptr, length) => new Uint8Array(memory().buffer, ptr >>> 0, length >>> 0);
 			const text = (ptr, length) => decoder.decode(bytes(ptr, length));
+			const names = /* @__PURE__ */ new Map();
+			let heap = /* @__PURE__ */ new Uint8Array(0);
+			const fieldName = (ptr, length) => {
+				const known = names.get(ptr);
+				if (known !== void 0 && known.length === length) {
+					const { buffer } = memory();
+					if (heap.buffer !== buffer) heap = new Uint8Array(buffer);
+					let i = 0;
+					while (i < length && heap[ptr + i] === known.charCodeAt(i)) i++;
+					if (i === length) return known;
+				}
+				const name = text(ptr, length);
+				if (length <= 32 && name.length === length) {
+					if (names.size === 1024) names.clear();
+					names.set(ptr, name);
+				}
+				return name;
+			};
 			let words = /* @__PURE__ */ new Uint32Array(0);
 			const u32s = () => {
 				const { buffer } = memory();
@@ -3215,7 +3233,7 @@
 							return 0;
 						case 7: return Array.isArray(this.get(a)) ? this.get(a).length : NaN;
 						case 8: return this.put(this.get(a)[b]);
-						case 9: return this.put(this.get(a)?.[text(b, c)]);
+						case 9: return this.put(this.get(a)?.[number ? fieldName(b, c) : text(b, c)]);
 						case 10: return this.put(Object.keys(this.get(a)));
 						case 11: try {
 							return Date.prototype.getTime.call(this.get(a));

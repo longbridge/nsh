@@ -593,27 +593,30 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   triggers; an `expanded` element without it is a disclosure that shows its content in place; the web sets
   `aria-haspopup`, the terminal marks a disclosure `▸` / `▾` and a popup trigger not; elsewhere it is not exposed yet),
   `invalid` (`aria-invalid`: the content does not pass the app's checks, a rejected field; `aria-invalid:` classes
-  style it; a slot's element keeps the app's beside the component's states);
+  style it; a slot's element keeps the app's beside the component's states),
+  `required` (`aria-required`: user input or selection is required before submission; a slot's element keeps the app's
+  beside the component's states);
   `accessibilityLevel` (`aria-level`: a heading's level, a tree item's depth). Per platform: macOS a toggle is
   `AXCheckBox` / `AXToggle` with its pressed value, `region` / `navigation` are `AXGroup` with WebKit's landmark
   subroles, a tree is a list of static-text items (as options: AppKit's outline rows need its rows and columns) with
   their disclosure level, a heading's level is its value, a number, as WebKit's and Chromium's are, and its text
   then its label (without a level its text is its value, as static text's), `current` is not exposed
   (AppKit has no attribute for it), `invalid` is WebKit's `AXInvalid` attribute, which the view
-  answers itself (`view.rs`); iOS a pressed toggle carries the selected trait (UIKit's toggle
-  trait is iOS 17's), mixed, `current` and `invalid` are spoken in the value (an input's `invalid` in the hint, its value
+  answers itself (`view.rs`), and `required` sets `accessibilityRequired` (`text_input.rs` answers it on editors too); iOS a pressed toggle carries the selected trait (UIKit's toggle
+  trait is iOS 17's), mixed, `current`, `invalid` and `required` are spoken in the value (an input's `invalid` and `required` in the hint, its value
   being its text: with VoiceOver's hints turned off it is not spoken), `group` / `region` / `navigation` / `tree` /
   `toolbar` are semantic-group containers named by their label (never one element hiding their content), and so are
   `alert` / `status` / `table` / `grid` unless they hold no element, when a labelled one is an element itself
   (`native_view.rs` `is_element`), no level; Android a toggle
   is a checkable `ToggleButton`, `current` and mixed go in the state description, `invalid` there too and in
-  `setContentInvalid`, roles without a widget class in the
+  `setContentInvalid`, `required` calls `setFieldRequired` on API 36+ and goes in the state description on earlier
+  API levels, roles without a widget class in the
   role description, no level, an input's on its `EditText` with its name in the hint text; Windows a toggle has the Toggle pattern (and "toggle button"), landmarks
   (`UIA_LandmarkTypePropertyId`), `Tree` / `TreeItem` control types, a heading's `HeadingLevel1`…`9`, a tree item's
-  `UIA_LevelPropertyId`, `current` and `invalid` in `AriaProperties`, `invalid` also as `IsDataValidForForm` false;
-  Linux GTK's roles, `Pressed` on buttons, `Level`, `Invalid` (AT-SPI's invalid entry); GPUI AccessKit's roles,
-  `toggled`, `level`, `aria_current`, `invalid`; the web the ARIA attributes (`aria-invalid` on an input's field
-  too; `selected` on a button as `aria-pressed`, ARIA having no `aria-selected` there: `false` once it has been
+  `UIA_LevelPropertyId`, `current`, `invalid` and `required` in `AriaProperties`, `invalid` also as `IsDataValidForForm` false, `required` as `IsRequiredForForm` true;
+  Linux GTK's roles, `Pressed` on buttons, `Level`, `Invalid` (AT-SPI's invalid entry), `Required`; GPUI AccessKit's roles,
+  `toggled`, `level`, `aria_current`, `invalid`, `required`; the web the ARIA attributes (`aria-invalid` on an input's field
+  too; `aria-required` only on ARIA roles that support it and on an input's field; `selected` on a button as `aria-pressed`, ARIA having no `aria-selected` there: `false` once it has been
   selected, an explicit `pressed` wins, and one with `current`, `has_popup` or `expanded` gets none).
   `accessibilityActiveDescendant` and `accessibilityControls` (`aria-activedescendant`, `aria-controls`) name
   another element by its ref: the item active inside a focused control, the element it controls. The core looks the
