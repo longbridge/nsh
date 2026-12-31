@@ -33,6 +33,7 @@ pub(super) struct Found {
 
 impl Found {
     /// Of a text that nothing is known of.
+    #[cfg(test)]
     const ANYTHING: Self = Self {
         tables: true,
         urls: true,
@@ -62,13 +63,6 @@ impl Found {
 /// where CJK text starts if `urls`.
 pub(super) fn walk(text: &str, urls: bool, constructs: &Constructs) -> (Places, Found) {
     let bytes = text.as_bytes();
-    // Everything goes beside a CJK character or a curly quotation mark: from
-    // U+1100 on, whose first byte is this one.
-    let has_any = |part: &[u8]| part.iter().fold(0, |max, &b| b.max(max)) >= 0xE1;
-    let (parts, rest) = bytes.as_chunks::<64>();
-    if !parts.iter().any(|part| has_any(part)) && !has_any(rest) {
-        return (Places::new(), Found::ANYTHING);
-    }
     // The parser takes no byte order mark for text.
     let body = text.strip_prefix('\u{feff}').unwrap_or(text);
     let c = constructs;
@@ -101,6 +95,13 @@ pub(super) fn walk(text: &str, urls: bool, constructs: &Constructs) -> (Places, 
     let mut at = walk.start_line(text.len() - body.len());
     while let Some(stop) = next_stop(bytes, at) {
         at = walk.stop(stop);
+    }
+    // Everything goes beside a CJK character or a curly quotation mark: from
+    // U+1100 on, whose first byte is this one.
+    let has_any = |part: &[u8]| part.iter().fold(0, |max, &b| b.max(max)) >= 0xE1;
+    let (parts, rest) = bytes.as_chunks::<64>();
+    if !walk.places.is_empty() && !parts.iter().any(|part| has_any(part)) && !has_any(rest) {
+        walk.places = Places::new();
     }
     (walk.places, walk.found)
 }
@@ -378,6 +379,9 @@ impl Walk<'_> {
             _ => !self.sure && self.ticks,
         })?;
         self.places.extend(there.map(|c| (end, c)));
+        // One among the punctuation marks after it.
+        let footnote = bytes[at..end].windows(2).any(|part| part == b"[^");
+        self.found.starts |= u128::from(footnote) << b'^';
         // The parser takes the punctuation marks at the end of a bare URL for text
         // after it, but not the runs with a mark after them. A bracket among
         // them ends a label.
@@ -408,7 +412,7 @@ impl Walk<'_> {
 }
 
 /// Where the run of one marker that starts at byte `at` ends.
-fn run_end(bytes: &[u8], at: usize) -> usize {
+pub(super) fn run_end(bytes: &[u8], at: usize) -> usize {
     let run = &bytes[at..];
     at + run.iter().take_while(|&&b| b == run[0]).count()
 }
@@ -428,7 +432,7 @@ fn blanks(line: &[u8]) -> usize {
 
 /// How long the destination and the title of a link at the start of `rest` are,
 /// with the `)` after them, if all of it is on this line.
-fn resource_len(rest: &[u8]) -> Option<usize> {
+pub(super) fn resource_len(rest: &[u8]) -> Option<usize> {
     let mut at = blanks(rest);
     if rest.get(at) == Some(&b'<') {
         at = closed(rest, at, b'>')?;
@@ -524,7 +528,7 @@ fn may_be_code(line: &[u8]) -> bool {
 
 /// Whether `rest` may start with the row below a table's head (`|---|:-:|`),
 /// also in a quote.
-fn is_delimiter_row(rest: &[u8]) -> bool {
+pub(super) fn is_delimiter_row(rest: &[u8]) -> bool {
     let (mut dash, mut other) = (false, false);
     for &b in rest {
         match b {
@@ -631,6 +635,7 @@ mod tests {
         check("见 WWW.a.dev", false, true, "");
         check("写给 a@b.dev", false, true, "");
         check("中 ![^1](/b)", false, false, "^");
+        check("https://a.dev_![^1](/b)", false, true, "h^");
         check("中\n\n[^1]: 文\n\n    > 文", false, false, "[^>");
         check("[^a\\]:b]: - # 中", false, false, "[^-#");
         check("中\n[^1]: >     文", true, false, "[^>");
@@ -643,7 +648,7 @@ mod tests {
             false,
             "`",
         );
-        assert_eq!(walk("no CJK", true, &constructs).1, Found::ANYTHING);
+        check("no CJK", false, false, "n");
     }
 
     #[test]
@@ -704,7 +709,8 @@ mod tests {
         let mut seed = 0x2545_f491_4f6c_dd1du64;
         let (mut left_out, mut faults) = (0, 0);
         for _ in 0..4000 {
-            let mut text = "中\n".to_owned();
+            // Half of them without CJK text but for what the pieces have.
+            let mut text = if seed >> 63 == 0 { "中\n" } else { "a\n" }.to_owned();
             for _ in 0..12 {
                 seed = seed
                     .wrapping_mul(6_364_136_223_846_793_005)

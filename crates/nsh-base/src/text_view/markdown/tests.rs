@@ -2170,6 +2170,7 @@ fn dollars_of_shell_variables_are_prose() {
         "Mail $user@$host now.",
         "Copy $name.$ext there.",
         "Price $5 to $6 ok.",
+        "Set $FOO to 5% and {$BAR} of it.",
     ] {
         let shown = source.replace('`', "");
         assert_eq!(p_text(&blocks(source)), (shown, 0), "{source}");
@@ -2218,6 +2219,7 @@ fn formulas_a_word_or_a_parenthesis_follows_stay_formulas() {
         ("See $(10)$(below).", "(10)"),
         ("Up to $n.$Then it is.", "n."),
         ("The $]a,b[$is open.", "]a,b["),
+        ("The $n${}$ th item.", "n"),
     ] {
         let blocks = blocks(source);
         let Block::Paragraph { content, .. } = &blocks[0] else {
@@ -2231,10 +2233,10 @@ fn formulas_a_word_or_a_parenthesis_follows_stay_formulas() {
     }
 }
 
-/// The tree changed where it stands is the one parsed again, positions
-/// included.
+/// The tree of a text with stand-ins for its prose `$` is the one of a text
+/// parsed again with them escaped, positions included.
 #[test]
-fn prose_dollars_settled_in_the_tree_read_as_when_parsed_again() {
+fn prose_dollars_found_before_parsing_read_as_when_parsed_again() {
     let parts = [
         "$FOO",
         "$",
@@ -2266,12 +2268,15 @@ fn prose_dollars_settled_in_the_tree_read_as_when_parsed_again() {
         "$$",
         "<b>",
         "  \n",
+        "**$7**",
+        "%",
+        "}",
     ];
-    let parser = Parser::default();
-    let read = |text: &str, parsed: bool| {
+    let mut parser = Parser::default();
+    let read = |parser: &Parser, text: &str, parsed: bool| {
         PROSE_PARSED.with(|p| p.set(parsed));
         PARSED_BYTES.with(|b| b.set(0));
-        let root = tree(&parser, text, true).root;
+        let root = tree(parser, text, true).root;
         PROSE_PARSED.with(|p| p.set(false));
         (
             format!("{:?}", *root),
@@ -2290,18 +2295,49 @@ fn prose_dollars_settled_in_the_tree_read_as_when_parsed_again() {
         // Half of them of the first parts only, which are all prose.
         let parts = &parts[..if round % 2 == 0 { 12 } else { parts.len() }];
         let text: String = (0..3 + pick(8)).map(|_| parts[pick(parts.len())]).collect();
-        let (settled, once) = read(&text, false);
-        let (parsed, again) = read(&text, true);
-        assert_eq!(settled, parsed, "{text:?}");
+        let (found, once) = read(&parser, &text, false);
+        let (parsed, again) = read(&parser, &text, true);
+        // Parsing again may take the escaped one for the end of a formula, and
+        // may leave empty texts beside CJK characters.
+        if text.contains("\\$$") || parsed.contains("value: \"\"") {
+            continue;
+        }
+        assert_eq!(found, parsed, "{text:?}");
         saved += usize::from(once < again);
     }
     assert!(saved > 3_000, "{saved}");
+    // What takes a `$` that the text around it does not show.
+    for text in [
+        "Mail <$USER@example.com> or use $HOME.",
+        "Mail <'$USER@example.com> or use $HOME.",
+        "Mail <1$a@b.c> and $HOME, or <$5 and $6.",
+        "[http://a.b]( $5 \"$6\")",
+        "![http://a.b/x.png]( /$5.png \"$6\")",
+        "[http://a.b](/b \"c$\") y$x$ $5 and $6",
+        "z <!-- 5 -> 6 $a=1 --> f$x$ $5 $6",
+        "z <?php a> b$c ?> y$x$ $5 and $6",
+        "z <![CDATA[ a> b$c ]]> y$x$ $5 and $6",
+    ] {
+        let read = |parsed| read(&parser, text, parsed).0;
+        assert_eq!(read(false), read(true), "{text:?}");
+    }
+    parser.options.mdx = true;
+    let text = "<Foo\n\n$a=\"x\" $b=\"y\" />";
+    let read = |parsed| read(&parser, text, parsed).0;
+    assert_eq!(read(false), read(true), "{text:?}");
 }
 
-/// Text with shell variables is parsed once, however many there are.
+/// Text with shell variables or prices is parsed once, whatever stands between
+/// them.
 #[test]
-fn shell_variables_cost_no_further_parse() {
+fn prose_dollars_cost_no_further_parse() {
     for text in [
+        "Set \"$FOO\" *then* \"$BAR\" or `$A` and **$HOME/$USER** now.",
+        "Set \"$FOO\" by [a *b*](https://a.dev/x) or <b>\"$BAR\"</b> now.",
+        "Set \"$FOO\" from https://a.dev/x to 5% of $HOME/$USER now.",
+        "From **$5** *up* to **$10**, `a$b` or 20% with $x$.",
+        "| $a$ | $5 | `x` $6 |\n| - | - | - |\n| $x$ | *$1* | $2 |",
+        "Wrapped `a\nb` and $FOO.\n\nThen \"$FOO\" *or* \"$BAR\".",
         "Set \"$FOO\" with \"$BAR\", $HOME/$USER and $(pwd)/$(date).",
         "It costs $5 and $10 now, $20 later, or $30 with $x$ and $y$.",
         "Wrapped $HOME/bin\nand $MY_VAR/$OTHER_VAR of it.",
@@ -2314,6 +2350,27 @@ fn shell_variables_cost_no_further_parse() {
             text.len(),
             "{text}"
         );
+    }
+}
+
+/// What the parser is given for prose `$` is nowhere in the tree.
+#[test]
+fn stand_ins_are_taken_out_of_all_values() {
+    let source = "# $FOO/$BAR **$5** and $6 `$C`\n\n\
+        [$FOO/$BAR](u) ![$FOO/$BAR](u) [a](u \"$t\")\n\n\
+        | $5 *a* | $FOO/$BAR |\n| - | - |\n\n\
+        <div>$FOO/$BAR</div>\n\n\
+        ```sh $FOO/$BAR\n$FOO/$BAR\n```\n\n    $FOO/$BAR\n\n\
+        $$\n$FOO/$BAR x\n$$\n";
+    for source in [source.to_owned(), format!("{source}\n%")] {
+        let shown = format!("{:?}", *tree(&Parser::default(), &source, true).root);
+        assert!(
+            !shown.contains(['\u{1a}']) && !shown.contains("u{1a}"),
+            "{shown}"
+        );
+        assert_eq!(shown.contains('%'), source.contains('%'), "{shown}");
+        assert!(!shown.contains("}5"), "{shown}");
+        assert_eq!(shown.matches("$FOO/$BAR").count(), 9, "{shown}");
     }
 }
 

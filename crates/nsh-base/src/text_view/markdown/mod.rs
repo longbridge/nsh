@@ -38,7 +38,11 @@ use markdown::{
 };
 
 pub use self::incremental::MarkdownStream;
-use self::{container::Segment, prose_math::prose_math, walk::Found};
+use self::{
+    container::Segment,
+    prose_math::{StandIns, prose_math},
+    walk::Found,
+};
 pub(crate) use self::{
     incremental::{Incremental, Parsed, SharedBlock},
     streaming::repair_streaming,
@@ -182,108 +186,90 @@ fn parse_trees<'s>(
 }
 
 /// Markdown `text` parsed (`first`: the document's start). What is inserted
-/// before parsing (ends of bare URLs, marks beside emphasis, escapes of
-/// prose `$`) is taken out
-/// of the tree again (`offsets.rs`): its positions are offsets in `text`.
+/// before parsing (ends of bare URLs, marks beside emphasis, escapes of prose
+/// `$`) is taken out of the tree again (`offsets.rs`), and the `$` that others
+/// stand in for ([`StandIns`]) are put back: its positions are offsets in
+/// `text`.
 fn tree<'s>(parser: &Parser, text: &'s str, first: bool) -> Tree<'s> {
     let mdx = parser.options.mdx;
     let constructs = options(parser, first, mdx).constructs;
+    let (put, no_prose_left) = if !parser.options.math {
+        (None, true)
+    } else if parses_prose_again() {
+        (None, false)
+    } else {
+        StandIns::put(text, &constructs, mdx)
+    };
+    let (given, stand_ins) = match put {
+        Some((text, stand_ins)) => (Cow::Owned(text), Some(stand_ins)),
+        None => (Cow::Borrowed(text), None),
+    };
     // MDX has no autolink literals.
-    let (mut source, mut inserted, found) = offsets::beside_cjk_text(text, !mdx, &constructs);
+    let (mut source, mut inserted, found) = offsets::beside_cjk_text(&given, !mdx, &constructs);
     let strip = !inserted.is_empty();
     let mut root = Mdast(parse_tree(parser, &source, first, found));
-    if parser.options.math {
-        let parse_block = |text: &str, opens| {
-            let (escaped, mut root, escaped_dollars) =
-                parse_escaped(parser, text, false, found, opens);
-            let mut inserted = offsets::Inserted::default();
-            inserted.insert(&escaped_dollars, 1);
-            offsets::restore(&mut root, &escaped, &inserted, false);
-            root
-        };
+    if !no_prose_left {
+        // The other pairs of `$` that are prose: their opening `$` escaped, the text
+        // is read again, as a whole (emphasis may span the pair); a
+        // closing `$` may pair with a later one, so again until none is.
+        // Defer escape validation until no prose `$` remains: intermediate
+        // rounds can temporarily place an escaped `$` inside a still-open
+        // prose math span, whereas at fixpoint any escape still outside
+        // escapable text (inline code, autolink, or real math) is a literal
+        // `\` and must be dropped.
         let mut opens = Vec::new();
         prose_math(&root, &source, &mut opens);
-        // Pairs of `$` that are prose: mostly the tree is changed as it
-        // stands, or a block of it parsed again; else the whole text.
-        if !opens.is_empty() && !settles_prose(&mut root, &source, mdx, &opens, parse_block) {
-            // Not kept beside the ones parsed next.
-            drop(root);
-            let (escaped, read, escaped_dollars) =
-                parse_escaped(parser, &source, first, found, opens);
-            root = read;
+        if !opens.is_empty() {
+            let base = source.into_owned();
+            let mut escaped_dollars = Vec::new();
+            let mut current = String::new();
+            let mut settled = false;
+            for _ in 0..32 {
+                if opens.is_empty() {
+                    if !retain_escapable_dollars(&root, &current, &mut escaped_dollars) {
+                        settled = true;
+                        break;
+                    }
+                } else {
+                    let added: Vec<usize> = opens
+                        .iter()
+                        .map(|&open| to_base_offset(&escaped_dollars, open))
+                        .collect();
+                    escaped_dollars.extend(added);
+                    escaped_dollars.sort_unstable();
+                }
+                current = with_escaped_dollars(&base, &escaped_dollars);
+                root = Mdast(parse_tree(parser, &current, first, found));
+                opens.clear();
+                prose_math(&root, &current, &mut opens);
+            }
+            // Out of rounds: leftover prose may read as math, but never
+            // leave a literal `\` inside inline code, autolinks, or math.
+            while !settled && retain_escapable_dollars(&root, &current, &mut escaped_dollars) {
+                current = with_escaped_dollars(&base, &escaped_dollars);
+                root = Mdast(parse_tree(parser, &current, first, found));
+            }
             if !escaped_dollars.is_empty() {
                 inserted.insert(&escaped_dollars, 1);
             }
-            source = Cow::Owned(escaped);
+            source = Cow::Owned(current);
         }
     }
     if !inserted.is_empty() {
         offsets::restore(&mut root, &source, &inserted, strip);
     }
+    if let Some(stand_ins) = stand_ins {
+        stand_ins.take(&mut root);
+    }
     Tree { source: text, root }
 }
 
-/// Markdown `base` parsed with the opening `$` of the pairs that are prose
-/// escaped, `opens` first: the text as parsed, its tree and the offsets in
-/// `base` of the `$` escaped. The text is read as a whole (emphasis may span
-/// the pair); a closing `$` may pair with a later one, so again until none
-/// does.
-/// Escape validation is deferred until no prose `$` remains: intermediate
-/// rounds can temporarily place an escaped `$` inside a still-open prose math
-/// span, whereas at fixpoint any escape still outside escapable text (inline
-/// code, autolink, or real math) is a literal `\` and must be dropped.
-fn parse_escaped(
-    parser: &Parser,
-    base: &str,
-    first: bool,
-    found: Found,
-    mut opens: Vec<usize>,
-) -> (String, Mdast, Vec<usize>) {
-    let mut escaped_dollars = Vec::new();
-    let mut settled = false;
-    escaped_dollars.append(&mut opens);
-    let mut current = with_escaped_dollars(base, &escaped_dollars);
-    let mut root = Mdast(parse_tree(parser, &current, first, found));
-    for _ in 1..32 {
-        prose_math(&root, &current, &mut opens);
-        if opens.is_empty() {
-            if !retain_escapable_dollars(&root, &current, &mut escaped_dollars) {
-                settled = true;
-                break;
-            }
-        } else {
-            let added: Vec<usize> = opens
-                .drain(..)
-                .map(|open| to_base_offset(&escaped_dollars, open))
-                .collect();
-            escaped_dollars.extend(added);
-            escaped_dollars.sort_unstable();
-        }
-        current = with_escaped_dollars(base, &escaped_dollars);
-        root = Mdast(parse_tree(parser, &current, first, found));
-    }
-    // Out of rounds: leftover prose may read as math, but never leave a
-    // literal `\` inside inline code, autolinks, or math.
-    while !settled && retain_escapable_dollars(&root, &current, &mut escaped_dollars) {
-        current = with_escaped_dollars(base, &escaped_dollars);
-        root = Mdast(parse_tree(parser, &current, first, found));
-    }
-    (current, root, escaped_dollars)
-}
-
-/// [`prose_math::settle`], but where a test wants the text parsed again.
-fn settles_prose(
-    root: &mut Node,
-    source: &str,
-    mdx: bool,
-    opens: &[usize],
-    parse: impl Fn(&str, Vec<usize>) -> Mdast,
-) -> bool {
+/// Whether a test wants all prose `$` found in the tree.
+fn parses_prose_again() -> bool {
     #[cfg(test)]
-    if PROSE_PARSED.with(std::cell::Cell::get) {
-        return false;
-    }
-    prose_math::settle(root, source, mdx, opens, parse)
+    return PROSE_PARSED.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    false
 }
 
 /// The syntax tree of Markdown `text`, for `RichEditor`: GitHub's Markdown
@@ -348,7 +334,7 @@ thread_local! {
     static LONGEST_PARSE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many bytes `markdown-rs` parses read on this thread, in all.
     static PARSED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// Prose `$` are settled by parsing the text again only.
+    /// All prose `$` are found in the tree, and none before parsing.
     static PROSE_PARSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// How many texts were shown as their source ([`source_tree`]) on this
     /// thread.

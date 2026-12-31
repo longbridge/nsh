@@ -151,7 +151,7 @@ pub(super) fn strip_tree(root: &mut Node) {
 }
 
 /// Calls `f` with `root` and each node under it.
-fn each_node(root: &mut Node, mut f: impl FnMut(&mut Node)) {
+pub(super) fn each_node(root: &mut Node, mut f: impl FnMut(&mut Node)) {
     // A stack, not recursion: the tree may be as deep as the input nests.
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
@@ -168,82 +168,86 @@ fn strip(text: &mut String) {
     }
 }
 
-fn strip_option(text: &mut Option<String>) {
-    if let Some(text) = text {
-        strip(text);
-    }
-}
-
-/// Node `node` without the characters inserted, in its text, URL, title,
-/// label and attributes (not its children's). One the text given holds is
+/// Node `node` without the characters inserted. One the text given holds is
 /// removed too: both are characters text does not use.
 fn strip_node(node: &mut Node) {
+    each_string(node, &mut strip);
+}
+
+/// Calls `f` with the text, URL, title, label and attributes of `node` (not its
+/// children's).
+pub(super) fn each_string(node: &mut Node, f: &mut impl FnMut(&mut String)) {
+    let option = |f: &mut dyn FnMut(&mut String), text: &mut Option<String>| {
+        if let Some(text) = text {
+            f(text);
+        }
+    };
     match node {
-        Node::Text(n) => strip(&mut n.value),
-        Node::InlineCode(n) => strip(&mut n.value),
-        Node::InlineMath(n) => strip(&mut n.value),
-        Node::Html(n) => strip(&mut n.value),
-        Node::Yaml(n) => strip(&mut n.value),
-        Node::Toml(n) => strip(&mut n.value),
-        Node::MdxjsEsm(n) => strip(&mut n.value),
-        Node::MdxTextExpression(n) => strip(&mut n.value),
-        Node::MdxFlowExpression(n) => strip(&mut n.value),
+        Node::Text(n) => f(&mut n.value),
+        Node::InlineCode(n) => f(&mut n.value),
+        Node::InlineMath(n) => f(&mut n.value),
+        Node::Html(n) => f(&mut n.value),
+        Node::Yaml(n) => f(&mut n.value),
+        Node::Toml(n) => f(&mut n.value),
+        Node::MdxjsEsm(n) => f(&mut n.value),
+        Node::MdxTextExpression(n) => f(&mut n.value),
+        Node::MdxFlowExpression(n) => f(&mut n.value),
         Node::Code(n) => {
-            strip(&mut n.value);
-            strip_option(&mut n.lang);
-            strip_option(&mut n.meta);
+            f(&mut n.value);
+            option(f, &mut n.lang);
+            option(f, &mut n.meta);
         }
         Node::Math(n) => {
-            strip(&mut n.value);
-            strip_option(&mut n.meta);
+            f(&mut n.value);
+            option(f, &mut n.meta);
         }
         Node::Link(n) => {
-            strip(&mut n.url);
-            strip_option(&mut n.title);
+            f(&mut n.url);
+            option(f, &mut n.title);
         }
         Node::Image(n) => {
-            strip(&mut n.url);
-            strip(&mut n.alt);
-            strip_option(&mut n.title);
+            f(&mut n.url);
+            f(&mut n.alt);
+            option(f, &mut n.title);
         }
         Node::Definition(n) => {
-            strip(&mut n.url);
-            strip_option(&mut n.title);
-            strip(&mut n.identifier);
-            strip_option(&mut n.label);
+            f(&mut n.url);
+            option(f, &mut n.title);
+            f(&mut n.identifier);
+            option(f, &mut n.label);
         }
         Node::LinkReference(n) => {
-            strip(&mut n.identifier);
-            strip_option(&mut n.label);
+            f(&mut n.identifier);
+            option(f, &mut n.label);
         }
         Node::ImageReference(n) => {
-            strip(&mut n.alt);
-            strip(&mut n.identifier);
-            strip_option(&mut n.label);
+            f(&mut n.alt);
+            f(&mut n.identifier);
+            option(f, &mut n.label);
         }
         Node::FootnoteDefinition(n) => {
-            strip(&mut n.identifier);
-            strip_option(&mut n.label);
+            f(&mut n.identifier);
+            option(f, &mut n.label);
         }
         Node::FootnoteReference(n) => {
-            strip(&mut n.identifier);
-            strip_option(&mut n.label);
+            f(&mut n.identifier);
+            option(f, &mut n.label);
         }
-        Node::MdxJsxFlowElement(n) => strip_attributes(&mut n.attributes),
-        Node::MdxJsxTextElement(n) => strip_attributes(&mut n.attributes),
+        Node::MdxJsxFlowElement(n) => each_attribute(&mut n.attributes, f),
+        Node::MdxJsxTextElement(n) => each_attribute(&mut n.attributes, f),
         _ => {}
     }
 }
 
-fn strip_attributes(attributes: &mut [AttributeContent]) {
+fn each_attribute(attributes: &mut [AttributeContent], f: &mut impl FnMut(&mut String)) {
     for attribute in attributes {
         match attribute {
             AttributeContent::Property(property) => match &mut property.value {
-                Some(AttributeValue::Literal(value)) => strip(value),
-                Some(AttributeValue::Expression(expression)) => strip(&mut expression.value),
+                Some(AttributeValue::Literal(value)) => f(value),
+                Some(AttributeValue::Expression(expression)) => f(&mut expression.value),
                 None => {}
             },
-            AttributeContent::Expression(expression) => strip(&mut expression.value),
+            AttributeContent::Expression(expression) => f(&mut expression.value),
         }
     }
 }

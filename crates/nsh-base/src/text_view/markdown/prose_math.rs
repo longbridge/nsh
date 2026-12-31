@@ -1,125 +1,333 @@
-//! Formulas that are prose: which of the pairs of `$` that `markdown-rs`
-//! makes are none, and the tree without them. Mostly the text between the two
-//! holds nothing else to read, and the tree is changed where it stands
-//! ([`settle`]); else the block, or all of the text, is parsed again with the
-//! `$` escaped.
+//! Pairs of `$` that `markdown-rs` reads as formulas and that are prose. Most
+//! are found before the text is parsed, and the parser is given another
+//! character for their `$` ([`StandIns`]), so that it reads the text once. The
+//! rest are found in the tree ([`prose_math`]), and the text is parsed again.
 
-use std::ops::Range;
+use markdown::{Constructs, mdast::Node};
 
-use markdown::{
-    mdast::{InlineMath, Node, Text},
-    unist::{Point, Position},
+use super::{
+    MAX_DEPTH, autolink, cjk,
+    offsets::{each_node, each_string},
+    walk::{ByteSet, byte_set, is_delimiter_row, resource_len, run_end},
 };
 
-use super::MAX_DEPTH;
-use crate::mdast_tree::{Mdast, shift};
+/// The characters the parser is given for the `$` that are prose.
+pub(super) struct StandIns {
+    /// The one of those beside emphasis, which reads `$` as a punctuation mark.
+    /// Absent from the text; the others are [`STAND_IN`].
+    mark: u8,
+}
+
+/// Like a `$`, one byte that nothing starts with. A text that has it is parsed
+/// again instead, and the parser makes none of a character reference. As a
+/// control character it can be in no e-mail address and no destination of a
+/// link, so none is put there.
+const STAND_IN: u8 = 0x1A;
+
+impl StandIns {
+    /// `text` with a stand-in for the opening `$` of each pair that surely is
+    /// prose and for each `$` that surely is in no pair, if one of the first is
+    /// in it. And whether the text then has no pair left that is prose.
+    pub(super) fn put(
+        text: &str,
+        constructs: &Constructs,
+        mdx: bool,
+    ) -> (Option<(String, Self)>, bool) {
+        let (Some(first), Some(last)) = (text.find('$'), text.rfind('$')) else {
+            return (None, true);
+        };
+        if first == last {
+            return (None, true);
+        }
+        // The scan takes both for granted.
+        if !constructs.code_text || !constructs.character_escape {
+            return (None, false);
+        }
+        let mut scan = Scan {
+            text,
+            mdx,
+            tables: None,
+            prose: Vec::new(),
+            pairs: false,
+        };
+        let mut all = true;
+        // From the start of its paragraph, but a JSX tag may hold blank lines.
+        let paragraph = if mdx {
+            None
+        } else {
+            text[..first].rfind("\n\n")
+        };
+        let mut at = paragraph.map_or(0, |i| i + 2);
+        while at <= last
+            && let Some(stop) = text.as_bytes()[at..]
+                .iter()
+                .position(|&b| STOPS[b as usize])
+        {
+            let stop = at + stop;
+            let Some(next) = scan.stop(stop).or_else(|| {
+                all = false;
+                // No inline text goes on after a blank line.
+                if mdx { None } else { blank_line(text, stop) }
+            }) else {
+                break;
+            };
+            at = next;
+        }
+        if !scan.pairs {
+            return (None, all);
+        }
+        // Not in a definition's label, which its references have to match.
+        if text.contains("]:") || text.as_bytes().contains(&STAND_IN) {
+            return (None, false);
+        }
+        let absent = |mark: u8, names: &[&str]| {
+            !text.as_bytes().contains(&mark) && !names.iter().any(|name| text.contains(name))
+        };
+        let mark = if text.contains("&#") {
+            STAND_IN
+        } else if absent(b'%', &["&percnt"]) {
+            b'%'
+        } else if !mdx && absent(b'}', &["&rcub", "&rbrac"]) {
+            b'}'
+        } else {
+            STAND_IN
+        };
+        let mut bytes = text.as_bytes().to_vec();
+        for at in scan.prose {
+            let beside = [at.checked_sub(1), Some(at + 1)]
+                .into_iter()
+                .flatten()
+                .any(|at| matches!(bytes.get(at), Some(b'*' | b'_' | b'~')));
+            if beside && mark == STAND_IN {
+                // It may pair with a `$` after it, so those are not certain.
+                all = false;
+                break;
+            }
+            bytes[at] = if beside { mark } else { STAND_IN };
+        }
+        let put = String::from_utf8(bytes)
+            .ok()
+            .map(|text| (text, Self { mark }));
+        all &= put.is_some();
+        (put, all)
+    }
+
+    /// Puts the `$` back in the values of the tree at `root`.
+    pub(super) fn take(&self, root: &mut Node) {
+        let is_one = |b: u8| b == STAND_IN || b == self.mark;
+        each_node(root, |node| {
+            each_string(node, &mut |value| {
+                if !value.bytes().any(is_one) {
+                    return;
+                }
+                let mut bytes = std::mem::take(value).into_bytes();
+                for b in &mut bytes {
+                    if is_one(*b) {
+                        *b = b'$';
+                    }
+                }
+                *value = String::from_utf8(bytes).unwrap_or_default();
+            });
+        });
+    }
+}
+
+/// What may take a `$` after it for itself, and the `$`.
+const STOPS: ByteSet = byte_set(b"$`\\<]{hHwW");
+
+/// Reads a text as the parser does, as far as that decides which `$` open a
+/// formula.
+struct Scan<'t> {
+    text: &'t str,
+    mdx: bool,
+    /// Whether it may have a table, once that is asked.
+    tables: Option<bool>,
+    /// The `$` that are prose, in order.
+    prose: Vec<usize>,
+    /// Whether one of them would have been in a pair.
+    pairs: bool,
+}
+
+impl Scan<'_> {
+    /// Takes the stop at byte `at`, which nothing before it takes for itself.
+    /// Returns where the next such byte is, or `None` if that is not certain
+    /// before a blank line.
+    fn stop(&mut self, at: usize) -> Option<usize> {
+        let bytes = self.text.as_bytes();
+        let next = at + 1;
+        match bytes[at] {
+            b'$' => self.dollar(at),
+            b'`' => self.code(at),
+            b'\\' if bytes.get(next).is_some_and(u8::is_ascii_punctuation) => Some(next + 1),
+            b'<' if self.mdx => None,
+            b'<' => match bytes.get(next)? {
+                // A comment, an instruction or a declaration.
+                b'!' | b'?' => None,
+                // A tag or an autolink.
+                b if b.is_ascii_alphabetic() || *b == b'/' => {
+                    let end = next
+                        + bytes[next..]
+                            .iter()
+                            .position(|b| b"$`\\\"'<>\n".contains(b))?;
+                    (bytes[end] == b'>').then_some(end + 1)
+                }
+                // An e-mail address may start with most marks, also with a `$`.
+                _ => {
+                    let end = bytes[next..]
+                        .iter()
+                        .position(|b| b.is_ascii_whitespace() || b"\\\"<>".contains(b));
+                    let part = end.map_or(&[][..], |end| &bytes[next..next + end]);
+                    (!part.contains(&b'@') || !takes_dollar(part)).then_some(next)
+                }
+            },
+            b']' if bytes.get(next) == Some(&b'(') => {
+                let resource = &bytes[next + 1..];
+                let resource = &resource[..resource_len(resource)?];
+                (!takes_dollar(resource)).then_some(next + 1 + resource.len())
+            }
+            b'{' if self.mdx => None,
+            b'h' | b'H' | b'w' | b'W' if autolink::prefix(&bytes[at..]).is_some() => {
+                let url = &bytes[at..];
+                let end = url.iter().position(u8::is_ascii_whitespace);
+                let url = &url[..end.unwrap_or(url.len())];
+                // It may be the text of a link, whose destination comes next.
+                let end = url.iter().position(|&b| b == b']');
+                (!takes_dollar(url)).then_some(at + end.unwrap_or(url.len()))
+            }
+            _ => Some(next),
+        }
+    }
+
+    fn dollar(&mut self, open: usize) -> Option<usize> {
+        let bytes = self.text.as_bytes();
+        let next = open + 1;
+        if bytes.get(next) == Some(&b'$') {
+            return None;
+        }
+        // The parser looks for nothing else up to the next one.
+        let mut close = next;
+        let mut one_text = true;
+        let closes = loop {
+            match bytes.get(close) {
+                None => break false,
+                Some(b'$') => break true,
+                Some(b'\n') => {
+                    if starts_blank_line(&bytes[close + 1..]) {
+                        break false;
+                    }
+                    one_text = false;
+                }
+                Some(b'|') => one_text &= !self.has_tables(),
+                Some(_) => {}
+            }
+            close += 1;
+        };
+        if closes {
+            if bytes.get(close + 1) == Some(&b'$') {
+                return None;
+            }
+            if !is_prose(self.text, open, close + 1) {
+                return one_text.then_some(close + 1);
+            }
+            self.pairs = true;
+        }
+        // Where it starts a line, the parser may read a lone one as another
+        // block.
+        if closes
+            || !self.text[..open]
+                .trim_end_matches([' ', '\t'])
+                .ends_with('\n')
+        {
+            self.prose.push(open);
+        }
+        Some(next)
+    }
+
+    /// Takes the backticks at byte `at`, and the code they start.
+    fn code(&mut self, at: usize) -> Option<usize> {
+        let bytes = self.text.as_bytes();
+        let start = run_end(bytes, at);
+        let mut end = start;
+        let mut one_text = true;
+        loop {
+            match bytes.get(end) {
+                None => return Some(start),
+                Some(b'`') => {
+                    let ticks = end;
+                    end = run_end(bytes, ticks);
+                    if end - ticks == start - at {
+                        return one_text.then_some(end);
+                    }
+                    continue;
+                }
+                Some(b'\n') => {
+                    if starts_blank_line(&bytes[end + 1..]) {
+                        return Some(start);
+                    }
+                    one_text = false;
+                }
+                Some(b'|') => one_text &= !self.has_tables(),
+                Some(_) => {}
+            }
+            end += 1;
+        }
+    }
+
+    /// Whether a `|` may end a cell, and with it what is in it.
+    fn has_tables(&mut self) -> bool {
+        *self.tables.get_or_insert_with(|| {
+            let mut lines = self.text.lines();
+            lines.any(|line| is_delimiter_row(line.as_bytes()))
+        })
+    }
+}
+
+/// Whether a `$` is in `part`, or something that may take one after it.
+fn takes_dollar(part: &[u8]) -> bool {
+    part.iter().any(|b| matches!(b, b'$' | b'`' | b'\\' | b'<'))
+}
+
+/// Where the line after the first blank one behind byte `at` starts.
+fn blank_line(text: &str, mut at: usize) -> Option<usize> {
+    loop {
+        at += text[at..].find('\n')? + 1;
+        if starts_blank_line(&text.as_bytes()[at..]) {
+            return Some(at);
+        }
+    }
+}
+
+fn starts_blank_line(rest: &[u8]) -> bool {
+    let mut rest = rest
+        .iter()
+        .skip_while(|b| matches!(b, b' ' | b'\t' | b'\r'));
+    matches!(rest.next(), None | Some(b'\n'))
+}
 
 /// Formulas that are prose: `markdown-rs` pairs any two `$`, so "costs $5
 /// and $10" holds a formula `5 and `. As Pandoc decides, a single `$`
 /// opens a formula only before a non-space and closes one only after a
 /// non-space not followed by a digit; nor does one that starts a shell
-/// variable ([`starts_variable`]). The offsets of the opening `$` of the
+/// variable ([`starts_variable`]): the offsets of the opening `$` of the
 /// other pairs go into `opens`, in order.
-///
-/// The closing `$` of such a pair opens one with the next `$`: where that is
-/// prose as well its offset is in `opens` too, so that one more parse mostly
-/// does. Not beside what may take the `$` for itself (code, an escape, a tag,
-/// `$$`).
-pub(super) fn prose_math(root: &Node, source: &str, opens: &mut Vec<usize>) {
-    // No pair without two: most texts.
-    let dollar = source.find('$');
-    if dollar.is_none() || dollar == source.rfind('$') {
+pub(super) fn prose_math(node: &Node, source: &str, opens: &mut Vec<usize>) {
+    prose_math_at(node, source, opens, 0);
+}
+
+fn prose_math_at(node: &Node, source: &str, opens: &mut Vec<usize>, depth: usize) {
+    if depth >= MAX_DEPTH * 2 {
         return;
     }
-    let mut pairs = Pairs {
-        source,
-        opens,
-        end: source.len(),
-        free: None,
-    };
-    pairs.node(root, 0);
-}
-
-struct Pairs<'s> {
-    source: &'s str,
-    opens: &'s mut Vec<usize>,
-    /// Where the block being read ends.
-    end: usize,
-    /// The closing `$` of the last pair, when that is prose.
-    free: Option<usize>,
-}
-
-impl Pairs<'_> {
-    fn node(&mut self, node: &Node, depth: usize) {
-        if depth >= MAX_DEPTH * 2 {
-            return;
-        }
-        if let Node::InlineMath(math) = node {
-            if let Some(position) = &math.position {
-                self.pair(position.start.offset, position.end.offset);
-            }
-            return;
-        }
-        let block = holds_text(node);
-        if block && let Some(position) = node.position() {
-            self.end = position.end.offset;
-        }
-        for child in node.children().into_iter().flatten() {
-            if !matches!(child, Node::Text(_)) {
-                self.node(child, depth + 1);
-            }
-        }
-        if block
-            && let Some(free) = self.free.take()
-            && let Some(open) = self.next_dollar(free, self.end)
-            && is_prose(self.source, free, open + 1)
-        {
-            self.opens.push(free);
-        }
+    if let Node::InlineMath(math) = node
+        && let Some(position) = &math.position
+        && is_prose(source, position.start.offset, position.end.offset)
+    {
+        opens.push(position.start.offset);
+        return;
     }
-
-    /// The next `$` after the one at `at` and before `end`, if surely a pair
-    /// with it.
-    fn next_dollar(&self, at: usize, end: usize) -> Option<usize> {
-        let after = self.source.get(at + 1..end)?;
-        let open = after.find('$')?;
-        let single = !after[open + 1..].starts_with('$');
-        (open > 0 && single && is_simple(&after[..open])).then_some(at + 1 + open)
+    for child in node.children().into_iter().flatten() {
+        prose_math_at(child, source, opens, depth + 1);
     }
-
-    fn pair(&mut self, start: usize, end: usize) {
-        let simple = |source: &str| source.get(start + 1..end - 1).is_some_and(is_simple);
-        if let Some(free) = self.free.take()
-            && self.next_dollar(free, end) == Some(start)
-        {
-            if !is_prose(self.source, free, start + 1) {
-                // A formula; the closing `$` of this pair is free then.
-                self.free = simple(self.source).then_some(end - 1);
-                return;
-            }
-            self.opens.push(free);
-        }
-        if is_prose(self.source, start, end) {
-            self.opens.push(start);
-            self.free = simple(self.source).then_some(end - 1);
-        }
-    }
-}
-
-/// Whether nothing in `text` may take a `$` after it for itself.
-fn is_simple(text: &str) -> bool {
-    // Without an early end, which reads many bytes at a time.
-    text.bytes().fold(true, |simple, b| {
-        simple & !matches!(b, b'`' | b'\\' | b'<' | b']')
-    })
-}
-
-/// Whether `node` holds a block's text: a pair of `$` never crosses its end.
-fn holds_text(node: &Node) -> bool {
-    matches!(
-        node,
-        Node::Paragraph(_) | Node::Heading(_) | Node::TableCell(_)
-    )
 }
 
 fn is_prose(source: &str, start: usize, end: usize) -> bool {
@@ -134,6 +342,7 @@ fn is_prose(source: &str, start: usize, end: usize) -> bool {
     let Some(raw) = literal.strip_prefix('$').and_then(|s| s.strip_suffix('$')) else {
         return false;
     };
+    let raw = raw.trim_end_matches(cjk::MARK);
     raw.starts_with(char::is_whitespace)
         || raw.ends_with(char::is_whitespace)
         || source[end..].starts_with(|c: char| c.is_ascii_digit())
@@ -148,7 +357,8 @@ fn is_prose(source: &str, start: usize, end: usize) -> bool {
 /// itself, as what follows is.
 fn starts_variable(raw: &str, rest: &str) -> bool {
     let next = match rest.as_bytes().first() {
-        Some(b'{') => return true,
+        // Not an empty group (`$n${}$ th`).
+        Some(b'{') => return !rest.starts_with("{}"),
         Some(&next) if next.is_ascii_alphabetic() || matches!(next, b'_' | b'(') => next,
         _ => return false,
     };
@@ -197,374 +407,4 @@ fn variable_name(s: &str) -> Option<usize> {
         .find(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
         .unwrap_or(s.len());
     (end > 1).then_some(end)
-}
-
-/// Makes the pairs of `$` that are prose in the tree at `root`, parsed from
-/// `source`, text, as parsing it again with their opening `$` escaped would:
-/// each closing `$` then opens a pair with the next one. A block where that
-/// takes a parse, as when Markdown stands between the `$`, is `parse`d: its
-/// source, with those of `opens` in it, as offsets there. `false` when the
-/// whole text has to be, as when such blocks are most of it; the tree is then
-/// not to be used.
-pub(super) fn settle(
-    root: &mut Node,
-    source: &str,
-    mdx: bool,
-    opens: &[usize],
-    parse: impl Fn(&str, Vec<usize>) -> Mdast,
-) -> bool {
-    let mut settle = Settle {
-        source,
-        mdx,
-        block: 0..source.len(),
-        doubled: None,
-        quoted: false,
-    };
-    let Some(blocks) = root.children_mut() else {
-        return false;
-    };
-    let refers = source.contains("]:");
-    let mut left = Vec::new();
-    let mut bytes = 0;
-    for (i, block) in blocks.iter_mut().enumerate() {
-        settle.quoted = false;
-        if settle.node(block, 1) {
-            continue;
-        }
-        let Some(position) = block.position() else {
-            return false;
-        };
-        let (start, end) = (&position.start, position.end.offset);
-        bytes += end - start.offset;
-        // Its first line's indentation is not in its source, and what it
-        // refers to is not either.
-        if bytes * 2 > source.len()
-            || start.column != 1
-            || mdx
-            || refers && source[start.offset..end].contains('[')
-        {
-            return false;
-        }
-        left.push(i);
-    }
-    left.into_iter().all(|i| {
-        let block = &mut blocks[i];
-        let Some(position) = block.position() else {
-            return false;
-        };
-        let (start, line, end) = (
-            position.start.offset,
-            position.start.line,
-            position.end.offset,
-        );
-        let within = opens.partition_point(|&o| o < start)..opens.partition_point(|&o| o < end);
-        let within = opens[within].iter().map(|o| o - start).collect();
-        let mut parsed = parse(&source[start..end], within);
-        let Some([read]) = parsed.children_mut().map(Vec::as_mut_slice) else {
-            return false;
-        };
-        let same = std::mem::discriminant(read) == std::mem::discriminant(block);
-        if same {
-            shift(read, start, line - 1);
-            keep_ends(read, block);
-            std::mem::swap(read, block);
-        }
-        same
-    })
-}
-
-/// Where `block` and the last blocks in it end, for `read`, the same parsed
-/// alone: a list's end counts a blank line after it.
-fn keep_ends(mut read: &mut Node, mut block: &Node) {
-    while !holds_text(block) && std::mem::discriminant(read) == std::mem::discriminant(block) {
-        if let (Some(read), Some(block)) = (read.position_mut(), block.position()) {
-            read.end = block.end.clone();
-        }
-        let last = (
-            read.children_mut().and_then(|c| c.last_mut()),
-            block.children().and_then(|c| c.last()),
-        );
-        let (Some(last), Some(of)) = last else {
-            return;
-        };
-        (read, block) = (last, of);
-    }
-}
-
-struct Settle<'s> {
-    source: &'s str,
-    mdx: bool,
-    /// The block being read: a pair of `$` never crosses its end.
-    block: Range<usize>,
-    /// It has a `$$`, once asked: how those pair up is the parser's.
-    doubled: Option<bool>,
-    /// That block is in a quote, whose marks its lines start with.
-    quoted: bool,
-}
-
-impl Settle<'_> {
-    fn node(&mut self, node: &mut Node, depth: usize) -> bool {
-        if depth >= MAX_DEPTH * 2 {
-            return true;
-        }
-        if holds_text(node) {
-            let Some(position) = node.position() else {
-                return false;
-            };
-            self.block = position.start.offset..position.end.offset;
-            self.doubled = None;
-        }
-        self.quoted |= matches!(node, Node::Blockquote(_));
-        let Some(children) = node.children_mut() else {
-            return true;
-        };
-        // Put in place all at once: a text may have thousands.
-        let mut runs: Vec<(Range<usize>, Vec<Node>)> = Vec::new();
-        let mut i = 0;
-        while i < children.len() {
-            if prose_at(&children[i], self.source) {
-                let from = runs.last().map_or(0, |(run, _)| run.end);
-                let Some((run, nodes)) = self.run(children, from, i) else {
-                    return false;
-                };
-                i = run.end;
-                runs.push((run, nodes));
-            } else {
-                if !self.node(&mut children[i], depth + 1) {
-                    return false;
-                }
-                i += 1;
-            }
-        }
-        if !runs.is_empty() {
-            let mut old = std::mem::take(children).into_iter();
-            let mut at = 0;
-            for (run, nodes) in runs {
-                children.extend(old.by_ref().take(run.start - at));
-                children.extend(nodes);
-                at = run.end;
-                old.by_ref().take(run.len()).for_each(drop);
-            }
-            children.extend(old);
-        }
-        true
-    }
-
-    /// Settles the pair at `children[at]`, which is prose, and those after it
-    /// that its closing `$` changes: the children that go, none before
-    /// `from`, and the ones that take their place. `None` when that takes a
-    /// parse.
-    fn run(
-        &mut self,
-        children: &[Node],
-        from: usize,
-        at: usize,
-    ) -> Option<(Range<usize>, Vec<Node>)> {
-        let source = self.source;
-        // Asked first: mostly what a parse is needed for.
-        let pair = children[at].position()?;
-        if !self.is_plain(source.get(pair.start.offset + 1..pair.end.offset - 1)?) {
-            return None;
-        }
-        let block = source.get(self.block.clone())?;
-        if *self.doubled.get_or_insert_with(|| block.contains("$$")) {
-            return None;
-        }
-        let mut out = Vec::new();
-        // The text before it goes on.
-        let (first, mut text) = match at.checked_sub(1).map(|i| &children[i]) {
-            Some(Node::Text(before)) if at > from => (at - 1, before.clone()),
-            // The end of a bare URL may go on with the `$`.
-            Some(_) => return None,
-            None => (
-                at,
-                Text {
-                    value: String::new(),
-                    position: children[at].position().cloned(),
-                },
-            ),
-        };
-        let mut url = UrlEnd::default();
-        let mut next = at;
-        // Where the pair at `next` starts as text: at its opening `$`, or
-        // after it when that one closed a formula.
-        let mut skip = 0;
-        loop {
-            let pair = children[next].position()?;
-            let close = pair.end.offset.checked_sub(1)?;
-            let between = source.get(pair.start.offset + skip..close)?;
-            if url.reaches(&text.value)
-                || next > at && !self.is_plain(between.strip_prefix('$').unwrap_or(between))
-            {
-                return None;
-            }
-            // A line's indentation is no text.
-            for (i, line) in between.split('\n').enumerate() {
-                if i > 0 {
-                    text.value.push('\n');
-                    text.value.push_str(line.trim_start_matches(' '));
-                } else {
-                    text.value.push_str(line);
-                }
-            }
-            let at = Point {
-                column: pair.end.column - 1,
-                offset: close,
-                ..pair.end
-            };
-            // Nor is the indentation it ends in.
-            let line = between.trim_end_matches(' ');
-            let indent = if line.ends_with('\n') {
-                between.len() - line.len()
-            } else {
-                0
-            };
-            text.position.as_mut()?.end = Point {
-                column: at.column - indent,
-                offset: at.offset - indent,
-                ..at
-            };
-            next += 1;
-            // The closing `$` opens a pair with the next one, if any.
-            let after = source.get(close + 1..self.block.end)?;
-            let Some(open) = after.find('$').map(|i| close + 1 + i) else {
-                text.value.push('$');
-                text.position.as_mut()?.end = children[next - 1].position()?.end.clone();
-                if let Some(Node::Text(rest)) = children.get(next) {
-                    text.value.push_str(&rest.value);
-                    text.position.as_mut()?.end = rest.position.as_ref()?.end.clone();
-                    next += 1;
-                }
-                break;
-            };
-            // The last one, which had none to pair with: both are text.
-            if let Some(Node::Text(rest)) = children.get(next)
-                && !source.get(open + 1..self.block.end)?.contains('$')
-            {
-                if !is_prose(source, close, open + 1) || ends_in_url(&rest.value) {
-                    return None;
-                }
-                text.value.push('$');
-                text.value.push_str(&rest.value);
-                text.position.as_mut()?.end = rest.position.as_ref()?.end.clone();
-                next += 1;
-                break;
-            }
-            // Only text up to a pair that starts there.
-            let [Node::Text(rest), Node::InlineMath(pair), ..] = children.get(next..)? else {
-                return None;
-            };
-            let start = &pair.position.as_ref()?.start;
-            if start.offset != open || ends_in_url(&rest.value) {
-                return None;
-            }
-            next += 1;
-            if is_prose(source, close, open + 1) {
-                text.value.push('$');
-                text.value.push_str(&rest.value);
-                text.position.as_mut()?.end = rest.position.as_ref()?.end.clone();
-                if !prose_at(&children[next], source) {
-                    break;
-                }
-                skip = 0;
-                continue;
-            }
-            let tex = &source[close + 1..open];
-            if tex.contains('\n') || tex.is_empty() {
-                return None;
-            }
-            let formula = Position {
-                start: at,
-                end: Point {
-                    column: start.column + 1,
-                    offset: open + 1,
-                    ..*start
-                },
-            };
-            let after = Text {
-                value: String::new(),
-                position: Some(Position {
-                    start: formula.end.clone(),
-                    end: formula.end.clone(),
-                }),
-            };
-            push_text(&mut out, std::mem::replace(&mut text, after));
-            url = UrlEnd::default();
-            out.push(Node::InlineMath(InlineMath {
-                value: tex.to_owned(),
-                position: Some(formula),
-            }));
-            skip = 1;
-        }
-        push_text(&mut out, text);
-        Some((first..next, out))
-    }
-
-    /// Whether `text`, read as a formula, is the same characters as text:
-    /// nothing in it is Markdown.
-    fn is_plain(&self, text: &str) -> bool {
-        let bytes = text.as_bytes();
-        let word = |i: usize| bytes.get(i).is_some_and(u8::is_ascii_alphanumeric);
-        bytes.iter().enumerate().all(|(i, b)| match b {
-            b'\\' | b'`' | b'*' | b'~' | b'[' | b']' | b'\t' | b'\r' => false,
-            b'{' | b'}' => !self.mdx,
-            // A tag or an autolink, a character reference, an address: none
-            // of them goes on with a space or the `$`.
-            // In MDX the `$` may start a tag's name.
-            b'<' if self.mdx => false,
-            b'<' | b'&' | b'@' => bytes.get(i + 1).is_none_or(|&b| b == b' '),
-            // Inside a word it is no emphasis.
-            b'_' => i > 0 && word(i - 1) && word(i + 1),
-            // Not a hard break, nor a line that starts with a quote's mark.
-            b'\n' => !self.quoted && i > 0 && bytes[i - 1] != b' ',
-            b':' => !bytes[i..].starts_with(b"://"),
-            b'w' | b'W' => !bytes[i..]
-                .get(..4)
-                .is_some_and(|b| b.eq_ignore_ascii_case(b"www.")),
-            _ => true,
-        })
-    }
-}
-
-/// Whether `node` is a pair of `$` that is prose.
-fn prose_at(node: &Node, source: &str) -> bool {
-    matches!(node, Node::InlineMath(InlineMath { position: Some(position), .. })
-        if is_prose(source, position.start.offset, position.end.offset))
-}
-
-fn push_text(out: &mut Vec<Node>, text: Text) {
-    if !text.value.is_empty() {
-        out.push(Node::Text(text));
-    }
-}
-
-/// Whether `text` ends in what a bare URL may start with.
-fn ends_in_url(text: &str) -> bool {
-    UrlEnd::default().reaches(text)
-}
-
-/// [`ends_in_url`] of a text that grows, which reads only what is new.
-#[derive(Default)]
-struct UrlEnd {
-    read: usize,
-    found: bool,
-}
-
-impl UrlEnd {
-    fn reaches(&mut self, text: &str) -> bool {
-        let bytes = text.as_bytes();
-        // What starts a URL may have begun in what was read.
-        let mut from = self.read.saturating_sub(3);
-        if let Some(i) = bytes[self.read..].iter().rposition(u8::is_ascii_whitespace) {
-            from = self.read + i + 1;
-            self.found = false;
-        }
-        self.read = bytes.len();
-        self.found = self.found
-            || bytes[from..].windows(3).any(|w| w == b"://")
-            || bytes[from..]
-                .windows(4)
-                .any(|w| w.eq_ignore_ascii_case(b"www."));
-        self.found
-    }
 }
