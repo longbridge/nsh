@@ -1401,7 +1401,8 @@ Things that were found the hard way. Read the section of the area you change bef
   for each track, so `VideoBox` releases it at the first; a view's `keepScreenOn` still set as its activity comes back to the front can
   stick to the window (`handleResumeActivity` hands the view root its own attributes back), so `VideoBox` clears it while the window is
   hidden; a player plays on in the background, so `VideoBox` pauses it as the activity stops (`NshView.stopped`), unless its
-  `audioSession` says it is to be heard there; `WebView` JavaScript bridge calls arrive on a binder thread (post to the UI thread).
+  `audioSession` says it is to be heard there; Android can refuse the audio focus (in a call, and from Android 15 to an app in the
+  background), so `VideoBox` asks for it before `start` (`play`), checked by `tests/video-focus/run.py`; `WebView` JavaScript bridge calls arrive on a binder thread (post to the UI thread).
 - **Android, native component views clip to their box**: ordinary boxes do not clip their children, so a view whose
   `onDraw` calls `Canvas.drawColor` would fill the window, not its own bounds. A registered component's `ComponentBox`
   clips its view to the box bounds like any Android parent unless the element's explicit `overflow: "visible"`
