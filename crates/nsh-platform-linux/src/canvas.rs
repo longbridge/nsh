@@ -165,7 +165,12 @@ impl Default for CanvasState {
 /// A canvas' pixels: the surface it is drawn into, at the display's scale,
 /// and the texture it is shown with.
 struct Raster {
-    surface: cairo::ImageSurface,
+    /// The surface the drawing was replayed into. `None` when `single`
+    /// took ownership of its pixels (or dropped it after cropping) for a
+    /// static drawing that never does partial redraws.
+    surface: Option<cairo::ImageSurface>,
+    /// The surface's size in pixels `(pw, ph)`.
+    size: (i32, i32),
     scale: f64,
     /// The surface's pixels in tiles of [`TILE`] pixels, row by row: a
     /// partial redraw makes the textures of the tiles it touches again,
@@ -220,20 +225,28 @@ pub(crate) fn reveal() {
 /// in its snapshot, which GTK's transforms do not know, while their
 /// allocations stay the ones they are laid out at.
 pub(crate) fn in_sight(view: &NshView) -> bool {
+    sight_bounds(view).is_some()
+}
+
+/// If `view` may show, returns the tightest `(width, height)` in points
+/// among its clipping ancestors and the window (or `(f32::INFINITY,
+/// f32::INFINITY)` when unclipped).
+fn sight_bounds(view: &NshView) -> Option<(f32, f32)> {
     let mut b = graphene::Rect::new(0.0, 0.0, view.width() as f32, view.height() as f32);
     let mut at: gtk::Widget = view.clone().upcast();
+    let mut clip = (f32::INFINITY, f32::INFINITY);
     while let Some(ancestor) = at.parent() {
         let Some(m) = at.compute_transform(&ancestor) else {
-            return true;
+            return Some(clip);
         };
         b = m.transform_bounds(&b);
         let below = std::mem::replace(&mut at, ancestor);
         let Some(a) = at.downcast_ref::<NshView>() else {
             continue;
         };
-        let (clips, scale) = {
+        let (clips, clips_rest, scale) = {
             let s = a.state();
-            (s.clips(), s.content_scale())
+            (s.clips(), s.clips_at(true), s.content_scale())
         };
         if let Some((k, o)) = scale {
             b = graphene::Rect::new(
@@ -251,14 +264,28 @@ pub(crate) fn in_sight(view: &NshView) -> bool {
         let (w, h) = (a.width() as f32, a.height() as f32);
         if b.x() >= w || b.y() >= h || b.x() + b.width() <= 0.0 || b.y() + b.height() <= 0.0 {
             // Asked only here: this runs for each canvas on every draw.
-            return root && crate::popup::any_open() && crate::popup::shows(&below);
+            if root && crate::popup::any_open() && crate::popup::shows(&below) {
+                return Some(clip);
+            }
+            return None;
+        }
+        if (root || clips_rest)
+            && !(root && crate::popup::any_open() && crate::popup::shows(&below))
+        {
+            clip.0 = clip.0.min(w);
+            clip.1 = clip.1.min(h);
         }
     }
-    true
+    Some(clip)
 }
 
 /// The side of a canvas' tiles, in pixels.
 const TILE: i32 = 256;
+
+/// Hard upper bound on either side (in pixels) of a single-texture static
+/// canvas: larger canvases keep [`TILE`] tiling so GSK can clip and upload
+/// only what is on screen.
+const MAX_SINGLE_SIDE: i32 = 4096;
 
 /// The side of the cells, in view points, a partial redraw is tracked in:
 /// separate changes redraw their own cells, not the box around them all.
@@ -583,32 +610,34 @@ pub(crate) fn draw(snapshot: &gtk::Snapshot, view: &NshView, state: &ViewState, 
     let mut raster = canvas.raster.borrow_mut();
     let fits = raster
         .as_ref()
-        .is_some_and(|r| r.scale == scale && r.surface.width() == pw && r.surface.height() == ph);
-    if (!fits || canvas.dirty.get() != Damage::None) && !in_sight(view) {
-        hide(view, canvas);
-        // What it showed until now stays: a canvas misjudged out of sight
-        // for a frame shows its last pixels, not nothing, until revealed.
-        if let Some(raster) = &*raster {
-            append_tiles(snapshot, raster);
-        }
-        return;
-    }
+        .is_some_and(|r| r.scale == scale && r.size == (pw, ph));
+    let clip = if !fits || canvas.dirty.get() != Damage::None {
+        let Some(clip) = sight_bounds(view) else {
+            hide(view, canvas);
+            // What it showed until now stays: a canvas misjudged out of sight
+            // for a frame shows its last pixels, not nothing, until revealed.
+            if let Some(raster) = &*raster {
+                append_tiles(snapshot, raster);
+            }
+            return;
+        };
+        Some(clip)
+    } else {
+        None
+    };
     let damage = match canvas.dirty.replace(Damage::None) {
         _ if !fits => Damage::All,
         damage => damage,
     };
     let cells = std::mem::take(&mut *canvas.dirty_tiles.borrow_mut());
     if damage != Damage::None {
-        let started = crate::fps::measuring().then(nsh_core::time::Instant::now);
-        let rasterized = rasterize(
-            canvas,
-            drawing,
-            raster.take(),
-            damage,
-            &cells,
-            (pw, ph),
+        let target = RasterTarget {
+            size: (pw, ph),
             scale,
-        );
+            max_single: single_limit(clip, scale),
+        };
+        let started = crate::fps::measuring().then(nsh_core::time::Instant::now);
+        let rasterized = rasterize(canvas, drawing, raster.take(), damage, &cells, target);
         if let Some(started) = started {
             crate::fps::rasterized(started.elapsed());
         }
@@ -625,6 +654,43 @@ pub(crate) fn draw(snapshot: &gtk::Snapshot, view: &NshView, state: &ViewState, 
     }
 }
 
+/// Output pixel size, display scale, and maximum single-texture size for
+/// [`rasterize`].
+#[derive(Clone, Copy)]
+struct RasterTarget {
+    size: (i32, i32),
+    scale: f64,
+    max_single: (i32, i32),
+}
+
+impl RasterTarget {
+    #[cfg(test)]
+    fn new(size: (i32, i32), scale: f64) -> Self {
+        Self {
+            size,
+            scale,
+            max_single: (MAX_SINGLE_SIDE, MAX_SINGLE_SIDE),
+        }
+    }
+}
+
+/// The largest single-texture size `(max_w, max_h)` in pixels allowed for a
+/// static canvas under `clip` (the tightest clipping ancestor or window size
+/// in points): capped to what can fit on screen and to [`MAX_SINGLE_SIDE`].
+fn single_limit(clip: Option<(f32, f32)>, scale: f64) -> (i32, i32) {
+    let cap = |pt: f32| {
+        if pt.is_finite() {
+            ((pt as f64 * scale).ceil() as i32).clamp(0, MAX_SINGLE_SIDE)
+        } else {
+            MAX_SINGLE_SIDE
+        }
+    };
+    match clip {
+        Some((w, h)) => (cap(w), cap(h)),
+        None => (MAX_SINGLE_SIDE, MAX_SINGLE_SIDE),
+    }
+}
+
 /// Appends `raster`'s tiles at the size it was drawn at.
 fn append_tiles(snapshot: &gtk::Snapshot, raster: &Raster) {
     if let Some((texture, bounds)) = &raster.single {
@@ -632,8 +698,7 @@ fn append_tiles(snapshot: &gtk::Snapshot, raster: &Raster) {
         return;
     }
     let s = raster.scale as f32;
-    let size = (raster.surface.width(), raster.surface.height());
-    for (texture, area) in raster.tiles.iter().zip(tiles(size)) {
+    for (texture, area) in raster.tiles.iter().zip(tiles(raster.size)) {
         let Some(texture) = texture else { continue };
         let [x, y, w, h] = area.map(|v| v as f32 / s);
         snapshot.append_texture(texture, &graphene::Rect::new(x, y, w, h));
@@ -643,26 +708,34 @@ fn append_tiles(snapshot: &gtk::Snapshot, raster: &Raster) {
 /// Builds textures for a static canvas (`split == ops.len()`).
 ///
 /// When every [`TILE`] cell inside the bounding box of painted tiles is
-/// non-empty, returns one [`gdk::MemoryTexture`] covering that box so
-/// adjacent tiles cannot seam under `SOURCE_OVER` at fractional device-pixel
-/// positions. Sparse static drawings (such as marks in opposite corners or
-/// axes-only charts) keep individual tiles so empty regions allocate no
-/// texture memory or upload work.
+/// non-empty and that box fits within `max_single` pixels, returns one
+/// [`gdk::MemoryTexture`] covering that box so adjacent tiles cannot seam
+/// under `SOURCE_OVER` at fractional device-pixel positions. Sparse static
+/// drawings (such as marks in opposite corners or axes-only charts) and
+/// drawings larger than what can fit on screen keep individual tiles so GSK
+/// only uploads and draws the visible region.
 fn static_textures(
-    data: &[u8],
-    stride: usize,
-    (pw, ph): (i32, i32),
-    scale: f64,
-) -> (
-    Vec<Option<gdk::Texture>>,
-    Option<(gdk::Texture, graphene::Rect)>,
-) {
+    mut surface: cairo::ImageSurface,
+    target: RasterTarget,
+) -> Result<Raster, String> {
+    let (pw, ph) = target.size;
+    let scale = target.scale;
+    let max_single = target.max_single;
     let cols = (pw + TILE - 1) / TILE;
     let rows = (ph + TILE - 1) / TILE;
     let total = (cols * rows).max(0) as usize;
     if total == 0 {
-        return (Vec::new(), None);
+        return Ok(Raster {
+            surface: Some(surface),
+            size: (pw, ph),
+            scale,
+            tiles: Vec::new(),
+            single: None,
+            prefix: None,
+        });
     }
+    let data = surface.data().map_err(|e| e.to_string())?;
+    let stride = data.len() / ph.max(1) as usize;
     let mut stack_bits = [0u64; 4];
     let mut heap_bits = Vec::new();
     let bits: &mut [u64] = if total <= 256 {
@@ -682,7 +755,7 @@ fn static_textures(
         for c in 0..cols {
             let x = c * TILE;
             let w = TILE.min(pw - x);
-            if !transparent(data, stride, [x, y, w, h]) {
+            if !transparent(&data, stride, [x, y, w, h]) {
                 let i = (r * cols + c) as usize;
                 bits[i / 64] |= 1u64 << (i % 64);
                 count += 1;
@@ -694,7 +767,15 @@ fn static_textures(
         }
     }
     if count == 0 {
-        return (Vec::new(), None);
+        drop(data);
+        return Ok(Raster {
+            surface: Some(surface),
+            size: (pw, ph),
+            scale,
+            tiles: Vec::new(),
+            single: None,
+            prefix: None,
+        });
     }
     let bbox_tiles = (c1 - c0 + 1) as usize * (r1 - r0 + 1) as usize;
     if count == bbox_tiles {
@@ -713,11 +794,33 @@ fn static_textures(
             (x0, y0, x1, y1)
         };
         let (bw, bh) = (x1 - x0, y1 - y0);
-        let s = scale as f32;
-        let bounds =
-            graphene::Rect::new(x0 as f32 / s, y0 as f32 / s, bw as f32 / s, bh as f32 / s);
-        let texture = memory_texture(data, stride, [x0, y0, bw, bh]);
-        return (Vec::new(), Some((texture, bounds)));
+        if bw <= max_single.0 && bh <= max_single.1 {
+            let s = scale as f32;
+            let bounds =
+                graphene::Rect::new(x0 as f32 / s, y0 as f32 / s, bw as f32 / s, bh as f32 / s);
+            let texture = if x0 == 0 && y0 == 0 && bw == pw && bh == ph && bw as usize * 4 == stride
+            {
+                // Hand Cairo's pixel buffer directly to GDK without copying,
+                // and drop `Raster::surface`: static drawings never do partial
+                // redraws, so keeping a second full copy only doubles memory.
+                drop(data);
+                let owned = surface.take_data().map_err(|e| e.to_string())?;
+                let bytes = glib::Bytes::from_owned(owned);
+                gdk::MemoryTexture::new(pw, ph, pixels::FORMAT, &bytes, stride).upcast()
+            } else {
+                let texture = memory_texture(&data, stride, [x0, y0, bw, bh]);
+                drop(data);
+                texture
+            };
+            return Ok(Raster {
+                surface: None,
+                size: (pw, ph),
+                scale,
+                tiles: Vec::new(),
+                single: Some((texture, bounds)),
+                prefix: None,
+            });
+        }
     }
     let mut out = Vec::with_capacity(total);
     for r in 0..rows {
@@ -729,12 +832,20 @@ fn static_textures(
             let tex = painted.then(|| {
                 let x = c * TILE;
                 let w = TILE.min(pw - x);
-                memory_texture(data, stride, [x, y, w, h])
+                memory_texture(&data, stride, [x, y, w, h])
             });
             out.push(tex);
         }
     }
-    (out, None)
+    drop(data);
+    Ok(Raster {
+        surface: Some(surface),
+        size: (pw, ph),
+        scale,
+        tiles: out,
+        single: None,
+        prefix: None,
+    })
 }
 
 /// Puts canvas `view`, out of sight with something to draw, in [`HIDDEN`]
@@ -766,9 +877,16 @@ fn rasterize(
     old: Option<Raster>,
     damage: Damage,
     cells: &DirtyTiles,
-    (pw, ph): (i32, i32),
-    scale: f64,
+    target: RasterTarget,
 ) -> Result<Raster, String> {
+    let (pw, ph) = target.size;
+    let scale = target.scale;
+    // A static raster drops its surface once handed to `single`; if a partial
+    // redraw ever arrived against one, fall back to a full replay.
+    let damage = match damage {
+        Damage::Rect(_) if old.as_ref().is_some_and(|o| o.surface.is_none()) => Damage::All,
+        damage => damage,
+    };
     // The areas redrawn, in view points: the dirty cells within the
     // damaged rect, or the rect.
     let areas: Vec<[f64; 4]> = match damage {
@@ -787,21 +905,32 @@ fn rasterize(
     // fit: no new allocations (pages the kernel must map) per drawing.
     let fits = old
         .as_ref()
-        .is_some_and(|o| o.scale == scale && o.surface.width() == pw && o.surface.height() == ph);
+        .is_some_and(|o| o.scale == scale && o.size == (pw, ph));
+    let new_surface = || -> Result<cairo::ImageSurface, String> {
+        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, pw, ph)
+            .map_err(|e| format!("image surface {pw}x{ph}: {e}"))?;
+        surface.set_device_scale(scale, scale);
+        Ok(surface)
+    };
     let (surface, mut prefix, kept, spare) = match old {
-        Some(old) if damage != Damage::All => (old.surface, old.prefix, Some(old.tiles), None),
+        Some(old) if damage != Damage::All => {
+            if let Some(surface) = old.surface {
+                (surface, old.prefix, Some(old.tiles), None)
+            } else {
+                (new_surface()?, None, None, None)
+            }
+        }
         Some(old) if fits => {
-            let cr = cairo::Context::new(&old.surface).map_err(|e| e.to_string())?;
-            cr.set_operator(cairo::Operator::Clear);
-            cr.paint().map_err(|e| e.to_string())?;
-            (old.surface, None, None, old.prefix)
+            if let Some(surface) = old.surface {
+                let cr = cairo::Context::new(&surface).map_err(|e| e.to_string())?;
+                cr.set_operator(cairo::Operator::Clear);
+                cr.paint().map_err(|e| e.to_string())?;
+                (surface, None, None, old.prefix)
+            } else {
+                (new_surface()?, None, None, old.prefix)
+            }
         }
-        _ => {
-            let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, pw, ph)
-                .map_err(|e| format!("image surface {pw}x{ph}: {e}"))?;
-            surface.set_device_scale(scale, scale);
-            (surface, None, None, None)
-        }
+        _ => (new_surface()?, None, None, None),
     };
     let ops = &drawing.ops[..];
     let split = canvas.split.min(ops.len());
@@ -883,32 +1012,31 @@ fn rasterize(
             .collect(),
         _ => vec![[0, 0, pw, ph]],
     };
+    if canvas.split == ops.len() {
+        return static_textures(surface, target);
+    }
     let data = surface.data().map_err(|e| e.to_string())?;
     let stride = data.len() / ph.max(1) as usize;
-    let (tiles, single) = if canvas.split < ops.len() {
-        let mut old = kept.unwrap_or_default().into_iter();
-        let tiles = tiles((pw, ph))
-            .map(|[x, y, w, h]| {
-                let touched = redrawn
-                    .iter()
-                    .any(|&[x0, y0, x1, y1]| x < x1 && x + w > x0 && y < y1 && y + h > y0);
-                match old.next() {
-                    Some(texture) if !touched => texture,
-                    _ => (!transparent(&data, stride, [x, y, w, h]))
-                        .then(|| memory_texture(&data, stride, [x, y, w, h])),
-                }
-            })
-            .collect();
-        (tiles, None)
-    } else {
-        static_textures(&data, stride, (pw, ph), scale)
-    };
+    let mut old = kept.unwrap_or_default().into_iter();
+    let tiles = tiles((pw, ph))
+        .map(|[x, y, w, h]| {
+            let touched = redrawn
+                .iter()
+                .any(|&[x0, y0, x1, y1]| x < x1 && x + w > x0 && y < y1 && y + h > y0);
+            match old.next() {
+                Some(texture) if !touched => texture,
+                _ => (!transparent(&data, stride, [x, y, w, h]))
+                    .then(|| memory_texture(&data, stride, [x, y, w, h])),
+            }
+        })
+        .collect();
     drop(data);
     Ok(Raster {
-        surface,
+        surface: Some(surface),
+        size: (pw, ph),
         scale,
         tiles,
-        single,
+        single: None,
         prefix,
     })
 }
@@ -2670,14 +2798,13 @@ mod tests {
             old,
             damage,
             &DirtyTiles::default(),
-            (600, 80),
-            2.0,
+            RasterTarget::new((600, 80), 2.0),
         )
         .unwrap()
     }
 
     fn pixels(raster: &Raster) -> Vec<u8> {
-        let mut surface = copy(&raster.surface, None, (600, 80), 2.0).unwrap();
+        let mut surface = copy(raster.surface.as_ref().unwrap(), None, (600, 80), 2.0).unwrap();
         let data = surface.data().map(|d| d.to_vec());
         data.unwrap()
     }
@@ -2748,8 +2875,7 @@ mod tests {
             None,
             Damage::All,
             &DirtyTiles::default(),
-            size,
-            2.0,
+            RasterTarget::new(size, 2.0),
         )
         .unwrap();
         let before = first.tiles.clone();
@@ -2768,8 +2894,15 @@ mod tests {
         };
         assert!(rect.size.width.0 > 250.0);
         assert_eq!(cells.cells.len(), 2);
-        let partial =
-            rasterize(&at(9.0), &drawing, Some(first), damage, &cells, size, 2.0).unwrap();
+        let partial = rasterize(
+            &at(9.0),
+            &drawing,
+            Some(first),
+            damage,
+            &cells,
+            RasterTarget::new(size, 2.0),
+        )
+        .unwrap();
         // The middle tile (pixels 256..512) has neither dot: kept.
         assert_ne!(partial.tiles[0], before[0]);
         assert_eq!(partial.tiles[1], before[1]);
@@ -2780,8 +2913,7 @@ mod tests {
             None,
             Damage::All,
             &DirtyTiles::default(),
-            size,
-            2.0,
+            RasterTarget::new(size, 2.0),
         )
         .unwrap();
         assert_eq!(pixels(&partial), pixels(&full));
@@ -2851,8 +2983,7 @@ mod tests {
                         None,
                         Damage::All,
                         &DirtyTiles::default(),
-                        size,
-                        1.0,
+                        RasterTarget::new(size, 1.0),
                     )
                     .unwrap(),
                 );
@@ -2886,8 +3017,15 @@ mod tests {
                     }
                     canvas.args = vec![Some(AnimationValue::Number(r1))];
                     raster = Some(
-                        rasterize(&canvas, &drawing, raster.take(), damage, &cells, size, 1.0)
-                            .unwrap(),
+                        rasterize(
+                            &canvas,
+                            &drawing,
+                            raster.take(),
+                            damage,
+                            &cells,
+                            RasterTarget::new(size, 1.0),
+                        )
+                        .unwrap(),
                     );
                 }
                 (
@@ -2916,11 +3054,10 @@ mod tests {
             None,
             Damage::All,
             &DirtyTiles::default(),
-            (w, h),
-            1.0,
+            RasterTarget::new((w, h), 1.0),
         )
         .unwrap();
-        let mut surface = copy(&raster.surface, None, (w, h), 1.0).unwrap();
+        let mut surface = copy(raster.surface.as_ref().unwrap(), None, (w, h), 1.0).unwrap();
         let stride = surface.stride() as usize;
         let data = surface.data().map(|d| d.to_vec()).unwrap();
         (data, stride)
@@ -2992,11 +3129,11 @@ mod tests {
                     None,
                     Damage::All,
                     &DirtyTiles::default(),
-                    size,
-                    scale as f64,
+                    RasterTarget::new(size, scale as f64),
                 )
                 .unwrap();
-                let mut surface = copy(&raster.surface, None, size, scale as f64).unwrap();
+                let mut surface =
+                    copy(raster.surface.as_ref().unwrap(), None, size, scale as f64).unwrap();
                 let stride = surface.stride() as usize;
                 let data = surface.data().map(|d| d.to_vec()).unwrap();
                 let alpha = |x: i32, y: i32| {
@@ -3421,14 +3558,13 @@ mod tests {
                     let mut canvas = CanvasState::default();
                     canvas.split = first_animated(&drawing.ops);
                     canvas.split_path = prefix_path_needed(&drawing.ops, canvas.split);
-                    let mut raster = rasterize(
+                    let raster = rasterize(
                         &canvas,
                         drawing,
                         None,
                         Damage::All,
                         &DirtyTiles::default(),
-                        (pw, ph),
-                        scale,
+                        RasterTarget::new((pw, ph), scale),
                     )
                     .unwrap();
                     assert!(
@@ -3436,8 +3572,22 @@ mod tests {
                         "{name} at scale {scale} should use a single texture"
                     );
                     let ref_tex = {
-                        raster.surface.flush();
-                        let data = raster.surface.data().unwrap();
+                        let mut ref_raster = rasterize(
+                            &canvas,
+                            drawing,
+                            None,
+                            Damage::All,
+                            &DirtyTiles::default(),
+                            RasterTarget {
+                                size: (pw, ph),
+                                scale,
+                                max_single: (0, 0),
+                            },
+                        )
+                        .unwrap();
+                        let surf = ref_raster.surface.as_mut().unwrap();
+                        surf.flush();
+                        let data = surf.data().unwrap();
                         let stride = data.len() / ph as usize;
                         memory_texture(&data, stride, [0, 0, pw, ph])
                     };
@@ -3648,8 +3798,7 @@ mod tests {
                 None,
                 Damage::All,
                 &DirtyTiles::default(),
-                (1000, 1000),
-                1.0,
+                RasterTarget::new((1000, 1000), 1.0),
             )
             .unwrap()
         };
@@ -3685,5 +3834,136 @@ mod tests {
             .expect("dense block uses single texture");
         assert!(block.tiles.is_empty());
         assert_eq!((tex.width(), tex.height()), (514, 514));
+    }
+
+    #[test]
+    fn large_static_canvas_keeps_tiles() {
+        use nsh_core::{MountItem, ROOT_ID, ViewKind};
+
+        let c = Num::Const;
+        // Well above MAX_SINGLE_SIDE even without a clipping ancestor.
+        let tall = Drawing {
+            ops: vec![
+                CanvasOp::FillStyle(Paint::Color(Color(0xffffffff))),
+                CanvasOp::FillRect([c(0.0), c(0.0), c(1000.0), c(6000.0)]),
+            ],
+            ..Drawing::default()
+        };
+        let mut canvas = CanvasState::default();
+        canvas.split = first_animated(&tall.ops);
+        canvas.split_path = prefix_path_needed(&tall.ops, canvas.split);
+        let tall_raster = rasterize(
+            &canvas,
+            &tall,
+            None,
+            Damage::All,
+            &DirtyTiles::default(),
+            RasterTarget::new((1000, 6000), 1.0),
+        )
+        .unwrap();
+        assert!(tall_raster.single.is_none());
+        assert_eq!(tall_raster.tiles.len(), 4 * 24);
+        assert!(tall_raster.tiles.iter().all(Option::is_some));
+
+        // Inside a clipping scroll view, a dense canvas taller than the
+        // viewport stays tiled while one that fits uses a single texture.
+        crate::gtk_test::run(move || {
+            let surface = crate::gtk_test::surface();
+            surface.root.state_mut().frame = crate::gtk_test::frame(0.0, 0.0, 600.0, 400.0);
+            let (scroll_id, big_id, small_id) = (9600, 9601, 9602);
+            crate::gtk_test::apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id: scroll_id,
+                        kind: ViewKind::Scroll,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: scroll_id,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: scroll_id,
+                        frame: crate::gtk_test::frame(0.0, 0.0, 600.0, 400.0),
+                    },
+                    MountItem::Create {
+                        id: big_id,
+                        kind: ViewKind::Canvas,
+                    },
+                    MountItem::Insert {
+                        parent: scroll_id,
+                        child: big_id,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: big_id,
+                        frame: crate::gtk_test::frame(0.0, 0.0, 600.0, 2000.0),
+                    },
+                    MountItem::Create {
+                        id: small_id,
+                        kind: ViewKind::Canvas,
+                    },
+                    MountItem::Insert {
+                        parent: scroll_id,
+                        child: small_id,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: small_id,
+                        frame: crate::gtk_test::frame(0.0, 0.0, 360.0, 360.0),
+                    },
+                ],
+            );
+            let big = crate::gtk_test::view(&surface, big_id);
+            let small = crate::gtk_test::view(&surface, small_id);
+            let window = gtk::Window::new();
+            window.set_default_size(600, 400);
+            window.set_child(Some(&surface.root));
+            window.present();
+            assert!(crate::gtk_test::wait_until(|| {
+                big.is_mapped() && big.width() > 0 && small.width() > 0
+            }));
+
+            let fill = |w: f32, h: f32| {
+                Arc::new(Drawing {
+                    ops: vec![
+                        CanvasOp::FillStyle(Paint::Color(Color(0xffffffff))),
+                        CanvasOp::FillRect([c(0.0), c(0.0), c(w), c(h)]),
+                    ],
+                    ..Drawing::default()
+                })
+            };
+            crate::canvas::set(&surface, &big, fill(600.0, 2000.0));
+            crate::canvas::set(&surface, &small, fill(360.0, 360.0));
+            let snap = gtk::Snapshot::new();
+            draw(&snap, &big, &big.state(), 1.0);
+            draw(&snap, &small, &small.state(), 1.0);
+
+            {
+                let st = big.state();
+                let r = st.canvas.as_ref().unwrap().raster.borrow();
+                let r = r.as_ref().expect("big raster");
+                assert!(
+                    r.single.is_none() && !r.tiles.is_empty(),
+                    "dense canvas taller than its scroll viewport must stay tiled"
+                );
+            }
+            {
+                let st = small.state();
+                let r = st.canvas.as_ref().unwrap().raster.borrow();
+                let r = r.as_ref().expect("small raster");
+                assert!(
+                    r.single.is_some() && r.tiles.is_empty(),
+                    "dense canvas fitting inside its scroll viewport should use a single texture"
+                );
+                assert!(
+                    r.surface.is_none(),
+                    "single-texture static canvas should not retain a duplicate Cairo surface"
+                );
+            }
+
+            window.destroy();
+        });
     }
 }
