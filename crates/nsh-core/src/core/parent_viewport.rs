@@ -990,8 +990,9 @@ impl<M: TextEngine> Core<M> {
     }
 }
 
-/// Counts a scroll sent to a plain scroll view, kept for its lists'
-/// replay while it has any.
+/// Counts a scroll sent to a plain scroll view, kept for its lists' replay
+/// while it has any. One sent before them may still be there after the last
+/// went, and is replayed until the platform reports it: so are those after it.
 fn issue(scroll: &mut ScrollState, pending: PendingScroll) {
     scroll.issued = scroll.issued.wrapping_add(1);
     if let Some((n, (x, y))) = scroll.target.as_mut() {
@@ -1009,7 +1010,7 @@ fn issue(scroll: &mut ScrollState, pending: PendingScroll) {
     {
         landing.shifts.push((scroll.issued, by));
     }
-    if !scroll.dependents.is_empty() {
+    if !scroll.dependents.is_empty() || !scroll.pending.is_empty() {
         push_pending(&mut scroll.pending, scroll.issued, pending);
     }
 }

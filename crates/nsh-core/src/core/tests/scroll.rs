@@ -3669,10 +3669,9 @@ fn what_the_end_key_shows_is_measured_at_the_end() {
     assert_eq!(commit_told(&mut c, 10).during, 50.0);
 }
 
-/// Text above what shows wraps onto more lines, then fewer: what shows stays,
-/// and is measured where it stays.
-#[test]
-fn what_a_resize_keeps_in_place_is_measured_there() {
+/// A scroll view (2) 200 tall around a text that wraps, a view of 100 (10) and
+/// one of 2000, scrolled to the view of 100.
+fn page_below_text() -> Core<FakeEngine> {
     use StyleValue::Number;
     let mut c = core();
     add(
@@ -3703,12 +3702,104 @@ fn what_a_resize_keeps_in_place_is_measured_there() {
     let top = c.measure(10).unwrap().page.y;
     c.set_scroll_offset(2, point(px(0.0), top), 0);
     assert_eq!(commit_told(&mut c, 10).during, 0.0);
+    c
+}
+
+/// Adds a list of three rows (7) to the end of view 2, virtualized against it.
+fn add_parent_list(c: &mut Core<FakeEngine>) {
+    add(c, 7, Tag::List, 2, &[]);
+    let list = [
+        Prop::ListViewport(crate::ListViewport::Parent),
+        Prop::EstimatedItemSize(px(50.0)),
+        Prop::Count(3),
+    ];
+    apply(c, list.map(|prop| prop_op(7, prop)).into());
+}
+
+/// The offset list 7 is virtualized at, taken anew.
+fn list_offset(c: &mut Core<FakeEngine>) -> f32 {
+    let key = c.key(7).unwrap();
+    c.nodes[key as usize].list.as_mut().unwrap().dirty = true;
+    c.commit();
+    c.nodes[key as usize].list.as_ref().unwrap().offset
+}
+
+/// Text above what shows wraps onto more lines, then fewer: what shows stays,
+/// and is measured where it stays.
+#[test]
+fn what_a_resize_keeps_in_place_is_measured_there() {
+    let mut c = page_below_text();
     for width in [160.0, 320.0] {
         c.set_viewport(size_pt(width, 480.0));
         let told = commit_told(&mut c, 10);
         assert_eq!(told.scrolls.len(), 1, "the text wraps otherwise");
         assert_eq!((told.during, told.after), (0.0, 0.0), "{width} wide");
     }
+}
+
+/// The view's last list goes while a scroll is not reported yet: that one is
+/// still replayed, and so is what a resize asks next.
+#[test]
+fn a_scroll_sent_after_the_list_went_is_replayed_too() {
+    let mut c = page_below_text();
+    add_parent_list(&mut c);
+    c.commit();
+    let command = Command::ScrollBy {
+        x: Points::ZERO,
+        y: Points(40.0),
+    };
+    apply(&mut c, vec![Op::Command { id: 2, command }]);
+    assert_eq!(commit_told(&mut c, 10).after, -40.0);
+    let gone = Op::Remove {
+        parent: 2,
+        child: 7,
+    };
+    apply(&mut c, vec![gone]);
+    assert_eq!(commit_told(&mut c, 10).after, -40.0);
+    let mut at = c.nodes[c.key(2).unwrap() as usize]
+        .scroll
+        .as_ref()
+        .unwrap()
+        .offset
+        .1
+        + 40.0;
+    for width in [160.0, 320.0] {
+        c.set_viewport(size_pt(width, 480.0));
+        let told = commit_told(&mut c, 10);
+        let [(false, by)] = told.scrolls[..] else {
+            panic!("the text wraps otherwise: {:?}", told.scrolls);
+        };
+        at += by;
+        assert_eq!((told.during, told.after), (-40.0, -40.0), "{width} wide");
+    }
+    // The platform reports all three.
+    c.set_scroll_offset(2, point(px(0.0), px(at)), 3);
+    assert_eq!(commit_told(&mut c, 10).during, -40.0);
+}
+
+/// A view on its way to the end a key asked for takes no scroll from a resize,
+/// so none is noted as counted, while the key's own is still replayed.
+#[test]
+fn a_resize_on_the_way_to_a_keys_end_counts_no_scroll() {
+    let mut c = page_below_text();
+    desktop_keys(&mut c, true);
+    add_parent_list(&mut c);
+    c.commit();
+    c.key_scrolled(2, crate::scroll::KeyMove::End);
+    c.commit();
+    let gone = Op::Remove {
+        parent: 2,
+        child: 7,
+    };
+    apply(&mut c, vec![gone]);
+    c.commit();
+    c.set_viewport(size_pt(160.0, 480.0));
+    let told = commit_told(&mut c, 10);
+    assert!(told.scrolls.iter().all(|&(to, _)| to), "{:?}", told.scrolls);
+    assert_eq!(told.during, told.after);
+    let scroll = c.nodes[c.key(2).unwrap() as usize].scroll.as_ref().unwrap();
+    assert!(!scroll.pending.is_empty());
+    assert_eq!(scroll.ahead, 0.0);
 }
 
 /// A list that comes in the commit that keeps the view at its end is
@@ -3721,28 +3812,16 @@ fn a_scroll_replayed_for_a_new_list_counts_once() {
     c.set_scroll_offset(2, point(px(0.0), px(420.0)), 0);
     c.commit();
     set_height(&mut c, 6, 50.0);
-    add(&mut c, 7, Tag::List, 2, &[]);
-    let list = [
-        Prop::ListViewport(crate::ListViewport::Parent),
-        Prop::EstimatedItemSize(px(50.0)),
-        Prop::Count(3),
-    ];
-    apply(&mut c, list.map(|prop| prop_op(7, prop)).into());
+    add_parent_list(&mut c);
     assert_eq!(commit_told(&mut c, 10).scrolls, [(false, 180.0)]);
     let y = |c: &Core<FakeEngine>| c.measure(10).unwrap().page.y.0;
-    let list = |c: &mut Core<FakeEngine>| {
-        let key = c.key(7).unwrap();
-        c.nodes[key as usize].list.as_mut().unwrap().dirty = true;
-        c.commit();
-        c.nodes[key as usize].list.as_ref().unwrap().offset
-    };
     // The list starts 650 down in the content.
-    assert_eq!((y(&c), list(&mut c)), (-100.0, -50.0));
+    assert_eq!((y(&c), list_offset(&mut c)), (-100.0, -50.0));
     // A report from before it, then one with it.
     c.set_scroll_offset(2, point(px(0.0), px(410.0)), 0);
-    assert_eq!((y(&c), list(&mut c)), (-90.0, -60.0));
+    assert_eq!((y(&c), list_offset(&mut c)), (-90.0, -60.0));
     c.set_scroll_offset(2, point(px(0.0), px(600.0)), 1);
-    assert_eq!((y(&c), list(&mut c)), (-100.0, -50.0));
+    assert_eq!((y(&c), list_offset(&mut c)), (-100.0, -50.0));
 }
 
 /// A horizontal scroll view is not kept at its end, and a list moves its own

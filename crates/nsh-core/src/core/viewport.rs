@@ -170,8 +170,8 @@ impl<M: TextEngine> Core<M> {
             }
             if !scroll.pending.is_empty() {
                 scroll.pending.retain(|&(n, _)| n > applied);
-                scroll.ahead = 0.0;
             }
+            scroll.ahead = 0.0;
             if !scroll.dependents.is_empty() {
                 dependents = true;
             }
