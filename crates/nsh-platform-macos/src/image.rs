@@ -2662,7 +2662,7 @@ fn loaded(
     surface: &Surface,
     view: &NshView,
     generation: u64,
-    result: Result<(Picture, DisplayLease), String>,
+    mut result: Result<(Picture, DisplayLease), String>,
     waited: bool,
 ) {
     let (events, id) = {
@@ -2673,10 +2673,10 @@ fn loaded(
             return;
         };
         image.load = None;
-        match &result {
+        match &mut result {
             Ok((picture, lease)) => {
                 image.image = Some(picture.clone());
-                image.lease = lease.clone();
+                image.lease = std::mem::take(lease);
                 image.lease.shown_by(view);
                 // The image shows: the placeholder is no longer needed.
                 image.placeholder_lease = DisplayLease::none();
@@ -2686,7 +2686,7 @@ fn loaded(
                     Some(ms) if waited && ms > 0.0 => ms as f64 / 1000.0,
                     _ => 0.0,
                 };
-                quiet(|| s.decor_mut().set_image(Some((picture, natural)), fade));
+                quiet(|| s.decor_mut().set_image(Some((&*picture, natural)), fade));
             }
             // The placeholder (if any) stays.
             Err(message) => {
