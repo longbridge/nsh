@@ -2371,6 +2371,47 @@ fn an_open_overlay_stays_beside_its_anchor_as_a_sticky_view_holds_it() {
     }
 }
 
+/// A scroll view kept at its end moves its content as that grows or shrinks, and
+/// the popup goes with it in the same commit: by a plain view, and by one a
+/// sticky view holds, which starts to stick 460 down.
+#[test]
+fn an_overlay_stays_by_its_anchor_as_a_view_kept_at_its_end_changes() {
+    use StyleValue::{Number, Str};
+    let sticky = [("position", Str("sticky")), ("top", Number(0.0))];
+    for style in [&[][..], &sticky] {
+        let mut c = core();
+        add(
+            &mut c,
+            2,
+            Tag::Scroll,
+            ROOT_ID,
+            &[("height", Number(200.0))],
+        );
+        add(&mut c, 4, Tag::View, 2, &[("height", Number(460.0))]);
+        let trigger = [style, &[("height", Number(40.0))]].concat();
+        add(&mut c, 10, Tag::View, 2, &trigger);
+        add(&mut c, 6, Tag::View, 2, &[("height", Number(120.0))]);
+        c.commit();
+        popup_below(&mut c, crate::overlay::OverlayAnchor::Node(10));
+        assert_eq!(popup_after_scroll(&mut c, 2, 0.0, 420.0).1, 80.0);
+        let held = !style.is_empty();
+        for (last, y) in [
+            (150.0, 10.0),
+            (155.0, 5.0),
+            (190.0, if held { 0.0 } else { -30.0 }),
+            (130.0, 30.0),
+        ] {
+            apply(&mut c, vec![style_op(6, &[("height", Number(last))])]);
+            for commit in ["that changes it", "after it"] {
+                c.commit();
+                let state = c.overlay(c.key(90).unwrap()).unwrap();
+                let anchor = state.native_anchor.unwrap().bounds.origin.y.0;
+                assert_eq!(anchor, y, "{last} tall, held: {held}, the commit {commit}");
+            }
+        }
+    }
+}
+
 #[test]
 fn an_overlay_beside_a_view_uses_its_separate_sticky_edges() {
     use crate::overlay::{OverlayAnchor, Placement};

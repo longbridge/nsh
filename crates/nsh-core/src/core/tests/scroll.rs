@@ -3548,6 +3548,259 @@ fn edge_pinned_scroll_keeps_offset_in_sync_when_round_two_reconciles_anchor() {
     );
 }
 
+/// A scroll view (2) 200 tall around a view of 500, one of 100 (10) that hears
+/// presses and one `last` tall (6).
+fn page_to_its_end(last: f32) -> Core<FakeEngine> {
+    use StyleValue::Number;
+    let mut c = core();
+    add(
+        &mut c,
+        2,
+        Tag::Scroll,
+        ROOT_ID,
+        &[("height", Number(200.0))],
+    );
+    add(&mut c, 4, Tag::View, 2, &[("height", Number(500.0))]);
+    add(&mut c, 10, Tag::View, 2, &[("height", Number(100.0))]);
+    add(&mut c, 6, Tag::View, 2, &[("height", Number(last))]);
+    let press = EventKind::Press;
+    apply(
+        &mut c,
+        vec![Op::Listen {
+            id: 10,
+            event: press,
+            enabled: true,
+        }],
+    );
+    c.commit();
+    c
+}
+
+fn set_height(c: &mut Core<FakeEngine>, id: NodeId, height: f32) {
+    apply(
+        c,
+        vec![style_op(id, &[("height", StyleValue::Number(height))])],
+    );
+}
+
+/// What [`commit_told`] found.
+struct Told {
+    /// How far down the view is, as the commit answers a measurement.
+    during: f32,
+    /// The same, asked after the commit.
+    after: f32,
+    /// Where a press 90 down lands in the view that hears it.
+    press: Option<f32>,
+    /// The scrolls sent to view 2.
+    scrolls: Vec<(bool, f32)>,
+}
+
+/// Commits with a measurement of view `id` and a press waiting for the layout.
+fn commit_told(c: &mut Core<FakeEngine>, id: NodeId) -> Told {
+    let (_answer, slot) = crate::element::Answer::<Option<crate::Measurement>>::new();
+    c.components.measures.push((id, slot.clone()));
+    let page_position = point(px(5.0), px(90.0));
+    c.components.presses.push((
+        2,
+        crate::PressEvent {
+            page_position,
+            ..Default::default()
+        },
+        crate::element::Answer::<bool>::new().1,
+    ));
+    let batch = c.commit();
+    let press = js_events(c)
+        .into_iter()
+        .find_map(|(_, _, event)| match event {
+            EventPayload::Press(press) => Some(press.position.y.0),
+            _ => None,
+        });
+    let during = slot.borrow().value.flatten().expect("measured").page.y.0;
+    Told {
+        during,
+        after: c.measure(id).unwrap().page.y.0,
+        press,
+        scrolls: batch.as_ref().map(page_scrolls).unwrap_or_default(),
+    }
+}
+
+/// The offset of a view kept at its end moves before the platform reports it,
+/// and the scroll sent for it is not added to that once more.
+#[test]
+fn what_a_view_kept_at_its_end_shows_is_measured_where_it_goes() {
+    let mut c = page_to_its_end(80.0);
+    c.set_scroll_offset(2, point(px(0.0), px(480.0)), 0);
+    let told = commit_told(&mut c, 10);
+    assert_eq!((told.during, told.press), (20.0, Some(70.0)));
+    // It grows twice and shrinks, with no report in between.
+    for (last, by, y) in [
+        (110.0, 30.0, -10.0),
+        (150.0, 40.0, -50.0),
+        (60.0, -90.0, 40.0),
+    ] {
+        set_height(&mut c, 6, last);
+        let told = commit_told(&mut c, 10);
+        assert_eq!(told.scrolls, [(false, by)]);
+        assert_eq!((told.during, told.after), (y, y), "{last} tall");
+        let press = (y > -10.0).then_some(90.0 - y);
+        assert_eq!(told.press, press, "{last} tall");
+    }
+    // The next commit and the report find it there.
+    let told = commit_told(&mut c, 10);
+    assert_eq!((told.during, told.after), (40.0, 40.0));
+    c.set_scroll_offset(2, point(px(0.0), px(460.0)), 3);
+    assert_eq!(commit_told(&mut c, 10).during, 40.0);
+}
+
+/// The End key asks for its edge rather than a distance.
+#[test]
+fn what_the_end_key_shows_is_measured_at_the_end() {
+    let mut c = page_to_its_end(20.0);
+    desktop_keys(&mut c, true);
+    c.commit();
+    c.key_scrolled(2, crate::scroll::KeyMove::End);
+    let told = commit_told(&mut c, 10);
+    assert_eq!((told.scrolls, told.during), (vec![(true, 420.0)], 80.0));
+    // It grows before the platform reports that.
+    set_height(&mut c, 6, 50.0);
+    let told = commit_told(&mut c, 10);
+    assert_eq!((told.scrolls, told.during), (vec![(true, 450.0)], 50.0));
+    c.set_scroll_offset(2, point(px(0.0), px(450.0)), 2);
+    assert_eq!(commit_told(&mut c, 10).during, 50.0);
+}
+
+/// Text above what shows wraps onto more lines, then fewer: what shows stays,
+/// and is measured where it stays.
+#[test]
+fn what_a_resize_keeps_in_place_is_measured_there() {
+    use StyleValue::Number;
+    let mut c = core();
+    add(
+        &mut c,
+        2,
+        Tag::Scroll,
+        ROOT_ID,
+        &[("height", Number(200.0))],
+    );
+    add(&mut c, 3, Tag::Text, 2, &[]);
+    apply(
+        &mut c,
+        vec![
+            Op::CreateText {
+                id: 5,
+                text: "aaaaaaaaaa ".repeat(40),
+            },
+            Op::Insert {
+                parent: 3,
+                child: 5,
+                before: None,
+            },
+        ],
+    );
+    add(&mut c, 10, Tag::View, 2, &[("height", Number(100.0))]);
+    add(&mut c, 6, Tag::View, 2, &[("height", Number(2000.0))]);
+    c.commit();
+    let top = c.measure(10).unwrap().page.y;
+    c.set_scroll_offset(2, point(px(0.0), top), 0);
+    assert_eq!(commit_told(&mut c, 10).during, 0.0);
+    for width in [160.0, 320.0] {
+        c.set_viewport(size_pt(width, 480.0));
+        let told = commit_told(&mut c, 10);
+        assert_eq!(told.scrolls.len(), 1, "the text wraps otherwise");
+        assert_eq!((told.during, told.after), (0.0, 0.0), "{width} wide");
+    }
+}
+
+/// A list that comes in the commit that keeps the view at its end is
+/// virtualized against it, so the scroll is replayed over what the platform
+/// reports until it is applied: over the last report, not over the offset that
+/// has it.
+#[test]
+fn a_scroll_replayed_for_a_new_list_counts_once() {
+    let mut c = page_to_its_end(20.0);
+    c.set_scroll_offset(2, point(px(0.0), px(420.0)), 0);
+    c.commit();
+    set_height(&mut c, 6, 50.0);
+    add(&mut c, 7, Tag::List, 2, &[]);
+    let list = [
+        Prop::ListViewport(crate::ListViewport::Parent),
+        Prop::EstimatedItemSize(px(50.0)),
+        Prop::Count(3),
+    ];
+    apply(&mut c, list.map(|prop| prop_op(7, prop)).into());
+    assert_eq!(commit_told(&mut c, 10).scrolls, [(false, 180.0)]);
+    let y = |c: &Core<FakeEngine>| c.measure(10).unwrap().page.y.0;
+    let list = |c: &mut Core<FakeEngine>| {
+        let key = c.key(7).unwrap();
+        c.nodes[key as usize].list.as_mut().unwrap().dirty = true;
+        c.commit();
+        c.nodes[key as usize].list.as_ref().unwrap().offset
+    };
+    // The list starts 650 down in the content.
+    assert_eq!((y(&c), list(&mut c)), (-100.0, -50.0));
+    // A report from before it, then one with it.
+    c.set_scroll_offset(2, point(px(0.0), px(410.0)), 0);
+    assert_eq!((y(&c), list(&mut c)), (-90.0, -60.0));
+    c.set_scroll_offset(2, point(px(0.0), px(600.0)), 1);
+    assert_eq!((y(&c), list(&mut c)), (-100.0, -50.0));
+}
+
+/// A horizontal scroll view is not kept at its end, and a list moves its own
+/// offset: both are measured where they are left.
+#[test]
+fn horizontal_views_and_lists_are_measured_where_they_stay() {
+    use StyleValue::{Number, Str};
+    let mut c = core();
+    let row = [("height", Number(200.0)), ("width", Number(300.0))];
+    add(&mut c, 2, Tag::Scroll, ROOT_ID, &row);
+    apply(&mut c, vec![prop_op(2, Prop::Horizontal(true))]);
+    for (id, width) in [(4, 900.0), (10, 100.0), (6, 20.0)] {
+        let fixed = [("width", Number(width)), ("flexShrink", Number(0.0))];
+        add(&mut c, id, Tag::View, 2, &fixed);
+    }
+    apply(&mut c, vec![style_op(2, &[("flexDirection", Str("row"))])]);
+    apply(&mut c, vec![style_op(2, &row)]);
+    c.commit();
+    c.set_scroll_offset(2, point(px(720.0), px(0.0)), 0);
+    c.commit();
+    apply(
+        &mut c,
+        vec![style_op(
+            6,
+            &[("width", Number(50.0)), ("flexShrink", Number(0.0))],
+        )],
+    );
+    assert!(commit_told(&mut c, 10).scrolls.is_empty());
+    assert_eq!(c.measure(10).unwrap().page.x.0, 180.0);
+
+    for inverted in [false, true] {
+        let mut c = core();
+        add(&mut c, 2, Tag::List, ROOT_ID, &[("height", Number(400.0))]);
+        let list = [
+            Prop::EstimatedItemSize(px(50.0)),
+            Prop::Count(100),
+            Prop::Inverted(inverted),
+        ];
+        apply(&mut c, list.map(|prop| prop_op(2, prop)).into());
+        c.commit();
+        let (mut next_id, mut cells) = (100, Vec::new());
+        for y in [0.0, 2000.0] {
+            c.set_scroll_offset(2, point(px(0.0), px(y)), 0);
+            c.commit();
+            render_binds(&mut c, &mut next_id, &mut cells, 50.0);
+            c.commit();
+        }
+        for &cell in &cells {
+            set_height(&mut c, cell, 70.0);
+        }
+        let told = commit_told(&mut c, cells[0]);
+        assert_eq!(told.scrolls.len(), 1, "inverted: {inverted}");
+        assert_eq!(told.during, told.after, "inverted: {inverted}");
+        let next = commit_told(&mut c, cells[0]);
+        assert_eq!(next.during, told.after, "inverted: {inverted}");
+    }
+}
+
 /// A scroll view with more in sight than a turn's budget: what shows is
 /// made at once, the overscan around it [`pace::PACE_VIEWS`] a turn.
 #[test]

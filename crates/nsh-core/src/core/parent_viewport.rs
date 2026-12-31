@@ -199,6 +199,12 @@ impl Asked {
         }
     }
 
+    /// Whether the asked scroll is only by `ahead`, which the offset of its
+    /// view already has ([`super::ScrollState::ahead`]).
+    pub(super) fn is_ahead(&self, ahead: f32) -> bool {
+        self.to.is_none() && self.by == ahead
+    }
+
     /// Accumulated unclamped target of an instant outer `ScrollTo`, if one is
     /// queued (for reconciling an outer list's logical offset after its bounds
     /// refresh in a later layout round).
@@ -263,7 +269,7 @@ fn scroll_offset(node: &super::Node) -> f32 {
     let reported = if scroll.horizontal {
         scroll.offset.0
     } else {
-        scroll.offset.1
+        scroll.offset.1 - scroll.ahead
     };
     let at = replay(reported, &scroll.pending);
     scroll
@@ -769,6 +775,23 @@ impl<M: TextEngine> Core<M> {
         self.dependents_dirty(view);
     }
 
+    /// Scrolls plain scroll view `view` down to `to` with this batch, and
+    /// moves its offset there now: what culling makes next and the next
+    /// layout should not wait for the platform's report. The scroll asked and
+    /// the offset both have the distance, so it is noted as counted.
+    pub(super) fn scroll_ahead(&mut self, view: Key, to: f32) {
+        let Some(scroll) = self.nodes[view as usize].scroll.as_mut() else {
+            return;
+        };
+        let by = to - scroll.offset.1;
+        scroll.offset.1 = to;
+        // An edge asked by a key takes no scroll beside its own.
+        if scroll.key_target().is_none() {
+            scroll.ahead += by;
+        }
+        self.ask_outer(view, None, by);
+    }
+
     /// The lists virtualized against scroll view `view` update in the
     /// next round.
     pub(super) fn dependents_dirty(&mut self, view: Key) {
@@ -879,6 +902,12 @@ impl<M: TextEngine> Core<M> {
                 id,
                 command: Command::ScrollTo { x, y, animated },
             });
+        }
+        // Nothing is left to replay: the offset stands until the next report.
+        if let Some(scroll) = self.nodes[view as usize].scroll.as_mut()
+            && scroll.pending.is_empty()
+        {
+            scroll.ahead = 0.0;
         }
     }
 
