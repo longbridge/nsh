@@ -729,7 +729,7 @@ use native as ops;
 use off as ops;
 
 /// [`native`] behind the Link Kit gate `nsh_feature_updater`: nothing but
-/// [`install_native_updater`] names it, so the runner of an app that does not
+/// [`install_native_updater`] reaches it, so the runner of an app that does not
 /// import `nsh/updater` links [`off`] alone.
 #[cfg(all(
     not(target_arch = "wasm32"),
@@ -744,6 +744,13 @@ mod gate {
 
     type Work<T> = Pin<Box<dyn Future<Output = T>>>;
 
+    /// Boxes what [`off`] answers: one copy per type, not one per function.
+    #[cold]
+    #[inline(never)]
+    fn boxed<T>(work: impl Future<Output = T> + 'static) -> Work<T> {
+        Box::pin(work)
+    }
+
     macro_rules! gated {
         ($(async fn $name:ident($($arg:ident: $ty:ty),*) -> $out:ty;)*) => {
             struct Ops {
@@ -752,23 +759,25 @@ mod gate {
                 $($name: fn($($ty),*) -> Work<$out>,)*
             }
 
-            static OPS: OnceLock<Ops> = OnceLock::new();
+            static NATIVE: Ops = Ops {
+                found: native::found,
+                updating: native::updating,
+                $($name: |$($arg),*| Box::pin(native::$name($($arg),*)),)*
+            };
+
+            static OPS: OnceLock<&'static Ops> = OnceLock::new();
 
             /// Turns the updater on, before the app runs.
             #[doc(hidden)]
             pub fn install_native_updater() {
                 // Opaque, or the optimizer calls `native` directly.
-                let _ = OPS.set(std::hint::black_box(Ops {
-                    found: native::found,
-                    updating: native::updating,
-                    $($name: |$($arg),*| Box::pin(native::$name($($arg),*)),)*
-                }));
+                let _ = OPS.set(std::hint::black_box(&NATIVE));
             }
 
             $(pub(super) fn $name($($arg: $ty),*) -> Work<$out> {
                 match OPS.get() {
                     Some(ops) => (ops.$name)($($arg),*),
-                    None => Box::pin(off::$name($($arg),*)),
+                    None => boxed(off::$name($($arg),*)),
                 }
             })*
         };
@@ -6517,6 +6526,7 @@ mod off {
     /// update" forever. Without one (a development run, an app without
     /// `"updater"`) there is nothing to check, as with the feature.
     #[cfg(not(target_arch = "wasm32"))]
+    #[inline(never)]
     fn configured(sys: &System) -> Result<(), JsError> {
         if sys
             .updater
@@ -6571,16 +6581,22 @@ mod off {
 
     /// Reads `signal` once polled, not when called: the app's code may abort
     /// right after the call.
-    pub(super) async fn download(
+    #[allow(
+        clippy::manual_async_fn,
+        reason = "an `async fn` would hold every argument, not only `signal`"
+    )]
+    pub(super) fn download(
         _: System,
         _: Option<Box<dyn Fn(UpdateProgress)>>,
         signal: Option<AbortSignal>,
-    ) -> Result<(), JsError> {
-        Err(if signal.is_some_and(|signal| signal.aborted()) {
-            aborted()
-        } else {
-            unavailable()
-        })
+    ) -> impl Future<Output = Result<(), JsError>> + 'static {
+        async move {
+            Err(if signal.is_some_and(|signal| signal.aborted()) {
+                aborted()
+            } else {
+                unavailable()
+            })
+        }
     }
 
     pub(super) fn install(_: System, _: Option<Rc<Pending>>) -> Ready<Result<(), JsError>> {
