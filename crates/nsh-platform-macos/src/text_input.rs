@@ -2847,6 +2847,17 @@ define_text_view!(
             })
         }
 
+        #[unsafe(method(isAccessibilityRequired))]
+        fn is_accessibility_required(&self) -> bool {
+            crate::access::on_main(|| {
+                match self.editor_field() {
+                    Some(field) => field.required,
+                    // SAFETY: NSTextView's own state.
+                    None => unsafe { msg_send![super(self), isAccessibilityRequired] },
+                }
+            })
+        }
+
         #[unsafe(method_id(accessibilityAttributeNames))]
         fn accessibility_attribute_names(&self) -> Retained<NSArray> {
             crate::access::on_main(|| {
@@ -3567,6 +3578,17 @@ macro_rules! define_field_cell {
                             Some(field) => !field.disabled,
                             // SAFETY: NSTextFieldCell's own state.
                             None => unsafe { msg_send![super(self), isAccessibilityEnabled] },
+                        }
+                    })
+                }
+
+                #[unsafe(method(isAccessibilityRequired))]
+                fn is_accessibility_required(&self) -> bool {
+                    crate::access::on_main(|| {
+                        match cell_editor_field(self) {
+                            Some(field) => field.required,
+                            // SAFETY: NSTextFieldCell's own state.
+                            None => unsafe { msg_send![super(self), isAccessibilityRequired] },
                         }
                     })
                 }

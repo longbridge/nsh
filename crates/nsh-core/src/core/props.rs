@@ -2702,8 +2702,15 @@ impl<M: TextEngine> Core<M> {
                 if let Some(root) = node.root.as_mut()
                     && root.slot != slot
                 {
+                    let changes_boundary = node.kind == Kind::HeaderItem
+                        && (root.slot == HeaderSlot::Header) != (slot == HeaderSlot::Header);
                     root.slot = slot;
                     let parent = node.parent;
+                    if changes_boundary && !self.native_header() {
+                        // A drawn header shares its screen's ancestors.
+                        // A slot change can cross that boundary without layout.
+                        self.forget_anchor_paths();
+                    }
                     if parent != NO_KEY {
                         self.mark(parent, dirty::SCREEN);
                     }
