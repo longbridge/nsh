@@ -584,7 +584,7 @@ impl<M: TextEngine> Core<M> {
             Part::Children => self.first_child(inst?),
             Part::Filled(name) => self
                 .fill_of(inst?, name)
-                .and_then(|f| self.fill_nodes(f).first().copied()),
+                .and_then(|f| self.fill_nodes_here(f, None).first().copied()),
             Part::Region(region) => self.first_node(region),
             // One that left in this commit is in its region until that runs
             // again, and no longer in the parent.
@@ -618,10 +618,21 @@ impl<M: TextEngine> Core<M> {
                 children.find(|&id| {
                     inst.js_children.contains(&id)
                         && (!self.is_out(id, nested)
-                            || self.waits_for_region(id) && self.places_each(nested))
+                            || self.waits_for_region(id) && self.ends_in_each(nested))
                 })
             }
             Placement::None | Placement::Each { .. } => None,
+        }
+    }
+
+    /// Whether the JS children of the component on `host` are placed one by
+    /// one in the end: by its view, or the one it passes them on to.
+    fn ends_in_each(&self, mut host: NodeId) -> bool {
+        loop {
+            match self.components.instances.get(&host).map(|i| i.children_at) {
+                Some(Placement::Nested(nested, _)) if nested != host => host = nested,
+                at => return matches!(at, Some(Placement::Each { .. })),
+            }
         }
     }
 
@@ -1063,10 +1074,10 @@ impl<M: TextEngine> Core<M> {
         let mut nodes: Vec<NodeId> = Vec::with_capacity(out.len());
         for e in &out {
             match e.part {
-                Part::Children => self.children_here(host, &inst, &mut nodes),
+                Part::Children => self.add_children_here(host, &inst, &mut nodes),
                 Part::Filled(name) => {
                     if let Some(fill) = self.fill_of(&inst, name) {
-                        nodes.extend(self.fill_nodes(fill));
+                        nodes.extend(self.fill_nodes_here(fill, None));
                     }
                 }
                 Part::Region(_) | Part::Fill(_) => nodes.extend(self.placed(e)),
@@ -1324,10 +1335,10 @@ impl<M: TextEngine> Core<M> {
             let mut nodes: Vec<NodeId> = Vec::with_capacity(out.len());
             for e in &out {
                 match e.part {
-                    Part::Children => self.children_here(host, &inst, &mut nodes),
+                    Part::Children => self.add_children_here(host, &inst, &mut nodes),
                     Part::Filled(name) => {
                         if let Some(fill) = self.fill_of(&inst, name) {
-                            nodes.extend(self.fill_nodes(fill));
+                            nodes.extend(self.fill_nodes_here(fill, None));
                         }
                     }
                     Part::Region(_) | Part::Fill(_) => nodes.extend(self.placed(e)),
@@ -1466,7 +1477,8 @@ impl<M: TextEngine> Core<M> {
     /// nodes before one of them.
     pub(super) fn put_back_children(&mut self) {
         if self.components.child_away {
-            self.components.child_away = self.components.is_one_away();
+            let mut left = self.components.left_each.values();
+            self.components.child_away = left.any(LeftEach::is_away) || self.left_too.is_some();
         }
         let mut back = std::mem::take(&mut self.components.back_each);
         while let Some(&(host, _)) = back.first() {
@@ -1611,19 +1623,22 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// Adds the JS children of `inst`, `host`'s, to `nodes`: not those that
+    /// The JS children of `inst`, `host`'s, to place them: without those that
     /// left the component that passed them on here ([`Self::left_view`]).
-    fn children_here(&self, host: NodeId, inst: &Instance, nodes: &mut Vec<NodeId>) {
-        let mut end = nodes.len();
-        inst.js_children.extend_into(nodes);
+    pub(super) fn children_here(&self, host: NodeId, inst: &Instance) -> Vec<NodeId> {
+        let mut nodes = inst.js_children.to_vec();
         if self.components.child_away {
-            for at in end..nodes.len() {
-                if !self.left_view(nodes[at], host) {
-                    nodes.swap(end, at);
-                    end += 1;
-                }
-            }
-            nodes.truncate(end);
+            nodes.retain(|&id| !self.left_view(id, host));
+        }
+        nodes
+    }
+
+    /// Adds [`Self::children_here`] to `nodes`.
+    fn add_children_here(&self, host: NodeId, inst: &Instance, nodes: &mut Vec<NodeId>) {
+        if self.components.child_away {
+            nodes.extend(self.children_here(host, inst));
+        } else {
+            inst.js_children.extend_into(nodes);
         }
     }
 
@@ -1638,14 +1653,26 @@ impl<M: TextEngine> Core<M> {
     /// what `host`'s still has of it is from before. Another component JS put
     /// it in since has it now.
     pub(super) fn left_view(&self, id: NodeId, host: NodeId) -> bool {
-        if !self.components.child_away {
-            return false;
-        }
-        let of_host = |left: &LeftEach| left.is_away() && self.is_in_view_of(host, left.host());
-        self.components.left_each.get(&id).is_some_and(of_host)
-            || (self.components.left_too.as_ref())
-                .and_then(|too| too.get(&id))
-                .is_some_and(|too| too.iter().any(of_host))
+        self.components.child_away
+            && (self.components.left_each.get(&id))
+                .is_some_and(|first| self.left_view_first(first, id, host))
+    }
+
+    /// [`Self::left_view`] of a child whose entry is `first`.
+    fn left_view_first(&self, first: &LeftEach, id: NodeId, host: NodeId) -> bool {
+        first.is_away() && self.is_in_view_of(host, first.host())
+            || self.left_too.is_some() && self.left_view_too(id, host)
+    }
+
+    /// [`Self::left_view`], of the hosts in [`Core::left_too`] alone.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn left_view_too(&self, id: NodeId, host: NodeId) -> bool {
+        let too = self.left_too.as_ref().and_then(|too| too.get(&id));
+        too.is_some_and(|too| {
+            too.iter()
+                .any(|left| left.is_away() && self.is_in_view_of(host, left.host()))
+        })
     }
 
     /// Whether the view of `host` is that of `outer`, or the one of a
@@ -1680,8 +1707,9 @@ impl<M: TextEngine> Core<M> {
         }
         // (One that joined another component is as new there, though out of
         // the tree until its region puts it in.)
-        left.get(&id)
-            .is_some_and(|left| !left.is_away() && self.is_detached(id) || self.left_view(id, host))
+        left.get(&id).is_some_and(|left| {
+            !left.is_away() && self.is_detached(id) || self.left_view_first(left, id, host)
+        })
     }
 
     /// Whether node `id` is in no parent.

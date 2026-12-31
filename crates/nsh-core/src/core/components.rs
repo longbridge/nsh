@@ -1598,14 +1598,7 @@ pub(super) struct Components {
     /// the node where JS has put it since. Kept as the child comes back in
     /// the same commit ([`LeftEach::away`]). Cleared after each commit.
     pub(super) left_each: FxHashMap<NodeId, LeftEach>,
-    /// The other hosts such a child left, which may have an element for it
-    /// too: a view out of the tree keeps the one of a child that left it,
-    /// which can leave the next host in a later commit, the one the first
-    /// goes in.
-    /// (Boxed: hardly ever there, and the fields every commit reads stay
-    /// near.)
-    pub(super) left_too: Option<Box<FxHashMap<NodeId, Vec<LeftEach>>>>,
-    /// One of [`Self::left_each`] or [`Self::left_too`] may be away
+    /// One of [`Self::left_each`] or [`Core::left_too`] may be away
     /// ([`LeftEach::is_away`]).
     pub(super) child_away: bool,
     /// JS children put back in the host they left ([`Self::left_each`]) in
@@ -1980,7 +1973,6 @@ impl Default for Components {
             releasing_hosts: FxHashSet::default(),
             js_child_hosts: FxHashMap::default(),
             left_each: FxHashMap::default(),
-            left_too: None,
             child_away: false,
             back_each: Vec::new(),
             #[cfg(test)]
@@ -2132,33 +2124,6 @@ impl Default for Components {
 }
 
 impl Components {
-    /// JS released child `id`: no view has to tell where it is any more.
-    /// (Out of line, as is the next: most ops and commits have none.)
-    #[cold]
-    #[inline(never)]
-    pub(super) fn forget_left(&mut self, id: NodeId) {
-        self.left_each.remove(&id);
-        if let Some(too) = &mut self.left_too {
-            too.remove(&id);
-        }
-    }
-
-    /// Whether a child that left a host is still away.
-    #[cold]
-    #[inline(never)]
-    pub(super) fn is_one_away(&self) -> bool {
-        self.left_each.values().any(LeftEach::is_away) || self.left_too.is_some()
-    }
-
-    /// The commit ends: the hosts the children left have rendered.
-    #[cold]
-    #[inline(never)]
-    pub(super) fn forget_all_left(&mut self) {
-        self.left_each.clear();
-        self.left_too = None;
-        self.child_away = false;
-    }
-
     /// Whether `list` is one of the components' own lists (bound in the
     /// core).
     pub(super) fn is_virtual_list(&self, list: NodeId) -> bool {
@@ -3302,7 +3267,9 @@ impl<M: TextEngine> Core<M> {
                 // Back in the host it left: its element there stays its own,
                 // and takes it again before the views render.
                 if !self.components.left_each.is_empty() {
-                    self.left_first(child, parent);
+                    if self.left_too.is_some() {
+                        self.left_first(child, parent);
+                    }
                     let rows = self.rows_key(place);
                     if let Some(left) = self.components.left_each.get_mut(&child)
                         && left.host == parent
@@ -3346,24 +3313,28 @@ impl<M: TextEngine> Core<M> {
                 Ok(None)
             }
             Op::Remove { parent, child } if self.is_host(parent) => {
-                let left = self.left_view(child, parent);
                 let inst = self.components.instances.get_mut(&parent).expect("host");
                 let removed = inst.forget_js_child(child);
                 let place = inst.children_at;
                 inst.child_left |= removed && matches!(place, Placement::Each { .. });
                 let empty = inst.js_children.is_empty();
+                let mut left = None;
                 if removed {
                     if matches!(place, Placement::Each { .. }) {
                         let was_in = self
                             .key(child)
                             .map_or(NO_KEY, |key| self.nodes[key as usize].parent);
-                        self.note_left(child, parent, was_in);
+                        left = Some(self.note_left(child, parent, was_in));
                     }
                     self.mark_js_children_changed(parent);
                     if empty || matches!(place, Placement::Each { .. }) {
                         self.components.mark(parent);
                     }
                 }
+                // (One passed on whole is asked for by the component it is in.)
+                let left = left.unwrap_or_else(|| {
+                    !matches!(place, Placement::Nested(..)) && self.left_view(child, parent)
+                });
                 self.unplace(place, child, left);
                 Ok(None)
             }
@@ -4332,10 +4303,31 @@ impl<M: TextEngine> Core<M> {
         found.filter(|&above| !self.waits_for_tree(above))
     }
 
-    /// Notes that JS child `child` left `host`, which places its children one
-    /// by one: it was in the node with key `was_in`.
+    /// JS released child `id`: no view has to tell where it is any more.
+    /// (Out of line, as is the next: most ops and commits have none.)
+    #[cold]
     #[inline(never)]
-    fn note_left(&mut self, child: NodeId, host: NodeId, was_in: u32) {
+    pub(super) fn forget_left(&mut self, id: NodeId) {
+        self.components.left_each.remove(&id);
+        if let Some(too) = &mut self.left_too {
+            too.remove(&id);
+        }
+    }
+
+    /// The commit ends: the hosts the children left have rendered.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn forget_all_left(&mut self) {
+        self.components.left_each.clear();
+        self.components.child_away = false;
+        self.left_too = None;
+    }
+
+    /// Notes that JS child `child` left `host`, which places its children one
+    /// by one: it was in the node with key `was_in`. Returns whether it had
+    /// left the view of `host` before ([`Self::left_view`]).
+    #[inline(never)]
+    fn note_left(&mut self, child: NodeId, host: NodeId, was_in: u32) -> bool {
         let left = LeftEach {
             host,
             away: true,
@@ -4346,15 +4338,21 @@ impl<M: TextEngine> Core<M> {
         match self.components.left_each.entry(child) {
             Entry::Vacant(first) => {
                 first.insert(left);
+                false
             }
-            Entry::Occupied(mut first) if first.get().host == host => first.get_mut().away = true,
+            Entry::Occupied(mut first) if first.get().host == host => {
+                std::mem::replace(&mut first.get_mut().away, true)
+                    || self.left_too.is_some() && self.left_view_too(child, host)
+            }
             Entry::Occupied(_) => {
-                let too = self.components.left_too.get_or_insert_default();
+                let before = self.left_view(child, host);
+                let too = self.left_too.get_or_insert_default();
                 let too = too.entry(child).or_default();
                 match too.iter_mut().find(|left| left.host == host) {
                     Some(left) => left.away = true,
                     None => too.push(left),
                 }
+                before
             }
         }
     }
@@ -4363,7 +4361,7 @@ impl<M: TextEngine> Core<M> {
     /// becomes the first ([`Components::left_each`]).
     #[inline(never)]
     fn left_first(&mut self, child: NodeId, host: NodeId) {
-        if let Some(too) = &mut self.components.left_too
+        if let Some(too) = &mut self.left_too
             && let Some(too) = too.get_mut(&child)
             && let Some(left) = too.iter_mut().find(|left| left.host == host)
             && let Some(first) = self.components.left_each.get_mut(&child)
@@ -5924,7 +5922,7 @@ impl<M: TextEngine> Core<M> {
                 Placement::Nested(parent, anchor)
             });
             self.fill_nested(parent, &out, host, inst);
-            self.join_nested(parent, &out, inst);
+            self.join_nested(parent, &out, host, inst);
             return out;
         }
         if let Some(at) = placeholder {
@@ -5940,10 +5938,10 @@ impl<M: TextEngine> Core<M> {
         let wanted_ids: Vec<NodeId> = out
             .iter()
             .flat_map(|e| match e.part {
-                Part::Children => inst.js_children.to_vec(),
+                Part::Children => self.children_here(host, inst),
                 Part::Filled(name) => self
                     .fill_of(inst, name)
-                    .map(|f| self.fill_nodes(f))
+                    .map(|f| self.fill_nodes_here(f, None))
                     .unwrap_or_default(),
                 Part::Region(region) => self.region_nodes(region),
                 _ => vec![e.id],
@@ -7010,16 +7008,16 @@ impl<M: TextEngine> Core<M> {
 
     /// The content `out` of the nested component hosted by `nested`, in
     /// order: its children as the host's JS children (`js_children`, the
-    /// view's own JS children, where it passes them on), its slots' holders
+    /// own JS children of the view, `host`'s, where it passes them on), its slots' holders
     /// in their slots (inserted only when that changed).
-    fn join_nested(&mut self, nested: NodeId, out: &[Expanded], inst: &Instance) {
+    fn join_nested(&mut self, nested: NodeId, out: &[Expanded], host: NodeId, inst: &Instance) {
         let (slots, children): (Vec<NodeId>, Vec<NodeId>) = out
             .iter()
             .flat_map(|e| match e.part {
-                Part::Children => inst.js_children.to_vec(),
+                Part::Children => self.children_here(host, inst),
                 Part::Filled(name) => self
                     .fill_of(inst, name)
-                    .map(|f| self.fill_nodes(f))
+                    .map(|f| self.fill_nodes_here(f, None))
                     .unwrap_or_default(),
                 // A slot's: placed by the nested view where it places it.
                 Part::Fill(_) | Part::Tooltip => Vec::new(),
@@ -7054,6 +7052,20 @@ impl<M: TextEngine> Core<M> {
                 FillPart::Region(region) => self.fill_region_nodes(region, out, &mut nodes),
                 FillPart::Filled(name) => self.passed_nodes(fill.from, name, out, &mut nodes),
             }
+        }
+        nodes
+    }
+
+    /// [`Self::fill_nodes_with`], to place them: without the JS children that
+    /// left the component whose view fills the slot ([`Self::left_view`]).
+    pub(super) fn fill_nodes_here(
+        &self,
+        fill: &Fill,
+        out: Option<(NodeId, &Instance)>,
+    ) -> Vec<NodeId> {
+        let mut nodes = self.fill_nodes_with(fill, out);
+        if self.components.child_away {
+            nodes.retain(|&id| !self.left_view(id, fill.from));
         }
         nodes
     }
@@ -7399,7 +7411,7 @@ impl<M: TextEngine> Core<M> {
             .instances
             .get(&nested)
             .and_then(|inst| self.fill_of(inst, name))
-            .map(|fill| self.fill_nodes_with(fill, out))
+            .map(|fill| self.fill_nodes_here(fill, out))
             .unwrap_or_default();
         for node in nodes {
             self.join_content(node);
@@ -7447,7 +7459,7 @@ impl<M: TextEngine> Core<M> {
         else {
             return;
         };
-        let (nodes, at, forwarded) = (self.fill_nodes_with(fill, out), fill.at, fill.forwarded);
+        let (nodes, at, forwarded) = (self.fill_nodes_here(fill, out), fill.at, fill.forwarded);
         if let Some((deeper, slot)) = forwarded {
             // Passed on: the deeper slot's fill holds them, and its prop
             // follows.

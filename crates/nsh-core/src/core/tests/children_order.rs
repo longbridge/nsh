@@ -821,6 +821,115 @@ fn EachToOneGoneAtThree(props: GroupProps) -> impl IntoElement {
     gone_at_three().children_each(props.children, |child, _| child)
 }
 
+/// Its children in a view of their own, as [`at_three`].
+#[component]
+fn RowAtThree(props: GroupProps) -> impl IntoElement {
+    let pages = signal(0u32);
+    PAGES.with(|s| s.set(Some(pages)));
+    let children = props.children;
+    view().child(when(
+        move || pages.get() == 3,
+        move || view().test_id("row").child(children.clone()),
+    ))
+}
+
+/// Passes its children on, as [`at_three`].
+#[component]
+fn PassesAtThree(props: GroupProps) -> impl IntoElement {
+    let pages = signal(0u32);
+    PAGES.with(|s| s.set(Some(pages)));
+    let children = props.children;
+    view().child(when(
+        move || pages.get() == 3,
+        move || shell().child(children.clone()),
+    ))
+}
+
+#[component]
+fn EachToRowAtThree(props: GroupProps) -> impl IntoElement {
+    row_at_three().children_each(props.children, |child, _| child)
+}
+
+#[component]
+fn EachToPassesAtThree(props: GroupProps) -> impl IntoElement {
+    passes_at_three().children_each(props.children, |child, _| child)
+}
+
+thread_local! {
+    static SLOTS_SHOWN: std::cell::Cell<Option<Signal<u32>>> = const { std::cell::Cell::new(None) };
+}
+
+/// Shows its slot when the pages of the component around it are 3: by
+/// itself, in a view and in another component.
+#[component]
+fn SlotAtThree(props: LabeledProps) -> impl IntoElement {
+    let pages = SLOTS_SHOWN.with(std::cell::Cell::get).expect("pages");
+    let label = props.label;
+    view().child(when(move || pages.get() == 3, move || label.place(|s| s)))
+}
+
+#[component]
+fn SlotRowAtThree(props: LabeledProps) -> impl IntoElement {
+    let pages = SLOTS_SHOWN.with(std::cell::Cell::get).expect("pages");
+    let label = props.label;
+    view().child(when(
+        move || pages.get() == 3,
+        move || view().test_id("row").child(label.place(|s| s)),
+    ))
+}
+
+#[component]
+fn SlotPassedAtThree(props: LabeledProps) -> impl IntoElement {
+    let pages = SLOTS_SHOWN.with(std::cell::Cell::get).expect("pages");
+    let label = props.label;
+    view().child(when(
+        move || pages.get() == 3,
+        move || shell().child(label.place(|s| s)),
+    ))
+}
+
+fn slot_pages() {
+    let pages = signal(0u32);
+    PAGES.with(|s| s.set(Some(pages)));
+    SLOTS_SHOWN.with(|s| s.set(Some(pages)));
+}
+
+/// Each of its children in the slot of a component that shows it later.
+#[component]
+fn FillsAtThree(props: GroupProps) -> impl IntoElement {
+    slot_pages();
+    view().children_each(props.children, |child, _| {
+        SlotAtThree::element(LabeledProps::default()).fill("label", child)
+    })
+}
+
+#[component]
+fn FillsRowAtThree(props: GroupProps) -> impl IntoElement {
+    slot_pages();
+    view().children_each(props.children, |child, _| {
+        SlotRowAtThree::element(LabeledProps::default()).fill("label", child)
+    })
+}
+
+#[component]
+fn FillsPassedAtThree(props: GroupProps) -> impl IntoElement {
+    slot_pages();
+    view().children_each(props.children, |child, _| {
+        SlotPassedAtThree::element(LabeledProps::default()).fill("label", child)
+    })
+}
+
+/// As [`EachPagesFirst`], one component further in.
+#[component]
+fn DeeperPagesFirst(props: GroupProps) -> impl IntoElement {
+    passes_to_only_each().child(pages(1)).child(props.children)
+}
+
+#[component]
+fn PassesToOnlyEach(props: GroupProps) -> impl IntoElement {
+    only_each().child(props.children)
+}
+
 /// Components `A` on node 2 and `B` on node 20 with these children, and the
 /// pages of each.
 fn mount_two<A: Component, B: Component>(
@@ -959,6 +1068,11 @@ fn a_child_moved_to_another_mounted_component_shows_there() {
         EachToShownAtThree to Shell ShellPagesAfter EachPagesAfter EachPagesFirst WrapsEach EachToEach;
         EachToOneShownAtThree to Shell ShellPagesAfter EachPagesAfter EachPagesFirst WrapsEach EachToEach;
         EachToOneGoneAtThree to Shell ShellPagesAfter EachPagesAfter EachPagesFirst WrapsEach EachToEach;
+        EachToRowAtThree to Shell ShellPagesAfter EachPagesAfter EachPagesFirst WrapsEach EachToEach;
+        EachToPassesAtThree to Shell ShellPagesAfter EachPagesAfter EachPagesFirst WrapsEach EachToEach;
+        FillsAtThree to Shell ShellPagesAfter EachPagesAfter EachPagesFirst WrapsEach EachToEach;
+        FillsRowAtThree to Shell ShellPagesAfter EachPagesAfter EachPagesFirst WrapsEach EachToEach;
+        FillsPassedAtThree to Shell ShellPagesAfter EachPagesAfter EachPagesFirst WrapsEach EachToEach;
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
@@ -967,7 +1081,12 @@ fn a_child_moved_to_another_mounted_component_shows_there() {
 /// one go before a child put back in the commit they change in.
 #[test]
 fn a_region_before_children_passed_on_goes_before_one_put_back() {
-    let (mut c, [pages, _]) = mount_two::<EachPagesFirst, Shell>(&[4, 6], &[]);
+    pages_go_before_one_put_back::<EachPagesFirst>();
+    pages_go_before_one_put_back::<DeeperPagesFirst>();
+}
+
+fn pages_go_before_one_put_back<A: Component>() {
+    let (mut c, [pages, _]) = mount_two::<A, Shell>(&[4, 6], &[]);
     apply(
         &mut c,
         vec![

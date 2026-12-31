@@ -264,6 +264,7 @@ impl<M: TextEngine> Core<M> {
             audio_players: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             temp_session: None,
+            left_too: None,
         }
     }
 
