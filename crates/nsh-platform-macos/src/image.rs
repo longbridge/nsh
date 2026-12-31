@@ -49,7 +49,8 @@ use std::{
 };
 
 use dispatch2::{
-    DispatchQueue, DispatchQueueGlobalPriority, DispatchRetained, DispatchTime, GlobalQueueIdentifier,
+    DispatchQueue, DispatchQueueGlobalPriority, DispatchRetained, DispatchTime,
+    GlobalQueueIdentifier,
 };
 pub use nsh_core::image::loader::AssetBase;
 use nsh_core::{
@@ -825,8 +826,8 @@ struct Spares {
 const MAX_SPARES: usize = 4;
 
 /// How long a surface may still be on screen after its layer has the next
-/// one: two frames at 60 Hz.
-const LEAVES_SCREEN: Duration = Duration::from_millis(34);
+/// one: a frame at 60 Hz.
+const LEAVES_SCREEN: Duration = Duration::from_millis(17);
 
 /// How long a spare waits for a next buffer.
 const SPARE_WAITS: Duration = Duration::from_secs(1);
@@ -848,16 +849,21 @@ impl Spares {
     }
 }
 
-/// A spare sRGB surface of this size that nothing shows, to write into.
+/// A spare sRGB surface of this size that nothing shows, to write into. One
+/// that still shows is let go of: new memory takes its place, and buffers that
+/// come faster than frames would pile up spares.
 fn take_spare(width: usize, height: usize) -> Option<SurfacePicture> {
-    let surface = spares().take(|_, s| {
-        let fits = s.width() == width && s.height() == height;
-        fits && matches!(s.color_space, SurfaceColorSpace::Srgb) && s.free()
-    })?;
-    // Whether its pixels are still there does not matter.
-    surface
-        .purgeable(IOSurfacePurgeabilityState::PurgeableNonVolatile)
-        .map(|_| surface)
+    let fits = |s: &SurfacePicture| {
+        s.width() == width && s.height() == height && s.color_space == SurfaceColorSpace::Srgb
+    };
+    loop {
+        let surface = spares().take(|_, s| fits(s))?;
+        // Whether its pixels are still there does not matter.
+        let nonvolatile = IOSurfacePurgeabilityState::PurgeableNonVolatile;
+        if surface.free() && surface.purgeable(nonvolatile).is_some() {
+            return Some(surface);
+        }
+    }
 }
 
 /// Keeps `surface`, whose layer has the next picture, for a next buffer.
@@ -959,9 +965,11 @@ fn surface_from_cg_image(image: &CGImage) -> Option<SurfacePicture> {
     Some(picture)
 }
 
-/// Writes sRGB RGBA pixels directly into a fresh `'BGRA'` `IOSurface`,
-/// swizzling `[R, G, B, A]` → `[B, G, R, A]` row-by-row (and premultiplying
-/// when `premultiply` is true) with no intermediate `CGBitmapContext`.
+/// Writes sRGB RGBA pixels directly into a `'BGRA'` `IOSurface`, swizzling
+/// `[R, G, B, A]` → `[B, G, R, A]` row-by-row (and premultiplying when
+/// `premultiply` is true) with no intermediate `CGBitmapContext`. Opaque rows
+/// need no premultiplying; that is found out as they are copied, so that a
+/// large buffer is read once.
 fn rgba_surface(
     width: usize,
     height: usize,
@@ -987,33 +995,29 @@ fn rgba_surface(
         let stride = surface.bytes_per_row();
         let ok = if stride >= row_bytes {
             let base = surface.base_address().as_ptr().cast::<u8>();
+            let mut opaque = true;
             for (row, src_row) in rgba[..expected].chunks_exact(row_bytes).enumerate() {
                 let dst_row = std::slice::from_raw_parts_mut(base.add(row * stride), row_bytes);
-                if premultiply {
-                    for (dst, src) in dst_row
-                        .as_chunks_mut::<4>()
-                        .0
-                        .iter_mut()
-                        .zip(src_row.as_chunks::<4>().0)
-                    {
-                        let a = u16::from(src[3]);
-                        dst[0] = ((u16::from(src[2]) * a + 127) / 255) as u8;
-                        dst[1] = ((u16::from(src[1]) * a + 127) / 255) as u8;
-                        dst[2] = ((u16::from(src[0]) * a + 127) / 255) as u8;
-                        dst[3] = src[3];
+                let dst_row = dst_row.as_chunks_mut::<4>().0;
+                let src_row = src_row.as_chunks::<4>().0;
+                if opaque {
+                    let mut alpha = u8::MAX;
+                    for (dst, src) in dst_row.iter_mut().zip(src_row) {
+                        *dst = [src[2], src[1], src[0], src[3]];
+                        alpha &= src[3];
                     }
-                } else {
-                    for (dst, src) in dst_row
-                        .as_chunks_mut::<4>()
-                        .0
-                        .iter_mut()
-                        .zip(src_row.as_chunks::<4>().0)
-                    {
-                        dst[0] = src[2];
-                        dst[1] = src[1];
-                        dst[2] = src[0];
-                        dst[3] = src[3];
+                    if !premultiply || alpha == u8::MAX {
+                        continue;
                     }
+                    // The rows from here on are not copied first.
+                    opaque = false;
+                }
+                for (dst, src) in dst_row.iter_mut().zip(src_row) {
+                    let a = u16::from(src[3]);
+                    dst[0] = ((u16::from(src[2]) * a + 127) / 255) as u8;
+                    dst[1] = ((u16::from(src[1]) * a + 127) / 255) as u8;
+                    dst[2] = ((u16::from(src[0]) * a + 127) / 255) as u8;
+                    dst[3] = src[3];
                 }
             }
             true
@@ -1261,7 +1265,7 @@ fn in_background(f: impl FnOnce() + Send + 'static) {
 fn after(
     delay: Duration,
     f: impl FnOnce() + Send + 'static,
-) -> Result<(), dispatch2::DispatchTimeError> {
+) -> Result<(), dispatch2::QueueAfterError> {
     background().after(DispatchTime::NOW.time(delay.as_nanos() as i64), f)
 }
 
@@ -1667,14 +1671,13 @@ fn from_rgba(data: &ImageData) -> Result<Picture, String> {
 
     let (width, height, pixels) = data.rgba().ok_or("not an RGBA image")?;
     let natural = Natural::Pixels(width, height);
-    let opaque = rgba::is_opaque(pixels);
     // Opaque pixels go into a surface too, though an image over the
     // buffer itself needs no copy here: Core Animation would convert and
     // copy that image on the main thread, in the commit that shows it.
-    if let Some(surface) = rgba_surface(width as usize, height as usize, pixels, !opaque) {
+    if let Some(surface) = rgba_surface(width as usize, height as usize, pixels, true) {
         return Ok(Picture::still(Frame::Surface(surface), natural));
     }
-    if opaque {
+    if rgba::is_opaque(pixels) {
         let image = rgba::opaque_image(data).ok_or("cannot make a CGImage")?;
         return Ok(Picture::still(Frame::Image(image), natural));
     }
@@ -2969,6 +2972,66 @@ mod tests {
     }
 
     #[test]
+    fn a_pixel_buffer_goes_into_the_surface_of_one_nothing_shows() {
+        // Sizes no other test uses: the spares are the process's.
+        let buffer = |red: u8, width: u32| {
+            let pixels = [red, 0, 0, 255].repeat(width as usize * 3);
+            from_rgba(&pixel_source(width, 3, pixels.into())).unwrap()
+        };
+        let surface = |picture: &Picture| match &*picture.frames {
+            [Frame::Surface(surface)] => surface.clone(),
+            _ => panic!("not in a surface"),
+        };
+        let retire = |picture: Picture| {
+            let spare = surface(&picture);
+            drop(picture);
+            let id = spare.surface.id();
+            keep_spare(spare);
+            id
+        };
+        let id = |picture: &Picture| surface(picture).surface.id();
+
+        let id_1 = retire(buffer(1, 37));
+        // Not one of another size.
+        let other = buffer(2, 38);
+        assert_ne!(id(&other), id_1);
+        let next = buffer(3, 37);
+        assert_eq!(id(&next), id_1);
+        assert_eq!(
+            rgba(&next.cg_image().unwrap()).2,
+            [3, 0, 0, 255].repeat(37 * 3)
+        );
+        // It is out of the spares while it shows.
+        assert_ne!(id(&buffer(4, 37)), id_1);
+
+        // One still held, as a layer or the window server does, keeps its
+        // pixels.
+        let held = surface(&next);
+        assert_eq!(retire(next), id_1);
+        assert_ne!(id(&buffer(5, 37)), id_1);
+        assert_eq!(rgba(&held.to_cg_image().unwrap()).2[0], 3);
+        drop(held);
+
+        // One that rests is written into as well, and does not wait forever.
+        let id_2 = retire(other);
+        std::thread::sleep(LEAVES_SCREEN * 4);
+        let next = buffer(6, 38);
+        assert_eq!(id(&next), id_2);
+        assert_eq!(
+            rgba(&next.cg_image().unwrap()).2,
+            [6, 0, 0, 255].repeat(38 * 3)
+        );
+        retire(next);
+        let waits = || spares().surfaces.iter().any(|(_, s)| s.width() == 38);
+        assert!(waits());
+        let start = Instant::now();
+        while waits() {
+            assert!(start.elapsed() < SPARE_WAITS * 20);
+            std::thread::sleep(LEAVES_SCREEN);
+        }
+    }
+
+    #[test]
     fn a_pixel_buffer_shows_until_the_next_one_is_ready() {
         use nsh_core::{MountItem, ViewKind, geometry::px};
         use nsh_engine::Environment;
@@ -3069,7 +3132,14 @@ mod tests {
             placeholder: Some(buffers[0].0.clone()),
             ..Default::default()
         };
-        let waits = || view.state().image.as_ref().unwrap().placeholder_load.is_some();
+        let waits = || {
+            view.state()
+                .image
+                .as_ref()
+                .unwrap()
+                .placeholder_load
+                .is_some()
+        };
         let buffer = show(source(1), &held);
         assert!(waits());
         end(buffer, 1);

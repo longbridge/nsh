@@ -12559,9 +12559,9 @@ mod tests {
         // alone, never attached to a UIWindow.
         let mtm = unsafe { MainThreadMarker::new_unchecked() };
         let engine = nsh_engine::Engine::start(
-            nsh_engine::EngineConfig::new(nsh_engine::App::Rust(
-                nsh_engine::Root::of::<EmptyApp>(),
-            )),
+            nsh_engine::EngineConfig::new(
+                nsh_engine::App::Rust(nsh_engine::Root::of::<EmptyApp>()),
+            ),
             crate::text::CoreTextEngine::default,
             NoopSink,
         )
@@ -12618,9 +12618,7 @@ mod tests {
             m.image_loaded(*request, key, Ok(buffers[i].1.clone()));
         };
         // SAFETY: plain getters.
-        let shown = |m: &Mounter| unsafe {
-            m.slot(id).unwrap().decor.picture_layer().contents()
-        };
+        let shown = |m: &Mounter| unsafe { m.slot(id).unwrap().decor.picture_layer().contents() };
         let shows = |m: &Mounter, i: usize| {
             // SAFETY: a plain getter.
             let image = unsafe { buffers[i].1.image.CGImage() }.unwrap();

@@ -2182,7 +2182,11 @@ pub(crate) mod tests {
 
     /// A pixel buffer of one pixel, and its image.
     pub(crate) fn pixel(red: u8) -> (ImageSource, DecodedImage) {
-        let source = mount_image_source(nsh_core::element::ImageSrc::rgba(1, 1, vec![red, 0, 0, 255]));
+        let source = mount_image_source(nsh_core::element::ImageSrc::rgba(
+            1,
+            1,
+            vec![red, 0, 0, 255],
+        ));
         let decoded = decode_pixels(source.data.as_ref().unwrap(), decoding(1, 1.0)).unwrap();
         (source, decoded)
     }
