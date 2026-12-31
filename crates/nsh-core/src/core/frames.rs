@@ -273,7 +273,8 @@ impl<M: TextEngine> Core<M> {
                 {
                     self.queue_text(key);
                 }
-                if cut {
+                // One that has none any longer is asked once one is back.
+                if cut && !self.nodes[key as usize].rare().attached.is_empty() {
                     self.queue_widened(key, layout);
                 }
             }

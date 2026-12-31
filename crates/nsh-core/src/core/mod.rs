@@ -94,7 +94,7 @@ pub use self::apply::{PropRuns, TakenOps};
 #[doc(hidden)]
 pub use self::components::set_part_requester;
 use self::{
-    layout_tree::{InlineMargin, LayoutTree},
+    layout_tree::{Fitted, InlineMargin, LayoutTree},
     list::{ExtraKind, Follow, ListState, PendingScroll, PinTarget},
     phases::{Phase, PhaseClock},
 };
@@ -1779,6 +1779,10 @@ enum Cut {
     /// As `Own`, and there is more now: they are laid out again in that
     /// ([`Core::widen_attachments`]).
     Widens,
+    /// Unknown: some came to the text as wide as its width lets them be. Once
+    /// it is laid out they are laid out again if there is more
+    /// ([`Core::find_room`]).
+    Back,
     /// They were, and the text is not laid out with them yet: they stay as they
     /// are if it has room for the widest of them ([`Core::fit_attachments`]).
     Widened,

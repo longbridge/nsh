@@ -55,6 +55,9 @@ impl<M: TextEngine> Core<M> {
             }
             self.invalidate_parent_column(key);
             self.font_sized_changed(key);
+        } else if inline && let Some(layout) = node.layout {
+            // Laid out by what it was in, if at all.
+            self.layout.set_fitted(layout, Fitted::NEVER);
         }
         self.sync_reclaim_self(key);
         // Other elements inside text are not supported; they are ignored. A
