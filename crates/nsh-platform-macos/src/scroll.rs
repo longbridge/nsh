@@ -111,6 +111,12 @@ const ANIMATION: f64 = 300.0;
 const BOUNCE_TIME: f64 = 80.0;
 /// See [`BOUNCE_TIME`].
 const BOUNCE_SPEED: f32 = 0.31;
+/// The fastest (points per ms) a spring back starts at, however fast the
+/// content moved: AppKit's glide calculator caps it there (tabulated on
+/// macOS 27: at 21 and at 80 points per ms alike it goes 182.5 points past
+/// the edge). Without it a hard flick takes narrow content, as a wide
+/// table's last columns, out of its view.
+const BOUNCE_SPEED_MAX: f32 = 20.0;
 /// A flick glides as `NSScrollView`'s do ([`glide_at`]), as AppKit's glide
 /// calculator (`_NSScrollingMomentumCatesCalculator`, tabulated on macOS 26)
 /// has it: at `v` points per ms it lasts the cube root of
@@ -300,7 +306,8 @@ enum Motion {
     Glide { from: f32, speed: f32 },
     /// It springs back to `edge` as `NSScrollView` does ([`bounce_at`]):
     /// from `since` (ms), `from` past it and moving at `speed`
-    /// ([`BOUNCE_SPEED`] of the content's speed, points per ms), back within
+    /// ([`BOUNCE_SPEED`] of the content's speed, points per ms, at most
+    /// [`BOUNCE_SPEED_MAX`]), back within
     /// `duration` ([`bounce_duration`]).
     Spring {
         edge: f32,
@@ -312,8 +319,10 @@ enum Motion {
 }
 
 impl Motion {
-    /// A spring back to `edge` from `from` past it at `speed`, from `since`.
+    /// A spring back to `edge` from `from` past it, the content moving at
+    /// `speed` (points per ms) then, from `since`.
     fn spring(edge: f32, from: f32, speed: f32, since: f64) -> Self {
+        let speed = speed.clamp(-BOUNCE_SPEED_MAX, BOUNCE_SPEED_MAX) * BOUNCE_SPEED;
         Self::Spring {
             edge,
             from,
@@ -843,12 +852,7 @@ fn coast(m: Motion, t: f64, min: f32, max: f32, bounces: bool) -> (f32, Option<M
             match edge {
                 Some(edge) if bounces => {
                     let since = glide_time_to(speed, edge - from);
-                    let spring = Motion::spring(
-                        edge,
-                        0.0,
-                        glide_speed_at(speed, since) * BOUNCE_SPEED,
-                        since,
-                    );
+                    let spring = Motion::spring(edge, 0.0, glide_speed_at(speed, since), since);
                     coast(spring, t, min, max, bounces)
                 }
                 Some(edge) => (edge, None),
@@ -886,7 +890,7 @@ fn let_go(p: f32, back: f32, speed: f32) -> Motion {
     if (back - p) * speed > 0.0 && rests_inside {
         Motion::Glide { from: p, speed }
     } else {
-        Motion::spring(back, p - back, speed * BOUNCE_SPEED, 0.0)
+        Motion::spring(back, p - back, speed, 0.0)
     }
 }
 
@@ -5665,7 +5669,7 @@ mod tests {
         let bounce = Phase::Coast {
             start: 0.0,
             x: Motion::Still(0.0),
-            y: Motion::spring(0.0, 0.0, speed, 0.0),
+            y: Motion::spring(0.0, 0.0, -12.8, 0.0),
             momentum: true,
         };
         assert_eq!(
@@ -5892,6 +5896,54 @@ mod tests {
         assert!(matches!(next, Some(Motion::Spring { edge: 9000.0, .. })));
         assert!((9000.0..9100.0).contains(&at), "{at}");
         assert_eq!(coast(glide, 105.6, 0.0, 9000.0, false), (9000.0, None));
+    }
+
+    /// However hard the flick, a glide goes at most 182.5 points past the
+    /// end or the top it runs into, and content let go past the end moving
+    /// out goes on no faster than at 20 points per ms, as AppKit's glide
+    /// calculator has both (tabulated on macOS 27).
+    #[test]
+    fn a_hard_flick_goes_past_an_edge_no_further_than_appkits() {
+        let follow = |m: Motion, appkit: &[(f64, f32)]| {
+            for &(t, past) in appkit {
+                let (at, _) = coast(m, t, 0.0, 9400.0, true);
+                assert!((at - 9400.0 - past).abs() < 0.05, "{m:?} {t}: {at}");
+            }
+        };
+        let glide = |from: f32, speed: f32| Motion::Glide { from, speed };
+        follow(
+            glide(9300.0, 40.0),
+            &[
+                (20.0, 87.17),
+                (120.0, 167.71),
+                (220.0, 88.95),
+                (320.0, 37.20),
+                (520.0, 4.98),
+            ],
+        );
+        let furthest = |m: Motion| {
+            (0..1000)
+                .map(|t| coast(m, f64::from(t), 0.0, 9400.0, true).0)
+                .map(|at| (at - 9400.0).max(-at))
+                .fold(0.0, f32::max)
+        };
+        for (speed, past) in [
+            (19.0, 171.71),
+            (20.0, 180.87),
+            (21.0, 182.47),
+            (80.0, 182.47),
+        ] {
+            for m in [glide(9300.0, speed), glide(100.0, -speed)] {
+                let got = furthest(m);
+                assert!((got - past).abs() < 0.05, "{m:?}: {got}");
+            }
+        }
+        for speed in [20.0, 30.0, 60.0] {
+            follow(
+                let_go(9450.0, 9400.0, speed),
+                &[(20.0, 135.5), (80.0, 200.9), (200.0, 105.9)],
+            );
+        }
     }
 
     /// Content that lost its end under a view that moves takes it back to
