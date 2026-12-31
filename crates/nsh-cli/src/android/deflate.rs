@@ -7,16 +7,23 @@ use std::{borrow::Cow, io::Cursor};
 use anyhow::Context as _;
 use zip::ZipArchive;
 
-/// The level for the libraries of `abis` ABIs.
+/// The level for `libraries`, those of each ABI.
 ///
 /// Level 10, the first that searches for the smallest encoding, takes about
-/// 1.6 times as long as zlib's level 9. The ABIs compress at the same time,
-/// so a package of two takes no longer than it did one after the other. With
-/// one ABI nothing makes up for it: level 9 is as small as zlib's and takes
-/// half the time. The level follows the ABIs, not the machine's cores, so
-/// that a package comes out the same everywhere.
-fn level(abis: usize) -> i32 {
-    if abis > 1 { 10 } else { 9 }
+/// 1.7 times as long as zlib's level 9. The ABIs compress at the same time,
+/// so while the largest holds at most 60% of the bytes, as NSH's own do, a
+/// package takes no longer than it did one ABI after the other. Else (one
+/// ABI, or an app's library for one of them) level 9 is as small as zlib's
+/// and takes half the time. The level follows the libraries, not the
+/// machine's cores, so that a package comes out the same everywhere.
+fn level(libraries: &[Libraries<'_>]) -> i32 {
+    let sizes = libraries
+        .iter()
+        .map(|files| files.iter().map(|(_, contents)| contents.len()).sum());
+    let (largest, total) = sizes.fold((0, 0), |(largest, total): (usize, usize), size| {
+        (largest.max(size), total + size)
+    });
+    if largest * 5 <= total * 3 { 10 } else { 9 }
 }
 
 /// The native libraries of an ABI: name in the package, contents.
@@ -29,7 +36,7 @@ pub(super) type Libraries<'a> = Vec<(String, Cow<'a, [u8]>)>;
 pub(super) fn deflate_libraries(
     libraries: &[Libraries<'_>],
 ) -> anyhow::Result<Vec<ZipArchive<Cursor<Vec<u8>>>>> {
-    let level = level(libraries.len());
+    let level = level(libraries);
     let deflated = std::thread::scope(|scope| {
         let threads: Vec<_> = libraries
             .iter()
@@ -185,12 +192,16 @@ mod tests {
     }
 
     #[test]
-    fn the_abis_compressed_together_search_longer() {
-        let library = vec![("lib/x/libnsh.so".to_owned(), code(300_000, 3).into())];
-        let size = |abis: usize| {
-            let mut archives = super::deflate_libraries(&vec![library.clone(); abis]).unwrap();
+    fn abis_of_about_the_same_size_search_longer() {
+        let library = |len| vec![("lib/x/libnsh.so".to_owned(), code(len, 3).into())];
+        let size = |others: &[usize]| {
+            let mut libraries = vec![library(300_000)];
+            libraries.extend(others.iter().map(|len| library(*len)));
+            let mut archives = super::deflate_libraries(&libraries).unwrap();
             archives[0].by_index_raw(0).unwrap().compressed_size()
         };
-        assert!(size(2) < size(1));
+        let alone = size(&[]);
+        assert!(size(&[200_000]) < alone);
+        assert_eq!(size(&[100_000]), alone, "the largest alone takes longer");
     }
 }
