@@ -1059,7 +1059,8 @@ enum CompatAction {
         #[arg(long, value_delimiter = ',')]
         features: Option<Vec<String>>,
         /// What to compare with: a published version (default: the
-        /// highest at or below the crate's), or the directory of a crate.
+        /// highest at or below the crate's), or the directory of a crate
+        /// at or below the version being checked.
         #[arg(long, value_name = "VERSION|PATH")]
         baseline: Option<String>,
         /// `json`: print the result as one JSON document on stdout, with
