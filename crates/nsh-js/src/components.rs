@@ -1029,7 +1029,7 @@ fn module_function_spec(cx: *mut JsContext, spec: &nsh_core::element::FunctionSp
         FunctionCall::Op(make) => (Some(call_op), make as *const ()),
         FunctionCall::Async(start) => (Some(call_task), start as *const ()),
         FunctionCall::Start(start) => (Some(call_start), start as *const ()),
-        FunctionCall::Library(f) => (Some(call_library), std::ptr::from_ref(f).cast()),
+        FunctionCall::Library(f) => (library_call(), std::ptr::from_ref(f).cast()),
     };
     let name = CString::new(spec.name).unwrap_or_default();
     // SAFETY: the opaque is the function's conversion (a function pointer,
@@ -1114,8 +1114,17 @@ unsafe extern "C" fn call_start(
     crate::classes::send(cx, this, args, true, |host| start(host).map(RustCall::Task))
 }
 
+/// [`call_library`]; in a release runner through its gate, so that the runner
+/// of an app without a prebuilt library drops it.
+#[cfg(not(feature = "link-gates"))]
+fn library_call() -> qjs::JSCClosure {
+    Some(call_library)
+}
+#[cfg(feature = "link-gates")]
+use crate::standard::gates::library_call;
+
 /// A function of an nshm's prebuilt library.
-unsafe extern "C" fn call_library(
+pub(crate) unsafe extern "C" fn call_library(
     cx: *mut JsContext,
     this: JsValue,
     argc: c_int,

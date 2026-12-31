@@ -4641,7 +4641,7 @@ fn link_macos_runner(
     match crate::runner_link::link(Os::Macos, &kit, &gates, &linked) {
         Ok(mut left_out) => {
             // No part of nsh's an app would miss.
-            left_out.retain(|gate| gate != crate::prebuilt::GATE);
+            left_out.retain(|part| format!("nsh_feature_{part}") != crate::prebuilt::GATE);
             step.done(format!(
                 "linked the runner without {} parts",
                 left_out.len()

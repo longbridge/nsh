@@ -23,7 +23,7 @@ fn main() -> std::process::ExitCode {
             sets.push(extra);
         }
         #[cfg(feature = "link-gates")]
-        sets.extend(prebuilt::registries());
+        prebuilt::add_to(&mut sets);
         nsh_platform_macos::set_ui_sets(sets);
     }
     nsh_macos_app::main()
@@ -133,17 +133,16 @@ mod feature_gates {
 /// `nsh_feature_none`, and nothing of this.
 #[cfg(all(target_os = "macos", feature = "link-gates"))]
 mod prebuilt {
-    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicPtr, Ordering};
 
     use nsh_core::element::{
         Registry,
         prebuilt::{Library, registry},
     };
 
-    thread_local! {
-        /// What the gate found, for [`registries`].
-        static FOUND: RefCell<Vec<Registry>> = const { RefCell::new(Vec::new()) };
-    }
+    /// The app's sets, while [`add_to`] has the gate add to them: a gate
+    /// takes no argument, and what is not the gate's stays in every runner.
+    static SETS: AtomicPtr<Vec<Registry>> = AtomicPtr::new(std::ptr::null_mut());
 
     /// The entry of a slot no nshm takes.
     #[unsafe(no_mangle)]
@@ -177,14 +176,20 @@ mod prebuilt {
                 .inspect_err(|why| log::error!("a prebuilt nshm is not used: {why}"))
                 .ok()
         });
-        FOUND.with_borrow_mut(|found| found.extend(sets));
+        // SAFETY: `add_to`'s, which waits for this call and does not touch it.
+        if let Some(all) = unsafe { SETS.load(Ordering::Relaxed).as_mut() } {
+            all.extend(sets);
+        }
+        nsh_js::standard_gates::enable_prebuilt();
     }
 
-    pub(crate) fn registries() -> Vec<Registry> {
+    /// Adds the sets of the libraries linked into this runner to `sets`.
+    pub(crate) fn add_to(sets: &mut Vec<Registry>) {
+        SETS.store(sets, Ordering::Relaxed);
         // SAFETY: the linker resolves the gate to `nsh_have_feature_prebuilt`
         // or `nsh_feature_none`, both `fn()`.
         unsafe { super::feature_gates::nsh_feature_prebuilt() };
-        FOUND.take()
+        SETS.store(std::ptr::null_mut(), Ordering::Relaxed);
     }
 }
 

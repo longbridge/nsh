@@ -445,7 +445,7 @@ fn init_crypto(cx: &Ctx<'_>) -> Result<()> {
 pub mod gates {
     use std::sync::OnceLock;
 
-    use rquickjs::{Ctx, Error, Module, Result};
+    use rquickjs::{Ctx, Error, Module, Result, qjs};
 
     /// Function that declares a standard JS module in `cx`.
     pub type LoadFn = for<'js> fn(Ctx<'js>, &str) -> Result<Module<'js>>;
@@ -492,6 +492,31 @@ pub mod gates {
             super::websocket::enable_native();
         }
     } else {});
+
+    type LibraryCall = unsafe extern "C" fn(
+        *mut qjs::JSContext,
+        qjs::JSValue,
+        std::ffi::c_int,
+        *mut qjs::JSValue,
+        std::ffi::c_int,
+        *mut std::ffi::c_void,
+    ) -> qjs::JSValue;
+
+    static LIBRARY_CALL: OnceLock<LibraryCall> = OnceLock::new();
+
+    /// Enables the functions of prebuilt nshm (called from
+    /// `nsh_have_feature_prebuilt`).
+    pub fn enable_prebuilt() {
+        let call: LibraryCall = crate::components::call_library;
+        let _ = LIBRARY_CALL.set(std::hint::black_box(call));
+    }
+
+    /// What JS calls such a function by.
+    pub(crate) fn library_call() -> qjs::JSCClosure {
+        let call = LIBRARY_CALL.get().copied();
+        debug_assert!(call.is_some(), "the gate that makes a prebuilt nshm's set");
+        call
+    }
 
     #[cfg(feature = "zlib")]
     fn load_zlib_real<'js>(cx: Ctx<'js>, name: &str) -> Result<Module<'js>> {

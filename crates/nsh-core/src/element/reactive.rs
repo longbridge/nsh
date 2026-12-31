@@ -208,6 +208,14 @@ struct DisposedRun;
 
 // SAFETY: the graph is the one entered on this thread; the graph's
 // functions and the handles here take only short borrows of it.
+/// Out of line: every read of a signal asks for the graph.
+#[cold]
+#[inline(never)]
+fn no_runtime() -> ! {
+    super::prebuilt::refuse_without_app();
+    panic!("no reactive runtime: signals are used on the engine thread, while components run");
+}
+
 unsafe impl r::Host for Rust {
     type Value = Value;
     type Func = Func;
@@ -219,13 +227,9 @@ unsafe impl r::Host for Rust {
     #[inline]
     unsafe fn graph<'a>(self) -> &'a mut r::Graph<Rust> {
         let graph = CURRENT.with(Cell::get);
-        assert!(
-            !graph.is_null(),
-            "{}",
-            super::prebuilt::no_app().unwrap_or(
-                "no reactive runtime: signals are used on the engine thread, while components run"
-            )
-        );
+        if graph.is_null() {
+            no_runtime();
+        }
         // SAFETY: an entered graph lives until its guard drops.
         unsafe { &mut *graph }
     }
