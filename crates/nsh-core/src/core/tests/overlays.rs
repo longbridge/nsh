@@ -6612,3 +6612,167 @@ fn a_cut_texts_hint_goes_with_what_it_showed() {
         None
     );
 }
+
+#[test]
+fn relations_dirty_gate_skips_unrelated_commits_and_syncs_all_kinds() {
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &[]);
+    add(&mut c, 4, Tag::View, ROOT_ID, &[]);
+    add(&mut c, 6, Tag::Text, 4, &[]);
+    add(&mut c, 8, Tag::Scroll, ROOT_ID, &[]);
+    add(&mut c, 10, Tag::View, ROOT_ID, &[]);
+    apply(
+        &mut c,
+        vec![
+            Op::CreateText {
+                id: 7,
+                text: "Helpful".into(),
+            },
+            Op::Insert {
+                parent: 6,
+                child: 7,
+                before: None,
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Accessibility(AccessibilityProp::ActiveDescendant(Some(
+                    crate::element::ElementTarget::of_node(4),
+                ))),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Accessibility(AccessibilityProp::Controls(vec![
+                    crate::element::ElementTarget::of_node(4),
+                ])),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Accessibility(AccessibilityProp::DescribedBy(Some(
+                    crate::element::ElementTarget::of_node(4),
+                ))),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::ScrollEdgeElement(Some(crate::element::ScrollEdgeTarget {
+                    scroll_view: crate::element::ElementTarget::of_node(8),
+                    edge: crate::ScrollEdge::Top,
+                })),
+            },
+        ],
+    );
+    c.commit().unwrap();
+    let k2 = c.key(2).unwrap();
+    assert_eq!(
+        c.nodes[k2 as usize]
+            .props
+            .as_ref()
+            .unwrap()
+            .accessibility
+            .description
+            .as_deref(),
+        Some("Helpful")
+    );
+    assert!(!c.relations_dirty);
+
+    // Unrelated style mutation leaves `relations_dirty` false.
+    apply(
+        &mut c,
+        vec![style_op(10, &[("opacity", StyleValue::Number(0.5))])],
+    );
+    assert!(!c.relations_dirty);
+    c.commit().unwrap();
+    assert!(!c.relations_dirty);
+
+    // Mutating the describing text marks relations dirty and updates description.
+    apply(
+        &mut c,
+        vec![Op::SetText {
+            id: 7,
+            text: "Updated".into(),
+        }],
+    );
+    assert!(c.relations_dirty);
+    c.commit().unwrap();
+    assert_eq!(
+        c.nodes[k2 as usize]
+            .props
+            .as_ref()
+            .unwrap()
+            .accessibility
+            .description
+            .as_deref(),
+        Some("Updated")
+    );
+
+    // Tooltip and fallback image button kinds also settle cleanly.
+    add(&mut c, 12, Tag::View, ROOT_ID, &[]);
+    add(&mut c, 14, Tag::Text, ROOT_ID, &[]);
+    apply(
+        &mut c,
+        vec![
+            Op::CreateText {
+                id: 15,
+                text: "Tip".into(),
+            },
+            Op::Insert {
+                parent: 14,
+                child: 15,
+                before: None,
+            },
+            Op::SetProp {
+                id: 12,
+                prop: Prop::Tooltip(crate::overlay::TooltipContent::Node(14)),
+            },
+        ],
+    );
+    c.commit().unwrap();
+    let k12 = c.key(12).unwrap();
+    assert_eq!(
+        c.nodes[k12 as usize]
+            .props
+            .as_ref()
+            .and_then(|p| p.accessibility.label.as_deref()),
+        Some("Tip")
+    );
+}
+
+/// `cargo test --release -p nsh-core --lib bench_relations_dirty_gate -- --ignored --nocapture --test-threads=1`
+#[test]
+#[ignore]
+fn bench_relations_dirty_gate() {
+    use std::time::Instant;
+
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &[]);
+    for i in 0..400u32 {
+        let src = 10 + i * 2;
+        let dst = src + 1;
+        add(&mut c, src, Tag::View, 2, &[]);
+        add(&mut c, dst, Tag::View, 2, &[]);
+        apply(
+            &mut c,
+            vec![Op::SetProp {
+                id: src,
+                prop: Prop::Accessibility(AccessibilityProp::DescribedBy(Some(
+                    crate::element::ElementTarget::of_node(dst),
+                ))),
+            }],
+        );
+    }
+    let unrelated = 900;
+    add(&mut c, unrelated, Tag::View, 2, &[]);
+    c.commit().unwrap();
+    let t0 = Instant::now();
+    for i in 0..500u32 {
+        apply(
+            &mut c,
+            vec![style_op(
+                unrelated,
+                &[("opacity", StyleValue::Number(0.2 + (i % 5) as f32 * 0.1))],
+            )],
+        );
+        c.commit().unwrap();
+    }
+    let us = t0.elapsed().as_secs_f64() * 1e6;
+    println!("relations: 500 unrelated commits w/ 400 relators {us:.1} us");
+}

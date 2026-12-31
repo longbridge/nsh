@@ -2481,11 +2481,11 @@ pub struct Core<M: TextEngine> {
     measure_seen: Vec<watch::SeenMeasure>,
     /// The measure watches whose handlers ran in the last round that
     /// looked at them (`watch.rs`).
-    measure_ran: Vec<u32>,
+    measure_ran: rustc_hash::FxHashSet<u32>,
     /// How many times each measure watch's handler ran in this commit, by
     /// watch: a watch that runs again in every round moves what it
     /// measures itself (`watch.rs`).
-    measure_runs: Vec<(u32, u32)>,
+    measure_runs: rustc_hash::FxHashMap<u32, u32>,
     /// Canvases fitting a view box into their box
     /// ([`crate::canvas::ViewPaint::Fit`]) to send once this round's
     /// layout gave them their size ([`Core::send_fitted`]).
@@ -2511,6 +2511,9 @@ pub struct Core<M: TextEngine> {
     /// Views naming other elements for assistive technologies
     /// ([`Core::sync_relations`]).
     relators: relations::Relators,
+    /// Whether something any relator can observe changed since the last
+    /// [`Core::sync_relations`].
+    relations_dirty: bool,
     /// What they follow, or frames around them, changed since they were
     /// placed.
     follow_changed: bool,

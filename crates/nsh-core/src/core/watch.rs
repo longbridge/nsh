@@ -129,20 +129,18 @@ impl<M: TextEngine> Core<M> {
             // Removed by an earlier handler of this round (its owner went):
             // it hears nothing more, and its target, which may read what
             // went with that owner, is not asked.
-            if !watches.borrow().measures.iter().any(|k| k.id == w.id) {
+            if watches.borrow().measure_at(w.id).is_none() {
                 continue;
             }
             let now = untracked(|| (w.target)()).and_then(|id| self.measure_in_root(id));
             if now == w.last {
                 continue;
             }
-            if let Some(kept) = watches
-                .borrow_mut()
-                .measures
-                .iter_mut()
-                .find(|k| k.id == w.id)
             {
-                kept.last = now;
+                let mut borrowed = watches.borrow_mut();
+                if let Some(i) = borrowed.measure_at(w.id) {
+                    borrowed.measures[i].last = now;
+                }
             }
             // Gone or not laid out: nothing to place, and the next element
             // found is heard.
@@ -153,11 +151,8 @@ impl<M: TextEngine> Core<M> {
                 log::error!(target: "js", "a measure watch failed: {message}");
             }
             self.apply_actions();
-            self.measure_ran.push(w.id);
-            match self.measure_runs.iter_mut().find(|(id, _)| *id == w.id) {
-                Some((_, runs)) => *runs += 1,
-                None => self.measure_runs.push((w.id, 1)),
-            }
+            self.measure_ran.insert(w.id);
+            *self.measure_runs.entry(w.id).or_insert(0) += 1;
             ran = true;
         }
         self.measure_seen = seen;
@@ -173,11 +168,7 @@ impl<M: TextEngine> Core<M> {
     /// that something else made, and keeps it to hear in the next commit.
     pub(super) fn settle_measure_watches(&mut self) {
         let restless = |id: u32| {
-            self.measure_ran.contains(&id)
-                && self
-                    .measure_runs
-                    .iter()
-                    .any(|&(of, runs)| of == id && runs > 1)
+            self.measure_ran.contains(&id) && self.measure_runs.get(&id).copied().unwrap_or(0) > 1
         };
         if !self.measure_ran.iter().any(|&id| restless(id)) {
             return;
@@ -194,13 +185,9 @@ impl<M: TextEngine> Core<M> {
         let _entered = self.components.runtime.enter();
         for (id, target) in targets {
             let now = untracked(|| target()).and_then(|node| self.measure_in_root(node));
-            if let Some(kept) = watches
-                .borrow_mut()
-                .measures
-                .iter_mut()
-                .find(|k| k.id == id)
-            {
-                kept.last = now;
+            let mut borrowed = watches.borrow_mut();
+            if let Some(i) = borrowed.measure_at(id) {
+                borrowed.measures[i].last = now;
             }
         }
         log::warn!(
@@ -602,28 +589,74 @@ impl<M: TextEngine> Core<M> {
     /// For each of `nodes`, its index and its ancestors' among their parents'
     /// children, from below `top` down: what orders nodes as the tree does.
     /// `None` for one that is not `top` or below it.
-    fn tree_paths(&self, top: Key, nodes: &[Option<NodeId>]) -> Vec<Option<Vec<u32>>> {
+    pub(super) fn tree_paths(&self, top: Key, nodes: &[Option<NodeId>]) -> Vec<Option<Vec<u32>>> {
+        const CHILD_MAP_THRESHOLD: usize = 16;
         let mut paths: Vec<Option<Vec<u32>>> = Vec::with_capacity(nodes.len());
-        let mut last_parent = NO_KEY;
+        let mut parent_paths: rustc_hash::FxHashMap<Key, Option<Vec<u32>>> =
+            rustc_hash::FxHashMap::default();
+        let mut child_maps: rustc_hash::FxHashMap<Key, rustc_hash::FxHashMap<Key, u32>> =
+            rustc_hash::FxHashMap::default();
         for node in nodes {
-            let key = node.and_then(|id| self.key(id).ok());
-            let parent = key.map_or(NO_KEY, |key| self.nodes[key as usize].parent);
-            let path = key.and_then(|key| {
-                if parent == NO_KEY || parent != last_parent || key == top {
-                    return self.tree_path(top, key);
-                }
-                // A sibling of the last one takes the same way.
-                let mut path = paths.last()?.clone()?;
-                *path.last_mut()? = self.child_index(parent, key)?;
-                Some(path)
+            let Some(key) = node.and_then(|id| self.key(id).ok()) else {
+                paths.push(None);
+                continue;
+            };
+            if key == top {
+                paths.push(Some(Vec::new()));
+                continue;
+            }
+            let parent = self.nodes[key as usize].parent;
+            if parent == NO_KEY {
+                paths.push(None);
+                continue;
+            }
+            let parent_path = if parent == top {
+                Some(Vec::new())
+            } else if let Some(cached) = parent_paths.get(&parent) {
+                cached.clone()
+            } else {
+                let computed = self.tree_path_with_maps(top, parent, &mut child_maps);
+                parent_paths.insert(parent, computed.clone());
+                computed
+            };
+            let path = parent_path.and_then(|mut p| {
+                let idx = self.indexed_child(parent, key, &mut child_maps, CHILD_MAP_THRESHOLD)?;
+                p.push(idx);
+                Some(p)
             });
             paths.push(path);
-            last_parent = parent;
         }
         paths
     }
 
-    fn tree_path(&self, top: Key, mut key: Key) -> Option<Vec<u32>> {
+    fn indexed_child(
+        &self,
+        parent: Key,
+        child: Key,
+        child_maps: &mut rustc_hash::FxHashMap<Key, rustc_hash::FxHashMap<Key, u32>>,
+        threshold: usize,
+    ) -> Option<u32> {
+        let children = &self.nodes[parent as usize].children;
+        if children.len() < threshold {
+            return self.child_index(parent, child);
+        }
+        let map = child_maps.entry(parent).or_insert_with(|| {
+            let mut m =
+                rustc_hash::FxHashMap::with_capacity_and_hasher(children.len(), Default::default());
+            for (i, &c) in children.iter().enumerate() {
+                m.insert(c, i as u32);
+            }
+            m
+        });
+        map.get(&child).copied()
+    }
+
+    fn tree_path_with_maps(
+        &self,
+        top: Key,
+        mut key: Key,
+        child_maps: &mut rustc_hash::FxHashMap<Key, rustc_hash::FxHashMap<Key, u32>>,
+    ) -> Option<Vec<u32>> {
         // Room for most trees: growing it costs more than the walk.
         let mut path = Vec::with_capacity(16);
         while key != top {
@@ -631,7 +664,8 @@ impl<M: TextEngine> Core<M> {
             if parent == NO_KEY {
                 return None;
             }
-            path.push(self.child_index(parent, key)?);
+            let at = self.indexed_child(parent, key, child_maps, 16)?;
+            path.push(at);
             key = parent;
         }
         path.reverse();

@@ -3298,8 +3298,10 @@ impl<M: TextEngine> Core<M> {
         }
         pending.sort_unstable();
         pending.dedup();
+        let mut scratch = Vec::new();
         for &top in &pending {
-            self.update_pointer_events(top);
+            self.visit_pointer_events(top, false, false, false, &mut scratch);
+            debug_assert!(scratch.is_empty());
         }
         // The buffer, for the next round.
         pending.clear();
@@ -3318,70 +3320,100 @@ impl<M: TextEngine> Core<M> {
     /// `top` is a region's ([`Self::pointer_region`]) or a view in none, so
     /// it inherits no `none`.
     /// Only the views whose value changed are mounted again.
+    #[cfg(test)]
     pub(super) fn update_pointer_events(&mut self, top: Key) {
-        self.mark_pointer_auto(top, false);
-        let mut stack = Vec::new();
-        // The view, whether it inherits `none`, and whether a view above it
-        // already blocks it.
-        let mut next = Some((top, false, false));
-        while let Some((k, mut none, mut blocked)) = next {
-            let node = &self.nodes[k as usize];
-            let bits = node.pointer_bits;
-            if bits & pointer_bit::APART != 0 {
-                (none, blocked) = (false, false);
-            }
-            let mounted = if bits & pointer_bit::OTHER != 0 {
-                // Not inherited: the views in a `box-none` take touches, and
-                // those in a `box-only` are blocked natively.
-                none = false;
-                pointer_bit::other(bits)
-            } else {
-                none |= bits & pointer_bit::NONE != 0;
-                match none {
-                    true if bits & pointer_bit::AUTO_INSIDE != 0 => PointerEvents::BoxNone,
-                    true if !blocked => PointerEvents::None,
-                    _ => PointerEvents::Auto,
-                }
-            };
-            blocked |= matches!(mounted, PointerEvents::None | PointerEvents::BoxOnly);
-            for &c in &node.children {
-                stack.push((c, none, blocked));
-            }
-            if node.class_pointer != mounted {
-                self.nodes[k as usize].class_pointer = mounted;
-                self.mark(k, dirty::VIEW_PROPS);
-            }
-            next = stack.pop();
+        let mut scratch = Vec::new();
+        self.visit_pointer_events(top, false, false, false, &mut scratch);
+        debug_assert!(scratch.is_empty());
+    }
+
+    fn set_class_pointer(&mut self, key: Key, mounted: PointerEvents) {
+        if self.nodes[key as usize].class_pointer != mounted {
+            self.nodes[key as usize].class_pointer = mounted;
+            self.mark(key, dirty::VIEW_PROPS);
         }
     }
 
-    /// Sets [`pointer_bit::AUTO_INSIDE`] over `key`'s subtree (`none`: it
-    /// inherits `none`), and on a dialog with a popup in it; returns whether
-    /// a `pointer-events-auto` is in it or it is one under a `none`.
-    fn mark_pointer_auto(&mut self, key: Key, none: bool) -> bool {
-        let node = &self.nodes[key as usize];
-        let bits = node.pointer_bits;
+    /// Single-pass post-order DFS updating both [`pointer_bit::AUTO_INSIDE`]
+    /// and `class_pointer`. Nodes in a speculative `none && !blocked` region
+    /// whose own subtree has no `auto` are deferred in `pending` until their
+    /// outermost speculative ancestor learns whether it becomes `BoxNone`
+    /// (children become `None`) or `None` (children become `Auto`).
+    fn visit_pointer_events(
+        &mut self,
+        key: Key,
+        none: bool,
+        blocked: bool,
+        parent_spec: bool,
+        pending: &mut Vec<Key>,
+    ) -> bool {
+        let bits = self.nodes[key as usize].pointer_bits;
         let apart = bits & pointer_bit::APART != 0;
-        // Any value of its own but `none` takes some touches under a `none`.
         let other = bits & pointer_bit::OTHER != 0;
-        // The native view of a popup in a dialog is in the dialog's. (This
-        // counts `fixed` views and the popups of a dialog in it too: letting
-        // touches through for them changes no hit.)
-        let mut inside = apart && node.kind == Kind::Modal && node.subtree_overlays > 0;
-        // Most views hold none: they are read only.
-        if !node.children.is_empty() {
-            let inner = bits & pointer_bit::NONE != 0 || none && !apart && !other;
+        let (eff_none, eff_blocked) = if apart {
+            (false, false)
+        } else {
+            (none, blocked)
+        };
+        let mut inside = apart
+            && self.nodes[key as usize].kind == Kind::Modal
+            && self.nodes[key as usize].subtree_overlays > 0;
+        if other {
+            let mounted = pointer_bit::other(bits);
+            let child_blocked = eff_blocked || matches!(mounted, PointerEvents::BoxOnly);
+            if !self.nodes[key as usize].children.is_empty() {
+                let children = std::mem::take(&mut self.nodes[key as usize].children);
+                for &c in &children {
+                    inside |= self.visit_pointer_events(c, false, child_blocked, false, pending);
+                }
+                self.nodes[key as usize].children = children;
+            }
+            if (self.nodes[key as usize].pointer_bits & pointer_bit::AUTO_INSIDE != 0) != inside {
+                self.nodes[key as usize].pointer_bits ^= pointer_bit::AUTO_INSIDE;
+            }
+            self.set_class_pointer(key, mounted);
+            return !apart && (inside || none && other);
+        }
+
+        let child_none = eff_none || bits & pointer_bit::NONE != 0;
+        let speculative = child_none && !eff_blocked;
+        let start = pending.len();
+        if !self.nodes[key as usize].children.is_empty() {
             let children = std::mem::take(&mut self.nodes[key as usize].children);
             for &c in &children {
-                inside |= self.mark_pointer_auto(c, inner);
+                inside |=
+                    self.visit_pointer_events(c, child_none, eff_blocked, speculative, pending);
             }
             self.nodes[key as usize].children = children;
         }
-        if (bits & pointer_bit::AUTO_INSIDE != 0) != inside {
+        if (self.nodes[key as usize].pointer_bits & pointer_bit::AUTO_INSIDE != 0) != inside {
             self.nodes[key as usize].pointer_bits ^= pointer_bit::AUTO_INSIDE;
         }
-        // Those in a popup need no way through the views that open it.
-        !apart && (inside || none && other)
+        if speculative {
+            if inside {
+                for deferred in pending.drain(start..) {
+                    self.set_class_pointer(deferred, PointerEvents::None);
+                }
+                self.set_class_pointer(key, PointerEvents::BoxNone);
+            } else {
+                for deferred in pending.drain(start..) {
+                    self.set_class_pointer(deferred, PointerEvents::Auto);
+                }
+                if parent_spec && !apart {
+                    pending.push(key);
+                } else {
+                    self.set_class_pointer(key, PointerEvents::None);
+                }
+            }
+        } else {
+            let mounted = if child_none && inside {
+                PointerEvents::BoxNone
+            } else {
+                PointerEvents::Auto
+            };
+            self.set_class_pointer(key, mounted);
+        }
+        !apart && inside
     }
 
     /// Applies the node props classes and styles set.

@@ -32,6 +32,7 @@ impl<M: TextEngine> Core<M> {
         }
         self.folded.insert(parent, child_id);
         self.mark_text_block(parent);
+        self.mark_relations_dirty();
         true
     }
 
@@ -44,6 +45,7 @@ impl<M: TextEngine> Core<M> {
         if block != NO_KEY {
             self.folded.remove(&block);
             self.mark_text_block(block);
+            self.mark_relations_dirty();
         }
     }
 
@@ -307,6 +309,7 @@ impl<M: TextEngine> Core<M> {
         if !self.relators.is_empty() {
             self.release_relator(old_key);
         }
+        self.mark_relations_dirty();
         if self
             .shared_passes
             .as_ref()
@@ -427,6 +430,7 @@ impl<M: TextEngine> Core<M> {
     ) -> Result<(), ApplyError> {
         let parent = self.key(parent_id)?;
         self.flush_detached_node(parent);
+        self.mark_relations_dirty();
         if !self.runs.is_empty() || !self.folded.is_empty() {
             if self.fold_run(parent, parent_id, child_id, before) {
                 return Ok(());
@@ -862,6 +866,7 @@ impl<M: TextEngine> Core<M> {
         }
         let parent = self.nodes[key as usize].parent;
         self.selected_texts_changed(parent);
+        self.mark_relations_dirty();
         let kind = self.nodes[key as usize].kind;
         let ranked = self.nodes[key as usize].stack_rank() != (0, false);
         let defer = !in_reorder_batch && can_defer && {
@@ -1197,6 +1202,7 @@ impl<M: TextEngine> Core<M> {
         }
         self.cancel_web_evaluations(id);
         self.webview_released(id);
+        self.mark_relations_dirty();
         if key == self.root {
             return Ok(());
         }

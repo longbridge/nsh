@@ -2358,6 +2358,7 @@ impl<M: TextEngine> Core<M> {
                 if props.focusable != value {
                     props.focusable = value;
                     flags |= dirty::VIEW_PROPS;
+                    self.mark_relations_dirty();
                 }
             }
             Prop::KeyCapture(value) => {
@@ -2454,6 +2455,7 @@ impl<M: TextEngine> Core<M> {
                     } else {
                         dirty::VIEW_PROPS
                     };
+                    self.mark_relations_dirty();
                 }
                 if states_changed {
                     if flags != 0 {

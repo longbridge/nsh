@@ -1276,6 +1276,7 @@ impl<M: TextEngine> Core<M> {
         }
         // The overlays in it go out of the view, shown or not.
         self.queue_overlays_in(key, true);
+        self.mark_relations_dirty();
         for &k in order.iter().rev() {
             if !self.columns.is_empty() {
                 self.columns.remove(&k);

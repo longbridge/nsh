@@ -2606,3 +2606,276 @@ fn the_lists_own_lifecycle_events_never_reach_js_unless_it_listens() {
     assert!(!c.component_event(2, EventKind::ScrollDragStart, &scroll));
     assert_eq!(ownership_of(&c, 2), list::ScrollOwnership::Dragging);
 }
+
+#[test]
+fn pointer_events_single_pass_matches_two_pass_reference_on_random_trees() {
+    use crate::props::PointerEvents;
+
+    fn ref_mark_auto(c: &mut Core<FakeEngine>, key: Key, none: bool) -> bool {
+        let node = &c.nodes[key as usize];
+        let bits = node.pointer_bits;
+        let apart = bits & pointer_bit::APART != 0;
+        let other = bits & pointer_bit::OTHER != 0;
+        let mut inside = apart && node.kind == Kind::Modal && node.subtree_overlays > 0;
+        if !node.children.is_empty() {
+            let inner = bits & pointer_bit::NONE != 0 || none && !apart && !other;
+            let children = node.children.clone();
+            for ch in children {
+                inside |= ref_mark_auto(c, ch, inner);
+            }
+        }
+        if (c.nodes[key as usize].pointer_bits & pointer_bit::AUTO_INSIDE != 0) != inside {
+            c.nodes[key as usize].pointer_bits ^= pointer_bit::AUTO_INSIDE;
+        }
+        !apart && (inside || none && other)
+    }
+
+    fn ref_update(c: &mut Core<FakeEngine>, top: Key) {
+        ref_mark_auto(c, top, false);
+        let mut stack = vec![(top, false, false)];
+        while let Some((k, mut none, mut blocked)) = stack.pop() {
+            let bits = c.nodes[k as usize].pointer_bits;
+            if bits & pointer_bit::APART != 0 {
+                (none, blocked) = (false, false);
+            }
+            let mounted = if bits & pointer_bit::OTHER != 0 {
+                none = false;
+                pointer_bit::other(bits)
+            } else {
+                none |= bits & pointer_bit::NONE != 0;
+                match none {
+                    true if bits & pointer_bit::AUTO_INSIDE != 0 => PointerEvents::BoxNone,
+                    true if !blocked => PointerEvents::None,
+                    _ => PointerEvents::Auto,
+                }
+            };
+            blocked |= matches!(mounted, PointerEvents::None | PointerEvents::BoxOnly);
+            let children = c.nodes[k as usize].children.clone();
+            for ch in children {
+                stack.push((ch, none, blocked));
+            }
+            if c.nodes[k as usize].class_pointer != mounted {
+                c.nodes[k as usize].class_pointer = mounted;
+                c.mark(k, dirty::VIEW_PROPS);
+            }
+        }
+    }
+
+    let mut state = 0x51a7_c0de_1234_5678u64;
+    let mut next = |n: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % n
+    };
+
+    for seed in 0..500u64 {
+        let mut c1 = core();
+        let mut c2 = core();
+        let count = 2 + next(18) as usize;
+        let mut nodes_spec = Vec::with_capacity(count);
+        let mut ids = vec![ROOT_ID];
+        for i in 0..count {
+            let id = (2 + i * 2) as NodeId;
+            let parent = ids[next(ids.len() as u64) as usize];
+            let tag = match next(10) {
+                0 => Tag::Modal,
+                1 => Tag::Overlay,
+                _ => Tag::View,
+            };
+            let prop = match next(6) {
+                0 => Some(PointerEvents::None),
+                1 => Some(PointerEvents::Auto),
+                2 => Some(PointerEvents::BoxNone),
+                3 => Some(PointerEvents::BoxOnly),
+                _ => None,
+            };
+            nodes_spec.push((id, parent, tag, prop));
+            ids.push(id);
+        }
+        let make_ops = || {
+            let mut ops = Vec::new();
+            for &(id, parent, tag, prop) in &nodes_spec {
+                ops.push(Op::Create { id, tag });
+                ops.push(Op::Insert {
+                    parent,
+                    child: id,
+                    before: None,
+                });
+                if let Some(pe) = prop {
+                    ops.push(Op::SetProp {
+                        id,
+                        prop: Prop::PointerEvents(pe),
+                    });
+                }
+            }
+            ops
+        };
+        apply(&mut c1, make_ops());
+        apply(&mut c2, make_ops());
+        c1.commit().unwrap();
+        c2.commit().unwrap();
+        // Reset dirty state and re-run both algorithms on a perturbed root.
+        c1.queue.clear();
+        c2.queue.clear();
+        for k in [c1.root, c2.root] {
+            let _ = k;
+        }
+        for &id in &ids {
+            let k1 = c1.key(id).unwrap();
+            let k2 = c2.key(id).unwrap();
+            c1.nodes[k1 as usize].dirty &= !dirty::VIEW_PROPS;
+            c2.nodes[k2 as usize].dirty &= !dirty::VIEW_PROPS;
+            c1.nodes[k1 as usize].pointer_bits &= !pointer_bit::AUTO_INSIDE;
+            c2.nodes[k2 as usize].pointer_bits &= !pointer_bit::AUTO_INSIDE;
+            c1.nodes[k1 as usize].class_pointer = PointerEvents::Auto;
+            c2.nodes[k2 as usize].class_pointer = PointerEvents::Auto;
+        }
+        let root1 = c1.root;
+        let root2 = c2.root;
+        c1.update_pointer_events(root1);
+        ref_update(&mut c2, root2);
+        for &id in &ids {
+            let k1 = c1.key(id).unwrap();
+            let k2 = c2.key(id).unwrap();
+            assert_eq!(
+                c1.nodes[k1 as usize].class_pointer, c2.nodes[k2 as usize].class_pointer,
+                "seed {seed}, node {id}: class_pointer mismatch"
+            );
+            assert_eq!(
+                c1.nodes[k1 as usize].pointer_bits & pointer_bit::AUTO_INSIDE,
+                c2.nodes[k2 as usize].pointer_bits & pointer_bit::AUTO_INSIDE,
+                "seed {seed}, node {id}: AUTO_INSIDE mismatch"
+            );
+            assert_eq!(
+                c1.nodes[k1 as usize].dirty & dirty::VIEW_PROPS,
+                c2.nodes[k2 as usize].dirty & dirty::VIEW_PROPS,
+                "seed {seed}, node {id}: dirty VIEW_PROPS mismatch"
+            );
+        }
+    }
+}
+
+#[test]
+fn watch_order_500_siblings_and_200_measure_watches_stay_indexed() {
+    use std::{cell::RefCell, rc::Rc};
+
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &[]);
+    let n = 500u32;
+    let mut ids = Vec::with_capacity(n as usize);
+    for i in 0..n {
+        let id = 10 + i * 2;
+        add(&mut c, id, Tag::View, 2, &[]);
+        ids.push(Some(id));
+    }
+    c.commit().unwrap();
+    let root_key = c.key(2).unwrap();
+    let paths = c.tree_paths(root_key, &ids);
+    assert_eq!(paths.len(), n as usize);
+    for (i, p) in paths.iter().enumerate() {
+        assert_eq!(p.as_deref(), Some([i as u32].as_slice()));
+    }
+
+    // Exercise 200 measure watches with monotonic ids and binary-search lookups.
+    let hits = Rc::new(RefCell::new(0usize));
+    let mut watch_ids = Vec::new();
+    for i in 0..200u32 {
+        let target_id = ids[i as usize].unwrap();
+        let hits = hits.clone();
+        let wid = c.components.executor.watches.borrow_mut().add_measure(
+            Rc::new(move || Some(target_id)),
+            Rc::new(move |_, _| *hits.borrow_mut() += 1),
+        );
+        watch_ids.push(wid);
+    }
+    c.commit();
+    assert_eq!(*hits.borrow(), 200);
+    // Remove every second watch via binary search `remove_measure`.
+    for &wid in watch_ids.iter().step_by(2) {
+        assert!(
+            c.components
+                .executor
+                .watches
+                .borrow_mut()
+                .remove_measure(wid)
+                .is_some()
+        );
+    }
+    assert_eq!(c.components.executor.watches.borrow().measures.len(), 100);
+}
+
+/// `cargo test --release -p nsh-core --lib bench_watch_pointer_and_relations -- --ignored --nocapture --test-threads=1`
+#[test]
+#[ignore]
+fn bench_watch_pointer_and_relations() {
+    use std::{rc::Rc, time::Instant};
+
+    use crate::props::PointerEvents;
+
+    // 1. 2,000-child `tree_paths`.
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &[]);
+    let mut ids = Vec::with_capacity(2_000);
+    for i in 0..2_000u32 {
+        let id = 10 + i * 2;
+        add(&mut c, id, Tag::View, 2, &[]);
+        ids.push(Some(id));
+    }
+    // Reverse order defeats the old last-parent single-sibling fast path too.
+    let mut shuffled = ids.clone();
+    shuffled.reverse();
+    c.commit().unwrap();
+    let root_key = c.key(2).unwrap();
+    let t0 = Instant::now();
+    for _ in 0..10 {
+        std::hint::black_box(c.tree_paths(root_key, &shuffled));
+    }
+    let order_us = t0.elapsed().as_secs_f64() * 1e6 / 10.0;
+
+    // 2. 400 measure watches committed repeatedly.
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &[]);
+    for i in 0..400u32 {
+        let id = 10 + i * 2;
+        add(&mut c, id, Tag::View, 2, &[]);
+        c.components
+            .executor
+            .watches
+            .borrow_mut()
+            .add_measure(Rc::new(move || Some(id)), Rc::new(|_, _| {}));
+    }
+    let t1 = Instant::now();
+    c.commit().unwrap();
+    let measure_us = t1.elapsed().as_secs_f64() * 1e6;
+
+    // 3. Pointer-events update on 2,000-node nested `none` tree.
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &[]);
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: 2,
+            prop: Prop::PointerEvents(PointerEvents::None),
+        }],
+    );
+    let mut parent = 2;
+    for i in 0..2_000u32 {
+        let id = 10 + i * 2;
+        add(&mut c, id, Tag::View, parent, &[]);
+        if i % 40 == 39 {
+            parent = id;
+        }
+    }
+    c.commit().unwrap();
+    let top = c.key(2).unwrap();
+    let t2 = Instant::now();
+    for _ in 0..50 {
+        c.update_pointer_events(top);
+    }
+    let pointer_us = t2.elapsed().as_secs_f64() * 1e6 / 50.0;
+
+    println!(
+        "watch/pointer: tree_paths(2000) {order_us:.1} us | measure_watches(400) {measure_us:.1} us | pointer_events(2000) {pointer_us:.1} us"
+    );
+}

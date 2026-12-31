@@ -475,6 +475,7 @@ impl<M: TextEngine> Core<M> {
         if hid_before != hid_after {
             // The frame of an empty view may stay as it is.
             self.selected_texts_changed(key);
+            self.mark_relations_dirty();
             if self.nodes[key as usize].subtree_overlays > 0 {
                 self.queue_overlays_in(key, true);
             }

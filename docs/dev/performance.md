@@ -4,6 +4,22 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+Watch lookup indexing, dirty-gated relation sync, and single-pass pointer events (`nsh-core` `element/watch.rs`,
+`element/element_ref.rs`, `core/watch.rs`, `core/relations.rs`, `core/classes.rs`, 2026-12-31, Linux x86-64,
+release without LTO, against `f01b33e8d`):
+`scroll_at`, `focus_at`, and `measure_at` binary-search sorted watch lists; `tree_paths` uses lazy per-parent
+child maps at 16+ children; `sync_measure_watches` indexes `measure_ran` and `measure_runs`; `sync_relations`
+is gated by `relations_dirty` with `ElementTarget::watch_relations()` and invalidation hooks across mutators;
+and `visit_pointer_events` computes `AUTO_INSIDE` and `class_pointer` in a single post-order pass. Medians of
+five alternating pairs:
+
+| Case | Before | After | Speedup |
+|---|---:|---:|---:|
+| `tree_paths(2000)` | 432.8 µs | 68.4 µs | 6.33× |
+| `measure_watches(400)` | 462.2 µs | 403.9 µs | 1.14× |
+| `pointer_events(2000)` | 10.3 µs | 10.1 µs | 1.02× |
+| `relations: 500 unrelated commits w/ 400 relators` | 31716.2 µs | 522.1 µs | 60.7× |
+
 DataTable row hashes for custom cells (`nsh-base` `data_table/data.rs`, 2026-12-29, Apple M5, against
 `eb705aec5`). Loading 20,000 objects with a shared `name` and a different field per row into a 580-point
 table with one `renderCell` column took 29.864 ms before and 5.734 ms after indexing the columns once.

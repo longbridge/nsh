@@ -162,10 +162,38 @@ struct Resolved {
 }
 
 impl<M: TextEngine> Core<M> {
+    #[inline]
+    pub(super) fn mark_relations_dirty(&mut self) {
+        if !self.relators.is_empty() {
+            self.relations_dirty = true;
+        }
+    }
+
+    pub(super) fn take_relations_dirty(&mut self) -> bool {
+        let watched = std::mem::take(
+            &mut self
+                .components
+                .executor
+                .watches
+                .borrow_mut()
+                .relations_dirty,
+        );
+        if self.relators.is_empty() {
+            self.relations_dirty = false;
+            return false;
+        }
+        std::mem::replace(&mut self.relations_dirty, false) || watched
+    }
+
+    fn watch_target(target: &ElementTarget) {
+        target.watch_relations();
+    }
+
     /// The relations of view `key`, made when `make` (else `None` while it
     /// has none).
     fn relator(&mut self, key: Key, make: bool) -> Option<&mut Relator> {
         if make {
+            self.relations_dirty = true;
             Some(self.relators.get_or_insert(key))
         } else {
             self.relators.get_mut(key)
@@ -183,8 +211,10 @@ impl<M: TextEngine> Core<M> {
 
     pub(super) fn set_fallback_image_button(&mut self, key: Key, alt: Option<Arc<str>>) {
         if let Some(r) = self.relator(key, alt.is_some()) {
+            let cleared = alt.is_none();
             r.fallback_image_button = alt;
-            if r.fallback_image_button.is_none() {
+            self.relations_dirty = true;
+            if cleared {
                 // Clear the derived props before the new element's own
                 // props apply (the image may now be in a link).
                 self.apply_image_button(key, None);
@@ -246,24 +276,35 @@ impl<M: TextEngine> Core<M> {
             props.focusable = enabled;
             self.mark(key, dirty::VIEW_PROPS);
             self.sync_grid_role(key);
+            if self.relators.items.len() > 1 {
+                self.relations_dirty = true;
+            }
         }
     }
 
     /// View `key` floats over the scroll view `target` names (or over
     /// none).
     pub(super) fn set_scroll_edge(&mut self, key: Key, target: Option<ScrollEdgeTarget>) {
+        if let Some(t) = target.as_ref() {
+            Self::watch_target(&t.scroll_view);
+        }
         let make = target.is_some();
         let Some(relator) = self.relator(key, make) else {
             return;
         };
         relator.scroll_edge = target;
+        self.relations_dirty = true;
         self.drop_cleared(key);
     }
 
     /// View `key` names the ordered views `targets` as `accessibilityControls`.
     pub(super) fn set_controls(&mut self, key: Key, targets: Vec<ElementTarget>) {
+        for target in &targets {
+            Self::watch_target(target);
+        }
         if let Some(relator) = self.relator(key, !targets.is_empty()) {
             relator.controls = targets;
+            self.relations_dirty = true;
             self.drop_cleared(key);
         }
     }
@@ -275,6 +316,9 @@ impl<M: TextEngine> Core<M> {
         relation: Relation,
         target: Option<ElementTarget>,
     ) {
+        if let Some(t) = target.as_ref() {
+            Self::watch_target(t);
+        }
         let own = self.nodes[key as usize]
             .props
             .as_ref()
@@ -295,6 +339,7 @@ impl<M: TextEngine> Core<M> {
                 relator.described_by = target;
             }
         }
+        self.relations_dirty = true;
         if let Some(description) = restore {
             let props = self.nodes[key as usize].props.get_or_insert_default();
             if props.accessibility.description != description {
@@ -325,6 +370,7 @@ impl<M: TextEngine> Core<M> {
             _ => None,
         };
         relator.tooltip = has;
+        self.relations_dirty = true;
         if let Some(label) = restore {
             let props = self.nodes[key as usize].props.get_or_insert_default();
             if props.accessibility.label != label {
@@ -367,6 +413,7 @@ impl<M: TextEngine> Core<M> {
             return false;
         };
         r.own_label = label.clone();
+        self.relations_dirty = true;
         true
     }
 
@@ -390,6 +437,7 @@ impl<M: TextEngine> Core<M> {
             return false;
         };
         r.own_description = description.clone();
+        self.relations_dirty = true;
         true
     }
 
@@ -632,11 +680,97 @@ impl<M: TextEngine> Core<M> {
         // A terminal shows an icon button's name in its place.
         if relabelled {
             self.sync_grid_role(key);
+            if self.relators.items.len() > 1 {
+                self.relations_dirty = true;
+            }
+        }
+    }
+
+    /// Asserts that skipping [`Self::sync_relations`] did not leave any
+    /// relator prop stale.
+    #[cfg(all(test, debug_assertions))]
+    pub(super) fn debug_verify_relations_clean(&self) {
+        let mut targets = Vec::new();
+        for r in &self.relators.items {
+            let key = r.key;
+            targets.clear();
+            for target in &r.controls {
+                if let Some(id) = target.node()
+                    && let Ok(k) = self.key(id)
+                    && self.nodes[k as usize].created
+                    && self.in_live_tree(k)
+                {
+                    let node_id = self.nodes[k as usize].id;
+                    if !targets.contains(&node_id) {
+                        targets.push(node_id);
+                    }
+                }
+            }
+            let resolved = self.resolved_relator(r);
+            let node = &self.nodes[key as usize];
+            if let Some(alt) = &r.fallback_image_button {
+                let (role, label, enabled) = if self.has_accessible_control(key) {
+                    (AccessibilityRole::None, None, Some(false))
+                } else {
+                    (AccessibilityRole::ImageButton, Some(alt.clone()), None)
+                };
+                let props = node.props.as_deref();
+                let a = props.map(|p| &p.accessibility);
+                assert_eq!(
+                    a.map_or(AccessibilityRole::None, |a| a.role),
+                    role,
+                    "stale fallback_image_button role on key {key}"
+                );
+                assert_eq!(
+                    a.and_then(|a| a.label.clone()),
+                    label,
+                    "stale fallback_image_button label on key {key}"
+                );
+                assert_eq!(
+                    a.and_then(|a| a.accessible),
+                    enabled,
+                    "stale fallback_image_button accessible on key {key}"
+                );
+                assert_eq!(
+                    props.and_then(|p| p.focusable),
+                    enabled,
+                    "stale fallback_image_button focusable on key {key}"
+                );
+            }
+            let scroll_edge = node.props.as_ref().and_then(|p| p.scroll_edge_element);
+            let a = node.props.as_ref().map(|p| &p.accessibility);
+            let current = Resolved {
+                active_descendant: a.and_then(|a| a.active_descendant),
+                described_by: a.and_then(|a| a.described_by),
+                description: resolved
+                    .description
+                    .as_ref()
+                    .map(|_| a.and_then(|a| a.description.clone())),
+                label: resolved
+                    .label
+                    .as_ref()
+                    .map(|_| a.and_then(|a| a.label.clone())),
+                scroll_edge,
+            };
+            let controls_equal = a.map_or(&[][..], |a| a.controls.as_slice()) == targets.as_slice();
+            assert_eq!(
+                current, resolved,
+                "stale resolved relations on key {key} (id {})",
+                node.id
+            );
+            assert!(
+                controls_equal,
+                "stale accessibilityControls on key {key} (id {})",
+                node.id
+            );
         }
     }
 
     /// Forgets view `key`, being released.
     pub(super) fn release_relator(&mut self, key: Key) {
         self.relators.remove(key);
+        if self.relators.is_empty() {
+            self.relations_dirty = false;
+        }
     }
 }

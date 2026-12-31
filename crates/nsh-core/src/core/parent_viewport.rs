@@ -319,9 +319,11 @@ impl<M: TextEngine> Core<M> {
         let list = self.nodes[key as usize].list.as_mut().expect("list");
         let watched = list.watches_scroll_ownership();
         list.set_parent(parent);
+        let watched_changed = watched != list.watches_scroll_ownership();
+        self.mark_relations_dirty();
         // Switching modes changes whether the list watches the scroll
         // lifecycle itself.
-        if watched != list.watches_scroll_ownership() {
+        if watched_changed {
             self.mark(key, dirty::EVENTS);
         }
         let list = self.nodes[key as usize].list.as_mut().expect("list");

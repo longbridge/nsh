@@ -326,6 +326,7 @@ impl<M: TextEngine> Core<M> {
                         if block != NO_KEY {
                             self.mark_text_block(block);
                         }
+                        self.mark_relations_dirty();
                     }
                     return Ok(());
                 }
@@ -336,6 +337,7 @@ impl<M: TextEngine> Core<M> {
                     if node.inline {
                         self.mark_text_block(key);
                     }
+                    self.mark_relations_dirty();
                 }
                 Ok(())
             }
@@ -367,6 +369,11 @@ impl<M: TextEngine> Core<M> {
                 node.events.set(event, enabled);
                 if PRESSES.contains(&event) || HANDLED.contains(&event) {
                     self.sync_grid_role(key);
+                }
+                if matches!(event, EventKind::Press | EventKind::LongPress)
+                    && enabled != before.contains(event)
+                {
+                    self.mark_relations_dirty();
                 }
                 if event == EventKind::Layout && enabled && !before.contains(event) {
                     self.report_frame(key);

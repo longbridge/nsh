@@ -325,6 +325,7 @@ impl<M: TextEngine> Core<M> {
         }
         node.spare = spare;
         self.selected_texts_changed(key);
+        self.mark_relations_dirty();
         // A spare cell shows no row for views to follow (`follow.rs`).
         self.follow_changed |= !self.followers.is_empty();
         let node = &self.nodes[key as usize];
@@ -348,11 +349,14 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         node.left_behind = left_behind;
-        if !node.created || node.spare {
+        let skip = !node.created || node.spare;
+        self.mark_relations_dirty();
+        if skip {
             // Its new view gets them (`ensure_created`), or `set_spare`
             // sends them as it shows the cell again.
             return;
         }
+        let node = &self.nodes[key as usize];
         let (id, props) = (node.id, node.mounted_props());
         self.mount.push(MountItem::ViewProps { id, props });
     }

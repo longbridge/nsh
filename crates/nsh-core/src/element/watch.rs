@@ -183,6 +183,7 @@ pub(crate) struct Watches {
     pub(crate) measures: Vec<MeasureWatch>,
     pub(crate) directions: Vec<DirectionWatch>,
     pub(crate) directions_dirty: bool,
+    pub(crate) relations_dirty: bool,
 }
 
 impl Watches {
@@ -206,8 +207,16 @@ impl Watches {
     /// Removes watch `id`; returns it so it is dropped outside the borrow
     /// (its handler may own what removes others).
     pub(crate) fn remove(&mut self, id: u32) -> Option<Watch> {
-        let i = self.list.iter().position(|w| w.id == id)?;
+        let i = self.scroll_at(id)?;
         Some(self.list.remove(i))
+    }
+
+    fn scroll_at(&self, id: u32) -> Option<usize> {
+        let last = self.list.len().checked_sub(1)?;
+        if self.list[last].id == id {
+            return Some(last);
+        }
+        self.list.binary_search_by_key(&id, |w| w.id).ok()
     }
 
     /// Adds an order watch, to look at in this round; its id and what
@@ -345,8 +354,16 @@ impl Watches {
     /// Removes focus watch `id`; returns it so it is dropped outside the
     /// borrow.
     pub(crate) fn remove_focus(&mut self, id: u32) -> Option<FocusWatch> {
-        let i = self.focus.iter().position(|w| w.id == id)?;
+        let i = self.focus_at(id)?;
         Some(self.focus.remove(i))
+    }
+
+    pub(crate) fn focus_at(&self, id: u32) -> Option<usize> {
+        let last = self.focus.len().checked_sub(1)?;
+        if self.focus[last].id == id {
+            return Some(last);
+        }
+        self.focus.binary_search_by_key(&id, |w| w.id).ok()
     }
 
     /// Whether a focus watch has not found its element yet.
@@ -374,8 +391,16 @@ impl Watches {
     /// Removes measure watch `id`; returns it so it is dropped outside the
     /// borrow.
     pub(crate) fn remove_measure(&mut self, id: u32) -> Option<MeasureWatch> {
-        let i = self.measures.iter().position(|w| w.id == id)?;
+        let i = self.measure_at(id)?;
         Some(self.measures.remove(i))
+    }
+
+    pub(crate) fn measure_at(&self, id: u32) -> Option<usize> {
+        let last = self.measures.len().checked_sub(1)?;
+        if self.measures[last].id == id {
+            return Some(last);
+        }
+        self.measures.binary_search_by_key(&id, |w| w.id).ok()
     }
 
     pub(crate) fn add_direction(&mut self, target: RefTarget, rtl: Signal<Option<bool>>) -> u32 {
