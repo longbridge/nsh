@@ -294,6 +294,7 @@ Tailwind's text shadows have several layers; natively one shadow is drawn, the w
 | `from-<color>`, `via-<color>`, `to-<color>` | the gradient's stops (default transparent at the ends) |
 | `from-<p>%`, `via-<p>%`, `to-<p>%` | stop positions: `via-40%`, `from-[15%]` |
 | `bg-none` | removes the gradient |
+| `bg-clip-text`, `bg-clip-border` | `backgroundClip: "text"` / `"border-box"`: the background fills only the glyphs of a `<Text>`, or its box; `bg-clip-text text-transparent` with a gradient colors the text with it |
 
 Gradient utilities mix their colors in Oklab, as Tailwind CSS writes them (`in oklab`); at an arbitrary position (`bg-linear-[25deg]`, `bg-conic-[0.25turn]`) they follow CSS's default, Oklab with the palette's colors and sRGB when every stop is a hex, `rgb()`, `hsl()` or named color.
 
@@ -416,6 +417,7 @@ Transitions run on the UI thread when a value changes, including when a variant 
 | `pointer-events-none`, `pointer-events-auto` | `pointerEvents: "none"` / `"auto"`: whether the view is a target for touches and the pointer, inherited as in CSS: inside a `pointer-events-none` view, a `pointer-events-auto` one is a target again |
 | `pointer-events-box-none` | `pointerEvents: "box-none"` (NSH extension, not inherited): skips the view itself while keeping its children as targets |
 | `cursor-<name>`, `cursor-[<name>]` | `cursor`: `cursor-pointer`, `cursor-grab`, `cursor-not-allowed`, ... (every CSS cursor keyword) |
+| `accent-<color>` | `accentColor`, the color a system control shows its state in; set it on the control itself |
 | `select-none`, `select-text`, `select-auto` | text selection (see Typography) |
 
 ## SVG
@@ -436,11 +438,11 @@ Transitions run on the UI thread when a value changes, including when a variant 
 
 ## Accepted without effect
 
-These utilities are rendering hints, or what every native view already is; they parse without a warning and change nothing: `isolation-auto`, `box-border`, `appearance-none`, `appearance-auto`, `will-change-auto`, `will-change-scroll`, `will-change-contents`, `will-change-transform`, `will-change-[<value>]`, `transform`, `transform-gpu`, `transform-cpu`, `transform-flat`. Scrolling, snapping and overscroll are props of [scroll](../elements/scroll.md).
+These utilities are rendering hints, or what every native view already is; they parse without a warning and change nothing: `isolation-auto`, `appearance-none`, `appearance-auto`, `will-change-auto`, `will-change-scroll`, `will-change-contents`, `will-change-transform`, `will-change-[<value>]`, `transform`, `transform-gpu`, `transform-cpu`, `transform-flat`. Scrolling, snapping and overscroll are props of [scroll](../elements/scroll.md).
 
 ## Not supported
 
-`peer-*` variants, pseudo-elements (`before:`, `after:`), arbitrary properties (`[prop:value]`), `overflow-auto` / `overflow-scroll`, `divide-*`, `columns-*`, `float-*`, `container`, container queries, `order-*`, `transform-3d`, `select-all`, `border-double` / `outline-double`, intrinsic min/max constraints (such as `max-w-max`), `snap-*`, `scroll-*`, `overscroll-*`, `touch-*` and `isolate` are unknown classes. `nsh build` and `nsh dev` warn about unknown classes they find in your source (`file:line:col: unknown class '...'`), and the runtime logs each unknown class once.
+`peer-*` variants, pseudo-elements (`before:`, `after:`), arbitrary properties (`[prop:value]`), `overflow-auto` / `overflow-scroll`, `divide-*`, `columns-*`, `float-*`, `container`, `order-*`, `transform-3d`, `select-all`, `border-double` / `outline-double`, intrinsic min/max constraints (such as `max-w-max`), `snap-*`, `scroll-*`, `overscroll-*`, `touch-*` and `isolate` are unknown classes. `nsh build` and `nsh dev` warn about unknown classes they find in your source (`file:line:col: unknown class '...'`), and the runtime logs each unknown class once.
 
 ## Variants
 

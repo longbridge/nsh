@@ -10,7 +10,7 @@ use nsh_core::{
     ApproxTextEngine, Bounds, Command, EventKind, EventPayload, MountBatch, MountItem, MouseEvent,
     NodeId, Points, Size, geometry::px, keymap::Modifiers,
 };
-use nsh_engine::{Bundle, Engine, EngineConfig, Environment};
+use nsh_engine::{Engine, EngineConfig, Environment};
 
 use crate::ChannelSink;
 
@@ -49,7 +49,7 @@ fn start_source(
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("App.tsx"), source).unwrap();
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundle = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry: dir.join("App.tsx"),
         minify: false,
         ui_sets: vec![nsh_base::registry().into()],
@@ -65,7 +65,7 @@ fn start_source(
     let (tx, rx) = crossbeam_channel::unbounded();
     let config = EngineConfig {
         // SAFETY: compiled just now by this runtime.
-        app: nsh_engine::App::Js(unsafe { Bundle::bytecode(bytecode) }),
+        app: nsh_engine::App::Js(unsafe { crate::vm::bytecode(bytecode) }),
         viewport: Size::new(px(400.0), px(800.0)),
         trace: false,
         content_culling: false,

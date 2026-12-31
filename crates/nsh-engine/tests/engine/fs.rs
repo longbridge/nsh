@@ -11,7 +11,7 @@ use nsh_core::{
     ApproxTextEngine, EventKind, EventPayload, MountBatch, MountItem, PasteEvent, Size,
     platform::Os,
 };
-use nsh_engine::{Bundle, Engine, EngineConfig, Environment};
+use nsh_engine::{Engine, EngineConfig, Environment};
 
 use crate::{ChannelSink, rust_classes::shown};
 
@@ -47,7 +47,7 @@ fn start(
         format!(
             r#"import {{ mount, signal, Text }} from "nsh";
 const shown = signal("waiting");
-const report = (text) => shown.set(`done ${{text}}`);
+const report = (text: string) => shown.set(`done ${{text}}`);
 {body}
 {mount}
 "#,
@@ -60,7 +60,7 @@ const report = (text) => shown.set(`done ${{text}}`);
         ),
     )
     .unwrap();
-    let bundled = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundled = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,
         split: false,
@@ -69,7 +69,7 @@ const report = (text) => shown.set(`done ${{text}}`);
     })
     .unwrap();
     let _ = std::fs::remove_dir_all(&dir);
-    let bundle = Bundle::source(bundled.code)
+    let bundle = crate::vm::source(bundled.code)
         .with_app_id(Some(APP_ID))
         .with_system_paths(paths)
         .with_capabilities_json(Some(capabilities))
@@ -137,10 +137,10 @@ fn probe(source: &str) -> String {
         .replace("import { div, View } from \"gpui-kit\";", "class View {}")
         .replace(
             "import { v_flex } from \"gpui-base\";",
-            "const v_flex = () => ({ child: (value) => value });",
+            "const v_flex = () => ({ child: (value: any) => value });",
         )
         .replace("export default class Probe", "class Probe")
-        + "\nconst probe = new Probe();\nprobe.init({}, { spawn: (task) => task({ notify() { report(probe.state); } }) });\n"
+        + "\nconst probe = new Probe();\nprobe.init({}, { spawn: (task: any) => task({ notify() { report(probe.state); } }) });\n"
 }
 
 /// The probe of `marker` in gpui-shell's `crates/shell/src/tests/fs.rs`,
@@ -174,9 +174,10 @@ import { v_flex } from "gpui-base";
 import * as fs from "fs/promises";
 
 export default class Probe extends View {
-  init(_props, cx) {
+  state: any;
+  init(_props: any, cx: any) {
     this.state = "pending";
-    cx.spawn(async (cx) => {
+    cx.spawn(async (cx: any) => {
       try {
         await fs.writeFile("draft.txt", "hello");
         const file = await fs.stat("draft.txt");
@@ -230,10 +231,11 @@ import { v_flex } from "gpui-base";
 import * as fs from "fs/promises";
 
 export default class Probe extends View {
-  init(_props, cx) {
+  state: any;
+  init(_props: any, cx: any) {
     this.state = "pending";
 
-    cx.spawn(async (cx) => {
+    cx.spawn(async (cx: any) => {
       try {
         await fs.writeFile("notes.txt", "hello");
         await fs.writeFile("bytes.bin", new Uint8Array([0, 255, 42]));
@@ -299,24 +301,24 @@ const absoluteLink = ABSOLUTE;
 (async () => {
   const expected = ["default", "exists", "lstat", "mkdir", "readFile", "readdir", "readlink", "rename", "rmdir", "stat", "unlink", "writeFile"];
   if (JSON.stringify(Object.keys(namespace).sort()) !== JSON.stringify(expected.sort())) throw Error("exports differ: " + Object.keys(namespace));
-  if (fs.readFile !== namespace.readFile) throw Error("default and named exports differ");
+  if ((fs as any).readFile !== (namespace as any).readFile) throw Error("default and named exports differ");
   // A function returning a promise never throws: wrong arguments reject
   // with a TypeError, a path no grant covers with ERR_ACCESS_DENIED.
   let usage = 0;
   for (const op of [
-    () => fs.readFile("invalid", "base64"),
-    () => fs.readFile("invalid", {}),
-    () => fs.readFile("invalid", { encoding: "utf8", other: true }),
-    () => fs.mkdir("never", { recursive: "yes" }),
-    () => fs.mkdir("never", { typo: true }),
-    () => fs.readdir(".", { withFileTypes: 1 }),
-    () => fs.readdir(".", { recursive: true }),
-    () => fs.writeFile("never", new ArrayBuffer(4)),
-    () => fs.writeFile("never", new Uint16Array(2)),
-    () => fs.readFile(1),
+    () => fs.readFile("invalid", "base64" as any),
+    () => fs.readFile("invalid", {} as any),
+    () => fs.readFile("invalid", { encoding: "utf8", other: true } as any),
+    () => fs.mkdir("never", { recursive: "yes" } as any),
+    () => fs.mkdir("never", { typo: true } as any),
+    () => fs.readdir(".", { withFileTypes: 1 } as any),
+    () => fs.readdir(".", { recursive: true } as any),
+    () => fs.writeFile("never", new ArrayBuffer(4) as any),
+    () => fs.writeFile("never", new Uint16Array(2) as any),
+    () => fs.readFile(1 as any),
   ]) {
     let promise;
-    try { promise = op(); } catch { throw Error("a promise function threw"); }
+    try { promise = CALL; } catch { throw Error("a promise function threw"); }
     await promise.then(() => {}, (e) => { if (e instanceof TypeError) usage++; });
   }
   if (usage !== 10) throw Error("usage rejections " + usage);
@@ -328,12 +330,12 @@ const absoluteLink = ABSOLUTE;
   let invalid = false;
   try { await fs.readFile("invalid", "utf8"); } catch (e) { invalid = e.constructor === Error && e.message.includes("invalid") && e.message.includes("UTF-8"); }
   if (!invalid) throw Error("UTF-8 error differs");
-  if ((await fs.readFile("invalid", { encoding: "UTF-8" }).catch((e) => e.message)).includes("UTF-8") !== true) throw Error("object encoding");
+  if ((await fs.readFile("invalid", { encoding: "UTF-8" } as any).catch((e) => e.message)).includes("UTF-8") !== true) throw Error("object encoding");
   const link = await fs.lstat("link");
   const target = await fs.readlink("link");
   if (!link.isSymbolicLink() || !target.endsWith("/secret")) throw Error("link was followed");
   let denied = false;
-  try { await fs.readFile("link"); } catch (e) { denied = e.constructor === Error && e.code !== "ERR_ACCESS_DENIED"; }
+  try { await fs.readFile("link"); } catch (e: any) { denied = e.constructor === Error && e.code !== "ERR_ACCESS_DENIED"; }
   if (!denied) throw Error("outside read allowed");
   if (!(await fs.exists("link"))) throw Error("link missed");
   if (!(await fs.exists("dangling")) || !(await fs.lstat("dangling")).isSymbolicLink()) throw Error("dangling link missed");
@@ -357,7 +359,16 @@ const absoluteLink = ABSOLUTE;
   report("ok");
 })().catch((e) => report(String(e)));
 "#
-    .replace("ABSOLUTE", &absolute);
+    .replace("ABSOLUTE", &absolute)
+    // (nshs checks what the app claims with `as any` before the call:
+    // that throws, and here rejects.)
+    .replace(
+        "CALL",
+        match crate::vm::nshs() {
+            true => "(async () => await op())()",
+            false => "op()",
+        },
+    );
     let (_engine, rx) = start(&body, DATA_GRANT, Some(root.clone()), Default::default());
     assert_eq!(shown(&rx, "done"), "done ok");
     assert_eq!(
@@ -412,6 +423,7 @@ import { writeFile, stat, readdir } from "fs/promises";
     && typeof info.mode === "number" && (info.mode & 0o170000) === 0o100000
     && info.mtime instanceof Date && Math.abs(info.mtime.getTime() - info.mtimeMs) < 1
     && info.atime instanceof Date && info.birthtime instanceof Date
+    && Object.keys(JSON.parse(JSON.stringify(info))).sort().join(",") === "atime,atimeMs,birthtime,birthtimeMs,mode,mtime,mtimeMs,size"
     && entries.map((e) => `${e.name}:${e.isDirectory()}`).join(",") === "binary:false,folder:true";
   report(ok ? "ok" : `bad ${JSON.stringify({ ...entries.map((e) => e.name), mode: info.mode, size: info.size })}`);
 })().catch((e) => report(String(e)));
@@ -466,7 +478,7 @@ import fs from "fs/promises";
 (async () => {
   let read = false;
   try { await fs.readFile("over-read-limit"); } catch (e) { read = e.constructor === Error && e.message.includes("67108864"); }
-  const refused = (p) => p.then(() => "written", (e) => `${e.constructor.name}:${e.code}`);
+  const refused = (p: Promise<any>) => p.then(() => "written", (e) => `${e.constructor.name}:${e.code}`);
   const limit = 64 * 1024 * 1024;
   let write = await refused(fs.writeFile("not-created", "x".repeat(limit + 1))) === "RangeError:ERR_OUT_OF_RANGE";
   // Text counts in UTF-8 bytes, two for each of these characters.
@@ -752,7 +764,7 @@ import fs, {{ writeFile, readFile, exists }} from "fs/promises";
 (async () => {{
   let rejected = 0;
   for (const operation of [() => fs.writeFile({p}, "x"), () => writeFile({p}, "x"), () => fs.readFile({p}), () => readFile({p}), () => exists({p})]) {{
-    try {{ await operation(); }} catch (e) {{ if (e.code === "ERR_ACCESS_DENIED" && e.permission === "fs" && e.resource === {p}) rejected++; }}
+    try {{ await operation(); }} catch (e: any) {{ if (e.code === "ERR_ACCESS_DENIED" && e.permission === "fs" && e.resource === {p}) rejected++; }}
   }}
   report(rejected === 5 ? "ok" : `bad ${{rejected}}`);
 }})().catch((e) => report(String(e)));
@@ -845,7 +857,7 @@ mount(() => <Text>{shown()}</Text>);
 "#,
     )
     .unwrap();
-    let bundled = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundled = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,
         split: false,
@@ -853,7 +865,7 @@ mount(() => <Text>{shown()}</Text>);
         ..Default::default()
     })
     .unwrap();
-    let bundle = Bundle::source(bundled.code)
+    let bundle = crate::vm::source(bundled.code)
         .with_app_id(Some(APP_ID))
         .with_capabilities_json(Some(DATA_GRANT))
         .unwrap();
@@ -905,7 +917,7 @@ fn failures_carry_node_s_codes() {
     let (_engine, rx) = start(
         r#"
 import fs from "fs/promises";
-const failure = (p) => p.then(() => "none", (e) => `${e.constructor.name}:${e.code}:${e.syscall}:${e.path}`);
+const failure = (p: Promise<any>) => p.then(() => "none", (e) => `${e.constructor.name}:${e.code}:${e.syscall}:${e.path}`);
 (async () => {
   const denied = await fs.readFile("/outside-every-root")
     .then(() => "none", (e) => `${e.constructor.name}:${e.code}:${e.permission}:${e.resource}`);
@@ -949,7 +961,7 @@ fn a_read_root_that_does_not_exist_yet_has_no_entries() {
     let (_engine, rx) = start(
         r#"
 import fs from "fs/promises";
-const code = (p) => p.then(() => "none", (e) => `${e.constructor.name}:${e.code}`);
+const code = (p: Promise<any>) => p.then(() => "none", (e) => `${e.constructor.name}:${e.code}`);
 (async () => {
   const before = [await fs.exists("notes.txt"), await code(fs.readFile("notes.txt", "utf8")), await code(fs.readdir("."))];
   await fs.writeFile("notes.txt", "kept");
@@ -1097,7 +1109,7 @@ fn pasted_and_dropped_files_are_readable_at_their_exact_paths() {
 import fs from "fs/promises";
 import {{ View }} from "nsh";
 import {{ Input }} from "nsh/base";
-const read = (path) => fs.readFile(path, "utf8").then((t) => t, (e) => e.code);
+const read = (path: string) => fs.readFile(path, "utf8").then((t) => t, (e) => e.code);
 const paths = {{ pasted: {pasted:?}, dropped: {dropped:?}, beside: {beside:?} }};
 let step = 0;
 const check = async () => {{

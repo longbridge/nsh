@@ -100,6 +100,13 @@ pub trait Host {
         let _ = (list, index);
         nsh_core::selection::ListItemKey::NotMine
     }
+    /// What recycling pool type id row `index` of virtual list `list` belongs
+    /// to (`itemType`), or `0` when untyped.
+    #[doc(hidden)]
+    fn list_item_type(&self, list: NodeId, index: u32) -> u32 {
+        let _ = (list, index);
+        0
+    }
     /// Run callbacks posted by Rust, preserving their order.
     fn run_posted(&self);
     /// Whether callbacks remain queued.
@@ -311,6 +318,9 @@ impl Script {
     ) -> nsh_core::selection::ListItemKey {
         self.0.list_item_key(list, index)
     }
+    pub(crate) fn list_item_type(&self, list: NodeId, index: u32) -> u32 {
+        self.0.list_item_type(list, index)
+    }
     // The web culls no content (`EngineConfig::content_culling` is off
     // there): its `<Each>` renders every row.
     pub(crate) fn set_lazy_rows(&self, _: bool) {}
@@ -390,8 +400,18 @@ impl Script {
         self.0.fetch_refused(id, message, url);
     }
     pub(crate) fn collect_garbage(&self) {}
+    pub(crate) fn work_while_idle(&self) -> bool {
+        false
+    }
+    pub(crate) fn has_released(&self) -> bool {
+        false
+    }
+    pub(crate) fn trim_memory(&self) {}
     pub(crate) fn take_auto_gcs(&self) -> (u32, std::time::Duration) {
         (0, std::time::Duration::ZERO)
+    }
+    pub(crate) fn keeps_garbage(&self) -> bool {
+        false
     }
     pub(crate) fn heap_usage(&self) -> (u64, u64) {
         (0, 0)

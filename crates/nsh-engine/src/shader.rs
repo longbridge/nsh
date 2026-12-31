@@ -55,7 +55,7 @@ use nsh_core::{
 };
 use rustc_hash::FxHashMap;
 
-use crate::frames::{FrameTarget, Submission, Writes, texture_format};
+use crate::frames::{FrameTarget, StagingPool, Submission, Writes, texture_format};
 #[cfg(target_os = "android")]
 use crate::frames::{WindowFrame, write};
 #[cfg(windows)]
@@ -148,6 +148,9 @@ pub struct Renderer {
     /// a later write cannot overtake a draw that samples the same texture.
     #[cfg(target_vendor = "apple")]
     submitter: OnceLock<Option<mpsc::Sender<Submit>>>,
+    /// Fallback reusable staging pool when submitting directly on the caller's
+    /// thread (non-Apple backends, or if the Apple submitter thread failed to spawn).
+    staging: Mutex<StagingPool>,
     /// Android: the instance and adapter the device came from, which make
     /// and configure the surfaces of views shown on `TextureView`s
     /// ([`ShaderView::show_on_window`]).
@@ -231,6 +234,11 @@ fn draw(
     pass.set_bind_group(0, group, &[]);
     pass.draw(0..3, 0..1);
 }
+
+/// How long the submitting thread waits after a tick's last frame before it
+/// polls for them: long enough for small shaders, within a 120 Hz tick.
+#[cfg(target_vendor = "apple")]
+const SUBMITTED_FRAMES_DONE: Duration = Duration::from_millis(3);
 
 /// Work for the submitting thread ([`Renderer::submitter`]).
 #[cfg(target_vendor = "apple")]
@@ -545,6 +553,7 @@ impl Renderer {
                 immediate_size: 0,
             })
         });
+        let staging = Mutex::new(StagingPool::new(device.clone()));
         Some(Renderer {
             device,
             queue,
@@ -557,6 +566,7 @@ impl Renderer {
             worker: OnceLock::new(),
             #[cfg(target_vendor = "apple")]
             submitter: OnceLock::new(),
+            staging,
             #[cfg(target_os = "android")]
             instance: _instance,
             #[cfg(target_os = "android")]
@@ -732,14 +742,41 @@ impl Renderer {
                     return None;
                 }
                 let (tx, rx) = mpsc::channel::<Submit>();
+                let device = self.device.clone();
                 let queue = self.queue.clone();
                 let spawned = std::thread::Builder::new()
                     .name("nsh-shader-submit".into())
                     .spawn(move || {
+                        // Keep one tiny write-combined buffer alive on Metal so
+                        // Apple's AGX driver keeps its userspace write-combined
+                        // buffer suballocator warm across ticks when
+                        // `queue.write_buffer`'s transient staging buffers drop
+                        // to zero. Using `Submission::run` directly avoids a
+                        // second copy command buffer and its extra IOAccelerator
+                        // peak footprint while speeding up Metal uploads.
+                        let _staging_anchor = device.create_buffer(&wgpu::BufferDescriptor {
+                            label: Some("nsh metal staging anchor"),
+                            size: 16,
+                            usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+                            mapped_at_creation: false,
+                        });
                         // Ends once the renderer (the sender) is dropped.
-                        while let Ok(work) = rx.recv() {
+                        loop {
+                            // Once a tick's frames are likely done, a poll here
+                            // tells their views and frees what they used, which
+                            // the views' polls would do on the main thread.
+                            let work = match rx.recv_timeout(SUBMITTED_FRAMES_DONE) {
+                                Err(mpsc::RecvTimeoutError::Timeout) => {
+                                    let _ = device.poll(wgpu::PollType::Poll);
+                                    rx.recv().ok()
+                                }
+                                work => work.ok(),
+                            };
+                            let Some(work) = work else { break };
                             match work {
-                                Submit::Commands(submission) => submission.run(&queue),
+                                Submit::Commands(submission) => {
+                                    submission.run(&queue);
+                                }
                                 #[cfg(test)]
                                 Submit::Pause(until) => {
                                     let _ = until.recv();
@@ -761,6 +798,14 @@ impl Renderer {
             .as_ref()
     }
 
+    /// Whether frames are submitted on a thread of their own (Metal).
+    fn submits_on_a_thread(&self) -> bool {
+        #[cfg(target_vendor = "apple")]
+        return self.submitter.get().is_some_and(Option::is_some);
+        #[cfg(not(target_vendor = "apple"))]
+        false
+    }
+
     /// Sends the commands to the submitting thread, or submits them here without
     /// one.
     fn submit(&self, submission: Submission) {
@@ -769,11 +814,13 @@ impl Renderer {
             if let Err(mpsc::SendError(Submit::Commands(submission))) =
                 thread.send(Submit::Commands(submission))
             {
-                submission.run(&self.queue);
+                let mut staging = self.staging.lock().unwrap_or_else(PoisonError::into_inner);
+                submission.run_staged(&self.device, &self.queue, &mut staging);
             }
             return;
         }
-        submission.run(&self.queue);
+        let mut staging = self.staging.lock().unwrap_or_else(PoisonError::into_inner);
+        submission.run_staged(&self.device, &self.queue, &mut staging);
     }
 
     /// Android: presents the frames rendered for windows since the last call
@@ -1063,6 +1110,8 @@ struct Picture {
 struct Bindings {
     builtins: wgpu::Buffer,
     uniforms: Option<wgpu::Buffer>,
+    /// The `ShaderView::uniform_revision` last queued into `uniforms`.
+    written_uniform_revision: Option<u64>,
     group: wgpu::BindGroup,
     /// The layout it was made for.
     layout: usize,
@@ -1114,6 +1163,9 @@ pub struct ShaderView {
     layer: Option<Arc<ShaderLayer>>,
     /// The uniforms with the animated slots written in.
     words: Vec<u32>,
+    /// Incremented whenever `words` changes so unchanged uniforms are not
+    /// re-uploaded on every frame.
+    uniform_revision: u64,
     /// The uniforms' bytes the last frame was written with
     /// ([`frame_uniform_bytes`]).
     uniform_bytes: Option<Arc<[u8]>>,
@@ -1173,12 +1225,19 @@ impl ShaderView {
                         dst.copy_from_slice(src);
                     }
                 }
-                self.words = words;
+                if self.words != words {
+                    self.words = words;
+                    self.uniform_revision = self.uniform_revision.wrapping_add(1);
+                }
             }
-            Some(l) => self.words = l.uniforms.to_vec(),
+            Some(l) => {
+                self.words = l.uniforms.to_vec();
+                self.uniform_revision = self.uniform_revision.wrapping_add(1);
+            }
             None => {
                 self.words.clear();
                 self.uniform_bytes = None;
+                self.uniform_revision = self.uniform_revision.wrapping_add(1);
                 self.frames.clear_frame();
                 self.compiling = false;
             }
@@ -1453,6 +1512,7 @@ impl ShaderView {
         saved.copy_from_slice(&self.words[at..end]);
         layer.write_slot(&mut self.words, slot, value);
         if self.words[at..end] != *saved {
+            self.uniform_revision = self.uniform_revision.wrapping_add(1);
             self.dirty = true;
         }
     }
@@ -1598,6 +1658,10 @@ impl ShaderView {
         window: Option<std::ptr::NonNull<std::ffi::c_void>>,
     ) -> bool {
         self.dirty = true;
+        // Recreate bindings across window/read-back transitions so a late
+        // presenter write cannot leave `written_uniform_revision` out of sync
+        // with the bound uniform buffer.
+        self.bindings = None;
         match window {
             // SAFETY: as the caller promises.
             Some(window) => unsafe {
@@ -1649,10 +1713,12 @@ impl ShaderView {
         let poll = !self.on_window();
         #[cfg(not(target_os = "android"))]
         let poll = true;
-        if poll {
+        // The submitting thread polled for it in most ticks.
+        let early = renderer.submits_on_a_thread() && self.frames.collect();
+        if poll && !early {
             let _ = renderer.device.poll(wgpu::PollType::Poll);
         }
-        let collected = self.frames.collect();
+        let collected = early || self.frames.collect();
         #[cfg(target_os = "android")]
         if collected && self.on_window() {
             self.drew(self.sent_revision);
@@ -1758,11 +1824,26 @@ impl ShaderView {
         {
             self.bindings = Some(bindings(renderer, size, layout, &self.pictures));
         }
-        let bindings = self.bindings.as_ref().expect("bindings");
+        let bindings = self.bindings.as_mut().expect("bindings");
         let overflow = layer.overflow;
         let scale = width as f32 / (box_size.width.0 + 2.0 * overflow.0).max(f32::MIN_POSITIVE);
         let time = self.clock.elapsed(now).as_secs_f32();
-        // Written with the frame, wherever it is submitted.
+        // Written with the frame, wherever it is submitted. Skip re-uploading
+        // uniforms when the bound uniform buffer already holds this revision
+        // (except Android window frames, whose presenter may drop a frame if
+        // `acquire()` misses).
+        let uniforms = bindings.uniforms.as_ref().and_then(|buffer| {
+            if destination.is_some()
+                && bindings.written_uniform_revision == Some(self.uniform_revision)
+            {
+                return None;
+            }
+            if destination.is_some() {
+                bindings.written_uniform_revision = Some(self.uniform_revision);
+            }
+            let bytes = frame_uniform_bytes(&mut self.uniform_bytes, &self.words);
+            Some((buffer.clone(), bytes))
+        });
         let writes = Writes {
             builtins: Some((
                 bindings.builtins.clone(),
@@ -1774,10 +1855,7 @@ impl ShaderView {
                     overflow,
                 )),
             )),
-            uniforms: bindings.uniforms.as_ref().map(|buffer| {
-                let bytes = frame_uniform_bytes(&mut self.uniform_bytes, &self.words);
-                (buffer.clone(), bytes)
-            }),
+            uniforms,
         };
         if let Some(destination) = destination {
             let mut encoder = renderer
@@ -1818,6 +1896,10 @@ impl ShaderView {
             return collected;
         }
         self.drew(revision);
+        // Sent to another thread, it cannot be done yet.
+        if renderer.submits_on_a_thread() {
+            return collected;
+        }
         let _ = renderer.device.poll(wgpu::PollType::Poll);
         let after_submit = self.frames.collect();
         if after_submit && let Some(guard) = &renderer.vulkan_guard {
@@ -1979,6 +2061,7 @@ fn bindings(
     Bindings {
         builtins,
         uniforms,
+        written_uniform_revision: None,
         group,
         layout,
         size,
@@ -2586,6 +2669,265 @@ mod tests {
         collect_submitted_frame(&mut view, &renderer, collected);
         assert_eq!(surface_pixels(&view)[0][0], [255, 0, 0, 255]);
         assert_eq!(surface_frame(&mut view, &renderer)[0][0], [0, 255, 0, 255]);
+    }
+
+    fn staging_stats(renderer: &Renderer) -> (usize, usize) {
+        renderer
+            .staging
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .stats()
+    }
+
+    fn flush_and_stats(renderer: &Renderer) -> (usize, usize) {
+        let (tx, rx) = mpsc::channel();
+        if renderer.when_done(move || {
+            let _ = tx.send(());
+        }) {
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("submitted frames finished");
+        }
+        let _ = renderer.device.poll(wgpu::PollType::wait_indefinitely());
+        staging_stats(renderer)
+    }
+
+    #[test]
+    fn uniform_staging_buffers_are_reused_across_frames() {
+        let Some(renderer) = Renderer::new(PixelFormat::Bgra) else {
+            eprintln!("no GPU: skipped");
+            return;
+        };
+        let mut view = ShaderView::default();
+        #[cfg(target_vendor = "apple")]
+        let on_surfaces = crate::shader_surfaces::is_metal(&renderer.queue);
+        #[cfg(not(target_vendor = "apple"))]
+        let on_surfaces = false;
+        #[cfg(target_vendor = "apple")]
+        view.show_on_surfaces(on_surfaces);
+        view.set_size(size(px(2.0), px(2.0)), 1.0);
+        // Animated uniform (`level`, 16-byte aligned by `Shader::uniform_size`)
+        // alongside per-frame built-ins (`nsh.time`).
+        let source = "struct Uniforms { level: f32 }\n\
+            fn shade(uv: vec2f) -> vec4f {\n\
+              return vec4f(uniforms.level, min(nsh.time / 10.0, 1.0), 0.0, 1.0);\n\
+            }";
+        view.set_layer(Some(layer(source, &[("level", UniformValue::Animated(1))])));
+        view.set_slot(0, AnimationValue::Number(0.5));
+        prepare(&mut view, &renderer);
+
+        let start = Instant::now();
+        let render_at = |view: &mut ShaderView, secs: u64| -> [u8; 4] {
+            let now = start + Duration::from_secs(secs);
+            #[cfg(target_vendor = "apple")]
+            if on_surfaces {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < deadline {
+                    if view.render(&renderer, now) {
+                        return surface_pixels(view)[0][0];
+                    }
+                    let _ = renderer.device.poll(wgpu::PollType::wait_indefinitely());
+                }
+                panic!("no surface frame");
+            }
+            let f = frame_at(view, &renderer, now);
+            let p = pixel(&f, 0, 0);
+            [p[2], p[1], p[0], p[3]]
+        };
+
+        // Warm up the in-flight slots across 10 frames.
+        for i in 0..10u64 {
+            let _ = render_at(&mut view, i);
+        }
+        let (warm_allocs, warm_free) = flush_and_stats(&renderer);
+        if !on_surfaces {
+            assert!(
+                (1..=4).contains(&warm_allocs),
+                "expected bounded staging buffer warmup, got allocs={warm_allocs} free={warm_free}"
+            );
+            assert!(
+                warm_free >= 1,
+                "warmed staging buffers must return to the free pool, got allocs={warm_allocs} free={warm_free}"
+            );
+        }
+
+        // Steady state: 25 more frames (including animated uniform updates).
+        // Non-Metal backends reuse pooled staging buffers with zero new
+        // allocations; Metal uses `queue.write_buffer` with its anchor buffer.
+        for i in 10..35u64 {
+            if i == 20 {
+                view.set_slot(0, AnimationValue::Number(1.0));
+            }
+            let px = render_at(&mut view, i.min(10));
+            if i >= 22 {
+                assert_eq!(px[0], 255, "updated uniform level must reach the shader");
+            } else if i < 20 {
+                assert!(
+                    (126..=129).contains(&px[0]),
+                    "initial uniform level must stay intact across unchanged frames, got {px:?}"
+                );
+            }
+            let _ = flush_and_stats(&renderer);
+        }
+        if !on_surfaces {
+            let (steady_allocs, steady_free) = flush_and_stats(&renderer);
+            assert_eq!(
+                steady_allocs, warm_allocs,
+                "steady-state frames allocated new staging buffers ({warm_allocs} -> {steady_allocs})"
+            );
+            assert!(
+                steady_free >= 1,
+                "finished staging buffers must return to the free pool"
+            );
+        }
+    }
+
+    #[test]
+    fn staging_pool_reuses_buffers_after_warmup() {
+        let Some(renderer) = Renderer::new(PixelFormat::Rgba) else {
+            eprintln!("no GPU: skipped");
+            return;
+        };
+        let builtins = renderer.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test builtins"),
+            size: 32,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let uniforms = renderer.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test uniforms"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut pool = crate::frames::StagingPool::new(renderer.device.clone());
+        let submit_one = |pool: &mut crate::frames::StagingPool, val: u8| {
+            let writes = crate::frames::Writes {
+                builtins: Some((builtins.clone(), [val; 32])),
+                uniforms: Some((uniforms.clone(), Arc::from([val; 16]))),
+            };
+            let mut encoder = renderer
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            assert!(pool.encode_writes(&mut encoder, &writes));
+            renderer.queue.submit([encoder.finish()]);
+            let _ = renderer.device.poll(wgpu::PollType::wait_indefinitely());
+        };
+        for i in 0..5u8 {
+            submit_one(&mut pool, i);
+        }
+        let (warm_allocs, warm_free) = pool.stats();
+        assert_eq!(warm_allocs, 1);
+        assert_eq!(warm_free, 1);
+        for i in 5..25u8 {
+            submit_one(&mut pool, i);
+        }
+        let (steady_allocs, steady_free) = pool.stats();
+        assert_eq!(steady_allocs, warm_allocs);
+        assert_eq!(steady_free, 1);
+    }
+
+    #[test]
+    fn staging_pool_rounds_4_byte_copy_to_map_alignment() {
+        let Some(renderer) = Renderer::new(PixelFormat::Rgba) else {
+            eprintln!("no GPU: skipped");
+            return;
+        };
+        let builtins = renderer.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test builtins"),
+            size: 32,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let uniforms = renderer.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test 4-byte uniform"),
+            size: 4,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut pool = crate::frames::StagingPool::new(renderer.device.clone());
+        let writes = crate::frames::Writes {
+            builtins: Some((builtins, [1u8; 32])),
+            // 32 + 4 = 36 bytes: COPY_BUFFER_ALIGNMENT (4) but not MAP_ALIGNMENT (8).
+            uniforms: Some((uniforms, Arc::from([2u8; 4]))),
+        };
+        let mut encoder = renderer
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        assert!(pool.encode_writes(&mut encoder, &writes));
+        renderer.queue.submit([encoder.finish()]);
+        let _ = renderer.device.poll(wgpu::PollType::wait_indefinitely());
+        let (allocs, free) = pool.stats();
+        assert_eq!(allocs, 1);
+        assert_eq!(free, 1);
+    }
+
+    #[test]
+    fn unchanged_uniforms_skip_reupload_and_reupload_on_change_or_rebind() {
+        let Some(renderer) = Renderer::new(PixelFormat::Rgba) else {
+            eprintln!("no GPU: skipped");
+            return;
+        };
+        let mut view = ShaderView::default();
+        view.set_size(size(px(1.0), px(1.0)), 1.0);
+        // Non-animated shader (`paused` or static) so each `frame()` settles
+        // cleanly without leaving an extra old-color frame in flight.
+        let source = "struct Uniforms { color: vec4f }\n\
+            fn shade(uv: vec2f) -> vec4f { return uniforms.color; }";
+        view.set_layer(Some(layer(
+            source,
+            &[("color", UniformValue::Color(Color(0xff0000ff)))],
+        )));
+        let first = frame(&mut view, &renderer);
+        assert_eq!(pixel(&first, 0, 0), [255, 0, 0, 255]);
+        let rev_after_first = view
+            .bindings
+            .as_ref()
+            .and_then(|b| b.written_uniform_revision);
+        assert_eq!(rev_after_first, Some(view.uniform_revision));
+
+        // Same-program layer with identical constant uniform keeps revision.
+        view.set_layer(Some(layer(
+            source,
+            &[("color", UniformValue::Color(Color(0xff0000ff)))],
+        )));
+        assert_eq!(
+            view.bindings
+                .as_ref()
+                .and_then(|b| b.written_uniform_revision),
+            Some(view.uniform_revision)
+        );
+
+        // Same-program layer with a new constant uniform bumps revision and uploads.
+        view.set_layer(Some(layer(
+            source,
+            &[("color", UniformValue::Color(Color(0x00ff00ff)))],
+        )));
+        assert_ne!(
+            view.bindings
+                .as_ref()
+                .and_then(|b| b.written_uniform_revision),
+            Some(view.uniform_revision)
+        );
+        let updated = frame(&mut view, &renderer);
+        assert_eq!(pixel(&updated, 0, 0), [0, 255, 0, 255]);
+        assert_eq!(
+            view.bindings
+                .as_ref()
+                .and_then(|b| b.written_uniform_revision),
+            Some(view.uniform_revision)
+        );
+
+        // Recreating bindings (e.g., pictures_changed) must re-upload uniforms.
+        view.pictures_changed = true;
+        view.dirty = true;
+        let rebound = frame(&mut view, &renderer);
+        assert_eq!(pixel(&rebound, 0, 0), [0, 255, 0, 255]);
+        assert_eq!(
+            view.bindings
+                .as_ref()
+                .and_then(|b| b.written_uniform_revision),
+            Some(view.uniform_revision)
+        );
     }
 
     /// The main thread's cost of rendering an animated shader on surfaces,
