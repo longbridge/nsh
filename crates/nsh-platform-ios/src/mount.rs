@@ -237,6 +237,18 @@ struct Gestures {
     refresh: Option<Refresh>,
 }
 
+impl Gestures {
+    /// Those that follow moving fingers: the pan, the pinch and the
+    /// rotation. Not the pan's gate, which also tells the engine when a view
+    /// with `panActivation` may take the touches over.
+    fn moving(&self) -> impl Iterator<Item = &UIGestureRecognizer> {
+        let pan = self.pan.as_deref().map(|g| &**g);
+        let pinch = self.pinch.as_deref().map(|g| &**g);
+        let rotation = self.rotation.as_deref().map(|g| &**g);
+        [pan, pinch, rotation].into_iter().flatten()
+    }
+}
+
 /// The scroll view touched inside a cooperating pan. Its starting offset
 /// is consumed before the panel moves, including within one continuous drag.
 struct PanScroll {
@@ -2550,6 +2562,7 @@ impl Mounter {
             }
             MountItem::ScrollBehavior { id, behavior } => {
                 let mtm = self.mtm;
+                let mut pinch = None;
                 let target = self.target.clone();
                 if let Some(s) = self.slot_mut(id)
                     && let Native::Scroll(scroll) = &s.native
@@ -2644,14 +2657,15 @@ impl Mounter {
                         crate::native_view::pause_fade(scroll);
                     }
                     let zoom = crate::zoom::set_zoomable(scroll, b.zooms(), mtm);
-                    if let Some(pinch) = scroll.pinchGestureRecognizer() {
-                        pinch.setEnabled(b.pinch);
-                    }
+                    pinch = scroll.pinchGestureRecognizer().map(|p| (p, b.pinch));
                     let center = b.center_content;
                     s.behavior = Some(behavior);
                     if let Some(zoom) = zoom {
                         crate::zoom::layout(scroll, &zoom, zoom.bounds().size, center);
                     }
+                }
+                if let Some((pinch, on)) = pinch {
+                    self.enable_gesture(&pinch, on);
                 }
                 self.sync_fade(id);
                 self.sync_refresh(id);
@@ -4036,37 +4050,52 @@ impl Mounter {
         if !block {
             return;
         }
-        let Some(s) = self.slot(id) else { return };
-        let mut current = s.native.view().superview();
+        // Empty since the clear above; put back below.
+        let mut blocked = std::mem::take(&mut self.blocked_gestures);
+        let mut block = |gesture: &UIGestureRecognizer| {
+            if gesture.isEnabled() {
+                // Turning it off also cancels a gesture that began.
+                gesture.setEnabled(false);
+                blocked.push(gesture.retain());
+            }
+        };
+        let mut current = self.slot(id).and_then(|s| s.native.view().superview());
         while let Some(v) = current {
             for recognizer in v.gestureRecognizers().iter().flat_map(|r| r.iter()) {
                 end_press(&recognizer);
             }
-            let scroll = v
-                .downcast_ref::<UIScrollView>()
-                .map(|scroll| Retained::into_super(scroll.panGestureRecognizer()));
+            let slot = self.slot(v.tag() as NodeId);
+            if let Some(scroll) = v.downcast_ref::<UIScrollView>() {
+                block(&scroll.panGestureRecognizer());
+                // Only one that zooms has a pinch.
+                if slot.is_some_and(|s| s.behavior.as_ref().is_some_and(|b| b.zooms()))
+                    && let Some(pinch) = scroll.pinchGestureRecognizer()
+                {
+                    block(&pinch);
+                }
+            }
+            // The view's own gestures: a drag on a list's index inside a
+            // sheet is no drag of the sheet, and a second finger on it no
+            // pinch of what holds it.
+            if let Some(s) = slot {
+                for gesture in s.gestures.moving() {
+                    if gesture.view().is_some_and(|on| std::ptr::eq(&*on, &*v)) {
+                        block(gesture);
+                    }
+                }
+            }
             // A stack's view: its controller is the next responder.
-            let swipes = v
+            if let Some(nav) = v
                 .nextResponder()
                 .and_then(|r| r.downcast::<UINavigationController>().ok())
-                .map(|nav| crate::navigation::back_swipes(&nav))
-                .unwrap_or_default();
-            // The view's own pan: a drag on a list's index inside a sheet
-            // is no drag of the sheet.
-            let pan = self
-                .slot(v.tag() as NodeId)
-                .and_then(|s| s.gestures.pan.as_ref())
-                .filter(|pan| pan.view().is_some_and(|on| std::ptr::eq(&*on, &*v)))
-                .map(|pan| Retained::into_super(pan.clone()));
-            for gesture in scroll.into_iter().chain(pan).chain(swipes) {
-                if gesture.isEnabled() {
-                    // Turning it off also cancels a gesture that began.
-                    gesture.setEnabled(false);
-                    self.blocked_gestures.push(gesture);
+            {
+                for swipe in crate::navigation::back_swipes(&nav) {
+                    block(&swipe);
                 }
             }
             current = v.superview();
         }
+        self.blocked_gestures = blocked;
     }
 
     /// A responder took the touches on `id` as they moved: the presses on
@@ -4083,6 +4112,23 @@ impl Mounter {
                     end_press(&recognizer);
                 }
             }
+        }
+    }
+
+    /// Turns `gesture` on or off as the app asks. One a responder blocks
+    /// ([`Mounter::set_js_responder`]) stays off, and comes back when it lets
+    /// go only if the app still wants it.
+    fn enable_gesture(&mut self, gesture: &UIGestureRecognizer, on: bool) {
+        let blocked = self
+            .blocked_gestures
+            .iter()
+            .position(|g| std::ptr::eq(&**g, gesture));
+        match blocked {
+            Some(_) if on => {}
+            Some(at) => {
+                self.blocked_gestures.swap_remove(at);
+            }
+            None => gesture.setEnabled(on),
         }
     }
 
@@ -12090,5 +12136,130 @@ mod tests {
         drop(controller);
         drop(mounter);
         drop(engine);
+    }
+
+    /// A view that took the touches keeps the pinch, rotation and pan of the
+    /// views around it off, and the pinch of a scroll view that zooms, until
+    /// it lets go (#9192).
+    #[test]
+    fn a_responder_blocks_the_pinches_and_rotations_around_it() {
+        use std::cell::RefCell;
+
+        use dispatch2::MainThreadBound;
+        use nsh_core::prelude::*;
+
+        struct NoopSink;
+        impl nsh_engine::MountSink for NoopSink {
+            fn submit(&self, _batch: MountBatch) {}
+        }
+
+        #[component]
+        fn EmptyApp() -> impl IntoElement {
+            view()
+        }
+
+        // SAFETY: the views are made, used and dropped on this thread alone,
+        // outside any window, as in the tests above.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let engine = nsh_engine::Engine::start(
+            nsh_engine::EngineConfig::new(
+                nsh_engine::App::Rust(nsh_engine::Root::of::<EmptyApp>()),
+            ),
+            crate::text::CoreTextEngine::default,
+            NoopSink,
+        )
+        .expect("engine starts");
+        // Never dropped, even by a failed assertion: dropping the mounter's
+        // cell waits for the main thread, which no test runs.
+        let shared = std::mem::ManuallyDrop::new(SharedMounter::new(MainThreadBound::new(
+            RefCell::new(None),
+            mtm,
+        )));
+        let mut mounter = Mounter::new(
+            mtm,
+            UIView::new(mtm),
+            &engine,
+            SharedMounter::clone(&shared),
+            None,
+            std::sync::Arc::new(nsh_engine::Access::default()),
+            crate::component::Components::default(),
+        );
+
+        let (scroll, outer, inner) = (10, 11, 12);
+        let make = |parent, child, kind| {
+            [
+                MountItem::Create { id: child, kind },
+                MountItem::Insert {
+                    parent,
+                    child,
+                    before: None,
+                },
+            ]
+        };
+        let mut events = EventMask::default();
+        for kind in [
+            EventKind::PinchStart,
+            EventKind::RotationStart,
+            EventKind::PanStart,
+        ] {
+            events.set(kind, true);
+        }
+        mounter.apply(MountBatch {
+            items: make(nsh_core::ROOT_ID, scroll, ViewKind::Scroll)
+                .into_iter()
+                .chain(make(scroll, outer, ViewKind::View))
+                .chain(make(outer, inner, ViewKind::View))
+                .chain([outer, inner].map(|id| MountItem::Events { id, events }))
+                .collect(),
+        });
+        let zooms = |pinch| {
+            let mut behavior = nsh_core::ScrollBehavior::default();
+            behavior.max_zoom = 4.0;
+            behavior.pinch = pinch;
+            MountBatch {
+                items: vec![MountItem::ScrollBehavior {
+                    id: scroll,
+                    behavior: Box::new(behavior),
+                }],
+            }
+        };
+        mounter.apply(zooms(true));
+
+        // Whether each of them is on: the scroll view's pan and pinch, then
+        // the pan, pinch and rotation of the outer and the inner view.
+        let on = |mounter: &Mounter| -> [Vec<bool>; 3] {
+            let view = mounter.slot(scroll).expect("scroll slot").native.view();
+            let scroll = view.downcast_ref::<UIScrollView>().expect("a scroll view");
+            let own = |id| {
+                let g = &mounter.slot(id).expect("slot").gestures;
+                g.moving().map(|g| g.isEnabled()).collect::<Vec<_>>()
+            };
+            let mut around = vec![scroll.panGestureRecognizer().isEnabled()];
+            around.extend(scroll.pinchGestureRecognizer().map(|p| p.isEnabled()));
+            [around, own(outer), own(inner)]
+        };
+        let command = |command| MountBatch {
+            items: vec![MountItem::Command { id: inner, command }],
+        };
+        let before = on(&mounter);
+        assert_eq!(before, [vec![true; 2], vec![true; 3], vec![true; 3]]);
+
+        mounter.apply(command(Command::SetJsResponder { block: true }));
+        let held = on(&mounter);
+        assert!(held[0].iter().chain(&held[1]).all(|on| !on), "{held:?}");
+        assert_eq!(held[2], vec![true; 3], "its own gestures go on");
+
+        // A change of the scroll view meanwhile does not bring its pinch back.
+        mounter.apply(zooms(true));
+        assert!(!on(&mounter)[0][1]);
+
+        mounter.apply(command(Command::ClearJsResponder));
+        assert_eq!(on(&mounter), before);
+
+        // One the app turned off meanwhile stays off.
+        mounter.apply(command(Command::SetJsResponder { block: true }));
+        mounter.apply(zooms(false));
+        mounter.apply(command(Command::ClearJsResponder));
+        assert_eq!(on(&mounter)[0], [true, false]);
     }
 }
