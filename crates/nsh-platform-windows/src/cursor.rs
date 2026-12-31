@@ -2,10 +2,11 @@
 //! user's scheme is turned a quarter turn. Turning theirs, rather than
 //! shipping an image, keeps the color they chose. `copy`, `alias` and
 //! `context-menu` put a badge on the user's arrow. For `zoom-in` and
-//! `zoom-out` a magnifier is drawn, for `grab` and `grabbing` a hand. The
-//! system sizes its own cursors for each display and for the pointer size of
-//! the accessibility settings but shows an app's as it was made, so each is
-//! made at that size. Made on first use, then kept for the thread.
+//! `zoom-out` a magnifier is drawn, for `grab` and `grabbing` a hand, and
+//! for `cell` a thick plus. The system sizes its own cursors for each
+//! display and for the pointer size of the accessibility settings but
+//! shows an app's as it was made, so each is made at that size. Made on
+//! first use, then kept for the thread.
 
 use std::{cell::RefCell, ffi::c_void};
 
@@ -52,6 +53,8 @@ pub(crate) enum Made {
     Alias,
     /// The arrow with a menu.
     ContextMenu,
+    /// A thick plus for selecting cells.
+    Cell,
 }
 
 /// What a cursor is made from.
@@ -77,7 +80,7 @@ struct Kept {
 
 thread_local! {
     /// By [`Made`].
-    static KEPT: RefCell<[Option<Kept>; 8]> = const { RefCell::new([const { None }; 8]) };
+    static KEPT: RefCell<[Option<Kept>; 9]> = const { RefCell::new([const { None }; 9]) };
 }
 
 /// Shows `made` at `dpi`. False when it could not be made.
@@ -90,7 +93,7 @@ pub(crate) fn set(made: Made, dpi: u32) -> bool {
     let file = match made {
         Made::VerticalText => cursor_file(w!("IBeam"), &mut path),
         Made::Copy | Made::Alias | Made::ContextMenu => cursor_file(w!("Arrow"), &mut path),
-        Made::ZoomIn | Made::ZoomOut | Made::Grab | Made::Grabbing => None,
+        Made::ZoomIn | Made::ZoomOut | Made::Grab | Made::Grabbing | Made::Cell => None,
     };
     KEPT.with_borrow_mut(|kept| {
         let last = &mut kept[made as usize];
@@ -167,6 +170,7 @@ fn make(made: Made, from: &Source) -> Option<HCURSOR> {
         Made::Copy => badged(plus),
         Made::Alias => badged(shortcut),
         Made::ContextMenu => badged(menu),
+        Made::Cell => create(&cell(side as usize)),
     }
     .inspect_err(|e| log::warn!("the {made:?} cursor could not be made: {e}"))
     .ok()
@@ -302,6 +306,16 @@ fn hand(side: usize, closed: bool) -> Images {
                 .min(thumb.abs().max(9.5 - x));
         }
         (ink - 0.7, outline - 1.45)
+    })
+}
+
+/// A white plus outlined in black, with a white rim on dark backgrounds.
+fn cell(side: usize) -> Images {
+    draw(side, (16.0, 16.0), |x, y| {
+        let (dx, dy) = ((x - 16.0).abs(), (y - 16.0).abs());
+        // The longer distance runs along the arm, the shorter across it.
+        let edge = (dx.max(dy) - 9.0).max(dx.min(dy) - 3.0);
+        (edge.abs() - 1.0, edge - 2.0)
     })
 }
 
@@ -970,6 +984,36 @@ mod tests {
     }
 
     #[test]
+    fn cell_cursor_points_with_the_center_of_a_thick_plus() {
+        for side in [32usize, 48, 64, 96, 128] {
+            let cursor = create(&cell(side)).unwrap();
+            let images = read(cursor).unwrap();
+            assert_eq!((images.width, images.height), (side, side));
+            assert_eq!(images.hot_spot, (side / 2, side / 2));
+            for gray in [0u32, 0x80, 0xFF] {
+                let shown = drawn(cursor, side, gray);
+                let at = |x: f32, y: f32| {
+                    let at = |v: f32| (v * side as f32 / 32.0) as usize;
+                    shown[at(y) * side + at(x)] & 0xFF
+                };
+                assert_eq!(at(16.0, 16.0), 0xFF);
+                assert_eq!(at(9.0, 9.0), gray, "between the arms");
+                for dir in [-1.0, 1.0] {
+                    let arm = 16.0 + dir * 6.0;
+                    let end = 16.0 + dir * 9.0;
+                    assert_eq!(at(arm, 17.0), 0xFF);
+                    assert_eq!(at(17.0, arm), 0xFF);
+                    assert_eq!(at(end, 16.0), 0, "horizontal outline");
+                    assert_eq!(at(16.0, end), 0, "vertical outline");
+                }
+                assert_eq!(at(26.5, 16.0), 0xFF, "white rim");
+            }
+            // SAFETY: a cursor made here, not on show.
+            unsafe { DestroyCursor(cursor) }.unwrap();
+        }
+    }
+
+    #[test]
     fn each_cursor_is_kept_beside_the_others() {
         // SAFETY: reads this thread's cursor.
         let shown = |made| {
@@ -985,6 +1029,7 @@ mod tests {
             Made::Copy,
             Made::Alias,
             Made::ContextMenu,
+            Made::Cell,
         ];
         let first = all.map(shown);
         for (i, cursor) in first.iter().enumerate() {

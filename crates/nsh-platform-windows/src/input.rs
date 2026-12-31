@@ -269,6 +269,8 @@ pub(crate) enum Cursor {
     VerticalText,
     /// A crosshair.
     Crosshair,
+    /// A thick plus for selecting cells.
+    Cell,
     /// Four arrows.
     Move,
     /// Not allowed.
@@ -1332,7 +1334,8 @@ pub(crate) fn css_cursor(cursor: nsh_core::Cursor) -> Option<Cursor> {
     use nsh_core::Cursor as C;
     Some(match cursor {
         C::Auto => return None,
-        C::Default | C::Cell => Cursor::Arrow,
+        C::Default => Cursor::Arrow,
+        C::Cell => Cursor::Cell,
         C::ContextMenu => Cursor::ContextMenu,
         C::Alias => Cursor::Alias,
         C::Copy => Cursor::Copy,
@@ -6160,7 +6163,8 @@ mod tests {
         assert_eq!(css_cursor(C::ContextMenu), Some(Cursor::ContextMenu));
         assert_eq!(css_cursor(C::Alias), Some(Cursor::Alias));
         assert_eq!(css_cursor(C::Copy), Some(Cursor::Copy));
-        assert_eq!(css_cursor(C::Cell), Some(Cursor::Arrow));
+        assert_eq!(css_cursor(C::Cell), Some(Cursor::Cell));
+        assert_eq!(css_cursor(C::Crosshair), Some(Cursor::Crosshair));
         assert_eq!(css_cursor(C::AllScroll), Some(Cursor::Move));
         assert_eq!(css_cursor(C::NoDrop), Some(Cursor::NotAllowed));
         assert_eq!(css_cursor(C::Pointer), Some(Cursor::Hand));
