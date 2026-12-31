@@ -200,8 +200,9 @@ impl Overview {
     }
 
     /// What of the overview shows in the tiles `bare`
-    /// ([`nsh_core::canvas::tiles::TilePlan::bare`]), in content points: for
-    /// each, the index of a tile of the overview and the part of it.
+    /// ([`nsh_core::canvas::tiles::TilePlan::bare`]), in content points: the
+    /// index of a tile of the overview and the part of it, for each block of
+    /// them ([`blocks_of`]).
     fn pieces(&self, bare: &[TileKey]) -> Vec<(usize, Bounds<Points>)> {
         let areas: Vec<_> = self
             .tiles
@@ -209,13 +210,14 @@ impl Overview {
             .map(|(key, _)| tile_rect(*key, self.pixel_ratio))
             .collect();
         let mut pieces = Vec::new();
-        for &key in bare {
-            let hole = tile_rect(key, self.pixel_ratio);
+        for (first, last) in blocks_of(bare) {
+            let hole = tile_rect(first, self.pixel_ratio);
+            let end = tile_rect(last, self.pixel_ratio);
             for (i, area) in areas.iter().enumerate() {
                 let x = area.origin.x.0.max(hole.origin.x.0);
                 let y = area.origin.y.0.max(hole.origin.y.0);
-                let w = area.right().0.min(hole.right().0) - x;
-                let h = area.bottom().0.min(hole.bottom().0) - y;
+                let w = area.right().0.min(end.right().0) - x;
+                let h = area.bottom().0.min(end.bottom().0) - y;
                 if w > 0.0 && h > 0.0 {
                     pieces.push((i, rect(x, y, w, h)));
                 }
@@ -223,6 +225,26 @@ impl Overview {
         }
         pieces
     }
+}
+
+/// The tiles `keys`, all of one level, joined into rectangles that do not
+/// overlap: the first and the last tile of each. A zoom out leaves a ring of
+/// bare tiles, which is a few blocks rather than a bitmap to draw for each.
+fn blocks_of(keys: &[TileKey]) -> Vec<(TileKey, TileKey)> {
+    let mut keys = keys.to_vec();
+    keys.sort_unstable_by_key(|k| (k.row, k.col));
+    let mut blocks: Vec<(TileKey, TileKey)> = Vec::new();
+    for run in keys.chunk_by(|a, b| a.row == b.row && a.col + 1 == b.col) {
+        let (first, last) = (run[0], run[run.len() - 1]);
+        let above = blocks
+            .iter_mut()
+            .find(|(from, to)| (from.col, to.col, to.row + 1) == (first.col, last.col, first.row));
+        match above {
+            Some((_, to)) => *to = last,
+            None => blocks.push((first, last)),
+        }
+    }
+    blocks
 }
 
 /// The part `piece` of the tile at `area` (both in content points), in the
@@ -1071,6 +1093,37 @@ mod tests {
             ]
         );
         assert!(overview.pieces(&[key(0, 9, 0)]).is_empty(), "beside it");
+    }
+
+    /// Bare tiles side by side are drawn as one: a zoom out leaves a ring of
+    /// them around the tiles there are, nearest the middle first.
+    #[test]
+    fn bare_tiles_join_into_blocks() {
+        let key = |col, row| TileKey { level: 0, col, row };
+        assert!(blocks_of(&[]).is_empty());
+        let ring = [
+            key(1, 0),
+            key(0, 1),
+            key(2, 1),
+            key(1, 2),
+            key(0, 0),
+            key(2, 0),
+            key(0, 2),
+            key(2, 2),
+        ];
+        assert_eq!(
+            blocks_of(&ring),
+            [
+                (key(0, 0), key(2, 0)),
+                (key(0, 1), key(0, 1)),
+                (key(2, 1), key(2, 1)),
+                (key(0, 2), key(2, 2)),
+            ]
+        );
+        // A full grid is one, in any order.
+        let mut grid = ring.to_vec();
+        grid.push(key(1, 1));
+        assert_eq!(blocks_of(&grid), [(key(0, 0), key(2, 2))]);
     }
 
     /// The spare tile bitmaps go with the device, and when the windows are
