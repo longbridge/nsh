@@ -17,7 +17,7 @@ use nsh_core::{
     element::PropEnum,
     geometry::{point, px, size},
     platform::Os,
-    text_edit::clip_chars,
+    text_edit::{clip_chars, next_cluster},
 };
 use nsh_engine::EngineControl;
 use objc2::{
@@ -1881,19 +1881,28 @@ fn backspace_on_empty(view: &UIView) {
 /// to delete.
 const PADDING: &str = "                ";
 
-/// How the user's keyboard made `text` of `word`: the Backspaces that take
+/// How the user's keyboard made `text` of `known`: the Backspaces that take
 /// away what is gone, and what it typed then. A keyboard changes a word without
 /// marking it, as it makes 한 of 하: that is a Backspace for each code point it
-/// replaces. If it only deletes, the user has pressed Backspace, once.
-fn edit<'a>(word: &str, text: &'a str) -> (usize, &'a str) {
-    let kept: usize = word
+/// replaces. What is only deleted, the user deletes, to whom an emoji is one
+/// character. It may be a word at once, when Backspace is held for long.
+fn edit<'a>(known: &str, text: &'a str) -> (usize, &'a str) {
+    let kept: usize = known
         .chars()
         .zip(text.chars())
         .take_while(|(a, b)| a == b)
         .map(|(c, _)| c.len_utf8())
         .sum();
-    let (gone, typed) = (word[kept..].chars().count(), &text[kept..]);
-    (if typed.is_empty() { gone.min(1) } else { gone }, typed)
+    let (gone, typed) = (&known[kept..], &text[kept..]);
+    if !typed.is_empty() {
+        return (gone.chars().count(), typed);
+    }
+    let (mut at, mut characters) = (0, 0);
+    while at < gone.len() {
+        at = next_cluster(gone, at);
+        characters += 1;
+    }
+    (characters, typed)
 }
 
 pub(crate) struct CustomImeIvars {
@@ -2144,17 +2153,27 @@ impl CustomImeField {
     }
 
     /// Keeps the caret at the end, where all is typed: arrow keys the app does
-    /// not take and the on-screen keyboard's trackpad would move it.
+    /// not take and the on-screen keyboard's trackpad would move it. On the
+    /// next main-queue turn: to delete a word, UIKit selects it first.
     pub(crate) fn keep_caret(&self) {
-        if marked_text(self).is_some() {
-            return;
-        }
-        let end = self.endOfDocument();
-        if let Some(caret) = self.selectedTextRange()
-            && self.comparePosition_toPosition(&caret.start(), &end) != NSComparisonResult::Same
-        {
-            self.setSelectedTextRange(self.textRangeFromPosition_toPosition(&end, &end).as_deref());
-        }
+        let weak = dispatch2::MainThreadBound::new(Weak::from(self), self.mtm());
+        dispatch2::DispatchQueue::main().exec_async(move || {
+            let mtm = MainThreadMarker::new().expect("main queue");
+            let Some(field) = weak.into_inner(mtm).load() else {
+                return;
+            };
+            if marked_text(&field).is_some() {
+                return;
+            }
+            let end = field.endOfDocument();
+            if let Some(caret) = field.selectedTextRange()
+                && field.comparePosition_toPosition(&caret.start(), &end)
+                    != NSComparisonResult::Same
+            {
+                let range = field.textRangeFromPosition_toPosition(&end, &end);
+                field.setSelectedTextRange(range.as_deref());
+            }
+        });
     }
 
     /// `text` is being composed now: tells the app if it is new.
@@ -4102,6 +4121,8 @@ mod tests {
             ("ab", "a", (1, "")),
             // One emoji of two characters.
             ("a👍🏽", "a", (1, "")),
+            // A word at once.
+            ("a long", "a ", (4, "")),
         ] {
             assert_eq!(edit(word, text), change, "{word:?} to {text:?}");
         }
