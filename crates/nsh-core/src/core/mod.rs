@@ -2354,6 +2354,11 @@ pub struct Core<M: TextEngine> {
     /// waited through a burst of resizes: scroll views keep their place
     /// through it (`resize_anchor`).
     resize_settling: bool,
+    /// Windows and modals whose reported size changed, until the commit that
+    /// lays them out ends.
+    resized_roots: Vec<Key>,
+    /// What their scroll views showed before that (`resize_anchor`).
+    resized_anchors: Vec<resize_anchor::ResizeAnchor>,
     /// Ops applied, commits and their mount items ([`Core::work_counts`]).
     work: WorkCounts,
     /// The time of the commit under way by phase ([`Core::set_phase_timing`]).

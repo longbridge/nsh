@@ -36,6 +36,8 @@ impl<M: TextEngine> Core<M> {
             measure_cache: MeasureCache::default(),
             resizing_commit: 0,
             resize_settling: false,
+            resized_roots: Vec::new(),
+            resized_anchors: Vec::new(),
             work: WorkCounts::default(),
             phase_clock: PhaseClock::default(),
             pending_text: Vec::new(),
@@ -396,6 +398,9 @@ impl<M: TextEngine> Core<M> {
         if let Some(root) = self.nodes[key as usize].root.as_mut()
             && (root.reported != Some(size) || root.insets != insets)
         {
+            if root.reported.is_some() && !self.resized_roots.contains(&key) {
+                self.resized_roots.push(key);
+            }
             root.reported = Some(size);
             root.insets = insets;
             self.needs_layout = true;
