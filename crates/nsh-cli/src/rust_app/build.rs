@@ -404,6 +404,100 @@ impl RustApp {
         self.host(platform, runner, triple)
     }
 
+    /// Compiles the app of entry `entry` with nshs and the app's crates
+    /// (`nsh package --nshs`): the bytes its runner reads. `info`: what
+    /// `appInfo()` reports, as JSON (`None`: what `nsh.json` says, as a
+    /// development build).
+    pub(crate) fn nshs_package(&self, entry: &Path, info: Option<&str>) -> anyhow::Result<Vec<u8>> {
+        let (_, bytes) = self.nshs_compile(entry, info.map(std::ffi::OsStr::new))?;
+        Ok(bytes)
+    }
+
+    /// [`Self::nshs_package`] for an update over the air, with the app's
+    /// sources (`nsh_nshs::App::publish`).
+    pub(crate) fn nshs_publish(
+        &self,
+        entry: &Path,
+        info: &str,
+    ) -> anyhow::Result<(Vec<u8>, String)> {
+        let file = self.workspace.join("compile-nshs").join("app.sources");
+        let mut sources = std::ffi::OsString::from("--sources=");
+        sources.push(&file);
+        let (_, bytes) = self.nshs_compile(entry, [std::ffi::OsStr::new(info), &sources])?;
+        let text =
+            std::fs::read_to_string(&file).with_context(|| format!("read {}", file.display()))?;
+        let _ = std::fs::remove_file(&file);
+        Ok((bytes, text))
+    }
+
+    /// Compiles extension `id` with entry module `entry` for apps with this
+    /// one's crates: its code (`nsh_nshs::extensions::ExtensionCode`) and the
+    /// files it was compiled from.
+    pub(crate) fn nshs_extension(
+        &self,
+        entry: &Path,
+        id: &str,
+    ) -> anyhow::Result<(Vec<u8>, Vec<PathBuf>)> {
+        let arg = std::ffi::OsString::from(format!("--extension={id}"));
+        let (said, code) = self.nshs_compile(entry, [&arg])?;
+        Ok((code, said.lines().map(PathBuf::from).collect()))
+    }
+
+    /// Compiles the app of entry `entry` as [`Self::nshs_package`] for a
+    /// development host: whether one running the build before can go on with
+    /// it, and the bytes; `None` when nothing changed since. `restart`: the
+    /// build is no update of the one before.
+    pub(crate) fn nshs_dev_build(
+        &self,
+        entry: &Path,
+        restart: bool,
+    ) -> anyhow::Result<Option<(bool, Vec<u8>)>> {
+        // What the program goes on from.
+        let state = self.workspace.join("compile-nshs").join("app.state");
+        if restart {
+            let _ = std::fs::remove_file(&state);
+        }
+        let mut arg = std::ffi::OsString::from("--hot=");
+        arg.push(&state);
+        let (said, bytes) = self.nshs_compile(entry, Some(&arg))?;
+        Ok(match said.trim() {
+            "unchanged" => None,
+            said => Some((said == "update", bytes)),
+        })
+    }
+
+    /// Runs the app's compiler (`nsh_nshs::package_main`): what it printed and
+    /// wrote.
+    fn nshs_compile(
+        &self,
+        entry: &Path,
+        args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
+    ) -> anyhow::Result<(String, Vec<u8>)> {
+        let program = self.build_profiled(
+            &self.workspace,
+            &self.bin("compile-nshs"),
+            None,
+            true,
+            None,
+            &[],
+            "the app's compiler with nshs",
+        )?;
+        let out = self.workspace.join("compile-nshs").join("app.nshc");
+        let output = std::process::Command::new(&program)
+            .arg(entry)
+            .arg(&out)
+            .args(args)
+            .output()
+            .with_context(|| format!("run {}", program.display()))?;
+        if !output.status.success() {
+            anyhow::bail!("{}", String::from_utf8_lossy(&output.stderr).trim_end());
+        }
+        let said = String::from_utf8_lossy(&output.stdout).into_owned();
+        let bytes = std::fs::read(&out).with_context(|| format!("read {}", out.display()))?;
+        let _ = std::fs::remove_file(&out);
+        Ok((said, bytes))
+    }
+
     /// The development host `nsh test --target` runs the app in: a Rust
     /// app's too, built with its root (its runners have no dev server
     /// client), which it runs when the test session says so.
@@ -734,6 +828,11 @@ impl RustApp {
             // The runner profile strips, but `symbols/<abi>` below keeps the
             // symbol table for crash reports: the APK's copy is stripped here.
             cargo.env("CARGO_PROFILE_RUNNER_STRIP", "false");
+            if build.profile == Some(RUNNER_PROFILE) {
+                // Only here: a development session's link would pay for it on
+                // every edit (`templates/android_build.rs`).
+                cargo.env("NSH_FOLD_IDENTICAL_CODE", "1");
+            }
             let lib = self.build_with(cargo, &build)?;
             let dir = out.join("lib").join(&abi);
             fs::create_dir_all(&dir)?;
@@ -2530,16 +2629,17 @@ pub(super) fn fast_linker_config_linux(
             }
         }
     }
-    if let Some(lld) = bundled_lld.filter(|p| p.is_file()) {
-        let escaped = lld
-            .to_string_lossy()
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"");
-        return Some(format!(
-            "target.{host}.rustflags=[\"-C\", \"link-arg=-fuse-ld={escaped}\"]"
-        ));
-    }
-    None
+    // GCC takes only a linker's name in `-fuse-ld` (clang takes a path, too), so
+    // `-B` adds the directory to where both look for it. A rustc that brings its
+    // own `ld.lld` names that directory first, and its linker runs.
+    let dir = bundled_lld.filter(|p| p.is_file())?.parent()?;
+    let dir = dir
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    Some(format!(
+        "target.{host}.rustflags=[\"-C\", \"link-arg=-B{dir}\", \"-C\", \"link-arg=-fuse-ld=lld\"]"
+    ))
 }
 
 /// Selects `lld-link.exe` on Windows when present on `PATH`.
@@ -2674,6 +2774,26 @@ pub(super) fn web_runtime_file(kind: crate::runtime::WebKind, rust: bool) -> &'s
 /// dev builds avoid ~20+ seconds of LLVM `-O3` codegen.
 pub(super) const DEV_OPTIMIZED_CRATES: &[&str] =
     &["quickjs-jit-sys", "taffy", "objc2", "objc2-encode"];
+
+/// The same where the hosts have nshs ([`Nsh::has_nshs`]): it compiles an
+/// app from its TypeScript, which takes minutes with an unoptimized compiler.
+/// nsh's own `Cargo.toml` optimizes the same ones (a test checks).
+pub(super) const NSHS_OPTIMIZED_CRATES: &[&str] = &[
+    "nshs",
+    "cranelift-codegen",
+    "cranelift-frontend",
+    "cranelift-entity",
+    "cranelift-bforest",
+    "cranelift-bitset",
+    "cranelift-control",
+    "cranelift-module",
+    "cranelift-jit",
+    "regalloc2",
+    "oxc_parser",
+    "oxc_ast",
+    "oxc_allocator",
+    "oxc_syntax",
+];
 
 /// The profile the generated workspace builds release runners with
 /// (`nsh package`): `release` with fat LTO over one codegen unit and no

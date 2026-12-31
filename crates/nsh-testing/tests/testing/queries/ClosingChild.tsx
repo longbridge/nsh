@@ -102,7 +102,7 @@ function ThrowCase() {
     return <Text>{`Throws ${n}`}</Text>;
   };
   return (
-    <ErrorBoundary fallback={(error: Error) => <Text>{`Failed ${error.message}`}</Text>}>
+    <ErrorBoundary fallback={(error) => <Text>{`Failed ${(error as Error).message}`}</Text>}>
       <Button id="throw" onPress={() => count.set(2)} />
       <Popover {...fade} open={true} trigger={<View style={{ width: 40, height: 40 }} />}>
         {child(count())}
@@ -133,7 +133,7 @@ function KeptCase() {
 
 const shown = signal("popovers");
 mount(() => (
-  <ErrorBoundary fallback={(error: Error) => <Text>{`Caught ${error.message}`}</Text>}>
+  <ErrorBoundary fallback={(error) => <Text>{`Caught ${(error as Error).message}`}</Text>}>
     <View style={{ flex: 1 }}>
       <Button id="show-sheet" onPress={() => shown.set("sheet")} />
       {shown() === "sheet" ? <SheetCase /> : (

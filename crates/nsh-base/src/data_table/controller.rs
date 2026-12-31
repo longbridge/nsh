@@ -1040,8 +1040,11 @@ impl Dt {
 
     /// The rows to make (tracked): those in view and a reach around them.
     pub(crate) fn row_window(&self) -> Vec<usize> {
-        let rows = self.row_count();
-        self.rows_window.rows(self.visible_rows(), rows).collect()
+        let (g, rows) = (self.geo(), self.row_count());
+        let fit = (g.y.viewport / g.row_height as f64).ceil().max(0.0) as usize;
+        self.rows_window
+            .rows_fitting(Self::rows_in(&g, rows), fit, rows)
+            .collect()
     }
 
     /// The scrolling columns to make, as definition indexes (tracked).

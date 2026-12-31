@@ -11,7 +11,7 @@ use std::{
 
 use crossbeam_channel::Receiver;
 use nsh_core::{ApproxTextEngine, MountBatch, Size};
-use nsh_engine::{Bundle, Engine, EngineConfig, Environment};
+use nsh_engine::{Engine, EngineConfig, Environment};
 use tokio_tungstenite::tungstenite;
 
 use crate::{ChannelSink, rust_classes::shown};
@@ -34,14 +34,14 @@ fn start(body: &str, capabilities: &str) -> (Engine, Receiver<MountBatch>) {
 import websocket, {{ connect }} from "websocket";
 import * as namespace from "websocket";
 const shown = signal("waiting");
-const report = (text) => shown.set(`done ${{text}}`);
+const report = (text: string) => shown.set(`done ${{text}}`);
 {body}
 mount(() => <Text>{{shown()}}</Text>);
 "#
         ),
     )
     .unwrap();
-    let bundled = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundled = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,
         split: false,
@@ -50,7 +50,7 @@ mount(() => <Text>{{shown()}}</Text>);
     })
     .unwrap();
     let _ = std::fs::remove_dir_all(&dir);
-    let bundle = Bundle::source(bundled.code)
+    let bundle = crate::vm::source(bundled.code)
         .with_capabilities_json(Some(capabilities))
         .unwrap();
     let (tx, rx) = crossbeam_channel::unbounded();
@@ -139,20 +139,20 @@ fn a_connection_round_trips_text_and_bytes_with_its_headers() {
     "X-Shell-Test": "yes", "aUtHoRiZaTiOn": "Bearer shell-token", "cOoKiE": "session=shell; theme=dark"
   }} }});
   const pending = socket.read();
-  const refused = (p) => p.then(() => "done", (e) => `${{e.constructor.name}}:${{e.code}}`);
+  const refused = (p: Promise<any>) => p.then(() => "done", (e) => `${{e.constructor.name}}:${{e.code}}`);
   if (await refused(socket.read()) !== "TypeError:undefined") throw Error("a second read rejects");
   await socket.write("shell");
   if (await pending !== "shell") throw Error("text round trip");
   await socket.write(new Uint8Array([3, 7]));
   const bytes = await socket.read();
   if (!(bytes instanceof Uint8Array) || bytes.join(",") !== "3,7") throw Error("binary round trip");
-  if (await refused(socket.write(42)) !== "TypeError:undefined") throw Error("a number rejects");
+  if (await refused((async () => await socket.write(42 as never))()) !== "TypeError:undefined") throw Error("a number rejects");
   if (await refused(socket.write("x".repeat(8 * 1024 * 1024 + 1))) !== "RangeError:ERR_OUT_OF_RANGE") throw Error("the size limit rejects");
   // Close codes and reasons the app may not send reject, and close nothing.
-  for (const [code, reason] of [[1001], [2999], [5000], [3000.5], [1000, "x".repeat(124)]]) {{
+  for (const [code, reason] of [[1001], [2999], [5000], [3000.5], [1000, "x".repeat(124)]] as [number, string?][]) {{
     if (await refused(socket.close(code, reason)) !== "RangeError:ERR_OUT_OF_RANGE") throw Error(`close(${{code}}) rejects`);
   }}
-  if (socket.closeCode !== null || socket.closeReason !== null) throw Error("open: no close code");
+  if (`${{socket.closeCode}} ${{socket.closeReason}}` !== "null null") throw Error("open: no close code");
   await socket.close(4001, "bye");
   if (socket.closeCode !== 4001 || socket.closeReason !== "bye") throw Error(`closed with ${{socket.closeCode}} ${{socket.closeReason}}`);
   if (await socket.read() !== null) throw Error("a read after close resolves null");
@@ -168,16 +168,15 @@ fn a_connection_round_trips_text_and_bytes_with_its_headers() {
 
 #[test]
 fn bad_urls_options_and_grants_reject() {
-    let (_engine, rx) = start(
-        r#"(async () => {
+    let app = r#"(async () => {
   // A function returning a promise never throws: each call rejects.
-  const refused = (url, options) => {
+  const refused = (url: string, options?: any) => {
     let promise;
     try { promise = connect(url, options); } catch { return "threw"; }
     return promise.then(() => "connected", (e) => e instanceof TypeError ? "TypeError" : `${e.code} ${e.permission} ${e.resource}`);
   };
   for (const options of [
-    42, { protocols: ["chat"] }, { headers: 42 },
+    42, { protocols: 42 }, { protocol: "chat" }, { headers: 42 },
     { headers: { "pRoXy-AuThOrIzAtIoN": "secret" } },
     { headers: { hOsT: "evil" } }, { headers: { cOnNeCtIoN: "evil" } }, { headers: { uPgRaDe: "evil" } },
     { headers: { "sEc-WeBsOcKeT-kEy": "evil" } }, { headers: { "sEc-WeBsOcKeT-fUtUrE": "evil" } },
@@ -196,9 +195,17 @@ fn bad_urls_options_and_grants_reject() {
     headers: { Authorization: "Bearer token", Cookie: "session=token" },
   }));
   report(results.join("|"));
-})().catch((e) => report(String(e)));"#,
-        LOOPBACK,
-    );
+})().catch((e) => report(String(e)));"#;
+    // (On nshs what the app calls it with is checked before the call: an
+    // argument of another type throws its `TypeError` there.)
+    let app = match crate::vm::nshs() {
+        true => app.replace(
+            "catch { return \"threw\"; }",
+            "catch (e) { return e.name; }",
+        ),
+        false => app.to_owned(),
+    };
+    let (_engine, rx) = start(&app, LOOPBACK);
     assert_eq!(
         shown(&rx, "done"),
         "done TypeError|TypeError|TypeError|ERR_ACCESS_DENIED network ws://example.com/|\
@@ -226,14 +233,14 @@ fn both_websocket_apis_share_the_vm_cap() {
     let address = listener.local_addr().unwrap();
     let (_engine, rx) = start(
         &format!(
-            r#"const open = [];
+            r#"const open: unknown[] = [];
 for (let i = 0; i < 16; i++) open.push(new WebSocket("ws://{address}/"));
 for (let i = 0; i < 16; i++) open.push(connect("ws://{address}/").catch(() => {{}}));
-globalThis.keep = open;
+setTimeout(() => open.length, 60000);
 // The constructor throws, as it does for a used-up quota; the module's
 // function rejects.
 let thrown = false;
-try {{ new WebSocket("ws://{address}/"); }} catch (e) {{ thrown = e.code === "ERR_NSH_QUOTA_EXCEEDED"; }}
+try {{ new WebSocket("ws://{address}/"); }} catch (e: any) {{ thrown = e.code === "ERR_NSH_QUOTA_EXCEEDED"; }}
 connect("ws://{address}/").then(() => false, (e) => e.code === "ERR_NSH_QUOTA_EXCEEDED")
   .then((rejected) => report(`${{thrown}} ${{rejected}}`));"#
         ),
@@ -241,6 +248,62 @@ connect("ws://{address}/").then(() => false, (e) => e.code === "ERR_NSH_QUOTA_EX
     );
     assert_eq!(shown(&rx, "done"), "done true true");
     drop(listener);
+}
+
+#[test]
+fn the_global_websocket_has_a_browsers_states_and_events() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut socket = tungstenite::accept(tcp).unwrap();
+        for _ in 0..2 {
+            let message = socket.read().unwrap();
+            socket.send(message).unwrap();
+        }
+        // The app's close frame, answered.
+        let _ = socket.read();
+        let _ = socket.flush();
+    });
+    let (_engine, rx) = start(
+        &format!(
+            r#"const log: string[] = [];
+const named = (make: () => unknown): string => {{
+  try {{ make(); return "none"; }} catch (e: any) {{ return e.name; }}
+}};
+log.push(named(() => new WebSocket("ftp://{address}/")));
+log.push(named(() => new WebSocket("ws://{address}/", ["a", "a"])));
+const ws = new WebSocket("ws://{address}/chat");
+ws.binaryType = "arraybuffer";
+log.push(`${{ws.readyState}} ${{ws.url === "ws://{address}/chat"}} ${{named(() => ws.send("early"))}}`);
+ws.onopen = () => {{
+  log.push(`open ${{ws.readyState}}`);
+  ws.send("hi");
+  ws.send(new Uint8Array([3, 4]));
+}};
+ws.onmessage = (event) => {{
+  const data: unknown = event.data;
+  log.push(data instanceof ArrayBuffer ? new Uint8Array(data).join("-") : String(data));
+  if (data instanceof ArrayBuffer) {{
+    ws.close(1000, "done");
+    log.push(`closing ${{ws.readyState}}`);
+  }}
+}};
+ws.addEventListener("message", () => log.push("listener"), {{ once: true }});
+ws.onclose = (event) => {{
+  log.push(`${{event.code}} ${{event.reason}} ${{event.wasClean}} ${{ws.readyState}}`);
+  report(log.join(", "));
+}};"#
+        ),
+        LOOPBACK,
+    );
+    assert_eq!(
+        shown(&rx, "done"),
+        "done SyntaxError, SyntaxError, 0 true InvalidStateError, open 1, hi, listener, 3-4, \
+         closing 2, 1000 done true 3"
+    );
+    server.join().unwrap();
 }
 
 #[test]
@@ -257,8 +320,9 @@ fn dropping_the_engine_closes_its_connections() {
     });
     let (engine, rx) = start(
         &format!(
-            r#"connect("ws://{address}/").then((socket) => {{
-  globalThis.socket = socket;
+            r#"const held: unknown[] = [];
+connect("ws://{address}/").then((socket) => {{
+  held.push(socket);
   socket.read().catch(() => {{}});
   report("connected");
 }}, (e) => report(String(e)));"#

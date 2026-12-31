@@ -16,6 +16,14 @@ use crate::error::JsError;
 /// in the browser too. The test below holds the linked engine to this record.
 pub const BYTECODE_VERSION: &str = "quickjs-ng-0.18.0+d7215b0/bc29/le";
 
+/// The version of the linked QuickJS-NG (`0.18.0`), as it says itself.
+pub fn quickjs_version() -> String {
+    // SAFETY: returns a static NUL-terminated string.
+    unsafe { std::ffi::CStr::from_ptr(rquickjs::qjs::JS_GetVersion()) }
+        .to_string_lossy()
+        .into_owned()
+}
+
 /// The `-sys` crates whose QuickJS-NG [`BYTECODE_VERSION`] names: (package,
 /// version). The test `engines_build_the_named_quickjs` holds them to the
 /// lockfile.
@@ -233,7 +241,6 @@ fn has_dynamic_import(source: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::CStr;
 
     use super::*;
 
@@ -369,10 +376,7 @@ mod tests {
     /// its release, and the format byte bytecode starts with.
     #[test]
     fn bytecode_version_matches_linked_engine() {
-        // SAFETY: returns a static NUL-terminated string.
-        let engine = unsafe { CStr::from_ptr(rquickjs::qjs::JS_GetVersion()) }
-            .to_str()
-            .unwrap();
+        let engine = quickjs_version();
         assert!(
             BYTECODE_VERSION.starts_with(&format!("quickjs-ng-{engine}+")),
             "linked QuickJS-NG {engine}, BYTECODE_VERSION says {BYTECODE_VERSION}"
