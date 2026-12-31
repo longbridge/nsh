@@ -1214,8 +1214,9 @@ impl Load {
 impl Drop for Load {
     fn drop(&mut self) {
         if self.ticket.is_some() {
-            WAITING.with_borrow_mut(|w| w.remove(&self.ids.0));
-            PROGRESS.with_borrow_mut(|p| p.remove(&self.ids.1));
+            // `try_with`: the view may drop as the thread ends.
+            let _ = WAITING.try_with(|w| w.borrow_mut().remove(&self.ids.0));
+            let _ = PROGRESS.try_with(|p| p.borrow_mut().remove(&self.ids.1));
         }
     }
 }
