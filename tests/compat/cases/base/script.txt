@@ -5307,6 +5307,10 @@ tap id:swap
 expect Primary column: 1
 tap id:read
 expect Value selection: 0:2-0:3 0:0-0:1
+# From HTTPP|arser move back to P, then select Parser.
+tap id:subword
+tap id:read
+expect Value selection: 0:4-0:10
 
 # base-diff
 tap id:case-base-diff
