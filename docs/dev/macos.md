@@ -1205,7 +1205,8 @@ the focus where it is, except that a press outside a field that edits ends the
 editing (the root takes the focus) unless it starts a text selection, as on
 Windows and in browsers: a list's keys then reach the app, not the field. A
 press on a text to select takes the focus from a view (the root takes it), so
-the copy shortcut and the arrows act on the selection. The root refuses
+the copy shortcut and the arrows act on the selection, and one outside a
+`ShortcutInput` ends its recording unless it is on a control. The root refuses
 AppKit's own first-responder move during any other press
 (`input::press_keeps_focus`), so `input::down` alone decides.
 

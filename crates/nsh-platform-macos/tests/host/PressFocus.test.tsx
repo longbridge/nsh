@@ -27,3 +27,14 @@ test("a slider pressed with the mouse still takes the arrows", async () => {
   await app.keyboard.press("right");
   await app.waitFor("Value: 51");
 });
+
+// It takes every key while it has the focus: left there, it would record the
+// app's next shortcut.
+test("a press on the page ends the recording of a shortcut", async () => {
+  const app = await open("./PressFocus.tsx", { width: 400, height: 400 });
+  await app.waitFor("Focus: none");
+  for (const _ of [...stops, "shortcut"]) await app.keyboard.press("tab");
+  await app.waitFor("Focus: shortcut");
+  await app.drag("id:page", { x: 0, y: 0 });
+  await app.waitFor("Focus: none");
+});
