@@ -201,6 +201,9 @@ jobs:
           dbus-run-session -- xvfb-run -a cargo test -p nsh-platform-linux --no-default-features --features dev --lib -- --include-ignored --nocapture window::tests::a_token_is_the_only_activation_on_wayland window::tests::a_newer_press_drops_the_activation_token
           # A window hidden after it was minimized once shows restored (#8647).
           dbus-run-session -- xvfb-run -a cargo test -p nsh-platform-linux --no-default-features --features dev --lib window::tests::a_window_hidden_after_minimizing -- --ignored --nocapture
+          # The host exits at the end of a test, not three seconds later when
+          # `nsh test` ends it.
+          dbus-run-session -- xvfb-run -a cargo test -p nsh-platform-linux --no-default-features --features dev --lib app::tests::a_tests_quit -- --nocapture
           # An open overlay's popup the compositor took down shows again with
           # the window's focus.
           dbus-run-session -- xvfb-run -a cargo test -p nsh-platform-linux --no-default-features --features dev --lib popup::tests::a_popup_the_compositor -- --nocapture
