@@ -1219,6 +1219,69 @@ impl InputState {
         });
     }
 
+    /// The insertion point of a focused multiline field, when it can be the
+    /// line being typed: no selection, no active composition.
+    fn typing_position(&self, e: &Editor) -> Option<u32> {
+        if !self.focused.get() || !self.multiline() || self.is_composing() {
+            return None;
+        }
+        let client = e.props().client;
+        if client.left >= client.right || client.top >= client.bottom {
+            return None;
+        }
+        let (start, end) = e.raw_selection();
+        (start == end).then_some(end)
+    }
+
+    /// Before a step that makes the field shorter: the typing position it has
+    /// to keep in view and, when the width stays, how far that has to scroll.
+    /// The text is laid out here already, and only the height changes then, so
+    /// there is nothing to ask again after the step.
+    fn typing_before_resize(&self, e: &Editor, new: RECT) -> Option<(u32, Option<i32>)> {
+        let old = e.props().client;
+        let now = new.bottom - new.top;
+        if now >= old.bottom - old.top {
+            return None;
+        }
+        let at = self.typing_position(e)?;
+        let pitch = line_pitch(&self.config.borrow().style) * self.scale.get();
+        let same_width = old.right - old.left == new.right - new.left;
+        if same_width && e.is_before_row(at, e.first_row() + rows_in(now, pitch)) {
+            return None;
+        }
+        if !is_near_view(e, at, pitch) {
+            return None;
+        }
+        let y = line_in_view(e, at)?;
+        if !same_width {
+            return Some((at, None));
+        }
+        let line = (pitch.ceil() as i32).max(1);
+        let dy = (y - old.top) - (now - line).max(0);
+        (dy > 0).then_some((at, Some(dy)))
+    }
+
+    /// Before new line metrics: the typing position if it is in view, its
+    /// lines `pitch` pixels apart by now.
+    fn typing_before_metrics(&self, e: &Editor, pitch: f32) -> Option<u32> {
+        let at = self.typing_position(e)?;
+        let shown = is_near_view(e, at, pitch)
+            && (is_shown_whole(e, at, pitch) || line_in_view(e, at).is_some());
+        shown.then_some(at)
+    }
+
+    fn keep_typing_line_in_view(&self, e: &Editor, at: u32) {
+        let pitch = line_pitch(&self.config.borrow().style) * self.scale.get();
+        if is_shown_whole(e, at, pitch) {
+            return;
+        }
+        let client = e.props().client;
+        let line = (pitch.ceil() as i32).max(1);
+        let last = client.bottom.saturating_sub(line).max(client.top);
+        let y = e.position(at).y;
+        scroll_down_by(e, y.saturating_sub(y.clamp(client.top, last)));
+    }
+
     /// Tells RichEdit its client rectangle and transform if either changed, and
     /// whether the text wraps, which changes as the field becomes narrow or
     /// stops being narrow.
@@ -1266,15 +1329,23 @@ impl InputState {
             // changed (its lines kept the width they were first laid out
             // at until it next drew).
             let size = |r: RECT| (r.right - r.left, r.bottom - r.top);
-            let resized = if size(old) != size(client) {
+            let before = size(old);
+            let after = size(client);
+            let resized = if before != after {
                 TXTBIT_EXTENTCHANGE
             } else {
                 0
             };
+            let typing = self.typing_before_resize(e, client);
             if old != RECT::default() {
                 e.shift_caret(client.left - old.left, client.top - old.top);
             }
             e.update(|p| p.client = client, TXTBIT_CLIENTRECTCHANGE | resized);
+            match typing {
+                Some((_, Some(dy))) => scroll_down_by(e, dy),
+                Some((at, None)) => self.keep_typing_line_in_view(e, at),
+                None => {}
+            }
         } else if transform_changed {
             // The client rectangle stayed put (e.g. a zoom around the field's
             // origin), but client-to-screen mapping changed for TSF/IME.
@@ -1685,6 +1756,18 @@ impl InputState {
         if shrink_client.is_some() {
             notify |= TXTBIT_CLIENTRECTCHANGE | TXTBIT_EXTENTCHANGE;
         }
+        let height = (style.font_size.0 * s * twips).round() as i32;
+        let line = if config.multiline {
+            line_pitch(style)
+        } else {
+            self.font_line().height
+        };
+        let spacing = (line * s * twips).round() as i32;
+        let old_spacing = e.props().para_format.dyLineSpacing;
+        let resizing = e.props().char_format.Base.yHeight != height || old_spacing != spacing;
+        let typing = resizing
+            .then(|| self.typing_before_metrics(e, old_spacing as f32 / twips))
+            .flatten();
         e.update(
             |p| {
                 let cf = &mut p.char_format;
@@ -1706,7 +1789,7 @@ impl InputState {
                     | CFM_COLOR
                     | CFM_SPACING
                     | CFM_LCID;
-                cf.Base.yHeight = (style.font_size.0 * s * twips).round() as i32;
+                cf.Base.yHeight = height;
                 // The weight alone: with CFM_BOLD in the mask too, RichEdit
                 // takes the bold effect over wWeight, and no CFE_BOLD meant
                 // every weight drew at 400 (#4715).
@@ -1741,13 +1824,8 @@ impl InputState {
                 // own is taller for some fonts (Maple Mono NF CN), which put
                 // the text and the caret below the center, cut off at the
                 // bottom, while the placeholder drawn here stayed centered.
-                let line = if config.multiline {
-                    line_pitch(style)
-                } else {
-                    self.font_line().height
-                };
                 pf.bLineSpacingRule = 4;
-                pf.dyLineSpacing = (line * s * twips).round() as i32;
+                pf.dyLineSpacing = spacing;
                 p.bits = bits;
                 if let Some(client) = shrink_client {
                     p.client = client;
@@ -1811,6 +1889,9 @@ impl InputState {
         self.clear_fallback_faces();
         let text = Self::editor_units(e);
         self.apply_fallback_faces_to(e, resolved, &text, had_fallback);
+        if let Some(at) = typing {
+            self.keep_typing_line_in_view(e, at);
+        }
     }
 
     /// The selection's background and text RichEdit draws with
@@ -2532,6 +2613,50 @@ fn indicator_thumb(
         thick,
         thumb,
     ))
+}
+
+/// How many lines `pitch` pixels apart fit whole in `height` pixels, however
+/// RichEdit rounds them.
+fn rows_in(height: i32, pitch: f32) -> i32 {
+    height.max(0) / (pitch.ceil() as i32).max(1)
+}
+
+/// Whether the display line of `at` surely shows whole, asked by line numbers
+/// alone: measuring in a line ([`Editor::position`]) costs several times that.
+fn is_shown_whole(e: &Editor, at: u32, pitch: f32) -> bool {
+    // First: after a change it lays out the lines the others answer from.
+    let Some(row) = e.line_at(at) else {
+        return false;
+    };
+    let below = row as i32 - e.first_row();
+    let client = e.props().client;
+    // The view's top can cut the first line.
+    (below > 0 || (below == 0 && e.scroll_pos().y <= 0))
+        && below < rows_in(client.bottom - client.top, pitch)
+}
+
+/// Whether `at` is above, in or just below the view. Farther down RichEdit
+/// would lay out every line on the way to say where it is.
+fn is_near_view(e: &Editor, at: u32, pitch: f32) -> bool {
+    let client = e.props().client;
+    let rows = (client.bottom - client.top) / (pitch as i32).max(1) + 2;
+    e.is_before_row(at, e.first_row() + rows)
+}
+
+/// The top of the display line of `at`, if that is in view.
+fn line_in_view(e: &Editor, at: u32) -> Option<i32> {
+    let client = e.props().client;
+    let y = e.position(at).y;
+    (client.top..client.bottom).contains(&y).then_some(y)
+}
+
+fn scroll_down_by(e: &Editor, dy: i32) {
+    if dy != 0 {
+        let mut scroll = e.scroll_pos();
+        scroll.y = scroll.y.saturating_add(dy).max(0);
+        e.set_scroll_pos(scroll);
+        e.mark_visual_dirty();
+    }
 }
 
 /// The distance between lines of several lines in `style`, as the core
@@ -6957,6 +7082,75 @@ mod tests {
         assert_eq!(line_count(&input), wide);
     }
 
+    #[test]
+    fn a_shorter_field_keeps_the_typing_line_in_view() {
+        let surface = Surface::new(Default::default());
+        let (view, input) = multiline(&surface, 20.0, (300.0, 120.0));
+        focus(&view);
+        replace_selection(&input, "one\ntwo\nthree\nfour\nfive\nsix");
+        process(&surface, &view, &input);
+        let end = input.selection().1;
+        let visible = || {
+            let client = input.client();
+            (client.top..client.bottom).contains(&editor(&input).position(end).y)
+        };
+        assert!(visible());
+        resize(&view, (300.0, 40.0));
+        assert!(visible());
+        scroll_to(&view, Points(0.0));
+        assert!(!visible());
+        resize(&view, (300.0, 60.0));
+        assert!(!visible());
+        resize(&view, (300.0, 40.0));
+        assert_eq!(scrolled(&input), 0);
+        destroyed(&surface);
+    }
+
+    #[test]
+    fn larger_text_keeps_the_typing_line_in_view_in_an_inactive_window() {
+        let surface = Surface::new(Default::default());
+        let (view, input) = multiline(&surface, 20.0, (300.0, 120.0));
+        focus(&view);
+        replace_selection(&input, "one\ntwo\nthree\nfour\nfive\nsix");
+        process(&surface, &view, &input);
+        window_focus(&surface, false);
+        let end = input.selection().1;
+        let client = input.client();
+        assert!((client.top..client.bottom).contains(&editor(&input).position(end).y));
+        let mut cfg = input.config.borrow().clone();
+        cfg.style.font_size = Points(24.0);
+        cfg.style.line_height = Points(30.0);
+        config(&surface, &view, &cfg);
+        assert!((client.top..client.bottom).contains(&editor(&input).position(end).y));
+        destroyed(&surface);
+    }
+
+    /// A caret the field still has room for stays where it is, and one below a
+    /// first line that shows only in part moves up by just what it lacks.
+    #[test]
+    fn a_shorter_field_scrolls_only_as_far_as_the_typing_line_needs() {
+        let surface = Surface::new(Default::default());
+        let (view, input) = multiline(&surface, 20.0, (300.0, 120.0));
+        focus(&view);
+        replace_selection(&input, "one\ntwo\nthree\nfour\nfive\nsix");
+        process(&surface, &view, &input);
+        // On the second line, which every step below has room for.
+        assert!(editor(&input).try_set_selection(5, 5));
+        process(&surface, &view, &input);
+        for height in [100.0, 60.0, 40.0] {
+            resize(&view, (300.0, height));
+            assert_eq!(scrolled(&input), 0, "{height}");
+        }
+        // The first line is cut by half: two whole lines do not fit below it.
+        resize(&view, (300.0, 60.0));
+        scroll_to(&view, Points(10.0));
+        assert!(editor(&input).try_set_selection(10, 10));
+        process(&surface, &view, &input);
+        resize(&view, (300.0, 40.0));
+        assert_eq!(scrolled(&input), 20);
+        destroyed(&surface);
+    }
+
     /// A composer that grows a line as its text wraps: RichEdit scrolled its
     /// one line to the caret on the second, and once the field is two lines
     /// tall it shows both, from the first, with nothing blank below.
@@ -6975,6 +7169,26 @@ mod tests {
         assert_eq!(e.position(0).y, input.client().top);
         assert_eq!(input.text_scroll(), Some((0, 0)));
         destroyed(&surface);
+    }
+
+    #[test]
+    fn a_field_grown_to_fit_fractional_lines_starts_at_the_top() {
+        for (pitch, scale) in [(20.25, 1.0), (20.25, 1.25), (20.25, 1.5)] {
+            let surface = Surface::new(Default::default());
+            let (view, input) = multiline(&surface, pitch, (300.0, pitch));
+            surface.resized((1200, 900), scale);
+            input.follow(&view);
+            focus_editor(&input);
+            replace_selection(&input, WRAPPING);
+            process(&surface, &view, &input);
+            let e = editor(&input);
+            assert!(scrolled(&input) > 0);
+            let height = e.vscroll().1 as f32 / scale;
+            resize(&view, (300.0, height));
+            assert_eq!(scrolled(&input), 0, "pitch {pitch} at {scale}x");
+            assert_eq!(e.position(0).y, input.client().top);
+            destroyed(&surface);
+        }
     }
 
     /// A press on the second of the lines the field shows puts the caret
