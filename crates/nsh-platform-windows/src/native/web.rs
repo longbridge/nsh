@@ -114,7 +114,7 @@
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, VecDeque},
-    hash::{DefaultHasher, Hash, Hasher},
+    hash::{BuildHasher, Hasher, RandomState},
     path::{Path, PathBuf},
     rc::{Rc, Weak},
     sync::{
@@ -3371,7 +3371,7 @@ impl WebItem {
                 WebSource::Html { html, .. } if html.len() > INLINE_HTML_MAX => {
                     self.clear_html(Some(webview));
                     self.serve_long_html(webview)
-                        .and_then(|()| self.navigate_html(webview, &long_html_url(html), html))
+                        .and_then(|()| self.navigate_html(webview, &long_html_url(), html))
                 }
                 WebSource::Html { html, .. } => {
                     self.clear_html(Some(webview));
@@ -5321,12 +5321,11 @@ fn escape_webview_filter(uri: &str) -> String {
 /// HTML is.
 ///
 /// Its page has an origin, unlike shorter HTML's: a `sandbox` header would
-/// take that away, but from the sites in the page's frames too. Each document
-/// has its own instead, so none reads what another stored.
-fn long_html_url(html: &str) -> String {
-    let mut hasher = DefaultHasher::new();
-    html.hash(&mut hasher);
-    format!("http://nsh-{:016x}.invalid:1/", hasher.finish())
+/// take that away, but from the sites in the page's frames too. So each load
+/// has an address of its own, and no page reads what another stored.
+fn long_html_url() -> String {
+    let random = RandomState::new().build_hasher().finish();
+    format!("http://nsh-{random:016x}.invalid:1/")
 }
 
 /// What follows the address in a `url` at one of [`long_html_url`].
@@ -6224,8 +6223,8 @@ mod tests {
 
         let (surface, item) = test_web_item();
         set_events(&surface, &[EventKind::Error]);
-        let address = long_html_url("<p>long</p>");
-        assert_ne!(address, long_html_url("<p>another</p>"));
+        let address = long_html_url();
+        assert_ne!(address, long_html_url());
         let show = |base: &str| {
             let html = HtmlDocument::new(base.into(), Arc::from("<p>long</p>"));
             *item.html.borrow_mut() = Some(html);
