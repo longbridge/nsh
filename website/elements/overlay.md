@@ -129,11 +129,13 @@ bar sticks and the list scrolls.
 The overlay skips shifts driven by animated `top`, `left` or `stickyHeaderOffset`. It also skips the sideways shift that a
 right-to-left horizontal list applies to a pinned row.
 
-A transform such as `translate`, on the anchor or on a view around it, does not count either. The overlay opens where the
-anchor would be without it.
+The overlay follows a static translation of the anchor or a view around it, even if you change it while the overlay is
+open. For example, `translate-x-1/2` on a button moves its menu by half the button's width. Zooming a scroll view
+around the button scales that distance too.
 
-To move an anchor, change its layout, for example `top` on an absolutely positioned view. If it has to move by a
-transform, pass `anchor` the `Bounds` where it is drawn instead of the view:
+If the anchor or a view around it rotates, scales or has a transform driven by an animated value, the overlay
+ignores transforms along that path. It does not follow native transitions frame by frame. You can pass `anchor`
+the `Bounds` where the view is drawn.
 
 - `measure()` leaves the transform out as well, so add the offset to its result yourself.
   In a zoomed scroll view its size is the one before the zoom: multiply it by the `zoomScale` that `onScroll` reports,

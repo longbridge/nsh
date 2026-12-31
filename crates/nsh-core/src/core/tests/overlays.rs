@@ -2301,6 +2301,58 @@ fn popup_after_scroll(c: &mut Core<FakeEngine>, scroll: NodeId, x: f32, y: f32) 
     (origin.x.0, origin.y.0)
 }
 
+#[test]
+fn an_open_overlay_follows_translations_added_changed_and_removed() {
+    use crate::overlay::OverlayAnchor;
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &at(12.0, 14.0, 100.0, 50.0));
+    add(&mut c, 4, Tag::View, 2, &at(20.0, 6.0, 48.0, 24.0));
+    popup_below(&mut c, OverlayAnchor::Node(4));
+    assert_eq!(shown_at(&c, 90).origin, point(px(32.0), px(44.0)));
+
+    for (parent, trigger, x, y) in [
+        ("", "translate-x-1/2", 56.0, 44.0),
+        ("translate-y-1/2", "translate-x-2", 40.0, 69.0),
+        ("translate-y-1/2", "", 32.0, 69.0),
+        ("", "", 32.0, 44.0),
+        ("rotate-45", "translate-x-2", 32.0, 44.0),
+    ] {
+        apply(&mut c, vec![class_op(2, parent), class_op(4, trigger)]);
+        c.commit();
+        assert_eq!(
+            shown_at(&c, 90).origin,
+            point(px(x), px(y)),
+            "{parent} {trigger}"
+        );
+        assert_eq!(c.measure(4).unwrap().page, point(px(32.0), px(20.0)));
+    }
+}
+
+#[test]
+fn an_overlay_counts_each_translation_at_its_own_zoom() {
+    use crate::overlay::OverlayAnchor;
+    for zoom in [0.5, 1.0, 2.0] {
+        let c = beside_a_zoomed_anchor(zoom, OverlayAnchor::Content(4), |c| {
+            add(c, 4, Tag::View, 2, &at(20.0, 30.0, 48.0, 24.0));
+            apply(
+                c,
+                vec![class_op(2, "translate-x-2"), class_op(4, "translate-x-2")],
+            );
+        });
+        // The scroll view moves 8 points. Its trigger moves 8 content points.
+        let anchor = c.overlay(c.key(8).unwrap()).unwrap().native_anchor.unwrap();
+        assert_eq!(
+            anchor.bounds,
+            rect(
+                38.0 + 28.0 * zoom,
+                50.0 + 30.0 * zoom,
+                48.0 * zoom,
+                24.0 * zoom
+            )
+        );
+    }
+}
+
 /// A scroll view (2) 20 down with a header of 100, a section of 500 whose
 /// heading (6) of 40 sticks 10 below the top, a wrapper (8) at (20, 10) in it
 /// as large as the 48 by 24 trigger (10) it holds, and 2,000 more below.
@@ -2331,6 +2383,24 @@ fn sectioned_page() -> Core<FakeEngine> {
     add(&mut c, 12, Tag::View, 2, &[("height", Number(2000.0))]);
     c.commit();
     c
+}
+
+#[test]
+fn an_overlay_combines_translations_with_a_sticky_shift() {
+    use crate::overlay::OverlayAnchor;
+    let mut c = sectioned_page();
+    apply(
+        &mut c,
+        vec![
+            class_op(8, "translate-x-2 translate-y-3"),
+            class_op(10, "translate-x-1 translate-y-4"),
+        ],
+    );
+    popup_below(&mut c, OverlayAnchor::Beside { node: 10, edges: 8 });
+    // The trigger moves right by 8 + 4. The wrapper's bottom moves down
+    // by 12, both before and after the heading sticks.
+    assert_eq!(popup_after_scroll(&mut c, 2, 0.0, 0.0), (32.0, 166.0));
+    assert_eq!(popup_after_scroll(&mut c, 2, 0.0, 300.0), (32.0, 76.0));
 }
 
 #[test]

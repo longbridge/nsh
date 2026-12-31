@@ -952,8 +952,10 @@ dialog around it (`Modal`). It is the one mechanism popups are built on (`nsh/ba
   against what the view draws: the box around its children with its padding and border, along an axis its style leaves
   `auto` (a wrapper its parent stretches); the element that takes a component's slot goes by its own box, whether a
   TSX or a Rust app passed it (`Core::content_anchor`: the slot's holder is that wrapper). The anchor's frame is
-  where `Core::measure` places it, as large as the zoom of the scroll views around it shows it (scroll offsets and zoom
-  applied, transforms not), so the overlay follows it as it scrolls, zooms and moves:
+  where `Core::measure` places it, as large as the zoom of the scroll views around it shows it. `Core::anchor_shift`
+  adds sticky shifts and static translations on the anchor and its ancestors, each at its own scroll zoom. The cached
+  path keeps the views that can move it. Adding or removing a transform on the path invalidates it, while changing
+  the distance reuses it. A transform the core cannot resolve as a translation leaves only the sticky shifts.
   `place_overlays` places anchored overlays again at the end of every commit (after the lists and the scroll offsets
   the platform reported). `onPosition` reports where it went (`placement`, the frame as `bounds`, `available`:
   the room on that side, what a menu may grow to). An overlay whose max size along its side is the `available` it was

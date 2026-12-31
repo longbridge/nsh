@@ -5451,6 +5451,7 @@ impl<M: TextEngine> Core<M> {
         }
         self.components.paint_patched.insert(id);
         if transform_plain_changed {
+            self.anchor_transform_changed(key);
             self.invalidate_parent_column(key);
         }
         self.sync_reclaim_self(key);

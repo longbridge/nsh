@@ -337,7 +337,7 @@ impl<M: TextEngine> Core<M> {
             .replace_child_at_index(parent_layout, layout_pos, old_layout, new_layout);
         self.needs_layout = true;
 
-        let _ = self.nodes.remove(old_key as usize);
+        self.remove_node(old_key);
         self.slots.remove(old_id as usize);
         self.layout.remove(old_layout);
         self.components.owners.remove(&old_id);
@@ -1177,6 +1177,14 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    fn remove_node(&mut self, key: Key) -> Node {
+        let node = self.nodes.remove(key as usize);
+        if !node.view_style.transform.ops().is_empty() {
+            self.overlay_state.transformed -= 1;
+        }
+        node
+    }
+
     pub(super) fn release(&mut self, id: NodeId) -> Result<(), ApplyError> {
         if !self.runs.is_empty()
             && let Some(run) = self.runs.remove(&id)
@@ -1254,7 +1262,7 @@ impl<M: TextEngine> Core<M> {
         self.invalidate_column(key);
         self.invalidate_parent_column(key);
         self.forget_child_order(key);
-        let node = self.nodes.remove(key as usize);
+        let node = self.remove_node(key);
         self.ch_readers -= usize::from(node.reads_ch);
         self.font_sized_readers -= usize::from(node.rare().canvas_font_size.is_some());
         self.left_containers -= usize::from(node.left_container());

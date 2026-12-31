@@ -338,9 +338,9 @@ impl AnchorPaths {
     }
 }
 
-/// A view styled sticky or list row `key` (node `cell`) that the scroll view
-/// `view` may hold in place: `NO_KEY` while the view has no sticky range
-/// ([`Core::anchor_path`]).
+/// A view `key` (node `cell`) that may move an anchor by a transform or
+/// a sticky shift. `view` is the scroll view that may hold it in place,
+/// or `NO_KEY` without a sticky range ([`Core::anchor_path`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Pin {
     pub(super) key: Key,
@@ -1334,8 +1334,7 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Calls `f` with `key` and the views around it up to its root view, and
-    /// the [`Pin`] of one a scroll view may hold in place: views styled
-    /// sticky, and list rows with a sticky range.
+    /// the [`Pin`] of one with a transform or that a scroll view may hold.
     pub(super) fn anchor_path(&self, mut key: Key, mut f: impl FnMut(Key, Option<Pin>)) {
         loop {
             let node = &self.nodes[key as usize];
@@ -1351,6 +1350,13 @@ impl<M: TextEngine> Core<M> {
             } else {
                 None
             };
+            let pin = pin.or_else(|| {
+                (!node.view_style.transform.ops().is_empty()).then_some(Pin {
+                    key,
+                    cell: node.id,
+                    view: NO_KEY,
+                })
+            });
             f(key, pin);
             if last {
                 return;
@@ -1359,8 +1365,24 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// A transform was added or removed. Changes to its values need no
+    /// new walk: placement reads them from the views on the path.
+    pub(super) fn anchor_transform_changed(&mut self, key: Key) {
+        if self.nodes[key as usize]
+            .view_style
+            .transform
+            .ops()
+            .is_empty()
+        {
+            self.overlay_state.transformed -= 1;
+        } else {
+            self.overlay_state.transformed += 1;
+        }
+        self.anchor_path_changed(key);
+    }
+
     /// Something about `key` changed that says what is around an anchor in it
-    /// or may hold it: its parent, its kind, whether it is styled sticky.
+    /// or may move it: its parent, kind, sticky style or transform.
     /// Overlays look again if it is on the way up from one of their anchors,
     /// and nothing is kept once none is shown.
     pub(super) fn anchor_path_changed(&mut self, key: Key) {
@@ -1378,17 +1400,25 @@ impl<M: TextEngine> Core<M> {
         self.anchor_paths.get_mut().clear();
     }
 
-    /// How far the scroll views around them hold the rows and views `may_stick`,
-    /// innermost first, from where they are laid out, in their root view;
-    /// `None` when there are none. A shift [`Self::pin_shift`] does not know is
-    /// left out.
+    /// How far the views on the anchor path move it in its root view.
+    /// If a transform is not a known translation, keep only sticky shifts.
     #[inline]
     pub(super) fn pinned_shift(&self, may_stick: &[Pin]) -> Option<Point<Points>> {
         if may_stick.is_empty() {
             return None;
         }
         let mut shift = Point::<Points>::default();
+        let mut translation = Some(Point::<Points>::default());
         for pin in may_stick {
+            let node = &self.nodes[pin.key as usize];
+            if !node.view_style.transform.ops().is_empty()
+                && let Some(by) = translation
+            {
+                translation = self.translation_of(node).map(|(x, y)| {
+                    let scale = self.page_origin(pin.key).scale;
+                    by + point(Points(x * scale), Points(y * scale))
+                });
+            }
             if let Some(view) = self.nodes.get(pin.view as usize)
                 && let Some(scroll) = view.scroll.as_deref()
                 && let Some(range) = scroll.page_sticky.iter().find(|r| r.cell == pin.cell)
@@ -1400,7 +1430,7 @@ impl<M: TextEngine> Core<M> {
                 shift.y += Points(y * scale);
             }
         }
-        Some(shift)
+        Some(shift + translation.unwrap_or_default())
     }
 
     /// [`Self::shown_bounds`] of node `key`, with the scale it shows at.

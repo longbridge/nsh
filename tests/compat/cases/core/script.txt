@@ -547,6 +547,17 @@ frame id:overlay 108 110 50 10
 expect Placed right
 listens id:overlay onPressOutside
 listens id:overlay onCancel
+# Move the anchor by half its width and its parent down 8 while open.
+tap text:OverlayContent
+frame id:overlay 138 118 50 10
+# The translated anchor still toggles the overlay without a press outside.
+touch start id:anchor 40 12
+touch end
+absent Pressed outside
+tap id:anchor
+absent OverlayContent
+tap id:anchor
+frame id:overlay 138 118 50 10
 # A finger down outside it.
 touch start text:"At a point" 5 5
 touch end

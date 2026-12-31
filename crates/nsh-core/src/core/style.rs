@@ -421,6 +421,7 @@ impl<M: TextEngine> Core<M> {
             self.selected_texts_changed(key);
         }
         if transform_plain_changed {
+            self.anchor_transform_changed(key);
             self.invalidate_parent_column(key);
         }
         if !view_same || animation_changed {

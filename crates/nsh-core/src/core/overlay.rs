@@ -11,8 +11,8 @@
 //! the size of its root view (`position: fixed`), or with an anchor in the
 //! room it is placed in (the root view's safe area less its `margin`: its
 //! percentage sizes and insets are against that room), and placed against
-//! its anchor when it has one ([`crate::overlay::place`]), where any sticky
-//! view or row around it holds it ([`Core::anchor_shift`]); it follows the
+//! its anchor when it has one ([`crate::overlay::place`]), including static
+//! translations and sticky shifts ([`Core::anchor_shift`]). It follows the
 //! anchor as it moves ([`Core::place_overlays`], after the lists and scroll
 //! offsets of the commit). The core also routes what dismissing
 //! takes: presses outside (`onPressOutside`: the overlays watching them,
@@ -187,7 +187,7 @@ pub(super) fn escape_binding(window: NodeId) -> u32 {
 const NO_ID: NodeId = 0;
 
 /// The views and rows around what an overlay is placed against, or itself,
-/// that may stick, and how far they hold it.
+/// that may stick or translate, and how far they move it.
 #[derive(Debug)]
 struct Held {
     /// Those around its anchor, then those around a `Beside` edge view.
@@ -404,6 +404,9 @@ impl OverlayState {
 /// touches for `onPressOutside`, and whether Escape and back are taken.
 #[derive(Debug, Default)]
 pub(super) struct Overlays {
+    /// Views with transforms. With none and nothing sticky, an overlay
+    /// need not look up the views around its anchor.
+    pub(super) transformed: usize,
     /// The shown overlays and the other nodes listening to touches for
     /// them (their anchors and root views), checked by id (keys are
     /// reused).
@@ -3277,9 +3280,9 @@ impl<M: TextEngine> Core<M> {
         self.emit_frames(key);
     }
 
-    /// How far the sticky views and rows around what the overlay of `state` is
-    /// placed against hold that from where it is laid out; `None` when there
-    /// are none. `around` is the anchor and the view a `Beside` takes its
+    /// How far translations and sticky views move the anchor from where
+    /// it is laid out, or `None` when there are none.
+    /// `around` is the anchor and the view a `Beside` takes its
     /// edges from ([`NO_ID`] for none).
     fn anchor_shift(
         &self,
@@ -3377,6 +3380,12 @@ impl<M: TextEngine> Core<M> {
         };
         let count = self.nodes.iter().filter(|(_, node)| pins(node)).count();
         assert_eq!(self.pinning_scrolls, count);
+        let transformed = self
+            .nodes
+            .iter()
+            .filter(|(_, node)| !node.view_style.transform.ops().is_empty())
+            .count();
+        assert_eq!(self.overlay_state.transformed, transformed);
     }
 
     /// The rows before and after the content of overlay `key` beside a view:
@@ -3446,8 +3455,10 @@ impl<M: TextEngine> Core<M> {
                 self.shown_bounds(id)
             }
             OverlayAnchor::Content(id) => {
-                around[0] = self.content_anchor(id);
-                self.content_bounds(around[0])
+                // The holder measures the slot, but the element taking
+                // the slot can itself be translated.
+                around[0] = id;
+                self.content_bounds(self.content_anchor(id))
             }
             OverlayAnchor::Beside { node, edges } => {
                 around[0] = node;
@@ -3467,7 +3478,7 @@ impl<M: TextEngine> Core<M> {
         // A sticky view has no range before the end of its first layout.
         let sticks = self.pinning_scrolls > 0 || !self.sticky_nodes.is_empty();
         let mut held = false;
-        if sticks
+        if (sticks || self.overlay_state.transformed != 0)
             && around[0] != NO_ID
             && let Some(bounds) = &mut anchor
         {
