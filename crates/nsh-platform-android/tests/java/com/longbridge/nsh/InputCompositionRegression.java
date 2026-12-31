@@ -303,13 +303,25 @@ public final class InputCompositionRegression extends Instrumentation {
         method.finishComposingText();
         hears(heard, "(ni)[\u4f60]()(hao)[hao]()~(ni)()");
 
+        // A finger slides from Backspace: the keyboard selects what it deletes when the finger lifts.
+        method.commitText("one two", 1);
+        method.setSelection(caret + 6, caret + 7);
+        method.setSelection(caret + 4, caret + 7);
+        method.commitText("", 1);
+        hears(heard, "[one two]<<<");
+        // It moves the caret: typing goes on at the end.
+        method.setSelection(caret, caret);
+        method.commitText("c", 1);
+        hears(heard, "[c]");
+
         // However much it has typed, the keyboard finds the last of it, and the app hears each edit.
-        String much = new String(new char[5000]).replace('\0', 'm');
+        String much = new String(new char[2500]).replace("\0", "\ud83d\ude00") + "m";
         method.commitText(much, 1);
         method.commitText("ab", 1);
         method.deleteSurroundingText(1, 0);
         String found = method.getTextBeforeCursor(9999, 0).toString();
-        check(found.endsWith("mma") && found.length() < 2100, "the keyboard finds " + found.length() + " characters");
+        check(found.endsWith("ma") && found.length() < 2100, "the keyboard finds " + found.length() + " characters");
+        check(Character.isHighSurrogate(found.charAt(caret)), "the keyboard finds half an emoji");
         hears(heard, "[" + much + "][ab]<");
 
         // The keyboard leaves in the middle of a word.

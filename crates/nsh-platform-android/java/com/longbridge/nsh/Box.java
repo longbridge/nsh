@@ -238,13 +238,14 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
                 composed = now.substring(from, to);
                 done = now.substring(start, from) + now.substring(to);
             }
-            // The app's caret does not follow the keyboard's: typing goes on at the end.
-            if (to < 0) Selection.setSelection(text, text.length());
+            // The app's caret does not follow the keyboard's: typing goes on at the end. A selection up to there stays:
+            // a finger that slides from Backspace selects what the keyboard deletes when it lifts.
+            if (to < 0 && Selection.getSelectionEnd(text) != text.length()) Selection.setSelection(text, text.length());
 
             TypedChange change = new TypedChange(heard, done);
             heard = done;
-            if (to < 0 && heard.length() > 2 * KEPT) {
-                int old = heard.length() - KEPT;
+            if (to < 0 && heard.length() > 4 * KEPT) {
+                int old = heard.offsetByCodePoints(heard.length(), -KEPT);
                 heard = heard.substring(old);
                 text.delete(start, start + old);
             }
@@ -293,6 +294,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             heard = heard.substring(0, heard.offsetByCodePoints(heard.length(), -1));
             Editable text = getEditable();
             text.delete(START.length() + heard.length(), text.length());
+            Selection.setSelection(text, text.length());
             tellSelection();
         }
 
