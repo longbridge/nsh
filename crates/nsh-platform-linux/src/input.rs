@@ -1003,8 +1003,8 @@ enum SecondaryMenu {
     /// An NSH `onContextMenu` listener, selection edit menu or overlay dismiss
     /// handled the press (stop GTK propagation).
     Taken,
-    /// A hosted text field owns the press so GTK can show its native edit menu
-    /// (let GTK propagate, but do not emit `onAuxClick`).
+    /// A hosted widget with a menu of its own, a text field or a web page,
+    /// owns the press (let GTK propagate, but do not emit `onAuxClick`).
     NativeField,
     /// Nothing took the context menu.
     Unused,
@@ -1015,14 +1015,22 @@ enum SecondaryMenu {
 /// ([`SecondaryMenu::Taken`]: the click is taken), unless selectable text is
 /// nearer: that shows its edit menu, but where its selectable view, or a view
 /// between them, listens ([`nsh_core::input::context_menu_target`], as on
-/// macOS and Windows). Text fields are GTK's widgets, which show their own
-/// menu ([`SecondaryMenu::NativeField`]).
+/// macOS and Windows). Text fields are GTK's widgets and web pages
+/// WebKitGTK's, which show their own menu
+/// ([`SecondaryMenu::NativeField`]).
 fn context_menu(surface: &Rc<Surface>, x: f32, y: f32, state: gdk::ModifierType) -> SecondaryMenu {
     let Some(hit) = pick(&event_root(surface), x, y) else {
         return SecondaryMenu::Unused;
     };
     let views = chain(&hit.view);
-    let hops: Vec<_> = views.iter().map(|v| context_menu_hop(&v.state())).collect();
+    let mut hops: Vec<_> = views.iter().map(|v| context_menu_hop(&v.state())).collect();
+    // A web page hears the click as `contextmenu`, as on macOS and Windows,
+    // whose web views get the mouse before NSH does. One whose view keeps the
+    // pointer to itself (`pointerEvents: "box-only"`) does not, nor does one
+    // in a popup, which GTK gives no press ([`popup_event`]).
+    hops[0].field |= hit.native.is_some()
+        && hit.view.state().kind == ViewKind::WebView
+        && !views.iter().any(|v| crate::popup::shows(v.upcast_ref()));
     let target = input::context_menu_target(&hops);
     if hit.native.is_none() && !matches!(target, Some(ContextMenuTarget::Dismiss(_))) {
         let has_links = hit
@@ -1643,6 +1651,10 @@ pub(crate) enum Simulated {
     Hover(f32, f32),
     /// The secondary button pressed at `(x, y)` (a context menu).
     ContextMenu(f32, f32),
+    /// A mouse button pressed at `(x, y)`.
+    ButtonDown(f32, f32, MouseButton),
+    /// A mouse button released at `(x, y)`.
+    ButtonUp(f32, f32, MouseButton),
 }
 
 #[cfg(feature = "dev")]
@@ -1739,10 +1751,15 @@ pub(crate) fn simulate(surface: &Rc<Surface>, action: Simulated) {
     | Simulated::Move(x, y)
     | Simulated::Wheel(x, y, ..)
     | Simulated::Hover(x, y)
-    | Simulated::ContextMenu(x, y)) = action;
+    | Simulated::ContextMenu(x, y)
+    | Simulated::ButtonDown(x, y, _)
+    | Simulated::ButtonUp(x, y, _)) = action;
     surface.input.last.set(Some((x, y)));
     surface.input.rest.moved();
-    if matches!(action, Simulated::Down(..) | Simulated::ContextMenu(..)) {
+    if matches!(
+        action,
+        Simulated::Down(..) | Simulated::ContextMenu(..) | Simulated::ButtonDown(..)
+    ) {
         pointer_input(surface);
     }
     match action {
@@ -1808,6 +1825,78 @@ pub(crate) fn simulate(surface: &Rc<Surface>, action: Simulated) {
             mouse_up(surface, x, y, held, MouseButton::Right);
             if unused {
                 aux_click_up(surface, x, y, held, AuxClickButton::Right);
+            }
+        }
+        Simulated::ButtonDown(x, y, button) => {
+            surface.input.button.set(Some(button));
+            surface
+                .input
+                .last_state
+                .set(Some(held | button_mask(button)));
+            match button {
+                MouseButton::Left => down(surface, Key::Mouse, x, y, time, held),
+                MouseButton::Right => {
+                    if context_menu(surface, x, y, held) == SecondaryMenu::Unused {
+                        aux_click_down(surface, x, y, AuxClickButton::Right);
+                    } else {
+                        surface.input.aux_clicks.borrow_mut().cancel_button(
+                            &event_root(surface).state().id,
+                            &0,
+                            AuxClickButton::Right,
+                        );
+                    }
+                }
+                MouseButton::Middle | MouseButton::Back | MouseButton::Forward => {
+                    if matches!(button, MouseButton::Back | MouseButton::Forward)
+                        && let Some(native) =
+                            pick(&event_root(surface), x, y).and_then(|hit| hit.native)
+                        && crate::native::web_history(&native, button == MouseButton::Forward)
+                    {
+                        if let Some(aux) = mouse_to_aux(button) {
+                            surface.input.aux_clicks.borrow_mut().cancel_button(
+                                &event_root(surface).state().id,
+                                &0,
+                                aux,
+                            );
+                        }
+                        return;
+                    }
+                    if button == MouseButton::Back
+                        && crate::navigation::go_back_in(surface, event_root(surface).state().id)
+                    {
+                        surface.input.aux_clicks.borrow_mut().cancel_button(
+                            &event_root(surface).state().id,
+                            &0,
+                            AuxClickButton::Back,
+                        );
+                        return;
+                    }
+                    if let Some(aux) = mouse_to_aux(button) {
+                        aux_click_down(surface, x, y, aux);
+                    }
+                }
+            }
+        }
+        Simulated::ButtonUp(x, y, button) => {
+            release_buttons(surface);
+            mouse_up(surface, x, y, held, button);
+            match button {
+                MouseButton::Left => {
+                    up(surface, Key::Mouse, x, y, time, false);
+                    if let Some(native) =
+                        pick(&event_root(surface), x, y).and_then(|hit| hit.native)
+                    {
+                        focus_native(&native);
+                    }
+                }
+                MouseButton::Right
+                | MouseButton::Middle
+                | MouseButton::Back
+                | MouseButton::Forward => {
+                    if let Some(aux) = mouse_to_aux(button) {
+                        aux_click_up(surface, x, y, held, aux);
+                    }
+                }
             }
         }
     }
@@ -3984,6 +4073,17 @@ fn aux_button(button: u32) -> Option<AuxClickButton> {
     })
 }
 
+#[cfg(feature = "dev")]
+fn mouse_to_aux(button: MouseButton) -> Option<AuxClickButton> {
+    match button {
+        MouseButton::Middle => Some(AuxClickButton::Middle),
+        MouseButton::Right => Some(AuxClickButton::Right),
+        MouseButton::Back => Some(AuxClickButton::Back),
+        MouseButton::Forward => Some(AuxClickButton::Forward),
+        MouseButton::Left => None,
+    }
+}
+
 /// The mask of `button` in GDK's modifier state (none for the side
 /// buttons).
 fn button_mask(button: MouseButton) -> gdk::ModifierType {
@@ -4025,7 +4125,7 @@ fn record_button(surface: &Surface, event: &gdk::Event) {
 
 /// Forgets the mouse buttons held (the window lost the grab, or a
 /// simulated press ended).
-fn release_buttons(surface: &Surface) {
+pub(crate) fn release_buttons(surface: &Surface) {
     let input = &surface.input;
     input.button.set(None);
     if let Some(mut state) = input.last_state.get() {
@@ -4505,6 +4605,55 @@ mod tests {
         );
         // Nothing to copy: only Select All.
         assert_eq!(actions(&edit_menu_model(false)), ["selection.select-all"]);
+    }
+
+    #[test]
+    fn a_secondary_click_on_a_web_page_is_the_pages() {
+        use nsh_core::{EventMask, MountItem, ROOT_ID};
+
+        use crate::gtk_test::{apply, frame, run, show, surface, view, wait_until};
+
+        run(|| {
+            let surface = surface();
+            for (id, parent, kind, height) in [
+                (2, ROOT_ID, ViewKind::View, 100.0),
+                (3, 2, ViewKind::WebView, 60.0),
+            ] {
+                apply(
+                    &surface,
+                    &[
+                        MountItem::Create { id, kind },
+                        MountItem::Insert {
+                            parent,
+                            child: id,
+                            before: None,
+                        },
+                        MountItem::Frame {
+                            id,
+                            frame: frame(0.0, 0.0, 100.0, height),
+                        },
+                    ],
+                );
+            }
+            let mut events = EventMask::default();
+            events.set(EventKind::ContextMenu, true);
+            apply(&surface, &[MountItem::Events { id: 2, events }]);
+            let page = gtk::DrawingArea::new();
+            view(&surface, 3).set_native(&page, frame(0.0, 0.0, 100.0, 60.0));
+            let window = show(&surface);
+            assert!(wait_until(|| page.is_mapped() && page.width() > 0));
+            let click = |y| context_menu(&surface, 20.0, y, gdk::ModifierType::empty());
+            assert!(click(30.0) == SecondaryMenu::NativeField);
+            assert!(click(80.0) == SecondaryMenu::Taken);
+            // The page does not get these.
+            let page = view(&surface, 3);
+            page.state_mut().props.pointer_events = PointerEvents::BoxOnly;
+            assert!(click(30.0) == SecondaryMenu::Taken);
+            page.state_mut().props.pointer_events = PointerEvents::Auto;
+            crate::popup::open(&surface, ROOT_ID, &surface.root, &view(&surface, 2));
+            assert!(click(30.0) == SecondaryMenu::Taken);
+            window.destroy();
+        });
     }
 
     #[test]

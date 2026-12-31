@@ -1,0 +1,3 @@
+export {}; class Money { constructor(public v: number) {} [Symbol.toPrimitive](hint: string): string | number { return hint === "string" ? "$" + this.v : this.v; } }
+const mo = new Money(5); console.log(`${mo}`, String(mo), +mo, mo as any + 1); class M2 { valueOf() { return 7; } toString() { return "m2"; } } const m = new M2(); console.log(`${m}`, +m, (m as any) + 1, (m as any) * 2, (mo as any) > 3);
+const d = new Date(5) as any; console.log(d - 1, +d, typeof (d + 1), Number([7] as any), Number({} as any), ([1, 2] as any) + 1, ({} as any) + "x", Number(new Date(9)), +new Date(3), Number(m), m as any < 8);

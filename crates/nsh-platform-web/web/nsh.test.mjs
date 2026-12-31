@@ -1170,7 +1170,7 @@ test("a selected button is aria-pressed, and says it is not once it has been", (
 });
 
 test("a role that can be selected keeps aria-selected", () => {
-  for (const role of ["tab", "option", "row", "cell", "columnheader", "treeitem", "radio", "link", "none"]) {
+  for (const role of ["tab", "option", "row", "cell", "columnheader", "treeitem", "link", "none"]) {
     const aria = pressedAndSelected();
     assert.deepEqual(aria({ role, selected: true }), [null, "true"], role);
     assert.deepEqual(aria({ role }), [null, null], role);
@@ -1180,6 +1180,26 @@ test("a role that can be selected keeps aria-selected", () => {
   assert.deepEqual(aria({ role: "button", selected: true }), ["true", null]);
   assert.deepEqual(aria({ role: "tab", selected: true }), [null, "true"]);
   assert.deepEqual(aria({ role: "button" }), [null, null]);
+});
+
+test("a selected radio is aria-checked alone", () => {
+  const { player } = fakePlayer();
+  const attrs = new Map();
+  const el = {
+    getAttribute: (name) => attrs.get(name) ?? null,
+    setAttribute: (name, value) => attrs.set(name, value),
+    removeAttribute: (name) => attrs.delete(name),
+  };
+  const aria = (props) => {
+    el._props = props;
+    player.updateAria(el);
+    return [attrs.get("aria-checked") ?? null, attrs.get("aria-selected") ?? null];
+  };
+  assert.deepEqual(aria({ role: "radio", checked: "true", selected: true }), ["true", null]);
+  assert.deepEqual(aria({ role: "radio", checked: "false" }), ["false", null]);
+  // An option can be both.
+  assert.deepEqual(aria({ role: "option", checked: "true", selected: true }), ["true", "true"]);
+  assert.deepEqual(aria({ role: "radio", checked: "true", selected: true }), ["true", null]);
 });
 
 test("a pagination's page is the current one, no toggle button", () => {
@@ -2468,6 +2488,44 @@ test("a responder that takes the touches while a scroll bar is held leaves the b
   assert.equal(player.grabBar({ pointerId: 7, target: scroll, clientX: 0, clientY: 10, preventDefault() {} }), true);
   player.blockPans({ _id: 4 });
   assert.equal(player.pointers.get(7).mode, "bar");
+});
+
+test("a drag of a scroll bar over selectable text selects nothing", () => {
+  const { player } = fakePlayer();
+  const text = { closest: () => null };
+  const scroll = { _id: 3, style: {}, scrollLeft: 0, scrollTop: 40 };
+  player.pointers = new Map();
+  player.editable = () => true;
+  player.textBlankForEvent = player._formulaAt = () => null;
+  player.viewOf = () => scroll;
+  player.ancestors = () => [scroll];
+  let onBar = true;
+  player.barHit = () => onBar;
+  player.drive = player.scrollEvent = player.showBar = () => {};
+  let mended = 0;
+  player.mendTextSelection = () => (mended++, false);
+  globalThis.document = { elementFromPoint: () => text };
+  globalThis.getSelection = () => ({ rangeCount: 0 });
+  // The pointer's events as `textDragPointer` gets them, before the player's own listener does.
+  const at = (type, y) => ({ type, pointerId: 7, pointerType: "mouse", button: 0, buttons: 1, target: text, clientX: 0, clientY: y, preventDefault() {} });
+  const drag = () => {
+    mended = 0;
+    player.textDragPointer(at("pointerdown", 10));
+    const grabbed = player.grabBar(at("pointerdown", 10));
+    player.textDragPointer(at("pointermove", 40));
+    player.textDragPointer(at("pointerup", 40));
+    return grabbed;
+  };
+  try {
+    assert.equal(drag(), true);
+    assert.equal(mended, 0, "on the bar");
+    onBar = false;
+    assert.equal(drag(), false);
+    assert.ok(mended > 0, "on the text");
+  } finally {
+    delete globalThis.document;
+    delete globalThis.getSelection;
+  }
 });
 
 test("a pointer move maps its coalesced samples with the one root box and zoom it reads", () => {
@@ -16486,6 +16544,50 @@ test("reduced transparency promotes >=40% solid backdrop fills on style updates 
     globalThis.devicePixelRatio = prevDevicePixelRatio;
     for (const name of Object.keys(rules)) CLASSES.rules.delete(name);
   }
+});
+
+test("a drawing's setTransform keeps the view scale and replaces its own transform", (t) => {
+  const { player } = fakePlayer();
+  const saved = globalThis.devicePixelRatio;
+  t.after(() => {
+    globalThis.devicePixelRatio = saved;
+  });
+  globalThis.devicePixelRatio = 2;
+  let m = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
+  const cx = {
+    save() {},
+    restore() {},
+    clearRect() {},
+    setTransform(a, b, c, d, e, f) {
+      m = { a, b, c, d, e, f };
+    },
+    translate(x, y) {
+      m = { a: m.a, b: m.b, c: m.c, d: m.d, e: m.a * x + m.c * y + m.e, f: m.b * x + m.d * y + m.f };
+    },
+    scale(x, y) {
+      m = { a: m.a * x, b: m.b * x, c: m.c * y, d: m.d * y, e: m.e, f: m.f };
+    },
+  };
+  const icon = {
+    _slots: [],
+    _ops: [["setTransform", 2, 0, 0, 2, 0, 0], ["fillRect", 0, 0, 8, 8]],
+    _frame: [0, 0, 16, 16],
+    _canvas: { width: 0, height: 0, getContext: () => cx },
+  };
+  player.draw(icon);
+  // The view draws at 2 pixels per point; the drawing's own 2x transform is
+  // 4 pixels per point on the canvas, not 2.
+  assert.deepEqual(m, { a: 4, b: 0, c: 0, d: 4, e: 0, f: 0 });
+
+  // A transform placed before setTransform is replaced by it, so a UI scale or
+  // an earlier move does not leak into the drawing's transform.
+  icon._ops = [["translate", 20, 20], ["setTransform", 1, 0, 0, 1, 0, 0], ["fillRect", 0, 0, 10, 10]];
+  player.draw(icon);
+  assert.deepEqual(m, { a: 2, b: 0, c: 0, d: 2, e: 0, f: 0 });
+
+  icon._ops = [["scale", 2, 2], ["setTransform", 1, 0, 0, 1, 0, 0], ["fillRect", 0, 0, 10, 10]];
+  player.draw(icon);
+  assert.deepEqual(m, { a: 2, b: 0, c: 0, d: 2, e: 0, f: 0 });
 });
 
 test("read-only inputs do not fire onSubmitEditing, blur on Enter, or dispatch onPaste", async () => {

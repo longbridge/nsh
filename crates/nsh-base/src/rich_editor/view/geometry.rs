@@ -28,11 +28,6 @@ pub(crate) fn slot_id(id: u64) -> u64 {
     id | (1 << 62)
 }
 
-/// The side of the run an input method's composition is drawn as. It is drawn
-/// where its text will be: after the views that stick before the caret's
-/// position, before the others.
-pub(crate) const COMPOSITION_SIDE: i32 = i32::MAX;
-
 /// A stretch of a textblock's content and of its rendered text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Run {
@@ -48,19 +43,88 @@ pub(crate) struct Run {
     pub(crate) side: i32,
 }
 
+/// Where a textblock draws what an input method composes in place of what
+/// the document has there, in its content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ComposedOver {
+    /// The part of the document's content it is drawn over.
+    pub(crate) from: usize,
+    pub(crate) to: usize,
+    /// The composed text's length (UTF-16 units).
+    pub(crate) len: usize,
+}
+
+impl ComposedOver {
+    /// The offset in the content as drawn of `d` in the document's: past
+    /// the composed text at its place, where the caret is.
+    pub(crate) fn drawn(&self, d: usize) -> usize {
+        if d >= self.to {
+            d - self.to + self.from + self.len
+        } else {
+            d.min(self.from)
+        }
+    }
+
+    /// The offset in the document's content of `d` in the content as drawn.
+    pub(crate) fn settled(&self, d: usize) -> usize {
+        if d <= self.from {
+            d
+        } else {
+            self.to + d.saturating_sub(self.from + self.len)
+        }
+    }
+}
+
+/// Where an input method's text is composed, while the document does not
+/// have it yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ComposedAt {
+    /// The textblock it is drawn in, and where in it.
+    pub(crate) block: u64,
+    pub(crate) over: ComposedOver,
+    /// The range of the document it goes in for. That of `over`, but for a
+    /// selection: it is drawn at the selection's head then, which stays as it
+    /// is until the commit.
+    pub(crate) from: usize,
+    pub(crate) to: usize,
+}
+
 /// A textblock's content as its text renders it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct InlineMap {
+    /// In the content as drawn: with the composed text (`composed`).
     pub(crate) runs: Vec<Run>,
-    /// The content's size in the document.
-    pub(crate) size: usize,
+    /// What is drawn that the document does not have yet. Boxed: one block
+    /// of a long document has it.
+    pub(crate) composed: Option<Box<ComposedOver>>,
+    /// The content's size in the document ([`Self::size`]).
+    pub(crate) units: u32,
     /// The rendered text's length.
     pub(crate) len: u32,
 }
 
 impl InlineMap {
+    /// The content's size in the document.
+    pub(crate) fn size(&self) -> usize {
+        self.units as usize
+    }
+
     /// The text offset of content offset `d`.
     pub(crate) fn to_text(&self, d: usize) -> u32 {
+        self.drawn_to_text(self.composed.as_ref().map_or(d, |c| c.drawn(d)))
+    }
+
+    /// [`Self::to_text`] of a range's end: before what an input method
+    /// composes there.
+    pub(crate) fn end_to_text(&self, d: usize) -> u32 {
+        match &self.composed {
+            Some(c) if d <= c.from => self.drawn_to_text(d),
+            _ => self.to_text(d),
+        }
+    }
+
+    /// The text offset of offset `d` of the content as drawn.
+    pub(crate) fn drawn_to_text(&self, d: usize) -> u32 {
         let mut t = 0;
         for run in &self.runs {
             if run.doc_len == 0 {
@@ -84,17 +148,15 @@ impl InlineMap {
         t
     }
 
-    /// The text offset just past the input method's composition drawn at
-    /// content offset `d`, if one is.
-    pub(crate) fn past_composition(&self, d: usize) -> Option<u32> {
-        self.runs
-            .iter()
-            .find(|run| run.doc == d && run.doc_len == 0 && run.side == COMPOSITION_SIDE)
-            .map(|run| run.text + run.text_len)
-    }
-
     /// The content offset of text offset `t`.
     pub(crate) fn to_doc(&self, t: u32) -> usize {
+        let Some(composed) = &self.composed else {
+            return self.drawn_to_doc(t, self.size());
+        };
+        composed.settled(self.drawn_to_doc(t, composed.drawn(self.size())))
+    }
+
+    fn drawn_to_doc(&self, t: u32, size: usize) -> usize {
         for run in &self.runs {
             if t < run.text + run.text_len {
                 if t < run.text {
@@ -111,7 +173,7 @@ impl InlineMap {
                 };
             }
         }
-        self.size
+        size
     }
 }
 
@@ -174,6 +236,9 @@ pub(crate) struct Geometry {
     /// The shifts edits made to the positions after them, not yet applied
     /// to `texts` and `atoms`.
     pub(crate) shifts: Shifts,
+    /// The textblock an input method composes in, while the document does
+    /// not have that text yet.
+    pub(crate) composed: Option<ComposedAt>,
 }
 
 /// The shifts edits made to the positions after them, recorded in order
@@ -587,13 +652,13 @@ impl Geometry {
             return self
                 .texts
                 .iter()
-                .find(|(_, g)| pos >= self.start(g) && pos <= self.start(g) + g.map.size)
+                .find(|(_, g)| pos >= self.start(g) && pos <= self.start(g) + g.map.size())
                 .map(|(id, _)| *id);
         }
         let idx = self.text_order.partition_point(|&(start, _)| start <= pos);
         let &(_, id) = self.text_order.get(idx.checked_sub(1)?)?;
         let g = self.texts.get(&id)?;
-        (pos >= self.start(g) && pos <= self.start(g) + g.map.size).then_some(id)
+        (pos >= self.start(g) && pos <= self.start(g) + g.map.size()).then_some(id)
     }
 
     /// Text omitted from the block at `pos`. Use the rendered runs so
@@ -638,7 +703,7 @@ impl Geometry {
             let mut ids: Vec<(&u64, &TextGeo)> = self
                 .texts
                 .iter()
-                .filter(|(_, g)| self.start(g) + g.map.size >= from && self.start(g) <= to)
+                .filter(|(_, g)| self.start(g) + g.map.size() >= from && self.start(g) <= to)
                 .collect();
             crate::sort::sort_by_key(&mut ids, |(_, g)| self.start(g));
             return ids.into_iter().map(|(id, _)| *id).collect();
@@ -652,14 +717,14 @@ impl Geometry {
             .iter()
             .filter_map(|&(_, id)| {
                 let g = self.texts.get(&id)?;
-                (self.start(g) + g.map.size >= from && self.start(g) <= to).then_some(id)
+                (self.start(g) + g.map.size() >= from && self.start(g) <= to).then_some(id)
             })
             .collect()
     }
 
     /// The content UTF-16 offset for document position `pos` in `geo`.
     fn text_offset(&self, geo: &TextGeo, pos: usize) -> u32 {
-        if geo.map.size == 0 {
+        if geo.map.size() == 0 && geo.map.composed.is_none() {
             0
         } else {
             geo.map.to_text(pos - self.start(geo))
@@ -678,6 +743,46 @@ impl Geometry {
         ))
     }
 
+    /// The document's position of `pos` in the document with what an input
+    /// method composes, as the app reads it ([`EditorSession::state`]).
+    ///
+    /// [`EditorSession::state`]: super::session::EditorSession::state
+    pub(crate) fn settled_pos(&self, pos: usize) -> usize {
+        match self.composed {
+            Some(c) if pos > c.from => c.to + pos.saturating_sub(c.from + c.over.len),
+            _ => pos,
+        }
+    }
+
+    /// [`Self::settled_pos`]'s other way: the composed text's place is its
+    /// end, where the caret is.
+    pub(crate) fn read_pos(&self, pos: usize) -> usize {
+        match self.composed {
+            Some(c) if pos >= c.to => pos - c.to + c.from + c.over.len,
+            Some(c) => pos.min(c.from),
+            None => pos,
+        }
+    }
+
+    /// [`Self::caret_rect`] at a position of the document with what an
+    /// input method composes, which can be inside that.
+    pub(crate) fn read_caret_rect(&self, pos: usize, affinity: Affinity) -> Option<Bounds<Points>> {
+        if let Some(c) = self.composed
+            && (c.from..=c.from + c.over.len).contains(&pos)
+            && let Some((origin, geo)) = self.text_box(c.block)
+            // Not drawn yet, its start is where the caret was.
+            && geo.map.composed.is_some()
+        {
+            return Some(text_caret_rect(
+                origin,
+                geo,
+                geo.map.drawn_to_text(c.over.from + pos - c.from),
+                affinity,
+            ));
+        }
+        self.caret_rect(self.settled_pos(pos), affinity)
+    }
+
     /// The box of the inline leaf at `pos` (content box): from the text
     /// engine's range box for its single position.
     pub(crate) fn inline_rect(&self, pos: usize) -> Option<Bounds<Points>> {
@@ -689,9 +794,7 @@ impl Geometry {
     /// The drawn caret at `pos`: about the font's em tall (the ascender
     /// and descender less their own gap, as gpui-kit's input draws 0.85 of
     /// a normal line), centred in the line, rather than the whole line box
-    /// [`Self::caret_rect`] gives. While an input method composes at
-    /// `pos`, after the composed text and on its line, as a native text
-    /// view draws it: where the next character wraps, not at that one.
+    /// [`Self::caret_rect`] gives.
     pub(crate) fn caret_glyph_rect(
         &self,
         pos: usize,
@@ -699,10 +802,7 @@ impl Geometry {
     ) -> Option<Bounds<Points>> {
         let id = self.text_at(pos)?;
         let (origin, geo) = self.text_box(id)?;
-        let (t, affinity) = match geo.map.past_composition(pos - self.start(geo)) {
-            Some(t) => (t, Affinity::Upstream),
-            None => (self.text_offset(geo, pos), affinity),
-        };
+        let t = self.text_offset(geo, pos);
         let b = text_caret_rect(origin, geo, t, affinity);
         let Some(line) = line_of(&geo.lines, t, affinity).map(|i| &geo.lines[i]) else {
             return Some(b);
@@ -749,7 +849,7 @@ impl Geometry {
     /// selection's part of it. `None` without the block.
     pub(crate) fn selection_key(&self, id: u64, from: usize, to: usize) -> Option<SelectionKey> {
         let geo = self.texts.get(&id)?;
-        let (start, end) = (self.start(geo), self.start(geo) + geo.map.size);
+        let (start, end) = (self.start(geo), self.start(geo) + geo.map.size());
         Some(SelectionKey {
             start,
             end,
@@ -768,7 +868,7 @@ impl Geometry {
         let Some(geo) = self.texts.get(&id) else {
             return out;
         };
-        let (start, end) = (self.start(geo), self.start(geo) + geo.map.size);
+        let (start, end) = (self.start(geo), self.start(geo) + geo.map.size());
         if end < from || start > to {
             return out;
         }
@@ -782,7 +882,7 @@ impl Geometry {
             }
             return out;
         }
-        if geo.map.size == 0 {
+        if geo.map.size() == 0 {
             if from <= start && through {
                 let line = &geo.lines[0];
                 out.push(Bounds::new(
@@ -793,7 +893,7 @@ impl Geometry {
             return out;
         }
         let a = geo.map.to_text(from.max(start) - start);
-        let b = geo.map.to_text(to.min(end) - start);
+        let b = geo.map.end_to_text(to.min(end) - start);
         if a < b {
             if let Some(g) = &geo.geometry {
                 out = g.range_rects(a..b);
@@ -1393,6 +1493,7 @@ mod tests {
                     start: 1,
                     lines: vec![line(0, "xy\n"), middle, last],
                     map: InlineMap {
+                        composed: None,
                         runs: vec![Run {
                             doc: 0,
                             doc_len: len as usize,
@@ -1400,7 +1501,7 @@ mod tests {
                             text_len: len,
                             side: 0,
                         }],
-                        size: len as usize,
+                        units: len,
                         len,
                     },
                     ..Default::default()
@@ -1528,6 +1629,7 @@ mod tests {
     fn map() -> InlineMap {
         // "ab", an atom, a widget before "cd".
         InlineMap {
+            composed: None,
             runs: vec![
                 Run {
                     doc: 0,
@@ -1558,7 +1660,7 @@ mod tests {
                     side: 0,
                 },
             ],
-            size: 5,
+            units: 5,
             len: 6,
         }
     }
@@ -1587,8 +1689,9 @@ mod tests {
             side: 0,
         };
         let m = InlineMap {
+            composed: None,
             runs: vec![run(0, 2, 0, 2), run(2, 1, 2, 6), run(3, 1, 8, 1)],
-            size: 4,
+            units: 4,
             len: 9,
         };
         assert_eq!(m.to_text(2), 2);

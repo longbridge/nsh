@@ -9171,7 +9171,7 @@ fn notifications_go_through_the_platform() {
         panic!("one notification: {commands:?}");
     };
     assert_eq!(
-        *notification,
+        **notification,
         crate::notifications::Notification::new("a", "Title", "Body")
     );
     notification_event(

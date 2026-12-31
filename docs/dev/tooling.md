@@ -120,6 +120,10 @@ step, the details only when something fails. Every command prints through it:
   word on a terminal), plain lines for the app's own output. Paths are relative to the current directory when inside
   it. Colors on terminals unless `NO_COLOR` is set; redirected, the result lines and the slow steps' lines, no ANSI. All of it is stderr:
   stdout is the commands' results (`nsh test --trace`'s mount items, the signing commands' lines).
+- A Rust app `nsh run` runs on the desktop has the terminal as its own stdout and stderr. Not on Windows, where its
+  runner is a windowed program and what it writes to a console it is not attached to is lost: `ui::forward` reads both
+  through a pipe and prints them line by line, in the order they were written; redirected, each through a pipe of its
+  own to the stream it came from.
 - Tools run captured: `element::cargo` (every cargo build: the app's crate, the hosts, `cargo xtask android`) shows the
   crate being compiled in its spinner, counts cargo's warnings into the `✓` line and, when the build fails, returns a
   `element::failure` whose details are cargo's whole output; `element::report` prints `error <message>` and those details (the
@@ -1126,7 +1130,7 @@ offscreen (`docs/dev/linux.md`). Windows (`nsh-platform-windows`, feature `dev`)
 points as on GPUI, screenshots captured with `PrintWindow` (`docs/dev/windows.md`). iOS (`nsh-platform-ios`,
 feature `dev`; `nsh-cli/src/test_ios.rs`): the CLI installs the host in a simulator (the one `--device` names, else a
 booted one, else the newest iPhone; the Simulator app opened behind the app in use, where `nsh run` without
-`--background` brings it to the front: `run::SimulatorWindow`) and launches it per `open` with `--dev-server` and a fresh `--data-dir` (the
+`--silent` brings it to the front: `run::SimulatorWindow`) and launches it per `open` with `--dev-server` and a fresh `--data-dir` (the
 simulator shares the Mac's network and files). As `nsh run --target ios` and
 `nsh package --target ios-simulator --run` do, it passes the app the variables of its environment that the app's
 `capabilities.process.env` declares (`run::simctl_app_env`), so `process.env` reads them as on the desktops, whose
@@ -1419,7 +1423,9 @@ program that describes them, builds the hosts and runners with them, and does ev
   On macOS and Linux, debug `nsh run` builds of `rust-macos` / `rust-linux` link dynamically against `rust-dev-dylib`
   (`--features dev-dylib`, with `-Wl,-rpath` embedded by `build.rs`; `NSH_DEV_DYLIB=0` opts out) so incremental Rust
   edits link a ~200 KB binary instead of a 100+ MB static executable, while `nsh package` and `--release` stay
-  statically linked. `RustApp::runtime`, `android` and `web` build those
+  statically linked. An app that inlines calls into a C library the dylib contains (`zstd`, with `math`) finds
+  them undefined, since a dylib exports only Rust symbols: `rust_runner` then links it again without the dylib, and
+  `StaticLink` (`.nsh/rust/.built/rust-<os>-static-link`) skips the dylib until the app's crates or features change. `RustApp::runtime`, `android` and `web` build those
   instead; `nsh package` ships no bundle (`build::rust_root`: the crates' assets only); `nsh run` runs the desktops'
   runner in debug in place (`NSH_APP_DIR`: its `nsh` directory, and the app's logs on stderr; a release build ignores
   it), Catalyst's in an app
@@ -1578,7 +1584,9 @@ Builds that link nothing of the app's own (`rust_app.rs`):
   its binaries anew each time makes macOS check the signature again on launch.
 - For native host builds (`triple.is_none()`), `apply_fast_linker` automatically passes a faster linker when the user
   has not configured `RUSTFLAGS` / `CARGO_TARGET_*_LINKER` or set `NSH_FAST_LINKER=0`: `wild` → `mold` → `ld.lld` →
-  NSH's bundled `ld.lld` on Linux, and `lld-link.exe` on Windows (macOS leaves Xcode's `ld` untouched).
+  NSH's bundled `ld.lld` on Linux, and `lld-link.exe` on Windows (macOS leaves Xcode's `ld` untouched). The bundled one
+  is passed as `-B<its directory> -fuse-ld=lld`, as GCC takes no path in `-fuse-ld`. Where rustc adds its own `ld.lld`
+  (x86_64), that one is found first.
 - For generated workspace Cargo builds, `apply_rustc_cache` (`crates/nsh-cli/src/rustc_cache.rs`) wires `nsh` itself as
   Cargo's `RUSTC_WRAPPER` (with `NSH_RUSTC_CACHE_ACTIVE=~/.nsh/cache/rustc`) when the user has not set `RUSTC_WRAPPER`
   or `NSH_RUSTC_CACHE=0`. It caches non-primary library and proc-macro `rustc` outputs (`.rlib`, `.rmeta`, `.d`,

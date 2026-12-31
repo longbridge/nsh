@@ -25,7 +25,9 @@ use rustc_hash::FxHashMap;
 
 use super::{
     AnyElement, Attrs, CallbackHandle, ElNode, Element, Interactive, IntoElement, JsHost, JsIn,
-    JsOwned, JsValue, PropError, SharedString, TsTypes, builder::BoundAttrs,
+    JsOwned, JsValue, PropError, SharedString, TsTypes,
+    builder::BoundAttrs,
+    flow::{ItemRun, Run},
 };
 use crate::{NodeId, Tag};
 
@@ -400,18 +402,24 @@ impl<T: JsValue + Clone + PartialEq + 'static> Renderer<T> {
     /// more than its value (a table cell's function reads its row in the
     /// app's own data).
     ///
+    /// The number after the key says which item the content is of. A Rust
+    /// closure's content is matched with the last one, so its views take the
+    /// next item's, but while they hold something of the item's own (an
+    /// input's draft, a scroll offset, the focus, a press): they are made
+    /// anew then, as a component and all of a JS function's content are.
+    ///
     /// For a view a component makes many of, a list's or a table's cells:
     /// each is one view fewer than with [`Renderer::render`] placed in it.
     /// Hidden while `nsh-base`'s DataTable is its only user.
     #[doc(hidden)]
     pub fn render_into<E: Element>(
         mut el: E,
-        place: impl Fn() -> Option<(Self, SharedString, T, u64)> + 'static,
+        place: impl Fn() -> Option<(Self, SharedString, u64, T, u64)> + 'static,
     ) -> E {
         let place = crate::element::computed(place);
         let set = Rc::new(move |attrs: &mut Attrs| {
             let at = place.with(|place| {
-                let (renderer, key, value, rev) = place.as_ref()?;
+                let (renderer, key, _, value, rev) = place.as_ref()?;
                 let (prop, host, func, call) = match &renderer.kind {
                     Kind::Rust(_) => return None,
                     Kind::Js { prop, host } => (*prop, *host, None, true),
@@ -436,17 +444,26 @@ impl<T: JsValue + Clone + PartialEq + 'static> Renderer<T> {
             }
         });
         el.node().bound_attrs.push(BoundAttrs::Set(set));
-        let content = super::dynamic(move || {
+        let shown = Rc::new(Cell::new(None));
+        let content = super::flow::item(move || {
             place.with(|place| match place {
                 Some((
                     Renderer {
                         kind: Kind::Rust(r),
                     },
                     _,
+                    item,
                     value,
                     _,
-                )) => Some((r.f)(value)),
-                _ => None,
+                )) => {
+                    let el = (r.f)(value);
+                    let run = ItemRun {
+                        item: *item,
+                        shown: shown.clone(),
+                    };
+                    (vec![el], Run::Item(run))
+                }
+                _ => (Vec::new(), Run::Same),
             })
         });
         el.node().children.push(content.0);

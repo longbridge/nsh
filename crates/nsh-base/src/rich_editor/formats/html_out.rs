@@ -498,16 +498,23 @@ fn write(item: &Out, s: &mut String) {
 /// Escapes as browsers' HTML serialization does (`innerHTML`; `<` and
 /// `>` in attributes too, as current browsers do).
 fn escape(text: &str, attr: bool, s: &mut String) {
-    for c in text.chars() {
-        match c {
-            '&' => s.push_str("&amp;"),
-            '\u{a0}' => s.push_str("&nbsp;"),
-            '"' if attr => s.push_str("&quot;"),
-            '<' => s.push_str("&lt;"),
-            '>' => s.push_str("&gt;"),
-            c => s.push(c),
-        }
+    let bytes = text.as_bytes();
+    let mut from = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let (reference, len) = match b {
+            b'&' => ("&amp;", 1),
+            b'"' if attr => ("&quot;", 1),
+            b'<' => ("&lt;", 1),
+            b'>' => ("&gt;", 1),
+            // U+00A0
+            0xC2 if bytes.get(i + 1) == Some(&0xA0) => ("&nbsp;", 2),
+            _ => continue,
+        };
+        s.push_str(&text[from..i]);
+        s.push_str(reference);
+        from = i + len;
     }
+    s.push_str(&text[from..]);
 }
 
 /// The HTML of `fragment`'s nodes in `schema` (Tiptap's
