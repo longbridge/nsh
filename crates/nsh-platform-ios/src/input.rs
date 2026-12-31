@@ -1835,19 +1835,21 @@ pub(crate) fn report_scroll(view: &UIView, control: &EngineControl) {
     if !ivars.scroll_reports.get() {
         return;
     }
-    let offset = area.contentOffset();
+    // Where the text rests is its start: the inset lifts it ([`AreaLines`]).
+    let inset = area.contentInset().top;
+    let offset = area.contentOffset().y + inset;
     let content = area.contentSize();
     let viewport = area.bounds().size;
     // A short text still fills the viewport, so the bar has no room to move.
-    let height = content.height.max(viewport.height);
+    let height = (content.height + inset).max(viewport.height);
     let width = content.width.max(viewport.width);
-    let now = [offset.y, width, height, viewport.width, viewport.height];
+    let now = [offset, width, height, viewport.width, viewport.height];
     if ivars.scroll_reported.replace(Some(now)) == Some(now) {
         return;
     }
     control.input_scroll(
         view.tag() as NodeId,
-        point(Points::ZERO, px(offset.y as f32)),
+        point(Points::ZERO, px(offset as f32)),
         size(px(width as f32), px(height as f32)),
         size(px(viewport.width as f32), px(viewport.height as f32)),
     );
@@ -1874,17 +1876,9 @@ fn backspace_on_empty(view: &UIView) {
     }
 }
 
-/// Explicit composition state for a focused custom view listening with
-/// `onTextInput` via its hidden [`CustomImeField`].
-#[derive(Default)]
-enum CustomImeState {
-    #[default]
-    Idle,
-    Composing(String),
-}
-
 pub(crate) struct CustomImeIvars {
-    state: RefCell<CustomImeState>,
+    /// The text being composed as the app knows it, empty while none is.
+    composed: RefCell<String>,
     detaching: Cell<bool>,
 }
 
@@ -1909,60 +1903,42 @@ define_class!(
             CGRect::new(CGPoint::ZERO, CGSize::new(0.0, 1.0))
         }
 
-        #[unsafe(method(setMarkedText:selectedRange:))]
-        fn set_marked_text(&self, text: Option<&NSString>, selected: NSRange) {
-            let owner = self
-                .owner()
-                .filter(|owner| owner.events().contains(EventKind::TextInput));
-            // Before `super`, which may call the other overrides: they see
-            // the new state.
-            let change = owner
-                .as_ref()
-                .and_then(|_| self.mark(text.map(|t| t.to_string()).unwrap_or_default()));
-            // SAFETY: UITextField implements UITextInput on the main thread.
-            let _: () = unsafe {
-                msg_send![super(self), setMarkedText: text, selectedRange: selected]
-            };
-            if let Some(owner) = owner
-                && let Some((composing, text)) = change
-            {
-                self.send_composition(&owner, composing, text);
+        /// `UIControlEventEditingChanged`: the user edited the field, which
+        /// holds only what the app has not heard yet. UIKit has several
+        /// methods to edit a text field, which of them it calls depends on the
+        /// keyboard, and some are private: so none is overridden, and the text
+        /// they leave is read.
+        #[unsafe(method(nshTextChanged))]
+        fn text_changed(&self) {
+            let text = self.text().map(|t| t.to_string()).unwrap_or_default();
+            // Then all of it is marked. A part the user confirms, as a word of
+            // a Japanese sentence, comes in an edit of its own first, which
+            // leaves nothing marked.
+            if marked_text(self).is_some() {
+                self.compose(text);
+                return;
             }
+            if !text.is_empty() {
+                self.setText(None);
+            }
+            // A Tab that finds no other stop is typed too, but is no text.
+            let text = text.replace(char::is_control, "");
+            let was_composing = self.take_composition();
+            self.commit(text, was_composing);
         }
 
-        /// The composition is finished with its text as it is: the text is
-        /// committed as if it were inserted. What cancels a composition
-        /// takes it first, so this commits nothing then.
-        #[unsafe(method(unmarkText))]
-        fn unmark_text(&self) {
-            let composed = self.take_composition();
-            // SAFETY: UITextField implements UITextInput on the main thread.
-            let _: () = unsafe { msg_send![super(self), unmarkText] };
-            self.setText(None);
-            if let Some(text) = composed {
-                self.commit(text, true);
-            }
+        /// None: what it holds is not the app's text, and a paste is not
+        /// typed. The app hears Command-V as a key.
+        #[unsafe(method(canPerformAction:withSender:))]
+        fn can_perform(&self, _action: Sel, _sender: Option<&AnyObject>) -> bool {
+            false
         }
 
-        #[unsafe(method(insertText:))]
-        fn insert_text(&self, text: &NSString) {
-            let was_composing = self.take_composition().is_some();
-            self.setText(None);
-            self.commit(text.to_string(), was_composing);
-        }
-
-        #[unsafe(method(deleteBackward))]
-        fn delete_backward(&self) {
-            if self.is_composing_state() {
-                // SAFETY: UITextField implements UIKeyInput on the main thread.
-                let _: () = unsafe { msg_send![super(self), deleteBackward] };
-                // It edits the marked text without `setMarkedText`.
-                if let Some((composing, text)) = self.mark(self.marked_text())
-                    && let Some(owner) = self.owner()
-                {
-                    self.send_composition(&owner, composing, text);
-                }
-            }
+        /// None: undoing would edit text that has left the field, which
+        /// UIKit answers with an exception.
+        #[unsafe(method_id(undoManager))]
+        fn undo_manager(&self) -> Option<Retained<AnyObject>> {
+            None
         }
 
         #[unsafe(method(becomeFirstResponder))]
@@ -1981,7 +1957,7 @@ define_class!(
 
         #[unsafe(method(resignFirstResponder))]
         fn resign_first_responder(&self) -> bool {
-            // Before `super`, whose `unmarkText` would commit the text.
+            // Before `super`, which would commit the text.
             self.cancel_composition();
             let owner = self.owner();
             if let Some(owner) = &owner {
@@ -2052,7 +2028,7 @@ define_class!(
 impl CustomImeField {
     pub(crate) fn new(mtm: MainThreadMarker) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(CustomImeIvars {
-            state: RefCell::new(CustomImeState::Idle),
+            composed: RefCell::default(),
             detaching: Cell::new(false),
         });
         let frame = CGRect::new(CGPoint::ZERO, CGSize::new(1.0, 1.0));
@@ -2063,6 +2039,15 @@ impl CustomImeField {
         field.setAlpha(0.0);
         field.setIsAccessibilityElement(false, mtm);
         field.setAccessibilityElementsHidden(true, mtm);
+        // SAFETY: the field implements the action, and a control does not
+        // retain its target.
+        unsafe {
+            field.addTarget_action_forControlEvents(
+                Some(&field),
+                sel!(nshTextChanged),
+                UIControlEvents::EditingChanged,
+            );
+        }
         // SAFETY: UITextField adopts UITextInputTraits; each setter takes
         // the NSInteger-backed enum passed here.
         unsafe {
@@ -2081,12 +2066,22 @@ impl CustomImeField {
                 sel!(setSpellCheckingType:),
                 UITextSpellCheckingType::No.0,
             );
+            send(
+                &field,
+                sel!(setSmartQuotesType:),
+                UITextSmartQuotesType::No.0,
+            );
+            send(
+                &field,
+                sel!(setSmartDashesType:),
+                UITextSmartDashesType::No.0,
+            );
         }
         field
     }
 
     pub(crate) fn is_composing_state(&self) -> bool {
-        matches!(*self.ivars().state.borrow(), CustomImeState::Composing(_))
+        !self.ivars().composed.borrow().is_empty()
     }
 
     fn owner(&self) -> Option<Retained<crate::native_view::NshView>> {
@@ -2094,47 +2089,19 @@ impl CustomImeField {
             .and_then(|v| v.downcast::<crate::native_view::NshView>().ok())
     }
 
-    /// The composed text is now `text`: updates the state and returns what
-    /// `onCompositionChange` reports of it, if it changed.
-    fn mark(&self, text: String) -> Option<(bool, String)> {
-        let mut state = self.ivars().state.borrow_mut();
-        let previous = match &*state {
-            CustomImeState::Idle => "",
-            CustomImeState::Composing(text) => text,
-        };
-        if previous == text {
-            return None;
-        }
-        *state = if text.is_empty() {
-            CustomImeState::Idle
-        } else {
-            CustomImeState::Composing(text.clone())
-        };
-        Some((!text.is_empty(), text))
-    }
-
-    /// The text UIKit has marked in the field.
-    fn marked_text(&self) -> String {
-        // SAFETY: UITextInput's methods on the main thread, with a range of
-        // this field's own.
-        unsafe {
-            let range: Option<Retained<AnyObject>> = msg_send![self, markedTextRange];
-            range
-                .and_then(|range| -> Option<Retained<NSString>> {
-                    msg_send![self, textInRange: &*range]
-                })
-                .map(|text| text.to_string())
-                .unwrap_or_default()
+    /// `text` is being composed now: tells the app if it is new.
+    fn compose(&self, text: String) {
+        if self.ivars().composed.replace(text.clone()) != text
+            && let Some(owner) = self.owner()
+        {
+            self.send_composition(&owner, true, text);
         }
     }
 
-    /// Ends the composition in the state and returns its text; what it means
-    /// to the app is the caller's to report.
-    fn take_composition(&self) -> Option<String> {
-        match self.ivars().state.take() {
-            CustomImeState::Idle => None,
-            CustomImeState::Composing(text) => Some(text),
-        }
+    /// Ends the composition in the state, if any, and returns whether there
+    /// was one; what that means to the app is the caller's to report.
+    fn take_composition(&self) -> bool {
+        !self.ivars().composed.take().is_empty()
     }
 
     /// Reports `text` as `onTextInput`, then the end of the composition it
@@ -2176,10 +2143,11 @@ impl CustomImeField {
     /// Cancels an active composition exactly once and clears UIKit's marked
     /// text session.
     pub(crate) fn cancel_composition(&self) {
-        if self.take_composition().is_some() {
-            // SAFETY: UITextField implements UITextInput on the main thread.
-            let _: () = unsafe { msg_send![super(self), unmarkText] };
+        if self.take_composition() {
+            // Before it is unmarked, which would commit it.
             self.setText(None);
+            // SAFETY: UITextField implements UITextInput on the main thread.
+            let _: () = unsafe { msg_send![self, unmarkText] };
             if let Some(owner) = self.owner() {
                 self.send_composition(&owner, false, String::new());
             }
@@ -2949,7 +2917,7 @@ impl Input {
             (view.contentSize().height + inset.bottom - view.bounds().size.height).max(-inset.top);
         let offset = CGPoint::new(
             view.contentOffset().x,
-            (y.0 as CGFloat).clamp(-inset.top, max),
+            (y.0 as CGFloat - view.contentInset().top).clamp(-inset.top, max),
         );
         // A change of width the text is not laid out for yet keeps where
         // the app scrolls to; an animated scroll goes through offsets it
@@ -3162,9 +3130,16 @@ impl Input {
                     ),
                 ));
                 // [`AreaLines`]' space above the first line and below the
-                // last.
-                view.setTextContainerInset(UIEdgeInsets {
+                // last. A negative one is the scroll view's: UIKit counts
+                // a text container's as none.
+                view.setContentInset(UIEdgeInsets {
                     top: self.lines.top,
+                    left: 0.0,
+                    bottom: 0.0,
+                    right: 0.0,
+                });
+                view.setTextContainerInset(UIEdgeInsets {
+                    top: 0.0,
                     left: 0.0,
                     bottom: self.lines.bottom,
                     right: 0.0,
@@ -3191,7 +3166,7 @@ impl Input {
         placeholder.sizeToFit();
         let size = placeholder.frame().size;
         placeholder.setFrame(CGRect::new(
-            CGPoint::new(0.0, self.lines.top),
+            CGPoint::new(0.0, 0.0),
             CGSize::new(width, size.height),
         ));
     }
@@ -3531,17 +3506,16 @@ fn apply_field_attributes(field: &UITextField, config: &InputConfig, kern: Optio
 /// view's line and make it outgrow its box.
 ///
 /// TextKit sets the glyphs on the bottom of their fragment, where the core
-/// centers them in their line: the text container's `top` (negative) lifts
-/// them by half the line's space over the font's (the text view's content
-/// size leaves a negative inset out), and `bottom` is what the core's first
-/// line has over its pitch. A `lineHeight` below the font's clips the
-/// glyphs at the top, as AppKit's text view does, where the core centers
-/// them.
+/// centers them in their line: `top` (negative) lifts them by half the
+/// line's space over the font's, and `bottom` gives the last line that space
+/// back, with what the core's first line has over its pitch. A `lineHeight`
+/// below the font's clips the glyphs at the top, as AppKit's text view does,
+/// where the core centers them.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 struct AreaLines {
     /// A line fragment's height.
     fragment: CGFloat,
-    /// The text container's inset above the first line.
+    /// The scroll view's inset above the first line.
     top: CGFloat,
     /// The text container's inset below the last line.
     bottom: CGFloat,
@@ -3578,7 +3552,9 @@ impl AreaLines {
         AreaLines {
             fragment: line - leading,
             top: -lift,
-            bottom: first - line,
+            // In whole points, as UIKit rounds the content size up to them: a
+            // text as tall as its box would scroll by the rest.
+            bottom: first - line + lift.floor(),
         }
     }
 }
@@ -4547,6 +4523,8 @@ mod tests {
     /// unrounded pitch made one line a point taller, so it scrolled and
     /// bounced under a swipe), by more (Helvetica) and with a leading (Times
     /// New Roman), empty, and at a `lineHeight`, which TextKit did not take.
+    /// The glyphs are in the middle of that, where TextKit sets them on its
+    /// bottom.
     #[test]
     #[allow(clippy::field_reassign_with_default)]
     fn a_text_area_lays_its_lines_out_as_the_core_measures_them() {
@@ -4610,27 +4588,39 @@ mod tests {
         let laid: Vec<_> = laid
             .into_iter()
             .map(|(family, line_height, value, style)| {
-                let mut text = AttributedText::default();
+                let measure = |value, style| {
+                    let mut text = AttributedText::default();
+                    text.push(value, style);
+                    text_engine
+                        .measure(&text_engine.prepare(&text), Some(Points(width)))
+                        .height
+                        .0 as CGFloat
+                };
                 // An empty input measures as a line (`mount.rs`).
-                text.push(if value.is_empty() { " " } else { value }, style);
-                let measured = text_engine
-                    .measure(&text_engine.prepare(&text), Some(Points(width)))
-                    .height
-                    .0 as CGFloat;
+                let measured = measure(if value.is_empty() { " " } else { value }, style);
+                let natural = ResolvedTextStyle {
+                    line_height: Points::ZERO,
+                    ..style
+                };
+                let space = (line_height as CGFloat - measure(" ", natural)).max(0.0);
 
                 let mut config = InputConfig::default();
                 config.multiline = true;
-                config.style = style;
+                config.scrollbar_visible = false;
                 let mut input = Input::new(mtm, 6, &target);
-                input.configure(config, &target, mtm);
+                input.configure(config.clone(), &target, mtm);
                 let Editor::Area { view, .. } = &input.editor else {
                     panic!("a multiline input has a text area");
                 };
                 let view = view.clone();
-                // Its selection callbacks reach for the main thread's
-                // mounter, which this test has none of.
+                // Its scroll and selection callbacks reach for the main
+                // thread's mounter, which this test has none of.
                 // SAFETY: `None` clears the delegate.
                 unsafe { view.setDelegate(None) };
+                // UIKit makes scroll indicators on the main thread alone.
+                view.setShowsHorizontalScrollIndicator(false);
+                config.style = style;
+                input.configure(config, &target, mtm);
                 // Replacing other text, as an input cleared after a send:
                 // an empty text view's line is its typing attributes'.
                 input.set_value("Earlier\ntext", 0);
@@ -4640,9 +4630,17 @@ mod tests {
                     size(px(width), px(measured as f32)),
                 ));
                 view.layoutIfNeeded();
-                let content = view.contentSize().height;
+                let content = view.contentSize().height + view.contentInset().top;
+                // The last line's caret ends where its glyphs do.
+                // SAFETY: UITextView adopts UITextInput.
+                let caret: CGRect = unsafe {
+                    let end: Retained<AnyObject> = msg_send![&view, endOfDocument];
+                    msg_send![&view, nshCaretRectForPosition: &*end]
+                };
+                let bottom = caret.origin.y + caret.size.height - view.contentOffset().y;
                 drop(input);
-                (family, line_height, value, measured, content)
+                let low = bottom - (measured - space / 2.0);
+                (family, line_height, value, measured, content, low)
             })
             .collect();
 
@@ -4656,11 +4654,14 @@ mod tests {
 
         let off: Vec<_> = laid
             .iter()
-            .filter(|(.., measured, content)| (content - measured).abs() >= 0.5)
-            .map(|(family, line_height, value, measured, content)| {
+            .filter(|(.., measured, content, low)| {
+                !(-1.0..0.5).contains(&(content - measured)) || low.abs() > 1.0
+            })
+            .map(|(family, line_height, value, measured, content, low)| {
                 format!(
                     "{value:?} in {family:?} at lineHeight {line_height}: the text view's \
-                     text is {content} tall, the core measured {measured}"
+                     text is {content} tall, the core measured {measured}, and it ends {low} \
+                     too low"
                 )
             })
             .collect();

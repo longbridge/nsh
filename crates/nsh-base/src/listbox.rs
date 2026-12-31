@@ -1506,7 +1506,9 @@ impl Inside {
 /// so they tell none. Rows of no height, unseen and unheard, drawn as the
 /// item with the widest title and the header with the widest are. Of all
 /// the items rather than the ones the query leaves: the list keeps its
-/// width while the user types, as it does while they scroll.
+/// width while the user types, as it does while they scroll. They are in a
+/// view with the list's class and style, whose padding and border the popup
+/// has to fit too.
 ///
 /// It is at least as wide as the trigger (`width`) too. The popup has that
 /// as its minimum already, unless the app's style sets another (`min-w-32`,
@@ -1528,43 +1530,14 @@ fn sizer(
             Some(SelectEntry::of(&items[at], at))
         })
     });
-    let group = computed(move || {
-        lb.items.with(|items| {
-            let at = widest(items.iter().enumerate().filter_map(|(at, item)| {
-                let title = item.group.as_ref()?;
-                let first = at == 0 || items[at - 1].group.as_ref() != Some(title);
-                first.then_some((at, &**title))
-            }))?;
-            Some((items[at].group.clone()?, at))
-        })
-    });
-    let custom_item = computed(move || parts.render_item.with(Option::is_some));
-    let custom_group = computed(move || parts.render_group.with(Option::is_some));
-    let grouped = computed(move || group.with(Option::is_some));
     view()
-        .flex_col()
         .h(px(0.0))
         .overflow_hidden()
         .pointer_events(PointerEvents::None)
         .accessible(false)
         .accessibility_elements_hidden(true)
         .self_stretch()
-        .on_layout(move |frame: &Bounds<Points>| {
-            let laid = Inside {
-                width: frame.size.width,
-                around: frame.origin.x * 2.0,
-            };
-            inside.set(Some(laid));
-            let trigger = width.shown_untracked().unwrap_or_default();
-            // What the child asks for is by the padding and border as they were.
-            let reframed = around
-                .replace(Some(laid.around))
-                .is_some_and(|before| before != laid.around);
-            if reframed || floor.get_untracked() > Points::ZERO || laid.is_narrower(trigger) {
-                floor.set(trigger - laid.around);
-            }
-        })
-        .child(view().w(move || {
+        .min_w(move || {
             let (floor, trigger) = (floor.get(), width.shown().unwrap_or_default());
             // A zoom lays nothing out where the app set the popup's minimum.
             // With a floor the popup is as wide because of it, so its width
@@ -1575,38 +1548,74 @@ fn sizer(
                 }
                 _ => Points::ZERO,
             })
-        }))
+        })
+        .on_layout(move |frame: &Bounds<Points>| {
+            let laid = Inside {
+                width: frame.size.width,
+                around: frame.origin.x * 2.0,
+            };
+            inside.set(Some(laid));
+            let trigger = width.shown_untracked().unwrap_or_default();
+            // The least width is by the padding and border as they were.
+            let reframed = around
+                .replace(Some(laid.around))
+                .is_some_and(|before| before != laid.around);
+            if reframed || floor.get_untracked() > Points::ZERO || laid.is_narrower(trigger) {
+                floor.set(trigger - laid.around);
+            }
+        })
         .child(
             view()
-                .flex_shrink(0.0)
-                .focusable(false)
-                .app_class(parts.item_class)
-                .inline_style(move || parts.item_style.get())
-                .child(dynamic(move || match custom_item.get() {
-                    true => drawn_item(parts, "sizer", entry),
-                    false => text(move || {
-                        entry.with(|e| e.as_ref().map(|e| e.title.clone()).unwrap_or_default())
-                    })
-                    .into_element(),
-                })),
+                .h(px(0.0))
+                .app_class(parts.list_class)
+                .inline_style(parts.list_style)
+                .child(
+                    view()
+                        .app_class(parts.item_class)
+                        .inline_style(move || parts.item_style.get())
+                        .child(dynamic(move || {
+                            match parts.render_item.with(Option::is_some) {
+                                true => drawn_item(parts, "sizer", entry),
+                                false => text(entry.with(|e| {
+                                    e.as_ref().map(|e| e.title.clone()).unwrap_or_default()
+                                }))
+                                .into_element(),
+                            }
+                        })),
+                )
+                .child(when(
+                    move || {
+                        lb.items
+                            .with(|items| items.iter().any(|i| i.group.is_some()))
+                    },
+                    move || {
+                        let group = computed(move || {
+                            lb.items.with(|items| {
+                                let at =
+                                    widest(items.iter().enumerate().filter_map(|(at, item)| {
+                                        let title = item.group.as_ref()?;
+                                        let first =
+                                            at == 0 || items[at - 1].group.as_ref() != Some(title);
+                                        first.then_some((at, &**title))
+                                    }))?;
+                                Some((items[at].group.clone()?, at))
+                            })
+                        });
+                        view()
+                            .app_class(parts.group_class)
+                            .inline_style(parts.group_style)
+                            .child(dynamic(move || {
+                                match parts.render_group.with(Option::is_some) {
+                                    true => drawn_group(parts, "sizer", group),
+                                    false => text(group.with(|g| {
+                                        g.as_ref().map(|g| g.0.clone()).unwrap_or_default()
+                                    }))
+                                    .into_element(),
+                                }
+                            }))
+                    },
+                )),
         )
-        .child(when(
-            move || grouped.get(),
-            move || {
-                view()
-                    .flex_shrink(0.0)
-                    .focusable(false)
-                    .app_class(parts.group_class)
-                    .inline_style(parts.group_style)
-                    .child(dynamic(move || match custom_group.get() {
-                        true => drawn_group(parts, "sizer", group),
-                        false => text(move || {
-                            group.with(|g| g.as_ref().map(|g| g.0.clone()).unwrap_or_default())
-                        })
-                        .into_element(),
-                    }))
-            },
-        ))
         .into_element()
 }
 

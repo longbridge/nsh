@@ -120,6 +120,8 @@ Things that were found the hard way. Read the section of the area you change bef
   its maximum for all of its base, so a container could be measured at one size and laid out at another: a wrapping row was as tall as
   its items had been measured, and they were laid out past it. `compute_flex_layout` works out the max-content size where an item
   grows or has a maximum. Changing it, check the layout counts and `a_container_sized_by_its_items_holds_them_to_their_maximum`.
+  A size worked out so is not one percentages are of, so a container whose own style gives its size (a dialog, a page)
+  must not take that step for an item's maximum: `a_percentage_maximum_in_a_layout_root_is_of_its_height`.
 - **An image's height gives a box its width back.** A column sized by its content asks a stretched item for its height in all of the
   space offered; for an image that height is as large as the space, and so was the box. `View::fit_image` asks an item with an image in
   it at the width its content gives it, and `compute_flex_layout` lays such a column out again at its final width. That width is worked
@@ -385,6 +387,11 @@ Things that were found the hard way. Read the section of the area you change bef
   range the text never had (`NSMutableRLEArray` out of bounds). Inserting other text from the delegate during that
   paste crashes the same way. An input with `maxLength` therefore pastes by itself (`input::paste_text`): it clips the
   text, asks the delegate and calls `insertText:`, whose undo is right.
+- **A subclass of `UITextField` does not hear typing in `insertText:` or `setMarkedText:selectedRange:`** (iOS 27.3):
+  a character comes by the private `insertFilteredText:`, an input method's text by
+  `setAttributedMarkedText:selectedRange:`, and neither calls those. `UIControlEventEditingChanged` follows every edit
+  of the user's. The hidden field of a view that listens with `onTextInput` (`input.rs`, `CustomImeField`) reads its
+  text there and empties itself. It has no undo manager, as undoing text that has left crashes the app like above.
 - **An input method's marked range and caret are drawn in the input's tint whatever its colors**: an editor's sink
   (transparent text, `caret={false}`, whose `caretRectForPosition:` is empty) showed UIKit's blue marked range and
   caret at the editor's caret while composing pinyin. An input that draws no caret and no text is tinted clear
@@ -430,11 +437,12 @@ Things that were found the hard way. Read the section of the area you change bef
   `lineHeight`. A text area as tall as its text (`onContentSizeChange`) held a line a point taller than its box, so an
   empty composer's placeholder scrolled and bounced under a quick swipe (8 points on the iOS 18.6 simulator), and a
   `lineHeight` left the lines packed at the top of the box. `Area` gives its text a paragraph style of the core's lines
-  (`AreaLines`: each as tall as the core's first, less the font's leading that TextKit adds below it) and insets its
-  text container by the core's space around the glyphs. A negative inset lifts the glyphs but counts for nothing in the
-  content size, and spacing between lines also goes under an empty text view's line, so where the core steps later
-  lines further apart than its first (a font with a leading, such as Hiragino Sans, without a `lineHeight`) TextKit's
-  lines stay closer instead.
+  (`AreaLines`: each as tall as the core's first, less the font's leading that TextKit adds below it) and insets it by
+  the core's space around the glyphs. TextKit sets the glyphs on the bottom of a line taller than the font, so the space
+  above them is negative, and that is the scroll view's `contentInset`: UIKit counts a negative `textContainerInset` as
+  none (iOS 27.3), and a baseline offset takes from TextKit 2's lines (28 points became 26). Spacing between lines also
+  goes under an empty text view's line, so where the core steps later lines further apart than its first (a font with a
+  leading, such as Hiragino Sans, without a `lineHeight`) TextKit's lines stay closer instead.
 - **A TextKit 2 `UITextView` scrolls back to its first line whenever its text container takes a new width**, focused
   or not (verified on the iOS 26.5 simulator, and by `tests/text_area` on 18.6; a height change keeps the offset, and
   so does TextKit 1, which touching `layoutManager` would switch a text view to for good): a text area that narrows as
@@ -982,12 +990,17 @@ Things that were found the hard way. Read the section of the area you change bef
   frame's real draw, advancing `OverScroller` multiple times per VSync (and multiplying fling speed or causing
   large single-frame jumps on OEM scrollers that step per `computeScrollOffset()` call). `ScrollBox`'s `VScroll`,
   `HScroll` and `ZScroll` return early from `computeScroll()` while `Backdrop.recording` is true
-  (`ScrollBox.deferBackdropScroll`). Only a hardware recording consumes the scroller's invalidation.
-  `ScrollBox.flushDeferredScroll` restores it there so the frame's own draw advances the fling or snap.
-  A software picture leaves `PFLAG_INVALIDATED` alone. Invalidating again would schedule another traversal
-  even for a label change in a resting scroll view, since a descendant invalidation also makes it dirty
-  (#8876, checked in the same stretch test). `ZScroll` flushes in `dispatchDraw` because a `FrameLayout`
-  with no background keeps `PFLAG_SKIP_DRAW` and Android skips `draw(Canvas)`.
+  (`ScrollBox.skipsScroll`). A software picture leaves the scroller's invalidation, so the frame's own draw advances
+  the fling or snap. A hardware recording consumes it: `ScrollBox.drawn` reports that to `Backdrop.owe`, and at the
+  end of the window's last backdrop's pre-draw `Backdrop.repay` runs the skipped `computeScroll()` once
+  (`ScrollBox.step`) and invalidates the scroller only if it moved or asked for another frame. At rest, dragged or
+  held past an end, the frame shows the display list the backdrops recorded. Do not decide by `isDirty()`:
+  `View.draw` clears the dirty flag of a view a backdrop draws, so with several backdrops a later one found a clean
+  scroller, took the invalidation and left the frame no draw. A fling handed to the platform scroller at an end then
+  stood still for 0.4 s or more before its stretch (#9262). Do not invalidate between two backdrops either: the next
+  one records the scroller anew, so three blurs drew it four times a frame. A label changing in a resting scroll view
+  must take one traversal (#8876). The same stretch test checks all of it. `ZScroll` reports in `dispatchDraw`
+  because a `FrameLayout` with no background keeps `PFLAG_SKIP_DRAW` and Android skips `draw(Canvas)`.
 - **Android, covered `StackBox` screens and pop transitions**: HWUI drops the display list of a RenderNode no longer
   drawn, and `setVisibility` tells every view under the one that changes, whose background `Drawable.setVisible`
   calls `invalidateSelf`. `Decor.setVisible` does not invalidate (#519), and `StackBox` slides both screens as
@@ -1172,6 +1185,17 @@ Things that were found the hard way. Read the section of the area you change bef
   layouts of Gboard delete with `deleteSurroundingText`, and the input runs empty: with `setText`, the held Delete
   stopped at each 128 bytes and at the start of each textblock. Others send `KEYCODE_DEL`, which the engine takes, and
   the input still holds the text deleted: with `setText`, it stopped after one character.
+- **Android, keyboards change text they have committed**: Gboard makes ". " of two spaces and puts the accent on a
+  Vietnamese vowel with `replaceText` (Android 14 and later); other keyboards delete with `deleteSurroundingText` and
+  commit again. A `BaseInputConnection` that keeps no text takes these calls and changes nothing, and a key sent with
+  `sendKeyEvent` arrives after the text committed next. So the connection of a view that listens with `onTextInput`
+  (`Box.CustomTextInputConnection`) keeps the last thousand characters or more of what the keyboard has typed, compares
+  them after each batch (`TypedChange`) and dispatches the Backspaces itself, before the new text. The keyboard's caret
+  always goes back to the end, where the app types, but a selection up to the end stays: sliding from Backspace selects
+  the words that are deleted when the finger lifts. A keyboard counts where its own keys leave the caret, and
+  `updateSelection` passes on no position it has told before: when the text starts anew, the keyboard is told of the
+  empty text first, or Gboard ends the next Korean syllable at its first letter. The system asks for connections it does
+  not use (two for one focus), so the one edited through counts (`tests/input-composition/run.py`).
 - **Android, handwriting gestures**: `Layout.getRangeForRect` (Android 14 and later) throws
   `ArrayIndexOutOfBoundsException` for an area by the space that ends a right-to-left line after a left-to-right word.
   `TextView` calls it for a stylus gesture (select, delete), inside the input method's call, so it would end the app:
