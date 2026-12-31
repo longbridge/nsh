@@ -14,6 +14,11 @@
 //! Run each case in a process of its own, for its peak memory:
 //! `cargo test --release -p nsh-engine --test engine window_scheme_bench::one -- --ignored --exact --nocapture`
 //! (and `::second`, `::own`); the numbers are in `docs/dev/performance.md`.
+//!
+//! The instructions of making the rows and of switching the scheme, under
+//! callgrind (`::one_turns`, `::second_turns`: those turns alone, fewer):
+//! `valgrind --tool=callgrind --toggle-collect='*window_scheme_bench*make_rows*' <the engine test binary> window_scheme_bench::one_turns --ignored --exact`
+//! (and `*switch_scheme*`), divided by the turns made ([`TURNS`]).
 
 use std::time::{Duration, Instant};
 
@@ -235,27 +240,47 @@ fn peak_mib() -> f64 {
     bytes / (1024.0 * 1024.0)
 }
 
-fn run(case: &str) {
+/// The turn that makes the 1,000 rows: a function of its own, which
+/// callgrind counts the instructions of.
+#[inline(never)]
+fn make_rows(app: &mut App) -> Duration {
+    app.turn("bench.rows(1000)")
+}
+
+/// The turn that switches the app's scheme with the rows shown (to dark,
+/// else light), as [`make_rows`].
+#[inline(never)]
+fn switch_scheme(app: &mut App, dark: bool) -> Duration {
+    app.turn(if dark {
+        "bench.scheme(\"dark\")"
+    } else {
+        "bench.scheme(\"light\")"
+    })
+}
+
+/// The app of case `case`, loaded and drawn once.
+fn started(case: &str) -> App {
     let code = bytecode(case);
     let mut app = App::new();
-    let t = Instant::now();
     assert!(app.host.eval_bytecode(&code).is_ok());
     app.turn("0");
+    app
+}
+
+fn run(case: &str) {
+    let t = Instant::now();
+    let mut app = started(case);
     let first = t.elapsed();
     let (mut create, mut create_core) = (Vec::new(), Vec::new());
     for _ in 0..20 {
-        create.push(app.turn("bench.rows(1000)"));
+        create.push(make_rows(&mut app));
         create_core.push(app.native);
         app.turn("bench.rows(0)");
     }
     app.turn("bench.rows(1000)");
     let mut switch = Vec::new();
     for i in 0..20 {
-        switch.push(app.turn(if i % 2 == 0 {
-            "bench.scheme(\"dark\")"
-        } else {
-            "bench.scheme(\"light\")"
-        }));
+        switch.push(switch_scheme(&mut app, i % 2 == 0));
     }
     let mut reads = Vec::new();
     for i in 0..20 {
@@ -288,10 +313,39 @@ fn run(case: &str) {
     );
 }
 
+/// How many times [`turns`] makes the rows, and switches the scheme.
+const TURNS: usize = 10;
+
+/// [`make_rows`] and [`switch_scheme`] [`TURNS`] times each, and nothing
+/// else to time: for callgrind, which counts their instructions.
+fn turns(case: &str) {
+    let mut app = started(case);
+    for _ in 0..TURNS {
+        make_rows(&mut app);
+        app.turn("bench.rows(0)");
+    }
+    app.turn("bench.rows(1000)");
+    for i in 0..TURNS {
+        switch_scheme(&mut app, i % 2 == 0);
+    }
+}
+
 #[test]
 #[ignore]
 fn one() {
     run("one");
+}
+
+#[test]
+#[ignore]
+fn one_turns() {
+    turns("one");
+}
+
+#[test]
+#[ignore]
+fn second_turns() {
+    turns("second");
 }
 
 #[test]

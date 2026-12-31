@@ -382,9 +382,19 @@ impl<M: TextEngine> Core<M> {
 
     /// The environment `key`'s classes resolve in: the app's, with the dark
     /// appearance of the window it shows in where that has a color scheme
-    /// of its own ([`Core::own_scheme_of`]).
-    #[inline]
+    /// of its own ([`Core::own_scheme_of`]). Class resolutions ask: inlined
+    /// there, it costs one check while no window has one.
+    #[inline(always)]
     pub(super) fn class_env_for(&self, key: Key) -> ClassEnvironment {
+        if self.window_schemes.is_empty() {
+            return self.class_env;
+        }
+        self.class_env_in_window(key)
+    }
+
+    /// [`Core::class_env_for`] once a window has a color scheme of its own.
+    #[inline(never)]
+    fn class_env_in_window(&self, key: Key) -> ClassEnvironment {
         let mut env = self.class_env;
         if let Some(scheme) = self.own_scheme_of(key) {
             env.dark = scheme == ColorScheme::Dark;
@@ -403,10 +413,20 @@ impl<M: TextEngine> Core<M> {
     /// appearance of the window it was taken out of, else the app's): where
     /// the window it shows in now has another appearance, its views that
     /// read it are styled again.
+    /// Each insert asks: inlined, it costs one check while no window has a
+    /// color scheme of its own.
+    #[inline(always)]
     pub(super) fn window_scheme_moved(&mut self, key: Key, was: Option<bool>) {
         if self.window_schemes.is_empty() {
             return;
         }
+        self.window_scheme_moved_in(key, was);
+    }
+
+    /// [`Core::window_scheme_moved`] once a window has a color scheme of
+    /// its own.
+    #[inline(never)]
+    fn window_scheme_moved_in(&mut self, key: Key, was: Option<bool>) {
         // In the tree, it has its window's.
         self.taken_out_schemes.remove(&key);
         let was = was.unwrap_or(self.class_env.dark);
@@ -2826,10 +2846,20 @@ impl<M: TextEngine> Core<M> {
         // step with `update_direction`: if its final parent differs from
         // `node.rtl`, `flip_direction` refreshes its parts on insert.
         let rtl = node.rtl;
-        let env = self.class_env_for(key);
+        // The app's environment where it is while no window has a color
+        // scheme of its own, as the cache key reads a few of its fields: a
+        // copy for each resolution cost a scheme switch 0.2% more
+        // instructions.
+        let in_window;
+        let env = if self.window_schemes.is_empty() {
+            &self.class_env
+        } else {
+            in_window = self.class_env_in_window(key);
+            &in_window
+        };
         let cache_key = ResolvedKey::new(
             &classes,
-            &env,
+            env,
             self.class_window(),
             rtl,
             states,
@@ -2843,7 +2873,7 @@ impl<M: TextEngine> Core<M> {
             self.work.style_cache_misses += 1;
             let group = |_: &str| 0;
             let cx = Context {
-                env,
+                env: *env,
                 window: self.class_window(),
                 rtl,
                 states,

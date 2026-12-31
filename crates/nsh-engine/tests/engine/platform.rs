@@ -1742,6 +1742,210 @@ fn wait_for_text(
     text.expect("shown")
 }
 
+const KEYS_SCHEME_APP: &str = r#"import { colorScheme, keymap, mount, signal, Text, token, View } from "nsh";
+import { Menu, Window } from "nsh/desktop";
+
+const scheme = signal<"light" | "dark">("dark");
+const read = signal("none");
+const toggle = (how: string) => () => {
+  read.set(`${how} ${colorScheme()} ${token("background")}`);
+  scheme.set(colorScheme() === "dark" ? "light" : "dark");
+};
+const reads = (how: string) => () => read.set(`${how} ${colorScheme()}`);
+// The app's: bound and set in no window.
+keymap.bind("mod+k", reads("app key"), { scope: "app" });
+Menu.setApplicationMenu([{ label: "View", submenu: [{ label: "Read", onSelect: reads("app menu") }] }]);
+
+function Viewer() {
+  keymap.bind("mod+j", toggle("key"));
+  return (
+    <View contextMenu={[{ label: "Toggle", onSelect: toggle("menu") }]}>
+      <Text>{`js ${scheme()} read ${read()}`}</Text>
+      <View onPress={() => Menu.popup([{ label: "Read", onSelect: reads("popup") }])}>
+        <Text>Pop up</Text>
+      </View>
+    </View>
+  );
+}
+
+mount(() => (
+  <Window id="main">
+    <View>
+      <Text>{`js main ${colorScheme()}`}</Text>
+      <Window id="viewer" title="Viewer" colorScheme={scheme()}>
+        <Viewer />
+      </Window>
+    </View>
+  </Window>
+));
+"#;
+
+/// A shortcut of a window's and its `contextMenu`'s items run from the
+/// root's events, with no owner: `colorScheme()` and `token()` in them
+/// answer for that window (a dark window of a light app), so they can
+/// toggle it by what they read, as a press does. So do the items of a menu
+/// a press in it pops up. The app's own shortcut and application menu
+/// answer for the focused window, the main window's while none of the
+/// app's is.
+#[test]
+fn shortcuts_and_menus_read_the_scheme_of_their_window() {
+    use nsh_core::{
+        PayloadValue, ROOT_ID,
+        desktop::{MenuItem, WindowMode, WindowPlacement, WindowState},
+        geometry::{Bounds, point, size},
+        keymap::{KeyMatch, Keystroke},
+    };
+    let (engine, rx) = crate::components::start_with(
+        KEYS_SCHEME_APP,
+        Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            ..Environment::default()
+        },
+        None,
+        None,
+    );
+    let mut shown: Vec<MountBatch> = Vec::new();
+    wait_for_text(&rx, &mut shown, &|t| t == "js main light");
+    wait_for_text(&rx, &mut shown, &|t| t == "js dark read none");
+    // The table, once it has the viewer's binding.
+    let table = wait_for(&rx, &mut shown, &|item| match item {
+        MountItem::Keymap(k) if k.bindings().iter().any(|b| b.window.is_some()) => Some(k.clone()),
+        _ => None,
+    });
+    let viewer = table
+        .bindings()
+        .iter()
+        .find_map(|b| b.window)
+        .expect("the viewer's binding");
+    let fired = |key: &str| {
+        let key = Keystroke::parse(key, Os::MacOs).unwrap();
+        match table.find_in(viewer, key, false, false) {
+            KeyMatch::Fire(id) => id,
+            other => panic!("{other:?}"),
+        }
+    };
+    let (key, app_key) = (fired("mod+j"), fired("mod+k"));
+    let action = |items: &[MenuItem], label: &str| {
+        items.iter().find_map(|i| match i {
+            MenuItem::Action(a) if a.label == label => Some(a.id),
+            _ => None,
+        })
+    };
+    let toggle = wait_for(&rx, &mut shown, &|item| match item {
+        MountItem::ViewProps { props, .. } => action(props.context_menu.as_deref()?, "Toggle"),
+        _ => None,
+    });
+    let app_menu = wait_for(&rx, &mut shown, &|item| match item {
+        MountItem::Command {
+            command: Command::Desktop(command),
+            ..
+        } => match &**command {
+            DesktopCommand::SetMenu(Some(menu)) => match &menu[0] {
+                MenuItem::Submenu { items, .. } => action(items, "Read"),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    });
+    let key_command = |id: u32| {
+        engine.control().dispatch_event(
+            ROOT_ID,
+            EventKind::KeyCommand,
+            EventPayload::Value(PayloadValue::Number(f64::from(id))),
+        );
+    };
+    let choose = |id: u32| {
+        engine.control().dispatch_event(
+            ROOT_ID,
+            EventKind::Menu,
+            EventPayload::Map(vec![("id", PayloadValue::Number(f64::from(id)))]),
+        );
+    };
+    // The viewer's shortcut and context menu: its dark, then its light.
+    key_command(key);
+    let dark = wait_for_text(&rx, &mut shown, &|t| {
+        t.starts_with("js light read key dark #")
+    });
+    choose(toggle);
+    let light = wait_for_text(&rx, &mut shown, &|t| {
+        t.starts_with("js dark read menu light #")
+    });
+    let token = |text: &str| text.rsplit(' ').next().map(str::to_owned);
+    assert_ne!(
+        token(&dark),
+        token(&light),
+        "token() reads its window's too"
+    );
+    // The app's, with no window of the app's focused: the main window's.
+    key_command(app_key);
+    wait_for_text(&rx, &mut shown, &|t| t == "js dark read app key light");
+    choose(app_menu);
+    wait_for_text(&rx, &mut shown, &|t| t == "js dark read app menu light");
+    // The viewer focused: its own.
+    let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(300.0), px(200.0)));
+    let mut state = WindowState::new(bounds, WindowPlacement::new(WindowMode::Normal, bounds));
+    state.focused = true;
+    engine.control().dispatch_event(
+        viewer,
+        EventKind::Window,
+        EventPayload::Window(Box::new(WindowEvent::State(Box::new(state)))),
+    );
+    key_command(app_key);
+    wait_for_text(&rx, &mut shown, &|t| t == "js dark read app key dark");
+    choose(app_menu);
+    wait_for_text(&rx, &mut shown, &|t| t == "js dark read app menu dark");
+    // A menu a press in the viewer pops up: the viewer's.
+    let pop_up = {
+        let items = || shown.iter().flat_map(|b| &b.items);
+        let text = items()
+            .find_map(|item| match item {
+                MountItem::Text { id, text, .. } if text.text == "Pop up" => Some(*id),
+                _ => None,
+            })
+            .expect("shown");
+        items()
+            .find_map(|item| match item {
+                MountItem::Insert { parent, child, .. } if *child == text => Some(*parent),
+                _ => None,
+            })
+            .expect("in a view")
+    };
+    engine
+        .control()
+        .dispatch_event(pop_up, EventKind::Press, EventPayload::None);
+    let popup = wait_for(&rx, &mut shown, &|item| match item {
+        MountItem::Command {
+            command: Command::Desktop(command),
+            ..
+        } => match &**command {
+            DesktopCommand::PopupMenu { items, .. } => action(items, "Read"),
+            _ => None,
+        },
+        _ => None,
+    });
+    choose(popup);
+    wait_for_text(&rx, &mut shown, &|t| t == "js dark read popup dark");
+}
+
+/// What `find` finds in an item of the batches `shown` or those `rx` sends
+/// next (kept in `shown`).
+fn wait_for<T>(
+    rx: &Receiver<MountBatch>,
+    shown: &mut Vec<MountBatch>,
+    find: &dyn Fn(&MountItem) -> Option<T>,
+) -> T {
+    let found = |batches: &[MountBatch]| batches.iter().flat_map(|b| &b.items).find_map(find);
+    if let Some(found) = found(shown) {
+        return found;
+    }
+    let more = crate::components::until(rx, |b| found(std::slice::from_ref(b)).is_some());
+    let found = found(&more);
+    shown.extend(more);
+    found.expect("shown")
+}
+
 /// The first color scheme a window gets comes after its content read the
 /// app's: what read it runs again, in Rust and in JS, in that window only.
 #[test]
@@ -2589,7 +2793,9 @@ mount(() => {
         None,
     );
     let batch = rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert!(batch.items.iter().any(
-        |i| matches!(i, MountItem::ScrollBehavior { behavior, .. } if behavior.smooth_wheel)
-    ));
+    assert!(
+        batch.items.iter().any(
+            |i| matches!(i, MountItem::ScrollBehavior { behavior, .. } if behavior.smooth_wheel)
+        )
+    );
 }

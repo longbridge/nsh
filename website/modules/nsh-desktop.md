@@ -278,9 +278,17 @@ any other. On iOS, Android, the web and in a terminal there are no windows and i
 attributes.
 
 An event handler (`onPress` and the others, a Rust listener) reads the scheme of the window of the view the event is
-on, so a press can switch its window by what it reads. Code that runs later on its own, a timer's callback or what
-follows an `await`, is in no window: it reads the main window's. Read the scheme in the handler, before the first
-`await`, or keep it in a signal of your own and switch that:
+on, so a press can switch its window by what it reads. Shortcuts and menus read the window they belong to:
+
+- A window's shortcut (`keymap.bind` in a component of the window, Rust's `on_key`): that window's.
+- A `contextMenu` item: the window of its view.
+- An item of a menu `Menu.popup` shows: the window the code that showed it reads, in a press that of the view pressed.
+- The app's own, which belong to no window: a shortcut bound with `scope: "app"` or in the app root, `keymap.onAction`
+  handlers, the application menu, the Dock and tray menus and global shortcuts. They read the focused window's scheme,
+  the window the key went to or the menu bar acts on, and the main window's while none of the app's has the focus.
+
+Code that runs later on its own, a timer's callback or what follows an `await`, is in no window: it reads the main
+window's. Read the scheme in the handler, before the first `await`, or keep it in a signal of your own and switch that:
 
 ```tsx
 import { colorScheme } from "nsh";

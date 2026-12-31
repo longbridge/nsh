@@ -482,7 +482,7 @@ pub(crate) fn own_scheme(cx: *mut JsContext) -> Option<JsValue> {
 /// The window [`own_scheme`] reads: the one the caller renders in, or in a
 /// handler (no owner) the window of the view whose event runs, as
 /// [`focus_window`] finds it; `"main"`'s for the app root and outside both.
-fn scheme_window(cx: *mut JsContext) -> Option<NodeId> {
+pub(crate) fn scheme_window(cx: *mut JsContext) -> Option<NodeId> {
     if !reactive::has_owner(cx) {
         if let Some(view) = crate::keymap::event_view(cx).filter(|&view| view != ROOT_ID) {
             let list = windows(cx).list.borrow();

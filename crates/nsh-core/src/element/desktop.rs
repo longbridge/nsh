@@ -1737,7 +1737,8 @@ fn decode(
                     Some(f) => {
                         let id = menus.borrow_mut().next_id();
                         let owner = *owner;
-                        handlers.push((id, Rc::new(move || owner.run(&*f))));
+                        handlers
+                            .push((id, Rc::new(move || super::events::run_handler(owner, &*f))));
                         id
                     }
                     None => 0,
@@ -1883,6 +1884,17 @@ fn popup(items: Vec<MenuItem>, at: Option<Point<Points>>) -> Answer<()> {
         &owner,
         &mut handlers,
     ));
+    // Shown by a listener, which runs with no owner: its items read the
+    // color scheme of the window of the listener's view, as it did.
+    if let Some(window) = super::events::event_window().filter(|_| !Owner::exists()) {
+        for (_, handler) in &mut handlers {
+            let run = handler.clone();
+            *handler = Rc::new(move || {
+                let _window = super::events::with_event_window(window);
+                run()
+            });
+        }
+    }
     let generation = {
         let mut m = menus.borrow_mut();
         // One context menu at a time: one shown before is closed by now.
@@ -2069,13 +2081,17 @@ pub fn set_tray(tray: impl Into<Option<Tray>>) {
     let items = decode(tray.menu, super::os() == Os::MacOs, &owner, &mut handlers);
     let menu_open = tray.on_menu_open.map_or(0, |f| {
         let id = menus.borrow_mut().next_id();
-        handlers.push((id, Rc::new(move || owner.run(|| f()))));
+        handlers.push((
+            id,
+            Rc::new(move || super::events::run_handler(owner, || f())),
+        ));
         id
     });
     let click = tray.on_click.map(|f| {
         let id = menus.borrow_mut().next_id();
-        let handler: super::menus::TrayClickHandler =
-            Rc::new(move |bounds| owner.run(|| f(&TrayClickEvent { bounds })));
+        let handler: super::menus::TrayClickHandler = Rc::new(move |bounds| {
+            super::events::run_handler(owner, || f(&TrayClickEvent { bounds }))
+        });
         (id, handler)
     });
     let command = desktop::Tray {
@@ -2210,7 +2226,7 @@ pub fn register_global_shortcut(keystroke: &str, on_press: impl Fn() + 'static) 
         m.globals.push(super::menus::Global {
             id,
             shortcut,
-            on_press: Rc::new(move || owner.run(&on_press)),
+            on_press: Rc::new(move || super::events::run_handler(owner, &on_press)),
             registered: Some(slot),
         });
         id

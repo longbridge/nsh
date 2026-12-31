@@ -426,17 +426,25 @@ current default (the window the component renders in) stays.
   into another window, restyles what reads `dark:` under it (`restyle_dark_in`). A node taken out of the tree keeps
   the scheme of its window (`Core::taken_out_schemes`, written as it is unlinked while a window has one), so that
   where it goes in later, even batches on, it is restyled when that window's differs; the last scheme going
-  restyles those in the app's. Until a window has had a scheme, Rust's `dark()` reads one signal of the app's dark,
+  restyles those in the app's. Until a window has had a scheme, Rust's `dark()` reads the environment's memo of it,
   JS's `colorScheme()` and `accentColor()` read the app's accessors through a callable class of their own
   (`reactive::window_accessor`: called as the accessor memo is) and `token()` tracks the scheme's accessor, as
   without windows; the first scheme makes their readers run once more, outside of any run: in Rust as the core
-  takes the window's attributes (`ambient::set_window_scheme`), in JS in a job after the run that sent them
-  (`env::window_schemes_started`: the accessors pass on one change that gives the same value). From then on
+  takes the window's attributes (`ambient::set_window_scheme`, which bumps a count the memo also reads), in JS in a
+  job after the run that sent them (`env::window_schemes_started`: the accessors pass on one change that gives the
+  same value). From then on
   `dark()` reads one memo of the window its `WindowRef` names (its own scheme, else the app's: one source however
   often it is read) and the JS functions the scheme of the window `currentWindow()` is. A listener runs with no
   owner: in it, they answer for the window of the view whose event it is, in Rust through the window the core
   finds for the event's node (`Core::event_window`, set for each listener of `component_event` and the touch
   responder's), in JS through the view the handler runs for (`keymap::event_view`, as `forFocus` bindings use it).
+  Shortcuts and menus run from the root's events and read the window they belong to. In JS a window's binding runs
+  for its window, a `contextMenu` item for its view and a popup's items for the window the code that showed it read
+  (`keymap::in_window_of`). In Rust they run under the owner that made them, whose `WindowRef` names the window,
+  and a popup a listener shows keeps the listener's window. The app's own (a binding of every window's, `onAction`,
+  the application, Dock and tray menus, global shortcuts) read the focused window's, as the platform last reported
+  it, else the main window's: in Rust for the handler's own owner only (`Core::app_window`,
+  `events::run_handler`), so effects a component API flushes in it still read theirs.
   A timer or what follows an `await` reads the main window's. A window of the app's own in Rust opens with its scheme
   on its ref; later changes come back from the core (`desktop::own_window_scheme`). The platforms draw the native
   window, its popups and menus in it: `NSWindow.appearance` on macOS; on Windows DWM's dark mode, the backgrounds

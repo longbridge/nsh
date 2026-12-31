@@ -523,10 +523,17 @@ impl<M: TextEngine> Core<M> {
     /// listeners read is its window's ([`crate::element::dark`]; they run
     /// with no owner). Nothing while no window has one of its own: every
     /// window's is the app's then.
+    #[inline(always)]
     pub(super) fn event_window(&self, id: NodeId) -> Option<crate::element::EventWindow> {
         if self.window_schemes.is_empty() {
             return None;
         }
+        self.event_window_in(id)
+    }
+
+    /// [`Core::event_window`] once a window has a color scheme of its own.
+    #[inline(never)]
+    fn event_window_in(&self, id: NodeId) -> Option<crate::element::EventWindow> {
         let mut k = self.key(id).ok()?;
         while k != NO_KEY {
             let node = &self.nodes[k as usize];
@@ -536,6 +543,19 @@ impl<M: TextEngine> Core<M> {
             k = node.parent;
         }
         None
+    }
+
+    /// While the handler of an app-wide shortcut or menu item runs: the
+    /// window whose color scheme it reads, the focused one (else the main
+    /// window). Nothing while no window has one of its own: every window's
+    /// is the app's then.
+    pub(super) fn app_window(&self) -> Option<crate::element::AppWindow> {
+        if self.window_schemes.is_empty() {
+            return None;
+        }
+        Some(crate::element::for_app(
+            self.components.focused_window.unwrap_or(crate::ROOT_ID),
+        ))
     }
 
     /// [`Core::own_scheme_of`] once a window has one: the walk up to the
