@@ -285,7 +285,9 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   subview, below its fill layer and effects; see "Not implemented, or different".
 - **Why not `drawRect:`**: `drawRect:` views are redrawn by AppKit's display pass whenever a scroll moves their
   container; plain content layers are not, and are drawn again only when their content or size changes. A canvas
-  that paints often draws asynchronously (`canvas.rs` `Cadence`), one with a long static part keeps it as a
+  that paints often draws asynchronously (`canvas.rs` `Cadence`), the first of the process once a hidden layer drawn
+  on another thread has made Core Animation set up its Metal renderer (`canvas/warm.rs`: that takes the main thread
+  10 ms or more otherwise), one with a long static part keeps it as a
   `CGLayer`. Shorter drawings with a small source-over animated suffix can instead keep that suffix in a small
   sibling content layer (`canvas.rs` `layer_split`, `NshView::update_canvas_overlay`). Animated values redraw only
   that surface; a new drawing redraws both. The geometry scan includes every suffix paint, including constant

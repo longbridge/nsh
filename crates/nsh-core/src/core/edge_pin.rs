@@ -270,14 +270,11 @@ impl<M: TextEngine> Core<M> {
             }
         } else {
             pin.moved = batch;
-            // Reports of the platform follow; what culling makes next
-            // should not wait for them.
             if pin.target.is_some() {
                 pin.target = Some(to);
                 self.ask_outer(view, Some((to, false)), 0.0);
             } else {
-                scroll.offset.1 = to;
-                self.ask_outer(view, None, by);
+                self.scroll_ahead(view, to);
             }
             self.cull_moved(view);
         }
