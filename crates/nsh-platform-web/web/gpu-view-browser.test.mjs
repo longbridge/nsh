@@ -3,8 +3,9 @@
 // screenshot: the renderer's color inside the box, the page's outside its rounded corner, the new color after a press
 // changes the prop, and the renderer's `drawn` events reaching the app. A second renderer starts to animate while it
 // renders a change, and gets the frames it asks for. Both use one download of the GPU side module; without WebGPU
-// the views still mount but the page needs no such download. Each failed renderer reports one error; a new
-// renderer can retry a failed download.
+// or its adapter the page loads the runtime that draws with WebGL 2, and without WebGL 2 either the views still mount
+// but the page needs no such download. Each failed renderer reports one error; a new renderer can retry a failed
+// download.
 //
 // Run: nsh package tests/web/gpu-view --target web -o <dir>, then
 //   NSH_GPU_VIEW_SITE=<dir>/<the site> node --test crates/nsh-platform-web/web/gpu-view-browser.test.mjs
@@ -146,41 +147,74 @@ async function withPage(url, fn, setup) {
 const options = { skip: (!chromium || !site) && 'needs NSH_GPU_VIEW_SITE (a packaged tests/web/gpu-view) and a Chromium' };
 const near = (pixel, rgb) => rgb.every((c, i) => Math.abs(pixel[i] - c) <= 8);
 const GPU = /\/nsh-gpu\.[^/]+\.wasm$/;
+const NO_WEBGPU = "Object.defineProperty(navigator, 'gpu', { value: undefined });";
+const NO_ADAPTER = 'GPU.prototype.requestAdapter = async () => null;';
+const NO_WEBGL = `const { getContext } = HTMLCanvasElement.prototype;
+  HTMLCanvasElement.prototype.getContext = function (id, ...rest) {
+    return id === 'webgl2' ? null : getContext.call(this, id, ...rest);
+  };`;
 
-test('a GPU view draws its renderer\'s frames into a WebGPU canvas in its rounded box, again when a prop changes',
-  options, async () => {
-    const server = await serve(site);
-    try {
-      await withPage(`http://127.0.0.1:${server.address().port}/`, async ({ evaluate, until, pixel, click, logs, requests }) => {
-        assert.ok(await until('!!navigator.gpu', 'navigator.gpu'), 'this Chromium has no WebGPU');
-        await until("document.querySelector('[data-testid=fill] > canvas.nsh-gpu')", 'the GPU view\'s canvas');
-        const box = await evaluate(`(() => { const r = document.querySelector('[data-testid=fill]').getBoundingClientRect();
-          return { x: r.left, y: r.top, w: r.width, h: r.height }; })()`);
-        assert.equal(box.w, 200);
-        assert.equal(box.h, 100);
-        // The renderer's event comes back to the app.
-        await until("document.querySelector('[data-testid=drawn]')?.textContent === '#ff0000'", 'drawn #ff0000');
-        const center = [box.x + box.w / 2, box.y + box.h / 2];
-        let shown;
-        for (let i = 0; i < 50 && !near(shown = await pixel(...center), [255, 0, 0]); i++) await new Promise((r) => setTimeout(r, 100));
-        assert.ok(near(shown, [255, 0, 0]), `center ${shown}; console:\n${logs.join('\n')}`);
-        // Its corner is rounded: the page's white shows there.
-        assert.ok(near(await pixel(box.x + 1, box.y + 1), [255, 255, 255]), 'the corner is not rounded');
-        // A press changes the prop: a new frame in the new color.
-        await click(...center);
-        await until("document.querySelector('[data-testid=drawn]')?.textContent === '#00ff00'", 'drawn #00ff00');
-        for (let i = 0; i < 50 && !near(shown = await pixel(...center), [0, 255, 0]); i++) await new Promise((r) => setTimeout(r, 100));
-        assert.ok(near(shown, [0, 255, 0]), `center after the press ${shown}`);
-        assert.equal(await evaluate("document.querySelectorAll('canvas.nsh-gpu').length"), 2);
-        assert.equal(requests.filter((r) => GPU.test(r)).length, 1, 'both views share one GPU module');
-      });
-    } finally {
-      server.close();
-    }
-  });
+/** The runtimes of the packaged page: the usual one, and the one that draws with WebGL 2. */
+function runtimes() {
+  const html = readFileSync(join(site, 'index.html'), 'utf8');
+  const app = JSON.parse(/id="nsh-app">(.*?)<\/script>/s.exec(html)[1]);
+  return { webgpu: app.wasm, webgl: app.webgl.wasm };
+}
+
+for (const [how, setup] of [['WebGPU'], ['WebGL 2 without WebGPU', NO_WEBGPU], ['WebGL 2 without a WebGPU adapter', NO_ADAPTER]]) {
+  test(`a GPU view draws its renderer's frames with ${how} in its rounded box, again when a prop changes`,
+    options, async () => {
+      const server = await serve(site);
+      try {
+        await withPage(`http://127.0.0.1:${server.address().port}/`, async ({ evaluate, until, pixel, click, logs, requests }) => {
+          if (!setup) assert.ok(await until('!!navigator.gpu', 'navigator.gpu'), 'this Chromium has no WebGPU');
+          await until("document.querySelector('[data-testid=fill] > canvas.nsh-gpu')", 'the GPU view\'s canvas');
+          const box = await evaluate(`(() => { const r = document.querySelector('[data-testid=fill]').getBoundingClientRect();
+            return { x: r.left, y: r.top, w: r.width, h: r.height }; })()`);
+          assert.equal(box.w, 200);
+          assert.equal(box.h, 100);
+          // The renderer's event comes back to the app.
+          await until("document.querySelector('[data-testid=drawn]')?.textContent === '#ff0000'", 'drawn #ff0000');
+          const center = [box.x + box.w / 2, box.y + box.h / 2];
+          let shown;
+          for (let i = 0; i < 50 && !near(shown = await pixel(...center), [255, 0, 0]); i++) await new Promise((r) => setTimeout(r, 100));
+          assert.ok(near(shown, [255, 0, 0]), `center ${shown}; console:\n${logs.join('\n')}`);
+          // Its corner is rounded: the page's white shows there.
+          assert.ok(near(await pixel(box.x + 1, box.y + 1), [255, 255, 255]), 'the corner is not rounded');
+          // A press changes the prop: a new frame in the new color.
+          await click(...center);
+          await until("document.querySelector('[data-testid=drawn]')?.textContent === '#00ff00'", 'drawn #00ff00');
+          for (let i = 0; i < 50 && !near(shown = await pixel(...center), [0, 255, 0]); i++) await new Promise((r) => setTimeout(r, 100));
+          assert.ok(near(shown, [0, 255, 0]), `center after the press ${shown}`);
+          // A pipeline's square is at the top left of its view, the rest of it clear.
+          await until("document.querySelector('[data-testid=corner-drawn]')?.textContent === 'drawn'", 'the square');
+          const corner = await evaluate(`(() => { const r = document.querySelector('[data-testid=corner]').getBoundingClientRect();
+            return { x: r.left, y: r.top }; })()`);
+          for (let i = 0; i < 50 && !near(shown = await pixel(corner.x + 15, corner.y + 10), [0, 0, 255]); i++) await new Promise((r) => setTimeout(r, 100));
+          assert.ok(near(shown, [0, 0, 255]), `the square ${shown}`);
+          for (const [x, y] of [[45, 10], [15, 30], [45, 30]]) {
+            assert.ok(near(shown = await pixel(corner.x + x, corner.y + y), [255, 255, 255]), `around the square ${shown}`);
+          }
+          assert.equal(await evaluate("document.querySelectorAll('canvas.nsh-gpu').length"), 4);
+          // A renderer that WebGL 2 cannot run says so.
+          const storage = "document.querySelector('[data-testid=storage]')?.textContent";
+          if (setup) await until(`${storage} === 'The GPU renderer cannot draw with WebGL 2'`, 'the unsupported renderer');
+          else assert.equal(await evaluate(storage), 'none');
+          // Only the runtime this browser needs is downloaded.
+          const { webgpu, webgl } = runtimes();
+          const loaded = (name) => requests.filter((r) => r.endsWith(name)).length;
+          assert.equal(loaded(webgl), setup ? 1 : 0);
+          if (setup !== NO_ADAPTER) assert.equal(loaded(webgpu), setup ? 0 : 1);
+          assert.equal(requests.filter((r) => GPU.test(r)).length, 1, 'both views share one GPU module');
+        }, setup);
+      } finally {
+        server.close();
+      }
+    });
+}
 
 for (const { reason, setup, download, missing } of [
-  { reason: 'no WebGPU', missing: true, setup: "Object.defineProperty(navigator, 'gpu', { value: undefined })" },
+  { reason: 'no WebGPU nor WebGL 2', missing: true, setup: NO_WEBGPU + NO_WEBGL },
   { reason: 'a rejected device request', setup: `
     window.deviceRequests = 0;
     GPUAdapter.prototype.requestDevice = async () => { window.deviceRequests++; throw Error("device refused"); };` },

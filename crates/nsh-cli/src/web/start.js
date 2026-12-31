@@ -24,7 +24,8 @@ const app = JSON.parse(document.getElementById("nsh-app").textContent);
 const url = (path) => new URL(path, document.baseURI).href;
 for (const key of ["wasm", "glue", "code", "host"]) if (app[key]) app[key] = url(app[key]);
 for (const urls of [app.assets, app.data, app.chunks, app.imports]) for (const key in urls) urls[key] = url(urls[key]);
-for (const name in app.sides) app.sides[name].url = url(app.sides[name].url);
+for (const runtime of [app, app.webgl]) for (const name in runtime?.sides) runtime.sides[name].url = url(runtime.sides[name].url);
+for (const key of ["wasm", "glue"]) if (app.webgl?.[key]) app.webgl[key] = url(app.webgl[key]);
 const status = document.getElementById("status");
 const fonts = new Map();
 // The responses the head's script requested (its `fetches`), if it ran.
@@ -77,13 +78,29 @@ const loadFont = (font) => {
   return loads.get(font);
 };
 
+// Whether an app with GPU views draws them with WebGL 2: this browser has no
+// WebGPU, or has it and gives no adapter (a blocked driver, some systems).
+// Without WebGL 2 either, its usual runtime reports it. Asked as the runtime
+// downloads, which takes longer.
+async function drawsWithWebGl() {
+  if (!app.webgl) return false;
+  const adapter = await navigator.gpu?.requestAdapter().catch(() => null);
+  return !adapter && !!document.createElement("canvas").getContext("webgl2");
+}
+
 try {
-  const { createPlayer } = await import(url(app.runtime));
+  const [{ createPlayer }, webgl] = await Promise.all([import(url(app.runtime)), drawsWithWebGl()]);
+  // The head's script guessed from `navigator.gpu` alone: a download of the
+  // runtime this browser does not load ends here.
+  const unused = webgl ? app.wasm : app.webgl?.wasm;
+  if (requested.has(unused)) take(unused).then((response) => response.body?.cancel()).catch(() => {});
+  if (webgl) Object.assign(app, app.webgl);
   let host;
   const [loaded, hostModule] = await Promise.all([
     createPlayer(document.getElementById("app"), {
       wasm: take(app.wasm),
       glue: app.glue,
+      webgl,
       host: app.host ? { call: (name, args) => host.call(name, args), post: (name, args) => (host.post ?? host.call).call(host, name, args), openUrl: (url) => host.openUrl?.(url) } : undefined,
       assets: app.assets,
       data: app.data,

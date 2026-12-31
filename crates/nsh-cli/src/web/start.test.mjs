@@ -33,6 +33,8 @@ function element(tag) {
 }
 
 let runs = 0;
+/** The responses whose download the page ended. */
+const cancelled = [];
 
 /** A response to `fetch`: its `bytes` when `ok`, else its HTTP `status`. */
 function response(url, { status = 200, bytes = [] } = {}) {
@@ -40,6 +42,7 @@ function response(url, { status = 200, bytes = [] } = {}) {
     ok: status >= 200 && status < 300,
     status,
     url,
+    body: { cancel() { cancelled.push(url); } },
     arrayBuffer: async () => new Uint8Array(bytes).buffer,
   };
 }
@@ -50,7 +53,7 @@ function response(url, { status = 200, bytes = [] } = {}) {
  * player's options, the files it requested and the status element. `app`
  * replaces the page's fields of it, and `fetch` answers its requests.
  */
-async function start({ prefetched, createPlayer, app: fields = {}, fetch: answer = (url) => Promise.resolve(response(url)) }) {
+async function start({ prefetched, createPlayer, app: fields = {}, webgl2 = true, fetch: answer = (url) => Promise.resolve(response(url)) }) {
   const app = {
     id: "app",
     // A data URL is absolute: the page's base leaves it as it is.
@@ -77,7 +80,7 @@ async function start({ prefetched, createPlayer, app: fields = {}, fetch: answer
     baseURI: base,
     activeElement: null,
     getElementById: (id) => elements[id] ?? null,
-    createElement: element,
+    createElement: (tag) => Object.assign(element(tag), { getContext: () => (webgl2 ? {} : null) }),
   };
   globalThis.location = { reload: () => reloads++ };
   globalThis.fetch = (url) => {
@@ -128,6 +131,43 @@ test("the app starts when the head's script did not run", async () => {
   assert.equal(options.prefetched(`${base}side.0123456789.wasm`), undefined);
   assert.equal(status.hidden, true);
   assert.notEqual(status.className, "failed");
+});
+
+test("an app with GPU views gets the runtime this browser can draw them with", async () => {
+  const navigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  const webgl = { wasm: "nsh.webgl.wasm", glue: "glue.webgl.js", sides: { a: { url: "a.webgl.wasm" } }, chunkSides: { c: ["a"] } };
+  const app = { glue: "glue.js", sides: { a: { url: "a.wasm" } }, webgl };
+  const run = async (gpu, webgl2, fields = app) => {
+    Object.defineProperty(globalThis, "navigator", { value: { gpu }, configurable: true });
+    const { options, requested } = await start({ createPlayer: startingPlayer, app: fields, webgl2 });
+    return { wasm: requested[0], glue: options.glue, webgl: options.webgl, side: options.sides.a?.url };
+  };
+  const adapter = (value) => ({ requestAdapter: async () => value });
+  const usual = { wasm: `${base}nsh.0123456789.wasm`, glue: `${base}glue.js`, webgl: false, side: `${base}a.wasm` };
+  const other = { wasm: `${base}nsh.webgl.wasm`, glue: `${base}glue.webgl.js`, webgl: true, side: `${base}a.webgl.wasm` };
+  try {
+    assert.deepEqual(await run(adapter({}), true), usual);
+    assert.deepEqual(await run(undefined, true), other);
+    assert.deepEqual(await run(adapter(null), true), other);
+    assert.deepEqual(await run({ requestAdapter: () => Promise.reject(new Error("blocked")) }, true), other);
+    // With neither, the usual runtime reports it.
+    assert.deepEqual(await run(undefined, false), usual);
+    // An app without GPU views asks for no adapter.
+    const asked = { requestAdapter: () => assert.fail("asked for an adapter") };
+    assert.equal((await run(asked, true, {})).webgl, false);
+    // The download the head's script started for the other runtime ends.
+    for (const [gpu, started, loaded] of [[adapter(null), usual.wasm, other.wasm], [adapter({}), other.wasm, usual.wasm]]) {
+      Object.defineProperty(globalThis, "navigator", { value: { gpu }, configurable: true });
+      cancelled.length = 0;
+      const prefetched = new Map([[started, Promise.resolve(response(started))]]);
+      const { requested } = await start({ prefetched, createPlayer: startingPlayer, app });
+      assert.deepEqual(requested, [loaded]);
+      assert.deepEqual(cancelled, [started]);
+      assert.equal(prefetched.size, 0);
+    }
+  } finally {
+    Object.defineProperty(globalThis, "navigator", navigator);
+  }
 });
 
 test("the page keeps the spinner while the entry's side modules and code load", async () => {

@@ -8,7 +8,13 @@
 // when this script did not run, the page's script requests each file.
 // Not `<link rel=preload>`: WebKit does not hand a preload still in flight
 // to the `fetch` of the same URL, which downloads the file again.
-const fetches = new Map(JSON.parse(document.getElementById("nsh-fetch").textContent).map((path) => {
+//
+// The first is the runtime. A browser without WebGPU loads the other one of
+// an app with GPU views (`data-webgl`).
+const list = document.getElementById("nsh-fetch");
+const paths = JSON.parse(list.textContent);
+if (!navigator.gpu && list.dataset.webgl) paths[0] = list.dataset.webgl;
+const fetches = new Map(paths.map((path) => {
   const url = new URL(path, document.baseURI).href;
   const response = fetch(url);
   response.catch(() => {});

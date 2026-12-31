@@ -2762,6 +2762,7 @@ pub(super) fn nsh_crate(source: &Path, name: &str) -> PathBuf {
 pub(super) fn web_runtime_file(kind: crate::runtime::WebKind, rust: bool) -> &'static str {
     match (rust, kind) {
         (true, crate::runtime::WebKind::Browser) => "nsh-rust-browser.wasm",
+        (true, crate::runtime::WebKind::WebGl) => "nsh-rust-browser-webgl.wasm",
         (true, crate::runtime::WebKind::Dev) => "nsh-rust-dev.wasm",
         (false, kind) => kind.file(),
     }
@@ -2912,7 +2913,7 @@ pub(super) const DESCRIBE_PROFILE: &str = "describe";
 /// published apps, `web-dev` for development ([`RustApp::web_dev_profile`]).
 pub(super) fn web_profile(kind: crate::runtime::WebKind) -> &'static str {
     match kind {
-        crate::runtime::WebKind::Browser => "web",
+        crate::runtime::WebKind::Browser | crate::runtime::WebKind::WebGl => "web",
         crate::runtime::WebKind::Dev => "web-dev",
     }
 }

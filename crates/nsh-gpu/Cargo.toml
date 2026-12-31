@@ -12,12 +12,18 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+# On the web, draw with WebGL 2 instead of WebGPU: `nsh package` turns it on
+# for the runtime it also links for the browsers without WebGPU.
+webgl = ["wgpu/webgl", "web-sys/CanvasRenderingContext2d", "web-sys/Document", "web-sys/WebGl2RenderingContext"]
+
 [dependencies]
 nsh-core.workspace = true
 serde_json.workspace = true
 wgpu.workspace = true
 
-# The web (`src/web.rs`): wgpu's WebGPU backend on the page's main thread.
+# The web (`src/web.rs`): wgpu's WebGPU backend on the page's main thread,
+# or its WebGL 2 one with the feature `webgl`.
 # `fragile-send-sync-non-atomic-wasm` keeps wgpu's types `Send + Sync` on
 # the single-threaded web, so `GpuRenderer: Send` and the wakers' bounds
 # stay as they are everywhere. Only apps whose crate makes GPU renderers

@@ -516,6 +516,10 @@ pub(crate) enum WebKind {
     /// module, linkable (feature `linkable`): `nsh package` drops what the
     /// app does not use (`web/prune.rs`). `nsh-browser.wasm`.
     Browser,
+    /// [`Self::Browser`]'s of an app with GPU views, for the browsers
+    /// without WebGPU: they draw with WebGL 2 (`nsh-gpu`'s `webgl`). Only
+    /// an app's own runtime has it, as only its crates make GPU renderers.
+    WebGl,
     /// The development host's (`nsh dev`, `nsh run --target web`): it runs
     /// development bundles on the browser's JavaScript engine, with hot
     /// updates. `nsh-dev.wasm`.
@@ -528,6 +532,7 @@ impl WebKind {
     pub(crate) fn file(self) -> &'static str {
         match self {
             WebKind::Browser => "nsh-browser.wasm",
+            WebKind::WebGl => "nsh-browser-webgl.wasm",
             WebKind::Dev => "nsh-dev.wasm",
         }
     }
@@ -535,7 +540,9 @@ impl WebKind {
     /// The features `nsh-platform-web` is built with for it.
     pub(crate) fn features(self) -> &'static [&'static str] {
         match self {
-            WebKind::Browser => &["--no-default-features", "--features", "published-page"],
+            WebKind::Browser | WebKind::WebGl => {
+                &["--no-default-features", "--features", "published-page"]
+            }
             WebKind::Dev => &["--no-default-features", "--features", "dev"],
         }
     }
@@ -544,6 +551,12 @@ impl WebKind {
 /// The web runtime `nsh package` links an app's from ([`WebKind::Browser`]).
 pub(crate) fn package_web() -> anyhow::Result<WebRuntime> {
     web(WebKind::Browser, true)?.context("no web runtime")
+}
+
+/// What it loads instead without WebGPU ([`WebKind::WebGl`]); none when
+/// the app builds with an nsh from before it.
+pub(crate) fn package_webgl() -> anyhow::Result<Option<WebRuntime>> {
+    web(WebKind::WebGl, true)
 }
 
 /// The web runtime ([`WebRuntime`]) of `kind`. In a checkout it is built

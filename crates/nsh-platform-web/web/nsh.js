@@ -17,7 +17,8 @@
 // Options: `wasm` (its URL, or a `Response` promise), `glue` (the URL of
 // the wasm-bindgen glue of a runtime whose crates call JS through
 // wasm-bindgen, which the CLI writes next to it; each player imports an
-// instance of its own), `assetBase` (where `asset:/<path>` is served) or
+// instance of its own), `webgl` (true: this runtime's GPU views draw with
+// WebGL 2, so they do without WebGPU), `assetBase` (where `asset:/<path>` is served) or
 // `assets` (a map from `<path>` to its URL, as `nsh package --target web`
 // writes it; relative URLs, these and the others, resolve against the
 // page's `document.baseURI` as the player is made, or `baseURL`:
@@ -7698,7 +7699,7 @@ class Player {
     // A whole module has the gate already and checks WebGPU in Rust.
     const gate = "nsh_feature_gpu";
     if (this.options.sides?.[gate]) {
-      if (!navigator.gpu) {
+      if (!navigator.gpu && !this.options.webgl) {
         if (!this.warnedGpu) this.wasm.nsh_gpu_unavailable();
         this.warnedGpu = true;
         return;

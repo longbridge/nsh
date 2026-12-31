@@ -3444,6 +3444,12 @@ fn the_web_runtime_gates_a_set_made_of_parts_part_by_part() {
     );
     let web = std::fs::read_to_string(app.workspace.join("web/Cargo.toml")).unwrap();
     assert!(web.contains("features = [\"app-parts\"]"), "{web}");
+    // Only the runtime for browsers without WebGPU takes `nsh-gpu` itself.
+    assert!(web.contains("webgl = [\"dep:nsh-gpu\"]\n"), "{web}");
+    assert!(
+        web.contains(", optional = true, features = [\"webgl\"] }"),
+        "{web}"
+    );
     // The whole set's gate and function would link every part.
     assert!(!lib.contains("nsh_ui_set_app_ui,"), "{lib}");
     assert!(!lib.contains("set_app_ui()"), "{lib}");
@@ -3460,6 +3466,32 @@ fn the_web_runtime_gates_a_set_made_of_parts_part_by_part() {
     let none = std::fs::read_to_string(ui.workspace.join("web/lib.rs")).unwrap();
     assert!(!none.contains("nsh_feature_app_parts"), "{none}");
     assert!(!lib.contains("no_native_module"), "{lib}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An app that pins an nsh from before GPU views drew with WebGL 2 keeps
+/// building: its web runtimes ask `nsh-gpu` for no feature it lacks, and
+/// it has no runtime for the browsers without WebGPU.
+#[test]
+fn an_nsh_from_before_webgl_gets_no_runtime_for_it() {
+    let dir = std::env::temp_dir().join(format!("nsh-before-webgl-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let gpu = dir.join("crates/nsh-gpu");
+    std::fs::create_dir_all(&gpu).unwrap();
+    std::fs::write(gpu.join("Cargo.toml"), "[features]\ndefault = []\n").unwrap();
+    let before = Nsh::Source(dir.clone());
+    assert!(!before.has_webgl());
+    assert_eq!(before.webgl(), ("", String::new()));
+    let app = RustApp {
+        nsh: before,
+        ..app(&dir, &[("ui", dir.join("ui"))], None)
+    };
+    let webgl = crate::runtime::WebKind::WebGl;
+    assert!(app.web(webgl, true).unwrap().is_none());
+    // This checkout has it, and so does the release of this command line.
+    let here = Nsh::Source(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
+    assert!(here.has_webgl());
+    assert!(Nsh::Registry.has_webgl());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -3520,6 +3552,10 @@ fn a_rust_app_s_web_runtime_gates_a_set_made_of_parts() {
     let manifest = std::fs::read_to_string(app.workspace.join("rust-web/Cargo.toml")).unwrap();
     assert!(
         manifest.contains("app-parts = [\"nsh-platform-web/rust-app-parts\"]"),
+        "{manifest}"
+    );
+    assert!(
+        manifest.contains("webgl = [\"dep:nsh-gpu\"]\n"),
         "{manifest}"
     );
     let lib = std::fs::read_to_string(app.workspace.join("rust-web/lib.rs")).unwrap();
@@ -5081,6 +5117,7 @@ fn the_published_web_runtime_leaves_the_development_one_and_its_glue() {
         };
         let (dev, browser) = (stem(WebKind::Dev), stem(WebKind::Browser));
         assert_ne!(dev, browser);
+        assert!(![dev, browser].contains(&stem(WebKind::WebGl)));
         // What `bindgen::install` leaves for the development runtime
         // when its crates call JS through wasm-bindgen.
         let dev_files = [

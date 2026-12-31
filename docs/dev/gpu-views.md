@@ -114,8 +114,27 @@ running for it. On the web a panic ends the page's engine.
 | macOS, iOS (and Mac Catalyst) | each frame's IOSurface set as the contents of a sublayer under the children, shaped as a shader's fill (rounded, continuous corners), no copy; a frame without a surface is read back as a CGImage. On macOS, isolated changes at least a display frame apart run on the main queue. Bursts, animations and retries with a full frame pool use the surface's display link, as do changes while it runs (`crates/nsh-platform-macos/src/gpu_view.rs`). iOS ticks on a `CADisplayLink` up to 120 Hz (`crates/nsh-platform-ios/src/gpu.rs`) | done |
 | Android | presented by the render thread straight into the window (`ANativeWindow`) of a `TextureView` under the children (`Box.setGpuView`), clipped to the box's shape, never read back; ticks on the `NshView`'s `Choreographer` frames, which park while its window does not show (`crates/nsh-platform-android/src/gpu.rs`) | done |
 | Windows | each frame rendered on a texture shared with the window's Direct3D 11 device (Direct3D 12 on the same adapter) and drawn as a Direct2D bitmap under the children, clipped to the rounded box as a shader's fill, no copy; the fence is signalled after `EndDraw`; a texture that cannot be opened (another adapter, no shared fences) sends the view back to frames read back into a bitmap. Ticks on the surface's frame ticker; the render thread wakes the window for events (`crates/nsh-platform-windows/src/gpu_view.rs`) | done |
-| Web | a WebGPU `<canvas>` first among the view's children (`nsh.js`, `op_gpu`), inheriting its corners, composited by the browser with no copy; the renderer runs on the page's main thread (no render thread on `wasm32`), the device requested once asynchronously, frames on `requestAnimationFrame`, sized by a `ResizeObserver` (`devicePixelContentBoxSize`) times zoom and paused out of sight by an `IntersectionObserver` (`crates/nsh-gpu/src/web.rs`, `crates/nsh-platform-web/src/gpu.rs`). The renderer receives animated numbers through `set_animated_number` and colors through `set_animated_color`. Only apps whose crate makes GPU renderers link it (`nsh_core::gpu::web`); browsers without WebGPU show the view's own style and children, log once and send `onError` | done |
+| Web | a WebGPU `<canvas>` first among the view's children (`nsh.js`, `op_gpu`), inheriting its corners, composited by the browser with no copy; the renderer runs on the page's main thread (no render thread on `wasm32`), the device requested once asynchronously, frames on `requestAnimationFrame`, sized by a `ResizeObserver` (`devicePixelContentBoxSize`) times zoom and paused out of sight by an `IntersectionObserver` (`crates/nsh-gpu/src/web.rs`, `crates/nsh-platform-web/src/gpu.rs`). The renderer receives animated numbers through `set_animated_number` and colors through `set_animated_color`. Only apps whose crate makes GPU renderers link it (`nsh_core::gpu::web`); browsers without WebGPU load a runtime that draws with WebGL 2 ([below](#the-web-without-webgpu)) | done |
 | GPUI | readback / a canvas of its own | not yet: draws nothing |
+
+### The web without WebGPU
+
+An app's Rust code calls wgpu from the main module, so one that held both of wgpu's web backends would make every
+visitor download both. `nsh package --target web` instead builds the runtime of an app that makes GPU renderers a
+second time, with `nsh-gpu`'s feature `webgl` (`WebKind::WebGl`, `web::publish_webgl`), and the page's script loads that
+one in a browser with no WebGPU, or whose WebGPU gives no adapter (`web/start.js`). The head's script requests the
+runtime before an adapter can be asked for, by `navigator.gpu` alone (`web/prefetch.js`); the page's script ends
+that download when the other runtime is the one to load. The first holds nothing of the second; the build of such an
+app takes longer, and only that of such an app. An app that pins an nsh whose `nsh-gpu` has no `webgl` gets the usual
+runtime alone (`Nsh::has_webgl`). The development host has WebGPU only.
+
+`crates/nsh-gpu/src/web.rs` is the same for both; `web/webgpu.rs` and `web/webgl.rs` are what differs. A WebGL context
+draws into one canvas and a page has few of them, so the views share one, on a canvas out of the document, and each
+frame is copied to its view's canvas with `drawImage`, as shaders are. WebGL 2 has no compute passes or storage
+buffers: a renderer whose `prepare` or first frame wgpu refuses there stops, and its view reports `onError`
+("The GPU renderer cannot draw with WebGL 2"). The
+browser does not call back when WebGL is done, so frames go on, drawing nothing, until `on_gpu_done` and buffer
+mappings were answered. A browser with neither shows the view's own style and children, logs once and sends `onError`.
 
 A view out of sight (unmapped, or outside a clipping ancestor or the window) renders nothing until it comes into sight.
 

@@ -577,6 +577,7 @@ incremental = false
             ),
         )?;
         write(&ws.join("rust-android/build.rs"), ANDROID_BUILD_RS)?;
+        let (webgl, gpu) = self.nsh.webgl();
         write(
             &ws.join("rust-web/Cargo.toml"),
             &format!(
@@ -585,10 +586,10 @@ incremental = false
                  [features]\n# What `nsh package` links the app's runtime from (its relocations kept).\n\
                  linkable = [\"nsh-platform-web/linkable\"]\n\
                  # Loads parts of the app's own UI sets on demand (`lib.rs`).\n\
-                 app-parts = [\"nsh-platform-web/rust-app-parts\"]\n\n\
+                 app-parts = [\"nsh-platform-web/rust-app-parts\"]\n{webgl}\n\
                  [dependencies]\nnsh-core = {}\nnsh-base = {}\n{app}\n\n\
                  [target.'cfg(target_arch = \"wasm32\")'.dependencies]\n\
-                 nsh-platform-web = {}\n",
+                 nsh-platform-web = {}\n{gpu}",
                 self.bin("rust-web"),
                 self.rust_web_lib(),
                 self.nsh.dep("nsh-core", ""),
@@ -959,6 +960,7 @@ incremental = false
     pub(super) fn write_web(&self, ws: &Path) -> anyhow::Result<()> {
         let src = |c: &str| self.nsh.dep(c, "");
         let app = self.dependencies();
+        let (webgl, gpu) = self.nsh.webgl();
         write(
             &ws.join("web/Cargo.toml"),
             &format!(
@@ -968,9 +970,9 @@ incremental = false
                  browser = [\"nsh-platform-web/browser\"]\n\
                  # The development host's: hot updates, and what `nsh test --target web` asks about.\n\
                  dev = [\"nsh-platform-web/dev\"]\n                 # What `nsh package` links the app's runtime from (its relocations kept).\n\
-                 linkable = [\"nsh-platform-web/linkable\"]\n\n\
+                 linkable = [\"nsh-platform-web/linkable\"]\n{webgl}\n\
                  [dependencies]\nnsh-core = {}\nnsh-base = {}\n{app}\n\n\
-                 [target.'cfg(target_arch = \"wasm32\")'.dependencies]\nnsh-platform-web = {}\n",
+                 [target.'cfg(target_arch = \"wasm32\")'.dependencies]\nnsh-platform-web = {}\n{gpu}",
                 self.bin("web"),
                 self.web_lib(),
                 src("nsh-core"),
@@ -1143,6 +1145,10 @@ opt-level = \"s\"
         rust: bool,
     ) -> anyhow::Result<Option<crate::runtime::WebRuntime>> {
         const WASM: &str = "wasm32-unknown-unknown";
+        // An nsh from before GPU views drew with WebGL 2 has no such runtime.
+        if kind == crate::runtime::WebKind::WebGl && !self.nsh.has_webgl() {
+            return Ok(None);
+        }
         let out = self.workspace.join("web-runtime");
         let wasm = out.join(web_runtime_file(kind, rust));
         // The module's wasm-bindgen glue, when the app's crates call JS
@@ -1180,13 +1186,20 @@ opt-level = \"s\"
         // The published one is linkable, as nsh's own (`runtime::WebKind`):
         // `nsh package` drops the parts and sets the app does not use.
         let mut features: Vec<String> = match kind {
-            crate::runtime::WebKind::Browser if rust => vec!["linkable".into()],
+            crate::runtime::WebKind::Browser | crate::runtime::WebKind::WebGl if rust => {
+                vec!["linkable".into()]
+            }
             _ if rust => Vec::new(),
-            crate::runtime::WebKind::Browser => vec!["browser".into(), "linkable".into()],
+            crate::runtime::WebKind::Browser | crate::runtime::WebKind::WebGl => {
+                vec!["browser".into(), "linkable".into()]
+            }
             crate::runtime::WebKind::Dev => vec!["dev".into()],
         };
         if rust {
             features.extend(rust_web_features(|| rust_code_features(self)));
+        }
+        if kind == crate::runtime::WebKind::WebGl {
+            features.push("webgl".into());
         }
         // A Rust app with parts of its own sets to load on demand.
         if app_parts {
@@ -1214,7 +1227,14 @@ opt-level = \"s\"
             profile: Some(web_profile(kind)),
             extra: features,
             artifact: &artifact,
-            what: &format!("the web runtime of {}", self.packages()),
+            what: &format!(
+                "the web runtime of {}{}",
+                self.packages(),
+                match kind {
+                    crate::runtime::WebKind::WebGl => " for WebGL 2",
+                    _ => "",
+                }
+            ),
         };
         let built = self.build_with(cargo_command(), &build)?;
         fs::create_dir_all(&out)?;
@@ -1223,7 +1243,7 @@ opt-level = \"s\"
         // through it; the published one is linkable and kept as it is:
         // `nsh package` splits it first (`web::link`).
         runtime.glue = match kind {
-            crate::runtime::WebKind::Browser => {
+            crate::runtime::WebKind::Browser | crate::runtime::WebKind::WebGl => {
                 crate::bindgen::install_linkable(&built, &out, &stem)?;
                 None
             }

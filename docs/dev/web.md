@@ -312,8 +312,10 @@ its renderers as usual; props, size and visibility can change while the WebGPU d
 load. When the device is ready it attaches only the views still mounted, with their current state.
 A failed download reports `onError` once to each waiting renderer. A new renderer can retry the download.
 If WebGPU is absent or the device request fails, the runtime also reports the failure to later renderers
-without trying again. Unlike the native shader feature, the browser's GLSL translator is not needed by
-`gpuView` alone.
+without trying again. Without WebGPU the page loads a second runtime, whose GPU views draw with WebGL 2
+([GPU views](gpu-views.md#the-web-without-webgpu)): `#nsh-app` has its files under `webgl`, and the page's script
+(`start.js`) puts them in place of the usual ones. Unlike the native shader feature, the browser's GLSL translator is
+not needed by `gpuView` alone.
 
 A Rust app's runtime, with wasm-bindgen or without, splits off the gates
 of the `nsh/base` parts and of shaders (`web::rust_on_demand`), and those of the parts of its own UI sets
