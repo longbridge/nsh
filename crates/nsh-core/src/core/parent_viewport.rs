@@ -32,7 +32,7 @@
 use super::{
     Core, Key, Kind, NO_KEY, ScrollState, dirty,
     list::{Outer, PendingScroll, StickyRange, ignored, push_pending, replay},
-    prop_bit, scroll_axis_range,
+    prop_bit, scroll_axis_range, scroll_to_offset,
 };
 use crate::{
     ListViewport,
@@ -945,7 +945,7 @@ impl<M: TextEngine> Core<M> {
         let offset = if scroll.horizontal { at.0 } else { at.1 };
         let issued = scroll.issued.wrapping_add(1);
         scroll.issued = issued;
-        scroll.target = Some((issued, at));
+        scroll.target = Some((issued, scroll_to_offset(scroll, at)));
         scroll.landing = ends.then(|| Box::new(Landing::new(issued, offset)));
         let dependents = !scroll.dependents.is_empty();
         if dependents || !scroll.pending.is_empty() {

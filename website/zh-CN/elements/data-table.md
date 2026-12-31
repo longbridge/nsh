@@ -359,6 +359,8 @@ const status: DataTableColumn = {
 
 单元格里带 `onPress` 的视图（例如复制按钮）会收到按在它上面的按下，这时表格不会选中该行，也不会触发 `onRowPress`；按在单元格其他位置照常选中行。指针按在它上面时，它的 `active:` 类和其中的 `group-active:` 类生效；滚动或拖选接管指针时，按下样式随即取消。
 
+[滚动视图](./scroll.md#缩放)缩放表格后，按钮在屏幕上显示的位置响应按下和悬停。放大到 2 倍时，在距按钮左边缘 10 点处按下，得到的 `position.x` 为 5。`pagePosition` 仍以根视图的坐标为准。
+
 `fontFamily` 和 `fontSize`（默认 `14`）设置单元格的字体，表格也用它来测量文字以适配列宽。列的 `cellClass`、`positiveClass`、`negativeClass` 和 `cellClasses` 改变文字样式时（例如 `tabular-nums`、`font-bold`），按改变后的样式测量；这些类的内边距用 `fitPadding` 补上。
 
 <a id="a-menu-for-each-row"></a>

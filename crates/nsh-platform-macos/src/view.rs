@@ -2069,10 +2069,11 @@ define_class!(
         fn set_frame_size(&self, size: CGSize) {
             // SAFETY: NSView's own resize.
             unsafe { msg_send![super(self), setFrameSize: size] }
-            // The root resized by its window or host (the rest also moves
-            // in [`NshView::place`]). One never in a hierarchy shows nothing
-            // by its own frame ([`NshView::clear_for_reuse`]).
-            if self.ivars().backed.get() {
+            // The root resized by its window or host. In a parent the frame
+            // that counts is the one [`NshView::place`] wrote, which tells
+            // its moves ([`NshView::sight_frame`]). One never in a hierarchy
+            // shows nothing by its own frame ([`NshView::clear_for_reuse`]).
+            if self.ivars().backed.get() && !self.ivars().parent_id.get().inside {
                 crate::sight::moved();
             }
             if let Some(surface) = self.surface() {
@@ -2587,6 +2588,11 @@ define_class!(
             // surface's root still hears it.
             if self.window().is_none() && !self.ivars().has_surface() {
                 return;
+            }
+            if let Ok(s) = self.ivars().state.try_borrow()
+                && let Some(input) = &s.input
+            {
+                crate::text_input::entered(input);
             }
             NshView(self.retain()).set_layer_geometry();
             NshView(self.retain()).rescale();
@@ -5361,6 +5367,9 @@ impl NshView {
         };
         if layer.sublayerTransform() != t {
             layer.setSublayerTransform(t);
+            if self.has_waiting() {
+                crate::sight::moved();
+            }
         }
     }
 
@@ -5428,11 +5437,17 @@ impl NshView {
         views: Option<&FxHashMap<NodeId, NshView>>,
     ) {
         let rect = self.placed_rect_in(parent);
-        self.ivars().layer_shifted.set(false);
+        // It showed at its shift until now, whatever its frame says.
+        if self.ivars().layer_shifted.replace(false) && self.has_waiting() {
+            crate::sight::moved();
+        }
         let leaf = self.is_leaf_layer();
-        let root = !leaf && {
+        let (root, inputs) = if leaf {
+            (false, false)
+        } else {
             let s = self.state();
-            s.id == ROOT_ID && self.ivars().has_surface()
+            let root = s.id == ROOT_ID && self.ivars().has_surface();
+            (root, s.input_count != 0)
         };
         let window_root = !leaf && self.ivars().has_window();
         let current = if root || window_root {
@@ -5450,7 +5465,9 @@ impl NshView {
                 self.ns().setFrame(rect);
             }
             self.ivars().ns_frame.set(rect);
-            crate::sight::moved();
+            if inputs || self.reveals(current, rect) {
+                crate::sight::moved();
+            }
             if !leaf {
                 self.size_container();
                 crate::native::resized(self);
@@ -5480,6 +5497,18 @@ impl NshView {
             }
         }
         self.place_layer(shows);
+    }
+
+    /// Whether its frame going from `from` to `to` can bring into sight what
+    /// waits in it. A new size alone moves nothing inside: it shows more of
+    /// the view itself, or of what the view clips. The content of a list
+    /// that grows at its end uncovers none of the rows above.
+    fn reveals(&self, from: NSRect, to: NSRect) -> bool {
+        self.has_waiting()
+            && (from.origin != to.origin || self.is_stale() || self.ivars().unplaced.get() || {
+                let s = self.state();
+                s.clips() || s.live.is_some() || self.has_glass_content()
+            })
     }
 
     /// Shows its shift (a sticky cell's) by its layer's position alone,
@@ -7103,7 +7132,11 @@ impl NshView {
         if self.ivars().ns_hidden.get() == hidden && self.ns().isHidden() == hidden {
             return;
         }
-        // `viewDidHide` / `viewDidUnhide` tell `sight` it moved.
+        // `viewDidHide` / `viewDidUnhide` tell `sight` it moved, but not of
+        // a view AppKit has in no window, nor of a leaf.
+        if self.has_waiting() {
+            crate::sight::moved();
+        }
         self.ivars().ns_hidden.set(hidden);
         self.ns().setHidden(hidden);
         if !hidden {

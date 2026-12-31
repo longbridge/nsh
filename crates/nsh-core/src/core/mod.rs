@@ -676,6 +676,19 @@ fn scroll_axis_range(
     (min, most.max(min))
 }
 
+/// Where `ScrollTo` puts a scroll view asked to go to `(x, y)`: content that
+/// zooms goes to both, any other along its axis, keeping its cross-axis
+/// offset.
+fn scroll_to_offset(scroll: &ScrollState, (x, y): (f32, f32)) -> (f32, f32) {
+    if scroll.behavior.zooms() {
+        (x, y)
+    } else if scroll.horizontal {
+        (x, scroll.offset.1)
+    } else {
+        (scroll.offset.0, y)
+    }
+}
+
 /// Where `ScrollToEnd` scrolls `node`, keeping its cross-axis offset: the
 /// end of its zoomed content and trailing inset along its axis.
 fn scroll_end_offset(node: &Node) -> Option<(f32, f32)> {
@@ -2873,6 +2886,15 @@ pub struct Core<M: TextEngine> {
     class_env: ClassEnvironment,
     /// The appearance the app asked for.
     appearance: crate::platform::Appearance,
+    /// The color scheme of each desktop window that has its own
+    /// (`WindowAttributes::color_scheme`), by its root node: empty while
+    /// none has one, and then styling a view reads nothing more
+    /// ([`Core::class_env_for`]).
+    window_schemes: rustc_hash::FxHashMap<NodeId, crate::platform::ColorScheme>,
+    /// Views taken out of a window with a color scheme of its own, out of
+    /// the tree now, by key: that scheme, which they keep until they go into
+    /// the tree again ([`Core::taking_out`]). Empty while no window has one.
+    taken_out_schemes: rustc_hash::FxHashMap<Key, crate::platform::ColorScheme>,
     /// The platform reports dark appearance.
     system_dark: bool,
     /// [`Core::set_max_nodes`].

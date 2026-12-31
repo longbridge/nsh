@@ -56,6 +56,21 @@ pub(crate) struct Ambient {
     globals: FxHashMap<TypeId, Box<dyn Any>>,
     /// The insets of the screens or modals components are on, by host.
     insets: FxHashMap<NodeId, Signal<EdgeInsets>>,
+    /// The surface is a desktop's, whose windows may have color schemes of
+    /// their own (`WindowAttributes::color_scheme`).
+    windowed: bool,
+    /// A window has had a color scheme of its own: [`dark`] reads the
+    /// caller's window's. Until then it reads the environment's alone, as
+    /// on a surface without windows.
+    schemes_used: bool,
+    /// What read [`dark`] before that ran again, to read its window's
+    /// ([`set_window_scheme`]).
+    schemes_moved: bool,
+    /// The color schemes of windows the core keeps them for (the app's
+    /// TSX windows and the main window), by their root node, each with the
+    /// owner it lives in: made as a window gets one or a component in it
+    /// reads it, dropped as it closes.
+    window_schemes: FxHashMap<NodeId, (Owner, WindowScheme)>,
     measure: Option<MeasureFn>,
     measure_in_locale: Option<MeasureLocaleFn>,
     shaping_locale: Option<Signal<Locale>>,
@@ -115,7 +130,14 @@ struct EnvSignals {
     window_state: Memo<Option<crate::desktop::WindowState>>,
     keyboard_height: Memo<Points>,
     keyboard_duration: Memo<f32>,
-    dark: Memo<bool>,
+    /// The app's dark, and [`Self::dark_moved`]: what reads it runs again
+    /// when either changes.
+    dark: Memo<(bool, u32)>,
+    /// Counts the times what read the app's dark in [`dark`] was made to run
+    /// again: once, as the first window gets a color scheme of its own, to
+    /// read its window's ([`set_window_scheme`]). The environment is written
+    /// once a change, as without windows.
+    dark_moved: Signal<u32>,
     accent_color: Memo<Option<AdaptiveColor>>,
     font_scale: Memo<f32>,
     font_scaling: Memo<crate::platform::FontScaling>,
@@ -137,6 +159,7 @@ impl EnvSignals {
     fn new(env: Environment) -> Self {
         Owner::detached().run(|| {
             let signal = super::signal(env);
+            let dark_moved = super::signal(0);
             macro_rules! part {
                 ($field:ident) => {
                     computed(move || signal.with(|e| e.$field))
@@ -165,7 +188,8 @@ impl EnvSignals {
                 window_state: part!(window_state),
                 keyboard_height: part!(keyboard_height),
                 keyboard_duration: part!(keyboard_duration),
-                dark: part!(dark),
+                dark: computed(move || (signal.with(|e| e.dark), dark_moved.get())),
+                dark_moved,
                 accent_color: part!(accent_color),
                 font_scale: part!(font_scale),
                 font_scaling: computed(move || {
@@ -282,13 +306,36 @@ impl super::Runtime {
     /// The environment now: what read a part that changed runs again.
     pub(crate) fn set_environment(&self, env: Environment) {
         let _entered = self.enter();
-        let signal = with_data(|d| d.ambient.env.as_ref().map(|e| e.env));
+        let windowed = env.os.is_desktop() && env.idiom != crate::platform::Idiom::Terminal;
+        let signal = with_data(|d| {
+            d.ambient.windowed = windowed;
+            d.ambient.env.as_ref().map(|e| e.env)
+        });
         match signal {
             Some(signal) => signal.set(env),
             None => {
                 let signals = EnvSignals::new(env);
                 with_data(|d| d.ambient.env = Some(signals));
             }
+        }
+    }
+
+    /// Window `window` (its root node) has a color scheme of its own now,
+    /// or follows the app's (`None`): what read [`dark`] in it runs again.
+    pub(crate) fn set_window_scheme(
+        &self,
+        window: NodeId,
+        scheme: Option<crate::platform::ColorScheme>,
+    ) {
+        let _entered = self.enter();
+        set_window_scheme(window, scheme);
+    }
+
+    /// Window `window` closed: its color scheme is no longer read.
+    pub(crate) fn forget_window_scheme(&self, window: NodeId) {
+        let _entered = self.enter();
+        if let Some((owner, _)) = with_data(|d| d.ambient.window_schemes.remove(&window)) {
+            owner.dispose();
         }
     }
 
@@ -461,10 +508,172 @@ pub fn keyboard_duration() -> f32 {
     env(|e| e.keyboard_duration)
 }
 
-/// Dark appearance (TS: `colorScheme() === "dark"`). Theme colors follow
-/// it without this; read it for anything else.
+/// Dark appearance (TS: `colorScheme() === "dark"`): the color scheme of
+/// the window the caller renders in when it has its own
+/// (`WindowAttributes::color_scheme`), else the app's; in a listener, of the
+/// window of the view whose event it is; in the handler of one of the app's
+/// shortcuts or menus (of every window), of the focused window (in a task,
+/// after an `await`, the main window's). Theme colors follow it without
+/// this; read it for anything else.
 pub fn dark() -> bool {
-    env(|e| e.dark)
+    // Until a window has had a color scheme of its own, the app's: one memo
+    // of the environment, as without windows.
+    let app = with_data(|d| {
+        d.ambient
+            .env
+            .as_ref()
+            .filter(|_| !d.ambient.schemes_used)
+            .map(|e| e.dark)
+    });
+    match app {
+        Some(app) => app.get().0,
+        None => window_dark(),
+    }
+}
+
+/// [`dark`] once a window has had a color scheme of its own: its window's.
+/// Out of line, as most apps never get here.
+#[cold]
+#[inline(never)]
+fn window_dark() -> bool {
+    if with_data(|d| d.ambient.schemes_used)
+        && let Some(scheme) = window_scheme()
+    {
+        return scheme.dark.get();
+    }
+    app_dark()
+}
+
+/// The app's dark, tracked.
+fn app_dark() -> bool {
+    env(|e| e.dark).0
+}
+
+/// A window's own color scheme (`WindowAttributes::color_scheme`) and the
+/// dark it shows: its own, else the app's. [`dark`] reads only the latter,
+/// one source however often a computation reads it.
+#[derive(Clone, Copy)]
+pub(crate) struct WindowScheme {
+    own: Signal<Option<crate::platform::ColorScheme>>,
+    dark: Memo<bool>,
+}
+
+impl WindowScheme {
+    /// A window's with `own` as its color scheme (`None`: the app's), made
+    /// under the current owner: what renders in it after reads it.
+    pub(crate) fn new(own: Option<crate::platform::ColorScheme>) -> Self {
+        if own.is_some() {
+            use_window_schemes();
+        }
+        let own = super::signal(own);
+        let dark = super::computed(move || match own.get() {
+            Some(scheme) => scheme == crate::platform::ColorScheme::Dark,
+            None => app_dark(),
+        });
+        Self { own, dark }
+    }
+
+    /// The window has `own` as its color scheme now (`None`: the app's).
+    pub(crate) fn set(&self, own: Option<crate::platform::ColorScheme>) {
+        if own.is_some() {
+            use_window_schemes();
+        }
+        if super::untracked(|| self.own.try_get()) != Some(own) {
+            self.own.try_set(own);
+        }
+    }
+}
+
+/// From now on [`dark`] reads the caller's window's (on a desktop): what
+/// renders next reads it, what read the app's before still does until
+/// [`set_window_scheme`] makes it run again.
+fn use_window_schemes() {
+    with_data(|d| {
+        if d.ambient.windowed {
+            d.ambient.schemes_used = true;
+        }
+    });
+}
+
+/// The color scheme of the window the caller renders in (the app root's is
+/// the main window's), or for a listener, which runs with no owner, of the
+/// window of the view whose event it is ([`super::events::event_window`]); `None` in
+/// one of the app's that is not mounted.
+fn window_scheme() -> Option<WindowScheme> {
+    // The handler of an app-wide shortcut or menu item: the focused
+    // window's, wherever it was made.
+    if let Some(window) = super::events::handler_window() {
+        return Some(scheme_of_window(window));
+    }
+    let window = match super::use_context::<super::desktop::WindowRef>() {
+        Some(window) => {
+            if let Some(scheme) = window.scheme() {
+                return Some(scheme);
+            }
+            window.node()?
+        }
+        None => match super::events::event_window().filter(|_| !Owner::exists()) {
+            Some(window) => return Some(scheme_of_window(window)),
+            None => crate::ROOT_ID,
+        },
+    };
+    Some(window_scheme_of(window))
+}
+
+/// The color scheme of window `window` (its root node): a window of the
+/// app's own keeps its own on its ref, the runtime the others'.
+fn scheme_of_window(window: NodeId) -> WindowScheme {
+    super::desktop::own_window_scheme(window).unwrap_or_else(|| window_scheme_of(window))
+}
+
+/// The color scheme the runtime keeps for window `window` (its root node),
+/// made following the app's.
+fn window_scheme_of(window: NodeId) -> WindowScheme {
+    if let Some(scheme) = with_data(|d| d.ambient.window_schemes.get(&window).map(|w| w.1)) {
+        return scheme;
+    }
+    let owner = Owner::detached();
+    let scheme = owner.run(|| WindowScheme::new(None));
+    with_data(|d| d.ambient.window_schemes.insert(window, (owner, scheme)));
+    scheme
+}
+
+/// Window `window` (its root node) has its own color scheme `scheme` now
+/// (`None`: the app's): from the core, as it takes the window's attributes,
+/// outside of any run. The first makes what read the app's in [`dark`]
+/// before run again, now reading its window's. Off the desktops there are
+/// no windows: nothing is kept.
+pub(crate) fn set_window_scheme(window: NodeId, scheme: Option<crate::platform::ColorScheme>) {
+    let (windowed, kept) = with_data(|d| {
+        (
+            d.ambient.windowed,
+            d.ambient.window_schemes.get(&window).map(|w| w.1),
+        )
+    });
+    if !windowed {
+        return;
+    }
+    // A window of the app's own in Rust keeps its own, on its ref.
+    let kept = kept.or_else(|| super::desktop::own_window_scheme(window));
+    super::batch(|| {
+        match kept {
+            Some(kept) => kept.set(scheme),
+            None if scheme.is_some() => window_scheme_of(window).set(scheme),
+            None => {}
+        }
+        if scheme.is_some() {
+            let moved = with_data(|d| {
+                let first = !d.ambient.schemes_moved;
+                d.ambient.schemes_moved = true;
+                first
+                    .then(|| d.ambient.env.as_ref().map(|e| e.dark_moved))
+                    .flatten()
+            });
+            if let Some(moved) = moved {
+                moved.update(|n| *n += 1);
+            }
+        }
+    });
 }
 
 /// `color` for the appearance now (props that take one color, such as an
@@ -777,7 +986,11 @@ pub fn class_text_measurer(font: &str, classes: &str) -> impl Fn(&str) -> Points
         )
     });
     let measure = measure.expect("the core sets the text engine");
-    let (theme, env) = class_styles.expect("the core shares its classes");
+    let (theme, mut env) = class_styles.expect("the core shares its classes");
+    // The views it measures for are drawn in their window's color scheme.
+    if with_data(|d| d.ambient.schemes_used) {
+        env.dark = super::untracked(dark);
+    }
     if let Some(theme) = theme.upgrade() {
         let (window, rtl) = with_data(|d| d.ambient.env.as_ref().map(|e| (e.env, e.rtl)))
             .map_or_else(Default::default, |(env, rtl)| {
@@ -2357,7 +2570,8 @@ pub fn on_key_with_handle(
         panic!("on_key: {keystroke:?} cannot be bound: {why}");
     }
     let owner = Owner::current();
-    let handler: super::keys::KeyHandler = Rc::new(move |k: &str| owner.run(|| handler(k)));
+    let handler: super::keys::KeyHandler =
+        Rc::new(move |k: &str| super::events::run_handler(owner, || handler(k)));
     // It belongs to the window whose tree binds it (`current_window`); with
     // no `window()` around it in Rust (a component JS placed in a `Window`,
     // and may move out of it), the core finds the window its owner's
@@ -2446,7 +2660,8 @@ pub fn suspend_shortcuts() {
 /// is kept but nothing comes.
 pub fn on_key_char(options: KeyOptions, handler: impl Fn(&str) + 'static) {
     let owner = Owner::current();
-    let handler: super::keys::KeyHandler = Rc::new(move |k: &str| owner.run(|| handler(k)));
+    let handler: super::keys::KeyHandler =
+        Rc::new(move |k: &str| super::events::run_handler(owner, || handler(k)));
     let (window, app) = match options.scope {
         KeyScope::App => (None, true),
         KeyScope::Window => (

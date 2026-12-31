@@ -211,6 +211,9 @@ impl<M: TextEngine> Core<M> {
                 // Every frame is sent again.
                 self.layout.mark_dirty(layout);
             }
+            if !scrolls {
+                continue;
+            }
             // Replay pixel-based sticky state without clearing the lists'
             // bookkeeping (which would restack their existing cells).
             // If layout changes the logical ranges, its later item wins.

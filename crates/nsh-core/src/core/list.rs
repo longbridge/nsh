@@ -476,6 +476,13 @@ pub(super) struct Edges {
     pub(super) start: bool,
 }
 
+/// Maximum idle free slots retained across distinct item types when a list
+/// classifies its items (`itemType` / `List::item_type`). Allows heterogeneous lists (e.g.
+/// chat transcripts alternating 3–5 row kinds) to keep warm spare cells per
+/// type instead of cannibalizing each other, while bounding total pool growth
+/// when a list has many distinct or unique types.
+const MAX_TYPED_FREE: usize = 16;
+
 /// A recycling slot: one cell node, bound to at most one item.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Slot {
@@ -492,6 +499,12 @@ pub(super) struct Slot {
     /// another one appears there rather than moving from that row's place
     /// under a layout animation (`core/list_motion.rs`).
     pub(super) placed: Option<u32>,
+    /// Item type id of the content last requested in this slot (`None` when
+    /// untyped, uncreated, or invalidated by a data change).
+    pub(super) item_type: Option<u32>,
+    /// Item type id of `index` while a paced bind is still pending, promoted
+    /// to `item_type` once the runtime is asked to bind `index`.
+    pub(super) pending_type: Option<u32>,
     /// The cell's content was bound to an item that went, and the item now
     /// at its index is another cell's (or there is none): it shows nothing
     /// (its list let its content go), or the item that went. Such a cell
@@ -1010,6 +1023,9 @@ pub(super) struct ListState {
     /// Ignored props set ([`ignored`] bits), and those already warned of.
     pub(super) ignored: u16,
     pub(super) warned: u16,
+    /// Whether the list classifies items by type (`itemType` / `List::item_type`)
+    /// for typed cell pooling. When `false`, item types are never queried.
+    pub(super) typed: bool,
     /// Last laid-out content size computed for `onContentSizeChange`.
     pub(super) content_size: Option<Size<Points>>,
     /// Last size `onContentSizeChange` reported.
@@ -1101,8 +1117,38 @@ impl ListState {
             set_aside: None,
             ignored: 0,
             warned: 0,
+            typed: false,
             content_size: None,
             reported_content_size: None,
+        }
+    }
+
+    /// Enables or disables typed cell pooling (`itemType` / `List::item_type`).
+    pub(super) fn set_typed(&mut self, typed: bool) {
+        if typed != self.typed {
+            self.typed = typed;
+            if !typed {
+                for s in &mut self.slots {
+                    s.item_type = None;
+                    s.pending_type = None;
+                }
+            }
+            self.dirty = true;
+        }
+    }
+
+    /// Asks the types of the cells again, after a render that may classify
+    /// the items otherwise: of what each shows, and of the item it waits
+    /// to show.
+    pub(super) fn retype(&mut self, mut item_type: impl FnMut(u32) -> u32) {
+        for s in &mut self.slots {
+            let shows = s.requested.filter(|&r| !s.stale && r < self.count);
+            s.item_type = shows.map(&mut item_type);
+            s.pending_type = if s.index == shows {
+                s.item_type
+            } else {
+                s.index.map(&mut item_type)
+            };
         }
     }
 
@@ -1390,6 +1436,9 @@ impl ListState {
     pub(super) fn unrequest(&mut self, slots: &[u32]) {
         for &slot in slots {
             if let Some(s) = self.slots.get_mut(slot as usize) {
+                if s.requested != s.rendered {
+                    s.item_type = None;
+                }
                 s.requested = s.rendered;
             }
         }
@@ -1413,6 +1462,7 @@ impl ListState {
             let index = s.index.and_then(&shift);
             let Some(new) = index else {
                 if s.index.take().is_some() {
+                    s.pending_type = None;
                     self.free.push(slot as u32);
                 } else if let (Some(r), Some(n)) = (s.requested, s.requested.and_then(&shift))
                     && s.rendered == Some(r)
@@ -1435,6 +1485,7 @@ impl ListState {
                     orphans.push((slot, r, s.rendered == Some(r)));
                 }
                 s.rendered = None;
+                s.item_type = None;
                 continue;
             };
             s.index = Some(new);
@@ -1452,6 +1503,7 @@ impl ListState {
                     orphans.push((slot, r, false));
                     s.requested = None;
                     s.rendered = None;
+                    s.item_type = None;
                 }
                 None => {}
             }
@@ -1485,6 +1537,8 @@ impl ListState {
         shown.sort_unstable();
         for (slot, r, was_shown) in orphans {
             let s = &mut self.slots[slot];
+            s.item_type = None;
+            s.pending_type = None;
             if r < self.count && shown.binary_search(&r).is_err() {
                 s.requested = Some(r);
                 s.rendered = was_shown.then_some(r);
@@ -2543,6 +2597,8 @@ impl ListState {
             if s.requested.is_some_and(|r| r >= count) {
                 s.requested = None;
                 s.rendered = None;
+                s.item_type = None;
+                s.pending_type = None;
                 s.stale = true;
             }
             if s.placed.is_some_and(|p| p >= count) {
@@ -3153,6 +3209,8 @@ impl ListState {
                     rendered: None,
                     requested: None,
                     placed: None,
+                    item_type: None,
+                    pending_type: None,
                     stale: false,
                     views: 0,
                 },
@@ -3175,6 +3233,8 @@ impl ListState {
                 slot.rendered = None;
                 slot.requested = None;
                 slot.placed = None;
+                slot.item_type = None;
+                slot.pending_type = None;
                 slot.stale = false;
                 self.dirty = true;
             }
@@ -3490,15 +3550,19 @@ impl ListState {
     /// the load-more events to raise.
     #[cfg(test)]
     pub(super) fn update_window(&mut self, binds: &mut Vec<(u32, u32)>) -> Edges {
-        self.update_window_for_turn(binds, 0)
+        self.update_window_for_turn(binds, 0, &mut |_| 0)
     }
 
     /// [`Self::update_window`] tagging any consumed scroll move with `turn`
     /// (`Pace::turn`) so `Core::sight` widens only for the active scroll turn.
+    /// Asks `item_type(index)` only when [`Self::typed`] is set, and only for
+    /// the rows that come in: a list without types pays nothing for it, and
+    /// one with types reuses a cell of the same type before it takes another.
     pub(super) fn update_window_for_turn(
         &mut self,
         binds: &mut Vec<(u32, u32)>,
         turn: u64,
+        item_type: &mut dyn FnMut(u32) -> u32,
     ) -> Edges {
         if self.paced {
             self.consume_turn_lead(turn);
@@ -3586,15 +3650,17 @@ impl ListState {
         // First the items whose own cell is free and still shows them (the
         // window shrank and grew back: a dock showed and went, the window
         // was resized): they take it back as it is, nothing to make again.
-        // Then the rest, each in any free cell. Cells that show no item of
-        // their own (`Slot::stale`; data changes leave them, scrolling none)
-        // show an item that went in the runtime's lists: those go first. A
+        // Then the rest, each in any free cell (preferring a same-type cell
+        // when `typed` is enabled). Cells that show no item of their own
+        // (`Slot::stale`; data changes leave them, scrolling none) show an
+        // item that went in the runtime's lists: those go first. A
         // component's list let their content go: those go last, after the
         // cells that still show an item, which are bound again rather than
         // made.
         let stale = (self.free.iter()).any(|&s| self.slots[s as usize].stale);
         let first = self.paced;
-        let bind = |this: &mut Self, i: u32, own: bool| {
+        let typed = self.typed;
+        let mut bind = |this: &mut Self, i: u32, own: bool| {
             if this.by_index.contains_key(&i) {
                 return;
             }
@@ -3604,10 +3670,64 @@ impl ListState {
                 s.rendered == Some(i) && s.requested == Some(i)
             };
             let own_slot = this.free.iter().rposition(shows);
-            let slot = match own_slot {
-                Some(at) => this.free.remove(at),
-                None if own => return,
-                None => match stale
+            if let Some(at) = own_slot {
+                let slot = this.free.remove(at);
+                if typed && this.slots[slot as usize].item_type.is_none() {
+                    this.slots[slot as usize].item_type = Some(item_type(i));
+                }
+                this.slots[slot as usize].pending_type = this.slots[slot as usize].item_type;
+                this.slots[slot as usize].index = Some(i);
+                this.by_index.insert(i, slot);
+                return;
+            }
+            if own {
+                return;
+            }
+            let (slot, pending_type) = if typed {
+                let ty = item_type(i);
+                let picked = stale
+                    .then(|| {
+                        this.free.iter().rposition(|s| {
+                            let s = &slots[*s as usize];
+                            s.item_type == Some(ty) && s.stale == first
+                        })
+                    })
+                    .flatten()
+                    .or_else(|| {
+                        this.free
+                            .iter()
+                            .rposition(|s| slots[*s as usize].item_type == Some(ty))
+                    })
+                    .or_else(|| {
+                        this.free.iter().rposition(|s| {
+                            let s = &slots[*s as usize];
+                            s.cell == u32::MAX || s.item_type.is_none()
+                        })
+                    });
+                let slot = match picked {
+                    Some(at) => this.free.remove(at),
+                    // Keep warm cells of other types in the pool up to
+                    // `MAX_TYPED_FREE`; past the cap, evict the oldest (LRU)
+                    // free slot so high-cardinality item types stay bounded.
+                    None if this.free.len() >= MAX_TYPED_FREE => this.free.remove(0),
+                    None => {
+                        this.slots.push(Slot {
+                            cell: u32::MAX,
+                            index: None,
+                            rendered: None,
+                            requested: None,
+                            placed: None,
+                            item_type: None,
+                            pending_type: None,
+                            stale: false,
+                            views: 0,
+                        });
+                        this.slots.len() as u32 - 1
+                    }
+                };
+                (slot, Some(ty))
+            } else {
+                let slot = match stale
                     .then(|| {
                         let mut free = this.free.iter();
                         free.rposition(|s| slots[*s as usize].stale == first)
@@ -3624,14 +3744,18 @@ impl ListState {
                             rendered: None,
                             requested: None,
                             placed: None,
+                            item_type: None,
+                            pending_type: None,
                             stale: false,
                             views: 0,
                         });
                         this.slots.len() as u32 - 1
                     }
-                },
+                };
+                (slot, None)
             };
             this.slots[slot as usize].index = Some(i);
+            this.slots[slot as usize].pending_type = pending_type;
             this.by_index.insert(i, slot);
         };
         let count = self.count;
@@ -3677,6 +3801,7 @@ impl ListState {
                 || self.item_overlaps(i, start, end)
             {
                 self.slots[slot].requested = Some(i);
+                self.slots[slot].item_type = self.slots[slot].pending_type;
                 self.slots[slot].stale = false;
                 binds.push((slot as u32, i));
             }
@@ -3801,6 +3926,7 @@ impl ListState {
                 break;
             };
             self.slots[slot as usize].requested = Some(i);
+            self.slots[slot as usize].item_type = self.slots[slot as usize].pending_type;
             self.slots[slot as usize].stale = false;
             binds.push((slot, i));
             taken += 1;
@@ -3837,6 +3963,7 @@ impl ListState {
 
     fn unbind(&mut self, slot: u32) {
         if let Some(i) = self.slots[slot as usize].index.take() {
+            self.slots[slot as usize].pending_type = None;
             self.by_index.remove(&i);
             self.free.push(slot);
         }
@@ -7410,5 +7537,203 @@ mod perf {
              row_deltas_heap={row_deltas_bytes} B, move_rows={move_rows_time:?}, \
              reorder(cached)={reorder_time:?}, 100k offset+find={queries_time:?}"
         );
+    }
+
+    fn typed_list(count: u32, estimated: f32, viewport: f32) -> ListState {
+        let mut l = ListState::new();
+        l.set_estimated(estimated);
+        l.set_count(count);
+        l.viewport = viewport;
+        l
+    }
+
+    #[test]
+    fn typed_pool_untyped_list_never_queries_item_type() {
+        let mut l = typed_list(50, 50.0, 200.0);
+        let mut calls = 0usize;
+        let mut binds = Vec::new();
+        l.update_window_for_turn(&mut binds, 0, &mut |_| {
+            calls += 1;
+            1
+        });
+        assert!(!binds.is_empty());
+        assert_eq!(calls, 0, "untyped list must never query item types");
+    }
+
+    #[test]
+    fn typed_pool_reuses_same_type_slots_across_scrolling() {
+        let mut l = typed_list(120, 50.0, 200.0);
+        l.set_typed(true);
+        let kind_of = |i: u32| (i % 3) + 1;
+        let mut slot_last_type: FxHashMap<u32, u32> = FxHashMap::default();
+        let mut mismatches = 0usize;
+        let mut binds = Vec::new();
+
+        // Initial window at offset 0.
+        l.update_window_for_turn(&mut binds, 0, &mut |i| kind_of(i));
+        for &(slot, idx) in &binds {
+            l.add_slot_cell(CellSlot::Item(slot), 1000 + slot);
+            l.rendered(1000 + slot, idx);
+            slot_last_type.insert(slot, kind_of(idx));
+        }
+
+        // Scroll steadily down by 1 row at a time across 60 rows.
+        for step in 1..=60u32 {
+            l.reported((step * 50) as f32, 0);
+            binds.clear();
+            l.update_window_for_turn(&mut binds, 0, &mut |i| kind_of(i));
+            for &(slot, idx) in &binds {
+                let ty = kind_of(idx);
+                if let Some(&prev) = slot_last_type.get(&slot) {
+                    if prev != ty {
+                        mismatches += 1;
+                    }
+                } else {
+                    l.add_slot_cell(CellSlot::Item(slot), 1000 + slot);
+                }
+                l.rendered(1000 + slot, idx);
+                slot_last_type.insert(slot, ty);
+            }
+        }
+
+        assert_eq!(
+            mismatches, 0,
+            "alternating 3-type list must recycle same-type slots without cross-type teardown"
+        );
+        // Pool stays small: active window + a few warm spares, far below 60.
+        assert!(
+            l.slots.len() <= 24,
+            "expected compact typed slot pool, got {} slots",
+            l.slots.len()
+        );
+    }
+
+    #[test]
+    fn typed_pool_bounds_free_slots_for_unique_types() {
+        let mut l = typed_list(200, 50.0, 200.0);
+        l.set_typed(true);
+        // Every item returns a distinct type id (pathological high-cardinality case).
+        let kind_of = |i: u32| i + 1;
+        let mut binds = Vec::new();
+        l.update_window_for_turn(&mut binds, 0, &mut |i| kind_of(i));
+        let initial_window = binds.len();
+        for &(slot, idx) in &binds {
+            l.add_slot_cell(CellSlot::Item(slot), 2000 + slot);
+            l.rendered(2000 + slot, idx);
+        }
+
+        for step in 1..=120u32 {
+            l.reported((step * 50) as f32, 0);
+            binds.clear();
+            l.update_window_for_turn(&mut binds, 0, &mut |i| kind_of(i));
+            for &(slot, idx) in &binds {
+                if l.slots[slot as usize].cell == u32::MAX {
+                    l.add_slot_cell(CellSlot::Item(slot), 2000 + slot);
+                }
+                l.rendered(2000 + slot, idx);
+            }
+            assert!(
+                l.free.len() <= MAX_TYPED_FREE,
+                "free pool exceeded MAX_TYPED_FREE: {}",
+                l.free.len()
+            );
+        }
+
+        assert!(
+            l.slots.len() <= initial_window + MAX_TYPED_FREE + 4,
+            "unique item types must not grow slots unboundedly: got {} (initial window {})",
+            l.slots.len(),
+            initial_window
+        );
+    }
+
+    #[test]
+    fn typed_pool_paced_unbind_preserves_mounted_type() {
+        // viewport=400 -> overscan=400; a 50pt scroll makes urgent ahead = 4*50 = 200 < 400,
+        // so far-overscan items stay paced (waiting for `take_paced`).
+        let mut l = typed_list(100, 50.0, 400.0);
+        l.set_typed(true);
+        l.paced = true;
+        // Start in the middle of the list so overscan is symmetric (no end-folding).
+        l.jump(1000.0);
+        let mut binds = Vec::new();
+        l.update_window_for_turn(&mut binds, 0, &mut |_| 1);
+        for &(slot, idx) in &binds {
+            l.add_slot_cell(CellSlot::Item(slot), 3000 + slot);
+            l.rendered(3000 + slot, idx);
+        }
+        // Drain paced binds so every initial slot is actually mounted as type 1.
+        let mut paced = Vec::new();
+        while l.take_paced(1, &mut paced) > 0 {}
+        for &(slot, idx) in &paced {
+            l.add_slot_cell(CellSlot::Item(slot), 3000 + slot);
+            l.rendered(3000 + slot, idx);
+        }
+        // Pre-populate MAX_TYPED_FREE free type-1 slots so an incoming type-2
+        // far-overscan item must evict a free slot without urgently binding it.
+        for extra in 0..MAX_TYPED_FREE {
+            let slot = l.slots.len() as u32;
+            l.slots.push(Slot {
+                cell: 4000 + extra as u32,
+                index: None,
+                rendered: Some(90),
+                requested: Some(90),
+                placed: None,
+                item_type: Some(1),
+                pending_type: None,
+                stale: false,
+                views: 0,
+            });
+            l.free.push(slot);
+        }
+        // Scroll forward by 50pt (1000 -> 1050): urgent span ends at
+        // 1050 + 400 + 200 = 1650 (row 32), while overscan reaches
+        // 1050 + 400 + 400 = 1850 (row 36 newly enters, paced).
+        l.reported(1050.0, 0);
+        binds.clear();
+        l.update_window_for_turn(&mut binds, 0, &mut |i| if i >= 36 { 2 } else { 1 });
+        let pending_slot = l
+            .slots
+            .iter()
+            .enumerate()
+            .find_map(|(s, slot)| {
+                (slot.index.is_some()
+                    && slot.requested != slot.index
+                    && slot.pending_type == Some(2))
+                .then_some(s as u32)
+            })
+            .expect("expected a paced type-2 slot waiting for take_paced");
+        assert_eq!(
+            l.slots[pending_slot as usize].item_type,
+            Some(1),
+            "mounted item_type must stay 1 before take_paced delivers the bind"
+        );
+        // Unbind before take_paced: mounted type stays 1, pending_type clears.
+        l.unbind(pending_slot);
+        assert_eq!(l.slots[pending_slot as usize].item_type, Some(1));
+        assert_eq!(l.slots[pending_slot as usize].pending_type, None);
+    }
+
+    #[test]
+    fn typed_pool_splice_preserves_staying_types_and_clears_orphans() {
+        let mut l = typed_list(20, 50.0, 200.0);
+        l.set_typed(true);
+        let kind_of = |i: u32| (i % 2) + 1;
+        let mut binds = Vec::new();
+        l.update_window_for_turn(&mut binds, 0, &mut |i| kind_of(i));
+        for &(slot, idx) in &binds {
+            l.add_slot_cell(CellSlot::Item(slot), 5000 + slot);
+            l.rendered(5000 + slot, idx);
+        }
+        let slot_of_item_2 = l.by_index[&2];
+        assert_eq!(l.slots[slot_of_item_2 as usize].item_type, Some(kind_of(2)));
+
+        // Remove item 0, insert 1 new item at index 0: item 0's slot becomes an
+        // orphan (item_type cleared), while item 2 stays at index 2 and keeps
+        // its item_type.
+        let slot_of_item_0 = l.by_index[&0];
+        l.splice(0, 1, 1);
+        assert_eq!(l.slots[slot_of_item_2 as usize].item_type, Some(kind_of(2)));
+        assert_eq!(l.slots[slot_of_item_0 as usize].item_type, None);
     }
 }
