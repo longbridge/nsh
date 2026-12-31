@@ -40,6 +40,7 @@ unreachable_pub = "deny"
 private_interfaces = "deny"
 
 [workspace.dependencies]
+nshs = "0.0.1"
 ratatui-core = { version = "0.1.2", features = ["std", "layout-cache", "underline-color"] }
 ratatui-widgets = { version = "0.3.2", default-features = false, features = ["std"] }
 ratatui-crossterm = "0.1.2"

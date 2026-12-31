@@ -33,11 +33,10 @@ zstd.workspace = true
 nsh-base.workspace = true
 # Image sizes of asset imports (as the bundler reads them).
 imagesize.workspace = true
-# nshs, at a commit of its `main`, with the standard modules nsh's runtime
-# does not serve itself (nsh-js's llrt modules). To build with a local
-# checkout, `[patch."https://github.com/longbridge/nshs"]` with its path
-# (docs/nsh-integration.md in the nshs repository).
-nshs = { git = "https://github.com/longbridge/nshs", rev = "dc2b8fa8c36bef2b82eb6f68b2d704a3bea73f9a", features = ["js", "std-path", "std-crypto", "std-zlib"] }
+# With the standard modules nsh's runtime does not serve itself (nsh-js's
+# llrt modules). To build with a local checkout, `[patch.crates-io]` with the
+# paths of its `nshs` and `nshs-macros`.
+nshs = { workspace = true, features = ["js", "std-path", "std-crypto", "std-zlib"] }
 
 [dev-dependencies]
 # With the components the engine has (its features).
