@@ -1504,9 +1504,9 @@ impl Style {
         };
         let declared = self.decls().iter().rev().find_map(|decl| match decl {
             crate::StyleDecl::Set(key @ crate::StyleKey::MaxHeight, value) => match value {
-                crate::PropertyValue::Rem(text, _) => {
+                crate::PropertyValue::Rem(..) | crate::PropertyValue::Rems(_) => {
                     let rem = super::untracked(|| super::tokens().base_font_size());
-                    height(&key.parse_at(text, rem).ok()?)
+                    height(&value.at_rem(*key, rem)?.ok()?)
                 }
                 value => height(value),
             },

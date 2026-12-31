@@ -409,7 +409,10 @@ impl Decl {
             {
                 deps::REM | deps::CURRENT_COLOR
             }
-            Decl::Rem(..) | Decl::Style(StyleDecl::Set(_, PropertyValue::Rem(..))) => deps::REM,
+            Decl::Rem(..)
+            | Decl::Style(StyleDecl::Set(_, PropertyValue::Rem(..) | PropertyValue::Rems(_))) => {
+                deps::REM
+            }
             _ => 0,
         }
     }

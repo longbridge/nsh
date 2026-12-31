@@ -551,7 +551,7 @@ impl Declaration {
                 StyleKey::LineHeight,
                 PropertyValue::LineHeight(LineHeight::Rems(n)),
             ) => Declaration::Rem(StyleKey::LineHeight, Bits(*n)).lower(out),
-            Declaration::Value(key, value @ PropertyValue::Rem(..)) => {
+            Declaration::Value(key, value @ (PropertyValue::Rem(..) | PropertyValue::Rems(_))) => {
                 out.push(Decl::Style(crate::StyleDecl::Set(*key, value.clone())));
             }
             Declaration::Value(key, value) => {

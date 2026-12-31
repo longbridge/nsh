@@ -2963,6 +2963,9 @@ pub enum PropertyValue {
     /// the base font size when that is not the default, and its value at
     /// the default.
     Rem(Box<str>, Box<PropertyValue>),
+    /// One length written in `rem` (`width: "2rem"`), as most are: as
+    /// [`PropertyValue::Rem`], without anything to allocate.
+    Rems(OrderedFloat<f32>),
     /// `borderStyle`, `outlineStyle`: the style and whether it hides the
     /// line (`none`).
     BorderStyle(BorderStyle, bool),
@@ -3105,7 +3108,7 @@ impl std::hash::Hash for PropertyValue {
             V::FlexDirection(d) => discriminant(d).hash(state),
             V::FlexWrap(w) => discriminant(w).hash(state),
             V::Flex(grow, shrink, basis) => (grow, shrink, raw(basis.into_raw())).hash(state),
-            V::Number(n) | V::Ms(n) => n.hash(state),
+            V::Number(n) | V::Ms(n) | V::Rems(n) => n.hash(state),
             V::OptNumber(n) => n.hash(state),
             V::Dimension(d) => raw(d.into_raw()).hash(state),
             V::Lpa(l) => raw(l.into_raw()).hash(state),
@@ -3226,16 +3229,57 @@ pub enum StyleDecl {
 }
 
 impl PropertyValue {
-    /// Keeps the text of `from`, which `self` was just parsed from, when it
-    /// has lengths in `rem`: they follow the base font size. In place, as
-    /// every value of a TSX style comes here and few have one.
+    /// Keeps the lengths in `rem` of `from`, which `self` was just parsed
+    /// from: they follow the base font size. In place, as every value of a
+    /// TSX style comes here and few have one.
     #[inline]
     pub(crate) fn keep_rem(&mut self, from: StyleValue<'_>) {
         if let StyleValue::Str(s) = from
             && css::mentions_rem(s)
         {
-            let value = std::mem::replace(self, PropertyValue::Default);
-            *self = PropertyValue::Rem(s.into(), Box::new(value));
+            self.keep_rem_of(s);
+        }
+    }
+
+    fn keep_rem_of(&mut self, s: &str) {
+        let ends = s.trim_end().as_bytes().last_chunk::<3>();
+        if ends.is_some_and(|unit| unit.eq_ignore_ascii_case(b"rem"))
+            && let Some(points) = self.one_length()
+        {
+            debug_assert_eq!(css::length(s), Some(points));
+            *self = PropertyValue::Rems(OrderedFloat(points / REM_SIZE.0));
+            return;
+        }
+        let value = std::mem::replace(self, PropertyValue::Default);
+        *self = PropertyValue::Rem(s.into(), Box::new(value));
+    }
+
+    /// The points of a value that is one length, for the properties whose
+    /// [`StyleKey::length_value`] makes the same value of it.
+    fn one_length(&self) -> Option<f32> {
+        let raw = match self {
+            PropertyValue::Dimension(d) => d.into_raw(),
+            PropertyValue::Lpa(l) | PropertyValue::OptLpa(Some(l)) => l.into_raw(),
+            PropertyValue::Lp(l) | PropertyValue::OptLp(Some(l)) => l.into_raw(),
+            PropertyValue::Points(p)
+            | PropertyValue::OptPoints(Some(p))
+            | PropertyValue::FontSize(Some(p), None) => return Some(p.0),
+            _ => return None,
+        };
+        (raw.tag() == taffy::CompactLength::LENGTH_TAG).then(|| raw.value())
+    }
+
+    /// A value with lengths in `rem`, at the base font size `rem`; `None`
+    /// for one without.
+    pub(crate) fn at_rem(
+        &self,
+        key: StyleKey,
+        rem: Points,
+    ) -> Option<Result<PropertyValue, StyleError>> {
+        match self {
+            PropertyValue::Rem(text, _) => Some(key.parse_at(text, rem)),
+            PropertyValue::Rems(n) => Some(key.length_value(px(n.0 * rem.0).into())),
+            _ => None,
         }
     }
 
@@ -3254,8 +3298,11 @@ impl StyleDecl {
     /// default: lengths in `rem` are that many times as long.
     pub(crate) fn apply_at(&self, style: &mut Style, rem_scale: f32) -> Result<(), StyleError> {
         match self {
-            StyleDecl::Set(key, PropertyValue::Rem(text, _)) if rem_scale != 1.0 => {
-                style.apply_value(*key, &key.parse_at(text, REM_SIZE * rem_scale)?)
+            StyleDecl::Set(key, value) if rem_scale != 1.0 => {
+                match value.at_rem(*key, REM_SIZE * rem_scale) {
+                    Some(value) => style.apply_value(*key, &value?),
+                    None => style.apply_value(*key, value),
+                }
             }
             decl => decl.apply(style),
         }
@@ -3454,9 +3501,12 @@ impl StylePatch {
     /// Whether a declaration has lengths in `rem`, which follow the base
     /// font size.
     pub(crate) fn reads_rem(&self) -> bool {
-        self.decls
-            .iter()
-            .any(|d| matches!(d, StyleDecl::Set(_, PropertyValue::Rem(..))))
+        self.decls.iter().any(|d| {
+            matches!(
+                d,
+                StyleDecl::Set(_, PropertyValue::Rem(..) | PropertyValue::Rems(_))
+            )
+        })
     }
 
     /// Applies the values the style gives properties that nothing sets
@@ -5114,6 +5164,9 @@ impl Style {
                 return self.apply_value(key, &key.default_value());
             }
             V::Rem(_, value) => return self.apply_value(key, value),
+            V::Rems(n) => {
+                return self.apply_value(key, &key.length_value((REM_SIZE * n.0).into())?);
+            }
             V::Deferred(text, probe) => {
                 self.apply_value(key, probe)?;
                 self.pending.current_values.push((key, text.clone()));
