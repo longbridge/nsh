@@ -120,6 +120,9 @@ step, the details only when something fails. Every command prints through it:
   word on a terminal), plain lines for the app's own output. Paths are relative to the current directory when inside
   it. Colors on terminals unless `NO_COLOR` is set; redirected, the result lines and the slow steps' lines, no ANSI. All of it is stderr:
   stdout is the commands' results (`nsh test --trace`'s mount items, the signing commands' lines).
+- A Rust app `nsh run` runs on the desktop has the terminal as its own stdout and stderr. Not on Windows, where its
+  runner is a windowed program and what it writes to a console it is not attached to is lost: `ui::forward` reads both
+  through pipes and prints them line by line, each on the stream it came from.
 - Tools run captured: `element::cargo` (every cargo build: the app's crate, the hosts, `cargo xtask android`) shows the
   crate being compiled in its spinner, counts cargo's warnings into the `✓` line and, when the build fails, returns a
   `element::failure` whose details are cargo's whole output; `element::report` prints `error <message>` and those details (the

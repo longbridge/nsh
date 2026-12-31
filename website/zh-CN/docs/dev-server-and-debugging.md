@@ -191,8 +191,8 @@ TSX 的开发构建为每个源文件保留一个模块。保存时，NSH 重新
 
 ## 日志
 
-Rust 应用用 `log` crate 记录日志（`log::info!`、`log::warn!`、`log::error!`）：在桌面平台和 iOS 模拟器上，`nsh run` 把这些日志行和应用的
-输出一起显示在终端。
+Rust 应用用 `log` crate 记录日志（`log::info!`、`log::warn!`、`log::error!`）：在桌面平台和 iOS 模拟器上，`nsh run` 把这些日志行和应用
+打印的内容（`println!`）一起显示在终端。
 
 在 TSX 中，`console.log`、`console.info`、`console.debug`、`console.warn` 和 `console.error` 会以 target `js` 输出到原生日志。
 宿主连接期间，它的日志行会转发到运行 `nsh run` / `nsh dev` 的终端：你的 `console.log` 原样输出（连接了多台设备时前面加上
