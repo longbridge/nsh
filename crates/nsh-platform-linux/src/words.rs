@@ -11,19 +11,22 @@ use std::{
     cell::RefCell,
     ffi::{CString, c_char, c_int, c_void},
     ops::Range,
-    sync::{Arc, Once, OnceLock, Weak},
+    ptr::NonNull,
+    sync::{Arc, Mutex, Once, OnceLock, Weak},
 };
 
 use gtk4::glib;
 use nsh_core::text_edit::{byte_to_utf16, utf16_to_byte};
 
 type Open = unsafe extern "C" fn(c_int, *const c_char, *const u16, i32, *mut c_int) -> *mut c_void;
+type SetText = unsafe extern "C" fn(*mut c_void, *const u16, i32, *mut c_int);
 type Following = unsafe extern "C" fn(*mut c_void, i32) -> i32;
 type Previous = unsafe extern "C" fn(*mut c_void) -> i32;
 type Close = unsafe extern "C" fn(*mut c_void);
 
 struct Icu {
     open: Open,
+    set_text: SetText,
     following: Following,
     previous: Previous,
     close: Close,
@@ -55,6 +58,7 @@ impl Icu {
         unsafe {
             Some(Self {
                 open: std::mem::transmute::<*mut c_void, Open>(symbol("ubrk_open")?),
+                set_text: std::mem::transmute::<*mut c_void, SetText>(symbol("ubrk_setText")?),
                 following: std::mem::transmute::<*mut c_void, Following>(symbol("ubrk_following")?),
                 previous: std::mem::transmute::<*mut c_void, Previous>(symbol("ubrk_previous")?),
                 close: std::mem::transmute::<*mut c_void, Close>(symbol("ubrk_close")?),
@@ -62,31 +66,70 @@ impl Icu {
         }
     }
 
-    fn word(&self, text: &str, at: usize) -> Option<Range<usize>> {
+    fn iterator(&'static self) -> Option<WordIterator> {
         const UBRK_WORD: c_int = 1;
-        let units: Vec<u16> = text.encode_utf16().collect();
-        let offset = byte_to_utf16(text, at) as i32;
         let mut status = 0;
-        // SAFETY: the UTF-16 buffer, at most 129 characters from core, lives
-        // through close. The iterator is used by this call alone.
-        let (start, end) = unsafe {
-            // The root locale: the dictionary is the same in every locale,
-            // while the process's may bring word rules of its own (POSIX).
-            let it = (self.open)(
-                UBRK_WORD,
-                c"".as_ptr(),
-                units.as_ptr(),
-                units.len() as i32,
-                &mut status,
-            );
-            if it.is_null() {
+        // SAFETY: ICU takes a null text, which `word` sets before any use.
+        // The root locale: the dictionary is the same in every locale, while
+        // the process's may bring word rules of its own (POSIX).
+        let raw = unsafe { (self.open)(UBRK_WORD, c"".as_ptr(), std::ptr::null(), 0, &mut status) };
+        Some(WordIterator {
+            icu: self,
+            raw: NonNull::new(raw)?,
+            units: Vec::new(),
+        })
+    }
+}
+
+/// An ICU word iterator kept for the next lookup: opening one takes most of
+/// the time of a lookup.
+struct WordIterator {
+    icu: &'static Icu,
+    raw: NonNull<c_void>,
+    /// The text `raw` reads, which ICU does not copy. Empty when it has none.
+    units: Vec<u16>,
+}
+
+// SAFETY: ICU lets one thread at a time use an iterator, whichever it is, and
+// `raw` and the buffer it reads move together.
+unsafe impl Send for WordIterator {}
+
+impl Drop for WordIterator {
+    fn drop(&mut self) {
+        // SAFETY: opened by `Icu::iterator`, and closed only here.
+        unsafe { (self.icu.close)(self.raw.as_ptr()) };
+    }
+}
+
+impl WordIterator {
+    fn word(&mut self, text: &str, at: usize) -> Option<Range<usize>> {
+        // ICU keeps the words it found in a text until it is given another,
+        // and a drag asks for the same text at every move.
+        if !text.encode_utf16().eq(self.units.iter().copied()) {
+            self.units.clear();
+            self.units.extend(text.encode_utf16());
+            let mut status = 0;
+            // SAFETY: `units` stays as it is until the next call here.
+            unsafe {
+                (self.icu.set_text)(
+                    self.raw.as_ptr(),
+                    self.units.as_ptr(),
+                    self.units.len() as i32,
+                    &mut status,
+                );
+            }
+            if status > 0 {
+                self.units.clear();
                 return None;
             }
+        }
+        let offset = byte_to_utf16(text, at) as i32;
+        // SAFETY: the iterator reads `units`, set above or by an earlier call.
+        let (start, end) = unsafe {
             // Following moves strictly past the pressed character, even at
             // the start of a word. Previous then finds that word's start.
-            let end = (self.following)(it, offset);
-            let start = (self.previous)(it);
-            (self.close)(it);
+            let end = (self.icu.following)(self.raw.as_ptr(), offset);
+            let start = (self.icu.previous)(self.raw.as_ptr());
             (start, end)
         };
         if start < 0 || end <= offset {
@@ -97,12 +140,16 @@ impl Icu {
 }
 
 static START: Once = Once::new();
-static ICU: OnceLock<Option<Icu>> = OnceLock::new();
+static ICU: OnceLock<Option<&'static Icu>> = OnceLock::new();
+/// The iterator the worker read the dictionary with, for the first thread
+/// that looks up a word.
+static WARM: Mutex<Option<WordIterator>> = Mutex::new(None);
 
 /// The most bytes [`prepare`] checks during the press.
 const SHORT: usize = 256;
 
 thread_local! {
+    static ITERATOR: RefCell<Option<WordIterator>> = const { RefCell::new(None) };
     /// The last long text [`prepare`] queued. A `Weak` keeps the address
     /// from being given to another text.
     static CHECKED: RefCell<Weak<nsh_core::AttributedText>> = const { RefCell::new(Weak::new()) };
@@ -169,12 +216,17 @@ pub(crate) fn start() {
         let worker = std::thread::Builder::new()
             .name("nsh-words".into())
             .spawn(|| {
-                let icu = Icu::load();
-                match &icu {
+                // Never dropped, as the library is never closed.
+                let icu: Option<&'static Icu> = Icu::load().map(|icu| &*Box::leak(Box::new(icu)));
+                match icu {
                     // The first lookup, not opening the library, reads the
-                    // dictionary.
+                    // dictionary. `ICU` is set after it, so that no other
+                    // thread reads it instead.
                     Some(icu) => {
-                        icu.word("中文", 0);
+                        if let Some(mut iterator) = icu.iterator() {
+                            iterator.word("中文", 0);
+                            *WARM.lock().unwrap() = Some(iterator);
+                        }
                     }
                     None => log::debug!("no system ICU: no dictionary words in Chinese, Japanese"),
                 }
@@ -192,7 +244,13 @@ pub(crate) fn start() {
 pub(crate) fn word_at(text: &str, at: usize) -> Option<Range<usize>> {
     // A double click may come without a press `prepare` saw.
     start();
-    ICU.get()?.as_ref()?.word(text, at)
+    let icu = (*ICU.get()?)?;
+    ITERATOR.with_borrow_mut(|kept| {
+        if kept.is_none() {
+            *kept = WARM.lock().unwrap().take().or_else(|| icu.iterator());
+        }
+        kept.as_mut()?.word(text, at)
+    })
 }
 
 #[cfg(test)]
@@ -228,6 +286,14 @@ mod tests {
         assert_eq!(word("𠀀选择这一句话", "择"), "选择");
         assert_eq!(word("今日は良い天気ですね", "良"), "良い");
         assert_eq!(word("今日は良い天気ですね", "い"), "良い");
+        // The kept iterator answers for the text it is given, not an earlier
+        // one, and again for the same text.
+        assert_eq!(word("选择这一句话", "择"), "选择");
+        assert_eq!(word("选择这一句话", "句"), "一句");
+        assert_eq!(word("选择这一句话", "选"), "选择");
+        // A thread of its own has an iterator of its own.
+        let other = std::thread::spawn(|| word_at("我喜欢北京天安门", 9));
+        assert_eq!(other.join().unwrap(), Some(9..15));
         // The last word ends with the text.
         assert_eq!(word("我喜欢北京天安门", "门"), "天安门");
     }
