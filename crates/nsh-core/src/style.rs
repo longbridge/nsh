@@ -2965,7 +2965,7 @@ pub enum PropertyValue {
     Rem(Box<str>, Box<PropertyValue>),
     /// One length written in `rem` (`width: "2rem"`), as most are: as
     /// [`PropertyValue::Rem`], without anything to allocate.
-    Rems(OrderedFloat<f32>),
+    Rems(crate::geometry::Rems),
     /// `borderStyle`, `outlineStyle`: the style and whether it hides the
     /// line (`none`).
     BorderStyle(BorderStyle, bool),
@@ -3108,7 +3108,8 @@ impl std::hash::Hash for PropertyValue {
             V::FlexDirection(d) => discriminant(d).hash(state),
             V::FlexWrap(w) => discriminant(w).hash(state),
             V::Flex(grow, shrink, basis) => (grow, shrink, raw(basis.into_raw())).hash(state),
-            V::Number(n) | V::Ms(n) | V::Rems(n) => n.hash(state),
+            V::Number(n) | V::Ms(n) => n.hash(state),
+            V::Rems(n) => OrderedFloat(n.0).hash(state),
             V::OptNumber(n) => n.hash(state),
             V::Dimension(d) => raw(d.into_raw()).hash(state),
             V::Lpa(l) => raw(l.into_raw()).hash(state),
@@ -3247,7 +3248,7 @@ impl PropertyValue {
             && let Some(points) = self.one_length()
         {
             debug_assert_eq!(css::length(s), Some(points));
-            *self = PropertyValue::Rems(OrderedFloat(points / REM_SIZE.0));
+            *self = PropertyValue::Rems(crate::geometry::rems(points / REM_SIZE.0));
             return;
         }
         let value = std::mem::replace(self, PropertyValue::Default);
@@ -3261,9 +3262,9 @@ impl PropertyValue {
             PropertyValue::Dimension(d) => d.into_raw(),
             PropertyValue::Lpa(l) | PropertyValue::OptLpa(Some(l)) => l.into_raw(),
             PropertyValue::Lp(l) | PropertyValue::OptLp(Some(l)) => l.into_raw(),
-            PropertyValue::Points(p)
-            | PropertyValue::OptPoints(Some(p))
-            | PropertyValue::FontSize(Some(p), None) => return Some(p.0),
+            PropertyValue::OptPoints(Some(p)) | PropertyValue::FontSize(Some(p), None) => {
+                return Some(p.0);
+            }
             _ => return None,
         };
         (raw.tag() == taffy::CompactLength::LENGTH_TAG).then(|| raw.value())

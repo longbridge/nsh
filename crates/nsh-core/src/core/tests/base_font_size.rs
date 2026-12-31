@@ -221,6 +221,42 @@ fn inline_rem_inside_a_value_follows() {
     }
 }
 
+/// Each kind of property with one length in `rem`, which is kept without its
+/// text: the same as the points it stands for, at every base font size.
+#[test]
+fn one_inline_length_in_rem_is_the_points_it_stands_for() {
+    use StyleValue::Str;
+    for (key, rem, at_16, at_20) in [
+        ("width", "2.5rem", "40px", "50px"),
+        ("width", " 2.5REM ", "40px", "50px"),
+        ("flexBasis", "2rem", "32px", "40px"),
+        ("minHeight", "2rem", "32px", "40px"),
+        ("maxWidth", "2rem", "32px", "40px"),
+        ("marginTop", "-0.5rem", "-8px", "-10px"),
+        ("marginStart", "0.5rem", "8px", "10px"),
+        ("padding", "0.5rem", "8px", "10px"),
+        ("paddingEnd", "0.5rem", "8px", "10px"),
+        ("gap", "0.5rem", "8px", "10px"),
+        ("strokeWidth", "0.125rem", "2px", "2.5px"),
+        ("fontSize", "1.25rem", "20px", "25px"),
+        ("lineHeight", "1.5rem", "24px", "30px"),
+        ("letterSpacing", "0.125rem", "2px", "2.5px"),
+        ("verticalAlign", "0.5rem", "8px", "10px"),
+    ] {
+        let style = |value, scale| {
+            let mut patch = crate::StylePatch::default();
+            patch.set(&mut Default::default(), key, Str(value)).unwrap();
+            let mut style = crate::Style::default();
+            patch.apply_at(&mut style, scale);
+            format!("{style:?}")
+        };
+        for (scale, points) in [(1.0, at_16), (1.25, at_20)] {
+            assert_eq!(style(rem, scale), style(points, 1.0), "{key} at {scale}");
+        }
+        assert_ne!(style(rem, 1.0), style(rem, 1.25), "{key}");
+    }
+}
+
 /// Borders and radii in points keep theirs, and a host's UI scale multiplies
 /// with the base font size as it does with 16.
 #[test]
