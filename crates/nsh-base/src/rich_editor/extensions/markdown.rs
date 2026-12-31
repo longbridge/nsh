@@ -5,6 +5,7 @@
 //! that looks like Markdown is read as Markdown; copies put Markdown on
 //! the clipboard. Every rule maps through [`MarkdownNames`], so custom
 //! schemas work, and a rule whose type the schema lacks never fires.
+//! Syntax typed in a code block or in inline code stays as typed.
 //!
 //! Each rule is one transaction (the typed character included), so one
 //! undo restores what was typed before the rule ran.
@@ -16,9 +17,9 @@ use serde_json::Value;
 
 use crate::rich_editor::{
     commands::list::wrap_range_in_list,
-    extensions::input_rules::{InputRulesState, mark_rule, record_rule},
+    extensions::input_rules::{InputRulesState, is_code_mark, mark_rule, record_rule},
     formats::{MarkdownFormat, MarkdownNames},
-    model::{Attrs, Fragment, Node, ResolvedPos, Slice},
+    model::{Attrs, Fragment, Mark, Node, ResolvedPos, Slice},
     state::{
         EditorState, EditorStateConfig, Plugin, PluginKey, PluginSpec, PluginState, TextSelection,
         Transaction, TransactionOrigin,
@@ -109,8 +110,16 @@ impl MarkdownPlugin {
         let cut = utf16_to_byte(before, before_len.saturating_sub(MAX_MATCH));
         let base = start + utf16_len(&before[..cut]);
         let text_before = format!("{}{text}", &before[cut..]);
+        // Characters in inline code at the block's start are the code's text.
+        // Those typed before code, which take its mark, are not.
+        let starts_with_code = || {
+            parent.first_child().is_some_and(|child| {
+                self.has_code(child.marks()) && child.node_size() <= before_len
+            })
+        };
         if self.options.block_rules
             && cut == 0
+            && !starts_with_code()
             && let Some(tr) = self.block_rule(state, &rp, &text_before, to)
         {
             return Some(tr);
@@ -119,6 +128,12 @@ impl MarkdownPlugin {
             return self.inline_rule(state, base, &text_before, from, to, text);
         }
         None
+    }
+
+    fn has_code(&self, marks: &[Mark]) -> bool {
+        marks
+            .iter()
+            .any(|mark| is_code_mark(&mark.ty) || mark.ty.name() == self.options.names.code)
     }
 
     fn block_rule(
@@ -268,6 +283,23 @@ impl MarkdownPlugin {
         let pos = |byte: usize| base + utf16_len(&text[..byte]);
         let (m_start, c_start, c_end, m_end) =
             (pos(m_start), pos(c_start), pos(c_end), pos(text.len()));
+        // A delimiter in inline code is the code's text, typed now or before.
+        let typed_in_code = match state.stored_marks() {
+            Some(marks) => self.has_code(marks),
+            None => self.has_code(&rp.marks()),
+        };
+        let in_code = |at: usize| {
+            at < from
+                && state
+                    .doc()
+                    .resolve(at)
+                    .ok()
+                    .and_then(|at| at.node_after())
+                    .is_some_and(|node| self.has_code(node.marks()))
+        };
+        if typed_in_code || in_code(m_start) || in_code(c_end) {
+            return None;
+        }
         let mut tr = state.tr();
         // Type the character first, so the text the positions count is in
         // the document; then drop the closing delimiter before the opening
@@ -554,6 +586,44 @@ mod tests {
             );
             // Typing after the closing delimiter continues unmarked.
             assert!(para.child(2).marks().is_empty(), "{input}");
+        }
+    }
+
+    #[test]
+    fn syntax_typed_in_inline_code_stays_as_typed() {
+        let schema = starter::schema();
+        for syntax in ["__init__", "**kwargs**", "*a*", "~~x~~", "[a](b)"] {
+            let s = type_text(&plugin(), state(&schema, "see `x`"), &format!(" {syntax}"));
+            assert_eq!(md(&s), format!("see `x {syntax}`\n"));
+        }
+        let s = type_text(&plugin(), state(&schema, "`#`"), " a");
+        assert_eq!(md(&s), "`# a`\n");
+        // Nor when the code was typed too, which leaves the caret outside it.
+        for input in ["`#` a", "`-` a", "`>` a", "`1.` a"] {
+            let doc = typed(input).doc().clone();
+            assert_eq!(doc.child(0).ty().name(), "paragraph", "{input}");
+            assert_eq!(doc.text_content(), input.replace('`', ""));
+        }
+        // A delimiter in code pairs with none outside it.
+        assert_eq!(typed("`*p`*").doc().text_content(), "*p*");
+        assert_eq!(typed("**a `b*`*").doc().text_content(), "**a b**");
+        // Typed before code, a block's marker still makes the block.
+        for (marker, block) in [("- ", "bulletList"), ("# ", "heading")] {
+            let mut s = state(&schema, "`x` y");
+            let mut tr = s.tr();
+            let start = TextSelection::create(tr.doc(), 1, None);
+            tr.set_selection(start);
+            s = s.apply(tr).unwrap();
+            let s = type_text(&plugin(), s, marker);
+            assert_eq!(s.doc().child(0).ty().name(), block);
+            assert_eq!(s.doc().text_content(), "x y");
+        }
+        // Marks around code still work.
+        for input in ["*use `x`*", "*use `x` now*"] {
+            let para = typed(input).doc().child(0).clone();
+            assert_eq!(para.text_content(), input.replace(['*', '`'], ""));
+            assert_eq!(para.child(0).marks()[0].ty.name(), "italic", "{input}");
+            assert_eq!(para.child(1).marks()[0].ty.name(), "code", "{input}");
         }
     }
 
