@@ -4287,15 +4287,19 @@ mod tests {
         }
     }
 
-    /// Every file and directory under `dir`, with the files' contents.
+    /// Every file and directory under `dir`, with the files' contents. Not what
+    /// marks extracted assets says of them: a launch's thread writes that,
+    /// once they are no longer new.
     fn tree(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
         let mut found = Vec::new();
         for entry in std::fs::read_dir(dir).unwrap().flatten() {
-            let path = entry.path();
+            let (path, name) = (entry.path(), entry.file_name());
             if path.is_dir() {
                 found.extend(tree(&path));
                 found.push((path, Vec::new()));
-            } else if entry.file_name() != "lock" {
+            } else if name == crate::COMPLETE {
+                found.push((path, Vec::new()));
+            } else if name != "lock" && !name.to_string_lossy().starts_with(".part-") {
                 let bytes = std::fs::read(&path).unwrap();
                 found.push((path, bytes));
             }
