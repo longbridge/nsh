@@ -7123,7 +7123,7 @@ fn a_round_that_holds_rows_back_asks_only_the_types_it_binds() {
 
         let mut asked = Vec::new();
         let mut binds = Vec::new();
-        l.update_window_for_turn(&mut binds, 0, |i| {
+        l.update_window_for_turn(&mut binds, 0, &mut |i| {
             asked.push(i);
             kind(i)
         });
@@ -7405,7 +7405,7 @@ fn idle_list_restores_symmetric_window_and_paces_lookahead_views() {
     l.reported(6800.0, 0);
     l.scroll_ended();
     binds.clear();
-    l.update_window_for_turn(&mut binds, 10, |_| 0);
+    l.update_window_for_turn(&mut binds, 10, &mut |_| 0);
     assert_eq!(
         l.sight_span(800.0),
         (6800.0, 7600.0),
@@ -7419,7 +7419,7 @@ fn idle_list_restores_symmetric_window_and_paces_lookahead_views() {
     l.reported(7200.0, 0);
     for round in 1..=8 {
         binds.clear();
-        l.update_window_for_turn(&mut binds, 11, |_| 0);
+        l.update_window_for_turn(&mut binds, 11, &mut |_| 0);
         assert_eq!(
             l.sight_span(800.0),
             (7200.0, 7200.0 + 800.0 + 400.0),
@@ -7427,7 +7427,7 @@ fn idle_list_restores_symmetric_window_and_paces_lookahead_views() {
         );
     }
     binds.clear();
-    l.update_window_for_turn(&mut binds, 12, |_| 0);
+    l.update_window_for_turn(&mut binds, 12, &mut |_| 0);
     assert_eq!(
         l.sight_span(800.0),
         (7200.0, 7200.0 + 800.0 + 200.0),
@@ -7922,7 +7922,7 @@ fn retyping_tells_the_shown_row_from_the_waiting_one() {
     // of them wait; a shorter viewport leaves some cells free.
     l.viewport = 400.0;
     l.reported(5_000.0, 0);
-    l.update_window_for_turn(&mut Vec::new(), 0, |_| 1);
+    l.update_window_for_turn(&mut Vec::new(), 0, &mut |_| 1);
     let waits = |l: &ListState| {
         (l.slots.iter())
             .filter(|s| s.index.is_some() && s.requested != s.index)

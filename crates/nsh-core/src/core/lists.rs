@@ -727,7 +727,7 @@ impl<M: TextEngine> Core<M> {
         let mut binds = Vec::new();
         let turn = self.pace.turn;
         let scrolled = list.has_turn_scroll();
-        let edges = list.update_window_for_turn(&mut binds, turn, |index| {
+        let edges = list.update_window_for_turn(&mut binds, turn, &mut |index| {
             if is_virtual {
                 components.virtual_list_item_type(id, index)
             } else {

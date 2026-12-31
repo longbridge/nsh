@@ -3483,7 +3483,7 @@ impl ListState {
     /// the load-more events to raise.
     #[cfg(test)]
     pub(super) fn update_window(&mut self, binds: &mut Vec<(u32, u32)>) -> Edges {
-        self.update_window_for_turn(binds, 0, |_| 0)
+        self.update_window_for_turn(binds, 0, &mut |_| 0)
     }
 
     /// [`Self::update_window`] tagging any consumed scroll move with `turn`
@@ -3495,7 +3495,7 @@ impl ListState {
         &mut self,
         binds: &mut Vec<(u32, u32)>,
         turn: u64,
-        mut item_type: impl FnMut(u32) -> u32,
+        item_type: &mut dyn FnMut(u32) -> u32,
     ) -> Edges {
         if self.paced {
             self.consume_turn_lead(turn);
@@ -7432,7 +7432,7 @@ mod perf {
         let mut l = typed_list(50, 50.0, 200.0);
         let mut calls = 0usize;
         let mut binds = Vec::new();
-        l.update_window_for_turn(&mut binds, 0, |_| {
+        l.update_window_for_turn(&mut binds, 0, &mut |_| {
             calls += 1;
             1
         });
@@ -7450,7 +7450,7 @@ mod perf {
         let mut binds = Vec::new();
 
         // Initial window at offset 0.
-        l.update_window_for_turn(&mut binds, 0, kind_of);
+        l.update_window_for_turn(&mut binds, 0, &mut |i| kind_of(i));
         for &(slot, idx) in &binds {
             l.add_slot_cell(CellSlot::Item(slot), 1000 + slot);
             l.rendered(1000 + slot, idx);
@@ -7461,7 +7461,7 @@ mod perf {
         for step in 1..=60u32 {
             l.reported((step * 50) as f32, 0);
             binds.clear();
-            l.update_window_for_turn(&mut binds, 0, kind_of);
+            l.update_window_for_turn(&mut binds, 0, &mut |i| kind_of(i));
             for &(slot, idx) in &binds {
                 let ty = kind_of(idx);
                 if let Some(&prev) = slot_last_type.get(&slot) {
@@ -7495,7 +7495,7 @@ mod perf {
         // Every item returns a distinct type id (pathological high-cardinality case).
         let kind_of = |i: u32| i + 1;
         let mut binds = Vec::new();
-        l.update_window_for_turn(&mut binds, 0, kind_of);
+        l.update_window_for_turn(&mut binds, 0, &mut |i| kind_of(i));
         let initial_window = binds.len();
         for &(slot, idx) in &binds {
             l.add_slot_cell(CellSlot::Item(slot), 2000 + slot);
@@ -7505,7 +7505,7 @@ mod perf {
         for step in 1..=120u32 {
             l.reported((step * 50) as f32, 0);
             binds.clear();
-            l.update_window_for_turn(&mut binds, 0, kind_of);
+            l.update_window_for_turn(&mut binds, 0, &mut |i| kind_of(i));
             for &(slot, idx) in &binds {
                 if l.slots[slot as usize].cell == u32::MAX {
                     l.add_slot_cell(CellSlot::Item(slot), 2000 + slot);
@@ -7537,7 +7537,7 @@ mod perf {
         // Start in the middle of the list so overscan is symmetric (no end-folding).
         l.jump(1000.0);
         let mut binds = Vec::new();
-        l.update_window_for_turn(&mut binds, 0, |_| 1);
+        l.update_window_for_turn(&mut binds, 0, &mut |_| 1);
         for &(slot, idx) in &binds {
             l.add_slot_cell(CellSlot::Item(slot), 3000 + slot);
             l.rendered(3000 + slot, idx);
@@ -7571,7 +7571,7 @@ mod perf {
         // 1050 + 400 + 400 = 1850 (row 36 newly enters, paced).
         l.reported(1050.0, 0);
         binds.clear();
-        l.update_window_for_turn(&mut binds, 0, |i| if i >= 36 { 2 } else { 1 });
+        l.update_window_for_turn(&mut binds, 0, &mut |i| if i >= 36 { 2 } else { 1 });
         let pending_slot = l
             .slots
             .iter()
@@ -7600,7 +7600,7 @@ mod perf {
         l.set_typed(true);
         let kind_of = |i: u32| (i % 2) + 1;
         let mut binds = Vec::new();
-        l.update_window_for_turn(&mut binds, 0, kind_of);
+        l.update_window_for_turn(&mut binds, 0, &mut |i| kind_of(i));
         for &(slot, idx) in &binds {
             l.add_slot_cell(CellSlot::Item(slot), 5000 + slot);
             l.rendered(5000 + slot, idx);
