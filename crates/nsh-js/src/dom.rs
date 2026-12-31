@@ -3467,6 +3467,21 @@ fn is_ancestor(cx: *mut JsContext, node: NodeId, of: NodeId) -> bool {
     false
 }
 
+/// Whether `node` is above `of` in the tree.
+///
+/// # Safety
+/// `of` must be live `NodeData`.
+unsafe fn is_above(node: *mut NodeData, of: *mut NodeData) -> bool {
+    // SAFETY: every `parent_ptr` points to a live parent or is null.
+    unsafe {
+        let mut at = (*of).parent_ptr;
+        while !at.is_null() && at != node {
+            at = (*at).parent_ptr;
+        }
+        !at.is_null()
+    }
+}
+
 /// Reports text put in an element of `tag` (`None`: the root), which does
 /// not show it, once per tag: only a `<Text>` shows text. Text the source
 /// holds is a compile error; this is a string an expression gives
@@ -3525,7 +3540,9 @@ fn insert_before(
     // SAFETY: live node data; `p` and `c` differ (no node is its own
     // parent: checked below), each reached briefly.
     let (parent_id, child_id) = unsafe { ((*p).id, (*c).id) };
-    if is_ancestor(cx, child_id, parent_id) {
+    // A view without children, as most are when they go in, is above none.
+    // SAFETY: live node data; `parent_ptr` points to a live parent or null.
+    if c == p || unsafe { !(*c).first_child.is_null() && is_above(c, p) } {
         return Err(throw_type(cx, "nsh: a node cannot be inserted into itself"));
     }
     if unsafe { (*p).recycle_flags & FLAG_HAS_META != 0 } {
