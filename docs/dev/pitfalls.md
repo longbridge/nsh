@@ -303,6 +303,11 @@ Things that were found the hard way. Read the section of the area you change bef
   Preserve those faces at the standard weights; only intermediate weights and explicitly named variable
   families need the OpenType coordinate. Use the face's selection through a generic family, not its private
   family name, to distinguish the two.
+- **Set a font's axes with a descriptor that has only those axes** (macOS and iOS): the system font takes its
+  optical size (`opsz`) from the font size, and a copy of its own descriptor with another `opsz`
+  (`CTFontDescriptorCreateCopyWithVariation`) comes back at the first one, without an error. A descriptor with
+  nothing but `kCTFontVariationAttribute`, passed to `CTFontCreateCopyWithAttributes`, sets it, and keeps the
+  weight, features, cascade list and CJK metrics (`with_axes` in `core_text.rs`).
 - **A CoreText truncation token can be taller than the source text**: a last line consisting of CJK fallback
   glyphs can have less ascent or descent than its Latin ellipsis, even in one style. A measurement that skips
   truncating must bound both the rest of the source line and the marked token. A font containing U+2026 can
