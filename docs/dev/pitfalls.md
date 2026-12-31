@@ -764,7 +764,9 @@ Things that were found the hard way. Read the section of the area you change bef
   clips at the last line shown, reported and hit (`TextLayouts.shownLines`), not at its box, which may be taller;
   build layouts from `PrecomputedText` with the same break strategy / hyphenation / text direction as its params, or it
   measures again. A layout of precomputed text does not draw `UnderlineSpan` / `StrikethroughSpan` (even ones set after
-  `create`): runs carry a `TextLayouts.Decoration` marker and `TextBox` draws the lines. Text
+  `create`): runs carry a `TextLayouts.Decoration` marker and `TextBox` draws the lines.
+  `PrecomputedText.getWidth` sums advances and knows neither tab stops nor margins: a text with tabs takes its natural width from
+  `Layout.getDesiredWidth`, which counts both, or its last word wraps (`TextLayouts.Prepared.desired`). Text
   that ends in an ellipsis after a hard break is neither measured nor laid out at its natural width: that is the line's own, with
   no room for the ellipsis, and characters go. `Layout.Alignment` is relative to each
   paragraph's direction: absolute left / right alignment sets an `AlignmentSpan` per paragraph from its resolved direction.
