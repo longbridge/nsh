@@ -104,8 +104,7 @@ impl RustApp {
         if self.root.is_some() {
             members.extend(RUST_MEMBERS);
         }
-        let has_nshs = self.nsh.has_nshs();
-        if js && has_nshs {
+        if js && self.nsh.has_nshs() {
             members.push("compile-nshs");
         }
         self.write_workspace_manifest(
@@ -221,6 +220,7 @@ incremental = false
 
     /// Writes the members of [`JS_MEMBERS`].
     fn write_js_members(&self, ws: &Path) -> anyhow::Result<()> {
+        let has_nshs = self.nsh.has_nshs();
         let src = |c: &str| self.nsh.dep(c, "");
         let app = self.dependencies();
         let sets = self.sets();

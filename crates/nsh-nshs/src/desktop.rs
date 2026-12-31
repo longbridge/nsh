@@ -927,6 +927,7 @@ impl Decoder<'_> {
                 items,
                 icon,
                 symbol,
+                subtitle: None,
                 inline: flag(v, "inline")?.unwrap_or(false),
             }));
         }
