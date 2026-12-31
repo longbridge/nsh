@@ -679,6 +679,9 @@ test("calls reach the page's host", async () => {
 - `Picker.pickImages` 和 `Picker.pickFiles` 交给测试自己的选取器，不会弹出系统选取框：`app.onPick` 回答选取（没有 handler 时取消），`app.picks()` 按顺序记录，与无界面运行一致；
 - `app.screenshot(path)` 截取应用显示的窗口（测试指定的窗口，否则最前面的那个），`app.window(id).screenshot(path)` 截取应用的其他窗口。两者都会像普通步骤一样，先等应用静止、没有会自行结束的原生动画在运行（最多 2 秒），所以画面出现时开始的过渡会以结束状态被截下。在 macOS 上，两者随后还会等窗口里显示的图片（看不见的图片视图和画布除外）读取、解码、绘制并淡入完成，最多 5 秒：超时照常截图，并在日志里列出缺了哪些图片；加载失败的图片按应用当时的样子截下。
 
+在桌面平台和终端里，测试打开的每个应用都是一个独立进程，直到该测试结束（`beforeAll` 打开的，直到所在的块结束）。一次运行最多同时打开 32 个，超出时 `open` 会
+reject。需要打开很多应用时，请分到多个测试里，不要在一个测试里循环打开。上限按每次运行计算，同时运行多个 `nsh test` 时数量会叠加。
+
 ```sh
 nsh test --target macos                       # 在 macOS 窗口里运行应用的测试
 nsh test --target linux                       # 在 GTK 窗口里运行（没有显示器的机器上加 --headless）

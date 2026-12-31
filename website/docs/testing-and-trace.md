@@ -774,6 +774,10 @@ own input at the views their selectors name, as Playwright does in a browser:
 - `Picker.pickImages` and `Picker.pickFiles` go to the test's picker instead of opening a system picker dialog: `app.onPick` answers them (or cancels without a handler) and `app.picks()` records them, as in headless runs;
 - `app.screenshot(path)` takes a picture of the window the app shows (the one the test targets, else the frontmost), `app.window(id).screenshot(path)` of another window of the app. Both first wait, as a step does, until the app is quiet and no native animation that ends by itself runs (2 s at most), so a transition that starts as a screen appears shows its end. On macOS and Linux they then wait for the images the window shows (image views and canvases out of sight aside) to be loaded, decoded and drawn (on macOS also faded in), 5 s at most: a picture taken without some logs which; an image that failed is pictured as the app shows it.
 
+On the desktops and in the terminal every app a test opens is a process of its own until that test ends (a
+`beforeAll`'s, until its block does). A run has at most 32 of them open: one more makes `open` reject. Open many apps
+in separate tests, not in a loop in one. The limit is per run: several `nsh test` at once add up.
+
 ```sh
 nsh test --target macos                       # the app's tests in macOS windows
 nsh test --target linux                       # in GTK windows (--headless on a machine without a display)
