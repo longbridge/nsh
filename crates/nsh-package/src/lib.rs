@@ -94,7 +94,7 @@
 //! - header and `app` fields it does not know are ignored;
 //! - a file of a kind it does not know, or with a field it does not know
 //!   (which may change what its bytes are), is not used; it still tiles
-//!   the data and is hashed;
+//!   the data and is signed;
 //! - a header field it must not ignore (a new restriction, a new meaning
 //!   of the bytes) is named in the header's `critical` list, and a runtime
 //!   that does not know a field listed there refuses the package;

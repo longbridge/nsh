@@ -205,6 +205,410 @@ fn a_computation_disposed_while_it_runs_stops_quietly() {
     );
 }
 
+/// Where a panic aborts (the web), nothing can stop the run: it goes on to
+/// its end with the values it had, and they go with the round.
+#[test]
+fn a_run_that_cannot_be_unwound_ends_with_the_values_it_had() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    r::FINISHES_RUNS.set(true);
+    let before = runtime.slots_in_use();
+    let owner_cell: Rc<Cell<Option<Owner>>> = Rc::default();
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let value = Rc::new(());
+    let held = Rc::downgrade(&value);
+    let (set_owner, log) = (owner_cell.clone(), seen.clone());
+    let (owner, trigger) = create_root(move || {
+        let trigger = signal(0);
+        let kept = signal(value);
+        let gone = computed(move || trigger.get() * 10 + 7);
+        computed(move || {
+            let n = trigger.get();
+            if n == 1 {
+                set_owner.get().expect("the owner").dispose();
+                let made = signal(3);
+                let derived = computed(move || made.get() + 1);
+                kept.with(|_| ());
+                log.borrow_mut()
+                    .push((gone.get(), made.get(), derived.get()));
+            }
+            n
+        });
+        trigger
+    });
+    owner_cell.set(Some(owner));
+    trigger.set(1);
+    // `gone` was made first, so it ran first.
+    assert_eq!(*seen.borrow(), [(17, 3, 4)], "it ran once, to its end");
+    assert!(held.upgrade().is_none(), "the values went with the round");
+    assert_eq!(runtime.slots_in_use(), before, "nothing stays");
+    assert!(runtime.take_failures().is_empty());
+}
+
+/// As above, let go by a memo the run reads (a list whose rows changed)
+/// rather than by itself, two runs deep.
+#[test]
+fn a_pulled_memo_that_lets_its_readers_go_leaves_their_values_for_the_round() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    r::FINISHES_RUNS.set(true);
+    let (outer, rows) = create_root(|| signal(2));
+    let before = runtime.slots_in_use();
+    let cell: Rc<Cell<Option<Owner>>> = Rc::default();
+    let retired = cell.clone();
+    // Another row that goes with it, which nothing that runs is part of.
+    let value = Rc::new(());
+    let held = Rc::downgrade(&value);
+    let (other, _) = outer.run(|| create_root(|| signal(value)));
+    let moves = outer.run(move || {
+        computed(move || {
+            if rows.get() == 1
+                && let Some(row) = retired.take()
+            {
+                other.dispose();
+                row.dispose();
+            }
+        })
+    });
+    let freed = Rc::new(Cell::new(false));
+    let at_once = freed.clone();
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let log = seen.clone();
+    let (row, label) = outer.run(|| {
+        create_root(move || {
+            let sibling = signal(5);
+            let inner = computed(move || {
+                let n = rows.get();
+                moves.get();
+                at_once.set(held.upgrade().is_none());
+                sibling.get() + n
+            });
+            computed(move || {
+                let n = rows.get() * 100;
+                let sum = n + inner.get() + sibling.get();
+                log.borrow_mut().push(sum);
+                sum
+            })
+        })
+    });
+    cell.set(Some(row));
+    crate::reactive::handler_batch(Rust, || {
+        rows.set(1);
+        // What it was before (200 + 7 + 5), also when it is read again.
+        assert_eq!((label.get(), label.get()), (212, 212));
+    });
+    // 100, what `inner` was before the run that let it go (7), and 5.
+    assert_eq!(seen.borrow().last(), Some(&112));
+    assert!(freed.get(), "the other row's value went at once");
+    assert!(!row.is_live());
+    assert_eq!(runtime.slots_in_use(), before + 1, "only the list's memo");
+    // `rows` stays and is what they read: none of them runs again.
+    let ran = seen.borrow().len();
+    rows.set(3);
+    rows.set(1);
+    assert_eq!(seen.borrow().len(), ran, "what went runs no more");
+    assert_eq!(runtime.slots_in_use(), before + 1);
+    assert!(runtime.take_failures().is_empty());
+    outer.dispose();
+}
+
+/// The other ways a run is let go where it cannot be unwound; each reads on.
+#[test]
+fn what_goes_on_after_its_owner_reads_all_it_made_or_had() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    r::FINISHES_RUNS.set(true);
+    let before = runtime.slots_in_use();
+    let log: Rc<RefCell<Vec<i32>>> = Rc::default();
+    let cell: Rc<Cell<Option<Owner>>> = Rc::default();
+    let took = || log.take();
+
+    // What it makes from then on works as ever until the run ends.
+    let (own, seen) = (cell.clone(), log.clone());
+    let (owner, go) = create_root(move || {
+        let go = signal(false);
+        effect(move || {
+            if go.get() {
+                own.take().expect("the owner").dispose();
+                let made = signal(0);
+                let twice = computed(move || made.get() * 2);
+                made.update(|n| *n += 1);
+                made.update(|n| *n += 1);
+                seen.borrow_mut().extend([made.get(), twice.get()]);
+            }
+        });
+        go
+    });
+    cell.set(Some(owner));
+    go.set(true);
+    assert_eq!(took(), [2, 4]);
+
+    // A memo it makes then goes before the signals its cleanup reads.
+    let (own, seen) = (cell.clone(), log.clone());
+    let (owner, go) = create_root(move || {
+        let go = signal(false);
+        let had = signal(4);
+        effect(move || {
+            if go.get() {
+                own.take().expect("the owner").dispose();
+                let made = signal(6);
+                let seen = seen.clone();
+                computed(move || {
+                    let seen = seen.clone();
+                    cleanup(move || seen.borrow_mut().extend([had.get(), made.get()]));
+                });
+            }
+        });
+        go
+    });
+    cell.set(Some(owner));
+    go.set(true);
+    assert_eq!(took(), [4, 6]);
+
+    // One it makes reads a later one, also when a cleanup writes as they go.
+    let (own, seen) = (cell.clone(), log.clone());
+    let (owner, go) = create_root(move || {
+        let go = signal(false);
+        effect(move || {
+            if go.get() {
+                own.take().expect("the owner").dispose();
+                let made = signal(1);
+                let later: Rc<Cell<Option<Memo<i32>>>> = Rc::default();
+                let (reads, seen) = (later.clone(), seen.clone());
+                computed(move || {
+                    let n = made.get();
+                    if let Some(later) = reads.get() {
+                        seen.borrow_mut().push(n + later.get());
+                    }
+                });
+                computed(move || cleanup(move || made.set(2)));
+                later.set(Some(computed(|| 10)));
+            }
+        });
+        go
+    });
+    cell.set(Some(owner));
+    go.set(true);
+    assert_eq!(took(), [12]);
+
+    // By a cleanup of what it reads from, a root of its own.
+    let (outer, rows) = create_root(|| signal(2));
+    let watcher: Rc<Cell<Option<Owner>>> = Rc::default();
+    let (watches, own) = (watcher.clone(), cell.clone());
+    let (row, sibling) = create_root(move || {
+        cleanup(move || watches.take().expect("the watcher").dispose());
+        signal(8)
+    });
+    cell.set(Some(row));
+    let lets_go: Rc<Cell<Option<Memo<()>>>> = Rc::default();
+    let (pulled, seen) = (lets_go.clone(), log.clone());
+    // Made first, so it runs first and brings the other up to date.
+    let (watches, ()) = create_root(move || {
+        computed(move || {
+            if rows.get() == 1 {
+                pulled.get().expect("the other").get();
+                seen.borrow_mut().push(sibling.get());
+            }
+        });
+    });
+    watcher.set(Some(watches));
+    lets_go.set(Some(outer.run(|| {
+        computed(move || {
+            if rows.get() == 1 {
+                own.take().expect("the row").dispose();
+            }
+        })
+    })));
+    rows.set(1);
+    assert_eq!(took(), [8]);
+    outer.dispose();
+
+    // By the first run of a memo it makes.
+    let (own, seen) = (cell.clone(), log.clone());
+    let (owner, go) = create_root(move || {
+        let go = signal(false);
+        effect(move || {
+            if go.get() {
+                let own = own.clone();
+                let made = computed(move || {
+                    own.take().expect("the owner").dispose();
+                    7
+                });
+                seen.borrow_mut().push(made.get());
+            }
+        });
+        go
+    });
+    cell.set(Some(owner));
+    go.set(true);
+    assert_eq!(took(), [7]);
+
+    // By a round that a write in it runs, where it began outside any: that
+    // round's end leaves the values to the next one.
+    let (outer, rows) = create_root(|| signal(2));
+    let own = cell.clone();
+    outer.run(move || {
+        effect(move || {
+            if rows.get() == 1 {
+                own.take().expect("the row").dispose();
+            }
+        });
+    });
+    let (row, sibling) = create_root(|| signal(5));
+    cell.set(Some(row));
+    let seen = log.clone();
+    row.scope(|| {
+        computed(move || {
+            rows.set(1);
+            assert!(!row.is_live(), "it went at once");
+            seen.borrow_mut().push(sibling.get());
+        });
+    });
+    assert_eq!(took(), [5]);
+    rows.set(0);
+    outer.dispose();
+
+    // With an owner it was made to go with.
+    let (other, go) = create_root(|| signal(false));
+    let lets_go: Rc<Cell<Option<Memo<()>>>> = Rc::default();
+    let (pulled, seen) = (lets_go.clone(), log.clone());
+    // Made first, so it runs first and brings the other up to date.
+    let (view, ()) = create_root(move || {
+        let own = signal(3);
+        computed(move || {
+            if go.get() {
+                pulled.get().expect("the other").get();
+                seen.borrow_mut().push(own.get());
+            }
+        });
+    });
+    lets_go.set(Some(other.run(|| {
+        computed(move || {
+            if go.get() {
+                other.dispose();
+            }
+        })
+    })));
+    view.dispose_with(other);
+    go.set(true);
+    assert_eq!(took(), [3]);
+
+    // The same, let go by a memo that is part of neither: the owner has no
+    // cleanup, and what the run reads was made by it or by one around it.
+    for nested in [false, true] {
+        let (other, go) = create_root(|| signal(false));
+        let place: Rc<Cell<Option<Owner>>> = Rc::default();
+        let inner = place.clone();
+        let (outer, own) = create_root(move || {
+            if nested {
+                effect(move || {
+                    signal(0);
+                    inner.set(Some(Owner::current()));
+                });
+            } else {
+                inner.set(Some(Owner::current()));
+            }
+            signal(3)
+        });
+        let lets_go: Rc<Cell<Option<Memo<()>>>> = Rc::default();
+        let (pulled, seen) = (lets_go.clone(), log.clone());
+        let (view, ()) = create_root(move || {
+            computed(move || {
+                if go.get() {
+                    pulled.get().expect("the other").get();
+                    seen.borrow_mut().push(own.get());
+                }
+            });
+        });
+        lets_go.set(Some(other.run(|| {
+            computed(move || {
+                if go.get() {
+                    outer.dispose();
+                }
+            })
+        })));
+        view.dispose_with(place.take().expect("the place"));
+        go.set(true);
+        assert_eq!(took(), [3], "nested: {nested}");
+        go.set(false);
+        go.set(true);
+        assert_eq!(took(), [0; 0], "it runs no more");
+        other.dispose();
+    }
+
+    // By a memo that ran again inside its own run, so what runs leads round.
+    let (other, (go, again)) = create_root(|| (signal(false), signal(0)));
+    let itself: Rc<Cell<Option<Memo<i32>>>> = Rc::default();
+    let (own, pulled, seen) = (cell.clone(), itself.clone(), log.clone());
+    // Made first, so it runs first and brings the other up to date.
+    create_root(move || {
+        let sibling = signal(9);
+        own.set(Some(Owner::current()));
+        computed(move || {
+            if go.get() {
+                pulled.get().expect("the other").get();
+                seen.borrow_mut().push(sibling.get());
+            }
+        });
+    });
+    let (own, me, first) = (cell.clone(), itself.clone(), Cell::new(true));
+    let inside: Rc<Cell<Option<Owner>>> = Rc::default();
+    let set_inside = inside.clone();
+    itself.set(Some(other.run(|| {
+        computed(move || {
+            let n = again.get();
+            if go.get() && first.replace(false) {
+                again.set(1);
+                let me = me.clone();
+                let (inner, n) = create_root(move || {
+                    computed(move || me.get().expect("itself").get_untracked()).get_untracked()
+                });
+                assert_eq!(n, 1, "it ran again, inside");
+                set_inside.set(Some(inner));
+                own.take().expect("the row").dispose();
+            }
+            n
+        })
+    })));
+    go.set(true);
+    assert_eq!(took(), [9]);
+    inside.take().expect("the memo made inside").dispose();
+    other.dispose();
+
+    // By the memo that made it, which runs again.
+    let maker: Rc<Cell<Option<Memo<i32>>>> = Rc::default();
+    let child: Rc<Cell<Option<Memo<i32>>>> = Rc::default();
+    let (made_by, makes, seen) = (maker.clone(), child.clone(), log.clone());
+    let (owner, src) = create_root(move || {
+        let src = signal(0);
+        maker.set(Some(computed(move || {
+            let n = src.get();
+            let own = signal(n + 10);
+            let (made_by, seen) = (made_by.clone(), seen.clone());
+            makes.set(Some(computed(move || {
+                if src.get() == 1
+                    && let Some(maker) = made_by.take()
+                {
+                    maker.get();
+                    seen.borrow_mut().push(own.get());
+                }
+                0
+            })));
+            n
+        })));
+        src
+    });
+    batch(|| {
+        src.set(1);
+        child.get().expect("the child").get();
+    });
+    assert_eq!(took(), [10]);
+    owner.dispose();
+
+    assert!(runtime.take_failures().is_empty());
+    assert_eq!(runtime.slots_in_use(), before, "nothing stays");
+}
+
 #[test]
 fn a_removed_list_row_never_starts_its_queued_computation() {
     let runtime = Runtime::default();

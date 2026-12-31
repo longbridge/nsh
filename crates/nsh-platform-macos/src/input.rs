@@ -1972,10 +1972,10 @@ pub(crate) fn blur_control(surface: &Surface, view: &NshView) {
 /// the root of the window takes it. A view of an overlay shown in a panel
 /// leaves it to the panel itself instead, which stays the key window, and
 /// the panel hands its keys to the root view. Handing the focus to the
-/// root would make the window key again, and AppKit draws the panel's
-/// glass as an inactive window's while it is not key: a menu greyed and
-/// brightened as the pointer crossed its items, each of which takes the
-/// focus and gives it back (#6943). The focus leaves the panel when a view
+/// root would make the window key again, back and forth as the pointer
+/// crosses a menu's items, each of which takes the focus and gives it back
+/// (#6943: its glass greyed and brightened with it, when the panel looked
+/// active only while it was key). The focus leaves the panel when a view
 /// outside it takes the focus, or as the overlay closes.
 pub(crate) fn release_focus(surface: &Surface, window: &objc2_app_kit::NSWindow) {
     if crate::popup::focus_in_panel(window) {
