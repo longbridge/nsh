@@ -267,7 +267,9 @@
   is the first responder its Copy and Select All (and the hardware keyboard's ⌘C / ⌘A) go to. On the area: a long
   press (fingers, the Pencil) selects a word and its drag goes on by words; two handles (a stem and a round knob in
   the tint, subviews of the area kept in front, with enlarged touch targets; scroll views wait for their drag to
-  fail) move the ends and hide where a clipping scroll view cuts their caret off; a tap off the highlight clears, on
+  fail) move the ends and hide where a clipping scroll view cuts their caret off; a finger that drags an end, by a
+  handle or on from the long press, to the edge of a scroll view around it scrolls that while it rests there
+  (`autoscroll_step`, the desktops' step; Android's `SelectableView.autoscroll` alike); a tap off the highlight clears, on
   it toggles the edit menu (`UIEditMenuInteraction` from iOS 16, `UIMenuController` before: Copy, Select All).
   Touch selection plays a medium impact when the long press selects (the weight of a long press opening a menu) and a
   selection tick as a drag moves an end, as text views do. Pointers (Mac Catalyst's mouse, iPad trackpads) select as
