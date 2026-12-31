@@ -412,23 +412,37 @@ pub(crate) fn first_responder(view: &UIView) -> Option<Retained<UIView>> {
         .find_map(|child| first_responder(&child))
 }
 
+/// What is presented last over `window`'s app, if that is a modal.
+fn front_modal(window: &objc2_ui_kit::UIWindow) -> Option<Retained<ModalController>> {
+    let mut top = window.rootViewController()?;
+    while let Some(next) = top.presentedViewController() {
+        top = next;
+    }
+    top.downcast::<ModalController>().ok()
+}
+
 // During a focus handoff the scrub can reach the presenter. Consume it
 // only when the top modal actually blocks what is behind it (leaving
 // undimmed sheets at or below largestUndimmedDetent to let the page
 // behind handle escape).
 pub(crate) fn escape_modal(view: &UIView) -> bool {
-    let Some(mut top) = view.window().and_then(|window| window.rootViewController()) else {
-        return false;
-    };
-    while let Some(next) = top.presentedViewController() {
-        top = next;
-    }
-    let Some(modal) = top.downcast_ref::<ModalController>() else {
+    let Some(modal) = view.window().and_then(|window| front_modal(&window)) else {
         return false;
     };
     if !modal.blocks_behind() {
         return false;
     }
+    modal.cancel();
+    true
+}
+
+/// Closes the overlay open in the modal in front (a menu in a sheet) that
+/// hears the escape gesture before the modal; false without one.
+#[cfg(feature = "dev")]
+pub(crate) fn escape_overlay(window: &objc2_ui_kit::UIWindow) -> bool {
+    let Some(modal) = front_modal(window).filter(|modal| modal.ivars().hears_back.get()) else {
+        return false;
+    };
     modal.cancel();
     true
 }
@@ -551,6 +565,9 @@ pub(crate) struct ModalIvars {
     /// `closeOnEscape`: the Escape key (and VoiceOver's escape gesture)
     /// closes it natively.
     close_on_escape: Cell<bool>,
+    /// An overlay open in it (a menu) takes those first: the core listens
+    /// to `BackPress` on it.
+    hears_back: Cell<bool>,
     /// It appears and leaves with an animation.
     animated: Cell<bool>,
     /// The user closed it natively; the app has not hidden it yet.
@@ -781,6 +798,7 @@ impl ModalController {
             orientations: Cell::new(UIInterfaceOrientationMask::empty()),
             close_on_swipe: Cell::new(false),
             close_on_escape: Cell::new(false),
+            hears_back: Cell::new(false),
             animated: Cell::new(true),
             closed: Cell::new(false),
             dismissing: Cell::new(false),
@@ -974,8 +992,13 @@ impl ModalController {
         }
     }
 
-    /// Escape: reported as `cancel`, and closed natively with
-    /// `closeOnEscape` (reported when done).
+    /// Whether an overlay open in it takes Escape before it does.
+    pub(crate) fn set_hears_back(&self, hears: bool) {
+        self.ivars().hears_back.set(hears);
+    }
+
+    /// Escape: for an overlay open in it, else reported as `cancel`, and
+    /// closed natively with `closeOnEscape` (reported when done).
     fn cancel(&self) {
         let ivars = self.ivars();
         // Not presented, already dismissing, or under another modal (the top one handles it).
@@ -987,6 +1010,10 @@ impl ModalController {
             return;
         }
         let (id, control) = (ivars.id, ivars.control.clone());
+        if ivars.hears_back.get() {
+            control.dispatch_event(id, EventKind::BackPress, EventPayload::None);
+            return;
+        }
         control.dispatch_event(id, EventKind::RequestClose, close_reason("cancel"));
         if !ivars.close_on_escape.get() {
             return;
@@ -2326,6 +2353,7 @@ fn menu_element(
             items,
             icon: _,
             symbol,
+            subtitle: _,
             inline,
         } => {
             let child_enabled = enabled && *submenu_enabled;
@@ -2756,6 +2784,51 @@ fn make_header_item(
     }
     set_item_id(&button, item);
     button
+}
+
+/// For each of the `new` items, the one of `old` whose button it keeps where
+/// the lists are not the [same](same_buttons): its index, each used once. An
+/// item added, removed or moved leaves the other buttons as they are, with
+/// the menu open in one of them.
+fn kept_buttons(old: &[HeaderItem], new: &[HeaderItem]) -> Vec<Option<usize>> {
+    let mut used = vec![false; old.len()];
+    new.iter()
+        .map(|item| {
+            let at = (0..old.len())
+                .find(|&i| !used[i] && same_buttons(&old[i..=i], std::slice::from_ref(item)))?;
+            used[at] = true;
+            Some(at)
+        })
+        .collect()
+}
+
+/// The buttons of `items`: those of `old` whose items stay, updated, and new
+/// ones for the others.
+fn made_buttons(
+    mtm: MainThreadMarker,
+    old: Option<ItemsBar>,
+    items: &[HeaderItem],
+    mounter: &SharedMounter,
+    words: &StateWords,
+) -> ItemsBar {
+    let (cached, old_buttons, old_targets) = old.unwrap_or_default();
+    let mut targets = Vec::with_capacity(items.len());
+    let buttons = items
+        .iter()
+        .zip(kept_buttons(&cached, items))
+        .map(|(item, from)| {
+            let Some(from) = from else {
+                return make_header_item(mtm, item, mounter.clone(), &mut targets, words);
+            };
+            let (button, target) = (old_buttons[from].clone(), old_targets[from].clone());
+            if cached[from] != *item {
+                update_header_item(mtm, item, &button, target.as_deref(), mounter, words);
+            }
+            targets.push(target);
+            button
+        })
+        .collect();
+    (items.to_vec(), buttons, targets)
 }
 
 /// The accessibility label of the first labelled view in `view` (itself
@@ -3540,8 +3613,9 @@ pub(crate) struct ScreenHost {
     /// (UIKit keeps a bar button's target weakly).
     left_system: RefCell<Option<SystemBarItem>>,
     right_system: RefCell<Option<SystemBarItem>>,
-    /// `ios.headerLeftItems` / `ios.headerRightItems`: rebuilt when the
-    /// buttons change ([`same_buttons`]), updated in place otherwise.
+    /// `ios.headerLeftItems` / `ios.headerRightItems`: the buttons of items
+    /// that stay are updated in place ([`same_buttons`], [`kept_buttons`]),
+    /// the others made.
     left_items: RefCell<Option<ItemsBar>>,
     right_items: RefCell<Option<ItemsBar>>,
     /// The screen's root view, placed by the core.
@@ -3646,21 +3720,15 @@ impl ScreenHost {
         // the bar.
         let items = |kept: &RefCell<Option<ItemsBar>>, items: &[HeaderItem]| {
             let mut kept = kept.borrow_mut();
-            // Rebuild only when the buttons themselves change; a menu's
-            // `checked` state would otherwise flash the bar on every choice.
+            // A button is made only for an item that is new or changes kind: a
+            // menu's `checked` state would otherwise flash the bar on every
+            // choice, and another item's coming close the menu open here.
             let rebuild = kept
                 .as_ref()
                 .is_none_or(|(cached, ..)| !same_buttons(cached, items));
             if rebuild {
                 if let Some(mounter) = press.clone() {
-                    let mut targets = Vec::new();
-                    let buttons: Vec<_> = items
-                        .iter()
-                        .map(|item| {
-                            make_header_item(mtm, item, mounter.clone(), &mut targets, words)
-                        })
-                        .collect();
-                    *kept = Some((items.to_vec(), buttons, targets));
+                    *kept = Some(made_buttons(mtm, kept.take(), items, &mounter, words));
                 } else {
                     *kept = None;
                 }
@@ -4574,6 +4642,102 @@ mod tests {
         DefinedClass, SharedMounter, StackDelegate, UINavigationController,
         activation_competes_with_content_pop, badge_symbol,
     };
+
+    /// A list that grows, shrinks or changes order keeps the buttons of the
+    /// items still in it.
+    #[test]
+    fn an_item_keeps_its_button_wherever_it_moves() {
+        use std::sync::Arc;
+
+        use nsh_core::{HeaderItem, HeaderItemContent, HeaderSystemItem};
+
+        use super::kept_buttons;
+
+        let item = |key: Option<&str>, content, menu: bool| {
+            HeaderItem::from_parts(
+                key.map(Arc::from),
+                content,
+                None,
+                false,
+                1,
+                menu.then(Vec::new),
+            )
+        };
+        let named = |name: &str| HeaderItemContent::Symbol(Arc::from(name));
+        let symbol = |key: &str| item(Some(key), named(key), false);
+        let unkeyed = |name: &str| item(None, named(name), false);
+        let (more, mail) = (item(Some("more"), named("more"), true), symbol("mail"));
+        let pair = [more.clone(), mail.clone()];
+        assert_eq!(
+            kept_buttons(std::slice::from_ref(&more), &pair),
+            [Some(0), None]
+        );
+        assert_eq!(kept_buttons(&pair, std::slice::from_ref(&mail)), [Some(1)]);
+        assert_eq!(
+            kept_buttons(&pair, &[mail.clone(), more.clone()]),
+            [Some(1), Some(0)]
+        );
+        // A button that gets a menu, or shows another system item, is new.
+        assert_eq!(
+            kept_buttons(&pair, &[symbol("more"), mail]),
+            [None, Some(1)]
+        );
+        let system = |kind| item(Some("s"), HeaderItemContent::SystemItem(kind), false);
+        let (add, done) = (
+            system(HeaderSystemItem::Add),
+            system(HeaderSystemItem::Done),
+        );
+        assert_eq!(kept_buttons(&[add], &[done, more]), [None, None]);
+        // Without keys, by what they show, each button once.
+        assert_eq!(
+            kept_buttons(
+                &[unkeyed("a"), unkeyed("b")],
+                &[unkeyed("b"), unkeyed("b"), unkeyed("a")]
+            ),
+            [Some(1), None, Some(0)]
+        );
+    }
+
+    /// A button that comes beside another leaves it the same object, so the
+    /// menu open in it stays.
+    #[test]
+    fn a_new_header_button_leaves_the_others_as_they_are() {
+        use std::{cell::RefCell, sync::Arc};
+
+        use dispatch2::MainThreadBound;
+        use nsh_core::{HeaderItem, HeaderItemContent};
+        use objc2::{MainThreadMarker, rc::Retained};
+
+        // SAFETY: the buttons are made, read and dropped on this test thread.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let mounter = SharedMounter::new(MainThreadBound::new(RefCell::new(None), mtm));
+        // Kept: see `a_stack_shown_with_no_page_is_left_alone`.
+        std::mem::forget(mounter.clone());
+        let item = |key: &str, symbol: &str, menu: bool| {
+            let content = HeaderItemContent::Symbol(Arc::from(symbol));
+            HeaderItem::from_parts(
+                Some(Arc::from(key)),
+                content,
+                None,
+                false,
+                1,
+                menu.then(Vec::new),
+            )
+        };
+        let words = crate::state_words::for_language("en");
+        let made =
+            |old, items: &[HeaderItem]| super::made_buttons(mtm, old, items, &mounter, words);
+        let more = || item("more", "ellipsis.circle", true);
+        let first = made(None, &[more()]);
+        let kept = first.1[0].clone();
+        let both = made(Some(first), &[item("mail", "envelope", false), more()]);
+        assert_eq!(Retained::as_ptr(&both.1[1]), Retained::as_ptr(&kept));
+        assert!(both.2[0].is_some() && both.2[1].is_none(), "targets follow");
+        let mail = both.1[0].clone();
+        let one = made(Some(both), &[item("mail", "envelope.open", false)]);
+        assert_eq!(Retained::as_ptr(&one.1[0]), Retained::as_ptr(&mail));
+        assert!(one.2[0].is_some());
+    }
 
     /// UIKit tells a stack laid out with no page that it shows nil (a column
     /// of a split that expands, before its pages come back).

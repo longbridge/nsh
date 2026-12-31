@@ -4509,6 +4509,110 @@ fn ordered_list_indent_expands_for_multi_digit_markers() {
 }
 
 #[test]
+fn an_empty_list_item_holds_a_line_for_its_marker() {
+    #[component]
+    fn EmptyMiddleItem() -> impl IntoElement {
+        view()
+            .overflow_hidden()
+            .w(px(360.0))
+            .h(px(600.0))
+            .child(text_view().markdown("1. one\n2.\n3. three"))
+    }
+
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<EmptyMiddleItem>());
+    config.environment.os = Os::MacOs;
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("text:three").unwrap();
+
+    let bounds =
+        |app: &mut Headless, selector: &str| app.screen().layout(selector).unwrap().unwrap().bounds;
+    let marker_y = |app: &mut Headless, selector: &str| f32::from(bounds(app, selector).origin.y);
+    let one_y = marker_y(&mut app, "text:1.");
+    let two_y = marker_y(&mut app, "text:2.");
+    let three_y = marker_y(&mut app, "text:3.");
+
+    assert!(
+        two_y - one_y >= 25.0,
+        "2. sits a line under 1.: {two_y} - {one_y}"
+    );
+    // The empty item holds its marker's line: before the fix it was 0
+    // tall and "3." started over its marker, one items' gap below it.
+    assert!(
+        three_y - two_y >= 25.0,
+        "3. starts a line under the empty item's marker: {three_y} - {two_y}"
+    );
+}
+
+/// Items in the app's own smaller text are as high as its lines, the empty
+/// one too.
+#[test]
+fn an_empty_list_item_is_as_high_as_the_apps_text() {
+    #[component]
+    fn SmallList() -> impl IntoElement {
+        text_view()
+            .classes(TextViewClasses {
+                root: Some("text-[12px] leading-[18px]".into()),
+                ..Default::default()
+            })
+            .markdown("1. one\n2. two\n3.\n4. four")
+    }
+
+    let mut app =
+        Headless::start(EngineConfig::new(nsh_testing::windowed_root::<SmallList>())).unwrap();
+    app.wait_for("text:four").unwrap();
+    let screen = app.screen();
+    let ys = ["text:1.", "text:2.", "text:3.", "text:4."]
+        .map(|marker| f32::from(screen.layout(marker).unwrap().unwrap().bounds.origin.y));
+    let steps = [ys[1] - ys[0], ys[2] - ys[1], ys[3] - ys[2]];
+    assert!(steps[0] < 23.0, "{steps:?}");
+    // Lines are whole pixels.
+    assert!(
+        steps.iter().all(|step| (step - steps[0]).abs() <= 1.0),
+        "{steps:?}"
+    );
+}
+
+/// The streaming caret of an empty last item is on the marker's line, so the
+/// list keeps its height when the item's text arrives.
+#[test]
+fn the_caret_of_an_empty_last_item_is_on_its_line() {
+    #[component]
+    fn StreamedItem() -> impl IntoElement {
+        let source = signal("1. one\n2.");
+        view()
+            .child(
+                text_view()
+                    .test_id("reply")
+                    .markdown(move || Some(SharedString::from(source.get())))
+                    .streaming_caret(view().test_id("caret").size(px(8.0))),
+            )
+            .child(
+                view()
+                    .test_id("more")
+                    .size(px(20.0))
+                    .on_press(move || source.set("1. one\n2. two")),
+            )
+    }
+
+    let mut app = Headless::start(EngineConfig::new(
+        nsh_testing::windowed_root::<StreamedItem>(),
+    ))
+    .unwrap();
+    app.wait_for("id:caret").unwrap();
+    let bounds =
+        |app: &Headless, selector: &str| app.screen().layout(selector).unwrap().unwrap().bounds;
+    let (caret, marker) = (bounds(&app, "id:caret"), bounds(&app, "text:2."));
+    assert!(
+        caret.origin.y >= marker.origin.y && caret.bottom() <= marker.bottom(),
+        "{caret:?} {marker:?}"
+    );
+    let height = bounds(&app, "id:reply").size.height;
+    app.press("id:more").unwrap();
+    app.wait_for("text:/two/").unwrap();
+    assert_eq!(bounds(&app, "id:reply").size.height, height, "no jump");
+}
+
+#[test]
 fn streaming_ordered_list_widens_indent_when_crossing_ten_items() {
     use nsh_base::text_view::MarkdownOptions;
 

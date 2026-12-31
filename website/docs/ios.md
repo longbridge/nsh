@@ -26,6 +26,7 @@ A Rust app runs from its directory, a TSX app names its entry:
 nsh run --target ios                                  # a Rust app
 nsh run --target ios --device "iPhone 16 Pro"
 nsh run App.tsx --target ios                          # a TSX app
+nsh run --target ios --silent                         # the simulator's window stays behind the app you use
 ```
 
 `nsh` uses a booted simulator, or boots the newest iPhone. For a Rust app it builds the app's own runner with your
