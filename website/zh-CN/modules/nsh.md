@@ -3376,6 +3376,8 @@ iOS 与 macOS 一致（`mod` 是 Command），Android 与 Windows、Linux 一致
 
 快捷键适用于任何键盘布局：在西里尔或希腊字母布局下，`mod+k` 是美式布局中输入 K 的那个键，与菜单快捷键一致。
 
+在 iPhone 和 iPad 上，Command 加句点就是 Escape，供没有这个键的键盘使用。它触发 `escape` 的绑定，不会触发 `mod+.` 的绑定。
+
 对于无效的按键组合，`bind` 会抛出一个说明问题所在的 `TypeError`（`keymap.bind: invalid keystroke "cmd+kk": unknown key "kk"`），并拒绝系统保留的按键组合，应用因此永远无法让它们失效：
 
 | 平台 | 保留 |

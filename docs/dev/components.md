@@ -1314,7 +1314,9 @@ goes back to the trigger as it closes, not once it is gone (`PopupPresence::focu
 desktop menu's; a dropdown's `Presence::back`, a combobox's to its input), unless the choice that closed it moved the
 focus out of the popup in the same turn (`ElementRef::focus_back` yields to a `focus()` outside the popup, or to an
 input made there with `autoFocus`, in its commit, so an item or an `onChange` that focuses the next field keeps it there), and a menu's items neither move the focus nor choose while their level is closed, so a key pressed
-during the exit is the trigger's (Return opens it again, taking it back). Without a look for a state, or while the user asks for less
+during the exit is the trigger's (Return opens it again, taking it back). A key that opens a menu again focuses one of the
+items still there; JS then makes the items anew if what they read changed, and the menu asks once more among the new ones
+(`Items::ask_again`). Without a look for a state, or while the user asks for less
 motion, it skips that state: a popup with no ending look is gone in the turn that closed it, and nothing more is sent
 for one with no looks. The state's classes are important (`!`) over the part's `class` and `style`, as a toast's; its
 style comes after the part's (`Style::then`), applied with `Element::state_inline_style`, which follows the typed
