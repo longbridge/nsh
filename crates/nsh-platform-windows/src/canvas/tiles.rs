@@ -44,7 +44,7 @@ use nsh_core::{
             tile_cull_rect, tile_rect, tile_transform, tiles_enabled, visible_tiles,
         },
     },
-    geometry::{Bounds, Point, Points, Size, rect, size},
+    geometry::{Bounds, Point, Points, Size, size},
 };
 use windows::Win32::Graphics::Direct2D::{
     Common::{D2D_RECT_F, D2D1_COMPOSITE_MODE_SOURCE_OVER},
@@ -53,7 +53,7 @@ use windows::Win32::Graphics::Direct2D::{
 use windows_numerics::Matrix3x2;
 
 use super::{CanvasState, TextCache, blocks, record_tile, slot_number};
-use crate::{gfx, render::DrawCx, surface::Surface};
+use crate::{geom::rect, gfx, render::DrawCx, surface::Surface};
 
 /// The bytes of a tile's pixels.
 const TILE_BYTES: usize = (TILE_PX * TILE_PX * 4) as usize;
