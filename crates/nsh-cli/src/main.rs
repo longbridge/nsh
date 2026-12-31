@@ -1645,6 +1645,16 @@ fn run(mut command: Command) -> anyhow::Result<ExitCode> {
             server_only: true, ..
         } => false,
         Command::Package(args) if !args.takes_prebuilt() => false,
+        // Hosts of nsh's own, on this Mac, that load none.
+        Command::Run { target, .. } | Command::Dev { target, .. }
+            if matches!(target, run::Target::Gpui | run::Target::Tui) =>
+        {
+            false
+        }
+        Command::Test {
+            target: Some(run::Target::Gpui | run::Target::Tui),
+            ..
+        } => false,
         command => match command.entry_mut() {
             Some(entry) => prebuilt::use_for(entry, target)?,
             None => false,

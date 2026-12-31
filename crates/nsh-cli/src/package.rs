@@ -145,7 +145,7 @@ impl Arch {
     /// ([`runtime::rustc_host`]), which is the Mac's own even when this nsh
     /// runs translated (an Intel nsh under Rosetta); without a toolchain,
     /// this nsh's own, whose prebuilt runner the package then has.
-    fn native() -> Self {
+    pub(crate) fn native() -> Self {
         Self::of_host(runtime::rustc_host(None).as_deref())
     }
 
@@ -4579,7 +4579,9 @@ fn link_macos_runner(
     let linked = crate::runner_link::output(options.out, "nsh-macos-app.linked")?;
     let step = ui::Step::start("linking the runner with the parts the app imports");
     match crate::runner_link::link(Os::Macos, &kit, &gates, &linked) {
-        Ok(left_out) => {
+        Ok(mut left_out) => {
+            // No part of nsh's an app would miss.
+            left_out.retain(|gate| gate != crate::prebuilt::GATE);
             step.done(format!(
                 "linked the runner without {} parts",
                 left_out.len()

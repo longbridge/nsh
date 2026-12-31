@@ -1,10 +1,11 @@
 use std::{
+    collections::BTreeMap,
     sync::atomic::AtomicUsize,
     time::{Duration, SystemTime},
 };
 
 use super::*;
-use crate::element::{JsError, JsObject, component, module, text, view};
+use crate::element::{CallCx, JsError, JsObject, System, component, module, text, view};
 
 /// A row.
 #[derive(Clone, Debug, PartialEq, JsObject)]
@@ -90,6 +91,26 @@ impl Format {
         !crate::element::access().is_some_and(|access| !access.allows_speech())
     }
 
+    /// The same, asking the VM it is called from.
+    fn granted(sys: System) -> bool {
+        sys.access.allows_speech()
+    }
+
+    /// Goes on after the call.
+    fn starts(cx: CallCx) {
+        cx.start(async {});
+    }
+
+    /// Waits for its owner to go.
+    fn cleans(cx: CallCx) {
+        cx.on_cleanup(|| {});
+    }
+
+    /// A map of many keys.
+    fn swapped(map: BTreeMap<String, u32>) -> BTreeMap<String, u32> {
+        map.into_iter().map(|(k, n)| (k, n + 1)).collect()
+    }
+
     /// Which engine calls.
     fn engine() -> bool {
         crate::element::engine_id().is_some()
@@ -151,8 +172,8 @@ fn function(name: &str) -> &'static LibraryFunction {
 fn called(name: &str, args: Vec<Node>) -> Result<Node, Thrown> {
     // The app's side reads values the same way through any host.
     let host = LibraryHost {
-        values: RefCell::default(),
         args: args.into_iter().map(Rc::new).collect(),
+        ..LibraryHost::default()
     };
     let raw = match function(name).call(&host)? {
         LibraryAnswer::Value(raw) => raw,
@@ -279,9 +300,25 @@ fn a_call_throws_as_the_nshms_own_code_does() {
     );
 }
 
+/// In its own order and out of it, each key's value is its own.
+#[test]
+fn a_map_keeps_its_keys() {
+    let map = |keys: &mut dyn Iterator<Item = u32>, by: u32| {
+        let field = |n: u32| (format!("{n:05}"), Rc::new(Node::Number(f64::from(n + by))));
+        Node::Object(keys.map(field).collect())
+    };
+    let expected = map(&mut (0..2000), 1);
+    assert_eq!(
+        called("swapped", vec![map(&mut (0..2000), 0)]).unwrap(),
+        expected
+    );
+    let back = map(&mut (0..2000).rev(), 0);
+    assert_eq!(called("swapped", vec![back]).unwrap(), expected);
+}
+
 #[test]
 fn a_function_that_needs_the_app_says_so() {
-    for name in ["asks", "allowed", "engine"] {
+    for name in ["asks", "allowed", "granted", "starts", "cleans", "engine"] {
         let Err(Thrown::Error(message)) = called(name, vec![]) else {
             panic!("{name} ran")
         };

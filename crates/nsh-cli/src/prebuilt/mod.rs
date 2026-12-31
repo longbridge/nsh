@@ -47,6 +47,8 @@ use crate::{nshm::PrebuiltNshm, runner_link, ui};
 pub(crate) const MACOS: &str = "macos";
 const OBJECT: &str = "library.o";
 const ABOUT: &str = "library.json";
+/// The files that make a directory of `prebuilt/` a library's.
+pub(crate) const FILES: [&str; 2] = [OBJECT, ABOUT];
 
 /// The gate of a runner that takes prebuilt libraries, and the slots it has
 /// for them (`crates/nsh-macos-app/build.rs`).
@@ -123,7 +125,7 @@ pub(crate) fn clear() {
 /// so that nothing of it is to compile ahead. Says no more than that: using
 /// them checks them.
 pub(crate) fn suffices(dir: &Path) -> bool {
-    HERE && crate::nshm::prebuilt(&dir.join("nsh.json"), Os::MacOs, MACOS)
+    HERE && crate::nshm::prebuilt(&dir.join("nsh.json"), None, MACOS)
         .is_ok_and(|found| found.is_some_and(|nshm| !nshm.is_empty() && nshm.len() <= SLOTS))
         && kit().is_some()
 }
@@ -132,14 +134,14 @@ pub(crate) fn suffices(dir: &Path) -> bool {
 const HERE: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
 
 /// Makes the command's app one built with prebuilt libraries when every Rust
-/// nshm it links for `target` has one: whether it is. An error when a library
+/// nshm it links for `target` (every target's, `None`) has one: whether it is. An error when a library
 /// is not what the lock pins, or may not be linked.
 pub(crate) fn use_for(app_entry: &Path, target: Option<Os>) -> anyhow::Result<bool> {
     let supported = HERE && target.is_none_or(|os| os == Os::MacOs);
     if !supported || crate::rust_app::is_root(app_entry) {
         return Ok(false);
     }
-    let Some(found) = crate::nshm::prebuilt(app_entry, Os::MacOs, MACOS)? else {
+    let Some(found) = crate::nshm::prebuilt(app_entry, target, MACOS)? else {
         return Ok(false);
     };
     if found.is_empty() || found.len() > SLOTS {

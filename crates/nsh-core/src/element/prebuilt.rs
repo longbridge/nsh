@@ -17,7 +17,7 @@
 //! For nsh's tools and generated code; all of it may change.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     ffi::c_void,
     future::Future,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -42,7 +42,7 @@ use crate::{JsonValue, NodeId};
 pub const ABI: u32 = 1;
 
 /// The first version this nsh-core still reads.
-const OLDEST: u32 = 1;
+pub const OLDEST: u32 = 1;
 
 /// Values nested deeper than this do not cross (an object holding itself).
 const MAX_DEPTH: usize = 256;
@@ -732,8 +732,8 @@ extern "C" fn call(function: u32, args: *const u8, len: usize) -> Answer {
             _ => return Err(Thrown::from("the arguments of the call do not read")),
         };
         let host = LibraryHost {
-            values: RefCell::default(),
             args,
+            ..LibraryHost::default()
         };
         let function = SERVED
             .get()
@@ -824,6 +824,9 @@ extern "C" fn drop_task(task: *mut c_void) {
 struct LibraryHost {
     values: RefCell<Vec<Rc<Node>>>,
     args: Vec<Rc<Node>>,
+    /// Where the field after the one last read is: an object is mostly read
+    /// in its own order, a map of many keys always.
+    next_field: Cell<usize>,
 }
 
 fn cannot(what: &str) -> PropError {
@@ -907,8 +910,22 @@ impl JsHost for LibraryHost {
     }
 
     fn field(&self, v: JsRaw, key: &str) -> Result<JsRaw, PropError> {
-        let field = self.node_of(v).field(key).cloned();
-        Ok(field.map_or_else(|| self.undefined(), |field| self.put(field)))
+        let node = self.node_of(v);
+        let Node::Object(fields) = &*node else {
+            return Ok(self.undefined());
+        };
+        let next = self.next_field.get();
+        let at = if fields.get(next).is_some_and(|(k, _)| k == key) {
+            Some(next)
+        } else {
+            // The last, as JS has it: `set_field` may have set one twice.
+            fields.iter().rposition(|(k, _)| k == key)
+        };
+        let Some(at) = at else {
+            return Ok(self.undefined());
+        };
+        self.next_field.set(at + 1);
+        Ok(self.put(fields[at].1.clone()))
     }
 
     fn keys(&self, v: JsRaw) -> Result<Vec<String>, PropError> {
@@ -1011,10 +1028,9 @@ impl JsHost for LibraryHost {
         let value = self.taken(value);
         let mut values = self.values.borrow_mut();
         if let Node::Object(fields) = Rc::make_mut(&mut values[obj.0[0] as usize]) {
-            match fields.iter_mut().find(|(k, _)| k == key) {
-                Some(field) => field.1 = value,
-                None => fields.push((key.to_owned(), value)),
-            }
+            // One set again is there twice, and the app sets it twice too:
+            // looking for it would read a large map over for each key.
+            fields.push((key.to_owned(), value));
         }
         Ok(())
     }
@@ -1036,6 +1052,25 @@ impl JsHost for LibraryHost {
 
     fn this(&self) -> JsRaw {
         self.undefined()
+    }
+
+    // A parameter `sys: System` or `cx: CallCx`, which no signature shows:
+    // what a host without an app answers would grant everything, or drop the
+    // work without a word.
+    fn system(&self) -> super::System {
+        refuse_without_app();
+        super::System::default()
+    }
+
+    fn start_task(&self, task: TaskStart) {
+        refuse_without_app();
+        drop(task);
+    }
+
+    fn on_cleanup(&self, f: Box<dyn FnOnce()>) -> Box<dyn FnOnce()> {
+        refuse_without_app();
+        drop(f);
+        Box::new(|| {})
     }
 
     fn construct(&self, _instance: Rc<dyn ClassInstance>) -> Result<JsRaw, PropError> {

@@ -162,14 +162,15 @@ pub(crate) struct PrebuiltNshm {
     pub files: BTreeMap<String, String>,
 }
 
-/// The Rust nshm the app whose entry is `entry` links for `target`, when
+/// The Rust nshm the app whose entry is `entry` links for `target` (`None`:
+/// for any), when
 /// every one has a prebuilt library in `prebuilt/<directory>/` and the app
 /// needs no Rust otherwise. `None`: it builds from source, as one with Rust
 /// of its own does, one with an nshm from a local directory (whose source may
 /// have changed since), one of nsh's own, or one with `"features"`.
 pub(crate) fn prebuilt(
     entry: &Path,
-    target: Os,
+    target: Option<Os>,
     directory: &str,
 ) -> anyhow::Result<Option<Vec<PrebuiltNshm>>> {
     let entry = dunce::canonicalize(entry)
@@ -189,7 +190,7 @@ pub(crate) fn prebuilt(
     let resolved = ensure(&dir, &config, &|| Nsh::for_app(&[]))?;
     check_targets(&resolved, &deps)?;
     let packages: Vec<&Locked> = resolved.iter().map(|r| &r.locked).collect();
-    let linked = linked_for(&deps, &packages, Some(target));
+    let linked = linked_for(&deps, &packages, target);
     let mut found = Vec::new();
     for r in resolved.iter().filter(|r| linked.contains(&r.locked.name)) {
         let Some(module) = &r.locked.module else {
@@ -199,9 +200,12 @@ pub(crate) fn prebuilt(
             .iter()
             .any(|d| d.name == r.locked.name && !d.features.is_empty());
         // One that is there and not pinned counts: using it is refused.
+        // A `prebuilt/` for something else (its `build.rs`) does not.
         let library = r.dir.join(fetch::PREBUILT).join(directory);
         let pinned = r.locked.prebuilt.keys();
-        let has_library = library.is_dir()
+        let has_library = crate::prebuilt::FILES
+            .iter()
+            .all(|file| library.join(file).is_file())
             || pinned
                 .clone()
                 .any(|file| file.split('/').next() == Some(directory));

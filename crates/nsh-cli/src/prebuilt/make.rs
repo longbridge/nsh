@@ -42,14 +42,13 @@ pub(crate) fn make(dir: &Path) -> anyhow::Result<()> {
     let manifest = workspace.join("Cargo.toml");
 
     let mut refused: Vec<String> = Vec::new();
-    for set in description["sets"].as_array_mut().into_iter().flatten() {
-        let set = set.as_object_mut().context("a set of the description")?;
-        // Only for this: apps read the rest.
-        let found = set
-            .remove("source_only")
-            .context("a description of this nsh")?;
-        refused.extend(serde_json::from_value::<Vec<String>>(found)?);
-    }
+    // On the first set, for its submodules too, and only for this: apps read
+    // the rest.
+    let found = description["sets"][0]
+        .as_object_mut()
+        .and_then(|set| set.remove("source_only"))
+        .context("a description of this nsh")?;
+    refused.extend(serde_json::from_value::<Vec<String>>(found)?);
     let meta = module_meta::ModuleMeta::of_workspace(&manifest, &[TRIPLE])?;
     if meta.asks_for_macos() {
         refused.push("what it adds to the app's package ([package.metadata.nsh] macos)".to_owned());
@@ -113,7 +112,7 @@ pub(crate) fn make(dir: &Path) -> anyhow::Result<()> {
     }
     ui::note(format!(
         "publish it with the nshm: `prebuilt/` belongs in the package and the repository. Make it \
-         again for every version, or apps get {version}'s functions"
+         again for every version: apps refuse one of another version"
     ));
     Ok(())
 }
