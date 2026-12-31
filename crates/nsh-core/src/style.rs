@@ -3320,14 +3320,13 @@ impl PropertyValue {
     /// Whether the value is `currentColor` or writes it inside.
     #[inline]
     pub(crate) fn reads_current_color(&self) -> bool {
-        match self {
-            PropertyValue::CurrentColor | PropertyValue::Deferred(..) => true,
-            PropertyValue::Rem(_, value) => matches!(
-                **value,
-                PropertyValue::CurrentColor | PropertyValue::Deferred(..)
-            ),
-            _ => false,
-        }
+        use PropertyValue as V;
+        // Three variants in a row: one comparison for all other values.
+        matches!(self, V::CurrentColor | V::Deferred(..) | V::Rem(..))
+            && match self {
+                V::Rem(_, value) => matches!(**value, V::CurrentColor | V::Deferred(..)),
+                _ => true,
+            }
     }
 }
 
@@ -5178,6 +5177,25 @@ impl Style {
         self.apply_value(key, &value)
     }
 
+    /// [`Style::apply_value`] of a value kept as it was written: with
+    /// `currentColor` or a length in `rem` in it.
+    #[inline(never)]
+    fn apply_written(&mut self, key: StyleKey, value: &PropertyValue) -> Result<(), StyleError> {
+        use PropertyValue as V;
+        match value {
+            V::Rem(_, value) => self.apply_value(key, value),
+            V::Deferred(text, probe) => {
+                self.apply_value(key, probe)?;
+                self.pending.current_values.push((key, text.clone()));
+                Ok(())
+            }
+            value => match value.at_rem(key, REM_SIZE) {
+                Some(value) => self.apply_value(key, &value?),
+                None => Err(StyleError::InvalidValue),
+            },
+        }
+    }
+
     /// Sets property `key` to `value`, parsed before ([`StyleKey::parse_value`])
     /// or made typed (classes, Rust's styles). A value of another property's
     /// kind is rejected.
@@ -5190,26 +5208,20 @@ impl Style {
                 .current_values
                 .retain(|(k, _)| *k != key && !longhands.contains(k));
         }
-        match value {
-            V::Default => {
-                if key == K::Overflow {
-                    self.view.overflow_hidden = false;
-                    self.view.overflow_visible = false;
-                    return Ok(());
-                }
-                return self.apply_value(key, &key.default_value());
-            }
-            V::Rem(_, value) => return self.apply_value(key, value),
-            V::Rems(_) | V::FlexRems(..) => {
-                let value = value.at_rem(key, REM_SIZE);
-                return self.apply_value(key, &value.expect("a value in rem")?);
-            }
-            V::Deferred(text, probe) => {
-                self.apply_value(key, probe)?;
-                self.pending.current_values.push((key, text.clone()));
+        // Variants in a row: one comparison for all other values.
+        if matches!(
+            value,
+            V::Deferred(..) | V::Rem(..) | V::Rems(_) | V::FlexRems(..)
+        ) {
+            return self.apply_written(key, value);
+        }
+        if matches!(value, V::Default) {
+            if key == K::Overflow {
+                self.view.overflow_hidden = false;
+                self.view.overflow_visible = false;
                 return Ok(());
             }
-            _ => {}
+            return self.apply_value(key, &key.default_value());
         }
         let current = matches!(value, V::CurrentColor);
         if let Some(bits) = current_bits(key) {
