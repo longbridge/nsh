@@ -657,6 +657,9 @@ pub(super) struct LaidOut {
     /// The width its content gives its box where there is room for it, without
     /// its margins; 0 where its content gives it none.
     pub(super) natural_width: f32,
+    /// [`Self::natural_width`] where it is cut and that says all there is to
+    /// know of it, as it has no margins and no maximum; else `NAN`.
+    pub(super) cut_from: f32,
     /// The width of its text from which on it is as it was laid out now, its
     /// margins included: that of its content. Infinite where it is cut, or
     /// takes a share of that width.
@@ -675,7 +678,9 @@ pub(super) struct FittedBox {
     pub(super) max_w: Option<f32>,
     /// What it shows has a maximum of 100% or less.
     pub(super) held: bool,
-    /// [`LaidOut::natural_width`].
+    /// [`LaidOut::natural_width`]. Before that what it had, `NAN` if that is not
+    /// known ([`LaidOut::cut_from`]): where it is still cut it is not laid out
+    /// at the width of its content to learn that.
     pub(super) natural_width: f32,
     /// Its content is no wider than the text's width it was to fit in.
     pub(super) whole: bool,

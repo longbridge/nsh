@@ -45,7 +45,9 @@
 
 use taffy::Position;
 
-use super::{Core, FrameGeometry, Key, Kind, NO_KEY, Origin, centers_content, scroll_extent};
+use super::{
+    Core, FrameGeometry, Key, Kind, NO_BASELINE, NO_KEY, Origin, centers_content, scroll_extent,
+};
 use crate::{geometry::Bounds, mount::MountItem, ops::EventKind, text::TextEngine};
 
 /// How far around its viewport a scroll view mounts its content, in
@@ -1066,7 +1068,7 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         cx.cache = None;
-        cx.baseline = None;
+        cx.baseline = NO_BASELINE;
         cx.min_content = None;
         // Measured as estimated for every input the layout asked of it, it
         // leaves every layout standing: a column of many rows is not laid
