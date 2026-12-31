@@ -6268,6 +6268,14 @@ final class Mounter {
         return (events & (1L << Native.PRESS | 1L << Native.PRESS_IN | 1L << Native.PRESS_OUT)) != 0;
     }
 
+    /** Whether {@code id} is a link view carrying a touch link context menu ({@code TextView} linked image). */
+    boolean isLinkMenuBox(int id) {
+        A11y a = a11y.get(id);
+        return a != null && a.role == A11y.ROLE_LINK
+                && wants(id, Native.LONG_PRESS)
+                && wants(id, Native.CONTEXT_MENU);
+    }
+
     boolean hasPan(int id) {
         long handle = handle();
         return handle != 0 && Native.hasPan(handle, id);

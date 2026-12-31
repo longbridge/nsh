@@ -27,7 +27,7 @@ test("the primary button is a plain press", async () => {
 });
 
 test("the back button goes back, as in browsers", async () => {
-  for (const platform of ["macos", "windows", "linux"]) {
+  for (const platform of ["macos", "windows", "linux"] as const) {
     const app = await open("./App.tsx", { platform });
     await app.press("id:tab", { button: "back" });
     expect(app.shows("Heard: back 60 20")).toBe(true);
