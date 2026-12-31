@@ -149,7 +149,7 @@ public final class TransitionDelayRegression extends Instrumentation {
         for (int i = 0; i < 4; i++) b.putFloat(20 * look);
         b.putInt(0);
         for (int i = 0; i < 8; i++) b.putInt(0); // border widths and colors
-        b.putInt(0).putFloat(1 - 0.8f * look).putInt(0);
+        b.putInt(0).putFloat(1 - 0.8f * look).putInt(0); // border style, opacity, overflow: unset
         b.putFloat(100 * look).putFloat(0).putFloat(1).putFloat(1);
         for (int i = 0; i < 5; i++) b.putFloat(0); // rotations, perspective, skew
         b.putInt(0).putInt(0).putFloat(0);

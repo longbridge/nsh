@@ -12,13 +12,13 @@ use windows::Win32::{
 
 use super::{
     super::{Area, client_origin, intersect, placement, scale_in, window, window_of},
-    Target, scalar_start,
+    AccessibleText, Resolved, scalar_start,
 };
 use crate::{geom::Mat4, richedit::Editor, text_input};
 
 struct Layout<'a> {
     editor: &'a Editor,
-    text: &'a [u16],
+    text: &'a AccessibleText,
     /// In RichEdit client pixels. Limits hit tests and the rows we visit.
     viewport: RECT,
     /// Client pixels to screen pixels, including ancestor transforms.
@@ -87,30 +87,42 @@ fn compute_viewport(
     })
 }
 
-fn with_layout<R>(t: &Target, text: &[u16], read: impl FnOnce(Layout<'_>) -> R) -> Option<R> {
+fn with_layout<R>(
+    field: &Resolved,
+    text: &AccessibleText,
+    read: impl FnOnce(Layout<'_>) -> R,
+) -> Option<R> {
     if text.is_empty() {
         return None;
     }
-    let place = placement(&t.view)?;
-    let visible = place.visible?;
-    let id = window_of(&t.surface, &t.view);
-    let (_, hwnd) = window(&t.surface, id)?;
-    let scale = scale_in(&t.surface, id, hwnd);
+    let (surface, id, hwnd, to_root, visible) = match field {
+        Resolved::View(t) => {
+            let place = placement(&t.view)?;
+            let id = window_of(&t.surface, &t.view);
+            let (_, hwnd) = window(&t.surface, id)?;
+            (&t.surface, id, hwnd, place.to_root, place.visible?)
+        }
+        Resolved::Dialog(surface, d) => {
+            // A drawn alert is already in its own window's root coordinates.
+            let (root, hwnd) = window(surface, d.window)?;
+            let size = root.try_state()?.frame.size;
+            (
+                surface,
+                d.window,
+                hwnd,
+                d.card_transform(),
+                (0., 0., size.width.0, size.height.0),
+            )
+        }
+    };
+    let scale = scale_in(surface, id, hwnd);
     let (x, y) = client_origin(hwnd);
     let root = Mat4::new()
         .translate(x as f32, y as f32)
         .scale(scale, scale);
     let clip = root.bounds(visible.0, visible.1, visible.2, visible.3)?;
-    text_input::with_accessible_layout(&t.view, |editor, content, origin, pixels| {
-        let vp = compute_viewport(
-            editor,
-            content,
-            origin,
-            pixels,
-            place.to_root,
-            root,
-            Some(clip),
-        )?;
+    let inspect = |editor: &Editor, content, origin, pixels| {
+        let vp = compute_viewport(editor, content, origin, pixels, to_root, root, Some(clip))?;
         Some(read(Layout {
             editor,
             text,
@@ -118,7 +130,13 @@ fn with_layout<R>(t: &Target, text: &[u16], read: impl FnOnce(Layout<'_>) -> R) 
             screen: vp.screen,
             clip: vp.clip,
         }))
-    })?
+    };
+    match field {
+        Resolved::View(t) => text_input::with_accessible_layout(&t.view, inspect)?,
+        Resolved::Dialog(_, d) => {
+            crate::system::with_dialog_input_layout(surface, d.serial, inspect)?
+        }
+    }
 }
 
 /// Enclose the visible part in the field's coordinates. Rotation and
@@ -155,6 +173,49 @@ fn previous_scalar(text: &[u16], at: u32) -> u32 {
         .unwrap_or(0)
 }
 
+fn direction_runs<'a>(editor: &Editor, text: &'a AccessibleText) -> &'a [Range<u32>] {
+    use windows::Win32::UI::Controls::RichEdit::TXTBIT_MULTILINE;
+    let props = editor.props();
+    if props.bits & TXTBIT_MULTILINE != 0 {
+        return &[];
+    }
+    // SAFETY: both text hosts initialize the paragraph effects (PFE_RTLPARA).
+    let rtl = unsafe { props.para_format.Base.Anonymous.wEffects } & 1 != 0;
+    text.direction_runs(rtl)
+}
+
+// An insertion point shared by opposite directions cannot give both
+// character edges. Measure the first and last glyph of each run instead.
+fn run_bounds(editor: &Editor, text: &[u16], part: &Range<u32>) -> Option<RECT> {
+    let first = editor.character_rect(part.start)?;
+    let last = previous_scalar(text, part.end);
+    if last <= part.start {
+        return Some(first);
+    }
+    let last = editor.character_rect(last)?;
+    Some(RECT {
+        left: first.left.min(last.left),
+        right: first.right.max(last.right),
+        top: first.top.min(last.top),
+        bottom: first.bottom.max(last.bottom),
+    })
+}
+
+fn run_parts<'a>(
+    editor: &'a Editor,
+    text: &'a AccessibleText,
+    runs: &'a [Range<u32>],
+    span: Range<u32>,
+) -> impl Iterator<Item = (Range<u32>, RECT)> + 'a {
+    runs[runs.partition_point(|r| r.end <= span.start)..]
+        .iter()
+        .take_while(move |r| r.start < span.end)
+        .filter_map(move |r| {
+            let part = r.start.max(span.start)..r.end.min(span.end);
+            Some((part.clone(), run_bounds(editor, text, &part)?))
+        })
+}
+
 impl Layout<'_> {
     fn hit(&self, x: i32, y: i32) -> Option<u32> {
         let v = self.viewport;
@@ -186,6 +247,15 @@ impl Layout<'_> {
     /// document from the beginning after scrolling.
     fn rows(&self, span: Range<u32>, mut visit: impl FnMut(Range<u32>, RECT)) {
         let v = self.viewport;
+        let runs = direction_runs(self.editor, self.text);
+        if !runs.is_empty() {
+            for (part, bounds) in run_parts(self.editor, self.text, runs, span) {
+                if self.project(bounds).is_some() {
+                    visit(part, bounds);
+                }
+            }
+            return;
+        }
         let line = |x, y| self.editor.line_at(self.hit(x, y)?);
         let Some(first) = line(v.left, v.top) else {
             return;
@@ -241,12 +311,27 @@ impl Layout<'_> {
             .top
             .max(v.top)
             .midpoint(bounds.bottom.min(v.bottom) - 1);
-        let left = self.hit(v.left, y)?.clamp(row.start, row.end);
-        let right = self.hit(v.right - 1, y)?.clamp(row.start, row.end);
+        let bidi = !direction_runs(self.editor, self.text).is_empty();
+        let rtl = bidi && self.editor.position(row.start).x > bounds.left;
+        let left = if bidi && bounds.left >= v.left {
+            if rtl { row.end } else { row.start }
+        } else {
+            self.hit(v.left, y)?.clamp(row.start, row.end)
+        };
+        let right = if bidi && bounds.right <= v.right {
+            if rtl { row.start } else { row.end }
+        } else {
+            self.hit(v.right - 1, y)?.clamp(row.start, row.end)
+        };
         let mut start = left.min(right);
         let mut end = left.max(right);
         let shows = |a, b| {
-            self.editor.range_rect(a, b, false).is_some_and(|r| {
+            let rect = if bidi {
+                run_bounds(self.editor, self.text, &(a..b))
+            } else {
+                self.editor.range_rect(a, b, false)
+            };
+            rect.is_some_and(|r| {
                 r.right > r.left
                     && r.right > v.left
                     && r.left < v.right
@@ -279,17 +364,37 @@ impl Layout<'_> {
     }
 }
 
-pub(super) fn at_point(t: &Target, text: &[u16], point: &UiaPoint) -> Option<u32> {
-    with_layout(t, text, |layout| {
+pub(super) fn at_point(field: &Resolved, text: &AccessibleText, point: &UiaPoint) -> Option<u32> {
+    with_layout(field, text, |layout| {
         let (x, y) = layout.screen.unproject(point.x as f32, point.y as f32)?;
         layout.hit(x.round() as i32, y.round() as i32)
     })?
 }
 
-pub(super) fn rectangles(t: &Target, text: &[u16], span: Range<u32>) -> Vec<f64> {
+pub(super) fn rectangles(field: &Resolved, text: &AccessibleText, span: Range<u32>) -> Vec<f64> {
     let mut values = Vec::new();
     if !span.is_empty() {
-        with_layout(t, text, |layout| {
+        with_layout(field, text, |layout| {
+            if !direction_runs(layout.editor, text).is_empty() {
+                // Adjacent visual intervals form one rectangle. A logical
+                // substring can also cover two separated parts of a line.
+                let mut pieces = Vec::new();
+                layout.rows(span, |_, bounds| pieces.push(bounds));
+                pieces.sort_unstable_by_key(|r| r.left);
+                let mut rest = pieces.into_iter().peekable();
+                while let Some(mut rect) = rest.next() {
+                    while let Some(next) = rest.next_if(|r| r.left <= rect.right.saturating_add(1))
+                    {
+                        rect.right = rect.right.max(next.right);
+                        rect.top = rect.top.min(next.top);
+                        rect.bottom = rect.bottom.max(next.bottom);
+                    }
+                    if let Some((x, y, w, h)) = layout.project(rect) {
+                        values.extend([x as f64, y as f64, w as f64, h as f64]);
+                    }
+                }
+                return;
+            }
             layout.rows(span, |_, bounds| {
                 if let Some((x, y, w, h)) = layout.project(bounds) {
                     values.extend([x as f64, y as f64, w as f64, h as f64]);
@@ -300,9 +405,9 @@ pub(super) fn rectangles(t: &Target, text: &[u16], span: Range<u32>) -> Vec<f64>
     values
 }
 
-pub(super) fn visible(t: &Target, text: &[u16]) -> Vec<Range<u32>> {
+pub(super) fn visible(field: &Resolved, text: &AccessibleText) -> Vec<Range<u32>> {
     let mut spans: Vec<Range<u32>> = Vec::new();
-    with_layout(t, text, |layout| {
+    with_layout(field, text, |layout| {
         layout.rows(0..text.len() as u32, |row, bounds| {
             let Some(part) = layout.visible_part(row, bounds) else {
                 return;
@@ -331,8 +436,8 @@ fn line_vertical_bounds(editor: &Editor, text: &[u16], line: u32) -> Option<(i32
     {
         return Some((r.top, r.bottom));
     }
-    if let Some(bounds) = editor.point_vertical_bounds(start) {
-        return Some(bounds);
+    if let Some(bounds) = editor.character_rect(start) {
+        return Some((bounds.top, bounds.bottom));
     }
     let top = editor.position(start).y;
     if let Some(next_start) = editor.line_start(line + 1) {
@@ -352,10 +457,34 @@ fn line_vertical_bounds(editor: &Editor, text: &[u16], line: u32) -> Option<(i32
     rect.filter(|r| r.bottom > r.top).map(|r| (r.top, r.bottom))
 }
 
-pub(super) fn scroll_into_view(t: &Target, text: &[u16], span: Range<u32>, align_to_top: bool) {
+pub(super) fn scroll_into_view(
+    field: &Resolved,
+    text: &AccessibleText,
+    span: Range<u32>,
+    align_to_top: bool,
+) {
     if text.is_empty() {
         return;
     }
+    let t = match field {
+        Resolved::Dialog(surface, d) => {
+            with_layout(field, text, |layout| {
+                let editor = layout.editor;
+                editor.ensure_layout();
+                let initial = editor.scroll_pos();
+                if scroll_horizontal(editor, text, layout.viewport, span, align_to_top, initial)
+                    != initial
+                {
+                    editor.mark_visual_dirty();
+                    if let Some((root, _)) = window(surface, d.window) {
+                        root.changed();
+                    }
+                }
+            });
+            return;
+        }
+        Resolved::View(t) => t,
+    };
     let Some(place) = placement(&t.view) else {
         return;
     };
@@ -419,32 +548,54 @@ pub(super) fn scroll_into_view(t: &Target, text: &[u16], span: Range<u32>, align
                 current = next;
             }
         } else {
-            let a = editor.position(span.start).x;
-            let b = editor.position(span.end).x;
-            let left = a.min(b);
-            let right = a.max(b);
-            let delta = if right.saturating_sub(left) > viewport.right.saturating_sub(viewport.left)
-            {
-                if align_to_top {
-                    left.saturating_sub(viewport.left)
-                } else {
-                    right.saturating_sub(viewport.right)
-                }
-            } else if left < viewport.left {
-                left.saturating_sub(viewport.left)
-            } else if right > viewport.right {
-                right.saturating_sub(viewport.right)
-            } else {
-                0
-            };
-            let target_x = current.x.saturating_add(delta).max(0);
-            if target_x != current.x {
-                current = editor.set_scroll_pos(POINT {
-                    x: target_x,
-                    y: current.y,
-                });
-            }
+            current = scroll_horizontal(editor, text, viewport, span, align_to_top, current);
         }
         current != initial
     });
+}
+
+fn scroll_horizontal(
+    editor: &Editor,
+    text: &AccessibleText,
+    viewport: RECT,
+    span: Range<u32>,
+    align_to_top: bool,
+    current: POINT,
+) -> POINT {
+    let runs = direction_runs(editor, text);
+    let (left, right) = if span.is_empty() || runs.is_empty() {
+        let a = editor.position(span.start).x;
+        let b = editor.position(span.end).x;
+        (a.min(b), a.max(b))
+    } else {
+        let Some(bounds) = run_parts(editor, text, runs, span)
+            .map(|(_, r)| (r.left, r.right))
+            .reduce(|(l, r), (a, b)| (l.min(a), r.max(b)))
+        else {
+            return current;
+        };
+        bounds
+    };
+    let delta = if right.saturating_sub(left) > viewport.right.saturating_sub(viewport.left) {
+        if align_to_top {
+            left.saturating_sub(viewport.left)
+        } else {
+            right.saturating_sub(viewport.right)
+        }
+    } else if left < viewport.left {
+        left.saturating_sub(viewport.left)
+    } else if right > viewport.right {
+        right.saturating_sub(viewport.right)
+    } else {
+        0
+    };
+    let target_x = current.x.saturating_add(delta).max(0);
+    if target_x == current.x {
+        current
+    } else {
+        editor.set_scroll_pos(POINT {
+            x: target_x,
+            y: current.y,
+        })
+    }
 }

@@ -198,6 +198,9 @@ impl<M: TextEngine> Core<M> {
         }
         self.drop_superseded_keymaps();
         self.end_laps(Phase::Mount);
+        if !self.pace.in_turn {
+            self.pace.turn += 1;
+        }
         if self.mount.is_empty() || matches!(self.mount[..], [MountItem::LayoutAnimation(_)]) {
             self.mount.clear();
             None
@@ -259,6 +262,9 @@ impl<M: TextEngine> Core<M> {
         // Pointers components pass on, onto the layout they were over.
         if !self.components.hovers.is_empty() {
             self.pass_hovers();
+        }
+        if !self.components.presses_down.is_empty() {
+            self.pass_presses_down();
         }
         // The built-in scroll bars that come, rendered with the rest.
         if !self.scrollbars_pending.is_empty() {
@@ -507,6 +513,15 @@ impl<M: TextEngine> Core<M> {
         // the cancel commands go out with this batch.
         self.sync_download_listeners();
         self.focus_opened_modals();
+        // Views made since this round's flush, as they waited for their
+        // frames, have only marked what they were made with. It goes out
+        // before the commands, as it does for the others: a platform builds
+        // a scroll view again for its axis, which loses a scroll applied
+        // before, zooms only within the limits it knows and focuses only
+        // what takes the focus. One of them may take it itself (`autoFocus`).
+        if !self.queue.is_empty() && (!self.commands.is_empty() || self.focus_back.is_some()) {
+            self.flush_dirty();
+        }
         // A focus given back yields to one moved out of the popup anywhere
         // in this commit (in this round, or an earlier one's items),
         // whichever came first: the app's choice outranks a popup's
@@ -575,7 +590,8 @@ impl<M: TextEngine> Core<M> {
         let mut kept = Vec::new();
         // The views a `ScrollBy` of this batch asked something of.
         let mut by_asked: Vec<Key> = Vec::new();
-        for (id, mut command) in std::mem::take(&mut self.commands) {
+        let mut commands = std::mem::take(&mut self.commands).into_iter();
+        while let Some((id, mut command)) = commands.next() {
             // Answered here, with this commit's layout (null for views that
             // are gone or not shown).
             if let Command::Measure { call } = command {
@@ -593,8 +609,12 @@ impl<M: TextEngine> Core<M> {
                 continue;
             };
             // A culled view is made for it.
-            if !self.nodes[key as usize].created && !self.uncull(key) {
-                continue;
+            if !self.nodes[key as usize].created {
+                if !self.uncull(key) {
+                    continue;
+                }
+                self.uncull_for(commands.as_slice());
+                self.flush_dirty();
             }
             let node = &self.nodes[key as usize];
             if id != crate::ROOT_ID
@@ -893,5 +913,21 @@ impl<M: TextEngine> Core<M> {
         }
         self.commands.append(&mut kept);
         self.lap(Phase::Commands);
+    }
+
+    /// Makes the culled views the rest of a round's `commands` are for, so
+    /// that one flush does for all of them.
+    #[inline(never)]
+    fn uncull_for(&mut self, commands: &[(NodeId, Command)]) {
+        for (id, command) in commands {
+            if !matches!(
+                command,
+                Command::Measure { .. } | Command::MeasureScrollPosition { .. }
+            ) && let Ok(key) = self.key(*id)
+                && !self.nodes[key as usize].created
+            {
+                self.uncull(key);
+            }
+        }
     }
 }

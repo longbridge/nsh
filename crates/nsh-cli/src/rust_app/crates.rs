@@ -793,6 +793,7 @@ pub(crate) fn of(
     let CargoModules {
         modules: found,
         app_root,
+        earlier,
     } = cargo_nshm_cached(dir, &crates)?;
     if !modules.is_empty() || !found.is_empty() {
         let mut named: Vec<(String, AppCrate)> = crates
@@ -891,6 +892,12 @@ pub(crate) fn of(
         }
     }
     app.write_workspace()?;
+    // The workspace takes the app's crates and the nshm `nsh.json` lists to
+    // this nsh ([`write_retargeted`]). Whether that left another one is in
+    // what Cargo resolves for it, and asked only when there was one.
+    if earlier && let Some(message) = links_twice(&app.workspace) {
+        bail!("{message}");
+    }
     Ok(Some(app))
 }
 
@@ -1126,6 +1133,8 @@ pub(super) fn closing_bracket(attr: &str) -> Option<usize> {
 pub(super) struct CargoModules {
     pub(super) modules: Vec<(String, AppCrate)>,
     pub(super) app_root: Option<PathBuf>,
+    /// A package of the graph is written for an earlier nsh.
+    pub(super) earlier: bool,
 }
 
 /// Cached wrapper around [`cargo_nshm`]: stores the resolved Cargo-only nshm
@@ -1142,6 +1151,7 @@ pub(super) fn cargo_nshm_cached(
         return Ok(CargoModules {
             modules: Vec::new(),
             app_root: None,
+            earlier: false,
         });
     }
     let fingerprint = cargo_nshm_fingerprint(crates);
@@ -1203,6 +1213,8 @@ struct CachedCargoNshm {
     fingerprint: String,
     app_root: Option<PathBuf>,
     modules: Vec<(String, String, PathBuf, Option<String>)>,
+    #[serde(default)]
+    earlier: bool,
 }
 
 fn read_cargo_nshm_cache(path: &Path, fingerprint: &str) -> Option<CargoModules> {
@@ -1223,6 +1235,7 @@ fn read_cargo_nshm_cache(path: &Path, fingerprint: &str) -> Option<CargoModules>
     Some(CargoModules {
         modules,
         app_root: cached.app_root,
+        earlier: cached.earlier,
     })
 }
 
@@ -1242,6 +1255,7 @@ fn write_cargo_nshm_cache(path: &Path, fingerprint: &str, result: &CargoModules)
         fingerprint: fingerprint.to_owned(),
         app_root: result.app_root.clone(),
         modules,
+        earlier: result.earlier,
     };
     if let Ok(text) = serde_json::to_string(&cached) {
         let _ = write(path, &text);
@@ -1257,6 +1271,7 @@ fn write_cargo_nshm_cache(path: &Path, fingerprint: &str, result: &CargoModules)
 /// linked from where Cargo takes it for the app's crates ([`Link::Cargo`]).
 pub(super) fn cargo_nshm(crates: &[AppCrate]) -> anyhow::Result<CargoModules> {
     let mut app_root = None;
+    let mut earlier = false;
     let mut found: Vec<(String, String, AppCrate)> = Vec::new();
     for (i, c) in crates.iter().enumerate() {
         let manifest = c.dir.join("Cargo.toml");
@@ -1275,7 +1290,12 @@ pub(super) fn cargo_nshm(crates: &[AppCrate]) -> anyhow::Result<CargoModules> {
         let metadata: serde_json::Value =
             serde_json::from_slice(&output.stdout).context("cargo metadata's output")?;
         if let Some(message) = stale_nsh_core(&metadata, env!("CARGO_PKG_VERSION")) {
-            bail!("{message}");
+            // One for an earlier nsh is taken to this one where the build can
+            // ([`links_twice`] tells where not); none is to a later one.
+            if asks_for_later_nsh(&metadata, env!("CARGO_PKG_VERSION")) {
+                bail!("{message}");
+            }
+            earlier = true;
         }
         // A missing root or any disagreement rules out sharing the lock.
         let root = metadata["workspace_root"].as_str().map(Path::new);
@@ -1295,7 +1315,11 @@ pub(super) fn cargo_nshm(crates: &[AppCrate]) -> anyhow::Result<CargoModules> {
         .into_iter()
         .map(|(_, label, krate)| (label, krate))
         .collect();
-    Ok(CargoModules { modules, app_root })
+    Ok(CargoModules {
+        modules,
+        app_root,
+        earlier,
+    })
 }
 
 /// The Cargo workspace whose lock a new generated workspace starts from
@@ -1367,6 +1391,40 @@ pub(super) fn linked_twice(workspace: &Path, triple: Option<&str>) -> Option<Str
     ))
 }
 
+/// [`linked_twice`] before the build, for a workspace just written: Cargo
+/// brings its lock up to date first, as the one there may be from before a
+/// dependency was added or corrected. `None` too when Cargo cannot resolve
+/// it, which the build reports.
+pub(super) fn links_twice(workspace: &Path) -> Option<String> {
+    let output = cargo_command()
+        .args(["metadata", "--format-version", "1", "--manifest-path"])
+        .arg(workspace.join("Cargo.toml"))
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    linked_twice(workspace, None)
+}
+
+/// Whether a package in `metadata` requires an `nsh-core` later than the
+/// NSH `version`.
+pub(super) fn asks_for_later_nsh(metadata: &serde_json::Value, version: &str) -> bool {
+    let Ok(mut version) = semver::Version::parse(version) else {
+        return false;
+    };
+    version.pre = semver::Prerelease::EMPTY;
+    metadata["packages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|package| package["dependencies"].as_array())
+        .flatten()
+        .filter(|dep| dep["name"] == "nsh-core" && dep["kind"].is_null())
+        .filter_map(|dep| semver::VersionReq::parse(dep["req"].as_str()?).ok())
+        .any(|req| crate::nshm::needs_later(&req, &version))
+}
+
 /// The target this machine's Rust compiles for (`rustc -vV`'s `host`).
 pub(super) fn host_triple() -> Option<String> {
     let output = Command::new("rustc").arg("-vV").output().ok()?;
@@ -1430,20 +1488,6 @@ pub(super) fn workspace_stale_nsh_core(workspace: &Path, triple: Option<&str>) -
 pub(super) fn stale_nsh_core(metadata: &serde_json::Value, version: &str) -> Option<String> {
     let mut version = semver::Version::parse(version).ok()?;
     version.pre = semver::Prerelease::EMPTY;
-    // A requirement that rejects this nsh but accepts a later release of it
-    // (a patch or a minor up, same major) is one upgrading this nsh fixes
-    // (`nsh upgrade`); the rest need the dependencies raised.
-    let newer = |parsed: &semver::VersionReq| {
-        let mut candidate = version.clone();
-        candidate.patch += 1;
-        candidate.pre = semver::Prerelease::EMPTY;
-        candidate.build = semver::BuildMetadata::EMPTY;
-        parsed.matches(&candidate) || {
-            candidate.minor += 1;
-            candidate.patch = 0;
-            parsed.matches(&candidate)
-        }
-    };
     let mut updateable = false;
     let mut stale: Vec<String> = metadata["packages"]
         .as_array()?
@@ -1455,7 +1499,9 @@ pub(super) fn stale_nsh_core(metadata: &serde_json::Value, version: &str) -> Opt
             })?;
             let parsed = semver::VersionReq::parse(req).ok()?;
             (!parsed.matches(&version)).then(|| {
-                updateable = updateable || newer(&parsed);
+                // One that needs a later nsh is fixed by upgrading this one
+                // (`nsh upgrade`); the rest need the dependencies raised.
+                updateable = updateable || crate::nshm::needs_later(&parsed, &version);
                 format!(
                     "  {} {} requires nsh-core {req}",
                     package["name"].as_str().unwrap_or("?"),
@@ -1480,7 +1526,8 @@ pub(super) fn stale_nsh_core(metadata: &serde_json::Value, version: &str) -> Opt
         message.push_str("\nor upgrade this nsh to that release (`nsh upgrade`)");
     } else {
         message.push_str(&format!(
-            "\nrun `nsh update` to raise your own crates to nsh {}.{}; other crates need a release of their own for it",
+            "\nrun `nsh update` to raise your own crates to nsh {}.{}; an nshm \
+             only their Cargo.toml names builds with it once nsh.json lists it too (`nsh add`)",
             version.major, version.minor
         ));
     }

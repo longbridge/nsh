@@ -47,6 +47,18 @@ public final class KeyCaptureTest {
         check("an empty keys rule captures nothing",
                 !KeyCaptures.matches(policy(KeyCaptures.KEYS, 0), 'a', 0));
 
+        int[] allButTab = policy(KeyCaptures.ALL_BUT_TAB);
+        check("all but Tab captures", KeyCaptures.capturesAnything(allButTab));
+        check("all but Tab captures any other key", KeyCaptures.matches(allButTab, 'a', 0)
+                && KeyCaptures.matches(allButTab, Integer.MIN_VALUE, 0));
+        check("Tab and Shift+Tab move the focus",
+                !KeyCaptures.matches(allButTab, KeyCaptures.TAB, 0)
+                        && !KeyCaptures.matches(allButTab, KeyCaptures.TAB, KeyCaptures.SHIFT));
+        check("Tab with another modifier is captured",
+                KeyCaptures.matches(allButTab, KeyCaptures.TAB, KeyCaptures.CTRL)
+                        && KeyCaptures.matches(allButTab, KeyCaptures.TAB,
+                                KeyCaptures.CTRL | KeyCaptures.SHIFT));
+
         // The encoder's key ids for `a`, Shift+Left and F5.
         int[] rule = policy(KeyCaptures.KEYS, 3,
                 'a', 0,

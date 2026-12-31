@@ -34,6 +34,21 @@ for (const platform of ["macos", "windows", "linux"]) {
     );
     expect(behind).toEqual([]);
   });
+
+  test(`${platform}: a view longer than what the bars leave scrolls in from either side`, async () => {
+    const app = await start("tall", platform);
+    for (let row = 1; row <= 24; row++) await app.keyboard.press("Tab");
+    // 8 points of it show above the bar at the bottom.
+    expect(top(app, "tall")).toBe(HEIGHT - 80 - 8);
+    await app.keyboard.press("Tab");
+    expect(top(app, "tall")).toBe(64 + 16);
+    // Down until the row after it lies under the bar at the top and back: 8 points show below the bar.
+    for (let row = 1; row <= 10; row++) await app.keyboard.press("Tab");
+    for (let row = 9; row >= 1; row--) await app.keyboard.press("shift+Tab");
+    expect(top(app, "tall") + 470).toBe(64 + 8);
+    await app.keyboard.press("shift+Tab");
+    expect(top(app, "tall") + 470).toBe(HEIGHT - 80 - 16);
+  });
 }
 
 test("without a contentInset every row goes where it always did", async () => {

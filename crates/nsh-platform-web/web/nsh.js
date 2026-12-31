@@ -153,6 +153,14 @@ const ARIA_ROLES = {
  * and `aria-valuemax` on (ARIA 1.2, range widgets). */
 const RANGE_ROLES = new Set(["slider", "scrollbar", "spinbutton", "progressbar", "meter", "separator"]);
 
+/** The roles ARIA allows `aria-required` on (ARIA 1.2): a button or generic
+ * container does not take it. */
+const REQUIRED_ROLES = new Set([
+  "checkbox", "columnheader", "combobox", "gridcell", "listbox",
+  "radiogroup", "rowheader", "searchbox", "spinbutton", "switch",
+  "textbox", "tree", "treegrid",
+]);
+
 /** Reconcile accessibility props with the element's current attributes. */
 function setAriaAttribute(el, name, value) {
   const next = value == null || value === false ? null : String(value);
@@ -3610,6 +3618,10 @@ class Player {
         }
         return null;
       }
+      case "scroll_room": {
+        const el = this.views.get(query.id);
+        return el?.isConnected && el._kind === "scroll" ? this.scrollRoom(el, query.horizontal) : null;
+      }
       case "input_text": {
         const field = this.views.get(query.id)?._field;
         return field ? field.value : null;
@@ -6678,6 +6690,12 @@ class Player {
     set("aria-pressed", p.pressed ?? toggled);
     set("aria-current", p.current);
     set("aria-invalid", p.invalid && "true");
+    // Asked of the DOM only for a view that is required or has been: most
+    // never are, and this runs for each at every change.
+    if (!el._field && (p.required || el._required)) {
+      el._required = p.required;
+      set("aria-required", p.required && REQUIRED_ROLES.has(role) && "true");
+    }
     if (el._field) this.fieldAria(el, el._field);
     set("aria-level", p.level);
     const [min, max, now, text] = p.value ?? [];
@@ -6794,6 +6812,16 @@ class Player {
     return false;
   }
 
+  /** Whether view `el` or a view it is in has the `disabled` prop itself
+   * (`ViewProps::disabled`), as distinct from `accessibilityState.disabled`
+   * alone (`keysOff`), which only informs assistive technologies. */
+  inputDisabled(el) {
+    for (let v = el; v && v !== this.root; v = v.parentElement) {
+      if (v._props?.viewDisabled) return true;
+    }
+    return false;
+  }
+
   /** The keyboard's stops in view `el`'s subtree, after `el` became
    * disabled or enabled, or `el` itself too (`self`) after it moved in or
    * out of a disabled view (`keysOff`): each takes its place in Tab again,
@@ -6833,6 +6861,13 @@ class Player {
     setAriaAttribute(el, "aria-label", null);
     setAriaAttribute(el, "aria-description", null);
     set("aria-invalid", p.invalid && "true");
+    // As in `updateAria`; the wrapper may hold it from before the field.
+    if (p.required || el._required) {
+      el._required = p.required;
+      const takes = !p.role || p.role === "none" || REQUIRED_ROLES.has(ARIA_ROLES[p.role] ?? p.role);
+      set("aria-required", p.required && takes && "true");
+      setAriaAttribute(el, "aria-required", null);
+    }
     // A combo box's field is the combo box: the focus stays in it while
     // its list is open, and its active descendant is the highlighted row.
     const combobox = p.role === "combobox";
@@ -9838,6 +9873,20 @@ class Player {
     el.classList.toggle("nsh-fits", fits);
   }
 
+  /** How far scroll view `el` can still scroll along an axis (`testPage`):
+   * towards its left or top, and towards its right or bottom, in the
+   * viewport's CSS pixels. A mirrored list's offset counts from the left as
+   * well. The boxes of the view and its content keep the fractions that
+   * `scrollHeight` and `clientHeight` round away: at the end of a list whose
+   * length has a fraction, those can leave a whole pixel to scroll. */
+  scrollRoom(el, horizontal) {
+    if (el._behavior?.enabled === false || !(this.zooms(el) || !!el._horizontal === horizontal)) return [0, 0];
+    const view = el.getBoundingClientRect();
+    const content = el._spacer.getBoundingClientRect();
+    const [start, end] = horizontal ? ["left", "right"] : ["top", "bottom"];
+    return [Math.max(0, view[start] - content[start]), Math.max(0, content[end] - view[end])];
+  }
+
   snapMarkers(el) {
     const b = el._behavior;
     for (const m of el._markers ?? []) m.remove();
@@ -10687,7 +10736,8 @@ class Player {
     const [x0, x1] = [-fw, cw];
     const [y0, y1] = [-fh, ch];
     const box = `${x0} ${x1} ${y0} ${y1}`;
-    if (el._fadeBox !== box) {
+    const newBox = el._fadeBox !== box;
+    if (newBox) {
       el._fadeBox = box;
       s.boxSizing = "border-box";
       s.left = `${x0}px`;
@@ -10707,14 +10757,18 @@ class Player {
     const across = (el._content[1 - axis] * z + el._frame[3 - axis]) / z;
     const image = `linear-gradient(${h ? "to right" : "to bottom"}, rgba(0,0,0,${1 - s0}) ${pad}px, #000 ${pad + l0 / z}px, `
       + `#000 ${pad + len - l1 / z}px, rgba(0,0,0,${1 - s1}) ${pad + len}px)`;
-    if (el._fadeImage !== image) {
+    const newImage = el._fadeImage !== image;
+    if (newImage) {
       el._fadeImage = image;
       s[`${p}Image`] = image;
-      s[`${p}Size`] = h ? `${len + 2 * pad}px ${2 * across}px` : `${2 * across}px ${len + 2 * pad}px`;
       s[`${p}Repeat`] = "no-repeat";
       // Placed from the content's origin, over the whole box.
       s[`${p}Origin`] = "padding-box";
       s[`${p}Clip`] = "border-box";
+    }
+    // A change across the axis leaves the image the same, not the box.
+    if (newImage || newBox) {
+      s[`${p}Size`] = h ? `${len + 2 * pad}px ${2 * across}px` : `${2 * across}px ${len + 2 * pad}px`;
     }
     const position = h ? `${start - pad}px ${-across}px` : `${-across}px ${start - pad}px`;
     if (el._fadePosition !== position) {
@@ -11687,7 +11741,7 @@ class Player {
       // commits an input method's composition never submits.
       const submit = el._config?.submit ?? "blurAndSubmit";
       const lineBreak = field.tagName === "TEXTAREA" && (submit === "newline" || e.shiftKey || e.altKey);
-      if (e.key === "Enter" && !lineBreak && !e.isComposing && e.keyCode !== 229 && !taken) {
+      if (e.key === "Enter" && !field.readOnly && !lineBreak && !e.isComposing && e.keyCode !== 229 && !taken) {
         e.preventDefault();
         this.event(el._id, "onSubmitEditing", { text: field.value, count: field._count });
         if (submit === "blurAndSubmit") field.blur();
@@ -11716,6 +11770,15 @@ class Player {
     });
     field.addEventListener("focus", () => {
       if (field._refocusing) return;
+      if (this.inputDisabled(el)) {
+        field._refocusing = true;
+        try {
+          field.blur();
+        } finally {
+          field._refocusing = false;
+        }
+        return;
+      }
       this.setState(el, FOCUSED, true);
       this.event(el._id, "onFocus");
       if (el._config?.selectTextOnFocus && !field._shiftPress) {
@@ -11862,6 +11925,7 @@ class Player {
    * own paste of the text unless `pasteBehavior` is `"report"`. The browser
    * gives the clipboard only to this event, the user's paste. */
   pasted(el, e) {
+    if (el._field?.readOnly) return;
     if (el._config?.pasteInserts === false) e.preventDefault();
     if (!el._events.has("onPaste")) return;
     const data = e.clipboardData;
@@ -18401,11 +18465,22 @@ class Player {
       e.preventDefault();
       return;
     }
+    const targetView = this.viewOf(e.target);
+    if (targetView?._field && this.inputDisabled(targetView)) {
+      e.preventDefault();
+      const focus = document.activeElement;
+      if (e.button === 0 && focus?.classList?.contains("nsh-field") && this.viewOf(focus)
+          && !this.ancestors(targetView).some((v) => v._props?.focusable === false)) {
+        focus.blur();
+      }
+      if (!document.hasFocus()) window.focus();
+      return;
+    }
     if (this.editable(e.target)) return;
     // A press on an input around its field (its padding) is the field's,
     // as on Linux and Windows: it takes the focus there, from a click as it
     // goes down and from a tap as the finger lifts, as on the field itself.
-    const field = this.viewOf(e.target)?._field;
+    const field = targetView?._field;
     if (field && e.button === 0) {
       e.preventDefault();
       if (!document.hasFocus()) window.focus();
@@ -18894,6 +18969,7 @@ class Player {
     }
     // A press anywhere on an input (its field or the padding around it).
     const field = target._field ?? null;
+    const focusField = field && !this.inputDisabled(target) ? field : null;
     const chain = this.ancestors(target);
     // Its positions are in the coordinates of the root view it went down on.
     const layer = this.windowLayer(e.target);
@@ -18927,7 +19003,7 @@ class Player {
       ...penButtons(e),
       touchPath: chain.filter((v) => v._events.has("onTouch")).map((v) => v._id),
       ...press,
-      field,
+      field: focusField,
       // What presses report: the modifier keys at the press and its clicks.
       modifiers: { control: e.ctrlKey, alt: e.altKey, shift: e.shiftKey, platform: e.metaKey },
       clicks: e.pointerType === "touch" ? this.tapCount(press.press, x, y, now) : this.clickCount(x, y, now),
@@ -18958,7 +19034,7 @@ class Player {
     // A field in a draggable view still takes focus: preventing the default
     // would keep the browser from focusing it (and, around the field, keep
     // the mouse events that do from coming).
-    if ((p.scroll || p.pans.length) && !field) e.preventDefault();
+    if ((p.scroll || p.pans.length) && !focusField) e.preventDefault();
   }
 
   /** The press of the views in `chain` (innermost first): `{ press,
@@ -18992,8 +19068,22 @@ class Player {
       _id: link.node,
       _events: link.events,
       _props: view._props,
+      _view: view,
       getBoundingClientRect: () => view.getBoundingClientRect(),
     };
+  }
+
+  /** Whether press target `press` is still eligible to complete a press:
+   * in the tree, enabled (on the target itself, matching `pickPress`),
+   * visible, and accepting pointer events along its ancestor chain
+   * (`pointerEvents="none"` is `nsh-inert`). */
+  canReleasePress(press) {
+    const dom = press?._view ?? press;
+    if (!dom || dom.isConnected === false) return false;
+    if (press._props?.disabled || dom._props?.disabled) return false;
+    if (dom.closest?.("[inert], .nsh-inert")) return false;
+    if (!(dom.checkVisibility?.({ visibilityProperty: true }) ?? true)) return false;
+    return !this.leavingTree(dom);
   }
 
   pressIn(p) {
@@ -19003,6 +19093,7 @@ class Player {
     const long = p.longPress ?? el;
     if (long._events.has("onLongPress")) {
       p.longTimer = setTimeout(() => {
+        if (!this.canReleasePress(long)) return;
         p.long = true;
         this.event(long._id, "onLongPress", this.pressPayload(p));
       }, long._props?.longPressDelay ?? 500);
@@ -19443,13 +19534,17 @@ class Player {
       }
       this.glide(p.scroll, glide[0], glide[1]);
     } else if (p.press) {
-      const rect = p.press.getBoundingClientRect();
-      // A release counts 8 points past the view's hit slop, which a press may have gone down in.
-      const slop = p.press._props?.hitSlop ?? [0, 0, 0, 0];
-      const z = slop.some((v) => v > 0) && p.press instanceof Element ? this.cssZoom(p.press) : 1;
-      const [top, right, bottom, left] = slop.map((v) => Math.max(0, v) * z + 8);
-      const inside = e.clientX >= rect.left - left && e.clientX <= rect.right + right && e.clientY >= rect.top - top && e.clientY <= rect.bottom + bottom;
-      this.pressOut(p, inside && !cancelled);
+      const canRelease = !cancelled && this.canReleasePress(p.press);
+      let inside = false;
+      if (canRelease) {
+        const rect = p.press.getBoundingClientRect();
+        // A release counts 8 points past the view's hit slop, which a press may have gone down in.
+        const slop = p.press._props?.hitSlop ?? [0, 0, 0, 0];
+        const z = slop.some((v) => v > 0) && p.press instanceof Element ? this.cssZoom(p.press) : 1;
+        const [top, right, bottom, left] = slop.map((v) => Math.max(0, v) * z + 8);
+        inside = e.clientX >= rect.left - left && e.clientX <= rect.right + right && e.clientY >= rect.top - top && e.clientY <= rect.bottom + bottom;
+      }
+      this.pressOut(p, inside);
     }
   }
 
