@@ -323,7 +323,7 @@ pub(crate) fn pick_files(surface: &Rc<Surface>, id: u32, request: &FilePickReque
             control.dispatch_event(ROOT_ID, EventKind::Pick, EventPayload::Picked { id, files });
         });
     if let Err(e) = spawned {
-        log::warn!("cannot show the file dialog: {e}");
+        crate::picker::pick_not_started(surface, id, e);
     }
 }
 
