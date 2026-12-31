@@ -1079,38 +1079,33 @@ impl<M: TextEngine> Core<M> {
         // Platforms clamp the offset to the content: grow the content
         // before scrolling, scroll before shrinking it.
         let list = self.nodes[key as usize].list.as_mut().expect("list");
-        // After a change of the UI scale the platform is not where the list
-        // was: it gets the offset, which holds the anchoring already.
-        let rescaled = std::mem::take(&mut list.rescaled).then_some(list.offset);
-        if let Some(offset) = rescaled {
-            list.issue_scroll_to(offset, false);
-        } else if anchor != 0.0 {
+        if list.rescaled {
+            self.send_rescaled(key, content, &scrolls_to);
+            if motion {
+                self.move_list_cells(key, id, horizontal, anchor, placed);
+            }
+            return;
+        }
+        if anchor != 0.0 {
             list.issue_scroll_by(anchor);
         }
         for (offset, animated) in scrolls_to {
             list.issue_scroll_to(offset, animated);
         }
-        let scrolled = rescaled.unwrap_or(anchor);
-        let (x, y) = if horizontal {
-            (Points(scrolled), Points::ZERO)
-        } else {
-            (Points::ZERO, Points(scrolled))
-        };
-        let scroll = match rescaled {
-            Some(_) => {
-                let animated = false;
-                let command = Command::ScrollTo { x, y, animated };
-                Some(MountItem::Command { id, command })
-            }
-            None => (anchor != 0.0).then_some(MountItem::ScrollBy { id, dx: x, dy: y }),
-        };
+        let scroll_by = (anchor != 0.0).then(|| {
+            let (dx, dy) = if horizontal {
+                (Points(anchor), Points::ZERO)
+            } else {
+                (Points::ZERO, Points(anchor))
+            };
+            MountItem::ScrollBy { id, dx, dy }
+        });
         // Platforms clamp the offset to the content and the viewport:
         // scroll before the viewport grows or the content shrinks, and
         // after the content grows (a shrinking viewport's frame comes
         // first anyway), without overtaking an earlier counted scroll for
-        // this view already emitted in this batch. An offset of its own
-        // goes last: what was clamped before it does not matter.
-        let frame_at = (grew && rescaled.is_none())
+        // this view already emitted in this batch.
+        let frame_at = grew
             .then(|| {
                 let after = self.after_mounted_scroll(id);
                 self.mount[after..]
@@ -1119,7 +1114,7 @@ impl<M: TextEngine> Core<M> {
                     .map(|offset| after + offset)
             })
             .flatten();
-        match (scroll, frame_at) {
+        match (scroll_by, frame_at) {
             // The viewport and the content both grow (rows arriving as a
             // placeholder beside the list goes away, or an inverted list's
             // header growing with its viewport as a panel takes the
@@ -1149,7 +1144,7 @@ impl<M: TextEngine> Core<M> {
                 self.mount.insert(at, item);
                 self.set_scroll_content(key, content);
             }
-            (Some(item), None) if content_len < old_len && rescaled.is_none() => {
+            (Some(item), None) if content_len < old_len => {
                 self.mount.push(item);
                 self.set_scroll_content(key, content);
             }
@@ -1161,5 +1156,32 @@ impl<M: TextEngine> Core<M> {
         if motion {
             self.move_list_cells(key, id, horizontal, anchor, placed);
         }
+    }
+
+    /// Ends the layout of list `key` after a change of the UI scale
+    /// ([`ListState::rescale`]). The platform is not where the list was: it
+    /// gets the offset, which holds the anchoring already, instead of a
+    /// `ScrollBy`. It goes after the frame and the content, whatever they
+    /// clamped, and before `scrolls`, which the commit sends.
+    #[cold]
+    #[inline(never)]
+    fn send_rescaled(&mut self, key: Key, content: Size<Points>, scrolls: &[(f32, bool)]) {
+        let node = &mut self.nodes[key as usize];
+        let id = node.id;
+        let list = node.list.as_mut().expect("list");
+        list.rescaled = false;
+        let (offset, animated) = (list.offset, false);
+        list.issue_scroll_to(offset, animated);
+        for &(offset, animated) in scrolls {
+            list.issue_scroll_to(offset, animated);
+        }
+        let (x, y) = if list.horizontal {
+            (Points(offset), Points::ZERO)
+        } else {
+            (Points::ZERO, Points(offset))
+        };
+        self.set_scroll_content(key, content);
+        let command = Command::ScrollTo { x, y, animated };
+        self.mount.push(MountItem::Command { id, command });
     }
 }
