@@ -127,7 +127,7 @@ use windows::{
                 EM_SETTYPOGRAPHYOPTIONS, EM_STOPGROUPTYPING, ENM_CHANGE, ENM_ENDCOMPOSITION,
                 ENM_SELCHANGE, ENM_STARTCOMPOSITION, IMF_DUALFONT, IMF_IMEALWAYSSENDNOTIFY,
                 IMF_SPELLCHECKING, IMF_TKBPREDICTION, PFA_CENTER, PFA_JUSTIFY, PFA_LEFT, PFA_RIGHT,
-                PFM_ALIGNMENT, PFM_LINESPACING, PFM_RTLPARA, SCF_ALL, SCF_DEFAULT, SCF_SELECTION,
+                PFM_ALIGNMENT, PFM_LINESPACING, PFM_RTLPARA, SCF_ALL, SCF_DEFAULT,
                 SES_EX_NOACETATESELECTION, SES_USECTF, TM_MULTICODEPAGE, TM_MULTILEVELUNDO,
                 TM_RICHTEXT, TO_ADVANCEDTYPOGRAPHY, TXTBIT_CHARFORMATCHANGE,
                 TXTBIT_CLIENTRECTCHANGE, TXTBIT_D2DDWRITE, TXTBIT_DISABLEDRAG, TXTBIT_EXTENTCHANGE,
@@ -1779,21 +1779,20 @@ impl InputState {
             self.applied_lcid.set(target_lcid);
             self.pending_inserted.set(None);
         }
-        let mut cf = e.props().char_format;
-        if let Some(old) = old
-            && (cf.Base != old.Base || cf.wWeight != old.wWeight || cf.sSpacing != old.sSpacing)
-            && e.text_len() == Some(0)
-        {
-            cf.Base.dwMask &= !(CFM_LCID | CFM_CHARSET);
-            e.without_undo(|| {
-                e.not_a_selection_note(|| {
-                    e.send(
-                        EM_SETCHARFORMAT,
-                        SCF_SELECTION as usize | SCF_NOKBUPDATE,
-                        &cf as *const _ as isize,
-                    );
-                });
-            });
+        if let Some(old) = old {
+            let new = e.props().char_format;
+            let sized = new.wWeight != old.wWeight || new.sSpacing != old.sSpacing;
+            if sized || new.Base != old.Base {
+                e.typing_format_stale();
+                // The caret of an empty text has the size of its typing format.
+                // The color shows in the next text only: it waits for that, or
+                // an animated one would be set on every frame.
+                let mut base = old.Base;
+                base.crTextColor = new.Base.crTextColor;
+                if self.focused.get() && (sized || new.Base != base) {
+                    e.settle_typing_format();
+                }
+            }
         }
         let mut options = latin_font_option(resolved);
         self.dual_font.set(options != 0);
@@ -2351,8 +2350,6 @@ fn metrics(layout: &IDWriteTextLayout) -> DWRITE_TEXT_METRICS {
     m
 }
 
-const SCF_NOKBUPDATE: usize = 0x0020;
-
 /// Applies `CFM_LCID` to both RichEdit's default format and existing runs
 /// without triggering keyboard-layout auto-switching (`SCF_NOKBUPDATE`) or
 /// polluting the user's undo stack. Keeps `ANSI_CHARSET` on `SCF_DEFAULT` so
@@ -2373,10 +2370,14 @@ fn apply_lcid_to(e: &Editor, lcid: u32) {
     let def_ptr = &def as *const CHARFORMAT2W as isize;
     let all_ptr = &all as *const CHARFORMAT2W as isize;
     e.without_undo(|| {
-        e.send(EM_SETCHARFORMAT, SCF_ALL as usize | SCF_NOKBUPDATE, all_ptr);
         e.send(
             EM_SETCHARFORMAT,
-            SCF_DEFAULT as usize | SCF_NOKBUPDATE,
+            SCF_ALL as usize | richedit::SCF_NOKBUPDATE,
+            all_ptr,
+        );
+        e.send(
+            EM_SETCHARFORMAT,
+            SCF_DEFAULT as usize | richedit::SCF_NOKBUPDATE,
             def_ptr,
         );
     });
@@ -3223,6 +3224,7 @@ fn set_focus(surface: &Rc<Surface>, view: Option<&NshView>) {
             input.with_editor(|e| e.set_focus(true));
             input.wake_caret();
         }
+        input.with_editor(Editor::settle_typing_format);
         crate::input::set_state(surface, view, state::FOCUSED, true);
         send(surface, view, EventKind::Focus, || EventPayload::None);
         // The scroll views around bring the field into view.
@@ -11084,6 +11086,40 @@ mod tests {
         assert_eq!(typed.Base.yHeight, expected.Base.yHeight);
         assert_eq!(typed.wWeight, cfg.style.font_weight);
         destroyed(&surface);
+    }
+
+    #[test]
+    fn an_emptied_input_takes_an_animated_or_unfocused_style_before_the_next_text() {
+        for unfocused in [false, true] {
+            let surface = Surface::new(Default::default());
+            let (view, input) = multiline(&surface, 32.0, (360.0, 120.0));
+            let mut cfg = input.config.borrow().clone();
+            cfg.style.color = Color(0xf5f3_ffff);
+            config(&surface, &view, &cfg);
+            focus(&view);
+            char_input(&surface, "a");
+            send_key(&input, VK_BACK.0, Modifiers::default());
+            process(&surface, &view, &input);
+
+            let last = Color(0x4400_04ff);
+            if unfocused {
+                blur(&view);
+                cfg.style.color = last;
+                config(&surface, &view, &cfg);
+                focus(&view);
+            } else {
+                for i in 0..5 {
+                    input.anim_color.set(Some(Color(0x4400_00ff + (i << 8))));
+                    input.apply_formats();
+                }
+            }
+            char_input(&surface, "b");
+            assert_eq!(
+                selection_format_at(&input, 0).Base.crTextColor,
+                colorref(last)
+            );
+            destroyed(&surface);
+        }
     }
 
     fn selection_format_at(input: &InputState, pos: usize) -> CHARFORMAT2W {
