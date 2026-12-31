@@ -979,7 +979,8 @@ impl InputState {
                 DWRITE_WORD_WRAPPING_NO_WRAP
             });
             let _ = layout.SetTextAlignment(align);
-            crate::text::set_han_language(&layout, text, self.config.borrow().locale);
+            let locale = self.config.borrow().locale;
+            crate::text::set_han_language(&layout, text, locale, || self.resolve_font().1);
             Some(layout)
         }
     }

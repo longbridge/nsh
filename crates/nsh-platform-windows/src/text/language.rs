@@ -3,13 +3,13 @@
 //! DirectWrite has fonts for Han characters by the full name of a Chinese
 //! language, Japanese and Korean. By any other it takes what it finds from a
 //! Japanese font and the rest from a Taiwanese one, so a line of Chinese in an
-//! English app was set in both. There its Han characters are given the user's
-//! language, and everything else keeps the app's.
+//! English app was set in both. There the Han characters the app's own fonts
+//! lack are given the user's language, and everything else keeps the app's.
 
 use nsh_core::platform::Locale;
 use windows::{Win32::Graphics::DirectWrite::IDWriteTextLayout, core::HSTRING};
 
-use super::range;
+use super::{ResolvedFamily, range};
 
 /// DirectWrite's name of `locale`, none being the system's choice.
 pub(crate) fn locale_name(locale: Option<Locale>) -> HSTRING {
@@ -30,8 +30,13 @@ pub(crate) fn has_han_fonts(locale: Locale) -> bool {
 /// ([`crate::system::han_language`]) in an app of `locale`, in runs; none when
 /// that has fonts for them, or is not known, as in a canvas. A paragraph with
 /// kana is Japanese and has none either: DirectWrite sets it in a Japanese
-/// font in any app.
-pub(crate) fn han_runs(text: &[u16], locale: Option<Locale>) -> Vec<(u32, u32)> {
+/// font in any app. Nor has a character of which `own` says that a font the app
+/// names has it: some fonts draw it by the language, and there that is the app's.
+pub(crate) fn han_runs(
+    text: &[u16],
+    locale: Option<Locale>,
+    mut own: impl FnMut(u32, char) -> bool,
+) -> Vec<(u32, u32)> {
     let mut runs: Vec<(u32, u32)> = Vec::new();
     // Most texts have nothing from there on. The compiler vectorizes `max`, not `all`.
     if locale.is_none_or(has_han_fonts) || text.iter().copied().max() < Some(0x3000) {
@@ -44,10 +49,11 @@ pub(crate) fn han_runs(text: &[u16], locale: Option<Locale>) -> Vec<(u32, u32)> 
             for c in char::decode_utf16(paragraph.iter().copied()) {
                 let c = c.unwrap_or(char::REPLACEMENT_CHARACTER);
                 let next = at + c.len_utf16() as u32;
+                let falls_back = is_han(c) && !own(at, c);
                 match runs.last_mut() {
                     // One font has a character with its variation selector.
-                    Some(last) if last.1 == at && (is_han(c) || is_selector(c)) => last.1 = next,
-                    _ if is_han(c) => runs.push((at, next)),
+                    Some(last) if last.1 == at && (falls_back || is_selector(c)) => last.1 = next,
+                    _ if falls_back => runs.push((at, next)),
                     _ => {}
                 }
                 at = next;
@@ -87,9 +93,15 @@ fn is_selector(c: char) -> bool {
 }
 
 /// Gives the Han characters of `layout`'s `text` the user's language
-/// ([`han_runs`]); its format has the app's, `locale`.
-pub(crate) fn set_han_language(layout: &IDWriteTextLayout, text: &[u16], locale: Option<Locale>) {
-    set_language_of(layout, han_runs(text, locale));
+/// ([`han_runs`]); its format has the app's, `locale`, and the fonts of `family`.
+pub(crate) fn set_han_language(
+    layout: &IDWriteTextLayout,
+    text: &[u16],
+    locale: Option<Locale>,
+    family: impl FnOnce() -> ResolvedFamily,
+) {
+    let family = std::cell::LazyCell::new(family);
+    set_language_of(layout, han_runs(text, locale, |_, c| family.has_han(c)));
 }
 
 /// Gives `runs` of `layout` the user's language.
@@ -111,7 +123,8 @@ mod tests {
 
     fn runs(text: &str, app: &str) -> Vec<String> {
         let units: Vec<u16> = text.encode_utf16().collect();
-        han_runs(&units, Locale::parse(app))
+        // The app's own fonts have the one character.
+        han_runs(&units, Locale::parse(app), |_, c| c == '自')
             .into_iter()
             .map(|(start, end)| String::from_utf16(&units[start as usize..end as usize]).unwrap())
             .collect()
@@ -120,6 +133,7 @@ mod tests {
     #[test]
     fn han_characters_take_the_users_language_where_the_app_has_none() {
         assert_eq!(runs("A 选，①“直骨”。", "en"), ["选，", "直骨"]);
+        assert_eq!(runs("选自直", "en"), ["选", "直"]);
         assert_eq!(
             runs("佐々木 𠮷 葛\u{E0100}城", "tr"),
             ["佐々木", "𠮷", "葛\u{E0100}城"]
