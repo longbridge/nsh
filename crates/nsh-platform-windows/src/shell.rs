@@ -722,8 +722,16 @@ pub(crate) fn apply(surface: &Surface, hwnd: HWND, diff: &WindowAttributes) {
         shell.set(after);
     }
     if let Some(title) = &diff.title {
-        // SAFETY: a plain call with a NUL-terminated string.
-        let _ = unsafe { SetWindowTextW(hwnd, &windows::core::HSTRING::from(title.as_str())) };
+        if hwnd == surface.hwnd() {
+            *surface.title.borrow_mut() = title.clone();
+        }
+        if hwnd != surface.hwnd() || !surface.hidden_host.get() {
+            // SAFETY: a plain call with a NUL-terminated string.
+            let _ = unsafe { SetWindowTextW(hwnd, &windows::core::HSTRING::from(title.as_str())) };
+        }
+    }
+    if hwnd == surface.hwnd() && surface.hidden_host.get() {
+        return;
     }
     sync(surface, hwnd, Some(before), after);
 }

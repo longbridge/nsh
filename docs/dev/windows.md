@@ -943,11 +943,16 @@ bottom visual of the tree, below web views and their layers, and frames clear
 to transparent instead of the window background. Web views reuse that
 composition, and only such a window shows `windows={{ backdrop }}` (Architecture). Example: `cargo run -p nsh-platform-windows --example transparent`.
 
-`run_app` also makes the main window composed (with its frame) wherever the system
-draws backdrops (Windows 11 22H2, build 22621, and later), and in a development host:
-a `<Window id="main" backdrop>` arrives after the window is made, and only a window
-being made can drop its redirection bitmap. Until a backdrop comes it draws its opaque
-background (`Surface::transparent`).
+In `run_app`, a standalone app's never-shown host window uses its own top-level
+class (`NshHost`) with an empty title, `0x0` size, no `WS_EX_NOREDIRECTIONBITMAP`,
+no `Composition`, and no menu bar, while still serving system broadcasts,
+single-instance forwarding, tray icons and global shortcuts (its title is kept on
+`Surface::title` for `<Window>` defaults and tray tooltips, and its initial
+logical size and display scale seed `windowSize()` / `pixelRatio()` before the
+first `<Window>` opens). A development host (`AppSource::DevServer`) still makes
+a framed, composed `NshWindow` (wherever the system draws backdrops, Windows 11
+22H2, build 22621, and later) because it may show to host a build-error overlay;
+until a backdrop comes it draws its opaque background (`Surface::transparent`).
 
 On those same Windows builds, `app_window::open` also uses DirectComposition for
 normal `<Window>` roots. These are the windows users see when the host stays

@@ -188,7 +188,8 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &NotificationCommand) {
     match command {
         NotificationCommand::SetBadge(count) => {
             surface.notification_badge.set(*count);
-            for window in std::iter::once(root(surface)).chain(crate::app_window::hwnds(surface)) {
+            let host = (!surface.hidden_host.get()).then(|| root(surface));
+            for window in host.into_iter().chain(crate::app_window::hwnds(surface)) {
                 apply_badge(window, *count);
             }
         }
@@ -240,7 +241,9 @@ pub(crate) fn taskbar_button_created() -> u32 {
 
 /// Puts the count back on the host's taskbar button just made.
 pub(crate) fn button_created(surface: &Surface) {
-    reapply_badge(surface, root(surface));
+    if !surface.hidden_host.get() {
+        reapply_badge(surface, root(surface));
+    }
 }
 
 /// Restores the owning surface's badge on a newly made taskbar button.

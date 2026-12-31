@@ -865,6 +865,11 @@ fn first_show(surface: &Rc<Surface>, window: &Rc<AppWindow>) {
 
 /// The main window's title (the app's name).
 fn main_title(surface: &Surface) -> String {
+    let title = surface.title.borrow();
+    if !title.is_empty() {
+        return title.clone();
+    }
+    drop(title);
     let mut text = [0u16; 256];
     // SAFETY: a plain call into a local buffer; 0 for no title.
     let n = unsafe { GetWindowTextW(surface.hwnd(), &mut text) };
