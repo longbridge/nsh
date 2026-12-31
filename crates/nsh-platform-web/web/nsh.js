@@ -11246,7 +11246,7 @@ class Player {
       // it out (`paintTree`).
       if (img && !this.paintable(img)) canvas._tainted = true;
       return img;
-    });
+    }, ratio);
     // A canvas and an image can round a fractional edge differently.
     if (w > 0 && h > 0 && w <= ICON_SIZE && h <= ICON_SIZE && pw * ph <= ICON_PIXELS &&
         Number.isInteger(w) && Number.isInteger(h) && w * ratio === pw && h * ratio === ph &&
@@ -11346,9 +11346,10 @@ class Player {
    * Replays a drawing (`cv`'s operations, `src/canvas.rs`) onto 2D context
    * `cx`, whose transform maps points: `slots` are its animated values
    * (missing ones read 0), `image(uri)` the loaded image a `drawImage`
-   * names, or none (it draws nothing).
+   * names, or none (it draws nothing). `ratio` is the caller's points to
+   * pixels scale (the pixel ratio `draw` set, or `renderCanvas`'s scale).
    */
-  replayCanvas(cx, ops, slots, image) {
+  replayCanvas(cx, ops, slots, image, ratio) {
     cx.save();
     const v = (n) => (Array.isArray(n) && n[0] === "$" ? (slots?.[n[1]] ?? 0) : n);
     const paint = (p) => {
@@ -11403,6 +11404,15 @@ class Player {
           );
         } else if (name === "fillText" || name === "strokeText") {
           cx[name](args[0], ...args.slice(1).map(v));
+        } else if (name === "setTransform") {
+          // A drawing's transform is relative to the view, not the device
+          // (CanvasOp::SetTransform; macOS composes with the layer's base via
+          // `concat_ctm`), so compose it onto the caller's points to pixels
+          // scale instead of replacing it.
+          cx.setTransform(
+            v(args[0]) * ratio, v(args[1]) * ratio, v(args[2]) * ratio,
+            v(args[3]) * ratio, v(args[4]) * ratio, v(args[5]) * ratio,
+          );
         } else if (name === "setLineDash") {
           cx.setLineDash(args[0]);
         } else if (typeof cx[name] === "function") {
@@ -11435,7 +11445,7 @@ class Player {
       const images = new Map(await Promise.all(uris.map(async (uri) => [uri, await this.offscreenImage(uri)])));
       const { canvas, cx } = this.offscreenCanvas(width, height);
       cx.setTransform(scale, 0, 0, scale, 0, 0);
-      this.replayCanvas(cx, ops, null, (uri) => images.get(uri));
+      this.replayCanvas(cx, ops, null, (uri) => images.get(uri), scale);
       let blob;
       try {
         blob = canvas.convertToBlob

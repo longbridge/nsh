@@ -16546,6 +16546,50 @@ test("reduced transparency promotes >=40% solid backdrop fills on style updates 
   }
 });
 
+test("a drawing's setTransform keeps the view scale and replaces its own transform", (t) => {
+  const { player } = fakePlayer();
+  const saved = globalThis.devicePixelRatio;
+  t.after(() => {
+    globalThis.devicePixelRatio = saved;
+  });
+  globalThis.devicePixelRatio = 2;
+  let m = { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
+  const cx = {
+    save() {},
+    restore() {},
+    clearRect() {},
+    setTransform(a, b, c, d, e, f) {
+      m = { a, b, c, d, e, f };
+    },
+    translate(x, y) {
+      m = { a: m.a, b: m.b, c: m.c, d: m.d, e: m.a * x + m.c * y + m.e, f: m.b * x + m.d * y + m.f };
+    },
+    scale(x, y) {
+      m = { a: m.a * x, b: m.b * x, c: m.c * y, d: m.d * y, e: m.e, f: m.f };
+    },
+  };
+  const icon = {
+    _slots: [],
+    _ops: [["setTransform", 2, 0, 0, 2, 0, 0], ["fillRect", 0, 0, 8, 8]],
+    _frame: [0, 0, 16, 16],
+    _canvas: { width: 0, height: 0, getContext: () => cx },
+  };
+  player.draw(icon);
+  // The view draws at 2 pixels per point; the drawing's own 2x transform is
+  // 4 pixels per point on the canvas, not 2.
+  assert.deepEqual(m, { a: 4, b: 0, c: 0, d: 4, e: 0, f: 0 });
+
+  // A transform placed before setTransform is replaced by it, so a UI scale or
+  // an earlier move does not leak into the drawing's transform.
+  icon._ops = [["translate", 20, 20], ["setTransform", 1, 0, 0, 1, 0, 0], ["fillRect", 0, 0, 10, 10]];
+  player.draw(icon);
+  assert.deepEqual(m, { a: 2, b: 0, c: 0, d: 2, e: 0, f: 0 });
+
+  icon._ops = [["scale", 2, 2], ["setTransform", 1, 0, 0, 1, 0, 0], ["fillRect", 0, 0, 10, 10]];
+  player.draw(icon);
+  assert.deepEqual(m, { a: 2, b: 0, c: 0, d: 2, e: 0, f: 0 });
+});
+
 test("read-only inputs do not fire onSubmitEditing, blur on Enter, or dispatch onPaste", async () => {
   const { player, sent } = fakePlayer();
   player.wasm.nsh_key = () => -1;

@@ -4812,28 +4812,28 @@ mod tests {
         }
     }
 
-    /// The system font's italic face falls back to upright PingFang for
-    /// CJK: those runs lean, the face's own runs keep their shapes.
+    /// The system font's italic face falls back to upright fonts for CJK:
+    /// those runs lean, the face's own runs keep their shapes. Which fonts
+    /// follows the user's languages: with Korean before Chinese, `体` is in
+    /// another font than the characters around it, a run of its own.
     #[test]
     fn cjk_in_the_system_italic_leans() {
         let font = italic(&system_font());
         let (string, range) = set_in("Italic 斜体中文 ABC", &font);
-        assert!(
-            typeset(&string)
-                .iter()
-                .any(|(text, c, _)| text == "斜体中文" && *c == 0.0),
-            "upright before"
-        );
-        slant_fallbacks(&string, range, &font);
-        let runs = typeset(&string);
-        for &(ref text, c, face) in &runs {
-            if text.contains('斜') {
-                assert!(!face && (c - lean()).abs() < 1e-9, "{runs:?}");
-            } else {
-                assert!(face && c == 0.0, "{runs:?}");
+        // The text of the runs that are not in an italic face, each of which
+        // has the shear `c`.
+        let fallbacks = |c: CGFloat| {
+            let runs = typeset(&string);
+            for (_, shear, face) in &runs {
+                let expected = if *face { 0.0 } else { c };
+                assert!((shear - expected).abs() < 1e-9, "{runs:?}, not {c}");
             }
-        }
-        assert!(runs.iter().any(|(text, ..)| text == "斜体中文"), "{runs:?}");
+            let fallbacks = runs.into_iter().filter(|(_, _, face)| !face);
+            fallbacks.map(|(text, ..)| text).collect::<String>()
+        };
+        assert_eq!(fallbacks(0.0), "斜体中文", "upright before");
+        slant_fallbacks(&string, range, &font);
+        assert_eq!(fallbacks(lean()), "斜体中文");
     }
 
     /// The fonts CoreText falls back to from a leaning font lean with it
