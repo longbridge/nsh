@@ -355,9 +355,10 @@ pub(crate) struct AppConfig {
     pub(crate) handoff: bool,
     /// Native features a package always includes (`"features": ["plot"]`),
     /// which nothing in the bundle shows it uses: what its Rust code or a
-    /// computed import needs (`native_features`).
+    /// computed import needs (`native_features`). An object also leaves
+    /// `highlight` and `math` out (`{ "plot": true, "math": false }`).
     #[serde(default)]
-    pub(crate) features: Vec<String>,
+    pub(crate) features: crate::native_features::AppFeatures,
     /// The file types the app opens (`"fileTypes"`: `[{ "name": "Video",
     /// "extensions": ["mp4"] }]`), which packages declare to the system;
     /// the app hears the files through `Application.on("openFiles", ...)`
@@ -1865,6 +1866,7 @@ pub(crate) fn read_config(entry: &Path) -> anyhow::Result<AppConfig> {
         ignored.push(format!("tui.pointsPerCell: {e}"));
         config.tui.points_per_cell = None;
     }
+    config.features.check(&mut ignored);
     let (schemes, schemes_ignored) =
         nsh_core::url_scheme::schemes_from_json_lenient(&serde_json::json!(config.schemes));
     config.schemes = schemes;
@@ -2913,8 +2915,8 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
     // root (`rust_app::RustApp::runtime`).
     let mut built = if crate::rust_app::is_root(&entry) {
         // Its runner keeps what its code spells and what `nsh.json` keeps
-        // (`rust_app::rust_runner_features`).
-        crate::rust_app::set_rust_kept_features(config.features.clone());
+        // (`rust_app::rust_runner_features`), set before its workspace was
+        // written (`rust_app::set_rust_app_features`).
         crate::build::rust_root()
     } else {
         let split = matches!(options.target, PackageTarget::Web);
@@ -3661,7 +3663,7 @@ fn link_android_libraries(
                 "linked the library without {} parts",
                 left_out.len()
             ));
-            ui::debug(format!("left out: {}", left_out.join(", ")));
+            config.features.note_left_out(&left_out);
             Some(dir)
         }
         Err(e) => {
@@ -3719,7 +3721,7 @@ fn package_linux(
                     "linked the runner without {} parts",
                     left_out.len()
                 ));
-                ui::debug(format!("left out: {}", left_out.join(", ")));
+                config.features.note_left_out(&left_out);
                 runner = linked;
             }
             Err(e) => {
@@ -4603,7 +4605,7 @@ fn link_macos_runner(
                 "linked the runner without {} parts",
                 left_out.len()
             ));
-            ui::debug(format!("left out: {}", left_out.join(", ")));
+            config.features.note_left_out(&left_out);
             runner.path = linked.clone();
             Ok(Some(linked))
         }
@@ -4661,7 +4663,7 @@ fn link_ios_runner(
                 "linked the runner without {} parts",
                 left_out.len()
             ));
-            ui::debug(format!("left out: {}", left_out.join(", ")));
+            config.features.note_left_out(&left_out);
             *runner = linked.clone();
             Ok(Some(linked))
         }
@@ -5682,7 +5684,7 @@ pub(crate) mod tests {
         assert!(!needs(|_, _| {}));
         assert!(needs(|b, _| b.native_use.as_mut().unwrap().web_view = true));
         assert!(needs(|b, _| b.native_use = None));
-        assert!(needs(|_, c| c.features = vec!["webview".into()]));
+        assert!(needs(|_, c| c.features = ["webview"].into()));
         assert!(needs(|b, _| {
             let mut granted = nsh_core::access::Capabilities::default();
             granted.webview = Some(Vec::new());
@@ -7220,6 +7222,45 @@ pub(crate) mod tests {
                 AndroidPermission::new("android.permission.BLUETOOTH_CONNECT"),
             ]
         );
+    }
+
+    /// `"features"` is a list of those kept, or an object that also leaves
+    /// some out; an entry that does not read is dropped alone (#9476).
+    #[test]
+    fn features_are_a_list_or_an_object() {
+        let read = |features: &str| {
+            let text = format!(r#"{{ "features": {features} }}"#);
+            let (mut config, mut ignored) = super::parse_config(&text).unwrap();
+            config.features.check(&mut ignored);
+            let of = config.features;
+            (of.keep.join(","), of.leave_out.join(","), ignored)
+        };
+        let ok = |keep: &str, out: &str| (keep.to_owned(), out.to_owned(), Vec::new());
+        assert_eq!(read(r#"["plot", "shader"]"#), ok("plot,shader", ""));
+        assert_eq!(read("[]"), ok("", ""));
+        assert_eq!(read("{}"), ok("", ""));
+        assert_eq!(
+            read(r#"{ "plot": true, "highlight": false, "math": false }"#),
+            ok("plot", "highlight,math")
+        );
+        // Options of a newer NSH: the others still count.
+        let (keep, out, ignored) =
+            read(r#"{ "highlight": { "languages": ["rust"] }, "math": false }"#);
+        assert_eq!((keep.as_str(), out.as_str()), ("", "math"));
+        assert_eq!(ignored.len(), 1, "{ignored:?}");
+        assert!(
+            ignored[0].starts_with("features.highlight: "),
+            "{ignored:?}"
+        );
+        // Without any other part the app would fail.
+        let (_, out, ignored) = read(r#"{ "editor": false, "math": false }"#);
+        assert_eq!(out, "math");
+        assert_eq!(
+            ignored,
+            ["features.editor: only `highlight` and `math` can be left out"]
+        );
+        let (keep, _, ignored) = read(r#"["plot", 1]"#);
+        assert_eq!((keep.as_str(), ignored.len()), ("plot", 1));
     }
 
     #[test]

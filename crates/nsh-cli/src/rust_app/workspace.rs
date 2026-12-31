@@ -917,24 +917,24 @@ incremental = false
     /// defaults, or `default-features = false` and a few) are the
     /// runner's; Cargo adds features, so naming any here would keep them
     /// in every package. An app whose crates do not name it gets all but
-    /// `js` ([`rust_app_platform`]).
+    /// `js` ([`rust_app_platform`]) and what `nsh.json` leaves out.
     pub(super) fn rust_platform_keys(&self, platform: &str) -> String {
         if self.declares(platform) {
             ", default-features = false".to_owned()
         } else {
-            rust_app_platform(platform)
+            rust_app_platform(platform, &rust_app_features())
         }
     }
 
     /// The keys of a Rust app's runner's dependency on `nsh-base`: none of
     /// its features when the app's crates depend on it (theirs are the
-    /// runner's, as [`Self::rust_platform_keys`]), else its defaults and
-    /// highlighting.
+    /// runner's, as [`Self::rust_platform_keys`]), else
+    /// [`rust_base_defaults`].
     pub(super) fn rust_base_keys(&self) -> String {
         if self.declares("nsh-base") {
             ", default-features = false".to_owned()
         } else {
-            HIGHLIGHT.to_owned()
+            rust_base_defaults(&rust_app_features()).to_owned()
         }
     }
 

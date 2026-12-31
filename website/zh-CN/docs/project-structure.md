@@ -157,7 +157,7 @@ pub fn App() -> impl IntoElement {
 | `singleInstance` | boolean | `package` | `true`：应用在 Windows 和 Linux 上只运行一份；第二次启动把参数和工作目录交给正在运行的应用后退出（[单实例](../modules/nsh-desktop.md#单实例)）。 |
 | `logDir` | string | `package` | 打包后的桌面应用（macOS、Windows、Linux）写日志文件（`app.log`、`app.1.log` 等）的目录，`log_file()` 和 `process.logFile` 也指向这里。写法与 `dataDir` 相同：绝对路径或 `"${homeDir}/.myapp/logs/ui"`（不能包含 `..` 或其他 `${...}`），其他值会给出警告并被忽略。不设置时，设置了 `dataDir` 的应用日志在该目录的 `logs` 中，否则在系统应用数据目录的 `<id>/logs` 中，Linux 上则在状态目录 `$XDG_STATE_HOME`（`~/.local/state`）的 `<id>/logs` 中；设置 `logDir` 后不会创建这个 `logs` 目录。iOS、Android、Web 和嵌入的应用没有日志文件，会忽略它。 |
 | `dataDir` | string | `package` | 应用在桌面（macOS、Windows、Linux）上的数据目录：存储（`nsh/storage`）、日志（没有设置 `logDir` 时）、`process.dataDir` 以及 `${dataDir}` 中的文件都在这里。取值为绝对路径或 `"${homeDir}/.myapp"`（不能包含 `..` 或其他 `${...}`），其他值会给出警告并被忽略。不设置时为系统应用数据目录下以应用 id 命名的目录：macOS 为 `~/Library/Application Support/<id>`，Windows 为 `%APPDATA%\<id>`，Linux 为 `$XDG_DATA_HOME/<id>`（`~/.local/share/<id>`），这时日志另有位置（见 `logDir`）。在这里设置的目录不随应用 id 改变。缓存和下载的更新各有自己的位置；iOS、Android、Web 和嵌入的应用使用平台的目录。 |
-| `features` | string[] | `package` | 打包时 release runner 始终保留的原生功能（Android 上是 `libnsh.so`），如 `["plot"]`：只有 Rust 代码或动态 import 才用到的功能写在这里。其余功能中，bundle 用不到的（`shader`、`editor`、`plot` 等）`package` 会去掉，并输出原因。 |
+| `features` | string[] \| object | `package` | 打包时 release runner 始终保留的原生功能（Android 上是 `libnsh.so`），如 `["plot"]`：只有 Rust 代码或动态 import 才用到的功能写在这里。其余功能中，bundle 用不到的（`shader`、`editor`、`plot` 等）`package` 会去掉，并输出原因。写成对象时，`true` 保留一项功能，`false` 把 `highlight` 或 `math` 从会显示文本的应用里去掉：`{ "plot": true, "math": false }`（[去掉代码高亮和公式](#去掉代码高亮和公式)）。 |
 | `icon` | string \| object | `package`、`run` | SVG、正方形 PNG（最好是 1024×1024）或 Apple `.icon`，路径相对于 `nsh.json`；也可按平台分别提供（`{ "macos": "…", "windows": "…" }`，[打包](./packaging.md#图标)）。Android 的可以是自适应图标（`{ "foreground": "…", "background": "…", "monochrome": "…" }`，[打包](./packaging.md#图标)）。 |
 | `assets` | string[] | `package` | 桌面应用在导入的文件之外还要发布的文件和目录，路径相对于 `nsh.json`，例如附带程序和它的动态库。`macos.assets`、`windows.assets` 和 `linux.assets` 添加单个平台的文件。每个文件的地址是 `asset:/<path>`（[打包](./packaging.md#附带程序和其他文件)）。 |
 | `tailwind` | object | 每次构建 | 扩展 `class` 字符串所依据的 Tailwind 主题（[Tailwind](./tailwind.md)）。 |
@@ -257,6 +257,18 @@ import strings from "./strings.json";
 平台 crate 默认开启全部可选功能：`js`、`shader`、`editor`（含 `DiffView`）、`rich-editor`、`plot`、`term`、`highlight`、`math`、`emoji-picker`（`EmojiPicker`）、`zlib`、`crypto`、`websocket` 和 `updater`，以及平台自己的功能：Linux 上的 `net`、`sound` 和 `webp`，Windows 上的 `net`、`webview`、`media` 和 `webp`。SVG 图片始终包含在内。`nsh run` 和开发宿主带有全部功能。
 
 `nsh package` 给应用的 release runner（Android 上是 `libnsh.so`）只保留应用 bundle 用得到的功能。应用不带 Rust crate 时，它在几秒内重新链接 NSH 预编译的 runner，去掉其余功能，不需要 Rust 工具链，适用于 macOS 和 iOS（Apple 芯片）、Linux 和 Windows（x86_64）以及 Android；其他平台上，预编译的 runner 带有全部功能。带 Rust crate 的应用用 Cargo 构建自己的 runner，并输出每项保留或去掉的原因。用到 `TextView` 时保留 `highlight` 和 `math`，因为它显示的文本可能含有代码和公式。Linux 的 runner 只在应用导入 `Sound` 时包含声音（`sound`，它会加载 GStreamer），Windows 的 runner 只在应用导入 `Sound` 或 `AudioPlayer`、或显示 `Video` 时链接 Media Foundation（`media`），因此不播放声音和视频的应用不带任何媒体代码。它只从应用自己的 Rust 代码中读取少数名称（见下文），不读取 crates.io 或 git 依赖的 Rust 代码，也看不到动态 `import()` 加载什么：这些情况需要的功能写在 [`nsh.json` 的 `features`](#nshjson) 中，例如 `"features": ["shader"]`。依赖 `nsh-base` 默认功能的 Rust crate 会通过 Cargo 保留 `editor`、`rich-editor`、`plot`、`term` 和 `highlight`。应用自己的 Rust 代码（包括其 UI 集的组件）创建着色器视图或 GPU 视图时（代码中出现 `shader`、`Shader…` 类型或 `gpu_view`）会保留 `shader`；仅导入应用的 UI 集不会保留。依赖中的 Rust 代码绘制 `Shader` 时需写上 `"shader"`，否则着色器视图不绘制任何内容。`nsh-base` 默认不开启的功能（`math`、`emoji-picker`）写在 crate 自己的依赖中：`nsh-base = { version = "0.6", features = ["emoji-picker"] }`。
+
+#### 去掉代码高亮和公式
+
+应用只要显示 `TextView`、`Editor`、`DiffView` 或 `RichEditor`，就会带上代码高亮；显示 `TextView` 或 `RichEditor` 时还会带上公式排版。两者共几 MB，与实际显示的文本无关。如果文本里没有代码和公式，可以在打包时去掉：
+
+```json
+{ "features": { "highlight": false, "math": false } }
+```
+
+去掉后，代码没有颜色，编辑器里也一样；公式显示为 TeX 原文，或由你的 `renderMath` 绘制。`nsh package` 会输出去掉了什么；如果 runner 里仍然有（例如直接使用整个预编译的 runner），会给出警告。`nsh run` 仍然两者都有。其他功能不能写 `false`：用到它的应用缺了它会出错。Web 包忽略这项设置，因为页面只在显示代码或公式时才下载它们。
+
+应用带 Rust crate 时，任何一个 crate 开启的功能，Cargo 都会编进 runner。如果 `nsh package` 警告某个 crate 保留了 `highlight`，请在依赖 `nsh-base` 和平台 crate 时写上 `default-features = false`。
 
 如果你用 Cargo 自己构建可执行文件（嵌入 NSH，或自己写 `main`），由你自己选择功能：在平台 crate 和 `nsh-base` 上都设置 `default-features = false`（任何一个保留默认功能，都会把它们重新开启），再列出要保留的项：
 

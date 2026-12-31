@@ -728,7 +728,7 @@ fn rust_runners_keep_used_features_in_development_and_packages() {
         );
     }
     // What `nsh.json` keeps, whatever the code spells (dev and release alike).
-    super::set_rust_kept_features(vec!["math".into(), "js".into()]);
+    super::set_rust_app_features(["math", "js"].into());
     for release in [false, true] {
         assert_eq!(
             super::rust_runner_features(Platform::MacOs, release, || (vec![], false)),
@@ -739,7 +739,7 @@ fn rust_runners_keep_used_features_in_development_and_packages() {
         super::rust_web_features(|| vec!["shader", "websocket", "updater"]),
         ["nsh-platform-web/shader", "nsh-platform-web/math"]
     );
-    super::set_rust_kept_features(Vec::new());
+    super::set_rust_app_features(Default::default());
     assert!(super::rust_web_features(Vec::new).is_empty());
     assert_eq!(
         super::rust_web_features(|| vec!["plot", "net", "highlight"]),
@@ -1061,6 +1061,33 @@ fn rust_code_features_read_the_app_s_crates() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A runner that names every feature, for an app whose crates name none,
+/// goes without those `nsh.json` leaves out (#9476).
+#[test]
+fn a_runner_names_no_feature_nsh_json_leaves_out() {
+    let app = serde_json::from_str(r#"{ "highlight": false, "math": false }"#).unwrap();
+    for platform in ["nsh-platform-macos", "nsh-platform-linux"] {
+        let all = super::rust_app_platform(platform, &Default::default());
+        assert_eq!(
+            super::rust_app_platform(platform, &app),
+            all.replace("\"highlight\", \"math\", ", "")
+        );
+        assert!(all.contains("\"highlight\", \"math\", "), "{all}");
+    }
+    assert_eq!(
+        super::rust_base_defaults(&Default::default()),
+        super::HIGHLIGHT
+    );
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../nsh-base/Cargo.toml");
+    let manifest = std::fs::read_to_string(manifest).unwrap();
+    let defaults = manifest.lines().find_map(|l| l.strip_prefix("default = "));
+    let others = defaults.unwrap().replace("\"highlight\", ", "");
+    assert_eq!(
+        super::rust_base_defaults(&app),
+        format!(", default-features = false, features = {others}")
+    );
+}
+
 #[test]
 fn rust_app_platforms_name_only_features_they_have() {
     let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -1077,7 +1104,7 @@ fn rust_app_platforms_name_only_features_they_have() {
             .filter(|(table, line)| *table == "features" && !line.starts_with('#'))
             .filter_map(|(_, line)| Some(line.split_once('=')?.0.trim()))
             .collect();
-        let named = super::rust_app_platform(platform);
+        let named = super::rust_app_platform(platform, &Default::default());
         let (_, list) = named.split_once("features = [").unwrap();
         for feature in list.trim_end_matches(']').split(',') {
             let feature = feature.trim().trim_matches('"');
@@ -1108,7 +1135,7 @@ fn rust_app_platforms_name_only_features_they_have() {
         ("nsh-platform-ios", false),
         ("nsh-platform-android", false),
     ] {
-        let named = super::rust_app_platform(platform);
+        let named = super::rust_app_platform(platform, &Default::default());
         assert_eq!(named.contains("\"net\""), net, "{platform}: {named}");
     }
 }
@@ -3337,7 +3364,7 @@ fn a_rust_app_s_runners_take_the_features_its_crates_turn_on() {
     // A platform crate the app does not name keeps all but `js`.
     assert_eq!(
         app.rust_platform_keys("nsh-platform-linux"),
-        super::rust_app_platform("nsh-platform-linux")
+        super::rust_app_platform("nsh-platform-linux", &Default::default())
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
