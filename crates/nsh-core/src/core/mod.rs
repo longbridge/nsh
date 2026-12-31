@@ -2790,8 +2790,6 @@ pub struct Core<M: TextEngine> {
     /// and the `focus_by_pointer` it was mounted with: mounted again as
     /// that changes.
     pointer_keymap: Option<(Arc<crate::keymap::Keymap>, bool)>,
-    /// The keymap as the platform has it.
-    mounted_keymap: crate::keymap::MountedKeymap,
     /// A shown modal closed; focus reports restore context until the next
     /// user action, rather than requesting another hint.
     restoring_modal_focus: bool,

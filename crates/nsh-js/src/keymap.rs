@@ -1,11 +1,12 @@
 //! `nsh/keymap`: app-level keyboard shortcuts.
 //!
 //! `keymap.bind("mod+k", handler)` parses the keystroke natively
-//! (`nsh_core::keymap`), keeps the handler and sends the surface's whole
-//! table to the platform (`Prop::Keymap` on the root). The platform
-//! decides on the spot whether a key fires a binding and consumes it, then
-//! reports the binding's id with the root's `KeyCommand` event, which runs
-//! the handler here: the main thread never waits for JS.
+//! (`nsh_core::keymap`) and keeps the handler. After a turn that changed
+//! them the surface's whole table goes to the platform (`Prop::Keymap` on
+//! the root). The platform decides on the spot whether a key fires a binding
+//! and consumes it, then reports the binding's id with the root's
+//! `KeyCommand` event, which runs the handler here: the main thread never
+//! waits for JS.
 //!
 //! A binding made while a component renders (or an effect runs) is undone
 //! with it; one made by a module's top-level code is undone when hot
@@ -19,25 +20,22 @@ use std::{
 use nsh_core::{
     EventKind, NodeId, Op, Prop, ROOT_ID,
     actions::ActionKeymap,
-    keymap::{KeyBinding, Keystroke, OverFocused, When, apple_keys},
+    keymap::{KeyBinding, KeyBindings, Keystroke, OverFocused, When, apple_keys},
 };
 use rquickjs::qjs;
 
 use crate::{
     modules::{Export, Item, Ts},
+    reactive::NONE_OWNER,
     web::js::{self, Args, Ctx, R, Raw, UNDEFINED, V, closure, native, type_error},
 };
 
-struct Binding {
-    id: u32,
+/// What a binding runs.
+struct Handler {
     /// The keystroke as the app wrote it (what the handler gets).
     text: String,
-    keystroke: Keystroke,
-    options: Options,
-    /// The window it fires in (`None`: every window).
-    window: Option<NodeId>,
     /// The implicit first window a `forFocus` binding was made in while it
-    /// rendered: [`Self::window`] once it opens ([`first_window_opened`]).
+    /// rendered: the one it fires in once it opens ([`first_window_opened`]).
     first_window: Option<NodeId>,
     handler: V,
 }
@@ -68,8 +66,14 @@ enum Scope {
 /// A context's bindings, oldest first.
 #[derive(Default)]
 pub(crate) struct Keymap {
-    bindings: RefCell<Vec<Binding>>,
+    /// By who makes each ([`maker`]).
+    bindings: RefCell<KeyBindings<(u32, u32), Handler>>,
+    /// The last number given to a maker with no owner or an action handler.
     next: Cell<u32>,
+    /// The root listens to [`on_key_command`].
+    listening: Cell<bool>,
+    /// An action's keystroke or handler came or went since the last table.
+    actions_changed: Cell<bool>,
     /// The view or component whose event handler runs.
     event_view: Cell<Option<NodeId>>,
     /// The action keymap: the platform's defaults and the app's tables
@@ -77,8 +81,9 @@ pub(crate) struct Keymap {
     actions: RefCell<Option<ActionKeymap>>,
     /// `onAction` handlers, oldest first.
     handlers: RefCell<Vec<ActionHandler>>,
-    /// The keystrokes sent for actions, by `id - ACTION_IDS`.
-    action_keys: RefCell<Vec<nsh_core::keymap::Keystroke>>,
+    /// The keystrokes sent for actions so far, by `id - ACTION_IDS`: one has
+    /// the same id in every table.
+    action_keys: RefCell<Vec<Keystroke>>,
 }
 
 /// An `onAction` handler.
@@ -95,7 +100,7 @@ const ACTION_IDS: u32 = 1 << 30;
 impl Keymap {
     /// Frees the handlers (the state is unregistered).
     pub(crate) fn free_all(&self) {
-        self.bindings.borrow_mut().clear();
+        self.bindings.take();
         self.handlers.borrow_mut().clear();
     }
 }
@@ -357,30 +362,26 @@ native! {
             }
             parsed.push((text, keystroke, handler));
         }
-        let k = keymap(cx);
-        let first_id = k.next.get() + 1;
-        let count = parsed.len() as u32;
-        k.next.set(first_id + count);
-        let was_empty = k.bindings.borrow().is_empty();
-        k.bindings.borrow_mut().extend(parsed.into_iter().enumerate().map(
-            |(i, (text, keystroke, handler))| Binding {
-                id: first_id + i as u32,
-                text,
-                keystroke,
-                options,
+        let by = maker(cx);
+        let mut bindings = keymap(cx).bindings.borrow_mut();
+        let ids = parsed.into_iter().map(|(text, keystroke, handler)| {
+            let binding = KeyBinding {
                 window,
-                first_window,
-                handler,
-            },
-        ));
-        if was_empty && count > 0 {
-            let on = js::function(cx, c"onKeyCommand", on_key_command, 1)?;
-            crate::dom::set_handler(cx, ROOT_ID, EventKind::KeyCommand, on.raw())
-                .map_err(|_| js::Throw)?;
-        }
-        send(cx)?;
+                ..KeyBinding::new(0, keystroke, options.when, options.repeat)
+                    .passing_through(options.pass_through)
+                    .focus_keys(options.for_focus)
+                    .over_focused(options.over_focused)
+            };
+            let runs = Handler { text, first_window, handler };
+            bindings.bind(by, binding, runs)
+        });
+        // Taken as they are undone: the same ids come back when their owner
+        // binds these again.
+        let ids = RefCell::new(ids.collect::<Vec<u32>>());
+        drop(bindings);
+        changed(cx);
         let unbind = closure(cx, Vec::new(), move |cx, _, _| {
-            unbind(cx, first_id..first_id + count)?;
+            unbind(cx, ids.take());
             Ok(V::undefined())
         })?;
         undo_with_owner(cx, &unbind);
@@ -391,16 +392,16 @@ native! {
 /// The implicit first window `id` opened: the `forFocus` bindings made in it
 /// while it rendered are its own.
 pub(crate) fn first_window_opened(cx: Ctx, id: NodeId) {
-    let mut moved = false;
-    for binding in keymap(cx).bindings.borrow_mut().iter_mut() {
-        if binding.first_window == Some(id) {
-            binding.window = binding.first_window.take();
-            moved = true;
-        }
+    let mut bindings = keymap(cx).bindings.borrow_mut();
+    let made_in_it = bindings
+        .iter()
+        .filter(|(_, _, runs)| runs.first_window == Some(id));
+    let ids: Vec<u32> = made_in_it.map(|(binding, ..)| binding.id).collect();
+    for binding in ids {
+        bindings.update(binding, |b| b.in_window(id));
     }
-    if moved && let Err(js::Throw) = send(cx) {
-        js::report_exception(cx);
-    }
+    drop(bindings);
+    changed(cx);
 }
 
 /// `bind(keystroke, action | null, { context? })`.
@@ -427,7 +428,7 @@ fn bind_action(cx: Ctx, keys: Raw, action: Raw, options: Raw) -> R<V> {
     };
     with_actions(cx, |a| a.bind(&keys, action, context.as_deref()))
         .map_err(|e| type_error(cx, &format!("keymap.bind: {e}")))?;
-    send(cx)?;
+    actions_changed(cx);
     Ok(V::undefined())
 }
 
@@ -444,7 +445,7 @@ native! {
         };
         with_actions(cx, |a| a.load_json(&json))
             .map_err(|e| type_error(cx, &format!("keymap.load: {e}")))?;
-        send(cx)?;
+        actions_changed(cx);
         Ok(V::undefined())
     }
 }
@@ -463,18 +464,12 @@ native! {
         let k = keymap(cx);
         let id = k.next.get() + 1;
         k.next.set(id);
-        let was_empty = k.bindings.borrow().is_empty() && k.handlers.borrow().is_empty();
         k.handlers.borrow_mut().push(ActionHandler {
             id,
             name,
             handler: V::dup(cx, handler),
         });
-        if was_empty {
-            let on = js::function(cx, c"onKeyCommand", on_key_command, 1)?;
-            crate::dom::set_handler(cx, ROOT_ID, EventKind::KeyCommand, on.raw())
-                .map_err(|_| js::Throw)?;
-        }
-        send(cx)?;
+        actions_changed(cx);
         let remove = closure(cx, Vec::new(), move |cx, _, _| {
             let gone: Vec<ActionHandler> = keymap(cx)
                 .handlers
@@ -483,7 +478,7 @@ native! {
                 .collect();
             if !gone.is_empty() {
                 drop(gone);
-                send(cx)?;
+                actions_changed(cx);
             }
             Ok(V::undefined())
         })?;
@@ -492,24 +487,27 @@ native! {
     }
 }
 
-/// Removes the bindings with ids in `ids` (once: later calls find none).
-fn unbind(cx: Ctx, ids: std::ops::Range<u32>) -> R<()> {
+/// Who makes a binding now: the current owner, which makes it again each
+/// time it runs. Without one (an event handler, a module's top level) nobody
+/// makes it again: each call is another.
+fn maker(cx: Ctx) -> (u32, u32) {
+    let owner = crate::reactive::owner_handle(cx);
+    if owner.0 != NONE_OWNER {
+        return owner;
+    }
     let k = keymap(cx);
-    let (gone, empty) = {
-        let mut bindings = k.bindings.borrow_mut();
-        let gone: Vec<Binding> = bindings.extract_if(.., |b| ids.contains(&b.id)).collect();
-        (gone, bindings.is_empty() && k.handlers.borrow().is_empty())
-    };
-    if gone.is_empty() {
-        return Ok(());
+    k.next.set(k.next.get() + 1);
+    (NONE_OWNER, k.next.get())
+}
+
+/// Undoes the bindings `ids`.
+fn unbind(cx: Ctx, ids: Vec<u32>) {
+    for id in ids {
+        let undone = keymap(cx).bindings.borrow_mut().undo(id);
+        // The handler is freed with no borrow held.
+        drop(undone);
     }
-    // The handlers are freed with no borrow held.
-    drop(gone);
-    if empty {
-        crate::dom::set_handler(cx, ROOT_ID, EventKind::KeyCommand, UNDEFINED)
-            .map_err(|_| js::Throw)?;
-    }
-    send(cx)
+    changed(cx);
 }
 
 /// The function undoing a binding runs when the current owner (a
@@ -526,16 +524,31 @@ pub(crate) fn undo_with_owner(cx: Ctx, unbind: &V) {
     }
 }
 
-/// Sends the table to the platform.
-fn send(cx: Ctx) -> R<()> {
+/// A binding came, went or changed: [`send`] runs as the turn's ops are
+/// taken.
+fn changed(cx: Ctx) {
+    crate::dom::shared(cx).keymap_changed.set(true);
+}
+
+/// [`changed`], for an action's keystroke or handler.
+fn actions_changed(cx: Ctx) {
+    keymap(cx).actions_changed.set(true);
+    changed(cx);
+}
+
+/// Sends the table to the platform, if it is another than the last one.
+pub(crate) fn send(cx: Ctx) -> R<()> {
+    let k = keymap(cx);
+    if !(k.bindings.borrow_mut().settle() | k.actions_changed.take()) {
+        return Ok(());
+    }
     // The keystrokes whose root action has a handler. Contexts come from
     // the focus chain; until elements carry them, only root bindings (no
     // context) fire here.
-    let k = keymap(cx);
-    let action_keys: Vec<nsh_core::keymap::Keystroke> = if k.handlers.borrow().is_empty() {
+    let handlers = k.handlers.borrow();
+    let handled: Vec<Keystroke> = if handlers.is_empty() {
         Vec::new()
     } else {
-        let handlers = k.handlers.borrow();
         with_actions(cx, |a| {
             a.keystrokes()
                 .into_iter()
@@ -546,25 +559,29 @@ fn send(cx: Ctx) -> R<()> {
                 .collect()
         })
     };
-    let mut table: Vec<KeyBinding> = action_keys
-        .iter()
-        .enumerate()
-        .map(|(i, key)| KeyBinding::new(ACTION_IDS + i as u32, *key, When::Auto, false))
-        .collect();
-    *k.action_keys.borrow_mut() = action_keys;
-    let bindings = keymap(cx).bindings.borrow();
-    let views = bindings.iter().map(|b| {
-        let binding = KeyBinding::new(b.id, b.keystroke, b.options.when, b.options.repeat)
-            .passing_through(b.options.pass_through)
-            .focus_keys(b.options.for_focus)
-            .over_focused(b.options.over_focused);
-        match b.window {
-            Some(window) => binding.in_window(window),
-            None => binding,
-        }
+    let mut sent = k.action_keys.borrow_mut();
+    let actions = handled.into_iter().map(|key| {
+        let at = sent.iter().position(|&k| k == key).unwrap_or_else(|| {
+            sent.push(key);
+            sent.len() - 1
+        });
+        KeyBinding::new(ACTION_IDS + at as u32, key, When::Auto, false)
     });
-    table.extend(views);
-    drop(bindings);
+    let bindings = k.bindings.borrow();
+    let mut table = Vec::with_capacity(actions.len() + bindings.len());
+    table.extend(actions);
+    table.extend(bindings.iter().map(|(&b, ..)| b));
+    let listening = !bindings.is_empty() || !handlers.is_empty();
+    drop((handlers, sent, bindings));
+    if listening != k.listening.replace(listening) {
+        let on = if listening {
+            js::function(cx, c"onKeyCommand", on_key_command, 1)?
+        } else {
+            V::undefined()
+        };
+        crate::dom::set_handler(cx, ROOT_ID, EventKind::KeyCommand, on.raw())
+            .map_err(|_| js::Throw)?;
+    }
     let op = Op::SetProp {
         id: ROOT_ID,
         prop: Prop::Keymap(Arc::new(nsh_core::keymap::Keymap::new(table))),
@@ -587,12 +604,13 @@ unsafe extern "C" fn on_key_command(
         if id >= ACTION_IDS {
             return run_action(cx, id - ACTION_IDS);
         }
-        let found = keymap(cx)
-            .bindings
-            .borrow()
-            .iter()
-            .find(|b| b.id == id)
-            .map(|b| (b.handler.clone_ref(), b.text.clone(), b.window));
+        let found = {
+            let bindings = keymap(cx).bindings.borrow();
+            let found = bindings.get(id);
+            found.map(|(binding, _, runs)| {
+                (runs.handler.clone_ref(), runs.text.clone(), binding.window)
+            })
+        };
         // A binding removed since the platform matched it.
         let Some((handler, text, window)) = found else {
             return Ok(V::undefined());
@@ -807,3 +825,69 @@ export interface Keymap {
   label(keystroke: string): string;
 }
 "#;
+
+#[cfg(test)]
+mod tests {
+    use nsh_core::{EventPayload, PayloadValue};
+
+    use super::*;
+    use crate::Host;
+
+    /// The ids in the table queued since the last call, if one was.
+    fn table(host: &Host) -> Option<Vec<u32>> {
+        let ops = host.take_ops().ops;
+        ops.into_iter().rev().find_map(|op| match op {
+            Op::SetProp {
+                prop: Prop::Keymap(table),
+                ..
+            } => Some(table.bindings().iter().map(|b| b.id).collect()),
+            _ => None,
+        })
+    }
+
+    fn press(host: &Host, id: u32) {
+        let id = EventPayload::Value(PayloadValue::Number(f64::from(id)));
+        host.dispatch_event(ROOT_ID, EventKind::KeyCommand, &id);
+    }
+
+    #[test]
+    fn a_shortcut_its_owner_binds_again_keeps_its_id() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { effect, keymap, signal } from "nsh";
+            const count = signal(0);
+            globalThis.heard = [];
+            keymap.bind("f1", () => count.set(count() + 1));
+            let undo;
+            effect(() => {
+                const n = count(), undone = undo;
+                undo = keymap.bind("tab", () => heard.push(n), { repeat: n > 2 });
+                // The one made before is undone already, not this one.
+                undone?.();
+            });
+            globalThis.other = () => {
+                undo();
+                keymap.bind("tab", () => heard.push("other"), { repeat: true });
+            };
+            "#,
+        )
+        .unwrap();
+        assert_eq!(table(&host), Some(vec![1, 2]));
+        for _ in 0..2 {
+            press(&host, 1);
+            press(&host, 2);
+            assert_eq!(table(&host), None, "the platform has this table");
+        }
+        // Another one, as it fires on repeats, then one of another owner.
+        press(&host, 1);
+        press(&host, 2);
+        assert_eq!(table(&host), Some(vec![1, 3]));
+        host.eval_source("other()").unwrap();
+        press(&host, 3);
+        assert_eq!(table(&host), Some(vec![1, 4]));
+        press(&host, 4);
+        host.eval_source(r#"if (heard.join() !== "1,2,other") throw Error(`heard ${heard}`);"#)
+            .unwrap();
+    }
+}

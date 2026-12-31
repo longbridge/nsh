@@ -15,9 +15,7 @@
 //! layout's character of the same key, as menus do, so shortcuts work on
 //! any layout.
 
-use std::{borrow::Cow, fmt, sync::Arc};
-
-use rustc_hash::FxHashMap;
+use std::{borrow::Cow, fmt};
 
 use crate::platform::Os;
 
@@ -792,10 +790,6 @@ impl From<bool> for OverFocused {
 #[doc(hidden)]
 pub const OVERLAY_ESCAPE: u32 = u32::MAX - 1;
 
-/// The ids from here up are those the core gives Escape, from `u32::MAX` down:
-/// they say what Escape does and in which window ([`OVERLAY_ESCAPE`]).
-const ESCAPE_IDS: u32 = 3 << 30;
-
 /// One binding of a [`Keymap`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyBinding {
@@ -892,18 +886,6 @@ impl KeyBinding {
     /// ([`OverFocused::Pointer`]).
     fn over_pointer_focus(&self) -> bool {
         self.over_focused == OverFocused::Pointer
-    }
-
-    /// Whether this is `before` still, whose options may be others now. An
-    /// action's id is its place in the app's table, where another one may be.
-    fn is_still(&self, before: &KeyBinding) -> bool {
-        self.id == before.id && self.keystroke == before.keystroke
-    }
-
-    /// Whether this is `before` made again: the same but for its id.
-    fn is_again(&self, before: &KeyBinding) -> bool {
-        let id = self.id;
-        *self == KeyBinding { id, ..*before }
     }
 }
 
@@ -1224,93 +1206,181 @@ impl Keymap {
     }
 }
 
-/// A surface's table as the platform has it. The platform may have matched a
-/// key with it before it learned of the next one, so an id there stays with its
-/// binding, or with the one made again in its place (an effect that binds a
-/// shortcut does that each time it runs), and is no other one's in the next.
-#[derive(Debug, Default)]
-pub(crate) struct MountedKeymap {
-    table: Arc<Keymap>,
-    /// The own ids of the bindings that have another id there, by that one.
-    own: FxHashMap<u32, u32>,
-    /// How many ids it gave that are no binding's own, from [`ESCAPE_IDS`]
-    /// down.
-    spares: u32,
+/// The bindings one side of an app makes (its views, its JS), oldest first,
+/// with the ids the platform reports them by. `B` is who makes one, with
+/// whatever else tells it from another, and `T` what it runs.
+///
+/// The app hears of a key after the platform matched it. An effect may have
+/// run again meanwhile, which undoes its bindings and makes them anew. So a
+/// binding the same `B` makes again in the same turn keeps its id, and that
+/// key runs it. It keeps its place too, so the table is still the one the
+/// platform has. No other binding ever gets its id.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct KeyBindings<B, T> {
+    list: Vec<Bound<B, T>>,
+    /// The last id given.
+    last: u32,
+    /// How many of `list` are undone.
+    undone: usize,
+    /// None before this place in `list` is undone: [`Self::find_undone`]
+    /// looks from here.
+    first_undone: usize,
+    /// The table is another than at the last [`Self::settle`].
+    changed: bool,
 }
 
-impl MountedKeymap {
-    /// Takes over the app's table, whose bindings have their own ids. The
-    /// table to mount, `None` when the platform has the same.
-    pub(crate) fn update(&mut self, app: &Keymap) -> Option<Arc<Keymap>> {
-        let mut table = app.clone();
-        let mut own = FxHashMap::default();
-        let give = |binding: &mut KeyBinding, id: u32, own: &mut FxHashMap<u32, u32>| {
-            if binding.id != id {
-                own.insert(id, binding.id);
-                binding.id = id;
-            }
-        };
-        for (before, now) in [
-            (&self.table.bindings, &mut table.bindings),
-            (&self.table.typed, &mut table.typed),
-        ] {
-            // Each as the app had it, with its id on the platform.
-            let mut before: Vec<(KeyBinding, u32)> = before
-                .iter()
-                .filter(|b| b.id < ESCAPE_IDS)
-                .map(|b| {
-                    let id = self.own.get(&b.id).copied().unwrap_or(b.id);
-                    (KeyBinding { id, ..*b }, b.id)
-                })
-                .collect();
-            // The newest first, as a key finds them.
-            let mut new: Vec<&mut KeyBinding> =
-                now.iter_mut().rev().filter(|b| b.id < ESCAPE_IDS).collect();
-            let same: [fn(&KeyBinding, &KeyBinding) -> bool; 2] =
-                [KeyBinding::is_still, KeyBinding::is_again];
-            for same in same {
-                new.retain_mut(|binding| {
-                    let at = before.iter().rposition(|(b, _)| same(binding, b));
-                    if let Some(at) = at {
-                        give(binding, before.remove(at).1, &mut own);
-                    }
-                    at.is_none()
-                });
-            }
-            for binding in new {
-                // The platform may have its id for another: for the one made
-                // again in its place, or for the action that was where this
-                // one is now in the app's table.
-                let mut id = binding.id;
-                if self.has(id) {
-                    self.spares += 1;
-                    id = ESCAPE_IDS - self.spares;
-                }
-                give(binding, id, &mut own);
-            }
+/// One of [`KeyBindings`].
+#[derive(Debug)]
+struct Bound<B, T> {
+    binding: KeyBinding,
+    by: B,
+    /// `None` once undone: it goes with the turn.
+    runs: Option<T>,
+}
+
+impl<B, T> Default for KeyBindings<B, T> {
+    fn default() -> Self {
+        Self::after(0)
+    }
+}
+
+impl<B, T> KeyBindings<B, T> {
+    /// None yet; their ids come after `id`.
+    pub fn after(id: u32) -> Self {
+        KeyBindings {
+            list: Vec::new(),
+            last: id,
+            undone: 0,
+            first_undone: 0,
+            changed: false,
         }
-        self.own = own;
-        if table == *self.table {
+    }
+
+    /// How many there are.
+    pub fn len(&self) -> usize {
+        self.list.len() - self.undone
+    }
+
+    /// Whether there are none.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The bindings, oldest first, with who made each and what it runs.
+    pub fn iter(&self) -> impl Iterator<Item = (&KeyBinding, &B, &T)> {
+        let bound = self.list.iter();
+        bound.filter_map(|b| Some((&b.binding, &b.by, b.runs.as_ref()?)))
+    }
+
+    /// Binding `id`, with who made it and what it runs.
+    pub fn get(&self, id: u32) -> Option<(&KeyBinding, &B, &T)> {
+        let bound = &self.list[self.position(id)?];
+        Some((&bound.binding, &bound.by, bound.runs.as_ref()?))
+    }
+
+    /// Where binding `id` is in `list`.
+    fn position(&self, id: u32) -> Option<usize> {
+        let is_it = |at: &usize| self.list.get(*at).is_some_and(|b| b.binding.id == id);
+        // Those bound together are undone together, one after the other.
+        let next = self.first_undone + self.undone;
+        // Their ids ascend, but for one that moved behind a newer one.
+        let sorted = || self.list.partition_point(|b| b.binding.id < id);
+        Some(next)
+            .filter(is_it)
+            .or_else(|| Some(sorted()).filter(is_it))
+            .or_else(|| (0..self.list.len()).find(is_it))
+    }
+
+    /// Adds `binding`, whose id is given here, as the newest of its
+    /// keystroke. Returns the id.
+    pub fn bind(&mut self, by: B, binding: KeyBinding, runs: T) -> u32
+    where
+        B: PartialEq,
+    {
+        let Some(at) = self.find_undone(&by, &binding) else {
+            self.last += 1;
+            self.list.push(Bound {
+                binding: KeyBinding {
+                    id: self.last,
+                    ..binding
+                },
+                by,
+                runs: Some(runs),
+            });
+            self.changed = true;
+            return self.last;
+        };
+        self.list[at].runs = Some(runs);
+        self.undone -= 1;
+        if at == self.first_undone {
+            self.first_undone += 1;
+        }
+        let id = self.list[at].binding.id;
+        // Behind it may be only undone ones, as while an effect that made
+        // many makes them again.
+        let newest = self.undone == self.list.len() - self.first_undone;
+        let same_key =
+            |b: &Bound<B, T>| b.runs.is_some() && b.binding.keystroke == binding.keystroke;
+        if !newest && self.list[at + 1..].iter().any(same_key) {
+            self.list[at..].rotate_left(1);
+            self.first_undone = self.first_undone.min(at);
+            self.changed = true;
+        }
+        id
+    }
+
+    /// Where `binding` of `by` still is, undone in this turn.
+    fn find_undone(&self, by: &B, binding: &KeyBinding) -> Option<usize>
+    where
+        B: PartialEq,
+    {
+        if self.undone == 0 {
             return None;
         }
-        self.table = Arc::new(table);
-        Some(self.table.clone())
+        let same = |b: &Bound<B, T>| {
+            let id = b.binding.id;
+            b.runs.is_none() && b.by == *by && b.binding == KeyBinding { id, ..*binding }
+        };
+        let at = self.list[self.first_undone..].iter().position(same)?;
+        Some(self.first_undone + at)
     }
 
-    /// The own id of the binding the platform has as `id`; 0, which is no
-    /// binding's, once it went.
-    pub(crate) fn own_id(&self, id: u32) -> u32 {
-        if id >= ESCAPE_IDS || self.has(id) {
-            self.own.get(&id).copied().unwrap_or(id)
-        } else {
-            0
+    /// Undoes binding `id`. Returns what it ran, to be dropped with no
+    /// borrow held.
+    pub fn undo(&mut self, id: u32) -> Option<T> {
+        let at = self.position(id)?;
+        let runs = self.list[at].runs.take()?;
+        if self.undone == 0 || at < self.first_undone {
+            self.first_undone = at;
         }
+        self.undone += 1;
+        Some(runs)
     }
 
-    /// Whether the platform has a binding as `id`.
-    fn has(&self, id: u32) -> bool {
-        let mut bindings = self.table.bindings.iter().chain(&self.table.typed);
-        bindings.any(|b| b.id == id)
+    /// Makes binding `id` what `change` makes of it.
+    pub fn update(&mut self, id: u32, change: impl FnOnce(KeyBinding) -> KeyBinding) {
+        let Some(at) = self.position(id) else {
+            return;
+        };
+        let bound = &mut self.list[at];
+        let new = change(bound.binding);
+        self.changed |= bound.runs.is_some() && new != bound.binding;
+        bound.binding = new;
+    }
+
+    /// The turn is over: what was undone in it is gone. Returns whether the
+    /// table is another than at the last call.
+    pub fn settle(&mut self) -> bool {
+        if self.undone > 0 {
+            let undone = self
+                .list
+                .extract_if(self.first_undone.., |b| b.runs.is_none());
+            undone.for_each(drop);
+            self.undone = 0;
+            self.changed = true;
+        }
+        std::mem::take(&mut self.changed)
     }
 }
 
@@ -1339,125 +1409,85 @@ pub fn typed_payload(id: u32, text: &str) -> crate::EventPayload {
     ])
 }
 
-/// The binding's id in a [`crate::EventKind::KeyCommand`] payload, alone or
-/// with the text typed ([`typed_payload`]).
-pub(crate) fn payload_id(payload: &mut crate::EventPayload) -> Option<&mut f64> {
-    let value = match payload {
-        crate::EventPayload::Value(value) => value,
-        crate::EventPayload::Map(fields) => &mut fields.iter_mut().find(|f| f.0 == "id")?.1,
-        _ => return None,
-    };
-    match value {
-        crate::PayloadValue::Number(id) => Some(id),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A table of bindings by their ids and keystrokes.
-    fn table_of(bindings: &[(u32, &str)]) -> Keymap {
-        let bind = |&(id, keys): &(u32, &str)| {
-            let keystroke = Keystroke::parse_with(keys, false).unwrap();
-            KeyBinding::new(id, keystroke, When::Always, false)
-        };
-        Keymap::new(bindings.iter().map(bind).collect())
+    fn on(key: &str) -> KeyBinding {
+        let keystroke = Keystroke::parse_with(key, false).unwrap();
+        KeyBinding::new(0, keystroke, When::Auto, false)
     }
 
-    /// The platform's ids of `mounted`'s bindings, each with its own.
-    fn ids(mounted: &MountedKeymap) -> Vec<(u32, u32)> {
-        let bindings = mounted.table.bindings.iter().chain(&mounted.table.typed);
-        bindings.map(|b| (b.id, mounted.own_id(b.id))).collect()
+    /// What `keys` holds, oldest first: the ids and what they run.
+    fn listed(keys: &KeyBindings<&str, u32>) -> Vec<(u32, u32)> {
+        keys.iter().map(|(b, _, &runs)| (b.id, runs)).collect()
     }
 
     #[test]
-    fn a_binding_made_again_keeps_the_id_the_platform_has() {
-        let mut mounted = MountedKeymap::default();
-        assert!(mounted.update(&table_of(&[])).is_none(), "nothing yet");
-        assert!(mounted.update(&table_of(&[(1, "tab")])).is_some());
-        for again in [2, 3] {
-            let same = mounted.update(&table_of(&[(again, "tab")]));
-            assert!(same.is_none(), "the platform has this table");
-            assert_eq!(ids(&mounted), [(1, again)]);
+    fn a_binding_made_again_keeps_its_id_and_its_place() {
+        let mut keys = KeyBindings::default();
+        let ids = ["tab", "enter", "f1"].map(|key| keys.bind("effect", on(key), 1));
+        assert_eq!(ids, [1, 2, 3]);
+        assert!(keys.settle());
+        // One of them, then all in another order: the table stays.
+        assert_eq!(keys.undo(2), Some(1));
+        assert_eq!(keys.bind("effect", on("enter"), 2), 2);
+        assert!(!keys.settle());
+        for id in ids {
+            assert!(keys.undo(id).is_some());
         }
-        // Another keystroke is another binding, and one that went for good
-        // leaves its id to nobody.
-        mounted.update(&table_of(&[(3, "tab"), (4, "enter")]));
-        assert_eq!(ids(&mounted), [(1, 3), (4, 4)]);
-        mounted.update(&table_of(&[(4, "enter")]));
-        assert_eq!(mounted.own_id(1), 0);
-        mounted.update(&table_of(&[(4, "enter"), (5, "tab")]));
-        assert_eq!(ids(&mounted), [(4, 4), (5, 5)]);
-        // Of two alike, the newest is the newest again.
-        mounted.update(&table_of(&[(5, "tab"), (6, "tab")]));
-        mounted.update(&table_of(&[(5, "tab"), (7, "tab")]));
-        assert_eq!(ids(&mounted), [(5, 5), (6, 7)]);
-        mounted.update(&table_of(&[(8, "tab"), (9, "tab")]));
-        assert_eq!(ids(&mounted), [(5, 8), (6, 9)]);
-        // With other options it is another one: a platform may be repeating
-        // the key held.
-        let mut again = table_of(&[(8, "tab"), (10, "tab")]);
-        again.bindings[1].repeat = true;
-        mounted.update(&again);
-        assert_eq!(ids(&mounted), [(5, 8), (10, 10)]);
-    }
-
-    /// A page's Escape goes as another page with one comes over it, and is
-    /// back with the page while the other one stays.
-    #[test]
-    fn a_binding_that_comes_back_takes_no_id_from_another() {
-        let mut mounted = MountedKeymap::default();
-        mounted.update(&table_of(&[(1, "escape")]));
-        mounted.update(&table_of(&[(2, "escape")]));
-        assert_eq!(ids(&mounted), [(1, 2)]);
-        mounted.update(&table_of(&[(1, "escape"), (2, "escape")]));
-        let spare = ESCAPE_IDS - 1;
-        assert_eq!(ids(&mounted), [(spare, 1), (1, 2)]);
-        mounted.update(&table_of(&[(1, "escape"), (3, "escape"), (2, "escape")]));
-        assert_eq!(ids(&mounted), [(spare, 1), (3, 3), (1, 2)]);
-        mounted.update(&table_of(&[(1, "escape")]));
-        assert_eq!(ids(&mounted), [(spare, 1)]);
-        assert_eq!(mounted.own_id(1), 0, "the page that closed had it");
-    }
-
-    /// The id of an action is its place in the app's table, where another one
-    /// may be in the next.
-    #[test]
-    fn an_actions_id_goes_to_no_other_action() {
-        const FIRST: u32 = 1 << 30;
-        let mut mounted = MountedKeymap::default();
-        mounted.update(&table_of(&[(FIRST, "mod+s"), (FIRST + 1, "mod+k")]));
-        mounted.update(&table_of(&[(FIRST, "mod+k")]));
-        assert_eq!(ids(&mounted), [(FIRST + 1, FIRST)]);
-        assert_eq!(mounted.own_id(FIRST), 0);
-        mounted.update(&table_of(&[(FIRST, "mod+s"), (FIRST + 1, "mod+k")]));
-        assert_eq!(ids(&mounted), [(FIRST, FIRST), (FIRST + 1, FIRST + 1)]);
-        mounted.update(&table_of(&[(FIRST, "mod+o"), (FIRST + 1, "mod+k")]));
-        let spare = ESCAPE_IDS - 1;
-        assert_eq!(ids(&mounted), [(spare, FIRST), (FIRST + 1, FIRST + 1)]);
-        assert_eq!(mounted.own_id(FIRST), 0);
+        assert!(keys.is_empty());
+        for (key, id) in [("f1", 3), ("tab", 1), ("enter", 2)] {
+            assert_eq!(keys.bind("effect", on(key), 3), id);
+        }
+        assert_eq!(listed(&keys), [(1, 3), (2, 3), (3, 3)]);
+        assert!(!keys.settle());
     }
 
     #[test]
-    fn the_cores_escape_keeps_an_id_of_its_own() {
-        let mut mounted = MountedKeymap::default();
-        mounted.update(&table_of(&[(OVERLAY_ESCAPE, "escape")]));
-        mounted.update(&table_of(&[(1, "escape")]));
-        assert_eq!(ids(&mounted), [(1, 1)]);
-        assert_eq!(mounted.own_id(OVERLAY_ESCAPE), OVERLAY_ESCAPE);
-        mounted.update(&table_of(&[(OVERLAY_ESCAPE, "escape")]));
-        assert_eq!(ids(&mounted), [(OVERLAY_ESCAPE, OVERLAY_ESCAPE)]);
+    fn no_other_binding_gets_the_id_of_one() {
+        let mut keys = KeyBindings::default();
+        let first = keys.bind("effect", on("tab"), 1);
+        keys.undo(first);
+        // Another's, and one that fires otherwise.
+        assert_eq!(keys.bind("other", on("tab"), 2), 2);
+        let repeats = KeyBinding {
+            repeat: true,
+            ..on("tab")
+        };
+        assert_eq!(keys.bind("effect", repeats, 3), 3);
+        assert_eq!(keys.get(first), None);
+        assert!(keys.settle());
+        // The table without it was sent.
+        assert_eq!(keys.bind("effect", on("tab"), 4), 4);
+        assert_eq!(keys.undo(first), None);
+        assert_eq!(listed(&keys), [(2, 2), (3, 3), (4, 4)]);
     }
 
     #[test]
-    fn typed_characters_take_no_keystrokes_id() {
-        let mut mounted = MountedKeymap::default();
-        let typed = table_of(&[(2, "a")]).bindings;
-        mounted.update(&table_of(&[(1, "a")]));
-        mounted.update(&table_of(&[]).with_typed(typed));
-        assert_eq!(ids(&mounted), [(2, 2)]);
+    fn a_binding_made_again_is_the_newest_of_its_keystroke() {
+        let mut keys = KeyBindings::default();
+        let old = keys.bind("page", on("escape"), 1);
+        keys.bind("page", on("tab"), 1);
+        keys.bind("popup", on("escape"), 1);
+        assert!(keys.settle());
+        keys.undo(old);
+        assert_eq!(keys.bind("page", on("escape"), 2), old);
+        assert_eq!(listed(&keys), [(2, 1), (3, 1), (old, 2)]);
+        assert!(keys.settle(), "the newest that may fire wins");
+        assert_eq!(keys.undo(old), Some(2));
+    }
+
+    #[test]
+    fn a_binding_changed_in_place_keeps_its_id() {
+        let mut keys = KeyBindings::default();
+        let id = keys.bind("effect", on("escape"), 1);
+        assert!(keys.settle());
+        keys.update(id, |b| b.passing_through(false));
+        assert!(!keys.settle());
+        keys.update(id, |b| b.passing_through(true));
+        assert!(keys.settle());
+        assert!(keys.get(id).unwrap().0.pass_through);
     }
 
     fn typed_table() -> Keymap {

@@ -195,17 +195,21 @@ impl<M: TextEngine> Core<M> {
 
     /// A batch carries one keymap: each item holds the whole table, so
     /// the last replaces the ones before it, and a platform rebuilds its
-    /// shortcuts once however many bindings changed in the commit, and only
-    /// when the table is another than it has.
-    pub(super) fn settle_keymap(&mut self) {
-        let last = self.mount.iter().rev().find_map(|m| match m {
-            MountItem::Keymap(keymap) => Some(keymap),
-            _ => None,
+    /// shortcuts once however many bindings changed in the commit.
+    pub(super) fn drop_superseded_keymaps(&mut self) {
+        let Some(last) = self
+            .mount
+            .iter()
+            .rposition(|m| matches!(m, MountItem::Keymap(_)))
+        else {
+            return;
+        };
+        let mut at = 0;
+        self.mount.retain(|m| {
+            let i = at;
+            at += 1;
+            i == last || !matches!(m, MountItem::Keymap(_))
         });
-        let Some(last) = last else { return };
-        let keymap = self.mounted_keymap.update(last);
-        self.mount.retain(|m| !matches!(m, MountItem::Keymap(_)));
-        self.mount.extend(keymap.map(MountItem::Keymap));
     }
 
     /// The focus a pointer gave came or went: the keymap whose bindings

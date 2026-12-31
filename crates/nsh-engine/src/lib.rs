@@ -5116,31 +5116,22 @@ impl<M: TextEngine + 'static> Driver<M> {
                 }
                 true
             }
-            Message::Event(
-                id,
-                event @ (EventKind::AuxClick | EventKind::KeyCommand),
-                payload,
-                lifetime,
-            ) => {
+            Message::Event(id, EventKind::AuxClick, payload, lifetime) => {
                 // Preceding `onMouseUp` (or inner `onAuxClick`) handlers in the
                 // same turn may have removed or disabled the pressed target or
                 // an outer listener. Commit their ops and Rust bindings before
-                // deciding whether this `AuxClick` still dispatches. A handler
-                // may also have made the shortcut of a `KeyCommand` again: the
-                // core has to know the new one before it looks for it.
+                // deciding whether this `AuxClick` still dispatches.
                 let script = self.script.as_ref();
                 self.state.deliver_queued_events(script);
                 self.state.dispatch_mouse_moves(script);
-                if event == EventKind::AuxClick || self.state.changed_keymap(script) {
-                    let batch = self.state.commit(script);
-                    if !self.quitting {
-                        self.state.submit_mount(&*self.sink, batch);
-                    }
+                let batch = self.state.commit(script);
+                if !self.quitting {
+                    self.state.submit_mount(&*self.sink, batch);
                 }
                 handle(
                     self.script.as_ref(),
                     &mut self.state,
-                    Message::Event(id, event, payload, lifetime),
+                    Message::Event(id, EventKind::AuxClick, payload, lifetime),
                 )
             }
             Message::Advance(by, advance, done) => {
@@ -6640,24 +6631,6 @@ impl<M: TextEngine> State<M> {
         self.core.take_events(&mut self.events);
         self.deliver_events(script);
     }
-
-    /// Whether the shortcuts changed since the last commit.
-    fn changed_keymap(&mut self, script: Option<&Script>) -> bool {
-        if let Some(script) = script {
-            script.take_ops(&mut self.ops, &mut self.op_runs);
-        }
-        self.core.changed_keys()
-            || self.ops.iter().any(|op| {
-                matches!(
-                    op,
-                    Op::SetProp {
-                        prop: nsh_core::Prop::Keymap(_),
-                        ..
-                    }
-                )
-            })
-    }
-
     /// Ends the measured wake-up that began at `started`
     /// ([`EngineControl::set_perf_monitor`]).
     fn record_perf(&mut self, started: Option<Instant>) {

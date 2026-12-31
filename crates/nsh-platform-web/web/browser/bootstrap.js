@@ -6064,6 +6064,11 @@
 	const ACTION_IDS = 1 << 30;
 	function createKeymap(invoke, reactive, dom, platform, wake, hot) {
 		let next = 1, entries = [], handlers = [];
+		let undone = [];
+		const idOf = (identity) => {
+			const at = identity ? undone.findIndex((entry) => entry.identity === identity) : -1;
+			return at < 0 ? next++ : undone.splice(at, 1)[0].id;
+		};
 		let made = false;
 		const call = (name, op, args) => {
 			try {
@@ -6140,13 +6145,24 @@
 				const when = options?.when, repeat = !!options?.repeat, passThrough = !!options?.passThrough, forFocus = !!options?.forFocus, overFocused = options?.overFocused === "pointer" ? "pointer" : !!options?.overFocused;
 				if (when !== void 0 && when !== "always" && when !== "notEditing") throw new TypeError("keymap.bind: when must be always or notEditing");
 				if (typeof options?.overFocused === "string" && overFocused !== "pointer") throw new TypeError("keymap.bind: overFocused must be a boolean or pointer");
+				const owner = reactive.getOwner();
 				const added = pairs.map(([text, handler]) => {
 					if (typeof handler !== "function") throw new TypeError(`keymap.bind: the handler of ${JSON.stringify(text)} is not a function`);
 					if (next >= 4294967295) throw new RangeError("shortcut IDs exhausted");
+					const identity = owner && JSON.stringify([
+						owner,
+						text,
+						when,
+						repeat,
+						passThrough,
+						forFocus,
+						overFocused
+					]);
 					return {
 						text,
 						handler,
-						id: next++,
+						id: idOf(identity),
+						identity,
 						when,
 						repeat,
 						passThrough,
@@ -6164,6 +6180,10 @@
 					send("bind", remaining);
 					entries = remaining;
 					removed = true;
+					if (!undone.length) queueMicrotask(() => {
+						undone = [];
+					});
+					undone = [...undone, ...added].sort((a, b) => a.id - b.id);
 					hot?.forgetUndo(unbind);
 				};
 				undo(unbind);

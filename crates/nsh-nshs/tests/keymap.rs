@@ -63,20 +63,23 @@ fn press(app: &mut nsh_nshs::App, id: u32) -> Vec<Op> {
     take(app)
 }
 
-#[test]
-fn keymap_binds_runs_and_unbinds() {
+fn start(path: &str, source: &str) -> nsh_nshs::App {
     let _ = env_logger::builder().is_test(true).try_init();
-    let path =
-        format!("{}/tests/fixtures/keymap.tsx", env!("CARGO_MANIFEST_DIR")).replace('\\', "/");
-    let source = std::fs::read_to_string(&path).unwrap();
     let env = Environment {
         os: Os::Windows,
         ..Environment::default()
     };
-    let mut app = match nsh_nshs::App::start_with(&path, &source, &[], &env) {
+    match nsh_nshs::App::start_with(path, source, &[], &env) {
         Ok(app) => app,
         Err(e) => panic!("{e}"),
-    };
+    }
+}
+
+#[test]
+fn keymap_binds_runs_and_unbinds() {
+    let path =
+        format!("{}/tests/fixtures/keymap.tsx", env!("CARGO_MANIFEST_DIR")).replace('\\', "/");
+    let mut app = start(&path, &std::fs::read_to_string(&path).unwrap());
     let ops = take(&mut app);
     let lines = log(&ops);
     let lines: Vec<&str> = lines.lines().collect();
@@ -158,4 +161,35 @@ fn keymap_binds_runs_and_unbinds() {
     // A binding removed since the platform matched it does nothing.
     let ops = press(&mut app, k.id);
     assert_eq!(log(&ops), "");
+}
+
+/// F2 makes an effect bind Tab again, and F3's action goes once it ran.
+const AGAIN: &str = r#"import { effect, keymap, mount, signal, Text } from "nsh";
+
+const count = signal(0);
+const log = signal("");
+keymap.bind("f2", (): void => count.set(count() + 1));
+effect(() => {
+  const n = count();
+  keymap.bind("tab", (): void => log.set(`tab ${n}`));
+});
+keymap.load([{ bindings: { f3: "app::Close", f4: "app::Save" } }]);
+const close = keymap.onAction("app::Close", (): void => close());
+keymap.onAction("app::Save", (): void => log.set("save"));
+mount(() => <Text>{log()}</Text>);
+"#;
+
+#[test]
+fn a_key_matched_before_a_shortcut_was_bound_again_runs_it() {
+    let mut app = start("Again.tsx", AGAIN);
+    let first = table(&take(&mut app)).expect("a table");
+    let id = |key| find(&first, key).expect(key).id;
+    for n in 1..=2 {
+        let ops = press(&mut app, id("f2"));
+        assert!(table(&ops).is_none(), "the platform has this table");
+        assert_eq!(log(&press(&mut app, id("tab"))), format!("tab {n}"));
+    }
+    let ops = press(&mut app, id("f3"));
+    assert!(find(&table(&ops).expect("a table"), "f3").is_none());
+    assert_eq!(log(&press(&mut app, id("f4"))), "save");
 }

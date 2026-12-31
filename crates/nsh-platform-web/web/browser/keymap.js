@@ -10,6 +10,14 @@ const ACTION_IDS = 1 << 30;
 
 export function createKeymap(invoke, reactive, dom, platform, wake, hot) {
   let next = 1, entries = [], handlers = [];
+  // The entries undone in this turn, by id. An effect that runs again undoes
+  // its bindings, then makes them anew: one the same owner makes again gets
+  // its id back, so that a key matched before runs it. No other gets that id.
+  let undone = [];
+  const idOf = identity => {
+    const at = identity ? undone.findIndex(entry => entry.identity === identity) : -1;
+    return at < 0 ? next++ : undone.splice(at, 1)[0].id;
+  };
   // `name`: the function an error is of. `made`: Rust has this app's action keymap.
   let made = false;
   const call = (name, op, args) => {
@@ -63,10 +71,12 @@ export function createKeymap(invoke, reactive, dom, platform, wake, hot) {
       const when = options?.when, repeat = !!options?.repeat, passThrough = !!options?.passThrough, forFocus = !!options?.forFocus, overFocused = options?.overFocused === "pointer" ? "pointer" : !!options?.overFocused;
       if (when !== undefined && when !== "always" && when !== "notEditing") throw new TypeError("keymap.bind: when must be always or notEditing");
       if (typeof options?.overFocused === "string" && overFocused !== "pointer") throw new TypeError("keymap.bind: overFocused must be a boolean or pointer");
+      const owner = reactive.getOwner();
       const added = pairs.map(([text, handler]) => {
         if (typeof handler !== "function") throw new TypeError(`keymap.bind: the handler of ${JSON.stringify(text)} is not a function`);
         if (next >= 0xffffffff) throw new RangeError("shortcut IDs exhausted");
-        return { text, handler, id: next++, when, repeat, passThrough, forFocus, overFocused };
+        const identity = owner && JSON.stringify([owner, text, when, repeat, passThrough, forFocus, overFocused]);
+        return { text, handler, id: idOf(identity), identity, when, repeat, passThrough, forFocus, overFocused };
       });
       const updated = [...entries, ...added];
       send("bind", updated); entries = updated;
@@ -75,6 +85,8 @@ export function createKeymap(invoke, reactive, dom, platform, wake, hot) {
         if (removed) return;
         const remaining = entries.filter(entry => !added.includes(entry));
         send("bind", remaining); entries = remaining; removed = true;
+        if (!undone.length) queueMicrotask(() => { undone = []; });
+        undone = [...undone, ...added].sort((a, b) => a.id - b.id);
         hot?.forgetUndo(unbind);
       };
       undo(unbind);

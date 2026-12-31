@@ -288,6 +288,7 @@ fn an_action_hears_a_key_the_platform_matched_before_another_one_went() {
     let (engine, rx) = start(ACTIONS);
     let keymap = table_of(&rx, 2);
     press(&engine, &keymap, "cmd+k", false);
+    assert!(shows(&rx, "ran close"));
     press(&engine, &keymap, "cmd+s", false);
     assert!(shows(&rx, "ran close save"));
 }

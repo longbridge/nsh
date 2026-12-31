@@ -8822,19 +8822,13 @@ impl<M: TextEngine> Core<M> {
     /// on a fallback listener ([`crate::ops::Prop::ContextMenuFallback`])
     /// goes to the app's listener around it, a JS handler as a Rust one
     /// (the engine hands JS the events no component took, on the node it
-    /// names). A shortcut's comes with the id its binding has now, not the
-    /// one the platform has (`MountedKeymap`). Any other event stays.
+    /// names). Any other event stays.
     pub fn event_target(
         &self,
         id: NodeId,
         kind: EventKind,
-        mut payload: EventPayload,
+        payload: EventPayload,
     ) -> (NodeId, EventPayload) {
-        if kind == EventKind::KeyCommand
-            && let Some(binding) = crate::keymap::payload_id(&mut payload)
-        {
-            *binding = f64::from(self.mounted_keymap.own_id(*binding as u32));
-        }
         if kind == EventKind::ContextMenu
             && let EventPayload::ContextMenu(event) = &payload
             && let Some((outer, event)) = self.context_menu_outer(id, event)
@@ -9884,13 +9878,13 @@ impl<M: TextEngine> Core<M> {
     /// Runs the handler of a view's binding, with the text typed or else the
     /// keystroke as written.
     fn run_view_key(&mut self, binding: u32, typed: Option<String>) {
-        let (found, app) = {
+        let found = {
             let keys = self.components.executor.keys.borrow();
-            let app = keys.list.iter().any(|k| k.binding.id == binding && k.app);
-            (keys.handler(binding), app)
+            let found = keys.list.get(binding);
+            found.map(|(_, by, (text, handler))| (text.clone(), handler.clone(), by.app))
         };
         // A binding removed since the platform matched it.
-        if let Some((text, handler)) = found {
+        if let Some((text, handler, app)) = found {
             let text = typed.map_or(text, Rc::from);
             // One of every window's reads the focused window's scheme; a
             // window's own runs under its owner, in that window.
@@ -10006,8 +10000,8 @@ impl<M: TextEngine> Core<M> {
     fn window_of_binding(&self, id: u32) -> Option<NodeId> {
         let owner = {
             let keys = self.components.executor.keys.borrow();
-            let key = keys.list.iter().find(|k| k.binding.id == id && !k.app)?;
-            key.owner
+            let (_, by, _) = keys.list.get(id).filter(|(_, by, _)| !by.app)?;
+            by.owner
         };
         self.host_and_window_of_owner(owner).1
     }
@@ -11805,12 +11799,6 @@ impl<M: TextEngine> Core<M> {
         });
     }
 
-    /// Whether views' shortcuts came or went since the last commit.
-    #[doc(hidden)]
-    pub fn changed_keys(&self) -> bool {
-        self.components.executor.keys.borrow().changed
-    }
-
     /// The root's shortcuts follow the views' bindings coming and going:
     /// the table JS's and theirs make, listened to while either has one.
     pub(super) fn sync_keys(&mut self) {
@@ -11821,7 +11809,7 @@ impl<M: TextEngine> Core<M> {
         }
         let needs_update = {
             let mut keys = self.components.executor.keys.borrow_mut();
-            let changed = std::mem::take(&mut keys.changed);
+            let changed = keys.list.settle() | std::mem::take(&mut keys.changed);
             let tree_changed = std::mem::take(&mut keys.tree_changed);
             // A binding of a window that was not mounted yet is placed
             // once it is; a tracked host detached/re-inserted updates its
@@ -11882,15 +11870,12 @@ impl<M: TextEngine> Core<M> {
         // `OverFocused::Always` come after both, so they win over the components';
         // the overlays' Escape (a popup closing) and a drag's stay last.
         let js = self.components.js_keymap.bindings();
-        let bindings = js
-            .iter()
-            .filter(|b| !b.comes_after_views())
-            .chain(views.iter().filter(|b| !b.comes_after_views()))
-            .chain(js.iter().filter(|b| b.comes_after_views()))
-            .chain(views.iter().filter(|b| b.comes_after_views()))
-            .copied()
-            .chain(overlay)
-            .collect();
+        let mut bindings = Vec::with_capacity(js.len() + views.len() + overlay.len());
+        for last in [false, true] {
+            let these = js.iter().chain(&views);
+            bindings.extend(these.filter(|b| b.comes_after_views() == last));
+        }
+        bindings.extend(overlay);
         Arc::new(crate::keymap::Keymap::new(bindings).with_typed(typed))
     }
 
