@@ -1105,6 +1105,7 @@ pub fn verify_download(
         ));
     }
     crate::runs_on(&package, host).map_err(|e| e.to_string())?;
+    crate::runs_code(&package)?;
     Ok(package.app)
 }
 
@@ -1146,6 +1147,7 @@ pub fn verify_extension_download(
         roots,
         policy: policy.clone(),
         profile: host.clone(),
+        code: EXTENSION_CODE,
     };
     let trust = host.trust(dir)?;
     let bytes = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
@@ -1352,7 +1354,26 @@ pub(crate) struct ExtensionHost {
     policy: Policy,
     /// What the app offers packages: an extension needs at most this.
     profile: HostProfile,
+    /// The version of the code its VM takes ([`code_version`]).
+    code: &'static str,
 }
+
+/// The version of the code of extensions an app of `bundle` runs: QuickJS's
+/// bytecode (or the source, for another version's), nshs's sources.
+fn code_version(bundle: &Bundle) -> &'static str {
+    #[cfg(feature = "nshs")]
+    if bundle.is_nshs() {
+        return nsh_nshs::extensions::EXTENSION_VERSION;
+    }
+    let _ = bundle;
+    EXTENSION_CODE
+}
+
+/// [`code_version`] of an app of no bundle at hand: the VM there is.
+#[cfg(feature = "js-core")]
+const EXTENSION_CODE: &str = crate::BYTECODE_VERSION;
+#[cfg(not(feature = "js-core"))]
+const EXTENSION_CODE: &str = nsh_nshs::extensions::EXTENSION_VERSION;
 
 type Host = ExtensionHost;
 
@@ -1394,6 +1415,7 @@ impl ExtensionHost {
                 .collect(),
             policy: bundle.policy.clone(),
             profile: profile.clone(),
+            code: code_version(bundle),
         })
     }
 
@@ -1469,7 +1491,7 @@ fn verify_extension(
             reason,
         })
     };
-    let package = match trust.verify(bytes, crate::BYTECODE_VERSION) {
+    let package = match trust.verify(bytes, host.code) {
         Ok(package) => package,
         Err(err @ nsh_package::Error::RuntimeTooOld { .. }) => {
             return Err(incompatible(err.to_string()));
@@ -1510,6 +1532,14 @@ fn verify_extension(
     }
     if let Err(unmet) = crate::runs_on(&package, &host.profile) {
         return Err(incompatible(unmet.to_string()));
+    }
+    #[cfg(feature = "nshs")]
+    if host.code == nsh_nshs::extensions::EXTENSION_VERSION && package.bytecode().is_none() {
+        return Err(incompatible(
+            "it was published for apps on QuickJS (`nsh publish --extension --nshs` makes one \
+             for apps on either)"
+                .into(),
+        ));
     }
     if let Some(json) = &package.capabilities {
         let (declared, dropped) = nsh_core::access::Capabilities::from_json_lenient(json)
@@ -1975,7 +2005,7 @@ pub(crate) fn read_confined_asset(base: &Path, rel: &str) -> Result<Vec<u8>, Str
     read_confined_file(
         base,
         &segments,
-        nsh_js::runtime_extensions::MAX_PACKAGE_BYTES,
+        nsh_core::runtime::extension_requests::MAX_PACKAGE_BYTES,
     )
 }
 
@@ -2174,7 +2204,7 @@ impl ExtensionTrial {
         let bytes = read_confined_file(
             &self.dir,
             &[&self.trying_file],
-            nsh_js::runtime_extensions::MAX_PACKAGE_BYTES,
+            nsh_core::runtime::extension_requests::MAX_PACKAGE_BYTES,
         )?;
         {
             let _trust = TRUST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -2236,6 +2266,8 @@ pub(crate) struct RuntimeExtensionInstall {
     pub(crate) info: nsh_core::runtime::ExtensionInfo,
     pub(crate) source: String,
     pub(crate) bytecode: Option<Vec<u8>>,
+    /// (nshs's stacks need none.)
+    #[cfg_attr(not(feature = "js-core"), allow(dead_code))]
     pub(crate) source_map: Option<Arc<str>>,
     pub(crate) assets: Option<PathBuf>,
     pub(crate) trial: Arc<ExtensionTrial>,
@@ -2253,7 +2285,7 @@ fn current_extension_info(
     let bytes = read_confined_file(
         dir,
         &[CURRENT],
-        nsh_js::runtime_extensions::MAX_PACKAGE_BYTES,
+        nsh_core::runtime::extension_requests::MAX_PACKAGE_BYTES,
     )
     .ok()?;
     let package = verify_extension(trust, &bytes, Some(id), host).ok()?;
@@ -2308,7 +2340,7 @@ fn write_atomic_confined(dir: &Path, filename: &str, bytes: &[u8]) -> Result<(),
 /// app id, API compatibility, host profile, capability ceiling, and bounded
 /// sizes) before touching disk or the running VM.
 pub(crate) fn install_extension_runtime(
-    source: nsh_js::runtime_extensions::Source,
+    source: nsh_core::runtime::extension_requests::Source,
     updates: &Path,
     host: &ExtensionHost,
     running_builds: &std::collections::HashMap<String, u64>,
@@ -2319,20 +2351,20 @@ pub(crate) fn install_extension_runtime(
     let extensions_root = ensure_confined_dir(updates, &[EXTENSIONS])?;
 
     let (bytes, staged_id) = match source {
-        nsh_js::runtime_extensions::Source::Bytes(bytes) => {
+        nsh_core::runtime::extension_requests::Source::Bytes(bytes) => {
             if bytes.is_empty() {
                 return Err("extension package is empty".into());
             }
-            if bytes.len() > nsh_js::runtime_extensions::MAX_PACKAGE_BYTES {
+            if bytes.len() > nsh_core::runtime::extension_requests::MAX_PACKAGE_BYTES {
                 return Err(format!(
                     "extension package size {} exceeds limit of {} bytes",
                     bytes.len(),
-                    nsh_js::runtime_extensions::MAX_PACKAGE_BYTES
+                    nsh_core::runtime::extension_requests::MAX_PACKAGE_BYTES
                 ));
             }
             (bytes, None)
         }
-        nsh_js::runtime_extensions::Source::Staged(id) => {
+        nsh_core::runtime::extension_requests::Source::Staged(id) => {
             if !is_valid_extension_id(&id) {
                 return Err(format!("{id:?} is no extension id"));
             }
@@ -2343,7 +2375,7 @@ pub(crate) fn install_extension_runtime(
             let bytes = read_confined_file(
                 &extensions_root,
                 &[&id, NEXT],
-                nsh_js::runtime_extensions::MAX_PACKAGE_BYTES,
+                nsh_core::runtime::extension_requests::MAX_PACKAGE_BYTES,
             )
             .map_err(|e| format!("no staged package for extension {id:?}: {e}"))?;
             (bytes, Some(id))
@@ -2411,8 +2443,12 @@ pub(crate) fn install_extension_runtime(
         return Err(err);
     }
     if staged_id.is_some()
-        && read_confined_file(&dir, &[NEXT], nsh_js::runtime_extensions::MAX_PACKAGE_BYTES)
-            .is_ok_and(|next_bytes| next_bytes == bytes)
+        && read_confined_file(
+            &dir,
+            &[NEXT],
+            nsh_core::runtime::extension_requests::MAX_PACKAGE_BYTES,
+        )
+        .is_ok_and(|next_bytes| next_bytes == bytes)
     {
         remove(&dir.join(NEXT));
     }
@@ -3384,6 +3420,7 @@ mod tests {
                     ..Policy::default()
                 },
                 profile: any_host(),
+                code: crate::BYTECODE_VERSION,
             }
         }
     }
@@ -4435,7 +4472,7 @@ mod tests {
 
         // Activate staged package -> writes trying-<sha256>.nshpkg and unpacks assets.
         let v2_install = install_extension_runtime(
-            nsh_js::runtime_extensions::Source::Staged(EXT.into()),
+            nsh_core::runtime::extension_requests::Source::Staged(EXT.into()),
             &updates,
             &host,
             &empty_running,
@@ -4497,7 +4534,7 @@ mod tests {
             ("same_build", same_build),
         ] {
             let err = install_extension_runtime(
-                nsh_js::runtime_extensions::Source::Bytes(bytes),
+                nsh_core::runtime::extension_requests::Source::Bytes(bytes),
                 &updates,
                 &host,
                 &empty_running,
@@ -4508,7 +4545,7 @@ mod tests {
         for bad_id in ["", ".", "..", "../escape", "a/b", "ext#1"] {
             assert!(
                 install_extension_runtime(
-                    nsh_js::runtime_extensions::Source::Staged(bad_id.into()),
+                    nsh_core::runtime::extension_requests::Source::Staged(bad_id.into()),
                     &updates,
                     &host,
                     &empty_running,
@@ -4526,7 +4563,7 @@ mod tests {
             ..Ext::default()
         });
         let v3_fail = install_extension_runtime(
-            nsh_js::runtime_extensions::Source::Bytes(v3),
+            nsh_core::runtime::extension_requests::Source::Bytes(v3),
             &updates,
             &host,
             &empty_running,
@@ -4548,7 +4585,7 @@ mod tests {
             ..Ext::default()
         });
         let v4_ok = install_extension_runtime(
-            nsh_js::runtime_extensions::Source::Bytes(v4.clone()),
+            nsh_core::runtime::extension_requests::Source::Bytes(v4.clone()),
             &updates,
             &host,
             &empty_running,
@@ -4570,7 +4607,7 @@ mod tests {
         uninstall_extension_runtime(EXT, &updates).unwrap();
         assert!(
             install_extension_runtime(
-                nsh_js::runtime_extensions::Source::Bytes(ext_keys.extension(Ext {
+                nsh_core::runtime::extension_requests::Source::Bytes(ext_keys.extension(Ext {
                     build: 3,
                     ..Ext::default()
                 })),
@@ -4582,7 +4619,7 @@ mod tests {
             "rollback below accepted build 4 must stay blocked after uninstall"
         );
         let reinstalled = install_extension_runtime(
-            nsh_js::runtime_extensions::Source::Bytes(v4),
+            nsh_core::runtime::extension_requests::Source::Bytes(v4),
             &updates,
             &host,
             &empty_running,
@@ -4687,14 +4724,14 @@ mod tests {
             ..Ext::default()
         });
         let r2 = install_extension_runtime(
-            nsh_js::runtime_extensions::Source::Bytes(v2.clone()),
+            nsh_core::runtime::extension_requests::Source::Bytes(v2.clone()),
             &updates,
             &host,
             &empty_running,
         )
         .unwrap();
         let r3 = install_extension_runtime(
-            nsh_js::runtime_extensions::Source::Bytes(v3.clone()),
+            nsh_core::runtime::extension_requests::Source::Bytes(v3.clone()),
             &updates,
             &host,
             &empty_running,
@@ -4740,7 +4777,7 @@ mod tests {
             ..Ext::default()
         });
         let r1 = install_extension_runtime(
-            nsh_js::runtime_extensions::Source::Bytes(v1),
+            nsh_core::runtime::extension_requests::Source::Bytes(v1),
             &updates,
             &host,
             &empty_running,
@@ -4756,7 +4793,7 @@ mod tests {
         });
         assert!(
             install_extension_runtime(
-                nsh_js::runtime_extensions::Source::Bytes(alias),
+                nsh_core::runtime::extension_requests::Source::Bytes(alias),
                 &updates,
                 &host,
                 &empty_running,
@@ -4790,7 +4827,7 @@ mod tests {
             });
             assert!(
                 install_extension_runtime(
-                    nsh_js::runtime_extensions::Source::Bytes(sym_pkg),
+                    nsh_core::runtime::extension_requests::Source::Bytes(sym_pkg),
                     &updates,
                     &host,
                     &empty_running,
@@ -4826,11 +4863,11 @@ mod tests {
         std::fs::create_dir_all(&ext_dir).unwrap();
         let oversized = std::fs::File::create(ext_dir.join(NEXT)).unwrap();
         oversized
-            .set_len((nsh_js::runtime_extensions::MAX_PACKAGE_BYTES + 1) as u64)
+            .set_len((nsh_core::runtime::extension_requests::MAX_PACKAGE_BYTES + 1) as u64)
             .unwrap();
         assert!(
             install_extension_runtime(
-                nsh_js::runtime_extensions::Source::Staged(EXT.into()),
+                nsh_core::runtime::extension_requests::Source::Staged(EXT.into()),
                 &updates,
                 &host,
                 &empty_running,
@@ -4856,7 +4893,7 @@ mod tests {
         let colliding = build(&contents, &ext_keys.release, &ext_keys.cert).unwrap();
         assert!(
             install_extension_runtime(
-                nsh_js::runtime_extensions::Source::Bytes(colliding),
+                nsh_core::runtime::extension_requests::Source::Bytes(colliding),
                 &updates,
                 &host,
                 &empty_running,
@@ -4898,7 +4935,7 @@ mod tests {
         assert!(raw.len() > compressed.len());
 
         let ready = install_extension_runtime(
-            nsh_js::runtime_extensions::Source::Bytes(compressed),
+            nsh_core::runtime::extension_requests::Source::Bytes(compressed),
             &updates,
             &host,
             &empty_running,

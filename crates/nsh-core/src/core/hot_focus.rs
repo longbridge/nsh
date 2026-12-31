@@ -175,6 +175,13 @@ impl<M: TextEngine> Core<M> {
         let length = input.value.encode_utf16().count() as u32;
         let caret = selection.filter(|_| !input.config.caret_hidden);
         self.hot_focus = None;
+        // The platform drops the focus of the old one as it takes the new
+        // one's: told to, a phone would put its keyboard away between.
+        if let Some(old) = self.blur_told {
+            self.mount.retain(|item| {
+                !matches!(item, MountItem::Command { id, command: Command::Blur } if *id == old)
+            });
+        }
         self.commands.push((id, Command::Focus));
         // An editor's sink has no caret of its own: the editor places it.
         if let Some((start, end)) = caret {

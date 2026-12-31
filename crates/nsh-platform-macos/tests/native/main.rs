@@ -274,6 +274,8 @@ mod web_frames;
 #[cfg(target_os = "macos")]
 mod web_load_wait;
 #[cfg(target_os = "macos")]
+mod web_mouse_order;
+#[cfg(target_os = "macos")]
 mod web_rust_access;
 #[cfg(target_os = "macos")]
 mod web_url_scheme_component;
@@ -590,6 +592,8 @@ fn main() {
                 video_controls::run();
             } else if std::env::var_os("NSH_WEB_LOAD_WAIT_CHECK_ONLY").is_some() {
                 web_load_wait::run();
+            } else if std::env::var_os("NSH_WEB_MOUSE_ORDER_CHECK_ONLY").is_some() {
+                web_mouse_order::run();
             } else if std::env::var_os("NSH_WEB_RUST_ACCESS_CHECK_ONLY").is_some() {
                 web_rust_access::run();
             } else if std::env::var_os("NSH_WEB_URL_SCHEME_COMPONENT_CHECK_ONLY").is_some() {
@@ -817,6 +821,7 @@ fn main() {
                 download_redirect::run();
                 web_frames::run();
                 web_load_wait::run();
+                web_mouse_order::run();
                 video_controls::run();
                 web_rust_access::run();
                 web_url_scheme_component::run();

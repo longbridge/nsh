@@ -31,6 +31,8 @@ cargo test -p nsh-platform-macos --features dev   # includes AppKit tests that n
 cargo test -p nsh-platform-macos --test accessibility
 cargo build -p nsh-macos-host                     # ./target/debug/nsh-macos-host
 cargo test -p nsh-platform-macos --test native -- --ignored # desktop session required
+# A tap on a web button when an input method answers mouseUp first:
+NSH_WEB_MOUSE_ORDER_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # A hosted native component keeps its size when glass activates Auto Layout:
 NSH_NATIVE_LAYOUT_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # Host bounds scaling, composed with NSH scroll zoom:
@@ -199,6 +201,15 @@ row containing column headers, and each column and cell links to its column head
 `accessibility` test reads these relationships through `NSAccessibility`, including clipping, hiding and row presses.
 
 ## Architecture
+
+On WebKit builds before [325795@main](https://commits.webkit.org/325795@main), an input method can
+answer `mouseUp` before `mouseDown` during a trackpad tap. The page then misses the click. While
+`NshWKWebView` handles a mouse event, `native/web_mouse.rs` forwards the input context’s asynchronous
+answers to WebKit in event order per view. A drag joins them only while an earlier event waits for its
+answer, and moves without a button never do, so neither costs more once the press is answered. Keyboard
+input keeps the original context. Leaving a window
+flushes outstanding events. A move within the same window keeps them pending so the input method can
+still consume them. Closing the view or losing the web process discards them.
 
 Web view downloads (`native.rs`) are opt-in through `onDownload`. Response policy uses WebKit's MIME support
 flag when it does not select a download, preserving the default cancellation of unshowable types. A response

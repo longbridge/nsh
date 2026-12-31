@@ -221,6 +221,20 @@ pub(crate) fn publish(options: PublishOptions<'_>) -> anyhow::Result<()> {
         let bytes = fs::read(&asset.source).with_context(|| format!("read {}", asset.path))?;
         assets.push((asset.path.clone(), bytes));
     }
+    // For apps on nshs: compiled, and in place of the script, which they
+    // do not run, its TypeScript.
+    let mut version = nsh_js::BYTECODE_VERSION;
+    if crate::nshs::packages_apps() {
+        let step = crate::ui::Step::start("compiling with nshs");
+        let info = crate::build::app_info(&entry, config);
+        (built.bytecode, built.code) = crate::nshs::publish(&entry, info)?;
+        version = crate::nshs::code_version();
+        built.source_map = None;
+        step.done(format!(
+            "compiled with nshs, {}",
+            crate::ui::bytes(built.bytecode.len())
+        ));
+    }
     let separate_map = match options.source_map {
         SourceMapOut::Package => None,
         SourceMapOut::File => built.source_map.take(),
@@ -235,8 +249,7 @@ pub(crate) fn publish(options: PublishOptions<'_>) -> anyhow::Result<()> {
         version: config.version.clone().unwrap_or_else(|| "1.0.0".to_owned()),
         build: build_number.into(),
     };
-    let mut contents =
-        Contents::new(app, built.code).bytecode(built.bytecode, nsh_js::BYTECODE_VERSION);
+    let mut contents = Contents::new(app, built.code).bytecode(built.bytecode, version);
     if let Some(capabilities) = &built.capabilities {
         contents = contents.capabilities(capabilities.to_json());
     }
@@ -460,7 +473,14 @@ pub(crate) fn verify(
         )?;
         store.update_revocations(list)?;
     }
-    let verified = store.verify(&bytes, nsh_js::BYTECODE_VERSION)?;
+    let mut verified = store.verify(&bytes, nsh_js::BYTECODE_VERSION)?;
+    let mut code = "for this runtime";
+    for version in crate::nshs::code_versions() {
+        if verified.bytecode().is_none() {
+            verified = store.verify(&bytes, version)?;
+            code = "for apps on nshs";
+        }
+    }
     check_files(&bytes)?;
     println!(
         "valid: {}{} {} (build {}), release key {}, sha256 {}, {} assets, bytecode {}",
@@ -476,7 +496,7 @@ pub(crate) fn verify(
         verified.sha256,
         verified.assets.len(),
         if verified.bytecode().is_some() {
-            "for this runtime"
+            code
         } else {
             "for another runtime (the source runs)"
         }
