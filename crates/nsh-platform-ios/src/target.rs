@@ -28,7 +28,7 @@ use objc2_ui_kit::{
 
 use crate::{
     input,
-    mount::SharedMounter,
+    mount::{SharedMounter, correct_before_press},
     press::{PressAt, PressRecognizer},
 };
 
@@ -81,6 +81,7 @@ define_class!(
             let id = view.tag() as NodeId;
             let link = recognizer.link();
             let at = recognizer.at();
+            correct_before_press(&self.ivars().mounter, self.mtm(), Some(&view));
             // Press out first, then the press, as in React Native.
             if recognizer.release() {
                 match link {

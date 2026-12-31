@@ -67,6 +67,25 @@ pub(crate) type MounterCell = MainThreadBound<RefCell<Option<Mounter>>>;
 /// The mounter of one surface, shared with native callbacks.
 pub(crate) type SharedMounter = Arc<MounterCell>;
 
+/// Has the keyboard make the correction it has pending in the focused editor
+/// before a press acts, so that a Send button reads the corrected word.
+/// `pressed` is the view pressed, if it is the app's.
+pub(crate) fn correct_before_press(
+    mounter: &SharedMounter,
+    mtm: MainThreadMarker,
+    pressed: Option<&UIView>,
+) {
+    let editor = match mounter.get(mtm).try_borrow() {
+        Ok(m) => m.as_ref().and_then(Mounter::corrected_on_press),
+        Err(_) => None,
+    };
+    // The mounter is free again for the change this makes, which the engine
+    // hears before the press.
+    if let Some(editor) = editor {
+        crate::input::make_correction(&editor, pressed);
+    }
+}
+
 enum Native {
     /// The surface root (owned by the platform).
     Root(Retained<UIView>),
@@ -4174,6 +4193,17 @@ impl Mounter {
             root.native.view().window().map(|w| w.endEditing(true));
         }
         self.restore_root_focus();
+    }
+
+    /// The focused input's view, if a press makes its pending correction.
+    fn corrected_on_press(&self) -> Option<Retained<UIView>> {
+        match self.slot(self.focused?) {
+            Some(Slot {
+                native: Native::Input(input),
+                ..
+            }) => input.corrected_on_press().map(|view| view.retain()),
+            _ => None,
+        }
     }
 
     /// The input being edited.

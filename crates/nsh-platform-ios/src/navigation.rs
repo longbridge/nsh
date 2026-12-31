@@ -57,7 +57,7 @@ use objc2_ui_kit::{
 
 use crate::{
     bottom_bar::Update as BottomBarUpdate,
-    mount::SharedMounter,
+    mount::{SharedMounter, correct_before_press},
     native_view::NshView,
     state_words::StateWords,
     system_menu_button::keep_item_order,
@@ -2122,6 +2122,7 @@ define_class!(
         #[unsafe(method(nshPress:))]
         fn press(&self, _sender: Option<&NSObject>) {
             let ivars = self.ivars();
+            correct_before_press(&ivars.mounter, self.mtm(), None);
             if let Ok(mut m) = ivars.mounter.get(self.mtm()).try_borrow_mut()
                 && let Some(m) = m.as_mut()
             {
@@ -2168,15 +2169,7 @@ define_class!(
         #[unsafe(method(nshPress:))]
         fn press(&self, _sender: Option<&NSObject>) {
             let ivars = self.ivars();
-            let press_id = ivars.press_id.get();
-            if press_id == 0 {
-                return;
-            }
-            if let Ok(mut m) = ivars.mounter.get(self.mtm()).try_borrow_mut()
-                && let Some(m) = m.as_mut()
-            {
-                m.menu_id_event(press_id, None);
-            }
+            menu_select(&ivars.mounter, self.mtm(), ivars.press_id.get(), None);
         }
     }
 );
@@ -2275,6 +2268,7 @@ pub(crate) fn menu_select(
     if id == 0 {
         return;
     }
+    correct_before_press(mounter, mtm, None);
     if let Ok(mut m) = mounter.get(mtm).try_borrow_mut()
         && let Some(m) = m.as_mut()
     {

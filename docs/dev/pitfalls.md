@@ -431,7 +431,11 @@ Things that were found the hard way. Read the section of the area you change bef
   the word it will correct (`UIKeyboardImpl`'s `autocorrectPromptRectsForInput:`, drawn in the text effects window). A
   sink's own layout is a point wide, a glyph to a line, so the prompt showed lines above the editor's caret: a sink
   gives no rect (`CGRectNull`, for which UIKit shows no prompt), unless an input method composes in it, whose
-  candidates are placed by its marked text's rect (`sink_text_rect`).
+  candidates are placed by its marked text's rect (`sink_text_rect`). Without the prompt UIKit does not make the
+  correction either when the user taps elsewhere, as it does in a field that shows one, and a Send button read the word
+  as it was typed. So a press, a header button's too, and a menu's item make it first (`correct_before_press`): the
+  keyboard finishes the word when it hears from the sink that the selection changes. A press on the bar over the keyboard
+  leaves the word alone in both.
 - **A `UITextView`'s lines are TextKit's, not the core's**: TextKit lays a line out at the font's unrounded line height
   (19.09 points for the 16-point system font, where CoreText, which measures the input, gives 19) and takes no
   `lineHeight`. A text area as tall as its text (`onContentSizeChange`) held a line a point taller than its box, so an

@@ -3183,6 +3183,17 @@ impl Input {
         self.config.as_ref().is_some_and(is_sink)
     }
 
+    /// The view of an input whose pending correction a press makes
+    /// ([`corrects_on_press`]).
+    pub(crate) fn corrected_on_press(&self) -> Option<&UIView> {
+        let view = self.editor_view();
+        let composing = marked_text(view).is_some();
+        self.config
+            .as_ref()
+            .is_some_and(|c| corrects_on_press(c, composing))
+            .then_some(view)
+    }
+
     /// What return does (`submitBehavior`, resolved by the core).
     pub(crate) fn submit(&self) -> SubmitBehavior {
         self.config
@@ -3959,6 +3970,36 @@ fn hidden_caret_rect(view: &UIView, ivars: &InputIvars) -> CGRect {
         .unwrap_or_else(|| CGRect::new(view.bounds().origin, CGSize::ZERO))
 }
 
+/// Whether NSH has the keyboard make the correction it has pending in an
+/// input when the user presses elsewhere: in a sink. UIKit does it in a field
+/// that shows its text, by the prompt over the word, for which a sink gives no
+/// rect ([`sink_text_rect`]). A composition is the input method's.
+fn corrects_on_press(config: &InputConfig, composing: bool) -> bool {
+    is_sink(config) && config.auto_correct && !composing
+}
+
+/// Has the keyboard make the correction it has pending in `editor`: it
+/// finishes the word when it hears that the caret moves. Not for a press on
+/// the bar over the keyboard, as in a field that shows its text.
+pub(crate) fn make_correction(editor: &UIView, pressed: Option<&UIView>) {
+    // SAFETY: UITextField and UITextView redeclare `inputAccessoryView` and
+    // adopt UITextInput, whose `inputDelegate` is the keyboard's (nil without
+    // the focus).
+    unsafe {
+        let bar: Option<Retained<UIView>> = msg_send![editor, inputAccessoryView];
+        if let (Some(bar), Some(pressed)) = (bar, pressed)
+            && pressed.isDescendantOfView(&bar)
+        {
+            return;
+        }
+        let keyboard: Option<Retained<AnyObject>> = msg_send![editor, inputDelegate];
+        if let Some(keyboard) = keyboard {
+            let _: () = msg_send![&keyboard, selectionWillChange: editor];
+            let _: () = msg_send![&keyboard, selectionDidChange: editor];
+        }
+    }
+}
+
 /// Whether an input gives no rect for its text: a sink, unless an input
 /// method composes in it ([`sink_text_rect`]).
 fn hides_text_rect(sink: bool, composing: bool) -> bool {
@@ -4074,6 +4115,21 @@ mod tests {
         c.style.color = Color::TRANSPARENT;
         c.caret_hidden = false;
         assert!(!is_sink(&c));
+    }
+
+    #[test]
+    // InputConfig is non-exhaustive outside nsh-core.
+    #[allow(clippy::field_reassign_with_default)]
+    fn a_press_makes_the_correction_only_in_a_sink() {
+        let mut c = InputConfig::default();
+        c.auto_correct = true;
+        assert!(!corrects_on_press(&c, false), "UIKit does it in a field");
+        c.caret_hidden = true;
+        c.style.color = Color::TRANSPARENT;
+        assert!(corrects_on_press(&c, false));
+        assert!(!corrects_on_press(&c, true), "the input method's text");
+        c.auto_correct = false;
+        assert!(!corrects_on_press(&c, false));
     }
 
     #[test]
