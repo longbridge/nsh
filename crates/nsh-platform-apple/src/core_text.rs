@@ -4990,26 +4990,35 @@ mod cjk_latin_kern_tests {
     /// What [`cjk_latin_kern`] relies on, which CoreText does not document:
     /// the kern takes the space even from text whose language has it. In no
     /// need of a user's language, so a system that changes this fails here.
+    ///
+    /// Against its own pieces, not the same text in a language without the
+    /// space: that can take its Han characters from another font, which
+    /// follows the user's languages, and they differ in width.
     #[test]
     fn the_kern_takes_the_space_away() {
-        for text in ["中a中", "a中", "中文120hz的"] {
-            let whole = 0..text.encode_utf16().count();
-            let width = |language, kern| {
-                let string = in_system_font(text, language, std::slice::from_ref(&whole), kern);
+        for pieces in [
+            &["中", "a", "中"][..],
+            &["a", "中"],
+            &["中文", "120hz", "的"],
+        ] {
+            let width = |text: &str, kern| {
+                let whole = 0..text.encode_utf16().count();
+                let string = in_system_font(text, "zh-Hans", std::slice::from_ref(&whole), kern);
                 // SAFETY: a valid attributed string.
                 let line = unsafe { CTLine::with_attributed_string(&string) };
                 line_width(&line)
             };
-            let none = width("en", None);
-            assert!(width("zh-Hans", None) - none > 1.0, "{text:?} has a space");
+            let text = pieces.concat();
+            let space = |kern| {
+                let apart: CGFloat = pieces.iter().map(|piece| width(piece, kern)).sum();
+                width(&text, kern) - apart
+            };
+            assert!(space(None) > 1.0, "{text:?} has a space");
             // A span's own kern replaces it: its letter spacing, or zero
             // for its kerning turned off.
             for kern in [NO_SPACE_KERN, 0.0, 2.0] {
-                let (kerned, none) = (width("zh-Hans", Some(kern)), width("en", Some(kern)));
-                assert!(
-                    (kerned - none).abs() < 0.01,
-                    "{text:?} with {kern}: {kerned}, not {none}"
-                );
+                let space = space(Some(kern));
+                assert!(space.abs() < 0.01, "{text:?} with {kern}: {space} left");
             }
         }
     }
