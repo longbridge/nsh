@@ -422,25 +422,32 @@ impl Attrs {
         }
     }
 
+    /// The rare attributes of `self` and of `old`: `empty`, made when it is
+    /// needed, for the one without.
+    #[inline]
+    pub(crate) fn rare_pair<'a>(
+        &'a self,
+        old: &'a Attrs,
+        empty: &'a std::cell::OnceCell<RareAttrs>,
+    ) -> (&'a RareAttrs, &'a RareAttrs) {
+        let of = |attrs: &'a Attrs| match &attrs.rare {
+            Some(rare) => &**rare,
+            None => empty.get_or_init(RareAttrs::default),
+        };
+        (of(self), of(old))
+    }
+
     /// The props of the fields that differ from `old`, in a fixed order.
     pub(crate) fn changes(&self, old: &Attrs, out: &mut Vec<Prop>) {
         use AccessibilityProp as A;
         if self.disabled != old.disabled {
             out.push(Prop::Native(NativeProp::Disabled(self.disabled)));
         }
-        let check_rare = self.rare.is_some() || old.rare.is_some();
-        let default_rare;
-        let (sr, or) = if check_rare {
-            default_rare = RareAttrs::default();
-            (
-                self.rare.as_deref().unwrap_or(&default_rare),
-                old.rare.as_deref().unwrap_or(&default_rare),
-            )
-        } else {
-            default_rare = RareAttrs::default();
-            (&default_rare, &default_rare)
-        };
-        if check_rare && sr.accessible != or.accessible {
+        let empty = std::cell::OnceCell::new();
+        let rare = (self.rare.is_some() || old.rare.is_some()).then(|| self.rare_pair(old, &empty));
+        if let Some((sr, or)) = rare
+            && sr.accessible != or.accessible
+        {
             out.push(Prop::Accessibility(A::Accessible(sr.accessible)));
         }
         if self.label != old.label {
@@ -448,12 +455,16 @@ impl Attrs {
                 self.label.as_ref().map(SharedString::to_arc),
             )));
         }
-        if check_rare && sr.hint != or.hint {
+        if let Some((sr, or)) = rare
+            && sr.hint != or.hint
+        {
             out.push(Prop::Accessibility(A::Hint(
                 sr.hint.as_ref().map(SharedString::to_arc),
             )));
         }
-        if check_rare && sr.description != or.description {
+        if let Some((sr, or)) = rare
+            && sr.description != or.description
+        {
             out.push(Prop::Accessibility(A::Description(
                 sr.description.as_ref().map(SharedString::to_arc),
             )));
@@ -464,13 +475,15 @@ impl Attrs {
         if self.state != old.state {
             out.push(Prop::Accessibility(A::State(self.state)));
         }
-        if check_rare && sr.value != or.value {
+        if let Some((sr, or)) = rare
+            && sr.value != or.value
+        {
             out.push(Prop::Accessibility(A::Value(sr.value.clone())));
         }
         if self.pointer_events != old.pointer_events {
             out.push(Prop::PointerEvents(self.pointer_events));
         }
-        if check_rare {
+        if let Some((sr, or)) = rare {
             if sr.src != or.src {
                 out.push(Prop::Source(sr.src.as_ref().map(|src| ImageSource {
                     uri: src.uri.to_arc(),
@@ -2761,6 +2774,17 @@ pub trait Interactive: Element {
     #[doc(hidden)]
     fn own_box(mut self) -> Self {
         super::host::set(self.node(), Prop::OwnBox(true));
+        self
+    }
+
+    /// Where its content gives the view's size along its flex direction, its
+    /// items share it by the largest flex fraction any of them needs (CSS
+    /// Flexbox's intrinsic main size), rather than by what each needs: items
+    /// sharing it equally (`flex_1`) are each as wide as the widest. For
+    /// components whose rows are columns of equal width.
+    #[doc(hidden)]
+    fn intrinsic_flex_fraction(mut self) -> Self {
+        super::host::set(self.node(), Prop::IntrinsicFlexFraction(true));
         self
     }
 

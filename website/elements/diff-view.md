@@ -300,7 +300,7 @@ function decorate({ visibleRange }: { visibleRange: DiffVisibleRange }) {
 
 Around each change `contextLines` unchanged lines show (3 by default); the unchanged lines between changes, and those
 before the first and after the last, collapse into a separator that says how many lines it hides. Pressing it shows
-them all. `expandAll` shows every line; the ref's `expand`, `expandAll()` and `collapseAll()` reveal and fold them
+them all; it is a button to screen readers (`Show 17 hidden lines`) and a stop of Tab. `expandAll` shows every line; the ref's `expand`, `expandAll()` and `collapseAll()` reveal and fold them
 from the app.
 
 `renderSeparator` draws the separators the app's way. It gets the separator (`DiffSeparator`): `gap`, the index of

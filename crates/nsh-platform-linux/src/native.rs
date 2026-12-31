@@ -413,6 +413,9 @@ pub(crate) fn deleted(surface: &Rc<Surface>, view: &NshView) {
         .focused
         .borrow_mut()
         .retain(|(focused, _)| focused != view);
+    if surface.native.hosts.borrow().is_empty() {
+        return;
+    }
     let host = surface.native.hosts.borrow_mut().remove(&view.id());
     drop(host);
 }

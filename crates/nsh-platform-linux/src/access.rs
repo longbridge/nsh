@@ -197,6 +197,7 @@ pub(crate) fn tree_changed(surface: &Surface) {
 /// sources targeting it for refresh.
 pub(crate) fn deleted(surface: &Surface, id: NodeId) {
     let mut rel = surface.relations.borrow_mut();
+    // Asked for every deleted view: an empty set still hashes the id.
     if !rel.controllers.is_empty() {
         rel.controllers.remove(&id);
     }
@@ -242,6 +243,7 @@ const FLAG_BUSY: u8 = 1 << 2;
 const FLAG_INVALID: u8 = 1 << 3;
 const FLAG_HIDDEN: u8 = 1 << 4;
 const FLAG_HAS_POPUP: u8 = 1 << 5;
+const FLAG_REQUIRED: u8 = 1 << 6;
 const STATE_FLAGS: u8 = FLAG_DISABLED | FLAG_SELECTED | FLAG_BUSY | FLAG_INVALID | FLAG_HIDDEN;
 
 /// Everything set on a view's `GtkAccessible`.
@@ -1354,6 +1356,13 @@ fn apply(view: &gtk::Accessible, old: Option<&Spec>, new: &Spec) {
             reset.push(gtk::AccessibleProperty::HasPopup);
         }
     }
+    if changed_flags & FLAG_REQUIRED != 0 {
+        if new.flag(FLAG_REQUIRED) {
+            props.push(accessible::Property::Required(true));
+        } else {
+            reset.push(gtk::AccessibleProperty::Required);
+        }
+    }
     if old.and_then(|o| o.orientation) != new.orientation {
         match new.orientation {
             Some(axis) => props.push(accessible::Property::Orientation(match axis {
@@ -1527,7 +1536,8 @@ fn spec_for(
             | (u8::from(a.state.busy) * FLAG_BUSY)
             | (u8::from(a.state.invalid) * FLAG_INVALID)
             | (u8::from(a.hidden || invisible) * FLAG_HIDDEN)
-            | (u8::from(a.state.has_popup) * FLAG_HAS_POPUP),
+            | (u8::from(a.state.has_popup) * FLAG_HAS_POPUP)
+            | (u8::from(a.state.required) * FLAG_REQUIRED),
     }
 }
 
@@ -4318,6 +4328,24 @@ mod tests {
         assert!(
             !spec_for(&with_role(Role::Button), ViewKind::View, true, None, false)
                 .flag(FLAG_INVALID)
+        );
+    }
+
+    /// A required field maps to GTK's `Required` accessible property.
+    #[test]
+    fn required() {
+        let field = Accessibility {
+            label: Some("Email".into()),
+            state: AccessibilityState {
+                required: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(spec_for(&field, ViewKind::Input, false, None, false).flag(FLAG_REQUIRED));
+        assert!(
+            !spec_for(&with_role(Role::Button), ViewKind::View, true, None, false)
+                .flag(FLAG_REQUIRED)
         );
     }
 

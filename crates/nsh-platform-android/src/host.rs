@@ -3272,6 +3272,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_tick(
     let host = unsafe { host(handle) };
     let mut anim_updates = Vec::new();
     let mut refusals = Vec::new();
+    let mut ended = Vec::new();
     let mut gpu_events = Vec::new();
     let out = {
         let mut ui = host.ui.lock().expect("ui");
@@ -3300,7 +3301,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_tick(
             } else {
                 vec![0.0]
             };
-            let shading = ui.shaders.render(host.view.as_obj(), &mut refusals);
+            let shading = (ui.shaders).render(host.view.as_obj(), &mut refusals, &mut ended);
             out[0] = if ui.animating() || shading { 1.0 } else { 0.0 };
             out
         };
@@ -3311,6 +3312,9 @@ extern "system" fn Java_com_longbridge_nsh_Native_tick(
         }
         out
     };
+    for key in ended {
+        crate::shader::tell_ended(host.view.as_obj(), key);
+    }
     if !gpu_events.is_empty()
         && let Some(control) = host.control()
     {
@@ -3565,6 +3569,28 @@ extern "system" fn Java_com_longbridge_nsh_Native_navTransition(
         reduce_motion,
     );
     runs.into()
+}
+
+/// Java let go of these pages and dialogs, which may have gone through their
+/// `transitionShader`s after the app deleted them: nothing asks for them any
+/// more.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_navShadersGone(
+    env: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+    pages: JIntArray<'_>,
+) {
+    // SAFETY: Java passes its live handle.
+    let host = unsafe { host(handle) };
+    let mut ids = vec![0; env.get_array_length(&pages).unwrap_or(0) as usize];
+    if env.get_int_array_region(&pages, 0, &mut ids).is_err() {
+        return;
+    }
+    let mut ui = host.ui.lock().expect("ui");
+    for id in ids {
+        ui.shaders.set_nav(id as u32, None);
+    }
 }
 
 /// The page or dialog transition over view `key` ends at once (a change

@@ -412,23 +412,37 @@ pub(crate) fn first_responder(view: &UIView) -> Option<Retained<UIView>> {
         .find_map(|child| first_responder(&child))
 }
 
+/// What is presented last over `window`'s app, if that is a modal.
+fn front_modal(window: &objc2_ui_kit::UIWindow) -> Option<Retained<ModalController>> {
+    let mut top = window.rootViewController()?;
+    while let Some(next) = top.presentedViewController() {
+        top = next;
+    }
+    top.downcast::<ModalController>().ok()
+}
+
 // During a focus handoff the scrub can reach the presenter. Consume it
 // only when the top modal actually blocks what is behind it (leaving
 // undimmed sheets at or below largestUndimmedDetent to let the page
 // behind handle escape).
 pub(crate) fn escape_modal(view: &UIView) -> bool {
-    let Some(mut top) = view.window().and_then(|window| window.rootViewController()) else {
-        return false;
-    };
-    while let Some(next) = top.presentedViewController() {
-        top = next;
-    }
-    let Some(modal) = top.downcast_ref::<ModalController>() else {
+    let Some(modal) = view.window().and_then(|window| front_modal(&window)) else {
         return false;
     };
     if !modal.blocks_behind() {
         return false;
     }
+    modal.cancel();
+    true
+}
+
+/// Closes the overlay open in the modal in front (a menu in a sheet) that
+/// hears the escape gesture before the modal; false without one.
+#[cfg(feature = "dev")]
+pub(crate) fn escape_overlay(window: &objc2_ui_kit::UIWindow) -> bool {
+    let Some(modal) = front_modal(window).filter(|modal| modal.ivars().hears_back.get()) else {
+        return false;
+    };
     modal.cancel();
     true
 }
@@ -551,6 +565,9 @@ pub(crate) struct ModalIvars {
     /// `closeOnEscape`: the Escape key (and VoiceOver's escape gesture)
     /// closes it natively.
     close_on_escape: Cell<bool>,
+    /// An overlay open in it (a menu) takes those first: the core listens
+    /// to `BackPress` on it.
+    hears_back: Cell<bool>,
     /// It appears and leaves with an animation.
     animated: Cell<bool>,
     /// The user closed it natively; the app has not hidden it yet.
@@ -685,6 +702,11 @@ define_class!(
             crate::system::prefers_status_bar_hidden()
         }
 
+        #[unsafe(method(prefersHomeIndicatorAutoHidden))]
+        fn prefers_home_indicator_auto_hidden(&self) -> bool {
+            crate::system::prefers_home_indicator_auto_hidden()
+        }
+
         #[unsafe(method(preferredStatusBarUpdateAnimation))]
         fn preferred_status_bar_update_animation(&self) -> objc2_ui_kit::UIStatusBarAnimation {
             crate::system::status_bar_animation()
@@ -776,6 +798,7 @@ impl ModalController {
             orientations: Cell::new(UIInterfaceOrientationMask::empty()),
             close_on_swipe: Cell::new(false),
             close_on_escape: Cell::new(false),
+            hears_back: Cell::new(false),
             animated: Cell::new(true),
             closed: Cell::new(false),
             dismissing: Cell::new(false),
@@ -969,8 +992,13 @@ impl ModalController {
         }
     }
 
-    /// Escape: reported as `cancel`, and closed natively with
-    /// `closeOnEscape` (reported when done).
+    /// Whether an overlay open in it takes Escape before it does.
+    pub(crate) fn set_hears_back(&self, hears: bool) {
+        self.ivars().hears_back.set(hears);
+    }
+
+    /// Escape: for an overlay open in it, else reported as `cancel`, and
+    /// closed natively with `closeOnEscape` (reported when done).
     fn cancel(&self) {
         let ivars = self.ivars();
         // Not presented, already dismissing, or under another modal (the top one handles it).
@@ -982,6 +1010,10 @@ impl ModalController {
             return;
         }
         let (id, control) = (ivars.id, ivars.control.clone());
+        if ivars.hears_back.get() {
+            control.dispatch_event(id, EventKind::BackPress, EventPayload::None);
+            return;
+        }
         control.dispatch_event(id, EventKind::RequestClose, close_reason("cancel"));
         if !ivars.close_on_escape.get() {
             return;
@@ -2321,6 +2353,7 @@ fn menu_element(
             items,
             icon: _,
             symbol,
+            subtitle: _,
             inline,
         } => {
             let child_enabled = enabled && *submenu_enabled;

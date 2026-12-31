@@ -10,7 +10,7 @@ use std::{
 
 use nsh_core::{
     Command, EventKind, EventPayload, LayoutAnimation, MountItem, NodeId, ROOT_ID, ViewKind,
-    canvas::Damage,
+    canvas::Damage, overlay::room,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -105,13 +105,13 @@ fn transform_or_opacity_only(a: &nsh_core::ViewStyle, b: &nsh_core::ViewStyle) -
         borders,
         opacity: _,
         overflow_hidden,
+        overflow_visible,
         transform: _,
         tint_color,
         accent_color,
         elevation,
         transform_origin,
         object_position,
-        image_rendering,
         backface_hidden,
         effects,
         blend_mode,
@@ -141,12 +141,12 @@ fn transform_or_opacity_only(a: &nsh_core::ViewStyle, b: &nsh_core::ViewStyle) -
         && *continuous_corners == b.continuous_corners
         && *borders == b.borders
         && *overflow_hidden == b.overflow_hidden
+        && *overflow_visible == b.overflow_visible
         && *tint_color == b.tint_color
         && *accent_color == b.accent_color
         && *elevation == b.elevation
         && *transform_origin == b.transform_origin
         && *object_position == b.object_position
-        && *image_rendering == b.image_rendering
         && *effects == b.effects
         && *blend_mode == b.blend_mode
         && *backdrop_material == b.backdrop_material
@@ -173,13 +173,13 @@ fn background_color_only(a: &nsh_core::ViewStyle, b: &nsh_core::ViewStyle) -> bo
         borders,
         opacity,
         overflow_hidden,
+        overflow_visible,
         transform,
         tint_color,
         accent_color,
         elevation,
         transform_origin,
         object_position,
-        image_rendering,
         backface_hidden,
         effects,
         blend_mode,
@@ -207,13 +207,13 @@ fn background_color_only(a: &nsh_core::ViewStyle, b: &nsh_core::ViewStyle) -> bo
         && *borders == b.borders
         && *opacity == b.opacity
         && *overflow_hidden == b.overflow_hidden
+        && *overflow_visible == b.overflow_visible
         && *transform == b.transform
         && *tint_color == b.tint_color
         && *accent_color == b.accent_color
         && *elevation == b.elevation
         && *transform_origin == b.transform_origin
         && *object_position == b.object_position
-        && *image_rendering == b.image_rendering
         && *backface_hidden == b.backface_hidden
         && *effects == b.effects
         && *blend_mode == b.blend_mode
@@ -967,6 +967,9 @@ impl Mounter {
                 crate::file_drop::deleted(surface, *id);
                 crate::input::deleted(surface, *id);
                 if let Some(view) = self.views.remove(id) {
+                    // First: what follows changes its state, which a popup
+                    // that measured it would look at again.
+                    let measured = view.measured().is_kept() && view.measured().clear();
                     if view.kind() == ViewKind::Scroll {
                         surface.moved_bars.borrow_mut().deleted(*id);
                     }
@@ -984,13 +987,23 @@ impl Mounter {
                     // elsewhere and its detach takes it down. One in a view
                     // that animates out stays in it too, whatever the batch
                     // deletes with it.
-                    let parent = (!matches!(view.kind(), ViewKind::Modal | ViewKind::HeaderItem))
-                        .then(|| view.parent_view())
-                        .flatten();
-                    let inside = (parent.as_ref()).is_some_and(|p| self.deleting.contains(&p.id()))
-                        || crate::transition::leaves_with_ancestor(surface, &view, parent, |p| {
+                    let elsewhere = matches!(view.kind(), ViewKind::Modal | ViewKind::HeaderItem);
+                    let with_parent = !elsewhere
+                        && (view.parent_id()).is_some_and(|id| self.deleting.contains(&id));
+                    // A parent that stays, or animates out, is measured
+                    // again without it.
+                    if measured
+                        && !with_parent
+                        && let Some(parent) = view.parent_view()
+                    {
+                        room::children_changed(parent);
+                    }
+                    let inside = with_parent || {
+                        let parent = (!elsewhere).then(|| view.parent_view()).flatten();
+                        crate::transition::leaves_with_ancestor(surface, &view, parent, |p| {
                             self.views.get(&p.id()) == Some(p)
-                        });
+                        })
+                    };
                     // Inside, it leaves with its root.
                     if !inside && let Some((focused, node)) = crate::input::removed(surface, &view)
                     {
@@ -1109,7 +1122,7 @@ impl Mounter {
                 // viewport.
                 if old.size != frame.size {
                     crate::access::scroll_bar::moved(view);
-                    crate::scroll::resized(surface, view);
+                    crate::scroll::resized(surface, view, old.size);
                 }
                 match view.kind() {
                     ViewKind::Stack => crate::navigation::stack_resized(surface, view),

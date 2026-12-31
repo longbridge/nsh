@@ -293,14 +293,17 @@ pub fn TabBar(props: TabBarProps, cx: Scope<TabBarEvent>) -> impl IntoElement {
     // theme's `background`, the pages' own (one color, for the appearance
     // shown, as `tint`). iOS keeps the system's material.
     if os() == crate::platform::Os::Android {
-        bar.prop("background", || {
-            tokens()
-                .color("background")
-                .map_or(JsonValue::Null, |background| {
-                    color(background).to_hex().into()
-                })
-        })
-        .into_element()
+        bar
+            // Its view slides out below the element as it hides.
+            .overflow_visible()
+            .prop("background", || {
+                tokens()
+                    .color("background")
+                    .map_or(JsonValue::Null, |background| {
+                        color(background).to_hex().into()
+                    })
+            })
+            .into_element()
     } else {
         bar.into_element()
     }
