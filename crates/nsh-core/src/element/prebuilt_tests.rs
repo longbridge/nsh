@@ -5,7 +5,9 @@ use std::{
 };
 
 use super::*;
-use crate::element::{CallCx, JsError, JsObject, System, component, module, text, view};
+use crate::element::{
+    CallCx, JsError, JsObject, ParentElement as _, System, component, module, text, view,
+};
 
 /// A row.
 #[derive(Clone, Debug, PartialEq, JsObject)]
@@ -201,11 +203,11 @@ fn fields(fields: Vec<(&str, Node)>) -> Node {
 
 #[test]
 fn a_library_describes_its_nshm() {
-    let set = loaded();
-    assert_eq!(set.specifier(), Some("acme-format"));
-    let krate = set.defining_crate().unwrap();
+    let read = loaded();
+    assert_eq!(read.specifier(), Some("acme-format"));
+    let krate = read.defining_crate().unwrap();
     assert_eq!((krate.name, krate.version), ("acme-format", "1.2.3"));
-    let (own, read) = (set().module_specs(), set.module_specs());
+    let (own, read) = (set().module_specs(), read.module_specs());
     assert_eq!(read.len(), 1);
     assert_eq!(read[0].name, "Format");
     assert_eq!(read[0].constants[0].name, "MOST");
@@ -270,8 +272,8 @@ fn a_call_throws_as_the_nshms_own_code_does() {
     // What the function throws when the app links its source.
     let own = |name: &str, args: Vec<Node>| {
         let host = LibraryHost {
-            values: RefCell::default(),
             args: args.into_iter().map(Rc::new).collect(),
+            ..LibraryHost::default()
         };
         let modules = set().module_specs();
         let f = modules[0].functions.iter().find(|f| f.name == name);
