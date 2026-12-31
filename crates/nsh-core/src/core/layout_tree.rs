@@ -264,6 +264,9 @@ pub(crate) struct LayoutTree<C> {
     /// How many nodes currently in the tree have `align-items: baseline` or
     /// `align-self: baseline`: when 0, baseline alignment updates are skipped.
     baseline_nodes: usize,
+    /// How many nodes have a fill ([`Role::fill`]): with none in it, a new
+    /// color tells no box apart ([`LayoutTree::set_role`]).
+    filled: usize,
     /// How many layouts were computed rather than taken from a cache
     /// ([`crate::WorkCounts::layouts`]).
     pub(super) computed: u64,
@@ -328,6 +331,7 @@ impl<C> LayoutTree<C> {
             default_style: Rc::new(crate::style::unstyled_layout()),
             replaced: |_| false,
             baseline_nodes: 0,
+            filled: 0,
             computed: 0,
             lookups: 0,
         }
@@ -518,6 +522,8 @@ impl<C> LayoutTree<C> {
         }
         n.role = role;
         let laid_out = n.last.is_some();
+        self.filled += usize::from(!role.fill.is_transparent());
+        self.filled -= usize::from(!old.fill.is_transparent());
         let Some(grid) = self.grid() else {
             return false;
         };
@@ -528,9 +534,13 @@ impl<C> LayoutTree<C> {
             ..old
         };
         let look = |role| terminal_layout::look(role, &self.nodes[key(node)].style, behind);
-        let mut changed = recolored != role || look(old) != look(role);
+        let (looked, looks) = (look(old), look(role));
+        let mut changed = recolored != role || looked != looks;
         if changed {
             self.role_changed(node);
+        }
+        if laid_out && looks.shows_in_it(looked) {
+            self.around_changed(node);
         }
         // An opaque fill is what the boxes in it are told apart from.
         let under = |fill| match terminal_layout::opaque(fill) {
@@ -538,7 +548,9 @@ impl<C> LayoutTree<C> {
             false => behind,
         };
         let (was, now) = (under(old.fill), under(role.fill));
-        if laid_out && was != now {
+        // Without a fill but its own there is no box to tell apart.
+        let others = self.filled > usize::from(!role.fill.is_transparent());
+        if laid_out && was != now && others {
             changed |= self.backdrop_changed(node, was, now);
         }
         changed
@@ -552,12 +564,52 @@ impl<C> LayoutTree<C> {
         self.mark_dirty(node);
     }
 
+    /// `node`, to be laid out again, became a surface or is one no more: so
+    /// are the boxes in it, which are laid out by the surfaces and the lines
+    /// around them (`terminal_layout::Tree::framed`, a band's reach). Only a
+    /// line (a control has none) or a popup's panel around them makes them
+    /// read any of it, so with neither there is nothing to do (a page).
+    fn around_changed(&mut self, node: NodeId) {
+        let mut at = Some(node);
+        let read = loop {
+            let Some(id) = at else {
+                break false;
+            };
+            let n = &self.nodes[key(id)];
+            let role = n.role();
+            let framed = !role.control && terminal_layout::lined(&n.style);
+            if framed || role.overlay || n.host.get().is_some() {
+                break true;
+            }
+            at = n.parent.get();
+        };
+        if !read {
+            return;
+        }
+        let mut around = vec![node];
+        while let Some(parent) = around.pop() {
+            for at in 0..self.nodes[key(parent)].children.len() {
+                let child = self.nodes[key(parent)].children[at];
+                // One detached waits among them ([`Self::flush_detached`]).
+                if let Some(n) = self.nodes.get_mut(key(child))
+                    && n.parent.get() == Some(parent)
+                {
+                    n.clear_cache();
+                    around.push(child);
+                }
+            }
+        }
+    }
+
     /// The boxes in `node` lie over the color `now` instead of `was`, up to
     /// those over another opaque fill: the ones that look otherwise there
     /// are to be laid out again. Returns whether any is.
     fn backdrop_changed(&mut self, node: NodeId, was: Color, now: Color) -> bool {
         let mut changed = Vec::new();
         let mut around = vec![node];
+        // The rows of a table have few fills: the last answer is most
+        // often the next one's too.
+        let mut last = None;
         while let Some(parent) = around.pop() {
             for &child in &self.nodes[key(parent)].children {
                 // One detached waits among them ([`Self::flush_detached`]).
@@ -568,17 +620,30 @@ impl<C> LayoutTree<C> {
                     continue;
                 }
                 let role = n.role();
-                let look = |behind| terminal_layout::look(role, &n.style, behind);
-                if !role.fill.is_transparent() && look(was) != look(now) {
-                    changed.push(child);
+                if !role.fill.is_transparent() {
+                    let asked = (role.fill, terminal_layout::dot(role, &n.style));
+                    let (looked, looks) = match last {
+                        Some((of, looks)) if of == asked => looks,
+                        _ => {
+                            let look = |over| terminal_layout::look(role, &n.style, over);
+                            (look(was), look(now))
+                        }
+                    };
+                    last = Some((asked, (looked, looks)));
+                    if looked != looks {
+                        changed.push((child, looks.shows_in_it(looked)));
+                    }
                 }
-                if !terminal_layout::opaque(role.fill) {
+                if !terminal_layout::opaque(role.fill) && !n.children.is_empty() {
                     around.push(child);
                 }
             }
         }
-        for &node in &changed {
+        for &(node, shows_in_it) in &changed {
             self.role_changed(node);
+            if shows_in_it {
+                self.around_changed(node);
+            }
         }
         !changed.is_empty()
     }
@@ -624,6 +689,7 @@ impl<C> LayoutTree<C> {
         }
         let link = Link::to(node);
         let removed = self.nodes.remove(key(node));
+        self.filled -= usize::from(!removed.role.fill.is_transparent());
         if has_baseline(&removed.style) {
             self.baseline_nodes -= 1;
         }
@@ -1623,6 +1689,7 @@ impl<C> LayoutTree<C> {
             let context = as_leaf.or_else(|| n.context.as_deref().map(&mut copy));
             let mut c = LayoutNode::new(n.style.clone(), context);
             c.role = n.role;
+            self.filled += usize::from(!n.role.fill.is_transparent());
             c.holder = n.holder;
             c.unstyled = n.unstyled;
             c.marks = n.marks;

@@ -827,7 +827,7 @@ fn pin(tree: &impl Tree, node: NodeId) -> bool {
 }
 
 /// Whether a box has the size and the corners of a dot ([`pin`]).
-fn dot(role: Role, style: &Style) -> bool {
+pub(crate) fn dot(role: Role, style: &Style) -> bool {
     let side = |d: Dimension| {
         length(d.into_raw()).filter(|&v| (THIN_BAR - EPSILON..16.0 - EPSILON).contains(&v))
     };
@@ -1187,11 +1187,15 @@ fn popup_panel(tree: &impl Tree, node: NodeId) -> bool {
 
 /// Whether `node` shows a face: a line on a side or a fill.
 fn face(tree: &impl Tree, node: NodeId) -> bool {
-    let b = tree.style(node).border;
-    let lined = [b.left, b.right, b.top, b.bottom]
+    lined(tree.style(node)) || shows(tree.role(node).fill)
+}
+
+/// Whether a box has a line on a side.
+pub(crate) fn lined(style: &Style) -> bool {
+    let b = style.border;
+    [b.left, b.right, b.top, b.bottom]
         .iter()
-        .any(|&v| length(v.into_raw()).is_some_and(|v| v > 0.0));
-    lined || shows(tree.role(node).fill)
+        .any(|&v| length(v.into_raw()).is_some_and(|v| v > 0.0))
 }
 
 /// Whether `node` lies against its parent's left and right lines with no
@@ -1547,6 +1551,14 @@ pub(crate) struct Look {
     line: bool,
 }
 
+impl Look {
+    /// Whether the boxes in one that looked like `before` are laid out by
+    /// what changed: whether it is a surface or shows a face.
+    pub(crate) fn shows_in_it(self, before: Look) -> bool {
+        self.surface != before.surface || self.shows != before.shows
+    }
+}
+
 /// How a box of role `role` styled `style` over `backdrop` looks to the
 /// layout.
 pub(crate) fn look(role: Role, style: &Style, backdrop: Color) -> Look {
@@ -1831,6 +1843,26 @@ fn input(
 /// Lays `node` out in a terminal within `inputs` (in points, whole Cells
 /// of `grid`): the module's docs.
 pub(crate) fn compute(
+    tree: &mut impl Tree,
+    node: NodeId,
+    inputs: LayoutInput,
+    grid: Grid,
+) -> LayoutOutput {
+    if inputs.run_mode == RunMode::PerformLayout {
+        return compute_box(tree, node, inputs, grid);
+    }
+    // Its children are measured before it is known what it keeps of its
+    // border and padding: not by what its last full layout kept, or a
+    // layout would depend on the one before it.
+    let kept = tree.insets(node);
+    tree.set_insets(node, Insets::default());
+    let output = compute_box(tree, node, inputs, grid);
+    tree.set_insets(node, kept);
+    output
+}
+
+/// [`compute`] itself.
+fn compute_box(
     tree: &mut impl Tree,
     node: NodeId,
     inputs: LayoutInput,
