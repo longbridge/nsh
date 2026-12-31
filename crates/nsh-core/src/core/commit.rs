@@ -111,8 +111,9 @@ impl<M: TextEngine> Core<M> {
         if self.hot_focus.is_some() && self.keep_hot_focus() {
             self.commit_round(&mut commit_anchors);
         }
-        // Before the batch is converted to another UI scale, beside itself.
-        drop(commit_anchors);
+        if commit_anchors.capacity() > 0 {
+            resize_anchor::free(commit_anchors);
+        }
         // What mounted in the rounds listens already.
         let quit = self.sync_quit_requests();
         self.lap(Phase::Lists);

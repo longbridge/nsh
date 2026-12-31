@@ -61,6 +61,13 @@ impl ResizeAnchor {
     }
 }
 
+/// Frees the anchors of a commit before its batch is converted to another UI
+/// scale, beside itself. Out of line: with the drop in `Core::commit_items`,
+/// its loop over each mounted item is compiled to more instructions.
+#[cold]
+#[inline(never)]
+pub(super) fn free(_: Vec<ResizeAnchor>) {}
+
 impl<M: TextEngine> Core<M> {
     /// What the scroll views show now, from where the last commit put it.
     pub(super) fn resize_anchors(&self) -> Vec<ResizeAnchor> {
