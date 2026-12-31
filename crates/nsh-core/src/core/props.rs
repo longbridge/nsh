@@ -2948,6 +2948,10 @@ impl<M: TextEngine> Core<M> {
                         c.spell_check = on;
                         false
                     }
+                    Prop::CorrectOnPress(on) => {
+                        c.correct_on_press = on;
+                        false
+                    }
                     Prop::MaxLength(len) => {
                         c.max_length = len;
                         false

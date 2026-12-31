@@ -780,6 +780,10 @@ pub struct InputConfig {
     /// suggestions: `None` when the app left `spellCheck` unset
     /// ([`InputConfig::checks_spelling`]).
     pub spell_check: Option<bool>,
+    /// Whether a press elsewhere has the keyboard make the correction it
+    /// has pending in an editor's sink, before the press acts (iOS).
+    #[doc(hidden)]
+    pub correct_on_press: bool,
     /// Several lines (return inserts a line break).
     pub multiline: bool,
     /// The most characters the user's edits leave (`maxLength`), counted
@@ -892,6 +896,7 @@ impl Default for InputConfig {
             auto_capitalize: AutoCapitalize::Sentences,
             auto_correct: true,
             spell_check: None,
+            correct_on_press: true,
             multiline: false,
             max_length: None,
             editable: true,

@@ -435,7 +435,9 @@ Things that were found the hard way. Read the section of the area you change bef
   correction either when the user taps elsewhere, as it does in a field that shows one, and a Send button read the word
   as it was typed. So a press, a header button's too, and a menu's item make it first (`correct_before_press`): the
   keyboard finishes the word when it hears from the sink that the selection changes. A press on the bar over the keyboard
-  leaves the word alone in both.
+  leaves the word alone in both. The keyboard may hear that only when it has a correction (`corrects_on_press`): it takes
+  milliseconds, and a Korean keyboard, which corrects nothing and marks no text, ends the syllable being typed (하 and ㄴ
+  for 한). UIKit says so by asking for the rect, about 250 ms after the last letter, when it would show the prompt.
 - **A `UITextView`'s lines are TextKit's, not the core's**: TextKit lays a line out at the font's unrounded line height
   (19.09 points for the 16-point system font, where CoreText, which measures the input, gives 19) and takes no
   `lineHeight`. A text area as tall as its text (`onContentSizeChange`) held a line a point taller than its box, so an

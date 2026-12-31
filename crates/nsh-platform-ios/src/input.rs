@@ -130,6 +130,9 @@ pub(crate) struct InputIvars {
     /// What a sink ([`is_sink`]) stands for to accessibility clients: its
     /// editor's text, selection and selection's rects ([`SinkText`]).
     sink_text: RefCell<Option<SinkText>>,
+    /// The text of a sink when UIKit last had a correction to show for its
+    /// last word ([`sink_text_rect`]).
+    correction_for: RefCell<Option<Retained<NSString>>>,
     /// What VoiceOver's hint is made of when it is read ([`hint`]): the
     /// description, the hint and `invalid` alone.
     help: RefCell<nsh_core::Accessibility>,
@@ -194,6 +197,7 @@ impl Default for InputIvars {
             resize: Cell::new(None),
             resizing: Cell::new(0),
             sink_text: RefCell::new(None),
+            correction_for: RefCell::new(None),
             help: RefCell::default(),
         }
     }
@@ -2175,6 +2179,12 @@ pub(crate) fn is_composing(view: &UIView) -> bool {
     adopts && marked_text(view).is_some()
 }
 
+/// The text of an input view.
+fn text_of(view: &UIView) -> Option<Retained<NSString>> {
+    // SAFETY: UITextField and UITextView both declare `text`.
+    unsafe { msg_send![view, text] }
+}
+
 /// The text an input method is composing in an input view (its marked
 /// text), or `None` while no composition is in progress.
 pub(crate) fn marked_text(view: &UIView) -> Option<String> {
@@ -3183,15 +3193,12 @@ impl Input {
         self.config.as_ref().is_some_and(is_sink)
     }
 
-    /// The view of an input whose pending correction a press makes
-    /// ([`corrects_on_press`]).
-    pub(crate) fn corrected_on_press(&self) -> Option<&UIView> {
+    /// The view of a sink in which the press of `pressed` makes the
+    /// keyboard's correction before it acts ([`corrects_on_press`]).
+    pub(crate) fn corrected_on_press(&self, pressed: Option<&UIView>) -> Option<&UIView> {
         let view = self.editor_view();
-        let composing = marked_text(view).is_some();
-        self.config
-            .as_ref()
-            .is_some_and(|c| corrects_on_press(c, composing))
-            .then_some(view)
+        let allowed = self.config.as_ref().is_some_and(|c| c.correct_on_press);
+        (allowed && corrects_on_press(view, pressed)).then_some(view)
     }
 
     /// What return does (`submitBehavior`, resolved by the core).
@@ -3942,8 +3949,12 @@ const NULL_RECT: CGRect = CGRect::new(
 /// lines above the editor's caret; the keyboard's bar still offers the
 /// correction. While an input method composes it is the sink itself
 /// ([`composing_sink_rect`]).
+///
+/// UIKit asks once it has a correction to show, a quarter of a second after
+/// the last letter, which is how NSH knows of one ([`corrects_on_press`]).
 fn sink_text_rect(view: &UIView, ivars: &InputIvars) -> Option<CGRect> {
     if hides_text_rect(ivars.sink.get(), marked_text(view).is_some()) {
+        ivars.correction_for.replace(text_of(view));
         return Some(NULL_RECT);
     }
     composing_sink_rect(view, ivars)
@@ -3970,28 +3981,38 @@ fn hidden_caret_rect(view: &UIView, ivars: &InputIvars) -> CGRect {
         .unwrap_or_else(|| CGRect::new(view.bounds().origin, CGSize::ZERO))
 }
 
-/// Whether NSH has the keyboard make the correction it has pending in an
-/// input when the user presses elsewhere: in a sink. UIKit does it in a field
-/// that shows its text, by the prompt over the word, for which a sink gives no
-/// rect ([`sink_text_rect`]). A composition is the input method's.
-fn corrects_on_press(config: &InputConfig, composing: bool) -> bool {
-    is_sink(config) && config.auto_correct && !composing
+/// Whether the press of `pressed` makes the correction the keyboard has for
+/// the last word of a sink: UIKit asked where to show it ([`sink_text_rect`])
+/// and the text is still the same. In a field that shows its text UIKit does
+/// so itself, by the prompt over the word; neither does for a press on the bar
+/// over the keyboard.
+///
+/// Only then may a press reach the keyboard ([`make_correction`]): it takes
+/// milliseconds, and a Korean keyboard, which corrects nothing, would end the
+/// syllable being typed.
+fn corrects_on_press(view: &UIView, pressed: Option<&UIView>) -> bool {
+    let Some(ivars) = ivars_of(view) else {
+        return false;
+    };
+    if ivars.correction_for.borrow().is_none() {
+        return false;
+    }
+    // SAFETY: UITextField and UITextView redeclare `inputAccessoryView`.
+    let bar: Option<Retained<UIView>> = unsafe { msg_send![view, inputAccessoryView] };
+    if let (Some(bar), Some(pressed)) = (bar, pressed)
+        && pressed.isDescendantOfView(&bar)
+    {
+        return false;
+    }
+    ivars.correction_for.take() == text_of(view)
 }
 
 /// Has the keyboard make the correction it has pending in `editor`: it
-/// finishes the word when it hears that the caret moves. Not for a press on
-/// the bar over the keyboard, as in a field that shows its text.
-pub(crate) fn make_correction(editor: &UIView, pressed: Option<&UIView>) {
-    // SAFETY: UITextField and UITextView redeclare `inputAccessoryView` and
-    // adopt UITextInput, whose `inputDelegate` is the keyboard's (nil without
-    // the focus).
+/// finishes the word when it hears that the caret moves.
+pub(crate) fn make_correction(editor: &UIView) {
+    // SAFETY: UITextField and UITextView adopt UITextInput, whose
+    // `inputDelegate` is the keyboard's (nil without the focus).
     unsafe {
-        let bar: Option<Retained<UIView>> = msg_send![editor, inputAccessoryView];
-        if let (Some(bar), Some(pressed)) = (bar, pressed)
-            && pressed.isDescendantOfView(&bar)
-        {
-            return;
-        }
         let keyboard: Option<Retained<AnyObject>> = msg_send![editor, inputDelegate];
         if let Some(keyboard) = keyboard {
             let _: () = msg_send![&keyboard, selectionWillChange: editor];
@@ -4117,19 +4138,56 @@ mod tests {
         assert!(!is_sink(&c));
     }
 
+    /// A press has the keyboard make a correction only where UIKit had one to
+    /// show, in a sink and for the text it still holds: a Korean syllable, for
+    /// which it has none, is left to be typed on.
     #[test]
-    // InputConfig is non-exhaustive outside nsh-core.
-    #[allow(clippy::field_reassign_with_default)]
-    fn a_press_makes_the_correction_only_in_a_sink() {
-        let mut c = InputConfig::default();
-        c.auto_correct = true;
-        assert!(!corrects_on_press(&c, false), "UIKit does it in a field");
-        c.caret_hidden = true;
-        c.style.color = Color::TRANSPARENT;
-        assert!(corrects_on_press(&c, false));
-        assert!(!corrects_on_press(&c, true), "the input method's text");
-        c.auto_correct = false;
-        assert!(!corrects_on_press(&c, false));
+    fn a_press_makes_only_a_correction_uikit_has_for_a_sink() {
+        // SAFETY: the views are made, used and dropped on this thread alone,
+        // outside any window, as in the tests above.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let (field, area) = (Field::new(mtm), Area::new(mtm));
+        let (bar, button) = (UIView::new(mtm), UIView::new(mtm));
+        bar.addSubview(&button);
+        let elsewhere = UIView::new(mtm);
+        let views: [&UIView; 2] = [&field, &area];
+        for view in views {
+            let ivars = ivars_of(view).expect("an input view");
+            let corrects = || corrects_on_press(view, Some(&elsewhere));
+            // UIKit has a correction to show for `text`.
+            let correct = |text: &str| {
+                // SAFETY: UITextField and UITextView declare `text` and adopt
+                // UITextInput.
+                let _: CGRect = unsafe {
+                    let _: () = msg_send![view, setText: &*NSString::from_str(text)];
+                    let start: Retained<AnyObject> = msg_send![view, beginningOfDocument];
+                    let end: Retained<AnyObject> = msg_send![view, endOfDocument];
+                    let word: Retained<AnyObject> =
+                        msg_send![view, textRangeFromPosition: &*start, toPosition: &*end];
+                    msg_send![view, firstRectForRange: &*word]
+                };
+            };
+            correct("recieve");
+            assert!(!corrects(), "UIKit makes it in a field");
+
+            ivars.sink.set(true);
+            assert!(!corrects(), "none yet");
+            correct("recieve");
+            assert!(corrects());
+            assert!(!corrects(), "made");
+
+            correct("recieve");
+            // SAFETY: UITextField and UITextView declare `text`.
+            let _: () = unsafe { msg_send![view, setText: &*NSString::from_str("receive 하")] };
+            assert!(!corrects(), "none for the syllable");
+
+            correct("recieve");
+            // SAFETY: UITextField and UITextView redeclare
+            // `inputAccessoryView`.
+            let _: () = unsafe { msg_send![view, setInputAccessoryView: &*bar] };
+            assert!(!corrects_on_press(view, Some(&button)));
+            assert!(corrects(), "still pending");
+        }
     }
 
     #[test]

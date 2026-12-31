@@ -7,7 +7,10 @@
 
 use std::time::Duration;
 
-use nsh_base::rich_editor::state::{TextSelection, TransactionOrigin};
+use nsh_base::rich_editor::{
+    extensions::suggestion::{SUGGESTION_KEY, SuggestionOptions, set_suggestion_open, suggestion},
+    state::{TextSelection, TransactionOrigin},
+};
 
 use super::*;
 
@@ -1529,6 +1532,63 @@ fn a_code_blocks_text_is_typed_as_is() {
     keys(&mut app, &["left"]);
     see(&mut app, "Sel 6-6");
     assert_eq!(asks(&mut app, &seen), (true, AutoCapitalize::Sentences));
+}
+
+/// While the app's list for a suggestion shows, a press has no word corrected
+/// first: it may choose from the list, which the corrected word would filter.
+#[test]
+fn a_press_corrects_nothing_while_a_suggestion_list_shows() {
+    let schema = schema();
+    let doc = schema
+        .node_from_json(&text_doc(json!([plain("Hi ")])))
+        .unwrap();
+    let mut plugins = vec![suggestion(SuggestionOptions::default())];
+    plugins.extend(starter::plugins(&schema));
+    let state =
+        EditorState::create(EditorStateConfig::new(schema).doc(doc).plugins(plugins)).unwrap();
+    let session = EditorSession::new(state, NodeViews::new());
+    let shown = session.clone();
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<Corrected>(move || {
+            CorrectedProps {
+                session: Some(shown.clone()),
+                auto_correct: Some(true),
+                auto_capitalize: None,
+            }
+        }))
+    })
+    .expect("the engine starts");
+    let corrects = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let seen = corrects.clone();
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            if let nsh_core::MountItem::Input { config, .. } = item {
+                *seen.lock().unwrap() = Some((config.auto_correct, config.correct_on_press));
+            }
+        }
+    });
+    let mut corrects = |app: &mut Headless| {
+        app.wait(Duration::from_millis(50)).unwrap();
+        corrects.lock().unwrap().expect("the sink is configured")
+    };
+    app.first_render().unwrap();
+    focus(&mut app);
+    keys(&mut app, &["end"]);
+    see(&mut app, "Sel 4-4");
+    assert_eq!(corrects(&mut app), (true, true));
+    sink_text(&mut app, "Hi @an");
+    see(&mut app, "Sel 7-7");
+    assert_eq!(corrects(&mut app), (true, false));
+    // The app has nothing to show for it.
+    assert!(session.run(&set_suggestion_open(SUGGESTION_KEY, false)));
+    assert_eq!(corrects(&mut app), (true, true));
+    sink_text(&mut app, "Hi @ann");
+    see(&mut app, "Sel 8-8");
+    assert_eq!(corrects(&mut app), (true, false));
+    sink_text(&mut app, "Hi @ann ");
+    see(&mut app, "Sel 9-9");
+    assert_eq!(corrects(&mut app), (true, true), "the suggestion ended");
 }
 
 /// A word the keyboard corrects whole keeps its marks: a bold word stays

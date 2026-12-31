@@ -37,6 +37,7 @@ use crate::{
     input,
     link_hint::{HintAt, link_hint},
     rich_editor::{
+        extensions::suggestion::any_suggestion_open,
         model::{DomOutputSpec, Fragment, Mark, Node, utf16_len},
         state::{Affinity, Decoration, DecorationKind, DecorationView},
         tables::{TableRole, table_role},
@@ -3399,6 +3400,18 @@ fn sink(rv: Rv) -> impl IntoElement {
             state.selection().resolved_from().parent().ty().is_code()
         })
     };
+    // A press while the app's list for a suggestion shows may choose from it:
+    // the word corrected first is another query, and its row may be gone.
+    let suggesting = {
+        let rv = rv.clone();
+        computed(move || {
+            if !props.auto_correct.get() {
+                return false;
+            }
+            rv.track_notified();
+            any_suggestion_open(&rv.session.settled_state())
+        })
+    };
     let input_read_only = {
         let rv = rv.clone();
         computed(move || {
@@ -3472,6 +3485,7 @@ fn sink(rv: Rv) -> impl IntoElement {
         // is the sink's to say: off unless the app turns it on, as before
         // the props, and off in a code block.
         .auto_correct(move || props.auto_correct.get() && !in_code.get())
+        .__correct_on_press(move || !suggesting.get())
         .auto_capitalize(move || match props.auto_capitalize.get() {
             mode if !in_code.get() => mode,
             _ => AutoCapitalize::None,
