@@ -158,6 +158,12 @@ impl<M: TextEngine> Core<M> {
                 rare.attached.clear();
             }
             flags |= dirty::TEXT_BUILD;
+            // What is around it may have got wider while it was culled.
+            if let Some(layout) = node.layout
+                && self.text_cx(layout).cut != Cut::Around
+            {
+                self.queue_widened(key, layout);
+            }
         }
         self.mount.push(MountItem::Create {
             id,

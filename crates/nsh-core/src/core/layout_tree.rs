@@ -1867,6 +1867,14 @@ impl<C> LayoutTree<C> {
         false
     }
 
+    /// Whether the box of `node`, or one it takes its width from, is as wide as
+    /// its content whatever is around it, up to its maximum: unlike for
+    /// [`Self::width_from_content`], not where it is stretched by default, nor
+    /// where it is as wide as its root.
+    pub(crate) fn hugs_content(&self, node: NodeId) -> bool {
+        self.sized_by_content(node, false, false)
+    }
+
     /// Whether the maximum width of the box of `node` is a percentage that
     /// keeps it in the width around it.
     pub(crate) fn has_percent_maximum(&self, node: NodeId) -> bool {

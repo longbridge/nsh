@@ -257,6 +257,10 @@ mod prop_bit {
     /// a command, or the first two that reported an event: it may show
     /// more than its props ([`super::Core::item_held`]).
     pub(super) const BEYOND_PROPS: u8 = 32;
+    /// A text whose attachments are cut by a maximum width that is a share of
+    /// the box around it ([`super::Cut::Own`]): that box, laid out anew, can
+    /// leave them more room though the text comes out as it was.
+    pub(super) const CUT_BY_SHARE: u8 = 128;
     /// A text whose attachments were fitted to its width in this commit
     /// ([`super::Core::was_fitted`]).
     pub(super) const FITTED: u8 = 64;
@@ -1764,6 +1768,22 @@ impl Node {
     }
 }
 
+/// What cuts the attachments of a text block that are wider than it is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cut {
+    /// Nothing, or what is around it: it is not looked at again.
+    Around,
+    /// Its own width or maximum: as wide as they came out in that, it does not
+    /// get wider by itself once there is more.
+    Own,
+    /// As `Own`, and there is more now: they are laid out again in that
+    /// ([`Core::widen_attachments`]).
+    Widens,
+    /// They were, and the text is not laid out with them yet: they stay as they
+    /// are if it has room for the widest of them ([`Core::fit_attachments`]).
+    Widened,
+}
+
 /// Taffy context of a text block.
 struct TextContext<P> {
     text: Arc<AttributedText>,
@@ -1842,15 +1862,15 @@ struct TextContext<P> {
     attachments_fit: bool,
     /// The width from which on its attachments are as they are laid out now
     /// ([`LaidOut::needs`]): they need not be fitted to one that is no less.
-    /// Where [`Self::attachments_limited`] the width of the widest of them.
+    /// Where something of its own cuts them ([`Self::cut`]) the width its style
+    /// left its content box at most in its last layout, and for
+    /// [`Cut::Widened`] that of the widest of them.
     attachments_need: f32,
     /// What its only attachment was cut from ([`LaidOut::cut_from`]), `NAN` if
     /// that is not known.
     attachment_cut_from: f32,
-    /// They were just laid out in all that the text's own maximum leaves it,
-    /// which cuts them, and it is not laid out with them yet: they stay as they
-    /// are if it has room for the widest of them ([`Core::fit_attachments`]).
-    attachments_limited: bool,
+    /// What cuts its attachments, where they do not fit in it.
+    cut: Cut,
     /// New test metadata must be mounted even when the glyphs are unchanged.
     metadata_changed: bool,
     /// `text-pretty`: a short last line takes words from the lines above
@@ -2027,7 +2047,7 @@ impl<P> TextContext<P> {
             attachments_fit: false,
             attachments_need: f32::INFINITY,
             attachment_cut_from: f32::NAN,
-            attachments_limited: false,
+            cut: Cut::Around,
             metadata_changed: false,
             pretty: None,
         }
@@ -2061,13 +2081,13 @@ impl<P> TextContext<P> {
             attachment_width: self.attachment_width,
             attached_width: self.attached_width,
             attachments_fit: self.attachments_fit,
-            attachments_need: if self.attachments_limited {
-                f32::INFINITY
-            } else {
+            attachments_need: if self.cut == Cut::Around {
                 self.attachments_need
+            } else {
+                f32::INFINITY
             },
             attachment_cut_from: f32::NAN,
-            attachments_limited: false,
+            cut: Cut::Around,
             metadata_changed: false,
             pretty: self.pretty.as_ref().map(|_| Box::new(Pretty::new())),
         }
