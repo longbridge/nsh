@@ -2628,7 +2628,7 @@ impl<M: TextEngine> Core<M> {
             }
             Prop::Overlay(crate::OverlayProp::SizedAnchor(anchor)) => {
                 if let Some(state) = self.overlay_mut(key) {
-                    state.anchor_width = Some(anchor.width);
+                    state.anchor_width.0 = Some(anchor.width);
                 }
                 let node = (anchor.node).map_or(
                     crate::overlay::OverlayAnchor::None,

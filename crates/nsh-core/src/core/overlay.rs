@@ -272,6 +272,14 @@ pub(super) struct Covered {
     place: Bounds<Points>,
 }
 
+/// The width of its anchor an overlay follows, if it does. A multiple of eight
+/// bytes, so that the bounds after it in [`OverlayState`] stay aligned to eight:
+/// each placement of each shown overlay reads them, which takes about 17
+/// instructions more where they are not.
+#[derive(Debug, Clone, Copy)]
+#[repr(align(8))]
+pub(super) struct FollowedWidth(pub(super) Option<Signal<AnchorWidth>>);
+
 /// An overlay's own state.
 #[derive(Debug)]
 pub(super) struct OverlayState {
@@ -330,7 +338,7 @@ pub(super) struct OverlayState {
     pub(super) escape_only: bool,
     /// Internal (`OverlayProp::SizedAnchor`): hears the scale its anchor
     /// shows at ([`Core::sync_anchor_scales`]).
-    pub(super) anchor_width: Option<Signal<AnchorWidth>>,
+    pub(super) anchor_width: FollowedWidth,
     /// Its `margin` was set: it keeps that from the edges, else the app's
     /// overlay margin ([`Core::set_snap_to_window_margin`]).
     pub(super) margin_set: bool,
@@ -531,7 +539,7 @@ impl<M: TextEngine> Core<M> {
                 pass_secondary_press: false,
                 closing: false,
                 escape_only: false,
-                anchor_width: None,
+                anchor_width: FollowedWidth(None),
                 margin_set: false,
                 hinted: false,
                 waiting: None,
@@ -4223,7 +4231,10 @@ impl<M: TextEngine> Core<M> {
     /// was told ([`OverlayState::anchor_width`]): it is told at the end of the
     /// round.
     pub(super) fn anchor_scale_changed(&mut self, key: Key) {
-        if self.overlay(key).is_some_and(|s| s.anchor_width.is_some()) {
+        if self
+            .overlay(key)
+            .is_some_and(|s| s.anchor_width.0.is_some())
+        {
             let mut watches = self.components.executor.watches.borrow_mut();
             // Until the first zoom each scale is 1, which it starts from.
             if watches.scales.zoomed {
@@ -4241,7 +4252,7 @@ impl<M: TextEngine> Core<M> {
             let OverlayAnchor::Node(anchor) = state.config.anchor else {
                 return None;
             };
-            Some((state.anchor_width?, self.key(anchor).ok()?))
+            Some((state.anchor_width.0?, self.key(anchor).ok()?))
         })
     }
 
