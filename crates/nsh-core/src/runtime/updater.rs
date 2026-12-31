@@ -6496,9 +6496,9 @@ mod native {
 
 /// Nothing updates on the web (a deploy updates its apps), in a build
 /// without the `updater` feature, nor in a runner linked without it
-/// ([`gate`]). Nothing here waits, so the answers are [`Ready`](std::future::Ready)
-/// at once: an `async fn` each would add its own state and boxed type to
-/// every runner that keeps the updater.
+/// ([`gate`]). Nothing here waits, so all but [`off::download`] answer with
+/// [`Ready`](std::future::Ready): an `async fn` each would add its own state
+/// and boxed type to every runner that keeps the updater.
 #[cfg(any(
     target_arch = "wasm32",
     not(feature = "updater"),
@@ -6569,16 +6569,18 @@ mod off {
         false
     }
 
-    pub(super) fn download(
+    /// Reads `signal` once polled, not when called: the app's code may abort
+    /// right after the call.
+    pub(super) async fn download(
         _: System,
         _: Option<Box<dyn Fn(UpdateProgress)>>,
         signal: Option<AbortSignal>,
-    ) -> Ready<Result<(), JsError>> {
-        ready(Err(if signal.is_some_and(|signal| signal.aborted()) {
+    ) -> Result<(), JsError> {
+        Err(if signal.is_some_and(|signal| signal.aborted()) {
             aborted()
         } else {
             unavailable()
-        }))
+        })
     }
 
     pub(super) fn install(_: System, _: Option<Rc<Pending>>) -> Ready<Result<(), JsError>> {
@@ -6674,6 +6676,21 @@ mod off {
                 .unwrap_err();
             assert_eq!(err.code(), Some(codes::UNAVAILABLE));
             let err = rt.block_on(check_package(sys, None, None)).unwrap_err();
+            assert_eq!(err.code(), Some(codes::UNAVAILABLE));
+        }
+
+        #[test]
+        fn a_download_aborted_after_the_call_rejects_as_aborted() {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let signal = AbortSignal::default();
+            let work = download(System::default(), None, Some(signal.clone()));
+            signal.abort();
+            let err = rt.block_on(work).unwrap_err();
+            assert_eq!(err.code(), Some("ABORT_ERR"));
+            let work = download(System::default(), None, Some(AbortSignal::default()));
+            let err = rt.block_on(work).unwrap_err();
             assert_eq!(err.code(), Some(codes::UNAVAILABLE));
         }
     }
