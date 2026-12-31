@@ -2770,9 +2770,36 @@ pub(crate) fn frame(surface: &Rc<Surface>) -> FrameResult {
     match drawn {
         Ok(drawn) => {
             // The layers show with the `Commit` that arranges the tree
-            // (`composed_placed`), right after this.
+            // (`composed_placed`), the window's own part with its `Present`.
+            // A frame with layers commits first: the `Commit` submits the
+            // device's work, the swap chain's drawing with the layers', and
+            // the `Present` after it has none left to submit. One without
+            // (the last layers going) presents first, so the window's own
+            // part comes back before the layers go.
             let shown = std::time::Instant::now();
             let was_partial = changed.is_some();
+            let layered = !drawn.layers.is_empty();
+            let mut unplaced = Some((drawn.items, drawn.composed));
+            let mut place = || {
+                if let Some((items, composed)) = unplaced.take() {
+                    surface.items_placed(items, redraw.as_deref());
+                    surface.composed_placed(composition.as_deref(), composed, &drawn.layers);
+                }
+            };
+            if layered {
+                // The items are told with the swap chain not borrowed, as
+                // after a `Present`.
+                drop(swap);
+                place();
+                swap = surface.swap.borrow_mut();
+            }
+            let Some(chain) = swap.as_mut() else {
+                // Released while the items were told: what was drawn is not
+                // shown, and the next frame draws the whole window.
+                drop(swap);
+                surface.invalidate_damage();
+                return FrameResult::Retry;
+            };
             if let Err(err) = chain.present(changed) {
                 log::warn!("present failed: {err}");
                 if is_device_lost(&err) {
@@ -2798,8 +2825,7 @@ pub(crate) fn frame(surface: &Rc<Surface>) -> FrameResult {
                 );
             }
             drop(swap);
-            surface.items_placed(drawn.items, redraw.as_deref());
-            surface.composed_placed(composition.as_deref(), drawn.composed, &drawn.layers);
+            place();
             if let Some(base) = surface.base.borrow().as_deref() {
                 base.backdrops_placed(&drawn.backdrops);
             }
@@ -3123,7 +3149,7 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> Fra
         hwnd,
         base,
         composition,
-        swap,
+        swap: slot,
         target_scale,
         size,
         scale,
@@ -3149,7 +3175,7 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> Fra
     if size.0 == 0 || size.1 == 0 {
         return FrameResult::Done;
     }
-    let mut swap = swap.borrow_mut();
+    let mut swap = slot.borrow_mut();
     if swap.as_ref().is_some_and(|s| s.stale()) {
         *swap = None;
     }
@@ -3303,6 +3329,30 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> Fra
             // As the main window's ([`frame`]).
             let shown = std::time::Instant::now();
             let was_partial = changed.is_some();
+            let layered = !drawn.layers.is_empty();
+            let mut unplaced = Some((drawn.items, drawn.composed));
+            let mut place = || {
+                if let Some((items, now)) = unplaced.take() {
+                    crate::surface::items_placed(hwnd, placed, items, redraw.as_deref());
+                    crate::surface::composed_placed(
+                        hwnd,
+                        composed,
+                        composition,
+                        now,
+                        &drawn.layers,
+                    );
+                }
+            };
+            if layered {
+                drop(swap);
+                place();
+                swap = slot.borrow_mut();
+            }
+            let Some(chain) = swap.as_mut() else {
+                drop(swap);
+                damage.whole();
+                return FrameResult::Retry;
+            };
             if let Err(err) = chain.present(changed) {
                 log::warn!("present failed: {err}");
                 if is_device_lost(&err) {
@@ -3327,14 +3377,7 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> Fra
                 );
             }
             drop(swap);
-            crate::surface::items_placed(hwnd, placed, drawn.items, redraw.as_deref());
-            crate::surface::composed_placed(
-                hwnd,
-                composed,
-                composition,
-                drawn.composed,
-                &drawn.layers,
-            );
+            place();
             if let Some(base) = base {
                 base.backdrops_placed(&drawn.backdrops);
             }

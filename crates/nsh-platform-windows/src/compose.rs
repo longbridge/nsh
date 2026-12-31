@@ -36,18 +36,25 @@
 //!
 //! The layers are DirectComposition surfaces: what is drawn into them shows
 //! with the `Commit` that arranges the tree, at once with it. The window's
-//! own swap chain presents its part of the frame right before that
-//! `Commit`, so when the first layers come or the last go, and part of its
-//! picture moves into them or out of them, both reach DWM for the same
-//! composition.
+//! own swap chain presents its part of the frame right after that `Commit`
+//! in a frame with layers, and right before it in one without (the last
+//! ones going), so when the first layers come or the last go, and part of
+//! its picture moves into them or out of them, both reach DWM for the same
+//! composition. With layers, the `Commit` submits the device's work, the
+//! swap chain's drawing with the layers', and the `Present` after it has
+//! none left to submit; without, the window's part comes back before the
+//! layers go.
 //!
-//! A layer a frame does not draw into keeps its texture: after the frame's
-//! `Commit`, an update of its whole surface is begun and suspended
-//! (`BeginDraw`, `SuspendDraw`), and the frame that needs the layer again
-//! resumes it (`ResumeDraw`) instead of beginning one. A surface no update
-//! holds gives its texture back a couple of `Commit`s later, and the next
-//! frame that drew into it would wait for a new one, its pages touched for
-//! the first time as it is cleared. Only one update is drawn into at a time
+//! A layer a frame does not draw into keeps its texture: an update of its
+//! whole surface is begun and suspended (`BeginDraw`, `SuspendDraw`), and
+//! the frame that needs the layer again resumes it (`ResumeDraw`) instead
+//! of beginning one. A surface no update holds gives its texture back a
+//! couple of `Commit`s later, and the next frame that drew into it would
+//! wait for a new one, its pages touched for the first time as it is
+//! cleared. The update is begun by the second frame without the layer,
+//! before its `Commit`: in the first, DWM may still show the texture until
+//! it composes the `Commit` that takes the layer out, and an update begun
+//! then is given another one. Only one update is drawn into at a time
 //! on a device, so a suspended one is ended (`ResumeDraw`, `EndDraw`) only
 //! while none is open: at the start of a frame for the surfaces it makes
 //! again at another size or on another device, when the surfaces are
@@ -237,6 +244,10 @@ struct Layer {
     /// An update of the whole of `surface` begun and suspended while the
     /// layer is not drawn into ([`Composition::suspend_idle`]).
     suspended: Option<Suspended>,
+    /// Frames the layer has been out of the tree for, counted up to 1, with
+    /// no update suspended in it: the second suspends one before its
+    /// `Commit` ([`Composition::suspend_idle`]).
+    idle_frames: u8,
     /// Monotonic count of surfaces made for this layer, for tests verifying
     /// they are made again without depending on COM heap address reuse.
     #[cfg(test)]
@@ -301,6 +312,7 @@ impl Layer {
     /// may be open on the device): whether it had one.
     fn release(&mut self) -> bool {
         self.close_suspended();
+        self.idle_frames = 0;
         let had = self.surface.take().is_some();
         if had {
             // SAFETY: a plain call on a live visual.
@@ -451,6 +463,7 @@ impl Composition {
                 size: (0, 0),
                 generation: 0,
                 suspended: None,
+                idle_frames: 0,
                 #[cfg(test)]
                 surface_allocs: 0,
             });
@@ -475,6 +488,7 @@ impl Composition {
         // An update still suspended in the surface replaced (a layer is drawn
         // into, so it cannot be ended): its texture dropped, then the surface.
         layer.suspended = None;
+        layer.idle_frames = 0;
         layer.surface = Some(surface);
         layer.size = size;
         layer.generation = generation;
@@ -714,9 +728,9 @@ impl Composition {
     /// this frame: `layers[i]` is how many web views are below layer `i`.
     /// Entries that are `None` (an item not yet bound to this window) keep
     /// their index for layer ordering without inserting a foreign visual.
-    /// Commits the frame's changes (the visuals' placements too), then keeps
-    /// the textures of the layers it did not draw into
-    /// ([`Composition::suspend_idle`]).
+    /// Keeps the textures of the layers it did not draw into
+    /// ([`Composition::suspend_idle`]), then commits the frame's changes (the
+    /// visuals' placements too).
     pub(crate) fn arrange(&self, portals: &[Option<IDCompositionVisual2>], layers: &[usize]) {
         let order: Vec<IDCompositionVisual2> = {
             let made = self.layers.borrow();
@@ -769,28 +783,43 @@ impl Composition {
                 }
                 *self.order.borrow_mut() = order;
             }
+            self.suspend_idle(layers.len());
             if let Err(err) = self.device.Commit() {
                 log::warn!("compose: commit failed: {err}");
             }
         }
-        self.suspend_idle(layers.len());
     }
 
-    /// Begins an update of the whole surface of each layer past the first
-    /// `used` (out of the tree now) that holds none, and suspends it: the
-    /// surface keeps its texture while the layer is not drawn into, and
-    /// [`Composition::begin_layer`] resumes the update when it is again.
-    /// Only while no draw into a layer is open, as one update at a time is
-    /// drawn into on a device.
+    /// Before the frame's `Commit`, begins an update of the whole surface of
+    /// each layer past the first `used` (not in the tree that `Commit` shows)
+    /// that holds none, and suspends it: the surface keeps its texture while
+    /// the layer is not drawn into, and [`Composition::begin_layer`] resumes
+    /// the update when it is again. Not in the first frame without the
+    /// layer but in the second: until DWM has composed the `Commit` that
+    /// takes the layer out, its texture may still be on screen, and an
+    /// update begun then is given another (one more of the window's size,
+    /// its pages touched for the first time). A surface that holds no update
+    /// gives its texture back from its second `Commit` without the layer on,
+    /// the second frame's, so the update is suspended before that one. Only
+    /// while no draw into a layer is open, as one update at a time is drawn
+    /// into on a device.
     fn suspend_idle(&self, used: usize) {
         if self.open.borrow().is_some() {
             return;
         }
-        for layer in self.layers.borrow_mut().iter_mut().skip(used) {
+        for (i, layer) in self.layers.borrow_mut().iter_mut().enumerate() {
+            if i < used {
+                layer.idle_frames = 0;
+                continue;
+            }
             let Some(surface) = &layer.surface else {
                 continue;
             };
             if layer.suspended.is_some() {
+                continue;
+            }
+            if layer.idle_frames == 0 {
+                layer.idle_frames = 1;
                 continue;
             }
             let mut at = POINT::default();
@@ -1910,12 +1939,14 @@ mod tests {
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
     }
 
-    /// A layer that is not drawn into keeps its texture: its surface holds
-    /// an update, suspended, until a frame draws into the layer again and
-    /// resumes it. At the size of a window (a texture of the surface's own)
-    /// and a small one (a part of a texture other surfaces may share, drawn
-    /// into while the update of another part is suspended), the layers show
-    /// what each frame draws through 1 → 2 → 1 → 0 → 1 → 2.
+    /// A layer that is not drawn into keeps its texture: from the second
+    /// frame without it (not the first, which takes it out of the tree), its
+    /// surface holds an update, suspended, until a frame draws into the
+    /// layer again and resumes it. At the size of a window (a texture of the
+    /// surface's own) and a small one (a part of a texture other surfaces
+    /// may share, drawn into while the update of another part is suspended),
+    /// the layers show what each frame draws through
+    /// 1 → 2 → 1 → 1 → 0 → 0 → 1 → 2 → 1 → 2.
     #[test]
     fn a_layer_not_drawn_into_keeps_its_texture_and_draws_again() {
         let Ok(gfx) = crate::gfx::get() else {
@@ -1927,9 +1958,11 @@ mod tests {
             let raw = |v: &IDCompositionVisual2| v.as_raw();
             let order = || c.order.borrow().iter().map(raw).collect::<Vec<_>>();
             let mut resumed = 0;
-            for (frame, used) in [1, 2, 1, 0, 1, 2].into_iter().enumerate() {
+            // The frames each layer has been out of the tree for.
+            let mut out = [0; 2];
+            for (frame, used) in [1, 2, 1, 1, 0, 0, 1, 2, 1, 2].into_iter().enumerate() {
                 let colors: Vec<[u8; 3]> = (0..used)
-                    .map(|i| [10 + 40 * frame as u8, 100 + 60 * i as u8, 30])
+                    .map(|i| [10 + 24 * frame as u8, 100 + 60 * i as u8, 30])
                     .collect();
                 resumed += (0..used).filter(|&i| c.suspended_for_test(i)).count() as u32;
                 draw(
@@ -1947,12 +1980,15 @@ mod tests {
                     );
                 }
                 assert_eq!(c.resumed_for_test(), resumed, "{size:?}, frame {frame}");
+                for (i, out) in out.iter_mut().enumerate() {
+                    *out = if i < used { 0 } else { *out + 1 };
+                }
                 let layers = c.layers.borrow();
                 for (i, layer) in layers.iter().enumerate() {
                     assert_eq!(
                         layer.suspended.is_some(),
-                        i >= used,
-                        "{size:?}, frame {frame}, layer {i}: suspended while not drawn into"
+                        out[i] >= 2,
+                        "{size:?}, frame {frame}, layer {i}: suspended from the second frame without it"
                     );
                     assert_eq!(layer.surface_allocs, 1, "{size:?}: made once");
                 }
@@ -1960,7 +1996,10 @@ mod tests {
                 drop(layers);
                 assert_eq!(order(), shown, "{size:?}, frame {frame}");
             }
-            assert_eq!(resumed, 2, "{size:?}: 0 → 1 and 1 → 2 resume");
+            assert_eq!(
+                resumed, 2,
+                "{size:?}: 0 → 1 and 1 → 2 after two frames resume"
+            );
             println!("a layer of {size:?}: {:?}", c.last_texture_for_test());
             app.stop();
             // SAFETY: the test's own window.
@@ -1984,6 +2023,11 @@ mod tests {
         let (small, large) = ((240, 160), (320, 200));
         draw(&gfx, &c, small, &[Some(RED), Some(GREEN)]);
         draw(&gfx, &c, small, &[Some(RED)]);
+        assert!(
+            !c.suspended_for_test(1),
+            "not with the frame that takes it out"
+        );
+        draw(&gfx, &c, small, &[Some(RED)]);
         assert!(c.suspended_for_test(1));
         let old = c.layer_surface_for_test(1).unwrap();
 
@@ -1995,6 +2039,7 @@ mod tests {
         assert_eq!(color_of(&c, 0, large), Some(BLUE));
         assert_eq!(color_of(&c, 1, large), Some(RED));
 
+        draw(&gfx, &c, large, &[Some(GREEN)]);
         draw(&gfx, &c, large, &[Some(GREEN)]);
         assert!(c.suspended_for_test(1));
         c.prepare_layer(&gfx, 0, large).unwrap();
@@ -2017,8 +2062,8 @@ mod tests {
     }
 
     /// The window's frames take a layer from one to none: the frame that
-    /// draws none takes it out of the tree, and its surface keeps its
-    /// texture.
+    /// draws none takes it out of the tree, and keeps its surface, with no
+    /// update suspended in it while DWM may still show its texture.
     #[test]
     fn the_last_layer_leaves_the_tree_with_its_frame() {
         use nsh_core::{Color, ViewKind};
@@ -2056,7 +2101,7 @@ mod tests {
             },
         )
         .unwrap();
-        // Shown: the window paints the second step it asks for.
+        // Shown: the window paints the frames it asks for.
         // SAFETY: the test's own window, shown without the focus.
         let _ = unsafe { ShowWindow(app.hwnd(), SW_SHOWNOACTIVATE) };
         let surface = app.surface().clone();
@@ -2116,7 +2161,11 @@ mod tests {
         surface.paint();
         settle(&|| c.arranged_count() == 0, "the layer taken out");
         assert!(!c.holds_arranged());
-        assert!(c.suspended_for_test(0), "its texture kept");
+        assert_eq!(c.layer_state_for_test(0).map(|(made, _)| made), Some(true));
+        assert!(
+            !c.suspended_for_test(0),
+            "not with the frame that takes it out"
+        );
         app.stop();
         drop(c);
         // SAFETY: the test's own window.
@@ -2171,6 +2220,7 @@ mod tests {
         // Layer 1's update suspended, layer 0 drawn into (open).
         let suspend_and_open = || {
             draw(&gfx, &c, size, &[Some(RED)]);
+            draw(&gfx, &c, size, &[Some(RED)]);
             assert!(c.suspended_for_test(1));
             c.prepare_layer(&gfx, 0, size).unwrap();
             drop(c.begin_layer(&gfx, 0, 1.0).unwrap());
@@ -2195,6 +2245,7 @@ mod tests {
         // update suspended and its layer 0 drawn into.
         let nested = Composition::new_nested(&c, &c.root).unwrap();
         draw(&gfx, &nested, size, &[Some(RED), Some(GREEN)]);
+        draw(&gfx, &nested, size, &[Some(RED)]);
         draw(&gfx, &nested, size, &[Some(RED)]);
         assert!(nested.suspended_for_test(1));
         nested.prepare_layer(&gfx, 0, size).unwrap();

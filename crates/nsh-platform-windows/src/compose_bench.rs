@@ -20,7 +20,10 @@
 //! for each change how many frames showed content missing (the background
 //! where it is) or shown twice (darker than it is). The window moves to the
 //! top left of its monitor, above the others, no larger than the monitor:
-//! keep the pointer and other windows off it.
+//! keep the pointer and other windows off it. The process is made aware of
+//! each monitor's DPI for it, so that the window's pixels are the screen's,
+//! and the window shows without DWM's animation; the screen is read once it
+//! shows whole.
 //!
 //! [`first_and_last_layer_on_screen`] records the same for the first layer
 //! coming and the last going alone, many more times.
@@ -60,7 +63,7 @@ use windows::{
                 D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11DeviceContext, ID3D11Texture2D,
             },
             DirectComposition::IDCompositionVisual2,
-            Dwm::DwmFlush,
+            Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmFlush, DwmSetWindowAttribute},
             Dxgi::{
                 Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
                 CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_WAIT_TIMEOUT,
@@ -80,10 +83,13 @@ use windows::{
             ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
             Threading::GetCurrentProcess,
         },
-        UI::WindowsAndMessaging::{
-            DestroyWindow, DispatchMessageW, GetClientRect, HWND_TOPMOST, MSG, PM_REMOVE,
-            PeekMessageW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetWindowPos, ShowWindow,
-            TranslateMessage,
+        UI::{
+            HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
+            WindowsAndMessaging::{
+                DestroyWindow, DispatchMessageW, GetClientRect, HWND_TOPMOST, MSG, PM_REMOVE,
+                PeekMessageW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetWindowPos, ShowWindow,
+                TranslateMessage,
+            },
         },
     },
     core::Interface,
@@ -132,9 +138,18 @@ struct Scene {
 }
 
 impl Scene {
-    /// Shows the window; `fit`: at the top left of its monitor, above the
-    /// other windows, no larger than the monitor.
+    /// Shows the window; `fit`: for the screen to be read, at the top left
+    /// of its monitor, above the other windows, no larger than the monitor,
+    /// in a process aware of each monitor's DPI (the window's pixels are the
+    /// screen's), and without DWM's animation as it shows.
     fn new(fit: bool) -> Scene {
+        if fit {
+            // SAFETY: a plain call, before the window is made; it fails, and
+            // changes nothing, when the process has its DPI awareness already.
+            let _ = unsafe {
+                SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+            };
+        }
         let app = crate::app::AppView::new(
             None,
             crate::app::AppOptions {
@@ -145,6 +160,19 @@ impl Scene {
         )
         .unwrap();
         let hwnd = app.hwnd();
+        if fit {
+            let off: i32 = 1;
+            // SAFETY: a BOOL-sized attribute value, on the benchmark's own
+            // window.
+            let _ = unsafe {
+                DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_TRANSITIONS_FORCEDISABLED,
+                    &off as *const i32 as *const _,
+                    size_of::<i32>() as u32,
+                )
+            };
+        }
         // SAFETY: the benchmark's own window, shown without the focus.
         let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
         if fit {
@@ -394,6 +422,11 @@ fn on_screen(steps: &[usize], gaps: &[usize], rounds: usize) {
     // SAFETY: a plain call on the benchmark's own window.
     let _ = unsafe { GetClientRect(hwnd, &mut client) };
     scene.paint();
+    // Shown whole: a window still fading in (where DWM animates it all the
+    // same) shows the panels lighter than they are, and every frame after
+    // it would count as content shown twice.
+    std::thread::sleep(Duration::from_secs(1));
+    pump();
     settle();
     settle();
     // As the screen shows it with no layers: the panels drawn once, over
