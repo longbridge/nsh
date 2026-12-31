@@ -5935,10 +5935,7 @@ fn a_row_that_removes_itself_still_reads_its_memos() {
     for (finishes, runs) in [(false, 2), (true, 3)] {
         let mut c = core();
         c.mount_root(&crate::element::Root::new::<SelfRemoving>(|| ()));
-        {
-            let _entered = c.components.runtime.enter();
-            crate::element::reactive::with_data(|d| d.finishes_runs = finishes);
-        }
+        crate::reactive::FINISHES_RUNS.set(finishes);
         let batch = c.commit().unwrap();
         let last = batch
             .items

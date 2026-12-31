@@ -74,9 +74,6 @@ pub(crate) struct RustData {
     /// The error boundaries ([`super::catch_error`]): what fails under the
     /// owner sets its signal.
     boundaries: rustc_hash::FxHashMap<Owner, Signal<Option<super::ComponentError>>>,
-    /// Tests: runs end as where a panic aborts ([`r::Host::finishes_runs`]).
-    #[cfg(test)]
-    pub(crate) finishes_runs: bool,
 }
 
 /// The binding that owns a boundary, inherited by its content.
@@ -316,13 +313,6 @@ unsafe impl r::Host for Rust {
         drop(f);
     }
 
-    fn finishes_runs(self) -> bool {
-        #[cfg(test)]
-        return graph().data.finishes_runs;
-        #[cfg(not(test))]
-        cfg!(panic = "abort")
-    }
-
     fn runaway(self) {
         // SAFETY: a short borrow.
         let graph = unsafe { self.graph() };
@@ -520,8 +510,8 @@ fn disposed_handle(running_disposed: bool, what: &str) -> ! {
     // letting the row go while one of the row's memos catches up):
     // its sibling handles are gone with it. The run stops, unseen. Where a
     // panic aborts nothing can stop it, and what it reads is still there
-    // ([`r::Host::finishes_runs`]).
-    if running_disposed && !r::Host::finishes_runs(Rust) {
+    // ([`r::finishes_runs`]).
+    if running_disposed && !r::finishes_runs::<Rust>() {
         std::panic::resume_unwind(Box::new(DisposedRun));
     }
     panic!("{what} read or written after its owner was disposed");
