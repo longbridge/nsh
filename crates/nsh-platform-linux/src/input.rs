@@ -1023,7 +1023,11 @@ fn context_menu(surface: &Rc<Surface>, x: f32, y: f32, state: gdk::ModifierType)
         return SecondaryMenu::Unused;
     };
     let views = chain(&hit.view);
-    let hops: Vec<_> = views.iter().map(|v| context_menu_hop(&v.state())).collect();
+    let mut hops: Vec<_> = views.iter().map(|v| context_menu_hop(&v.state())).collect();
+    // A web page hears the click as `contextmenu`, as on macOS and Windows,
+    // whose web views get the mouse before NSH does. One whose view keeps the
+    // pointer to itself (`pointerEvents: "box-only"`) does not.
+    hops[0].field |= hit.native.is_some() && hit.view.state().kind == ViewKind::WebView;
     let target = input::context_menu_target(&hops);
     if hit.native.is_none() && !matches!(target, Some(ContextMenuTarget::Dismiss(_))) {
         let has_links = hit
@@ -1111,9 +1115,7 @@ fn context_menu(surface: &Rc<Surface>, x: f32, y: f32, state: gdk::ModifierType)
 fn context_menu_hop(state: &crate::view::ViewState) -> input::ContextMenuHop {
     input::ContextMenuHop {
         listens: state.events.contains(EventKind::ContextMenu),
-        // A web page hears the click as `contextmenu`, as on macOS and
-        // Windows, whose web views get the mouse before NSH does.
-        field: matches!(state.kind, ViewKind::Input | ViewKind::WebView),
+        field: state.kind == ViewKind::Input,
         selectable_text: crate::text::selectable(state),
         selectable_view: state.props.selectable_view,
         press_outside: state.events.contains(EventKind::PressOutside),
@@ -4548,6 +4550,9 @@ mod tests {
             let click = |y| context_menu(&surface, 20.0, y, gdk::ModifierType::empty());
             assert!(click(30.0) == SecondaryMenu::NativeField);
             assert!(click(80.0) == SecondaryMenu::Taken);
+            // The page does not get this one.
+            view(&surface, 3).state_mut().props.pointer_events = PointerEvents::BoxOnly;
+            assert!(click(30.0) == SecondaryMenu::Taken);
             window.destroy();
         });
     }
