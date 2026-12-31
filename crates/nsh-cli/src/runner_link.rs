@@ -20,11 +20,13 @@
 //! The Linux runner's gates are `--defsym=nsh_part_<name>=nsh_have_<name>`
 //! (`crates/nsh-linux-app/build.rs`), and its kit `nsh-linux-app.link/`
 //! is made the same way (`crates/nsh-linux-app/script/link-kit.js`): it
-//! holds glibc's start files and `libc_nonshared.a`, and names the system
-//! libraries by their runtime file (`-l:libgtk-4.so.1`), which the link
-//! finds in this machine's library directories, so no `-dev` package is
-//! needed. Its linker, `linker/bin/ld.lld` with the LLVM library it loads, is
-//! the component `linux-linker`; without it, a system `ld.lld` will do.
+//! holds glibc's start files, `libc_nonshared.a` and stubs of its shared
+//! libraries, so that the app needs the glibc of the release and not this
+//! machine's, and names the other system libraries by their runtime file
+//! (`-l:libgtk-4.so.1`), which the link finds in this machine's library
+//! directories, so no `-dev` package is needed. Its linker,
+//! `linker/bin/ld.lld` with the LLVM library it loads, is the component
+//! `linux-linker`; without it, a system `ld.lld` will do.
 //!
 //! Android's release library has a kit per ABI, `runtime/android/release/link/<abi>/`
 //! (the component `android-link-kit`), made by

@@ -18,7 +18,7 @@ use std::rc::Rc;
 
 use super::task::AnswerSlot;
 use crate::{
-    desktop::Shortcut,
+    desktop::{MenuItem, MenuLabels, Shortcut, menu_bar},
     geometry::{Bounds, Points},
 };
 
@@ -69,8 +69,42 @@ pub(crate) struct ViewMenus {
 /// menus NSH adds: what [`super::desktop::application_menu`] reads.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct AppMenu {
-    pub(crate) items: Option<std::sync::Arc<[crate::desktop::MenuItem]>>,
-    pub(crate) labels: crate::desktop::MenuLabels,
+    pub(crate) items: Option<std::sync::Arc<[MenuItem]>>,
+    pub(crate) labels: MenuLabels,
+}
+
+impl AppMenu {
+    /// The menu bar the platform shows for it: completed with the standard
+    /// menus and titled in the app's language, a role's item with the label
+    /// and shortcut the platform (a Mac with `mac`) gives it. Empty while no
+    /// menu is set.
+    pub(crate) fn bar(&self, mac: bool) -> Vec<MenuItem> {
+        fn roles(items: &mut [MenuItem], labels: &MenuLabels, mac: bool) {
+            for item in items {
+                match item {
+                    MenuItem::Action(action) => {
+                        if let Some(role) = action.role {
+                            if action.label.is_empty() {
+                                action.label = labels.label(role).to_owned();
+                            }
+                            if action.shortcut.is_none() {
+                                action.shortcut = role.shortcut(mac);
+                            }
+                        }
+                    }
+                    MenuItem::Submenu { items, .. } => roles(items, labels, mac),
+                    MenuItem::Separator => {}
+                }
+            }
+        }
+        let Some(items) = &self.items else {
+            return Vec::new();
+        };
+        let mut bar = menu_bar(items, mac);
+        self.labels.title_menus(&mut bar);
+        roles(&mut bar, &self.labels, mac);
+        bar
+    }
 }
 
 /// The tray click's handler, given the icon's frame on the screen.

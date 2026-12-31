@@ -91,7 +91,8 @@
   The merge reads each such file once, including on cache hits, so Java records keep their shared support class.
 - Android's `libnsh.so` uses 16 KB ELF LOAD alignment and a 16 KB-aligned RELRO end, and packs its dynamic relocations
   (`--pack-dyn-relocs=android`, which every supported API level loads), set by `nsh-platform-android/build.rs` and
-  the generated Android runtimes' build scripts. `cargo xtask android` checks every linked library's LOAD alignment
+  the generated Android runtimes' build scripts. `nsh package` also sets `NSH_FOLD_IDENTICAL_CODE` for the library it
+  builds with Cargo, which links it with `--icf=all -O2`. `cargo xtask android` checks every linked library's LOAD alignment
   and packed relocation table with the NDK's `llvm-objdump` before copying it into the runtime; `cargo xtask dist` and
   `cargo xtask android-embed` use the same checked libraries for the APK runtimes and AARs. `android-embed` writes only
   `dist/nsh/embed/android/{nsh,nsh-dev}.aar` (`--no-dev` leaves out `nsh-dev.aar`; `--abi` repeats to build fewer than
@@ -161,7 +162,8 @@
   events })`; the element is a `<native>` leaf: `component` names it, each own prop goes as `$name` (any JSON value,
   `nsh_core::JsonValue`, sent when it changes; `undefined` removes it), view props (style, classes, accessibility, `ref`)
   stay the box's. The core sends `Create` (`ViewKind::Native`, a box decorated and placed like any view), then
-  `MountItem::Component { name }` and `ComponentProps` (all props, then the changed ones). The component fills the box,
+  `MountItem::Component { name }` and `ComponentProps` (all props, then the changed ones). The component fills the box;
+  on Android its view is clipped to the box unless the element sets `overflow: "visible"` (`.overflow_visible()`). It
   emits events (`ComponentContext::emit` → `onNativeEvent` `{ name, data }` → the `on<Name>` handler) and may report
   its own size (`set_size`; the leaf measures to it where the style leaves a dimension open, like an image's natural
   size). A component is destroyed once, when its element is deleted or its app stops: on Android a stopped engine

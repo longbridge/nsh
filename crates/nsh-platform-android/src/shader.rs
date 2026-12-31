@@ -365,12 +365,13 @@ impl Shaders {
         on
     }
 
-    /// View `id` is gone.
+    /// View `id` is gone. A page's or a dialog's `transitionShader` stays, as
+    /// it may still go through it, until Java let go of it
+    /// (`Native.navShadersGone`).
     pub(crate) fn delete(&mut self, id: u32) {
         self.views.remove(&id);
         self.windows.remove(&id);
         self.told.remove(&id);
-        self.nav.remove(&id);
         self.navs.remove(&id);
     }
 
@@ -394,18 +395,19 @@ impl Shaders {
 
     /// One `Choreographer` frame: renders the views that have a frame due,
     /// hands those that came back to `nsh_view` (the `NshView`); whether
-    /// one wants another frame.
+    /// one wants another frame. `ended` gets the page and dialog transitions
+    /// whose clock ran out, for [`tell_ended`].
     pub(crate) fn render(
         &mut self,
         nsh_view: &JObject<'_>,
         refusals: &mut Vec<(u32, u64, bool)>,
+        ended: &mut Vec<u32>,
     ) -> bool {
         let Some(Some(renderer)) = &self.renderer else {
             return false;
         };
         let now = Instant::now();
         let mut more = false;
-        let mut ended = Vec::new();
         // The views that have a frame to render, asked at once whether they
         // can be seen: one out of sight renders nothing until it shows again.
         self.asked.clear();
@@ -417,13 +419,9 @@ impl Shaders {
         let hidden = out_of_sight(nsh_view, &self.asked);
         for (&id, view) in &mut self.views {
             if let Some(run) = self.navs.get(&id) {
-                // A page or a dialog: frames while its clock runs, and one
-                // that replaces nothing when it ends (Java settles it, or
-                // runs its own motion if no frame came back). Until the
-                // first frame comes back, what it covers shows as it is, so
-                // an empty frame is never taken for its end.
+                // A page or a dialog: frames while its clock runs. Until the
+                // first frame comes back, what it covers shows as it is.
                 if run.ended(now) {
-                    deliver(nsh_view, id, &Frame::default(), false, 0.0);
                     ended.push(id);
                     continue;
                 }
@@ -467,11 +465,19 @@ impl Shaders {
             more |= view.wants_frame();
         }
         renderer.present_frames();
-        for id in ended {
+        for &id in ended.iter() {
             self.end_nav(id);
         }
         more
     }
+}
+
+/// Tells Java that the page or dialog transition over `key` ended, with a
+/// frame that replaces nothing: it settles the page or the dialog, or runs its
+/// own motion if no frame came back. The views that go with it call back into
+/// libnsh (a shader view gives its window back), so the caller holds no lock.
+pub(crate) fn tell_ended(nsh_view: &JObject<'_>, key: u32) {
+    deliver(nsh_view, key, &Frame::default(), false, 0.0);
 }
 
 /// An `ANativeWindow` acquired from a `Surface`, released when dropped.

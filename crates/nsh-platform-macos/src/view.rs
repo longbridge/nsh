@@ -48,6 +48,7 @@ use nsh_core::{
     animation::AnimValues,
     desktop::MenuRole,
     geometry::{Point, Size, point},
+    overlay::room,
 };
 use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
@@ -735,6 +736,8 @@ struct LeafChildren {
 /// Ivars of [`ViewObj`].
 pub(crate) struct Ivars {
     state: RefCell<ViewState>,
+    /// What it was measured to draw, in a popup (`crate::popup`).
+    measured: room::Mark,
     /// Holds the children (scroll views; views that clip their children
     /// and cast a shadow).
     container: RefCell<Option<Retained<Container>>>,
@@ -816,7 +819,7 @@ pub(crate) struct Ivars {
     box_paint: Cell<crate::decor::BoxPaint>,
     /// The border a leaf's box draws ([`crate::decor::box_border`]), made
     /// only for a box that has one.
-    box_sides: RefCell<Option<Box<crate::decor::BoxSides>>>,
+    box_sides: Cell<Option<Box<crate::decor::BoxSides>>>,
     /// Whether it has its backing layer yet: a mounted plain view gets one
     /// only once it goes into the view hierarchy or needs one
     /// ([`NshView::ensure_backed`], #2066).
@@ -908,6 +911,7 @@ impl Ivars {
     fn new(id: NodeId, kind: ViewKind, lazy: bool) -> Self {
         Ivars {
             state: RefCell::new(ViewState::new(id, kind)),
+            measured: Default::default(),
             container: RefCell::new(None),
             glass_content: RefCell::new(None),
             root: RefCell::new(None),
@@ -935,7 +939,7 @@ impl Ivars {
             listed_by: RefCell::new(None),
             cell_box: RefCell::new(None),
             box_paint: Cell::new(Default::default()),
-            box_sides: RefCell::new(None),
+            box_sides: Cell::new(None),
             backed: Cell::new(!lazy),
             weakly_held: Cell::new(false),
         }
@@ -946,6 +950,7 @@ impl Ivars {
     fn reset(&self, new: Ivars) {
         let Ivars {
             state,
+            measured: _,
             container,
             glass_content,
             root,
@@ -977,6 +982,7 @@ impl Ivars {
             test_top_shown,
         } = new;
         self.state.replace(state.into_inner());
+        self.measured.clear();
         self.container.replace(container.into_inner());
         self.glass_content.replace(glass_content.into_inner());
         self.root.replace(root.into_inner());
@@ -1128,7 +1134,9 @@ define_class!(
             // Where the next paint happens (`canvas.rs`): Core Animation's
             // threads for a canvas painting often, at once for the rest.
             if let Some(canvas) = &state.canvas {
-                let desired = part != crate::canvas::LayerPart::Suffix && canvas.draws_asynchronously();
+                let desired = part != crate::canvas::LayerPart::Suffix
+                    && canvas.draws_asynchronously()
+                    && (asynchronous || crate::canvas::warm::ready(layer));
                 if desired != asynchronous {
                     layer.setDrawsAsynchronously(desired);
                 }
@@ -1512,9 +1520,12 @@ define_class!(
             // because AppKit calls this during display cycles (`_resetDragMargins`),
             // where `input::enter` or `window::blocked`'s beep must not run, while
             // views in a window under a modal dialog still refuse first responder.
+            //
+            // A text takes it for a link of its own only while the focus
+            // moves there (`crate::links::move_to`), not on a click.
             let view = NshView(self.retain());
             let root = self.is_window_root();
-            (root || crate::input::is_key_stop(&view))
+            (root || view.focused_link().is_some() || crate::input::is_key_stop(&view))
                 && self
                     .root_surface(Self::unblocked_content_surface)
                     .is_some_and(|s| {
@@ -1535,15 +1546,19 @@ define_class!(
                 // A component whose own views had the focus loses it
                 // (AppKit's key view loop moved it here).
                 crate::native::focus_moved(Some(self));
-                crate::input::set_state(&surface, &view, nsh_core::tailwind::state::FOCUSED, true);
-                // The stops Tab reaches report it, as inputs do.
-                if !self.is_window_root() {
-                    surface.event(view.id(), nsh_core::EventKind::Focus, nsh_core::EventPayload::None);
-                    // A stop the keyboard or the app focuses scrolls into
-                    // view, as a field does; one a click or the pointer
-                    // focuses is where the pointer is already, and stays.
-                    if !pressing(self.mtm()) && !crate::input::focusing_in_place() {
-                        crate::scroll::reveal(&surface, &view);
+                if let Some(link) = view.focused_link() {
+                    crate::links::focused(&surface, &view, crate::links::Stop::Link(link));
+                } else {
+                    crate::input::set_state(&surface, &view, nsh_core::tailwind::state::FOCUSED, true);
+                    // The stops Tab reaches report it, as inputs do.
+                    if !self.is_window_root() {
+                        surface.event(view.id(), nsh_core::EventKind::Focus, nsh_core::EventPayload::None);
+                        // A stop the keyboard or the app focuses scrolls into
+                        // view, as a field does; one a click or the pointer
+                        // focuses is where the pointer is already, and stays.
+                        if !pressing(self.mtm()) && !crate::input::focusing_in_place() {
+                            crate::scroll::reveal(&surface, &view);
+                        }
                     }
                 }
             }
@@ -1565,13 +1580,17 @@ define_class!(
                 let view = NshView(self.retain());
                 // The composition does not outlive the focus.
                 crate::text_input::custom_cancel_view(&surface, &view);
-                // Not when leaving the tree: its focus went unannounced
-                // (`input::removed`).
-                let focused = view.state().states & nsh_core::tailwind::state::FOCUSED != 0;
-                crate::input::set_state(&surface, &view, nsh_core::tailwind::state::FOCUSED, false);
-                // The stops Tab reaches report it, as inputs do.
-                if focused && !self.is_window_root() {
-                    surface.event(view.id(), nsh_core::EventKind::Blur, nsh_core::EventPayload::None);
+                if let Some(link) = view.focus_link(None) {
+                    crate::links::blurred(&surface, &view, link);
+                } else {
+                    // Not when leaving the tree: its focus went unannounced
+                    // (`input::removed`).
+                    let focused = view.state().states & nsh_core::tailwind::state::FOCUSED != 0;
+                    crate::input::set_state(&surface, &view, nsh_core::tailwind::state::FOCUSED, false);
+                    // The stops Tab reaches report it, as inputs do.
+                    if focused && !self.is_window_root() {
+                        surface.event(view.id(), nsh_core::EventKind::Blur, nsh_core::EventPayload::None);
+                    }
                 }
             }
             accepted
@@ -1900,6 +1919,17 @@ define_class!(
                 // SAFETY: NSResponder's own handling (beeps at the end).
                 unsafe { msg_send![super(self), keyDown: event] }
             }
+        }
+
+        // The focus is on a link's element, not on the text around it.
+        #[unsafe(method_id(accessibilityFocusedUIElement))]
+        fn accessibility_focused_element(&self) -> Option<Retained<AnyObject>> {
+            crate::access::on_main(|| {
+                crate::access::text_spans::focused(&NshView(self.retain())).or_else(|| {
+                    // SAFETY: NSView's own answer.
+                    unsafe { msg_send![super(self), accessibilityFocusedUIElement] }
+                })
+            })
         }
 
         // `AXPress`: what accessibility clients press a button with.
@@ -2268,6 +2298,15 @@ define_class!(
             })
         }
 
+        #[unsafe(method(isAccessibilityRequired))]
+        fn is_accessibility_required(&self) -> bool {
+            crate::access::on_main(|| {
+                crate::access::settle(&NshView(self.retain()));
+                // SAFETY: NSView's own answer, as its setter set it.
+                unsafe { msg_send![super(self), isAccessibilityRequired] }
+            })
+        }
+
         #[unsafe(method(accessibilityDisclosureLevel))]
         fn accessibility_disclosure_level(&self) -> isize {
             crate::access::on_main(|| {
@@ -2593,7 +2632,9 @@ define_class!(
 
         #[unsafe(method(viewDidChangeEffectiveAppearance))]
         fn view_did_change_effective_appearance(&self) {
-            crate::decor::apply_drop_shadow(&NshView(self.retain()));
+            let view = NshView(self.retain());
+            crate::decor::apply_drop_shadow(&view);
+            crate::links::sync_ring(&view);
         }
 
         #[unsafe(method(viewDidChangeBackingProperties))]
@@ -3263,6 +3304,12 @@ fn holds_focus(container: &NSView, view: &NSView) -> bool {
     superview(view).as_deref() == Some(container) && focus_within(view)
 }
 
+/// Whether `view` is a child view of ours, not the view of a text that is
+/// only a layer, there for the focus ([`crate::links::host`]).
+fn is_child_view(view: &NSView) -> bool {
+    NshView::from_ns(view).is_some_and(|view| !view.is_leaf_layer())
+}
+
 /// Whether the first responder of `view`'s window is `view` or in it.
 fn focus_within(view: &NSView) -> bool {
     let Some(responder) = view
@@ -3621,19 +3668,11 @@ impl std::ops::Deref for NshView {
 }
 
 /// The marker used to allocate a content layer's delegate. In production it
-/// comes from the main-thread view; unit tests run on libtest workers, where
-/// the delegate (a plain `NSObject` subclass) and its detached `CALayer` are
-/// still thread-confined and safe to allocate.
+/// comes from the main-thread view; unit tests run on libtest's threads
+/// ([`crate::test_appkit`]).
 fn content_delegate_mtm(_view: &ViewObj) -> MainThreadMarker {
     #[cfg(test)]
-    {
-        if let Some(mtm) = MainThreadMarker::new() {
-            return mtm;
-        }
-        // SAFETY: the marker is used only to allocate `Drawer`, an NSObject
-        // subclass, and never to touch `view` or a shared AppKit object.
-        unsafe { MainThreadMarker::new_unchecked() }
-    }
+    return crate::test_appkit::marker();
     #[cfg(not(test))]
     MainThreadMarker::from(_view)
 }
@@ -3677,6 +3716,21 @@ impl NshView {
     pub(crate) fn weak(&self) -> objc2::rc::Weak<ViewObj> {
         self.ivars().weakly_held.set(true);
         objc2::rc::Weak::from_retained(&self.0)
+    }
+
+    /// The link of its text that has the keyboard focus, if one does.
+    pub(crate) fn focused_link(&self) -> Option<NodeId> {
+        self.try_state()?.text.as_ref()?.focused_link.get()
+    }
+
+    /// Has it be the first responder for `link` of its text, the ring around
+    /// it (`None`: for itself); the link it was that for.
+    pub(crate) fn focus_link(&self, link: Option<NodeId>) -> Option<NodeId> {
+        let had = self.try_state()?.text.as_ref()?.focused_link.replace(link);
+        if had != link {
+            crate::links::sync_ring(self);
+        }
+        had
     }
 
     /// Whether this handle is all that keeps the view alive.
@@ -3778,6 +3832,8 @@ impl NshView {
     }
 
     fn new_with(mtm: MainThreadMarker, id: NodeId, kind: ViewKind, lazy: bool) -> Self {
+        #[cfg(test)]
+        crate::test_appkit::assert_locked();
         let obj = mtm.alloc::<ViewObj>().set_ivars(Ivars::new(id, kind, lazy));
         // SAFETY: NSView's designated initializer.
         let obj: Retained<ViewObj> = unsafe { msg_send![super(obj), initWithFrame: NSRect::ZERO] };
@@ -3845,7 +3901,35 @@ impl NshView {
     /// [`NshView::moved`] afterwards.
     pub(crate) fn state_mut(&self) -> RefMut<'_, ViewState> {
         crate::access::table::invalidate();
-        self.ivars().state.borrow_mut()
+        self.changing().state.borrow_mut()
+    }
+
+    /// What it was measured to draw, in a popup (`crate::popup`).
+    pub(crate) fn measured(&self) -> &room::Mark {
+        &self.ivars().measured
+    }
+
+    /// Its ivars, as its state is about to change: what it draws past its
+    /// frame may too. In no popup, as nearly all views are, it reads its mark
+    /// alone.
+    #[inline]
+    fn changing(&self) -> &Ivars {
+        let ivars = self.ivars();
+        match ivars.measured.is_kept() {
+            true => self.touch(),
+            false => ivars,
+        }
+    }
+
+    /// [`NshView::changing`] of a view a popup measured. It gives the ivars
+    /// back, so that nothing is kept over the call where it is not made.
+    #[cold]
+    #[inline(never)]
+    fn touch(&self) -> &Ivars {
+        if self.ivars().measured.touch() {
+            crate::popup::touched(self);
+        }
+        self.ivars()
     }
 
     /// Its state, unless it is borrowed to change.
@@ -3855,7 +3939,7 @@ impl NshView {
 
     /// Its state, to change, unless it is borrowed.
     pub(crate) fn try_state_mut(&self) -> Option<RefMut<'_, ViewState>> {
-        self.ivars().state.try_borrow_mut().ok()
+        self.changing().state.try_borrow_mut().ok()
     }
 
     /// Node id.
@@ -4794,7 +4878,8 @@ impl NshView {
                 .state()
                 .canvas
                 .as_ref()
-                .is_some_and(|c| c.draws_asynchronously());
+                .is_some_and(|c| c.draws_asynchronously())
+                && (layer.drawsAsynchronously() || crate::canvas::warm::ready(layer));
             if !self.ivars().has_overlay() && layer.drawsAsynchronously() != asynchronous {
                 layer.setDrawsAsynchronously(asynchronous);
             }
@@ -5515,7 +5600,7 @@ impl NshView {
                     .is_leaf_layer()
                     .then(|| crate::decor::box_border(&s))
                     .flatten();
-                let mut sides = self.ivars().box_sides.borrow_mut();
+                let mut sides = self.ivars().box_sides.take();
                 if border.is_some() || sides.is_some() {
                     sides.get_or_insert_with(Box::default).show(
                         border,
@@ -5523,6 +5608,7 @@ impl NshView {
                         size.width as f32,
                         size.height as f32,
                     );
+                    self.ivars().box_sides.set(sides);
                 }
             }
         }
@@ -5628,6 +5714,23 @@ impl NshView {
                 crate::transition::moved_elsewhere();
             }
         }
+        // Asked here: with no popup open there is no view to keep for it.
+        if parent.measured().is_kept() {
+            room::children_changed(parent.clone());
+        }
+    }
+
+    /// Is in no parent from now on: the one it was in.
+    fn leave(&self) -> Option<objc2::rc::Weak<ViewObj>> {
+        let parent = self.ivars().parent.borrow_mut().take();
+        self.ivars().left_parent();
+        // One that was not measured counts for nothing in its parent.
+        if self.measured().is_kept()
+            && let Some(parent) = parent.as_ref().and_then(|p| p.load())
+        {
+            room::children_changed(NshView(parent));
+        }
+        parent
     }
 
     /// Whether it is the root view of a surface or of a window.
@@ -6219,7 +6322,7 @@ impl NshView {
                     .container()
                     .subviews()
                     .iter()
-                    .any(|v| NshView::from_ns(&v).is_some()))
+                    .any(|v| is_child_view(&v)))
     }
 
     /// Whether a backdrop view (glass, a material or a blur) is among its
@@ -6260,7 +6363,7 @@ impl NshView {
 
     /// Takes the border its box draws out of it.
     fn clear_box_sides(&self) {
-        if let Some(mut sides) = self.ivars().box_sides.borrow_mut().take() {
+        if let Some(mut sides) = self.ivars().box_sides.take() {
             crate::surface::quiet(|| sides.clear());
         }
     }
@@ -6446,6 +6549,37 @@ impl NshView {
         self.ivars().leaf_of.get() != 0
     }
 
+    /// Its leaves that are texts with a link Tab can stop at
+    /// ([`crate::links`]), or boxes holding one, bottom to top.
+    pub(crate) fn linked_leaves(&self) -> Vec<NshView> {
+        fn linked(leaf: &ViewObj) -> bool {
+            let kids = leaf.ivars().leaf_kids.borrow();
+            if let Some(kids) = kids.as_deref().filter(|kids| kids.leaves.len() > kids.gone) {
+                let this = std::ptr::from_ref(leaf) as usize;
+                return (kids.leaves.iter())
+                    .any(|leaf| leaf.ivars().leaf_of.get() == this && linked(leaf));
+            }
+            leaf.ivars().state.try_borrow().is_ok_and(|state| {
+                let links = state.text.iter().flat_map(|drawn| &drawn.text.links);
+                links.into_iter().any(|link| link.focus_stop)
+            })
+        }
+        self.compact_leaves();
+        self.order_leaves();
+        let kids = self.ivars().leaf_kids.borrow();
+        let leaves = kids.iter().flat_map(|kids| &kids.leaves);
+        leaves
+            .filter(|leaf| linked(leaf))
+            .map(|leaf| NshView(leaf.clone()))
+            .collect()
+    }
+
+    /// Whether it has leaves beside child views: the cells of a table row
+    /// ([`NshView::mixed_children`]).
+    pub(crate) fn has_leaves_among_views(&self) -> bool {
+        self.has_leaves() && (self.container().subviews().iter()).any(|v| is_child_view(&v))
+    }
+
     /// Whether it has leaves: its list holds more than those that left it
     /// (a move within it makes one leave and come back).
     pub(crate) fn has_leaves(&self) -> bool {
@@ -6548,8 +6682,7 @@ impl NshView {
         };
         for leaf in leaves {
             let leaf = NshView(leaf);
-            leaf.ivars().parent.borrow_mut().take();
-            leaf.ivars().left_parent();
+            leaf.leave();
             leaf.ivars().leaf_of.set(0);
             leaf.ivars().listed_in.set(0);
             leaf.ivars().listed_by.borrow_mut().take();
@@ -6577,7 +6710,7 @@ impl NshView {
                         .container()
                         .subviews()
                         .iter()
-                        .any(|v| NshView::from_ns(&v).is_some());
+                        .any(|v| is_child_view(&v));
                 self.box_ok(mixed)
             }
             _ => false,
@@ -6602,8 +6735,14 @@ impl NshView {
     /// active IME compositions stay intact. Returns `true` when detached in
     /// place.
     pub(crate) fn detach_for_same_window_insert(&self, parent: &NshView) -> bool {
-        if self.is_leaf_layer()
-            || self.parent_view().as_ref() == Some(parent)
+        // The view of the text whose link has the focus stays where it is
+        // until the leaf is in its new place ([`crate::links::host`]).
+        let leaf = self.is_leaf_layer();
+        if leaf {
+            if !crate::links::any_focused() || !crate::links::focus_in(self) {
+                return false;
+            }
+        } else if self.parent_view().as_ref() == Some(parent)
             || self.state().input_count == 0
                 // One that could go in the new parent as a leaf leaves the
                 // view hierarchy.
@@ -6611,7 +6750,7 @@ impl NshView {
         {
             return false;
         }
-        let Some(from_window) = self.ns().window() else {
+        let Some(from_window) = crate::access::hosting(self.ns()).window() else {
             return false;
         };
         let Some(target) = std::iter::successors(Some(parent.clone()), NshView::parent_view)
@@ -6629,14 +6768,17 @@ impl NshView {
         {
             return false;
         }
+        if leaf {
+            self.unparent();
+            return true;
+        }
         if let Some(old_parent) = self.parent_view() {
             old_parent.forget_order(self);
             old_parent.track_inputs(self.state().input_count, false);
             old_parent.track_scrolls(self, false);
             old_parent.adjust_waiting(self.ivars().waiting.get(), false);
         }
-        self.ivars().parent.borrow_mut().take();
-        self.ivars().left_parent();
+        self.leave();
         true
     }
 
@@ -6648,9 +6790,7 @@ impl NshView {
         }
         if self.ivars().leaf_of.replace(0) != 0 {
             crate::surface::quiet(|| crate::text::clear_selection_layer(self));
-            let parent = self.ivars().parent.borrow_mut().take();
-            self.ivars().left_parent();
-            if let Some(parent) = parent.and_then(|p| p.load()).map(NshView) {
+            if let Some(parent) = self.leave().and_then(|p| p.load()).map(NshView) {
                 // Left in its list until the list is next read or the
                 // batch ends ([`NshView::compact_leaves`]).
                 let gone = {
@@ -6677,8 +6817,7 @@ impl NshView {
         if self.state().input_count != 0 {
             crate::text_input::left(self);
         }
-        self.ivars().parent.borrow_mut().take();
-        self.ivars().left_parent();
+        self.leave();
         self.ns().removeFromSuperview();
     }
 
@@ -7407,8 +7546,8 @@ mod tests {
     fn deleted_leaf_texts_are_reused_as_new() {
         use nsh_core::prelude::px;
         crate::access::forget_asked();
-        // SAFETY: detached views, on this thread alone.
-        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let _appkit = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
         let row = NshView::mounted(mtm, 1, ViewKind::View);
         let texts: Vec<NshView> = (2..6)
             .map(|id| {
@@ -7452,8 +7591,8 @@ mod tests {
 
     #[test]
     fn a_leaf_that_is_a_view_again_shows_the_background_it_got_meanwhile() {
-        // SAFETY: the views are in no window, and this test alone uses them.
-        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let _appkit = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
         let shown = |v: &NshView| {
             let color = v.ns().layer().and_then(|l| l.backgroundColor());
             color.expect("a background")

@@ -55,6 +55,8 @@ NSH_TOOLTIP_PANEL_REUSE_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test nat
 NSH_USER_PRESSES_CHECK_ONLY=1 cargo test -p nsh-platform-macos --features dev --test native -- --ignored
 # An overlay opening leaves the keyboard focus where it is (tests/native/overlay_open_focus.rs):
 NSH_OVERLAY_OPEN_FOCUS_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
+# Tab goes through the links in a text, whose texts stay layers (tests/native/link_tab_stops.rs):
+NSH_LINK_TAB_STOPS_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # Popup focus, nested state reports, shared host windows and loss before gain (needs an active desktop):
 NSH_POPUP_FOCUS_BLUR_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # Settled LayoutAnimation, transform transition and AnimatedValue hover repick checks:
@@ -65,7 +67,7 @@ NSH_DELETED_TRACKING_CHECK_ONLY=1 cargo test -p nsh-platform-macos --features de
 NSH_STICKY_LOOKUP_CHECK_ONLY=1 cargo test -p nsh-platform-macos --features dev --test native -- --ignored
 # A nested horizontal scroll view keeps its bar on the visible part's bottom (tests/native/nested_indicator.rs):
 NSH_NESTED_INDICATOR_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
-# A glide or a spring back that ends past content that shrank meanwhile goes back to its end (tests/native/shrunk_scroll.rs):
+# A glide, a spring back or fingers on content that shrinks meanwhile go on from its new end (tests/native/shrunk_scroll.rs):
 NSH_SHRUNK_SCROLL_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # One app's tray removal leaves the tray another app took over (tests/native/tray_owner.rs):
 NSH_TRAY_OWNER_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
@@ -89,6 +91,12 @@ The `initial_disabled` case reads `AXEnabled` as an accessibility client. Only t
 attribute from `false`. With the screen locked, a hit test and every entry of `AXWindows` can all return
 the application itself. The test then reports the unavailable client read and checks the button's label
 and disabled-to-enabled transition through AppKit.
+
+A unit test that uses AppKit's views (a detached surface has them) or pasteboards starts with
+`let _appkit = crate::test_appkit::lock();`. It takes its main thread marker from `crate::test_appkit::marker()` and
+its pasteboards from `crate::test_appkit::pasteboard()`. AppKit shares state between them that only the main thread
+may use, and libtest runs each test on a thread of its own, so these tests run one at a time. Making a view or taking
+a pasteboard without the lock panics.
 
 Features: `js` (default; JS apps; without it the crate only runs Rust apps and links no QuickJS) and `dev` (the dev
 server client, log forwarding, the error overlay: `dev.rs`). The runtime needs macOS 14 (`NSView`'s display links).
@@ -277,7 +285,9 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   subview, below its fill layer and effects; see "Not implemented, or different".
 - **Why not `drawRect:`**: `drawRect:` views are redrawn by AppKit's display pass whenever a scroll moves their
   container; plain content layers are not, and are drawn again only when their content or size changes. A canvas
-  that paints often draws asynchronously (`canvas.rs` `Cadence`), one with a long static part keeps it as a
+  that paints often draws asynchronously (`canvas.rs` `Cadence`), the first of the process once a hidden layer drawn
+  on another thread has made Core Animation set up its Metal renderer (`canvas/warm.rs`: that takes the main thread
+  10 ms or more otherwise), one with a long static part keeps it as a
   `CGLayer`. Shorter drawings with a small source-over animated suffix can instead keep that suffix in a small
   sibling content layer (`canvas.rs` `layer_split`, `NshView::update_canvas_overlay`). Animated values redraw only
   that surface; a new drawing redraws both. The geometry scan includes every suffix paint, including constant
@@ -820,7 +830,8 @@ nothing), and dark mode is the
 system's as the app sees it (`system::simulate_system_scheme`): every window follows it unless the app forces an appearance. `dev.rs`'s `Tester` attaches
 the agent's model to the surface when the server says it runs a test session, before the first bundle. A step ends
 once the app is quiet and no native animation runs (`Surface::animating`: the animation graph, the platform's own
-motion on the display link, batches waiting for a frame); a scroll indicator fading out after a scroll does not count
+motion on the display link, batches waiting for a frame, a shader or a GPU view in sight whose picture is on its way:
+`picture_due`); a scroll indicator fading out after a scroll does not count
 (`Surface::cosmetic_frame`), so a key that scrolls the page (an arrow on a view that binds none) costs the scroll's
 200 ms rather than the indicator's second.
 
@@ -1019,7 +1030,8 @@ thread and only affects the standalone runner; an embedded host retains its own
 application lifecycle. `WindowRef::close()` (TS `WindowRef.close()`) remains a window-close
 request; an Exit or restart uses `quit_app()` from the host, or the app's
 `quit()` (TS: `Application.quit()`), which takes the same path. `restart()` (TS: `Application.restart()`) takes it
-too (`app.rs` `restart_app`) and marks the run; once `app.run()` returns, `run_app` calls
+too (`app.rs` `restart_app`). If a system quit is pending, both run cleanup and approve termination
+without relaunching into logout. Otherwise restart marks the run; once `app.run()` returns, `run_app` calls
 `nsh_core::restart::spawn_after_exit`, whose shell waits for the process to exit and for Launch Services to drop it
 (an instance started before that gets a second Dock icon) before `open -n` starts the bundle again (the executable
 itself outside a bundle). A development host (feature `dev`) only quits: `nsh run` ends with
@@ -1128,6 +1140,26 @@ Nothing is set as views mount. At other times they keep AppKit's answer, by
 which Auto Layout places what a native component pins to them. Where AppKit
 moves the focus by itself (from a host's own control into an `AppView`), it
 still sorts by its own answer.
+
+The links in a text are stops as well (`links.rs`, `TextLink::focus_stop`),
+after the text itself and in text order. A link has no view: its text view is
+the first responder for it and knows which one it is (`NshView::focused_link`).
+The keys, the accessibility focus and what gives the focus back go by that. A
+text that is only a layer is not in AppKit's loop and cannot be a first
+responder. As Tab goes along the loop, it looks for links in the leaves of each
+view it comes to (`links::among_leaves`), in the order AppKit has for views at
+their places. The text whose link gets the focus stays a layer among its
+siblings, and its view, which draws nothing, goes into the hierarchy of the
+view it is drawn in for as long as it has the focus (`links::host`). So neither
+Tab nor a later batch costs more for the texts beside it. `links::host` also
+follows a text that a batch moves, or that becomes a view of its own. Only a
+table cell beside child views becomes a view as Tab comes to it
+(`links::settle`): its order with those is AppKit's, and the loop is read
+again. Tab moves within a text before it goes on along the loop: a view in the
+text comes after its links, as in the TUI. The ring is a layer in the one that
+shows the text (`links::sync_ring`), around the characters as high as their
+fonts, on every line the link is on, and inside the text's box where the text
+clips.
 
 A modal remembers the input or Tab stop that had the focus when it was
 presented (`ModalNav::focus_before`, held weakly) and gives it back when it

@@ -5,7 +5,13 @@
 //! the alternate screen, cursor visibility, bracketed paste, application
 //! cursor keys, titles, the bell and the device queries programs wait on.
 
-use std::collections::{HashMap, VecDeque};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
+};
 
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthChar;
@@ -245,6 +251,27 @@ struct Saved {
     charsets: Charsets,
 }
 
+/// The cursor style the program asked for (DECSCUSR), 0 when it left that to
+/// the terminal. Shared with the terminal, which has the emulator as a
+/// [`TerminalEmulator`] only.
+#[derive(Clone, Default)]
+pub(super) struct CursorStyle(Arc<AtomicU8>);
+
+impl CursorStyle {
+    fn set(&self, style: u8) {
+        self.0.store(style, Ordering::Relaxed);
+    }
+
+    /// Whether the program asked for a cursor that blinks, `None` when it
+    /// did not say.
+    pub(super) fn blinks(&self) -> Option<bool> {
+        match self.0.load(Ordering::Relaxed) {
+            0 => None,
+            style => Some(style % 2 == 1),
+        }
+    }
+}
+
 struct State {
     cols: usize,
     rows: usize,
@@ -264,6 +291,7 @@ struct State {
     top: usize,
     bottom: usize,
     cursor_visible: bool,
+    cursor_style: CursorStyle,
     /// The character printed last, which REP repeats.
     last: Option<char>,
     auto_wrap: bool,
@@ -302,6 +330,7 @@ impl VtEmulator {
                 top: 0,
                 bottom: rows - 1,
                 cursor_visible: true,
+                cursor_style: CursorStyle::default(),
                 last: None,
                 auto_wrap: true,
                 modes: TerminalModes::default(),
@@ -309,6 +338,11 @@ impl VtEmulator {
                 events: Vec::new(),
             },
         }
+    }
+
+    /// The cursor style the program asks for, as it changes.
+    pub(super) fn cursor_style(&self) -> CursorStyle {
+        self.state.cursor_style.clone()
     }
 }
 
@@ -964,6 +998,16 @@ impl Perform for State {
             }
             ([], 's') => self.save(),
             ([], 'u') => self.restore(),
+            // DECSCUSR: a block, an underline and a bar, each blinking (odd)
+            // or steady (even), or the terminal's own. Mode 12 says it too,
+            // but terminfo's `cnorm` turns that off to show the cursor
+            // (`CSI ? 12 l CSI ? 25 h`): the cursor would stop blinking
+            // after most programs, so it is ignored, as in xterm.js.
+            ([b' '], 'q') => {
+                if let style @ 0..=6 = arg(params, 0, 0) {
+                    self.cursor_style.set(style as u8);
+                }
+            }
             _ => {}
         }
     }
@@ -993,8 +1037,11 @@ impl Perform for State {
             ([], b'c') => {
                 let (cols, rows, max) = (self.cols, self.rows, self.max_scrollback);
                 let events = std::mem::take(&mut self.events);
+                let cursor_style = std::mem::take(&mut self.cursor_style);
+                cursor_style.set(0);
                 *self = VtEmulator::new(TerminalSize::new(cols as u16, rows as u16), max).state;
                 self.events = events;
+                self.cursor_style = cursor_style;
             }
             _ => {}
         }
@@ -1585,6 +1632,30 @@ mod tests {
         t.feed(b"\x1b[u");
         assert_eq!(t.cursor(), saved);
         assert_eq!(t.state.style, TerminalStyle::default());
+    }
+
+    #[test]
+    fn a_program_asks_for_a_blinking_or_a_steady_cursor() {
+        let mut t = term(5, 2);
+        assert_eq!(t.cursor_style().blinks(), None);
+        for (bytes, blink) in [
+            ("\x1b[2 q", Some(false)),
+            ("\x1b[5 q", Some(true)),
+            // No such style.
+            ("\x1b[7 q", Some(true)),
+            ("\x1b[4 q", Some(false)),
+            // Showing the cursor, as terminfo's `cvvis` and `cnorm` do.
+            ("\x1b[?12;25h", Some(false)),
+            ("\x1b[0 q", None),
+            ("\x1b[?12l\x1b[?25h", None),
+            ("\x1b[1 q", Some(true)),
+            ("\x1b[ q", None),
+            ("\x1b[6 q", Some(false)),
+            ("\x1bc", None),
+        ] {
+            t.feed(bytes.as_bytes());
+            assert_eq!(t.cursor_style().blinks(), blink, "{bytes:?}");
+        }
     }
 
     #[test]

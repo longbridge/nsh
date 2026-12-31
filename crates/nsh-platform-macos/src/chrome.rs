@@ -536,6 +536,10 @@ fn toolbar_height(frame_height: f64, layout: NSRect, natural: f32) -> f32 {
 /// would be a frame late.
 struct TrafficLights {
     window: Weak<NSWindow>,
+    /// In full screen, AppKit's bar window (`NSToolbarFullScreenWindow`)
+    /// this observes and passes presses through from, once AppKit has moved
+    /// the buttons into it.
+    bar_window: Option<Weak<NSWindow>>,
     /// Made for the window in full screen (the bar in AppKit's window of
     /// its own): the buttons' frames are AppKit's to lay out again when it
     /// leaves.
@@ -660,9 +664,8 @@ impl TrafficLights {
         // Until AppKit has moved the buttons into it, they may still be in
         // the app's window, which is not one to hand presses back from.
         let bar_window = in_full_screen
-            .then(|| close.window())
-            .flatten()
-            .filter(|bar_window| !std::ptr::eq(&**bar_window, window));
+            .then(|| full_screen_bar_window(&close, window))
+            .flatten();
         if let Some(bar_window) = &bar_window {
             // SAFETY: as above; the observer is removed on drop.
             observers.push(unsafe {
@@ -679,6 +682,7 @@ impl TrafficLights {
             .and_then(|bar_window| pass_through(window, bar_window, &buttons));
         Some(Self {
             window: Weak::from(window),
+            bar_window: bar_window.as_deref().map(Weak::from),
             full_screen: in_full_screen,
             last_y: Cell::new(container.frame().origin.y),
             bar_origin: in_full_screen.then(|| bar.frame().origin),
@@ -697,6 +701,24 @@ impl TrafficLights {
         self.window
             .load()
             .is_some_and(|w| std::ptr::eq(&*w, window))
+    }
+
+    /// Whether this full screen placement still matches `window`'s current
+    /// bar window (`NSToolbarFullScreenWindow`, or `None` while AppKit has
+    /// not moved the buttons into one yet).
+    fn matches_bar_window(&self, window: &NSWindow) -> bool {
+        let attached = match &self.bar_window {
+            None => AttachedBarWindow::None,
+            Some(bar_window) => match bar_window.load() {
+                Some(bar_window) => {
+                    AttachedBarWindow::Live(std::ptr::from_ref(&*bar_window) as usize)
+                }
+                None => AttachedBarWindow::Gone,
+            },
+        };
+        let current = full_screen_bar_window_of(window)
+            .map(|bar_window| std::ptr::from_ref(&*bar_window) as usize);
+        bar_window_matches(attached, current)
     }
 
     /// Makes the container `height` tall (at least the system's bar) at
@@ -744,6 +766,10 @@ impl TrafficLights {
         height: f64,
         offset: Option<(f32, f32)>,
     ) -> Option<bool> {
+        // Wait until AppKit has moved the buttons into its full screen bar
+        // window; touching the main window's container here would hide its
+        // backdrop and misread its y as a reveal offset.
+        let bar_window = self.bar_window.as_ref().and_then(Weak::load)?;
         let frame = self.container.frame();
         let tall = frame.size.height;
         if tall <= 0.0 {
@@ -774,9 +800,6 @@ impl TrafficLights {
         // whose notification is running (`pitfalls.md`), so a button moved
         // alone would lag a frame.
         let (Some((close, _)), Some(bar)) = (self.buttons.first(), self.bar()) else {
-            return shown;
-        };
-        let Some(bar_window) = close.window() else {
             return shown;
         };
         let frame = window.frame();
@@ -838,6 +861,42 @@ impl TrafficLights {
             view.setHidden(true);
             hidden.push(view);
         }
+    }
+}
+
+/// AppKit's full screen bar window (`NSToolbarFullScreenWindow`) holding
+/// `close`, or `None` while `close` is still in the app's own `window`.
+fn full_screen_bar_window(close: &NSButton, window: &NSWindow) -> Option<Retained<NSWindow>> {
+    close
+        .window()
+        .filter(|bar_window| !std::ptr::eq(&**bar_window, window))
+}
+
+fn full_screen_bar_window_of(window: &NSWindow) -> Option<Retained<NSWindow>> {
+    let close = window.standardWindowButton(NSWindowButton::CloseButton)?;
+    full_screen_bar_window(&close, window)
+}
+
+/// The full screen bar window a [`TrafficLights`] was built against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttachedBarWindow {
+    /// Buttons were still in the app's own window.
+    None,
+    /// Attached to a still-live `NSToolbarFullScreenWindow` at this address.
+    Live(usize),
+    /// Previously attached to a bar window that has since been deallocated.
+    Gone,
+}
+
+/// Whether a [`TrafficLights`] built for `attached` still matches the
+/// buttons' `current` full screen bar window (`None` while in the app's
+/// window). Rebuilds when AppKit moves the buttons into a bar window after
+/// entering full screen, swaps it across displays, or moves them back out.
+fn bar_window_matches(attached: AttachedBarWindow, current: Option<usize>) -> bool {
+    match (attached, current) {
+        (AttachedBarWindow::None, None) => true,
+        (AttachedBarWindow::Live(a), Some(b)) => a == b,
+        _ => false,
     }
 }
 
@@ -1182,7 +1241,7 @@ fn follow_full_screen(surface: &Surface, id: NodeId, bar: &TitleBar, window: &NS
     }
     if placed
         .as_ref()
-        .is_some_and(|p| !p.is_for(window) || !p.full_screen)
+        .is_some_and(|p| !p.is_for(window) || !p.full_screen || !p.matches_bar_window(window))
     {
         *placed = None;
     }
@@ -2253,13 +2312,7 @@ fn build_menu(
                 if let Some(checked) = action.checked {
                     ns.setState(if checked { 1 } else { 0 });
                 }
-                // `NSMenuItem.subtitle` is macOS 14.4's; earlier systems
-                // show the label alone.
-                if let Some(subtitle) = &action.subtitle
-                    && ns.respondsToSelector(sel!(setSubtitle:))
-                {
-                    ns.setSubtitle(Some(&NSString::from_str(subtitle)));
-                }
+                set_subtitle(&ns, action.subtitle.as_deref());
                 set_icon(
                     surface,
                     &ns,
@@ -2276,11 +2329,13 @@ fn build_menu(
                 items,
                 icon,
                 symbol,
+                subtitle,
                 ..
             } => {
                 // Inline sections are expanded in the core / nsh-js before
                 // any menu reaches the desktops.
                 let ns = holder(surface, label, *enabled, items, loads, dispatch);
+                set_subtitle(&ns, subtitle.as_deref());
                 set_icon(surface, &ns, icon.as_ref(), symbol.as_deref(), loads);
                 menu.addItem(&ns);
                 last_separator = false;
@@ -2288,6 +2343,16 @@ fn build_menu(
         }
     }
     menu
+}
+
+/// The second line of `item`. `NSMenuItem.subtitle` is macOS 14.4's;
+/// earlier systems show the label alone.
+fn set_subtitle(item: &NSMenuItem, subtitle: Option<&str>) {
+    if let Some(subtitle) = subtitle
+        && item.respondsToSelector(sel!(setSubtitle:))
+    {
+        item.setSubtitle(Some(&NSString::from_str(subtitle)));
+    }
 }
 
 /// An item holding a submenu of `items`.
@@ -2772,6 +2837,7 @@ mod tests {
             items: vec![role(MenuRole::About), hide, role(MenuRole::Quit)],
             icon: None,
             symbol: None,
+            subtitle: None,
             inline: false,
         };
         let mut bar = nsh_core::desktop::menu_bar(&[app], true);
@@ -2895,6 +2961,31 @@ mod tests {
         ] {
             assert_eq!(press_part(other), None);
         }
+    }
+
+    #[test]
+    fn full_screen_bar_window_rebinds_when_appkit_moves_the_buttons() {
+        // Still in the app's window on both checks: keep the placeholder
+        // observers until AppKit moves the buttons into its bar window.
+        assert!(bar_window_matches(AttachedBarWindow::None, None));
+        // AppKit moved the buttons into `NSToolbarFullScreenWindow`: must
+        // rebuild to attach `NSWindowDidMoveNotification` and `pass_through`.
+        assert!(!bar_window_matches(AttachedBarWindow::None, Some(0x1000)));
+        // Same bar window: keep the existing observers and event monitor.
+        assert!(bar_window_matches(
+            AttachedBarWindow::Live(0x1000),
+            Some(0x1000)
+        ));
+        // Bar window replaced (e.g. moving across displays): must rebuild.
+        assert!(!bar_window_matches(
+            AttachedBarWindow::Live(0x1000),
+            Some(0x2000)
+        ));
+        // Buttons moved back out of the bar window: drop the old monitor.
+        assert!(!bar_window_matches(AttachedBarWindow::Live(0x1000), None));
+        // Previously attached bar window was deallocated: never reuse it.
+        assert!(!bar_window_matches(AttachedBarWindow::Gone, None));
+        assert!(!bar_window_matches(AttachedBarWindow::Gone, Some(0x1000)));
     }
 
     #[test]

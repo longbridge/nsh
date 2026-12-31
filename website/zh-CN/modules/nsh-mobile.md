@@ -1,6 +1,6 @@
 ---
 title: nsh/mobile
-description: iOS 和 Android 的 API：系统标签栏 TabBar、触感反馈 Haptics、系统设置中本应用的页面 AppSettings、iOS 的 InputAccessoryView、Android 的 BackHandler，以及 isAvailable。
+description: iOS 和 Android 的 API：系统标签栏 TabBar、触感反馈 Haptics、系统设置中本应用的页面 AppSettings、设置屏幕方向的 setSupportedOrientations、iOS 的 InputAccessoryView、Android 的 BackHandler，以及 isAvailable。
 order: 12.2
 ---
 
@@ -13,6 +13,7 @@ order: 12.2
 | `TabBar` | 系统标签栏 | iOS、Android |
 | [`Haptics`](#haptics) | 设备触感反馈 | iOS、Android、macOS |
 | [`AppSettings`](#appsettings) | 系统设置里本应用的页面 | iOS、Android |
+| [`setSupportedOrientations`](#setsupportedorientations) | 屏幕可以采用的方向 | iOS、Android |
 | [`InputAccessoryView`](#inputaccessoryview) | 键盘上方的工具栏 | iOS |
 | [`BackHandler`](#backhandler) | 返回键 | Android |
 
@@ -25,6 +26,7 @@ import {
   Haptics,
   InputAccessoryView,
   isAvailable,
+  setSupportedOrientations,
   TabBar,
 } from "nsh/mobile";
 import type { TabBarItem, TabBarProps } from "nsh/mobile";
@@ -411,6 +413,49 @@ fn open_settings_button() -> impl IntoElement {
     })
 }
 ```
+
+## setSupportedOrientations
+
+在 iOS 和 Android 上可用；在其他平台上什么都不做。
+
+```ts
+function setSupportedOrientations(
+  orientations: ("portrait" | "portrait-upside-down" | "landscape" | "landscape-left" | "landscape-right")[],
+): void;
+```
+
+设置没有页面自己决定方向时屏幕可以采用的方向，例如横屏的游戏或播放器，或者没有导航栈的应用。传空列表会恢复应用声明的方向（iOS：`UISupportedInterfaceOrientations`；Android：[`android.screenOrientation`](../docs/packaging.md#屏幕方向)）。Rust：`set_supported_orientations([Orientation::Landscape])`、`set_supported_orientations([])`。
+
+```tsx tabs
+import { cleanup } from "nsh";
+import { setSupportedOrientations } from "nsh/mobile";
+
+function Player() {
+  // 播放器存在期间保持横屏。
+  setSupportedOrientations(["landscape"]);
+  cleanup(() => setSupportedOrientations([]));
+  // …
+}
+```
+
+```rust tabs
+use nsh_core::prelude::*;
+
+fn player() -> impl IntoElement {
+    // 播放器存在期间保持横屏。
+    set_supported_orientations([Orientation::Landscape]);
+    cleanup(|| set_supported_orientations([]));
+    // …
+}
+```
+
+- 页面显示期间，由页面自己的 [`supportedOrientations`](../elements/nav-stack.md#navpage-属性)决定方向。这期间的调用在页面离开后生效。
+- 整个应用只有这一个设置：最后一次调用生效，并一直保持到下一次调用。调用它的组件离开时不会自动撤销，需要像上面那样在清理函数里恢复。
+- iOS 只会转到应用声明过的方向：列表里一个都没有声明时，这次设置不起作用。`nsh package` 打包的 iPhone 应用声明了除 `portrait-upside-down` 以外的全部方向，除非在 [`Info.plist`](../docs/packaging.md#infoplist-键与-entitlements) 的键里另行设置。
+- 传 `[]` 之后，屏幕何时转回由系统决定。平放的 Android 手机会保持当前方向，直到手机被拿起来；`["portrait"]` 会立刻转回竖屏。
+- 应用没有独占整个屏幕时，系统可能忽略这个设置；从 Android 16 起，宽度至少 600 dp 的屏幕也会忽略它（[屏幕方向](../docs/packaging.md#屏幕方向)）。请让布局同时适应两种方向。
+- 在 iOS 上嵌入 NSH 的原生应用中，由宿主视图控制器转发这个设置（[`NshAppView.supportedInterfaceOrientations`](../docs/ios.md#nshappview)）。
+- 在两个平台上，`landscape-left` 都是设备顺时针转动、主屏幕一侧在左边。传入不认识的名称会抛出 `TypeError`。
 
 ## Haptics
 

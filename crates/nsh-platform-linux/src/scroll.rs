@@ -1119,8 +1119,8 @@ fn reveal(surface: &Rc<Surface>, root: &NshView, focus: &gtk::Widget) {
     let Some(target) = nearest_view(focus) else {
         return;
     };
-    // Content moved by the scroll views inside, which bounds measured
-    // now do not show yet.
+    // How far the content of the scroll views inside has yet to go, which
+    // bounds measured now do not show.
     let (mut moved_x, mut moved_y) = (0.0, 0.0);
     let mut current = target.parent_view();
     while let Some(view) = current {
@@ -1149,7 +1149,7 @@ fn reveal(surface: &Rc<Surface>, root: &NshView, focus: &gtk::Widget) {
 }
 
 /// A key reached the window: whether it scrolled a view.
-fn key_pressed(
+pub(crate) fn key_pressed(
     surface: &Rc<Surface>,
     root: &NshView,
     key: gdk::Key,
