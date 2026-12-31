@@ -2,6 +2,7 @@ package com.longbridge.nsh;
 
 import android.annotation.TargetApi;
 import android.graphics.Canvas;
+import android.graphics.ColorMatrixColorFilter;
 import android.graphics.RecordingCanvas;
 import android.graphics.RenderEffect;
 import android.graphics.RenderNode;
@@ -11,7 +12,7 @@ import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
 
 /**
- * `backdrop-filter: blur()` (API 31+): before every frame what lies behind
+ * `backdrop-filter`, its blur and color filters (API 31+): before every frame what lies behind
  * the view is recorded into a render node (display lists only, nothing is
  * rasterized here): from the window's root down to the view, each
  * ancestor's background and the siblings drawn before the next ancestor.
@@ -83,6 +84,8 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
     private View window;
     final RenderNode node = new RenderNode("nsh-backdrop");
     private float blurPx;
+    /** The color filters after the blur, as one matrix (`Effects.Filters.matrix`), or null. */
+    private float[] matrix;
     /** The node's size, of the view's: its blur's deviation is at most {@link #SIGMA}. */
     private float scale = 1;
     /** The largest deviation Skia's GPU blur blurs by without scaling its input down (px). */
@@ -206,15 +209,22 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         if (view.isAttachedToWindow()) onViewAttachedToWindow(view);
     }
 
-    void setBlur(float px) {
-        if (px == blurPx) return;
+    /** What is behind the view shows blurred by {@code px} (0: sharp), its colors through {@code matrix} (null: as they are). */
+    void setFilters(float px, float[] matrix) {
+        if (px == blurPx && java.util.Arrays.equals(matrix, this.matrix)) return;
         blurPx = px;
+        this.matrix = matrix;
         stale = true;
         // The deviation of a blur radius, as hwui converts it (`Blur::convertRadiusToSigma`).
         float sigma = 0.57735f * px + 0.5f;
         scale = px > 0 && sigma > SIGMA ? SIGMA / sigma : 1;
         float radius = scale < 1 ? (SIGMA - 0.5f) / 0.57735f : px;
-        node.setRenderEffect(px > 0 ? RenderEffect.createBlurEffect(radius, radius, Shader.TileMode.CLAMP) : null);
+        RenderEffect effect = px > 0 ? RenderEffect.createBlurEffect(radius, radius, Shader.TileMode.CLAMP) : null;
+        if (matrix != null) {
+            ColorMatrixColorFilter colors = new ColorMatrixColorFilter(matrix);
+            effect = effect == null ? RenderEffect.createColorFilterEffect(colors) : RenderEffect.createColorFilterEffect(colors, effect);
+        }
+        node.setRenderEffect(effect);
         view.invalidate();
     }
 
@@ -1219,6 +1229,11 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
     /** While {@link #flattening}: whether its view is being drawn into another backdrop without this blur. */
     boolean leftOut(Canvas canvas) {
         return unblurred == view || !canvas.isHardwareAccelerated();
+    }
+
+    /** Whether it changes colors, beside blurring them. */
+    boolean colors() {
+        return matrix != null;
     }
 
     /** Draws the blurred backdrop (the caller clips to the view's shape). */

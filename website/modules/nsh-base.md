@@ -304,6 +304,7 @@ walkthroughs, see the [Navigation guide](../docs/navigation.md) and [Forms and k
 | [`Sheet`](../elements/sheet.md) | `sheet()` | A panel at an edge of the screen over a backdrop. |
 | [`Toast`, `ToastStack`, `ToastManager`](../elements/toast.md) | `toast()`, `toast_stack()`, `ToastManager` | Unstyled toasts: a semantic root, a stack of layers, their lifecycle. |
 | `statusBar` on pages and dialogs | `.status_bar(..)` | The status bar while a page or dialog is up. See [Status bar](#status-bar). |
+| `systemBarsHidden` on pages and dialogs | `.system_bars_hidden(..)` | Hides the system's bars while a page or dialog fills the screen. See [System bars](#system-bars). |
 
 In Rust, `theme()` reads the app's theme as design tokens (`theme().primary`, `theme().radius`), the same tokens
 TSX's [theme classes](../docs/tailwind.md#theme-tokens) use.
@@ -745,6 +746,53 @@ launch screen.
   }
 }
 ```
+
+## System bars
+
+A page or a dialog that fills the screen, as a video or a remote screen does, hides the system's bars with
+`systemBarsHidden`: the status bar, whatever its `statusBar` says, Android's navigation bar and iOS's home indicator.
+Pass it the signal the page plays by. The bars come back by themselves when the page is popped or the dialog closes.
+
+```tsx tabs
+import { signal } from "nsh";
+import { NavPage } from "nsh/base";
+
+function Player() {
+  const playing = signal(true);
+  return (
+    <NavPage headerVisible={false} systemBarsHidden={playing()}>
+      …
+    </NavPage>
+  );
+}
+```
+
+```rust tabs
+use nsh_base::nav_page;
+use nsh_core::prelude::*;
+
+fn player(playing: Signal<bool>) -> NavPage {
+    nav_page().header_visible(false).system_bars_hidden(move || playing.get())
+}
+```
+
+It applies as the fields of `statusBar` do ([Which one applies](#which-one-applies)): a page or dialog that does not
+set it has what the one below it says. A dialog over a page that fills the screen keeps the bars hidden, and
+`systemBarsHidden={false}` on it shows them while it is open:
+
+```tsx
+<NavPage systemBarsHidden={playing()}>…</NavPage>
+
+// Over it at the end of the video: the bars show for the dialog.
+<Dialog open={ended()} systemBarsHidden={false}>…</Dialog>
+```
+
+On Android the status and navigation bars hide, and a swipe from the edge shows them for a moment. On iOS the status
+bar hides, and the home indicator after a moment without a touch; a touch shows it again. The safe area follows what
+is hidden. In an app embedded in a native one, Android gives the host its own bars back as it had them once the last
+app shows them; on iOS the host's view controller returns `NshAppView.prefersHomeIndicatorAutoHidden`
+([iOS](../docs/ios.md)). On the desktops and the web it does nothing. Like `statusBar`, it needs `"statusBar": true` in
+the `capabilities` of `nsh.json` where the app declares them ([Capabilities](../docs/sandbox-and-capabilities.md#statusbar)).
 
 ## Related
 
