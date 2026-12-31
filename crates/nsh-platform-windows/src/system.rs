@@ -88,6 +88,7 @@
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
+    sync::OnceLock,
 };
 
 use nsh_core::{
@@ -103,6 +104,7 @@ use nsh_engine::{
     MeasurementSystem, TimeZone, Weekday,
 };
 use windows::{
+    System::UserProfile::GlobalizationPreferences,
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Globalization::{
@@ -650,6 +652,27 @@ fn user_locale_name() -> Option<String> {
     let len = unsafe { GetUserDefaultLocaleName(&mut buf) };
     // The length counts the terminating null.
     (len > 1).then(|| String::from_utf16_lossy(&buf[..len as usize - 1]))
+}
+
+/// The language whose fonts Han characters take in an app of a language
+/// without them: the first of the user's that has them, as in CoreText and
+/// Chromium, else that of their formats, else Simplified Chinese. Asked once.
+pub(crate) fn han_language() -> Locale {
+    static HAN: OnceLock<Locale> = OnceLock::new();
+    *HAN.get_or_init(|| {
+        // The languages in Settings: the display languages
+        // ([`preferred_languages`]) leave out the ones the user only reads
+        // and types.
+        let settings = GlobalizationPreferences::Languages().ok();
+        settings
+            .into_iter()
+            .flatten()
+            .filter_map(|tag| Locale::parse(&tag.to_string()))
+            .chain([user_locale(user_locale_name().as_deref())])
+            .find(|&locale| crate::text::has_han_fonts(locale))
+            .or_else(|| Locale::parse("zh-CN"))
+            .unwrap_or_default()
+    })
 }
 
 /// The locale of a Windows locale name (`en-US`, `zh-Hans-CN`,

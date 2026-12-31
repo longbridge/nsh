@@ -906,10 +906,6 @@ impl InputState {
             s.font_weight,
             s.italic,
         );
-        let locale_name = config
-            .locale
-            .map(|locale| HSTRING::from(locale.as_str()))
-            .unwrap_or_default();
         // SAFETY: COM calls with valid strings and live objects.
         let format = unsafe {
             crate::gfx::dwrite()
@@ -924,7 +920,7 @@ impl InputState {
                     },
                     DWRITE_FONT_STRETCH_NORMAL,
                     s.font_size.0.max(1.0),
-                    &locale_name,
+                    &crate::text::locale_name(config.locale),
                 )
                 .ok()?
         };
@@ -976,6 +972,7 @@ impl InputState {
                 DWRITE_WORD_WRAPPING_NO_WRAP
             });
             let _ = layout.SetTextAlignment(align);
+            crate::text::set_han_language(&layout, text, self.config.borrow().locale);
             Some(layout)
         }
     }
@@ -1443,16 +1440,12 @@ impl InputState {
         }
         let runs = {
             let config = self.config.borrow();
-            let locale = config
-                .locale
-                .map(|l| l.as_str().to_owned())
-                .unwrap_or_default();
             crate::text::fallback_faces(
                 text,
                 resolved,
                 config.style.font_weight,
                 config.style.italic,
-                &locale,
+                config.locale,
             )
         };
         let len = text.len() as u32;
@@ -8640,6 +8633,12 @@ mod tests {
         use windows::Win32::UI::Controls::RichEdit::{
             CHARFORMAT2W, EM_GETCHARFORMAT, SCF_SELECTION,
         };
+        if run_in_own_process(
+            "NSH_TYPED_CHINESE_ALONE",
+            "text_input::tests::typed_chinese_gets_a_font_with_its_glyphs",
+        ) {
+            return;
+        }
         let surface = Surface::new(Default::default());
         let apply = |items: &[MountItem]| {
             let mut m = surface.mounter.borrow_mut();
@@ -8691,7 +8690,7 @@ mod tests {
         // insertion, then the edit processed (which gives characters the
         // field's font lacks their fallback face). The same character: each
         // one falls back on its own, as Text draws it, so another Han
-        // character may get another face (on an en-US system, 诊 falls back
+        // character may get another face (for a Japanese user, 诊 falls back
         // to Microsoft JhengHei UI and 信 to Yu Gothic UI).
         input.send(EM_SETSEL, 3, 3);
         replace_selection(&input, "诊");
@@ -9788,7 +9787,7 @@ mod tests {
             assert_eq!(resolved.has_cjk(), !latin, "{family}");
             let chinese: Vec<u16> = "你好".encode_utf16().collect();
             let has_fallback =
-                !crate::text::fallback_faces(&chinese, &resolved, 400, false, "").is_empty();
+                !crate::text::fallback_faces(&chinese, &resolved, 400, false, None).is_empty();
             for start in ["", "ab", "测试 12"] {
                 if !latin && start != "测试 12" {
                     // A run without Chinese still moves to Microsoft YaHei.
@@ -9848,7 +9847,7 @@ mod tests {
             &resolved,
             config.style.font_weight,
             config.style.italic,
-            locale.as_str(),
+            Some(locale),
         );
         for at in 0..units.len() as u32 {
             let face = runs
@@ -11161,6 +11160,12 @@ mod tests {
 
     #[test]
     fn draw_reapplies_fallback_faces_on_font_reload_mode_switch_and_scale_change() {
+        if run_in_own_process(
+            "NSH_DRAW_FALLBACK_FACES_ALONE",
+            "text_input::tests::draw_reapplies_fallback_faces_on_font_reload_mode_switch_and_scale_change",
+        ) {
+            return;
+        }
         let _fonts = crate::text::hold_fonts();
         let surface = Surface::new(Default::default());
         surface.resized((400, 200), 1.0);
@@ -11231,6 +11236,12 @@ mod tests {
 
     #[test]
     fn format_reload_during_composition_defers_and_reapplies_fallback_faces_on_end() {
+        if run_in_own_process(
+            "NSH_RELOAD_FALLBACK_FACES_ALONE",
+            "text_input::tests::format_reload_during_composition_defers_and_reapplies_fallback_faces_on_end",
+        ) {
+            return;
+        }
         let _fonts = crate::text::hold_fonts();
         let surface = Surface::new(Default::default());
         surface.resized((400, 200), 1.0);
@@ -12633,7 +12644,8 @@ mod tests {
 
     /// Runs `test` in its own process when `env` is unset, returning `true` if
     /// the caller should return early. `msftedit.dll` can drop undo records when
-    /// editors on several `cargo test` threads run concurrently.
+    /// editors on several `cargo test` threads run concurrently, and ignore a
+    /// face they first use at once.
     fn run_in_own_process(env: &str, test: &str) -> bool {
         if std::env::var_os(env).is_some() {
             return false;
