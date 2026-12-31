@@ -416,8 +416,20 @@ pub(crate) fn symbolicate(map: &Path, input: Option<&Path>) -> anyhow::Result<()
     Ok(())
 }
 
+/// Checks each file of a package against its hash. Devices leave that to the
+/// signature when the package is not compressed, so a hash its signer got wrong
+/// has to be found before it ships.
+pub(crate) fn check_files(package: &[u8]) -> anyhow::Result<()> {
+    // Signing again checks them; what a key made for it signs is dropped.
+    let key = SecretKey::generate()?;
+    let cert = certify(&key, &key.public(), &["*".into()], 0, u64::MAX);
+    nsh_package::resign(package, &key, &cert)?;
+    Ok(())
+}
+
 /// `nsh verify`: checks a package as an app trusting `roots` (and knowing
-/// `revocations`) would; without roots, only its signature.
+/// `revocations`) would, and each file's hash; without roots, only its
+/// signature.
 pub(crate) fn verify(
     package: &Path,
     roots: &[PathBuf],
@@ -449,6 +461,7 @@ pub(crate) fn verify(
         store.update_revocations(list)?;
     }
     let verified = store.verify(&bytes, nsh_js::BYTECODE_VERSION)?;
+    check_files(&bytes)?;
     println!(
         "valid: {}{} {} (build {}), release key {}, sha256 {}, {} assets, bytecode {}",
         verified.app.id,

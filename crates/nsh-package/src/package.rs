@@ -788,7 +788,7 @@ fn assemble_as(
     Ok(write(format, 0, &header, &payload, &signature))
 }
 
-/// A package whose certificate, signature and hashes checked out. Only
+/// A package whose certificate and signature checked out. Only
 /// [`crate::TrustStore::verify`] makes one (`non_exhaustive`), so holding
 /// one is proof of verification — the only way to bytecode from a file.
 #[derive(Debug, Clone)]
@@ -834,7 +834,7 @@ pub struct VerifiedPackage {
 
 impl VerifiedPackage {
     /// The bundle's bytecode, compiled for this runtime: safe to load, as
-    /// its signature and hash were verified.
+    /// its signature was verified.
     pub fn bytecode(&self) -> Option<&[u8]> {
         self.bytecode.as_deref()
     }
@@ -1177,8 +1177,7 @@ fn file_range<'a>(payload: &'a [u8], file: &FileEntry) -> Result<&'a [u8], Error
 /// Less than this is hashed faster than threads start.
 const ALONE: usize = 256 * 1024;
 
-/// Whether [`file_data`] accepts every one of `files`. An app starts only
-/// once this is known, so `threads` hash them.
+/// Whether [`file_data`] accepts every one of `files`, which `threads` hash.
 fn all_match(payload: &[u8], files: &[FileEntry], threads: usize) -> bool {
     let next = AtomicUsize::new(0);
     let same = AtomicBool::new(true);
@@ -1245,25 +1244,9 @@ pub(crate) fn open(
     if revoked_keys.contains(&key_id) {
         return Err(Error::Revoked(format!("release key {key_id}")));
     }
-    // The signature is over every byte and takes as long as hashing the files,
-    // so they are hashed meanwhile. Nothing is made of it until the signature
-    // is checked, and files that tile the payload are hashed once. Nothing else
-    // goes ahead of it: whoever made the package chose what is in the header.
-    let ahead = (!package.compressed())
-        .then_some(package.stored)
-        .filter(|payload| check_tiling(header, payload.len()).is_ok());
-    let (signed, ahead) = std::thread::scope(|scope| {
-        let hashed = ahead
-            .filter(|payload| payload.len() > ALONE)
-            .and_then(|payload| {
-                std::thread::Builder::new()
-                    .spawn_scoped(scope, || all_match(payload, &header.files, 2))
-                    .ok()
-            });
-        let signed = package.verify(&certified.key);
-        (signed, hashed.and_then(|hashed| hashed.join().ok()))
-    });
-    let signed = signed?;
+    // Nothing else goes ahead of it: whoever made the package chose what is in
+    // the header.
+    let signed = package.verify(&certified.key)?;
     // Signed: the header can be believed from here on.
     if let Some(field) = header
         .critical
@@ -1284,7 +1267,10 @@ pub(crate) fn open(
     }
     let payload = package.payload()?;
     check_tiling(header, payload.len())?;
-    let checked = ahead.unwrap_or_else(|| all_match(&payload, &header.files, 4));
+    // The signature is over these very bytes, unless they were decompressed
+    // again since: only then can a hash still say anything about them. One its
+    // signer got wrong is found before a package ships ([`resign`], the CLI).
+    let checked = !package.compressed() || all_match(&payload, &header.files, 4);
     check_assets(&header.files)?;
     let mut verified = VerifiedPackage {
         app: header.app.clone(),
@@ -1731,7 +1717,9 @@ mod tests {
                 ["header field `future`", "file `extra.bin`"]
             );
 
-            // The new file is still checked against its hash.
+            // The new file's hash is checked before the package ships, and on
+            // devices when it is compressed: what the signature is over is then
+            // not what is used.
             let bad = newer_in(
                 format,
                 &contents("com.example.demo"),
@@ -1752,8 +1740,21 @@ mod tests {
                 },
             );
             assert!(
-                matches!(store.verify(&bad, "v"), Err(Error::Integrity(p)) if p == "extra.bin")
+                matches!(resign(&bad, &key, &cert), Err(Error::Integrity(p)) if p == "extra.bin")
             );
+            if format == FORMAT_2 {
+                let bad = compress(&bad).unwrap();
+                assert!(
+                    matches!(store.verify(&bad, "v"), Err(Error::Integrity(p)) if p == "extra.bin")
+                );
+            }
+            // As it is, the signature is over its bytes: none can change.
+            assert!(store.verify(&bad, "v").is_ok());
+            for i in 0..bad.len() {
+                let mut changed = bad.clone();
+                changed[i] ^= 1;
+                assert!(store.verify(&changed, "v").is_err(), "byte {i}");
+            }
         }
     }
 
