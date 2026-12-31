@@ -7,6 +7,7 @@
 
 use std::{
     collections::BTreeSet,
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime},
 };
 
@@ -16,12 +17,15 @@ use nsh_base::{
 };
 use nsh_core::{
     ApproxTextEngine, Core, EventKind, EventPayload, MountItem, MouseEvent, NodeId,
-    element::{Environment, JsEvent, StyleRefinement},
+    element::{Environment, JsEvent, SharedString, StyleRefinement},
     platform::{ColorScheme, Idiom, Os},
     prelude::*,
 };
 use nsh_engine::{Clock, EngineConfig};
-use nsh_testing::{DragOptions, Headless, TouchAction, TouchPointer};
+use nsh_testing::{DragOptions, Headless, LayoutNode, TouchAction, TouchPointer};
+
+/// How long nothing comes any more once a popup has its width.
+const SETTLED: Duration = Duration::from_millis(40);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Which {
@@ -57,11 +61,7 @@ fn Zoomed(props: TriggerProps) -> impl IntoElement {
             None => s,
         }
     };
-    let class = move || {
-        border
-            .get()
-            .then(|| nsh_core::element::SharedString::from("border-8"))
-    };
+    let class = move || border.get().then(|| SharedString::from("border-8"));
     let trigger = || view().w(move || wide.get()).h(px(24.0));
     let field: AnyElement = match ALL[props.which as usize] {
         Which::Select => select()
@@ -139,7 +139,7 @@ fn page(app: &Headless) -> NodeId {
 
 fn zoom(app: &mut Headless, scale: f32) {
     app.engine().control().zoom(page(app), scale);
-    app.idle(Duration::from_millis(400)).unwrap();
+    app.idle(SETTLED).unwrap();
 }
 
 /// The widths of the popups that show: of the views beside the scroll view.
@@ -175,14 +175,14 @@ fn open_padded(which: Which, least: Option<f32>, padding: f32) -> Headless {
             }
         }))
     });
-    app.idle(Duration::from_millis(400)).unwrap();
+    app.idle(SETTLED).unwrap();
     app
 }
 
 /// Closes the popup, or opens it.
 fn toggle(app: &mut Headless) {
     app.press("id:toggle").unwrap();
-    app.idle(Duration::from_millis(400)).unwrap();
+    app.idle(SETTLED).unwrap();
 }
 
 /// A zoom while a popup is open writes no signal in an effect, which the
@@ -382,18 +382,22 @@ enum Look {
     Least,
     /// The same, bound.
     BoundLeast,
-    /// The same as it comes in, and as it goes.
+    /// The same as it comes in, and as it goes, by a style and by a class.
     LeastAtFirst,
     LeastAtLast,
+    ClassAtFirst,
+    ClassAtLast,
 }
 
-const LOOKS: [Look; 6] = [
+const LOOKS: [Look; 8] = [
     Look::Not,
     Look::Painted,
     Look::Least,
     Look::BoundLeast,
     Look::LeastAtFirst,
     Look::LeastAtLast,
+    Look::ClassAtFirst,
+    Look::ClassAtLast,
 ];
 
 impl Look {
@@ -402,7 +406,7 @@ impl Look {
             Self::Painted => s.bg(rgb(0xffffff)),
             Self::Least => s.min_w(px(0.0)),
             Self::BoundLeast => s.min_w(|| Length::from(px(0.0))),
-            Self::Not | Self::LeastAtFirst | Self::LeastAtLast => s,
+            _ => s,
         }
     }
 
@@ -418,6 +422,11 @@ impl Look {
             Self::LeastAtLast => s.min_w(px(0.0)),
             _ => s,
         }
+    }
+
+    /// Its class as `at` ([`Self::ClassAtFirst`] or [`Self::ClassAtLast`]).
+    fn class(self, at: Self) -> Option<SharedString> {
+        (self == at).then(|| SharedString::from("min-w-0"))
     }
 }
 
@@ -438,9 +447,9 @@ fn Parts(props: PartsProps) -> impl IntoElement {
             true => &props.then_popup_class,
             false => &props.popup_class,
         };
-        Some(nsh_core::element::SharedString::from(class.clone()))
+        Some(SharedString::from(class.clone()))
     };
-    let list = Some(nsh_core::element::SharedString::from(list_class));
+    let list = Some(SharedString::from(list_class));
     let part = |id: &str| view().test_id(id).h(px(10.0));
     let field: AnyElement = match ALL[which as usize] {
         Which::Select => select()
@@ -451,6 +460,8 @@ fn Parts(props: PartsProps) -> impl IntoElement {
             .popup_style(|s| look.popup(s))
             .popup_starting_style(|s| look.starting(s))
             .popup_ending_style(|s| look.ending(s))
+            .popup_starting_class(look.class(Look::ClassAtFirst))
+            .popup_ending_class(look.class(Look::ClassAtLast))
             .list_class(list)
             .header(part("header"))
             .empty(part("empty"))
@@ -463,6 +474,8 @@ fn Parts(props: PartsProps) -> impl IntoElement {
             .popup_style(|s| look.popup(s))
             .popup_starting_style(|s| look.starting(s))
             .popup_ending_style(|s| look.ending(s))
+            .popup_starting_class(look.class(Look::ClassAtFirst))
+            .popup_ending_class(look.class(Look::ClassAtLast))
             .list_class(list)
             .header(part("header"))
             .empty(part("empty"))
@@ -511,7 +524,7 @@ fn open_parts(which: Which, rtl: bool, popup: &str, list: &str, titles: &[&str])
 
 fn open_parts_with(props: PartsProps) -> Headless {
     let mut app = start(move || parts_config(props));
-    app.idle(Duration::from_millis(400)).unwrap();
+    app.idle(SETTLED).unwrap();
     app
 }
 
@@ -535,16 +548,20 @@ fn width_of(app: &Headless, selector: &str) -> f32 {
     layout.expect(selector).bounds.size.width.0
 }
 
-/// The width of the popup around `id:header` and the view that places it.
-fn list_popup_width(app: &Headless) -> f32 {
+/// The popup around `id:header` and the view that places it.
+fn list_popup(app: &Headless) -> LayoutNode {
     let nodes = app.screen().layout_nodes();
     let parent = |id| nodes.iter().find(|n| n.id == id).expect("a view").parent;
     let header = nodes
         .iter()
         .find(|n| n.test_id.as_deref() == Some("header"));
     let popup = parent(header.expect("the header").parent);
-    let popup = nodes.iter().find(|n| n.id == popup).expect("the popup");
-    popup.bounds.size.width.0
+    let popup = nodes.iter().find(|n| n.id == popup);
+    popup.expect("the popup").clone()
+}
+
+fn list_popup_width(app: &Headless) -> f32 {
+    list_popup(app).bounds.size.width.0
 }
 
 /// The window has no room for a popup as wide as its trigger shows at 8: it
@@ -685,6 +702,8 @@ fn a_popup_follows_its_trigger_whatever_sets_its_minimum() {
         ("p-1", Painted, 0.0),
         ("p-1", LeastAtFirst, 0.0),
         ("p-1", LeastAtLast, 0.0),
+        ("p-1", ClassAtFirst, 0.0),
+        ("p-1", ClassAtLast, 0.0),
     ];
     for which in [Which::Select, Which::Combobox] {
         for &(class, look, own) in cases {
@@ -751,32 +770,76 @@ fn an_open_popup_follows_its_trigger_as_its_minimum_comes_and_goes() {
     }
 }
 
+/// [`Parts`] whose popup takes 300 ms to come in and to go, on a clock the
+/// test moves.
+fn open_slowly(which: Which, look: Look) -> Headless {
+    let props = PartsProps {
+        which: which as u32,
+        rtl: false,
+        popup_class: "transition-opacity duration-300 p-1".into(),
+        then_popup_class: String::new(),
+        list_class: String::new(),
+        look: look as u32,
+        titles: SHORT.map(String::from).to_vec(),
+    };
+    let mut app = start(move || EngineConfig {
+        clock: Clock::manual(SystemTime::now()),
+        ..parts_config(props)
+    });
+    app.idle(SETTLED).unwrap();
+    app
+}
+
+/// The minimum of the look a popup comes in with does not make it narrower in
+/// its first frame, before it has its own look.
+#[test]
+fn a_popup_comes_in_as_wide_as_its_trigger() {
+    for which in [Which::Select, Which::Combobox] {
+        for look in [Look::Not, Look::LeastAtFirst, Look::ClassAtFirst] {
+            let mut app = open_slowly(which, look);
+            app.press("id:closed").unwrap();
+            app.run_for(Duration::from_millis(600)).unwrap();
+            assert!(app.screen().layout("id:header").unwrap().is_none());
+            let frames = Arc::new(Mutex::new(Vec::new()));
+            let seen = frames.clone();
+            app.observe(move |_, batch| {
+                seen.lock()
+                    .unwrap()
+                    .extend(batch.items.iter().filter_map(|item| match *item {
+                        MountItem::Frame { id, frame } => Some((id, frame.size.width.0)),
+                        _ => None,
+                    }));
+            });
+            app.press("id:closed").unwrap();
+            app.run_for(Duration::from_millis(600)).unwrap();
+            let popup = list_popup(&app).id;
+            let frames = frames.lock().unwrap();
+            let widths: Vec<_> = frames.iter().filter(|f| f.0 == popup).collect();
+            assert!(!widths.is_empty(), "{which:?} {look:?}");
+            assert!(
+                widths.iter().all(|f| f.1 == 160.0),
+                "{which:?} {look:?}: {widths:?}"
+            );
+        }
+    }
+}
+
 /// The minimum of the look a popup goes with does not make it narrower on its
 /// way out.
 #[test]
 fn a_popup_on_its_way_out_is_as_wide_as_its_trigger() {
     for which in [Which::Select, Which::Combobox] {
-        let props = PartsProps {
-            which: which as u32,
-            rtl: false,
-            popup_class: "transition-opacity duration-300 p-1".into(),
-            then_popup_class: String::new(),
-            list_class: String::new(),
-            look: Look::LeastAtLast as u32,
-            titles: SHORT.map(String::from).to_vec(),
-        };
-        let mut app = start(move || EngineConfig {
-            clock: Clock::manual(SystemTime::now()),
-            ..parts_config(props)
-        });
-        app.idle(Duration::from_millis(400)).unwrap();
-        zoom(&mut app, 2.0);
-        assert_eq!(list_popup_width(&app), 320.0, "{which:?}");
-        app.press("id:closed").unwrap();
-        app.run_for(Duration::from_millis(50)).unwrap();
-        assert_eq!(list_popup_width(&app), 320.0, "{which:?} on its way out");
-        app.run_for(Duration::from_millis(600)).unwrap();
-        assert!(app.screen().layout("id:header").unwrap().is_none());
+        for look in [Look::LeastAtLast, Look::ClassAtLast] {
+            let mut app = open_slowly(which, look);
+            zoom(&mut app, 2.0);
+            assert_eq!(list_popup_width(&app), 320.0, "{which:?} {look:?}");
+            app.press("id:closed").unwrap();
+            app.run_for(Duration::from_millis(50)).unwrap();
+            let width = list_popup_width(&app);
+            assert_eq!(width, 320.0, "{which:?} {look:?} on its way out");
+            app.run_for(Duration::from_millis(600)).unwrap();
+            assert!(app.screen().layout("id:header").unwrap().is_none());
+        }
     }
 }
 
@@ -838,7 +901,7 @@ fn a_popup_of_a_zoomed_trigger_goes_where_a_sticky_view_holds_it() {
                 },
             ))
         });
-        app.idle(Duration::from_millis(400)).unwrap();
+        app.idle(SETTLED).unwrap();
         let inner = (app.screen().layout_nodes().iter())
             .find(|n| n.test_id.as_deref() == Some("inner"))
             .expect("the inner scroll view")

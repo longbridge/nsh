@@ -12,7 +12,9 @@ use std::{
     time::Duration,
 };
 
-use nsh_base::{OpenChangeReason, SelectEntry, SelectEvent, SelectGroup, SelectItem, select};
+use nsh_base::{
+    OpenChangeReason, SelectEntry, SelectEvent, SelectGroup, SelectItem, combobox, select,
+};
 use nsh_core::{
     AccessibilityRole, AccessibilityState, Bounds, Command, MountItem, NodeId, Size, ViewProps,
     platform::{Idiom, Os},
@@ -3516,6 +3518,11 @@ fn a_popup_is_wider_by_the_padding_of_its_list() {
 
 #[derive(Clone, PartialEq, Props)]
 struct LoadedProps {
+    combobox: bool,
+    /// The classes of the list, its items and its sections' headers.
+    list: String,
+    item: String,
+    group: String,
     /// The items it opens with, an index of [`loaded`]; each press of
     /// `id:next` goes on to the next.
     from: u32,
@@ -3536,64 +3543,114 @@ fn loaded(at: usize) -> Vec<SelectItem> {
     }
 }
 
+/// An open list on a trigger 160 points wide, with a header (`id:header`) as
+/// wide as its popup.
 #[component]
-fn LoadedSelect(props: LoadedProps) -> impl IntoElement {
+fn LoadedList(props: LoadedProps) -> impl IntoElement {
     let at = signal(props.from as usize);
-    view()
-        .flex_row()
-        .p_4()
-        .child(
-            select()
-                .items(move || loaded(at.get()))
-                .open(|| Some(true))
-                .accessibility_label("Size")
-                .group_class("px-3")
-                .trigger(view().w(px(60.0)).h(px(30.0)).child(text("Pick"))),
-        )
-        .child(
-            view()
-                .test_id("next")
-                .absolute()
-                .top(px(600.0))
-                .left(px(0.0))
-                .w(px(40.0))
-                .h(px(40.0))
-                .on_press(move || at.update(|at| *at += 1)),
-        )
+    let class = |class: &String| Some(SharedString::from(class.clone()));
+    let header = view().test_id("header").h(px(10.0));
+    let list: AnyElement = match props.combobox {
+        true => combobox()
+            .items(move || loaded(at.get()))
+            .open(|| Some(true))
+            .list_class(class(&props.list))
+            .item_class(class(&props.item))
+            .group_class(class(&props.group))
+            .header(header)
+            .w(px(160.0))
+            .h(px(30.0))
+            .into_element(),
+        false => select()
+            .items(move || loaded(at.get()))
+            .open(|| Some(true))
+            .accessibility_label("Size")
+            .list_class(class(&props.list))
+            .item_class(class(&props.item))
+            .group_class(class(&props.group))
+            .header(header)
+            .trigger(view().w(px(160.0)).h(px(30.0)).child(text("Pick")))
+            .into_element(),
+    };
+    view().flex_row().p_4().child(list).child(
+        view()
+            .test_id("next")
+            .absolute()
+            .top(px(600.0))
+            .left(px(0.0))
+            .w(px(40.0))
+            .h(px(40.0))
+            .on_press(move || at.update(|at| *at += 1)),
+    )
 }
 
-/// The popup is as wide for items that come while it is open as for the ones
-/// it opens with, also after none.
-#[test]
-fn a_popup_is_as_wide_as_the_items_that_come_while_it_is_open() {
-    let start = |from: u32| {
+/// The width of its popup, and what each press of `id:next` makes it.
+struct Loaded(Headless);
+
+impl Loaded {
+    fn open(props: LoadedProps) -> Self {
         let mut config = EngineConfig {
             viewport: Size::new(px(1000.0), px(700.0)),
-            ..EngineConfig::new(nsh_testing::windowed_root_with::<LoadedSelect>(move || {
-                LoadedProps { from }
+            ..EngineConfig::new(nsh_testing::windowed_root_with::<LoadedList>(move || {
+                props.clone()
             }))
         };
         config.environment.os = Os::Linux;
+        config.environment.idiom = Idiom::Desktop;
         let mut app = Headless::start(config).expect("the engine starts");
         app.first_render().unwrap();
-        app.idle(Duration::from_millis(400)).unwrap();
-        app
-    };
-    let width = |app: &Headless| {
-        let list = app.screen().layout("role:listbox").unwrap();
-        list.map(|list| list.bounds.size.width.0)
-    };
-    let mut app = start(0);
-    let mut widths = Vec::new();
-    for at in 1..=8 {
-        app.press("id:next").unwrap();
-        app.idle(Duration::from_millis(100)).unwrap();
-        if loaded(at).is_empty() {
-            continue;
-        }
-        let came = width(&app).expect("the list");
-        assert_eq!(Some(came), width(&start(at as u32)), "the items {at}");
-        widths.push(came > 250.0);
+        app.idle(Duration::from_millis(40)).unwrap();
+        Self(app)
     }
-    assert_eq!(widths, [false, true, true, true, false, true]);
+
+    fn next(&mut self) -> f32 {
+        self.0.press("id:next").unwrap();
+        self.0.idle(Duration::from_millis(40)).unwrap();
+        self.width()
+    }
+
+    fn width(&self) -> f32 {
+        let header = self.0.screen().layout("id:header").unwrap();
+        header.expect("the header").bounds.size.width.0
+    }
+}
+
+/// The popup is as wide for the items that come while it is open, and for
+/// none, as for the ones it opens with, whatever the app's classes ask for.
+#[test]
+fn a_popup_is_as_wide_as_the_items_that_come_while_it_is_open() {
+    for combobox in [false, true] {
+        for (list, item, group) in [
+            ("", "", "px-3"),
+            ("", "w-72", ""),
+            ("w-72", "", ""),
+            ("px-5", "px-3", "w-[400px]"),
+        ] {
+            let props = |from: u32| LoadedProps {
+                combobox,
+                list: list.into(),
+                item: item.into(),
+                group: group.into(),
+                from,
+            };
+            let what = format!("combobox {combobox}, {list:?}, {item:?}, {group:?}");
+            let mut app = Loaded::open(props(0));
+            let mut widths = vec![app.width()];
+            for at in 1..=8 {
+                let came = app.next();
+                assert_eq!(came, Loaded::open(props(at)).width(), "{at}: {what}");
+                widths.push(came);
+            }
+            match (list, item) {
+                ("", "") => {
+                    let wide: Vec<_> = widths.iter().map(|w| *w > 250.0).collect();
+                    let of = |at| [2, 3, 5, 8].contains(&at);
+                    assert_eq!(wide, (0..=8).map(of).collect::<Vec<_>>(), "{what}");
+                }
+                ("px-5", _) => assert_eq!(widths[3..=4], [440.0, 160.0], "{what}"),
+                // As it opens with none, with an item, and after it is gone.
+                _ => assert_eq!([widths[0], widths[1], widths[4]], [288.0; 3], "{what}"),
+            }
+        }
+    }
 }

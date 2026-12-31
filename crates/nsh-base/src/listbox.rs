@@ -1537,15 +1537,15 @@ fn sizer(
             Some(SelectEntry::of(&items[at], at))
         })
     });
-    // Whether they are in sections: not known before the first items, and as
-    // it was while a search has found none.
+    // What has come so far: nothing, items (`false`) or items in sections. It
+    // never goes back, so a search that finds none, then some, makes no item
+    // again.
     let known = stored(None);
-    let grouped = computed(move || {
-        lb.items.with(|items| {
-            if !items.is_empty() {
-                known.replace(Some(items.iter().any(|i| i.group.is_some())));
-            }
-        });
+    let came = computed(move || {
+        let now = lb
+            .items
+            .with(|items| (!items.is_empty()).then(|| items.iter().any(|i| i.group.is_some())));
+        known.replace(known.get().max(now));
         known.get()
     });
     let least = computed(move || sets_least_width(parts.frame));
@@ -1565,7 +1565,7 @@ fn sizer(
         // One region for all that comes and goes in it: every opening pays for
         // each.
         .child(dynamic(move || {
-            let (least, grouped) = (least.get(), grouped.get());
+            let (least, came) = (least.get(), came.get());
             // A view in it, not a minimum width of its own: where the popup has
             // no room for that, it would stick out and tell its own width for
             // the popup's.
@@ -1578,35 +1578,36 @@ fn sizer(
                     })
                     .into_element()
             });
-            let widest = grouped.map(|grouped| {
-                view()
-                    .h(px(0.0))
-                    .app_class(parts.list_class)
-                    .inline_style(parts.list_style)
-                    .child(widest_item(parts, entry))
-                    .children(grouped.then(|| widest_group(lb, parts)))
-                    .into_element()
-            });
-            [least, widest].into_iter().flatten().collect::<Vec<_>>()
+            let widest = view()
+                .h(px(0.0))
+                .app_class(parts.list_class)
+                .inline_style(parts.list_style)
+                .child(widest_item(parts, entry, came.is_some()))
+                .children((came == Some(true)).then(|| widest_group(lb, parts)))
+                .into_element();
+            least.into_iter().chain([widest]).collect::<Vec<_>>()
         }))
         .into_element()
 }
 
-/// The item with the widest title, for [`sizer`] (tracked).
-fn widest_item(parts: Parts, entry: Memo<Option<SelectEntry>>) -> AnyElement {
+/// The item with the widest title, for [`sizer`] (tracked), with nothing in it
+/// unless `drawn`: before there are any it has the width of its style alone.
+fn widest_item(parts: Parts, entry: Memo<Option<SelectEntry>>, drawn: bool) -> AnyElement {
     let item = view()
         .app_class(parts.item_class)
         .inline_style(move || parts.item_style.get());
-    match parts.render_item.with(Option::is_some) {
-        true => item.child(drawn_item(parts, "sizer", entry)),
-        false => item.child(text(move || {
+    match drawn.then(|| parts.render_item.with(Option::is_some)) {
+        Some(true) => item.child(drawn_item(parts, "sizer", entry)),
+        Some(false) => item.child(text(move || {
             entry.with(|e| e.as_ref().map(|e| e.title.clone()).unwrap_or_default())
         })),
+        None => item,
     }
     .into_element()
 }
 
-/// The section's header with the widest title, for [`sizer`].
+/// The section's header with the widest title, for [`sizer`]: none while there
+/// are no sections.
 fn widest_group(lb: Listbox, parts: Parts) -> AnyElement {
     let group = computed(move || {
         lb.items.with(|items| {
@@ -1618,17 +1619,20 @@ fn widest_group(lb: Listbox, parts: Parts) -> AnyElement {
             Some((items[at].group.clone()?, at))
         })
     });
-    view()
-        .app_class(parts.group_class)
-        .inline_style(parts.group_style)
-        .child(dynamic(move || {
+    let some = computed(move || group.with(Option::is_some));
+    dynamic(move || {
+        some.get().then(|| {
+            let header = view()
+                .app_class(parts.group_class)
+                .inline_style(parts.group_style);
             match parts.render_group.with(Option::is_some) {
-                true => drawn_group(parts, "sizer", group),
-                false => text(group.with(|g| g.as_ref().map(|g| g.0.clone()).unwrap_or_default()))
-                    .into_element(),
+                true => header.child(drawn_group(parts, "sizer", group)),
+                false => header.child(text(move || {
+                    group.with(|g| g.as_ref().map(|g| g.0.clone()).unwrap_or_default())
+                })),
             }
-        }))
-        .into_element()
+        })
+    })
 }
 
 /// The row the list shows at `at`: a section's header or an item.
