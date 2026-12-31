@@ -67,7 +67,8 @@
 //!   for downloads, or closing the page): the page's URL and origin are the
 //!   base URL's and relative URLs resolve against it, as with
 //!   `loadHTMLString:baseURL:`. Without a base URL the HTML is loaded with
-//!   `NavigateToString`.
+//!   `NavigateToString`, or, too long for that, from an address of NSH's own
+//!   (`long_html_url`).
 //! - `url_scheme`: the URL schemes the app serves are registered on the
 //!   environment as it is made and answered per web view
 //!   (`super::web_scheme`).
@@ -113,6 +114,7 @@
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, VecDeque},
+    hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
     rc::{Rc, Weak},
     sync::{
@@ -212,6 +214,11 @@ use crate::{
 /// itself, not its frames: WebView2 runs document scripts in those too, but
 /// raises `WebMessageReceived` for what the top-level document posts alone.
 const BRIDGE: &str = "if (window === window.top) { window.nsh = window.nsh || { postMessage: function (data) { window.chrome.webview.postMessage(String(data)); } }; }";
+
+/// The most bytes of HTML `NavigateToString` takes: WebView2 makes a base64
+/// `data:` URL of them, and Chromium loads none of 2 MiB or more.
+const INLINE_HTML_MAX: usize =
+    ((2 << 20) - 1 - "data:text/html;charset=utf-8;base64,".len()) / 4 * 3;
 
 const VK_LEFT: u16 = 0x25;
 const VK_RIGHT: u16 = 0x27;
@@ -974,7 +981,7 @@ pub(crate) struct WebItem {
     scroll_script: RefCell<ScriptSlot>,
     /// The engine's own user agent (restored when the app's is removed).
     default_agent: RefCell<Option<String>>,
-    /// The HTML served at its base URL (`baseUrl`).
+    /// The HTML served at its base URL (`baseUrl`), or at [`long_html_url`].
     html: RefCell<Option<HtmlDocument>>,
     /// The HTML loaded without a base URL (`NavigateToString`): WebView2
     /// reports that load in `NavigationStarting` as a `data:text/html` URI
@@ -2058,6 +2065,11 @@ impl WebItem {
     /// A navigation to `url`, which the app's `webview` capability does not
     /// grant, was refused: the app hears it.
     fn navigation_refused(&self, url: &str) {
+        // A relative link in HTML without a base URL leads nowhere, as on a
+        // page of `about:blank`.
+        if long_html_path(url).is_some() {
+            return;
+        }
         log::warn!(target: "js", "web view navigation to {url} is not granted");
         let message = format!("navigation to {url} is not granted");
         self.emitter.emit(EventKind::Error, || {
@@ -2872,6 +2884,12 @@ impl WebItem {
         let Some(surface) = self.surface.upgrade() else {
             return false;
         };
+        if long_html_path(url).is_some() {
+            let html = self.html.borrow();
+            return allow_inline_html
+                && self.allows_webviews()
+                && html.as_ref().is_some_and(|d| same_document(url, &d.base));
+        }
         let access = surface.native.access.borrow().clone();
         let (origin, hosts) = self
             .props
@@ -3287,27 +3305,20 @@ impl WebItem {
                 WebSource::Html {
                     html,
                     base_url: Some(base),
-                } if !base.is_empty() => {
-                    *self.html.borrow_mut() =
-                        Some(HtmlDocument::new(base.to_string(), html.clone()));
+                } if !base.is_empty() => self.navigate_html(webview, base, html),
+                WebSource::Html { .. } if !self.allows_webviews() => {
+                    self.clear_html(Some(webview));
                     self.inline_html.borrow_mut().take();
-                    self.serve_html(webview, base);
-                    let navigated = webview.Navigate(&HSTRING::from(&**base));
-                    if navigated.is_err() {
-                        self.clear_html(Some(webview));
-                    }
-                    navigated
+                    self.navigation_refused("about:blank");
+                    Ok(())
+                }
+                WebSource::Html { html, .. } if html.len() > INLINE_HTML_MAX => {
+                    self.navigate_html(webview, &long_html_url(html), html)
                 }
                 WebSource::Html { html, .. } => {
                     self.clear_html(Some(webview));
-                    if self.allows_webviews() {
-                        *self.inline_html.borrow_mut() = Some(html.clone());
-                        webview.NavigateToString(&HSTRING::from(&**html))
-                    } else {
-                        self.inline_html.borrow_mut().take();
-                        self.navigation_refused("about:blank");
-                        Ok(())
-                    }
+                    *self.inline_html.borrow_mut() = Some(html.clone());
+                    webview.NavigateToString(&HSTRING::from(&**html))
                 }
                 WebSource::None => {
                     self.clear_html(Some(webview));
@@ -3324,6 +3335,24 @@ impl WebItem {
             self.opening.borrow_mut().pop();
         }
         self.emit_navigation_result(result);
+    }
+
+    /// Loads `html` as the document of `base`.
+    fn navigate_html(
+        &self,
+        webview: &ICoreWebView2,
+        base: &str,
+        html: &Arc<str>,
+    ) -> windows::core::Result<()> {
+        *self.html.borrow_mut() = Some(HtmlDocument::new(base.to_owned(), html.clone()));
+        self.inline_html.borrow_mut().take();
+        self.serve_html(webview, base);
+        // SAFETY: a WebView2 call on the live web view, on its thread.
+        let navigated = unsafe { webview.Navigate(&HSTRING::from(base)) };
+        if navigated.is_err() {
+            self.clear_html(Some(webview));
+        }
+        navigated
     }
 
     /// `scrollable`: the page's viewport scrolls, or not (the style is
@@ -3475,11 +3504,11 @@ impl WebItem {
             });
             (uri, context, method, sec_fetch_dest)
         };
-        let html =
-            self.html.borrow_mut().as_mut().and_then(|doc| {
-                doc.take_response(&uri, context, &method, sec_fetch_dest.as_deref())
-            });
-        let Some(html) = html else {
+        let answer = self.html.borrow_mut().as_mut().and_then(|doc| {
+            let html = doc.take_response(&uri, context, &method, sec_fetch_dest.as_deref())?;
+            Some((html, doc.headers()))
+        });
+        let Some((html, headers)) = answer else {
             return false;
         };
         let Some(env) = self.env.borrow().clone() else {
@@ -3488,13 +3517,9 @@ impl WebItem {
         // SAFETY: WebView2 calls on the live environment and event objects;
         // the response holds the HTML.
         unsafe {
-            if let Ok(response) = super::web_scheme::response(
-                &env,
-                Some(Arc::from(html)),
-                200,
-                "OK",
-                "Content-Type: text/html; charset=utf-8",
-            ) {
+            if let Ok(response) =
+                super::web_scheme::response(&env, Some(Arc::from(html)), 200, "OK", headers)
+            {
                 let _ = args.SetResponse(&response);
             }
         }
@@ -5044,6 +5069,16 @@ impl HtmlDocument {
         }
     }
 
+    /// The headers its response has. A page without a base URL tells no host
+    /// where it is.
+    fn headers(&self) -> &'static str {
+        if long_html_path(&self.base).is_some() {
+            "Content-Type: text/html; charset=utf-8\r\nReferrer-Policy: no-referrer"
+        } else {
+            "Content-Type: text/html; charset=utf-8"
+        }
+    }
+
     fn arm(&mut self, navigation_id: Option<u64>) {
         self.armed = Some(navigation_id.map_or(ArmedNavigation::Any, ArmedNavigation::Id));
     }
@@ -5201,6 +5236,25 @@ fn escape_webview_filter(uri: &str) -> String {
     escaped
 }
 
+/// Where HTML without a base URL is loaded that is too long for
+/// `NavigateToString`: an address of NSH's own, which no host answers at
+/// (RFC 6761). The app hears of it as `about:blank`, where shorter HTML is.
+///
+/// Its page has an origin, unlike shorter HTML's: a `sandbox` header would
+/// take that away, but from the sites in the page's frames too. Each document
+/// has its own instead, so none reads what another stored.
+fn long_html_url(html: &str) -> String {
+    let mut hasher = DefaultHasher::new();
+    html.hash(&mut hasher);
+    format!("http://nsh-{:016x}.invalid/", hasher.finish())
+}
+
+/// What follows the address in a `url` at one of [`long_html_url`].
+fn long_html_path(url: &str) -> Option<&str> {
+    let (host, path) = url.strip_prefix("http://nsh-")?.split_once('/')?;
+    host.ends_with(".invalid").then_some(path)
+}
+
 fn html_filter_uri(base: &str) -> String {
     if let Ok(mut parsed) = url::Url::parse(base)
         && matches!(parsed.scheme(), "http" | "https")
@@ -5255,6 +5309,14 @@ impl Navigation {
     }
 }
 
+/// What the app hears as the address of the page at `url`.
+fn page_address(url: String) -> String {
+    match long_html_path(&url) {
+        Some(path) => format!("about:blank{path}"),
+        None => url,
+    }
+}
+
 /// The navigation state of `webview`.
 fn navigation(webview: &ICoreWebView2, loading: bool) -> Navigation {
     let mut url = PWSTR::null();
@@ -5265,7 +5327,7 @@ fn navigation(webview: &ICoreWebView2, loading: bool) -> Navigation {
     unsafe {
         let url = webview
             .Source(&mut url)
-            .map(|()| take_pwstr(url))
+            .map(|()| page_address(take_pwstr(url)))
             .unwrap_or_default();
         let title = webview
             .DocumentTitle(&mut title)
@@ -6056,6 +6118,44 @@ mod tests {
         fn remove_handler(&self, token: i64) -> windows::core::Result<()> {
             self.ops.borrow_mut().push(format!("-handler:{token}"));
             Ok(())
+        }
+    }
+
+    #[test]
+    fn html_too_long_for_a_data_url_has_an_address_of_its_own() {
+        // What WebView2 158 and 159 take.
+        assert_eq!(INLINE_HTML_MAX, 1_572_834);
+
+        let (surface, item) = test_web_item();
+        set_events(&surface, &[EventKind::Error]);
+        let address = long_html_url("<p>long</p>");
+        assert_ne!(address, long_html_url("<p>another</p>"));
+        let show = |base: &str| {
+            let html = HtmlDocument::new(base.into(), Arc::from("<p>long</p>"));
+            *item.html.borrow_mut() = Some(html);
+        };
+        show("https://app.example/");
+        assert!(!item.allows(&address, true));
+        show(&address);
+        assert!(item.allows(&address, true));
+        assert!(item.allows(&format!("{address}#there"), true));
+
+        // Its relative links lead nowhere, which is no error.
+        let link = format!("{address}next.html");
+        assert!(!item.allows(&link, true));
+        item.navigation_refused(&link);
+        assert!(surface.take_events().is_empty());
+
+        assert_eq!(
+            page_address(format!("{address}#there")),
+            "about:blank#there"
+        );
+        for url in [
+            "https://app.example/",
+            "https://nsh-1.invalid/",
+            "http://nsh-1.example/",
+        ] {
+            assert_eq!(page_address(url.into()), url);
         }
     }
 

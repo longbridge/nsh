@@ -744,7 +744,11 @@ measured and are not used: they bring back that latency (48 ms) for the same fra
   closed with its views). The layers are presented unsynchronized with the window's swap chain, so for a frame NSH
   content above and below a page may come from consecutive frames while both animate. `baseUrl` answers only the
   document's request: other requests (images, scripts, links) go to the network, and `http(s)` base URLs are the ones
-  WebView2 lets the app answer. The URL schemes the app serves are registered once per browser process (WebView2
+  WebView2 lets the app answer. HTML without a base URL is loaded with `NavigateToString`, which takes at most
+  1,572,834 bytes: WebView2 makes a base64 `data:` URL of it, which has to stay under 2 MiB. Longer HTML is served
+  like HTML with a base URL, at an address of NSH's own (`long_html_url`). The app hears `about:blank` as its URL, but
+  the page's scripts see the address, and have an origin with storage where shorter HTML has none.
+  The URL schemes the app serves are registered once per browser process (WebView2
   requires every environment of a profile folder to have the same registrations): a scheme first asked for after the
   app's first web view was made is not registered (with a warning): pages still load its URLs as images, but `fetch`
   and XHR never reach the handler; a failed request answers 404 rather than a network error; a

@@ -28,3 +28,12 @@ test("sendInput clicks and types as the user", async () => {
   await app.press("Read");
   await app.waitFor('Result: "a B|true"', { timeout: 10_000 });
 });
+
+test("HTML of any length shows without a base URL", async () => {
+  const app = await open("./LongHtml.tsx");
+  await app.waitFor("Shown: Long, about:blank", { timeout: 10_000 });
+  // A relative link leads nowhere, and is no error.
+  await app.press("Follow");
+  await app.waitFor("Shown: Long, still", { timeout: 10_000 });
+  await app.waitFor("Error: none");
+});
