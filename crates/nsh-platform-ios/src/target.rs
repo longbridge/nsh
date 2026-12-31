@@ -1334,6 +1334,13 @@ impl EventTarget {
         }
     }
 
+    /// [`crate::mount::Mounter::has_web`]; true while a batch is applied,
+    /// whose end closes the dialogs of what it took out.
+    pub(crate) fn has_web(&self, id: NodeId, web: &UIView) -> bool {
+        let mounter = self.ivars().mounter.get(self.mtm()).try_borrow();
+        mounter.map_or(true, |m| m.as_ref().is_some_and(|m| m.has_web(id, web)))
+    }
+
     /// Runs `f` on the mounter. UIKit can call back synchronously while the
     /// mounter applies a batch (e.g. setting `contentOffset`); then the call
     /// waits for the mounter instead of re-entering, and what UIKit reports

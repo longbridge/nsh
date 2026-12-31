@@ -236,10 +236,14 @@
   does.
 - **Line heights**: unitless values inherit as multipliers. Percentages and `em` resolve against the element's
   font size before inheritance, so descendants inherit a computed length (`TextStyle::line_height_em`).
-- **`cursor`** keeps every resize keyword in the core, as CSS draws them: `col-resize` / `row-resize` are a
-  divider's (arrows on both sides of a bar), `ew-resize` / `ns-resize` / `nwse-resize` / `nesw-resize` an edge's or
-  corner's both ways (no bar), `n-resize` … `sw-resize` one edge or corner moving outward (#4535). The web and GTK
-  take the CSS names. AppKit uses its frame resize cursors for the edges and corners on macOS 15 and later (macOS 14:
+- **`cursor`** keeps every CSS keyword in the core. The web and GTK use `Cursor::name` directly, except that
+  `auto` inherits. Android uses its pointer icons for `context-menu`, `alias`, `copy` and `cell`. AppKit and GPUI
+  have the first three and show the arrow for `cell`. Windows uses the arrow for all four and UIKit keeps the
+  system pointer. Where the platform shares a shape, `all-scroll` uses `move`'s and `no-drop` uses `not-allowed`'s.
+  For resizing, `col-resize` / `row-resize` are a divider's (arrows on both sides of a bar),
+  `ew-resize` / `ns-resize` / `nwse-resize` / `nesw-resize` an edge's or corner's both ways (no bar),
+  `n-resize` … `sw-resize` one edge or corner moving outward (#4535).
+  AppKit uses its frame resize cursors for the edges and corners on macOS 15 and later (macOS 14:
   the barred, single-arrow or open-hand cursors it has); GPUI its column, row, single-arrow and double-arrow
   styles (its diagonals are double arrows); Windows and Android, which have only double arrows, their axis's.
   iPad and Mac Catalyst use UIKit's pointer effects. The terminal treats every horizontal or vertical resize

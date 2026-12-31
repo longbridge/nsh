@@ -104,6 +104,7 @@ use nsh_engine::{
     ColorScheme, Edges, Environment, HourCycle, Idiom, Languages, Lifecycle, Locale,
     LocaleSettings, MeasurementSystem, Os, TemperatureUnit, TimeZone, Weekday,
 };
+use nsh_platform_apple::web_dialog::WebDialog;
 use objc2::{
     AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::Retained,
@@ -123,7 +124,7 @@ use objc2_app_kit::{
     NSHapticFeedbackPattern, NSHapticFeedbackPerformanceTime, NSHapticFeedbackPerformer,
     NSModalPanelRunLoopMode, NSModalResponse, NSModalResponseAbort, NSPasteboard,
     NSPasteboardTypeHTML, NSPasteboardTypeRTF, NSPasteboardTypeRTFD, NSPasteboardTypeString,
-    NSScreen, NSSystemColorsDidChangeNotification, NSTextField, NSView, NSWorkspace,
+    NSScreen, NSSystemColorsDidChangeNotification, NSTextField, NSView, NSWindow, NSWorkspace,
     NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification, NSWorkspaceDidWakeNotification,
 };
 use objc2_foundation::{
@@ -138,12 +139,12 @@ use objc2_foundation::{
 
 use crate::surface::Surface;
 
-/// A dialog of a surface: its `NSAlert` ([`show_dialog`]).
+/// A dialog of a surface: its `NSAlert` ([`show`]).
 struct Shown {
     surface: Weak<Surface>,
     alert: Retained<NSAlert>,
     answer: Rc<DialogAnswer>,
-    /// The dialog's index of the alert's button n (see `show_dialog`).
+    /// The dialog's index of the alert's button n (see `show`).
     order: Vec<usize>,
     /// Where it shows.
     shows: Shows,
@@ -163,7 +164,7 @@ struct FocusBefore {
     view: Option<(objc2::rc::Weak<NSView>, crate::links::Stop)>,
 }
 
-/// Where an alert shows ([`show_dialog`]).
+/// Where an alert shows ([`show`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Shows {
     /// Nowhere yet: a sheet once the batch that raised it is applied
@@ -1213,19 +1214,53 @@ pub(crate) fn end_batch(surface: &Surface) {
 /// loop is over ([`run_alone`]), so the next one does not show inside it;
 /// one waiting to show never shows.
 pub(crate) fn clear(surface: &Surface) {
-    end_dialogs(surface, None);
+    end_dialogs(surface, |_| true);
 }
 
 /// Takes back the dialog [`show_dialog`] showed on `surface` as `id`
 /// (`Command::CloseDialog`), as [`clear`] does, reporting nothing: the core
 /// answered it.
 fn close_dialog(surface: &Surface, id: u32) {
-    end_dialogs(surface, Some(id));
+    end_dialogs(surface, |to| matches!(to, AnswerTo::App(own) if *own == id));
+}
+
+/// The page of web view `view` is going: its dialogs go too, cancelled.
+pub(crate) fn close_web_dialogs(surface: &Surface, view: NodeId) {
+    end_dialogs(
+        surface,
+        |to| matches!(to, AnswerTo::Page(own, ..) if *own == view),
+    );
+}
+
+/// The dialogs of the pages in web views that are `gone` from the tree go
+/// too, once the batch that took them out is applied: JS may hold on to
+/// such a view, which is deleted much later.
+pub(crate) fn end_removed(surface: &Rc<Surface>, gone: impl Fn(NodeId) -> bool) {
+    let views: Vec<NodeId> = SYSTEM.with(|s| {
+        (s.borrow().dialogs.iter())
+            .filter(|d| std::ptr::eq(d.surface.as_ptr(), &**surface))
+            .filter_map(|d| match d.answer.to {
+                AnswerTo::Page(id, ..) if gone(id) => Some(id),
+                _ => None,
+            })
+            .collect()
+    });
+    if views.is_empty() {
+        return;
+    }
+    let surface = Rc::downgrade(surface);
+    crate::surface::after_batch(move || {
+        if let Some(surface) = surface.upgrade() {
+            for &id in &views {
+                close_web_dialogs(&surface, id);
+            }
+        }
+    });
 }
 
 /// Ends `surface`'s dialogs unanswered (and those of surfaces gone), or
-/// only its dialog `only`: see [`clear`].
-fn end_dialogs(surface: &Surface, only: Option<u32>) {
+/// only those `which` picks: see [`clear`].
+fn end_dialogs(surface: &Surface, which: impl Fn(&AnswerTo) -> bool) {
     // `try_with`: also as the surface drops, which may be as the thread
     // ends.
     let ended = SYSTEM.try_with(|s| {
@@ -1235,23 +1270,22 @@ fn end_dialogs(surface: &Surface, only: Option<u32>) {
         let mut ended = Vec::new();
         s.dialogs.retain(|d| {
             let shown_on = d.surface.upgrade();
-            let ours = match only {
-                None => shown_on.is_none_or(|s| std::ptr::eq(&*s, surface)),
-                Some(id) => {
-                    d.answer.id == id && shown_on.is_some_and(|s| std::ptr::eq(&*s, surface))
-                }
-            };
+            let ours = shown_on.is_none_or(|s| std::ptr::eq(&*s, surface)) && which(&d.answer.to);
             // Answered: an alert on its own already told to stop.
             if !ours || d.answer.answered.replace(true) {
                 return true;
             }
             d.answer.stop_following();
-            ended.push((d.alert.clone(), d.shows));
+            ended.push((d.alert.clone(), d.shows, d.answer.clone()));
             d.shows == Shows::Alone
         });
         ended
     });
-    for (alert, shows) in ended.unwrap_or_default() {
+    for (alert, shows, answer) in ended.unwrap_or_default() {
+        // WebKit wants an answer whatever happens; the app wants none.
+        if let AnswerTo::Page(.., dialog) = &answer.to {
+            dialog.answer(-1, None);
+        }
         match shows {
             Shows::Sheet => {
                 let sheet = alert.window();
@@ -1345,9 +1379,31 @@ pub(crate) fn ns_appearance(
     NSAppearance::appearanceNamed(name)
 }
 
+/// Who hears a dialog's answer.
+enum AnswerTo {
+    /// The app: the core's dialog of this id.
+    App(u32),
+    /// The page in this web view (its node, its view).
+    Page(NodeId, objc2::rc::Weak<NSView>, WebDialog),
+}
+
+impl AnswerTo {
+    /// The window its sheet slides down from, `None` to show on its own. A
+    /// page's is its web view's, and `None` cancels it: a page asks at any
+    /// time, so it brings back no window and never takes the front.
+    fn window(&self, surface: &Surface) -> Option<Retained<NSWindow>> {
+        match self {
+            Self::App(_) => crate::window::panel_window(surface),
+            Self::Page(_, view, _) => {
+                (view.load()?.window()).filter(|w| crate::window::in_place(w))
+            }
+        }
+    }
+}
+
 /// Reports one dialog's answer, once.
 struct DialogAnswer {
-    id: u32,
+    to: AnswerTo,
     surface: Weak<Surface>,
     answered: Cell<bool>,
     /// The alert's text field (`Dialog::input`, its accessory view), whose
@@ -1363,15 +1419,20 @@ impl DialogAnswer {
             return;
         }
         self.stop_following();
+        let text = self.field.as_ref().map(|f| f.stringValue().to_string());
+        let id = match &self.to {
+            AnswerTo::App(id) => *id,
+            AnswerTo::Page(.., dialog) => return dialog.answer(index, text.as_deref()),
+        };
         let Some(surface) = self.surface.upgrade() else {
             return;
         };
         let mut payload = vec![
-            ("id", PayloadValue::Number(self.id as f64)),
+            ("id", PayloadValue::Number(id as f64)),
             ("index", PayloadValue::Number(index as f64)),
         ];
-        if let Some(field) = &self.field {
-            payload.push(("value", PayloadValue::Str(field.stringValue().to_string())));
+        if let Some(text) = text {
+            payload.push(("value", PayloadValue::Str(text)));
         }
         surface.event(ROOT_ID, EventKind::Dialog, EventPayload::Map(payload));
     }
@@ -1474,6 +1535,31 @@ fn follow_text_field(
     });
 }
 
+/// Shows the app's `dialog` ([`show`]).
+fn show_dialog(surface: &Rc<Surface>, dialog: &AlertDialogRequest) {
+    show(surface, dialog, AnswerTo::App(dialog.id));
+}
+
+/// Shows what the page in web view `id` (in `view`) asks as `dialog`
+/// ([`show`]).
+pub(crate) fn show_web_dialog(
+    surface: &Rc<Surface>,
+    id: NodeId,
+    view: &NSView,
+    request: &AlertDialogRequest,
+    dialog: WebDialog,
+) {
+    let view = objc2::rc::Weak::new(view);
+    let to = AnswerTo::Page(id, view, dialog);
+    if to.window(surface).is_none() {
+        log::warn!("a web page out of sight may not show a dialog");
+        return;
+    }
+    if matches!(&to, AnswerTo::Page(_, _, dialog) if dialog.may_show()) {
+        show(surface, request, to);
+    }
+}
+
 /// Shows `dialog` as an `NSAlert`, its buttons in the dialog's order (see
 /// the comment on `order`); the cancel button answers Escape. It is a sheet
 /// of the window the user is in while they see that window; else it shows
@@ -1483,11 +1569,11 @@ fn follow_text_field(
 /// its window) shows its alert on its own too, app-modal in the app that
 /// embeds it, as the open and save panels do. Answers the button's index;
 /// -1 when it closes without one.
-fn show_dialog(surface: &Rc<Surface>, dialog: &AlertDialogRequest) {
+fn show(surface: &Rc<Surface>, dialog: &AlertDialogRequest, to: AnswerTo) {
     let mtm = surface.mtm;
     let alert = NSAlert::new(mtm);
     let answer = Rc::new(DialogAnswer {
-        id: dialog.id,
+        to,
         surface: Rc::downgrade(surface),
         answered: Cell::new(false),
         field: text_field(&alert, dialog),
@@ -1546,7 +1632,7 @@ fn show_dialog(surface: &Rc<Surface>, dialog: &AlertDialogRequest) {
     follow_text_field(&alert, dialog, &order, &answer);
     // The window the user is in (a window of the app's own when it has the
     // keyboard) while they see it; `None`: on its own, the app activated.
-    let window = crate::window::panel_window(surface);
+    let window = answer.to.window(surface);
     // The alert takes the appearance of the window it slides down from (its
     // own color scheme's, else the app's, which the app may force), or of
     // the main window when it shows alone.
@@ -1557,14 +1643,17 @@ fn show_dialog(surface: &Rc<Surface>, dialog: &AlertDialogRequest) {
     alert
         .window()
         .setAppearance(Some(&root.ns().effectiveAppearance()));
-    let id = dialog.id;
+    if let (AnswerTo::Page(..), Some(window)) = (&answer.to, &window) {
+        fit(&alert, dialog, window);
+    }
+    let focus_before = focus_before(surface, &answer.to);
     SYSTEM.with(|s| {
         s.borrow_mut().dialogs.push(Shown {
             surface: Rc::downgrade(surface),
             alert: alert.clone(),
             answer,
             order,
-            focus_before: focus_before(surface),
+            focus_before,
             shows: if window.is_some() {
                 Shows::Opening
             } else {
@@ -1582,7 +1671,7 @@ fn show_dialog(surface: &Rc<Surface>, dialog: &AlertDialogRequest) {
             let surface = Rc::downgrade(surface);
             crate::surface::after_batch(move || {
                 if let Some(surface) = surface.upgrade() {
-                    show_sheet(&surface, id);
+                    show_sheet(&surface, &alert);
                 }
             });
         }
@@ -1590,19 +1679,51 @@ fn show_dialog(surface: &Rc<Surface>, dialog: &AlertDialogRequest) {
     }
 }
 
-/// Begins the sheet of `surface`'s dialog `id`, unless it was answered or
-/// taken back since [`show_dialog`]; on its own if its window went out of
-/// sight meanwhile.
-fn show_sheet(surface: &Rc<Surface>, id: u32) {
-    let opening = |d: &Shown| {
-        d.shows == Shows::Opening
-            && d.answer.id == id
-            && d.surface.upgrade().is_some_and(|s| Rc::ptr_eq(&s, surface))
-    };
-    if !SYSTEM.with(|s| s.borrow().dialogs.iter().any(opening)) {
+/// Cuts the message of a page's `dialog` until its `alert`, a sheet of
+/// `window`, fits on the screen under the title bar: some characters are many
+/// times as wide or tall as others. AppKit moves a window that is too low up.
+fn fit(alert: &NSAlert, dialog: &AlertDialogRequest, window: &NSWindow) {
+    let Some(screen) = window.screen() else {
         return;
+    };
+    let bar = window.frame().size.height - window.contentLayoutRect().size.height;
+    let room = screen.visibleFrame().size.height - bar;
+    let mut message = dialog.message.clone().unwrap_or_default();
+    loop {
+        alert.layout();
+        let left = message.chars().count() / 2;
+        if alert.window().frame().size.height <= room || left == 0 {
+            return;
+        }
+        message = message.chars().take(left).chain(['…']).collect();
+        let text = NSString::from_str(&message);
+        if dialog.title.is_some() {
+            alert.setInformativeText(&text);
+        } else {
+            alert.setMessageText(&text);
+        }
     }
-    let window = crate::window::panel_window(surface);
+}
+
+/// Begins the sheet of `surface`'s dialog `alert`, unless it was answered or
+/// taken back since [`show`]; on its own if its window went out of
+/// sight meanwhile.
+fn show_sheet(surface: &Rc<Surface>, alert: &NSAlert) {
+    let opening = |d: &Shown| d.shows == Shows::Opening && std::ptr::eq(&*d.alert, alert);
+    let answer = SYSTEM.with(|s| {
+        let s = s.borrow();
+        s.dialogs
+            .iter()
+            .find(|d| opening(d))
+            .map(|d| d.answer.clone())
+    });
+    let Some(answer) = answer else {
+        return;
+    };
+    let window = answer.to.window(surface);
+    if window.is_none() && matches!(answer.to, AnswerTo::Page(..)) {
+        return closed(alert, NSModalResponseAbort);
+    }
     let alert = SYSTEM.with(|s| {
         let mut s = s.borrow_mut();
         let shown = s.dialogs.iter_mut().find(|d| opening(d))?;
@@ -1661,10 +1782,14 @@ fn focused_view(window: &objc2_app_kit::NSWindow) -> Option<Retained<NSView>> {
     }
 }
 
-/// Where the focus is in `surface`'s window as an alert shows
-/// ([`Shown::focus_before`]); `None` for a surface in no window.
-fn focus_before(surface: &Surface) -> Option<FocusBefore> {
-    let window = surface.root.ns().window()?;
+/// Where the focus is as an alert for `to` shows
+/// ([`Shown::focus_before`]): in `surface`'s window, or for a page in its
+/// web view's, as the user goes on in the others; `None` without one.
+fn focus_before(surface: &Surface, to: &AnswerTo) -> Option<FocusBefore> {
+    let window = match to {
+        AnswerTo::App(_) => surface.root.ns().window(),
+        AnswerTo::Page(..) => to.window(surface),
+    }?;
     let root = crate::input::root_in(surface, &window);
     let view = focused_view(&window)
         .filter(|v| !std::ptr::eq(&**v, root.ns()))
@@ -1831,7 +1956,7 @@ pub(crate) fn wake(app: &NSApplication) {
     }
 }
 
-/// Answers the oldest dialog shown on `surface` as a user would: presses
+/// Answers the app's oldest dialog shown on `surface` as a user would: presses
 /// its button titled `button`, or closes it without one (`None`). An
 /// alert shown on its own ends its modal loop on the click's
 /// `stopModalWithCode:` once an event comes, which is posted ([`wake`]);
@@ -1843,7 +1968,7 @@ pub(crate) fn answer_dialog(surface: &Rc<Surface>, button: Option<&str>) -> Resu
             s.borrow()
                 .dialogs
                 .iter()
-                .filter(|d| !d.answer.answered.get())
+                .filter(|d| !d.answer.answered.get() && matches!(d.answer.to, AnswerTo::App(_)))
                 .find(|d| d.surface.upgrade().is_some_and(|x| Rc::ptr_eq(&x, surface)))
                 .map(|d| (d.alert.clone(), d.shows))
         })
