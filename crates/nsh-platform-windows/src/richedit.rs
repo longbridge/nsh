@@ -1149,7 +1149,7 @@ impl Editor {
     /// Runs `f`, which adjusts RichEdit's internal selection without being a
     /// new user selection change: drops the synchronous `EN_SELCHANGE` it
     /// raises unless a selection change was already noted.
-    fn not_a_selection_note(&self, f: impl FnOnce()) {
+    pub(crate) fn not_a_selection_note(&self, f: impl FnOnce()) {
         let prev_selection = self.host().notes.get().selection;
         f();
         if !prev_selection {

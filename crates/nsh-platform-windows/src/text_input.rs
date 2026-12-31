@@ -1784,11 +1784,13 @@ impl InputState {
         {
             cf.Base.dwMask &= !(CFM_LCID | CFM_CHARSET);
             e.without_undo(|| {
-                e.send(
-                    EM_SETCHARFORMAT,
-                    SCF_SELECTION as usize | SCF_NOKBUPDATE,
-                    &cf as *const _ as isize,
-                );
+                e.not_a_selection_note(|| {
+                    e.send(
+                        EM_SETCHARFORMAT,
+                        SCF_SELECTION as usize | SCF_NOKBUPDATE,
+                        &cf as *const _ as isize,
+                    );
+                });
             });
         }
         let mut options = latin_font_option(resolved);
@@ -11063,7 +11065,11 @@ mod tests {
         cfg.style.color = Color(0x1b1a_2bff);
         cfg.style.font_size = Points(24.0);
         cfg.style.font_weight = 700;
+        let count = input.count.get();
         config(&surface, &view, &cfg);
+        assert!(!editor(&input).has_notes());
+        process(&surface, &view, &input);
+        assert_eq!(input.count.get(), count);
         char_input(&surface, "b");
         assert_eq!(input.text(), "b");
         let typed = selection_format_at(&input, 0);
