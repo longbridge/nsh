@@ -1155,26 +1155,40 @@ impl Dv {
         })
     }
 
-    /// A split side scrolled sideways to `x`: the other follows.
-    pub(crate) fn side_scrolled(&self, side: DiffSide, x: Points) {
-        if !self.st.borrow().split || (x - self.hscroll_x.get()).abs() < px(0.5) {
+    /// The text scrolled sideways to `x`: with sides (split), the other
+    /// than `side` follows.
+    pub(crate) fn side_scrolled(&self, side: Option<DiffSide>, x: Points) {
+        if self.st.borrow().split != side.is_some() {
+            return;
+        }
+        let there = |at: Points| (x - at).abs() < px(0.5);
+        let side = side.map(|side| side as usize);
+        // Where it followed the other, which may be further on by now: that
+        // one would be pulled back.
+        if let Some(side) = side {
+            let told = &mut self.hscroll_told.borrow_mut()[side];
+            if let Some(at) = told.iter().position(|&at| there(at)) {
+                told.drain(..=at);
+                return;
+            }
+        }
+        if there(self.hscroll_x.get()) {
             return;
         }
         self.hscroll_x.set(x);
-        let follower = match side {
-            DiffSide::Old => self.hscroll[1],
-            DiffSide::New => self.hscroll[0],
+        let Some(side) = side else {
+            return;
         };
-        follower.scroll_to(point(x, px(0.0)), false);
-    }
-
-    /// Put the horizontal scroll panes and shared offset back at 0 when the
-    /// layout switches between split and unified.
-    pub(crate) fn reset_hscroll(&self) {
-        self.hscroll_x.set(px(0.0));
-        for side in &self.hscroll {
-            side.scroll_to(point(px(0.0), px(0.0)), false);
+        let follower = 1 - side;
+        {
+            let told = &mut self.hscroll_told.borrow_mut()[follower];
+            // One held at its end reports none of them.
+            if told.len() == 16 {
+                told.pop_front();
+            }
+            told.push_back(x);
         }
+        self.hscroll[follower].scroll_to(point(x, px(0.0)), false);
     }
 }
 

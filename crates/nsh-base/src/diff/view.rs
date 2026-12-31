@@ -567,17 +567,21 @@ fn content(dv: Dv, column: Column, rows: Memo<Vec<usize>>) -> impl IntoElement {
     };
     let lh = line_height(&dv);
     let (scrolled, laid_out) = (dv.clone(), dv.clone());
-    let mut el = scroll().horizontal().flex_1();
-    if let Some(side) = column.side() {
-        let index = match side {
-            DiffSide::Old => 0,
-            DiffSide::New => 1,
-        };
-        el = el
-            .element_ref(&dv.hscroll[index])
-            .on_scroll(move |e: &ScrollEvent| scrolled.side_scrolled(side, e.offset.x));
-    } else {
-        el = el.element_ref(&dv.hscroll[0]);
+    let side = column.side();
+    let mut el = scroll()
+        .horizontal()
+        .flex_1()
+        .on_scroll(move |e: &ScrollEvent| scrolled.side_scrolled(side, e.offset.x));
+    if let Some(side) = side {
+        el = el.element_ref(&dv.hscroll[side as usize]);
+        dv.hscroll_told.borrow_mut()[side as usize].clear();
+    }
+    // Another layout goes on where the text is scrolled. The unified text
+    // and the old side are one scroll view, which keeps its place
+    // ([`when`]); the new side is made anew.
+    let x = dv.hscroll_x.get();
+    if x != px(0.0) {
+        el = el.content_offset(point(x, px(0.0)));
     }
     // One side's box tells the width lines wrap at (the split sides are
     // as wide).

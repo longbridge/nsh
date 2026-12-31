@@ -4887,192 +4887,92 @@ fn bench_diff_header_and_separator_reuse() {
     }
 }
 
-/// Switching from split to unified and back while scrolled sideways resets the
-/// horizontal scroll of both sides so they stay in step and subsequent sideways
-/// scrolling continues to move them together.
-#[test]
-fn split_sides_stay_in_step_after_switching_to_unified_and_back() {
-    #[component]
-    fn SplitHscrollApp() -> impl IntoElement {
-        let layout = signal(DiffLayout::Split);
-        let long = |w: &str| format!("start {}\n", format!("{w} ").repeat(120));
+/// Long lines in the split layout, with a button for each layout.
+#[component]
+fn Layouts() -> impl IntoElement {
+    let layout = signal(DiffLayout::Split);
+    let long = |word: &str| format!("start {}\n", format!("{word} ").repeat(80));
+    let button = |id: &'static str, to: DiffLayout| {
         view()
-            .w(px(800.0))
-            .h(px(360.0))
-            .child(
-                view().w(px(800.0)).h(px(300.0)).child(
-                    diff_view()
-                        .layout(move || layout.get())
-                        .old_value(long("old"))
-                        .new_value(long("new"))
-                        .size_full(),
-                ),
-            )
-            .child(
-                view()
-                    .test_id("unified")
-                    .w(px(80.0))
-                    .h(px(24.0))
-                    .child(text("Unified"))
-                    .on_press(move || layout.set(DiffLayout::Unified)),
-            )
-            .child(
-                view()
-                    .test_id("split")
-                    .w(px(80.0))
-                    .h(px(24.0))
-                    .child(text("Split"))
-                    .on_press(move || layout.set(DiffLayout::Split)),
-            )
-    }
-
-    let mut app = Headless::start(EngineConfig {
-        viewport: Size::new(px(800.0), px(360.0)),
-        ..EngineConfig::new(nsh_testing::windowed_root::<SplitHscrollApp>())
-    })
-    .expect("the engine starts");
-
-    let old_text = format!("start {}", "old ".repeat(120));
-    let new_text = format!("start {}", "new ".repeat(120));
-    let old_sel = format!("text:{old_text}");
-    let new_sel = format!("text:{new_text}");
-    let (old_sel, new_sel) = (old_sel.as_str(), new_sel.as_str());
-    let x_of = |app: &Headless, sel: &str| -> f32 {
-        app.screen()
-            .layout(sel)
-            .unwrap()
-            .unwrap_or_else(|| panic!("missing `{sel}`"))
-            .bounds
-            .origin
-            .x
-            .0
+            .test_id(id)
+            .size(px(20.0))
+            .on_press(move || layout.set(to))
     };
-    app.wait_until("both split sides lay out", Duration::from_secs(5), |s| {
-        s.layout(old_sel).ok().flatten().is_some() && s.layout(new_sel).ok().flatten().is_some()
-    })
-    .unwrap();
+    view()
+        .child(
+            view().w(px(800.0)).h(px(300.0)).child(
+                diff_view()
+                    .test_id("diff")
+                    .layout(move || layout.get())
+                    .old_value(long("old"))
+                    .new_value(long("new"))
+                    .size_full(),
+            ),
+        )
+        .child(button("split", DiffLayout::Split))
+        .child(button("unified", DiffLayout::Unified))
+}
 
-    let init_old = x_of(&app, old_sel);
-    let init_new = x_of(&app, new_sel);
-
-    // Scroll the old side 200pt sideways; the new side follows.
-    app.scroll(old_sel, px(200.0)).unwrap();
-    app.wait_until("both sides scrolled in step", Duration::from_secs(5), |s| {
-        let ox = s
-            .layout(old_sel)
-            .ok()
-            .flatten()
-            .map(|l| l.bounds.origin.x.0);
-        let nx = s
-            .layout(new_sel)
-            .ok()
-            .flatten()
-            .map(|l| l.bounds.origin.x.0);
-        ox.zip(nx).is_some_and(|(o, n)| {
-            let old_shift = init_old - o;
-            let new_shift = init_new - n;
-            old_shift > 100.0 && (old_shift - new_shift).abs() < 1.0
-        })
-    })
-    .unwrap();
-
-    // Switch Split -> Unified -> Split: both sides reset to the start in step.
-    app.press("id:unified").unwrap();
-    app.wait_until("switched to unified", Duration::from_secs(5), |s| {
-        let ox = s
-            .layout(old_sel)
-            .ok()
-            .flatten()
-            .map(|l| l.bounds.origin.x.0);
-        let nx = s
-            .layout(new_sel)
-            .ok()
-            .flatten()
-            .map(|l| l.bounds.origin.x.0);
-        ox.zip(nx).is_some_and(|(o, n)| (o - n).abs() < 1.0)
-    })
-    .unwrap();
-    app.press("id:split").unwrap();
-    app.wait_until(
-        "both split sides reset to initial x",
-        Duration::from_secs(5),
-        |s| {
-            let ox = s
-                .layout(old_sel)
-                .ok()
-                .flatten()
-                .map(|l| l.bounds.origin.x.0);
-            let nx = s
-                .layout(new_sel)
-                .ok()
-                .flatten()
-                .map(|l| l.bounds.origin.x.0);
-            ox.is_some_and(|x| (x - init_old).abs() < 1.0)
-                && nx.is_some_and(|x| (x - init_new).abs() < 1.0)
-        },
-    )
-    .unwrap();
-
-    // Scrolling sideways again still moves both sides together (no stale hscroll_x).
-    app.scroll(old_sel, px(200.0)).unwrap();
-    app.wait_until(
-        "both sides scroll together again",
-        Duration::from_secs(5),
-        |s| {
-            let ox = s
-                .layout(old_sel)
-                .ok()
-                .flatten()
-                .map(|l| l.bounds.origin.x.0);
-            let nx = s
-                .layout(new_sel)
-                .ok()
-                .flatten()
-                .map(|l| l.bounds.origin.x.0);
-            ox.zip(nx).is_some_and(|(o, n)| {
-                let old_shift = init_old - o;
-                let new_shift = init_new - n;
-                old_shift > 100.0 && (old_shift - new_shift).abs() < 1.0
+/// Where the code of the old and the new line starts, scrolled as it is.
+fn code_starts(app: &Headless) -> Vec<f32> {
+    let mut starts: Vec<f32> = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .filter(|n| {
+            n.text.as_ref().is_some_and(|t| {
+                t.text.text.starts_with("start old") || t.text.text.starts_with("start new")
             })
-        },
-    )
-    .unwrap();
+        })
+        .map(|n| n.bounds.origin.x.0)
+        .collect();
+    starts.sort_by(f32::total_cmp);
+    starts
+}
 
-    // Scrolling sideways in Unified and switching back to Split also keeps both sides aligned.
-    app.press("id:unified").unwrap();
-    app.wait_until("unified ready", Duration::from_secs(5), |s| {
-        let ox = s
-            .layout(old_sel)
-            .ok()
-            .flatten()
-            .map(|l| l.bounds.origin.x.0);
-        let nx = s
-            .layout(new_sel)
-            .ok()
-            .flatten()
-            .map(|l| l.bounds.origin.x.0);
-        ox.zip(nx).is_some_and(|(o, n)| (o - n).abs() < 1.0)
-    })
-    .unwrap();
-    app.scroll(old_sel, px(200.0)).unwrap();
-    app.press("id:split").unwrap();
-    app.wait_until(
-        "split sides aligned after scrolling in unified",
-        Duration::from_secs(5),
-        |s| {
-            let ox = s
-                .layout(old_sel)
-                .ok()
-                .flatten()
-                .map(|l| l.bounds.origin.x.0);
-            let nx = s
-                .layout(new_sel)
-                .ok()
-                .flatten()
-                .map(|l| l.bounds.origin.x.0);
-            ox.is_some_and(|x| (x - init_old).abs() < 1.0)
-                && nx.is_some_and(|x| (x - init_new).abs() < 1.0)
-        },
-    )
-    .unwrap();
+#[test]
+fn the_split_sides_stay_in_step_after_another_layout() {
+    let mut app =
+        Headless::start(EngineConfig::new(nsh_testing::windowed_root::<Layouts>())).unwrap();
+    app.wait_for("id:diff").unwrap();
+    app.wait(Duration::from_millis(100)).unwrap();
+    let at_start = code_starts(&app);
+    assert_eq!(at_start.len(), 2, "{at_start:?}");
+    let apart = at_start[1] - at_start[0];
+    let scroll = |app: &mut Headless, by: f32| {
+        app.scroll("text:/^start old/", px(by)).unwrap();
+        app.wait(Duration::from_millis(100)).unwrap();
+    };
+    let press = |app: &mut Headless, id: &str| {
+        app.press(id).unwrap();
+        app.wait(Duration::from_millis(100)).unwrap();
+    };
+    // Both sides scrolled by `by`.
+    let assert_scrolled = |app: &Headless, by: f32, when: &str| {
+        let old = at_start[0] - by;
+        assert_eq!(code_starts(app), [old, old + apart], "{when}");
+    };
+    scroll(&mut app, 200.0);
+    assert_scrolled(&app, 200.0, "the new side follows");
+    press(&mut app, "id:unified");
+    press(&mut app, "id:split");
+    assert_scrolled(&app, 200.0, "where they were");
+    scroll(&mut app, 100.0);
+    assert_scrolled(&app, 300.0, "in step again");
+    // The unified text goes on from there, and the sides from it.
+    press(&mut app, "id:unified");
+    scroll(&mut app, 50.0);
+    press(&mut app, "id:split");
+    assert_scrolled(&app, 350.0, "scrolled while unified");
+    // The end of the sides is past the end of the wider unified text.
+    scroll(&mut app, 5000.0);
+    press(&mut app, "id:unified");
+    press(&mut app, "id:split");
+    let ended = code_starts(&app);
+    assert_eq!(ended[1] - ended[0], apart, "from the end: {ended:?}");
+    // Back at the start, a new side starts there too.
+    scroll(&mut app, -5000.0);
+    press(&mut app, "id:unified");
+    press(&mut app, "id:split");
+    assert_scrolled(&app, 0.0, "back at the start");
 }
