@@ -3246,7 +3246,7 @@ define_text_view!(
     /// ivars own the spelling override state of this window's editor.
     #[unsafe(super(NSTextView, NSText, NSView, NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[ivars = Cell<FieldSpelling>]
+    #[ivars = Cell<FieldOverrides>]
     #[name = "NshFieldEditor"]
     struct FieldEditor;
     surface = editor_surface;
@@ -3700,7 +3700,7 @@ thread_local! {
         const { RefCell::new(Vec::new()) };
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct SpellingSwitches {
     spelling: bool,
     correction: bool,
@@ -3716,6 +3716,10 @@ impl SpellingSwitches {
 
     fn apply(self, text: &NSTextView) {
         text.setContinuousSpellCheckingEnabled(self.spelling);
+        self.apply_corrections(text);
+    }
+
+    fn apply_corrections(self, text: &NSTextView) {
         text.setAutomaticSpellingCorrectionEnabled(self.correction);
         text.setAutomaticQuoteSubstitutionEnabled(self.quotes);
         text.setAutomaticDashSubstitutionEnabled(self.dashes);
@@ -3780,15 +3784,38 @@ impl FieldSpelling {
     }
 }
 
-/// Applies a single-line field's spelling to its editor.
+#[derive(Clone, Copy, Default)]
+struct FieldOverrides {
+    spelling: FieldSpelling,
+    corrections: Option<SpellingSwitches>,
+}
+
+/// Applies a single-line field's spelling and a shown password's corrections.
 fn apply_field_spelling(view: &NSTextView, config: &InputConfig) {
     let required = field_spelling(config);
     if let Some(editor) = view.downcast_ref::<FieldEditor>() {
         let current = view.isContinuousSpellCheckingEnabled();
-        let (state, write) = editor.ivars().get().plan(current, required);
+        let mut state = editor.ivars().get();
+        let (spelling, write) = state.spelling.plan(current, required);
+        state.spelling = spelling;
+        let corrections = if config.visible_password() {
+            state.corrections.get_or_insert_with(|| SpellingSwitches {
+                spelling: current,
+                correction: view.isAutomaticSpellingCorrectionEnabled(),
+                quotes: view.isAutomaticQuoteSubstitutionEnabled(),
+                dashes: view.isAutomaticDashSubstitutionEnabled(),
+                replacement: view.isAutomaticTextReplacementEnabled(),
+            });
+            Some(SpellingSwitches::default())
+        } else {
+            state.corrections.take()
+        };
         editor.ivars().set(state);
         if let Some(enabled) = write {
             view.setContinuousSpellCheckingEnabled(enabled);
+        }
+        if let Some(switches) = corrections {
+            switches.apply_corrections(view);
         }
     } else if let Some(enabled) = required
         && view.isContinuousSpellCheckingEnabled() != enabled
@@ -3884,7 +3911,7 @@ fn field_editor(mtm: MainThreadMarker, window: &objc2_app_kit::NSWindow) -> Reta
         {
             return editor.clone();
         }
-        let this = FieldEditor::alloc(mtm).set_ivars(Cell::new(FieldSpelling::default()));
+        let this = FieldEditor::alloc(mtm).set_ivars(Cell::default());
         // SAFETY: NSTextView's initializer (it makes its own text system).
         let editor: Retained<FieldEditor> =
             unsafe { msg_send![super(this), initWithFrame: ns_rect(0.0, 0.0, 0.0, 0.0)] };
@@ -7491,6 +7518,58 @@ mod tests {
         );
         assert!(brightest(&area) > 0.8, "multiline input");
         assert!(brightest(&line) > 0.8, "single-line input");
+    }
+
+    #[test]
+    fn a_shown_password_disables_substitutions_only_while_it_has_the_editor() {
+        let _appkit = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
+        let frame = ns_rect(0.0, 0.0, 200.0, 30.0);
+        // SAFETY: NSTextView's initializer on a detached field editor.
+        let editor: Retained<FieldEditor> = unsafe {
+            msg_send![super(FieldEditor::alloc(mtm).set_ivars(Cell::default())), initWithFrame: frame]
+        };
+        without_input_context(&editor, c"SubstitutionTestFieldEditor");
+        editor.setFieldEditor(true);
+        editor.setAutomaticSpellingCorrectionEnabled(true);
+        editor.setAutomaticQuoteSubstitutionEnabled(true);
+        editor.setAutomaticDashSubstitutionEnabled(true);
+        editor.setAutomaticTextReplacementEnabled(true);
+        let switches = || {
+            [
+                editor.isAutomaticSpellingCorrectionEnabled(),
+                editor.isAutomaticQuoteSubstitutionEnabled(),
+                editor.isAutomaticDashSubstitutionEnabled(),
+                editor.isAutomaticTextReplacementEnabled(),
+            ]
+        };
+        assert_eq!(switches(), [true; 4]);
+        let ordinary = InputConfig {
+            auto_correct: false,
+            ..Default::default()
+        };
+        apply_field_spelling(&editor, &ordinary);
+        assert_eq!(switches(), [true; 4]);
+        let config = InputConfig {
+            auto_correct: false,
+            auto_fill: nsh_core::AutoFill::Password,
+            ..Default::default()
+        };
+        apply_field_spelling(&editor, &config);
+        assert!(!editor.isContinuousSpellCheckingEnabled());
+        assert_eq!(switches(), [false; 4]);
+        apply_field_spelling(&editor, &config);
+        apply_field_spelling(&editor, &ordinary);
+        assert_eq!(switches(), [true; 4]);
+        editor.setAutomaticDashSubstitutionEnabled(false);
+        let new_password = InputConfig {
+            auto_fill: nsh_core::AutoFill::NewPassword,
+            ..Default::default()
+        };
+        apply_field_spelling(&editor, &new_password);
+        assert_eq!(switches(), [false; 4]);
+        apply_field_spelling(&editor, &InputConfig::default());
+        assert_eq!(switches(), [true, true, false, true]);
     }
 
     #[test]
