@@ -235,6 +235,11 @@ fn draw(
     pass.draw(0..3, 0..1);
 }
 
+/// How long the submitting thread waits after a tick's last frame before it
+/// polls for them: long enough for small shaders, within a 120 Hz tick.
+#[cfg(target_vendor = "apple")]
+const SUBMITTED_FRAMES_DONE: Duration = Duration::from_millis(3);
+
 /// Work for the submitting thread ([`Renderer::submitter`]).
 #[cfg(target_vendor = "apple")]
 enum Submit {
@@ -756,7 +761,18 @@ impl Renderer {
                             mapped_at_creation: false,
                         });
                         // Ends once the renderer (the sender) is dropped.
-                        while let Ok(work) = rx.recv() {
+                        loop {
+                            // Once a tick's frames are likely done, a poll here
+                            // tells their views and frees what they used, which
+                            // the views' polls would do on the main thread.
+                            let work = match rx.recv_timeout(SUBMITTED_FRAMES_DONE) {
+                                Err(mpsc::RecvTimeoutError::Timeout) => {
+                                    let _ = device.poll(wgpu::PollType::Poll);
+                                    rx.recv().ok()
+                                }
+                                work => work.ok(),
+                            };
+                            let Some(work) = work else { break };
                             match work {
                                 Submit::Commands(submission) => {
                                     submission.run(&queue);
@@ -780,6 +796,14 @@ impl Renderer {
                 }
             })
             .as_ref()
+    }
+
+    /// Whether frames are submitted on a thread of their own (Metal).
+    fn submits_on_a_thread(&self) -> bool {
+        #[cfg(target_vendor = "apple")]
+        return self.submitter.get().is_some_and(Option::is_some);
+        #[cfg(not(target_vendor = "apple"))]
+        false
     }
 
     /// Sends the commands to the submitting thread, or submits them here without
@@ -1689,10 +1713,12 @@ impl ShaderView {
         let poll = !self.on_window();
         #[cfg(not(target_os = "android"))]
         let poll = true;
-        if poll {
+        // The submitting thread polled for it in most ticks.
+        let early = renderer.submits_on_a_thread() && self.frames.collect();
+        if poll && !early {
             let _ = renderer.device.poll(wgpu::PollType::Poll);
         }
-        let collected = self.frames.collect();
+        let collected = early || self.frames.collect();
         #[cfg(target_os = "android")]
         if collected && self.on_window() {
             self.drew(self.sent_revision);
@@ -1870,6 +1896,10 @@ impl ShaderView {
             return collected;
         }
         self.drew(revision);
+        // Sent to another thread, it cannot be done yet.
+        if renderer.submits_on_a_thread() {
+            return collected;
+        }
         let _ = renderer.device.poll(wgpu::PollType::Poll);
         let after_submit = self.frames.collect();
         if after_submit && let Some(guard) = &renderer.vulkan_guard {
