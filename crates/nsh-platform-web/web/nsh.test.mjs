@@ -2490,6 +2490,44 @@ test("a responder that takes the touches while a scroll bar is held leaves the b
   assert.equal(player.pointers.get(7).mode, "bar");
 });
 
+test("a drag of a scroll bar over selectable text selects nothing", () => {
+  const { player } = fakePlayer();
+  const text = { closest: () => null };
+  const scroll = { _id: 3, style: {}, scrollLeft: 0, scrollTop: 40 };
+  player.pointers = new Map();
+  player.editable = () => true;
+  player.textBlankForEvent = player._formulaAt = () => null;
+  player.viewOf = () => scroll;
+  player.ancestors = () => [scroll];
+  let onBar = true;
+  player.barHit = () => onBar;
+  player.drive = player.scrollEvent = player.showBar = () => {};
+  let mended = 0;
+  player.mendTextSelection = () => (mended++, false);
+  globalThis.document = { elementFromPoint: () => text };
+  globalThis.getSelection = () => ({ rangeCount: 0 });
+  // The pointer's events as `textDragPointer` gets them, before the player's own listener does.
+  const at = (type, y) => ({ type, pointerId: 7, pointerType: "mouse", button: 0, buttons: 1, target: text, clientX: 0, clientY: y, preventDefault() {} });
+  const drag = () => {
+    mended = 0;
+    player.textDragPointer(at("pointerdown", 10));
+    const grabbed = player.grabBar(at("pointerdown", 10));
+    player.textDragPointer(at("pointermove", 40));
+    player.textDragPointer(at("pointerup", 40));
+    return grabbed;
+  };
+  try {
+    assert.equal(drag(), true);
+    assert.equal(mended, 0, "on the bar");
+    onBar = false;
+    assert.equal(drag(), false);
+    assert.ok(mended > 0, "on the text");
+  } finally {
+    delete globalThis.document;
+    delete globalThis.getSelection;
+  }
+});
+
 test("a pointer move maps its coalesced samples with the one root box and zoom it reads", () => {
   const { player } = fakePlayer();
   let boxes = 0;
