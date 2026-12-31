@@ -6681,7 +6681,9 @@ class Player {
     const said = p.current || p.hasPopup || p.expanded != null;
     if (button && p.selected && !said) el._toggled = true;
     const toggled = el._toggled && !said ? String(!!p.selected) : null;
-    set("aria-selected", !button && p.selected && "true");
+    // Nor has a radio one: `Radio` says it is checked and selected both, for
+    // the platforms whose screen readers read the latter, and is checked here.
+    set("aria-selected", !button && role !== "radio" && p.selected && "true");
     set("aria-checked", p.checked);
     set("aria-busy", p.busy && "true");
     // `false` too: a collapsed combo box or disclosure says so.

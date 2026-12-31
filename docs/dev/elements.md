@@ -617,7 +617,8 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   Linux GTK's roles, `Pressed` on buttons, `Level`, `Invalid` (AT-SPI's invalid entry), `Required`; GPUI AccessKit's roles,
   `toggled`, `level`, `aria_current`, `invalid`, `required`; the web the ARIA attributes (`aria-invalid` on an input's field
   too; `aria-required` only on ARIA roles that support it and on an input's field; `selected` on a button as `aria-pressed`, ARIA having no `aria-selected` there: `false` once it has been
-  selected, an explicit `pressed` wins, and one with `current`, `has_popup` or `expanded` gets none).
+  selected, an explicit `pressed` wins, and one with `current`, `has_popup` or `expanded` gets none; on a radio `checked`
+  alone, `aria-selected` not being allowed there either).
   `accessibilityActiveDescendant` and `accessibilityControls` (`aria-activedescendant`, `aria-controls`) name
   another element by its ref: the item active inside a focused control, the element it controls. The core looks the
   refs up each round into the native ids of `Accessibility::active_descendant` / `controls` (`core/relations.rs`),
