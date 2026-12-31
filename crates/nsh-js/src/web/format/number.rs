@@ -1437,6 +1437,10 @@ mod tests {
             ("es-ES", "USD", Symbol, "1234,50\u{a0}US$"),
             ("es-MX", "USD", Symbol, "USD\u{a0}1,234.50"),
             ("es-419", "USD", Symbol, "USD\u{a0}1,234.50"),
+            ("es-PE", "USD", Symbol, "USD\u{a0}1,234.50"),
+            ("es-PR", "USD", Symbol, "$1,234.50"),
+            ("es-SV", "USD", Symbol, "$1,234.50"),
+            ("es-DO", "USD", Symbol, "US$1,234.50"),
             ("fr", "USD", Symbol, "1\u{202f}234,50\u{a0}$US"),
             ("fr-FR", "USD", Symbol, "1\u{202f}234,50\u{a0}$US"),
             ("fr-CH", "USD", Symbol, "1'234.50\u{a0}$US"),
@@ -1659,6 +1663,36 @@ mod tests {
             ("de-AT", -1234567.5, &euro, "-€\u{a0}1.234.567,50"),
         ] {
             assert_eq!(fmt(tag, x, f), expected, "{tag} {x}");
+        }
+    }
+
+    /// Most of Central America and the Caribbean, and Peru, write `.`
+    /// before the decimals, as `es-419` does and Spain does not.
+    #[test]
+    fn spanish_decimal_points_follow_the_country() {
+        let percent = with(|f| {
+            f.style = Style::Percent;
+            f.rounding = Rounding::Fraction { min: 0, max: 0 };
+        });
+        let euro = money("EUR", CurrencyDisplay::Symbol);
+        for tag in [
+            "es-419", "es-MX", "es-CU", "es-DO", "es-GT", "es-HN", "es-NI", "es-PA", "es-PE",
+            "es-PR", "es-SV",
+        ] {
+            assert_eq!(
+                fmt(tag, 1234567.5, &Format::DEFAULT),
+                "1,234,567.5",
+                "{tag}"
+            );
+            assert_eq!(fmt(tag, 1234.5, &euro), "EUR\u{a0}1,234.50", "{tag}");
+            assert_eq!(fmt(tag, 0.5, &percent), "50%", "{tag}");
+        }
+        for tag in ["es-ES", "es-AR", "es-CL", "es-CO"] {
+            assert_eq!(
+                fmt(tag, 1234567.5, &Format::DEFAULT),
+                "1.234.567,5",
+                "{tag}"
+            );
         }
     }
 
