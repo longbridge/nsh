@@ -304,7 +304,8 @@ when the caret moves and once it holds 256 bytes; on iOS it is set to the text o
 instead (`sink_context`, 128 bytes at most), as UIKit's keyboard repeats a held Delete (and speeds up to words) only
 over text it sees before the input's caret; on macOS to the last 8 bytes of it (whole characters), what input methods
 that put a space between Chinese and Latin text read before the caret, and no more: the sink is a point wide, so each
-character it holds is a line of it, and the candidates open where its text ends. Because `empty_sink` can run more than
+character it holds is a line of it, and the candidates open where its text ends. The sink holds that context from the
+moment the view is made, as the keyboard `auto_focus` opens reads there whether a sentence begins. Because `empty_sink` can run more than
 once before the platform's next text report (for example a caret move or 8-byte context refill applied by AppKit,
 followed by a `Backspace` whose replacement `InputValue` is dropped when the next character lands first), `Sink::emptied`
 keeps both the text the platform last reported and any intermediate context values until the next `sink_edited`, matching
@@ -738,7 +739,8 @@ not.
   `^` / `$` per line). Unless `literal`, `\n` `\r` `\t` `\\` in a plain `search` and in `replace` are the
   characters. A replacement expands `$&` (the match), `$1`..`$9` (a regexp's groups) and `$$`, one digit as
   `prosemirror-search`'s `parseReplacement`. Empty matches (`^`) are found for
-  replacement and get no decoration.
+  replacement and get no decoration. The caret selects an empty match at its position. Navigation skips that
+  match on both passes, including the scan after wrapping. A nonempty match at the caret remains eligible.
 - State: `apply` rebuilds the matches and decorations when the meta sets a query, and when a transaction changes
   the document or sets the selection (the range mapped through it), as `prosemirror-search` does: the match equal to
   the selection gets the active class. The plugin finds matches once per such transaction; a find bar showing

@@ -237,6 +237,18 @@ struct Gestures {
     refresh: Option<Refresh>,
 }
 
+impl Gestures {
+    /// Those that follow moving fingers: the pan, the pinch and the
+    /// rotation. Not the pan's gate, which also tells the engine when a view
+    /// with `panActivation` may take the touches over.
+    fn moving(&self) -> impl Iterator<Item = &UIGestureRecognizer> {
+        let pan = self.pan.as_deref().map(|g| &**g);
+        let pinch = self.pinch.as_deref().map(|g| &**g);
+        let rotation = self.rotation.as_deref().map(|g| &**g);
+        [pan, pinch, rotation].into_iter().flatten()
+    }
+}
+
 /// The scroll view touched inside a cooperating pan. Its starting offset
 /// is consumed before the panel moves, including within one continuous drag.
 struct PanScroll {
@@ -967,6 +979,9 @@ pub(crate) struct Mounter {
     batch_motion: f64,
     /// Views created by the current batch (they appear, not move).
     created: Vec<NodeId>,
+    /// The inputs of them that UIKit has not laid out yet
+    /// ([`Self::lay_out_new_inputs`]).
+    new_inputs: Vec<NodeId>,
     /// Those of them placed without an animation, where a move the batch
     /// gives them starts: a shared element at its pair's frame.
     placed: Vec<NodeId>,
@@ -982,7 +997,7 @@ pub(crate) struct Mounter {
     /// with how many name each: soft while any does (`crate::scroll_edge`).
     soft_edges: Vec<(NodeId, nsh_core::ScrollEdge, u32)>,
     /// Display link for JS frame requests and pending native backdrops.
-    frame_link: Retained<objc2_quartz_core::CADisplayLink>,
+    frame_link: crate::animation::Link,
     frame_requested: Cell<bool>,
     /// Parents of screens, header items and modals (which are not
     /// subviews of their parent).
@@ -1209,6 +1224,7 @@ impl Mounter {
             follow_runs: Cell::new(0),
             batch_motion: 0.0,
             created: Vec::new(),
+            new_inputs: Vec::new(),
             placed: Vec::new(),
             stale_values: Vec::new(),
             leaving: Vec::new(),
@@ -1315,6 +1331,7 @@ impl Mounter {
             return;
         }
         let fps = crate::fps::Fps::start(self.mtm);
+        fps.suspend(self.frame_link.suspended());
         self.control.set_perf_monitor(Some(fps.monitor.clone()));
         self.fps = Some(fps);
     }
@@ -1366,6 +1383,7 @@ impl Mounter {
         self.frame_content = None;
         self.carried.clear();
         self.created.clear();
+        self.new_inputs.clear();
         self.placed.clear();
         self.stale_values.clear();
         self.finish_navigation();
@@ -1381,6 +1399,7 @@ impl Mounter {
             preview_anim_updated = self.apply_animations(AnimSource::Batch);
         }
         self.lay_out_untransformed();
+        self.shaders.moved();
         let finished_flushed = self.report_finished();
         if previews.as_ref().is_none_or(|p| !p.has_live()) {
             self.clear_preview_anim_tracking();
@@ -1584,7 +1603,7 @@ impl Mounter {
 
     fn wait_for_backdrop(&mut self, candidate: Option<NodeId>) {
         if self.backdrop_waiting != candidate && candidate.is_some() {
-            self.frame_link.setPaused(false);
+            self.frame_link.set_running(true);
         }
         self.backdrop_waiting = candidate;
     }
@@ -1885,6 +1904,7 @@ impl Mounter {
                                 input.set_content(content);
                             }
                         }
+                        self.new_inputs.push(id);
                         Native::Input(input)
                     }
                     ViewKind::Stack => {
@@ -2246,6 +2266,9 @@ impl Mounter {
                 if update.is_none() && self.created.contains(&id) {
                     self.placed.push(id);
                 }
+                if update.is_some() && !self.new_inputs.is_empty() {
+                    self.lay_out_new_inputs();
+                }
                 let followed = self.follow_content(id, content, update.is_some());
                 if let Some(s) = self.slot(id) {
                     let view = s.native.view();
@@ -2550,6 +2573,7 @@ impl Mounter {
             }
             MountItem::ScrollBehavior { id, behavior } => {
                 let mtm = self.mtm;
+                let mut pinch = None;
                 let target = self.target.clone();
                 if let Some(s) = self.slot_mut(id)
                     && let Native::Scroll(scroll) = &s.native
@@ -2644,14 +2668,15 @@ impl Mounter {
                         crate::native_view::pause_fade(scroll);
                     }
                     let zoom = crate::zoom::set_zoomable(scroll, b.zooms(), mtm);
-                    if let Some(pinch) = scroll.pinchGestureRecognizer() {
-                        pinch.setEnabled(b.pinch);
-                    }
+                    pinch = scroll.pinchGestureRecognizer().map(|p| (p, b.pinch));
                     let center = b.center_content;
                     s.behavior = Some(behavior);
                     if let Some(zoom) = zoom {
                         crate::zoom::layout(scroll, &zoom, zoom.bounds().size, center);
                     }
+                }
+                if let Some((pinch, on)) = pinch {
+                    self.enable_gesture(&pinch, on);
                 }
                 self.sync_fade(id);
                 self.sync_refresh(id);
@@ -4036,37 +4061,52 @@ impl Mounter {
         if !block {
             return;
         }
-        let Some(s) = self.slot(id) else { return };
-        let mut current = s.native.view().superview();
+        // Empty since the clear above; put back below.
+        let mut blocked = std::mem::take(&mut self.blocked_gestures);
+        let mut block = |gesture: &UIGestureRecognizer| {
+            if gesture.isEnabled() {
+                // Turning it off also cancels a gesture that began.
+                gesture.setEnabled(false);
+                blocked.push(gesture.retain());
+            }
+        };
+        let mut current = self.slot(id).and_then(|s| s.native.view().superview());
         while let Some(v) = current {
             for recognizer in v.gestureRecognizers().iter().flat_map(|r| r.iter()) {
                 end_press(&recognizer);
             }
-            let scroll = v
-                .downcast_ref::<UIScrollView>()
-                .map(|scroll| Retained::into_super(scroll.panGestureRecognizer()));
+            let slot = self.slot(v.tag() as NodeId);
+            if let Some(scroll) = v.downcast_ref::<UIScrollView>() {
+                block(&scroll.panGestureRecognizer());
+                // Only one that zooms has a pinch.
+                if slot.is_some_and(|s| s.behavior.as_ref().is_some_and(|b| b.zooms()))
+                    && let Some(pinch) = scroll.pinchGestureRecognizer()
+                {
+                    block(&pinch);
+                }
+            }
+            // The view's own gestures: a drag on a list's index inside a
+            // sheet is no drag of the sheet, and a second finger on it no
+            // pinch of what holds it.
+            if let Some(s) = slot {
+                for gesture in s.gestures.moving() {
+                    if gesture.view().is_some_and(|on| std::ptr::eq(&*on, &*v)) {
+                        block(gesture);
+                    }
+                }
+            }
             // A stack's view: its controller is the next responder.
-            let swipes = v
+            if let Some(nav) = v
                 .nextResponder()
                 .and_then(|r| r.downcast::<UINavigationController>().ok())
-                .map(|nav| crate::navigation::back_swipes(&nav))
-                .unwrap_or_default();
-            // The view's own pan: a drag on a list's index inside a sheet
-            // is no drag of the sheet.
-            let pan = self
-                .slot(v.tag() as NodeId)
-                .and_then(|s| s.gestures.pan.as_ref())
-                .filter(|pan| pan.view().is_some_and(|on| std::ptr::eq(&*on, &*v)))
-                .map(|pan| Retained::into_super(pan.clone()));
-            for gesture in scroll.into_iter().chain(pan).chain(swipes) {
-                if gesture.isEnabled() {
-                    // Turning it off also cancels a gesture that began.
-                    gesture.setEnabled(false);
-                    self.blocked_gestures.push(gesture);
+            {
+                for swipe in crate::navigation::back_swipes(&nav) {
+                    block(&swipe);
                 }
             }
             current = v.superview();
         }
+        self.blocked_gestures = blocked;
     }
 
     /// A responder took the touches on `id` as they moved: the presses on
@@ -4083,6 +4123,23 @@ impl Mounter {
                     end_press(&recognizer);
                 }
             }
+        }
+    }
+
+    /// Turns `gesture` on or off as the app asks. One a responder blocks
+    /// ([`Mounter::set_js_responder`]) stays off, and comes back when it lets
+    /// go only if the app still wants it.
+    fn enable_gesture(&mut self, gesture: &UIGestureRecognizer, on: bool) {
+        let blocked = self
+            .blocked_gestures
+            .iter()
+            .position(|g| std::ptr::eq(&**g, gesture));
+        match blocked {
+            Some(_) if on => {}
+            Some(at) => {
+                self.blocked_gestures.swap_remove(at);
+            }
+            None => gesture.setEnabled(on),
         }
     }
 
@@ -5279,6 +5336,11 @@ impl Mounter {
         if let Native::Web(web) = &slot.native {
             web.set_events(events);
         }
+        if let Native::Modal(modal) = &slot.native {
+            modal
+                .controller
+                .set_hears_back(events.contains(EventKind::BackPress));
+        }
         if let Native::Input(input) = &mut slot.native {
             input.set_paste_listens(events.contains(EventKind::Paste));
             input.set_floating_listens(events.contains(EventKind::FloatingCursor));
@@ -6136,6 +6198,8 @@ impl Mounter {
             if !(m.waiting_modals.is_empty() && m.closing_taken.is_empty()) {
                 let waiting = std::mem::take(&mut m.waiting_modals);
                 m.dirty_modals.extend(waiting);
+                // The wait took ticks of those a page has to come in.
+                m.shaders.revisit();
                 m.finish_navigation();
             }
         });
@@ -6252,6 +6316,8 @@ impl Mounter {
             {
                 m.deferred_stacks.swap_remove(i);
                 m.dirty_stacks.push(id);
+                // As in `present_waiting`.
+                m.shaders.revisit();
                 m.finish_navigation();
             }
         });
@@ -6651,6 +6717,7 @@ impl Mounter {
             .as_ref()
             .is_some_and(|c| c.isCollapsed() != split.collapsed);
         if moved {
+            self.shaders.revisit();
             self.finish_navigation();
         } else {
             self.report_split_sizes(id);
@@ -6667,6 +6734,8 @@ impl Mounter {
         mode: objc2_ui_kit::UISplitViewControllerDisplayMode,
         system: bool,
     ) {
+        // UIKit moves the columns itself: a shader in one goes on at once.
+        self.shaders.revisit();
         let Some(split) = self.splits.get_mut(&id) else {
             return;
         };
@@ -7680,17 +7749,31 @@ impl Mounter {
     /// JS waits for a display frame (`requestAnimationFrame`).
     pub(crate) fn request_frame(&self) {
         self.frame_requested.set(true);
-        self.frame_link.setPaused(false);
+        self.frame_link.set_running(true);
     }
 
     #[cfg(test)]
     pub(crate) fn frame_link_paused(&self) -> bool {
-        self.frame_link.isPaused()
+        self.frame_link.is_paused()
+    }
+
+    /// The surface's scene went to the background, or came back: none of
+    /// the surface's display links fires meanwhile
+    /// ([`crate::animation::Link::suspend`]).
+    pub(crate) fn suspend(&mut self, suspended: bool) {
+        self.animator.suspend(suspended);
+        self.frame_link.suspend(suspended);
+        self.shaders.suspend(suspended);
+        self.gpu.suspend(suspended);
+        self.text_colors.suspend(suspended);
+        if let Some(fps) = &self.fps {
+            fps.suspend(suspended);
+        }
     }
 
     /// The frame link fired.
     pub(crate) fn frame(&mut self) {
-        self.frame_link.setPaused(true);
+        self.frame_link.set_running(false);
         if self.frame_requested.replace(false) {
             self.control.frame();
         }
@@ -7799,6 +7882,29 @@ impl Mounter {
     /// new in this batch, and the core did not place it where a move starts.
     fn appears(&self, id: NodeId) -> bool {
         self.created.contains(&id) && !self.placed.contains(&id)
+    }
+
+    /// Lays out the inputs this batch created, before it animates a frame:
+    /// UIKit lays out what is in a view as it resizes it in a property
+    /// animator, and a text field laid out for the first time there has its
+    /// text slide in from its edge.
+    ///
+    /// Not those of a page or modal that does not show yet: laying one out
+    /// lays out the views around it too, up to a controller's, which would
+    /// report its size before UIKit presents it.
+    fn lay_out_new_inputs(&mut self) {
+        for id in std::mem::take(&mut self.new_inputs) {
+            if let Some(s) = self.slot(id) {
+                let view = s.native.view();
+                // The tests' views are in no window.
+                if view.window().is_none() && !cfg!(test) {
+                    continue;
+                }
+                let view = view.retain();
+                let lay_out = block2::RcBlock::new(move || view.layoutIfNeeded());
+                UIView::performWithoutAnimation(&lay_out, self.mtm);
+            }
+        }
     }
 
     /// Fades or grows in the views a layout animation created.
@@ -8387,7 +8493,7 @@ impl Mounter {
         self.pin_sticky(id);
         // Shader and GPU views scrolled back into sight render what fell
         // due.
-        self.shaders.revisit();
+        self.shaders.scrolled();
         self.gpu.reveal();
         if self.shaders.pictured()
             && let Some(s) = self.views.get(id as usize)
@@ -8699,6 +8805,7 @@ impl Mounter {
             self.anim_scratch_views.clear();
         }
         self.lay_out_untransformed();
+        self.shaders.moved();
         if backdrop_dirty && let Some((id, previous)) = self.animated_backdrop {
             self.follow_animated_background(id, previous);
         }
@@ -8852,8 +8959,6 @@ impl Drop for Mounter {
         }
         // Its application menu goes, as `setApplicationMenu(null)` does.
         crate::main_menu::set(&self.shared, None, self.mtm);
-        // The link retains its target; invalidating breaks the cycle.
-        self.frame_link.invalidate();
     }
 }
 
@@ -10663,11 +10768,12 @@ mod tests {
             crate::component::Components::default(),
         );
 
-        let props = |id, description: Option<&str>, hint: Option<&str>, invalid| {
+        let props = |id, description: Option<&str>, hint: Option<&str>, invalid, required| {
             let mut props = ViewProps::default();
             props.accessibility.description = description.map(Into::into);
             props.accessibility.hint = hint.map(Into::into);
             props.accessibility.state.invalid = invalid;
+            props.accessibility.state.required = required;
             MountItem::ViewProps {
                 id,
                 props: Box::new(props),
@@ -10707,7 +10813,13 @@ mod tests {
                         child: id,
                         before: None,
                     },
-                    props(id, Some("Enter an email."), Some("Work address"), true),
+                    props(
+                        id,
+                        Some("Enter an email."),
+                        Some("Work address"),
+                        true,
+                        false,
+                    ),
                     MountItem::Input {
                         id,
                         config: Box::new(config.clone()),
@@ -10768,11 +10880,31 @@ mod tests {
             );
 
             mounter.apply(MountBatch {
-                items: vec![props(id, None, Some("Work address"), false)],
+                items: vec![props(
+                    id,
+                    Some("Enter an email."),
+                    Some("Work address"),
+                    true,
+                    true,
+                )],
+            });
+            assert_eq!(
+                read(&mounter, id).as_deref(),
+                Some("invalid data, required. Enter an email. Work address")
+            );
+            mounter.apply(MountBatch {
+                items: vec![props(id, None, Some("Work address"), false, true)],
+            });
+            assert_eq!(
+                read(&mounter, id).as_deref(),
+                Some("required. Work address")
+            );
+            mounter.apply(MountBatch {
+                items: vec![props(id, None, Some("Work address"), false, false)],
             });
             assert_eq!(read(&mounter, id).as_deref(), Some("Work address"));
             mounter.apply(MountBatch {
-                items: vec![props(id, None, None, false)],
+                items: vec![props(id, None, None, false, false)],
             });
             assert_eq!(read(&mounter, id), None);
         }
@@ -10941,6 +11073,110 @@ mod tests {
         assert_eq!(before, Some(3), "the shared canvas and the view's two");
         assert_eq!(mounting, Some(3), "a borrowed mounter keeps its canvases");
         assert_eq!(after, Some(0));
+    }
+
+    /// UIKit has laid out an input the batch created when the batch starts to
+    /// animate a frame, whether the animation is of the whole commit (it
+    /// leads the batch) or of an element (after the views are made): its
+    /// text does not slide in with the animation (nsh#9156).
+    #[test]
+    fn a_new_input_is_laid_out_before_a_frame_animates() {
+        use dispatch2::MainThreadBound;
+        use nsh_core::{
+            InputConfig, MountBatch,
+            geometry::{Bounds, point, size},
+            prelude::*,
+        };
+
+        struct NoopSink;
+        impl nsh_engine::MountSink for NoopSink {
+            fn submit(&self, _batch: MountBatch) {}
+        }
+
+        #[component]
+        fn EmptyApp() -> impl IntoElement {
+            view()
+        }
+
+        // SAFETY: as in the tests above, all on this thread, no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let engine = nsh_engine::Engine::start(
+            nsh_engine::EngineConfig::new(
+                nsh_engine::App::Rust(nsh_engine::Root::of::<EmptyApp>()),
+            ),
+            crate::text::CoreTextEngine::default,
+            NoopSink,
+        )
+        .expect("engine starts");
+        let shared = SharedMounter::new(MainThreadBound::new(RefCell::new(None), mtm));
+        let mut mounter = Mounter::new(
+            mtm,
+            UIView::new(mtm),
+            &engine,
+            shared.clone(),
+            None,
+            std::sync::Arc::new(nsh_engine::Access::default()),
+            crate::component::Components::default(),
+        );
+        let panel = 10;
+        let frame = |id, height: f32| MountItem::Frame {
+            id,
+            frame: Bounds::new(point(px(0.0), px(0.0)), size(px(300.0), px(height))),
+        };
+        let create = |id, kind, parent| {
+            [
+                MountItem::Create { id, kind },
+                MountItem::Insert {
+                    parent,
+                    child: id,
+                    before: None,
+                },
+            ]
+        };
+        mounter.apply(MountBatch {
+            items: create(panel, ViewKind::View, nsh_core::ROOT_ID)
+                .into_iter()
+                .chain([frame(panel, 40.0)])
+                .collect(),
+        });
+        let animation = |on: bool| {
+            MountItem::LayoutAnimation(LayoutAnimation {
+                create: None,
+                update: on.then(|| LayoutTransition::new(LayoutCurve::Linear, 300.0)),
+                delete: None,
+            })
+        };
+        let mut laid_out = |id, whole_commit: bool, animates: bool, height: f32| {
+            let mut items = Vec::new();
+            if whole_commit {
+                items.push(animation(animates));
+            }
+            items.extend(create(id, ViewKind::Input, panel));
+            items.push(MountItem::Input {
+                id,
+                config: Box::new(InputConfig::default()),
+            });
+            if !whole_commit {
+                items.push(animation(animates));
+            }
+            items.extend([frame(panel, height), frame(id, 44.0)]);
+            mounter.apply(MountBatch { items });
+            let view = mounter.ui_view(id).expect("the input");
+            let field = view.subviews().firstObject().unwrap_or(view);
+            !field.layer().needsLayout()
+        };
+        let whole_commit = laid_out(20, true, true, 300.0);
+        let element = laid_out(21, false, true, 100.0);
+        let still = laid_out(22, true, false, 200.0);
+
+        drop(mounter);
+        drop(engine);
+        if let Ok(bound) = std::sync::Arc::try_unwrap(shared) {
+            let _ = bound.into_inner(mtm);
+        }
+        assert!(whole_commit, "with the animation leading the batch");
+        assert!(element, "with an element's animation");
+        assert!(!still, "nothing animates: UIKit lays it out when it draws");
     }
 
     /// What makes room for the keyboard moves on the spring UIKit moves the
@@ -12090,5 +12326,130 @@ mod tests {
         drop(controller);
         drop(mounter);
         drop(engine);
+    }
+
+    /// A view that took the touches keeps the pinch, rotation and pan of the
+    /// views around it off, and the pinch of a scroll view that zooms, until
+    /// it lets go (#9192).
+    #[test]
+    fn a_responder_blocks_the_pinches_and_rotations_around_it() {
+        use std::cell::RefCell;
+
+        use dispatch2::MainThreadBound;
+        use nsh_core::prelude::*;
+
+        struct NoopSink;
+        impl nsh_engine::MountSink for NoopSink {
+            fn submit(&self, _batch: MountBatch) {}
+        }
+
+        #[component]
+        fn EmptyApp() -> impl IntoElement {
+            view()
+        }
+
+        // SAFETY: the views are made, used and dropped on this thread alone,
+        // outside any window, as in the tests above.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let engine = nsh_engine::Engine::start(
+            nsh_engine::EngineConfig::new(
+                nsh_engine::App::Rust(nsh_engine::Root::of::<EmptyApp>()),
+            ),
+            crate::text::CoreTextEngine::default,
+            NoopSink,
+        )
+        .expect("engine starts");
+        // Never dropped, even by a failed assertion: dropping the mounter's
+        // cell waits for the main thread, which no test runs.
+        let shared = std::mem::ManuallyDrop::new(SharedMounter::new(MainThreadBound::new(
+            RefCell::new(None),
+            mtm,
+        )));
+        let mut mounter = Mounter::new(
+            mtm,
+            UIView::new(mtm),
+            &engine,
+            SharedMounter::clone(&shared),
+            None,
+            std::sync::Arc::new(nsh_engine::Access::default()),
+            crate::component::Components::default(),
+        );
+
+        let (scroll, outer, inner) = (10, 11, 12);
+        let make = |parent, child, kind| {
+            [
+                MountItem::Create { id: child, kind },
+                MountItem::Insert {
+                    parent,
+                    child,
+                    before: None,
+                },
+            ]
+        };
+        let mut events = EventMask::default();
+        for kind in [
+            EventKind::PinchStart,
+            EventKind::RotationStart,
+            EventKind::PanStart,
+        ] {
+            events.set(kind, true);
+        }
+        mounter.apply(MountBatch {
+            items: make(nsh_core::ROOT_ID, scroll, ViewKind::Scroll)
+                .into_iter()
+                .chain(make(scroll, outer, ViewKind::View))
+                .chain(make(outer, inner, ViewKind::View))
+                .chain([outer, inner].map(|id| MountItem::Events { id, events }))
+                .collect(),
+        });
+        let zooms = |pinch| {
+            let mut behavior = nsh_core::ScrollBehavior::default();
+            behavior.max_zoom = 4.0;
+            behavior.pinch = pinch;
+            MountBatch {
+                items: vec![MountItem::ScrollBehavior {
+                    id: scroll,
+                    behavior: Box::new(behavior),
+                }],
+            }
+        };
+        mounter.apply(zooms(true));
+
+        // Whether each of them is on: the scroll view's pan and pinch, then
+        // the pan, pinch and rotation of the outer and the inner view.
+        let on = |mounter: &Mounter| -> [Vec<bool>; 3] {
+            let view = mounter.slot(scroll).expect("scroll slot").native.view();
+            let scroll = view.downcast_ref::<UIScrollView>().expect("a scroll view");
+            let own = |id| {
+                let g = &mounter.slot(id).expect("slot").gestures;
+                g.moving().map(|g| g.isEnabled()).collect::<Vec<_>>()
+            };
+            let mut around = vec![scroll.panGestureRecognizer().isEnabled()];
+            around.extend(scroll.pinchGestureRecognizer().map(|p| p.isEnabled()));
+            [around, own(outer), own(inner)]
+        };
+        let command = |command| MountBatch {
+            items: vec![MountItem::Command { id: inner, command }],
+        };
+        let before = on(&mounter);
+        assert_eq!(before, [vec![true; 2], vec![true; 3], vec![true; 3]]);
+
+        mounter.apply(command(Command::SetJsResponder { block: true }));
+        let held = on(&mounter);
+        assert!(held[0].iter().chain(&held[1]).all(|on| !on), "{held:?}");
+        assert_eq!(held[2], vec![true; 3], "its own gestures go on");
+
+        // A change of the scroll view meanwhile does not bring its pinch back.
+        mounter.apply(zooms(true));
+        assert!(!on(&mounter)[0][1]);
+
+        mounter.apply(command(Command::ClearJsResponder));
+        assert_eq!(on(&mounter), before);
+
+        // One the app turned off meanwhile stays off.
+        mounter.apply(command(Command::SetJsResponder { block: true }));
+        mounter.apply(zooms(false));
+        mounter.apply(command(Command::ClearJsResponder));
+        assert_eq!(on(&mounter)[0], [true, false]);
     }
 }

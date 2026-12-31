@@ -2976,8 +2976,8 @@ final class Mounter {
                 policy[3 + i * 2] = b.getInt();
             }
             keyCaptures.put(id, policy);
-        } else if (captureMode == KeyCaptures.ALL) {
-            keyCaptures.put(id, new int[] {KeyCaptures.ALL});
+        } else if (captureMode == KeyCaptures.ALL || captureMode == KeyCaptures.ALL_BUT_TAB) {
+            keyCaptures.put(id, new int[] {captureMode});
         } else {
             keyCaptures.remove(id);
         }
@@ -3891,9 +3891,10 @@ final class Mounter {
         }
     }
 
-    /** The back button: the newest modal asks to close, else the app's
-     * listeners hear it (and send {@code Command::Back} when none takes it),
-     * else the innermost stack pops. Returns false if nothing did. */
+    /** The back button: the newest modal takes it (an overlay in it, else
+     * it asks to close), else the app's listeners hear it (and send
+     * {@code Command::Back} when none takes it), else the innermost stack
+     * pops. Returns false if nothing did. */
     boolean handleBack() {
         // A page's full screen covers everything else: back leaves it first.
         if (leaveWebFullScreen()) return true;

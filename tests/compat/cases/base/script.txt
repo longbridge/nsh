@@ -5307,6 +5307,10 @@ tap id:swap
 expect Primary column: 1
 tap id:read
 expect Value selection: 0:2-0:3 0:0-0:1
+# From HTTPP|arser move back to P, then select Parser.
+tap id:subword
+tap id:read
+expect Value selection: 0:4-0:10
 
 # base-diff
 tap id:case-base-diff
@@ -5904,6 +5908,7 @@ expect ReplaceCurrent: true false one 2 one|2 []
 expect ReplaceNoWrap: true 0ne 2 one|2 7-8
 expect ReplaceAll: true 1 two 1|1 0 one two one|one
 expect Regexp: 1-3,4-6 ba dc efg
+expect LineEnds: 5 2 a!|b 6
 expect Invalid: true 0 false false
 expect Literal: 1 true
 expect Without: true 0
