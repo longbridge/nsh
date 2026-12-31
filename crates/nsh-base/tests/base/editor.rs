@@ -2803,13 +2803,8 @@ fn CompositionProbe(props: CompositionProps) -> impl IntoElement {
     let heard = signal(Vec::<String>::new());
     let shown = signal(true);
     let ed = component_ref::<Editor>();
-    let button = move |id: &str, f: Box<dyn Fn()>| {
-        view()
-            .test_id(id)
-            .w(px(20.0))
-            .h(px(20.0))
-            .on_press(move || f())
-    };
+    let button =
+        move |id: &str, f: Box<dyn Fn()>| view().test_id(id).w(px(20.0)).h(px(20.0)).on_press(f);
     view()
         .child(when(
             move || shown.get(),
