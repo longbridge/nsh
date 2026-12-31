@@ -752,16 +752,13 @@ fn links_on(path: &Path) -> (Vec<Place>, PathBuf) {
                     Ok(target) if hops < MAX_LINK_HOPS => {
                         hops += 1;
                         rest.extend(reversed(&target));
-                        let folder = resolved(&current).unwrap_or(current.clone());
+                        let folder = resolved(&current).unwrap_or_else(|_| current.clone());
                         let leads = folder.join(target);
                         let link = folder.join(part);
-                        let same = |at: &Path| from_root(at).starts_with(from_root(&link));
-                        // Only one with a prefix to take off can. Its text may only
-                        // seem to: a `..` in it goes up from where the link before
-                        // leads. Both save asking the disk of others.
-                        let own = from_root(&leads).as_os_str() != leads.as_os_str()
-                            && same(&lexical(&leads))
-                            && crate::access::canonicalize(&leads).is_ok_and(|at| same(&at));
+                        // By the text, the disk is not asked: the walk goes on
+                        // there, and has any link it finds by the same name.
+                        let plain = from_root(&leads);
+                        let own = plain.as_os_str() != leads.as_os_str() && plain == link;
                         #[cfg(windows)]
                         let own = own || is_mounted_at(&leads, &link);
                         links.push(Place::new(&link, own));
@@ -2918,10 +2915,29 @@ pub(crate) mod tests {
                 let kept = |name: &str, moved| super::is_kept(&data, &again.join(name), moved);
                 assert!(!kept("mine", false) && !kept("mine", true), "{data:?}");
                 assert!(kept("updates/new", false) && kept("", true), "{data:?}");
-                let updates = super::Updates::of(&data);
-                assert!(updates.hold(home, super::Change::Removed), "{data:?}");
             }
         }
+        // The link itself is kept when the data directory is named through it.
+        let updates = super::Updates::of(std::path::Path::new("/home/nsh-nobody/data"));
+        for home in [std::path::Path::new("/home"), volume] {
+            assert!(updates.hold(home, super::Change::Removed), "{home:?}");
+        }
+    }
+
+    /// One that leads only to itself by such a name is kept, as others are.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_link_to_itself_by_another_root_is_kept() {
+        let temp = std::env::temp_dir().join(format!("nsh-kept-self-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        std::fs::create_dir_all(&temp).unwrap();
+        let temp = std::fs::canonicalize(&temp).unwrap();
+        for (name, root) in [("a", "/System/Volumes/Data"), ("b", "/.nofollow")] {
+            let link = temp.join(name);
+            std::os::unix::fs::symlink(format!("{root}{}", link.display()), &link).unwrap();
+            assert!(super::is_kept(&link, &link, false), "{root}");
+        }
+        let _ = std::fs::remove_dir_all(&temp);
     }
 
     /// Windows keeps the `\\?\` of a path too long to go without.
