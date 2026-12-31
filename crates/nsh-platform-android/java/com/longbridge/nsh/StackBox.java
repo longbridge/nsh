@@ -256,7 +256,7 @@ final class StackBox extends FrameLayout implements Node {
             s.setAlpha(1);
         }
         // The shader draws its own motion: no scrim or edge shadow from a back gesture's preview.
-        depthCue(null, 0);
+        depthCue(null, null, 0);
         View[] both = {lower, upper}, one = {lower};
         navLanding = () -> over(upper, push, leaving, false);
         navPending = new android.view.ViewTreeObserver.OnPreDrawListener() {
@@ -367,7 +367,7 @@ final class StackBox extends FrameLayout implements Node {
             s.setLayerType(LAYER_TYPE_NONE, null);
             s.setVisibility(top ? VISIBLE : GONE);
         }
-        depthCue(null, 0);
+        depthCue(null, null, 0);
         transition = null;
         pushUpper = pushLower = null;
         mounter.updateBack();
@@ -460,26 +460,30 @@ final class StackBox extends FrameLayout implements Node {
             upper.setTranslationX(0);
             lower.setTranslationX(0);
             upper.setAlpha(1 - t);
-            depthCue(null, 0);
+            depthCue(null, null, 0);
         } else {
             upper.setTranslationX(Math.round(t * w));
             lower.setTranslationX(Math.round(-(1 - t) * w * 0.25f));
-            depthCue(upper, t);
+            depthCue(lower, upper, t);
         }
     }
 
     // --- Depth ----------------------------------------------------------------
 
-    /** The darkest the scrim over the page below a sliding page gets (`t` 0). */
-    static final float SCRIM_ALPHA = 0.12f;
+    /** The darkest the scrim over a light page below a sliding page gets (`t` 0). */
+    static final float SCRIM_ALPHA = 0.06f;
+    /** The same over a dark page, where black shows far less: the system's own back animation also dims more there. */
+    static final float DARK_SCRIM_ALPHA = 0.4f;
     /** The edge shadow's darkest alpha, right at the sliding page's leading edge. */
-    static final float EDGE_SHADOW_ALPHA = 0.2f;
+    static final float EDGE_SHADOW_ALPHA = 0.1f;
     /** How far the edge shadow reaches over the page below, in dp. */
-    static final float EDGE_SHADOW_DP = 12;
+    static final float EDGE_SHADOW_DP = 8;
 
     /** The page sliding over the one below (null: none), and how far it is off (`t` as in {@link #place}). */
     private View depthUpper;
     private float depthT;
+    /** The scrim's {@link #SCRIM_ALPHA}, or {@link #DARK_SCRIM_ALPHA}, for the page below in this slide. */
+    private float scrimAlpha = SCRIM_ALPHA;
     private final android.graphics.Paint scrimPaint = new android.graphics.Paint();
     private final android.graphics.Paint edgePaint = new android.graphics.Paint();
     private float edgeShadowWidth = -1;
@@ -494,11 +498,37 @@ final class StackBox extends FrameLayout implements Node {
      * The stack draws them between the two pages ({@link #drawChild}), so the
      * pages keep their layers and only the stack redraws each frame.
      */
-    private void depthCue(View upper, float t) {
+    private void depthCue(View lower, View upper, float t) {
         if (depthUpper == upper && depthT == t) return;
+        // Once a slide: the scrim does not jump when the page changes color on the way.
+        if (lower != null && depthUpper != upper) {
+            scrimAlpha = ScreenTheme.isDarkPage(pageFill(lower), mounter.night()) ? DARK_SCRIM_ALPHA : SCRIM_ALPHA;
+        }
         depthUpper = upper;
         depthT = t;
         invalidate();
+    }
+
+    /** The opaque color most of {@code page} shows: its own, or that of the content over it; 0 for none. */
+    private static int pageFill(View page) {
+        int fill = 0;
+        for (View v = Decor.owner(page); v != null; v = cover(v, page)) {
+            Decor decor = Decor.of(v);
+            if (decor != null && decor.fill >>> 24 == 0xff) fill = decor.fill;
+        }
+        return fill;
+    }
+
+    /** The topmost child of {@code v} as wide as {@code page} and at least half as high, or null. */
+    private static View cover(View v, View page) {
+        if (!(v instanceof ViewGroup) || page.getWidth() == 0) return null;
+        ViewGroup group = (ViewGroup) v;
+        for (int i = group.getChildCount() - 1; i >= 0; i--) {
+            View child = group.getChildAt(i);
+            if (child.getVisibility() == VISIBLE && child.getWidth() >= page.getWidth()
+                    && child.getHeight() * 2 >= page.getHeight()) return child;
+        }
+        return null;
     }
 
     /** The scrim and edge shadow's strength now (0: none), for tests. */
@@ -531,7 +561,7 @@ final class StackBox extends FrameLayout implements Node {
         float edge = upper.getLeft() + upper.getTranslationX();
         if (amount <= 0 || edge <= 0) return;
         float top = upper.getTop() + upper.getTranslationY(), bottom = upper.getBottom() + upper.getTranslationY();
-        scrimPaint.setColor(android.graphics.Color.argb(Math.round(255 * SCRIM_ALPHA * amount), 0, 0, 0));
+        scrimPaint.setColor(android.graphics.Color.argb(Math.round(255 * scrimAlpha * amount), 0, 0, 0));
         canvas.drawRect(0, top, edge, bottom, scrimPaint);
         float density = getResources().getDisplayMetrics().density;
         if (edgeShadowWidth < 0 || density != edgeShadowDensity) {

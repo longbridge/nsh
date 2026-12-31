@@ -88,7 +88,8 @@ public final class StackPopOrderRegression extends Instrumentation {
     /**
      * Two pages of one background stay apart while one slides over the other (#5980): during a push and a pop the stack draws a
      * scrim and an edge shadow between them, and mid back gesture the page below is dimmed, darkest right at the
-     * upper page's leading edge. Once a page settles none is left.
+     * upper page's leading edge, softly on light pages (#9438) and still to be seen on dark ones. Once a page
+     * settles none is left.
      */
     private void depthCues() throws Exception {
         // The emulator may draw only one or two frames of a 300 ms slide: what each drawn frame showed, not polling.
@@ -107,7 +108,40 @@ public final class StackPopOrderRegression extends Instrumentation {
             require(host.stack.depthAmount() == 0, "a settled push leaves no scrim");
         });
 
+        midBack(0xffffffff, false);
+        midBack(0xff121212, false);
+        midBack(0xffffffff, true);
+        midBack(0xff121212, true);
+
         onMain(() -> {
+            host.stack.pop();
+            require(host.stack.depthAmount() > 0, "a pop dims the page it reveals");
+        });
+        settled(LIST);
+        onMain(() -> require(host.stack.depthAmount() == 0, "a settled pop leaves no scrim"));
+    }
+
+    /**
+     * Holds a back gesture half way over two pages of one opaque color, the pages' own or their content's
+     * ({@code onContent}), in an app of the other appearance: what the page shows decides how much it dims.
+     */
+    private void midBack(int color, boolean onContent) throws Exception {
+        boolean light = color == 0xffffffff;
+        onMain(() -> {
+            for (int page : new int[] {LIST, PAGE}) {
+                Box root = host.screens[page].root;
+                root.decor.fill = onContent ? 0 : color;
+                root.removeAllViews();
+                if (onContent) {
+                    Box content = new Box(host, host.owner.mounter(), page + 100);
+                    content.decor.fill = color;
+                    root.addView(content);
+                    content.layout(0, 0, host.stack.getWidth(), host.stack.getHeight());
+                }
+                // The core lays no root out here, so the page itself shows the color.
+                host.screens[page].setBackgroundColor(color);
+            }
+            host.owner.mounter().appearance = light ? 2 : 1;
             host.stack.backStarted();
             host.stack.backProgressed(0.5f);
             android.graphics.Bitmap shot = android.graphics.Bitmap.createBitmap(host.stack.getWidth(),
@@ -116,19 +150,17 @@ public final class StackPopOrderRegression extends Instrumentation {
             int edge = Math.round(host.screens[PAGE].getTranslationX()), y = shot.getHeight() / 2;
             require(edge > 20 && edge < shot.getWidth() - 20, "the back gesture moves the page part of the way (" + edge + ")");
             int below = red(shot, edge / 2, y), atEdge = red(shot, edge - 1, y), upper = red(shot, edge + 2, y);
-            // Both pages have the theme's background: the one below shows darker than the sliding one.
-            require(below < upper, "mid back gesture the page below is dimmed (" + below + " vs " + upper + ")");
-            require(atEdge < below, "the sliding page casts a shadow at its leading edge (" + atEdge + " vs " + below + ")");
+            String seen = " (below " + below + ", at the edge " + atEdge + ", upper " + upper
+                    + (onContent ? ", its content's color)" : ", its own color)");
+            require(upper == android.graphics.Color.red(color), "the sliding page keeps its color" + seen);
+            // On a dark page a few levels are all there is: under 3 the two pages read as one.
+            require(upper - below >= 3, "mid back gesture the page below is dimmed" + seen);
+            require(atEdge < below, "the sliding page casts a shadow at its leading edge" + seen);
+            // A light page takes a soft edge, not a dark stripe (#9438).
+            if (light) require(upper - atEdge <= 36, "the edge of a light page stays soft" + seen);
             host.stack.backCancelled();
         });
         await(() -> host.stack.depthAmount() == 0 && host.screens[PAGE].getTranslationX() == 0);
-
-        onMain(() -> {
-            host.stack.pop();
-            require(host.stack.depthAmount() > 0, "a pop dims the page it reveals");
-        });
-        settled(LIST);
-        onMain(() -> require(host.stack.depthAmount() == 0, "a settled pop leaves no scrim"));
     }
 
     private static int red(android.graphics.Bitmap shot, int x, int y) {
