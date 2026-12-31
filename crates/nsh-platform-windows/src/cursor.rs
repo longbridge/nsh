@@ -1,6 +1,7 @@
 //! The cursors Windows has none of. For `vertical-text` the I-beam of the
 //! user's scheme is turned a quarter turn. Turning theirs, rather than
-//! shipping an image, keeps the color they chose. For `zoom-in` and
+//! shipping an image, keeps the color they chose. `copy`, `alias` and
+//! `context-menu` put a badge on the user's arrow. For `zoom-in` and
 //! `zoom-out` a magnifier is drawn, for `grab` and `grabbing` a hand. The
 //! system sizes its own cursors for each display and for the pointer size of
 //! the accessibility settings but shows an app's as it was made, so each is
@@ -24,8 +25,8 @@ use windows::{
             HiDpi::GetSystemMetricsForDpi,
             WindowsAndMessaging::{
                 CopyImage, CreateIconIndirect, DestroyCursor, GetIconInfo, HCURSOR, HICON,
-                ICONINFO, IDC_IBEAM, IMAGE_CURSOR, LR_DEFAULTCOLOR, LR_LOADFROMFILE, LoadCursorW,
-                LoadImageW, SM_CXCURSOR, SetCursor,
+                ICONINFO, IDC_ARROW, IDC_IBEAM, IMAGE_CURSOR, LR_COPYFROMRESOURCE, LR_DEFAULTCOLOR,
+                LR_LOADFROMFILE, LoadCursorW, LoadImageW, SM_CXCURSOR, SetCursor,
             },
         },
     },
@@ -45,17 +46,21 @@ pub(crate) enum Made {
     Grab,
     /// A closed hand.
     Grabbing,
+    /// The arrow with a plus.
+    Copy,
+    /// The arrow with a shortcut symbol.
+    Alias,
+    /// The arrow with a menu.
+    ContextMenu,
 }
 
 /// What a cursor is made from.
-#[derive(PartialEq)]
 struct Source {
     /// The DPI of the window it is shown over.
     dpi: u32,
     /// The user's pointer size ([`base_size`]).
     base: u32,
-    /// The user's I-beam ([`beam_file`]), which only vertical text is made
-    /// from.
+    /// The file of the user's I-beam or arrow ([`cursor_file`]).
     file: Option<Vec<u16>>,
 }
 
@@ -72,7 +77,7 @@ struct Kept {
 
 thread_local! {
     /// By [`Made`].
-    static KEPT: RefCell<[Option<Kept>; 5]> = const { RefCell::new([const { None }; 5]) };
+    static KEPT: RefCell<[Option<Kept>; 8]> = const { RefCell::new([const { None }; 8]) };
 }
 
 /// Shows `made` at `dpi`. False when it could not be made.
@@ -80,23 +85,29 @@ pub(crate) fn set(made: Made, dpi: u32) -> bool {
     // Read each time, which takes microseconds: Windows sends no
     // `WM_SETTINGCHANGE` when the pointer goes back to its default size or
     // to a scheme that comes with Windows.
-    let from = Source {
-        dpi,
-        base: base_size(),
-        file: match made {
-            Made::VerticalText => beam_file(),
-            Made::ZoomIn | Made::ZoomOut | Made::Grab | Made::Grabbing => None,
-        },
+    let base = base_size();
+    let mut path = [0; 1024];
+    let file = match made {
+        Made::VerticalText => cursor_file(w!("IBeam"), &mut path),
+        Made::Copy | Made::Alias | Made::ContextMenu => cursor_file(w!("Arrow"), &mut path),
+        Made::ZoomIn | Made::ZoomOut | Made::Grab | Made::Grabbing => None,
     };
     KEPT.with_borrow_mut(|kept| {
         let last = &mut kept[made as usize];
-        if let Some(kept) = last.as_ref().filter(|k| k.from == from && !k.stale) {
+        if let Some(kept) = last.as_ref().filter(|k| {
+            !k.stale && k.from.dpi == dpi && k.from.base == base && k.from.file.as_deref() == file
+        }) {
             if kept.cursor.is_some() {
                 // SAFETY: a cursor of this thread's, destroyed only once replaced.
                 unsafe { SetCursor(kept.cursor) };
             }
             return kept.cursor.is_some();
         }
+        let from = Source {
+            dpi,
+            base,
+            file: file.map(<[u16]>::to_vec),
+        };
         let cursor = make(made, &from);
         // SAFETY: as above. Without one the caller shows a system cursor
         // instead.
@@ -115,31 +126,112 @@ pub(crate) fn set(made: Made, dpi: u32) -> bool {
 }
 
 /// The user's cursors may have changed (`WM_SETTINGCHANGE`), in the same file
-/// too: the next [`set`] of vertical text turns the I-beam again.
+/// too. Rebuild each cursor that uses one when next shown.
 pub(crate) fn scheme_changed() {
     KEPT.with_borrow_mut(|kept| {
-        if let Some(turned) = &mut kept[Made::VerticalText as usize] {
-            turned.stale = true;
+        for made in [
+            Made::VerticalText,
+            Made::Copy,
+            Made::Alias,
+            Made::ContextMenu,
+        ] {
+            if let Some(cursor) = &mut kept[made as usize] {
+                cursor.stale = true;
+            }
         }
     });
 }
 
 fn make(made: Made, from: &Source) -> Option<HCURSOR> {
     let side = shown_size(from.base, from.dpi);
+    let badged = |mark: fn(f32, f32) -> f32| {
+        let arrow = system_cursor(IDC_ARROW, from.file.as_deref(), side)?;
+        let images = read(arrow);
+        // SAFETY: made above, never shown.
+        let _ = unsafe { DestroyCursor(arrow) };
+        create(&badge(images?, mark))
+    };
     match made {
-        Made::VerticalText => beam(from.file.as_deref(), side).and_then(|beam| {
-            let turned = turned(beam);
-            // SAFETY: made above, never shown.
-            let _ = unsafe { DestroyCursor(beam) };
-            turned
-        }),
+        Made::VerticalText => {
+            system_cursor(IDC_IBEAM, from.file.as_deref(), side).and_then(|beam| {
+                let turned = turned(beam);
+                // SAFETY: made above, never shown.
+                let _ = unsafe { DestroyCursor(beam) };
+                turned
+            })
+        }
         Made::ZoomIn => create(&magnifier(side as usize, true)),
         Made::ZoomOut => create(&magnifier(side as usize, false)),
         Made::Grab => create(&hand(side as usize, false)),
         Made::Grabbing => create(&hand(side as usize, true)),
+        Made::Copy => badged(plus),
+        Made::Alias => badged(shortcut),
+        Made::ContextMenu => badged(menu),
     }
     .inspect_err(|e| log::warn!("the {made:?} cursor could not be made: {e}"))
     .ok()
+}
+
+/// An opaque white badge with a black frame and a white rim, in the corner
+/// farthest from the hot spot (also for left-handed pointers). Only pixels
+/// inside the badge change, so even an inverting arrow keeps its effect.
+fn badge(mut arrow: Images, mark: fn(f32, f32) -> f32) -> Images {
+    let side = arrow.width.min(arrow.height);
+    let size = (14 * side / 32).max(1);
+    let start = |span, hot| {
+        let margin = side / 32;
+        if hot < span / 2 {
+            span - size - margin
+        } else {
+            margin
+        }
+    };
+    let left = start(arrow.width, arrow.hot_spot.0);
+    let top = start(arrow.height, arrow.hot_spot.1);
+    // Setting even one alpha byte on a masked color cursor makes Windows
+    // ignore the mask for the whole image.
+    let alpha = arrow
+        .color
+        .as_ref()
+        .is_some_and(|pixels| pixels.iter().any(|p| p >> 24 != 0));
+    let scale = size as f32 / 14.0;
+    for row in 0..size {
+        let y = (row as f32 + 0.5) / scale - 7.0;
+        for col in 0..size {
+            let x = (col as f32 + 0.5) / scale - 7.0;
+            let frame = (x.abs().max(y.abs()) - 5.5).abs() - 0.5;
+            let distance = frame.min(mark(x, y));
+            let i = (top + row) * arrow.width + left + col;
+            arrow.mask[i] = 0;
+            if let Some(pixels) = &mut arrow.color {
+                let gray = (255.0 * (0.5 + distance * scale).clamp(0.0, 1.0)).round() as u32;
+                pixels[i] = (if alpha { 0xFF00_0000 } else { 0 }) | (gray * 0x01_0101);
+            } else {
+                // A monochrome cursor's XOR plane follows its AND plane.
+                arrow.mask[arrow.width * arrow.height + i] =
+                    if distance < 0.0 { 0 } else { 0x00FF_FFFF };
+            }
+        }
+    }
+    arrow
+}
+
+// Signed distance to the ink in a 14-pixel badge centered at (0, 0).
+fn plus(x: f32, y: f32) -> f32 {
+    (x.abs().min(y.abs()) - 1.0).max(x.abs().max(y.abs()) - 4.0)
+}
+
+fn shortcut(x: f32, y: f32) -> f32 {
+    // A quarter turn from the lower left, with an arrowhead on the right.
+    let bend = (x.min(0.0).hypot((2.0 - y).max(0.0)) - 3.0).abs() - 1.0;
+    let shaft = bend.max(x - 2.0).max(y - 4.0);
+    let head = (1.0 - x).max(x + (y + 1.0).abs() - 4.0);
+    shaft.min(head)
+}
+
+fn menu(x: f32, y: f32) -> f32 {
+    let row = y.abs().min((y.abs() - 3.0).abs());
+    (x.abs() - 4.0).max(row - 1.0)
 }
 
 /// A magnifier `side` pixels wide and high, with a plus or a minus in its
@@ -243,14 +335,13 @@ fn draw(side: usize, hot: (f32, f32), shape: impl Fn(f32, f32) -> (f32, f32)) ->
     }
 }
 
-/// The user's I-beam as the system shows it `side` pixels wide and high. The
+/// The user's cursor as the system shows it `side` pixels wide and high. The
 /// caller owns it.
 ///
-/// `LoadCursorW` answers with the 32-pixel image only, and `CopyImage`
-/// stretches that one, while the system shows the other images it has. So
-/// they are loaded from where the system has them: `file`, the null-terminated
-/// path of the user's own, else user32.
-fn beam(file: Option<&[u16]>, side: i32) -> windows::core::Result<HCURSOR> {
+/// A plain copy of `LoadCursorW` stretches the 32-pixel image. First try to
+/// load the right size from the user's file (a null-terminated path) or
+/// the system resource.
+fn system_cursor(id: PCWSTR, file: Option<&[u16]>, side: i32) -> windows::core::Result<HCURSOR> {
     /// The I-beam's images in user32, which has no name for them. Without
     /// them the 32-pixel image is stretched.
     const IBEAM_IMAGES: PCWSTR = PCWSTR(101 as *const u16);
@@ -266,6 +357,16 @@ fn beam(file: Option<&[u16]>, side: i32) -> windows::core::Result<HCURSOR> {
                 side,
                 LR_LOADFROMFILE,
             ),
+            // Ask for the arrow's closest size from the original resource.
+            None if id == IDC_ARROW => LoadCursorW(None, id).and_then(|arrow| {
+                CopyImage(
+                    HANDLE(arrow.0),
+                    IMAGE_CURSOR,
+                    side,
+                    side,
+                    LR_COPYFROMRESOURCE,
+                )
+            }),
             None => GetModuleHandleW(w!("user32.dll")).and_then(|user32| {
                 LoadImageW(
                     Some(user32.into()),
@@ -281,31 +382,30 @@ fn beam(file: Option<&[u16]>, side: i32) -> windows::core::Result<HCURSOR> {
     let image = loaded.or_else(|_| {
         // SAFETY: a shared system cursor, only read.
         unsafe {
-            let shared = LoadCursorW(None, IDC_IBEAM)?;
+            let shared = LoadCursorW(None, id)?;
             CopyImage(HANDLE(shared.0), IMAGE_CURSOR, side, side, LR_DEFAULTCOLOR)
         }
     })?;
     Ok(HCURSOR(image.0))
 }
 
-/// The null-terminated path of the I-beam in the user's scheme or pointer
+/// The null-terminated path of a cursor in the user's scheme or pointer
 /// settings, `None` for the system's.
-fn beam_file() -> Option<Vec<u16>> {
-    let mut path = [0u16; 1024];
-    let mut bytes = size_of_val(&path) as u32;
+fn cursor_file(name: PCWSTR, path: &mut [u16]) -> Option<&[u16]> {
+    let mut bytes = size_of_val(path) as u32;
     // SAFETY: valid strings; the output holds the `bytes` given.
     let read = unsafe {
         RegGetValueW(
             HKEY_CURRENT_USER,
             w!("Control Panel\\Cursors"),
-            w!("IBeam"),
+            name,
             RRF_RT_REG_SZ,
             None,
             Some(path.as_mut_ptr().cast()),
             Some(&mut bytes),
         )
     };
-    (read.is_ok() && path[0] != 0).then(|| path[..bytes as usize / 2].to_vec())
+    (read.is_ok() && path[0] != 0).then(|| &path[..bytes as usize / 2])
 }
 
 /// The side of the system's cursors at 100 %, in pixels: 32, or the size
@@ -565,7 +665,8 @@ mod tests {
     #[test]
     fn vertical_text_is_the_system_beam_turned() {
         for side in [32, 48, 64, 72, 128] {
-            let beam = beam(beam_file().as_deref(), side).unwrap();
+            let beam =
+                system_cursor(IDC_IBEAM, cursor_file(w!("IBeam"), &mut [0; 1024]), side).unwrap();
             let cursor = turned(beam).unwrap();
             let images = read(cursor).unwrap();
             assert_turned(&read(beam).unwrap(), &images);
@@ -700,6 +801,111 @@ mod tests {
     }
 
     #[test]
+    fn arrow_without_a_scheme_file_uses_the_requested_size() {
+        for file in [None, Some(&[0u16][..])] {
+            // No file configured, or a file the loader cannot open.
+            let arrow = system_cursor(IDC_ARROW, file, 48).unwrap();
+            let images = read(arrow).unwrap();
+            assert_eq!((images.width, images.height), (48, 48));
+            // SAFETY: a private copy of a system cursor, never shown.
+            unsafe { DestroyCursor(arrow) }.unwrap();
+        }
+    }
+
+    #[test]
+    fn arrow_badges_show_on_any_background() {
+        for side in [32usize, 48, 64, 96, 128] {
+            let source = Source {
+                dpi: 96,
+                base: side as u32,
+                file: cursor_file(w!("Arrow"), &mut [0; 1024]).map(<[u16]>::to_vec),
+            };
+            let arrow = system_cursor(IDC_ARROW, source.file.as_deref(), side as i32).unwrap();
+            let hot = read(arrow).unwrap().hot_spot;
+            // SAFETY: made above, never shown.
+            unsafe { DestroyCursor(arrow) }.unwrap();
+            for (made, ink) in [
+                (Made::Copy, [true, false, false]),
+                (Made::Alias, [false, true, false]),
+                (Made::ContextMenu, [false, true, true]),
+            ] {
+                let cursor = make(made, &source).unwrap();
+                let images = read(cursor).unwrap();
+                assert_eq!((images.width, images.height), (side, side));
+                assert_eq!(images.hot_spot, hot);
+                for gray in [0u32, 0x80, 0xFF] {
+                    let shown = drawn(cursor, side, gray);
+                    let at = |x: f32, y: f32| {
+                        let coord = |v: f32, h: usize| {
+                            let size = 14 * side / 32;
+                            let edge = if h < side / 2 {
+                                side - size - side / 32
+                            } else {
+                                side / 32
+                            };
+                            edge + (v * size as f32 / 14.0) as usize
+                        };
+                        shown[coord(y, hot.1) * side + coord(x, hot.0)] & 0xFF
+                    };
+                    assert!(at(0.5, 7.0) > 0xC0, "white rim");
+                    assert!(at(1.5, 7.0) < 0x40, "black frame");
+                    assert!(at(2.5, 7.0) > 0xC0, "white fill");
+                    // The plus's stem, the shortcut's tail and the top menu line.
+                    let marks = [at(7.0, 8.5), at(4.0, 10.0), at(10.5, 3.5)];
+                    assert_eq!(
+                        marks.map(|v| v < 0x40),
+                        ink,
+                        "{made:?} at {side}: {marks:?}"
+                    );
+                }
+                // SAFETY: made here, never shown.
+                unsafe { DestroyCursor(cursor) }.unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn badges_preserve_alpha_masks_and_inverted_pixels() {
+        // The hot spot on the right puts the badge on the left.
+        let hot = 3 * 32 + 29;
+        for color in [Some(0xFFFF_0000), Some(0x00FF_0000), None] {
+            let mut mask = vec![0x00FF_FFFF; 32 * 32];
+            let pixels = if let Some(pixel) = color {
+                mask[hot] = 0;
+                let mut pixels = vec![0; 32 * 32];
+                pixels[hot] = pixel;
+                Some(pixels)
+            } else {
+                mask.resize(2 * 32 * 32, 0);
+                mask[32 * 32 + hot] = 0x00FF_FFFF;
+                None
+            };
+            let arrow = Images {
+                width: 32,
+                height: 32,
+                mask,
+                color: pixels,
+                hot_spot: (29, 3),
+            };
+            let cursor = create(&badge(arrow, plus)).unwrap();
+            for gray in [0u32, 0x80, 0xFF] {
+                let shown = drawn(cursor, 32, gray);
+                let expected = if color.is_some() {
+                    0x00FF_0000
+                } else {
+                    (255 - gray) * 0x01_0101
+                };
+                assert_eq!(shown[hot], expected);
+                assert_eq!(shown[0], gray * 0x01_0101);
+                assert_eq!(shown[24 * 32 + 8], 0, "plus");
+                assert_eq!(shown[24 * 32 + 1], 0x00FF_FFFF, "white rim");
+            }
+            // SAFETY: made here, never shown.
+            unsafe { DestroyCursor(cursor) }.unwrap();
+        }
+    }
+
+    #[test]
     fn magnifiers_show_on_any_background() {
         for side in [32usize, 48, 64, 96, 128] {
             for plus in [true, false] {
@@ -776,11 +982,17 @@ mod tests {
             Made::VerticalText,
             Made::Grab,
             Made::Grabbing,
+            Made::Copy,
+            Made::Alias,
+            Made::ContextMenu,
         ];
         let first = all.map(shown);
         for (i, cursor) in first.iter().enumerate() {
             assert!(!first[..i].contains(cursor));
         }
         assert_eq!(all.map(shown), first);
+        let copy = shown(Made::Copy);
+        scheme_changed();
+        assert_ne!(shown(Made::Copy), copy);
     }
 }
