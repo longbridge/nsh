@@ -1239,18 +1239,19 @@ impl<M: TextEngine> Core<M> {
         scroll: &super::ScrollState,
     ) -> (f32, f32) {
         let list = node.list.as_deref();
-        // Nothing sent or queued is unreported: what shows is the report.
-        // A list keeps the scrolls it issued in its own `pending`.
+        // Nothing sent or queued is unreported, or the offset has it
+        // already: what shows is the offset. A list keeps the scrolls it
+        // issued in its own `pending`.
         if list.is_none_or(ListState::settled)
-            && scroll.asked.is_none()
             && scroll.pending.is_empty()
+            && (scroll.asked.as_ref()).is_none_or(|asked| asked.is_ahead(scroll.ahead))
         {
             return scroll.offset;
         }
         let reported = if scroll.horizontal {
             scroll.offset.0
         } else {
-            scroll.offset.1
+            scroll.offset.1 - scroll.ahead
         };
         let shown = match list.filter(|list| !list.parent) {
             Some(list) => list.shown_offset(reported),

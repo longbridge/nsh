@@ -277,7 +277,7 @@ pub(crate) fn build(
     collect_dirs(&java_dir, &mut inputs)?;
     if !up_to_date(&out.join("classes.dex"), &inputs) || !out.join("classes.jar").exists() {
         let step = term::Step::start("compiling the Java runtime");
-        java(&sdk, &android_jar, &out, &sources)?;
+        java(&sdk, &android_jar, &out, &sources, release)?;
         step.done("compiled the Java runtime");
     }
     term::note(out.strip_prefix(root()).unwrap_or(&out).display());
@@ -633,8 +633,16 @@ fn up_to_date(file: &Path, sources: &[PathBuf]) -> bool {
         .all(|s| modified(s).is_some_and(|m| m <= built))
 }
 
-/// Compiles the Java runtime (`sources`) to `out/classes.dex`.
-fn java(sdk: &Sdk, android_jar: &Path, out: &Path, sources: &[PathBuf]) -> anyhow::Result<()> {
+/// Compiles the Java runtime (`sources`) to `out/classes.dex`; for `release`
+/// in d8's release mode, whose code is smaller (the line numbers of stack
+/// traces stay).
+fn java(
+    sdk: &Sdk,
+    android_jar: &Path,
+    out: &Path,
+    sources: &[PathBuf],
+    release: bool,
+) -> anyhow::Result<()> {
     let classes = out.join("classes");
     if classes.exists() {
         fs::remove_dir_all(&classes)?;
@@ -678,6 +686,9 @@ fn java(sdk: &Sdk, android_jar: &Path, out: &Path, sources: &[PathBuf]) -> anyho
         .arg("--output")
         .arg(out)
         .arg(&jar);
+    if release {
+        d8.arg("--release");
+    }
     // `d8.bat` runs the `java` it finds on the PATH: the JDK's bin first.
     if let Some(home) = env::var_os("JAVA_HOME").map(PathBuf::from) {
         let mut paths = vec![home.join("bin")];
