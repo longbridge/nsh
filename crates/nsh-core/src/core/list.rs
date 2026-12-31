@@ -2531,7 +2531,12 @@ impl ListState {
 
     /// Natural position of item `i` (its row's start).
     pub(super) fn item_at(&self, i: u32) -> f32 {
-        self.blocks().body + self.row_prefix(self.row_of(i)) as f32
+        self.blocks().body + self.rows_before(i)
+    }
+
+    /// The rows before item `i`'s, from the first one's start.
+    pub(super) fn rows_before(&self, i: u32) -> f32 {
+        self.row_prefix(self.row_of(i)) as f32
     }
 
     /// Size and position of each cell across the main axis: `(offset,
@@ -2845,6 +2850,12 @@ impl ListState {
             let i = slot.rendered?;
             (slot.requested == Some(i) && self.sizes.items.contains_key(&i)).then_some(i)
         })
+    }
+
+    /// [`Self::measured`] would change nothing: item `i` has this size, and
+    /// no other cell to give it another.
+    pub(super) fn is_measured_at(&self, i: u32, size: f32) -> bool {
+        self.sizes.items.get(&i) == Some(&size) && !self.by_index.contains_key(&i)
     }
 
     /// Records a measured size. Returns the change if the item's row lies

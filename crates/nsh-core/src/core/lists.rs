@@ -444,6 +444,21 @@ impl<M: TextEngine> Core<M> {
         let mut ready = std::mem::take(&mut self.cells_scratch);
         ready.clear();
         ready.extend(list.slots.iter().map(|slot| {
+            // Not laid out since it was placed, a cell left behind is as
+            // long as its frame: nothing to measure if its row is, too.
+            if slot.index.is_none()
+                && let Some(node) = self.nodes.get(slot.cell as usize)
+                && node.left_behind
+                && !node.relaid
+                && slot.requested == slot.rendered
+                && let Some(index) = slot.rendered
+            {
+                let size = node.frame.size;
+                let size = if horizontal { size.width } else { size.height };
+                if list.is_measured_at(index, size.0) {
+                    return None;
+                }
+            }
             let index = list.item_to_measure(slot)?;
             geometry(self, index, slot.cell)
         }));
@@ -851,15 +866,17 @@ impl<M: TextEngine> Core<M> {
         let (window_start, window_end) = list.render_window();
         let (raw_bound_start, raw_bound_end) = list.bound_window();
         let (mut bound_start, mut bound_end) = (raw_bound_start, raw_bound_end);
-        let position = |list: &ListState, index, cell_main| {
-            // Only inverted rows need their tallest cell to locate the
-            // leading edge.
-            let extent = if inverted {
-                list.row_extent(index).max(cell_main)
+        // What `ListState::to_content` adds, the same for every row.
+        let edge = list.to_content(0.0, 0.0);
+        let position = |list: &ListState, index, cell_main: f32| {
+            let at = blocks.body + list.rows_before(index);
+            if inverted {
+                // Only inverted rows need their tallest cell to locate the
+                // leading edge.
+                edge - at - list.row_extent(index).max(cell_main)
             } else {
-                cell_main
-            };
-            list.to_content(list.item_at(index), extent)
+                at + edge
+            }
         };
         for row in ready.iter_mut().flatten() {
             let cell_main = main_of(row.size);
@@ -884,7 +901,7 @@ impl<M: TextEngine> Core<M> {
         let changed = std::mem::take(&mut list.items_changed);
         for i in 0..list.slots.len() {
             let list = self.nodes[key as usize].list.as_ref().expect("list");
-            let slot = list.slots[i];
+            let slot = &list.slots[i];
             let cell = slot.cell;
             if cell == u32::MAX || slot.ready().is_some() {
                 continue;
@@ -903,13 +920,15 @@ impl<M: TextEngine> Core<M> {
             };
             let stale = changed || node.relaid || inverted_shifted;
             let overlaps = |start: f32| start + size > bound_start && start < bound_end;
+            let left_behind = node.left_behind;
             if relayout
-                && (node.left_behind || (rows_may_move && !overlaps(origin.0 - cells_inset.0)))
+                && (left_behind || (rows_may_move && !overlaps(origin.0 - cells_inset.0)))
                 && !stale
                 && !node.spare
                 && slot.index.is_none()
                 && let Some(index) = slot.placed
-                && list.item_to_measure(&slot) == Some(index)
+                && slot.rendered == Some(index)
+                && slot.requested == Some(index)
             {
                 *origin = Points(position(list, index, size) + cells_inset.0);
             }
@@ -921,7 +940,9 @@ impl<M: TextEngine> Core<M> {
                     self.set_spare(cell, true);
                 } else {
                     self.set_frame(cell, frame);
-                    self.set_left_behind(cell, true);
+                    if !left_behind {
+                        self.set_left_behind(cell, true);
+                    }
                 }
                 continue;
             }
