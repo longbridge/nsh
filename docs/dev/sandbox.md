@@ -169,7 +169,8 @@ trusted: every limit and check is enforced in Rust, never in JS.
   `${homeDir}` and `${cacheDir}` are resolved from trusted host configuration; `${cacheDir}` is the
   directory `nsh_core::cache_dir()` reports, and is unconfigured (so grants nothing) where the app keeps no disk cache:
   the web, or disk caching off. On Windows the root `/` stands for every local drive (`access::fs_roots`, expanded
-  where roots are walked, not in the signed manifest). Relative roots are anchored at the host plugin
+  where roots are walked, not in the signed manifest). Whatever write roots grant, `updates` in the app's data directory,
+  where NSH keeps installed updates, is read-only to the app. Relative roots are anchored at the host plugin
   directory; an unconfigured anchor grants nothing. Read and write grants are separate. Environment visibility
   uses the default metadata-name list in `default-env` (language, time zone, terminal and desktop kind only: no
   identity, paths or proxies, which can carry credentials), plus explicit `process.env` names (matched exactly, ignoring case only on Windows)
