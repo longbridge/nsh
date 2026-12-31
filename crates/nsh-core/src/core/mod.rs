@@ -247,10 +247,20 @@ mod prop_bit {
     /// The platform was told which way it is laid out
     /// ([`crate::MountItem::Directions`]).
     pub(super) const TOLD_DIRECTION: u8 = 4;
+    /// The core asks whether it is pressed, whatever its classes do
+    /// ([`super::Core::item_held`]).
+    pub(super) const TRACKS_PRESS: u8 = 8;
+    /// The platform has its `transition` with no time
+    /// ([`super::Core::show_new_items`]).
+    pub(super) const STILL: u8 = 16;
+    /// A native component, a GPU view, a web view or a video that was sent
+    /// a command, or the first two that reported an event: it may show
+    /// more than its props ([`super::Core::item_held`]).
+    pub(super) const BEYOND_PROPS: u8 = 32;
     /// Its made view holds views a scroll view around it culled, or did
     /// ([`super::Core::holds_culled`]): moved, they go with it to what is
     /// around its new place ([`super::Core::culled_moved`]).
-    pub(super) const HOLDS_CULLED: u8 = 16;
+    pub(super) const HOLDS_CULLED: u8 = 64;
 }
 
 /// What a node's `pointer-events-*` classes and style say in a bit each

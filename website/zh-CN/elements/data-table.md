@@ -339,7 +339,7 @@ const columns: DataTableColumn[] = [
 
 原生文本单元格把连续的换行符显示为一个空格，包括 Unicode 行分隔符和段落分隔符。`autoFit` 和 `fitColumn` 按显示的单行文字测量列宽。`copy`、`dump` 和 `renderCell` 保留原文。
 
-当某一列不只是文字时（徽标、按钮），用 `renderCell` 绘制应用自己的单元格。它只为视野中的单元格调用，参数是 `DataTableCell`：`row`、`column`、`key`、`text`（单元格原文）和 `selected`。应用按 `row` 查找自己的数据：所在行的任一字段（包括没有列显示的字段）变化时，视野中的单元格会重新绘制。它绘制的视图和表格外的视图一样响应按下和指针：`onPress`、`hover:` 类、`onMouseEnter` / `onMouseMove` / `onMouseLeave`；`classes.row` 设为 `"group"` 时，指针所在行的 `group-hover:` 类也会生效。`renderHeaderCell` 绘制铺满单元格的标题，参数是 `DataTableHeaderCell`：`column`、`key`、`title`、`sort`（方向，或无）和 `selected`。
+当某一列不只是文字时（徽标、按钮），用 `renderCell` 绘制应用自己的单元格。它只为视野中的单元格调用，参数是 `DataTableCell`：`row`、`column`、`key`、`text`（单元格原文）和 `selected`。应用按 `row` 查找自己的数据：所在行的任一字段（包括没有列显示的字段）变化时，视野中的单元格会重新绘制。它绘制的视图和表格外的视图一样响应按下和指针：`onPress`、`hover:` 类、`onMouseEnter` / `onMouseMove` / `onMouseLeave`；`classes.row` 设为 `"group"` 时，指针所在行的 `group-hover:` 类也会生效。视图自身保存的内容（`Input` 中输入的文字、焦点）属于所在的行，这一行离开视野几行之后就会丢弃；需要保留的内容按 `row` 存进应用自己的数据。`renderHeaderCell` 绘制铺满单元格的标题，参数是 `DataTableHeaderCell`：`column`、`key`、`title`、`sort`（方向，或无）和 `selected`。
 
 ```tsx
 const status: DataTableColumn = {

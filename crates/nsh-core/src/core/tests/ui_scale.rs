@@ -4,8 +4,11 @@
 
 use super::*;
 use crate::{
+    Prop,
     animation::{MathOp, Operand},
     geometry::{point, px},
+    prelude::*,
+    scroll::KeyMove,
     text::ApproxTextEngine,
     transform::TransformKind,
 };
@@ -678,6 +681,368 @@ fn a_list_goes_where_the_app_scrolls_it() {
         assert!((list.shown() - 1500.0).abs() < 0.01, "{}", list.shown());
         list.assert_agrees();
     }
+}
+
+/// Scroll view 2 of 100 rows of wrapping text (nodes 10, 12, ..) and the
+/// platform's scroll view for it, which keeps its own points.
+struct ZoomedPage {
+    c: Core<ApproxTextEngine>,
+    y: f32,
+    applied: u32,
+    content: f32,
+    sent: Vec<String>,
+}
+
+const ROWS: u32 = 100;
+
+impl ZoomedPage {
+    /// The page scrolled to `y`, a step at a time as the user does.
+    fn new(culling: bool, y: f32) -> Self {
+        let mut c = approx();
+        c.set_content_culling(culling);
+        let insert = |parent, child| Op::Insert {
+            parent,
+            child,
+            before: None,
+        };
+        let mut ops = vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Scroll,
+            },
+            style_op(2, &[("height", StyleValue::Str("100%"))]),
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            insert(2, 3),
+            insert(ROOT_ID, 2),
+        ];
+        for i in 0..ROWS {
+            let (id, text) = (10 + i * 2, 11 + i * 2);
+            ops.extend([
+                Op::Create { id, tag: Tag::Text },
+                Op::CreateText {
+                    id: text,
+                    text: "lorem ipsum ".repeat(1 + (i as usize * 7) % 13),
+                },
+                insert(id, text),
+                insert(3, id),
+            ]);
+        }
+        apply(&mut c, ops);
+        let mut page = Self {
+            c,
+            y: 0.0,
+            applied: 0,
+            content: 0.0,
+            sent: Vec::new(),
+        };
+        page.settle();
+        while page.y < y {
+            page.y = (page.y + 100.0).min(y);
+            page.report();
+            page.settle();
+        }
+        page
+    }
+
+    fn report(&mut self) {
+        let at = point(px(0.0), px(self.y / self.c.ui_scale()));
+        self.c.set_scroll_offset(2, at, self.applied);
+    }
+
+    /// Scrolls as the platform does.
+    fn apply(&mut self, batch: &MountBatch) {
+        for item in &batch.items {
+            match item {
+                MountItem::ScrollContent { id: 2, size } => self.content = size.height.0,
+                MountItem::ScrollBy { id: 2, dy, .. } => {
+                    self.y += dy.0;
+                    self.applied += 1;
+                    self.sent.push(format!("by {}", dy.0));
+                }
+                MountItem::Command {
+                    id: 2,
+                    command: Command::ScrollTo { y, .. },
+                } => {
+                    self.y = y.0;
+                    self.applied += 1;
+                    self.sent.push(format!("to {}", y.0));
+                }
+                _ => {}
+            }
+            self.y = self.y.clamp(0.0, (self.content - 480.0).max(0.0));
+        }
+    }
+
+    fn settle(&mut self) {
+        self.sent.clear();
+        for _ in 0..50 {
+            let Some(batch) = self.c.commit() else {
+                return;
+            };
+            let before = self.applied;
+            self.apply(&batch);
+            if self.applied != before {
+                self.report();
+            }
+        }
+        panic!("the page never settled");
+    }
+
+    /// As the engine does (`set_ui_scale` in nsh-engine).
+    fn zoom(&mut self, scale: f32) {
+        self.c.set_ui_scale(scale);
+        self.c.set_viewport(size_pt(320.0, 480.0) / scale);
+        self.settle();
+    }
+
+    /// How far below the viewport's start `row` is on the platform, in the
+    /// app's points.
+    fn row_at(&self, row: u32) -> f32 {
+        let key = self.c.key(10 + row * 2).unwrap();
+        self.c.nodes[key as usize].frame.origin.y.0 - self.y / self.c.ui_scale()
+    }
+
+    /// The first row shown on the platform, which the viewport's start may
+    /// cut, and where.
+    fn shown(&self) -> (u32, f32) {
+        let after = (1..ROWS).find(|&row| self.row_at(row) > 0.01);
+        let row = after.expect("a row shows") - 1;
+        (row, self.row_at(row))
+    }
+
+    /// The row is where it was, and the core knows where the platform is.
+    fn assert_shows(&self, (row, y): (u32, f32)) {
+        let now = self.row_at(row);
+        assert!(
+            (now - y).abs() < 0.05,
+            "row {row}: {y} {now} {:?}",
+            self.sent
+        );
+        let key = self.c.key(2).unwrap();
+        let offset = self.c.nodes[key as usize].scroll.as_ref().unwrap().offset.1;
+        assert!((offset * self.c.ui_scale() - self.y).abs() < 0.05);
+    }
+}
+
+/// Rows above the viewport that wrap onto more lines in the narrower app
+/// do not move the ones a scroll view shows, and it gets one scroll.
+#[test]
+fn a_scroll_view_keeps_the_rows_a_scale_wraps_again() {
+    for culling in [false, true] {
+        for y in [1000.0, 3000.0] {
+            let mut page = ZoomedPage::new(culling, y);
+            for scale in [1.25, 1.5625, 1.25, 1.0, 0.8] {
+                let before = page.shown();
+                page.zoom(scale);
+                page.assert_shows(before);
+                let whole = page.sent.iter().filter(|s| s.starts_with("to")).count();
+                assert_eq!(whole, 1, "{:?}", page.sent);
+                if !culling {
+                    assert_eq!(page.sent.len(), 1, "{:?}", page.sent);
+                }
+            }
+        }
+    }
+}
+
+/// Several changes before a commit keep the row from before the first, also
+/// when the platform reports between them where the old scale left it.
+#[test]
+fn a_scroll_view_keeps_its_rows_through_changes_of_one_turn() {
+    for culling in [false, true] {
+        let mut page = ZoomedPage::new(culling, 3000.0);
+        let before = page.shown();
+        for scale in [1.1, 1.5625, 1.25] {
+            page.c.set_ui_scale(scale);
+            page.c.set_viewport(size_pt(320.0, 480.0) / scale);
+            page.report();
+        }
+        page.settle();
+        page.assert_shows(before);
+    }
+}
+
+/// The app's own scroll in the turn that changes the scale is not moved by
+/// the rows that wrap again.
+#[test]
+fn a_scroll_view_goes_where_the_app_scrolls_it() {
+    for culling in [false, true] {
+        for before in [false, true] {
+            let mut page = ZoomedPage::new(culling, 3000.0);
+            let (x, y, animated) = (px(0.0), px(700.0), false);
+            let command = Command::ScrollTo { x, y, animated };
+            let scroll = Op::Command { id: 2, command };
+            if !before {
+                page.c.set_ui_scale(1.25);
+            }
+            page.c.apply(scroll).unwrap();
+            page.c.set_ui_scale(1.25);
+            page.c.set_viewport(size_pt(320.0, 480.0) / 1.25);
+            let batch = page.c.commit().unwrap();
+            page.apply(&batch);
+            assert_eq!(page.y, 875.0, "{culling} {before} {:?}", page.sent);
+        }
+    }
+}
+
+/// A reveal in the turn starts from the offset the view keeps, not from a
+/// scroll of the app's the platform had not reported when the scale changed.
+#[test]
+fn a_reveal_starts_from_the_offset_a_scroll_view_keeps() {
+    for row in (5..ROWS).step_by(5) {
+        let mut page = ZoomedPage::new(false, 1000.0);
+        let (x, y, animated) = (px(0.0), px(3000.0), false);
+        let command = Command::ScrollTo { x, y, animated };
+        page.c.apply(Op::Command { id: 2, command }).unwrap();
+        page.c.commit().unwrap();
+        page.c.set_ui_scale(1.25);
+        page.c.set_viewport(size_pt(320.0, 480.0) / 1.25);
+        let id = 10 + row * 2;
+        let nearest = crate::RevealOptions::default().vertical(crate::ScrollAlignment::Nearest);
+        let command = Command::Reveal(nearest);
+        page.c.apply(Op::Command { id, command }).unwrap();
+        let batch = page.c.commit().unwrap();
+        page.apply(&batch);
+        let at = page.row_at(row);
+        assert!(
+            at > -0.05 && at < 480.0 / 1.25,
+            "row {row}: {at} {:?}",
+            page.sent
+        );
+    }
+}
+
+/// Nor by a plain resize in its turn.
+#[test]
+fn a_scroll_of_the_apps_wins_over_a_resize() {
+    for culling in [false, true] {
+        let mut page = ZoomedPage::new(culling, 3000.0);
+        let (x, y, animated) = (px(0.0), px(700.0), false);
+        let command = Command::ScrollTo { x, y, animated };
+        page.c.apply(Op::Command { id: 2, command }).unwrap();
+        page.c.set_viewport(size_pt(250.0, 480.0));
+        let batch = page.c.commit().unwrap();
+        page.apply(&batch);
+        assert_eq!(page.y, 700.0, "{culling} {:?}", page.sent);
+    }
+}
+
+/// A view the user flung to its end, whose layout did not change since, ends
+/// up at its end.
+#[test]
+fn a_scroll_view_pinned_to_its_end_stays_there() {
+    for scale in [0.8, 1.25] {
+        let mut page = ZoomedPage::new(false, 0.0);
+        page.y = page.content - 480.0;
+        page.report();
+        page.settle();
+        page.zoom(scale);
+        assert_eq!(page.y, page.content - 480.0, "{scale} {:?}", page.sent);
+    }
+}
+
+/// The End key pressed in the turn wins over the offset the view keeps, and
+/// over an earlier scroll of the app's when the layout moves the end.
+#[test]
+fn the_end_key_wins_over_a_kept_offset() {
+    for zoom in [true, false] {
+        let mut page = ZoomedPage::new(false, 1000.0);
+        desktop_keys(&mut page.c, false);
+        if zoom {
+            page.c.key_scrolled(2, KeyMove::End);
+            page.c.set_ui_scale(1.25);
+            page.c.set_viewport(size_pt(320.0, 480.0) / 1.25);
+        } else {
+            let (x, y, animated) = (px(0.0), px(700.0), false);
+            let command = Command::ScrollTo { x, y, animated };
+            page.c.apply(Op::Command { id: 2, command }).unwrap();
+            page.c.key_scrolled(2, KeyMove::End);
+            page.c.set_viewport(size_pt(250.0, 480.0));
+        }
+        page.settle();
+        assert_eq!(page.y, page.content - 480.0, "{zoom} {:?}", page.sent);
+    }
+}
+
+/// A view at its start for the first change of a turn, which the user
+/// scrolled before the second, keeps where that took it.
+#[test]
+fn a_scroll_between_changes_of_one_turn_is_kept() {
+    let mut page = ZoomedPage::new(false, 0.0);
+    page.c.set_ui_scale(1.25);
+    page.c.set_viewport(size_pt(320.0, 480.0) / 1.25);
+    page.y = 125.0;
+    page.report();
+    page.c.set_ui_scale(1.5);
+    page.c.set_viewport(size_pt(320.0, 480.0) / 1.5);
+    page.settle();
+    assert_eq!(page.y, 150.0, "{:?}", page.sent);
+}
+
+thread_local! {
+    static NARROW: std::cell::Cell<Option<Signal<bool>>> = const { std::cell::Cell::new(None) };
+}
+
+/// A page whose scroll view goes when it is narrow.
+#[component]
+fn Responsive() -> impl IntoElement {
+    let narrow = signal(false);
+    NARROW.with(|n| n.set(Some(narrow)));
+    dynamic(move || {
+        let page = view();
+        if narrow.get() {
+            return page;
+        }
+        page.child(
+            scroll()
+                .h(px(100.0))
+                .child(view().h(px(300.0)))
+                .child(view().h(px(3000.0))),
+        )
+    })
+}
+
+/// The view can go in the commit after the change itself, as at a
+/// breakpoint of the app's.
+#[test]
+fn a_scroll_view_the_commit_drops_gets_no_scroll() {
+    let mut c = core();
+    c.mount_root(&crate::element::Root::new::<Responsive>(|| ()));
+    let batch = c.commit().unwrap();
+    let id = (batch.items.iter())
+        .find_map(|i| match i {
+            MountItem::ScrollContent { id, .. } => Some(*id),
+            _ => None,
+        })
+        .unwrap();
+    c.set_scroll_offset(id, point(px(0.0), px(500.0)), 0);
+    c.commit();
+    let _entered = c.components.runtime.enter();
+    c.set_ui_scale(1.25);
+    NARROW.with(std::cell::Cell::get).unwrap().set(true);
+    let batch = c.commit().unwrap();
+    assert!(c.key(id).is_err());
+    let scrolls = |i: &MountItem| matches!(i, MountItem::Command { .. });
+    assert!(!batch.items.iter().any(scrolls), "{:?}", batch.items);
+}
+
+/// The row a scroll view showed can go in the turn that changes the scale:
+/// the view keeps its offset.
+#[test]
+fn a_scroll_view_keeps_its_offset_when_its_row_goes() {
+    let mut page = ZoomedPage::new(false, 1000.0);
+    let (row, _) = page.shown();
+    page.c.set_ui_scale(1.25);
+    let gone = Op::Remove {
+        parent: 3,
+        child: 10 + row * 2,
+    };
+    page.c.apply(gone).unwrap();
+    page.settle();
+    assert_eq!(page.y, 1250.0);
 }
 
 /// A scroll command of the app's in the turn that changes the scale comes

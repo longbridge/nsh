@@ -428,6 +428,9 @@ pub(crate) struct Live {
     /// their layers moved, their `NSView` frames wait for the bounds
     /// commit ([`pin_sticky`], [`place_shifted`]).
     shifted: Shifted,
+    /// The pixels per point the content's origin was last snapped to
+    /// ([`snapped_to`]), 0 before it was.
+    grid: f64,
     /// Since when the armed commit found the view at rest (ms). Without
     /// inputs it waits at most [`REST_WAIT`] from then for the display link.
     rested_at: Option<f64>,
@@ -595,6 +598,16 @@ fn stop_at_edges(p: Offset, d: Offset, (min, max): (Offset, Offset)) -> Offset {
     Offset::new(one(p.x, d.x, min.x, max.x), one(p.y, d.y, min.y, max.y))
 }
 
+/// Whether content of scroll state `s` goes past an edge along an axis,
+/// `min` and `max` being its limits. Across its main axis a zoomable view
+/// only does while the content overflows, as `.automatic` elasticity has it
+/// for a view that fits: fingers that scroll down also move across a little,
+/// which would sway it.
+fn bounces_along(s: &ScrollState, (min, max): (Offset, Offset), horizontal: bool) -> bool {
+    let overflows = max.along(horizontal) > min.along(horizontal);
+    s.behavior.bounces && (s.horizontal == horizontal || overflows)
+}
+
 /// How a trackpad gesture stretches content past an edge along one axis
 /// ([`stretched`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -608,14 +621,14 @@ struct Rubber {
 }
 
 impl Rubber {
-    /// The rubber band of `s` (in `state`) along an axis.
-    fn of(state: &ViewState, s: &ScrollState, horizontal: bool) -> Self {
+    /// The rubber band of `s` (in `state`, its limits `lims`) along an axis.
+    fn of(state: &ViewState, s: &ScrollState, lims: (Offset, Offset), horizontal: bool) -> Self {
         let refreshes = !horizontal
             && !s.horizontal
             && !s.live.refreshing
             && state.events.contains(EventKind::Refresh);
         Self {
-            bounces: s.behavior.bounces,
+            bounces: bounces_along(s, lims, horizontal),
             refresh: refreshes.then(|| s.behavior.refresh_threshold().0),
         }
     }
@@ -882,9 +895,13 @@ fn coast(m: Motion, t: f64, min: f32, max: f32, bounces: bool) -> (f32, Option<M
 /// calculator takes it on from past an edge (tabulated): it glides back in
 /// where the glide would take it past the edge, and otherwise springs back
 /// from where it is at that speed (going on out first when moving out).
+/// Within its limits, the other axis being past one, it glides as ever.
 fn let_go(p: f32, back: f32, speed: f32) -> Motion {
     if p == back {
-        return Motion::Still(p);
+        return match speed == 0.0 {
+            true => Motion::Still(p),
+            false => Motion::Glide { from: p, speed },
+        };
     }
     let rests_inside = (p + glide_distance(speed) - back) * (back - p) > 0.0;
     if (back - p) * speed > 0.0 && rests_inside {
@@ -1327,6 +1344,13 @@ pub(crate) fn bounds_origin(view: &NshView) -> (f32, f32) {
     scroll.map_or((0.0, 0.0), |s| origin_of(&state, s))
 }
 
+/// [`bounds_origin`] and [`zoom`].
+pub(crate) fn origin_and_zoom(view: &NshView) -> ((f32, f32), f32) {
+    let state = view.state();
+    let scroll = state.scroll.as_ref();
+    scroll.map_or(((0.0, 0.0), 1.0), |s| (origin_of(&state, s), s.zoom))
+}
+
 /// [`bounds_origin`] of the scroll view with state `state`, `s` its scroll
 /// state.
 pub(crate) fn origin_of(state: &ViewState, s: &ScrollState) -> (f32, f32) {
@@ -1359,7 +1383,6 @@ const COMMIT_MS: u64 = 140;
 /// clipped away still has its text drawn (its `visibleRect` counts it as
 /// shown, nsh#7123), so revealing one draws nothing new.
 fn apply_offset(surface: &Rc<Surface>, view: &NshView) {
-    let origin = bounds_origin(view);
     // Every offset, inset, zoom and mirroring change comes through here:
     // scrolling can only reveal deferred views inside this view's subtree.
     if view.has_waiting() {
@@ -1374,15 +1397,43 @@ fn apply_offset(surface: &Rc<Surface>, view: &NshView) {
     };
     let live = zooms || (inputs && crate::text_input::needs_live_bounds(surface, view));
     if live {
-        view.commit_bounds(origin.0, origin.1);
+        view.commit_bounds();
     } else {
-        let committed = view.container_bounds_origin();
-        view.set_layer_scroll(committed.0 - origin.0, committed.1 - origin.1);
+        let origin = bounds_origin(view);
+        view.set_layer_scroll(origin.0, origin.1);
         arm_commit(surface, view);
     }
     // The effects around it (and a screen effect reading the surface)
     // picture the changed viewport again.
     crate::shader::ui_changed(view);
+}
+
+/// The content of `view` shows from an origin snapped to `grid` pixels per
+/// point: its sticky cells go by the same one ([`pin_sticky`]).
+pub(crate) fn snapped_to(view: &NshView, grid: f64) {
+    if let Some(s) = view.state_mut().scroll.as_mut() {
+        s.live.grid = grid;
+    }
+}
+
+/// `at` on the grid the content was last snapped to.
+fn snapped(s: &ScrollState, (x, y): (f32, f32)) -> (f32, f32) {
+    let grid = s.live.grid;
+    if grid > 0.0 {
+        let snap = |at| crate::view::snap_to_scale(at, grid) as f32;
+        (snap(x), snap(y))
+    } else {
+        (x, y)
+    }
+}
+
+/// [`bounds_origin`] on the grid the content was last snapped to, and
+/// [`zoom`].
+pub(crate) fn snapped_origin(view: &NshView) -> ((f32, f32), f32) {
+    let state = view.state();
+    state.scroll.as_ref().map_or(((0.0, 0.0), 1.0), |s| {
+        (snapped(s, origin_of(&state, s)), s.zoom)
+    })
 }
 
 /// Schedules the trailing bounds commit, `COMMIT_MS` after the offset
@@ -1416,11 +1467,18 @@ impl std::fmt::Debug for Shifted {
 /// Gives the sticky cells of `view` pinned by their layers alone
 /// ([`pin_sticky`]) their `NSView` frames, as its offset reaches its
 /// container's bounds ([`NshView::commit_bounds`]): AppKit's hit tests,
-/// conversions and accessibility read the frames.
-pub(crate) fn place_shifted(view: &NshView) {
+/// conversions and accessibility read the frames. The bounds were snapped to
+/// `grid` ([`snapped_to`]).
+pub(crate) fn place_shifted(view: &NshView, grid: f64) {
     let cells = match view.state_mut().scroll.as_mut() {
-        Some(s) if !s.live.shifted.0.is_empty() => std::mem::take(&mut s.live.shifted.0),
-        _ => return,
+        Some(s) => {
+            s.live.grid = grid;
+            if s.live.shifted.0.is_empty() {
+                return;
+            }
+            std::mem::take(&mut s.live.shifted.0)
+        }
+        None => return,
     };
     for cell in cells {
         cell.place();
@@ -1494,8 +1552,7 @@ pub(crate) fn commit_ancestors(view: &NshView) {
 }
 
 fn commit_now(view: &NshView) {
-    let origin = bounds_origin(view);
-    crate::surface::quiet(|| view.commit_bounds(origin.0, origin.1));
+    crate::surface::quiet(|| view.commit_bounds());
 }
 
 /// How long [`commit`] waits before checking again (ms): sleeps straight to
@@ -1557,8 +1614,7 @@ fn commit(key: u64, id: nsh_core::NodeId) {
         later(delay, move || commit(key, id));
         return;
     }
-    let origin = bounds_origin(&view);
-    crate::surface::quiet(|| view.commit_bounds(origin.0, origin.1));
+    crate::surface::quiet(|| view.commit_bounds());
 }
 
 /// Moves `view`'s offset to `to` (not clamped: drags rubber band) and
@@ -2084,7 +2140,9 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Tick {
         let Some(s) = &state.scroll else {
             return Tick::Done;
         };
-        (s.live.phase, pos(s), limits(&state), s.behavior.bounces)
+        let lims = limits(&state);
+        let bounces = (bounces_along(s, lims, true), bounces_along(s, lims, false));
+        (s.live.phase, pos(s), lims, bounces)
     };
     match phase {
         Phase::Animate {
@@ -2116,8 +2174,8 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Tick {
             momentum,
         } if now >= start => {
             let t = now - start;
-            let (at_x, next_x) = coast(x, t, min.x, max.x, bounces);
-            let (at_y, next_y) = coast(y, t, min.y, max.y, bounces);
+            let (at_x, next_x) = coast(x, t, min.x, max.x, bounces.0);
+            let (at_y, next_y) = coast(y, t, min.y, max.y, bounces.1);
             moved_to(surface, view, Offset::new(at_x, at_y));
             if next_x.is_none() && next_y.is_none() {
                 set_phase(view, Phase::Idle);
@@ -2714,7 +2772,14 @@ fn pin_sticky_with(surface: &Surface, view: &NshView, layer_owner: Option<&NshVi
         // frame on a long page. Their frames follow with the bounds.
         let layered = s.live.commit_armed;
         let inset = s.behavior.content_inset;
-        let origin = point(Points(s.x - inset.left.0), Points(s.y - inset.top.0));
+        // From where the content shows, not from the offset itself: up to
+        // half a pixel apart, which would show a line of the content past a
+        // cell's edge.
+        let mut shown = (s.x - inset.left.0, s.y - inset.top.0);
+        if s.zoom == 1.0 {
+            shown = snapped(s, shown);
+        }
+        let origin = point(Points(shown.0), Points(shown.1));
         // The list is shared: this runs on every scroll frame.
         (Rc::clone(&s.sticky), origin, s.horizontal, layered, lifted)
     };
@@ -4512,8 +4577,18 @@ pub(crate) fn wheel_begin(surface: &Rc<Surface>, view: &NshView) {
                 let (min, max) = limits(&state);
                 let p = pos(s);
                 Offset::new(
-                    unstretched(p.x, min.x, max.x.max(min.x), Rubber::of(&state, s, true)),
-                    unstretched(p.y, min.y, max.y.max(min.y), Rubber::of(&state, s, false)),
+                    unstretched(
+                        p.x,
+                        min.x,
+                        max.x.max(min.x),
+                        Rubber::of(&state, s, (min, max), true),
+                    ),
+                    unstretched(
+                        p.y,
+                        min.y,
+                        max.y.max(min.y),
+                        Rubber::of(&state, s, (min, max), false),
+                    ),
                 )
             }
             None => Offset::default(),
@@ -4594,7 +4669,7 @@ pub(crate) fn wheel(
                 d.x,
                 min.x,
                 max.x.max(min.x),
-                Rubber::of(&state, s, true),
+                Rubber::of(&state, s, (min, max), true),
             );
             let (ry, y) = gesture_move(
                 prev.y,
@@ -4602,7 +4677,7 @@ pub(crate) fn wheel(
                 d.y,
                 min.y,
                 max.y.max(min.y),
-                Rubber::of(&state, s, false),
+                Rubber::of(&state, s, (min, max), false),
             );
             (
                 Offset::new(x, y),
@@ -4783,14 +4858,19 @@ pub(crate) fn momentum_end(surface: &Rc<Surface>, view: &NshView) {
     let (lims, bounces) = {
         let state = view.state();
         let Some(s) = &state.scroll else { return };
-        (limits(&state), s.behavior.bounces)
+        let lims = limits(&state);
+        let bounces = (bounces_along(s, lims, true), bounces_along(s, lims, false));
+        (lims, bounces)
     };
     let t = (now(surface) - start).max(0.0);
-    let stop = |m: Motion, min: f32, max: f32| match coast(m, t, min, max, bounces) {
+    let stop = |m: Motion, min: f32, max: f32, bounces: bool| match coast(m, t, min, max, bounces) {
         (_, Some(spring @ Motion::Spring { .. })) => spring,
         (at, _) => Motion::Still(at),
     };
-    let (x, y) = (stop(x, lims.0.x, lims.1.x), stop(y, lims.0.y, lims.1.y));
+    let (x, y) = (
+        stop(x, lims.0.x, lims.1.x, bounces.0),
+        stop(y, lims.0.y, lims.1.y, bounces.1),
+    );
     if matches!(x, Motion::Spring { .. }) || matches!(y, Motion::Spring { .. }) {
         set_phase(
             view,
@@ -6295,7 +6375,12 @@ mod tests {
             ],
             0.0,
         );
-        assert_eq!(let_go(200.0, 200.0, 3.0), Motion::Still(200.0));
+        assert_eq!(let_go(200.0, 200.0, 0.0), Motion::Still(200.0));
+        let glide = Motion::Glide {
+            from: 200.0,
+            speed: 3.0,
+        };
+        assert_eq!(let_go(200.0, 200.0, 3.0), glide);
     }
 
     fn stops_of(s: &ScrollState, frame: (f32, f32)) -> Option<[(f32, f32); 4]> {

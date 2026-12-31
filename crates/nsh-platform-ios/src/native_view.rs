@@ -16,7 +16,7 @@ use nsh_engine::EngineControl;
 use objc2::{
     ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
     rc::{Retained, Weak},
-    runtime::AnyObject,
+    runtime::{AnyObject, ProtocolObject},
     sel,
 };
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
@@ -33,7 +33,8 @@ use objc2_ui_kit::{
     UIAccessibilityTraitSummaryElement, UIAccessibilityTraitUpdatesFrequently,
     UIAccessibilityTraits, UIEvent, UIFocusAnimationCoordinator, UIFocusUpdateContext,
     UIGestureRecognizer, UIGestureRecognizerState, UIKeyCommand, UIPress, UIPressesEvent,
-    UIResponder, UIScrollView, UIScrollViewDelegate, UITapGestureRecognizer, UITouch, UIView,
+    UIResponder, UIScrollView, UIScrollViewDelegate, UITapGestureRecognizer, UITextField,
+    UITextFieldDelegate, UITouch, UIView,
 };
 
 use crate::target::EventTarget;
@@ -964,6 +965,28 @@ define_class!(
             }
         }
     }
+
+    unsafe impl NSObjectProtocol for NshView {}
+
+    /// Of its `ime_field`.
+    unsafe impl UITextFieldDelegate for NshView {
+        /// The on-screen keyboard's Return, which leaves the keyboard open.
+        #[unsafe(method(textFieldShouldReturn:))]
+        fn text_field_should_return(&self, field: &UITextField) -> bool {
+            if let Some(field) = field.downcast_ref::<crate::input::CustomImeField>() {
+                field.end_word();
+            }
+            crate::keyboard::screen_key(self, crate::keyboard::RETURN);
+            false
+        }
+
+        #[unsafe(method(textFieldDidChangeSelection:))]
+        fn text_field_did_change_selection(&self, field: &UITextField) {
+            if let Some(field) = field.downcast_ref::<crate::input::CustomImeField>() {
+                field.keep_caret();
+            }
+        }
+    }
 );
 
 define_class!(
@@ -1465,6 +1488,7 @@ impl NshView {
                 .clone();
             if field.superview().is_none() {
                 self.addSubview(&field);
+                field.setDelegate(Some(ProtocolObject::from_ref(self)));
             }
             field
         };

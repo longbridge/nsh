@@ -606,16 +606,20 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
     // Ranges are of the text they were given for: once the text changes,
     // they show no more until the app gives new ones.
     let given = std::cell::RefCell::new(None::<(Vec<TextViewRange>, Parsed)>);
+    let no_plugins = plugins.is_empty();
     let shown_document = computed(move || {
         let current = props.current_search_match.get();
         let ranges = props.search_matches.get();
+        let custom_as_content = no_plugins && props.render_custom.with(Option::is_none);
         document.with(|d| {
             let mut given = given.borrow_mut();
             if given.as_ref().is_none_or(|(old, _)| *old != ranges) {
                 *given = Some((ranges, d.clone()));
             }
             match &*given {
-                Some((ranges, of)) if of == d => super::search::mark(d, ranges, current),
+                Some((ranges, of)) if of == d => {
+                    super::search::mark(d, ranges, current, custom_as_content)
+                }
                 _ => d.clone(),
             }
         })
@@ -1245,7 +1249,8 @@ impl Cx {
                     | Inline::Superscript { content }
                     | Inline::Subscript { content }
                     | Inline::Small { content }
-                    | Inline::Link { content, .. } => indices(content, out),
+                    | Inline::Link { content, .. }
+                    | Inline::Custom(CustomNode { content, .. }) => indices(content, out),
                     _ => {}
                 }
             }
