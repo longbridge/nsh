@@ -447,6 +447,83 @@ fn a_view_that_is_added_widens_the_text() {
     }
 }
 
+/// A view that comes into a cut text as the box around it gets another width is
+/// laid out in the room there is then, and so is the one that was there.
+#[test]
+fn a_view_that_is_added_as_the_box_changes_takes_the_room_there_is() {
+    let shown = |around: &str, text: &str, labels: &[&str]| {
+        let mut c = Core::new(LongestLine, size_pt(320.0, 480.0));
+        let mut ops = Vec::new();
+        ops.extend(create(1000, Tag::View, around));
+        ops.extend(create(TEXT, Tag::Text, &format!("text-[10px] {text}")));
+        for (i, label) in labels.iter().enumerate() {
+            ops.extend(labelled(20 + 10 * i as NodeId, label));
+        }
+        ops.extend([insert(1000, TEXT), insert(ROOT_ID, 1000)]);
+        apply(&mut c, ops);
+        let batch = settled(&mut c);
+        (c, batch)
+    };
+    let boxed = |width: f32| format!("items-start w-[{width}px]");
+    let widths = [
+        (90.0, 170.0),
+        (100.0, 300.0),
+        (130.0, 200.0),
+        (200.0, 90.0),
+        (200.0, 150.0),
+    ];
+    for text in [
+        "max-w-full",
+        "max-w-full px-2",
+        "line-clamp-2 max-w-[200px]",
+        "",
+    ] {
+        for first in ["one", "one that needs a lot of the room"] {
+            if text.starts_with("max-w-full") && first != "one" {
+                // Cut by the text's own maximum, it stays that wide.
+                continue;
+            }
+            for (was, now) in widths {
+                let labels = [first, "a label on several lines"];
+                let (mut c, mut sent) = shown(&boxed(was), text, &labels[..1]);
+                let mut ops = vec![class_op(1000, &boxed(now))];
+                ops.extend(labelled(30, labels[1]));
+                apply(&mut c, ops);
+                sent.items.extend(settled(&mut c).items);
+                let (_, fresh) = shown(&boxed(now), text, &labels);
+                for id in [TEXT, 20, 22, 30, 32] {
+                    let what = format!("{text:?} {first:?} {was} {now} {id}");
+                    assert_eq!(frame(&sent, id), frame(&fresh, id), "{what}");
+                }
+            }
+        }
+    }
+}
+
+/// A view after one that is cut is as wide as what is in it, whatever the
+/// first was cut from.
+#[test]
+fn a_view_beside_a_cut_one_keeps_its_own_width() {
+    let mut c = Core::new(LongestLine, size_pt(320.0, 480.0));
+    let mut ops = Vec::new();
+    ops.extend(create(1000, Tag::View, "items-start"));
+    ops.extend(create(TEXT, Tag::Text, "text-[10px] w-[100px]"));
+    ops.extend(labelled(20, "a label on several lines"));
+    ops.extend(labelled(30, "hi"));
+    ops.push(class_op(30, "px-1 max-w-full"));
+    ops.extend([insert(1000, TEXT), insert(ROOT_ID, 1000)]);
+    apply(&mut c, ops);
+    let mut sent = settled(&mut c);
+    for width in [90.0, 80.0, 100.0] {
+        assert_eq!(frame(&sent, 30).2, 18.0, "{width}");
+        apply(
+            &mut c,
+            vec![class_op(TEXT, &format!("text-[10px] w-[{width}px]"))],
+        );
+        sent.items.extend(settled(&mut c).items);
+    }
+}
+
 /// A text in a view of another text widens both.
 #[test]
 fn a_label_in_a_nested_text_sizes_both() {
