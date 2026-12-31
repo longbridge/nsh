@@ -108,33 +108,44 @@ struct Uses<'a> {
     of_global_this: HashSet<String>,
 }
 
+impl Uses<'_> {
+    /// What `globalThis.name` at `span` is, if that is one of the globals.
+    fn of_global_this(&mut self, name: &str, span: nshs::diagnostics::Span) -> Option<Ident> {
+        let of = |g: &&&Global| g.name == name && !g.export.is_empty();
+        let g = self.globals.iter().find(of)?;
+        self.of_global_this.insert(g.name.clone());
+        Some(Ident {
+            name: format!("{OF_GLOBAL_THIS}{name}"),
+            span,
+        })
+    }
+
+    /// Notes class `class`, which is named: `Blob` or `globalThis.Blob`.
+    fn class(&mut self, class: &mut Ident) {
+        let global = class.name.strip_prefix("globalThis.").map(str::to_string);
+        match global.and_then(|name| self.of_global_this(&name, class.span)) {
+            Some(global) => *class = global,
+            None => {
+                self.values.insert(class.name.clone());
+            }
+        }
+    }
+}
+
 impl VisitMut for Uses<'_> {
     fn visit_expr(&mut self, e: &mut Expr) {
-        match &e.kind {
+        match &mut e.kind {
             ExprKind::Ident(id) => {
                 if self.globals.iter().any(|g| g.name == id.name) {
                     self.values.insert(id.name.clone());
                 }
             }
-            ExprKind::New { class, .. } => {
-                self.values.insert(class.name.clone());
-            }
-            ExprKind::InstanceOf { class, .. } => {
-                self.values.insert(class.name.clone());
-            }
+            ExprKind::New { class, .. } | ExprKind::InstanceOf { class, .. } => self.class(class),
             ExprKind::Member {
                 object, property, ..
             } if matches!(&object.kind, ExprKind::Ident(o) if o.name == "globalThis") => {
-                let of = self
-                    .globals
-                    .iter()
-                    .find(|g| g.name == property.name && !g.export.is_empty());
-                if let Some(g) = of {
-                    self.of_global_this.insert(g.name.clone());
-                    e.kind = ExprKind::Ident(Ident {
-                        name: format!("{OF_GLOBAL_THIS}{}", g.name),
-                        span: property.span,
-                    });
+                if let Some(global) = self.of_global_this(&property.name, property.span) {
+                    e.kind = ExprKind::Ident(global);
                 }
             }
             _ => {}
@@ -143,8 +154,8 @@ impl VisitMut for Uses<'_> {
     }
 
     fn visit_class(&mut self, c: &mut ClassDecl) {
-        if let Some((base, _)) = &c.extends {
-            self.values.insert(base.name.clone());
+        if let Some((base, _)) = &mut c.extends {
+            self.class(base);
         }
         visit::walk_class(self, c);
     }

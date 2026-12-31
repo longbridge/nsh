@@ -349,6 +349,13 @@ fn imports_are_added() {
         ),
         format!("{web}3 true 1\n")
     );
+    // (By `globalThis` alone, and of a module with one of its own.)
+    assert_eq!(
+        run(
+            "class Blob { own = 1; }\nclass Big extends globalThis.Blob {}\nconst b = new Big(4);\nconsole.log(b.size, b instanceof globalThis.Blob, new globalThis.Blob(2) instanceof Blob, new Blob().own);"
+        ),
+        format!("{web}4 true false 1\n")
+    );
     assert_eq!(
         run("class Blob { size = 7; }\nconst started = 1;\nconsole.log(new Blob().size, started);"),
         "7 1\n"
