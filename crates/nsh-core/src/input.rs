@@ -14,8 +14,8 @@
 use std::cell::Cell;
 
 use crate::{
-    AuxClickButton, Bounds, EdgeInsets, EventKind, EventMask, GestureValues, NodeId, PanActivation,
-    Point, Points, ROOT_ID, Size, TabAfter, ViewKind,
+    AuxClickButton, Bounds, EdgeInsets, EventKind, EventMask, GestureValues, MouseButton, NodeId,
+    PanActivation, Point, Points, ROOT_ID, Size, TabAfter, ViewKind,
     geometry::{Radians, point},
     tailwind::state::{FOCUSED, HOVERED, PRESSED},
 };
@@ -94,6 +94,121 @@ pub struct AuxClickRelease<V> {
     pub target: V,
     /// Live listening views from the nearest live shared ancestor outward.
     pub listeners: Vec<V>,
+}
+
+/// The views that heard [`EventKind::MouseDown`], by the button that is still
+/// down: they hear its [`EventKind::MouseUp`] once, wherever it is released.
+///
+/// Empty, and never asked for a hit test, while no view has listened to
+/// `MouseDown` ([`Self::listens`]).
+#[derive(Debug, Clone)]
+pub struct MouseDownTracker<V> {
+    listens: bool,
+    held: Vec<Held<V>>,
+    at: Point<Points>,
+}
+
+/// A button that is down, for [`MouseDownTracker`].
+#[derive(Debug, Clone)]
+struct Held<V> {
+    button: MouseButton,
+    /// Innermost first.
+    views: Vec<V>,
+    /// They heard its release already ([`MouseDownTracker::lost`]).
+    told: bool,
+}
+
+impl<V> Default for MouseDownTracker<V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<V> MouseDownTracker<V> {
+    /// An empty tracker nothing listens to.
+    pub const fn new() -> Self {
+        Self {
+            listens: false,
+            held: Vec::new(),
+            at: point(Points::ZERO, Points::ZERO),
+        }
+    }
+
+    /// A view's `events` changed.
+    pub fn events_changed(&mut self, events: EventMask) {
+        self.listens |= events.contains(EventKind::MouseDown);
+    }
+
+    /// Whether a view has listened to `MouseDown` since the app started.
+    pub const fn listens(&self) -> bool {
+        self.listens
+    }
+
+    /// `views` (innermost first) heard `button` go down at `at`. Take what
+    /// an unseen release left first ([`Self::lost`]).
+    pub fn press(&mut self, button: MouseButton, at: Point<Points>, views: Vec<V>) {
+        self.held.retain(|held| held.button != button);
+        self.at = at;
+        if !views.is_empty() {
+            let told = false;
+            self.held.push(Held {
+                button,
+                views,
+                told,
+            });
+        }
+    }
+
+    /// Where the last button went down, for a release nobody saw.
+    pub const fn pressed_at(&self) -> Point<Points> {
+        self.at
+    }
+
+    /// `button` went up with the mouse over `over` (innermost first): the
+    /// views to tell, those that heard it go down and are not under the
+    /// mouse first. One told already ([`Self::lost`]) is left out.
+    pub fn release(&mut self, button: MouseButton, mut over: Vec<V>) -> Vec<V>
+    where
+        V: PartialEq,
+    {
+        let Some(at) = self.held.iter().position(|held| held.button == button) else {
+            return over;
+        };
+        let held = self.held.remove(at);
+        if held.told {
+            over.retain(|view| !held.views.contains(view));
+            return over;
+        }
+        let mut views = held.views;
+        views.retain(|view| !over.contains(view));
+        views.append(&mut over);
+        views
+    }
+
+    /// The release of `button` (of every button without one) may never come,
+    /// for something else took the mouse: the views to tell now. They do not
+    /// hear it again if it comes after all.
+    pub fn lost(&mut self, button: Option<MouseButton>) -> Vec<(MouseButton, Vec<V>)>
+    where
+        V: Clone,
+    {
+        let mut lost = Vec::new();
+        for held in &mut self.held {
+            if !held.told && button.is_none_or(|button| held.button == button) {
+                held.told = true;
+                lost.push((held.button, held.views.clone()));
+            }
+        }
+        lost
+    }
+
+    /// Views were removed: they hear nothing more.
+    pub fn cancel_removed(&mut self, mut is_removed: impl FnMut(&V) -> bool) {
+        for held in &mut self.held {
+            held.views.retain(|view| !is_removed(view));
+        }
+        self.held.retain(|held| !held.views.is_empty());
+    }
 }
 
 /// Tracks active non-primary mouse button presses for [`EventKind::AuxClick`]
@@ -3334,6 +3449,49 @@ mod tests {
         assert!(file_drag_moved(&last, at(3.0, true, left)));
         last.set(None);
         assert!(file_drag_moved(&last, at(3.0, true, left)));
+    }
+
+    #[test]
+    fn a_view_hears_the_release_of_the_button_it_heard_go_down_once() {
+        use MouseButton::{Left, Middle, Right};
+        let mut tracker: MouseDownTracker<u32> = MouseDownTracker::new();
+        let listening = |kind| {
+            let mut events = EventMask::default();
+            events.set(kind, true);
+            events
+        };
+        tracker.events_changed(listening(EventKind::MouseUp));
+        assert!(!tracker.listens());
+        tracker.events_changed(listening(EventKind::MouseDown));
+        tracker.events_changed(EventMask::default());
+        assert!(tracker.listens());
+
+        // Nothing held: those under the mouse.
+        assert_eq!(tracker.release(Left, vec![1, 2]), [1, 2]);
+        // Over it, over another, over nothing; each button on its own.
+        tracker.press(Left, p(1.0, 1.0), vec![1, 2]);
+        tracker.press(Middle, p(3.0, 4.0), vec![1]);
+        assert_eq!(tracker.pressed_at(), p(3.0, 4.0));
+        assert_eq!(tracker.release(Middle, vec![3, 2]), [1, 3, 2]);
+        assert_eq!(tracker.release(Left, vec![2, 9]), [1, 2, 9]);
+        tracker.press(Right, p(1.0, 1.0), vec![1]);
+        assert_eq!(tracker.release(Right, vec![]), [1]);
+
+        // Told early, not again when the release comes; the next is new.
+        tracker.press(Left, p(1.0, 1.0), vec![1]);
+        tracker.press(Right, p(1.0, 1.0), vec![1]);
+        assert_eq!(tracker.lost(Some(Right)), [(Right, vec![1])]);
+        assert_eq!(tracker.lost(None), [(Left, vec![1])]);
+        assert!(tracker.lost(None).is_empty());
+        assert_eq!(tracker.release(Right, vec![1, 2]), [2]);
+        assert_eq!(tracker.release(Right, vec![1, 2]), [1, 2]);
+        tracker.press(Left, p(1.0, 1.0), vec![]);
+        assert_eq!(tracker.release(Left, vec![1]), [1]);
+
+        // A removed view hears nothing.
+        tracker.press(Left, p(1.0, 1.0), vec![1, 2]);
+        tracker.cancel_removed(|&view| view == 1);
+        assert_eq!(tracker.release(Left, vec![]), [2]);
     }
 
     #[test]

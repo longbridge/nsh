@@ -378,6 +378,13 @@ expect Aux: none
 listens id:aux onAuxClick
 covers [events] onAuxClick
 
+# events-mouse-down
+tap id:case-events-mouse-down
+expect Heard: none
+listens id:mouse onMouseDown
+listens id:mouse onMouseUp
+covers [events] onMouseDown
+
 # events-held-drag: the platform reports a long press and one held touch.
 # nsh/test's optional timing is exercised by HeldDrag.test.tsx alongside it;
 # test-only modules cannot be imported by the app bundle.

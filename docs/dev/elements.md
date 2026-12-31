@@ -277,6 +277,14 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   GPUI's `PinchEvent` (`touchpad_pinch`; its Linux deltas change the absolute scale), the web Safari's `gesturestart` /
   `gesturechange` / `gestureend` (`nsh.js` `pinchEvent`). Windows and the other browsers report a touchpad pinch as
   Ctrl + wheel, which `onWheel` hears, so they raise no `onPinch`.
+- **`onMouseDown`** (any element): a mouse button went down over it or a view inside it (the DOM's `mousedown`), with
+  `onMouseUp`'s payload: `button` names the pressed one and `pressedButton` is the same (`MouseEvent::pressed`; Rust
+  `.on_mouse_down`). It comes before the `onPressDown`, `onContextMenu` or back navigation of the same press, inside out,
+  on the platforms that report `onMouseUp`. The views that heard it hear that button's `onMouseUp` wherever it is
+  released, outside them and the window too, and when the system takes the mouse (`WM_CAPTURECHANGED`, `GrabBroken`,
+  `pointercancel`, a menu tracking the mouse), where it was last: `nsh_core::input::MouseDownTracker`, `nsh.js`'s
+  `buttonDown` / `mouseUp`. A view removed meanwhile hears nothing. Until a view listens, a press costs one flag
+  test and no hit test. A press that moves or resizes the window is the window's and is not reported.
 - **`onMouseUp`** (any element): a mouse button was released over it or a view inside it (the DOM's `mouseup`):
   `button` names it (`"left"`, `"right"`, `"middle"`, `"back"`, `"forward"`), with `position`, `pagePosition` and
   `modifiers` (`EventPayload::Mouse`, `MouseEvent`; Rust `.on_mouse_up`). The primary button's release also
@@ -284,9 +292,8 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   the view under the pointer, as a move does, and every listener hears it; iOS and Android never report it (an iPad
   or Android mouse included). On macOS a Control-click's release is the secondary button's (`"right"`), as its press
   is; a right click's release
-  is what completes it, so an app that waits for it can open its menu without a timer or a press guess. Only a release
-  over the view (or a view inside it) is reported: the event has no pointer capture, so a release after the pointer
-  leaves the view or the window is not heard. The headless
+  is what completes it, so an app that waits for it can open its menu without a timer or a press guess. A release
+  elsewhere is heard only by a view whose `onMouseDown` heard that button's press. The headless
   driver's `rightClick` and the desktop test agents (Linux's included) release the secondary button too.
 - **`onAuxClick`** (host views; the DOM's `auxclick`): a non-primary mouse button was pressed and released within the
   10-point Euclidean `PRESS_SLOP` without an existing action taking either transition (`EventKind::AuxClick`,

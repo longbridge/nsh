@@ -276,6 +276,7 @@ mod tests {
             ("HostProps", "  onLongPress?: (e: PressEvent) => void;"),
             ("HostProps", "  onPressDown?: (e: PressEvent) => void;"),
             ("HostProps", "  onPressUp?: (e: PressEvent) => void;"),
+            ("HostProps", "  onMouseDown?: (e: MouseEvent) => void;"),
             ("HostProps", "  onMouseUp?: (e: MouseEvent) => void;"),
             ("HostProps", "  onAuxClick?: (e: AuxClickEvent) => void;"),
             ("HostProps", "  onLayout?: (e: { bounds: Bounds }) => void;"),

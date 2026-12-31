@@ -283,6 +283,8 @@ pub(crate) struct Input {
     pointers: RefCell<Vec<Pointer>>,
     /// Non-primary mouse button presses tracked for `onAuxClick`.
     aux_clicks: RefCell<AuxClickTracker<NshView, NodeId, Key>>,
+    /// The views that heard `onMouseDown` of a button still down.
+    mouse_downs: RefCell<input::MouseDownTracker<NshView>>,
     /// Two fingers pinching / rotating on the touchscreen.
     two: RefCell<Option<TwoFinger>>,
     /// A pinch by Ctrl + wheel, with the generation of its end timer.
@@ -525,6 +527,7 @@ pub(crate) fn reset(surface: &Surface) {
     let input = &surface.input;
     input.pointers.borrow_mut().clear();
     input.aux_clicks.borrow_mut().cancel_all();
+    input.mouse_downs.take();
     input.two.borrow_mut().take();
     input.zoom.borrow_mut().take();
     input.pinch.borrow_mut().take();
@@ -599,6 +602,7 @@ pub(crate) fn removed(surface: &Surface, view: &NshView) {
         false
     };
     input.aux_clicks.borrow_mut().cancel_removed(&inside);
+    input.mouse_downs.borrow_mut().cancel_removed(&inside);
     input.wheel_listener.borrow_mut().removed(inside);
     input.pinch_listener.borrow_mut().removed(inside);
     if input
@@ -657,6 +661,8 @@ pub(crate) fn events_changed(surface: &Rc<Surface>, view: &NshView) {
     // Press listeners and the cursor are read when a pointer goes down or
     // moves; hover handlers have the view hovered (from the next pick).
     update_hover_tracking(surface, view);
+    let events = view.state().events;
+    surface.input.mouse_downs.borrow_mut().events_changed(events);
 }
 
 /// The view's props changed.
@@ -1211,6 +1217,9 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
     }
     match event.kind {
         PointerKind::Down => {
+            if mouse && let Some(pressed) = mouse_button(event.button) {
+                mouse_down(surface, x, y, event.modifiers, pressed);
+            }
             // The secondary button (GPUI's macOS window already turns a
             // Control-click into one).
             if mouse && event.button == 1 {
@@ -1306,6 +1315,9 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
                 .aux_clicks
                 .borrow_mut()
                 .cancel_pointer(&surface.input_root().id(), &key);
+            if mouse {
+                release_lost(surface, event.modifiers, nsh_core::MouseButton::Left);
+            }
             up(surface, key, None, time, true);
         }
         // The views it was over hear it leave from where it last was.
@@ -3325,7 +3337,8 @@ fn tell_mouse(
 
 /// `onMouseUp` of the views under the mouse at `(x, y)` (root coordinates)
 /// and the views they are inside, inside out, each with the mouse in it and
-/// the button that was released.
+/// the button that was released, and of those that heard it go down
+/// ([`input::MouseDownTracker`]).
 fn mouse_up(
     surface: &Surface,
     x: f32,
@@ -3333,27 +3346,91 @@ fn mouse_up(
     modifiers: Modifiers,
     button: nsh_core::MouseButton,
 ) {
-    let Some(hit) = pick(&surface.input_root(), x, y, true) else {
-        return;
+    let over = pick(&surface.input_root(), x, y, true)
+        .map(|hit| chain(&hit.view))
+        .unwrap_or_default();
+    let views = surface.input.mouse_downs.borrow_mut().release(button, over);
+    for view in &views {
+        tell_mouse_up(surface, view, (x, y), modifiers, button);
+    }
+}
+
+/// `onMouseUp` of `view`, if it listens, with the mouse at `(x, y)` (root
+/// coordinates).
+fn tell_mouse_up(
+    surface: &Surface,
+    view: &NshView,
+    (x, y): (f32, f32),
+    modifiers: Modifiers,
+    button: nsh_core::MouseButton,
+) {
+    let id = {
+        let state = view.state();
+        if !state.events.contains(EventKind::MouseUp) {
+            return;
+        }
+        state.id
     };
-    for view in chain(&hit.view) {
-        let id = {
-            let state = view.state();
-            if !state.events.contains(EventKind::MouseUp) {
-                continue;
-            }
-            state.id
-        };
-        let (location_x, location_y) = local(&view, x, y);
-        let event = nsh_core::MouseEvent::released(
+    let (location_x, location_y) = local(view, x, y);
+    let event = nsh_core::MouseEvent::released(
+        nsh_core::geometry::point(Points(location_x), Points(location_y)),
+        nsh_core::geometry::point(Points(x), Points(y)),
+        modifiers.core(),
+        button,
+    );
+    surface.event(id, EventKind::MouseUp, EventPayload::Mouse(event));
+}
+
+/// `button` goes up for the views that heard it go down: something else took
+/// the mouse, and its release may never come.
+fn release_lost(surface: &Surface, modifiers: Modifiers, button: nsh_core::MouseButton) {
+    let input = &surface.input;
+    let lost = input.mouse_downs.borrow_mut().lost(Some(button));
+    if lost.is_empty() {
+        return;
+    }
+    let pressed = input.mouse_downs.borrow().pressed_at();
+    let at = input.last.get().unwrap_or((pressed.x.0, pressed.y.0));
+    for (button, views) in lost {
+        for view in &views {
+            tell_mouse_up(surface, view, at, modifiers, button);
+        }
+    }
+}
+
+/// `onMouseDown` of the views under the mouse at `(x, y)` (root coordinates)
+/// and the views they are inside, inside out, before what the press does.
+/// They hear the button's `onMouseUp` wherever it is released
+/// ([`mouse_up`]).
+fn mouse_down(
+    surface: &Surface,
+    x: f32,
+    y: f32,
+    modifiers: Modifiers,
+    button: nsh_core::MouseButton,
+) {
+    if !surface.input.mouse_downs.borrow().listens() {
+        return;
+    }
+    release_lost(surface, modifiers, button);
+    let mut heard = pick(&surface.input_root(), x, y, true)
+        .map(|hit| chain(&hit.view))
+        .unwrap_or_default();
+    heard.retain(|view| view.state().events.contains(EventKind::MouseDown));
+    for view in &heard {
+        let (location_x, location_y) = local(view, x, y);
+        let event = nsh_core::MouseEvent::pressed(
             nsh_core::geometry::point(Points(location_x), Points(location_y)),
             nsh_core::geometry::point(Points(x), Points(y)),
             modifiers.core(),
             button,
         );
-        surface.event(id, EventKind::MouseUp, EventPayload::Mouse(event));
+        surface.event(view.id(), EventKind::MouseDown, EventPayload::Mouse(event));
     }
+    let at = nsh_core::geometry::point(Points(x), Points(y));
+    surface.input.mouse_downs.borrow_mut().press(button, at, heard);
 }
+
 
 /// Cancels tracked secondary and middle mouse presses in the active input root
 /// when GPUI reports a move with no pressed buttons (X11 motion masks only
@@ -3363,6 +3440,10 @@ pub(crate) fn cancel_aux_standard_buttons(surface: &Surface) {
     let mut tracker = surface.input.aux_clicks.borrow_mut();
     tracker.cancel_button(&root_id, &Key::Mouse, AuxClickButton::Right);
     tracker.cancel_button(&root_id, &Key::Mouse, AuxClickButton::Middle);
+    drop(tracker);
+    let modifiers = surface.input.modifiers.get();
+    release_lost(surface, modifiers, nsh_core::MouseButton::Right);
+    release_lost(surface, modifiers, nsh_core::MouseButton::Middle);
 }
 
 /// Cancels tracked non-primary presses in `root` when its window loses
