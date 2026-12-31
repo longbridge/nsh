@@ -2389,8 +2389,8 @@ impl<M: TextEngine> Core<M> {
             }
             Prop::ScrolledPlace(place) => {
                 let props = node.props.get_or_insert_default();
-                if props.scrolled_place != place {
-                    props.scrolled_place = place;
+                if props.scrolled_place.as_deref() != place.as_ref() {
+                    props.scrolled_place = place.map(Box::new);
                     flags |= dirty::VIEW_PROPS;
                 }
             }

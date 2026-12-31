@@ -644,7 +644,7 @@ pub struct ViewProps {
     /// platform to work out between the core's frames
     /// (`Element::__scrolled_place`). Hidden: only components set it.
     #[doc(hidden)]
-    pub scrolled_place: Option<ScrolledPlace>,
+    pub scrolled_place: Option<Box<ScrolledPlace>>,
 }
 
 /// The point of scrolled content a view follows from outside its scroll

@@ -5295,7 +5295,10 @@ fn watch_sink_places(app: &mut Headless) -> (Seen<f32>, Seen<Option<nsh_core::Sc
                     if props.accessibility.label.as_deref() == Some("Code") =>
                 {
                     sink = Some(*id);
-                    into_places.lock().unwrap().push(props.scrolled_place);
+                    into_places
+                        .lock()
+                        .unwrap()
+                        .push(props.scrolled_place.as_deref().copied());
                 }
                 MountItem::Frame { id, frame } if Some(*id) == sink => {
                     into.lock().unwrap().push(frame.origin.y.0);

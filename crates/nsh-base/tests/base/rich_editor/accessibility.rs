@@ -82,7 +82,7 @@ fn the_sink_waits_for_the_end_of_a_scroll() {
                     if props.accessibility.label.as_deref() == Some("Message") =>
                 {
                     sink = Some(*id);
-                    *into_place.lock().unwrap() = props.scrolled_place;
+                    *into_place.lock().unwrap() = props.scrolled_place.as_deref().copied();
                 }
                 nsh_core::MountItem::Frame { id, frame } if Some(*id) == sink => {
                     into.lock().unwrap().push(frame.origin.y);

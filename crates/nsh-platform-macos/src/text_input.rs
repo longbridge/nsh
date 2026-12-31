@@ -7065,7 +7065,7 @@ fn scrolled_on(area: &TextArea) -> (f64, f64) {
     let on = || {
         let ns = area.ivars().get()?.view.load()?;
         let view = NshView::from_ns(&ns)?;
-        let place = view.state().props().scrolled_place?;
+        let place = *view.state().props().scrolled_place.as_deref()?;
         let surface = view.surface()?;
         // Not while a batch is being applied, whose frames are the core's.
         let mounter = surface.mounter.try_borrow().ok()?;
