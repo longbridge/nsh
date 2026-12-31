@@ -2,6 +2,8 @@
 //! keyboard focus or the pointer is on it, the pointer's over the focus's,
 //! and leaves the bottom row (the toasts' status line) alone.
 
+use std::time::Duration;
+
 use nsh_base::{button, tooltip};
 use nsh_core::prelude::*;
 use nsh_platform_tui::{App, MouseKind, Root};
@@ -103,4 +105,55 @@ fn a_tooltip_shows_next_to_its_trigger_for_the_focus_and_the_pointer() {
     draw_until(&mut view, &mut terminal, &rx, "Opens one");
     press_tab(&mut view, false);
     super::app::draw_until_gone(&mut view, &mut terminal, &rx, "Opens one");
+}
+
+/// A button with a tooltip below lines that go once Clear is pressed.
+#[component]
+fn Shifting() -> impl IntoElement {
+    let cleared = signal(false);
+    view()
+        .flex_1()
+        .child(
+            view().flex_row().child(
+                button()
+                    .on_press(move || cleared.set(true))
+                    .child(text("Clear")),
+            ),
+        )
+        .child(view().h(move || px(if cleared.get() { 0.0 } else { 80.0 })))
+        .child(
+            view().flex_row().child(
+                view()
+                    .tooltip(tooltip().child(text("Saves it")))
+                    .child(button().child(text("Save"))),
+            ),
+        )
+}
+
+#[test]
+fn a_tooltip_the_content_brings_under_the_pointer_waits_for_it_to_move() {
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(40, 14)).unwrap();
+    view.load(App::Rust(Root::new::<Shifting>(|| ()))).unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "Save");
+    let (x, y) = find(&terminal, "Save").unwrap();
+    // The pointer rests where the button comes to: the lines above it go.
+    view.handle(mouse(MouseKind::Move, x + 1, y - 5));
+    press_tab(&mut view, false);
+    view.handle(nsh_platform_tui::Input::Key {
+        key: "enter".into(),
+        modifiers: Default::default(),
+        release: false,
+    });
+    super::app::draw_until_true(&mut view, &mut terminal, &rx, "Save moved up", |t| {
+        find(t, "Save") == Some((x, y - 5))
+    });
+    while rx.recv_timeout(Duration::from_millis(200)).is_ok() {
+        terminal
+            .draw(|frame| view.render(frame, frame.area()))
+            .unwrap();
+    }
+    assert!(!dump(&terminal).contains("Saves it"), "{}", dump(&terminal));
+    view.handle(mouse(MouseKind::Move, x + 2, y - 5));
+    draw_until(&mut view, &mut terminal, &rx, "Saves it");
 }

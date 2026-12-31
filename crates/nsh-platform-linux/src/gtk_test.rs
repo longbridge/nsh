@@ -8,7 +8,11 @@ use std::{
     cell::RefCell,
     panic::{self, AssertUnwindSafe},
     rc::Rc,
-    sync::{OnceLock, mpsc},
+    sync::{
+        OnceLock,
+        atomic::{AtomicU32, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -64,6 +68,14 @@ pub(crate) fn run<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> 
                 let initialized = gtk::init().is_ok();
                 let _ = ready.send(initialized);
                 if initialized {
+                    // The test input methods in text_input stay registered
+                    // for the process. Even the lowest priority can put one
+                    // ahead of GTK's fallback. Keep GTK's choice before any
+                    // widgets exist. Changing it later resets their contexts.
+                    let im = gtk::IMMulticontext::new().context_id();
+                    gtk::Settings::default()
+                        .expect("GTK settings")
+                        .set_gtk_im_module(Some(&im));
                     for job in queue {
                         job();
                     }
@@ -113,6 +125,7 @@ pub(crate) fn apply(surface: &Rc<Surface>, items: &[MountItem]) {
     for item in items {
         surface.mounter.borrow_mut().apply(surface, item);
     }
+    surface.mounter.borrow().forget_placed();
 }
 
 /// The view of node `id`.
@@ -141,6 +154,56 @@ pub(crate) fn show(surface: &Surface) -> gtk::Window {
     window.set_child(Some(&surface.root));
     window.present();
     window
+}
+
+/// Runs the test `name` (an ignored one) again as a client of a headless
+/// sway of its own, and returns what it wrote to its error output, the
+/// requests it sent included (`WAYLAND_DEBUG`). `None` in that client, which
+/// then does its part.
+pub(crate) fn in_sway(name: &str) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    const LOG: &str = "NSH_TEST_SWAY_LOG";
+    if std::env::var_os(LOG).is_some() {
+        return None;
+    }
+    // A short path: a socket's holds 107 bytes.
+    static RUNS: AtomicU32 = AtomicU32::new(0);
+    let run = RUNS.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("nsh-sway-{}-{run}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // The sockets' folder too, which must be the user's alone.
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let (config, log) = (dir.join("config"), dir.join("log"));
+    let exe = std::env::current_exe().unwrap();
+    std::fs::write(
+        &config,
+        format!(
+            "exec '\"{}\" --exact {name} --ignored --nocapture 2> \"${LOG}\"; swaymsg exit'\n",
+            exe.display()
+        ),
+    )
+    .unwrap();
+    let sway = std::process::Command::new("timeout")
+        .args(["170", "sway", "-c"])
+        .arg(&config)
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .envs([
+            ("WLR_BACKENDS", "headless"),
+            ("WLR_RENDERER", "pixman"),
+            ("WLR_LIBINPUT_NO_DEVICES", "1"),
+            ("GDK_BACKEND", "wayland"),
+            ("GSK_RENDERER", "cairo"),
+            ("WAYLAND_DEBUG", "client"),
+        ])
+        .env("XDG_RUNTIME_DIR", &dir)
+        .env(LOG, &log)
+        .output()
+        .expect("sway runs");
+    let written = std::fs::read_to_string(&log);
+    let _ = std::fs::remove_dir_all(&dir);
+    Some(written.unwrap_or_else(|_| panic!("the client did not run: {sway:?}")))
 }
 
 /// A theme in the user's `~/.config/gtk-4.0/gtk.css`, at the priority GTK
@@ -205,6 +268,17 @@ pub(crate) fn wait_until(mut done: impl FnMut() -> bool) -> bool {
         }
     }
     true
+}
+
+/// [`wait_until`] while a paint is always due: a source at the frame clock's
+/// paint priority is ready at every turn of the loop, as the clock's own is
+/// while each frame takes longer than the refresh interval.
+pub(crate) fn wait_while_painting(done: impl FnMut() -> bool) -> bool {
+    let priority = glib::Priority::from(gtk::gdk::PRIORITY_REDRAW as i32);
+    let painting = glib::idle_add_local_full(priority, || glib::ControlFlow::Continue);
+    let done = wait_until(done);
+    painting.remove();
+    done
 }
 
 /// Flushes the engine again until it reports idle: a flush that ends while

@@ -14,6 +14,13 @@
 //! (`KeyBinding::pass_through`), lets GTK try the next shortcut and then
 //! the focus widget.
 //!
+//! The controller runs before the focused editor's input method, and an
+//! input method that shows what it composes in a window of its own (Rime,
+//! fcitx5 or IBus with the preedit out of the application) tells the editor
+//! nothing of it. So a key that types no character (Return, Escape,
+//! Backspace, the arrows) goes to the input method before a binding takes
+//! it ([`input_method_takes`]).
+//!
 //! A view that hears the raw keys ([`crate::keyboard`]) runs the bindings
 //! itself, once, before it is notified ([`raw`]): the newest eligible
 //! binding reports its `KeyCommand` there, as the controller would choose
@@ -310,6 +317,31 @@ pub(crate) fn claims(surface: &Surface, event: &gtk::gdk::Event) -> bool {
 #[cfg(all(test, feature = "dev"))]
 pub(crate) fn held_binding(surface: &Surface) -> Option<u32> {
     surface.keymap.held.get()
+}
+
+/// Whether the input method of the focused editor takes `event`, a key one
+/// of the app's bindings would take, or `None` when it was not asked (it is
+/// asked once for a press: [`crate::key_focus::press`]). It is asked first, as GTK's own widgets
+/// ask it, since whether it composes is not known here (its preedit may be in
+/// a window of its own). One that answers later takes the event now and puts it
+/// back if it has no use for it; asked again, it then leaves it to the
+/// binding. A binding that passes its key through does not ask: the editor
+/// does, and an input method asked twice for one event would take it.
+///
+/// Only a key that types no character is asked for: with Control or Alt
+/// held, a letter may be an input method's own shortcut (fcitx5 switches
+/// between simplified and traditional Chinese with Ctrl+Shift+F), which
+/// the app's comes before, and without, it is typed text.
+pub(crate) fn input_method_takes(surface: &Surface, event: &gtk::gdk::Event) -> Option<bool> {
+    let types = |key: &gtk::gdk::KeyEvent| typed_text(key.keyval()).is_some();
+    if event.downcast_ref::<gtk::gdk::KeyEvent>().is_none_or(types) {
+        return None;
+    }
+    let im = event_root(surface, event)
+        .root()
+        .and_then(|root| root.focus())
+        .and_then(|focus| crate::text_input::im_context(&focus))?;
+    claims(surface, event).then(|| im.filter_keypress(event))
 }
 
 /// Listens to the releases of `window` (once per window), so that a held
@@ -1037,6 +1069,153 @@ mod tests {
             let (fired, binding) = super::pick(&duplicates, || ROOT_ID, false, |_| true, &exact);
             assert_eq!(fired, super::RawFire::Passed, "the newest passes it on");
             assert_eq!(binding.map(|binding| binding.id), Some(4));
+        });
+    }
+
+    /// An input method that shows what it composes in a window of its own:
+    /// the editor hears of no preedit.
+    #[cfg(feature = "dev")]
+    mod own_window {
+        use std::cell::Cell;
+
+        use gtk4::{self as gtk, gdk, glib, subclass::prelude::*};
+
+        #[derive(Default)]
+        pub struct Imp {
+            pub composing: Cell<bool>,
+            pub asked: Cell<u32>,
+        }
+
+        #[glib::object_subclass]
+        impl ObjectSubclass for Imp {
+            const NAME: &'static str = "NshTestOwnWindowIm";
+            type Type = Im;
+            type ParentType = gtk::IMContext;
+        }
+
+        impl ObjectImpl for Imp {}
+
+        impl IMContextImpl for Imp {
+            fn filter_keypress(&self, event: &gdk::Event) -> bool {
+                if event.event_type() == gdk::EventType::KeyPress {
+                    self.asked.set(self.asked.get() + 1);
+                }
+                self.composing.get()
+            }
+        }
+
+        glib::wrapper! {
+            pub struct Im(ObjectSubclass<Imp>) @extends gtk::IMContext;
+        }
+    }
+
+    /// A key an input method needs for what it composes in its own window
+    /// (Return commits it) is not the app's shortcut, though the editor
+    /// hears of no composition; the app's again once it is done.
+    #[cfg(feature = "dev")]
+    #[test]
+    fn an_input_method_composing_in_its_own_window_keeps_its_keys() {
+        use std::sync::Arc;
+
+        use gtk::{glib, prelude::*, subclass::prelude::*};
+        use nsh_core::{InputConfig, MountItem, ViewKind, keymap::Key};
+
+        use crate::gtk_test::{apply, frame, show, surface, view, wait_until};
+
+        run(|| {
+            if gtk::gdk::Display::default().is_none_or(|d| d.type_().name() != "GdkX11Display") {
+                return;
+            }
+            for multiline in [false, true] {
+                let surface = surface();
+                let input = 2;
+                apply(
+                    &surface,
+                    &[
+                        MountItem::Create {
+                            id: input,
+                            kind: ViewKind::Input,
+                        },
+                        MountItem::Insert {
+                            parent: ROOT_ID,
+                            child: input,
+                            before: None,
+                        },
+                        MountItem::Frame {
+                            id: input,
+                            frame: frame(10.0, 10.0, 150.0, 60.0),
+                        },
+                        MountItem::Input {
+                            id: input,
+                            config: Box::new(InputConfig {
+                                multiline,
+                                ..Default::default()
+                            }),
+                        },
+                    ],
+                );
+                let bindings = vec![
+                    KeyBinding::new(1, stroke("enter"), When::Always, false),
+                    KeyBinding::new(2, stroke("ctrl+k"), When::Always, false),
+                ];
+                super::set(&surface, Arc::new(nsh_core::keymap::Keymap::new(bindings)));
+                let window = show(&surface);
+                let input = view(&surface, input);
+                let ran = crate::xtest::Xtest::with(|x| {
+                    x.focus(&window);
+                    assert!(wait_until(|| window.is_active()));
+                    crate::text_input::focus(&input);
+                    let editor = || gtk::prelude::RootExt::focus(&window);
+                    assert!(wait_until(|| editor().is_some()));
+                    let editor = editor().expect("the editor");
+                    let im: own_window::Im = glib::Object::new();
+                    let keys = editor
+                        .observe_controllers()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|c| c.downcast::<gtk::EventControllerKey>().ok())
+                        .find(|keys| keys.im_context().is_some())
+                        .expect("the editor's keys");
+                    keys.set_im_context(Some(&im));
+
+                    let fired = |held: &[std::ffi::c_ulong], key| {
+                        let asked = im.imp().asked.get();
+                        surface.keymap.held.set(None);
+                        for &modifier in held {
+                            assert!(x.key(modifier, true));
+                        }
+                        assert!(x.key(key, true));
+                        // The modifiers' own presses are the input method's.
+                        wait_until(|| {
+                            surface.keymap.held.get().is_some()
+                                || held.is_empty() && im.imp().asked.get() > asked
+                        });
+                        let fired = surface.keymap.held.get();
+                        assert!(x.key(key, false));
+                        for &modifier in held {
+                            assert!(x.key(modifier, false));
+                        }
+                        assert!(wait_until(|| surface.keymap.held.get().is_none()));
+                        (fired, im.imp().asked.get() - asked)
+                    };
+                    let enter = crate::xtest::key_keysym(Key::Enter);
+                    im.imp().composing.set(true);
+                    assert_eq!(fired(&[], enter), (None, 1), "multiline={multiline}");
+                    im.imp().composing.set(false);
+                    assert_eq!(fired(&[], enter), (Some(1), 1), "multiline={multiline}");
+                    // A letter's shortcut is the app's, whatever the input
+                    // method would do with it.
+                    im.imp().composing.set(true);
+                    let k = crate::xtest::char_keysym('k');
+                    assert_eq!(
+                        fired(&[crate::xtest::CONTROL_L], k).0,
+                        Some(2),
+                        "multiline={multiline}"
+                    );
+                });
+                window.destroy();
+                assert!(ran.is_some(), "XTest runs on the tests' display");
+            }
         });
     }
 

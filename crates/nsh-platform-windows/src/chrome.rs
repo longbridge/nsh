@@ -48,12 +48,12 @@ use std::{
 };
 
 use nsh_core::{
-    Color, EventKind, EventPayload, ImageSource, PayloadValue, ROOT_ID,
+    Color, Command, EventKind, EventPayload, ImageSource, MountItem, PayloadValue, ROOT_ID,
     desktop::{
         DesktopCommand, Key, MenuAction, MenuItem, MenuLabels, MenuRole, Shortcut, WindowControl,
         WindowKind, WindowRequest, menu_icon,
     },
-    geometry::{Edges, Points},
+    geometry::{Edges, Point, Points},
 };
 use windows::{
     Win32::{
@@ -103,6 +103,10 @@ const DEFAULT_CAPTION_HEIGHT: f32 = 32.0;
 
 /// A caption button's width, in points.
 const BUTTON_WIDTH: f32 = 46.0;
+
+/// The least height `titleBar.controlsOffset` leaves the caption buttons, in
+/// points: enough to see and to hit.
+const MIN_BUTTON_HEIGHT: f32 = 24.0;
 
 /// The undocumented messages that draw the menu bar (uxtheme's
 /// "UAH" menus): the whole bar, then each item.
@@ -206,6 +210,9 @@ pub(crate) struct Chrome {
     /// The application menu shown: the app's, completed with the standard
     /// menus ([`nsh_core::desktop::menu_bar`]), titled in the current labels.
     menu: RefCell<Option<Arc<[MenuItem]>>>,
+    /// The batch being applied sets the application menu after the window it
+    /// opens: `Some(true)` with a menu, `Some(false)` to none.
+    menu_coming: Cell<Option<bool>>,
     /// The menu bars shown: one per window that shows the application menu
     /// ([`shows_bar`]).
     bars: RefCell<Vec<Bar>>,
@@ -367,11 +374,19 @@ fn caption_height(hwnd: HWND) -> f32 {
 /// same inset below it), so the hover fill stays inside an app's inset
 /// header; else it fills the bar in the window's corner, as Windows' own.
 fn caption_band(hwnd: HWND) -> (f32, f32, f32) {
-    let height = caption_height(hwnd);
     let offset = crate::window::shell(hwnd).and_then(|s| s.attrs().title_bar.controls_offset);
+    band(caption_height(hwnd), offset)
+}
+
+/// [`caption_band`] in a bar `height` points tall. `y` stops where the
+/// buttons are [`MIN_BUTTON_HEIGHT`] tall (a shorter bar's own height): one
+/// that centers macOS's traffic lights (23 in a bar of 52) would leave a
+/// strip of 6 points.
+fn band(height: f32, offset: Option<Point<Points>>) -> (f32, f32, f32) {
     match offset {
         Some(p) => {
-            let top = p.y.0.clamp(0.0, height / 2.0);
+            let most = ((height - MIN_BUTTON_HEIGHT) / 2.0).max(0.0);
+            let top = p.y.0.clamp(0.0, most);
             (top, height - top, p.x.0.max(0.0))
         }
         None => (0.0, height, 0.0),
@@ -1167,7 +1182,7 @@ pub(crate) fn invisible_frame(hwnd: HWND) -> crate::window_state::Margins {
 
 /// The visible border the system draws along a window's top edge, in
 /// pixels (Windows 11; 0 where there is none).
-fn top_border(hwnd: HWND) -> i32 {
+pub(crate) fn top_border(hwnd: HWND) -> i32 {
     use windows::Win32::Graphics::Dwm::{
         DWMWA_VISIBLE_FRAME_BORDER_THICKNESS, DwmGetWindowAttribute,
     };
@@ -2205,7 +2220,8 @@ pub(crate) fn press_close_button(hwnd: HWND) -> Result<(), String> {
             let mut client = RECT::default();
             let _ = GetClientRect(hwnd, &mut client);
             let scale = crate::window::dpi(hwnd) as f32 / 96.0;
-            p.x = client.right - (BUTTON_WIDTH * scale / 2.0) as i32;
+            let right = caption_band(hwnd).2;
+            p.x = client.right - ((right + BUTTON_WIDTH / 2.0) * scale) as i32;
             p.y = (caption_height(hwnd) * scale / 2.0) as i32;
             let _ = ClientToScreen(hwnd, &mut p);
         } else {
@@ -2363,7 +2379,7 @@ pub(crate) fn draw(surface: &Surface, hwnd: HWND, dc: &ID2D1DeviceContext, scale
             };
             match code {
                 HTMINBUTTON => {
-                    let y = snap(caption / 2.0);
+                    let y = snap(band_top + caption / 2.0);
                     line((left, y), (right + px, y));
                 }
                 HTMAXBUTTON if zoomed(hwnd) => {
@@ -2814,6 +2830,38 @@ fn shows_bar(surface: &Surface, hwnd: HWND) -> bool {
     eligible && !custom_caption(hwnd) && !crate::window::is_full_screen(hwnd)
 }
 
+/// Whether a window of `kind` opening with `attrs` gets the menu bar
+/// ([`shows_bar`]): the application has a menu, or gets one with the batch
+/// that opens the window ([`batch_opens_window`]).
+pub(crate) fn opens_with_bar(
+    surface: &Surface,
+    kind: WindowKind,
+    attrs: &crate::shell::Attrs,
+) -> bool {
+    let c = &surface.chrome;
+    let coming = c.menu_coming.take();
+    kind == WindowKind::Normal
+        && !attrs.custom_caption()
+        && coming.unwrap_or_else(|| c.menu.borrow().is_some())
+}
+
+/// A window opens with item `at` of `items`, a batch: whether the batch sets
+/// the application menu after it ([`opens_with_bar`]), as an effect of the
+/// component that opens the window does.
+pub(crate) fn batch_opens_window(surface: &Surface, items: &[MountItem], at: usize) {
+    let menu = items[at + 1..].iter().rev().find_map(|item| match item {
+        MountItem::Command {
+            command: Command::Desktop(command),
+            ..
+        } => match &**command {
+            DesktopCommand::SetMenu(menu) => Some(menu.is_some()),
+            _ => None,
+        },
+        _ => None,
+    });
+    surface.chrome.menu_coming.set(menu);
+}
+
 /// Shows the application menu as the menu bar of every window that shows
 /// it ([`shows_bar`]).
 fn show_menu_bar(surface: &Surface) {
@@ -2850,6 +2898,7 @@ fn update_bar(surface: &Surface, hwnd: HWND) {
     if old.is_none() && shown.is_none() {
         return;
     }
+    let first = old.is_none();
     // The old bar's loads end now: they set items of a menu about to go.
     if let Some(old) = &mut old {
         old.icons.loads.clear();
@@ -2883,6 +2932,13 @@ fn update_bar(surface: &Surface, hwnd: HWND) {
     };
     drop(old);
     if let Some(menu) = bar {
+        // The surface's own window is the hidden host.
+        if first && hwnd != surface.hwnd() && crate::window::is_unredirected(hwnd) {
+            log::warn!(
+                "window: the menu bar shows empty: the window opened before the app had a \
+                 menu, or with a hidden title bar or a backdrop"
+            );
+        }
         let bitmaps = Rc::default();
         let loads = load_icons(surface, hwnd, icons, &bitmaps);
         c.bars.borrow_mut().push(Bar {
@@ -3470,6 +3526,20 @@ mod tests {
     }
 
     #[test]
+    fn a_controls_offset_leaves_the_caption_buttons_their_height() {
+        let at = |x, y| Some(Point::new(Points(x), Points(y)));
+        assert_eq!(band(48.0, None), (0.0, 48.0, 0.0));
+        // An inset header's.
+        assert_eq!(band(48.0, at(9.0, 9.0)), (9.0, 39.0, 9.0));
+        // The one that centers macOS's traffic lights.
+        assert_eq!(band(52.0, at(18.0, 23.0)), (14.0, 38.0, 18.0));
+        assert_eq!(band(40.0, at(0.0, 100.0)), (8.0, 32.0, 0.0));
+        // A bar shorter than that keeps its own height.
+        assert_eq!(band(20.0, at(4.0, 6.0)), (0.0, 20.0, 4.0));
+        assert_eq!(band(48.0, at(-4.0, -4.0)), (0.0, 48.0, 0.0));
+    }
+
+    #[test]
     fn caption_buttons_area_is_the_right_of_the_title_bar() {
         let area = Edges {
             top: Points(32.0),
@@ -3719,6 +3789,7 @@ mod tests {
                 items: vec![tray_action(2, "Settings", None)],
                 icon: None,
                 symbol: None,
+                subtitle: None,
                 inline: false,
             },
         ];
@@ -3784,11 +3855,13 @@ mod tests {
                         items: vec![tray_action(1, "Save & Close", None)],
                         icon: None,
                         symbol: None,
+                        subtitle: None,
                         inline: false,
                     },
                     tray_action(2, "Cut & Paste", None),
                 ],
                 icon: None,
+                subtitle: None,
                 symbol: None,
                 inline: false,
             },
@@ -3834,6 +3907,7 @@ mod tests {
             items: vec![tray_action(4, "Open & Edit", None)],
             icon: None,
             symbol: None,
+            subtitle: None,
             inline: false,
         }];
         let mut bar_entries = Vec::new();

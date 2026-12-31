@@ -238,6 +238,74 @@ The same features are on every host view:
 - **Development**: the Dev framework and AAR connect to `nsh dev` for hot updates ([iOS](./ios.md#development),
   [Android](./android.md#development)).
 
+### Know when content is on screen
+
+The host may need to know when a page's content appears, to remove a loading skeleton or to time the page. Register an
+empty native component and render it beside that content. NSH mounts both in the same batch, so they appear in the same
+frame.
+
+On Android, the component's view asks for the commit of that frame when it is attached. Android 8 and 9 have no such
+callback, so the view waits two frames there:
+
+```kotlin
+class ShownMarker(context: Context, onShown: () -> Unit) : NshComponent {
+    private val view = object : View(context) {
+        override fun onAttachedToWindow() {
+            super.onAttachedToWindow()
+            if (Build.VERSION.SDK_INT >= 29) {
+                viewTreeObserver.registerFrameCommitCallback { onShown() }
+            } else {
+                // Two frames later: the next one draws the content.
+                postOnAnimation { postOnAnimation { onShown() } }
+            }
+        }
+    }
+
+    override fun view(): View = view
+    override fun setProp(name: String, value: Any?) {}
+}
+
+// Before loading the bundle:
+nsh.registerComponent("host.shown") { context ->
+    ShownMarker(context.context) { skeleton.visibility = View.GONE }
+}
+```
+
+The app renders the marker with the content it stands for:
+
+```tsx
+import { nativeComponent, signal, Text, View } from "nsh";
+
+const Shown = nativeComponent("host.shown", { props: [] });
+const total = signal<string | null>(null); // set when the request returns
+
+function Total() {
+  return (
+    <View>
+      {() =>
+        total() ? (
+          <View>
+            <Text>{total()}</Text>
+            <Shown style={{ position: "absolute", width: 1, height: 1 }} />
+          </View>
+        ) : null
+      }
+    </View>
+  );
+}
+```
+
+- For the first moment a page shows anything, put a marker in the page's outermost view. Use a second name for content
+  that arrives later.
+- Keep markers out of `<Scroll>` and lists. They mount content shortly before it scrolls into view, so a marker there
+  can report early, or never if the user doesn't scroll to it.
+- The callback means that the system has the frame. The screen shows the frame shortly after.
+- The callback runs each time the view is attached, so ignore the calls you don't need.
+- On iOS, the matching place is `didMoveToWindow` of a view
+  [registered with `register(component:)`](./native-components.md#registering-on-ios-swift). With a
+  `window` that is not `nil`, UIKit calls it before it draws the frame with the content.
+- A `host.post` from `onLayout` is too early for this. It reaches the host before the content's views are mounted.
+
 ## See also
 
 - [Platform overview](./platforms.md#embed-in-a-native-app)

@@ -531,6 +531,10 @@ A list in reading order (oldest first) can follow its end too: with `.follow_end
 
 With `animated: true` (`.follow_end_animated(true)` in Rust), when the end moves away by a large step at once (a quarter of the list's height or more, such as a chart or card appearing in a reply), the list scrolls there with an animation instead of jumping, and the animation keeps up as the content goes on growing. Smaller steps, such as text streaming in, and the step a width or height change of the list itself makes (its rows reflow, as when a sidebar next to it opens), still follow at once. Dragging the list away stops the following as without it.
 
+The list keeps its place when a row or the footer grows with a layout animation of its own: `ref.animateLayout` (`ElementRef::animate_layout` in Rust), or the `reveal` of a [Collapsible](../elements/collapsible.md) or an [AccordionPanel](../elements/accordion.md). What is above the opening part stays still, and what is below it is pushed down. If the end is then further away than the threshold, the list follows it again once the user scrolls back to the end.
+
+To keep following, leave the layout animation off that row. The list also follows as usual when the user asks for [less motion](./animation.md#reduced-motion), or when the whole update is animated with [`LayoutAnimation.configureNext`](./animation.md#layoutanimation) (`animate_layout(..)` in Rust).
+
 While the user's gesture owns the scroll — a finger or scrollbar thumb held on the list, or the glide after a fling — following pauses instead of pulling the list back under it. Content that grows during the hold still counts toward the threshold (and `alignment="bottom"` without an explicit threshold uses its 2-point slack), so if the stream ran far past it, the list stays where the user left it; released still near the end, the next growth follows again. `scrollToEnd()` always takes the scroll back, even mid-drag.
 
 ```tsx tabs
@@ -691,6 +695,8 @@ Guard against overlapping loads as above: the end may be reported again while a 
 ## Loading at the start: onLoadMoreAtStart
 
 A list can also open in the middle of its data: a chat opened at an old message (a search result, a reply's quote) shows a page around it, with newer messages still to load. `onLoadMoreAtStart` (`.on_load_more_at_start(..)`) fires when the viewport comes within `loadMoreAtStartThreshold` viewports of the start (1 by default), the side of item 0: the top of a list, the bottom of an inverted one. Prepend the page: the rows on screen keep their place while it arrives before them (an inverted list too, once scrolled away from its bottom), and the list fires again on the next approach, or at once when the page left it still near the start.
+
+A page is told apart by a changed row count, or, with a keyed list that keeps a fixed number of rows (it drops as many at the end as it prepends), by a new first row. The page has to move the old first rows down together and take as many from the end (above rows that stay last, too); a reordering of the rows the list had asks for nothing. Keep enough rows to fill more than `loadMoreAtStartThreshold + 1` viewports: a list that keeps fewer never leaves the start zone, so it does not ask again for a page that leaves the row count.
 
 It fires once the user scrolls there or a scroll command takes the list there (`initialScrollIndex` included), so a list that opens at its newest item asks for nothing, and one opened with `initialScrollIndex` near its start asks for the page before it right away.
 
@@ -952,6 +958,6 @@ pub fn settings_list(settings: Rc<Vec<Setting>>, on_select: impl Fn(&Setting) + 
 ## Related
 
 - [`List` element](../elements/list.md): the reference.
-- [Scrolling](./scrolling.md): the scrolling props lists share with scroll views.
+- [Scrolling](./scrolling.md): the scrolling props lists share with scroll views, and [rows that swipe open](./scrolling.md#rows-that-swipe-open).
 - [Reactivity](./reactivity.md): why rows read their position in bindings.
 - [Performance](./performance.md): measuring lists.

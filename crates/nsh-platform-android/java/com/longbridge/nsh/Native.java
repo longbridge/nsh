@@ -120,6 +120,7 @@ final class Native {
     static final int AUX_CLICK = 107;
     static final int MEDIA_SESSION = 108;
     static final int TEXT_INPUT = 109;
+    static final int FILE_DRAG_OVER = 110;
 
     /**
      * Draws the SVG {@code bytes} for a view {@code maxPx} pixels on its longer side, with its shorter side that long
@@ -236,6 +237,12 @@ final class Native {
      */
     static native String mediaRedirect(long handle, String base, String location);
 
+    /** Whether the running app may reach some hosts only: its media's redirects are then checked. */
+    static native boolean restrictsHosts(long handle);
+
+    /** Whether the running app may reach everything on the host of {@code url} with its scheme, on any port. */
+    static native boolean grantsHost(long handle, String url);
+
     /**
      * The bytes of the in-memory image {@code uri}: a {@code data:} URI's or a
      * {@code blob:} URL's that a view shows, or an {@code Image.getSize}
@@ -259,9 +266,10 @@ final class Native {
     /**
      * {@code capabilities}: the app's declaration (JSON), {@code app}: its {@code app.json} ({@code id}),
      * {@code updater}: its {@code nsh-updater.json}, {@code extensions}: the directory of the extensions it ships
-     * ({@code *.nshpkg}); null for none.
+     * ({@code *.nshpkg}), {@code dir}: the directory of the APK's assets it is launched from again
+     * ({@link NshView#relaunch}); null for none.
      */
-    static native void load(long handle, byte[] code, boolean bytecode, String sourceMap, String capabilities, String app, String updater, String extensions);
+    static native void load(long handle, byte[] code, boolean bytecode, String sourceMap, String capabilities, String app, String updater, String extensions, String dir);
 
     static native boolean connectDevServer(long handle, String url);
 
@@ -372,6 +380,9 @@ final class Native {
     static native void environment(long handle, float[] values, boolean dark, String locale, String timeZone,
             String languages, String regional, String shortDate, int[] accent);
 
+    /** The typefaces {@link TextLayouts} gives changed: texts and inputs are measured and sent again. */
+    static native void fontsChanged(long handle);
+
     static native void event(long handle, int id, int kind, String text, int count, float x, float y);
 
     /**
@@ -419,7 +430,8 @@ final class Native {
     static native void pointerInput(long handle);
 
     /**
-     * Mouse event {@code kind} ({@code onMouseEnter}, {@code onMouseMove}, {@code onMouseLeave}) of
+     * Mouse event {@code kind} ({@code onMouseEnter}, {@code onMouseMove}, {@code onMouseLeave}, or a drag's
+     * {@code onFileDragOver}) of
      * view {@code id}: the pointer at ({@code x}, {@code y}) in it and at ({@code pageX},
      * {@code pageY}) in its root view (dp), with no button down; {@code modifiers}: 1 Ctrl, 2 Alt,
      * 4 Shift, 8 Meta; {@code pointer}: what hovers (0 touch, 1 pen, 2 mouse, as {@link #touch}'s; -1 none, the
@@ -432,7 +444,7 @@ final class Native {
      * Which view hears a mouse wheel as {@code onWheel} ({@code nsh_core::input::WheelLatch}): {@code views} from the
      * one under the pointer outwards, {@code kinds} 1 listens, 2 scrolls natively, {@code pan} the
      * {@code panActivation} of the first that listens ({@link Mounter#panActivation}) or null; {@code alive}: the view
-     * that took the last one still shows and listens; {@code scrolled}: when a scroll view last moved by one (ms; -1
+     * that heard the last one still shows and listens; {@code scrolled}: when a scroll view last moved by one (ms; -1
      * never), along {@code scrolledHorizontal}. Returns the view, plus {@link #WHEEL_TAKEN} when it takes the wheel
      * and nothing scrolls; -1 for none.
      */
@@ -454,7 +466,7 @@ final class Native {
      * Press event {@code kind} ({@code onPress}, {@code onLongPress}, {@code onPressDown},
      * {@code onPressUp}) of node {@code id}: the touch at ({@code x}, {@code y}) in the pressed
      * view and at ({@code pageX}, {@code pageY}) in its root view (dp); {@code modifiers} as
-     * {@link #mouse}'s; {@code clicks}: the click count.
+     * {@link #mouse}'s; {@code clicks}: the click count, 0 without a touch.
      */
     static native void press(long handle, int id, int kind, float x, float y, float pageX, float pageY,
             int modifiers, int clicks);
@@ -525,6 +537,9 @@ final class Native {
     /** The UI thread spent {@code nanos} on work of {@code kind} ({@code NshView.PERF_*}) while measuring. */
     static native void perfWork(long handle, int kind, long nanos, boolean changed);
 
+    /** A batch waited {@code nanos} for the UI thread after the engine thread handed it over, while measuring. */
+    static native void perfHop(long handle, long nanos);
+
     /** The display refreshed while measuring; {@code periodNanos}: its refresh period. */
     static native void perfVsync(long handle, long periodNanos);
 
@@ -587,6 +602,9 @@ final class Native {
      */
     static native void navTransitionEnd(long handle, int key);
 
+    /** These pages and dialogs are gone, and their shaders with them: they may go through them once deleted. */
+    static native void navShadersGone(long handle, int[] pages);
+
     /**
      * A scroll view's offset, after applying {@code applied} of the scrolls
      * the core asked for. Returns bound values when a scroll value changed,
@@ -636,10 +654,12 @@ final class Native {
      * floats in {@code coords}) and whether it changed. {@code samples}: the
      * samples a move merged before its own, oldest first, 7 doubles each:
      * the finger's index, pageX, pageY (dp), pressure, tiltX, tiltY and
-     * time. {@code time} and the samples' times: uptime ms.
+     * time, and with {@code placed} 2 more, locationX and locationY, for a
+     * finger whose view is transformed (without it they are as far from the
+     * page's as the finger's). {@code time} and the samples' times: uptime ms.
      */
     static native void touch(long handle, int phase, int[] ids, int[] targets, int[] pathLengths, int[] paths,
-            float[] coords, double[] samples, boolean[] changed, long time, int activated);
+            float[] coords, double[] samples, boolean placed, boolean[] changed, long time, int activated);
 
     static native boolean hasPan(long handle, int id);
 

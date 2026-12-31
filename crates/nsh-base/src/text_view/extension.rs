@@ -19,7 +19,7 @@ use super::document::{Block, CustomNode, Document, Inline};
 /// A Markdown extension: syntax that becomes a custom node
 /// (a `TextViewCustomNode`) named `name`, which the app's `renderCustom`
 /// shows. Give it one of `pattern`, `language`, `tag` or `container`.
-#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, JsObject)]
 pub struct MarkdownExtension {
     /// The name of the nodes it makes.
     pub name: SharedString,
@@ -85,7 +85,7 @@ impl MarkdownExtension {
 /// What Markdown syntax a document is read with, beyond CommonMark and
 /// GitHub's (tables, task lists, strikethrough, autolinks, footnotes:
 /// always).
-#[derive(Debug, Clone, Copy, PartialEq, JsObject)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, JsObject)]
 pub struct MarkdownOptions {
     /// Formulas: `$…$` in text, `$$…$$` blocks (default true).
     #[prop(default = true)]

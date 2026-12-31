@@ -31,6 +31,32 @@ expect Routes: plain
 statusbar foreground=dark hidden=true animated=false
 covers [props] statusBar
 covers [nsh:rt] setup
+# base-system-bars
+tap id:case-base-system-bars
+# nsh.json's default hides the status bar; a page shows it.
+expect Plain page
+tap text:Push shown
+expect Shown page
+statusbar foreground=dark hidden=false animated=false
+# A page that fills the screen hides it, over its own `statusBar`.
+tap text:Push player
+expect Player page
+statusbar foreground=dark hidden=true animated=false
+# A dialog over it that does not set it keeps it hidden.
+tap text:Open dialog
+expect Dialog content
+statusbar foreground=dark hidden=true animated=false
+# One that sets `false` shows it.
+tap text:Show the bars
+statusbar foreground=dark hidden=false animated=false
+# Closing the dialog hides it again, popping the page shows it.
+tap text:Close dialog
+absent Dialog content
+statusbar foreground=dark hidden=true animated=false
+tap text:Pop
+expect Routes: plain > shown
+statusbar foreground=dark hidden=false animated=false
+covers [props] systemBarsHidden
 # base-alert-dialog
 tap id:case-base-alert-dialog
 # headless: its promise stays pending.
@@ -1924,6 +1950,21 @@ event id:kept-content onScrollEnd x=100 y=0
 expect Asks: 1
 prop id:k-dot-0 accessibilityState selected=true
 prop id:k-dot-1 accessibilityState {}
+# Two slides per view: the last two rest at the same place, the end of the
+# range. The one a pagination item asked for stays when the scroll to it
+# arrives; a swipe away and back there asks for the first of them.
+tap id:s-dot-3
+expect Photo: 3
+expect Photo changes: 1
+event id:several-content onScrollEnd x=100 y=0
+wait 50
+expect Photo: 3
+expect Photo changes: 1
+event id:several-content onScrollEnd x=0 y=0
+expect Photo: 0
+event id:several-content onScrollEnd x=100 y=0
+expect Photo: 2
+expect Photo changes: 3
 covers [nsh/base] Carousel
 covers [nsh/base] CarouselContent
 covers [nsh/base] CarouselItem
@@ -2401,6 +2442,22 @@ expect Office 17:30
 expect Inverted 12:00
 type label:Inverted 08
 expect Inverted 08:00
+# A step the app takes stays (the minutes, after the typed hour).
+event label:Appointment onFocus
+key up
+expect Appointment 09:01
+prop label:Appointment value 09:01
+event label:Appointment onBlur
+# One it refuses goes at once, a typed time when the field is left.
+prop label:Refused value 10:00
+event label:Refused onFocus
+key up
+expect Asked 11:00
+prop label:Refused value 10:00
+type label:Refused 08
+expect Asked 08:00
+event label:Refused onBlur
+prop label:Refused value 10:00
 covers [nsh/base] TimeField
 covers [props] value
 covers [props] TimeField.min
@@ -2469,6 +2526,13 @@ covers [props] Combobox.inputTestID
 covers [props] accessibilityLabel
 covers [events] onChange
 covers [events] Combobox.onConfirm
+covers [events] Combobox.onQueryChange
+# base-combobox-over-title
+tap id:case-base-combobox-over-title
+# The title is selected as a platform reports it, then pasted over.
+event id:currency onSelectionChange start=0 end=2
+type id:currency D
+expect Query: USD
 covers [events] Combobox.onQueryChange
 # base-combobox-parts
 tap id:case-base-combobox-parts
@@ -3006,6 +3070,18 @@ expect Meet: 2026-10-12T02:45
 tap label:2026-10-12
 absent TimeLabel
 prop label:Meet accessibilityValue text=2026/10/12 02:45 AM
+# Change just the hour, then restore the value from before that edit.
+tap id:meet
+type label:MeetTime 3
+expect Meet: 2026-10-12T03:45
+tap label:2026-10-12
+absent TimeLabel
+tap id:restore-time
+prop label:Meet accessibilityValue text=2026/10/12 02:45 AM
+tap id:meet
+expect S02
+tap label:2026-10-13
+expect Meet: 2026-10-13T02:45
 covers [props] DatePicker.timePrecision
 covers [props] DatePicker.hourCycle
 covers [props] DatePicker.timeLabel
@@ -3667,6 +3743,11 @@ frame label:Zoom 2 100 10 10
 event label:Zoom onAccessibilityAction actionName=increment
 expect zoom 11
 prop label:Zoom accessibilityValue min=1 max=1000 now=11 text=11
+# The script rounds numeric props to three places. The text a screen
+# reader speaks keeps every decimal of the step.
+prop label:Fine accessibilityValue min=0 max=2 now=1 text=1
+event label:Fine onAccessibilityAction actionName=increment
+prop label:Fine accessibilityValue min=0 max=2 now=1 text=1.0000000001
 # `disabled`: dimmed for screen readers, `disabled:` on the thumb (6
 # wide), drags do nothing.
 prop label:Locked accessibilityState disabled=true
@@ -4599,7 +4680,7 @@ expect Reported: none
 frame id:sidebar 0 0 150 100
 frame id:main 151 0 249 100
 frame id:aside 0 0 0 0
-prop label:Resize role adjustable
+prop label:Resize role splitter
 frame label:Resize 146 0 9 100
 style parent:parent:parent:text:"Grip 0 horizontal idle" backgroundColor #ff0000ff
 style parent:parent:parent:text:"Grip 0 horizontal idle" opacity 0.5
@@ -4949,7 +5030,26 @@ expect Accepted: private with use io;
 # A pause in typing asks for an inline completion, shown at the caret.
 type label:Complete (
 expect Inlined: 1
-expect value
+expect value.name
+# Only the first word enters the document. The rest stays at the caret.
+key mod+right
+expect Completed: use io; println.private(value)
+expect .name
+# The escaped comma and pipe are part of the first snippet choice.
+type label:Complete ,ma
+absent .name
+tap text:mapType
+# The next choice has no closing delimiter and stays literal.
+expect Completed: use io; println.private(value,Map<K, V> | null ${2|a,b)
+expect Accepted: mapType
+expect Accepted count: 3
+# Picking a snippet choice replaces the stop without re-emitting onCompletionAccept.
+expect string
+tap text:string
+expect Completed: use io; println.private(value,string ${2|a,b)
+expect Accepted: mapType
+expect Accepted count: 3
+absent Map<K, V> | null
 # The fifth editor's diagnostics: the unnecessary code in its part's
 # style, the deprecated code (also a warning) struck through and underlined.
 style span:unused color #00ff00ff
@@ -5154,6 +5254,64 @@ tap id:query
 expect Offset: 12
 covers [nsh/base] Editor
 
+# base-editor-edits
+tap id:case-base-editor-edits
+expect Edits: none
+# Two carets, the last in the text first.
+tap id:carets
+expect Edits: 2:3-2:3=! 0:3-0:3=!
+# Undo reports what it took back.
+tap id:undo
+expect Edits: 2:3-2:4=- 0:3-0:4=-
+# One edit for every match replaced.
+tap id:replace-all
+expect Edits: 2:0-2:3=quux 0:0-0:3=quux
+# Replacing $ twice adds a suffix to two successive lines.
+tap id:ends
+tap id:suffix
+expect Edits: 0:4-0:4=!
+tap id:suffix
+expect Edits: 1:3-1:3=!
+# After replacing the last x in quux, x*$ wraps to the first line.
+tap id:trailing-x
+tap id:suffix
+expect Edits: 2:3-2:4=!
+tap id:suffix
+expect Edits: 0:5-0:5=!
+covers [nsh/base] Editor
+
+# base-editor-value-selection
+tap id:case-base-editor-value-selection
+tap id:select
+tap id:read
+expect Value selection: 1:0-1:3
+# A line above: the selection goes down with its text.
+tap id:add-line
+tap id:read
+expect Value selection: 2:0-2:3
+# Two letters selected, the second replaced by a wider character: the end
+# goes to the character's start.
+tap id:narrow
+tap id:read
+expect Value selection: 0:0-0:2
+tap id:wide
+tap id:read
+expect Value selection: 0:0-0:1
+# A command that reads the selected text finds its next occurrence.
+tap id:next
+tap id:read
+expect Value selection: 0:0-0:1 0:2-0:3
+expect Primary column: 3
+# Changing only the primary selection updates both the event and the ref.
+tap id:swap
+expect Primary column: 1
+tap id:read
+expect Value selection: 0:2-0:3 0:0-0:1
+# From HTTPP|arser move back to P, then select Parser.
+tap id:subword
+tap id:read
+expect Value selection: 0:4-0:10
+
 # base-diff
 tap id:case-base-diff
 # Two changes, one line each, with a line of context around them: the
@@ -5202,13 +5360,16 @@ expect Add new 0-0
 # its text.
 tap id:select
 expect Selected: true new 0-0 alpha
-# A patch of two files: each under the app's header, told the file.
+# Two mails of git format-patch. The part of a diff in the first message is
+# text; git applies the whole diff in the second, so it is a file too.
+# Each file has its own header and collapses independently.
 expect File 0 a.ts modified +1 -1
-expect File 1 b.ts added +1 -0
+expect File 1 notes.ts modified +1 -1
+expect File 2 b/a.ts added +1 -0
 expect BETA
 # The files, and their changes counted across them.
 tap id:files
-expect Files: a.ts@0 b.ts@1 hunks 0:0 1:1
+expect Files: a.ts@0 notes.ts@1 b/a.ts@2 hunks 0:0 1:1 2:2
 # A line's file and its number in that file, from either side; none past the last.
 tap id:line-info
 expect Line info: 1:1 0:2 null
@@ -5217,6 +5378,7 @@ tap id:file-0
 expect Toggled: a.ts true
 expect File 0 a.ts modified +1 -1 collapsed
 absent BETA
+expect gamma
 tap id:file-0
 expect Toggled: a.ts false
 expect BETA
@@ -5245,6 +5407,7 @@ expect line TWENTY-FIVE
 # changed only there counts no change.
 tap id:whitespace
 expect Whitespace: 0 0 0
+expect Renamed (100%)  old.ts → new.ts
 covers [props] DiffView.softWrap
 covers [props] DiffView.annotations
 covers [props] DiffView.renderAnnotation
@@ -5487,6 +5650,15 @@ expect Body 0,3999840 3500000x4000000 in 300x160
 tap id:read
 expect Read 0,3999840
 covers [events] onScroll
+# The driver does not report native scrollTo offsets back to the app.
+# A scaled axis tracks its own offset. Hold A until only E is in view.
+expect Columns: 0-4
+touch start text:A 20 10
+touch move 376 10
+expect Columns: 4-5
+touch end 376 10
+expect Moved B,C,D,E,A
+covers [events] DataTable.onColumnMove
 
 # base-data-table-fit-grow
 tap id:case-base-data-table-fit-grow
@@ -5496,6 +5668,31 @@ expect Name
 tap id:widths
 expect Widths: fill 390 fitted true
 
+# base-data-table-late-selection
+tap id:case-base-data-table-late-selection
+tap id:read
+expect Late selection: 1: cleared
+# The rows alone do not show it; the columns do.
+tap id:rows
+tap id:read
+expect Late selection: 2: cleared
+tap id:columns
+tap id:read
+expect Late selection: 3: 1,1
+# Without the rows, then without the columns, and back.
+tap id:rows
+tap id:read
+expect Late selection: 4: cleared
+tap id:rows
+tap id:read
+expect Late selection: 5: 1,1
+tap id:columns
+tap id:read
+expect Late selection: 6: cleared
+tap id:columns
+tap id:read
+expect Late selection: 7: 1,1
+
 # base-rich-editor-session
 tap id:case-base-rich-editor-session
 tap text:RunSession
@@ -5503,6 +5700,11 @@ expect Schema: doc,paragraph,text 0 doc
 expect Parse: 2 heading
 expect References: [Guide](/guide)
 expect Nested emphasis: Note[bold,italic]: save[bold]
+expect Beside CJK text: 注意：[bold]1~3天或5~7天[]
+expect Unicode spaces: true Plan bold
+expect Soft break: true bold true
+expect Blank line in a paragraph: 1 true bold
+expect Marked punctuation: 点击[]“保存”[bold]继续[]
 expect Link label: https://example.org /guide Guide
 expect URL labels: true /doc true /map.png
 expect Destinations: docs\#intro My Docs\#1.png
@@ -5706,6 +5908,7 @@ expect ReplaceCurrent: true false one 2 one|2 []
 expect ReplaceNoWrap: true 0ne 2 one|2 7-8
 expect ReplaceAll: true 1 two 1|1 0 one two one|one
 expect Regexp: 1-3,4-6 ba dc efg
+expect LineEnds: 5 2 a!|b 6
 expect Invalid: true 0 false false
 expect Literal: 1 true
 expect Without: true 0
@@ -5730,6 +5933,7 @@ expect Text: More Inside
 expect Closed: detailsSummary,detailsContent
 expect Insert: details,horizontalRule,paragraph folds=1
 expect Without: threw
+expect Markdown: eq=true open=true closed=false head=true/true
 covers [nsh/base] Details
 covers [nsh/base] createRichEditor
 covers [nsh/base] StarterKit
@@ -5738,6 +5942,7 @@ covers [nsh/base] StarterKit
 tap id:case-base-rich-editor-kit
 tap text:RunKit
 expect Kit: true true true
+expect Past the end: true true Hello!
 expect Configure: false true unknown
 expect Block image: true false
 expect Inline image saved: true <p>a</p><img src="a.png"><p>b</p>
@@ -5751,6 +5956,7 @@ expect Both: threw
 expect Duplicate: threw
 expect Classes: starterKit,doc,paragraph,heading,blockquote,bulletList,orderedList,listItem,taskList,taskItem,codeBlock,codeBlockHighlight,hardBreak,horizontalRule,image,bold,italic,strike,code,underline,link,highlight,subscript,superscript,textStyle,textAlign,history,trailingNode,typography,listKeymap
 expect Language: null rust true
+expect Pre-wrap HTML: "  a   b  " "Hello world" false
 covers [nsh/base] Blockquote
 covers [nsh/base] Bold
 covers [nsh/base] BulletList
@@ -5894,6 +6100,30 @@ absent Shown later
 tap text:CommitHeld
 expect Shown later
 covers [nsh/base] RichDecorationViewProps
+
+# base-rich-editor-conceal
+tap id:case-base-rich-editor-conceal
+expect See 🌙 tonight
+absent See **🌙** tonight
+# Insert before the decorated text. From there the fifth Right crosses
+# the opening ** and the emoji, so the next letter stays visible.
+type label:Syntax
+key ctrl+home
+type label:Syntax >
+expect >See 🌙 tonight
+key right
+key right
+key right
+key right
+key right
+type label:Syntax !
+expect >See 🌙! tonight
+tap text:RevealSyntax
+expect >See **🌙!** tonight
+tap text:UndoInsert
+expect >See **🌙** tonight
+absent >See **🌙!** tonight
+covers [nsh/base] RichEditorPlugin
 
 # base-rich-editor-paste-hooks
 tap id:case-base-rich-editor-paste-hooks
@@ -6130,6 +6360,11 @@ expect let more = 2;
 style span:stale color #ff0000ff
 style span:fresh color #00ff00ff
 style span:more color #953800ff
+style span:strong fontWeight 700
+style span:strong color #0a0a0aff
+style span:slant fontStyle italic
+style span:slant color #0a0a0aff
+style span:as color #8250dfff
 # The built-in highlighting is off: once the syntaxes could have loaded,
 # Rust's `let` is still the plain foreground (#8250dfff, the keyword color,
 # with it on).
@@ -6161,7 +6396,7 @@ tap id:reveal
 expect ⋯ 16
 expect Scrolled: 760 900
 expect line 41
-# b.txt's line 22 is row 15 of 17 (300): its bottom at the viewport's.
+# Line 22 of "b.txt " is row 15 of 17 (300), aligned to the viewport bottom.
 tap id:reveal-patch
 expect Patch scrolled: 220
 expect b22

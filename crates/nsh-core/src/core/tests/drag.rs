@@ -57,7 +57,7 @@ const DESTINATION: [EventKind; 4] = [
 /// A source (2, 0 to 40) above a destination that takes everything (4, 40
 /// to 140) holding one that takes only "bot" (8, its top half), and one
 /// that refuses everything (6, 140 to 240).
-fn board() -> Core<FakeEngine> {
+pub(super) fn board() -> Core<FakeEngine> {
     use StyleValue::Number;
     let mut c = core();
     add(&mut c, 2, Tag::View, ROOT_ID, &[("height", Number(40.0))]);
@@ -89,7 +89,7 @@ fn board() -> Core<FakeEngine> {
 }
 
 /// The drag events JS got since the last call: `(view, event, y)`.
-fn drag_events(c: &mut Core<FakeEngine>) -> Vec<(NodeId, EventKind, f32)> {
+pub(super) fn drag_events(c: &mut Core<FakeEngine>) -> Vec<(NodeId, EventKind, f32)> {
     js_events(c)
         .into_iter()
         .filter_map(|(id, kind, payload)| match payload {
@@ -99,7 +99,7 @@ fn drag_events(c: &mut Core<FakeEngine>) -> Vec<(NodeId, EventKind, f32)> {
         .collect()
 }
 
-fn send(c: &mut Core<FakeEngine>, phase: TouchPhase, pointer: PointerType, y: f32) {
+pub(super) fn send(c: &mut Core<FakeEngine>, phase: TouchPhase, pointer: PointerType, y: f32) {
     c.component_event(
         ROOT_ID,
         EventKind::Touch,
@@ -107,7 +107,7 @@ fn send(c: &mut Core<FakeEngine>, phase: TouchPhase, pointer: PointerType, y: f3
     );
 }
 
-fn data(c: &Core<FakeEngine>, id: NodeId) -> Vec<&'static str> {
+pub(super) fn data(c: &Core<FakeEngine>, id: NodeId) -> Vec<&'static str> {
     let key = c.key(id).unwrap();
     c.nodes[key as usize].rare().data.to_vec()
 }
@@ -245,12 +245,16 @@ fn escape_cancels_the_drag_and_a_cancelled_touch_too() {
         MountItem::Keymap(k) => Some(k.clone()),
         _ => None,
     });
-    assert!(keymap.is_some_and(|k| k.bindings().iter().any(|b| b.id == overlay::ESCAPE_BINDING)));
+    assert!(keymap.is_some_and(|k| {
+        k.bindings()
+            .iter()
+            .any(|b| b.id == overlay::DRAG_ESCAPE_BINDING)
+    }));
     drag_events(&mut c);
     c.component_event(
         ROOT_ID,
         EventKind::KeyCommand,
-        &EventPayload::Value(PayloadValue::Number(overlay::ESCAPE_BINDING as f64)),
+        &EventPayload::Value(PayloadValue::Number(overlay::DRAG_ESCAPE_BINDING as f64)),
     );
     assert_eq!(drag_events(&mut c), [(8, EventKind::DragLeave, 0.0),]);
     // The rest of the gesture moves nothing.
@@ -423,6 +427,174 @@ fn a_held_drag_steps_the_scroll_view_near_whose_edge_it_is() {
     c.set_scroll_offset(2, point(px(0.0), px(700.0)), u32::MAX);
     assert_eq!(step(&mut c, 296.0), None);
     assert!(step(&mut c, 4.0).unwrap() < 700.0);
+}
+
+/// A list of 12 rows of 100 in 300, along the page and laid out in
+/// `direction`, or down it (`None`), with `inset` before its rows, at
+/// `offset`: how far a drag held at `at` along it steps it on `os`.
+fn list_step(
+    (os, idiom): (crate::platform::Os, crate::platform::Idiom),
+    direction: Option<&'static str>,
+    inset: f32,
+    offset: f32,
+    at: f32,
+) -> Option<f32> {
+    use StyleValue::{Number, Str};
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os,
+        idiom,
+        ..crate::element::Environment::default()
+    });
+    add(&mut c, 2, Tag::View, ROOT_ID, &[("height", Number(40.0))]);
+    let style = [
+        ("height", Number(300.0)),
+        ("width", Number(300.0)),
+        ("direction", Str(direction.unwrap_or("ltr"))),
+    ];
+    add(&mut c, 4, Tag::List, ROOT_ID, &style);
+    let along = |v: f32| match direction {
+        Some(_) => (v, 0.0),
+        None => (0.0, v),
+    };
+    let (left, top) = along(inset);
+    let inset = crate::EdgeInsets {
+        left: px(left),
+        top: px(top),
+        ..Default::default()
+    };
+    let set = |id, prop| Op::SetProp { id, prop };
+    apply(
+        &mut c,
+        vec![
+            set(2, Prop::DragValue(Some(DragValue::default()))),
+            set(4, Prop::Horizontal(direction.is_some())),
+            set(4, Prop::Count(12)),
+            set(4, Prop::EstimatedItemSize(px(100.0))),
+            set(4, Prop::Scroll(crate::ops::ScrollProp::ContentInset(inset))),
+        ],
+    );
+    c.commit();
+    let (x, y) = along(offset);
+    c.set_scroll_offset(4, point(px(x), px(y)), u32::MAX);
+    c.commit();
+    let (x, y) = match direction {
+        Some(_) => (at, 190.0),
+        None => (150.0, 40.0 + at),
+    };
+    for (phase, x, y) in [(TouchPhase::Start, 10.0, 10.0), (TouchPhase::Move, x, y)] {
+        let e = touch(phase, PointerType::Mouse, x, y, &[2, ROOT_ID]);
+        c.component_event(ROOT_ID, EventKind::Touch, &e);
+    }
+    let session = c.drag.session().unwrap();
+    c.drag_tick(session);
+    let batch = c.commit()?;
+    batch.items.iter().find_map(|item| match item {
+        MountItem::Command {
+            id: 4,
+            command: Command::ScrollTo { x, y, .. },
+        } => Some(if direction.is_some() { x.0 } else { y.0 } - offset),
+        _ => None,
+    })
+}
+
+/// A right-to-left list starts at its right: a drag held near its left edge
+/// scrolls it onward, one near its right edge back. A terminal draws it from
+/// the left.
+#[test]
+fn a_held_drag_steps_a_right_to_left_list_towards_the_edge_it_is_near() {
+    use crate::platform::{Idiom, Os};
+    let window = (Os::MacOs, Idiom::Desktop);
+    let terminal = (Os::MacOs, Idiom::Terminal);
+    for (on, direction, onward, back) in [
+        (window, None, 296.0, 4.0),
+        (window, Some("ltr"), 296.0, 4.0),
+        (window, Some("rtl"), 4.0, 296.0),
+        (terminal, Some("ltr"), 296.0, 4.0),
+        (terminal, Some("rtl"), 296.0, 4.0),
+    ] {
+        let step = |offset, at| list_step(on, direction, 0.0, offset, at);
+        let what = format!("{on:?} {direction:?}");
+        let (there, here) = (step(400.0, onward).unwrap(), step(400.0, back).unwrap());
+        assert!(there > 0.0 && here == -there, "{what}: {there} {here}");
+        assert_eq!(step(400.0, 150.0), None, "{what}");
+        // At its start only onward, at its end only back.
+        assert!(step(0.0, onward).unwrap() > 0.0, "{what}");
+        assert_eq!(step(0.0, back), None, "{what}");
+        assert_eq!(step(900.0, onward), None, "{what}");
+        assert!(step(900.0, back).unwrap() < 0.0, "{what}");
+    }
+}
+
+/// `contentInset` keeps room before the first row, which offsets before 0
+/// show: a drag held near that edge scrolls back over it and stays there. In a
+/// browser offsets start at 0.
+#[test]
+fn a_held_drag_steps_a_list_back_over_the_room_before_it() {
+    use crate::platform::{Idiom, Os};
+    for (direction, back) in [(None, 4.0), (Some("ltr"), 4.0), (Some("rtl"), 296.0)] {
+        let step = |offset| {
+            let on = (Os::MacOs, Idiom::Desktop);
+            list_step(on, direction, 40.0, offset, back)
+        };
+        let on = (Os::Android, Idiom::Phone);
+        assert_eq!(list_step(on, direction, 40.0, -35.0, back), Some(-5.0));
+        assert_eq!(step(-40.0), None, "{direction:?}");
+        assert_eq!(step(-35.0), Some(-5.0), "{direction:?}");
+        assert!(step(0.0).unwrap() < 0.0, "{direction:?}");
+        // Past the range at either end, as under a navigation bar on iOS: not
+        // back into it, away from the edge.
+        assert_eq!(step(-100.0), None, "{direction:?}");
+        let ahead = list_step(
+            (Os::Ios, Idiom::Phone),
+            direction,
+            40.0,
+            950.0,
+            300.0 - back,
+        );
+        assert_eq!(ahead, None, "{direction:?}");
+        let on = (Os::Web, Idiom::Desktop);
+        assert_eq!(list_step(on, direction, 40.0, 0.0, back), None);
+    }
+}
+
+/// A list in its parent's viewport has no offset of its own, so no room of a
+/// `contentInset` to go back over: the view around it scrolls.
+#[test]
+fn a_held_drag_steps_the_view_around_a_list_in_its_viewport() {
+    use StyleValue::Number;
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &[("height", Number(40.0))]);
+    add(
+        &mut c,
+        4,
+        Tag::Scroll,
+        ROOT_ID,
+        &at(0.0, 40.0, 300.0, 300.0),
+    );
+    add(&mut c, 6, Tag::List, 4, &[]);
+    let set = |id, prop| Op::SetProp { id, prop };
+    let inset = crate::EdgeInsets {
+        top: px(40.0),
+        ..Default::default()
+    };
+    apply(
+        &mut c,
+        vec![
+            set(2, Prop::DragValue(Some(DragValue::default()))),
+            set(6, Prop::ListViewport(crate::ListViewport::Parent)),
+            set(6, Prop::Count(12)),
+            set(6, Prop::EstimatedItemSize(px(100.0))),
+            set(6, Prop::Scroll(crate::ops::ScrollProp::ContentInset(inset))),
+        ],
+    );
+    c.commit();
+    c.commit();
+    hold(&mut c, 2, (10.0, 44.0));
+    // At the start of both: nothing to go back to.
+    assert!(c.auto_scroll().is_none());
+    hold(&mut c, 2, (10.0, 336.0));
+    assert_eq!(c.auto_scroll().map(|(id, _)| id), Some(4));
 }
 
 #[test]
@@ -634,6 +806,533 @@ fn auto_scroll_sorts_many_overlapping_scroll_views_without_panicking() {
         "expected deepest scroll view ({deepest}), got {scrolled:?}"
     );
     assert!(scrolled[0].1 > 0.0, "{scrolled:?}");
+}
+
+/// `source` drags from here on, with the pointer at `at`.
+fn hold(c: &mut Core<FakeEngine>, source: NodeId, at: (f32, f32)) {
+    apply(
+        c,
+        vec![Op::SetProp {
+            id: source,
+            prop: Prop::DragValue(Some(DragValue::default())),
+        }],
+    );
+    c.commit();
+    let path = [source, ROOT_ID];
+    for (phase, x) in [(TouchPhase::Start, at.0 - 10.0), (TouchPhase::Move, at.0)] {
+        c.component_event(
+            ROOT_ID,
+            EventKind::Touch,
+            &touch(phase, PointerType::Mouse, x, at.1, &path),
+        );
+    }
+}
+
+/// The destination the drag going on is over with the pointer at `(x, y)`,
+/// and where the pointer is in it.
+fn over(c: &mut Core<FakeEngine>, source: NodeId, x: f32, y: f32) -> Option<(NodeId, f32, f32)> {
+    // Off everything first, so the way in is always told.
+    for (x, y) in [(-1000.0, -1000.0), (x, y)] {
+        js_events(c);
+        c.component_event(
+            ROOT_ID,
+            EventKind::Touch,
+            &touch(
+                TouchPhase::Move,
+                PointerType::Mouse,
+                x,
+                y,
+                &[source, ROOT_ID],
+            ),
+        );
+    }
+    js_events(c)
+        .into_iter()
+        .find_map(|(id, kind, payload)| match payload {
+            EventPayload::Drag(e) if kind == EventKind::DragOver => {
+                Some((id, e.position.x.0, e.position.y.0))
+            }
+            _ => None,
+        })
+}
+
+/// A source (2) and a view of `tag` and `style` (4) at 100, 100 of 100 by
+/// 100 holding a destination (6) at 50, 50 in it of 200 by 200.
+fn clipping(tag: Tag, style: &[(&'static str, StyleValue<'static>)]) -> Core<FakeEngine> {
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &at(0.0, 0.0, 20.0, 20.0));
+    let mut around = at(100.0, 100.0, 100.0, 100.0).to_vec();
+    around.extend_from_slice(style);
+    add(&mut c, 4, tag, ROOT_ID, &around);
+    add(&mut c, 6, Tag::View, 4, &at(50.0, 50.0, 200.0, 200.0));
+    apply(&mut c, listen(6, &DESTINATION));
+    hold(&mut c, 2, (15.0, 10.0));
+    c
+}
+
+#[test]
+fn a_destination_takes_a_drag_only_where_the_views_around_it_show_it() {
+    use StyleValue::Str;
+    // Nothing clips: all of it, past the view it is in too.
+    let mut c = clipping(Tag::View, &[]);
+    assert_eq!(over(&mut c, 2, 160.0, 160.0), Some((6, 10.0, 10.0)));
+    assert_eq!(over(&mut c, 2, 250.0, 160.0), Some((6, 100.0, 10.0)));
+    // Clipped at 200: where the pointer is in it is by its whole box.
+    let clips: [(Tag, &[(&str, StyleValue<'static>)]); 3] = [
+        (Tag::Scroll, &[]),
+        (Tag::View, &[("overflow", Str("hidden"))]),
+        (Tag::View, &[("clipPath", Str("inset(0px)"))]),
+    ];
+    for (tag, style) in clips {
+        let mut c = clipping(tag, style);
+        assert_eq!(over(&mut c, 2, 160.0, 160.0), Some((6, 10.0, 10.0)));
+        assert_eq!(over(&mut c, 2, 199.5, 160.0), Some((6, 49.5, 10.0)));
+        for (x, y) in [(200.0, 160.0), (250.0, 160.0), (160.0, 200.0)] {
+            assert_eq!(over(&mut c, 2, x, y), None, "{tag:?} {style:?} {x} {y}");
+        }
+        // The release looks again too.
+        c.component_event(
+            ROOT_ID,
+            EventKind::Touch,
+            &touch(
+                TouchPhase::End,
+                PointerType::Mouse,
+                250.0,
+                160.0,
+                &[2, ROOT_ID],
+            ),
+        );
+        assert!(drag_events(&mut c).is_empty());
+    }
+    // Its own `clipPath` cuts it as it does for a press.
+    let mut c = clipping(Tag::View, &[]);
+    let mut own = at(50.0, 50.0, 200.0, 200.0).to_vec();
+    own.push(("clipPath", Str("inset(0px 150px 0px 0px)")));
+    apply(&mut c, vec![style_op(6, &own)]);
+    c.commit();
+    assert_eq!(over(&mut c, 2, 190.0, 160.0), Some((6, 40.0, 10.0)));
+    assert_eq!(over(&mut c, 2, 210.0, 160.0), None);
+}
+
+/// A view clips where it is drawn, not where it is laid out: a destination
+/// in a panel moved from its place is not refused where it shows.
+#[test]
+fn a_view_moved_from_its_place_clips_where_it_is_drawn() {
+    use StyleValue::{Number, Str};
+    // Clips from 140 to 240, the destination in it laid out from 150 to 350.
+    for by in ["translateX(40px)", "translateX(40%)"] {
+        let mut c = clipping(
+            Tag::View,
+            &[("overflow", Str("hidden")), ("transform", Str(by))],
+        );
+        assert_eq!(over(&mut c, 2, 220.0, 160.0).map(|o| o.0), Some(6), "{by}");
+        assert_eq!(over(&mut c, 2, 245.0, 160.0), None, "{by}");
+    }
+    // A scale is not worked out: it cuts nothing off.
+    let mut c = clipping(
+        Tag::View,
+        &[("overflow", Str("hidden")), ("transform", Str("scale(2)"))],
+    );
+    assert_eq!(over(&mut c, 2, 220.0, 160.0).map(|o| o.0), Some(6));
+
+    // A sidebar (6) stuck at the top of the page's scroll view (2), with a
+    // list 200 high (8) in it: laid out 500 above, drawn from 0 to 200.
+    let mut c = core();
+    add(
+        &mut c,
+        2,
+        Tag::Scroll,
+        ROOT_ID,
+        &[("height", Number(400.0))],
+    );
+    add(&mut c, 4, Tag::View, 2, &[("height", Number(2000.0))]);
+    let sticky = [
+        ("position", Str("sticky")),
+        ("top", Number(0.0)),
+        ("height", Number(300.0)),
+    ];
+    add(&mut c, 6, Tag::View, 4, &sticky);
+    add(&mut c, 8, Tag::Scroll, 6, &[("height", Number(200.0))]);
+    add(&mut c, 10, Tag::View, 8, &[("height", Number(1500.0))]);
+    add(&mut c, 12, Tag::View, ROOT_ID, &[("height", Number(20.0))]);
+    apply(&mut c, listen(10, &DESTINATION));
+    hold(&mut c, 12, (15.0, 410.0));
+    for offset in [0.0, 500.0] {
+        c.set_scroll_offset(2, point(px(0.0), px(offset)), u32::MAX);
+        assert_eq!(over(&mut c, 12, 15.0, 100.0).map(|o| o.0), Some(10));
+        assert_eq!(over(&mut c, 12, 15.0, 250.0), None, "{offset}");
+    }
+}
+
+#[test]
+fn a_clipped_destination_leaves_the_drag_to_the_one_around_or_beside_it() {
+    use StyleValue::Number;
+    // 8 holds a scroll view (10) whose content reaches past it into the
+    // rest of 8 and over its neighbor (14).
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &at(0.0, 0.0, 20.0, 20.0));
+    add(&mut c, 8, Tag::View, ROOT_ID, &at(0.0, 100.0, 100.0, 200.0));
+    add(&mut c, 10, Tag::Scroll, 8, &at(0.0, 0.0, 100.0, 100.0));
+    add(&mut c, 12, Tag::View, 10, &[("height", Number(400.0))]);
+    add(
+        &mut c,
+        14,
+        Tag::View,
+        ROOT_ID,
+        &at(0.0, 300.0, 200.0, 200.0),
+    );
+    for id in [8, 12, 14] {
+        apply(&mut c, listen(id, &DESTINATION));
+    }
+    hold(&mut c, 2, (15.0, 10.0));
+    assert_eq!(over(&mut c, 2, 50.0, 150.0), Some((12, 50.0, 50.0)));
+    assert_eq!(over(&mut c, 2, 50.0, 250.0), Some((8, 50.0, 150.0)));
+    assert_eq!(over(&mut c, 2, 50.0, 350.0), Some((14, 50.0, 50.0)));
+}
+
+#[test]
+fn scrolling_under_a_held_drag_brings_a_destination_in_and_out_of_the_clip() {
+    use EventKind::*;
+    use StyleValue::Number;
+    // A scroll view 300 high; its destination (6) is at 400 to 500, so it
+    // shows only once scrolled past 100.
+    let mut c = core();
+    add(
+        &mut c,
+        2,
+        Tag::Scroll,
+        ROOT_ID,
+        &[("height", Number(300.0))],
+    );
+    add(&mut c, 4, Tag::View, 2, &[("height", Number(1000.0))]);
+    add(&mut c, 6, Tag::View, 4, &at(0.0, 400.0, 100.0, 100.0));
+    add(&mut c, 8, Tag::View, ROOT_ID, &[("height", Number(20.0))]);
+    apply(&mut c, listen(6, &DESTINATION));
+    // Below the scroll view, over where 6 is laid out.
+    hold(&mut c, 8, (15.0, 410.0));
+    let session = c.drag.session().unwrap();
+    let scrolled = |c: &mut Core<FakeEngine>, y: f32| {
+        c.set_scroll_offset(2, point(px(0.0), px(y)), u32::MAX);
+        c.drag_tick(session);
+        drag_events(c)
+    };
+    assert!(scrolled(&mut c, 0.0).is_empty());
+    let to = |c: &mut Core<FakeEngine>, phase, y| {
+        c.component_event(
+            ROOT_ID,
+            EventKind::Touch,
+            &touch(phase, PointerType::Mouse, 15.0, y, &[8, ROOT_ID]),
+        );
+    };
+    to(&mut c, TouchPhase::Move, 150.0);
+    assert!(drag_events(&mut c).is_empty());
+    assert_eq!(
+        scrolled(&mut c, 300.0),
+        [(6, DragEnter, 0.0), (6, DragOver, 50.0)]
+    );
+    assert_eq!(data(&c, 6), ["drag-over"]);
+    // Scrolled back out from under the pointer.
+    assert_eq!(scrolled(&mut c, 100.0), [(6, DragLeave, 0.0)]);
+    assert!(data(&c, 6).is_empty());
+    // Over it again, then released where it is laid out but clipped.
+    assert_eq!(scrolled(&mut c, 300.0).len(), 2);
+    c.set_scroll_offset(2, point(px(0.0), px(0.0)), u32::MAX);
+    to(&mut c, TouchPhase::End, 410.0);
+    assert_eq!(drag_events(&mut c), [(6, DragLeave, 0.0)]);
+}
+
+#[test]
+fn a_popup_in_a_scroll_view_is_not_clipped_by_it() {
+    use StyleValue::Number;
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &at(0.0, 0.0, 20.0, 20.0));
+    add(&mut c, 4, Tag::Scroll, ROOT_ID, &at(0.0, 50.0, 100.0, 50.0));
+    // `position: fixed`, holding a view that clips and one in it.
+    add(
+        &mut c,
+        6,
+        Tag::View,
+        4,
+        &[
+            ("position", StyleValue::Str("fixed")),
+            ("left", Number(150.0)),
+            ("top", Number(200.0)),
+            ("width", Number(100.0)),
+            ("height", Number(100.0)),
+            ("overflow", StyleValue::Str("hidden")),
+        ],
+    );
+    add(&mut c, 8, Tag::View, 6, &at(50.0, 0.0, 100.0, 50.0));
+    apply(&mut c, listen(8, &DESTINATION));
+    c.commit();
+    hold(&mut c, 2, (15.0, 10.0));
+    assert_eq!(over(&mut c, 2, 210.0, 210.0), Some((8, 10.0, 10.0)));
+    // Its own clip counts.
+    assert_eq!(over(&mut c, 2, 260.0, 210.0), None);
+}
+
+#[test]
+fn a_clipped_scroll_view_does_not_step_where_it_does_not_show() {
+    use StyleValue::Number;
+    // An outer scroll view (4) 200 high; the one in it (8) is laid out from
+    // 100 to 400, so its bottom edge is out of sight at 400.
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &at(300.0, 0.0, 20.0, 20.0));
+    add(
+        &mut c,
+        4,
+        Tag::Scroll,
+        ROOT_ID,
+        &[("height", Number(200.0))],
+    );
+    add(&mut c, 6, Tag::View, 4, &[("height", Number(400.0))]);
+    add(&mut c, 8, Tag::Scroll, 6, &at(0.0, 100.0, 100.0, 300.0));
+    add(&mut c, 10, Tag::View, 8, &[("height", Number(1000.0))]);
+    hold(&mut c, 2, (15.0, 396.0));
+    assert_eq!(c.auto_scroll(), None);
+    // Shown whole, it steps there.
+    apply(&mut c, vec![style_op(4, &[("height", Number(400.0))])]);
+    c.commit();
+    assert_eq!(c.auto_scroll().map(|(id, _)| id), Some(8));
+}
+
+/// A source (2) above a scroll view (4) at 0, 40, 300 by 300 and zoomed to
+/// `zoom`, holding a destination (6) laid out at 20, 10, 40 by 20.
+fn zoomed(zoom: f32) -> Core<FakeEngine> {
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &at(400.0, 0.0, 20.0, 20.0));
+    add(
+        &mut c,
+        4,
+        Tag::Scroll,
+        ROOT_ID,
+        &at(0.0, 40.0, 300.0, 300.0),
+    );
+    add(&mut c, 6, Tag::View, 4, &at(20.0, 10.0, 40.0, 20.0));
+    apply(&mut c, listen(6, &DESTINATION));
+    c.commit();
+    c.set_zoom(4, zoom);
+    hold(&mut c, 2, (415.0, 10.0));
+    c
+}
+
+/// Moves (or lifts) the pointer of a drag of source 2 to `(x, y)`: what the
+/// destinations hear.
+fn hears(
+    c: &mut Core<FakeEngine>,
+    phase: TouchPhase,
+    x: f32,
+    y: f32,
+) -> Vec<(NodeId, EventKind, crate::DragEvent)> {
+    js_events(c);
+    let path = [2, ROOT_ID];
+    c.component_event(
+        ROOT_ID,
+        EventKind::Touch,
+        &touch(phase, PointerType::Mouse, x, y, &path),
+    );
+    js_events(c)
+        .into_iter()
+        .filter_map(|(id, kind, payload)| match payload {
+            EventPayload::Drag(e) => Some((id, kind, *e)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_destination_in_a_zoomed_scroll_view_takes_a_drag_where_it_shows() {
+    use EventKind::*;
+    for zoom in [0.5, 1.0, 2.0] {
+        let mut c = zoomed(zoom);
+        // Where 6 shows: every side, half a point in and half a point out.
+        let (left, top) = (20.0 * zoom, 40.0 + 10.0 * zoom);
+        let (right, bottom) = (left + 40.0 * zoom, top + 20.0 * zoom);
+        let (x, y) = ((left + right) / 2.0, (top + bottom) / 2.0);
+        for (inside, outside) in [
+            ((left + 0.5, y), (left - 0.5, y)),
+            ((right - 0.5, y), (right + 0.5, y)),
+            ((x, top + 0.5), (x, top - 0.5)),
+            ((x, bottom - 0.5), (x, bottom + 0.5)),
+        ] {
+            let what = format!("zoom {zoom}, {inside:?} and {outside:?}");
+            // In: told where the pointer is in it, in its own points.
+            let heard = hears(&mut c, TouchPhase::Move, inside.0, inside.1);
+            let kinds: Vec<_> = heard.iter().map(|(id, kind, _)| (*id, *kind)).collect();
+            assert_eq!(kinds, [(6, DragEnter), (6, DragOver)], "{what}");
+            let e = &heard[1].2;
+            let own = point(px((inside.0 - left) / zoom), px((inside.1 - top) / zoom));
+            assert_eq!(
+                (e.position, e.size),
+                (own, crate::geometry::size(px(40.0), px(20.0))),
+                "{what}"
+            );
+            assert_eq!(data(&c, 6), ["drag-over"], "{what}");
+            // Out.
+            let heard = hears(&mut c, TouchPhase::Move, outside.0, outside.1);
+            let kinds: Vec<_> = heard.iter().map(|(id, kind, _)| (*id, *kind)).collect();
+            assert_eq!(kinds, [(6, DragLeave)], "{what}");
+            assert!(data(&c, 6).is_empty(), "{what}");
+        }
+        // The drop says the same place, three quarters down.
+        let heard = hears(&mut c, TouchPhase::End, x, top + 15.0 * zoom);
+        let drop = heard.iter().find(|(_, kind, _)| *kind == Drop);
+        let (id, _, e) = drop.unwrap_or_else(|| panic!("zoom {zoom}: a drop"));
+        assert_eq!(*id, 6);
+        assert_eq!(e.position, point(px(20.0), px(15.0)), "zoom {zoom}");
+        assert_eq!(e.size, crate::geometry::size(px(40.0), px(20.0)));
+        // Released below it: no drop.
+        let mut c = zoomed(zoom);
+        hears(&mut c, TouchPhase::Move, x, y);
+        let heard = hears(&mut c, TouchPhase::End, x, bottom + 0.5);
+        assert!(
+            heard.iter().all(|(_, kind, _)| *kind != Drop),
+            "zoom {zoom}"
+        );
+    }
+}
+
+#[test]
+fn a_destination_takes_a_drag_where_the_zooms_around_it_show_it() {
+    // A scroll view (8) in the zoomed one (4) with a zoom of its own; its
+    // destination (10) is laid out at 10, 10, 20 by 20.
+    for (outer, inner, right) in [(2.0, 2.0, 180.0), (2.0, 0.5, 90.0), (0.5, 2.0, 45.0)] {
+        let mut c = zoomed(outer);
+        add(&mut c, 8, Tag::Scroll, 4, &at(30.0, 30.0, 100.0, 100.0));
+        add(&mut c, 10, Tag::View, 8, &at(10.0, 10.0, 20.0, 20.0));
+        apply(&mut c, listen(10, &DESTINATION));
+        c.commit();
+        c.set_zoom(8, inner);
+        let zoom = outer * inner;
+        let left = 30.0 * outer + 10.0 * zoom;
+        assert_eq!(left + 20.0 * zoom, right);
+        let y = 40.0 + 30.0 * outer + 20.0 * zoom;
+        let got = over(&mut c, 2, right - 1.0, y);
+        assert_eq!(got, Some((10, 20.0 - 1.0 / zoom, 10.0)), "{outer}, {inner}");
+        assert_eq!(over(&mut c, 2, right + 1.0, y), None, "{outer}, {inner}");
+        assert_eq!(over(&mut c, 2, left - 1.0, y), None, "{outer}, {inner}");
+    }
+}
+
+#[test]
+fn a_clipped_destination_in_a_zoomed_scroll_view_takes_a_drag_only_where_it_shows() {
+    use EventKind::*;
+    use StyleValue::Str;
+    let size = crate::geometry::size(px(100.0), px(100.0));
+    for zoom in [0.5, 2.0] {
+        // 10, 100 by 100, shows only its left 40 and its top 30: cut off by
+        // the scroll view's own edges, then by a view in it.
+        for by_scroll in [true, false] {
+            let mut c = zoomed(zoom);
+            let (left, top) = if by_scroll {
+                let (left, top) = (300.0 / zoom - 40.0, 300.0 / zoom - 30.0);
+                add(&mut c, 10, Tag::View, 4, &at(left, top, 100.0, 100.0));
+                (left, top)
+            } else {
+                let mut around = at(30.0, 60.0, 50.0, 50.0).to_vec();
+                around.push(("overflow", Str("hidden")));
+                add(&mut c, 8, Tag::View, 4, &around);
+                add(&mut c, 10, Tag::View, 8, &at(10.0, 20.0, 100.0, 100.0));
+                (40.0, 80.0)
+            };
+            apply(&mut c, listen(10, &DESTINATION));
+            c.commit();
+            // The pointer at `x`, `y` of the destination, in its own points.
+            let to = |c: &mut Core<FakeEngine>, phase, x: f32, y: f32| {
+                hears(c, phase, (left + x) * zoom, 40.0 + (top + y) * zoom)
+            };
+            for (x, y) in [(1.0, 1.0), (39.0, 1.0), (1.0, 29.0), (39.0, 29.0)] {
+                let what = format!("zoom {zoom}, by the scroll view {by_scroll}, {x}, {y}");
+                let heard = to(&mut c, TouchPhase::Move, x, y);
+                let over = heard.iter().find(|(_, kind, _)| *kind == DragOver);
+                let (id, _, e) = over.unwrap_or_else(|| panic!("{what}: over it"));
+                assert_eq!(
+                    (*id, e.position, e.size),
+                    (10, point(px(x), px(y)), size),
+                    "{what}"
+                );
+            }
+            // Cut off there, though still in its box.
+            for (x, y) in [(41.0, 1.0), (1.0, 31.0), (41.0, 31.0), (99.0, 99.0)] {
+                let what = format!("zoom {zoom}, by the scroll view {by_scroll}, {x}, {y}");
+                to(&mut c, TouchPhase::Move, 20.0, 15.0);
+                let heard = to(&mut c, TouchPhase::Move, x, y);
+                let kinds: Vec<_> = heard.iter().map(|(id, kind, _)| (*id, *kind)).collect();
+                assert_eq!(kinds, [(10, DragLeave)], "{what}");
+            }
+            // Released on the part that shows.
+            let heard = to(&mut c, TouchPhase::End, 39.0, 29.0);
+            let drop = heard.iter().find(|(_, kind, _)| *kind == Drop);
+            let (_, _, e) = drop.unwrap_or_else(|| panic!("zoom {zoom}: a drop"));
+            assert_eq!((e.position, e.size), (point(px(39.0), px(29.0)), size));
+        }
+    }
+}
+
+#[test]
+fn of_two_destinations_the_one_that_shows_smaller_gets_the_drag() {
+    // 8 lies over 6 with more points, and shows smaller: 6 is zoomed.
+    let mut c = zoomed(3.0);
+    add(&mut c, 8, Tag::View, ROOT_ID, &at(60.0, 70.0, 60.0, 30.0));
+    apply(&mut c, listen(8, &DESTINATION));
+    c.commit();
+    assert_eq!(over(&mut c, 2, 90.0, 85.0), Some((8, 30.0, 15.0)));
+    assert_eq!(over(&mut c, 2, 90.0, 115.0), Some((6, 10.0, 15.0)));
+}
+
+#[test]
+fn zooming_under_a_held_drag_brings_a_destination_to_it_and_away() {
+    use EventKind::*;
+    let mut c = zoomed(1.0);
+    let session = c.drag.session().unwrap();
+    // Right of 6 as laid out, on it at 2.
+    assert!(hears(&mut c, TouchPhase::Move, 80.0, 90.0).is_empty());
+    let zoom = |c: &mut Core<FakeEngine>, zoom: f32| {
+        c.set_zoom(4, zoom);
+        c.drag_tick(session);
+        drag_events(c)
+    };
+    assert_eq!(
+        zoom(&mut c, 2.0),
+        [(6, DragEnter, 0.0), (6, DragOver, 15.0)]
+    );
+    // The pointer rests; the place in it changed.
+    assert_eq!(zoom(&mut c, 2.5), [(6, DragOver, 10.0)]);
+    assert_eq!(zoom(&mut c, 2.5), []);
+    assert_eq!(zoom(&mut c, 1.0), [(6, DragLeave, 0.0)]);
+    // Released where it showed at 2.
+    let heard = hears(&mut c, TouchPhase::End, 80.0, 90.0);
+    assert!(heard.is_empty(), "{heard:?}");
+}
+
+#[test]
+fn a_scroll_view_in_a_zoomed_one_steps_near_its_edge_as_it_shows() {
+    use StyleValue::Number;
+    for zoom in [0.5, 1.0, 2.0] {
+        // 8 is laid out at 100, 10, 60 by 80, over 1000 of content.
+        let mut c = zoomed(zoom);
+        add(&mut c, 8, Tag::Scroll, 4, &at(100.0, 10.0, 60.0, 80.0));
+        add(&mut c, 10, Tag::View, 8, &[("height", Number(1000.0))]);
+        c.commit();
+        let steps = |c: &mut Core<FakeEngine>, x: f32, y: f32| {
+            hears(c, TouchPhase::Move, x * zoom, 40.0 + y * zoom);
+            match c.auto_scroll() {
+                Some((8, Command::ScrollTo { y, .. })) => Some(y.0),
+                other => {
+                    assert_eq!(other, None);
+                    None
+                }
+            }
+        };
+        assert_eq!(steps(&mut c, 130.0, 50.0), None, "{zoom}: its middle");
+        // The same place in it steps it as far, whatever the zoom.
+        let step = steps(&mut c, 130.0, 86.0).expect("a step");
+        let own =
+            crate::scroll::edge_speed(px(76.0), px(80.0), crate::scroll::AUTOSCROLL_INNER_ZONE);
+        assert_eq!(step, own.0, "{zoom}");
+        assert_eq!(steps(&mut c, 130.0, 92.0), None, "{zoom}: below it");
+        assert_eq!(steps(&mut c, 162.0, 86.0), None, "{zoom}: beside it");
+    }
 }
 
 /// What a drag costs per frame on a dense page, against the 8.3 ms frame of

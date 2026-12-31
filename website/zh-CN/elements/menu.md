@@ -383,7 +383,7 @@ fn delete_item(on_select: impl Fn() + 'static) -> impl IntoElement {
 
 没有 `open` 时，菜单自己保存状态（`Menu` 的初始值为 `defaultOpen`）。有 `open` 时，状态由应用持有，并在 `onOpenChange({ open, reason })` 中修改它，原因为 `"triggerPress"`、`"select"`、`"pressOutside"`、`"backdropPress"`、`"cancel"`、`"contextMenu"` 或 `"longPress"`。
 
-以弹出层呈现时，在外部按压会关闭菜单。在桌面平台上这次按压会继续传给指针下的内容，辅助按键单击除外：在打开的菜单外面右键只会把它收起，和在各平台自己的菜单外面单击一样。`closeOnPressOutside={false}` 则让菜单保持打开：`onCancel` 仍会收到这次按压，在它外面右键时也会打开这次单击要的菜单（某一行的 `onContextMenu`、平台的菜单）。列表旁的筛选菜单在 `onCancel` 里自己关闭，右键单击某一行时就能一次关掉它并打开这一行的菜单：
+以弹出层呈现时，在外部按压会关闭菜单。在桌面平台上这次按压会继续传给指针下的内容，辅助按键单击除外：在打开的菜单外面右键只会把它收起，和在各平台自己的菜单外面单击一样。切换到另一个窗口或应用时，菜单也会关闭。`closeOnPressOutside={false}` 则让菜单保持打开：`onCancel` 仍会收到这次按压，在它外面右键时也会打开这次单击要的菜单（某一行的 `onContextMenu`、平台的菜单）。列表旁的筛选菜单在 `onCancel` 里自己关闭，右键单击某一行时就能一次关掉它并打开这一行的菜单：
 
 ```tsx
 const filterOpen = signal(false);
@@ -487,7 +487,7 @@ import { MenuButton } from "nsh/base";
 </MenuButton>;
 ```
 
-条目是数据，每个都有应用自己的 `id`，由 `onSelect({ id })` 报告；勾选、`disabled` 和 `destructive`（在 iOS 上为红色，在 Android 上为主题的错误色）是条目的状态，由应用改变；带 `items` 的条目是子菜单，再加 `inline` 则是以 `label` 为标题、就地显示的分组。子菜单或分组加上 `singleSelection` 后，它自己的操作是一组单选（排序方式、外观），由应用勾选其中一项：iOS 显示为单选菜单，Android 显示为单选按钮，桌面显示为勾选标记；不加时各个勾选互相独立。这组单选只含该菜单自己的操作，其中的分组或子菜单各自设定。整个菜单的条目都是一组单选时，把它们放进一个不带标题、带 `singleSelection` 的 `inline` 分组（`{ id: "", label: "", inline: true, singleSelection: true, items }`）。子元素、`class` 和 `style` 构成触发器，在所有平台上都由应用绘制。操作的 `subtitle` 是标签下方的第二行，用系统的次要文字显示（某项设置的当前值、命令作用的对象），只在苹果平台显示：iOS，以及 macOS 14.4 及以上。Android、Windows、Linux 和更早的 macOS 只显示标签；子菜单和分组的 `subtitle` 不显示。
+条目是数据，每个都有应用自己的 `id`，由 `onSelect({ id })` 报告；勾选、`disabled` 和 `destructive`（在 iOS 上为红色，在 Android 上为主题的错误色）是条目的状态，由应用改变；带 `items` 的条目是子菜单，再加 `inline` 则是以 `label` 为标题、就地显示的分组。子菜单或分组加上 `singleSelection` 后，它自己的操作是一组单选（排序方式、外观），由应用勾选其中一项：iOS 显示为单选菜单，Android 显示为单选按钮，桌面显示为勾选标记；不加时各个勾选互相独立。这组单选只含该菜单自己的操作，其中的分组或子菜单各自设定。整个菜单的条目都是一组单选时，把它们放进一个不带标题、带 `singleSelection` 的 `inline` 分组（`{ id: "", label: "", inline: true, singleSelection: true, items }`）。子元素、`class` 和 `style` 构成触发器，在所有平台上都由应用绘制。操作或子菜单的 `subtitle` 是标签下方的第二行，用系统的次要文字显示（某项设置的当前值、命令作用的对象），只在苹果平台显示：iOS，以及 macOS 14.4 及以上。Android、Windows、Linux 和更早的 macOS 只显示标签；分组的 `subtitle` 不显示。
 
 选中一个操作会关闭菜单。加上 `closeOnSelect: false` 后，菜单在 iOS 和 Android 上保持打开，用户可以连续勾选几项：
 
@@ -503,9 +503,9 @@ import { MenuButton } from "nsh/base";
 
 每次选择都会调用 `onSelect`，你随后设置的 `items` 会立刻显示在打开的菜单里。已打开的子菜单按 `id` 识别，`id` 为空时按 `label` 识别，它外层的分组和子菜单也一样；标签会变时（如「联系人 (2)」），给它一个 `id`。iOS 15、Mac Catalyst 和桌面没有这样的系统菜单，每次选择都会关闭菜单。如果所有平台都需要连续勾选，用 `Menu`，给它的条目设 `closeOnSelect={false}`。
 
-- **iOS 和 Mac Catalyst**：触发器上覆盖一个透明的 `UIButton`，它的 `UIMenu` 是主操作：点按、VoiceOver 激活或硬件键盘都会立即打开菜单，不等待 JS。`icon` 是 SF Symbol；`title` 显示在菜单顶部。菜单从触发器处长出，展开期间触发器隐藏、收起时恢复，与系统按钮一致。VoiceOver 访问的是这个按钮（名称来自 `accessibilityLabel`），而不是它下面的触发器内容。新的 `items` 立即生效，已打开的菜单也会更新。无论菜单在触发器下方还是上方展开，条目都按给出的顺序从上到下排列；iOS 15 上 UIKit 没有固定顺序，向上展开的菜单从下往上排列，第一个条目紧挨触发器。
+- **iOS 和 Mac Catalyst**：触发器上覆盖一个透明的 `UIButton`，它的 `UIMenu` 是主操作：点按、VoiceOver 激活或硬件键盘都会立即打开菜单，不等待 JS。`icon` 是 SF Symbol；没有 `icon` 时显示 `svg`（一份 SVG 文档，按条目文字的颜色绘制）；`title` 显示在菜单顶部。菜单从触发器处长出，展开期间触发器隐藏、收起时恢复，与系统按钮一致。VoiceOver 访问的是这个按钮（名称来自 `accessibilityLabel`），而不是它下面的触发器内容。新的 `items` 立即生效，已打开的菜单也会更新。无论菜单在触发器下方还是上方展开，条目都按给出的顺序从上到下排列；iOS 15 上 UIKit 没有固定顺序，向上展开的菜单从下往上排列，第一个条目紧挨触发器。
 - **桌面（macOS、Windows、Linux）**：按下时在指针处以平台的上下文菜单显示这些条目（同 `nsh/desktop` 的 `Menu.popup`），分组之间用分隔线；不显示 `icon`、`title` 和 `destructive`。
-- **Android**：触发器上覆盖一个透明按钮，点按立即在触发器下方打开系统的弹出菜单；触发器在窗口靠末端的一半时，菜单与触发器末端对齐。`title` 是菜单的第一行，不能选择（TalkBack 读作已停用的条目）；`svg` 是一份 SVG 文档，作为条目的图标，在 Android 10 及以上按条目文字的颜色绘制（`icon` 是 iOS 用的）。勾选、单选按钮、子菜单和分组由系统绘制。新的 `items` 立即生效，已打开的菜单也会更新。点按菜单外面时，手指抬起才关闭菜单；返回键和返回手势都只关闭菜单，下面的对话框仍然打开。
+- **Android**：触发器上覆盖一个透明按钮，点按立即在触发器下方打开系统的弹出菜单；触发器在窗口靠末端的一半时，菜单与触发器末端对齐。`title` 是菜单的第一行，不能选择（TalkBack 读作已停用的条目）；`svg` 是一份 SVG 文档，作为条目的图标，在 Android 10 及以上按条目文字的颜色绘制（不显示 `icon`）。勾选、单选按钮、子菜单和分组由系统绘制。新的 `items` 立即生效，已打开的菜单也会更新。点按菜单外面时，手指抬起才关闭菜单；返回键和返回手势都只关闭菜单，下面的对话框仍然打开。
 - **Web**：视图没有系统菜单；触发器照常显示，按下不打开任何内容。在 Web 上按 `platform.os` 改用 `Menu`。
 
 | 属性 | Rust | 类型 | 默认值 | 说明 |
@@ -564,7 +564,7 @@ import { ContextMenu, MenuItem } from "nsh/base";
 />
 ```
 
-预览在手指按到触发器上时创建，按它自己的尺寸在看不见的地方排版，菜单弹出时以那一刻的样子作为图片显示；菜单关闭后移除。它创建时开始加载的数据可以在手指按住期间到达。排版完成之前，系统抬起触发器。与 `items` 一样，`preview` 只在 iOS 上使用。
+预览在手指按到触发器上时创建，按它自己的尺寸在看不见的地方排版，作为图片显示并在内容变化时重绘（频繁更新会节流）；运行中的动画在结束时呈现最终状态，而不是逐帧播放。菜单关闭后移除。它创建时开始加载的数据可以在手指按住期间或菜单打开后到达。排版完成之前，系统抬起触发器。与 `items` 一样，`preview` 只在 iOS 上使用。
 
 ## 属性
 

@@ -54,10 +54,17 @@ final class Notifications {
     private static final String EXTRA = "com.longbridge.nsh.NOTIFICATION";
     /** With {@link #EXTRA}, the id of the button pressed. */
     private static final String ACTION_EXTRA = "com.longbridge.nsh.NOTIFICATION_ACTION";
+    /** With {@link #EXTRA}, this installation's {@link #mark}, which only the intents of NSH's notifications carry. */
+    private static final String MARK_EXTRA = "com.longbridge.nsh.NOTIFICATION_MARK";
     private static final String PREFERENCES = "com.longbridge.nsh.notifications";
     private static final String ASKED = "asked";
+    private static final String MARK = "mark";
     /** The id of every notification, the app's id being its tag. */
     private static final int NOTIFICATION_ID = 1;
+    /** The drawable `nsh package` draws from an adaptive launcher icon's artwork ({@code NOTIFICATION_ICON} there). */
+    private static final String SMALL_ICON = "nsh_notification_icon";
+    /** Its resource once looked up: 0 for an app without it, -1 before. */
+    private static int smallIcon = -1;
     /** The group of silent notifications, which has no summary to alert. */
     private static final String SILENT_GROUP = "com.longbridge.nsh.silent";
 
@@ -166,11 +173,12 @@ final class Notifications {
     /**
      * Reports the press an activity's {@code intent} carries, if any: one of NSH's notifications to the app, one that
      * other code showed (an intent {@link ForeignIntents#isPress} takes for one) to the handler Rust code set
-     * ({@code notifications.rs}). UI thread.
+     * ({@code notifications.rs}). An intent that names a notification without this installation's {@link #mark} is no
+     * press: it opens the app and nothing more. UI thread.
      */
     static void handleIntent(Context context, Intent intent) {
         if (intent == null) return;
-        String id = intent.getStringExtra(EXTRA);
+        String id = stringExtra(intent, EXTRA);
         if (id == null) {
             foreign(intent);
             return;
@@ -179,11 +187,31 @@ final class Notifications {
         if ((intent.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return;
         // Once: an activity recreated with the same intent has not been pressed again.
         intent.removeExtra(EXTRA);
-        String action = intent.getStringExtra(ACTION_EXTRA);
+        String action = stringExtra(intent, ACTION_EXTRA);
         intent.removeExtra(ACTION_EXTRA);
+        String mark = stringExtra(intent, MARK_EXTRA);
+        intent.removeExtra(MARK_EXTRA);
+        if (mark == null || !mark.equals(preferences(context).getString(MARK, null))) {
+            Log.w(TAG, "the activity's intent names a notification, but NSH did not make it");
+            return;
+        }
         // The system removes a notification that was pressed itself (`setAutoCancel`), not one whose button was.
         if (action != null) manager(context).cancel(id, NOTIFICATION_ID);
         pressed(id, action);
+    }
+
+    /**
+     * The extra {@code name} of {@code intent}, null for none or one that cannot be read. The activity is exported, so
+     * any app makes its intents, and reading one extra may unpack them all: a class this process does not have throws,
+     * lists nested deep enough overflow the stack, and a length made up asks for more memory than there is.
+     */
+    private static String stringExtra(Intent intent, String name) {
+        try {
+            return intent.getStringExtra(name);
+        } catch (RuntimeException | StackOverflowError | OutOfMemoryError e) {
+            Log.w(TAG, "cannot read the extras of the activity's intent", e);
+            return null;
+        }
     }
 
     /**
@@ -193,56 +221,51 @@ final class Notifications {
      */
     private static void foreign(Intent intent) {
         if (!foreignHandled.add(intent)) return;
-        Bundle extras;
-        Set<String> keys;
+        String json;
         try {
-            extras = intent.getExtras();
-            keys = extras == null ? null : extras.keySet();
-        } catch (RuntimeException e) {
-            // A value of a class this process cannot load fails the whole bundle on older Android versions.
+            Bundle extras = intent.getExtras();
+            Set<String> keys = extras == null ? null : extras.keySet();
+            if (!ForeignIntents.isPress(intent.getAction(), intent.getFlags(), keys)) return;
+            json = ForeignIntents.json(extras, Notifications::plain);
+        } catch (RuntimeException | StackOverflowError | OutOfMemoryError e) {
+            // As in `stringExtra`: a value of a class this process cannot load fails the whole bundle on older Android
+            // versions.
             Log.w(TAG, "cannot read the extras of the activity's intent", e);
             return;
         }
-        if (!ForeignIntents.isPress(intent.getAction(), intent.getFlags(), keys)) return;
         String action = intent.getAction();
         String data = intent.getDataString();
-        nativeForeignPressed(ForeignIntents.json(plain(extras)), action == null ? "" : action, data == null ? "" : data);
+        nativeForeignPressed(json, action == null ? "" : action, data == null ? "" : data);
     }
 
     /**
-     * {@code extras} as plain Java values for {@link ForeignIntents#json}, without NSH's own: bundles as maps,
-     * parcelable arrays and lists as lists. A value that cannot be read is {@code null}.
+     * {@code value} for {@link ForeignIntents#json}: a bundle as a map of its values, without NSH's own, any other as it
+     * is. A value that cannot be read is {@code null}.
      */
     @SuppressWarnings("deprecation")
-    private static Map<String, Object> plain(Bundle extras) {
+    private static Object plain(Object value) {
+        if (!(value instanceof Bundle)) return value;
+        Bundle extras = (Bundle) value;
+        Set<String> keys;
+        try {
+            keys = extras.keySet();
+        } catch (RuntimeException | StackOverflowError | OutOfMemoryError e) {
+            Log.w(TAG, "cannot read a bundle in the extras of the activity's intent", e);
+            return null;
+        }
         Map<String, Object> map = new LinkedHashMap<>();
-        for (String key : extras.keySet()) {
+        for (String key : keys) {
             if (key == null || ForeignIntents.own(key)) continue;
-            Object value;
+            Object item;
             try {
-                value = extras.get(key);
-            } catch (RuntimeException e) {
+                item = extras.get(key);
+            } catch (RuntimeException | StackOverflowError | OutOfMemoryError e) {
                 Log.w(TAG, "cannot read the extra " + key + " of the activity's intent", e);
-                value = null;
+                item = null;
             }
-            map.put(key, plainValue(value));
+            map.put(key, item);
         }
         return map;
-    }
-
-    private static Object plainValue(Object value) {
-        if (value instanceof Bundle) return plain((Bundle) value);
-        if (value instanceof Object[]) {
-            List<Object> list = new ArrayList<>();
-            for (Object item : (Object[]) value) list.add(plainValue(item));
-            return list;
-        }
-        if (value instanceof List) {
-            List<Object> list = new ArrayList<>();
-            for (Object item : (List<?>) value) list.add(plainValue(item));
-            return list;
-        }
-        return value;
     }
 
     /** The extras ({@code extras}, JSON), action and data URI ({@code ""} for none) of a press. UI thread. */
@@ -319,6 +342,35 @@ final class Notifications {
         return context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE);
     }
 
+    /**
+     * The random value the intents of this installation's notifications carry, made with the first one. It is kept, so
+     * a notification that outlives the process still opens the app with its press.
+     */
+    private static String mark(Context context) {
+        SharedPreferences preferences = preferences(context);
+        String mark = preferences.getString(MARK, null);
+        if (mark == null) {
+            mark = UUID.randomUUID().toString();
+            preferences.edit().putString(MARK, mark).apply();
+        }
+        return mark;
+    }
+
+    /**
+     * The small icon of the app's notifications. The system draws it in one color where it is opaque, and an adaptive
+     * launcher icon is opaque all over, a filled circle: `nsh package` makes one of its artwork alone. An app without
+     * it (its icon is one picture, or another build made it) shows its launcher icon, and one without an icon
+     * {@code fallback}. UI thread.
+     */
+    static int smallIcon(Context context, int fallback) {
+        if (smallIcon < 0) {
+            smallIcon = context.getResources().getIdentifier(SMALL_ICON, "drawable", context.getPackageName());
+        }
+        if (smallIcon != 0) return smallIcon;
+        int launcher = context.getApplicationInfo().icon;
+        return launcher != 0 ? launcher : fallback;
+    }
+
     @SuppressWarnings("deprecation")
     private static boolean show(Context context, String id, String title, String body, boolean silent, String sound,
             String[][] actions, Bitmap largeIcon) {
@@ -366,8 +418,7 @@ final class Notifications {
             // only for its summary makes neither, as NotificationCompat's setSilent does it.
             builder.setGroup(SILENT_GROUP).setGroupAlertBehavior(Notification.GROUP_ALERT_SUMMARY);
         }
-        int icon = context.getApplicationInfo().icon;
-        builder.setSmallIcon(icon != 0 ? icon : android.R.drawable.ic_dialog_info)
+        builder.setSmallIcon(smallIcon(context, android.R.drawable.ic_dialog_info))
                 .setContentTitle(title)
                 .setAutoCancel(true)
                 .setShowWhen(true);
@@ -377,13 +428,10 @@ final class Notifications {
         }
         if (largeIcon != null) builder.setLargeIcon(largeIcon);
         if (badge > 0) builder.setNumber(badge);
-        PendingIntent press = pressIntent(context, id, null, id.hashCode());
+        PendingIntent press = pressIntent(context, id, null);
         if (press != null) builder.setContentIntent(press);
         for (String[] action : actions) {
-            // Intents that differ only in extras share one pending intent unless their codes differ. Ids are often
-            // alike (`msg-1`, `msg-1A`), and a digest keeps their codes apart where `String.hashCode` would not.
-            byte[] key = (id + '\0' + action[0]).getBytes(StandardCharsets.UTF_8);
-            PendingIntent button = pressIntent(context, id, action[0], UUID.nameUUIDFromBytes(key).hashCode());
+            PendingIntent button = pressIntent(context, id, action[0]);
             if (button == null) break;
             builder.addAction(new Notification.Action.Builder((Icon) null, action[1], button).build());
         }
@@ -400,13 +448,17 @@ final class Notifications {
      * What a press of the notification {@code id}, or of its button {@code action}, sends: the app's launcher activity
      * with both in its extras, null for an app without one.
      */
-    private static PendingIntent pressIntent(Context context, String id, String action, int code) {
+    private static PendingIntent pressIntent(Context context, String id, String action) {
         Intent launch = context.getPackageManager().getLaunchIntentForPackage(context.getPackageName());
         if (launch == null) return null;
         launch.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
         launch.putExtra(EXTRA, id);
+        launch.putExtra(MARK_EXTRA, mark(context));
         if (action != null) launch.putExtra(ACTION_EXTRA, action);
-        return PendingIntent.getActivity(context, code, launch,
+        // Intents that differ only in extras share one pending intent unless their codes differ. Ids are often alike
+        // (`row-1O`, `row-20`), and a digest keeps their codes apart where `String.hashCode` would not.
+        byte[] key = (action == null ? id : id + '\0' + action).getBytes(StandardCharsets.UTF_8);
+        return PendingIntent.getActivity(context, UUID.nameUUIDFromBytes(key).hashCode(), launch,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
     }
 

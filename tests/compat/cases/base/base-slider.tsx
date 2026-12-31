@@ -90,6 +90,13 @@ function App() {
         onChange={({ value }) => locked.set(String(value))}
         {...parts}
       />
+      <Slider
+        defaultValue={1}
+        step={1e-10}
+        max={2}
+        accessibilityLabel="Fine"
+        {...parts}
+      />
       <Text>{`Locked ${locked()}`}</Text>
       <View testID="enable" onPress={() => disabled.set(!disabled())} style={{ height: 20 }} />
     </View>

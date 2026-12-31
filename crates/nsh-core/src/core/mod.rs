@@ -17,6 +17,8 @@ mod fonts;
 mod frames;
 mod helpers;
 mod hot_focus;
+#[cfg(not(target_arch = "wasm32"))]
+mod icons;
 mod input;
 mod layout;
 mod layout_cache;
@@ -34,6 +36,7 @@ mod overlay;
 mod pace;
 mod parent_viewport;
 mod phases;
+mod placement;
 mod props;
 mod relations;
 mod renders;
@@ -78,7 +81,12 @@ const CANVAS_IMAGES: usize = 1024;
 /// capability that would grant it follows (`network`, `fs`).
 pub(crate) const SOURCE_NOT_GRANTED: &str = "the source is not granted by capabilities.";
 
-use std::{cmp::Reverse, collections::BinaryHeap, rc::Rc, sync::Arc};
+use std::{
+    cmp::Reverse,
+    collections::BinaryHeap,
+    rc::Rc,
+    sync::{Arc, LazyLock},
+};
 
 use taffy::{AvailableSpace, NodeId as LayoutId, Overflow, Position};
 
@@ -87,7 +95,7 @@ pub use self::apply::{PropRuns, TakenOps};
 #[doc(hidden)]
 pub use self::components::set_part_requester;
 use self::{
-    layout_tree::LayoutTree,
+    layout_tree::{InlineMargin, LayoutTree},
     list::{ExtraKind, Follow, ListState, PendingScroll, PinTarget},
     phases::{Phase, PhaseClock},
 };
@@ -222,6 +230,74 @@ mod dirty {
     pub(super) const INPUT_MEASURE: u32 = 1 << 21;
     /// The screen's pending config changes its pop transition.
     pub(super) const SCREEN_ANIMATION: u32 = 1 << 22;
+    /// Tell which way it is laid out ([`crate::MountItem::Directions`]).
+    pub(super) const DIRECTION: u32 = 1 << 23;
+}
+
+/// What a node's props say in a bit each (`Node::prop_bits`).
+mod prop_bit {
+    /// `panEnabled={false}`: its pan listeners and values are kept while
+    /// their native gesture is disabled.
+    pub(super) const PAN_DISABLED: u8 = 1;
+    /// A scroll view sets its own `smoothWheel`, which its behavior has;
+    /// without the bit the behavior has its window's
+    /// ([`super::Core::follow_smooth_wheel`]). Kept in the node, which
+    /// setting any prop writes: in [`super::ScrollState`] it would be one
+    /// more cache line.
+    pub(super) const OWN_SMOOTH_WHEEL: u8 = 2;
+    /// The platform was told which way it is laid out
+    /// ([`crate::MountItem::Directions`]).
+    pub(super) const TOLD_DIRECTION: u8 = 4;
+}
+
+/// What a node's `pointer-events-*` classes and style say in a bit each
+/// (`Node::pointer_bits`), for the walks and hit tests that ask it of every
+/// view they pass.
+mod pointer_bit {
+    use crate::props::PointerEvents;
+
+    /// Its own value is `none`.
+    pub(super) const NONE: u8 = 1;
+    /// Its own value is `auto`.
+    pub(super) const AUTO: u8 = 2;
+    /// Its own value is `box-none`.
+    pub(super) const BOX_NONE: u8 = 4;
+    /// Its own value is `box-only`.
+    pub(super) const BOX_ONLY: u8 = 8;
+    /// It has a value of its own that is not `none`.
+    pub(super) const OTHER: u8 = AUTO | BOX_NONE | BOX_ONLY;
+    /// A popup or dialog: its native view is in the root view (or the
+    /// dialog) it shows in, not in the view that opens it, so it inherits
+    /// no value from there. Not a `position: fixed` view, which inherits as
+    /// in CSS. Set as it is made (`Core::became`).
+    pub(super) const APART: u8 = 16;
+    /// A `pointer-events-auto` is inside it, under a `pointer-events-none`,
+    /// or it is a dialog a popup opens in (scratch of
+    /// `update_pointer_events`).
+    pub(super) const AUTO_INSIDE: u8 = 32;
+
+    /// The bit of a value of its own.
+    pub(super) fn of_value(value: Option<PointerEvents>) -> u8 {
+        match value {
+            None => 0,
+            Some(PointerEvents::None) => NONE,
+            Some(PointerEvents::Auto) => AUTO,
+            Some(PointerEvents::BoxNone) => BOX_NONE,
+            Some(PointerEvents::BoxOnly) => BOX_ONLY,
+        }
+    }
+
+    /// The value of its own it has, `auto` for none and for `none`, which
+    /// depends on what is inside it.
+    pub(super) fn other(bits: u8) -> PointerEvents {
+        if bits & BOX_NONE != 0 {
+            PointerEvents::BoxNone
+        } else if bits & BOX_ONLY != 0 {
+            PointerEvents::BoxOnly
+        } else {
+            PointerEvents::Auto
+        }
+    }
 }
 
 /// A layout root other than the surface's: screens, modals and header
@@ -234,7 +310,7 @@ struct RootState {
     insets: EdgeInsets,
     /// Height of the header the platform measured above the content
     /// (screens; until then, estimated from the bar's height and the safe
-    /// area).
+    /// area), in the platform's points ([`Core::set_screen_header`]).
     header: Option<f32>,
     /// The size and header height the root was last laid out with.
     laid_out: Option<(Size<Points>, f32)>,
@@ -269,8 +345,10 @@ struct RootState {
     native_id: Option<Box<str>>,
     /// `statusBar` (screens and modals).
     status_bar: Option<crate::StatusBarSetting>,
-    /// Its entry in the surface's status bars, while the node is in the
-    /// tree ([`Core::sync_status_bars`]).
+    /// `systemBarsHidden` (screens and modals).
+    system_bars_hidden: Option<bool>,
+    /// The entry of both in the surface's status bars, while the node is in
+    /// the tree ([`Core::sync_status_bars`]).
     status_bar_entry: Option<crate::element::status_bar::StatusBarEntry>,
     /// Placement and root view (overlays).
     overlay: Option<Box<overlay::OverlayState>>,
@@ -306,15 +384,16 @@ impl Default for Paragraph {
 }
 
 impl Paragraph {
-    /// The factor applied to font sizes for the user's text size setting.
-    fn font_multiplier(&self, font_scale: f32) -> f32 {
+    /// The factor applied to text of `size` for the user's text size setting.
+    fn font_multiplier(&self, scaling: &crate::platform::FontScaling, size: Points) -> f32 {
         if !self.allow_font_scaling {
             return 1.0;
         }
+        let multiplier = scaling.multiplier(size);
         if self.max_font_multiplier >= 1.0 {
-            font_scale.min(self.max_font_multiplier)
+            multiplier.min(self.max_font_multiplier)
         } else {
-            font_scale
+            multiplier
         }
     }
 }
@@ -464,6 +543,10 @@ struct ComponentState {
     /// A GPU view's renderer ([`crate::gpu`]); a native component's is
     /// its `name`.
     source: Option<crate::gpu::GpuSource>,
+    /// A named GPU renderer the registry could not resolve. Keep its name
+    /// so setting the same name again does not repeat the error.
+    missing_renderer: Option<Arc<str>>,
+    missing_reported: std::cell::Cell<bool>,
 }
 
 impl ComponentState {
@@ -768,6 +851,13 @@ impl SharedDefault for TextStyle {
 }
 
 impl<T: SharedDefault + Clone> Sparse<T> {
+    fn make_mut(&mut self) -> &mut T {
+        let rc = self
+            .0
+            .get_or_insert_with(|| Rc::new(T::shared_default().clone()));
+        Rc::make_mut(rc)
+    }
+
     fn set(&mut self, value: T) {
         // Mutate in place when uniquely owned; clear to `None` or replace
         // with a new `Rc` when shared with a cached resolved style.
@@ -817,8 +907,8 @@ impl<T: SharedDefault> PartialEq<T> for Sparse<T> {
 }
 
 /// A node's flags about its children's positions among them (`first:`,
-/// `odd:`…) and its own spacing among its siblings, kept in a byte: the
-/// core keeps one record per node.
+/// `odd:`…), its own spacing among its siblings and whether it only wraps
+/// its content, kept in a byte: the core keeps one record per node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Positional(u8);
 
@@ -841,6 +931,14 @@ impl Positional {
     /// and those under it are resolved again on the next insert
     /// (`Core::container_moved`), not on detach.
     const LEFT_CONTAINER: Self = Self(32);
+    /// It is a render's placeholder (`renders.rs`).
+    const RENDER_PLACE: Self = Self(64);
+    /// It only wraps its content: a view that passes its position on, or a
+    /// render's placeholder.
+    const WRAPS: Self = Self(Self::PASS.0 | Self::RENDER_PLACE.0);
+    /// A placement watch has recorded a container here or below
+    /// (`Components::placement_marks`).
+    const PLACEMENT: Self = Self(128);
 
     fn has(self, flag: Self) -> bool {
         self.0 & flag.0 != 0
@@ -895,10 +993,11 @@ struct Node {
     /// States it shows as a part of a control (`Prop::ProjectedStates`):
     /// its classes read them with its own, nothing else does.
     projected: u16,
-    /// `HOVERED` while a component's hit layer passes a pointer on to it
-    /// (`ElementRef::hover_at`): its classes and the `group-hover:`
-    /// classes inside it read it with its own states.
-    passed_hover: bool,
+    /// `HOVERED` and `PRESSED` while a component's hit layer passes a
+    /// pointer on to it (`ElementRef::hover_at`, `press_down_at`): its
+    /// classes and the `group-*:` classes inside it read them with its own
+    /// states. A byte holds both: every node has one.
+    passed: u8,
     /// How many nodes inside it (not itself) read a group's states: their
     /// classes have `group-*:` variants or they show a group's press
     /// (`classes.rs` `count_group_readers`). A group whose subtree has none
@@ -947,9 +1046,8 @@ struct Node {
     /// What its view takes from the `pointer-events-*` classes around it
     /// (`classes.rs` `update_pointer_events`); an explicit prop wins.
     class_pointer: crate::props::PointerEvents,
-    /// A `pointer-events-auto` is inside it, under a `pointer-events-none`
-    /// (scratch of `update_pointer_events`).
-    pointer_auto_inside: bool,
+    /// What those classes say of it, in a bit each ([`pointer_bit`]).
+    pointer_bits: u8,
     events: EventMask,
     /// `zIndex`: native views are ordered by it (stable) among siblings.
     z_index: i32,
@@ -970,8 +1068,8 @@ struct Node {
     root: Option<Box<RootState>>,
     /// Recycling slot (or role) of a list cell.
     slot: Option<CellSlot>,
-    /// Keeps pan listeners and values while their native gesture is disabled.
-    pan_enabled: bool,
+    /// What its props say in a bit each ([`prop_bit`]).
+    prop_bits: u8,
     /// A drag source (`dragValue`): it listens to touches (`drag.rs`).
     drag_source: bool,
     /// The native view exists.
@@ -1052,6 +1150,8 @@ struct Node {
 
 /// The parts of a [`Node`] that few nodes set, kept apart so that the
 /// others take no room for them: a long list holds many thousands of nodes.
+/// Engines on other threads read the same defaults ([`NoRare`]): a default
+/// must not hold an `Rc`, a `Cell` or a pointer.
 struct Rare {
     /// The `style` prop as written, applied over the class styles.
     inline_style: StylePatch,
@@ -1108,14 +1208,14 @@ struct Rare {
     sticky: Option<Box<taffy::Rect<taffy::LengthPercentageAuto>>>,
     /// The element its frame follows (`View::follow`, `follow.rs`).
     follow: Option<Box<follow::Following>>,
-    /// `objectFit` (and the `object-*` classes): how its image or video
-    /// fits its box.
-    object_fit: Option<ResizeMode>,
+    /// `objectFit` (and the `object-*` classes) and `imageRendering`: how
+    /// its image or video is drawn in its box.
+    image_fit: crate::style::ImageFit,
     /// Keyboard ancestry for a portaled view: its logical parent, when the
     /// native parent it is inserted into differs (`sync_key_parents`).
     key_parent: Option<NodeId>,
     /// `copyText`: what a copy of its text gives in its place as an
-    /// attachment (or as the content of a render placed there).
+    /// attachment (or as what is shown in one, `Core::attachment_content`).
     copy_text: Option<Arc<str>>,
     /// It stands clear of the software keyboard: `env(keyboard-inset-height)`
     /// reads 0 in it and in its subtree (`Prop::ClearsKeyboard`).
@@ -1138,6 +1238,9 @@ struct Rare {
     /// A text block: its attachments (inline views and images, in text
     /// order) whose native views are inside its own.
     attached: Vec<NodeId>,
+    /// Resolved horizontal auto margins `(left, right)` for a text node's
+    /// selection hit box ([`ViewProps::selection_margins`]).
+    selection_margins: (Points, Points),
     /// Paragraph settings of a text block or input; most leave them all
     /// as they are by default.
     paragraph: Paragraph,
@@ -1200,7 +1303,7 @@ impl Default for Rare {
             beside: NO_KEY,
             sticky: None,
             follow: None,
-            object_fit: None,
+            image_fit: crate::style::ImageFit::default(),
             key_parent: None,
             copy_text: None,
             clears_keyboard: false,
@@ -1212,6 +1315,7 @@ impl Default for Rare {
             macos_backdrop: None,
             windows_backdrop: None,
             attached: Vec::new(),
+            selection_margins: (Points::ZERO, Points::ZERO),
             paragraph: Paragraph::default(),
             base_layout: None,
             ranked_children: Vec::new(),
@@ -1220,10 +1324,19 @@ impl Default for Rare {
     }
 }
 
-crate::pooled_thread_local! {
-    /// What a node without its [`Rare`] parts reads of them.
-    static NO_RARE: &'static Rare = Box::leak(Box::default());
-}
+/// What a node without its [`Rare`] parts reads of them: one for the
+/// process, as each engine has a thread of its own.
+static NO_RARE: LazyLock<NoRare> = LazyLock::new(|| NoRare(Rare::default()));
+
+/// The defaults of [`Rare`].
+struct NoRare(Rare);
+
+// SAFETY: `Rare` is neither for the `Rc`s, `Cell`s and pointers a node's own
+// may hold. Its defaults hold none (each is `None` or in an empty `Vec`), and
+// they are only read, through the shared reference `Node::rare` gives.
+unsafe impl Send for NoRare {}
+// SAFETY: as above.
+unsafe impl Sync for NoRare {}
 
 impl Node {
     /// It is styled with the margin its parent's `space-*` gives it.
@@ -1240,7 +1353,7 @@ impl Node {
     fn rare(&self) -> &Rare {
         match &self.rare {
             Some(rare) => rare,
-            None => NO_RARE.with(|r| *r),
+            None => &NO_RARE.0,
         }
     }
 
@@ -1264,8 +1377,22 @@ impl Node {
         self.kind == Kind::Overlay || self.fixed_view
     }
 
+    /// It shows in a root view or a window of its own, so what moves its
+    /// parent does not move it.
+    fn shows_apart(&self) -> bool {
+        self.is_overlay() || self.kind == Kind::Modal
+    }
+
     fn is_layout_root(&self) -> bool {
         self.kind.is_root() || self.fixed_view || self.decoration
+    }
+
+    /// Whether it only wraps its content: a view of a component's that says
+    /// so ([`Prop::PassPosition`]), or the placeholder of a render.
+    ///
+    /// [`Prop::PassPosition`]: crate::ops::Prop::PassPosition
+    fn wraps_content(&self) -> bool {
+        self.positional.has(Positional::WRAPS)
     }
 
     pub(super) fn has_ranked_children(&self) -> bool {
@@ -1317,7 +1444,7 @@ impl Node {
     /// on it goes on to the nearest enabled listener around it.
     fn mounted_events(&self) -> EventMask {
         let mut events = self.events;
-        if !self.pan_enabled {
+        if self.prop_bits & prop_bit::PAN_DISABLED != 0 {
             events.set(EventKind::PanStart, false);
             events.set(EventKind::PanEnd, false);
         }
@@ -1329,8 +1456,11 @@ impl Node {
         {
             events.set(EventKind::PressOutside, false);
         }
-        // A text that can be cut only hears the pointer.
-        if self.overlay_watched & !overlay::watch::CUT != 0 || self.drag_source {
+        // A text that can be cut only hears the pointer, a root view may
+        // only hear the back button.
+        if self.overlay_watched & !(overlay::watch::CUT | overlay::watch::BACK) != 0
+            || self.drag_source
+        {
             events.set(EventKind::Touch, true);
         }
         if self.input.as_ref().is_some_and(|i| i.reports_selection) {
@@ -1343,6 +1473,9 @@ impl Node {
         if self.overlay_watched & overlay::watch::HOST != 0 {
             events.set(EventKind::PressOutside, true);
         }
+        if self.overlay_watched & overlay::watch::BACK != 0 {
+            events.set(EventKind::BackPress, true);
+        }
         if self.states & crate::tailwind::state::DISABLED != 0 {
             for e in DISABLED_OFF {
                 events.set(e, false);
@@ -1352,6 +1485,7 @@ impl Node {
         if self.overlay_watched & (overlay::watch::HINT | overlay::watch::CUT) != 0 {
             events.set(EventKind::MouseEnter, true);
             events.set(EventKind::MouseLeave, true);
+            events.set_first_move(true);
         }
         // A list that follows its end listens to the scroll lifecycle
         // itself (`ListState::scroll_lifecycle`), whether JS subscribed
@@ -1447,6 +1581,33 @@ impl Node {
             .is_some_and(|overlay| overlay.native_anchor.is_some() || overlay.tab_after.is_some())
     }
 
+    /// Whether it is a horizontal scroll view laid out right to left
+    /// (`ViewProps::right_to_left`).
+    fn content_from_right(&self) -> bool {
+        self.rtl
+            && self.kind == Kind::Scroll
+            && self.scroll.as_ref().is_some_and(|scroll| scroll.horizontal)
+    }
+
+    /// What [`MountItem::Directions`] says of it: its direction (`None`: as
+    /// what it shows in), and whether its children go from the left all the
+    /// same. It is the view's own, not next to the view around it, so a view
+    /// with a `direction` has nothing to say when that one turns. What shows
+    /// apart from the view it is in has another around it on screen, so it
+    /// says its direction once some view has a `direction` (`directed`).
+    #[inline]
+    fn told_direction(&self, directed: bool) -> (Option<bool>, bool) {
+        let from_left = self.rtl && self.list.as_ref().is_some_and(|l| l.cells_from_left());
+        let own = directed
+            && (self.direction.is_some() || self.shows_apart())
+            // Nothing in them for Tab to order (a text's inline views aside).
+            && !matches!(
+                self.kind,
+                Kind::Text | Kind::RawText | Kind::Input | Kind::Image
+            );
+        ((from_left || own).then_some(self.rtl), from_left)
+    }
+
     /// The touch, accessibility and test properties as platforms take
     /// them: the `pointer-events-*` classes around it apply unless a prop
     /// says otherwise, a `disabled` view is so for screen readers too (as a
@@ -1470,6 +1631,7 @@ impl Node {
             .and_then(|root| root.overlay.as_ref())
             .and_then(|overlay| overlay.tab_after);
         props.key_parent = self.rare().key_parent;
+        props.selection_margins = self.rare().selection_margins;
         if props.pointer_events == crate::props::PointerEvents::Auto {
             props.pointer_events = self.class_pointer;
         }
@@ -1487,6 +1649,7 @@ impl Node {
                 crate::geometry::Axis::Vertical
             });
         }
+        props.right_to_left = self.content_from_right();
         props
     }
 
@@ -1513,7 +1676,7 @@ impl Node {
                 0
             },
             projected: 0,
-            passed_hover: false,
+            passed: 0,
             group_inside: 0,
             group_seen: 0,
             parts: None,
@@ -1529,7 +1692,7 @@ impl Node {
             decoration: false,
             ring_inside: false,
             class_pointer: crate::props::PointerEvents::Auto,
-            pointer_auto_inside: false,
+            pointer_bits: 0,
             events: EventMask::default(),
             z_index: 0,
             rtl: false,
@@ -1542,7 +1705,7 @@ impl Node {
             input: matches!(kind, Kind::Input).then(Box::default),
             root: kind.is_root().then(Box::default),
             slot: None,
-            pan_enabled: true,
+            prop_bits: 0,
             drag_source: false,
             created: false,
             culled: false,
@@ -1601,6 +1764,9 @@ struct TextContext<P> {
     /// The widths known to break its lines as the last measurement did
     /// ([`TextEngine::breaks_lines_greedily`]).
     same_lines: Option<SameLines>,
+    /// The width it takes with no width to break its lines at, once measured
+    /// so (up to a pixel more when another text measured it); zero until then.
+    whole: f32,
     /// Measuring ahead found a line taking another word: a long text finds
     /// one nearly every time, and would be typeset twice per width.
     no_ahead: bool,
@@ -1759,6 +1925,10 @@ fn wrap_over(node: &Node, inherited: Wrap) -> Wrap {
 /// The final text can have fitted font sizes, so retain it with its layout.
 struct LaidText {
     content: Bounds<Points>,
+    /// The width its lines were typeset in ([`typeset_width`]), up to a pixel
+    /// less or more than that of `content`; infinite when no width would show
+    /// more of it.
+    width: Points,
     layout: TextLayout,
     text: Arc<AttributedText>,
     /// `(layout_hash, box_size)` when the layout is shareable: put back in
@@ -1768,15 +1938,21 @@ struct LaidText {
 }
 
 impl<P> TextContext<P> {
+    #[cfg(test)]
     fn new(text: Arc<AttributedText>) -> Self {
+        Self::new_for(text, false)
+    }
+
+    fn new_for(text: Arc<AttributedText>, merge_paint_spans: bool) -> Self {
         Self {
-            layout_hash: text.layout_hash(),
+            layout_hash: text.layout_hash_for(merge_paint_spans),
             alignments: Default::default(),
             options: Default::default(),
             spacers: Vec::new(),
             text,
             prepared: None,
             same_lines: None,
+            whole: 0.0,
             no_ahead: false,
             near_screen: 0,
             held: false,
@@ -1812,6 +1988,7 @@ impl<P> TextContext<P> {
             cache: self.cache,
             baseline: self.baseline,
             same_lines: self.same_lines,
+            whole: self.whole,
             no_ahead: self.no_ahead,
             near_screen: self.near_screen,
             held: false,
@@ -1833,6 +2010,18 @@ impl<P> TextContext<P> {
         if self.estimated_at == 0 {
             self.estimated_at = commit_seq.max(1);
         }
+    }
+
+    /// Whether its last layout was typeset in less than its whole width and
+    /// a content box `width` wide, not rounded to device pixels, has room for
+    /// it: cut or wrapped by a fraction of a pixel, it can have the frame of
+    /// the whole text already.
+    #[inline]
+    fn whole_again(&self, width: impl FnOnce() -> f32) -> bool {
+        // What insets leave of a width in `f32`.
+        const SLACK: f32 = 1.0e-3;
+        matches!(&self.laid_out, Some(l) if l.width.0 + SLACK < self.whole)
+            && width() + SLACK >= self.whole
     }
 
     /// Remount metadata in the same box, keeping any fitted font sizes.
@@ -1896,7 +2085,8 @@ impl<P> LeafContext<P> {
 pub struct ListBind {
     /// The list.
     pub list: NodeId,
-    /// `(slot, item index)` pairs.
+    /// `(slot, item index)` pairs; none for a list the core binds itself
+    /// ([`Core::take_list_binds`]).
     pub binds: Vec<(u32, u32)>,
 }
 
@@ -2055,13 +2245,16 @@ impl ApplyError {
 /// which only grows at its end until the round is over.
 #[derive(Default)]
 struct Retags {
-    /// The views whose `Create` is among the items looked at.
-    made: rustc_hash::FxHashSet<NodeId>,
+    /// The views whose `Create` is among the items looked at, and where.
+    made: rustc_hash::FxHashMap<NodeId, u32>,
     /// The items looked at.
     seen: usize,
-    /// The views that took another kind, with the number of items then:
-    /// their `Create` and `Insert` before that go.
-    retagged: rustc_hash::FxHashMap<NodeId, usize>,
+    /// The views that took another kind and left their place, or wait to be
+    /// made again, with the number of items then: their `Create` and
+    /// `Insert` before that go.
+    unmade: rustc_hash::FxHashMap<NodeId, usize>,
+    /// Where the `Create`s that go are.
+    gone: Vec<u32>,
     /// Last `(parent, pos)` looked up during in-place retags: sequential
     /// sibling retags find their index in O(1) without allocating a map.
     last_pos: Option<(Key, usize)>,
@@ -2174,6 +2367,12 @@ pub struct Core<M: TextEngine> {
     /// op, a layout, a frame set, a view made elsewhere. The columns
     /// culling found are kept while it stays (`cull.rs`).
     cull_epoch: u64,
+    /// What a view with everything selected last reported
+    /// (`selection_ends.rs`).
+    whole_selection: Option<selection_ends::WholeSelection>,
+    /// How the children of long parents a selection reached are listed
+    /// (`selection_ends.rs`).
+    child_orders: std::cell::RefCell<selection_ends::ChildOrders>,
     /// Raised when any node's intrinsic reclaimability changes without a
     /// `cull_epoch` bump (hover/press/focus state or overlay creation).
     reclaim_epoch: u64,
@@ -2248,6 +2447,21 @@ pub struct Core<M: TextEngine> {
     sticky_nodes: Vec<Key>,
     /// The scroll views their ranges were last sent to.
     sticky_scrollers: Vec<Key>,
+    /// How many scroll views hold views or rows in place
+    /// ([`parent_viewport::holds_any`]): while none does and no view is styled
+    /// sticky, overlays do not look for what holds their anchors.
+    pinning_scrolls: usize,
+    /// Moves on when the views around an overlay's anchor, or which of them
+    /// may stick, may be others than before
+    /// ([`Core::anchor_path_changed`]), or one of them got or lost its sticky
+    /// range ([`Core::holds_others`]). A
+    /// view put in the tree does not move it, as what is around an anchor
+    /// already there stays the same, nor does a range that only moves: it is
+    /// read as an overlay is placed.
+    anchor_paths_epoch: u64,
+    /// The anchors looked up in this epoch and the views around them
+    /// ([`Core::anchor_path`]).
+    anchor_paths: std::cell::RefCell<measure::AnchorPaths>,
     /// What makes the views' bars when the app draws them with the
     /// built-in one ([`Core::set_builtin_scrollbars`]).
     builtin_scrollbars: Option<(crate::element::ScrollbarSource, crate::element::AnyValue)>,
@@ -2277,6 +2491,9 @@ pub struct Core<M: TextEngine> {
     font_sized_pending: Vec<Key>,
     /// Live canvases with [`Rare::canvas_font_size`] set.
     font_sized_readers: usize,
+    /// A view got a `direction` of its own: until then every view is laid
+    /// out in the root's, and what shows apart need not say so.
+    directed: bool,
     /// Scroll views and lists that show a built-in bar.
     decorated: Vec<Key>,
     /// Sticky views came, went or moved: their ranges are worked out
@@ -2313,9 +2530,9 @@ pub struct Core<M: TextEngine> {
     /// `url_scheme` that serves a URL of the app's own scheme, so they are
     /// checked when their props go out ([`Self::settle_web_urls`]).
     web_unchecked: rustc_hash::FxHashSet<(Key, NodeId)>,
-    /// Shader transitions this commit starts ([`MountItem::ShaderTransition`]),
-    /// put first in its batch.
-    transition_starts: Vec<MountItem>,
+    /// Shader transitions whose `value` was set since the last commit, which
+    /// starts them ([`Core::start_transitions`]).
+    transition_values: Vec<NodeId>,
     /// The shader views whose layers read pictures (`sample_content`, ...).
     pictured: rustc_hash::FxHashSet<NodeId>,
     /// The parents views left this commit, while any shader reads
@@ -2395,6 +2612,12 @@ pub struct Core<M: TextEngine> {
     /// the shown overlays' `key_parent` overrides are found again
     /// ([`Core::sync_key_parents`]).
     key_ancestry_dirty: bool,
+    /// A window has had `smoothWheel` on: until one has, no scroll view
+    /// looks for its window's.
+    smooth_windows: bool,
+    /// Scroll views may have another window's `smoothWheel`, or their
+    /// window's from before it changed ([`Core::sync_smooth_wheel`]).
+    smooth_stale: bool,
     /// Mount the states nodes show as parts of a control
     /// ([`MountItem::ProjectStates`]).
     mount_projected: bool,
@@ -2439,6 +2662,12 @@ pub struct Core<M: TextEngine> {
     resized: Vec<Key>,
     /// Nodes that lost a child while `scoped_layout` waits.
     restructured: Vec<Key>,
+    /// Nodes this commit inserted from outside the tree with a view made
+    /// before: a scoped layout animation may be asked for after them.
+    put_back: Vec<NodeId>,
+    /// Those nodes while a commit places its frames, empty between commits
+    /// (`layout_scope.rs`).
+    put_back_keys: layout_scope::Keys,
     /// The nodes whose padding or margin uses `env()` (`Node::env`).
     env_styled: rustc_hash::FxHashSet<NodeId>,
     /// The nodes whose corners follow their parent's (`Node::parent_corners`).
@@ -2458,6 +2687,9 @@ pub struct Core<M: TextEngine> {
     /// The pages with a `supportedOrientations` (their
     /// [`crate::ModalConfig::PORTRAIT`] bits), in the order they got it.
     orientation_pages: Vec<(Key, u8)>,
+    /// The app's own setting ([`crate::mobile::set_supported_orientations`]),
+    /// under every page's (0: none).
+    app_orientations: u8,
     /// What [`Command::Orientations`] last said (0: the app's own).
     orientations_shown: u8,
     /// Nodes whose classes say `pointer-events-none`: without any, moving
@@ -2555,6 +2787,9 @@ pub struct Core<M: TextEngine> {
     /// The views a pointer passed on into an element is over
     /// (`ElementRef::hover_at`), by element, innermost first.
     passed_hovers: rustc_hash::FxHashMap<NodeId, Vec<NodeId>>,
+    /// The views a pointer passed on into an element went down over
+    /// (`ElementRef::press_down_at`), by element: those that read `active:`.
+    passed_presses: rustc_hash::FxHashMap<NodeId, Vec<NodeId>>,
     /// Nodes whose `position: fixed` changed: made overlays (or views again)
     /// as the commit starts ([`Core::sync_fixed`]).
     fixed_changed: Vec<(Key, NodeId)>,
@@ -2575,7 +2810,7 @@ pub struct Core<M: TextEngine> {
     /// with it (`currentColor`; [`Core::sync_colors`]).
     color_changed: Vec<(Key, NodeId)>,
     /// The user's preferred text size (1.0 is the default).
-    font_scale: f32,
+    font_scaling: crate::platform::FontScaling,
     /// How much larger than the platform's points the surface is drawn
     /// ([`Core::set_ui_scale`]; 1.0 is the default).
     ui_scale: f32,
@@ -2738,6 +2973,13 @@ impl<M: TextEngine + 'static> Core<M> {
             .set_measure(Rc::new(move |font, text| {
                 crate::canvas::line_metrics(&*engine, font, text)
             }));
+        let engine = core.text_engine.clone();
+        core.components
+            .runtime
+            .set_measure_styled(Rc::new(move |style, text| {
+                crate::canvas::styled_advance(&*engine, style, text)
+            }));
+        core.share_classes();
         core
     }
 }

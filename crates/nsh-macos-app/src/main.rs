@@ -8,13 +8,162 @@
 //! then drops those parts' code, as if the runner were compiled without them.
 
 fn main() -> std::process::ExitCode {
+    #[cfg(all(target_os = "macos", feature = "link-gates"))]
+    {
+        std_gates::install();
+        feature_gates::install();
+    }
     // Runs any app's JS: every part of `nsh/base` it may import.
     #[cfg(target_os = "macos")]
     {
-        let sets = vec![parts::registry()];
+        #[allow(unused_mut)]
+        let mut sets = vec![parts::registry()];
+        #[cfg(feature = "link-gates")]
+        if let Some(extra) = extra_parts::registry() {
+            sets.push(extra);
+        }
         nsh_platform_macos::set_ui_sets(sets);
     }
     nsh_macos_app::main()
+}
+
+#[cfg(all(target_os = "macos", feature = "link-gates"))]
+mod extra_parts {
+    use nsh_core::element::{Registry, SetCrate};
+
+    unsafe extern "Rust" {
+        fn nsh_part_extra_camera(registry: &mut Registry);
+        fn nsh_part_extra_location(registry: &mut Registry);
+        fn nsh_part_extra_photos(registry: &mut Registry);
+        fn nsh_part_extra_push(registry: &mut Registry);
+        fn nsh_part_extra_share(registry: &mut Registry);
+        fn nsh_part_extra_speech(registry: &mut Registry);
+    }
+
+    #[unsafe(no_mangle)]
+    fn nsh_have_extra_camera(registry: &mut Registry) {
+        nsh_extra::parts::camera(registry);
+    }
+    #[unsafe(no_mangle)]
+    fn nsh_have_extra_location(registry: &mut Registry) {
+        nsh_extra::parts::location(registry);
+    }
+    #[unsafe(no_mangle)]
+    fn nsh_have_extra_photos(registry: &mut Registry) {
+        nsh_extra::parts::photos(registry);
+    }
+    #[unsafe(no_mangle)]
+    fn nsh_have_extra_push(registry: &mut Registry) {
+        nsh_extra::parts::push(registry);
+    }
+    #[unsafe(no_mangle)]
+    fn nsh_have_extra_share(registry: &mut Registry) {
+        nsh_extra::parts::share(registry);
+    }
+    #[unsafe(no_mangle)]
+    fn nsh_have_extra_speech(registry: &mut Registry) {
+        nsh_extra::parts::speech(registry);
+    }
+
+    pub(crate) fn registry() -> Option<Registry> {
+        let mut set = Registry::ui_set("nsh-extra");
+        // SAFETY: the linker resolves each gate to `nsh_have_extra_*` or
+        // `nsh_part_none`, both `fn(&mut Registry)`.
+        unsafe {
+            nsh_part_extra_camera(&mut set);
+            nsh_part_extra_location(&mut set);
+            nsh_part_extra_photos(&mut set);
+            nsh_part_extra_push(&mut set);
+            nsh_part_extra_share(&mut set);
+            nsh_part_extra_speech(&mut set);
+        }
+        if set.provided().is_empty() {
+            return None;
+        }
+        set.defined_by(SetCrate::new("nsh-extra", env!("CARGO_PKG_VERSION")));
+        Some(set)
+    }
+}
+
+#[cfg(all(target_os = "macos", feature = "link-gates"))]
+mod feature_gates {
+    #[unsafe(no_mangle)]
+    fn nsh_feature_none() {}
+
+    unsafe extern "Rust" {
+        #[cfg(feature = "shader")]
+        fn nsh_feature_shader();
+        #[cfg(feature = "websocket")]
+        fn nsh_feature_websocket();
+    }
+
+    #[cfg(feature = "shader")]
+    #[unsafe(no_mangle)]
+    fn nsh_have_feature_shader() {
+        nsh_engine::shader_gates::enable_shader();
+    }
+
+    #[cfg(feature = "websocket")]
+    #[unsafe(no_mangle)]
+    fn nsh_have_feature_websocket() {
+        nsh_core::runtime::install_native_websocket();
+        nsh_js::standard_gates::enable_websocket();
+    }
+
+    pub(crate) fn install() {
+        // SAFETY: the linker resolves each gate to `nsh_have_feature_*` or
+        // `nsh_feature_none`, both `fn()`.
+        #[cfg(feature = "shader")]
+        unsafe {
+            nsh_feature_shader();
+        }
+        #[cfg(feature = "websocket")]
+        unsafe {
+            nsh_feature_websocket();
+        }
+    }
+}
+
+#[cfg(all(target_os = "macos", feature = "link-gates"))]
+mod std_gates {
+    use nsh_js::standard_gates::StdModules;
+
+    #[unsafe(no_mangle)]
+    fn nsh_std_none(_: &mut StdModules) {}
+
+    unsafe extern "Rust" {
+        #[cfg(feature = "zlib")]
+        fn nsh_std_zlib(modules: &mut StdModules);
+        #[cfg(feature = "crypto")]
+        fn nsh_std_crypto(modules: &mut StdModules);
+    }
+
+    #[cfg(feature = "zlib")]
+    #[unsafe(no_mangle)]
+    fn nsh_have_std_zlib(modules: &mut StdModules) {
+        nsh_js::standard_gates::enable_zlib(modules);
+    }
+
+    #[cfg(feature = "crypto")]
+    #[unsafe(no_mangle)]
+    fn nsh_have_std_crypto(modules: &mut StdModules) {
+        nsh_js::standard_gates::enable_crypto(modules);
+    }
+
+    pub(crate) fn install() {
+        let mut modules = StdModules::default();
+        // SAFETY: the linker resolves each gate to `nsh_have_std_*` or
+        // `nsh_std_none`, both `fn(&mut StdModules)`.
+        #[cfg(feature = "zlib")]
+        unsafe {
+            nsh_std_zlib(&mut modules);
+        }
+        #[cfg(feature = "crypto")]
+        unsafe {
+            nsh_std_crypto(&mut modules);
+        }
+        nsh_js::standard_gates::install(modules);
+    }
 }
 
 #[cfg(target_os = "macos")]

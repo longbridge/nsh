@@ -51,7 +51,8 @@ use rustc_hash::FxHashMap;
 use crate::{
     AttributedText, Bounds, BoxShadow, Color, Corners, Edges, Effects, Filter, FrameCarry,
     Gradient, KeyframeAnimation, Keyframes, LayoutCurve, LayoutProperty, LayoutTransition, NodeId,
-    Points, SharedResize, Transform, TransformKind, Transition, TransitionProps, ViewStyle,
+    Points, SharedResize, Transform, TransformKind, TransformOp, Transition, TransitionProps,
+    ViewStyle,
     animation::first_frame_stall,
     element::spring_carry,
     geometry::{Percentage, Point, Radians, Size, deg},
@@ -287,6 +288,12 @@ impl Live {
         self.frame.as_ref().map(|t| t.to)
     }
 
+    /// The style a running style transition is heading to, if any.
+    #[doc(hidden)]
+    pub fn style_target(&self) -> Option<&ViewStyle> {
+        self.style.as_ref().map(|t| &*t.to)
+    }
+
     /// Stops a running layout animation (the new frame applies at once).
     pub fn stop_frame(&mut self) {
         self.frame = None;
@@ -365,6 +372,7 @@ impl Live {
             new.timing.take_over(&old.timing, |mix| {
                 mix_style(&mut old.to.clone(), &old.from, &old.to, old.props, mix);
             });
+            new.realign_speeds();
         }
         self.style = restyle.track;
         if let Some(animation) = restyle.keyframes {
@@ -579,17 +587,24 @@ pub fn restyle_supported(
     reduce_motion: bool,
     supported: TransitionProps,
 ) -> Option<Restyle> {
+    static UNSTYLED: ViewStyle = ViewStyle::DEFAULT;
     // Keyframes restart only when the animation itself changes, as in CSS.
     let keyframes_changed = style.animation != old.animation;
     let transition = style.transition.and_then(|t| {
-        let props = TransitionProps(t.properties.0 & supported.0);
-        (!reduce_motion
-            && t.run_ms() + t.delay > 0.0
-            && props.0 != 0
-            && differs(old, style, props)
+        let mut props = TransitionProps(t.properties.0 & supported.0);
+        let runs = t.run_ms() + t.delay > 0.0;
+        if reduce_motion || !runs || props.0 == 0 {
+            return None;
+        }
+        // Decided once: the frames of the transition do not compare the lists.
+        let filters = props.has(TransitionProps::FILTER) && filters_change(old, style);
+        if !filters {
+            props.0 &= !TransitionProps::FILTER;
+        }
+        ((filters || differs(old, style, props))
             // A view's first style does not transition from the defaults.
-            && *old != ViewStyle::default())
-        .then_some((t, props))
+            && *old != UNSTYLED)
+            .then_some((t, props))
     });
     if transition.is_none() && !keyframes_changed {
         return None;
@@ -1204,6 +1219,34 @@ struct StyleTrack {
     timing: Timing,
 }
 
+impl StyleTrack {
+    /// The speeds it took over ([`Timing::take_over`]) are those of the
+    /// numbers of the list it starts from: a transform list with other
+    /// entries around them moves them to their new places.
+    fn realign_speeds(&mut self) {
+        let (from, to) = (self.from.transform.ops(), self.to.transform.ops());
+        if self.timing.speeds.is_empty() || pair_by_position(from, to) {
+            return;
+        }
+        let Some(pairs) = align_transforms(from, to) else {
+            return;
+        };
+        let mut places = (0u16..)
+            .zip(pairs.iter().flatten())
+            .filter(|(_, (a, _))| a.is_some())
+            .map(|(place, _)| place)
+            .enumerate();
+        // Both in order: one pass moves them all, and keeps them in order.
+        for ((group, i), _) in &mut self.timing.speeds {
+            if *group == TransitionProps::TRANSFORM
+                && let Some((_, place)) = places.find(|(at, _)| at == &usize::from(*i))
+            {
+                *i = place;
+            }
+        }
+    }
+}
+
 struct ColorTrack {
     from: Color,
     to: Color,
@@ -1499,12 +1542,11 @@ fn mix_perspective(a: f32, b: f32, mix: &mut Mix) -> f32 {
 }
 
 /// Interpolates transform lists entry by entry when their kinds match (an
-/// empty list stands for the identity of the other); `None` when they
-/// cannot be interpolated and the new list applies at once.
+/// empty list stands for the identity of the other); `None` when they do
+/// not ([`mix_unlike_transforms`]).
 fn mix_transform(a: &Transform, b: &Transform, mix: &mut Mix) -> Option<Transform> {
     let (ao, bo) = (a.ops(), b.ops());
-    let same_kinds = ao.iter().map(|o| o.kind).eq(bo.iter().map(|o| o.kind));
-    if !(ao.is_empty() || bo.is_empty() || same_kinds) {
+    if !pair_by_position(ao, bo) {
         return None;
     }
     let kinds = if ao.is_empty() { bo } else { ao };
@@ -1512,14 +1554,132 @@ fn mix_transform(a: &Transform, b: &Transform, mix: &mut Mix) -> Option<Transfor
     for (i, op) in kinds.iter().enumerate() {
         let va = ao.get(i).map_or(op.kind.identity(), |o| o.value);
         let vb = bo.get(i).map_or(op.kind.identity(), |o| o.value);
-        let v = if op.kind == TransformKind::Perspective {
-            mix_perspective(va, vb, mix)
-        } else {
-            mix.number(va, vb)
-        };
-        out.push(op.kind, v);
+        out.push(op.kind, mix_step(op.kind, va, vb, mix));
     }
     Some(out)
+}
+
+/// Whether entry `i` of one list goes with entry `i` of the other: they
+/// have the same kinds, or one has no entries.
+#[inline]
+fn pair_by_position(a: &[TransformOp], b: &[TransformOp]) -> bool {
+    let same_kinds = a.iter().map(|o| o.kind).eq(b.iter().map(|o| o.kind));
+    a.is_empty() || b.is_empty() || same_kinds
+}
+
+/// Interpolates the amount of one transform entry.
+#[inline]
+fn mix_step(kind: TransformKind, a: f32, b: f32, mix: &mut Mix) -> f32 {
+    if kind == TransformKind::Perspective {
+        mix_perspective(a, b, mix)
+    } else {
+        mix.number(a, b)
+    }
+}
+
+/// [`mix_transform`] for lists of different kinds: entries one lacks stand
+/// at their identity there; `None` when they do not go together
+/// ([`align_transforms`]) and the new list applies at once. Those of `a`
+/// that `b` lacks are lent to the result ([`Transform::push_lent`]): the
+/// animated values bound to the view are the new style's, by their
+/// positions in `b`.
+#[cold]
+fn mix_unlike_transforms(a: &Transform, b: &Transform, mix: &mut Mix) -> Option<Transform> {
+    let mut out = Transform::IDENTITY;
+    for (a, b) in align_transforms(a.ops(), b.ops())?.into_iter().flatten() {
+        match (a, b) {
+            (a, Some(b)) => {
+                let from = a.map_or(b.kind.identity(), |a| a.value);
+                out.push(b.kind, mix_step(b.kind, from, b.value, mix))
+            }
+            (Some(a), None) => {
+                out.push_lent(a.kind, mix_step(a.kind, a.value, a.kind.identity(), mix))
+            }
+            (None, None) => unreachable!("an entry of one list or both"),
+        };
+    }
+    Some(out)
+}
+
+/// The entries of two transform lists that go together, `None` where a list
+/// has none of the other's.
+type AlignedTransforms =
+    [Option<(Option<TransformOp>, Option<TransformOp>)>; crate::MAX_TRANSFORMS];
+
+/// Pairs the entries of lists of different kinds, both in their order: what
+/// they end with first (the steps a component binds to animated values end
+/// both), then what they start with. Between those, one list's entries go
+/// in where the other has none, or both lists' do in the order CSS applies
+/// `translate`, `rotate` and `scale`, each a property of its own there. In
+/// another order, or past [`crate::MAX_TRANSFORMS`], they do not pair.
+fn align_transforms(a: &[TransformOp], b: &[TransformOp]) -> Option<AlignedTransforms> {
+    let paired = |(a, b): &(&TransformOp, &TransformOp)| a.kind == b.kind;
+    let end = a
+        .iter()
+        .rev()
+        .zip(b.iter().rev())
+        .take_while(paired)
+        .count();
+    let (a, a_end) = a.split_at(a.len() - end);
+    let (b, b_end) = b.split_at(b.len() - end);
+    let start = a.iter().zip(b).take_while(paired).count();
+    let (a_start, mut a) = a.split_at(start);
+    let (b_start, mut b) = b.split_at(start);
+
+    let mut out = [None; crate::MAX_TRANSFORMS];
+    let mut len = 0;
+    let mut push = |a: Option<&TransformOp>, b: Option<&TransformOp>| {
+        *out.get_mut(len)? = Some((a.copied(), b.copied()));
+        len += 1;
+        Some(())
+    };
+    for (a, b) in a_start.iter().zip(b_start) {
+        push(Some(a), Some(b))?;
+    }
+    if !(a.is_empty() || b.is_empty()) && !(in_css_order(a) && in_css_order(b)) {
+        return None;
+    }
+    loop {
+        let (x, y) = (a.first(), b.first());
+        let place = |op: Option<&TransformOp>| op.map(|op| css_place(op.kind));
+        let (x, y) = match (x, y) {
+            (None, None) => break,
+            (Some(_), Some(_)) if place(x) < place(y) => (x, None),
+            (Some(_), Some(_)) if place(x) > place(y) => (None, y),
+            pair => pair,
+        };
+        push(x, y)?;
+        a = &a[usize::from(x.is_some())..];
+        b = &b[usize::from(y.is_some())..];
+    }
+    for (a, b) in a_end.iter().zip(b_end) {
+        push(Some(a), Some(b))?;
+    }
+    Some(out)
+}
+
+/// Whether the entries are in the order CSS applies `translate`, `rotate`
+/// and `scale`, at most one of each kind.
+fn in_css_order(ops: &[TransformOp]) -> bool {
+    ops.iter().all(|op| css_place(op.kind).is_some())
+        && ops.is_sorted_by(|a, b| css_place(a.kind) < css_place(b.kind))
+}
+
+/// Where a step of `translate`, `rotate` or `scale` goes among them; `None`
+/// for one only `transform` has.
+fn css_place(kind: TransformKind) -> Option<u8> {
+    use TransformKind::*;
+    Some(match kind {
+        TranslateX => 0,
+        TranslateXFraction => 1,
+        TranslateY => 2,
+        TranslateYFraction => 3,
+        Rotate => 4,
+        Scale => 5,
+        ScaleX => 6,
+        ScaleY => 7,
+        _ => return None,
+    })
 }
 
 /// A shadow that draws nothing, to interpolate against `s`.
@@ -1565,17 +1725,103 @@ fn box_shadows(s: &ViewStyle) -> &[BoxShadow] {
     s.effects.as_deref().map_or(&[], |e| &e.box_shadows)
 }
 
-/// Only a lone `blur()` (or `none`) has a scalar radius here; other filter
-/// lists apply at once.
-fn blur_radius(style: &ViewStyle) -> Option<Points> {
-    match style
-        .effects
-        .as_deref()
-        .map_or(&[][..], |e| e.filters.as_slice())
-    {
-        [] => Some(Points::ZERO),
-        [Filter::Blur(radius)] => Some(*radius),
-        _ => None,
+fn filters(s: &ViewStyle) -> &[Filter] {
+    s.effects.as_deref().map_or(&[], |e| &e.filters)
+}
+
+/// The function standing in for `none` at the other end of a transition.
+fn filter_identity(f: Filter) -> Filter {
+    use Filter::*;
+    match f {
+        Blur(_) => Blur(Points::ZERO),
+        Brightness(_) => Brightness(1.0),
+        Contrast(_) => Contrast(1.0),
+        Grayscale(_) => Grayscale(0.0),
+        HueRotate(_) => HueRotate(Radians::ZERO),
+        Invert(_) => Invert(0.0),
+        Opacity(_) => Opacity(1.0),
+        Saturate(_) => Saturate(1.0),
+        Sepia(_) => Sepia(0.0),
+        DropShadow { .. } => DropShadow {
+            offset_x: Points::ZERO,
+            offset_y: Points::ZERO,
+            blur: Points::ZERO,
+            color: Color::TRANSPARENT,
+        },
+    }
+}
+
+/// An empty list matches any list. Otherwise each function must have
+/// the same kind in the same place, or the whole list changes at once.
+#[inline(always)]
+fn filters_change(a: &ViewStyle, b: &ViewStyle) -> bool {
+    // Often the same style with another opacity or color.
+    a.effects.as_ref().map(Arc::as_ptr) != b.effects.as_ref().map(Arc::as_ptr) && lists_change(a, b)
+}
+
+fn lists_change(a: &ViewStyle, b: &ViewStyle) -> bool {
+    use std::mem::discriminant;
+    match (filters(a), filters(b)) {
+        ([], fs) | (fs, []) => fs.iter().any(|&f| f != filter_identity(f)),
+        (a, b) => a != b && a.iter().map(discriminant).eq(b.iter().map(discriminant)),
+    }
+}
+
+fn mix_filter(a: Filter, b: Filter, mix: &mut Mix) -> Filter {
+    use Filter::*;
+    match (a, b) {
+        (Blur(a), Blur(b)) => Blur(mix.points(a, b).max(Points::ZERO)),
+        (Brightness(a), Brightness(b)) => Brightness(mix.number(a, b).max(0.0)),
+        (Contrast(a), Contrast(b)) => Contrast(mix.number(a, b).max(0.0)),
+        (Grayscale(a), Grayscale(b)) => Grayscale(mix.number(a, b).clamp(0.0, 1.0)),
+        (HueRotate(a), HueRotate(b)) => HueRotate(Radians(mix.number(a.0, b.0))),
+        (Invert(a), Invert(b)) => Invert(mix.number(a, b).clamp(0.0, 1.0)),
+        (Opacity(a), Opacity(b)) => Opacity(mix.number(a, b).clamp(0.0, 1.0)),
+        (Saturate(a), Saturate(b)) => Saturate(mix.number(a, b).max(0.0)),
+        (Sepia(a), Sepia(b)) => Sepia(mix.number(a, b).clamp(0.0, 1.0)),
+        (
+            DropShadow {
+                offset_x: ax,
+                offset_y: ay,
+                blur: ab,
+                color: ac,
+            },
+            DropShadow {
+                offset_x: bx,
+                offset_y: by,
+                blur: bb,
+                color: bc,
+            },
+        ) => DropShadow {
+            offset_x: mix.points(ax, bx),
+            offset_y: mix.points(ay, by),
+            blur: mix.points(ab, bb).max(Points::ZERO),
+            color: mix.color(ac, bc),
+        },
+        _ => unreachable!("filters_change checks the kinds"),
+    }
+}
+
+/// Writes the filters between two lists that [`filters_change`] into the
+/// list `out` had at the last frame, keeping the other effects.
+fn mix_filters(out: &mut Option<Arc<Effects>>, a: &[Filter], b: &[Filter], mix: &mut Mix) {
+    let effects = Arc::make_mut(out.get_or_insert_with(Default::default));
+    // `none` stays empty during a delay.
+    if a.is_empty() && mix.p == 0.0 {
+        effects.filters.clear();
+        if effects.is_empty() {
+            *out = None;
+        }
+        return;
+    }
+    let kinds = if a.is_empty() { b } else { a };
+    if effects.filters.len() != kinds.len() {
+        effects.filters = kinds.to_vec();
+    }
+    for (i, (f, &kind)) in effects.filters.iter_mut().zip(kinds).enumerate() {
+        let a = a.get(i).copied().unwrap_or_else(|| filter_identity(kind));
+        let b = b.get(i).copied().unwrap_or_else(|| filter_identity(kind));
+        *f = mix_filter(a, b, mix);
     }
 }
 
@@ -1608,8 +1854,7 @@ fn differs(a: &ViewStyle, b: &ViewStyle, props: TransitionProps) -> bool {
         || (props.has(TransitionProps::OPACITY) && a.opacity != b.opacity)
         || (props.has(TransitionProps::TRANSFORM) && a.transform != b.transform)
         || (props.has(TransitionProps::SHADOW) && box_shadows(a) != box_shadows(b))
-        || (props.has(TransitionProps::FILTER)
-            && matches!((blur_radius(a), blur_radius(b)), (Some(a), Some(b)) if a != b))
+        || (props.has(TransitionProps::FILTER) && filters_change(a, b))
         // To or from `none`, or another kind of shape, it changes at once,
         // as in CSS.
         || (props.has(TransitionProps::CLIP_PATH)
@@ -1653,6 +1898,8 @@ fn mix_style(
         mix.group(TransitionProps::TRANSFORM);
         if let Some(transform) = mix_transform(&from.transform, &to.transform, mix) {
             out.transform = transform;
+        } else if let Some(transform) = mix_unlike_transforms(&from.transform, &to.transform, mix) {
+            out.transform = transform;
         }
     }
     if props.has(TransitionProps::SHADOW) {
@@ -1666,22 +1913,9 @@ fn mix_style(
             out.effects = Some(Arc::new(effects));
         }
     }
-    if props.has(TransitionProps::FILTER)
-        && let (Some(a), Some(b)) = (blur_radius(from), blur_radius(to))
-        && a != b
-    {
+    if props.has(TransitionProps::FILTER) {
         mix.group(TransitionProps::FILTER);
-        // Preserve other effects already interpolated, including box shadows.
-        let radius = mix.points(a, b).max(Points::ZERO);
-        if radius > Points::ZERO {
-            Arc::make_mut(out.effects.get_or_insert_with(Default::default)).filters =
-                vec![Filter::Blur(radius)];
-        } else if let Some(effects) = out.effects.as_mut() {
-            Arc::make_mut(effects).filters.clear();
-            if **effects == Effects::default() {
-                out.effects = None;
-            }
-        }
+        mix_filters(&mut out.effects, filters(from), filters(to), mix);
     }
     if props.has(TransitionProps::CLIP_PATH)
         && let (Some(a), Some(b)) = (from.clip_path(), to.clip_path())
@@ -1767,6 +2001,7 @@ mod tests {
 
     fn lerp_transform(a: &Transform, b: &Transform, t: f32) -> Option<Transform> {
         mix_transform(a, b, &mut Mix::at(t))
+            .or_else(|| mix_unlike_transforms(a, b, &mut Mix::at(t)))
     }
 
     /// Most tests step with [`Live::step`] and [`Timing::at`], which keep
@@ -1857,16 +2092,83 @@ mod tests {
     }
 
     #[test]
+    fn foreground_filters_mix_matching_functions_and_reverse() {
+        let from = foreground_style("brightness(1) contrast(1)");
+        let mut style = foreground_style("brightness(0.5) contrast(2)");
+        let mut live = Live::default();
+        live.restyle(restyle(&from, &mut style, false).unwrap());
+        let mut frame = Bounds::default();
+        assert_eq!(style.effects, from.effects);
+        live.step(0.0, &mut frame, &mut style);
+        live.step(140.0, &mut frame, &mut style);
+        assert_eq!(
+            style.effects,
+            foreground_style("brightness(0.75) contrast(1.5)").effects
+        );
+
+        let mut reversed = foreground_style("none");
+        live.restyle(restyle(&style, &mut reversed, false).unwrap());
+        assert_eq!(reversed.effects, style.effects);
+        live.step(140.0, &mut frame, &mut reversed);
+        live.step(280.0, &mut frame, &mut reversed);
+        assert_eq!(
+            reversed.effects,
+            foreground_style("brightness(0.875) contrast(1.25)").effects
+        );
+        assert!(live.step(420.0, &mut frame, &mut reversed).finished);
+        assert!(reversed.effects.is_none());
+    }
+
+    #[test]
+    fn foreground_filters_start_at_their_own_identity() {
+        let old = foreground_style("none");
+        let mut style = foreground_style(
+            "grayscale(1) hue-rotate(180deg) invert(1) saturate(3) opacity(0.5) sepia(1) \
+             blur(6px) drop-shadow(-2px 4px 8px red)",
+        );
+        let mut live = Live::default();
+        live.restyle(restyle(&old, &mut style, false).unwrap());
+        assert!(style.effects.is_none());
+        let mut frame = Bounds::default();
+        live.step(0.0, &mut frame, &mut style);
+        live.step(140.0, &mut frame, &mut style);
+        let halfway = foreground_style(
+            "grayscale(0.5) hue-rotate(90deg) invert(0.5) saturate(2) opacity(0.75) sepia(0.5) \
+             blur(3px) drop-shadow(-1px 2px 4px #ff000080)",
+        );
+        assert_eq!(style.effects, halfway.effects);
+    }
+
+    #[test]
+    fn unlike_filters_change_at_once_while_the_opacity_animates() {
+        let mut old = foreground_style("blur(18px)");
+        old.opacity = 0.0;
+        for filter in ["brightness(0.5) blur(6px)", "blur(18px)"] {
+            let mut style = foreground_style(filter);
+            style.transition.as_mut().unwrap().properties = TransitionProps(TransitionProps::ALL);
+            let to = style.effects.clone();
+            let mut live = Live::default();
+            live.restyle(restyle(&old, &mut style, false).unwrap());
+            assert_eq!(style.effects, to);
+            let mut frame = Bounds::default();
+            live.step(0.0, &mut frame, &mut style);
+            live.step(140.0, &mut frame, &mut style);
+            assert!(style.opacity > 0.0 && style.opacity < 1.0);
+            assert_eq!(style.effects, to);
+        }
+    }
+
+    #[test]
     fn foreground_blur_reaches_none_in_280ms() {
         let old = foreground_style("blur(18px)");
         let mut style = foreground_style("none");
         let mut live = Live::default();
         live.restyle(restyle(&old, &mut style, false).unwrap());
         let mut frame = Bounds::default();
-        assert_eq!(blur_radius(&style), Some(Points(18.0)));
+        assert_eq!(crate::blur_radius(filters(&style)), Points(18.0));
         live.step(0.0, &mut frame, &mut style);
         live.step(140.0, &mut frame, &mut style);
-        assert!(close(blur_radius(&style).unwrap().0, 9.0));
+        assert!(close(crate::blur_radius(filters(&style)).0, 9.0));
         assert!(live.step(280.0, &mut frame, &mut style).finished);
         assert!(style.effects.is_none());
     }
@@ -1882,25 +2184,31 @@ mod tests {
         live.step(140.0, &mut frame, &mut style);
         let mut reversed = foreground_style("blur(18px)");
         live.restyle(restyle(&style, &mut reversed, false).unwrap());
-        assert!(close(blur_radius(&reversed).unwrap().0, 9.0));
+        assert!(close(crate::blur_radius(filters(&reversed)).0, 9.0));
         live.step(140.0, &mut frame, &mut reversed);
         live.step(280.0, &mut frame, &mut reversed);
-        assert!(close(blur_radius(&reversed).unwrap().0, 13.5));
+        assert!(close(crate::blur_radius(filters(&reversed)).0, 13.5));
         assert!(live.step(420.0, &mut frame, &mut reversed).finished);
-        assert_eq!(blur_radius(&reversed), Some(Points(18.0)));
+        assert_eq!(crate::blur_radius(filters(&reversed)), Points(18.0));
     }
 
     #[test]
-    fn foreground_blur_skips_motion_when_reduced_or_unchanged() {
+    fn foreground_filters_skip_reduced_unchanged_or_mismatched_motion() {
         let mut initial = foreground_style("blur(18px)");
         assert!(restyle(&ViewStyle::default(), &mut initial, false).is_none());
-        assert_eq!(blur_radius(&initial), Some(Points(18.0)));
+        assert_eq!(crate::blur_radius(filters(&initial)), Points(18.0));
         let old = foreground_style("blur(18px)");
         let mut style = foreground_style("none");
         assert!(restyle(&old, &mut style, true).is_none());
-        assert_eq!(blur_radius(&style), Some(Points::ZERO));
+        assert_eq!(crate::blur_radius(filters(&style)), Points::ZERO);
         let old = foreground_style("none");
         let mut style = foreground_style("blur(0px)");
+        assert!(restyle(&old, &mut style, false).is_none());
+        let mut style = foreground_style("brightness(1) blur(0px)");
+        assert!(restyle(&old, &mut style, false).is_none());
+
+        let old = foreground_style("blur(18px) brightness(0.5)");
+        let mut style = foreground_style("blur(6px)");
         assert!(restyle(&old, &mut style, false).is_none());
         let mut style = foreground_style("brightness(0.5) blur(18px)");
         assert!(restyle(&old, &mut style, false).is_none());
@@ -1937,7 +2245,7 @@ mod tests {
         let mut frame = Bounds::default();
         live.step(0.0, &mut frame, &mut style);
         live.step(100.0, &mut frame, &mut style);
-        assert!(close(blur_radius(&style).unwrap().0, 8.0));
+        assert!(close(crate::blur_radius(filters(&style)).0, 8.0));
         let shadow = &style.effects.as_ref().unwrap().box_shadows[0];
         assert!(close(shadow.offset_y.0, 6.0));
         assert!(close(shadow.blur.0, 12.0));
@@ -2615,8 +2923,82 @@ mod tests {
         assert_eq!(m.ops()[0].value, 15.0);
         assert_eq!(m.ops()[1].value, 1.5);
         let mut c = Transform::IDENTITY;
-        c.push(TransformKind::Rotate, 90.0);
+        c.push(TransformKind::SkewX, 30.0);
         assert!(lerp_transform(&a, &c, 0.5).is_none());
+    }
+
+    fn list(ops: &[(TransformKind, f32)]) -> Transform {
+        let mut list = Transform::IDENTITY;
+        for &(kind, value) in ops {
+            list.push(kind, value).expect("room for it");
+        }
+        list
+    }
+
+    fn entries(t: &Transform) -> Vec<(TransformKind, f32)> {
+        t.ops().iter().map(|op| (op.kind, op.value)).collect()
+    }
+
+    #[test]
+    fn a_transform_list_lacking_entries_stands_at_their_identity() {
+        use TransformKind::*;
+        let bound = [(TranslateX, 0.0), (TranslateY, 0.0)];
+        let mid = |a: &Transform, b: &Transform| entries(&lerp_transform(a, b, 0.5).unwrap());
+        // A class ahead of the steps a component binds, coming and going.
+        let raised = list(&[(TranslateY, 16.0), bound[0], bound[1]]);
+        let rest = list(&bound);
+        let halfway = [(TranslateY, 8.0), bound[0], bound[1]];
+        assert_eq!(mid(&raised, &rest), halfway);
+        assert_eq!(mid(&rest, &raised), halfway);
+        // From one class to another: CSS's order of the properties.
+        let small = list(&[(Scale, 0.5), bound[0], bound[1]]);
+        let both = [(TranslateY, 8.0), (Scale, 0.75), bound[0], bound[1]];
+        assert_eq!(mid(&raised, &small), both);
+        assert_eq!(mid(&small, &raised), both);
+        // One entry more, first, between and last.
+        let moved = list(&[(TranslateX, 10.0), (Scale, 1.0)]);
+        for (at, kind) in [(0, Rotate), (1, SkewX), (2, RotateY)] {
+            let mut more = vec![(TranslateX, 30.0), (Scale, 3.0)];
+            more.insert(at, (kind, 40.0));
+            let mut halfway = vec![(TranslateX, 20.0), (Scale, 2.0)];
+            halfway.insert(at, (kind, 20.0));
+            assert_eq!(mid(&moved, &list(&more)), halfway, "{kind:?}");
+            assert_eq!(mid(&list(&more), &moved), halfway, "{kind:?}");
+        }
+        // Entries only `transform` has, in place of others: at once.
+        let skewed = list(&[(SkewX, 10.0), bound[0], bound[1]]);
+        assert!(lerp_transform(&raised, &skewed, 0.5).is_none());
+        // Two lists that need more room together than there is: at once.
+        let full = |kind| {
+            let mut ops = vec![(SkewX, 1.0); crate::MAX_TRANSFORMS - 1];
+            ops.push((kind, 1.0));
+            list(&ops)
+        };
+        assert!(lerp_transform(&full(Rotate), &full(Scale), 0.5).is_none());
+        let shorter = list(&entries(&full(Scale))[1..]);
+        assert!(lerp_transform(&shorter, &full(Scale), 0.5).is_some());
+    }
+
+    #[test]
+    fn animated_values_drive_their_entries_through_a_transition() {
+        use TransformKind::*;
+        let mut animated = [None; crate::MAX_TRANSFORMS];
+        (animated[0], animated[1]) = (Some(30.0), Some(4.0));
+        let rest = list(&[(TranslateX, 0.0), (TranslateY, 0.0)]);
+        let raised = list(&[(TranslateY, 16.0), (TranslateX, 0.0), (TranslateY, 0.0)]);
+        // On the way to `rest`, whose first two entries they are.
+        let mid = lerp_transform(&raised, &rest, 0.5).unwrap();
+        let now: Vec<_> = mid.animated_ops(&animated).map(|op| op.value).collect();
+        assert_eq!(now, [8.0, 30.0, 4.0]);
+        let at = crate::Matrix::of(TranslateX, 30.0).mul(&crate::Matrix::of(TranslateY, 12.0));
+        assert_eq!(mid.matrix(|i| animated[i]), at);
+        // A change on the way: to a list with an entry of its own first.
+        let small = list(&[(Scale, 0.5), (TranslateX, 0.0), (TranslateY, 0.0)]);
+        (animated[0], animated[1], animated[2]) = (None, Some(30.0), Some(4.0));
+        let next = lerp_transform(&mid, &small, 0.0).unwrap();
+        let now: Vec<_> = next.animated_ops(&animated).map(|op| op.value).collect();
+        assert_eq!(now, [8.0, 1.0, 30.0, 4.0]);
+        assert_eq!(next.matrix(|i| animated[i]), at);
     }
 
     #[test]

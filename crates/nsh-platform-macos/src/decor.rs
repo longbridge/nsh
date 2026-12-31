@@ -34,15 +34,19 @@ use nsh_core::{
     Points, ResizeMode, ViewKind, ViewStyle,
     geometry::{px, size},
 };
-use nsh_platform_apple::border_parts::{self, parts_path};
+pub(crate) use nsh_platform_apple::outline::{add_rounded, add_shaped, inset, rounded, shaped};
+use nsh_platform_apple::{
+    border_parts::{self, parts_path},
+    outline,
+};
 use objc2::{rc::Retained, runtime::AnyObject};
 use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
-use objc2_core_graphics::{CGColor, CGMutablePath};
+use objc2_core_graphics::CGColor;
 use objc2_foundation::{NSArray, NSNumber, ns_string};
 use objc2_quartz_core::{
     CAKeyframeAnimation, CALayer, CAMediaTiming, CAShapeLayer, CATransition, kCAAnimationDiscrete,
-    kCACornerCurveCircular, kCACornerCurveContinuous, kCAFillRuleEvenOdd, kCAFilterLinear,
-    kCAFilterNearest, kCAGravityResize, kCALineCapButt, kCALineCapRound, kCATransitionFade,
+    kCACornerCurveCircular, kCACornerCurveContinuous, kCAFilterLinear, kCAFilterNearest,
+    kCAGravityResize, kCATransitionFade,
 };
 
 use crate::{
@@ -164,7 +168,7 @@ pub(crate) struct Decor {
     /// A shader draws instead of the children: their container's mask
     /// hides them ([`hide_children`]) in place of the clip shape.
     hidden: bool,
-    /// Borders whose sides differ: one even-odd ring per color.
+    /// Borders whose sides differ: one ring per color.
     ring: Vec<Retained<CAShapeLayer>>,
     /// Image-only layers and fit state (image views only).
     image: Option<Box<ImageDecor>>,
@@ -273,12 +277,16 @@ impl Decor {
             // SAFETY: an immutable Core Animation constant.
             animation.setCalculationMode(unsafe { kCAAnimationDiscrete });
             animation.setDuration(decoded.duration);
+            // The view may enter its window later. Until then Core Animation
+            // takes the animation for ended, and the next commit of any
+            // thread (a GPU view's frame) would remove it.
+            animation.setRemovedOnCompletion(false);
             if decoded.plays == 0 {
                 animation.setRepeatCount(f32::INFINITY);
             } else {
                 animation.setRepeatCount(decoded.plays as f32);
-                // Leave the last frame on the model layer when Core Animation
-                // removes the animation. Tint masks still use the first frame.
+                // The model layer holds the last frame, which shows once the
+                // animation ended. Tint masks still use the first frame.
                 quiet(|| {
                     // SAFETY: each value is an IOSurface or a CGImage, valid layer contents.
                     unsafe { layer.setContents(values.last().map(|frame| &**frame)) };
@@ -610,7 +618,7 @@ impl Decor {
                 corner_shape,
             )));
             st.setLineWidth(bw as CGFloat);
-            set_dashes(st, borders.style, bw);
+            border_parts::set_dashes(st, borders.style, bw as CGFloat);
         }
         self.set_ring(
             paint,
@@ -810,8 +818,12 @@ impl Decor {
             }
             return;
         };
-        let [top, right, bottom, left] = b.widths.to_array().map(|w| w.0 as CGFloat);
-        let ring = ring_path(local, radii, corner_shape, [top, right, bottom, left]);
+        let widths = b.widths.to_array().map(|w| w.0 as CGFloat);
+        let ring = if radii.is_zero() {
+            outline::bars(local, widths)
+        } else {
+            outline::shaped_ring(local, radii, corner_shape, widths)
+        };
         let same_color = b.colors.iter().all(|&c| c == b.colors[0]);
         let count = if same_color && b.style == BorderStyle::Solid {
             1
@@ -825,94 +837,39 @@ impl Decor {
         }
         while self.ring.len() < count {
             let r = CAShapeLayer::new();
-            // SAFETY: an immutable Core Animation constant.
-            r.setFillRule(unsafe { kCAFillRuleEvenOdd });
             layer.addSublayer(&r);
             self.ring.push(r);
         }
         let (w, h) = (local.size.width, local.size.height);
-        let widths = [top, right, bottom, left];
         let solid = b.style == BorderStyle::Solid;
         for (i, r) in self.ring.iter().enumerate() {
             r.setZPosition(if behind { BORDER_BEHIND } else { IN_FRONT });
             r.setFrame(local);
-            if solid {
-                // The sides of one color share the layer of the first: no
-                // seam where they meet.
-                let first = count == 1 || (0..i).all(|k| b.colors[k] != b.colors[i]);
-                r.setPath(Some(&ring));
-                r.setHidden(!first);
-                if !first {
-                    continue;
+            if !solid {
+                r.setHidden(widths[i] <= 0.0);
+                if widths[i] > 0.0 {
+                    border_parts::stroke_shaped_side(r, local, radii, corner_shape, b, i);
                 }
-            } else {
-                // Stroke each side at its own width, then keep only its
-                // part. Merely dashing the filled ring has no effect.
-                let width = b.widths.to_array()[i].0;
-                r.setHidden(width <= 0.0);
-                if width <= 0.0 {
-                    continue;
-                }
-                r.setPath(Some(&side_stroke(local, radii, corner_shape, i, width)));
-                r.setLineWidth(width as CGFloat);
-                set_dashes(r, b.style, width);
+                continue;
+            }
+            // The sides of one color share the layer of the first: no
+            // seam where they meet.
+            let first = count == 1 || (0..i).all(|k| b.colors[k] != b.colors[i]);
+            r.setPath(Some(&ring));
+            r.setHidden(!first);
+            if !first {
+                continue;
             }
             if count == 1 {
                 // SAFETY: clearing the mask.
                 unsafe { r.setMask(None) };
                 continue;
             }
-            let path = if solid {
-                let color = b.colors[i];
-                parts_path(w, h, widths, (i..4).filter(|&j| b.colors[j] == color))
-            } else {
-                parts_path(
-                    w,
-                    h,
-                    border_parts::pattern_widths(widths),
-                    std::iter::once(i),
-                )
-            };
-            let mask = CAShapeLayer::new();
-            mask.setFrame(local);
-            mask.setPath(Some(&path));
-            // SAFETY: a fresh mask layer owned by the ring layer.
-            unsafe { r.setMask(Some(&mask)) };
+            let color = b.colors[i];
+            let sides = (i..4).filter(|&j| b.colors[j] == color);
+            border_parts::set_mask(r, local, &parts_path(w, h, widths, sides));
         }
     }
-}
-
-/// Square sides use an open line: a closed rectangle would double back
-/// over itself on a one-point separator, filling the dash gaps.
-fn side_stroke(
-    rect: CGRect,
-    radii: CornerRadii,
-    corner_shape: CornerShape,
-    side: usize,
-    width: f32,
-) -> CFRetained<CGMutablePath> {
-    let half = width as CGFloat / 2.0;
-    if radii.to_array().iter().any(|r| r.0 > 0.0) {
-        return shaped(
-            inset(rect, half),
-            radii.inset(px(width / 2.0)),
-            corner_shape,
-        );
-    }
-    let (w, h) = (rect.size.width, rect.size.height);
-    let (start, end) = match side {
-        0 => ((0.0, half), (w, half)),
-        1 => ((w - half, 0.0), (w - half, h)),
-        2 => ((w, h - half), (0.0, h - half)),
-        _ => ((half, h), (half, 0.0)),
-    };
-    let path = CGMutablePath::new();
-    // SAFETY: a valid mutable path and a null transform.
-    unsafe {
-        CGMutablePath::move_to_point(Some(&path), std::ptr::null(), start.0, start.1);
-        CGMutablePath::add_line_to_point(Some(&path), std::ptr::null(), end.0, end.1);
-    }
-    path
 }
 
 /// Clips the children with `mask` (corners of different radii) or none on
@@ -973,6 +930,19 @@ fn sync_drop_shadow(layer: &CALayer, style: &ViewStyle) {
 pub(crate) fn apply_drop_shadow(view: &NshView) {
     if let Some(layer) = view.ns().layer() {
         sync_drop_shadow(&layer, view.state().style());
+    }
+}
+
+/// Applies the decoration of a view that was a leaf if its background, all
+/// that its box takes alone ([`NshView::apply_leaf_bg`]), changed meanwhile.
+pub(crate) fn apply_after_leaf(view: &NshView) {
+    let current = {
+        let s = view.state();
+        let shown = s.decor().and_then(|d| d.colors);
+        shown.is_some_and(|c| c.background == s.background())
+    };
+    if !current {
+        apply(view);
     }
 }
 
@@ -1342,33 +1312,6 @@ pub(crate) fn surface_object(surface: &objc2_io_surface::IOSurfaceRef) -> Retain
     unsafe { Retained::retain(ptr) }.expect("surface")
 }
 
-/// Sets the dash pattern of a stroke `width` wide in `style`.
-pub(crate) fn set_dashes(layer: &CAShapeLayer, style: BorderStyle, width: f32) {
-    let w = width as f64;
-    let pattern: Option<Retained<NSArray<NSNumber>>> = match style {
-        BorderStyle::Solid => None,
-        BorderStyle::Dashed => Some(NSArray::from_retained_slice(&[
-            NSNumber::new_f64(w * 3.0),
-            NSNumber::new_f64(w * 3.0),
-        ])),
-        // A tiny positive dash keeps Core Animation from dropping dots on
-        // an open, straight path. Round caps supply the visible circle.
-        BorderStyle::Dotted => Some(NSArray::from_retained_slice(&[
-            NSNumber::new_f64(w * 0.001),
-            NSNumber::new_f64(w * 2.0),
-        ])),
-    };
-    layer.setLineDashPattern(pattern.as_deref());
-    // SAFETY: immutable Core Animation constants.
-    layer.setLineCap(unsafe {
-        if style == BorderStyle::Dotted {
-            kCALineCapRound
-        } else {
-            kCALineCapButt
-        }
-    });
-}
-
 fn shape_mask(
     slot: &mut Option<Retained<CAShapeLayer>>,
     rect: CGRect,
@@ -1388,342 +1331,6 @@ fn shape_mask(
     mask.setFrame(rect);
     mask.setPath(Some(&shaped(rect, radii, corner_shape)));
     mask
-}
-
-/// `rect` shrunk by `d` on every side.
-pub(crate) fn inset(rect: CGRect, d: CGFloat) -> CGRect {
-    CGRect::new(
-        CGPoint::new(rect.origin.x + d, rect.origin.y + d),
-        CGSize::new(
-            (rect.size.width - 2.0 * d).max(0.0),
-            (rect.size.height - 2.0 * d).max(0.0),
-        ),
-    )
-}
-
-/// The area between the outer edge (corners `radii`) and the inner edge of
-/// borders `[top, right, bottom, left]` wide, for an even-odd fill. Inner
-/// corners are elliptical where the adjacent sides differ.
-fn ring_path(
-    rect: CGRect,
-    radii: CornerRadii,
-    corner_shape: CornerShape,
-    widths: [CGFloat; 4],
-) -> CFRetained<CGMutablePath> {
-    let [top, right, bottom, left] = widths;
-    let [tl, tr, br, bl] = radii.to_array().map(|r| r.0 as CGFloat);
-    let inner = CGRect::new(
-        CGPoint::new(rect.origin.x + left, rect.origin.y + top),
-        CGSize::new(
-            rect.size.width - left - right,
-            rect.size.height - top - bottom,
-        ),
-    );
-    if inner.size.width <= 0.0 || inner.size.height <= 0.0 {
-        return shaped(rect, radii, corner_shape);
-    }
-    // Without rounded corners, emit only the sides that have thickness: two
-    // concentric rectangles share collinear edges on 0-width sides, which Core
-    // Animation's Metal rasterizer antialiases into a 1px seam across cells at
-    // fractional scroll offsets.
-    if tl <= 0.0 && tr <= 0.0 && br <= 0.0 && bl <= 0.0 {
-        let path = CGMutablePath::new();
-        let (x0, y0, w, h) = (
-            rect.origin.x,
-            rect.origin.y,
-            rect.size.width,
-            rect.size.height,
-        );
-        let add_rect = |x: CGFloat, y: CGFloat, rw: CGFloat, rh: CGFloat| {
-            if rw > 0.0 && rh > 0.0 {
-                // SAFETY: `path` is a live mutable path and the transform is null.
-                unsafe {
-                    CGMutablePath::add_rect(
-                        Some(&path),
-                        std::ptr::null(),
-                        CGRect::new(CGPoint::new(x, y), CGSize::new(rw, rh)),
-                    );
-                }
-            }
-        };
-        add_rect(x0, y0, w, top);
-        add_rect(x0, y0 + h - bottom, w, bottom);
-        add_rect(x0, y0 + top, left, h - top - bottom);
-        add_rect(x0 + w - right, y0 + top, right, h - top - bottom);
-        return path;
-    }
-    // (horizontal, vertical) radii of each inner corner.
-    let corner = |r: CGFloat, h: CGFloat, v: CGFloat| ((r - h).max(0.0), (r - v).max(0.0));
-    let corners = [
-        corner(tl, left, top),
-        corner(tr, right, top),
-        corner(br, right, bottom),
-        corner(bl, left, bottom),
-    ];
-    // One open flat edge opposite rounded corners (e.g. a closing cell with
-    // `border-x border-b rounded-b`, or a header with `border-x border-t rounded-t`):
-    // join the outer clockwise U and the inner counterclockwise U into one
-    // closed U-polygon so no segment crosses the open span.
-    if let Some(open) = open_u_side(widths, [tl, tr, br, bl]) {
-        let outer_corners = [tl, tr, br, bl].map(|r| (r, r));
-        if let Some(path) = joined_u_path(
-            rect,
-            outer_corners,
-            inner,
-            corners,
-            radii.continuous,
-            corner_shape,
-            open,
-        ) {
-            return path;
-        }
-    }
-    let path = shaped(rect, radii, corner_shape);
-    add_outline(&path, inner, corners, radii.continuous, corner_shape, false);
-    path
-}
-
-/// Returns the index `0..4` (`top`, `right`, `bottom`, `left`) when that side
-/// and its two corners are zero while the other three sides have positive width.
-fn open_u_side(widths: [CGFloat; 4], radii: [CGFloat; 4]) -> Option<usize> {
-    let [top, right, bottom, left] = widths;
-    let [tl, tr, br, bl] = radii;
-    let candidates = [
-        (
-            top <= 0.0 && tl <= 0.0 && tr <= 0.0,
-            right > 0.0 && bottom > 0.0 && left > 0.0,
-        ),
-        (
-            right <= 0.0 && tr <= 0.0 && br <= 0.0,
-            bottom > 0.0 && left > 0.0 && top > 0.0,
-        ),
-        (
-            bottom <= 0.0 && br <= 0.0 && bl <= 0.0,
-            left > 0.0 && top > 0.0 && right > 0.0,
-        ),
-        (
-            left <= 0.0 && bl <= 0.0 && tl <= 0.0,
-            top > 0.0 && right > 0.0 && bottom > 0.0,
-        ),
-    ];
-    candidates
-        .iter()
-        .position(|&(is_open, rest_closed)| is_open && rest_closed)
-}
-
-/// Joins the 3-sided outer CW contour and inner CCW contour around `open`
-/// (`0` = top, `1` = right, `2` = bottom, `3` = left) into a single U-polygon.
-#[allow(clippy::too_many_arguments)]
-fn joined_u_path(
-    outer: CGRect,
-    outer_corners: [(CGFloat, CGFloat); 4],
-    inner: CGRect,
-    inner_corners: [(CGFloat, CGFloat); 4],
-    continuous: bool,
-    corner_shape: CornerShape,
-    open: usize,
-) -> Option<CFRetained<CGMutablePath>> {
-    let path = CGMutablePath::new();
-    add_open_u(
-        &path,
-        outer,
-        outer_corners,
-        continuous,
-        corner_shape,
-        false,
-        open,
-        true,
-    )?;
-    add_open_u(
-        &path,
-        inner,
-        inner_corners,
-        continuous,
-        corner_shape,
-        true,
-        open,
-        false,
-    )?;
-    CGMutablePath::close_subpath(Some(&path));
-    Some(path)
-}
-
-/// Appends the 3 closed sides of `rect` (omitting side `open`) to `path`,
-/// starting with `move_to` (`first_move`) or `line_to`.
-#[allow(clippy::too_many_arguments)]
-fn add_open_u(
-    path: &CGMutablePath,
-    rect: CGRect,
-    corners: [(CGFloat, CGFloat); 4],
-    continuous: bool,
-    corner_shape: CornerShape,
-    reverse: bool,
-    open: usize,
-    first_move: bool,
-) -> Option<()> {
-    use nsh_core::{
-        Corners, Point, Points,
-        geometry::{bounds, point, size},
-        shape::Segment,
-    };
-    let pt = |v: CGFloat| Points(v as f32);
-    let b = bounds(
-        point(pt(rect.origin.x), pt(rect.origin.y)),
-        size(pt(rect.size.width), pt(rect.size.height)),
-    );
-    let [tl, tr, br, bl] = corners.map(|(h, v)| size(pt(h), pt(v)));
-    let mut raw = Vec::with_capacity(14);
-    nsh_core::shape::shaped_rect(
-        b,
-        Corners {
-            top_left: tl,
-            top_right: tr,
-            bottom_right: br,
-            bottom_left: bl,
-        },
-        continuous,
-        corner_shape,
-        reverse,
-        &mut |s| {
-            if !matches!(s, Segment::Close) {
-                raw.push(s);
-            }
-        },
-    );
-    let Segment::Move(first) = *raw.first()? else {
-        return None;
-    };
-    raw[0] = Segment::Line(first);
-    let end_of = |s: Segment| match s {
-        Segment::Move(p) | Segment::Line(p) => p,
-        Segment::Cubic([_, _, p]) => p,
-        Segment::Close => first,
-    };
-    let (x0, y0) = (b.origin.x.0, b.origin.y.0);
-    let (x1, y1) = (x0 + b.size.width.0, y0 + b.size.height.0);
-    let (cw_enter, cw_leave) = match open {
-        0 => ((x0, y0), (x1, y0)),
-        1 => ((x1, y0), (x1, y1)),
-        2 => ((x1, y1), (x0, y1)),
-        _ => ((x0, y1), (x0, y0)),
-    };
-    let (enter, leave) = if reverse {
-        (cw_leave, cw_enter)
-    } else {
-        (cw_enter, cw_leave)
-    };
-    let near = |p: Point<Points>, q: (f32, f32)| {
-        (p.x.0 - q.0).abs() <= 1e-3 && (p.y.0 - q.1).abs() <= 1e-3
-    };
-    let n = raw.len();
-    let cut = (0..n).find(|&i| {
-        matches!(raw[i], Segment::Line(to) if near(to, leave) && near(end_of(raw[(i + n - 1) % n]), enter))
-    })?;
-    let cg = |p: Point<Points>| (p.x.0 as CGFloat, p.y.0 as CGFloat);
-    let p = Some(path);
-    let m = std::ptr::null();
-    let start = cg(end_of(raw[cut]));
-    // SAFETY: `path` is a live mutable path and the transform is null.
-    unsafe {
-        if first_move {
-            CGMutablePath::move_to_point(p, m, start.0, start.1);
-        } else {
-            CGMutablePath::add_line_to_point(p, m, start.0, start.1);
-        }
-        for step in 1..n {
-            match raw[(cut + step) % n] {
-                Segment::Move(to) | Segment::Line(to) => {
-                    let (x, y) = cg(to);
-                    CGMutablePath::add_line_to_point(p, m, x, y);
-                }
-                Segment::Cubic([c1, c2, to]) => {
-                    let ((a, b), (c, d), (x, y)) = (cg(c1), cg(c2), cg(to));
-                    CGMutablePath::add_curve_to_point(p, m, a, b, c, d, x, y);
-                }
-                Segment::Close => {}
-            }
-        }
-    }
-    Some(())
-}
-
-/// A rectangle with the corners `radii` (circular or continuous).
-pub(crate) fn rounded(rect: CGRect, radii: CornerRadii) -> CFRetained<CGMutablePath> {
-    shaped(rect, radii, CornerShape::ROUND)
-}
-
-/// A rectangle using the shared corner-shape outline.
-pub(crate) fn shaped(
-    rect: CGRect,
-    radii: CornerRadii,
-    corner_shape: CornerShape,
-) -> CFRetained<CGMutablePath> {
-    let path = CGMutablePath::new();
-    add_shaped(&path, rect, radii, corner_shape, false);
-    path
-}
-
-/// Adds a shaped rectangle, reversed for a non-zero winding hole.
-pub(crate) fn add_shaped(
-    path: &CGMutablePath,
-    rect: CGRect,
-    radii: CornerRadii,
-    corner_shape: CornerShape,
-    reverse: bool,
-) {
-    let corners = radii.to_array().map(|r| (r.0 as CGFloat, r.0 as CGFloat));
-    add_outline(path, rect, corners, radii.continuous, corner_shape, reverse);
-}
-
-/// Adds `nsh_core::shape::shaped_rect` to `path`.
-fn add_outline(
-    path: &CGMutablePath,
-    rect: CGRect,
-    corners: [(CGFloat, CGFloat); 4],
-    continuous: bool,
-    corner_shape: CornerShape,
-    reverse: bool,
-) {
-    use nsh_core::{
-        Corners, Point, Points,
-        geometry::{bounds, point, size},
-        shape::Segment,
-    };
-    let pt = |v: CGFloat| Points(v as f32);
-    let rect = bounds(
-        point(pt(rect.origin.x), pt(rect.origin.y)),
-        size(pt(rect.size.width), pt(rect.size.height)),
-    );
-    let [tl, tr, br, bl] = corners.map(|(h, v)| size(pt(h), pt(v)));
-    let corners = Corners {
-        top_left: tl,
-        top_right: tr,
-        bottom_right: br,
-        bottom_left: bl,
-    };
-    let cg = |p: Point<Points>| (p.x.0 as CGFloat, p.y.0 as CGFloat);
-    let p = Some(path);
-    let m = std::ptr::null();
-    nsh_core::shape::shaped_rect(rect, corners, continuous, corner_shape, reverse, &mut |s| {
-        // SAFETY: a valid mutable path and a null transform.
-        unsafe {
-            match s {
-                Segment::Move(to) => {
-                    let (x, y) = cg(to);
-                    CGMutablePath::move_to_point(p, m, x, y)
-                }
-                Segment::Line(to) => {
-                    let (x, y) = cg(to);
-                    CGMutablePath::add_line_to_point(p, m, x, y)
-                }
-                Segment::Cubic([c1, c2, to]) => {
-                    let ((a, b), (c, d), (x, y)) = (cg(c1), cg(c2), cg(to));
-                    CGMutablePath::add_curve_to_point(p, m, a, b, c, d, x, y)
-                }
-                Segment::Close => CGMutablePath::close_subpath(p),
-            }
-        }
-    });
 }
 
 /// The radius every corner has, if they all have the same.
@@ -1838,6 +1445,59 @@ mod tests {
         }
     }
 
+    /// A one-sided pattern is drawn whole and with its gaps in a box only as
+    /// high as its border, and out to the corners of a square one.
+    #[test]
+    fn a_single_side_pattern_is_drawn_whole() {
+        let alpha = |style, radius| {
+            let rect = CGRect::new(CGPoint::ZERO, CGSize::new(240.0, 8.0));
+            let layer = CALayer::new();
+            layer.setFrame(rect);
+            let mut border = Borders::NONE;
+            border.widths.top = px(8.0);
+            border.style = style;
+            let mut decor = Decor::default();
+            quiet(|| {
+                let radii = CornerRadii::all(px(radius));
+                decor.set_ring(
+                    &layer,
+                    Some(&border),
+                    rect,
+                    radii,
+                    CornerShape::ROUND,
+                    false,
+                );
+                decor.set_border_colors(&layer, None, &border);
+            });
+            let rgba = pixels(&layer, 240, 8);
+            let alpha = rgba.as_chunks::<4>().0.iter().map(|p| u32::from(p[3]));
+            alpha.collect::<Vec<u32>>()
+        };
+        for radius in [0.0, 4.0] {
+            let rows = |style| {
+                let alpha = alpha(style, radius);
+                let rows = alpha.chunks(240).map(|row| row[24..216].to_vec());
+                rows.collect::<Vec<Vec<u32>>>()
+            };
+            // Both halves of the dots are as dark.
+            let dots = rows(BorderStyle::Dotted);
+            let half = |rows: &[Vec<u32>]| rows.iter().flatten().sum::<u32>();
+            let (one, other) = (half(&dots[..4]), half(&dots[4..]));
+            assert!(
+                one > 0 && one.abs_diff(other) < one / 20,
+                "corners of {radius}: {one} and {other}"
+            );
+            // Half of every row is dashes.
+            for row in rows(BorderStyle::Dashed) {
+                let drawn = row.iter().filter(|&&a| a == 255).count();
+                assert_eq!(drawn, 96, "corners of {radius}");
+            }
+        }
+        // The first dash fills the corner.
+        let dashes = alpha(BorderStyle::Dashed, 0.0);
+        assert!((0..8).all(|y| dashes[y * 240 + 1] == 255));
+    }
+
     #[test]
     fn rounded_unequal_sides_keep_their_patterns() {
         let rect = CGRect::new(CGPoint::ZERO, CGSize::new(120.0, 80.0));
@@ -1885,6 +1545,37 @@ mod tests {
         }
     }
 
+    /// The pattern of a thick side stays off the thin ones and out of the box.
+    #[test]
+    fn a_thick_rounded_pattern_stays_on_its_side() {
+        let rect = CGRect::new(CGPoint::ZERO, CGSize::new(40.0, 160.0));
+        let layer = CALayer::new();
+        layer.setFrame(rect);
+        let mut decor = Decor::default();
+        let mut border = Borders::NONE;
+        border.widths = Edges::all(px(1.0));
+        border.widths.left = px(8.0);
+        for style in [BorderStyle::Dashed, BorderStyle::Dotted] {
+            border.style = style;
+            quiet(|| {
+                let radii = CornerRadii::all(px(12.0));
+                decor.set_ring(
+                    &layer,
+                    Some(&border),
+                    rect,
+                    radii,
+                    CornerShape::ROUND,
+                    false,
+                );
+                decor.set_border_colors(&layer, None, &border);
+            });
+            let rgba = pixels(&layer, 40, 160);
+            let painted = |x: usize| (12..148).any(|y| rgba[(y * 40 + x) * 4 + 3] > 0);
+            assert!(painted(4), "{style:?}");
+            assert_eq!((9..38).find(|&x| painted(x)), None, "{style:?}");
+        }
+    }
+
     #[test]
     fn clipping_leaves_the_mask_that_hides_the_children() {
         let container = CALayer::new();
@@ -1901,204 +1592,6 @@ mod tests {
         assert!(container.mask().is_some_and(|m| *m == *shape));
         set_clip_mask(&container, None, false);
         assert!(container.mask().is_none());
-    }
-
-    /// Collects every line/curve chord `(from, to)` of `path` (`CloseSubpath`
-    /// closes back to the subpath's `MoveToPoint`).
-    fn path_chords(path: &CGMutablePath) -> Vec<((f64, f64), (f64, f64))> {
-        use objc2_core_graphics::{CGPath, CGPathElement, CGPathElementType};
-
-        struct Walk {
-            chords: Vec<((f64, f64), (f64, f64))>,
-            start: (f64, f64),
-            cur: (f64, f64),
-        }
-
-        unsafe extern "C-unwind" fn visit(
-            info: *mut std::ffi::c_void,
-            element: std::ptr::NonNull<CGPathElement>,
-        ) {
-            // SAFETY: `info` points to `walk` on the stack below, and CoreGraphics
-            // passes a valid `CGPathElement` for the duration of this callback.
-            let walk = unsafe { &mut *(info.cast::<Walk>()) };
-            let el = unsafe { element.as_ref() };
-            let pt = |i: usize| unsafe {
-                let p = *el.points.as_ptr().add(i);
-                (p.x, p.y)
-            };
-            match el.r#type {
-                CGPathElementType::MoveToPoint => {
-                    let p = pt(0);
-                    walk.start = p;
-                    walk.cur = p;
-                }
-                CGPathElementType::AddLineToPoint => {
-                    let p = pt(0);
-                    if (p.0 - walk.cur.0).abs() > 1e-6 || (p.1 - walk.cur.1).abs() > 1e-6 {
-                        walk.chords.push((walk.cur, p));
-                    }
-                    walk.cur = p;
-                }
-                CGPathElementType::AddQuadCurveToPoint => {
-                    let p = pt(1);
-                    walk.chords.push((walk.cur, p));
-                    walk.cur = p;
-                }
-                CGPathElementType::AddCurveToPoint => {
-                    let p = pt(2);
-                    walk.chords.push((walk.cur, p));
-                    walk.cur = p;
-                }
-                CGPathElementType::CloseSubpath => {
-                    if (walk.start.0 - walk.cur.0).abs() > 1e-6
-                        || (walk.start.1 - walk.cur.1).abs() > 1e-6
-                    {
-                        walk.chords.push((walk.cur, walk.start));
-                    }
-                    walk.cur = walk.start;
-                }
-                _ => {}
-            }
-        }
-
-        let mut walk = Walk {
-            chords: Vec::new(),
-            start: (0.0, 0.0),
-            cur: (0.0, 0.0),
-        };
-        let cg_path: &CGPath = path;
-        // SAFETY: `walk` outlives this synchronous walk.
-        unsafe {
-            CGPath::apply(
-                Some(cg_path),
-                std::ptr::from_mut(&mut walk).cast(),
-                Some(visit),
-            )
-        };
-        walk.chords
-    }
-
-    #[test]
-    fn partial_square_borders_emit_no_segments_on_zero_width_sides() {
-        let rect = CGRect::new(CGPoint::ZERO, CGSize::new(80.0, 32.0));
-        // `border-x`: left = 1, right = 1, top = 0, bottom = 0.
-        let ring = ring_path(
-            rect,
-            CornerRadii::default(),
-            CornerShape::ROUND,
-            [0.0, 1.0, 0.0, 1.0],
-        );
-        let chords = path_chords(&ring);
-        assert!(
-            !chords.iter().any(|&(a, b)| {
-                let on_top_or_bottom = (a.1 == 0.0 && b.1 == 0.0) || (a.1 == 32.0 && b.1 == 32.0);
-                on_top_or_bottom && (a.0 - b.0).abs() > 1.0
-            }),
-            "0-width top/bottom sides must not emit span-wide collinear segments: {chords:?}"
-        );
-    }
-
-    #[test]
-    fn open_u_rounded_borders_emit_no_segments_across_the_open_side() {
-        let rect = CGRect::new(CGPoint::ZERO, CGSize::new(100.0, 40.0));
-        for continuous in [false, true] {
-            let r = px(10.0);
-            let cases = [
-                // Open top (`border-x border-b rounded-b`).
-                (
-                    [0.0, 2.0, 2.0, 2.0],
-                    CornerRadii {
-                        top_left: px(0.0),
-                        top_right: px(0.0),
-                        bottom_right: r,
-                        bottom_left: r,
-                        continuous,
-                    },
-                    0usize,
-                ),
-                // Open right (`border-y border-l rounded-l`).
-                (
-                    [2.0, 0.0, 2.0, 2.0],
-                    CornerRadii {
-                        top_left: r,
-                        top_right: px(0.0),
-                        bottom_right: px(0.0),
-                        bottom_left: r,
-                        continuous,
-                    },
-                    1,
-                ),
-                // Open bottom (`border-x border-t rounded-t`).
-                (
-                    [2.0, 2.0, 0.0, 2.0],
-                    CornerRadii {
-                        top_left: r,
-                        top_right: r,
-                        bottom_right: px(0.0),
-                        bottom_left: px(0.0),
-                        continuous,
-                    },
-                    2,
-                ),
-                // Open left (`border-y border-r rounded-r`).
-                (
-                    [2.0, 2.0, 2.0, 0.0],
-                    CornerRadii {
-                        top_left: px(0.0),
-                        top_right: r,
-                        bottom_right: r,
-                        bottom_left: px(0.0),
-                        continuous,
-                    },
-                    3,
-                ),
-            ];
-            for (widths, radii, open_side) in cases {
-                let ring = ring_path(rect, radii, CornerShape::ROUND, widths);
-                let chords = path_chords(&ring);
-                let crosses_open = chords.iter().any(|&(a, b)| match open_side {
-                    0 => a.1 == 0.0 && b.1 == 0.0 && (a.0 - b.0).abs() > 2.5,
-                    1 => a.0 == 100.0 && b.0 == 100.0 && (a.1 - b.1).abs() > 2.5,
-                    2 => a.1 == 40.0 && b.1 == 40.0 && (a.0 - b.0).abs() > 2.5,
-                    _ => a.0 == 0.0 && b.0 == 0.0 && (a.1 - b.1).abs() > 2.5,
-                });
-                assert!(
-                    !crosses_open,
-                    "open side {open_side} (continuous={continuous}) crossed by segment: {chords:?}"
-                );
-
-                // Verify the filled U-polygon paints the three closed sides and leaves the interior clear.
-                let layer = CALayer::new();
-                layer.setFrame(rect);
-                let shape = CAShapeLayer::new();
-                shape.setFrame(rect);
-                // SAFETY: an immutable Core Animation constant.
-                shape.setFillRule(unsafe { kCAFillRuleEvenOdd });
-                shape.setFillColor(cg_color(Color(0x000000ff)).as_deref());
-                shape.setPath(Some(&ring));
-                layer.addSublayer(&shape);
-                let rgba = pixels(&layer, 100, 40);
-                // Center of the box is clear.
-                assert_eq!(rgba[(20 * 100 + 50) * 4 + 3], 0);
-                // `CGBitmapContext` is unflipped: `CG` `y = 0` is buffer row `h - 1`.
-                let (open_pt, closed_pt) = match open_side {
-                    0 => ((50, 39), (50, 0)),
-                    1 => ((99, 20), (0, 20)),
-                    2 => ((50, 0), (50, 39)),
-                    _ => ((0, 20), (99, 20)),
-                };
-                assert_eq!(
-                    rgba[(open_pt.1 * 100 + open_pt.0) * 4 + 3],
-                    0,
-                    "open side {open_side} midpoint should be transparent"
-                );
-                assert_eq!(
-                    rgba[(closed_pt.1 * 100 + closed_pt.0) * 4 + 3],
-                    255,
-                    "closed side opposite {open_side} midpoint should be opaque"
-                );
-            }
-        }
     }
 
     /// A state with `widths` (top, right, bottom, left) of one translucent
@@ -2179,7 +1672,7 @@ mod tests {
 
     #[test]
     fn shaped_paths_and_unequal_border_rings_follow_custom_corners() {
-        use objc2_core_graphics::CGPath;
+        use objc2_core_graphics::{CGMutablePath, CGPath};
         let rect = CGRect::new(CGPoint::ZERO, CGSize::new(80.0, 60.0));
         let radii = CornerRadii::all(px(20.0)).fit(size(px(80.0), px(60.0)));
         let contains = |path: &CGMutablePath, x: f64, y: f64| {
@@ -2201,7 +1694,7 @@ mod tests {
         ));
         for shape in [CornerShape::BEVEL, CornerShape::SCOOP, CornerShape::NOTCH] {
             assert!(!contains(&shaped(rect, radii, shape), 7.0, 7.0));
-            let ring = ring_path(rect, radii, shape, [2.0, 3.0, 4.0, 5.0]);
+            let ring = outline::shaped_ring(rect, radii, shape, [2.0, 3.0, 4.0, 5.0]);
             assert!(!contains(&ring, 7.0, 7.0));
             assert!(!contains(&ring, 40.0, 30.0));
             assert!(contains(&ring, 30.0, 1.0));

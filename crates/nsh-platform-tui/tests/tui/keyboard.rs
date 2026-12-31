@@ -2,7 +2,7 @@ use nsh_core::{keymap::Keystroke, platform::Os, prelude::*};
 use nsh_platform_tui::{App, Handled, Input, Modifiers, Root};
 use ratatui_core::{backend::TestBackend, terminal::Terminal};
 
-use super::app::{draw_until, surface};
+use super::app::{draw_until, draw_until_still, surface};
 
 /// The Cell is in a focused control's reversed label (its `focus` style
 /// fill is the GUI's and draws nothing).
@@ -1125,6 +1125,56 @@ fn tab_stays_in_an_open_popup_until_escape_closes_it() {
     draw_until(&mut view, &mut terminal, &rx, "seen trigger.");
     view.handle(key("Tab", Modifiers::default()));
     draw_until(&mut view, &mut terminal, &rx, "seen trigger After.");
+}
+
+/// A calendar before a control.
+#[component]
+fn CalendarBefore() -> impl IntoElement {
+    let seen = signal(String::new());
+    view()
+        .flex_1()
+        .child(text(move || format!("seen{}.", seen.get())))
+        .child(
+            nsh_base::calendar().default_value(nsh_base::Date::Single("2026-08-12".parse().ok())),
+        )
+        .child(stop("After", seen))
+}
+
+/// The terminal draws the updates of several keys at once and gives the
+/// focus to the last day only: the days' keys end as it leaves them.
+#[test]
+fn the_keys_of_a_calendar_end_after_days_passed_between_two_draws() {
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(60, 24)).unwrap();
+    view.load(App::Rust(Root::new::<CalendarBefore>(|| ())))
+        .unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "28");
+    // The day is the stop before `After`.
+    let shift = Modifiers {
+        shift: true,
+        ..Default::default()
+    };
+    view.handle(key("Tab", shift));
+    draw_until(&mut view, &mut terminal, &rx, "seen After.");
+    view.handle(key("Tab", shift));
+    draw_until_still(&mut view, &mut terminal, &rx);
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    for name in ["Right", "Left", "Right"] {
+        assert_eq!(view.handle(key(name, Modifiers::default())), Handled::Yes);
+        // An update of its own, not drawn yet.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    draw_until_still(&mut view, &mut terminal, &rx);
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    view.handle(key("Tab", Modifiers::default()));
+    draw_until(&mut view, &mut terminal, &rx, "seen After After.");
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    draw_until_still(&mut view, &mut terminal, &rx);
+    assert_eq!(
+        view.handle(key("PageDown", Modifiers::default())),
+        Handled::Ignored,
+        "the calendar still has the key"
+    );
 }
 
 /// A menu whose trigger has a tall stop beside it, level with the menu's

@@ -20,8 +20,8 @@ use std::{
 };
 
 use nsh_core::{
-    Color, Gradient, GradientKind, GradientSize,
-    geometry::{Percentage, Points, Radians, Size, deg},
+    Color, Gradient, GradientKind,
+    geometry::{Percentage, Points, Radians, Size, deg, point},
 };
 use rustc_hash::{FxHashMap, FxHasher};
 use windows::{
@@ -166,7 +166,8 @@ pub(crate) fn paint(cx: &DrawCx<'_>, g: &Gradient, w: f32, h: f32) -> Option<Pai
                 y,
             } => {
                 let (cx0, cy0) = (x.0 * w, y.0 * h);
-                let (rx, ry) = radial_radii(circle, shape, cx0, cy0, w, h);
+                let r = shape.radii(circle, point(x, y), size);
+                let (rx, ry) = (r.width.0, r.height.0);
                 let (rx, ry, extend) = if repeating {
                     // One period (`first..last` of the radii) becomes the
                     // brush's `0..1`, the stops tiled into it so that its
@@ -546,37 +547,6 @@ pub(super) fn linear_line(angle: Radians, w: f32, h: f32) -> ((f32, f32), (f32, 
     ((cx - dx, cy - dy), (cx + dx, cy + dy))
 }
 
-/// The horizontal and vertical radii of a radial gradient's ending shape
-/// centered at `(cx, cy)` in a `w` x `h` box.
-pub(super) fn radial_radii(
-    circle: bool,
-    size: GradientSize,
-    cx: f32,
-    cy: f32,
-    w: f32,
-    h: f32,
-) -> (f32, f32) {
-    let near = (cx.min(w - cx).abs(), cy.min(h - cy).abs());
-    let far = (cx.max(w - cx).abs(), cy.max(h - cy).abs());
-    if circle {
-        let r = match size {
-            GradientSize::ClosestSide => near.0.min(near.1),
-            GradientSize::FarthestSide => far.0.max(far.1),
-            GradientSize::ClosestCorner => near.0.hypot(near.1),
-            GradientSize::FarthestCorner => far.0.hypot(far.1),
-        };
-        return (r, r);
-    }
-    // An ellipse to a corner keeps the side ellipse's aspect ratio.
-    let s = std::f32::consts::SQRT_2;
-    match size {
-        GradientSize::ClosestSide => near,
-        GradientSize::FarthestSide => far,
-        GradientSize::ClosestCorner => (near.0 * s, near.1 * s),
-        GradientSize::FarthestCorner => (far.0 * s, far.1 * s),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -661,16 +631,6 @@ mod tests {
         };
         assert!(close(angle(100.0, 100.0), 45.0));
         assert!(angle(200.0, 100.0) < 45.0);
-    }
-
-    #[test]
-    fn radial_sizes() {
-        let (rx, ry) = radial_radii(true, GradientSize::FarthestCorner, 50.0, 50.0, 100.0, 100.0);
-        assert!(close(rx, 50.0 * std::f32::consts::SQRT_2) && close(rx, ry));
-        let (rx, ry) = radial_radii(false, GradientSize::FarthestSide, 25.0, 50.0, 200.0, 100.0);
-        assert!(close(rx, 175.0) && close(ry, 50.0));
-        let (rx, _) = radial_radii(true, GradientSize::ClosestSide, 25.0, 50.0, 200.0, 100.0);
-        assert!(close(rx, 25.0));
     }
 
     #[test]

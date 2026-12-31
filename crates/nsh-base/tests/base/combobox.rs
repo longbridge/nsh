@@ -14,7 +14,8 @@ use std::{
 
 use nsh_base::{ComboboxEvent, OpenChangeReason, SelectEntry, SelectItem, combobox};
 use nsh_core::{
-    AccessibilityRole, Command, MountItem, NodeId, Size, ViewProps,
+    AccessibilityRole, Command, EventKind, EventPayload, MountItem, NodeId, PayloadValue, Size,
+    ViewProps,
     platform::{Idiom, Os},
     prelude::*,
 };
@@ -1020,6 +1021,147 @@ fn its_help_line_is_read_on_the_input() {
     );
     // The input takes the focus: the combobox around it is not described.
     assert_eq!(screen.accessibility_described_by("id:tags"), Ok(None));
+}
+
+#[test]
+fn a_text_composed_over_the_selected_title_is_the_whole_query() {
+    // macOS and Windows report a composition's carets as it goes and its
+    // text once it is committed.
+    let mut app = start_on(
+        Os::MacOs,
+        Idiom::Desktop,
+        HarnessProps {
+            value: vec!["rust".into()],
+            ..props()
+        },
+    );
+    let input = app.screen().id("role:combobox").unwrap();
+    let caret = |start: u32, end: u32| {
+        let at = |n: u32| PayloadValue::Number(n.into());
+        (
+            EventKind::SelectionChange,
+            EventPayload::Map(vec![("start", at(start)), ("end", at(end))]),
+        )
+    };
+    let compose = |text: &str| {
+        (
+            EventKind::CompositionChange,
+            EventPayload::Map(vec![
+                ("composing", PayloadValue::Bool(!text.is_empty())),
+                ("text", PayloadValue::Str(text.into())),
+            ]),
+        )
+    };
+    let change = EventPayload::Text {
+        text: "Rusty".into(),
+        count: 1,
+    };
+    for (kind, payload) in [
+        caret(0, 4),
+        compose("r"),
+        caret(1, 1),
+        compose("rust"),
+        caret(4, 4),
+        (EventKind::ChangeText, change),
+        compose(""),
+        caret(5, 5),
+    ] {
+        app.engine().control().dispatch_event(input, kind, payload);
+    }
+    app.log_ends("query:Rusty");
+}
+
+/// The query after an edit of the input, which shows the chosen title
+/// `Rust`, to `text`: `before` is the selection it reported (none where it
+/// reports nothing), and the caret after the edit is reported before the
+/// text (macOS) or after it.
+fn query_after(before: Option<(u32, u32)>, text: &str, caret_first: bool) -> String {
+    let mut app = start(HarnessProps {
+        value: vec!["rust".into()],
+        ..props()
+    });
+    let input = app.screen().id("role:combobox").unwrap();
+    let send = |app: &mut App, kind, payload| {
+        app.engine().control().dispatch_event(input, kind, payload);
+    };
+    let selection = |(start, end): (u32, u32)| {
+        let at = |n: u32| PayloadValue::Number(n.into());
+        EventPayload::Map(vec![("start", at(start)), ("end", at(end))])
+    };
+    if let Some(range) = before {
+        send(&mut app, EventKind::SelectionChange, selection(range));
+    }
+    let caret = selection((text.len() as u32, text.len() as u32));
+    let change = EventPayload::Text {
+        text: text.into(),
+        count: 1,
+    };
+    let mut events = vec![
+        (EventKind::ChangeText, change),
+        (EventKind::SelectionChange, caret),
+    ];
+    if caret_first {
+        events.reverse();
+    }
+    for (kind, payload) in events {
+        send(&mut app, kind, payload);
+    }
+    app.wait_until("the query", Duration::from_secs(5), |s| {
+        s.texts().iter().any(|t| t.contains("query:"))
+    })
+    .unwrap();
+    let log = app.log();
+    log.rsplit("query:").next().unwrap_or_default().to_owned()
+}
+
+#[test]
+fn a_text_over_the_selected_title_is_the_whole_query() {
+    for caret_first in [false, true] {
+        let query = |before, text| query_after(before, text, caret_first);
+        // All of the title selected, as the focus leaves it, or its end.
+        assert_eq!(query(Some((0, 4)), "Rusty"), "Rusty");
+        assert_eq!(query(Some((3, 4)), "Rusty"), "Rusty");
+        // Typed after the title, it replaces it.
+        assert_eq!(query(Some((4, 4)), "Rusty"), "y");
+        assert_eq!(query(None, "Rusty"), "y");
+    }
+}
+
+/// A platform may report no caret for a title a choice puts in the input:
+/// the selection reported in the one before is not in it.
+#[test]
+fn a_text_typed_after_a_title_chosen_again_replaces_it() {
+    let mut app = start(HarnessProps {
+        value: vec!["rust".into()],
+        ..props()
+    });
+    let input = app.screen().id("role:combobox").unwrap();
+    let selection = EventPayload::Map(vec![
+        ("start", PayloadValue::Number(0.0)),
+        ("end", PayloadValue::Number(4.0)),
+    ]);
+    app.engine()
+        .control()
+        .dispatch_event(input, EventKind::SelectionChange, selection);
+    for title in ["Ruby", "Rust"] {
+        app.press("text:Pick").unwrap();
+        app.press(&format!("role:option[{title}]")).unwrap();
+        app.wait(Duration::from_millis(50)).unwrap();
+    }
+    let change = EventPayload::Text {
+        text: "Rusty".into(),
+        count: 1,
+    };
+    app.engine()
+        .control()
+        .dispatch_event(input, EventKind::ChangeText, change);
+    app.wait_until("the query", Duration::from_secs(5), |s| {
+        s.texts().iter().any(|t| t.contains("query:"))
+    })
+    .unwrap();
+    let log = app.log();
+    let query = log.rsplit("query:").next().unwrap_or_default();
+    assert!(query == "y" || query.starts_with("y "), "the log: {log}");
 }
 
 #[test]

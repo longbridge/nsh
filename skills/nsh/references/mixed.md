@@ -311,7 +311,7 @@ into background work if needed.
 | `Vec<u8>` | `Uint8Array`, copied. A `Buffer` is accepted |
 | `SystemTime` | `Date` |
 | `JsonValue` | Any JSON value |
-| `#[derive(JsObject)] struct` / `enum` | `interface` (struct) or discriminated union (`enum` with `#[prop(tag = "…")]`, or `#[prop(tag = "…", content = "…")]` for adjacently tagged unit/newtype/tuple/named variants). Fields are camelCase with doc comments kept; `Option` fields are optional (`#[prop(rename = "…")]` sets the TS type name; `#[prop(ts = "…")]` overrides a field's TS type; `#[prop(nullable)]` on an `Option` field emits `field: T \| null` without `?`) |
+| `#[derive(JsObject)] struct` / `enum` | `interface` (struct) or discriminated union (`enum` with `#[prop(tag = "…")]`, or `#[prop(tag = "…", content = "…")]` for adjacently tagged unit/newtype/tuple/named variants). Fields are camelCase with doc comments kept; `Option` fields are optional (`#[prop(rename = "…")]` sets the TS type name; `#[prop(ts = "…")]` overrides a field's TS type; `#[prop(nullable)]` on an `Option` field emits `field: T \| null` without `?`). Type parameters bound by `JsValue` stay, on a struct or an enum: `struct Page<T: JsValue>` is `Page<T>` |
 | `#[derive(PropEnum)] enum` of unit variants | String union: `SellShort` is `"sellShort"` |
 | `Callback<f64>` | `(value: number) => void` |
 | `#[args(value, index)] Callback<(f64, u32), bool>` | `(value: number, index: number) => boolean` |
@@ -400,7 +400,7 @@ TS gets only `Puts ... copied.` and `copy(text: string): Promise<number>`.
 
 | Edit | What happens | State |
 | --- | --- | --- |
-| A TSX file | Hot update, about 120 ms | Edited components render again. Others keep theirs |
+| A TSX file | Hot update, about 300 ms | Edited components render again. Others keep theirs |
 | A top-level `signal(..)` or `createNavStack(..)` | Kept if its initializer is unchanged | Value kept |
 | Module-level code that changed | Runs again | A module-level `new Account(..)` makes a new instance; the old state is gone |
 | `capabilities` in `nsh.json`, a first import of a new NSH module | Full reload | Fresh |
@@ -428,7 +428,7 @@ nsh check                 # cargo check --all-targets for each crate, then tsc o
 
 See `examples/rust-exports/native/tests/rust_exports/`. Dev-dependencies: `nsh-core` with `declarations`, `nsh-engine`, and `nsh-testing` with `bundle`.
 
-To test TSX without the crate's side effects (a keychain, a device), give `open` stand-ins for the exports it imports: `open("./App.tsx", { modules: { "rust-exports/native": { "Ledger.format": "$9.99", "Ledger.fetchRate": async () => 0.25 } } })`. A value replaces the export (a function's stand-in returns it at once). A function answers each call with its arguments, and the app's call returns a promise of the answer. Headless runs only.
+To test TSX without the crate's side effects (a keychain, a device), give `open` stand-ins for the exports it imports: `open("./App.tsx", { modules: { "rust-exports/native": { "Ledger.format": "$9.99", "Ledger.fetchRate": async () => 0.25 } } })`. A value replaces the export (a function's stand-in returns it at once). A function answers each call with its arguments, and the app's call returns a promise of the answer, rejected with what the function throws (an error keeps its `code` and other properties). Headless runs only.
 
 Requests the crate makes with `nsh_core::fetch` use the engine's network, the one TS's `fetch` uses, so `open`'s `network` routes answer them while the real crate runs: `open("./App.tsx", { network: { "GET https://api.example.com/note": { body: "hi" } } })`. Stub the request, not the export, when the export's own parsing is worth testing.
 

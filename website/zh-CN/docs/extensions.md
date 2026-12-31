@@ -72,7 +72,7 @@ nsh publish Tools.tsx --extension --host com.example.notes --api 1.0 \
 
 为 API `1.2` 构建的扩展，可以在提供 `1.2`、`1.3` 或 `1.9` 的应用里运行，不能在提供 `1.1` 或 `2.0` 的应用里运行。NSH 只检查声明的版本号，API 的实际形状由你负责保持稳定：如果 API 对象在 `1.5` 去掉了一个函数，为 `1.2` 构建的扩展就会出错。
 
-`nsh package` 会把 `"extensions"` 和 `"updater"` 一起写进应用。应用只从构建时的配置读取它，从不从包里读取。
+打包原生应用时，`nsh package` 会把 `"extensions"` 和 `"updater"` 一起写进应用。应用只从构建时的配置读取它，从不从包里读取。
 
 ### 发布 API 的类型
 
@@ -92,7 +92,7 @@ nsh publish Tools.tsx --extension --host com.example.notes --api 1.0 \
 }
 ```
 
-- `id` 是扩展自己的 id。证书、吊销和回滚保护都按它工作，所以为 `com.example.notes.*` 签发的证书可以覆盖应用的所有扩展。
+- `id` 是扩展自己的 id。证书和回滚保护都按它工作，所以为 `com.example.notes.*` 签发的证书可以覆盖应用的所有扩展。
 - 入口的默认导出就是 `activate`，应用会用自己的 API 调用它。没有默认导出时构建失败。`activate` 可以选择返回一个清理函数（`() => void | Promise<void>`），在运行时热升级或卸载该扩展前由 NSH 自动调用。
 - `capabilities` 声明扩展用到的能力，必须在应用的授权范围内，否则应用会拒绝它。
 - 扩展不能有自己的 Rust 代码（`"rust"`、`"root"`）。它运行在应用的二进制里，那里只有应用自己的原生代码。
@@ -141,7 +141,9 @@ valid: com.example.notes.tools (an extension of com.example.notes, API 1.0) 1.0.
 
 ## 随应用分发
 
-把扩展包放进 `nsh.json` 旁边的 `extensions/` 目录。`nsh package` 会像应用那样逐个检查：由 `extensions.roots` 签名、属于这个应用、API 在应用支持的范围内。检查通过后随应用一起打包，应用第一次启动时安装它们。这样应用发版时就能直接带上附加功能，用户无需另外下载。
+把扩展包放进 `nsh.json` 旁边的 `extensions/` 目录。`nsh package` 会像应用那样逐个检查：由 `extensions.roots` 签名、属于这个应用、API 在应用支持的范围内。原生应用在第一次启动时安装随包分发的扩展，用户无需另外下载。
+
+对于 TSX 应用，`nsh package --target web` 在构建时验签，把每个扩展中构建号最高的版本发布为 JavaScript 模块。`Extensions.list()` 可以列出扩展，无需加载代码。`Extensions.activate(api)` 按 id 顺序加载扩展，资源路径仍为 `asset:/ext/<id>/`。浏览器像信任应用代码一样信任站点提供的扩展。要添加、更新或移除扩展，请重新打包并部署站点。下文的运行时安装、更新和回滚只适用于原生应用。
 
 ## 更新
 
@@ -185,7 +187,7 @@ if (!result.ok) console.warn(result.error);
 await Extensions.uninstall("com.example.notes.tools");
 ```
 
-若仅需下载并暂存到下次启动再激活，请使用 [`nsh/updater`](../modules/nsh-updater.md) 的 `downloadExtension()`。每次运行时安装都会在触碰磁盘或 VM 之前执行与启动时完全相同的加密与策略校验：受信任的 `extensions.roots`、吊销列表、回滚底线、宿主应用 id、API 版本、宿主能力画像（`minRuntime` 与所需的 nshm）以及权限上限。若 `activate(api)` 返回清理函数，升级和卸载前会自动执行清理；若激活抛出异常，试运行会立刻回滚并保留之前运行的版本，不影响应用自身。卸载会清理扩展文件，同时在信任库中保留回滚底线。
+若仅需下载并暂存到下次启动再激活，请使用 [`nsh/updater`](../modules/nsh-updater.md) 的 `downloadExtension()`。每次运行时安装都会在触碰磁盘或 VM 之前执行与启动时完全相同的加密与策略校验：受信任的 `extensions.roots`、回滚底线、宿主应用 id、API 版本、宿主能力画像（`minRuntime` 与所需的 nshm）以及权限上限。若 `activate(api)` 返回清理函数，升级和卸载前会自动执行清理；若激活抛出异常，试运行会立刻回滚并保留之前运行的版本，不影响应用自身。卸载会清理扩展文件，同时在信任库中保留回滚底线。
 
 ## 试运行和回滚
 

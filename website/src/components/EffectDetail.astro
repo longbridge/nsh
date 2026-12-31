@@ -9,8 +9,10 @@ import EffectsPages from './EffectsPages.astro';
 import EffectTile from './EffectTile.astro';
 import Badge from './ui/Badge.astro';
 import Button from './ui/Button.astro';
+import { copyIcon } from '../lib/copy-icons';
 import { sourceParts } from '../lib/effect-source';
 import { CREDITED, effectSource, hasEffectsPlayer, openings, opensWith, photographers, pictureSets, PLAYER, RUNTIME, stagedPlayer, moreEffects, sourcesOf, type Effect } from '../lib/effects';
+import { effectPrompt } from '../lib/effects-markdown';
 import { BASE, url } from '../lib/site';
 
 export interface Props {
@@ -33,6 +35,7 @@ const stills = Object.entries(openings(effect));
 const photographs = photographers(effect.photos);
 const sets = pictureSets(effect.photos);
 const markdown = url(`effects/${effect.id}.md`);
+const prompt = effectPrompt(effect);
 const code = await sourceParts(effectSource(effect.id) ?? '');
 const arrow = (d: string) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${d}"/></svg>`;
 const external = arrow('M7 7h10v10M7 17 17 7');
@@ -88,6 +91,12 @@ const external = arrow('M7 7h10v10M7 17 17 7');
       <p class="effect__good">{effect.goodFor}</p>
     </div>
     <div class="effect__actions">
+      {prompt && (
+        <Button variant="secondary" data-prompt={prompt} title="Copy a prompt for a coding agent to build this effect">
+          <span class="effect__prompt-icon" set:html={copyIcon} />
+          <span>Copy prompt</span>
+        </Button>
+      )}
       <Button href={url(`playground#demo=${effect.demo}`)}>Playground</Button>
       {hasEffectsPlayer() && (
         <Button variant="secondary" size="icon" href={player} target="_blank" rel="noopener" aria-label="Open in new tab" title="Open in new tab">

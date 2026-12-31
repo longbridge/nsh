@@ -31,9 +31,12 @@
 //! screenshots.
 //!
 //! Pages talk to the app through `window.nsh`: the bridge script
-//! defines `window.nsh.postMessage(data)` (`onMessage`), and
-//! `postMessage()` dispatches a `message` event on the page's `window`.
-//! Top-level navigations stay within the app's `webview` capability.
+//! defines `window.nsh.postMessage(data)` (`onMessage`) in the page, not in
+//! its frames, and `postMessage()` dispatches a `message` event on the
+//! page's `window`.
+//! Top-level navigations stay within the app's `webview` capability, and so
+//! do a page's camera and microphone on macOS, with its frames'
+//! (`macos_media`).
 //! Events are the iOS ones: `onLoadStart` and `onNavigationStateChange`
 //! when a page starts loading, `onLoad` and `onNavigationStateChange` when
 //! it finished, `onError` when a navigation is refused (and, on Linux, when
@@ -49,9 +52,41 @@ pub(crate) use imp::WebItem;
 #[cfg(not(feature = "webview"))]
 pub(crate) use placeholder::WebItem;
 
-/// Lets pages talk to the app: `window.nsh.postMessage(data)`.
+/// What wry's message handler is in a page.
+const HANDLER: &str = if cfg!(windows) {
+    "window.chrome.webview"
+} else {
+    "window.webkit.messageHandlers.ipc"
+};
+
+/// Lets pages talk to the app: `window.nsh.postMessage(data)`. Every frame
+/// of a page has the message handler and wry does not name the one that
+/// posts, so what the page posts starts with `token`. Only this script knows
+/// it: it runs in the page alone (wry runs it in the frames too on Windows,
+/// where it leaves), and keeps the functions it hands the token to, which a
+/// page could otherwise replace to read it and use it later from a frame of
+/// another page. For the same reason it runs once in a window: WebKit runs
+/// it again when the page calls `document.open()`, with what the page
+/// replaced by then.
 #[cfg_attr(not(feature = "webview"), allow(dead_code))]
-const BRIDGE: &str = "window.nsh = window.nsh || { postMessage: function (data) { window.ipc.postMessage(String(data)); } };";
+fn bridge(token: &str) -> String {
+    format!(
+        "(function () {{ 'use strict'; if (window !== window.top || '__nshBridge' in window) return; \
+         Object.defineProperty(window, '__nshBridge', {{ value: true }}); \
+         const handler = {HANDLER}, post = handler.postMessage, \
+         apply = Reflect.apply, string = String, token = '{token}'; \
+         window.nsh = {{ postMessage: function (data) {{ apply(post, handler, [token + string(data)]); }} }}; }})();"
+    )
+}
+
+/// A web view's `token` of [`bridge`]: 128 bits no page can guess, hashes
+/// under keys the system's random numbers seed.
+#[cfg_attr(not(feature = "webview"), allow(dead_code))]
+fn bridge_token() -> String {
+    use std::hash::{BuildHasher, RandomState};
+    let random = RandomState::new();
+    format!("{:016x}{:016x}", random.hash_one(0), random.hash_one(1))
+}
 
 /// The page's navigation state, as a JSON array `[url, title, canGoBack,
 /// canGoForward]`.
@@ -145,6 +180,9 @@ fn always_allowed(url: &str) -> bool {
     url.starts_with("data:") || url.starts_with("about:")
 }
 
+#[cfg(all(feature = "webview", target_os = "macos"))]
+mod macos_media;
+
 #[cfg(not(feature = "webview"))]
 mod placeholder {
     use std::rc::Rc;
@@ -207,7 +245,9 @@ mod imp {
     #[cfg(windows)]
     use raw_window_handle::HasWindowHandle;
 
-    use super::{BRIDGE, Navigation, STATE, after_content, always_allowed, post_message};
+    use super::{
+        Navigation, STATE, after_content, always_allowed, bridge, bridge_token, post_message,
+    };
     use crate::{
         native::{Emitter, Geometry, Host, error},
         render::DrawCx,
@@ -263,6 +303,10 @@ mod imp {
         /// Its composition surface (Linux).
         #[cfg(target_os = "linux")]
         surface: Option<linux::NativeSurface>,
+        /// Answers the page's capture requests (macOS), which WebKit asks
+        /// while this is kept.
+        #[cfg(target_os = "macos")]
+        _media: Option<objc2::rc::Retained<super::macos_media::UiDelegate>>,
         /// The geometry applied, `None` while hidden.
         shown: Cell<Option<Geometry>>,
     }
@@ -522,13 +566,14 @@ mod imp {
             ) -> Result<(wry::WebView, Native), (String, &'static str)>,
         ) {
             let key = BuildKey::of(p);
+            let token = bridge_token();
             // Developer tools in development hosts only, never in packaged
             // apps (wry's default follows `debug_assertions` instead).
             let mut builder = wry::WebViewBuilder::new()
                 .with_visible(false)
                 .with_devtools(cfg!(feature = "dev"))
                 .with_incognito(p.incognito)
-                .with_initialization_script_for_main_only(BRIDGE, true);
+                .with_initialization_script_for_main_only(bridge(&token), true);
             if let Some(js) = &p.injected_js_before {
                 builder = builder.with_initialization_script_for_main_only(&**js, true);
             }
@@ -555,7 +600,7 @@ mod imp {
                 }
                 WebSource::None => builder.with_url("about:blank"),
             };
-            builder = self.listen(builder);
+            builder = self.listen(builder, token);
 
             match make(builder) {
                 Ok((webview, _native)) => {
@@ -564,6 +609,8 @@ mod imp {
                     #[cfg(target_os = "linux")]
                     linux::report_failures(&webview, self.emitter.clone());
                     *self.built.borrow_mut() = Some(Built {
+                        #[cfg(target_os = "macos")]
+                        _media: self.answer_media(&webview),
                         webview: Rc::new(webview),
                         key,
                         source: p.source.clone(),
@@ -607,10 +654,51 @@ mod imp {
             }
         }
 
-        /// Reports the web view's navigations, loads and messages.
+        /// Holds the page's `getUserMedia` to the app's `webview.media`
+        /// capability, and its frames' to the origins the web view may show.
+        #[cfg(target_os = "macos")]
+        fn answer_media(
+            self: &Rc<Self>,
+            webview: &wry::WebView,
+        ) -> Option<objc2::rc::Retained<super::macos_media::UiDelegate>> {
+            use wry::WebViewExtMacOS as _;
+            let mtm = objc2::MainThreadMarker::new()?;
+            let access = {
+                let surface = self.surface.clone();
+                move || surface.upgrade()?.native.access.borrow().clone()
+            };
+            // The web view's `allowOrigin` and `allowNavigation` of the
+            // moment, from its props.
+            let item = Rc::downgrade(self);
+            Some(super::macos_media::answer(
+                mtm,
+                &webview.webview(),
+                {
+                    let access = access.clone();
+                    move |media| access().is_some_and(|a| a.allows_web_media(media))
+                },
+                move |origin| {
+                    let Some((access, item)) = access().zip(item.upgrade()) else {
+                        return false;
+                    };
+                    let props = item.props.borrow();
+                    props.as_ref().is_some_and(|p| {
+                        access.allows_webview_in(
+                            origin,
+                            p.allow_origin.as_ref(),
+                            p.allow_navigation.as_ref(),
+                        )
+                    })
+                },
+            ))
+        }
+
+        /// Reports the web view's navigations, loads and messages (those
+        /// that start with `token`: the page's own, [`bridge`]).
         fn listen<'a>(
             self: &Rc<Self>,
             builder: wry::WebViewBuilder<'a>,
+            token: String,
         ) -> wry::WebViewBuilder<'a> {
             let emitter = self.emitter.clone();
             let surface = self.surface.clone();
@@ -653,7 +741,12 @@ mod imp {
             });
             let emitter = self.emitter.clone();
             let builder = builder.with_ipc_handler(move |request| {
-                let data = request.body().clone();
+                let mut data = request.into_body();
+                // A frame of the page posted anything else.
+                if !data.starts_with(&token) {
+                    return;
+                }
+                data.drain(..token.len());
                 emitter.emit(EventKind::Message, || {
                     EventPayload::Map(vec![("data", PayloadValue::Str(data))])
                 });
@@ -1148,6 +1241,21 @@ mod tests {
         assert_eq!(js_string("a\"b\\c\nd"), r#""a\"b\\c\nd""#);
         assert_eq!(js_string("\u{1}"), r#""\u0001""#);
         assert!(post_message("hi").contains(r#"data: "hi""#));
+    }
+
+    #[test]
+    fn tells_the_page_from_its_frames() {
+        let token = bridge_token();
+        assert_eq!(token.len(), 32);
+        assert_ne!(token, bridge_token());
+        let js = bridge(&token);
+        assert!(js.contains(&format!("token = '{token}'")), "{js}");
+        // wry runs it in every frame on Windows, WebKit again after the
+        // page's `document.open()`: it leaves before it holds the token.
+        let leaves = js
+            .find("if (window !== window.top || '__nshBridge' in window) return;")
+            .unwrap();
+        assert!(leaves < js.find("const handler").unwrap(), "{js}");
     }
 
     #[test]

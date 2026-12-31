@@ -103,10 +103,21 @@ jobs:
       - uses: actions/checkout@v6
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: clippy
           targets: x86_64-pc-windows-gnullvm
+
+      # The builds go to the drive of the checkout, which is nearly empty: the
+      # system drive has room for few of them, and ran out while the examples'
+      # hosts built. A junction, so the builds and their cache keep their paths.
+      - name: Keep the builds on the checkout's drive
+        shell: pwsh
+        run: |
+          $builds = Join-Path $env:RUNNER_TEMP 'cargo-targets'
+          New-Item -ItemType Directory -Force -Path $builds, "$HOME\.cargo" | Out-Null
+          New-Item -ItemType Junction -Path "$HOME\.cargo\targets" -Target $builds | Out-Null
 
       # huacnlee/cargo, and the dependencies' builds: main's runs save
       # them, pull requests restore them.
@@ -189,6 +200,23 @@ jobs:
           for file in context-menu hover keymap-defaults navigation storage; do
             run "examples/gallery/tests/$file.test.tsx"
           done
+          run crates/nsh-platform-windows/tests/host-input/Launch.test.tsx
+
+      # The steps below build NSH's crates twice more. A pull request that
+      # changes the lockfile also builds dependencies next to the ones it
+      # restored, and the disk ran out in the last step. Nothing below reads
+      # the builds of the crates above: the command line itself is in the
+      # checkout's `target`. The dependencies' builds stay, for the cache.
+      - name: Remove the builds the next steps do not use
+        if: ${{ !cancelled() && steps.cli.outcome == 'success' }}
+        shell: bash
+        run: |
+          df -h || true
+          targets="$(cygpath -u "${CARGO_HOME:-$HOME/.cargo}")/targets"
+          # The slash: `find` does not enter a junction named without one.
+          find "$targets/" -mindepth 1 -maxdepth 1 ! -name shared-deps -exec rm -rf {} + ||
+            echo "::warning::Some builds could not be removed; the disk may run out below."
+          df -h || true
 
       # The release runner on x86_64-pc-windows-gnullvm (#1644): linked again
       # by `nsh package` from its link kit with only the parts an app imports,
@@ -242,11 +270,20 @@ jobs:
           mkdir -p "$rt"
           cp target/x86_64-pc-windows-gnullvm/release/nsh-windows-app.exe "$rt/"
           node crates/nsh-windows-app/script/link-kit.js "$RUNNER_TEMP/linkargs.txt" "$rt/nsh-windows-app.link"
+          # The runner loads WebView2Loader.dll, which only an app that may
+          # show a web view is packaged with.
+          manifest="$(cargo metadata --locked --format-version 1 |
+            jq -r '.packages[] | select(.name == "webview2-com-sys") | .manifest_path' | tr -d '\r')"
+          cp "$(dirname "$(cygpath -u "$manifest")")/x64/WebView2Loader.dll" "$rt/"
           NSH_RUNTIME="$RUNNER_TEMP/runtime" ./target/debug/nsh package examples/counter --target windows -o "$RUNNER_TEMP/out" -v
           full=$(stat -c %s "$rt/nsh-windows-app.exe")
           app=$(stat -c %s "$RUNNER_TEMP"/out/*/*.exe)
           echo "runner $full bytes, the counter's $app bytes"
           (( app < full * 9 / 10 ))
+          NSH_RUNTIME="$RUNNER_TEMP/runtime" ./target/debug/nsh package crates/nsh-windows-app/tests/web-view/App.tsx --target windows -o "$RUNNER_TEMP/web" -v
+          ls "$RUNNER_TEMP"/out/* "$RUNNER_TEMP"/web/*
+          cmp "$rt/WebView2Loader.dll" "$RUNNER_TEMP"/web/*/WebView2Loader.dll
+          if ls "$RUNNER_TEMP"/out/*/WebView2Loader.dll 2> /dev/null; then exit 1; fi
 
       # The action saves them when the whole job succeeds. This does when only
       # tests in windows failed: every step that builds dependencies ran, and

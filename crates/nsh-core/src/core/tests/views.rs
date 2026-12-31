@@ -503,6 +503,186 @@ fn if_makes_the_branch_it_flips_to_in_place_and_drops_the_other() {
     assert_eq!(CLEANED.with(Cell::get), 1, "the branch's cleanup ran");
 }
 
+/// What the first row of a page has.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum First {
+    Plain,
+    Ref,
+    Alert,
+    Focus,
+    /// A plain row; the page after animates the layout once it rendered.
+    Animated,
+}
+
+thread_local! {
+    static PAGE_ROWS: Cell<usize> = const { Cell::new(0) };
+    static PAGE_FIRST: Cell<First> = const { Cell::new(First::Plain) };
+}
+
+/// Two pages, the first of `PAGE_ROWS` rows.
+#[component]
+fn Pages() -> impl IntoElement {
+    let second = signal(false);
+    view()
+        .on_press(move |_: &()| second.update(|v| *v = !*v))
+        .child(
+            when(second, || {
+                if PAGE_FIRST.get() == First::Animated {
+                    crate::element::after_render(|| {
+                        crate::element::animate_layout(crate::LayoutAnimation {
+                            create: None,
+                            update: None,
+                            delete: Some(crate::LayoutTransition::new(
+                                crate::LayoutCurve::EaseOut,
+                                150.0,
+                            )),
+                        });
+                    });
+                }
+                view().child(text("second"))
+            })
+            .otherwise(|| {
+                let row = element_ref();
+                view().child(each(
+                    || (0..PAGE_ROWS.get()).collect::<Vec<_>>(),
+                    |i: &usize| *i,
+                    move |i, _| {
+                        let el = view().child(text(move || format!("row {}", i.get())));
+                        match PAGE_FIRST.get() {
+                            _ if i.get_untracked() > 0 => el,
+                            First::Plain | First::Animated => el,
+                            First::Ref => el.element_ref(&row),
+                            First::Alert => el.role(crate::AccessibilityRole::Alert),
+                            First::Focus => el.focusable(true).on_blur(|_: &_| {}),
+                        }
+                    },
+                ))
+            }),
+        )
+}
+
+/// Flips the pages and returns the counts of `Remove` and `Delete` items of
+/// the commit, and whether it left a page to release.
+fn flip_page(c: &mut Core<FakeEngine>, host: NodeId) -> (usize, usize, bool) {
+    c.component_event(host, EventKind::Press, &EventPayload::None);
+    let batch = c.commit().unwrap();
+    let (removed, deleted) = gone(&batch);
+    (removed, deleted, c.has_parted_pages())
+}
+
+fn gone(batch: &MountBatch) -> (usize, usize) {
+    let count = |f: fn(&MountItem) -> bool| batch.items.iter().filter(|i| f(i)).count();
+    (
+        count(|i| matches!(i, MountItem::Remove { .. })),
+        count(|i| matches!(i, MountItem::Delete { .. })),
+    )
+}
+
+fn mount_pages(rows: usize, first: First, parting: bool) -> (Core<FakeEngine>, NodeId) {
+    PAGE_ROWS.set(rows);
+    PAGE_FIRST.set(first);
+    let mut c = core();
+    c.set_page_parting(parting);
+    c.mount_root(&Root::of::<Pages>());
+    let host = root_host(&c.commit().unwrap());
+    (c, host)
+}
+
+#[test]
+fn a_large_page_replaced_is_released_by_the_commit_after() {
+    let (mut c, host) = mount_pages(100, First::Plain, true);
+    let nodes = c.nodes.len();
+    // The page's view becomes the next page's; its 100 rows of a view and
+    // a text leave it.
+    assert_eq!(flip_page(&mut c, host), (100, 0, true));
+    let batch = c.commit().expect("the release");
+    assert_eq!(gone(&batch), (0, 200));
+    assert_eq!(batch.items.len(), 200, "nothing else changes");
+    assert!(!c.has_parted_pages());
+    assert!(c.commit().is_none(), "nothing is left to do");
+    assert!(c.components.regions.len() <= 2, "its regions went");
+    let second = c.nodes.len();
+    // There and back again: nothing is kept of either page.
+    for _ in 0..3 {
+        flip_page(&mut c, host);
+        c.commit();
+        assert_eq!(c.nodes.len(), nodes);
+        flip_page(&mut c, host);
+        c.commit();
+    }
+    // Flipped back by the commit that releases it: a new page all the same.
+    c.component_event(host, EventKind::Press, &EventPayload::None);
+    c.commit();
+    c.component_event(host, EventKind::Press, &EventPayload::None);
+    c.commit();
+    assert!(c.has_parted_pages());
+    c.commit();
+    assert_eq!(c.nodes.len(), second);
+}
+
+#[test]
+fn what_can_be_told_apart_from_a_plain_page_is_released_at_once() {
+    // Small, not asked for, or one something may still look at.
+    for (rows, first, parting) in [
+        (10, First::Plain, true),
+        (100, First::Plain, false),
+        (100, First::Ref, true),
+        (100, First::Alert, true),
+        (100, First::Focus, true),
+        (100, First::Animated, true),
+    ] {
+        let (mut c, host) = mount_pages(rows, first, parting);
+        if first == First::Focus {
+            let row = c
+                .nodes
+                .iter()
+                .find(|n| n.1.events.contains(EventKind::Blur));
+            let row = row.expect("the row that hears a blur").1.id;
+            c.set_states(row, crate::tailwind::state::FOCUSED);
+            c.commit();
+        }
+        let (removed, deleted, left) = flip_page(&mut c, host);
+        assert_eq!((deleted, left), (2 * rows, false), "{rows} {first:?}");
+        // The animation comes once the page was parted with.
+        let parted = if first == First::Animated { rows } else { 0 };
+        assert_eq!(removed, parted, "{rows} {first:?}");
+    }
+}
+
+/// A focusable view and a large page beside it, which leave together.
+#[component]
+fn FocusBesidePage() -> impl IntoElement {
+    let on = signal(true);
+    view()
+        .on_press(move |_: &()| on.set(false))
+        .child(when(on, || view().focusable(true).on_blur(|_: &_| {})))
+        .child(when(on, || {
+            view().children((0..100).map(|i| view().child(text(format!("row {i}")))))
+        }))
+}
+
+#[test]
+fn a_large_page_leaves_after_the_view_with_the_focus() {
+    let mut c = core();
+    c.set_page_parting(true);
+    c.mount_root(&Root::of::<FocusBesidePage>());
+    let host = root_host(&c.commit().unwrap());
+    let focused = c
+        .nodes
+        .iter()
+        .find(|n| n.1.events.contains(EventKind::Blur));
+    let focused = focused.expect("the view that hears a blur").1.id;
+    c.set_states(focused, crate::tailwind::state::FOCUSED);
+    c.commit();
+    // The focused view is freed first: the page is asked about a focus
+    // whose node is gone.
+    let (_, deleted, left) = flip_page(&mut c, host);
+    assert_eq!((deleted, left), (1, true));
+    let batch = c.commit().expect("the release");
+    assert_eq!(gone(&batch), (0, 201));
+    assert!(c.focus.is_none());
+}
+
 /// Flips its branch there and back in one listener: each branch is a
 /// component with a prop.
 #[derive(Default)]
@@ -1105,6 +1285,315 @@ fn a_placement_watch_hears_an_element_leave_with_a_released_wrapper_and_come_bac
         AWAY.with(|a| a.borrow().clone()),
         [vec![false, true, false], vec![false; 3]]
     );
+}
+
+/// Both items stay alive inside their group while the flap is closed.
+#[component]
+fn FlappedGroup() -> impl IntoElement {
+    let refs = [element_ref(), element_ref()];
+    let open = signal(true);
+    OPEN.with(|o| o.set(Some(open)));
+    let _ = crate::element::watch_placement(
+        move || refs.to_vec(),
+        move |_, away| {
+            AWAY.with(|a| a.borrow_mut().push(away.to_vec()));
+            false
+        },
+    );
+    // Keep a parent around the group when the flap releases its own view.
+    flap().open(open).child(
+        view().child(
+            view()
+                .child(view().element_ref(&refs[0]))
+                .child(view().element_ref(&refs[1])),
+        ),
+    )
+}
+
+#[test]
+fn a_placement_watch_hears_a_closed_group_moved_straight_back_into_the_tree() {
+    let mut c = core();
+    c.mount_root(&Root::new::<FlappedGroup>(|| ()));
+    c.commit().unwrap();
+    let group = c.components.executor.watches.borrow().orders[0]
+        .container
+        .unwrap();
+    {
+        let _entered = c.components.runtime.enter();
+        OPEN.with(Cell::get).unwrap().set(false);
+    }
+    c.commit().unwrap();
+    assert!(native_parent(&c, group).is_some());
+    c.apply(Op::Insert {
+        parent: ROOT_ID,
+        child: group,
+        before: None,
+    })
+    .unwrap();
+    c.commit().unwrap();
+    AWAY.with(|a| {
+        assert_eq!(*a.borrow(), [vec![false; 2], vec![true; 2], vec![false; 2]]);
+    });
+}
+
+#[test]
+fn a_placement_watch_hears_items_return_after_their_container_is_released() {
+    let mut c = core();
+    c.mount_root(&Root::new::<FlappedGroup>(|| ()));
+    c.commit().unwrap();
+    let group = c.components.executor.watches.borrow().orders[0]
+        .container
+        .unwrap();
+    let items: Vec<_> = c.nodes[c.key(group).unwrap() as usize]
+        .children
+        .iter()
+        .map(|&key| c.nodes[key as usize].id)
+        .collect();
+    {
+        let _entered = c.components.runtime.enter();
+        OPEN.with(Cell::get).unwrap().set(false);
+    }
+    c.commit().unwrap();
+    // In a later commit, as when the script's wrapper is collected.
+    c.apply(Op::Release { id: group }).unwrap();
+    c.commit();
+    AWAY.with(|a| assert_eq!(a.borrow().last(), Some(&vec![true; 2])));
+    for child in items {
+        c.apply(Op::Insert {
+            parent: ROOT_ID,
+            child,
+            before: None,
+        })
+        .unwrap();
+    }
+    c.commit().unwrap();
+    AWAY.with(|a| assert_eq!(a.borrow().last(), Some(&vec![false; 2])));
+}
+
+/// Every marked node is among the marked children of its parent, once, and
+/// nothing else is.
+fn assert_placement_marks(c: &Core<FakeEngine>) {
+    let marked = |key: u32| c.nodes[key as usize].positional.has(Positional::PLACEMENT);
+    for (key, node) in c.nodes.iter() {
+        let mut listed = Vec::new();
+        let mut child = c.components.placement_marks.get(key as u32).first;
+        while child != NO_KEY {
+            listed.push(child);
+            child = c.components.placement_marks.get(child).next;
+        }
+        listed.sort_unstable();
+        let mut children: Vec<u32> = (node.children.iter().copied())
+            .filter(|&child| c.own_child(key as u32, child) && marked(child))
+            .collect();
+        children.sort_unstable();
+        assert_eq!(listed, children, "under node {}", node.id);
+        assert!(listed.is_empty() || marked(key as u32), "node {}", node.id);
+    }
+    for &(container, _) in c.components.executor.watches.borrow().containers.iter() {
+        assert!(c.key(container).is_ok_and(marked), "container {container}");
+    }
+}
+
+/// A panel with a group of its own beside a group that stays.
+#[component]
+fn PanelBesideGroup() -> impl IntoElement {
+    let refs = [element_ref(), element_ref()];
+    let _ = crate::element::watch_placement(
+        move || {
+            LOOKS.with(|l| l.set(l.get() + 1));
+            refs.to_vec()
+        },
+        |_, _| false,
+    );
+    view()
+        .child(
+            view()
+                .child(view().element_ref(&refs[0]))
+                .child(view().element_ref(&refs[1])),
+        )
+        .child(flapped_group())
+}
+
+#[test]
+fn a_placement_watch_hears_its_panel_while_groups_elsewhere_are_not_asked() {
+    let mut c = core();
+    c.mount_root(&Root::new::<PanelBesideGroup>(|| ()));
+    c.commit().unwrap();
+    let looks = LOOKS.with(Cell::get);
+    for shown in [false, true, false, true] {
+        {
+            let _entered = c.components.runtime.enter();
+            OPEN.with(Cell::get).unwrap().set(shown);
+        }
+        c.commit().unwrap();
+        AWAY.with(|a| assert_eq!(a.borrow().last(), Some(&vec![!shown; 2])));
+        assert_placement_marks(&c);
+    }
+    assert_eq!(LOOKS.with(Cell::get), looks);
+}
+
+/// Rows with a view each, and a group in those `GROUPED` shows.
+#[component]
+fn PanelOfRows() -> impl IntoElement {
+    let open = signal(true);
+    let grouped = signal(vec![1, 2]);
+    OPEN.with(|o| o.set(Some(open)));
+    GROUPED.with(|g| g.set(Some(grouped)));
+    flap().open(open).child(view().child(each(
+        signal((0..4).collect::<Vec<u32>>()),
+        |row| *row,
+        move |row, _| view().child(when(move || grouped.get().contains(&row.get()), row_group)),
+    )))
+}
+
+#[component]
+fn RowGroup() -> impl IntoElement {
+    let refs = [element_ref(), element_ref()];
+    let _ = crate::element::watch_placement(move || refs.to_vec(), |_, _| false);
+    view()
+        .child(view().element_ref(&refs[0]))
+        .child(view().element_ref(&refs[1]))
+}
+
+thread_local! {
+    static GROUPED: Cell<Option<Signal<Vec<u32>>>> = const { Cell::new(None) };
+}
+
+#[test]
+fn only_the_way_to_a_placement_watchs_container_stays_marked() {
+    let mut c = core();
+    c.mount_root(&Root::new::<PanelOfRows>(|| ()));
+    c.commit().unwrap();
+    let (open, grouped) = (
+        OPEN.with(Cell::get).unwrap(),
+        GROUPED.with(Cell::get).unwrap(),
+    );
+    let marked = |c: &Core<FakeEngine>| {
+        let nodes = c.nodes.iter();
+        nodes
+            .filter(|(_, node)| node.positional.has(Positional::PLACEMENT))
+            .count()
+    };
+    let set = |c: &mut Core<FakeEngine>, shown: bool, rows: Option<Vec<u32>>| {
+        {
+            let _entered = c.components.runtime.enter();
+            open.set(shown);
+            if let Some(rows) = rows {
+                grouped.set(rows);
+            }
+        }
+        c.commit();
+        assert_placement_marks(c);
+    };
+    let both = marked(&c);
+    // The group goes, and the panel is closed and opened: the marks that led
+    // to it go too.
+    set(&mut c, true, Some(vec![1]));
+    set(&mut c, false, None);
+    let one = marked(&c);
+    set(&mut c, true, None);
+    assert!(one < both, "{one} of {both}");
+    set(&mut c, true, Some(vec![]));
+    set(&mut c, false, None);
+    // The panel's place and the root, which did not move.
+    assert_eq!(marked(&c), 2);
+    set(&mut c, true, Some(vec![2, 3]));
+    assert_eq!(marked(&c), both);
+}
+
+#[test]
+fn a_placement_watch_follows_the_new_ancestors_of_a_moved_group() {
+    let mut c = core();
+    c.mount_root(&Root::new::<FlappedGroup>(|| ()));
+    c.commit().unwrap();
+    let group = c.components.executor.watches.borrow().orders[0]
+        .container
+        .unwrap();
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    let detach = || Op::Remove {
+        parent: ROOT_ID,
+        child: 901,
+    };
+    // The group stays in the tree. No new watch run can mark its new parent.
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 901,
+                tag: Tag::View,
+            },
+            insert(ROOT_ID, 901),
+            insert(901, group),
+        ],
+    );
+    c.commit();
+    apply(&mut c, vec![detach(), insert(ROOT_ID, 901)]);
+    c.commit();
+    AWAY.with(|a| assert_eq!(*a.borrow(), [vec![false; 2]]));
+    c.apply(detach()).unwrap();
+    c.commit();
+    AWAY.with(|a| assert_eq!(a.borrow().last(), Some(&vec![true; 2])));
+    c.apply(insert(ROOT_ID, 901)).unwrap();
+    c.commit();
+    AWAY.with(|a| assert_eq!(a.borrow().last(), Some(&vec![false; 2])));
+}
+
+#[test]
+fn a_placement_watch_follows_a_group_out_of_the_tree_and_back() {
+    let mut c = core();
+    c.mount_root(&Root::new::<FlappedGroup>(|| ()));
+    c.commit().unwrap();
+    for shown in [false, true] {
+        {
+            let _entered = c.components.runtime.enter();
+            OPEN.with(Cell::get).unwrap().set(shown);
+        }
+        c.commit().unwrap();
+        AWAY.with(|a| assert_eq!(a.borrow().last(), Some(&vec![!shown; 2])));
+        if !shown {
+            // A new row with children beside the closed group cannot carry
+            // it. Neither change should queue a walk from each container.
+            let calls = AWAY.with(|a| a.borrow().len());
+            apply(
+                &mut c,
+                vec![
+                    Op::Create {
+                        id: 901,
+                        tag: Tag::View,
+                    },
+                    Op::Create {
+                        id: 902,
+                        tag: Tag::View,
+                    },
+                    Op::Insert {
+                        parent: 901,
+                        child: 902,
+                        before: None,
+                    },
+                    Op::Insert {
+                        parent: ROOT_ID,
+                        child: 901,
+                        before: None,
+                    },
+                ],
+            );
+            assert!(c.components.placement_roots.is_empty());
+            c.commit().unwrap();
+            AWAY.with(|a| assert_eq!(a.borrow().len(), calls));
+            c.apply(Op::Remove {
+                parent: ROOT_ID,
+                child: 901,
+            })
+            .unwrap();
+            assert!(c.components.placement_roots.is_empty());
+            c.commit();
+            AWAY.with(|a| assert_eq!(a.borrow().len(), calls));
+        }
+    }
 }
 
 thread_local! {
@@ -2690,6 +3179,17 @@ impl Component for Relay {
     }
 }
 
+/// Whether `batch` takes view `id` out of the view it is in.
+fn removes(batch: &MountBatch, id: NodeId) -> bool {
+    let removes = |i: &MountItem| matches!(i, MountItem::Remove { id: r } if *r == id);
+    batch.items.iter().any(removes)
+}
+
+fn deletes(batch: &MountBatch, id: NodeId) -> bool {
+    let deletes = |i: &MountItem| matches!(i, MountItem::Delete { id: d } if *d == id);
+    batch.items.iter().any(deletes)
+}
+
 /// The ids of the native children of `id`.
 fn native_children<M: TextEngine>(c: &Core<M>, id: NodeId) -> Vec<NodeId> {
     let key = c.key(id).expect("a node");
@@ -2716,26 +3216,15 @@ fn children_passed_on_to_a_nested_component_are_placed_by_it() {
     let batch = c.commit().unwrap();
     let b = text_node(&batch, "b");
     assert_eq!(native_children(&c, holder), [first, a, b, cc]);
-    // The holder goes: the children it was passed leave it, kept.
+    // The holder goes: the children it was passed leave it, kept, and
+    // nothing takes them out of its view, which is deleted.
     assert!(c.component_event(forward, EventKind::Press, &EventPayload::None));
     let batch = c.commit().unwrap();
+    assert!(deletes(&batch, holder), "{:?}", batch.items);
     for id in [a, b, cc] {
         assert_eq!(native_parent(&c, id), None);
-        assert!(
-            batch
-                .items
-                .iter()
-                .any(|i| matches!(i, MountItem::Remove { id: r } if *r == id)),
-            "{id} is removed: {:?}",
-            batch.items
-        );
-        assert!(
-            !batch
-                .items
-                .iter()
-                .any(|i| matches!(i, MountItem::Delete { id: d } if *d == id)),
-            "{id} stays"
-        );
+        assert!(!removes(&batch, id), "{id} is removed: {:?}", batch.items);
+        assert!(!deletes(&batch, id), "{id} stays");
     }
     // Shown again: a new holder places them.
     assert!(c.component_event(forward, EventKind::Press, &EventPayload::None));
@@ -2857,19 +3346,11 @@ fn js_children_through_a_forward() {
     assert!(c.component_event(2, EventKind::Press, &EventPayload::None));
     let batch = c.commit().unwrap();
     assert_eq!(native_parent(&c, 6), None, "{:?}", batch.items);
+    assert!(deletes(&batch, holder), "{:?}", batch.items);
     assert!(
-        batch
-            .items
-            .iter()
-            .any(|i| matches!(i, MountItem::Remove { id: 6 })),
+        !removes(&batch, 6) && !deletes(&batch, 6),
         "{:?}",
         batch.items
-    );
-    assert!(
-        !batch
-            .items
-            .iter()
-            .any(|i| matches!(i, MountItem::Delete { id: 6 }))
     );
     // While hidden: JS adds 8, removes 6.
     apply(
@@ -5293,8 +5774,8 @@ fn a_fills_element_takes_the_slots_ref_with_its_own_box() {
     let element = native_parent(&c, inner).expect("placed");
     let holder = native_parent(&c, element).expect("in the node around the fill");
     assert_eq!(
-        c.components.adopted.get(&element),
-        Some(&holder),
+        (c.components.adopted.get(&element)).map(|a| a.holders().collect::<Vec<_>>()),
+        Some(vec![holder]),
         "the element takes the slot's props"
     );
     assert!(c.component_event(top, EventKind::Press, &EventPayload::None));
@@ -6785,6 +7266,218 @@ fn PassesOn() -> impl IntoElement {
     view()
         .child(text(move || format!("ran {}", ran.get())))
         .child(input())
+}
+
+/// `key` bound only to pass it on, around an input in a dialog or not, in
+/// a window of the app's own or the main one.
+#[component]
+fn PassesOnAround(props: PassesOnAroundProps) -> impl IntoElement {
+    let PassesOnAroundProps { key, dialog, own } = props;
+    let content = move || {
+        let handle = Rc::new(std::cell::RefCell::new(
+            None::<crate::element::KeyBindingHandle>,
+        ));
+        let always = KeyOptions {
+            when: crate::keymap::When::Always,
+            ..Default::default()
+        };
+        let bound = crate::element::on_key_with_handle(&key, always, {
+            let handle = handle.clone();
+            move |_| {
+                if let Some(handle) = handle.borrow().as_ref() {
+                    handle.pass_on();
+                }
+            }
+        });
+        *handle.borrow_mut() = Some(bound);
+        if dialog {
+            view().child(crate::element::modal().child(view().child(input())))
+        } else {
+            view().child(input())
+        }
+    };
+    if own {
+        view().child(crate::element::desktop::window().id("own").content(content))
+    } else {
+        content()
+    }
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct PassesOnAroundProps {
+    key: String,
+    dialog: bool,
+    own: bool,
+}
+
+#[test]
+fn a_passed_on_escape_nothing_takes_goes_back_only_in_a_dialog() {
+    for (key, dialog, focused, backs) in [
+        ("escape", true, true, 1),
+        ("escape", true, false, 1),
+        ("escape", false, true, 0),
+        ("shift+escape", true, true, 0),
+        ("ctrl+s", true, true, 0),
+    ] {
+        for own in [false, true] {
+            let mut c = core();
+            c.set_environment(crate::element::Environment {
+                os: crate::platform::Os::MacOs,
+                ..Default::default()
+            });
+            c.mount_root(&Root::new::<PassesOnAround>(move || PassesOnAroundProps {
+                key: key.into(),
+                dialog,
+                own,
+            }));
+            let (passing, input) = passing_binding_and_input(&c.commit().unwrap());
+            let window = c.key_window(c.key(input).unwrap());
+            assert_eq!(window != ROOT_ID, own);
+            if focused {
+                c.set_states(input, crate::tailwind::state::FOCUSED);
+                c.commit();
+            }
+            assert!(fire_binding(&mut c, passing));
+            let went: Vec<NodeId> = c
+                .commit()
+                .iter()
+                .flat_map(|batch| &batch.items)
+                .filter_map(|i| match i {
+                    MountItem::Command {
+                        id,
+                        command: crate::Command::Back,
+                    } => Some(*id),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                went,
+                vec![window; backs],
+                "{key}, dialog {dialog}, focused {focused}, own window {own}"
+            );
+        }
+    }
+}
+
+/// GTK reports no focus when a window that kept its own is active again: the
+/// last one reported may be in another window than the key.
+#[test]
+fn a_passed_on_escape_goes_back_in_the_window_of_its_binding() {
+    for own in [true, false] {
+        let mut c = core();
+        c.set_environment(crate::element::Environment {
+            os: crate::platform::Os::Linux,
+            ..Default::default()
+        });
+        // The binding in one window, a dialog with an input in the other.
+        c.mount_root(&Root::new::<PassesOnBeside>(move || PassesOnBesideProps {
+            own,
+        }));
+        let batch = c.commit().unwrap();
+        let (passing, _) = passing_binding_and_input(&batch);
+        let (here, there): (Vec<NodeId>, Vec<NodeId>) = batch
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                MountItem::Create {
+                    id,
+                    kind: crate::ViewKind::Input,
+                } => Some(*id),
+                _ => None,
+            })
+            .partition(|&id| (c.key_window(c.key(id).unwrap()) != ROOT_ID) == own);
+        let (here, there) = (here[0], there[0]);
+        let window = c.key_window(c.key(here).unwrap());
+        assert_eq!(window != ROOT_ID, own);
+        // The focus last reported is in the other window.
+        c.set_states(there, crate::tailwind::state::FOCUSED);
+        c.commit();
+        assert!(fire_binding(&mut c, passing));
+        let went: Vec<NodeId> = c
+            .commit()
+            .iter()
+            .flat_map(|batch| &batch.items)
+            .filter_map(|i| match i {
+                MountItem::Command {
+                    id,
+                    command: crate::Command::Back,
+                } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(went, [window], "own window {own}");
+    }
+}
+
+/// The app's Escape, bound to run while no input is edited, does with the last
+/// reported focus in another window's input.
+#[test]
+fn a_passed_on_key_ignores_an_input_edited_in_another_window() {
+    use crate::keymap::{KeyBinding, Keymap, Keystroke, When};
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::Linux,
+        ..Default::default()
+    });
+    let escape = Keystroke::parse_with("escape", false).unwrap();
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: ROOT_ID,
+            prop: Prop::Keymap(std::sync::Arc::new(Keymap::new(vec![KeyBinding::new(
+                1,
+                escape,
+                When::NotEditing,
+                false,
+            )]))),
+        }],
+    );
+    c.mount_root(&Root::new::<PassesOnBeside>(|| PassesOnBesideProps {
+        own: true,
+    }));
+    let batch = c.commit().unwrap();
+    let (passing, _) = passing_binding_and_input(&batch);
+    let mut inputs = batch.items.iter().filter_map(|i| match i {
+        MountItem::Create {
+            id,
+            kind: crate::ViewKind::Input,
+        } => Some(*id),
+        _ => None,
+    });
+    let there = inputs
+        .find(|&id| c.key_window(c.key(id).unwrap()) == ROOT_ID)
+        .unwrap();
+    c.set_states(there, crate::tailwind::state::FOCUSED);
+    c.commit();
+    assert!(fire_binding(&mut c, passing));
+    c.commit();
+    assert_eq!(key_commands(&mut c), [1.0]);
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct PassesOnBesideProps {
+    own: bool,
+}
+
+#[component]
+fn PassesOnBeside(props: PassesOnBesideProps) -> impl IntoElement {
+    let own = props.own;
+    let passes = PassesOnAroundProps {
+        key: "escape".into(),
+        dialog: true,
+        own,
+    };
+    let other = || crate::element::modal().child(view().child(input()));
+    let beside = if own {
+        view().child(other())
+    } else {
+        view().child(
+            crate::element::desktop::window()
+                .id("beside")
+                .content(move || view().child(other())),
+        )
+    };
+    view().child(beside).child(PassesOnAround::element(passes))
 }
 
 /// The newest binding of the table, and the input.

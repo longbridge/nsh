@@ -33,7 +33,7 @@ WORKFLOWS = {
         ],
         # Pull requests build the site only when it or the web runtime changes:
         # Rust application's `web` job builds the web runtime for every change
-        # to the crates, and main's deployment builds the site after a merge.
+        # to the crates, and main's run builds the site after a merge.
         "pull_request": [
             "website/**", "skills/**", "examples/tasks/**", "examples/tasks-rs/**",
             "crates/nsh-platform-web/**",
@@ -46,7 +46,7 @@ WORKFLOWS = {
     "core.yml": {
         "packages": [
             "nsh-core", "nsh-macros", "nsh-js", "nsh-engine",
-            "nsh-bundler", "nsh-package", "nsh-updater", "nsh-base", "nsh-testing",
+            "nsh-bundler", "nsh-package", "nsh-base", "nsh-testing",
             "compat-app-dirs", "compat-generic-maps", "compat-tagged-enum",
         ],
         # The fonts nsh-core's, nsh-macros', nsh-bundler's and nsh-engine's
@@ -56,6 +56,8 @@ WORKFLOWS = {
             "tests/compat/cases/layout/fonts/**",
             # nsh-core's test of Android's event codes.
             "crates/nsh-platform-android/java/com/longbridge/nsh/Native.java",
+            # nsh-js's test of what the browser runtime has to export.
+            "crates/nsh-platform-web/tests/native-exports.txt",
         ],
     },
     "compat.yml": {
@@ -105,6 +107,7 @@ WORKFLOWS = {
         "files": [
             "examples/gallery/fonts/**",
             "crates/nsh-platform-web/tests/fonts/AdwaitaSans-Var-Subset.ttf",
+            ".github/ci/apple-cc.sh",
         ],
         "target_os": "ios",
     },
@@ -115,11 +118,11 @@ WORKFLOWS = {
     },
     "rust-app.yml": {
         # The macOS check also tests nsh-platform-apple; every check tests
-        # nsh-extra with its modules on.
+        # nsh-extra with its modules on, and nsh-updater.
         "packages": [
             "gallery-native", "rust-exports-native", "post-editor-native", "tasks-rs",
             "nsh-cli", "nsh-platform-web", "nsh-platform-apple", "nsh-platform-ios",
-            "nsh-extra",
+            "nsh-extra", "nsh-updater",
         ],
         # `nsh test` runs the examples' tests; the web runtime's unit tests run
         # under Node's WASI.
@@ -127,6 +130,7 @@ WORKFLOWS = {
             "examples/counter/**", "examples/gallery/**", "examples/gallery-rs/**",
             "examples/rust-exports/**", "examples/post-editor/**", "examples/tasks-rs/**",
             "examples/extra/**", "tests/compat/rust/generic-maps/**", "tests/compat/rust/tagged-enum/**", ".github/ci/wasi-test.mjs",
+            "tests/web/random/**", "tests/web/tree/**",
         ],
     },
 }

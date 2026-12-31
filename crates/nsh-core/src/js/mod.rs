@@ -285,6 +285,7 @@ mod tests {
             ("MacOSHostProps", "  backdrop?: MacOsBackdrop;"),
             ("WindowsHostProps", "  backdrop?: WindowsBackdrop;"),
             ("InputHostProps", "  keyboardType?: KeyboardType;"),
+            ("InputHostProps", "  spellCheck?: boolean;"),
             (
                 "InputHostProps",
                 "  onChange?: (e: { value: string }) => void;",
@@ -342,7 +343,7 @@ mod tests {
             assert!(elements[at..end].contains(prop), "{interface}: {prop}");
         }
         assert!(elements.contains(
-            "export type KeyboardType = \"default\" | \"number-pad\" | \"decimal-pad\" | \"numeric\" | \"numbers-and-punctuation\""
+            "export type KeyboardType = \"default\" | \"number-pad\" | \"decimal-pad\" | \"numeric\" | \"numbers-and-punctuation\" | \"ascii-capable\""
         ));
         assert!(
             elements

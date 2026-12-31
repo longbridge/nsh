@@ -7,7 +7,8 @@
 //! dollars (`latex.rs`), declared containers are cut out (`container.rs`)
 //! (syntax `markdown-rs` lacks), then each Markdown part is parsed, with
 //! bare URLs ending where CJK text starts (`autolink.rs`) and emphasis
-//! beside CJK text read as the CJK-friendly rule reads it (`cjk.rs`), and
+//! beside CJK text read as the CJK-friendly rule reads it (`cjk.rs`), which
+//! one walk over it prepares (`walk.rs`), and
 //! its tree converted. Definitions and footnotes are
 //! collected from the trees first, so references resolve wherever they
 //! stand and footnotes are numbered by their first reference.
@@ -26,6 +27,7 @@ mod offsets;
 mod streaming;
 #[cfg(test)]
 mod tests;
+mod walk;
 
 use std::{borrow::Cow, collections::HashMap};
 
@@ -35,7 +37,7 @@ use markdown::{
 };
 
 pub use self::incremental::MarkdownStream;
-use self::{container::Segment, offsets::Inserted};
+use self::{container::Segment, walk::Found};
 pub(crate) use self::{
     incremental::{Incremental, Parsed, SharedBlock},
     streaming::repair_streaming,
@@ -45,7 +47,7 @@ use super::{
     common::{self, Slugger},
     document::{
         Alert, Block, CodeBlock, ColumnAlign, CustomNode, Document, Footnote, Image, Inline,
-        ListItem, Table, TableCell, inline_text,
+        ListItem, Table, TableCell, fill_row, inline_text,
     },
     extension::{ConversionId, ParseContext, ReadChildren},
     html,
@@ -73,6 +75,16 @@ pub(crate) fn parse_whole(parser: &Parser, source: &str) -> Document {
 /// [`parse_whole`] as part of conversion `conversion` (what plugins are
 /// told).
 fn parse_whole_in(parser: &Parser, source: &str, conversion: ConversionId) -> Document {
+    parse_whole_at(parser, source, conversion, 0)
+}
+
+/// [`parse_whole_in`] for a text inside `depth` levels of another.
+fn parse_whole_at(
+    parser: &Parser,
+    source: &str,
+    conversion: ConversionId,
+    depth: usize,
+) -> Document {
     let source = if source.contains('\r') {
         Cow::Owned(source.replace("\r\n", "\n").replace('\r', "\n"))
     } else {
@@ -82,7 +94,7 @@ fn parse_whole_in(parser: &Parser, source: &str, conversion: ConversionId) -> Do
     let source = source.as_ref();
 
     let segments = if parser.extensions.iter().any(|e| e.container.is_some()) {
-        container::split(source, &parser.extensions)
+        container::split(source, &parser.extensions, depth)
     } else {
         vec![Segment::Markdown(0..source.len())]
     };
@@ -111,6 +123,7 @@ fn parse_whole_in(parser: &Parser, source: &str, conversion: ConversionId) -> Do
     }
 
     let mut converter = Converter::new(parser, &trees, conversion);
+    converter.depth = depth;
     let mut blocks = Vec::new();
     let mut next = 0;
     converter.segments(&segments, &trees, &mut next, &mut blocks);
@@ -172,24 +185,12 @@ fn parse_trees<'s>(
 /// prose `$`) is taken out
 /// of the tree again (`offsets.rs`): its positions are offsets in `text`.
 fn tree<'s>(parser: &Parser, text: &'s str, first: bool) -> Tree<'s> {
-    let mut inserted = Inserted::default();
-    let mut ends = Vec::new();
-    let ended = if parser.options.mdx {
-        // MDX has no autolink literals.
-        Cow::Borrowed(text)
-    } else {
-        autolink::end_urls(text, &mut ends)
-    };
-    inserted.insert(&ends, autolink::END.len_utf8());
-    let mut marks = Vec::new();
-    let marked = match cjk::mark(&ended, &mut marks) {
-        Cow::Owned(marked) => Some(marked),
-        Cow::Borrowed(_) => None,
-    };
-    let mut source = marked.map_or(ended, Cow::Owned);
-    inserted.insert(&marks, cjk::MARK.len_utf8());
-    let strip = !ends.is_empty() || !marks.is_empty();
-    let mut root = Mdast(parse_tree(parser, &source, first));
+    let mdx = parser.options.mdx;
+    let constructs = options(parser, first, mdx).constructs;
+    // MDX has no autolink literals.
+    let (mut source, mut inserted, found) = offsets::beside_cjk_text(text, !mdx, &constructs);
+    let strip = !inserted.is_empty();
+    let mut root = Mdast(parse_tree(parser, &source, first, found));
     if parser.options.math {
         // Pairs of `$` that are prose: their opening `$` escaped, the text
         // is read again, as a whole (emphasis may span the pair); a
@@ -221,7 +222,7 @@ fn tree<'s>(parser: &Parser, text: &'s str, first: bool) -> Tree<'s> {
                     escaped_dollars.sort_unstable();
                 }
                 current = with_escaped_dollars(&base, &escaped_dollars);
-                root = Mdast(parse_tree(parser, &current, first));
+                root = Mdast(parse_tree(parser, &current, first, found));
                 opens.clear();
                 prose_math(&root, &current, &mut opens);
             }
@@ -229,7 +230,7 @@ fn tree<'s>(parser: &Parser, text: &'s str, first: bool) -> Tree<'s> {
             // leave a literal `\` inside inline code, autolinks, or math.
             while !settled && retain_escapable_dollars(&root, &current, &mut escaped_dollars) {
                 current = with_escaped_dollars(&base, &escaped_dollars);
-                root = Mdast(parse_tree(parser, &current, first));
+                root = Mdast(parse_tree(parser, &current, first, found));
             }
             if !escaped_dollars.is_empty() {
                 inserted.insert(&escaped_dollars, 1);
@@ -241,6 +242,30 @@ fn tree<'s>(parser: &Parser, text: &'s str, first: bool) -> Tree<'s> {
         offsets::restore(&mut root, &source, &inserted, strip);
     }
     Tree { source: text, root }
+}
+
+/// The syntax tree of Markdown `text`, for `RichEditor`: GitHub's Markdown
+/// with the readings of this module that need no option, so a text means the
+/// same in both. Its positions are not to be used: they are offsets in the text
+/// as parsed.
+#[cfg(feature = "rich-editor")]
+pub(crate) fn read_tree(text: &str) -> Result<Mdast, String> {
+    let mut options = github();
+    let (source, inserted, found) = offsets::beside_cjk_text(text, true, &options.constructs);
+    found.limit(&mut options.constructs);
+    let mut root = Mdast(to_mdast(&source, options)?);
+    if !inserted.is_empty() {
+        offsets::strip_tree(&mut root);
+    }
+    Ok(root)
+}
+
+/// GitHub's Markdown, but for its strikethrough with one tilde: single ones
+/// occur in estimates and ranges, sometimes in the same paragraph.
+fn github() -> ParseOptions {
+    let mut options = ParseOptions::gfm();
+    options.gfm_strikethrough_single_tilde = false;
+    options
 }
 
 /// The ranges of the Markdown parts of `segments`, in order.
@@ -286,21 +311,26 @@ thread_local! {
     static SOURCES_SHOWN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn parse_tree(parser: &Parser, text: &str, first: bool) -> Node {
+fn parse_tree(parser: &Parser, text: &str, first: bool, found: Found) -> Node {
     #[cfg(test)]
     {
         LONGEST_PARSE.with(|longest| longest.set(longest.get().max(text.len())));
         PARSED_BYTES.with(|bytes| bytes.set(bytes.get() + text.len()));
     }
+    let options = |mdx| {
+        let mut options = options(parser, first, mdx);
+        found.limit(&mut options.constructs);
+        options
+    };
     let mdx = parser.options.mdx;
-    let read = to_mdast(text, options(parser, first, mdx)).or_else(|error| {
+    let read = to_mdast(text, options(mdx)).or_else(|error| {
         if !mdx {
             return Err(error);
         }
         // JSX not closed yet or a stray `{`: the text is then read as
         // Markdown.
         log::debug!("TextView: MDX not read ({error}), read as Markdown");
-        to_mdast(text, options(parser, first, false))
+        to_mdast(text, options(false))
     });
     read.unwrap_or_else(|error| {
         log::warn!("TextView: Markdown shown as its source: {error}");
@@ -358,9 +388,7 @@ fn plugins_keep_constructs(parser: &Parser) -> bool {
 /// [`options`] without the plugins'.
 fn own_options(parser: &Parser, frontmatter: bool, mdx: bool) -> ParseOptions {
     let opts = &parser.options;
-    let mut options = ParseOptions::gfm();
-    // Single tildes occur in estimates and ranges, sometimes in the same paragraph.
-    options.gfm_strikethrough_single_tilde = false;
+    let mut options = github();
     let c = &mut options.constructs;
     c.math_text = opts.math;
     c.math_flow = opts.math;
@@ -599,7 +627,9 @@ impl<'a> Converter<'a> {
                 }
                 Segment::Container(container) => {
                     let mut children = Vec::new();
+                    self.depth += 1;
                     self.segments(&container.children, trees, next, &mut children);
+                    self.depth -= 1;
                     out.push(Block::Custom(CustomNode {
                         name: container.name.clone(),
                         attributes: container.attributes.clone(),
@@ -786,13 +816,13 @@ impl<'a> Converter<'a> {
             Node::Html(h) => {
                 if self.parser.options.html && !self.is_tag(&h.value) {
                     // `<US tech>` alone on its line: the lines it starts are
-                    // Markdown, the tag text.
+                    // Markdown, the tag text. They may start another such
+                    // line, so their depth goes on from this one's.
                     if self.depth < MAX_DEPTH {
-                        out.extend(
-                            self.parser
-                                .markdown(&format!("\\{}", h.value.trim_start()))
-                                .blocks,
-                        );
+                        let source = format!("\\{}", h.value.trim_start());
+                        let conversion = ConversionId::next();
+                        let read = parse_whole_at(self.parser, &source, conversion, self.depth);
+                        out.extend(read.blocks);
                     } else {
                         out.push(Block::Paragraph {
                             content: literal_lines(&h.value),
@@ -887,7 +917,8 @@ impl<'a> Converter<'a> {
         let rows = rows
             .map(|row| {
                 let mut cells = self.row(row);
-                cells.resize_with(width, TableCell::default);
+                cells.truncate(width);
+                fill_row(&mut cells, width);
                 cells
             })
             .collect();

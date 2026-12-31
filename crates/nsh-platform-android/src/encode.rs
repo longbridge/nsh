@@ -30,6 +30,7 @@ use nsh_core::{
     audio::AudioCommand,
     canvas::FillRule,
     geometry::{DefiniteLength, REM_SIZE},
+    platform::Os,
 };
 use rustc_hash::FxHashSet;
 
@@ -117,6 +118,20 @@ impl Encoded {
         self.int(v as i32);
     }
 
+    /// Transform origins and radial gradient radii: 0 points, 1 fraction.
+    fn length(&mut self, v: DefiniteLength) {
+        match v {
+            DefiniteLength::Absolute(p) => {
+                self.int(0);
+                self.float(p.to_points(REM_SIZE).0);
+            }
+            DefiniteLength::Fraction(f) => {
+                self.int(1);
+                self.float(f.0);
+            }
+        }
+    }
+
     fn string(&mut self, s: String) {
         let index = self.objects.len() as i32;
         self.objects.push(Obj::Str(s));
@@ -145,7 +160,9 @@ pub(crate) fn encode(
     };
     for item in batch.items {
         match item {
-            MountItem::TreeOrder(_) | MountItem::ProjectStates { .. } => {}
+            MountItem::TreeOrder(_)
+            | MountItem::ProjectStates { .. }
+            | MountItem::Directions(_) => {}
             MountItem::Create { id, kind } => {
                 e.int(CREATE);
                 e.int(id as i32);
@@ -250,13 +267,14 @@ pub(crate) fn encode(
                     e.float(v);
                 }
                 // Pressable spans: start, end, node, events (four ints,
-                // lowest first).
+                // lowest first), whether it is a stop of Tab.
                 e.int(text.links.len() as i32);
                 for l in &text.links {
                     e.int(l.start as i32);
                     e.int(l.end as i32);
                     e.int(l.node as i32);
                     mask(&mut e, l.events);
+                    e.bool(l.focus_stop);
                 }
                 // `selectable`: 1 asked for, 0 refused (`false`: out of
                 // selectable views too), 2 unset.
@@ -717,6 +735,7 @@ pub(crate) fn encode(
                         });
                         e.bool(c.hidden);
                         e.bool(c.animated);
+                        e.bool(c.full_screen);
                     }
                     Command::Dialog(d) => {
                         // Unbox first: moving `buttons` and then `input` out of
@@ -758,6 +777,7 @@ pub(crate) fn encode(
                         e.bool(block);
                     }
                     Command::ClearJsResponder => e.int(15),
+                    Command::EndPresses => e.int(77),
                     Command::SetSelection { start, end } => {
                         e.int(16);
                         e.int(start as i32);
@@ -1355,26 +1375,21 @@ fn view_style(e: &mut Encoded, s: &ViewStyle) {
         BorderStyle::Dotted => 2,
     });
     e.float(s.opacity);
-    e.bool(s.overflow_hidden);
+    e.int(if s.overflow_hidden {
+        1
+    } else if s.overflow_visible {
+        2
+    } else {
+        0
+    });
     for v in view_transform(&s.transform, |_| None) {
         e.float(v);
     }
     e.bool(s.tint_color.is_some());
     e.int(s.tint_color.map_or(0, argb));
     e.float(s.elevation.0);
-    // Transform origin: kind (0 points, 1 fraction) and value per axis.
-    for v in [s.transform_origin.x, s.transform_origin.y] {
-        match v {
-            DefiniteLength::Absolute(p) => {
-                e.int(0);
-                e.float(p.to_points(REM_SIZE).0);
-            }
-            DefiniteLength::Fraction(f) => {
-                e.int(1);
-                e.float(f.0);
-            }
-        }
-    }
+    e.length(s.transform_origin.x);
+    e.length(s.transform_origin.y);
     e.bool(s.backface_hidden);
     clip_path(e, s.clip_path());
     effects(e, s);
@@ -1458,9 +1473,14 @@ fn gradients(e: &mut Encoded, gradients: &[nsh_core::Gradient]) {
                     GradientSize::ClosestCorner => 1,
                     GradientSize::FarthestSide => 2,
                     GradientSize::FarthestCorner => 3,
+                    GradientSize::Radii { .. } => 4,
                 });
                 e.float(x.0);
                 e.float(y.0);
+                if let GradientSize::Radii { x, y } = size {
+                    e.length(x);
+                    e.length(y);
+                }
             }
             GradientKind::Conic { from, x, y } => {
                 e.int(3);
@@ -1600,6 +1620,7 @@ fn effects(e: &mut Encoded, s: &ViewStyle) {
         Cursor::None => 16,
         Cursor::NwseResize | Cursor::NwResize | Cursor::SeResize => 17,
         Cursor::NeswResize | Cursor::NeResize | Cursor::SwResize => 18,
+        Cursor::VerticalText => 19,
     });
     // The duration a spring takes to settle; then the curve: 0 a cubic
     // Bézier's control points, 1 a spring's stiffness, damping and mass.
@@ -1849,6 +1870,9 @@ fn view_props(e: &mut Encoded, p: &ViewProps) {
     if s.invalid {
         flags |= 1 << 14;
     }
+    if s.required {
+        flags |= 1 << 15;
+    }
     e.int(flags);
     match &a.value {
         Some(v) => {
@@ -1915,8 +1939,19 @@ fn view_props(e: &mut Encoded, p: &ViewProps) {
     // Beside the accessibility state's: that one is also set by an
     // `accessibilityState` alone, which keeps no focus from an input.
     e.bool(p.disabled);
+    // A slider's thumb or a vertical splitter bar, dragged sideways:
+    // `Box.java` `keepsEdgeSwipe`.
+    e.bool(
+        !p.disabled
+            && ((a.role == AccessibilityRole::Adjustable
+                && a.orientation == Some(nsh_core::geometry::Axis::Horizontal))
+                || (a.role == AccessibilityRole::Splitter
+                    && a.orientation == Some(nsh_core::geometry::Axis::Vertical))),
+    );
     e.bool(p.selectable_view);
     e.bool(p.continues_text);
+    e.float(p.selection_margins.0.0);
+    e.float(p.selection_margins.1.0);
     // A selectable view's document (0 none) and the line of it a text
     // shows (-1 none): `SelectableView.java` hands both back.
     e.int(p.selection_document.as_ref().map_or(0, |d| d.token()));
@@ -1953,6 +1988,7 @@ fn key_capture(e: &mut Encoded, capture: &KeyCapture) {
                 e.int(crate::keymap::capture_modifiers(key.modifiers));
             }
         }
+        KeyCapture::AllButTab => e.int(3),
         // A future rule this Android runtime does not know captures none.
         _ => e.int(0),
     }
@@ -2010,6 +2046,7 @@ fn role_index(role: AccessibilityRole) -> i32 {
         Textbox => 45,
         TabPanel => 46,
         Status => 47,
+        Splitter => 48,
     }
 }
 
@@ -2077,6 +2114,7 @@ fn input(e: &mut Encoded, c: &InputConfig) {
         KeyboardType::Url => 5,
         KeyboardType::Numeric => 6,
         KeyboardType::NumbersAndPunctuation => 7,
+        KeyboardType::AsciiCapable => 9,
     });
     e.int(match c.return_key {
         ReturnKeyType::Default => 0,
@@ -2093,6 +2131,7 @@ fn input(e: &mut Encoded, c: &InputConfig) {
         AutoCapitalize::Characters => 3,
     });
     e.bool(c.auto_correct);
+    e.bool(c.checks_spelling(Os::Android));
     e.bool(c.multiline);
     e.int(c.max_length.map_or(-1, |m| m as i32));
     e.bool(c.editable);
@@ -2160,6 +2199,7 @@ fn input(e: &mut Encoded, c: &InputConfig) {
         Some(axes) => e.string(axes),
         None => e.int(-1),
     }
+    e.float(s.line_height.0);
 }
 
 // --- Canvas drawings (`CanvasPainter.java`) ---------------------------------
@@ -2512,6 +2552,52 @@ mod tests {
         assert_eq!(
             role_index(AccessibilityRole::Status),
             role_index(AccessibilityRole::TabPanel) + 1
+        );
+    }
+
+    /// A splitter follows the roles `A11y.java` already names.
+    #[test]
+    fn a_splitter_follows_the_roles_a11y_java_names() {
+        assert_eq!(
+            role_index(AccessibilityRole::Splitter),
+            role_index(AccessibilityRole::Status) + 1
+        );
+    }
+
+    #[test]
+    fn radial_radii_follow_the_center_before_the_repeat_flag() {
+        use nsh_core::{
+            Gradient, GradientKind, GradientSize,
+            color::{black, white},
+            geometry::{percentage, px},
+        };
+
+        let mut e = Encoded::default();
+        let gradient = Gradient {
+            kind: GradientKind::Radial {
+                circle: false,
+                size: GradientSize::Radii {
+                    x: percentage(0.25).into(),
+                    y: px(10.0).into(),
+                },
+                x: percentage(0.5),
+                y: percentage(0.5),
+            },
+            stops: vec![black().into(), white().into()],
+            repeating: true,
+        };
+        gradients(&mut e, &[gradient]);
+        let words: Vec<_> = e
+            .bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| u32::from_le_bytes(*chunk))
+            .collect();
+        assert_eq!(&words[..4], &[1, 2, 0, 4]);
+        assert_eq!(
+            &words[6..12],
+            &[1, 0.25_f32.to_bits(), 0, 10.0_f32.to_bits(), 1, 2]
         );
     }
 
@@ -2933,6 +3019,18 @@ mod tests {
             ]
         );
 
+        // The rules without keys: their mode alone, as `KeyCaptures.java`
+        // names it.
+        for (rule, mode) in [
+            (KeyCapture::None, 0),
+            (KeyCapture::All, 1),
+            (KeyCapture::AllButTab, 3),
+        ] {
+            let mut e = Encoded::default();
+            key_capture(&mut e, &rule);
+            assert_eq!(e.bytes, i32::to_le_bytes(mode), "{rule:?}");
+        }
+
         for (focusable, expected) in [(None, -1), (Some(false), 0), (Some(true), 1)] {
             let props = ViewProps {
                 focusable,
@@ -3066,12 +3164,47 @@ mod tests {
     }
 
     #[test]
+    fn only_an_enabled_horizontal_slider_keeps_the_edge_swipe() {
+        use nsh_core::geometry::Axis;
+
+        let encoded = |role, orientation, disabled| {
+            let mut props = ViewProps {
+                disabled,
+                ..ViewProps::default()
+            };
+            props.accessibility.role = role;
+            props.accessibility.orientation = orientation;
+            let mut encoded = Encoded::default();
+            view_props(&mut encoded, &props);
+            // Nine words follow it by default.
+            let ints = encoded.bytes.as_chunks::<4>().0;
+            i32::from_le_bytes(ints[ints.len() - 10])
+        };
+        let (slider, splitter, tabs) = (
+            AccessibilityRole::Adjustable,
+            AccessibilityRole::Splitter,
+            AccessibilityRole::Tablist,
+        );
+        let (sideways, upright) = (Some(Axis::Horizontal), Some(Axis::Vertical));
+        assert_eq!(encoded(slider, sideways, false), 1);
+        assert_eq!(encoded(slider, sideways, true), 0);
+        assert_eq!(encoded(slider, upright, false), 0);
+        assert_eq!(encoded(slider, None, false), 0);
+        assert_eq!(encoded(splitter, upright, false), 1);
+        assert_eq!(encoded(splitter, upright, true), 0);
+        assert_eq!(encoded(splitter, sideways, false), 0);
+        assert_eq!(encoded(splitter, None, false), 0);
+        assert_eq!(encoded(tabs, sideways, false), 0);
+    }
+
+    #[test]
     fn inputs_carry_text_layout_align_letter_spacing_and_font_settings() {
         use nsh_core::{FontVariant, InputConfig, Points, ResolvedTextStyle, TextAlign};
 
         let config = InputConfig {
             style: ResolvedTextStyle {
                 letter_spacing: Points(2.5),
+                line_height: Points(24.0),
                 font_variant: FontVariant(FontVariant::TABULAR_NUMS | FontVariant::SMALL_CAPS),
                 ..ResolvedTextStyle::default()
             },
@@ -3120,30 +3253,108 @@ mod tests {
         assert_eq!(with_variant[7], 2.5f32.to_bits() as i32);
         let encoded = encode_for(config.clone());
         assert!(
-            matches!(&encoded.objects[with_variant[with_variant.len() - 2] as usize],
+            matches!(&encoded.objects[with_variant[with_variant.len() - 3] as usize],
             Obj::Str(s) if s == "'smcp' 1, 'tnum' 1")
         );
-        assert_eq!(with_variant.last(), Some(&-1));
+        assert_eq!(with_variant[with_variant.len() - 2], -1);
+        assert_eq!(with_variant.last(), Some(&(24.0f32.to_bits() as i32)));
 
         let mut explicit = config.clone();
+        explicit.style.line_height = Points(22.75);
         explicit.style.font_feature_settings =
             nsh_core::FontFeatureSettings::parse("'tnum' 0, 'ss01' 3").unwrap();
         explicit.style.font_variation_settings =
             nsh_core::FontVariationSettings::parse("'wdth' 75.5, 'GRAD' 150").unwrap();
         let ints = ints_for(explicit.clone());
         let objects = encode_for(explicit.clone()).objects;
-        assert!(matches!(&objects[ints[ints.len() - 2] as usize],
+        assert!(matches!(&objects[ints[ints.len() - 3] as usize],
             Obj::Str(s) if s == "'smcp' 1, 'ss01' 3, 'tnum' 0"));
-        assert!(matches!(&objects[*ints.last().unwrap() as usize],
+        assert!(matches!(&objects[ints[ints.len() - 2] as usize],
             Obj::Str(s) if s == "'GRAD' 150, 'wdth' 75.5"));
+        assert_eq!(ints.last(), Some(&(22.75f32.to_bits() as i32)));
 
         let mut reset = explicit;
         reset.style.letter_spacing = Points(0.0);
+        reset.style.line_height = Points(0.0);
         reset.style.font_variant = FontVariant(0);
         reset.style.font_feature_settings = Default::default();
         reset.style.font_variation_settings = Default::default();
         let reset_ints = ints_for(reset);
         assert_eq!(reset_ints[7], 0.0f32.to_bits() as i32);
-        assert_eq!(reset_ints[reset_ints.len() - 2..], [-1, -1]);
+        assert_eq!(
+            reset_ints[reset_ints.len() - 3..],
+            [-1, -1, 0.0f32.to_bits() as i32]
+        );
+    }
+
+    #[test]
+    fn inputs_encode_resolved_spelling() {
+        use nsh_core::{AutoFill, InputConfig};
+
+        let spell_for = |cfg: InputConfig| {
+            let multiline = i32::from(cfg.multiline);
+            let encoded = encode(
+                MountBatch {
+                    items: vec![MountItem::Input {
+                        id: 5,
+                        config: Box::new(cfg),
+                    }],
+                },
+                0,
+                &mut Default::default(),
+            );
+            let ints: Vec<_> = encoded
+                .bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| i32::from_le_bytes(*chunk))
+                .collect();
+            // Opcode, id, then the config: `autoCorrect` is index 16 and
+            // `spellCheck` index 17 before `multiline`.
+            assert_eq!(ints[18], multiline);
+            ints[17]
+        };
+        assert_eq!(
+            spell_for(InputConfig {
+                auto_correct: false,
+                ..Default::default()
+            }),
+            0,
+            "unset follows autoCorrect"
+        );
+        assert_eq!(
+            spell_for(InputConfig {
+                spell_check: Some(true),
+                ..Default::default()
+            }),
+            1
+        );
+        assert_eq!(
+            spell_for(InputConfig {
+                auto_correct: true,
+                spell_check: Some(false),
+                ..Default::default()
+            }),
+            0
+        );
+        assert_eq!(
+            spell_for(InputConfig {
+                spell_check: Some(true),
+                secure: true,
+                ..Default::default()
+            }),
+            0,
+            "a masked password"
+        );
+        assert_eq!(
+            spell_for(InputConfig {
+                spell_check: Some(true),
+                auto_fill: AutoFill::Password,
+                ..Default::default()
+            }),
+            0,
+            "a visible password"
+        );
     }
 }

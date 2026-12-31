@@ -66,8 +66,8 @@ mount(() => (
 | `injectedJavaScriptBeforeContentLoaded` | `string` | | 在每个页面自身的脚本之前运行。 |
 | `userAgent` | `string` | 平台默认 | 用户代理字符串。 |
 | `scrollable` | `boolean` | `true` | 用户可以滚动页面。关闭时页面仍会收到触摸，它自己的拖动处理（滑块、拖拽排序）照常工作，脚本也仍可滚动它。在 `Scroll` 中时，页面没有用到的拖动（页面自己的滚动区域在滚动，或用 `preventDefault`、`touch-action: none` 占用的除外）会滚动这个 `Scroll`，与 iOS 一致。 |
-| `javaScriptEnabled` | `boolean` | `true` | 页面可以运行脚本。 |
-| `incognito` | `boolean` | `false` | 页面的网站数据（cookie、存储、缓存）只与网页视图同存亡，与应用的数据分开；Android 上网页视图加载时不使用 HTTP 缓存、不保存表单数据（见[网站数据](../docs/web-view-and-video.md#网站数据)）。在网页视图创建时读取。 |
+| `javaScriptEnabled` | `boolean` | `true` | 页面可以运行脚本。关闭后，页面自己的脚本不再运行；应用的脚本（`injectedJavaScript`、`injectJavaScript`）在 iOS、macOS 和 Linux 上照常运行，在 Android 和 Web 上不运行，Windows 上未验证（见[只运行应用的脚本](../docs/web-view-and-video.md#只运行应用的脚本)）。 |
+| `incognito` | `boolean` | `false` | 页面的网站数据（cookie、存储、缓存）只与网页视图同存亡，与应用的数据分开；Windows 上同时打开的 incognito 网页视图共用一份；Android 上 cookie 和存储仍与应用共用，网页视图只是加载时不使用 HTTP 缓存、不保存表单数据（见[网站数据](../docs/web-view-and-video.md#网站数据)）。在网页视图创建时读取。 |
 | `ios` | `{ allowsBackForwardNavigationGestures?: boolean }` | | 仅 iOS：从边缘轻扫以后退和前进。 |
 | `desktop` | `{ allowsBackForwardNavigationGestures?: boolean }` | | macOS：双指在触控板上轻扫以后退和前进；Windows：在触摸屏上轻扫；Linux：在触控板上轻扫。 |
 | `android` | `{ downloads?: { scope?: string[] } }` | | Android 下载决策使用的 HTTP(S) GET 请求范围，见[下载目的地](../elements/web-view.md#rust-中指定下载目的地)。 |
@@ -165,6 +165,23 @@ const { value } = await web.evaluate("(async () => await Promise.resolve(42))()"
 重新加载的 source 属性，或 WebView 被移除，都会以 `ERR_NSH_WEBVIEW_ABORTED` 结束它。
 同一文档内的历史更新、子框架加载和被拒绝的导航不影响它。结果来自页面，应视为不可信
 输入。页面的内容安全策略（CSP）同样作用于脚本。`injectJavaScript(script)` 执行脚本而不等待。
+
+`timeout` 结束的是等待，不是脚本：永不返回的循环会一直堵住它所在的页面。在 macOS 27.2 上，
+WebView 移除后它仍会占满一个 CPU 核，直到应用退出（[WebKit bug 325090](https://bugs.webkit.org/show_bug.cgi?id=325090)，
+WebKit 源码中已修复）。可能耗时很长的工作请放进 `Worker`，处理脚本从页面复制出来的数据，
+`terminate()` 随时可以停止它。
+
+```tsx
+const { value: count } = await web.evaluate(`
+  new Promise((resolve, reject) => {
+    const source = "onmessage = e => { postMessage(e.data.split('hello').length - 1) }";
+    const worker = new Worker(URL.createObjectURL(new Blob([source])));
+    const late = setTimeout(() => { worker.terminate(); reject(new Error("too slow")); }, 2000);
+    worker.onmessage = e => { clearTimeout(late); worker.terminate(); resolve(e.data); };
+    worker.postMessage(document.body.textContent);
+  })
+`);
+```
 
 `WebView.evaluateAvailable()` 返回此平台能否在 WebView 中执行脚本：iOS、Android、
 macOS、Windows（WebView2）和 Linux（WebKitGTK）可以。失败时以带下列 `code` 的 `Error` 拒绝；参数错误以 `TypeError` 或

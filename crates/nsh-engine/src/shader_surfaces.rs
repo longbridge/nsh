@@ -396,7 +396,11 @@ fn surface(width: u32, height: u32) -> Option<CFRetained<IOSurfaceRef>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{frames::tests::clear, shader::Renderer};
+    use crate::frames::tests::clear;
+    #[cfg(not(feature = "link-gates"))]
+    use crate::shader::Renderer;
+    #[cfg(feature = "link-gates")]
+    use crate::shader_real::Renderer;
 
     #[test]
     fn a_surface_completed_after_selection_stays_pending() {

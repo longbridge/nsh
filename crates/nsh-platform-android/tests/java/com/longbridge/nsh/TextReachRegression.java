@@ -7,7 +7,10 @@ import android.app.UiAutomation;
 import android.content.Intent;
 import android.os.Bundle;
 import android.os.SystemClock;
+import android.text.Spanned;
+import android.text.style.ClickableSpan;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
@@ -34,6 +37,9 @@ import java.util.function.BooleanSupplier;
  * In an app run by its engine (tests/text-reach/App.tsx), a {@code MenuButton} that needs no view for
  * itself is a stop, its content is not read a second time, and what is beside it stays in the tree.
  * A text that changes tells services, once each time in a live region.
+ * The links in a text are its spans, and open one by one.
+ * A long press is at the view that takes it.
+ * What an element that steps says for the texts in it, a plot for its axes' labels, is no stop beside it (#8483).
  */
 public final class TextReachRegression extends Instrumentation {
     private static final int TEXT = 9301, BUTTON = 9302, MODAL = 9303, MODAL_TEXT = 9304;
@@ -116,7 +122,11 @@ public final class TextReachRegression extends Instrumentation {
             }
             tellsOfChanges(automation);
             reusesRowsQuietly(automation);
-            result.putString("stream", "TextReachRegression: PASS (app text, button, modal text, menu buttons, changes)\n");
+            opensLinks(automation);
+            readsInlineViews(automation);
+            longPressesAtTheView(automation);
+            speaksForItsTexts(automation);
+            result.putString("stream", "TextReachRegression: PASS (app text, button, modal text, menu buttons, changes, links, inline views, long press, steppers)\n");
         } catch (Throwable error) {
             result.putString("stream", "TextReachRegression: FAIL " + android.util.Log.getStackTraceString(error));
             status = Activity.RESULT_CANCELED;
@@ -185,6 +195,99 @@ public final class TextReachRegression extends Instrumentation {
             }
         });
         return live;
+    }
+
+    /** Each link of a text is a span a screen reader opens; a click on a text opens the only link in it. */
+    private static void opensLinks(UiAutomation automation) throws Exception {
+        AccessibilityNodeInfo two = find(automation, "Read the terms and the policy first.");
+        requireStop(two, "a text with links");
+        require(!two.isClickable(), "a click on a text with two links would open neither");
+        Spanned text = (Spanned) two.getText();
+        ClickableSpan[] links = text.getSpans(0, text.length(), ClickableSpan.class);
+        require(links.length == 2, "a screen reader finds two links, found " + links.length);
+        for (ClickableSpan link : links) {
+            String name = text.subSequence(text.getSpanStart(link), text.getSpanEnd(link)).toString();
+            require(name.equals("the terms") || name.equals("the policy"), "a link is \"" + name + "\"");
+            link.onClick(null);
+            find(automation, "Opened " + name);
+        }
+        AccessibilityNodeInfo one = find(automation, "See the help.");
+        require(one.isClickable(), "a click on a text with one link opens it");
+        require(one.performAction(AccessibilityNodeInfo.ACTION_CLICK), "the text took no click");
+        find(automation, "Opened the help");
+        AccessibilityNodeInfo own = find(automation, "Take one or two.");
+        require(own.isClickable(), "a text's own activate action is not offered");
+        require(own.performAction(AccessibilityNodeInfo.ACTION_CLICK), "the text with an action took no click");
+        find(automation, "Opened both");
+    }
+
+    /** A service's long press has no finger: it is at the view's bottom-start corner, where a menu opens below it. */
+    private static void longPressesAtTheView(UiAutomation automation) throws Exception {
+        AccessibilityNodeInfo hold = find(automation, "Hold");
+        require(hold.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK), "the view took no long press");
+        find(automation, "Held at 0, 24, page 0, 24, clicks 0");
+    }
+
+    /**
+     * TalkBack takes an element that steps for a scroll view, by its actions, and stops on each child of it that has a
+     * text in it: one that says them keeps only what can be acted on, announces its changes or has a name.
+     */
+    private void speaksForItsTexts(UiAutomation automation) throws Exception {
+        AccessibilityNodeInfo plot = find(automation, "Counts");
+        requireStop(plot, "the plot");
+        await(() -> shows(host.app, "left 3") && shows(host.app, "bottom 1"), "the plot's axes show no labels");
+        require(plot.getChildCount() == 0, "a service finds " + plot.getChildCount() + " views in the plot");
+        find(automation, "At row none");
+        require(plot.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD), "the plot took no step");
+        find(automation, "At row 0");
+        require(plot.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD), "the plot took no second step");
+        find(automation, "At row 1");
+        require(plot.performAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD), "the plot took no step back");
+        find(automation, "At row 0");
+        require(find(automation, "Counts").getChildCount() == 0, "a service finds the plot's hover");
+
+        AccessibilityNodeInfo quantity = find(automation, "Quantity");
+        require(node(automation, "5 pieces") == null, "a text is read beside the element that says it");
+        require(quantity.getChildCount() == 3, "the element has " + quantity.getChildCount()
+                + " views, not its live text, its named view and its button");
+        find(automation, "In stock");
+        require(find(automation, "Empty").getParent().isClickable(), "the button in the element lost its name");
+        find(automation, "So far");
+        List<String> live = liveTexts(automation);
+        require(quantity.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD), "the element took no step");
+        find(automation, "6 to pay");
+        SystemClock.sleep(300);
+        automation.setOnAccessibilityEventListener(null);
+        require(live.contains("6 to pay"), "the live text in the element is sent as " + live);
+        require(live.size() == 2, "the live region around an element that steps is not told of its text: " + live);
+        // Without a value, its texts are all a service has to say.
+        find(automation, "6 without a value");
+        // A name alone changes on its own path; without it, the text was all there was to say.
+        find(automation, "Named later");
+        require(node(automation, "So far") == null, "a text is read beside the element whose new name says it");
+    }
+
+    /** Whether a text {@code text} is mounted at or under {@code view}, whatever services see. */
+    private static boolean shows(View view, String text) {
+        android.text.Layout layout = view instanceof TextBox ? ((TextBox) view).layout() : null;
+        if (layout != null && text.contentEquals(layout.getText())) return true;
+        if (!(view instanceof ViewGroup)) return false;
+        for (int i = 0; i < ((ViewGroup) view).getChildCount(); i++) {
+            if (shows(((ViewGroup) view).getChildAt(i), text)) return true;
+        }
+        return false;
+    }
+
+    /** A text is read with the words of the views in it, as they are now, and its links are where they are after them. */
+    private static void readsInlineViews(UiAutomation automation) throws Exception {
+        AccessibilityNodeInfo node = find(automation, "Paid 2 of 3 times, see pinned the bill.");
+        require(node(automation, "2 of 3") != null, "the text's inline view is no element");
+        Spanned text = (Spanned) node.getText();
+        ClickableSpan link = text.getSpans(0, text.length(), ClickableSpan.class)[0];
+        String name = text.subSequence(text.getSpanStart(link), text.getSpanEnd(link)).toString();
+        require(name.equals("the bill"), "the link after the inline views is \"" + name + "\"");
+        require(find(automation, "Save").performAction(AccessibilityNodeInfo.ACTION_CLICK), "Save took no click");
+        find(automation, "Paid 3 of 3 times, see pinned the bill.");
     }
 
     /** The app's bundle, out of the APK. */

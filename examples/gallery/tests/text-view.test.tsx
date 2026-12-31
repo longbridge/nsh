@@ -2,17 +2,16 @@
 // `nsh/base`, Markdown streamed in as a model writes it.
 import { expect, open, test } from "nsh/test";
 
-test("a chat reply streams in as Markdown, with a table and code to copy", async () => {
+test("a chat reply streams in as Markdown, with code to copy", async () => {
   const app = await open("../App.tsx", { clock: {} });
   await app.press("label:AI Chat");
-  await app.press("Explain list virtualization >> nth=0");
-  await app.clock!.runFor(2000);
-  expect(app.shows("Rendering a long list")).toBe(true);
+  await app.press("Why is an NSH list fast? >> nth=0");
+  await app.clock!.runFor(3000);
+  expect(app.texts().some((t) => t.startsWith("A list costs"))).toBe(true);
   await app.clock!.runFor(30_000);
-  expect(app.shows("Windowed list")).toBe(true);
-  expect(app.shows("Prefer fixed heights for rows you can predict.")).toBe(true);
+  expect(app.shows("Only the rows near the screen exist. Which rows those are is computed natively, not in your code.")).toBe(true);
   await app.press("label:Copy code");
-  expect(app.clipboard()).toContain("<List each={photos()} estimatedItemSize={76}>");
+  expect(app.clipboard()).toContain("<List each={photos()} estimatedItemSize={76} style={{ flex: 1 }}>");
 });
 
 test("the Text View demo shows Markdown, HTML and extensions, and streams", async () => {

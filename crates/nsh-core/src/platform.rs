@@ -4,6 +4,8 @@
 
 pub mod clipboard;
 pub mod web_evaluation;
+#[cfg(windows)]
+mod windows_zone;
 
 use crate::geometry::{Bounds, Edges, Points, Size};
 
@@ -448,7 +450,9 @@ pub struct Environment {
     pub keyboard_height: Points,
     /// Duration of the keyboard's show / hide animation in milliseconds.
     pub keyboard_duration: f32,
-    /// Light or dark appearance.
+    /// Light or dark appearance: the system's (an embedding app's in its
+    /// place), also while the app forces another
+    /// ([`crate::Core::set_appearance`]), which the core resolves over it.
     pub color_scheme: ColorScheme,
     /// The accent color the user chose in the system's settings, in a
     /// shade for each appearance (macOS's accent color, Windows' accent
@@ -458,6 +462,12 @@ pub struct Environment {
     pub accent_color: Option<crate::element::AdaptiveColor>,
     /// Preferred text size relative to the default (1.0).
     pub font_scale: f32,
+    /// How much the system grows text of each size at this `font_scale`,
+    /// where large text grows less than small text (Android 14 and
+    /// later): the size it draws text of each of `FONT_CURVE_SIZES` at.
+    /// `None`: all of it `font_scale` times.
+    #[doc(hidden)]
+    pub font_curve: Option<[Points; 9]>,
     /// How much larger than the platform's points the whole surface is
     /// drawn (1.0: as large), an embedding app's interface zoom
     /// ([`HostEnvironment::ui_scale`]): every length of the app, text
@@ -467,8 +477,12 @@ pub struct Environment {
     /// environment stay the platform's ([`Self::at_ui_scale`] converts
     /// them).
     pub ui_scale: f32,
-    /// The user's language is written right to left.
+    /// The surface runs right to left: the user's language is written so.
     pub rtl: bool,
+    /// [`Self::rtl`] is the surface's own direction (a page's `<html dir>`),
+    /// which stands whatever language the app shows. The user's language
+    /// gives way to the one of the app's text.
+    pub explicit_direction: bool,
     /// The user asked for less motion (iOS Reduce Motion, Android's
     /// animator duration scale at 0).
     pub reduce_motion: bool,
@@ -691,8 +705,10 @@ impl Default for Environment {
             color_scheme: ColorScheme::Light,
             accent_color: None,
             font_scale: 1.0,
+            font_curve: None,
             ui_scale: 1.0,
             rtl: false,
+            explicit_direction: false,
             reduce_motion: false,
             pixel_ratio: 1.0,
             screen_reader: false,
@@ -758,11 +774,114 @@ impl HostEnvironment {
         }
         if let Some(scale) = self.font_scale.filter(|s| s.is_finite() && *s > 0.0) {
             env.font_scale = scale;
+            env.font_curve = None;
         }
         if let Some(scale) = self.ui_scale {
             env.ui_scale = clamp_ui_scale(scale);
         }
     }
+}
+
+/// The font sizes a curve ([`Environment::font_curve`]) is given at: the
+/// points of Android's own tables (`FontScaleConverterFactory`).
+const FONT_CURVE_SIZES: [Points; 9] = [
+    Points(8.0),
+    Points(10.0),
+    Points(12.0),
+    Points(14.0),
+    Points(18.0),
+    Points(20.0),
+    Points(24.0),
+    Points(30.0),
+    Points(100.0),
+];
+
+/// How the user's text size grows text: [`Environment::font_scale`] with its
+/// [`Environment::font_curve`], for NSH's own crates.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FontScaling {
+    scale: f32,
+    curve: Option<[Points; 9]>,
+}
+
+impl FontScaling {
+    /// Text at its own size.
+    pub const NONE: Self = Self {
+        scale: 1.0,
+        curve: None,
+    };
+
+    /// Text grown `scale` times, or by `curve` where its sizes are positive
+    /// and each is larger than the last. [`Self::NONE`] for a scale that is
+    /// not finite and positive.
+    pub fn new(scale: f32, curve: Option<[Points; 9]>) -> Self {
+        if !(scale.is_finite() && scale > 0.0) {
+            return Self::NONE;
+        }
+        let curve = curve.filter(|drawn| {
+            drawn.is_sorted_by(|a, b| a < b) && drawn[0] > Points::ZERO && drawn[8].0.is_finite()
+        });
+        Self { scale, curve }
+    }
+
+    /// Text of each size grows by its own factor.
+    #[inline]
+    pub(crate) fn is_curved(&self) -> bool {
+        self.curve.is_some()
+    }
+
+    /// The size text of `size` is drawn at. Sizes between two of the
+    /// curve's are interpolated; the ones past its ends grow as the end does.
+    pub fn drawn(&self, size: Points) -> Points {
+        match &self.curve {
+            Some(curve) => map_size(&FONT_CURVE_SIZES, curve, size),
+            None => size * self.scale,
+        }
+    }
+
+    /// The size of text drawn at `drawn` ([`Self::drawn`]'s inverse).
+    pub fn undrawn(&self, drawn: Points) -> Points {
+        match &self.curve {
+            Some(curve) => map_size(curve, &FONT_CURVE_SIZES, drawn),
+            None => drawn / self.scale,
+        }
+    }
+
+    /// How many times its size text of `size` is drawn at: the scale for a
+    /// size no text has.
+    #[inline]
+    pub fn multiplier(&self, size: Points) -> f32 {
+        match &self.curve {
+            Some(curve) => self.curved_multiplier(curve, size),
+            None => self.scale,
+        }
+    }
+
+    /// Out of line: most text has no curve.
+    #[cold]
+    #[inline(never)]
+    fn curved_multiplier(&self, curve: &[Points; 9], size: Points) -> f32 {
+        if size.0.is_finite() && size > Points::ZERO {
+            map_size(&FONT_CURVE_SIZES, curve, size).0 / size.0
+        } else {
+            self.scale
+        }
+    }
+}
+
+/// `size` through the line from `from` to `to`, at the same places. A size
+/// that is not a number stays one, as it does without a curve.
+fn map_size(from: &[Points; 9], to: &[Points; 9], size: Points) -> Points {
+    if size >= from[8] {
+        return size * (to[8].0 / from[8].0);
+    }
+    let next = from.partition_point(|&at| at <= size);
+    if next == 0 {
+        return size * (to[0].0 / from[0].0);
+    }
+    let along = (size - from[next - 1]).0 / (from[next] - from[next - 1]).0;
+    to[next - 1] + (to[next] - to[next - 1]) * along
 }
 
 /// The UI scales a surface takes ([`Environment::ui_scale`]): smaller or
@@ -953,8 +1072,11 @@ impl ReservedRegionKind {
 pub struct ReservedRegion {
     /// What it asks of the content in it.
     pub kind: ReservedRegionKind,
-    /// Where it is, in the surface's points (as layout places views),
-    /// with the margin interactive content keeps from it.
+    /// Where it is, in the surface's points (as layout places views). On
+    /// iOS it takes in the margin interactive content keeps from it; on
+    /// Android it is the fold as the host gives it
+    /// (`NshView.setWindowFold`), without a margin: a line, one pixel wide,
+    /// on a display that folds without a gap.
     pub bounds: Bounds<Points>,
 }
 
@@ -2136,6 +2258,12 @@ pub enum HttpBody {
     Empty,
     /// All of it, known up front.
     Bytes(Vec<u8>),
+    /// All of it, in bytes something else holds as well: the `Blob` or `File`
+    /// JS sends, whose bytes may be a file mapped into memory and larger than
+    /// the memory there is. A network stack must not copy them whole. Internal:
+    /// [`HttpBody::as_bytes`] reads both kinds.
+    #[doc(hidden)]
+    Shared(crate::ImageData),
     /// Produced while the request is sent (a `ReadableStream`), in chunks
     /// the stack asks for one at a time ([`FetchEvent::BodyWanted`]); sent
     /// with chunked transfer encoding.
@@ -2148,7 +2276,18 @@ impl HttpBody {
         match self {
             HttpBody::Empty => true,
             HttpBody::Bytes(b) => b.is_empty(),
+            HttpBody::Shared(b) => b.is_empty(),
             HttpBody::Stream => false,
+        }
+    }
+
+    /// The bytes known up front: `None` without a body, or for a streamed one.
+    #[doc(hidden)]
+    pub fn as_bytes(&self) -> Option<&[u8]> {
+        match self {
+            HttpBody::Bytes(b) => Some(b),
+            HttpBody::Shared(b) => Some(b),
+            HttpBody::Empty | HttpBody::Stream => None,
         }
     }
 }
@@ -2272,14 +2411,14 @@ pub fn file_mime_type(uri: &str) -> &'static str {
     }
     match ext.to_ascii_lowercase().as_str() {
         "png" => "image/png",
-        "jpg" | "jpeg" | "jpe" => "image/jpeg",
+        "jpg" | "jpeg" | "jpe" | "jfif" | "pjpeg" | "pjp" => "image/jpeg",
         "gif" => "image/gif",
         "webp" => "image/webp",
         "avif" => "image/avif",
         "heic" => "image/heic",
         "heif" => "image/heif",
-        "svg" => "image/svg+xml",
-        "bmp" => "image/bmp",
+        "svg" | "svgz" => "image/svg+xml",
+        "bmp" | "dib" => "image/bmp",
         "tif" | "tiff" => "image/tiff",
         "ico" => "image/x-icon",
         "mp4" | "m4v" => "video/mp4",
@@ -2351,6 +2490,10 @@ pub enum FetchEvent {
 pub enum FetchOp {
     /// Make the request.
     Start(HttpRequest),
+    /// Make the request without the cookies the platform's network stack
+    /// keeps, and keep none it answers with (`credentials: "omit"`).
+    #[doc(hidden)]
+    StartWithoutCookies(HttpRequest),
     /// The next chunk of a streamed body (after [`FetchEvent::BodyWanted`]).
     Send(Vec<u8>),
     /// A streamed body is complete.
@@ -2446,10 +2589,90 @@ mod tests {
     }
 
     use super::{
-        DatePattern, Environment, HostEnvironment, HourCycle, Idiom, Languages, Locale,
-        LocaleSettings, MeasurementSystem, Os, SHORT_DATES, TemperatureUnit, TimeZone, Weekday,
-        content_type, file_mime_type,
+        DatePattern, Environment, FontScaling, HostEnvironment, HourCycle, Idiom, Languages,
+        Locale, LocaleSettings, MeasurementSystem, Os, Points, SHORT_DATES, TemperatureUnit,
+        TimeZone, Weekday, content_type, file_mime_type,
     };
+
+    /// Android 16's sizes at a font size setting of 2.
+    const TWICE: [Points; 9] = [
+        Points(16.0),
+        Points(20.0),
+        Points(24.0),
+        Points(26.0),
+        Points(30.0),
+        Points(34.0),
+        Points(36.0),
+        Points(38.0),
+        Points(100.0),
+    ];
+
+    #[test]
+    fn a_font_curve_grows_large_text_less_than_small_text() {
+        let scaling = FontScaling::new(2.0, Some(TWICE));
+        for (size, drawn) in [
+            (8.0, 16.0),
+            (14.0, 26.0),
+            (24.0, 36.0),
+            (30.0, 38.0),
+            // Between two sizes of the curve, and past its ends.
+            (16.0, 28.0),
+            (65.0, 69.0),
+            (4.0, 8.0),
+            (200.0, 200.0),
+            (0.0, 0.0),
+        ] {
+            assert_eq!(scaling.drawn(Points(size)), Points(drawn), "{size}");
+            assert_eq!(scaling.undrawn(Points(drawn)), Points(size), "{drawn}");
+        }
+        assert_eq!(scaling.multiplier(Points(24.0)), 1.5);
+        assert_eq!(scaling.multiplier(Points(0.0)), 2.0);
+        let linear = FontScaling::new(2.0, None);
+        assert_eq!(linear.drawn(Points(24.0)), Points(48.0));
+        assert_eq!(linear.undrawn(Points(48.0)), Points(24.0));
+    }
+
+    #[test]
+    fn a_font_curve_takes_any_size() {
+        let scaling = FontScaling::new(2.0, Some(TWICE));
+        assert!(scaling.drawn(Points(f32::NAN)).0.is_nan());
+        assert!(scaling.undrawn(Points(f32::NAN)).0.is_nan());
+        for size in [f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(scaling.drawn(Points(size)), Points(size));
+            assert_eq!(scaling.undrawn(Points(size)), Points(size));
+        }
+        for size in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -4.0, 0.0] {
+            assert_eq!(scaling.multiplier(Points(size)), 2.0, "{size}");
+        }
+    }
+
+    #[test]
+    fn sizes_that_do_not_grow_are_no_font_curve() {
+        let linear = FontScaling::new(2.0, None);
+        assert_eq!(FontScaling::new(2.0, Some([Points(0.0); 9])), linear);
+        for (at, drawn) in [(0, -1.0), (3, 24.0), (8, f32::INFINITY), (4, f32::NAN)] {
+            let mut sizes = TWICE;
+            sizes[at] = Points(drawn);
+            assert_eq!(FontScaling::new(2.0, Some(sizes)), linear, "{sizes:?}");
+        }
+    }
+
+    #[test]
+    fn an_embedding_apps_text_size_has_no_curve() {
+        let mut env = Environment {
+            font_scale: 2.0,
+            font_curve: Some(TWICE),
+            ..Environment::default()
+        };
+        HostEnvironment::default().apply(&mut env);
+        assert!(env.font_curve.is_some());
+        HostEnvironment {
+            font_scale: Some(1.3),
+            ..HostEnvironment::default()
+        }
+        .apply(&mut env);
+        assert_eq!((env.font_scale, env.font_curve), (1.3, None));
+    }
 
     #[test]
     fn desktop_is_a_desktop_os_or_a_desktop_browser() {

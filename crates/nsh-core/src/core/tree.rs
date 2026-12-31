@@ -215,6 +215,7 @@ impl<M: TextEngine> Core<M> {
                 || old.class_props.is_some()
                 || old.reads_ch
                 || old.states != 0
+                || old.positional.has(Positional::PLACEMENT)
             {
                 return false;
             }
@@ -316,13 +317,18 @@ impl<M: TextEngine> Core<M> {
         self.dirty_overlay_listeners();
         self.rust_rows.remove(&old_id);
         self.group_readers_linked(old_key, false);
+        self.anchor_path_changed(old_key);
         self.nodes[old_key as usize].parent = NO_KEY;
 
         // Swap the slot in place in both logical and layout child vectors.
         self.cull_epoch += 1;
         self.invalidate_column(parent);
+        self.selected_texts_changed(parent);
         self.nodes[parent as usize].children[pos] = new_key;
-        self.nodes[new_key as usize].parent = parent;
+        let new = &mut self.nodes[new_key as usize];
+        new.parent = parent;
+        let marked = new.positional.has(Positional::PLACEMENT);
+        self.note_arrival(parent, new_key, marked);
         // The placeholder's key is freed below: what the parent settled of
         // its children's positions names the row now.
         self.child_replaced_in_place(parent, old_key, new_key);
@@ -335,7 +341,7 @@ impl<M: TextEngine> Core<M> {
         self.slots.remove(old_id as usize);
         self.layout.remove(old_layout);
         self.components.owners.remove(&old_id);
-        self.forget_node_extras(old_id);
+        self.forget_node_extras(old_id, true);
 
         // Apply the new child's attachment bookkeeping (mirroring `insert_with_mode`).
         self.set_hidden_in_text(new_key, false);
@@ -434,9 +440,10 @@ impl<M: TextEngine> Core<M> {
             }
         }
         let child = self.key(child_id)?;
+        let child_kind = self.nodes[child as usize].kind;
         // A page pushed in this commit may grow its heroes out of the page
         // below (`pair_heroes`); its `animation` may come after.
-        if self.nodes[child as usize].kind == Kind::Screen {
+        if child_kind == Kind::Screen {
             self.shared.pushed.push(child);
         }
         // A hero page put back with a view it is in looks for its links.
@@ -451,8 +458,6 @@ impl<M: TextEngine> Core<M> {
         if from != NO_KEY {
             self.input_bar_moves(child);
             self.note_move(from, parent);
-        } else {
-            self.note_arrival(parent);
         }
         let mut before = before.map(|b| self.key(b)).transpose()?;
         // Appended below the built-in bar, which stays on top.
@@ -466,6 +471,7 @@ impl<M: TextEngine> Core<M> {
         {
             before = Some(bar);
         }
+        self.selected_texts_changed(parent);
         let Some(depth) = self
             .depth_outside(child, parent)
             .filter(|_| child != self.root)
@@ -511,14 +517,19 @@ impl<M: TextEngine> Core<M> {
         // (`hold_hidden_modal`): whether it has one to leave.
         let old_parent = self.nodes[child as usize].parent;
         let was_attached = old_parent != NO_KEY
-            && self.nodes[child as usize].kind == Kind::Modal
+            && child_kind == Kind::Modal
             && self.nodes[child as usize].created
             && self.nodes[old_parent as usize].created
             && !self.nodes[child as usize]
                 .root
                 .as_ref()
                 .is_some_and(|r| r.held);
+        self.list_motion.taken_from = None;
         if old_parent != NO_KEY {
+            if old_parent != parent {
+                self.anchor_path_changed(child);
+                self.unlink_placement(child);
+            }
             self.unlink_inner(
                 child,
                 !parent_created,
@@ -534,9 +545,7 @@ impl<M: TextEngine> Core<M> {
         // A string in a view shows nothing: said in debug builds, where
         // it is cheap to look, never in a release.
         #[cfg(debug_assertions)]
-        if matches!(p.kind, Kind::View | Kind::Scroll | Kind::Cell)
-            && self.nodes[child as usize].kind == Kind::RawText
-        {
+        if matches!(p.kind, Kind::View | Kind::Scroll | Kind::Cell) && child_kind == Kind::RawText {
             self.warn_text_outside_text(parent, child);
         }
         let p = &self.nodes[parent as usize];
@@ -561,9 +570,14 @@ impl<M: TextEngine> Core<M> {
             // where it goes (in a text, its block decides again).
             self.set_hidden_in_text(child, false);
         }
-        self.nodes[child as usize].parent = parent;
+        let node = &mut self.nodes[child as usize];
+        node.parent = parent;
+        if from != parent {
+            let marked = node.positional.has(Positional::PLACEMENT);
+            self.note_arrival(parent, child, marked);
+        }
         self.group_readers_linked(child, true);
-        if self.nodes[child as usize].kind == Kind::Overlay {
+        if child_kind == Kind::Overlay {
             // Its logical parent changed: find its keyboard override again.
             self.key_ancestry_dirty = true;
         }
@@ -630,9 +644,7 @@ impl<M: TextEngine> Core<M> {
         }
         if self.modal_count > 0 {
             self.modals_dirty = true;
-            if self.nodes[child as usize].kind == Kind::Modal
-                || !self.overlay_state.shown_overlays.is_empty()
-            {
+            if child_kind == Kind::Modal || !self.overlay_state.shown_overlays.is_empty() {
                 self.dirty_overlay_watch();
             }
         }
@@ -706,7 +718,6 @@ impl<M: TextEngine> Core<M> {
             }
             self.sync_layout_style(child);
         }
-        let child_kind = self.nodes[child as usize].kind;
         if child_kind == Kind::InputAccessory {
             self.accessory_attached(child, true);
         }
@@ -743,21 +754,22 @@ impl<M: TextEngine> Core<M> {
                     self.hold_back(scope, child)
                 }
             {
-                self.ensure_created(child);
+                // By the nodes' own ids (the ops may name an alias).
+                let id = self.nodes[child as usize].id;
+                if self.ensure_created(child) && old_parent == NO_KEY {
+                    self.put_back.push(id);
+                }
                 self.note_created_child(parent, child, pos);
-                if self.hold_hidden_modal(child) {
+                if child_kind == Kind::Modal && self.hold_hidden_modal(child) {
                     if was_attached {
-                        self.mount.push(MountItem::Remove {
-                            id: self.nodes[child as usize].id,
-                        });
+                        self.mount.push(MountItem::Remove { id });
                     }
                     return Ok(());
                 }
                 let before = self.native_before_at(parent, child, pos);
-                // By the nodes' own ids (the ops may name an alias).
                 self.mount.push(MountItem::Insert {
                     parent: self.nodes[parent as usize].id,
-                    child: self.nodes[child as usize].id,
+                    child: id,
                     before,
                 });
                 if let Some(root) = self.nodes[child as usize].root.as_mut() {
@@ -777,9 +789,15 @@ impl<M: TextEngine> Core<M> {
 
     /// Detaches `key` from its parent (Remove op).
     pub(super) fn detach(&mut self, key: Key) {
+        self.detach_from_view(key, true);
+    }
+
+    /// [`Self::detach`], out of the native view it is in too when
+    /// `emit_remove`.
+    pub(super) fn detach_from_view(&mut self, key: Key, emit_remove: bool) {
         let old_parent = self.nodes[key as usize].parent;
         self.input_bar_moves(key);
-        self.unlink(key, true);
+        self.unlink(key, emit_remove);
         if (!self.containers.is_empty() || self.left_containers > 0) && old_parent != NO_KEY {
             self.container_detached(key, old_parent);
         }
@@ -815,6 +833,10 @@ impl<M: TextEngine> Core<M> {
             self.nodes[key as usize].dirty &= !(dirty::SCREEN | dirty::SCREEN_ANIMATION);
         }
         self.note_departure(key);
+        if !self.lists.is_empty() {
+            self.note_taken_out(key);
+        }
+        self.anchor_path_changed(key);
         self.unlink_inner(key, emit_remove, false, true)
     }
 
@@ -840,6 +862,7 @@ impl<M: TextEngine> Core<M> {
             self.restoring_modal_focus = true;
         }
         let parent = self.nodes[key as usize].parent;
+        self.selected_texts_changed(parent);
         let kind = self.nodes[key as usize].kind;
         let ranked = self.nodes[key as usize].stack_rank() != (0, false);
         let defer = !in_reorder_batch && can_defer && {
@@ -929,10 +952,8 @@ impl<M: TextEngine> Core<M> {
         if !defer {
             self.queue_spacing(parent, NO_KEY, None);
         }
-        if self.pointer_none_classes > 0 && self.pointer_region(parent).is_some() {
-            // It no longer inherits the region's `none`.
-            self.pointer_pending.push(key);
-            self.pointer_events_moved(parent);
+        if self.pointer_none_classes > 0 {
+            self.pointer_events_left(parent, key);
         }
         self.groups_changed(key, parent);
         self.status_bars_moved |= !self.status_bar_nodes.is_empty();
@@ -1013,6 +1034,8 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         node.detached_children = false;
+        self.forget_child_order(parent);
+        let node = &mut self.nodes[parent as usize];
         let layout = node.layout;
         let mut children = std::mem::take(&mut node.children);
         let mut kept = 0u32;
@@ -1081,9 +1104,30 @@ impl<M: TextEngine> Core<M> {
             return;
         };
         root.status_bar = setting;
+        self.status_bar_changed(key);
+    }
+
+    /// A page's or dialog's `systemBarsHidden`, in the same entry as its
+    /// `statusBar` ([`Core::set_status_bar`]).
+    pub(super) fn set_system_bars_hidden(&mut self, key: Key, hidden: Option<bool>) {
+        let Some(root) = self.nodes[key as usize].root.as_mut() else {
+            return;
+        };
+        root.system_bars_hidden = hidden;
+        self.status_bar_changed(key);
+    }
+
+    /// The entry of `key`'s `statusBar` and `systemBarsHidden` follows them:
+    /// one while either is set.
+    fn status_bar_changed(&mut self, key: Key) {
+        let Some(root) = self.nodes[key as usize].root.as_mut() else {
+            return;
+        };
+        let (setting, hidden) = (root.status_bar, root.system_bars_hidden);
+        let set = (setting.is_some() || hidden.is_some()).then(|| setting.unwrap_or_default());
         let entry = root.status_bar_entry;
-        match (setting, entry) {
-            (Some(s), Some(e)) => self.components.status_bars.set(e, s),
+        match (set, entry) {
+            (Some(s), Some(e)) => self.components.status_bars.set(e, s, hidden),
             (Some(_), None) => {
                 if !self.status_bar_nodes.contains(&key) {
                     self.status_bar_nodes.push(key);
@@ -1115,9 +1159,15 @@ impl<M: TextEngine> Core<M> {
             let Some(root) = self.nodes[key as usize].root.as_mut() else {
                 continue;
             };
-            match (in_tree, root.status_bar_entry, root.status_bar) {
-                (true, None, Some(setting)) => {
-                    root.status_bar_entry = Some(self.components.status_bars.add(setting));
+            let set = root.status_bar.is_some() || root.system_bars_hidden.is_some();
+            match (in_tree, root.status_bar_entry, set) {
+                (true, None, true) => {
+                    let setting = root.status_bar.unwrap_or_default();
+                    let entry = self
+                        .components
+                        .status_bars
+                        .add(setting, root.system_bars_hidden);
+                    root.status_bar_entry = Some(entry);
                 }
                 (false, Some(entry), _) => {
                     root.status_bar_entry = None;
@@ -1129,7 +1179,9 @@ impl<M: TextEngine> Core<M> {
     }
 
     pub(super) fn release(&mut self, id: NodeId) -> Result<(), ApplyError> {
-        if let Some(run) = self.runs.remove(&id) {
+        if !self.runs.is_empty()
+            && let Some(run) = self.runs.remove(&id)
+        {
             if run.block != NO_KEY {
                 self.folded.remove(&run.block);
                 self.mark_text_block(run.block);
@@ -1138,7 +1190,8 @@ impl<M: TextEngine> Core<M> {
         }
         let key = self.key(id)?;
         // Its run is orphaned like its children.
-        if let Some(run) = self.folded.remove(&key)
+        if !self.folded.is_empty()
+            && let Some(run) = self.folded.remove(&key)
             && let Some(run) = self.runs.get_mut(&run)
         {
             run.block = NO_KEY;
@@ -1181,16 +1234,14 @@ impl<M: TextEngine> Core<M> {
         }
         // Out of the view it was virtualized against, before its key is
         // free for another node.
-        if self.nodes[key as usize]
-            .list
-            .as_ref()
-            .is_some_and(|l| l.parent)
-        {
+        let node = &self.nodes[key as usize];
+        let watched_bits = node.overlay_watched;
+        if node.list.as_ref().is_some_and(|l| l.parent) {
             self.forget_outer(key);
             self.parent_lists.retain(|&k| k != key);
         }
-        let watched_bits = self.nodes[key as usize].overlay_watched;
-        if watched_bits & (overlay::watch::PRESS | overlay::watch::HOST) != 0 {
+        if watched_bits & (overlay::watch::PRESS | overlay::watch::HOST | overlay::watch::BACK) != 0
+        {
             self.dirty_overlay_watch();
         }
         if watched_bits & overlay::watch::HINT != 0 {
@@ -1203,6 +1254,7 @@ impl<M: TextEngine> Core<M> {
         }
         self.invalidate_column(key);
         self.invalidate_parent_column(key);
+        self.forget_child_order(key);
         let node = self.nodes.remove(key as usize);
         self.ch_readers -= usize::from(node.reads_ch);
         self.font_sized_readers -= usize::from(node.rare().canvas_font_size.is_some());
@@ -1233,6 +1285,8 @@ impl<M: TextEngine> Core<M> {
             self.release_relator(key);
         }
         if let Some(scroll) = node.scroll.as_ref() {
+            self.pinning_scrolls -=
+                usize::from(super::parent_viewport::holds_any(&scroll.page_sticky));
             if !scroll.dependents.is_empty() {
                 self.outer_released(&scroll.dependents);
             }
@@ -1258,7 +1312,7 @@ impl<M: TextEngine> Core<M> {
             self.overlay_released(key, state);
         }
         if let Some(root) = node.root.as_ref()
-            && root.status_bar.is_some()
+            && (root.status_bar.is_some() || root.system_bars_hidden.is_some())
         {
             if let Some(entry) = root.status_bar_entry {
                 self.components.status_bars.remove(entry);
@@ -1266,14 +1320,31 @@ impl<M: TextEngine> Core<M> {
             self.status_bar_nodes.retain(|&k| k != key);
         }
         self.orientation_pages.retain(|&(k, _)| k != key);
+        let marked = node.positional.has(Positional::PLACEMENT);
+        if marked {
+            self.components.placement_marks.remove(key);
+            if self.components.placement_counts.watches.get() > 0 {
+                // The elements inside live on by themselves, if they do.
+                let watches = self.components.executor.watches.borrow();
+                watches.dirty_contained(id, None);
+            }
+        }
         // Children are released by their own ops (the whole subtree became
         // unreachable in JS); orphan them so they never point at a dead key.
+        let mut around_anchor = false;
         for &c in &node.children {
             if let Some(child) = self.nodes.get_mut(c as usize)
                 && child.parent == key
             {
                 child.parent = NO_KEY;
+                around_anchor |= self.anchor_paths.get_mut().contains(c);
+                if marked && child.positional.has(Positional::PLACEMENT) {
+                    self.components.placement_roots.push(child.id);
+                }
             }
+        }
+        if around_anchor {
+            self.forget_anchor_paths();
         }
         if node.states & crate::tailwind::state::FOCUS_WITHIN != 0 {
             // The focus went with it, or is inside a child no longer in

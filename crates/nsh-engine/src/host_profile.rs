@@ -73,8 +73,8 @@ pub fn host_profile(sets: &[Registry]) -> HostProfile {
             }
         }
     }
-    for part in nsh_js::STANDARD_PARTS {
-        profile.parts.insert((*part).to_owned());
+    for part in nsh_js::standard_parts() {
+        profile.parts.insert(part.to_owned());
     }
     profile
 }

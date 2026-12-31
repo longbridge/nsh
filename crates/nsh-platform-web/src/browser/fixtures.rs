@@ -39,6 +39,14 @@ impl CallbackBox {
     pub(crate) fn echo(text: String) -> String {
         text
     }
+    /// `number` read from the page and given back.
+    pub(crate) fn echo_number(number: f64) -> f64 {
+        number
+    }
+    /// The array `0..count`, made for the page.
+    pub(crate) fn count_to(count: u32) -> Vec<u32> {
+        (0..count).collect()
+    }
     pub(crate) fn clear_kept() {
         let callbacks = KEPT.with(|kept| kept.take());
         drop(callbacks);
@@ -187,6 +195,10 @@ pub(crate) extern "C" fn nsh_browser_test_file_drop_events() -> u32 {
         EventPayload::FileDropAt {
             uris,
             page_position: Point::new(Points(30.0), Points(40.0)),
+            modifiers: nsh_core::keymap::Modifiers {
+                shift: true,
+                ..Default::default()
+            },
         },
         EventPayload::FileContents(Box::new(contents_with_links)),
         EventPayload::FileContents(Box::new(enter_contents)),

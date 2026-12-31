@@ -89,7 +89,7 @@ Hardened Runtime，调试器可以附加到它上面；`nsh package --sign` 会�
 下方的柱状图是最近 120 帧的主线程耗时，与一次刷新的时长（横线）对比：在一半以内为绿色，在其以内为琥珀色，超过为红色。
 面板显示时，读数也会每秒记录到日志一次（target `nsh::fps`，格式与 Linux 后端相同，帧阶段为 macOS 的 `tick`、`drain` 和 `canvas`；毫秒，依次为 mean/p50/p95/max），`nsh test --fps -v` 会显示这些日志，`examples/gallery/tools/perf.py` 会读取它们。请测量 release 构建；监视器关闭时没有任何开销。
 
-点一下面板，它会收成一个只显示帧率的小药丸：帧的主线程耗时 95 分位数在一次刷新时长的一半以内为绿色，在其以内为琥珀色，超过为红色（与柱状图的颜色相同）；再点一下展开。VoiceOver 把它读成一个带这个数值的按钮，按下的效果相同。面板只接收落在它上面的点击，应用的其他区域照常收到鼠标，与没有面板时一样。应用用 `setFpsMode` 设置它的显示方式（`"expanded"`、`"collapsed"`，或 `"hidden"`：不显示任何东西，但照常测量并记录日志；Rust：`set_fps_mode(FpsMode::Collapsed)`，嵌入时用 `AppView::set_fps_mode`），立即生效，之后再显示时也照此显示；`NSH_FPS=collapsed` 或 `NSH_FPS=hidden` 让它以这种方式启动。
+点一下面板，它会收成一个只显示帧率的小药丸：帧的主线程耗时 95 分位数在一次刷新时长的一半以内为绿色，在其以内为琥珀色，超过为红色（与柱状图的颜色相同）；再点一下展开。VoiceOver 把它读成一个带这个数值的按钮，按下的效果相同。面板只接收落在它上面的点击，应用的其他区域照常收到鼠标，与没有面板时一样。运行 `nsh test --target macos --fps` 时，`app.press()` 等测试操作可以穿透面板，作用于下方的控件。应用用 `setFpsMode` 设置它的显示方式（`"expanded"`、`"collapsed"`，或 `"hidden"`：不显示任何东西，但照常测量并记录日志；Rust：`set_fps_mode(FpsMode::Collapsed)`，嵌入时用 `AppView::set_fps_mode`），立即生效，之后再显示时也照此显示；`NSH_FPS=collapsed` 或 `NSH_FPS=hidden` 让它以这种方式启动。
 
 ## 打包
 
@@ -238,6 +238,8 @@ view.load(Bundle::source(code).into());
 构建的应用的运行器会打开它。
 
 `AppOptions::cache`（或 `AppView::set_cache`，作用于之后加载的应用）设置应用保存缓存（[下载的图片](./images-and-assets.md#磁盘缓存)）的位置和每种缓存的大小（`CacheOptions`：默认为系统的缓存目录和 256 MiB 图片）。
+
+嵌入的 TSX 应用的 `fetch` 所保存的内容属于应用自己：它的 Cookie 保存在内存中，由运行同一个应用的视图共用；它的 HTTP 缓存在图片缓存旁边的 `http` 目录中。两者都不与你的应用或其他应用共用（没有 id 的应用彼此共用，和它们的存储一样）。它的图片下载时使用同样的 Cookie。如果要让应用使用已在你的应用中登录的用户会话，请通过 `AppView::host` 把令牌交给它，由它放在请求头中发送。嵌入的 Rust 根组件是你的应用自己的代码，与 `run_app` 一样使用你的应用的 Cookie 和缓存。
 
 应用的[锚定浮层](../elements/overlay.md)（菜单、弹出框、`Select` 的列表、工具提示）可以伸出你的窗口边缘，每个浮层显示在窗口上方一个独立的无边框面板里，和系统菜单一样。面板是你的窗口的子窗口，层级和它相同，随它移动。浮层会避开菜单栏和程序坞，除非你的窗口在它们之上：那时浮层也可以伸到它们上面。
 

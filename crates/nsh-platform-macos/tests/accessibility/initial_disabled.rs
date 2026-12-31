@@ -17,8 +17,9 @@ use nsh_platform_macos::{
     objc2_app_kit::{
         NSAccessibility, NSApplication, NSBackingStoreType, NSView, NSWindow, NSWindowStyleMask,
     },
-    objc2_foundation::{NSDate, NSNumber, NSPoint, NSRect, NSRunLoop, NSSize, NSString},
+    objc2_foundation::{NSArray, NSDate, NSNumber, NSPoint, NSRect, NSRunLoop, NSSize, NSString},
 };
+use objc2_core_foundation::CFType;
 
 /// The test sets it to enable the button.
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -67,8 +68,8 @@ const AX_API_DISABLED: i32 = -25211;
 /// What a client reads of the element at `point`.
 #[derive(Debug, PartialEq)]
 enum Read {
-    /// The process may not use the accessibility API.
-    Unavailable,
+    /// Why this client cannot see the app's elements.
+    Unavailable(&'static str),
     /// The element's label and its `AXEnabled`, `None` when it has none.
     Element(Option<String>, Option<bool>),
 }
@@ -77,17 +78,21 @@ enum Read {
 /// hit element's `AXDescription` and `AXEnabled`.
 fn read_at(point: (f32, f32)) -> Read {
     // SAFETY: Core Foundation objects created and released here; the
-    // attribute names are NSStrings and the values CFStrings and CFBooleans,
-    // toll-free bridged to NSString and NSNumber.
+    // AXUIElements are CF objects. Attribute names are NSStrings and
+    // the values bridge to NSArray, NSString and NSNumber.
     unsafe {
         let application = AXUIElementCreateApplication(std::process::id() as i32);
         let mut hit = std::ptr::null();
         let error = AXUIElementCopyElementAtPosition(application, point.0, point.1, &mut hit);
+        let found = error == 0 && !hit.is_null();
+        let is_hit =
+            |element: *const c_void| found && *hit.cast::<CFType>() == *element.cast::<CFType>();
+        let hit_app = is_hit(application);
         CFRelease(application);
         if error == AX_API_DISABLED {
-            return Read::Unavailable;
+            return Read::Unavailable("no accessibility API");
         }
-        assert!(!hit.is_null(), "no element at {point:?} (error {error})");
+        assert!(found, "no element at {point:?} (error {error})");
         let copy = |name: &str| {
             let name = NSString::from_str(name);
             let mut value = std::ptr::null();
@@ -98,6 +103,16 @@ fn read_at(point: (f32, f32)) -> Read {
                     .unwrap()
             })
         };
+        // On a locked screen even AXWindows can list the application
+        // itself for every window. A missed hit alone must still fail.
+        if hit_app
+            && let Some(windows) = copy("AXWindows").and_then(|v| v.downcast::<NSArray>().ok())
+            && !windows.is_empty()
+            && windows.iter().all(|w| is_hit(Retained::as_ptr(&w).cast()))
+        {
+            CFRelease(hit);
+            return Read::Unavailable("only the application is visible");
+        }
         let label = copy("AXDescription")
             .and_then(|v| v.downcast::<NSString>().ok())
             .map(|s| s.to_string());
@@ -111,7 +126,21 @@ fn read_at(point: (f32, f32)) -> Read {
 
 /// Reads on a background thread, as an in-process client does, while the
 /// main thread answers.
-fn read_off_main(point: (f32, f32)) -> Read {
+fn read_off_main(window: &NSWindow, button: &NSView) -> Read {
+    if crate::display::asleep() {
+        return Read::Unavailable("the display is asleep");
+    }
+    let frame = button.accessibilityFrame();
+    let screen_height = window
+        .screen()
+        .expect("the window's screen")
+        .frame()
+        .size
+        .height;
+    let point = (
+        (frame.origin.x + frame.size.width / 2.) as f32,
+        (screen_height - frame.origin.y - frame.size.height / 2.) as f32,
+    );
     let reader = std::thread::spawn(move || read_at(point));
     run_until("the read", || reader.is_finished());
     reader.join().expect("the read without a panic")
@@ -146,37 +175,29 @@ pub(super) fn run() {
     let root = app.view();
     run_until("the first mount", || find(&root, "submit").is_some());
     let button = find(&root, "submit").unwrap();
-    let frame = button.accessibilityFrame();
-    let screen_height = window
-        .screen()
-        .expect("the window's screen")
-        .frame()
-        .size
-        .height;
-    let point = (
-        (frame.origin.x + frame.size.width / 2.) as f32,
-        (screen_height - frame.origin.y - frame.size.height / 2.) as f32,
-    );
-
-    let first = read_off_main(point);
-    if first == Read::Unavailable {
-        // Without the accessibility API (a process the system does not
-        // trust), AppKit's getters cannot tell the cases apart.
-        println!("accessibility initial disabled: skipped, no accessibility API");
+    let label = Some("Submit".to_owned());
+    let check = |enabled| match read_off_main(&window, &button) {
+        Read::Unavailable(reason) => {
+            // Only a client can tell an unset AXEnabled from false. The
+            // getters still check the label and the change to enabled.
+            assert_eq!(button.accessibilityLabel().map(|s| s.to_string()), label);
+            assert_eq!(button.isAccessibilityEnabled(), enabled);
+            Some(reason)
+        }
+        read => {
+            assert_eq!(read, Read::Element(label.clone(), Some(enabled)));
+            None
+        }
+    };
+    let first = check(false);
+    ENABLED.store(true, Ordering::SeqCst);
+    run_until("the button enabled", || button.isAccessibilityEnabled());
+    let second = check(true);
+    if let Some(reason) = first.or(second) {
+        println!(
+            "accessibility initial disabled: checked AppKit getters, client unavailable ({reason})"
+        );
     } else {
-        let label = Some("Submit".to_owned());
-        assert_eq!(
-            first,
-            Read::Element(label.clone(), Some(false)),
-            "a button disabled from its first mount reports AXEnabled false"
-        );
-        ENABLED.store(true, Ordering::SeqCst);
-        run_until("the button enabled", || button.isAccessibilityEnabled());
-        assert_eq!(
-            read_off_main(point),
-            Read::Element(label, Some(true)),
-            "and true once enabled"
-        );
         println!("accessibility initial disabled: ok");
     }
 

@@ -12,7 +12,7 @@ use std::{
     cell::Cell,
     future::Future,
     path::PathBuf,
-    rc::Rc,
+    rc::{Rc, Weak},
     sync::Arc,
     time::Duration,
 };
@@ -33,11 +33,16 @@ use crate::{
     canvas::CanvasFont,
     color::Hsla,
     platform::{Appearance, Idiom, Lifecycle, Locale, LocaleSettings, Network, Os},
+    style::Style,
+    tailwind::{self, ClassEnvironment, ClassProps, Theme},
+    text::ResolvedTextStyle,
     time::Instant,
 };
 
 /// How text is measured on one line, in a canvas font.
 pub(crate) type MeasureFn = Rc<dyn Fn(&CanvasFont, &str) -> crate::canvas::TextMetrics>;
+/// How wide text is on one line, in a text style.
+pub(crate) type MeasureStyledFn = Rc<dyn Fn(ResolvedTextStyle, &str) -> Points>;
 
 /// What the core gives components that run once.
 #[derive(Default)]
@@ -49,6 +54,9 @@ pub(crate) struct Ambient {
     /// The insets of the screens or modals components are on, by host.
     insets: FxHashMap<NodeId, Signal<EdgeInsets>>,
     measure: Option<MeasureFn>,
+    measure_styled: Option<MeasureStyledFn>,
+    /// What classes resolve against ([`class_text_measurer`]).
+    class_styles: Option<(Weak<Theme>, ClassEnvironment)>,
     /// The app's key-value storage (`nsh/storage`).
     storage: Option<crate::storage::Store>,
     /// The app's own data directory ([`data_dir`]).
@@ -105,6 +113,7 @@ struct EnvSignals {
     dark: Memo<bool>,
     accent_color: Memo<Option<AdaptiveColor>>,
     font_scale: Memo<f32>,
+    font_scaling: Memo<crate::platform::FontScaling>,
     reduce_motion: Memo<bool>,
     screen_reader: Memo<bool>,
     rtl: Memo<bool>,
@@ -154,6 +163,9 @@ impl EnvSignals {
                 dark: part!(dark),
                 accent_color: part!(accent_color),
                 font_scale: part!(font_scale),
+                font_scaling: computed(move || {
+                    signal.with(|e| crate::platform::FontScaling::new(e.font_scale, e.font_curve))
+                }),
                 reduce_motion: part!(reduce_motion),
                 screen_reader: part!(screen_reader),
                 rtl: part!(rtl),
@@ -229,6 +241,18 @@ impl super::Runtime {
     pub(crate) fn set_measure(&self, measure: MeasureFn) {
         let _entered = self.enter();
         with_data(|d| d.ambient.measure = Some(measure));
+    }
+
+    /// How wide text is in a text style (the core's text engine).
+    pub(crate) fn set_measure_styled(&self, measure: MeasureStyledFn) {
+        let _entered = self.enter();
+        with_data(|d| d.ambient.measure_styled = Some(measure));
+    }
+
+    /// The theme and the environment classes resolve against.
+    pub(crate) fn set_class_styles(&self, theme: Weak<Theme>, env: ClassEnvironment) {
+        let _entered = self.enter();
+        with_data(|d| d.ambient.class_styles = Some((theme, env)));
     }
 
     /// The environment now: what read a part that changed runs again.
@@ -329,10 +353,19 @@ impl super::Runtime {
         }
     }
 
-    /// `host` goes: its insets are no longer read.
-    pub(crate) fn forget_host(&self, host: NodeId) {
+    /// `host` goes: its insets are no longer read, and `heard`, the nested
+    /// hosts it listened to, have no handler any more. One entry for them
+    /// all: every component released comes here.
+    pub(crate) fn forget_host(&self, host: NodeId, heard: impl Iterator<Item = NodeId>) {
         let _entered = self.enter();
-        with_data(|d| d.ambient.insets.remove(&host));
+        with_data(|d| {
+            if !d.ambient.insets.is_empty() {
+                d.ambient.insets.remove(&host);
+            }
+            for id in heard {
+                d.listened.remove(&id);
+            }
+        });
     }
 }
 
@@ -429,6 +462,13 @@ pub fn accent_color() -> Option<AdaptiveColor> {
 /// The user's text size relative to the default (TS: `fontScale()`).
 pub fn font_scale() -> f32 {
     env(|e| e.font_scale)
+}
+
+/// How the core grows the font size of each text for [`font_scale`], for
+/// components that measure in the size drawn.
+#[doc(hidden)]
+pub fn font_scaling() -> crate::platform::FontScaling {
+    env(|e| e.font_scaling)
 }
 
 /// The user asked for less motion (TS: `reduceMotion()`).
@@ -666,6 +706,48 @@ pub fn text_measurer() -> impl Fn(&str, &str) -> Points + Clone {
     }
 }
 
+/// Measures texts on one line as a view with the classes `classes` draws
+/// them where `font` (the CSS `font` shorthand) is inherited: their weight,
+/// numeric forms, letter spacing and case count. The classes resolve once,
+/// for a view in no state and in no container.
+///
+/// The core's part of how a `DataTable` fits a column.
+#[doc(hidden)]
+pub fn class_text_measurer(font: &str, classes: &str) -> impl Fn(&str) -> Points + use<> {
+    let mut resolved = CanvasFont::parse(font).unwrap_or_default().text_style();
+    let (measure, class_styles) = with_data(|d| {
+        (
+            d.ambient.measure_styled.clone(),
+            d.ambient.class_styles.clone(),
+        )
+    });
+    let measure = measure.expect("the core sets the text engine");
+    let (theme, env) = class_styles.expect("the core shares its classes");
+    if let Some(theme) = theme.upgrade() {
+        let (window, rtl) = with_data(|d| d.ambient.env.as_ref().map(|e| (e.env, e.rtl)))
+            .map_or_else(Default::default, |(env, rtl)| {
+                (env.with_untracked(|e| e.window), rtl.get_untracked())
+            });
+        let mut style = Style::default();
+        tailwind::parse(&theme, classes).apply(
+            &tailwind::Context {
+                env,
+                window,
+                rtl,
+                states: 0,
+                position: 0,
+                group: &|_| 0,
+            },
+            &theme,
+            &mut style,
+            &mut ClassProps::default(),
+            |_| {},
+        );
+        resolved = resolved.inherit(&style.text);
+    }
+    move |text| measure(resolved, text)
+}
+
 /// How `text` sits on one line in `font` (the CSS `font` shorthand; an
 /// invalid one measures in `10px sans-serif`), by the platform's text
 /// engine: its width and the font's ascent, descent and line height, to
@@ -849,7 +931,8 @@ pub(crate) fn updater_host() -> Option<std::sync::Arc<dyn crate::runtime::Update
 
 /// The file the app's log lines are written to (TS: `process.logFile`): a
 /// packaged desktop app's rolling log, `logs/app.log` in the app's data
-/// directory, for a diagnostics report or an "Open logs folder" command
+/// directory (on Linux in its state directory, `~/.local/state/<app id>`),
+/// for a diagnostics report or an "Open logs folder" command
 /// (older files beside it are `app.1.log`, `app.2.log`, ...). `None` where
 /// the lines go to the platform's log only: development hosts, embedding
 /// apps, mobile, the web.
@@ -1041,7 +1124,8 @@ pub(crate) fn save_dialog(
 /// Opens the local file or folder at `path` (absolute) in its default app
 /// (GPUI's `open_with_system`), to await in a task or drop: `Ok` once it
 /// opened, the error when it did not (no app for it, a relative path, a
-/// platform that opens no local paths). [`open_url`] opens no `file:`
+/// platform that opens no local paths). iOS shows a file in Quick Look, over
+/// the app, and answers once it is there. [`open_url`] opens no `file:`
 /// URLs; this is their way.
 pub fn open_path(path: impl Into<PathBuf>) -> Answer<Result<(), String>> {
     file_request(
@@ -1932,15 +2016,32 @@ pub fn after_render(f: impl FnOnce() + 'static) {
     });
 }
 
+/// The number of the render round being made (the one in progress, else the
+/// next): the events of one turn see the same one. Tells what happened in
+/// this round from what an earlier one sent, without another round as
+/// [`after_render`] takes. A commit is one round, more when its views or JS
+/// ask for them.
+#[doc(hidden)]
+pub fn render_round() -> u64 {
+    executor().rounds.get()
+}
+
 /// Runs blocking `f` on the runtime's blocking threads (in a task: await
 /// its result; `tokio::task::spawn_blocking`), starting at once, whether
-/// called from a task, a render, an effect or a handler. Not in
-/// WebAssembly: code that should also run on the web uses the engine's
-/// services instead ([`fetch`], [`timer`]).
+/// called from a task, a render, an effect or a handler. `f` reads the
+/// host's values as its caller does (`engine_context`,
+/// [`crate::data_dir`]); they live until it returns, which can be after
+/// their engine stopped. Not in WebAssembly: code that should also run on
+/// the web uses the engine's services instead ([`fetch`], [`timer`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn blocking<R: Send + 'static>(
     f: impl FnOnce() -> R + Send + 'static,
 ) -> tokio::task::JoinHandle<R> {
+    let context = super::engine_context::current_context();
+    let f = move || {
+        let _context = context.as_ref().map(super::EngineContext::enter);
+        f()
+    };
     // Tasks are polled in the runtime's context; outside a task the
     // surface's runtime is the one they would be.
     match tokio::runtime::Handle::try_current() {
@@ -2096,6 +2197,67 @@ pub fn on_key(keystroke: &str, handler: impl Fn(&str) + 'static) {
 #[track_caller]
 pub fn on_key_with(keystroke: &str, options: KeyOptions, handler: impl Fn(&str) + 'static) {
     let _ = on_key_with_handle(keystroke, options, handler);
+}
+
+/// [`on_key_with`] for a component's whole table of keys, as a terminal
+/// binds each time it takes the focus: one `handler`, told the keystroke as
+/// written, and one cleanup, so that a key costs little more than its place
+/// in the table.
+///
+/// # Panics
+///
+/// As [`on_key`].
+#[doc(hidden)]
+#[track_caller]
+pub fn on_keys<'a>(
+    keystrokes: impl IntoIterator<Item = &'a str>,
+    options: KeyOptions,
+    handler: impl Fn(&str) + 'static,
+) {
+    let (os, apple) = (os(), apple_keys());
+    let owner = Owner::current();
+    let handler: super::keys::KeyHandler = Rc::new(move |k: &str| owner.run(|| handler(k)));
+    let (window, app) = match options.scope {
+        KeyScope::App => (None, true),
+        KeyScope::Window => (
+            super::use_context::<super::desktop::WindowRef>().and_then(|w| w.dialog_root()),
+            false,
+        ),
+    };
+    let keys = executor().keys.clone();
+    let mut ids = None;
+    for keystroke in keystrokes {
+        let parsed = crate::keymap::Keystroke::parse_with(keystroke, apple)
+            .unwrap_or_else(|e| panic!("on_key: {e}"));
+        if let Some(why) = parsed.reserved(os) {
+            panic!("on_key: {keystroke:?} cannot be bound: {why}");
+        }
+        let id = keys.borrow_mut().add(
+            |id| {
+                crate::keymap::KeyBinding::new(id, parsed, options.when, options.repeat)
+                    .passing_through(options.pass_through)
+                    .focus_keys(options.for_focus)
+                    .over_focused(options.over_focused)
+            },
+            keystroke.into(),
+            handler.clone(),
+            window,
+            app,
+            owner,
+            false,
+        );
+        ids.get_or_insert((id, id)).1 = id;
+    }
+    let Some((first, last)) = ids else {
+        return;
+    };
+    let weak = Rc::downgrade(&keys);
+    cleanup(move || {
+        if let Some(keys) = weak.upgrade() {
+            let removed = keys.borrow_mut().remove_range(first, last + 1);
+            drop(removed);
+        }
+    });
 }
 
 /// Handle to an active [`on_key_with_handle`] binding for updating
@@ -2424,7 +2586,7 @@ fn add_order_watch(
     let owner = Owner::current();
     let handler = Rc::new(move |order: &[usize], away: &[bool]| owner.run(|| handler(order, away)));
     let watches = executor().watches.clone();
-    let (id, dirty) = watches
+    let (id, watch) = watches
         .borrow_mut()
         .add_order(Rc::new(elements), handler, placement);
     let weak = Rc::downgrade(&watches);
@@ -2434,7 +2596,7 @@ fn add_order_watch(
             drop(removed);
         }
     });
-    super::OrderWatch::new(dirty)
+    watch
 }
 
 /// Watches where the element `target` names is while the current owner

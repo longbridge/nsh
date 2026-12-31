@@ -71,8 +71,9 @@ Input                        native gestures -> EngineControl::dispatch_event ->
   (`NumberFormat`, `DateTimeFormat`) and the `toLocaleString`s of numbers, BigInts and dates, which QuickJS lacks, are
   there too (`web/format/`): formatted in Rust for the common languages (limits in its module doc), in `Environment::locale` by
   default (the platform's region format: `NSLocale.currentLocale`, `Locale.getDefault()`), local time `Date`'s,
-  named as the zone the C library computes it in (`TZ`, `/etc/localtime`; on Windows and Android as the platform
-  reports it, `LocaleSettings::time_zone`, `localeSettings().timeZone`).
+  named by the system setting on Windows (`TimeZone::windows`), the browser on the web, or the C library
+  (`TZ`, `/etc/localtime`). When the name is unavailable, `Intl` consults `LocaleSettings::time_zone` (as on Android).
+  An explicitly requested IANA zone uses the app's bundled rules and names when present, even for the local zone.
 - **Time**: an engine runs on a `nsh_core::time::Clock` (`EngineConfig::clock`), its thread's while it runs
   (`Clock::enter`): JS's timers, Rust tasks' timers, throttled scroll events, mouse moves and the frames' time read it
   through `nsh_core::time::now()`, `Intl` and `Date` through `unix_ms()`. The system's clock is the default. A manual
@@ -88,7 +89,11 @@ Input                        native gestures -> EngineControl::dispatch_event ->
 - **Networking**: requests go to the platform stack through `nsh_engine::Network`
   (NSURLSession, HttpURLConnection; ureq on Linux, on Windows and for `nsh test`), streaming both ways: the stack reports the response head,
   then body chunks as they arrive (`FetchEvent`), and JS can pause reading (back pressure); a streamed request body is
-  sent in chunks the stack asks for one at a time (`FetchEvent::BodyWanted`, chunked transfer encoding).
+  sent in chunks the stack asks for one at a time (`FetchEvent::BodyWanted`, chunked transfer encoding). A `Blob` or
+  `File` body goes to the stack as the bytes the app holds (`HttpBody::Shared`), which may be a file mapped into memory:
+  no stack copies them whole (Android's asks for them in parts, as they would not fit the Java heap). ureq
+  reads the environment's proxy only; on Windows `nsh_core::system_proxy` gives `nsh_engine::net` and the image
+  loader the one set in the system (`nsh test` does not use it).
 
 ## Layers
 

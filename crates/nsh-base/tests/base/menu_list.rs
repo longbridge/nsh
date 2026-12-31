@@ -4,9 +4,14 @@
 //! items around the list, a submenu's trigger among them. A desktop menu,
 //! on a Mac.
 
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
+
 use nsh_base::{MenuListEntry, menu, menu_item, menu_list, submenu};
 use nsh_core::{
-    Size,
+    MountBatch, MountItem, Size,
     element::Root,
     platform::{Idiom, Os},
     prelude::*,
@@ -574,4 +579,29 @@ fn a_rows_content_sees_the_context_of_its_list_and_its_render() {
     app.press("id:open").unwrap();
     app.wait_for("text:row 1:menu:1").unwrap();
     app.wait_for("text:inner 1:menu:1").unwrap();
+}
+
+/// On a phone with the software keyboard up a tap does as the nearest
+/// scroll view says: the list says what the menu's own does, so a row acts
+/// on the first tap as the items around the list do.
+#[test]
+fn the_list_takes_taps_as_the_menu_around_it_does() {
+    let mut app = start(nsh_testing::windowed_root::<Models>());
+    let taps = Arc::new(Mutex::new(HashMap::new()));
+    let seen = taps.clone();
+    app.observe(move |_: &str, batch: &MountBatch| {
+        for item in &batch.items {
+            if let MountItem::ScrollBehavior { id, behavior } = item {
+                seen.lock().unwrap().insert(*id, behavior.keyboard_taps);
+            }
+        }
+    });
+    app.press("id:open").unwrap();
+    app.wait_for("Row 0").unwrap();
+    let taps = taps.lock().unwrap();
+    assert_eq!(taps.len(), 2, "the menu's scroll view and the list's");
+    assert!(
+        taps.values().all(|&t| t == KeyboardTaps::Handled),
+        "{taps:?}"
+    );
 }

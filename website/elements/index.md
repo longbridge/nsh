@@ -187,7 +187,10 @@ the taps to the pressable view around it; inside scroll views a press-in waits a
 
 `PressEvent` is `{ position, pagePosition, modifiers, clickCount }`: where the pointer was in the view and in its root
 view (`Point`s), the modifier keys held when the press began and the consecutive clicks (2 for a double click). Where
-the platform reports no pointer, it is the view's origin with no keys and one click.
+the platform reports no pointer, it is the view's origin with no keys and a `clickCount` of 0. A long press that an
+accessibility service performs as an action on Android (TalkBack's keyboard shortcut) is at the view's bottom-start
+corner, as `onContextMenu`'s without a pointer, so a menu placed there opens below the view. TalkBack's double tap and
+hold is a touch in the middle of the view.
 
 The style key `pointerEvents` (`.pointer_events(PointerEvents::BoxNone)` in Rust, the classes `pointer-events-*`)
 decides which touches the view and the views in it receive: `"none"` neither (a view inside that sets `"auto"` takes
@@ -374,9 +377,12 @@ pinches natively, so a canvas inside a page can zoom on Control + wheel and pan 
 axis, and Control + wheel: the others reach the scroll views around it, as a horizontal scroll view lets vertical
 wheels scroll the page. A timeline in a vertical page hears horizontal wheels while vertical ones scroll the page. A scroll view that listens,
 or a view around one, only observes: the scroll view still scrolls. One scroll stays where it went, as a scroll
-view's does: a view that took it keeps the rest of it (a touchpad gesture and its momentum, notches while they keep
-coming) even when the pointer leaves it, and a scroll a scroll view has started is never taken over halfway by a
-listener that comes under the pointer: the listener only observes it. JS never cancels a native scroll after the fact
+view's does: the view that hears its start, whether it takes it or observes it, hears the rest of it, even when a list
+scrolls other rows under the pointer. A touchpad gesture and its momentum stay with that view wherever the pointer
+goes, as do consecutive notches on the web. On macOS, Windows and Linux, and within a GPUI surface, a mouse wheel
+notch at least 10 points from the first notch starts a new scroll under the pointer. Smaller movements keep the
+original target. A scroll a scroll view has started is never taken over halfway by a listener that comes under the
+pointer: it observes the rest when no other view heard the start. JS never cancels a native scroll after the fact
 (the main thread does not wait for it), so whether a view takes the wheel is decided by what is mounted, as with
 `onContextMenu`.
 
@@ -525,6 +531,10 @@ selectable text with an edit menu (Windows, the GPUI backend, browsers), nearer 
 instead. The platform decides this as the button goes down, from what is mounted, so the handler is told after the fact
 and nothing has to be cancelled. A `disabled` view leaves the click to the nearest enabled listener around it. On
 touchscreens, a long press opens menus: handle `onLongPress` with the same function.
+
+On Windows, a focused `Input` reports any pending selection change through `onSelectionChange` before calling
+`onContextMenu`. This applies to right-clicks, Shift+F10 and the Menu key. Use the latest selection to decide
+whether to enable Copy or Cut.
 
 Every component takes `onContextMenu` too (`<Button onContextMenu>`, `button().on_context_menu(..)`), with the same
 `ContextMenuEvent` for its root. A component that shows a menu of its own there (a `ContextMenu` trigger) keeps the
@@ -787,7 +797,7 @@ of its own.
 | `measure()` | `measure()` | `ViewRef` | [Where the view is](../docs/touch-and-gestures.md#where-a-view-is-measure). |
 | `reveal({ vertical?, horizontal?, animated? })` | `reveal(options)` | `ViewRef` | [Scrolls the scroll views around the view](../docs/scrolling.md#revealing-a-view) so it shows. |
 | `setSelection(start, end?)` | `set_selection(start, end)` | `InputRef` | Selects `start..end` in UTF-16 units; a caret without `end`. |
-| `insertText(text)` | `insert_text(text)` | `InputRef` | Inserts `text` in place of the selection as the user's edit, one step of the undo history (iOS, macOS, Linux, the web, headless tests). |
+| `insertText(text)` | `insert_text(text)` | `InputRef` | Inserts `text` in place of the selection as the user's edit, one step of the undo history (iOS, macOS, Linux, Windows, Android, the web, headless tests). |
 | `scrollTo({ x?, y?, animated? })` | `scroll_to(point, animated)` | `ScrollRef`, `ListRef` | Scrolls to an offset. |
 | `zoomTo({ scale, x?, y?, animated? })` | `zoom_to(scale, center, animated)` | `ScrollRef` (a zoomable `<Scroll>`) | Zooms to `scale` around a content point. |
 | `scrollToOffset({ offset, animated? })` | `scroll_to_offset(offset, animated)` | `ListRef` | Scrolls to an offset along the list's axis. |

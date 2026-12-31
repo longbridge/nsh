@@ -110,7 +110,11 @@ For code an app downloads (first-party updates, third-party mini apps): `nsh_pac
   directories under the assets root and the data directory; `build` and `resign` refuse it too) and with the signing time
   against the certificate, the minimum runtime, the file table tiling the
   data exactly, each file's hash, the package hash not revoked, and the build not older than the highest accepted for
-  that app (`accept` records it; rollback protection). Revocation lists (`nsh revoke`, signed by a root) only replace
+  that app (`accept` records it; rollback protection). Accepted builds are recorded by the root that certified them,
+  and only those of a root the store trusts count: after an app replaced its root, its own builds go on from the one it
+  ships, whatever number the old root's reached. The records stay, for an app that trusts that root again. `builds` in
+  the state keeps the highest of all roots, which is all that runtimes up to 0.11 read and write; a build recorded only
+  there has no known root and always counts. Revocation lists (`nsh revoke`, signed by a root) only replace
   an older list (sequence numbers), so an old list cannot be replayed. The state (newest list, accepted builds)
   persists in the store's directory (`nsh-trust.json`, synced to disk, then renamed over the old one) and in a second
   copy (`nsh-trust.json.bak`), read when the first is damaged or missing. With both damaged the store does not open:

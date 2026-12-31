@@ -11,8 +11,8 @@ use super::{
     Accessible, AnyElement, Interactive, IntoReactive, Reactive,
     builder::{BoundAttrs, ElNode, Element, IntoElement, IntoListener, Listener, ParentElement},
     events::{
-        self, CaretEvent, Composition, HintReason, NativeEvent, OverlayPosition, Selection,
-        ShaderErrorEvent, VideoInfo, VideoProgress, WebNavigation,
+        self, CaretEvent, Composition, GpuViewErrorEvent, HintReason, NativeEvent, OverlayPosition,
+        Selection, ShaderErrorEvent, VideoInfo, VideoProgress, WebNavigation,
     },
 };
 use crate::{
@@ -483,9 +483,21 @@ fn svg_drawing(
                 lease.replace(crate::image::Lease::none());
                 return;
             };
-            if let Some((drawing, held)) = crate::svg::drawings::now(&location) {
+            if let Some((drawing, source_key, held)) =
+                crate::svg::drawings::now_keyed(&location, &context)
+            {
                 shown.set(Some(drawing));
                 lease.replace(held);
+                if let Some(refresh) =
+                    crate::svg::drawings::revalidate(location, context, source_key)
+                {
+                    task.replace(Some(super::spawn(async move {
+                        if let Some((drawing, held)) = refresh.await {
+                            shown.set(Some(drawing));
+                            lease.replace(held);
+                        }
+                    })));
+                }
                 return;
             }
             let load = crate::svg::drawings::load(location, context);
@@ -717,21 +729,22 @@ impl ShaderView {
         self.bind_prop(value, |v| Prop::TransitionValue(Some(v)))
     }
 
-    /// How long a transition runs (300 ms by default).
-    pub fn duration(self, duration: std::time::Duration) -> Self {
-        self.set(Prop::TransitionDuration(Some(
-            duration.as_secs_f32() * 1000.0,
-        )))
+    /// How long a transition runs (300 ms by default; a bound one updates when it changes).
+    pub fn duration(self, duration: impl IntoReactive<std::time::Duration>) -> Self {
+        self.bind_prop(duration, |d| {
+            Prop::TransitionDuration(Some(d.as_secs_f32() * 1000.0))
+        })
     }
 
     /// What a transition without a program runs: a cross-fade (the
-    /// default) or nothing.
-    pub fn fallback(self, fallback: crate::TransitionFallback) -> Self {
-        self.set(Prop::TransitionFallback(fallback))
+    /// default) or nothing (a bound one updates when it changes).
+    pub fn fallback(self, fallback: impl IntoReactive<crate::TransitionFallback>) -> Self {
+        self.bind_prop(fallback, Prop::TransitionFallback)
     }
 }
 
 crate::static_reactive!(crate::shader::TransitionKey: crate::shader::TransitionKey);
+crate::static_reactive!(crate::TransitionFallback: crate::TransitionFallback);
 
 /// A web view loading `url` (a bound one loads again when it changes).
 pub fn web_view(url: impl IntoReactive<String>) -> WebView {
@@ -836,10 +849,24 @@ impl Input {
         self.bind_prop(mode, |mode: AutoCapitalize| Prop::AutoCapitalize(mode))
     }
 
-    /// The system's corrections (default on): spelling and, on iOS and
-    /// macOS, smart quotes, dashes and text replacement.
+    /// The system's autocorrection and, on iOS and macOS, smart quotes, dashes
+    /// and text replacement (default on). Spelling is `spell_check`'s.
     pub fn auto_correct(self, on: impl IntoReactive<bool>) -> Self {
         self.bind_prop(on, |on: bool| Prop::AutoCorrect(on))
+    }
+
+    /// Whether misspelled words are underlined, with the system's suggestions
+    /// (TS: `spellCheck`). Unset follows `autoCorrect` on Android, Windows, the
+    /// web and macOS multiline fields, leaves the choice to the system on iOS
+    /// (which underlines nothing while `autoCorrect` is off), and keeps
+    /// AppKit's own state on macOS single-line fields. Linux ignores it and
+    /// draws no underline. Passwords and read-only Windows fields never check.
+    /// On Android, spelling off asks the keyboard for no suggestions and
+    /// `autoCorrect` off does not ask it for autocorrection; the keyboard
+    /// decides, and Gboard may correct words in either case. On Windows,
+    /// spelling off also stops autocorrection.
+    pub fn spell_check(self, on: impl IntoReactive<bool>) -> Self {
+        self.bind_prop(on, |on: bool| Prop::SpellCheck(Some(on)))
     }
 
     /// What it holds, for autofill and suggestions.
@@ -1323,6 +1350,19 @@ impl NavPage {
         self.bind_prop(setting, |s| Prop::Screen(ScreenProp::StatusBar(Some(s))))
     }
 
+    /// The page fills the screen while it is up (iOS and Android; TS:
+    /// `systemBarsHidden`): `true` hides the status bar, whatever
+    /// [`Self::status_bar`] says, Android's navigation bar (a swipe from the
+    /// edge shows them for a moment) and iOS's home indicator (it shows again
+    /// on a touch). Without it, the page below decides, as for the fields
+    /// of `status_bar`; the bars come back as the page goes. A video player
+    /// passes the signal it plays by.
+    pub fn system_bars_hidden(self, hidden: impl IntoReactive<bool>) -> Self {
+        self.bind_prop(hidden, |h| {
+            Prop::Screen(ScreenProp::SystemBarsHidden(Some(h)))
+        })
+    }
+
     /// An element at the header's start (instead of the back button).
     pub fn header_left(self, item: impl IntoElement) -> Self {
         self.header_item(HeaderSlot::Left, "header-left", item)
@@ -1656,6 +1696,16 @@ impl Dialog {
         self.bind_prop(setting, |s| Prop::Screen(ScreenProp::StatusBar(Some(s))))
     }
 
+    /// It fills the screen while it is presented (iOS and Android; TS:
+    /// `systemBarsHidden`), as a page's
+    /// [`system_bars_hidden`](NavPage::system_bars_hidden): `false` shows the
+    /// bars a page below it hid; without it, what is below decides.
+    pub fn system_bars_hidden(self, hidden: impl IntoReactive<bool>) -> Self {
+        self.bind_prop(hidden, |h| {
+            Prop::Screen(ScreenProp::SystemBarsHidden(Some(h)))
+        })
+    }
+
     /// Under the status bar (Android).
     pub fn status_bar_translucent(self, translucent: impl IntoReactive<bool>) -> Self {
         self.bind_prop(translucent, |translucent: bool| {
@@ -1805,7 +1855,7 @@ pub enum Orientation {
 }
 
 impl Orientation {
-    fn bits(self) -> u8 {
+    pub(crate) fn bits(self) -> u8 {
         use crate::ModalConfig as M;
         match self {
             Orientation::Portrait => M::PORTRAIT,
@@ -1853,8 +1903,9 @@ impl WebView {
     /// `webview.hosts`: the same host patterns (`*`, `*.example.com`, a host
     /// name); an empty list refuses every web page
     /// ([`crate::access::WebHosts`]). The platform refuses any other `http`
-    /// or `https` page before its request is made and reports `on_error`
-    /// with `ERR_ACCESS_DENIED`. It never widens the app's grant.
+    /// or `https` page before its request is made (on Windows its `GET` may
+    /// still be sent) and reports `on_error` with `ERR_ACCESS_DENIED`. It
+    /// never widens the app's grant.
     pub fn allow_navigation<S: Into<Arc<str>>>(self, hosts: impl IntoIterator<Item = S>) -> Self {
         let hosts = hosts.into_iter().map(Into::into).collect();
         self.set(Prop::Native(NativeProp::AllowNavigation(Some(hosts))))
@@ -1897,8 +1948,11 @@ impl WebView {
 
     /// Keeps the page's website data (cookies, storage, the cache) only
     /// as long as the web view, apart from the app's other web views
-    /// (default no; Android: no HTTP cache and no saved form data). Read
-    /// when the web view is made, so it takes a value, not a signal.
+    /// (default no). On Windows the incognito web views open at the same
+    /// time share theirs, until the last of them closes. On Android every
+    /// web view shares the app's cookies and storage: an incognito one only
+    /// loads without the HTTP cache and saves no form data. Read when the
+    /// web view is made, so it takes a value, not a signal.
     pub fn incognito(self, incognito: bool) -> Self {
         self.set(Prop::Native(NativeProp::Incognito(incognito)))
     }
@@ -2229,6 +2283,19 @@ impl GpuView {
             self.0.attrs.rare_mut().bound.push(node);
         }
         self
+    }
+
+    /// No renderer is registered under this name, the GPU could not start,
+    /// or the renderer panicked on a native platform. Losing a running
+    /// device does not trigger this callback. GPUI does not draw GPU views
+    /// or report rendering errors. Renderer-defined events still go to
+    /// [`Self::on_native_event`].
+    pub fn on_error<M>(self, listener: impl IntoListener<GpuViewErrorEvent, M>) -> Self {
+        self.listen(
+            EventKind::Error,
+            listener.into_listener(),
+            events::gpu_view_error,
+        )
     }
 
     /// Its renderer emitted an event.

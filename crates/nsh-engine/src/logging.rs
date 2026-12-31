@@ -1,14 +1,16 @@
 //! The logger of the desktop release runners (`nsh-macos-app`,
 //! `nsh-windows-app`, `nsh-linux-app`): one filter, one rolling file in the
-//! app's data directory, and the platform's own place for each line.
+//! app's log directory, and the platform's own place for each line.
 //!
 //! - What is logged: `RUST_LOG` when it is set, in `env_logger`'s syntax
 //!   (`info`, `my_app=debug,js=info`, `warn,nsh_engine::updates=info`); else
-//!   the runners' rule, warnings, errors and the app's `js` lines
-//!   (`console.*`), and every line from info up when run by `nsh run`.
+//!   the runners' rule, warnings (but not [`html_parser_noise`]), errors and
+//!   the app's `js` lines (`console.*`), and every line from info up when run
+//!   by `nsh run`.
 //! - Where: a rolling file, `app.log` in the directory `nsh.json`
-//!   `"logDir"` names, else `logs` in the app's data directory
-//!   ([`log_directory`], [`log_dir`]), whose path apps read (`nsh_core::element::log_file`, TS
+//!   `"logDir"` names, else `logs` in the directory `"dataDir"` names, else
+//!   the system's place for the app's logs ([`log_directory`],
+//!   [`log_dir`]), whose path apps read (`nsh_core::element::log_file`, TS
 //!   `process.logFile`), and the platform's output the runner hands
 //!   [`LogOptions::output`] (the unified log, the debugger's output,
 //!   stderr).
@@ -71,11 +73,12 @@ pub struct LogOptions {
 }
 
 /// The directory of the log files of app `app_id` when it names no data
-/// directory of its own: `logs` in the one under the system's directory
-/// for apps' data (`<support dir>/<app id>/logs`). `None` where the system
-/// has none.
+/// directory of its own: `<app id>/logs` in the system's directory for apps'
+/// state on Linux (`$XDG_STATE_HOME`, `~/.local/state`), so a copy of the
+/// app's data has no logs in it, and in the one for apps' data elsewhere
+/// ([`crate::support_dir`]). `None` where the system has none.
 pub fn log_dir(app_id: &str) -> Option<PathBuf> {
-    crate::support_dir().map(|dir| dir.join(crate::app_dir_name(Some(app_id))).join("logs"))
+    crate::storage::state_dir().map(|dir| dir.join(crate::app_dir_name(Some(app_id))).join("logs"))
 }
 
 /// The directory the desktop runners write the log files of app `app_id`
@@ -254,10 +257,19 @@ impl Log for Logger {
     fn flush(&self) {}
 }
 
+/// Whether a record is the HTML parser's about the markup it reads. It warns
+/// of each misplaced piece of a table, so a document would fill the log of a
+/// packaged app with lines that say nothing about the app. For the platform
+/// crates.
+#[doc(hidden)]
+pub fn html_parser_noise(metadata: &Metadata<'_>) -> bool {
+    metadata.level() == Level::Warn && metadata.target() == "html5ever::tree_builder"
+}
+
 /// Which records are logged.
 enum Filter {
-    /// Warnings, errors and `js` lines from info up; every line from info
-    /// up in development.
+    /// Warnings (but not [`html_parser_noise`]), errors and `js` lines from
+    /// info up; every line from info up in development.
     Default { development: bool },
     /// `RUST_LOG`'s.
     Env(env_filter::Filter),
@@ -287,9 +299,10 @@ impl Filter {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
         match self {
             Filter::Default { development } => {
-                metadata.level() <= Level::Warn
+                (metadata.level() <= Level::Warn
                     || (metadata.level() <= Level::Info
-                        && (*development || metadata.target() == "js"))
+                        && (*development || metadata.target() == "js")))
+                    && (*development || !html_parser_noise(metadata))
             }
             Filter::Env(filter) => filter.enabled(metadata),
         }
@@ -481,6 +494,12 @@ mod tests {
         let (development, _) = Filter::new(Some("  "), true);
         assert!(development.enabled(&metadata(Level::Info, "my_app")));
         assert!(!development.enabled(&metadata(Level::Debug, "my_app")));
+        // What the HTML parser says of the documents an app shows.
+        let warning = metadata(Level::Warn, "html5ever::tree_builder");
+        assert!(!filter.enabled(&warning));
+        assert!(filter.enabled(&metadata(Level::Error, "html5ever::tree_builder")));
+        assert!(filter.enabled(&metadata(Level::Warn, "html5ever::serialize")));
+        assert!(development.enabled(&warning));
     }
 
     #[test]
@@ -652,15 +671,15 @@ mod tests {
     }
 
     #[test]
-    fn the_log_directory_is_in_the_apps_data_directory() {
-        let Some(data) = crate::support_dir() else {
+    fn the_log_directory_is_the_apps_own_in_the_systems() {
+        let Some(state) = crate::storage::state_dir() else {
             return;
         };
         assert_eq!(
             log_dir("com.example.notes"),
-            Some(data.join("com.example.notes/logs"))
+            Some(state.join("com.example.notes/logs"))
         );
-        assert_eq!(log_dir("../x"), Some(data.join("default/logs")));
+        assert_eq!(log_dir("../x"), Some(state.join("default/logs")));
     }
 
     #[test]

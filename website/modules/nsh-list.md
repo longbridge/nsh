@@ -136,11 +136,12 @@ interface ViewabilityConfig {
 | `scrollbar` | `boolean \| ScrollbarTheme` | `true` | The scroll indicator shows: the platform's, or the app's [built-in bar](../elements/scrollbar.md#built-in-bars); an object is a theme of the view's own. |
 | `scrollable` | `boolean` | `true` | The user can scroll it. |
 | `bounces` | `boolean` | `true` | Overscroll past the edges. |
-| `smoothWheel` | `boolean` | `false` | A mouse wheel's notches glide, eased as in Chrome (the desktops). |
+| `smoothWheel` | `boolean` | the window's | A mouse wheel's notches glide, eased as in Chrome (the desktops). A list that does not set it follows its window's [`smoothWheel`](./nsh-desktop.md#attributes). |
+| `wheelMomentum` | `boolean` | `false` | A mouse wheel scrolls with momentum, coasting on after a fast run (the desktops). |
 | `wheelLineHeight` | `number` | `0` | Points a mouse wheel's line scrolls; 0 is the platform's (the desktops). |
 | `pagingEnabled` | `boolean` | `false` | Stops at multiples of the viewport. |
 | `snapToInterval` | `number` | `0` | Stops at multiples of this length (0: off). |
-| `snapToOffsets` | `number[]` | | Stops at these offsets. |
+| `snapToOffsets` | `number[]` | | Stops at these offsets. A fling past the last or first one goes on to that end of the content, except on the web. |
 | `snapToAlignment` | `"start" \| "center" \| "end"` | `"start"` | Which point of an item aligns with the viewport with `snapToInterval`. |
 | `disableIntervalMomentum` | `boolean` | `false` | A fling moves one snap point at most. |
 | `decelerationRate` | `"normal" \| "fast" \| number` | platform | How fast a fling slows down (`0.998` / `0.99`, or the velocity kept per millisecond). |

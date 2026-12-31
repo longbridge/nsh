@@ -107,6 +107,12 @@ pub(crate) struct Compiled {
     pub(crate) map: SourceMap<'static>,
     /// Components taking their props apart ([`crate::props`]), to warn of.
     pub(crate) destructured: Vec<crate::props::DestructuredProps>,
+    /// Web workers it starts that the build does not ship
+    /// ([`crate::workers`]), to warn of.
+    pub(crate) workers: Vec<crate::workers::UnshippedWorker>,
+    /// Inline `List` cells that snapshot `item()` or `index()` into a local
+    /// constant and display it ([`crate::list`]), to warn of.
+    pub(crate) list_snapshots: Vec<crate::list::ListCellSnapshot>,
     /// The unknown classes of its JSX ([`crate::classes`]), when compiled with
     /// a theme to check them against.
     #[cfg(feature = "bundle")]
@@ -183,6 +189,12 @@ pub(crate) fn compile_native(
         .build(&program)
         .semantic
         .into_scoping();
+    let workers = crate::workers::check(&program, source, &scoping);
+    let list_snapshots = if source_type.is_jsx() {
+        crate::list::check(&program, source, &scoping)
+    } else {
+        Vec::new()
+    };
     let options = TransformOptions {
         jsx: JsxOptions::disable(),
         // Imports are elided once the JSX is compiled
@@ -249,6 +261,8 @@ pub(crate) fn compile_native(
         code: out.code,
         map: out.map.expect("source map requested").into_owned(),
         destructured,
+        workers,
+        list_snapshots,
         #[cfg(feature = "bundle")]
         unknown_classes,
     })
@@ -468,6 +482,61 @@ pub(crate) fn strip_ansi(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// The check reads the module as written: compiling it replaces
+    /// `import.meta.url`.
+    #[test]
+    fn a_compiled_module_reports_the_workers_it_starts() {
+        let source = "declare const Worker: any;\n\
+             export const worker = new Worker(new URL(\"./worker.ts\", import.meta.url));\n\
+             export const data = new URL(\"./data.json\", import.meta.url);\n";
+        let compiled = super::compile_native(
+            std::path::Path::new("App.ts"),
+            super::SourceType::ts(),
+            source,
+            None,
+            super::Instrumentation::Build { hot_key: None },
+            Some("App.ts"),
+            &super::NativeModules::new(&[]),
+            None,
+        )
+        .unwrap();
+        let workers: Vec<_> = compiled
+            .workers
+            .iter()
+            .map(|w| (w.line, w.column, w.file.as_str()))
+            .collect();
+        assert_eq!(workers, [(2, 23, "./worker.ts")]);
+    }
+
+    #[test]
+    fn a_compiled_module_reports_list_cell_snapshots() {
+        let source = "import { List, Text } from \"nsh\";\n\
+             export function App() {\n\
+               const items = [{ title: \"Row 1\" }];\n\
+               return <List each={items}>{(item) => {\n\
+                 const title = item().title;\n\
+                 return <Text>{title}</Text>;\n\
+               }}</List>;\n\
+             }\n";
+        let compiled = super::compile_native(
+            std::path::Path::new("App.tsx"),
+            super::SourceType::tsx(),
+            source,
+            None,
+            super::Instrumentation::Build { hot_key: None },
+            Some("App.tsx"),
+            &super::NativeModules::new(&[]),
+            None,
+        )
+        .unwrap();
+        let snapshots: Vec<_> = compiled
+            .list_snapshots
+            .iter()
+            .map(|s| (s.line, s.binding.as_str(), s.example.as_str()))
+            .collect();
+        assert_eq!(snapshots, [(5, "title", "item().title")]);
+    }
+
     #[test]
     fn closest_names_are_only_suggested_when_near() {
         let names = ["AnimatedValue".to_owned(), "interpolate".to_owned()];

@@ -635,6 +635,8 @@ first row take its place:
   sidebar and content each carry their own color up to the window's top edge, with no full-width strip above them;
 - reserve the native window controls' room with `titleBar()` / `title_bar()` (`left` for macOS's traffic lights,
   `right` for the Windows and Linux buttons) instead of hard-coded padding, and keep the bar's height from that API;
+- keep panels over the window clear of those buttons too: a side sheet starts below the title bar on the side that has
+  them ([Sheet](../elements/sheet.md#the-window-buttons)), so its close button never lies under the window's;
 - put real content in it: the sidebar's brand or navigation toggle, the page title, search, primary actions — not a
   second, empty header under the bar;
 - mark the bar's background `.window_drag(true)` and give interactive children `.window_drag(false)`; keep the
@@ -1596,8 +1598,8 @@ NSH apps run on phones, tablets, desktops, and the web, and often inside a host 
   above the software keyboard (`env(keyboard-inset-height)`) ([Device and environment](./device-and-environment.md)).
 - **Appearance, text size, and motion.** Every surface works in light and dark (`dark:`, `colorScheme()`), at the
   user's text size, and with reduced motion (`motion-reduce:`, `reduceMotion()`).
-- **Right to left.** The layout direction follows the locale, and the `direction` style sets it for a view and its
-  subtree; start and end properties mirror ([Right to left](./layout.md#right-to-left)).
+- **Right to left.** The layout direction follows the language the app shows, and the `direction` style sets it for a
+  view and its subtree; start and end properties mirror ([Right to left](./layout.md#right-to-left)).
 - **Touch and pointer.** Touch targets are at least 44 × 44 points; hover and tooltips exist only with a pointer.
 
 ```tsx tabs
@@ -1804,7 +1806,8 @@ Native polish on macOS comes from geometry and window behavior as much as from m
   `titleBar: { style: "hidden", height, controlsOffset: { x, y } }` (`TitleBarOptions.controls_offset` in Rust) so `x`
   matches the top gap `(height - 14) / 2`—or aligns cleanly with the sidebar rows' icon spine. On Windows, when an inset
   floating card sits in the top-right corner, pass `controlsOffset: { x: inset, y: inset }` so the system caption
-  buttons' hover fill stays inside the card. When traffic lights sit over a top-left content pane's header (for example
+  buttons' hover fill stays inside the card. Choose the value by `platform.os`: on Windows `y` also shortens the buttons
+  (down to 24 pt), so the traffic lights' value does not suit them. When traffic lights sit over a top-left content pane's header (for example
   when the sidebar is hidden or on the right), reserve a clear leading inset past the zoom button and keep free header
   space draggable (`desktop={{ windowDrag: true }}` / `.window_drag(true)`) while marking interactive titles and
   buttons `windowDrag: false`.

@@ -195,8 +195,9 @@ pub struct TitleBarOptions {
     /// window's top left corner (macOS's traffic lights). On Windows the
     /// caption buttons move `x` in from the top right corner and `y` down,
     /// with the same inset below them, so their hover fills stay inside an
-    /// inset header. GTK places its window buttons by the desktop's
-    /// decoration layout, so on Linux it has no effect.
+    /// inset header; `y` stops where the buttons are 24 points tall. GTK
+    /// places its window buttons by the desktop's decoration layout, so on
+    /// Linux it has no effect.
     pub controls_offset: Option<Point<Points>>,
     /// Who draws the window's buttons (close, minimize, maximize):
     /// `System` keeps the platform's; `App` hides them for an app that
@@ -529,6 +530,9 @@ attributes! {
     shadow: bool = "shadow", plain;
     /// It shows in screen captures and recordings.
     capture: bool = "capture", plain;
+    /// A mouse wheel's notches glide in its scroll views, the built-in
+    /// components' included; one that sets its own `smoothWheel` keeps it.
+    smooth_wheel: bool = "smoothWheel", plain;
     /// Progress on its taskbar button or the Dock's icon.
     progress: Option<WindowProgress> = "progress", nullable;
 }
@@ -566,6 +570,7 @@ impl WindowAttributes {
             backdrop: Some(Backdrop::None),
             shadow: Some(true),
             capture: Some(true),
+            smooth_wheel: Some(false),
             progress: Some(None),
         };
         match kind {
@@ -1073,8 +1078,10 @@ pub enum WindowRequest {
     /// keeps its value).
     SetBounds(super::WindowFrame),
     /// Sizes its content area (what its root view fills) to these, a side
-    /// left out keeping its size; its top left corner stays. What the core
-    /// sends for `sizeToContent`, having measured the content.
+    /// left out keeping its size; its top left corner stays unless a height
+    /// increase would push a window that was inside its display area past
+    /// the bottom edge, in which case it shifts up to keep the bottom in.
+    /// What the core sends for `sizeToContent`, having measured the content.
     SetContentSize {
         /// The content's width.
         width: Option<Points>,
@@ -1145,7 +1152,8 @@ pub(crate) struct WindowRecord {
     pub(crate) sent: WindowAttributes,
     /// Set since the last commit (merged over `sent`).
     pub(crate) pending: WindowAttributes,
-    /// The content size last sent for `sizeToContent`.
+    /// The content size last sent for `sizeToContent`, in the screen's
+    /// points (the content's times the UI scale).
     pub(crate) fitted: Option<Size<Points>>,
     /// The size it opened at, its content's until the platform reports
     /// it (`Core::set_root_size`).
@@ -1174,6 +1182,14 @@ impl WindowRecord {
             implicit,
             builtin,
         }
+    }
+
+    /// Its scroll views glide a mouse wheel's notches (`smoothWheel`).
+    pub(crate) fn smooth_wheel(&self) -> bool {
+        self.pending
+            .smooth_wheel
+            .or(self.sent.smooth_wheel)
+            .unwrap_or(false)
     }
 
     /// Which of its sides follow its content (`sizeToContent`): (width,

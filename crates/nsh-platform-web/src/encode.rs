@@ -15,10 +15,11 @@ use nsh_core::{
     BorderStyle, ClipPath, Color, Command, EventKind, EventMask, Filter, FontSmoothing, Gradient,
     GradientKind, GradientSize, ImageSource, InputConfig, Keyframes, LayoutCurve, LayoutTransition,
     MountItem, NativeProps, ObjectPosition, Points, ResizeMode, ScreenAnimation, ScrollBehavior,
-    Transform, TransformKind, TransitionProps, ViewKind, ViewProps, ViewStyle, WebSource,
+    TransitionProps, ViewKind, ViewProps, ViewStyle, WebSource,
     canvas::FillRule,
     element::{PropEnum, Spring},
     geometry::{DefiniteLength, Percentage, REM_SIZE, Radians, Size, relative},
+    platform::Os,
     shader::ShaderLayer,
 };
 use rustc_hash::FxHashMap;
@@ -26,6 +27,9 @@ use rustc_hash::FxHashMap;
 use crate::text::{WebLayout, css_font, font_variant_numeric};
 
 mod input;
+mod transform;
+
+pub(crate) use transform::{css_transform, inline_transform};
 
 /// JSON output.
 pub(crate) struct Out {
@@ -111,6 +115,12 @@ impl Out {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.first
+    }
+
+    /// Whether a plain Escape cancels an open overlay or a drag, as that
+    /// changes: `["oe", closes]`.
+    pub(crate) fn overlay_escape(&mut self, closes: bool) {
+        self.item("oe").bool(closes).end();
     }
 
     /// An animation output: `["a", id, prop, value]`.
@@ -467,7 +477,8 @@ impl Out {
     }
 }
 
-/// `events` as the names of their props: `["onPress", ...]`.
+/// `events` as the names of their props: `["onPress", ...]`, and
+/// `"firstMove"` ([`EventMask::first_move`]).
 fn push_events(s: &mut String, events: EventMask) {
     s.push('[');
     let mut first = true;
@@ -479,6 +490,13 @@ fn push_events(s: &mut String, events: EventMask) {
             first = false;
             push_str(s, kind.prop_name());
         }
+    }
+    if events.first_move() {
+        s.push_str(if first {
+            "\"firstMove\""
+        } else {
+            ",\"firstMove\""
+        });
     }
     s.push(']');
 }
@@ -538,31 +556,6 @@ fn enum_name(v: &impl PropEnum) -> &'static str {
     v.js_name()
 }
 
-/// The CSS transform functions of a transform list (`value(i)` overrides
-/// entry `i`).
-pub(crate) fn css_transform(t: &Transform, value: impl Fn(usize) -> Option<f32>) -> String {
-    let mut out = String::new();
-    for (i, op) in t.ops().iter().enumerate() {
-        let v = value(i).unwrap_or(op.value);
-        let _ = match op.kind {
-            TransformKind::TranslateX => write!(out, "translateX({v}px) "),
-            TransformKind::TranslateY => write!(out, "translateY({v}px) "),
-            TransformKind::TranslateXFraction => write!(out, "translateX({}%) ", v * 100.0),
-            TransformKind::TranslateYFraction => write!(out, "translateY({}%) ", v * 100.0),
-            TransformKind::Scale => write!(out, "scale({v}) "),
-            TransformKind::ScaleX => write!(out, "scaleX({v}) "),
-            TransformKind::ScaleY => write!(out, "scaleY({v}) "),
-            TransformKind::Rotate => write!(out, "rotate({v}deg) "),
-            TransformKind::RotateX => write!(out, "rotateX({v}deg) "),
-            TransformKind::RotateY => write!(out, "rotateY({v}deg) "),
-            TransformKind::SkewX => write!(out, "skewX({v}deg) "),
-            TransformKind::SkewY => write!(out, "skewY({v}deg) "),
-            TransformKind::Perspective => write!(out, "perspective({v}px) "),
-        };
-    }
-    out
-}
-
 fn origin(o: DefiniteLength) -> String {
     match o {
         DefiniteLength::Absolute(v) => format!("{}px", v.to_points(REM_SIZE).0),
@@ -606,11 +599,20 @@ fn gradient(g: &Gradient) -> String {
             if right { "right" } else { "left" }
         ),
         GradientKind::Radial { circle, size, x, y } => {
+            let explicit;
             let size = match size {
                 GradientSize::ClosestSide => "closest-side",
                 GradientSize::ClosestCorner => "closest-corner",
                 GradientSize::FarthestSide => "farthest-side",
                 GradientSize::FarthestCorner => "farthest-corner",
+                GradientSize::Radii { x, y } => {
+                    explicit = if circle {
+                        origin(x)
+                    } else {
+                        format!("{} {}", origin(x), origin(y))
+                    };
+                    &explicit
+                }
             };
             format!(
                 "{repeating}radial-gradient({} {size} at {}% {}%, {stops})",
@@ -761,8 +763,18 @@ pub(crate) fn view_css(s: &ViewStyle) -> (String, Option<String>) {
         let _ = write!(css, "box-shadow:{};", shadows.join(","));
     }
     let o = s.transform_origin;
-    if o.x != relative(0.5) || o.y != relative(0.5) {
-        let _ = write!(css, "transform-origin:{} {};", origin(o.x), origin(o.y));
+    if o.x != relative(0.5) || o.y != relative(0.5) || o.z.0 != 0.0 {
+        if o.z.0 != 0.0 {
+            let _ = write!(
+                css,
+                "transform-origin:{} {} {}px;",
+                origin(o.x),
+                origin(o.y),
+                o.z.0
+            );
+        } else {
+            let _ = write!(css, "transform-origin:{} {};", origin(o.x), origin(o.y));
+        }
     }
     if s.backface_hidden {
         css.push_str("backface-visibility:hidden;");
@@ -813,6 +825,9 @@ pub(crate) fn view_css(s: &ViewStyle) -> (String, Option<String>) {
         }
         if p.has(TransitionProps::FILTER) {
             props.push("filter");
+        }
+        if p.has(TransitionProps::MASK) {
+            props.extend(["mask-image", "-webkit-mask-image"]);
         }
         let easing = match t.spring {
             // It times itself: its progress over the time it settles in.
@@ -1115,6 +1130,9 @@ fn props_json(p: &ViewProps) -> String {
     if let Some(o) = a.orientation {
         let _ = write!(s, ",\"orientation\":{}", json_str(enum_name(&o)));
     }
+    if p.disabled {
+        s.push_str(",\"viewDisabled\":true");
+    }
     if a.state.disabled {
         s.push_str(",\"disabled\":true");
     }
@@ -1135,6 +1153,9 @@ fn props_json(p: &ViewProps) -> String {
     }
     if a.state.invalid {
         s.push_str(",\"invalid\":true");
+    }
+    if a.state.required {
+        s.push_str(",\"required\":true");
     }
     if let Some(p) = a.state.pressed {
         let _ = write!(s, ",\"pressed\":{}", json_str(&kebab(&format!("{p:?}"))));
@@ -1225,15 +1246,25 @@ fn props_json(p: &ViewProps) -> String {
         s.push_str(",\"continuesText\":true");
     }
     // A shown overlay's place in the Tab order: after this view
-    // (`overlayTab`).
-    if let Some(after) = p.tab_after {
-        let _ = write!(s, ",\"tabAfter\":{after}");
+    // (`overlayTab`), a list with all in it.
+    match p.tab_after {
+        Some(nsh_core::TabAfter::View(id)) => {
+            let _ = write!(s, ",\"tabAfter\":{id}");
+        }
+        Some(nsh_core::TabAfter::List(id)) => {
+            let _ = write!(s, ",\"tabAfter\":{id},\"tabAfterList\":true");
+        }
+        None => {}
     }
     // A list in its parent's viewport: its cells are read in screen order.
     match p.screen_order {
         Some(nsh_core::geometry::Axis::Vertical) => s.push_str(",\"screenOrder\":\"vertical\""),
         Some(nsh_core::geometry::Axis::Horizontal) => s.push_str(",\"screenOrder\":\"horizontal\""),
         None => {}
+    }
+    // A horizontal scroll view read from its right (`orderReading`).
+    if p.right_to_left {
+        s.push_str(",\"rightToLeft\":true");
     }
     s.push('}');
     s
@@ -1243,7 +1274,7 @@ fn input_json(c: &InputConfig) -> String {
     let mut s = String::from("{");
     let _ = write!(
         s,
-        "\"placeholder\":{},\"secure\":{},\"keyboard\":{},\"returnKey\":{},\"multiline\":{},\"editable\":{},\"submit\":{},\"autoFocus\":{},\"autoCapitalize\":{},\"autoCorrect\":{},\"placeholderColor\":{}",
+        "\"placeholder\":{},\"secure\":{},\"keyboard\":{},\"returnKey\":{},\"multiline\":{},\"editable\":{},\"submit\":{},\"autoFocus\":{},\"autoCapitalize\":{},\"autoCorrect\":{},\"spellCheck\":{},\"placeholderColor\":{}",
         json_str(&c.placeholder),
         c.secure,
         json_str(enum_name(&c.keyboard)),
@@ -1254,6 +1285,7 @@ fn input_json(c: &InputConfig) -> String {
         c.auto_focus,
         json_str(enum_name(&c.auto_capitalize)),
         c.auto_correct,
+        c.checks_spelling(Os::Web),
         c.placeholder_color.is_some(),
     );
     if let Some(m) = c.max_length {
@@ -1696,31 +1728,34 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                     }
                     out.s.push(']');
                 }
+                let spread = run.word_spacing > 0.0;
+                let joined = run.join != 0;
                 if !run.after.is_empty() {
                     out.s.push(',');
                     push_str(&mut out.s, &run.after);
-                } else if run.line_height.is_some() {
+                } else if run.line_height.is_some() || run.rtl || spread || joined {
                     out.s.push_str(",null");
                 }
                 // Its line's height, when not its own.
                 if let Some(height) = run.line_height {
                     let _ = write!(out.s, ",{height}");
+                } else if run.rtl || spread || joined {
+                    out.s.push_str(",null");
                 }
                 // An odd resolved level shapes the whole run right to left,
                 // including strong LTR characters under an override.
-                let spread = run.word_spacing > 0.0;
-                if run.rtl || spread {
-                    if run.after.is_empty() && run.line_height.is_none() {
-                        out.s.push_str(",null");
-                    }
-                    if run.line_height.is_none() {
-                        out.s.push_str(",null");
-                    }
+                if run.rtl || spread || joined {
                     let _ = write!(out.s, ",{}", run.rtl);
                 }
                 // What a justified line adds to each of its spaces.
                 if spread {
                     let _ = write!(out.s, ",{}", run.word_spacing);
+                } else if joined {
+                    out.s.push_str(",null");
+                }
+                // Synthetic U+200D at run edges that join cursively across styles.
+                if joined {
+                    let _ = write!(out.s, ",{}", run.join);
                 }
                 out.s.push(']');
             }
@@ -1754,7 +1789,10 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
             // A text a line limit cut is named by all of it, as iOS and
             // macOS name theirs, not by the lines left (`op_t`).
             let label = layout.spoken_label(text);
-            let label_sent = label.is_some();
+            // One with inline views is named by the words around them, which
+            // the page joins with theirs, and has them where they are read.
+            let views = layout.inline_views(text);
+            let label_sent = label.is_some() || !views.is_empty();
             if !layout.backgrounds.is_empty() || !text.links.is_empty() || copies_sent || label_sent
             {
                 // Span backgrounds: `[x, y, width, height, radius, color]`.
@@ -1795,9 +1833,11 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                 out.s.push(']');
             }
             if copies_sent || label_sent {
-                // `[offset, text, run, before]`: the copy text goes after
-                // that run's characters (before its line's break), or
-                // before them (`before` 1).
+                // `[offset, text, run, before]` (plus attachment `slot` when
+                // the text holds no runs, so multi-line attachment-only text
+                // maps selected child elements back to UTF-16 offsets): the
+                // copy text goes after that run's characters (before its
+                // line's break), or before them (`before` 1).
                 out.s.push_str(",[");
                 for (i, (copy, (run, before))) in copies.iter().enumerate() {
                     if i > 0 {
@@ -1805,11 +1845,51 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                     }
                     let _ = write!(out.s, "[{},", copy.index);
                     push_str(&mut out.s, &copy.text);
-                    let _ = write!(out.s, ",{run},{}]", u8::from(*before));
+                    let _ = write!(out.s, ",{run},{}", u8::from(*before));
+                    if layout.runs.is_empty()
+                        && let Some(slot) =
+                            text.attachments.iter().position(|a| a.index == copy.index)
+                    {
+                        let _ = write!(out.s, ",{slot}");
+                    }
+                    out.s.push(']');
                 }
                 out.s.push(']');
             }
-            if let Some(label) = &label {
+            if !views.is_empty() {
+                // The text before, between and after its inline views, then
+                // the views: `[x, y, run, side]`, where each is in the text's
+                // view (as its frame is) and among the runs (`RunSide`), or
+                // null for one cut off.
+                out.s.push_str(",[");
+                let spoken = text.visible_text();
+                let words = spoken.trim_end().split(nsh_core::ATTACHMENT_CHAR);
+                for (i, words) in words.enumerate() {
+                    if i > 0 {
+                        out.s.push(',');
+                    }
+                    push_str(&mut out.s, words);
+                }
+                out.s.push_str("],[");
+                for (i, view) in views.iter().enumerate() {
+                    if i > 0 {
+                        out.s.push(',');
+                    }
+                    let Some(v) = view else {
+                        out.s.push_str("null");
+                        continue;
+                    };
+                    let _ = write!(
+                        out.s,
+                        "[{},{},{},{}]",
+                        content.origin.x.0 + v.x,
+                        content.origin.y.0 + v.y,
+                        v.run,
+                        v.side as u8
+                    );
+                }
+                out.s.push(']');
+            } else if let Some(label) = &label {
                 out.s.push(',');
                 push_str(&mut out.s, label);
             }
@@ -2085,6 +2165,7 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
         }
         MountItem::Keymap(_)
         | MountItem::ProjectStates { .. }
+        | MountItem::Directions(_)
         | MountItem::Overflow { .. }
         | MountItem::AnimationBindings { .. }
         | MountItem::Animation(_) => {}
@@ -2183,6 +2264,8 @@ fn encode_command(out: &mut Out, id: u32, command: &Command) {
                 .bool(*block)
                 .end();
         }
+        // `nsh.js` ends a press once it moves.
+        Command::EndPresses => {}
         Command::ClearJsResponder => out.item("cmd").num(id).str("clearResponder").end(),
         Command::Reload => out.item("cmd").num(id).str("reload").end(),
         Command::GoBack => out.item("cmd").num(id).str("goBack").end(),
@@ -2412,9 +2495,12 @@ fn encode_command(out: &mut Out, id: u32, command: &Command) {
                 .str(format.mime())
                 .end();
         }
-        // A browser's bars are the browser's; the browser's own developer
-        // tools measure the page.
-        Command::StatusBar(_) | Command::PerfMonitor(_) | Command::PerfMonitorMode(_) => {}
+        // A browser's bars are the browser's, and it turns no screen for a
+        // page; the browser's own developer tools measure the page.
+        Command::StatusBar(_)
+        | Command::Orientations(_)
+        | Command::PerfMonitor(_)
+        | Command::PerfMonitorMode(_) => {}
         // The app's design tokens, for the platform's own controls (Linux's
         // menus, iOS's and Android's alerts). The page has none that take
         // them: the app's views already have them resolved in the core, and
@@ -2629,7 +2715,7 @@ fn base64(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use nsh_core::{
-        Transition,
+        TransformKind, Transition,
         desktop::{DesktopCommand, WindowAttributes, WindowRequest},
     };
 
@@ -2751,6 +2837,28 @@ mod tests {
     }
 
     #[test]
+    fn radial_gradient_radii_keep_their_units() {
+        let mut style = nsh_core::Style::default();
+        style
+            .set(
+                "backgroundImage",
+                nsh_core::StyleValue::Str(
+                    "radial-gradient(2rem, red, blue), repeating-radial-gradient(25% 20px at left, red, blue)",
+                ),
+            )
+            .unwrap();
+        let (css, _) = view_css(&style.view);
+        assert!(
+            css.contains("radial-gradient(circle 32px at 50% 50%,"),
+            "{css}"
+        );
+        assert!(
+            css.contains("repeating-radial-gradient(ellipse 25% 20px at 0% 50%,"),
+            "{css}"
+        );
+    }
+
+    #[test]
     fn background_clip_text_clips_to_glyphs() {
         let mut style = nsh_core::Style::default();
         style
@@ -2817,6 +2925,21 @@ mod tests {
         config.style.color = Color(0);
         let css = field_css(&config);
         assert!(css.contains("opacity:0;overflow:hidden;"), "{css}");
+    }
+
+    #[test]
+    fn input_spelling_is_resolved_for_the_dom() {
+        let mut config = InputConfig::default();
+        config.auto_correct = false;
+        assert!(input_json(&config).contains("\"spellCheck\":false"));
+        config.spell_check = Some(true);
+        assert!(input_json(&config).contains("\"spellCheck\":true"));
+        config.auto_correct = true;
+        config.spell_check = Some(false);
+        assert!(input_json(&config).contains("\"spellCheck\":false"));
+        config.spell_check = Some(true);
+        config.auto_fill = nsh_core::AutoFill::Password;
+        assert!(input_json(&config).contains("\"spellCheck\":false"));
     }
 
     /// A field's `selectionColor` is its `::selection`'s background, by
@@ -2977,8 +3100,19 @@ mod tests {
     fn a_shown_overlays_place_in_the_tab_order_reaches_the_player() {
         let mut props = ViewProps::default();
         assert!(!props_json(&props).contains("tabAfter"));
-        props.tab_after = Some(6);
-        assert!(props_json(&props).contains(r#","tabAfter":6"#));
+        props.tab_after = Some(nsh_core::TabAfter::View(6));
+        let json = props_json(&props);
+        assert!(json.contains(r#","tabAfter":6"#) && !json.contains("tabAfterList"));
+        props.tab_after = Some(nsh_core::TabAfter::List(6));
+        assert!(props_json(&props).contains(r#","tabAfter":6,"tabAfterList":true"#));
+    }
+
+    #[test]
+    fn a_scroll_view_read_from_the_right_tells_the_player() {
+        let mut props = ViewProps::default();
+        assert!(!props_json(&props).contains("rightToLeft"));
+        props.right_to_left = true;
+        assert!(props_json(&props).contains(r#","rightToLeft":true"#));
     }
 
     #[test]
@@ -3032,6 +3166,38 @@ mod tests {
         assert!(css.contains("filter:grayscale(0.5) blur(2px);"), "{css}");
         assert!(
             css.contains("backdrop-filter:blur(8px) saturate(1.5);"),
+            "{css}"
+        );
+    }
+
+    #[test]
+    fn transform_origin_preserves_depth() {
+        let mut style = nsh_core::Style::default();
+        style
+            .set(
+                "transformOrigin",
+                nsh_core::StyleValue::Str("50% 50% -120px"),
+            )
+            .unwrap();
+        let (css, _) = view_css(&style.view);
+        assert!(css.contains("transform-origin:50% 50% -120px;"), "{css}");
+
+        let mut flat = nsh_core::Style::default();
+        flat.set("transformOrigin", nsh_core::StyleValue::Str("0% 100%"))
+            .unwrap();
+        let (css, _) = view_css(&flat.view);
+        assert!(css.contains("transform-origin:0% 100%;"), "{css}");
+    }
+
+    #[test]
+    fn mask_transition_encodes_mask_image_properties() {
+        let mut style = nsh_core::Style::default();
+        style
+            .set("transitionProperty", nsh_core::StyleValue::Str("mask"))
+            .unwrap();
+        let (css, _) = view_css(&style.view);
+        assert!(
+            css.contains("transition-property:mask-image,-webkit-mask-image;"),
             "{css}"
         );
     }
@@ -3460,5 +3626,23 @@ mod tests {
         encode(&mut out, &colored(3, (1, 2, 3)));
         page.apply(out);
         assert_eq!(page.defined, 2 * first, "the class is defined again");
+    }
+
+    #[test]
+    fn props_json_separates_view_disabled_from_accessibility_state_disabled() {
+        let mut announced = ViewProps::default();
+        announced.accessibility.state.disabled = true;
+        let announced_json = props_json(&announced);
+        assert!(announced_json.contains("\"disabled\":true"));
+        assert!(!announced_json.contains("\"viewDisabled\":true"));
+
+        let mut real = ViewProps {
+            disabled: true,
+            ..Default::default()
+        };
+        real.accessibility.state.disabled = true;
+        let real_json = props_json(&real);
+        assert!(real_json.contains("\"disabled\":true"));
+        assert!(real_json.contains("\"viewDisabled\":true"));
     }
 }

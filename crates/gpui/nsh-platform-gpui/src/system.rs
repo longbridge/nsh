@@ -15,8 +15,9 @@
 //! later covers them.
 //!
 //! The environment follows:
-//! - the color scheme: the app's appearance (`nsh.json` `"appearance"`,
-//!   `setColorScheme`; [`set_appearance`]) when it forces one, else the
+//! - the color scheme, whatever appearance the app forces over it
+//!   (`nsh.json` `"appearance"`, `setColorScheme`; [`set_appearance`]: the
+//!   core resolves it, and [`dark`] does for what this backend draws): the
 //!   window's appearance (GPUI's: the portal's `color-scheme` on Linux,
 //!   `AppsUseLightTheme` on Windows, the effective appearance on macOS),
 //!   live through `observe_window_appearance`. A window the surface owns
@@ -146,6 +147,21 @@ struct Watched {
     visible: bool,
 }
 
+impl Watched {
+    /// Whether the window's appearance is the system's while the app asks
+    /// for `appearance`: a window of the surface's own is given the app's
+    /// ([`window_prepaint`]) and shows it until that is cleared. Only macOS
+    /// acts on that: elsewhere the window goes on showing the system's.
+    fn shows_system(&self, appearance: Appearance) -> bool {
+        !cfg!(target_os = "macos")
+            || !self.owns_window
+            || (appearance == Appearance::System
+                && self
+                    .forced
+                    .is_none_or(|forced| forced == Appearance::System))
+    }
+}
+
 /// Runs `f` on the record of the surface with `key`, if it is watched.
 fn with_watched<R>(key: u64, f: impl FnOnce(&mut Watched) -> R) -> Option<R> {
     WATCHED.with(|w| w.borrow_mut().iter_mut().find(|w| w.key == key).map(f))
@@ -255,10 +271,12 @@ fn window_dark(window: &Window) -> bool {
     )
 }
 
-/// True when the surface draws in its dark appearance. The environment is
-/// kept current by this module, so drawing never asks the system.
+/// True when the surface draws in its dark appearance: the app's, else the
+/// system's. The environment is kept current by this module, so drawing
+/// never asks the system.
 pub(crate) fn dark(surface: &Surface) -> bool {
-    surface.environment.get().color_scheme == ColorScheme::Dark
+    let system = surface.environment.get().color_scheme;
+    surface.appearance.get().resolve(system) == ColorScheme::Dark
 }
 
 /// The color behind the app's views (the default theme's background).
@@ -333,7 +351,12 @@ pub(crate) fn own_window(surface: &Surface) {
 /// The window's appearance changed: the settings are read again.
 fn appearance_changed(surface: &Rc<Surface>, window: &Window) {
     let dark = window_dark(window);
-    with_watched(surface.key(), |w| w.system_dark = dark);
+    let appearance = surface.appearance.get();
+    with_watched(surface.key(), |w| {
+        if w.shows_system(appearance) {
+            w.system_dark = dark;
+        }
+    });
     update(surface);
     surface.invalidate();
 }
@@ -347,13 +370,12 @@ pub(crate) fn window_prepaint(surface: &Rc<Surface>, window: &mut Window, cx: &m
     let appearance = surface.appearance.get();
     let Some((changed, force)) = with_watched(surface.key(), |w| {
         w.window = Some(handle);
+        let changed =
+            w.shows_system(appearance) && std::mem::replace(&mut w.system_dark, dark) != dark;
         let force = (w.owns_window && w.forced != Some(appearance)).then(|| {
             w.forced = Some(appearance);
             appearance
         });
-        // A forced window's appearance is the app's, not the system's.
-        let follows = !w.owns_window || appearance == Appearance::System;
-        let changed = follows && std::mem::replace(&mut w.system_dark, dark) != dark;
         (changed, force)
     }) else {
         return;
@@ -379,7 +401,8 @@ pub(crate) fn environment_applied(surface: &Surface) {
 /// `MountItem::Appearance`: the app forces light or dark (or follows the
 /// system again).
 pub(crate) fn set_appearance(surface: &Rc<Surface>, appearance: Appearance) {
-    if surface.appearance.replace(appearance) != appearance {
+    let first = !surface.appearance_set.replace(true);
+    if surface.appearance.replace(appearance) != appearance || first {
         update(surface);
         surface.invalidate();
     }
@@ -408,7 +431,12 @@ fn update(surface: &Surface) {
     } else {
         ColorScheme::Light
     };
-    env.color_scheme = surface.appearance.get().resolve(system);
+    // The core resolves the appearance the app set over it.
+    env.color_scheme = if surface.appearance_set.get() {
+        system
+    } else {
+        surface.appearance.get().resolve(system)
+    };
     env.locale = settings.locale;
     env.locale_settings = settings.locale_settings;
     env.font_scale = settings.font_scale;
@@ -838,15 +866,12 @@ mod os {
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn GetDynamicTimeZoneInformation(info: *mut DynamicTimeZoneInformation) -> u32;
         fn GetUserPreferredUILanguages(
             flags: u32,
             count: *mut u32,
             names: *mut u16,
             len: *mut u32,
         ) -> i32;
-        fn LoadLibraryExW(name: *const u16, file: isize, flags: u32) -> isize;
-        fn GetProcAddress(module: isize, name: *const std::ffi::c_char) -> *mut c_void;
         fn GetUserDefaultLocaleName(name: *mut u16, len: i32) -> i32;
         fn GetLocaleInfoEx(name: *const u16, kind: u32, data: *mut u16, len: i32) -> i32;
         fn GetUserDefaultUILanguage() -> u16;
@@ -901,7 +926,7 @@ mod os {
             locale_settings: super::locale_settings(
                 regional_preferences(name.as_deref()),
                 preferred_languages(locale),
-                time_zone(),
+                TimeZone::windows().unwrap_or_default(),
             ),
             os_version: os_version(),
         }
@@ -982,79 +1007,6 @@ mod os {
         let names = String::from_utf16_lossy(&names);
         nsh_engine::Languages::parse(names.split('\0'))
             .unwrap_or(nsh_engine::Languages::one(locale))
-    }
-
-    /// `DYNAMIC_TIME_ZONE_INFORMATION`.
-    #[repr(C)]
-    struct DynamicTimeZoneInformation {
-        bias: i32,
-        standard_name: [u16; 32],
-        standard_date: [u16; 8],
-        standard_bias: i32,
-        daylight_name: [u16; 32],
-        daylight_date: [u16; 8],
-        daylight_bias: i32,
-        key_name: [u16; 128],
-        dynamic_daylight_time_disabled: u8,
-    }
-
-    /// The setting's Windows zone by its IANA name (`W. Europe Standard
-    /// Time`: `Europe/Berlin`), from the ICU Windows ships, loaded at run
-    /// time so that apps start where it is missing (then `UTC`).
-    fn time_zone() -> TimeZone {
-        // SAFETY: zeroes are a valid value of the plain C structure the call
-        // fills.
-        let mut info: DynamicTimeZoneInformation = unsafe { std::mem::zeroed() };
-        // SAFETY: an out structure of the layout the call writes.
-        if unsafe { GetDynamicTimeZoneInformation(&mut info) } == u32::MAX {
-            return TimeZone::UTC;
-        }
-        let key = &info.key_name;
-        let len = key.iter().position(|&c| c == 0).unwrap_or(key.len());
-        iana_name(&key[..len])
-            .and_then(|name| TimeZone::parse(&name))
-            .unwrap_or_default()
-    }
-
-    fn iana_name(key: &[u16]) -> Option<String> {
-        type ToIana =
-            unsafe extern "C" fn(*const u16, i32, *const u8, *mut u16, i32, *mut i32) -> i32;
-        const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
-        // Looked up once for the process, not once per thread that asks.
-        static TO_IANA: std::sync::OnceLock<Option<ToIana>> = std::sync::OnceLock::new();
-        let to_iana = (*TO_IANA.get_or_init(|| {
-            // SAFETY: system libraries by name, from System32 only; the
-            // function, if there, has the signature above (ICU's C API).
-            unsafe {
-                ["icu.dll", "icuin.dll"]
-                    .into_iter()
-                    .map(wide)
-                    .map(|name| LoadLibraryExW(name.as_ptr(), 0, LOAD_LIBRARY_SEARCH_SYSTEM32))
-                    .find(|module| *module != 0)
-                    .map(|icu| GetProcAddress(icu, c"ucal_getTimeZoneIDForWindowsID".as_ptr()))
-                    .filter(|proc| !proc.is_null())
-                    .map(|proc| std::mem::transmute::<*mut c_void, ToIana>(proc))
-            }
-        }))?;
-        let mut name = [0u16; 64];
-        let mut status = 0i32;
-        // SAFETY: `key` and `name` hold the lengths given; no region (ICU's
-        // default mapping, `001`).
-        let len = unsafe {
-            to_iana(
-                key.as_ptr(),
-                key.len() as i32,
-                std::ptr::null(),
-                name.as_mut_ptr(),
-                name.len() as i32,
-                &mut status,
-            )
-        };
-        // ICU's errors are positive codes, its warnings negative.
-        if status > 0 || len <= 0 {
-            return None;
-        }
-        String::from_utf16(name.get(..len as usize)?).ok()
     }
 
     fn wide(s: &str) -> Vec<u16> {
@@ -1518,14 +1470,17 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
                 // GPUI hands it to the system's opener (`NSWorkspace`,
                 // `ShellExecuteW`, the desktop portal / `xdg-open`) and
                 // reports nothing back: it went out.
-                cx.open_url(&url);
+                let opened = has_opener(&url);
+                if opened {
+                    cx.open_url(&url);
+                }
                 if let Some(surface) = Surface::by_key(key) {
                     surface.event(
                         ROOT_ID,
                         EventKind::OpenUrl,
                         EventPayload::Map(vec![
                             ("id", PayloadValue::Number(id as f64)),
-                            ("opened", PayloadValue::Bool(true)),
+                            ("opened", PayloadValue::Bool(opened)),
                         ]),
                     );
                 }
@@ -1586,12 +1541,16 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
         }
         Command::Announce(text) => crate::access::announce(surface, text),
         Command::PerfMonitor(on) => surface.set_stats(*on),
-        // The status bar is a phone's; layout animations arrive as mount
-        // items. `Back` and `Desktop` are routed by the mounter.
+        // The status bar and the screen's orientations are a phone's; layout
+        // animations arrive as mount items. `Back` and `Desktop` are routed by
+        // the mounter.
         Command::StatusBar(_)
         | Command::SetStatusBar(_)
+        | Command::Orientations(_)
         | Command::LayoutAnimation(_)
         | Command::CancelPress
+        // `SetJsResponder` ends them.
+        | Command::EndPresses
         // The caret stays where the focus before it put it.
         | Command::SetSelectionAt(_)
         // The app's address: this platform keeps none.
@@ -1701,6 +1660,56 @@ fn pick_files(surface: &Rc<Surface>, id: u32, request: nsh_core::picker::FilePic
         })
         .detach();
     });
+}
+
+/// Whether the system's opener takes `url` as a URL. The URL passed
+/// `nsh_core::open_url`'s check; `ShellExecuteW` also tries one whose scheme
+/// no app registered as a name of the shell's, so on Windows only registered
+/// schemes reach it, as in the Win32 backend.
+#[cfg(not(windows))]
+fn has_opener(_url: &str) -> bool {
+    true
+}
+
+#[cfg(windows)]
+fn has_opener(url: &str) -> bool {
+    let scheme = url.split_once(':').map_or("", |(scheme, _)| scheme);
+    let registered = is_url_scheme(scheme);
+    if !registered {
+        log::debug!("gpui: no app opens `{scheme}:` URLs");
+    }
+    registered
+}
+
+/// Whether an app, installed or packaged, registered `scheme` for its URLs:
+/// Windows marks the scheme's class with a value named `URL Protocol`.
+#[cfg(windows)]
+fn is_url_scheme(scheme: &str) -> bool {
+    use windows_sys::{
+        Win32::{
+            Foundation::ERROR_SUCCESS,
+            System::Registry::{HKEY_CLASSES_ROOT, RRF_RT_ANY, RegGetValueW},
+        },
+        w,
+    };
+    if scheme.is_empty() {
+        return false;
+    }
+    let scheme: Vec<u16> = scheme.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: plain call with valid NUL-terminated strings; it only asks
+    // whether the value is there.
+    let found = unsafe {
+        RegGetValueW(
+            HKEY_CLASSES_ROOT,
+            scheme.as_ptr(),
+            w!("URL Protocol"),
+            RRF_RT_ANY,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    found == ERROR_SUCCESS
 }
 
 /// A request on local paths ([`nsh_core::file_dialog`]): GPUI's open and
@@ -1912,6 +1921,9 @@ fn overlays_of(surface: &Surface) -> Vec<OverlayKind> {
 /// The batch is applied: overlays stay over items hosted on the root
 /// since (they are drawn in the order hosted).
 pub(crate) fn end_batch(surface: &Surface) {
+    if surface.root.state().natives.is_empty() {
+        return;
+    }
     let ours: Vec<Rc<dyn Hosted>> = overlays_of(surface).iter().map(|k| k.item()).collect();
     if ours.is_empty() {
         return;
@@ -3056,6 +3068,58 @@ pub(crate) fn set_clipboard_text(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn only_registered_schemes_reach_the_opener() {
+        // Others depend on the apps installed.
+        for url in ["http://example.com", "HTTPS://example.com"] {
+            assert!(has_opener(url), "{url}");
+        }
+        for url in ["nsh-unregistered:x", "calc.exe:x", "txtfile:x", "shell:x"] {
+            assert!(!has_opener(url), "{url}");
+        }
+    }
+
+    /// The engine hears the system's scheme, not the one the app forces,
+    /// and a window the app's appearance was given to is not the system's.
+    #[test]
+    fn the_environment_keeps_the_systems_scheme_under_the_apps() {
+        let surface = Surface::new(Environment::default());
+        surface.host_dark.set(Some(true));
+        let system = || surface.environment.get().color_scheme;
+        // Until the app sets one, the launch value stands in for it.
+        surface.appearance.set(Appearance::Light);
+        update(&surface);
+        assert_eq!(system(), ColorScheme::Light);
+        set_appearance(&surface, Appearance::Light);
+        assert_eq!(system(), ColorScheme::Dark);
+        assert!(!dark(&surface));
+        set_appearance(&surface, Appearance::System);
+        assert!(dark(&surface));
+
+        let mut watched = Watched {
+            key: surface.key(),
+            surface: Rc::downgrade(&surface),
+            system_dark: true,
+            window: None,
+            owns_window: false,
+            forced: None,
+            active: true,
+            visible: true,
+        };
+        assert!(watched.shows_system(Appearance::Light));
+        // Only macOS gives a window of the surface's own the appearance.
+        let given = cfg!(target_os = "macos");
+        watched.owns_window = true;
+        assert!(watched.shows_system(Appearance::System));
+        assert_eq!(watched.shows_system(Appearance::Light), !given);
+        // Still in light until the next draw clears it.
+        watched.forced = Some(Appearance::Light);
+        assert_eq!(watched.shows_system(Appearance::System), !given);
+        watched.forced = Some(Appearance::System);
+        assert!(watched.shows_system(Appearance::System));
+    }
 
     #[test]
     fn regional_preferences_follow_the_posix_locales() {

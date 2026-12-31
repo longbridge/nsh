@@ -81,11 +81,11 @@ nsh dev --server-only            # TSX and mixed: serve hosts you start yourself
 - **Port:** by default the app's last port, replacing its previous session (waiting up to ten seconds for cleanup), else the first free one from `8790`, so apps run side by side; `--server-only` defaults to `8790`. `--port` picks one and replaces the NSH session on it; another program on it is an error naming the port. `--port 0` asks the OS. `nsh run` listens on this machine only, with `--target ios`, `android` or `web` and in `nsh dev` on the network too.
 - **Stopping:** Ctrl-C, `kill`, or closing the window stops the host too.
 - **Rust edits:** rebuild and restart; state starts afresh. Build errors print in the terminal, and the next save that compiles runs.
-- **TSX edits:** a patch of changed modules, about 120 ms. Edited components render again; the others keep their state. Top-level `signal(..)` and `createNavStack(..)` keep their values while the initializer is unchanged.
+- **TSX edits:** a patch of changed modules, about 300 ms after the last file is saved. Edited components render again; the others keep their state. Top-level `signal(..)` and `createNavStack(..)` keep their values while the initializer is unchanged.
 - **Full reload instead:** first import of a new NSH module, a `capabilities` change, a host on an older build, or a patch that cannot apply.
 - **`--release`:** minified, no hot updates. Hardening stays off for anything loaded from a dev server. On `nsh run` and `nsh test`, an app with Rust crates also builds its development hosts (and `nsh test`'s headless runner and `cargo test`) in release mode (`--release`).
 - **The host is the app:** on iOS and Android `nsh run` installs the development host under `nsh.json` `id`, with its `name` and `icon`, so its keychain items and data are the app's own. Without an `id` it is the shared `com.longbridge.nsh.host` (NshDev); `nsh test` always uses that one.
-- **Devices:** the server prints LAN URLs. A device needs the port reachable. Android uses `adb reverse`, which `nsh run` sets up; host-process runtimes such as `apksim` share `127.0.0.1` directly and skip it.
+- **Devices:** the server prints LAN URLs that end in `?token=…`; a device needs the whole URL (the token is the app's and stays the same), and is refused with a `warn` line without it. Hosts on this machine need no token. `--without-token` drops the check: only on a trusted network, as anyone there can then read the app's source. A device needs the port reachable. Android uses `adb reverse`, which `nsh run` sets up; host-process runtimes such as `apksim` share `127.0.0.1` directly and skip it.
 - **A physical iPhone or iPad:** `nsh run --target ios --device <name or UDID>` and `nsh test --target ios --device <name or UDID>` take a device `xcrun devicectl list devices` lists as paired, when no simulator has that name. They build the development host for `iphoneos`, sign it with `--sign "Apple Development: …" --profile Dev.mobileprovision` (as `nsh package --target ios` takes them), install it with `devicectl` and launch it. The profile must be a development profile that lists the device and covers the host's bundle id (`nsh.json` `id` for `nsh run`, `com.longbridge.nsh.host` for `nsh test`; a wildcard profile covers both, and a profile for one explicit id signs the host as that id). The device must be paired and trusted, unlocked, with Developer Mode on, and on the same network as the Mac: it reaches the dev server at the Mac's LAN address, and iOS asks once whether the host may use the local network (allow it). The host stays installed afterwards, as the simulator's does. `setColorScheme` needs a simulator.
 - **Keychain on macOS:** the host is signed ad hoc, a signature every build changes, so macOS asks for the keychain password before a rebuilt app reads its items. `nsh run --sign "Apple Development: …"` signs it with the identity `nsh package --sign` takes, a signature that stays the same across builds.
 
@@ -238,7 +238,7 @@ nsh package --target android --keystore release.jks --key-alias upload
 nsh package --target web              # static site
 ```
 
-- Output goes to `.nsh/out/`, or `-o`.
+- Output goes to `.nsh/out/`, or `-o`. A symbolic link below the output directory is an error; `-o` itself may name one.
 - `nsh.json` gives `name`, `id` (required), `version`, `build`, `icon`. Flags override them: `--name`, `--id`, `--app-version`, `--build`, `--icon`. What NSH cannot read (unknown keys, values of an unknown form) is warned of and left out. A `com.example.` id warns.
 - `--run` installs and launches; `web` serves the site. Not for `--target ios`.
 - macOS and iOS packages are signed only with `--sign`. Without it, `--target macos` leaves the `.app` unsigned, writes its `macos.entitlements` (and each extension's) next to it as `.entitlements` files, and makes no update archive: sign the app, then archive it. `--sign -` signs it ad hoc; a certificate adds Hardened Runtime and a secure timestamp. Either is verified with `codesign --verify --deep --strict`.
@@ -285,7 +285,7 @@ export async function update() {
 
 `installOnQuit()` instead of `installAndRestart()` checks the update now and installs it when the app quits, without a restart (an "Install on Quit" button).
 
-Release: raise `version` (semver), run `nsh package` per platform to get its archive, then run `nsh update-manifest *.tar.gz *.zip --notes CHANGES.md --key keys/update.secret`, and upload the archives, `latest.json` and `latest.json.sig`. In a development run, `checkForUpdate` resolves `null`. Drafts and prereleases on GitHub are not offered.
+Release: raise `version` (semver), run `nsh package` per platform to get its archive, then run `nsh update-manifest *.tar.gz *.zip --notes CHANGES.md --key keys/update.secret`, and upload the archives, `latest.json` and `latest.json.sig`. For a release to one of `updater.channels` add `--channel <name>`: only that channel's users are offered it. An app moved to a new `id` lists its earlier ids in `updater.replaces`. In a development run, `checkForUpdate` resolves `null`. Drafts and prereleases on GitHub are not offered.
 
 ## Signed packages
 

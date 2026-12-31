@@ -79,6 +79,16 @@ mount(()=>{
 '''
 
 
+def native_exports():
+    """What each module exports on the native hosts, as nsh-js's tests keep it."""
+    listed = pathlib.Path(__file__).resolve().parents[2] / "tests" / "native-exports.txt"
+    exports = {}
+    for line in listed.read_text().splitlines():
+        module, name = line.split(" ")
+        exports.setdefault(module, []).append(name)
+    return exports
+
+
 @contextmanager
 def serve(wasm):
     with tempfile.TemporaryDirectory(prefix="nsh-browser-") as directory:
@@ -162,6 +172,36 @@ const show=signal(false);window.toggleExtra=()=>show.set(!show());
 const extra=element('view');prop(extra,'testID','extra');prop(extra,'style',{width:50,height:10});
 insert(scroll,()=>show()?extra:null,last);
 append(root,scroll);return root;});
+''')
+        exports = native_exports()
+        (root / "exports.js").write_text("\n".join(
+            f"import * as m{i} from {json.dumps(module)};" for i, module in enumerate(exports)) + '''
+import {mount} from 'nsh';
+import {element} from 'nsh:rt';
+parent.served={''' + ",".join(f"{json.dumps(module)}:m{i}" for i, module in enumerate(exports)) + '''};
+mount(()=>element('view'));
+''')
+        (root / "tab-icon.js").write_text('''import {mount,signal} from 'nsh';
+import {element,prop,append,insert,text,component} from 'nsh:rt';
+import {Icon,TabBar} from 'nsh/mobile';
+const svg='<svg viewBox="0 0 24 24"><path d="M4 4h16v16H4z"/></svg>';
+const shown=signal(false),markup=signal(svg);
+window.showLater=()=>shown.set(true);window.changeIcon=()=>markup.set(svg.replace('M4 4','M2 2'));
+const words=(id,label)=>{const node=element('text');prop(node,'testID',id);append(node,text(label));return node;};
+mount(()=>{const root=element('view');prop(root,'testID','icons');
+const before=words('before','Before');insert(before,component(Icon,{svg}));insert(before,()=>component(Icon,{svg:markup()}));
+append(root,before);
+insert(root,component(Icon,{svg}));
+insert(root,component(Icon,{symbol:'house'}));
+insert(root,()=>component(Icon,{get svg(){return markup();}}));
+insert(root,[component(Icon,{svg}),()=>component(Icon,{symbol:'house',svg})]);
+insert(root,()=>shown()?component(Icon,{svg}):null);
+insert(root,component(TabBar,{selectedIndex:0,get items(){return [
+{title:'Home',icon:component(Icon,{get svg(){return markup();}}),selectedIcon:component(Icon,{symbol:'house.fill',svg})},
+{title:'Library',icon:component(Icon,{symbol:'books'})},{title:'More',icon:'ellipsis'}];}}));
+append(root,words('after','After'));
+insert(root,()=>shown()?words('shown','Shown'):null);
+return root;});
 ''')
         (root / "bad.js").write_text("import './app.js'; throw new Error('fixture startup failed');")
         (root / "slow.js").write_text("import './app.js'; parent.harness.events.push('entered:slow'); await parent.harness.gates.slow.promise;")
@@ -306,7 +346,8 @@ mount(()=>{
 
         class CorsHandler(http.server.SimpleHTTPRequestHandler):
             def end_headers(self):
-                self.send_header("Access-Control-Allow-Origin", page_origin)
+                # Any origin: a sandboxed page's is `null`.
+                self.send_header("Access-Control-Allow-Origin", "*")
                 super().end_headers()
 
         cdn = http.server.ThreadingHTTPServer(("127.0.0.1", 0),
@@ -317,6 +358,10 @@ mount(()=>{
         # for a frame a second after it started, once the browser has judged its hidden realm.
         (root / "embed.html").write_text(
             f'<!doctype html><iframe src="{page_origin}/index.html" style="width:800px;height:600px"></iframe>')
+        # The same page with an opaque origin: the app runs in its document, without an import map.
+        (root / "sandbox.html").write_text(
+            f'<!doctype html><iframe sandbox="allow-scripts" src="http://127.0.0.1:{cdn.server_port}/index.html" '
+            'style="width:800px;height:600px"></iframe>')
         (root / "cdn-origin").write_text(f"http://127.0.0.1:{cdn.server_port}")
         (root / "frames.js").write_text(APP_SOURCE + '''
 setTimeout(()=>requestAnimationFrame(time=>parent.harness.events.push(`frame:${run}:${typeof time}`)),1000);
@@ -964,6 +1009,32 @@ async def check_namespace(page):
     await stopped(page, ["namespace"])
 
 
+async def check_served_exports(page):
+    """Every name an app can import has a value here: one without it stops the app at its first use."""
+    await page.evaluate("player.runModule('./exports.js')")
+    missing = await page.evaluate("""exports => Object.entries(exports).flatMap(([module, names]) =>
+      names.filter(name => served[module][name] === undefined).map(name => `${module} ${name}`))""", native_exports())
+    # Bundles call `target` only where the runtime has it.
+    assert missing == ["nsh:rt target"], missing
+
+
+async def check_tab_icon(page):
+    """A tab's icon outside a tab bar shows nothing and takes no room, from the start and when it comes later."""
+    await page.evaluate("player.runModule('./tab-icon.js')")
+    root = page.locator("[data-testid=icons]")
+    await root.wait_for()
+    layout = """el => [el.textContent, ...['before', 'after'].map(id => {
+      const {top, bottom} = el.querySelector(`[data-testid=${id}]`).getBoundingClientRect(); return [top, bottom];})]"""
+    words, before, after = await root.evaluate(layout)
+    assert words == "BeforeAfter", words
+    assert before[1] == after[0], (before, after)
+    app = "document.querySelector('iframe').contentWindow"
+    await page.evaluate(f"{app}.changeIcon()")
+    await page.evaluate(f"{app}.showLater()")
+    await page.locator("[data-testid=shown]").wait_for()
+    assert await root.evaluate(layout) == ["BeforeAfterShown", before, after]
+
+
 async def check_development(page):
     await start(page, "development", "./hot.js")
     await import_map_order(page)
@@ -1165,6 +1236,21 @@ async def check_embedded_frames(page):
         await embedder.close()
 
 
+async def check_sandboxed_source(page):
+    embedder = await page.context.new_page()
+    try:
+        await embedder.goto(page.url.replace("/index.html", "/sandbox.html"))
+        frame = next(f for f in embedder.frames if f != embedder.main_frame)
+        await frame.wait_for_function("window.ready")
+        assert await frame.evaluate("self.origin") == "null"
+        # The app shares the page's window, whose parent is another origin's.
+        await start(frame, "sandboxed", APP_SOURCE.replace("parent.harness", "harness"), source=True)
+        assert await frame.locator("script[type=importmap]").count() == 0
+        await stopped(frame, ["sandboxed"])
+    finally:
+        await embedder.close()
+
+
 def lifecycle_cases():
     return [
         ("module", check_module, ()),
@@ -1172,6 +1258,8 @@ def lifecycle_cases():
         ("source-replaces-module", check_source, ()),
         ("native-exports", check_native_exports, ()),
         ("namespace-import", check_namespace, ()),
+        ("served-exports", check_served_exports, ()),
+        ("tab-icon", check_tab_icon, ()),
         ("development-factory", check_development, ()),
         ("repeated-start-stop", check_repeated, ()),
         ("host-queue-and-brands", check_brands, ()),
@@ -1191,6 +1279,7 @@ def lifecycle_cases():
                                                   code="throw 0;", expected_error="0"), ()),
         ("cleanup-failure", check_cleanup_failure, ()),
         ("embedded-frames", check_embedded_frames, ()),
+        ("sandboxed-source", check_sandboxed_source, ()),
     ]
 
 

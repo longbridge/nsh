@@ -64,6 +64,8 @@ use crate::{
     view::{NshView, ViewState},
 };
 
+pub(crate) mod stated;
+
 /// Reads `asset:/…` files for the engine (fonts), on the engine thread.
 pub(crate) struct AssetReader(pub(crate) Option<AssetBase>);
 
@@ -213,14 +215,27 @@ fn animation(
     format: image::ImageFormat,
     longest: u32,
 ) -> Result<Option<Picture>, String> {
-    let Some(decoded) = animation::decode(bytes, format, longest, true, texture)? else {
+    use image::metadata::Orientation::*;
+    let orientation = stated::webp_orientation(bytes);
+    // The streaming decoder keeps a function pointer for future frames.
+    let convert: fn(image::RgbaImage) -> gdk::Texture = match orientation {
+        NoTransforms => texture,
+        Rotate90 => |b| oriented_texture(b, Rotate90),
+        Rotate180 => |b| oriented_texture(b, Rotate180),
+        Rotate270 => |b| oriented_texture(b, Rotate270),
+        FlipHorizontal => |b| oriented_texture(b, FlipHorizontal),
+        FlipVertical => |b| oriented_texture(b, FlipVertical),
+        Rotate90FlipH => |b| oriented_texture(b, Rotate90FlipH),
+        Rotate270FlipH => |b| oriented_texture(b, Rotate270FlipH),
+    };
+    let Some(decoded) = animation::decode(bytes, format, longest, true, convert)? else {
         return Ok(None);
     };
     let (w, h) = decoded.natural;
     Ok(Some(Picture {
         texture: decoded.first,
         animation: decoded.animation.map(Arc::new),
-        natural: Natural::Pixels(w, h),
+        natural: upright(w, h, orientation),
     }))
 }
 
@@ -253,10 +268,77 @@ fn reported_size(natural: Natural) -> Size<DevicePixels> {
     }
 }
 
+fn upright(w: u32, h: u32, orientation: image::metadata::Orientation) -> Natural {
+    if matches!(orientation.to_exif(), 5..=8) {
+        Natural::Pixels(h, w)
+    } else {
+        Natural::Pixels(w, h)
+    }
+}
+
+fn oriented_texture(
+    buffer: image::RgbaImage,
+    orientation: image::metadata::Orientation,
+) -> gdk::Texture {
+    let mut image = image::DynamicImage::ImageRgba8(buffer);
+    image.apply_orientation(orientation);
+    texture(image.into_rgba8())
+}
+
+fn still(
+    mut image: image::DynamicImage,
+    longest: u32,
+    orientation: image::metadata::Orientation,
+) -> Picture {
+    let (w, h) = (image.width(), image.height());
+    // Shrink before turning the pixels to avoid rotating a full-size photo for a thumbnail.
+    if longest > 0 && longest < w.max(h) {
+        let scale = longest as f64 / w.max(h) as f64;
+        let side = |n: u32| ((n as f64 * scale).round() as u32).max(1);
+        image = image.thumbnail(side(w), side(h));
+    }
+    image.apply_orientation(orientation);
+    Picture {
+        natural: upright(w, h, orientation),
+        ..Picture::still(texture(image.into_rgba8()))
+    }
+}
+
+/// Keep GDK's texture unless it needs turning.
+fn from_gdk(
+    source: gdk::Texture,
+    longest: u32,
+    orientation: image::metadata::Orientation,
+) -> Picture {
+    if orientation == image::metadata::Orientation::NoTransforms {
+        return Picture::still(source);
+    }
+    let (w, h) = (source.width() as u32, source.height() as u32);
+    let mut downloader = gdk::TextureDownloader::new(&source);
+    downloader.set_format(gdk::MemoryFormat::R8g8b8a8);
+    let (data, stride) = downloader.download_bytes();
+    let mut pixels = image::RgbaImage::new(w, h);
+    for (dst, src) in pixels
+        .chunks_exact_mut(w as usize * 4)
+        .zip(data.chunks(stride))
+    {
+        dst.copy_from_slice(&src[..dst.len()]);
+    }
+    drop(downloader);
+    drop(source);
+    drop(data);
+    still(
+        image::DynamicImage::ImageRgba8(pixels),
+        longest,
+        orientation,
+    )
+}
+
 /// Decodes an encoded image at `target` (any thread): SVG with the shared
 /// rasterizer, GIF and WebP with the `image` crate (every frame of
-/// animations; WebP with the feature `webp`), an image that shrinks with
-/// the `image` crate, others with GDK's loaders first.
+/// animations; WebP with the feature `webp`), images that shrink or carry a
+/// non-identity EXIF orientation with the `image` crate, others with GDK's
+/// loaders first.
 fn decode(bytes: &[u8], target: &Target) -> Result<Picture, String> {
     if nsh_core::svg::sniff(bytes) {
         return decode_svg(bytes, target.longest);
@@ -271,20 +353,17 @@ fn decode(bytes: &[u8], target: &Target) -> Result<Picture, String> {
             Err(e) => log::debug!("image: not decoded as an animation: {e}"),
         }
     }
-    let shrinks = matches!(target.natural, Some(Natural::Pixels(w, h)) if longest < w.max(h));
-    if shrinks && let Ok(image) = image::load_from_memory(bytes) {
-        let (w, h) = (image.width(), image.height());
-        // Shrunk as decoded (a JPEG's RGB), before it takes 4 bytes a pixel.
-        let scale = longest as f64 / w.max(h) as f64;
-        let side = |n: u32| ((n as f64 * scale).round() as u32).max(1);
-        let picture = Picture::still(texture(image.thumbnail(side(w), side(h)).into_rgba8()));
-        return Ok(Picture {
-            natural: Natural::Pixels(w, h),
-            ..picture
-        });
+    // Of these bytes: `target` may remember what the URL gave before.
+    let orientation = stated::check(bytes)?;
+    let shrinks =
+        matches!(target.natural, Some(Natural::Pixels(w, h)) if longest > 0 && longest < w.max(h));
+    if (shrinks || orientation != image::metadata::Orientation::NoTransforms)
+        && let Ok(image) = image::load_from_memory(bytes)
+    {
+        return Ok(still(image, longest, orientation));
     }
     let gdk_error = match gdk::Texture::from_bytes(&glib::Bytes::from(bytes)) {
-        Ok(texture) => return Ok(Picture::still(texture)),
+        Ok(source) => return Ok(from_gdk(source, longest, orientation)),
         Err(e) => e,
     };
     // Without `webp` a WebP is GDK's alone, and this system has no loader
@@ -297,7 +376,7 @@ fn decode(bytes: &[u8], target: &Target) -> Result<Picture, String> {
         ));
     }
     let image = image::load_from_memory(bytes).map_err(|e| format!("{gdk_error}; {e}"))?;
-    Ok(Picture::still(texture(image.into_rgba8())))
+    Ok(still(image, longest, orientation))
 }
 
 /// A pixel buffer ([`ImageSrc::rgba`](nsh_core::element::ImageSrc::rgba)):
@@ -330,16 +409,34 @@ fn images() -> &'static Images<Picture> {
         Images::new(
             nsh_core::image::budget(),
             |bytes: &ImageData, target: &Target| {
-                let picture = match bytes.rgba() {
+                let mut picture = match bytes.rgba() {
                     Some(rgba) => from_rgba(rgba, target)?,
                     None => decode(bytes, target)?,
                 };
+                if target.frames == Frames::First {
+                    // For a canvas, an icon or a poster: the pixels as Cairo draws
+                    // them, converted here instead of on the main thread.
+                    picture.texture = crate::canvas::pixels::cairo_texture(&picture.texture)?;
+                }
                 let cost = picture.cost();
                 Ok((picture.clone(), picture.natural, cost))
             },
         )
     });
     &IMAGES
+}
+
+/// How long a batch waits for the icons it shows ([`decode_icons`]): a frame
+/// at 120 Hz. A hundred of them take the decode threads a few milliseconds.
+/// A drawing that takes longer (nested deeply, or with text, whose first one
+/// loads the system's fonts) shows when it is done.
+const ICONS_WAIT: Duration = Duration::from_millis(8);
+
+/// Has `icons` decoded before the batch that shows them reaches the main
+/// thread (called on the engine's), which then finds them in memory as it
+/// mounts their views, in the frame of the text beside them.
+pub(crate) fn decode_icons(icons: Vec<Request>) {
+    images().prepare(icons, ICONS_WAIT);
 }
 
 /// Called with a load's picture (and the lease that keeps it) or error.
@@ -374,7 +471,7 @@ fn on_main<T: Send + 'static>(f: impl FnOnce(T) + 'static) -> (u64, impl FnOnce(
     let f: Box<dyn FnOnce(T)> = Box::new(f);
     WAITING.with_borrow_mut(|w| w.insert(id, Box::new(f) as Box<dyn Any>));
     let run = move |value: T| {
-        glib::MainContext::default().invoke(move || {
+        crate::surface::run_on_main(move || {
             let f = WAITING.with_borrow_mut(|w| w.remove(&id));
             if let Some(f) = f.and_then(|f| f.downcast::<Box<dyn FnOnce(T)>>().ok()) {
                 f(value);
@@ -410,6 +507,47 @@ impl Drop for Load {
     }
 }
 
+fn unbundled_check(request: Request, key: &nsh_core::image::Key) -> Option<(Request, String)> {
+    (matches!(&request.location, Location::File(_)) && key.source != request.location.key())
+        .then(|| (request, key.source.clone()))
+}
+
+/// A pending background refresh for a cached unbundled file. Removing `id`
+/// from `WAITING` on drop ensures unchanged checks never leak main-thread
+/// callbacks even though `revalidate` drops `on_change` without calling it.
+struct Refresh {
+    _ticket: Ticket,
+    id: u64,
+    active: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for Refresh {
+    fn drop(&mut self) {
+        self.active
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        WAITING.with_borrow_mut(|w| w.remove(&self.id));
+    }
+}
+
+struct RefreshGuard {
+    id: u64,
+    active: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for RefreshGuard {
+    fn drop(&mut self) {
+        if self
+            .active
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            let id = self.id;
+            crate::surface::run_on_main(move || {
+                WAITING.with_borrow_mut(|w| w.remove(&id));
+            });
+        }
+    }
+}
+
 /// Loads `source` at `want` for `surface`; `done` runs on the main thread.
 /// Returns the load while it runs, `None` when `done` already ran (in
 /// memory, or a source that cannot load).
@@ -425,25 +563,39 @@ fn fetch(
     progress: Option<Progress>,
     done: Done,
 ) -> Option<Load> {
+    let (load, check) = fetch_inner(surface, source, want, frames, priority, progress, done);
+    if let Some((request, current_source)) = check
+        && let Some(ticket) = images().revalidate(&request, &current_source, None)
+    {
+        ticket.detach();
+    }
+    load
+}
+
+fn fetch_inner(
+    surface: &Surface,
+    source: &ImageSource,
+    want: Want,
+    frames: Frames,
+    priority: Priority,
+    progress: Option<Progress>,
+    done: Done,
+) -> (Option<Load>, Option<(Request, String)>) {
     let context = context(surface, &source.uri);
     let Some(location) = context.locate(source) else {
         done(Err(format!("unsupported image source `{}`", source.uri)));
-        return None;
+        return (None, None);
     };
     let listener = next_id();
     let progress = progress.map(|p| {
         PROGRESS.with_borrow_mut(|m| m.insert(listener, Rc::from(p)));
         Arc::new(move |loaded: u64, total: u64| {
-            glib::MainContext::default().invoke(move || {
+            crate::surface::run_on_main(move || {
                 if let Some(p) = PROGRESS.with_borrow(|m| m.get(&listener).cloned()) {
                     p(loaded, total);
                 }
             });
         }) as nsh_core::image::loader::Progress
-    });
-    let (id, done) = on_main(move |result| {
-        PROGRESS.with_borrow_mut(|p| p.remove(&listener));
-        done(result);
     });
     let request = Request {
         location,
@@ -454,19 +606,31 @@ fn fetch(
         priority,
         progress,
     };
-    let ticket = images().load(
+    if let Some((decoded, key, lease)) = images().cached_keyed(&request) {
+        PROGRESS.with_borrow_mut(|p| p.remove(&listener));
+        let check = unbundled_check(request, &key);
+        done(Ok((decoded.value, lease)));
+        return (None, check);
+    }
+    let (id, done) = on_main(move |result| {
+        PROGRESS.with_borrow_mut(|p| p.remove(&listener));
+        done(result);
+    });
+    let ticket = images().load_keyed(
         request,
-        Box::new(move |result| done(result.map(|(decoded, lease)| (decoded.value, lease)))),
+        Box::new(move |result| done(result.map(|(decoded, _, lease)| (decoded.value, lease)))),
     );
-    if WAITING.with_borrow(|w| w.contains_key(&id)) {
+    if !WAITING.with_borrow(|w| w.contains_key(&id)) {
+        ticket.detach();
+        return (None, None);
+    }
+    (
         Some(Load {
             ticket: Some(ticket),
             ids: (id, listener),
-        })
-    } else {
-        ticket.detach();
-        None
-    }
+        }),
+        None,
+    )
 }
 
 /// Loads the bitmap `uri` (`https://…`, `asset:/…`, a file path, `data:`)
@@ -603,6 +767,8 @@ pub(crate) struct ImageState {
     lease: Lease,
     /// The source's load running (a first one, or a larger size).
     load: Option<Load>,
+    /// Background stat check refreshing a cached unbundled file.
+    refresh: Option<Refresh>,
     /// The placeholder's picture, until the image shows.
     placeholder: Option<Picture>,
     placeholder_lease: Lease,
@@ -822,6 +988,7 @@ pub(crate) fn set(
             image.image = None;
             image.lease = Lease::none();
             image.load = None;
+            image.refresh = None;
             image.alpha = 1.0;
             image.fade = None;
             if let Some(mut p) = image.playback.take() {
@@ -925,7 +1092,7 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
                 }
             }
         };
-        let load = fetch(
+        let (load, check) = fetch_inner(
             surface,
             &source,
             want,
@@ -944,6 +1111,8 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
             if events.contains(EventKind::LoadStart) {
                 surface.event(id, EventKind::LoadStart, EventPayload::None);
             }
+        } else if let Some((request, current_source)) = check {
+            start_refresh(view, generation, request, current_source);
         }
     }
     let placeholder = view.state().image.as_ref().and_then(|i| {
@@ -1067,7 +1236,12 @@ pub(crate) fn resized(surface: &Surface, view: &NshView) {
         drop(s);
         view.changed();
     };
-    let load = fetch(
+    if let Some(i) = view.state_mut().image.as_mut()
+        && i.generation == generation
+    {
+        i.refresh = None;
+    }
+    let (load, check) = fetch_inner(
         surface,
         &source,
         want,
@@ -1076,11 +1250,14 @@ pub(crate) fn resized(surface: &Surface, view: &NshView) {
         None,
         Box::new(done),
     );
-    if let Some(load) = load
-        && let Some(i) = view.state_mut().image.as_mut()
-        && i.generation == generation
-    {
-        i.load = Some(load);
+    if let Some(load) = load {
+        if let Some(i) = view.state_mut().image.as_mut()
+            && i.generation == generation
+        {
+            i.load = Some(load);
+        }
+    } else if let Some((request, current_source)) = check {
+        start_refresh(view, generation, request, current_source);
     }
 }
 
@@ -1109,6 +1286,87 @@ pub(crate) fn rescaled(surface: &Surface) {
         }
     }
     walk(surface, surface.root.upcast_ref());
+}
+
+fn start_refresh(view: &NshView, generation: u64, request: Request, current_source: String) {
+    if !view
+        .state()
+        .image
+        .as_ref()
+        .is_some_and(|i| i.generation == generation)
+    {
+        return;
+    }
+    let refresh_weak = view.downgrade();
+    let (refresh_id, run) = on_main(move |result: (Picture, Lease)| {
+        if let Some(view) = refresh_weak.upgrade() {
+            refreshed(&view, generation, result);
+        }
+    });
+    let active = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let guard = RefreshGuard {
+        id: refresh_id,
+        active: active.clone(),
+    };
+    let ticket = images().revalidate(
+        &request,
+        &current_source,
+        Some(Box::new(move |result| {
+            let guard = guard;
+            let Ok((decoded, _, lease)) = result else {
+                return;
+            };
+            if guard
+                .active
+                .swap(false, std::sync::atomic::Ordering::Relaxed)
+            {
+                run((decoded.value, lease));
+            }
+        })),
+    );
+    if let Some(ticket) = ticket
+        && let Some(i) = view.state_mut().image.as_mut()
+        && i.generation == generation
+    {
+        i.refresh = Some(Refresh {
+            _ticket: ticket,
+            id: refresh_id,
+            active,
+        });
+    } else {
+        active.store(false, std::sync::atomic::Ordering::Relaxed);
+        WAITING.with_borrow_mut(|w| w.remove(&refresh_id));
+    }
+}
+
+/// Swaps a background-revalidated unbundled file into `view` without
+/// replaying fade-in or emitting duplicate load events.
+fn refreshed(view: &NshView, generation: u64, (picture, lease): (Picture, Lease)) {
+    let hook = {
+        let mut s = view.state_mut();
+        let Some(image) = s.image.as_mut().filter(|i| i.generation == generation) else {
+            return;
+        };
+        image.refresh = None;
+        image.image = Some(picture.clone());
+        image.lease = lease;
+        if let Some(mut old) = image.playback.take() {
+            old.pause();
+        }
+        image.playback = picture.animation.clone().map(|animation| Playback {
+            animation,
+            timeline: Timeline::default(),
+            timer: None,
+            serial: 0,
+        });
+        image.playback.is_some() && !std::mem::replace(&mut image.hooked, true)
+    };
+    if hook {
+        view.connect_map(play);
+        view.connect_unmap(pause);
+    }
+    play(view);
+    view.changed();
 }
 
 /// The source of `view` loaded (or failed); `waited`: it was not cached,
@@ -1529,6 +1787,35 @@ mod tests {
     }
 
     #[test]
+    fn a_loaded_image_shows_while_a_paint_is_always_due() {
+        use nsh_core::{MountItem, ViewKind};
+
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            let create = MountItem::Create {
+                id: 2,
+                kind: ViewKind::Image,
+            };
+            crate::gtk_test::apply(&surface, &[create]);
+            let view = crate::gtk_test::view(&surface, 2);
+            let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"/>"##;
+            let source = ImageSource {
+                uri: "data:image/svg+xml;nsh-key=loaded-while-painting".into(),
+                data: Some(nsh_core::ImageData::new(svg.to_vec())),
+                ..Default::default()
+            };
+            let (mode, options) = (ResizeMode::Contain, ImageOptions::default());
+            set(&surface, &view, Some(&source), mode, &options);
+            assert!(
+                crate::gtk_test::wait_while_painting(|| {
+                    view.state().image.as_ref().unwrap().image.is_some()
+                }),
+                "the image waited for the paints to end"
+            );
+        });
+    }
+
+    #[test]
     fn deferred_source_change_and_placeholder_epoch_races() {
         let _ = crate::gtk_test::run(deferred_source_change_and_placeholder_epoch_races_inner);
     }
@@ -1776,21 +2063,21 @@ mod tests {
                 "it is sized for the target"
             );
 
-            assert!(!crate::transition::step_for_test(&view, 0.0));
+            assert!(!crate::transition::step_for_test(&surface, &view, 0.0));
             assert!(
-                !crate::transition::step_for_test(&view, 100.0),
+                !crate::transition::step_for_test(&surface, &view, 100.0),
                 "still on its way"
             );
             assert!(view.state().frame.size.width.0 < large.size.width.0);
             assert_eq!(target_size(&view), Some(large.size));
             assert!(
-                crate::transition::step_for_test(&view, 1000.0),
+                crate::transition::step_for_test(&surface, &view, 1000.0),
                 "the move landed"
             );
             assert_eq!(view.state().frame, large);
             assert_eq!(target_size(&view), Some(large.size));
             assert!(
-                !crate::transition::step_for_test(&view, 1100.0),
+                !crate::transition::step_for_test(&surface, &view, 1100.0),
                 "it lands once"
             );
 
@@ -1922,6 +2209,39 @@ mod tests {
     }
 
     #[test]
+    fn an_image_too_large_is_refused_before_it_is_decoded() {
+        // A PNG's header: 16 GiB of pixels, and a photo of 200 megapixels,
+        // which the decoders only miss the pixels of.
+        let claims = |w: u32, h: u32| {
+            let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+            png.extend(w.to_be_bytes());
+            png.extend(h.to_be_bytes());
+            png.extend([8, 2, 0, 0, 0]);
+            png
+        };
+        // Its size known, not known yet, and remembered of what its URL gave
+        // before: a small image, an SVG.
+        for natural in [
+            Some(Natural::Pixels(65_535, 65_535)),
+            None,
+            Some(Natural::Pixels(10, 10)),
+            Some(Natural::Vector(size(Points(10.0), Points(10.0)))),
+        ] {
+            for longest in [200, 65_535] {
+                let target = Target {
+                    natural,
+                    longest,
+                    frames: Frames::All,
+                };
+                let error = decode(&claims(65_535, 65_535), &target).err().unwrap();
+                assert!(error.contains("is too large"), "{error}");
+            }
+        }
+        let photo = decoded(&claims(16_320, 12_240), 200).err().unwrap();
+        assert!(!photo.contains("is too large"), "{photo}");
+    }
+
+    #[test]
     fn bitmaps_decode_shrunk_to_their_bucket() {
         let mut png = Vec::new();
         image::RgbaImage::new(400, 300)
@@ -1934,6 +2254,273 @@ mod tests {
         // It keeps its own size: what it lays out at and reports.
         assert_eq!(thumb.natural, Natural::Pixels(400, 300));
         assert_eq!(thumb.cost(), 2 * 181 * 136 * 4);
+    }
+
+    /// Encodes a 32×48 portrait quadrant image stored with EXIF `orientation`
+    /// (1..=8), so applying that orientation restores red/green/blue/yellow in
+    /// top-left, top-right, bottom-left, bottom-right order.
+    fn oriented_quadrant_jpeg(orientation: u16, big_endian: bool) -> Vec<u8> {
+        use image::metadata::Orientation;
+        let mut upright = image::RgbImage::new(32, 48);
+        for (x, y, px) in upright.enumerate_pixels_mut() {
+            *px = match (x < 16, y < 24) {
+                (true, true) => image::Rgb([240, 20, 20]), // top-left: red
+                (false, true) => image::Rgb([20, 240, 20]), // top-right: green
+                (true, false) => image::Rgb([20, 20, 240]), // bottom-left: blue
+                (false, false) => image::Rgb([240, 240, 20]), // bottom-right: yellow
+            };
+        }
+        let inverse = match Orientation::from_exif(orientation as u8).unwrap() {
+            Orientation::Rotate90 => Orientation::Rotate270,
+            Orientation::Rotate270 => Orientation::Rotate90,
+            other => other,
+        };
+        let mut stored = image::DynamicImage::ImageRgb8(upright);
+        stored.apply_orientation(inverse);
+        let mut jpeg = Vec::new();
+        stored
+            .into_rgb8()
+            .write_to(
+                &mut std::io::Cursor::new(&mut jpeg),
+                image::ImageFormat::Jpeg,
+            )
+            .unwrap();
+        // Insert a 36-byte APP1 EXIF segment carrying tag 0x0112 (Orientation)
+        // right after SOI (FF D8).
+        let mut app1 = Vec::with_capacity(36);
+        app1.extend_from_slice(&[0xff, 0xe1, 0x00, 0x22]);
+        app1.extend_from_slice(b"Exif\0\0");
+        app1.extend_from_slice(&exif_tag(orientation, big_endian));
+        [&jpeg[..2], &app1, &jpeg[2..]].concat()
+    }
+
+    fn exif_tag(orientation: u16, big_endian: bool) -> Vec<u8> {
+        let mut app1 = Vec::new();
+        if big_endian {
+            app1.extend_from_slice(b"MM");
+            app1.extend_from_slice(&42u16.to_be_bytes());
+            app1.extend_from_slice(&8u32.to_be_bytes());
+            app1.extend_from_slice(&1u16.to_be_bytes());
+            app1.extend_from_slice(&0x0112u16.to_be_bytes());
+            app1.extend_from_slice(&3u16.to_be_bytes());
+            app1.extend_from_slice(&1u32.to_be_bytes());
+            app1.extend_from_slice(&orientation.to_be_bytes());
+            app1.extend_from_slice(&[0, 0]);
+            app1.extend_from_slice(&0u32.to_be_bytes());
+        } else {
+            app1.extend_from_slice(b"II");
+            app1.extend_from_slice(&42u16.to_le_bytes());
+            app1.extend_from_slice(&8u32.to_le_bytes());
+            app1.extend_from_slice(&1u16.to_le_bytes());
+            app1.extend_from_slice(&0x0112u16.to_le_bytes());
+            app1.extend_from_slice(&3u16.to_le_bytes());
+            app1.extend_from_slice(&1u32.to_le_bytes());
+            app1.extend_from_slice(&orientation.to_le_bytes());
+            app1.extend_from_slice(&[0, 0]);
+            app1.extend_from_slice(&0u32.to_le_bytes());
+        }
+        app1
+    }
+
+    fn assert_quadrants_upright(texture: &gdk::Texture, label: &str) {
+        let (w, h) = (texture.width() as usize, texture.height() as usize);
+        let data = pixels(texture); // premultiplied BGRA
+        let at = |x: usize, y: usize| {
+            let i = (y * w + x) * 4;
+            (data[i + 2], data[i + 1], data[i]) // (r, g, b)
+        };
+        let (r, g, b) = at(w / 4, h / 4);
+        assert!(
+            r > 180 && g < 80 && b < 80,
+            "{label} top-left ({r},{g},{b})"
+        );
+        let (r, g, b) = at(3 * w / 4, h / 4);
+        assert!(
+            r < 80 && g > 180 && b < 80,
+            "{label} top-right ({r},{g},{b})"
+        );
+        let (r, g, b) = at(w / 4, 3 * h / 4);
+        assert!(
+            r < 80 && g < 80 && b > 180,
+            "{label} bottom-left ({r},{g},{b})"
+        );
+        let (r, g, b) = at(3 * w / 4, 3 * h / 4);
+        assert!(
+            r > 180 && g > 180 && b < 80,
+            "{label} bottom-right ({r},{g},{b})"
+        );
+    }
+
+    #[test]
+    fn exif_orientation_turns_decoded_jpegs_and_shrinks_upright() {
+        for big_endian in [false, true] {
+            for orientation in 1..=8u16 {
+                let jpeg = oriented_quadrant_jpeg(orientation, big_endian);
+                let tag = format!("orientation={orientation} be={big_endian}");
+
+                assert_eq!(
+                    Natural::of(&jpeg),
+                    Some(Natural::Pixels(32, 48)),
+                    "{tag} header"
+                );
+
+                let full = decoded(&jpeg, 0).unwrap();
+                assert_eq!(full.natural, Natural::Pixels(32, 48), "{tag} full natural");
+                assert_eq!(
+                    (full.texture.width(), full.texture.height()),
+                    (32, 48),
+                    "{tag} full texture"
+                );
+                assert_quadrants_upright(&full.texture, &format!("{tag} full"));
+
+                let thumb = decoded(&jpeg, 24).unwrap();
+                assert_eq!(
+                    thumb.natural,
+                    Natural::Pixels(32, 48),
+                    "{tag} thumb natural"
+                );
+                assert_eq!(
+                    (thumb.texture.width(), thumb.texture.height()),
+                    (16, 24),
+                    "{tag} thumb texture"
+                );
+                assert_quadrants_upright(&thumb.texture, &format!("{tag} thumb"));
+            }
+        }
+        // Images without EXIF transforms and SVGs keep their reported size.
+        let mut png = Vec::new();
+        image::RgbaImage::new(40, 20)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        assert_eq!(Natural::of(&png), Some(Natural::Pixels(40, 20)));
+        assert_eq!(
+            Natural::of(SVG_LOGO),
+            Some(Natural::Vector(size(Points(48.0), Points(24.0))))
+        );
+    }
+
+    #[test]
+    fn a_png_uses_its_exif_chunk_for_size_and_pixels() {
+        use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+        let mut png = Vec::new();
+        let mut encoder = PngEncoder::new(&mut png);
+        encoder.set_exif_metadata(exif_tag(6, true)).unwrap();
+        encoder
+            .write_image(&[0; 6], 3, 2, ExtendedColorType::L8)
+            .unwrap();
+        assert_eq!(Natural::of(&png), Some(Natural::Pixels(2, 3)));
+        let picture = decoded(&png, 0).unwrap();
+        assert_eq!(picture.natural, Natural::Pixels(2, 3));
+        assert_eq!((picture.texture.width(), picture.texture.height()), (2, 3));
+
+        // The header read stops at the image data, as the decoder does for
+        // eXIf, so the size and the pixels agree when the chunk comes last.
+        let at = |name: &[u8]| png.windows(4).position(|w| w == name).unwrap() - 4;
+        let (exif, data, end) = (at(b"eXIf"), at(b"IDAT"), at(b"IEND"));
+        assert!(exif < data);
+        let late = [&png[..exif], &png[data..end], &png[exif..data], &png[end..]].concat();
+        assert_eq!(Natural::of(&late), Some(Natural::Pixels(3, 2)));
+        assert_eq!(decoded(&late, 0).unwrap().natural, Natural::Pixels(3, 2));
+    }
+
+    #[test]
+    fn an_untagged_gdk_texture_is_used_as_is_even_when_shown_smaller() {
+        let source = texture(image::RgbaImage::new(48, 32));
+        let picture = from_gdk(
+            source.clone(),
+            24,
+            image::metadata::Orientation::NoTransforms,
+        );
+        assert_eq!(picture.texture, source);
+        assert_eq!(picture.natural, Natural::Pixels(48, 32));
+    }
+
+    #[test]
+    fn a_portrait_photo_decodes_once_at_the_upright_size() {
+        // The same 4:3 aspect ratio as a 4000 x 3000 phone photo.
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(800, 600)
+            .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+            .unwrap();
+        let jpeg = jpeg.into_inner();
+        let mut bytes = jpeg[..2].to_vec();
+        bytes.extend(b"\xff\xe1\0\x22Exif\0\0");
+        bytes.extend(exif_tag(6, false));
+        bytes.extend(&jpeg[2..]);
+        let want = Want {
+            size: size(Points(450.0), Points(600.0)),
+            mode: ResizeMode::Contain,
+            scale: 1.0,
+        };
+        let request = Request {
+            location: Location::Memory("portrait.jpg".into(), ImageData::new(bytes)),
+            context: Context::default(),
+            declared: None,
+            want,
+            frames: Frames::All,
+            priority: Priority::Visible,
+            progress: None,
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ticket = images().load_keyed(request.clone(), Box::new(move |r| tx.send(r).unwrap()));
+        let (decoded, key, _lease) = rx.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+        let picture = decoded.value;
+        assert_eq!(picture.natural, Natural::Pixels(600, 800));
+        let longest = want.longest(picture.natural, 1.0, None);
+        assert_eq!(longest, 724);
+        assert_eq!(key.longest, longest);
+        assert!(!needs_reload(longest, picture.texture.height() as u32));
+        assert!(images().cached(&request).is_some());
+    }
+
+    #[test]
+    fn gdk_fallback_turns_the_thumbnail_and_preserves_natural_size() {
+        let jpeg = oriented_quadrant_jpeg(6, false);
+        let source = gdk::Texture::from_bytes(&glib::Bytes::from(jpeg.as_slice())).unwrap();
+        let picture = from_gdk(source, 24, stated::check(&jpeg).unwrap());
+        assert_eq!(picture.natural, Natural::Pixels(32, 48));
+        assert_eq!(
+            (picture.texture.width(), picture.texture.height()),
+            (16, 24)
+        );
+        assert_quadrants_upright(&picture.texture, "GDK thumbnail");
+    }
+
+    #[cfg(feature = "webp")]
+    #[test]
+    fn animated_webp_turns_every_frame_and_the_poster() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/gallery/spinner.webp");
+        let mut bytes = std::fs::read(path).unwrap();
+        assert_eq!(&bytes[12..16], b"VP8X");
+        // Widen the square canvas to 208 x 192 so a quarter turn is observable.
+        bytes[24] = 207;
+        bytes[20] |= 0x08;
+        let exif = exif_tag(6, false);
+        bytes.extend_from_slice(b"EXIF");
+        bytes.extend_from_slice(&(exif.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&exif);
+        let len = (bytes.len() - 8) as u32;
+        bytes[4..8].copy_from_slice(&len.to_le_bytes());
+        assert_eq!(Natural::of(&bytes), Some(Natural::Pixels(192, 208)));
+        for frames in [Frames::First, Frames::All] {
+            let target = Target {
+                natural: Natural::of(&bytes),
+                longest: 104,
+                frames,
+            };
+            let picture = decode(&bytes, &target).unwrap();
+            assert_eq!(picture.natural, Natural::Pixels(192, 208));
+            let check = |t: &gdk::Texture| assert_eq!((t.width(), t.height()), (96, 104));
+            check(&picture.texture);
+            if frames == Frames::All {
+                let animation = picture.animation.unwrap();
+                assert!(animation.len() > 1);
+                for frame in animation.cached() {
+                    check(frame);
+                }
+            }
+        }
     }
 
     #[test]
@@ -2244,5 +2831,159 @@ mod tests {
             budget.used() >> 20,
             memory().0
         );
+    }
+
+    /// An icon as an icon crate carries it: strokes of its own (`n`).
+    fn icon_uri(n: usize) -> String {
+        let (x, y) = (4 + n % 13, 3 + n % 17);
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' \
+             fill='none' stroke='rgb({},{},90)' stroke-width='2' stroke-linecap='round'>\
+             <path d='M{x} 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2'/><circle cx='9' cy='{y}' r='4'/>\
+             <path d='m22 {y}-5 5-3-3'/></svg>",
+            n % 251,
+            n / 251 % 251,
+        );
+        format!("data:image/svg+xml,{svg}")
+    }
+
+    fn icon(n: usize) -> ImageSource {
+        ImageSource {
+            uri: icon_uri(n).into(),
+            ..Default::default()
+        }
+        .inline()
+    }
+
+    #[nsh_core::prelude::component]
+    fn IconApp() -> impl nsh_core::prelude::IntoElement {
+        use nsh_core::prelude::*;
+        let next = signal(false);
+        view()
+            .size_full()
+            .on_press(move || next.set(true))
+            .child(image(move || icon_uri(if next.get() { 901 } else { 900 })).size(px(16.0)))
+            .child("beside")
+    }
+
+    /// An icon an app carries is in the view once its load starts, before
+    /// the frame that shows the text beside it: decoded on the way there,
+    /// not on the main thread.
+    #[test]
+    fn an_icon_is_there_in_the_frame_that_mounts_it() {
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            surface.start(nsh_engine::EngineConfig::new(
+                nsh_engine::Root::of::<IconApp>(),
+            ));
+            let window = crate::gtk_test::show(&surface);
+            // What the view has as soon as it asked for source `n`.
+            let asked = |n: usize| {
+                let uri = icon(n).uri;
+                let mut there = None;
+                assert!(crate::gtk_test::wait_until(|| {
+                    let mounter = surface.mounter.borrow();
+                    let view = mounter
+                        .views
+                        .values()
+                        .find(|view| view.kind() == nsh_core::ViewKind::Image);
+                    there = view.and_then(|view| {
+                        let state = view.state();
+                        let image = state.image.as_ref()?;
+                        let source = image.source.as_ref()?;
+                        (source.uri == uri && !image.deferred)
+                            .then(|| image.image.is_some() && image.load.is_none())
+                    });
+                    there.is_some()
+                }));
+                there
+            };
+            assert_eq!(asked(900), Some(true), "a new view's");
+            let pressed = surface
+                .mounter
+                .borrow()
+                .views
+                .values()
+                .find(|view| view.state().events.contains(EventKind::Press))
+                .map(NshView::id)
+                .expect("the pressed view");
+            surface.event(pressed, EventKind::Press, EventPayload::None);
+            assert_eq!(asked(901), Some(true), "another in the same view");
+            window.destroy();
+        });
+    }
+
+    /// The icons of a batch, new ones each time: what the main thread takes
+    /// to ask for them and how long the engine's holds the batch, against
+    /// decoding them where they are asked for.
+    #[test]
+    #[ignore = "a benchmark: run in release with --ignored --nocapture"]
+    fn bench_the_icons_of_a_batch() {
+        use std::time::Instant;
+
+        let request = |n: usize, side: f32| {
+            let source = icon(n);
+            let context = Context::default();
+            Request {
+                location: context.locate(&source).unwrap(),
+                context,
+                declared: None,
+                want: Want {
+                    size: size(Points(side), Points(side)),
+                    scale: 2.0,
+                    mode: ResizeMode::Contain,
+                },
+                frames: Frames::All,
+                priority: Priority::Visible,
+                progress: None,
+            }
+        };
+        let mut from = 10_000;
+        // The first loads what later ones share.
+        decode_icons(vec![request(from, 16.0)]);
+        for side in [16.0, 24.0, 64.0] {
+            for count in [1, 20, 200] {
+                let mut runs: Vec<_> = (0..21)
+                    .map(|_| {
+                        let icons: Vec<_> = (from + 1..=from + count)
+                            .map(|n| request(n, side))
+                            .collect();
+                        let here: Vec<_> = (from + count + 1..=from + 2 * count)
+                            .map(|n| request(n, side))
+                            .collect();
+                        from += 2 * count;
+                        let started = Instant::now();
+                        decode_icons(icons.clone());
+                        let held = started.elapsed();
+                        let started = Instant::now();
+                        let there = icons
+                            .iter()
+                            .filter(|r| images().cached(r).is_some())
+                            .count();
+                        let main = started.elapsed();
+                        let started = Instant::now();
+                        for request in &here {
+                            let Location::Memory(_, bytes) = &request.location else {
+                                unreachable!("an icon is in memory");
+                            };
+                            let longest = (side * 2.0) as u32;
+                            let target = Target {
+                                natural: Natural::of(bytes),
+                                longest,
+                                frames: Frames::All,
+                            };
+                            std::hint::black_box(decode(bytes, &target).unwrap());
+                        }
+                        (held, main, started.elapsed(), there)
+                    })
+                    .collect();
+                runs.sort();
+                let (held, main, inline, there) = runs[runs.len() / 2];
+                println!(
+                    "{count} icons at {}px: batch held {held:?} ({there} there), main thread {main:?} (decoding there: {inline:?})",
+                    side * 2.0
+                );
+            }
+        }
     }
 }

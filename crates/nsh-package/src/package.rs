@@ -806,6 +806,8 @@ pub struct VerifiedPackage {
     pub sha256: String,
     /// The release key's id.
     pub key_id: String,
+    /// The id of the root that certified the release key.
+    root_id: String,
     /// When it was signed (Unix seconds).
     pub created_at: u64,
     /// Set when it is an extension, not an app: `app` is then the
@@ -848,6 +850,7 @@ impl VerifiedPackage {
             app: self.app.clone(),
             sha256: self.sha256.clone(),
             key_id: self.key_id.clone(),
+            root_id: self.root_id.clone(),
         }
     }
 }
@@ -865,6 +868,8 @@ pub struct PackageReceipt {
     pub sha256: String,
     /// The release key's id.
     pub key_id: String,
+    /// The id of the root that certified the release key.
+    pub(crate) root_id: String,
 }
 
 /// A package as stored, split into its parts. Nothing in it is believed
@@ -1231,6 +1236,8 @@ pub(crate) fn open(
         assets: Vec::new(),
         sha256: identity_of(signed, package.signature),
         key_id,
+        // `certificate.open` found it among `roots`.
+        root_id: header.certificate.0.signer.clone(),
         created_at: header.created_at,
         extension: header.extension.clone(),
         requirements: header.requirements(),

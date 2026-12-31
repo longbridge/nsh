@@ -44,6 +44,11 @@ final class Audio {
     private static final String TAG = "nsh";
     /** Voices at once ({@code nsh_core::audio::MAX_VOICES}). */
     private static final int MAX_VOICES = 32;
+    /** What a file may say its sound is: past these no device plays it, and the size reported means nothing. */
+    private static final int MAX_SAMPLE_RATE = 768_000;
+    private static final int MAX_CHANNELS = 32;
+    /** Samples read to {@link Source#measure} a sound: far more than its few seconds take. */
+    private static final int MAX_SAMPLES = 100_000;
     /** How often a player playing reports its position ({@code PROGRESS_INTERVAL}). */
     private static final long PROGRESS_MS = 250;
 
@@ -244,7 +249,7 @@ final class Audio {
         /** Why it does not load (null: it does). */
         String error;
 
-        static Source of(File dir, byte[] bytes, String hint) {
+        static Source of(File dir, byte[] bytes, String hint, int maxMs) {
             Source source = new Source();
             try {
                 //noinspection ResultOfMethodCallIgnored
@@ -253,7 +258,7 @@ final class Audio {
                 try (FileOutputStream out = new FileOutputStream(source.file)) {
                     out.write(bytes);
                 }
-                if (!source.extract()) source.fail("not audio the platform decodes: " + hint);
+                if (!source.extract(maxMs)) source.fail("not audio the platform decodes: " + hint);
             } catch (IOException | RuntimeException e) {
                 Log.w(TAG, "a sound did not load", e);
                 source.fail(String.valueOf(e.getMessage()));
@@ -261,8 +266,8 @@ final class Audio {
             return source;
         }
 
-        /** Reads the first audio track's format; false without one. */
-        private boolean extract() throws IOException {
+        /** Reads the first audio track's format; false without one, or one no sound has. */
+        private boolean extract(int maxMs) throws IOException {
             MediaExtractor extractor = new MediaExtractor();
             try {
                 extractor.setDataSource(file.getPath());
@@ -273,12 +278,30 @@ final class Audio {
                     if (format.containsKey(MediaFormat.KEY_DURATION)) durationMs = format.getLong(MediaFormat.KEY_DURATION) / 1000;
                     if (format.containsKey(MediaFormat.KEY_SAMPLE_RATE)) sampleRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE);
                     if (format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
+                    if (sampleRate <= 0 || sampleRate > MAX_SAMPLE_RATE || channels <= 0 || channels > MAX_CHANNELS) return false;
+                    if (durationMs <= 0) durationMs = measure(extractor, i, maxMs);
                     return true;
                 }
                 return false;
             } finally {
                 extractor.release();
             }
+        }
+
+        /**
+         * How long {@code track} plays when its file does not say: the time of its last sample, read without decoding
+         * and only until it is past {@code maxMs}; a file of samples that take no time is past it too. Every sound that
+         * loads takes at least 1 ms.
+         */
+        private static long measure(MediaExtractor extractor, int track, int maxMs) {
+            extractor.selectTrack(track);
+            long last = 0;
+            int samples = 0;
+            do {
+                if (++samples > MAX_SAMPLES) return maxMs + 1L;
+                last = Math.max(last, extractor.getSampleTime());
+            } while (last / 1000 <= maxMs && extractor.advance());
+            return Math.max(1, last / 1000);
         }
 
         private void fail(String message) {
@@ -303,7 +326,7 @@ final class Audio {
         File dir = directory();
         reading.add(id);
         worker.execute(() -> {
-            Source source = Source.of(dir, bytes, hint);
+            Source source = Source.of(dir, bytes, hint, maxMs);
             handler.post(() -> read(id, source, maxMs));
         });
     }
@@ -462,6 +485,8 @@ final class Audio {
         float rate;
         boolean looped;
         MediaPlayer mp;
+        /** What {@link #mp} loads. */
+        private MediaSources media;
         boolean prepared;
         boolean playing;
         /** Resume was asked and the player has not started yet. */
@@ -541,6 +566,10 @@ final class Audio {
 
         void releasePlayer() {
             prepared = false;
+            if (media != null) {
+                media.cancel();
+                media = null;
+            }
             if (mp != null) {
                 MediaPlayer p = mp;
                 mp = null;
@@ -560,6 +589,13 @@ final class Audio {
         /** Makes the {@code MediaPlayer} and starts its load, once. */
         void ensure() {
             if (mp != null || failed || closed) return;
+            media = mounter.host.media(src);
+            load();
+        }
+
+        /** Makes the player of {@link #media}, in place of one that failed on its redirects. */
+        private void load() {
+            if (mp != null) mp.release();
             MediaPlayer p = new MediaPlayer();
             mp = p;
             atEnd = false;
@@ -602,15 +638,12 @@ final class Audio {
                 return false;
             });
             p.setOnErrorListener((m, what, extra) -> {
-                if (m == mp) fail("media error " + what + " (" + extra + ")");
+                if (m != mp) return true;
+                String message = "media error " + what + " (" + extra + ")";
+                if (prepared || !media.redirected(message, this::load, this::fail)) fail(message);
                 return true;
             });
-            try {
-                mounter.host.setMediaSource(p, src);
-                p.prepareAsync();
-            } catch (IOException | RuntimeException e) {
-                fail(String.valueOf(e.getMessage()));
-            }
+            media.prepare(p, this::fail);
         }
 
         /** Volume and loop, which can change at any time once prepared. */

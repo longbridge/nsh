@@ -88,17 +88,20 @@ crate；站点里没有 `app.js`；运行时和字体加载完后，页面直接
 
 构建需要 Rust 的目标和能编译到 WebAssembly 的 clang，与运行时本身的构建相同：`rustup target add wasm32-unknown-unknown`，
 以及 `clang` 和 `llvm-ar`（macOS 上使用 LLVM 工具链，例如 Homebrew 的 `llvm`，通过 `CC_wasm32_unknown_unknown` 和
-`AR_wasm32_unknown_unknown` 指定）。
+`AR_wasm32_unknown_unknown` 指定）。在 Windows 上，安装在 `C:\Program Files\LLVM\` 的 LLVM 无需加入 `PATH` 即可找到。
 
 ### 在 Rust 中使用浏览器 API
 
 crate 可以通过 [wasm-bindgen](https://wasm-bindgen.github.io/wasm-bindgen/) 及其 `web-sys`、`js-sys` crate，在
 `#[cfg(target_arch = "wasm32")]` 下调用浏览器自身的 API：WebSocket、`IndexedDB`、剪贴板以及任何 Web API，还有 crate 自己的
 JS（`#[wasm_bindgen(inline_js = …)]`、`module = "/js/…"`）。当应用的 Web 运行时以这种方式调用 JS 时（包括 `JsValue` 转换），`nsh` 会对它运行
-`wasm-bindgen` CLI，并把胶水代码和 crate 的 JS 放在运行时旁边，开发时和发布的站点都是如此。CLI 的版本就是运行时链接的
-`wasm-bindgen` crate 的版本，`nsh` 会指出这个版本：用 `cargo install wasm-bindgen-cli --version <version> --locked` 安装
-（`NSH_WASM_BINDGEN` 可以指定 `PATH` 以外的 CLI）。链接了 wasm-bindgen 但不通过它调用 JS 的运行时
-（例如经由某个依赖的默认特性）与其他运行时一样构建。
+`wasm-bindgen` CLI，并把胶水代码和 crate 的 JS 放在运行时旁边，开发时和发布的站点都是如此。如果运行时只是链接了
+wasm-bindgen，没有通过它调用 JS，就不需要这个 CLI。
+
+CLI 版本必须与运行时链接的 `wasm-bindgen` crate 一致。可以用 `NSH_WASM_BINDGEN` 指定可执行文件。
+没有指定时，`nsh` 先在 `PATH` 中查找版本匹配的 CLI。如果需要 0.2.129 但没找到，`nsh` 会在 macOS、Linux
+（x86-64 和 Arm64）和 Windows（x86-64）上下载官方发布包，校验 SHA-256 后缓存。
+使用其他版本或平台，或准备离线构建时，请先运行 `cargo install wasm-bindgen-cli --version <version> --locked` 安装对应版本。
 
 crate 以 `web-sys` 特性列出它用到的 API；固定 `wasm-bindgen` 的版本，可以让它的版本以及 CLI 的版本在每次构建中保持一致：
 
@@ -198,7 +201,7 @@ polyfill，现代浏览器因此不必多下载任何内容。
 
 ### 运行时大小
 
-打包时为每个应用链接一个专属的 `nsh.<digest>.wasm`：其中包含引擎，以及应用首屏导入的 `nsh/base` 组件、标准模块和着色器。应用其他页面导入的部分在首屏显示后于后台下载。应用的 crate [在 Rust 中调用浏览器 API](#在-rust-中使用浏览器-api) 时，它的 `nsh.<digest>.wasm` 包含整个运行时以及它自己的 crate。以下数据由 `nsh package --target web` 实测（MB 按 10^6 字节计）：
+打包时为每个应用链接一个专属的 `nsh.<digest>.wasm`：其中包含引擎，以及应用首屏导入的 `nsh/base` 组件、标准模块和着色器。应用其他页面导入的部分在首屏显示后于后台下载。应用的 crate [在 Rust 中调用浏览器 API](#在-rust-中使用浏览器-api) 时，它的运行时以同样的方式裁剪和拆分，并包含这些 crate。以下数据由 `nsh package --target web` 实测（MB 按 10^6 字节计）：
 
 | 应用 | 用到的功能 | `nsh.<digest>.wasm` | gzip | Brotli |
 |---|---|---|---|---|
@@ -243,7 +246,7 @@ nsh package --target web --shared-runtime --asset-url https://cdn.example.com/ns
 
 在多段的路径上（`/sports/football`），`nsh.json` 写明站点路径时（上文的 `web.base`），页面从站点自己的路径加载它的文件；开发服务器的页面从 `/` 加载。
 
-发布到 Web 的应用与打包的原生应用运行方式相同：以发布模式运行，具有其 `nsh.json` 声明的能力（[沙箱与能力](./sandbox-and-capabilities.md)），TSX 应用由浏览器的 JavaScript 引擎执行。当能力限制了 `network` 时，页面还会带上 Content-Security-Policy `connect-src`，其中列出声明的主机（以及页面自身的源和 `--asset-url` 的源），由浏览器自己拒绝发往其他主机的请求和重定向。导致应用无法启动的错误会显示在页面上；之后的错误输出到浏览器控制台。
+发布到 Web 的应用与打包的原生应用运行方式相同：以发布模式运行，具有其 `nsh.json` 声明的能力（[沙箱与能力](./sandbox-and-capabilities.md)），TSX 应用由浏览器的 JavaScript 引擎执行。当能力限制了 `network` 时，页面还会带上 Content-Security-Policy `connect-src`，其中列出声明的主机（以及页面自身的源和 `--asset-url` 的源），由浏览器自己拒绝发往其他主机的请求和重定向。`img-src` 和 `media-src` 对图片、视频和声音做同样的限制，并放行 `data:` 和 `blob:` URL。声明了 [`webview`](./sandbox-and-capabilities.md#webview) 的应用没有这两项：web view 的 `html` 会继承页面的策略，而它可以显示任意主机的图片。当能力列出了 web view 可以显示的主机时，`frame-src` 把 web view 限制在这些主机内（[`webview`](./sandbox-and-capabilities.md#webview)）。导致应用无法启动的错误会显示在页面上；之后的错误输出到浏览器控制台。
 
 #### 在严格的内容安全策略下运行
 
@@ -253,7 +256,7 @@ nsh package --target web --shared-runtime --asset-url https://cdn.example.com/ns
 default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' blob: data:; base-uri 'none'
 ```
 
-`nsh package` 会打印它需要的策略：
+`nsh package` 会打印它需要的策略（应用限制了 `network` 时，`img-src` 和 `media-src` 中还有它声明的主机）：
 
 ```text
 ✓ Packaged .nsh/out/Sports, 5.1 MB
@@ -278,7 +281,7 @@ nsh run --target web               # Rust 应用，在它的目录里
 nsh run App.tsx --target web       # TSX 应用
 ```
 
-会启动开发服务器，并打印它的页面地址 `http://127.0.0.1:8790/`，在任意浏览器中打开即可。这个页面和其他开发宿主一样：运行应用的每次构建，在应用上方显示构建错误和运行时错误，并把应用的日志发送到终端。它的标签页显示 `nsh.json` 中应用的 `icon`。修改 Rust 应用的 crate 会重新构建它的运行时，已打开的页面会自动加载；TSX 的修改则就地应用（热更新）。同一网络中的手机打开 `nsh run` 在其下方打印的地址（`on this network: http://192.168.…:8790/`）即可。只要 Web 运行时存在（发行包中总是存在），`nsh dev` 也会提供同一个页面。
+会启动开发服务器，并打印它的页面地址 `http://127.0.0.1:8790/`，在任意浏览器中打开即可。这个页面和其他开发宿主一样：运行应用的每次构建，在应用上方显示构建错误和运行时错误，并把应用的日志发送到终端。它的标签页显示 `nsh.json` 中应用的 `icon`。修改 Rust 应用的 crate 会重新构建它的运行时，已打开的页面会自动加载；TSX 的修改则就地应用（热更新）。同一网络中的手机打开 `nsh run` 在其下方打印的地址（`on this network: http://192.168.…:8790/?token=…`）即可，地址要完整，其中的令牌用于放行（[网络中的设备](./dev-server-and-debugging.md#网络中的设备)）。只要 Web 运行时存在（发行包中总是存在），`nsh dev` 也会提供同一个页面。
 
 ### 连接自己的 API 服务器
 
@@ -383,7 +386,7 @@ Popover、菜单、提示、`Select` 和 `Combobox` 的列表、编辑器的联�
 
 ## 宿主的函数
 
-在 Web 上，页面就是应用的宿主：它应答 [`host`](../modules/nsh.md#host) 的 `host.call(name, args)`，接收它的 `host.post(name, args)`，并发送 `host.on` 监听的事件。`createPlayer` 的 `host` 是一个对象，它的 `call(name, args)` 返回结果或结果的 Promise；抛出异常或 Promise 被拒绝时，应用的调用以错误消息被拒绝。它可选的 `post(name, args)` 接收应用的投递；没有 `post` 时，投递交给 `call`。投递没有回答：它的结果、抛出的异常或被拒绝的 Promise 都留在页面里。`player.hostEvent(event, payload)` 发送一个带 JSON 数据的事件（数据不是 JSON 时抛出异常）。传入 `host` 后，`host.available()` 为 `true`。
+在 Web 上，页面就是应用的宿主：它应答 [`host`](../modules/nsh.md#host) 的 `host.call(name, args)`，接收它的 `host.post(name, args)`，并发送 `host.on` 监听的事件。`createPlayer` 的 `host` 是一个对象，它的 `call(name, args)` 返回结果或结果的 Promise；抛出异常或 Promise 被拒绝时，应用的调用以错误消息被拒绝。它可选的 `post(name, args)` 接收应用的投递；没有 `post` 时，投递交给 `call`。投递没有回答：它的结果、抛出的异常或被拒绝的 Promise 都留在页面里。它可选的 `openUrl(url)` 接收[应用打开的链接](#应用打开的链接)。`player.hostEvent(event, payload)` 发送一个带 JSON 数据的事件（数据不是 JSON 时抛出异常）。传入 `host` 后，`host.available()` 为 `true`。
 
 ```js
 const player = await createPlayer(container, {
@@ -439,9 +442,35 @@ export async function createHost(player) {
 
 应用运行之前发送的事件（比如 `createHost` 里发送的）会在应用启动后立即按顺序送达，应用顶层注册的 `host.on` 监听器能收到它们。监听器注册之前发送的事件不会补发给它：应用通过调用（`host.call("user.info")`）读取启动时的状态，再通过事件跟进变化。
 
-宿主模块运行在应用的页面里，与应用共用页面的 Content-Security-Policy：应用的能力限制了 `network` 时，页面的 `connect-src` 包含页面自身的源、`--asset-url` 的源、`capabilities.network` 列出的主机和 `web.connect` 列出的主机。`web.connect` 列出宿主模块自己的请求（`fetch`、`XMLHttpRequest`、`WebSocket`）访问的主机，写法与 `capabilities.network.hosts` 的模式相同（`api.example.com`、`*.example.com`、`"*"`），如上面的 `api.example.com`；应用自己的请求仍按它的 `capabilities` 检查。
+宿主模块运行在应用的页面里，与应用共用页面的 Content-Security-Policy：应用的能力限制了 `network` 时，页面的 `connect-src` 包含页面自身的源、`--asset-url` 的源、`capabilities.network` 列出的主机和 `web.connect` 列出的主机（`img-src` 和 `media-src` 包含同样的主机）。`web.connect` 列出宿主模块自己的请求（`fetch`、`XMLHttpRequest`、`WebSocket`）访问的主机，写法与 `capabilities.network.hosts` 的模式相同（`api.example.com`、`*.example.com`、`"*"`），如上面的 `api.example.com`；应用自己的请求仍按它的 `capabilities` 检查。页面为应用的 [web view](./sandbox-and-capabilities.md#webview) 带有 `frame-src` 时，宿主模块加到页面里的 `<iframe>` 也只能显示 `capabilities.webview` 列出的主机。
 
 模块按原样复制，所以它通过绝对 URL 导入其他代码。应用调用的每个函数仍需在 `host` [能力](./sandbox-and-capabilities.md)中声明。`nsh run --target web` 在开发页面上运行它，`nsh test` 会为测试打开的每个应用运行同一个模块，无界面运行或在浏览器中（`--target web`）都一样，从而一起测试应用和它的宿主（[测试](./testing-and-trace.md#页面的宿主)）。
+
+### 应用打开的链接
+
+宿主对象还可以有一个 `openUrl(url)` 函数。应用打开的 URL（[`openUrl`](../modules/nsh.md#openurl)，以及 `links="open"` 的 `TextView` 中的链接）通过应用的 `openUrl` [能力](./sandbox-and-capabilities.md#openurl)检查后，先交给这个函数，再轮到浏览器。页面自己打开了这个 URL（例如交给自己的路由）时返回 `true`，应用的 `openUrl` 随之 resolve 为 `{ opened: true }`。返回其他值时，浏览器在新标签页中打开它。没有这个函数时，所有 URL 都由浏览器打开。
+
+```js
+const player = await createPlayer(container, {
+  wasm: "./nsh.wasm",
+  host: {
+    call(name) {
+      throw new Error(`no host function ${name}`);
+    },
+    openUrl(url) {
+      const { protocol, origin } = new URL(url);
+      // 网站自己的链接在网站里打开。
+      if (protocol === "lb:" || origin === location.origin) {
+        router.open(url);
+        return true;
+      }
+      return false;
+    },
+  },
+});
+```
+
+`openUrl` 也可以返回一个 resolve 为 `true` 的 Promise，例如要先向网站的服务器发一个请求。要把 URL 留给浏览器时，请直接返回 `false`，不要返回 Promise：浏览器只允许页面在用户点击后的短时间内打开标签页，Safari 最严格。晚打开的标签页可能被拦截，应用的 `openUrl` 就会 resolve 为 `{ opened: false }`。`openUrl` 抛出异常或它的 Promise 被拒绝时，控制台会显示错误，URL 由浏览器打开。
 
 ## 浏览器作为平台
 
@@ -458,7 +487,7 @@ export async function createHost(player) {
 |---|---|
 | 区域设置（`Intl` 的默认值） | `navigator.languages[0]` |
 | 时区（`Date` 的本地时间、`Intl` 默认的 `timeZone`） | 浏览器的时区（`Intl.DateTimeFormat().resolvedOptions().timeZone`），包括夏令时 |
-| 布局方向（`rtl:` / `ltr:`） | 设置了 `<html dir>` 时取它，否则取区域设置的书写方向 |
+| 布局方向（`rtl:` / `ltr:`） | 设置了 `<html dir>` 时取它，否则跟随[应用显示的语言](./device-and-environment.md#从右到左) |
 | `reduceMotion()` | `prefers-reduced-motion` |
 | `fontScale()` | 根元素字号 / 16 px（浏览器的文字大小设置） |
 | `pixelRatio()` | `devicePixelRatio`（随缩放和屏幕变化） |
@@ -478,6 +507,37 @@ export async function createHost(player) {
 - **Cookie**（以及 HTTP 认证信息）只发送给页面自己的源（`credentials: "same-origin"`），浏览器禁止的请求头（`Cookie`、`User-Agent`、`Host` 等）会被丢弃。
 - **重定向**由浏览器跟随。不应跟随重定向的请求遇到重定向时会失败：`redirect: "manual"` 和 `"error"`，以及能力声明限制了 `network` 的应用发出的请求（NSH 要逐跳检查，而浏览器在跟随之前不会透露重定向的目标）。
 - 作为 `ReadableStream` 的**请求体**会先收齐再一次发出；响应体则随到随读，以流的形式交给应用。
+
+## Web Worker
+
+TSX 代码可以启动浏览器自带的 `Worker`，例如用来运行以 OPFS 存储的 SQLite。`nsh` 不构建 worker：用
+`new URL("./worker.ts", import.meta.url)` 指向的 worker 不会出现在发布的站点里，构建时会给出警告。先用任意打包工具把
+worker 打包成一个 JavaScript 文件：
+
+```sh
+bun build worker.ts --target browser --outfile gen/worker.js
+```
+
+再用 [`?url`](./images-and-assets.md#其他资源) 导入这个文件，它就会随应用发布。浏览器不能从 `asset:/` URL 启动 worker，所以要先读出文件内容，再用 `blob:` URL 启动：
+
+```tsx
+import workerUrl from "./gen/worker.js?url";
+
+declare const Worker: any; // 浏览器的全局对象，NSH 的类型声明里没有
+
+async function startWorker() {
+  const code = await (await fetch(workerUrl)).text();
+  const url = URL.createObjectURL(new Blob([code], { type: "text/javascript" }));
+  return new Worker(url, { type: "module" });
+}
+```
+
+- 只有浏览器有 `Worker`。应用还要在其他平台运行时，先判断 `platform.os === "web"`。
+- 页面使用[严格的内容安全策略](#在严格的内容安全策略下运行)时，需要加上 `worker-src 'self' blob:`。
+- worker 读不了应用的 `asset:/` URL；从 `blob:` URL 启动的 worker 里，相对 URL 也不可用。它需要应用里的文件（例如 `.wasm`）时，先在应用里 `fetch`，再把内容用 `postMessage` 传给它。
+- worker 的源码放在应用目录里时，`nsh check` 也会检查它。它用到的全局对象同样需要声明（`declare const self: any;`）。
+
+如果 worker 文件由你自己的服务器提供，直接写它在服务器上的路径：`new Worker("/worker.js")`。
 
 ## 拆分 bundle
 
@@ -587,7 +647,7 @@ fn show_title(title: &str) {
 
 下列内容由浏览器决定，Web 后端遵循它：
 
-- **其他网站的 Web 视图**：`WebView` 是一个 `<iframe>`。内联 HTML（`html`）功能完整：`onMessage`、`postMessage`、`injectJavaScript`、注入脚本和加载事件都可用（它在独立的源中运行，与所在页面隔离）。其他网站的页面只有 `postMessage` 和加载事件，事件中的 URL 是传入的那个：浏览器不向外层页面透露它的导航、标题、历史和错误，`userAgent` 也无法设置。
+- **其他网站的 Web 视图**：`WebView` 是一个 `<iframe>`。内联 HTML（`html`）功能完整：`onMessage`、`postMessage`、`injectJavaScript`、注入脚本和加载事件都可用（它在独立的源中运行，与所在页面隔离）。应用发出的消息会保留到 HTML 加载完（最多最近 1,000 条），并且只送到这份 HTML，不会送到它跳转去的其他网站。其他网站的页面只有 `postMessage` 和加载事件，事件中的 URL 是传入的那个：浏览器不向外层页面透露它的导航、标题、历史和错误，`userAgent` 也无法设置。
 - **自动播放的有声视频**：`Video` 是一个 `<video>`，支持全部属性和事件，但浏览器只在用户操作之后才允许有声视频开始播放（静音视频可以自动播放）。
 - **原生组件**：页面用 `player.registerComponent` 按名称注册（见[在网页上注册](./native-components.md#在网页上注册javascript)）；没有注册的名称视图保持为空，并在控制台给出警告。
 - **平台服务**：读取剪贴板（`Clipboard.readText`，`hasText` 也一样）需要安全上下文（HTTPS），并可能询问用户。图片不报告 `onProgress`。

@@ -12,7 +12,7 @@ NSH 用原生视图渲染，所以平台的辅助技术（iOS 和 Mac Catalyst �
 ## 无需任何操作就能得到的
 
 - **文本会被朗读。** 文本元素是一个无障碍元素，标签就是它的文字。没有标签的视图会朗读其内部的文字。
-- **文本里的链接和行内视图可以逐个到达。** 在 iOS 和 macOS 的 VoiceOver 下，文本中每个可按压的片段（嵌套的 `<Text onPress>`、Markdown 链接）各是一个链接，激活即按下它，用链接转子可在链接间跳转；文本里的每个行内视图各是一个元素，在句中它所在的位置被读到。在 iOS 上，给了标签、角色或自身带按压的文本仍是一个元素。
+- **文本里的链接和行内视图可以逐个到达。** 在 iOS 和 macOS 的 VoiceOver 下，文本中每个可按压的片段（嵌套的 `<Text onPress>`、Markdown 链接）各是一个链接，激活即按下它，用链接转子可在链接间跳转；文本里的每个行内视图各是一个元素，在句中它所在的位置被读到。在 iOS 上，给了标签、角色或自身带按压的文本仍是一个元素。在 Android 的 TalkBack 下，用“链接”阅读控件在链接间移动，双击打开当前链接，或文本里唯一的链接；读文本时，行内视图的文字在句中它所在的位置一起读出，每个视图在文本之后也各是一个元素。在 Web 上，行内视图同样在句中它所在的位置被读到，文本的名称也包含其行内视图的文字。
 - **可按压视图是元素。** 带按压或长按处理函数（`.on_press`、`onPress`）的视图默认是无障碍元素，激活它（在 VoiceOver 或 TalkBack 下双击）就会按下它。如果这些按压另有途径可以到达（例如应用自己绘制、按下即放置光标的文本区域），`.accessible(false)`（`accessible={false}`）让这个视图不再是元素，它里面的内容仍会被读到。
 - **输入框是文本框**，带有占位文字、值和键盘。
 - **文字跟随用户的大小设置。** 见[文字大小](#文字大小)。
@@ -69,7 +69,7 @@ view()
 
 ### 角色
 
-角色（`.role(AccessibilityRole::Header)`、`role="header"`）告诉用户这是哪一类元素、如何操作。在 Rust 中它是 `AccessibilityRole` 的一个变体（`Button`、`Header`、`Switch` 等）；TSX 的取值有 `"none"`、`"button"`、`"link"`、`"search"`、`"textbox"`、`"image"`、`"imagebutton"`、`"keyboardkey"`、`"text"`、`"adjustable"`、`"header"`、`"summary"`、`"alert"`、`"status"`、`"checkbox"`、`"combobox"`、`"menu"`、`"menubar"`、`"menuitem"`、`"progressbar"`、`"radio"`、`"radiogroup"`、`"scrollbar"`、`"spinbutton"`、`"switch"`、`"tab"`、`"tablist"`、`"timer"`、`"toolbar"`、`"list"`、`"grid"`、`"table"`、`"rowgroup"`、`"row"`、`"columnheader"`、`"cell"`（[`Table`](../elements/table.md) 各部件的角色），以及 `"listbox"` 和 `"option"`（一组可供选择的选项，例如 [`Select`](../elements/select.md) 弹出的列表，及其中的选项，选中的那项由 `accessibilityState.selected` 标出），`"group"`（一组相关的元素），`"region"`（值得单独到达的一块区域，例如折叠面板的内容），`"navigation"`（在应用内跳转的一组链接，例如分页），`"tree"` 和 `"treeitem"`（可展开、收起的节点，各在自己的 `accessibilityLevel`），`"menuitemcheckbox"` 和 `"menuitemradio"`（可勾选的菜单项，单独勾选或在一组中单选），`"dialog"` 和 `"alertdialog"`（位于应用其余内容之上、以 `accessibilityLabel` 命名的对话框，以及请用户确认某件事的对话框；[`Dialog`](../elements/dialog.md) 默认是 `"dialog"`，除非它的 `role` 另有指定），`"tabpanel"`（标签列表中选中的标签页所显示的内容，标签页用 `accessibilityControls` 指向它；[`DockArea`](../elements/dock.md) 的每个组都是一个）。
+角色（`.role(AccessibilityRole::Header)`、`role="header"`）告诉用户这是哪一类元素、如何操作。在 Rust 中它是 `AccessibilityRole` 的一个变体（`Button`、`Header`、`Switch` 等）；TSX 的取值有 `"none"`、`"button"`、`"link"`、`"search"`、`"textbox"`、`"image"`、`"imagebutton"`、`"keyboardkey"`、`"text"`、`"adjustable"`、`"header"`、`"summary"`、`"alert"`、`"status"`、`"checkbox"`、`"combobox"`、`"menu"`、`"menubar"`、`"menuitem"`、`"progressbar"`、`"radio"`、`"radiogroup"`、`"scrollbar"`、`"spinbutton"`、`"switch"`、`"tab"`、`"tablist"`、`"timer"`、`"toolbar"`、`"list"`、`"grid"`、`"table"`、`"rowgroup"`、`"row"`、`"columnheader"`、`"cell"`（[`Table`](../elements/table.md) 各部件的角色），以及 `"listbox"` 和 `"option"`（一组可供选择的选项，例如 [`Select`](../elements/select.md) 弹出的列表，及其中的选项，选中的那项由 `accessibilityState.selected` 标出），`"group"`（一组相关的元素），`"region"`（值得单独到达的一块区域，例如折叠面板的内容），`"navigation"`（在应用内跳转的一组链接，例如分页），`"tree"` 和 `"treeitem"`（可展开、收起的节点，各在自己的 `accessibilityLevel`），`"menuitemcheckbox"` 和 `"menuitemradio"`（可勾选的菜单项，单独勾选或在一组中单选），`"dialog"` 和 `"alertdialog"`（位于应用其余内容之上、以 `accessibilityLabel` 命名的对话框，以及请用户确认某件事的对话框；[`Dialog`](../elements/dialog.md) 默认是 `"dialog"`，除非它的 `role` 另有指定），`"tabpanel"`（标签列表中选中的标签页所显示的内容，标签页用 `accessibilityControls` 指向它；[`DockArea`](../elements/dock.md) 的每个组都是一个），`"splitter"`（可调整大小的面板之间可移动的分隔条，例如 [`ResizablePanelGroup`](../elements/resizable.md) 的手柄）。
 
 最常用的几个：
 
@@ -80,6 +80,7 @@ view()
 - `"textbox"` 用于用户输入文本的输入框，当它是应用自己的视图而不是 [`Input`](../elements/input.md) 时（后者的原生输入框本身就有这个角色）。
 - `"switch"`、`"checkbox"`、`"radio"` 配合 `accessibilityState.checked`。
 - `"adjustable"` 用于滑块和步进器，配合 `accessibilityValue` 以及 `increment` / `decrement` 操作（[`Slider`](../elements/slider.md) 的每个滑块都是）。
+- `"splitter"` 用于可调整大小的面板之间可移动的分隔条，配合 `accessibilityValue` 以及 `increment` / `decrement` 操作（[`ResizablePanelGroup`](../elements/resizable.md)、[`SplitView`](../elements/split-view.md) 和 [`DockArea`](../elements/dock.md) 的每个手柄都是；iOS 和 Android 将其报作可调节控件）。
 - `"spinbutton"` 用于存放一个数字、也能步进的输入框，配合同样的值和操作（[`NumberInput`](../elements/number-input.md) 的输入框）。
 - `"image"` 用于有意义的图片，并加上标签；装饰性图片应当隐藏。
 
@@ -140,7 +141,7 @@ view()
     )
 ```
 
-状态在 Rust 中是 `AccessibilityState { disabled, selected, checked: Option<Checked>, busy, expanded, pressed: Option<Checked>, current: Option<AccessibilityCurrent>, has_popup, invalid }`，在 TSX 中是 `{ disabled?, selected?, checked?: boolean | "mixed", busy?, expanded?, pressed?: boolean | "mixed", current?: boolean | "page" | "step" | "location" | "date" | "time", hasPopup?, invalid? }`。`pressed` 让按钮成为切换按钮（ARIA 的 `aria-pressed`）；在 Web 上，ARIA 的按钮没有选中状态，`selected` 的按钮读作已按下；一开始未选中的按钮，第一次选中之后才读作切换按钮（要从一开始就这样读，请设置 `pressed`）；`current` 标出一组中的当前项（ARIA 的 `aria-current`）：分页的当前页、向导的当前步骤；`hasPopup` 标出打开弹出层、菜单或列表的触发器（ARIA 的 `aria-haspopup`），它的 `expanded` 表示弹出层是否打开，没有 `hasPopup` 的 `expanded` 元素是就地展开内容的折叠项（`Popover`、`Menu`、`HoverCard`、`Select`、`Combobox` 和 `DatePicker` 会在各自的触发器上设置它）；`invalid` 标出没有通过应用校验的内容（ARIA 的 `aria-invalid`）：文字被拒绝的输入框、必选却留空的下拉选择。读屏随元素一起读出它，`aria-invalid:` 类可以为它设置样式。禁用视图（`.disabled(..)`、`disabled`）也意味着禁用状态。带 `min`、`max` 和 `now` 的 `accessibilityValue` 以百分比朗读；带 `text` 时按原文朗读（"3 of 10"、"Medium"）。
+状态在 Rust 中是 `AccessibilityState { disabled, selected, checked: Option<Checked>, busy, expanded, pressed: Option<Checked>, current: Option<AccessibilityCurrent>, has_popup, invalid, required }`，在 TSX 中是 `{ disabled?, selected?, checked?: boolean | "mixed", busy?, expanded?, pressed?: boolean | "mixed", current?: boolean | "page" | "step" | "location" | "date" | "time", hasPopup?, invalid?, required? }`。`pressed` 让按钮成为切换按钮（ARIA 的 `aria-pressed`）；在 Web 上，ARIA 的按钮没有选中状态，`selected` 的按钮读作已按下；一开始未选中的按钮，第一次选中之后才读作切换按钮（要从一开始就这样读，请设置 `pressed`）；`current` 标出一组中的当前项（ARIA 的 `aria-current`）：分页的当前页、向导的当前步骤；`hasPopup` 标出打开弹出层、菜单或列表的触发器（ARIA 的 `aria-haspopup`），它的 `expanded` 表示弹出层是否打开，没有 `hasPopup` 的 `expanded` 元素是就地展开内容的折叠项（`Popover`、`Menu`、`HoverCard`、`Select`、`Combobox` 和 `DatePicker` 会在各自的触发器上设置它）；`invalid` 标出没有通过应用校验的内容（ARIA 的 `aria-invalid`）：文字被拒绝的输入框、必选却留空的下拉选择。读屏随元素一起读出它，`aria-invalid:` 类可以为它设置样式。`required` 标出提交前必须填写或选择的控件（ARIA 的 `aria-required`），读屏会随元素一起读出它。禁用视图（`.disabled(..)`、`disabled`）也意味着禁用状态。带 `min`、`max` 和 `now` 的 `accessibilityValue` 以百分比朗读；带 `text` 时按原文朗读（"3 of 10"、"Medium"）。
 
 在 iOS 和 Android 上，系统自己没有朗读词的状态（选中、部分选中、展开、收起、当前、无效）由 NSH 提供朗读词。它们使用应用文字显示的语言（[国际化](./i18n.md)），包括 `setLocale` 选择的语言，并随它改变：英文、中文（简体和繁体）、日文或韩文。其他平台用读屏自己的词朗读这些状态。
 
@@ -280,9 +281,11 @@ function Quantity() {
 | `magicTap` | 双指双击 | |
 | `escape` | 双指 Z 字形擦除 | |
 
-带有 `increment` 或 `decrement` 的元素，不论角色如何都是可调整的：图表保持 `"image"` 角色，同样能用 VoiceOver 的轻扫和 TalkBack 的滚动逐个切换数据点，每一步之后读出它的 `accessibilityValue`。
+在 iOS 和 Android 上，带有 `increment` 或 `decrement` 的元素，不论角色如何都是可调整的：图表保持 `"image"` 角色，同样能用 VoiceOver 的轻扫和 TalkBack 的滚动逐个切换数据点，每一步之后读出它的 `accessibilityValue`。
 
 在 macOS 上，`activate` 是元素的按下操作，`increment` / `decrement` 是它的标准可调整操作。
+
+在 Windows 上，屏幕阅读器通过 UI Automation 的 `RangeValue.SetValue` 请求 `increment` 或 `decrement`。目标值与当前值相差不超过 `SmallChange`（取值范围的二十分之一）时，NSH 请求向对应方向增减一步，实际步长由你的处理函数决定。差值更大时，NSH 会拒绝请求。
 
 其他名称都成为自定义操作，以 `label`（或名称）列在 VoiceOver 的操作转子和 TalkBack 的操作菜单中。自定义操作是滑动删除之类手势的无障碍替代：
 
@@ -431,34 +434,31 @@ fn upload() -> impl IntoElement {
 
 ## 减少动态效果
 
-当用户打开 iOS 的"减弱动态效果"或 Android 的"移除动画"时，`reduce_motion()`（Rust）和 `reduceMotion()`（TSX）为 `true`。你的动画按你编写的方式运行，所以用它，或 Tailwind 的 `motion-reduce:` 和 `motion-safe:` 变体，把大幅度的运动替换为淡入淡出或直接切换：
+当用户打开 iOS 的"减弱动态效果"或 Android 的"移除动画"时，`reduce_motion()`（Rust）和 `reduceMotion()`（TSX）为 `true`。动效和布局动画会[自动遵循这一设置](./animation.md#减少动态效果)。其他动画按你编写的方式运行，所以用它，或 Tailwind 的 `motion-reduce:` 和 `motion-safe:` 变体，把大幅度的运动替换为淡入淡出或直接切换：
 
 ```tsx tabs
 import { View } from "nsh";
 import { reduceMotion } from "nsh";
-import { LayoutAnimation } from "nsh";
 
-const toggle = () => {
-  if (!reduceMotion()) LayoutAnimation.configureNext(LayoutAnimation.Presets.spring);
-  expanded.set(!expanded());
-};
+const open = () => (reduceMotion() ? panel.set(0) : panel.spring(0));
 
 <View onPress={open} class="transition active:scale-95 motion-reduce:transition-none" />
 <View class="motion-safe:animate-bounce" />
 ```
 
 ```rust tabs
-use nsh_core::{element::LayoutAnimation, prelude::*};
+use nsh_core::prelude::*;
 
-let toggle = move || {
-    if !reduce_motion() {
-        animate_layout(LayoutAnimation::SPRING);
+let open = move || {
+    if reduce_motion() {
+        panel.set(0.0);
+    } else {
+        panel.spring(0.0, Spring::default());
     }
-    expanded.update(|e| *e = !*e);
 };
 
 view()
-    .on_press(toggle)
+    .on_press(open)
     .when(!reduce_motion(), |v| v.active(|s| s.scale(0.95)))
 ```
 

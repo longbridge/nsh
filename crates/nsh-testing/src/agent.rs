@@ -36,6 +36,7 @@ use nsh_core::time::Instant;
 use nsh_core::{
     MountBatch, NodeId,
     geometry::{Bounds, Point, Points, Size, point, px},
+    platform::Os,
 };
 use nsh_dev::protocol::{
     AccessibilityNode, LayoutNode, PickTarget, SceneQuery, SpanStyle, StepOutcome,
@@ -119,6 +120,10 @@ const LONG_PRESS: Duration = Duration::from_millis(500);
 /// part of its scroll view, so a row far down a long list in a small window
 /// (the gallery's home at 640x480 needs about 30) takes many.
 const SCROLLS_INTO_VIEW: usize = 100;
+
+/// More than the start of a drag takes, in points, before a platform
+/// scrolls with the finger.
+const DRAG_START: f32 = 32.0;
 
 /// How far from its window's origin, in points, a view in an overlay shown
 /// beyond its window counts as on screen: farther than any display reaches,
@@ -332,7 +337,6 @@ struct Setup {
     viewport: Option<Size<Points>>,
 }
 
-#[derive(Default)]
 struct State {
     screen: Screen,
     /// Batches applied so far.
@@ -347,6 +351,36 @@ struct State {
     /// without a step looking.
     errors: Vec<String>,
 }
+
+impl Default for State {
+    fn default() -> Self {
+        let mut screen = Screen::default();
+        screen.set_os(OS);
+        State {
+            screen,
+            batches: 0,
+            last: None,
+            started_at: 0,
+            errors: Vec::new(),
+        }
+    }
+}
+
+/// The platform of the host a [`Model`] is built into: on the web the page
+/// has it, not the process that runs the tests.
+const OS: Os = if cfg!(target_arch = "wasm32") {
+    Os::Web
+} else if cfg!(target_os = "android") {
+    Os::Android
+} else if cfg!(target_os = "ios") {
+    Os::Ios
+} else if cfg!(target_os = "macos") {
+    Os::MacOs
+} else if cfg!(target_os = "windows") {
+    Os::Windows
+} else {
+    Os::Linux
+};
 
 /// How many of the app's errors a [`Model`] keeps for the next step.
 const KEPT_ERRORS: usize = 64;
@@ -927,6 +961,11 @@ pub trait Scene: Send + Sync {
     /// The scroll views around `id`, innermost first, and whether each
     /// scrolls horizontally.
     fn scroll_ancestors(&self, id: NodeId) -> Result<Vec<(NodeId, bool)>, String>;
+    /// Whether scroll view `id` stops on pages or snap points. A gesture
+    /// need not bring a view near an edge any closer to the middle.
+    fn scroll_snaps(&self, _id: NodeId) -> Result<bool, String> {
+        Ok(false)
+    }
     /// The views inside scroll view `id` that take a finger's drag
     /// themselves (responders, pans): a finger scrolling it lands
     /// elsewhere. None where the scene cannot tell.
@@ -1028,9 +1067,9 @@ pub trait Scene: Send + Sync {
         false
     }
     /// Whether a test holds the manual clock ([`Model::move_clock`] with
-    /// [`ClockChange::Pause`]): then no step and no wait moves it, and the
-    /// animations, which a platform times by it, are not a change to wait
-    /// for.
+    /// [`ClockChange::Pause`]): then no wait moves it, and a step only as
+    /// its gesture plays ([`Agent::play`]), and the animations, which a
+    /// platform times by it, are not a change to wait for.
     fn clock_held(&self) -> bool {
         false
     }
@@ -1172,6 +1211,13 @@ impl Scene for Model {
     }
     fn scroll_ancestors(&self, id: NodeId) -> Result<Vec<(NodeId, bool)>, String> {
         Ok(self.lock().screen.scroll_ancestors(id))
+    }
+    fn scroll_snaps(&self, id: NodeId) -> Result<bool, String> {
+        Ok(self
+            .lock()
+            .screen
+            .scroll(id)
+            .is_some_and(|s| s.behavior.paging || s.behavior.snaps()))
     }
     fn drag_takers(&self, id: NodeId) -> Result<Vec<NodeId>, String> {
         Ok(self.lock().screen.drag_takers(id))
@@ -1370,6 +1416,7 @@ impl MenuValue {
                 // A scene's answer is about what a test can ask of a menu.
                 icon: None,
                 symbol: None,
+                subtitle: None,
                 inline: false,
             },
         }
@@ -1428,9 +1475,10 @@ fn pick_of(value: &serde_json::Value) -> Result<Pick, String> {
 
 /// What `model` answers of a host's part of `step` (a query
 /// [`TestStep`], or a [`TestStep::Scene`] question about the model):
-/// `None` for what only the platform's views answer (where a view is, the
-/// viewport, an input's text, animations, a dialog's buttons). The web's
-/// page answers its agent's questions so.
+/// `None` for what only the platform's views answer (where a view is, how
+/// far a scroll view can still scroll, the viewport, an input's text,
+/// animations, a dialog's buttons). The web's page answers its agent's
+/// questions so.
 pub fn answer(model: &Model, step: &TestStep) -> Option<Result<serde_json::Value, String>> {
     use serde_json::{Value, to_value};
     let json = |r: Result<Value, serde_json::Error>| r.map_err(|e| e.to_string());
@@ -1490,6 +1538,7 @@ pub fn answer(model: &Model, step: &TestStep) -> Option<Result<serde_json::Value
             SceneQuery::ScrollAncestors { id } => {
                 model.scroll_ancestors(*id).and_then(|a| json(to_value(a)))
             }
+            SceneQuery::ScrollSnaps { id } => model.scroll_snaps(*id).map(Value::from),
             SceneQuery::DragTakers { id } => model.drag_takers(*id).map(Value::from),
             SceneQuery::LongPressDelay { id } => model.long_press_delay(*id).map(Value::from),
             SceneQuery::Horizontal { id } => model.horizontal(*id).map(Value::from),
@@ -1519,6 +1568,7 @@ pub fn answer(model: &Model, step: &TestStep) -> Option<Result<serde_json::Value
             SceneQuery::OpenedUrls => Ok(Value::from(model.opened_urls())),
             SceneQuery::Bounds { .. }
             | SceneQuery::TextBounds { .. }
+            | SceneQuery::ScrollRoom { .. }
             | SceneQuery::Viewport
             | SceneQuery::InputText { .. }
             | SceneQuery::Animating
@@ -1610,6 +1660,14 @@ impl Scene for RemoteScene {
     }
     fn scroll_ancestors(&self, id: NodeId) -> Result<Vec<(NodeId, bool)>, String> {
         self.query(SceneQuery::ScrollAncestors { id })
+    }
+    fn scroll_snaps(&self, id: NodeId) -> Result<bool, String> {
+        match self.query(SceneQuery::ScrollSnaps { id }) {
+            // A page of an older runtime does not know the question: its
+            // scroll views are scrolled as they were before it.
+            Err(error) if error.contains("unknown variant `scroll_snaps`") => Ok(false),
+            answer => answer,
+        }
     }
     fn drag_takers(&self, id: NodeId) -> Result<Vec<NodeId>, String> {
         self.query(SceneQuery::DragTakers { id })
@@ -1764,9 +1822,12 @@ pub trait Native: Send + Sync {
     /// bounds so the agent can scroll them into view; `None` means the
     /// platform has no displayed view for this node.
     fn bounds(&self, id: NodeId) -> Option<Bounds<Points>>;
-    /// The frame in window coordinates for `app.layout`, including native
+    /// The frame in the app's root for `app.layout`, including native
     /// scrolling. Backends that apply visual transforms in `bounds` can
-    /// supply the frame before those transforms here.
+    /// supply the frame before those transforms here. Backends whose root
+    /// may be anywhere in an embedding app's window supply the frame in the
+    /// root here. A modal in a separate window uses that window's
+    /// coordinates.
     fn layout_bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
         self.bounds(id)
     }
@@ -1890,6 +1951,21 @@ pub trait Native: Send + Sync {
     fn mouse(&self) -> bool {
         false
     }
+    /// A wheel's scroll that ends short of half a page sees the scroll view
+    /// go back to the nearest page or snap point, as a finger's does, rather
+    /// than on to the next one in its direction.
+    fn wheel_goes_back(&self) -> bool {
+        false
+    }
+    /// Scroll view `id` has not come to rest after [`Native::scroll`],
+    /// though it may stand still: the platform waits to see whether more
+    /// comes before a scroll view with pages or snap points goes to one of
+    /// them, or it is on its way there. `false` where [`Native::animating`]
+    /// tells, or the scroll ends at once.
+    fn scroll_ending(&self, id: NodeId) -> bool {
+        let _ = id;
+        false
+    }
     /// A mouse can be plugged in here although fingers scroll and drag
     /// (Android, whose tablets and Chromebooks take one): [`Native::hover`]
     /// moves it. The desktops and the web answer as [`Native::mouse`].
@@ -2007,7 +2083,10 @@ pub trait Native: Send + Sync {
         options: DragOptions,
     ) -> Result<(), String> {
         let _ = (from, to, options);
-        Err("`dragAndHold` runs headless, on Linux, Windows and iOS for now".into())
+        Err(crate::failure::unsupported_here(
+            "dragAndHold",
+            "it runs headless, on Linux, macOS, Windows, iOS and Android for now",
+        ))
     }
     /// Drops local files (`file:` URLs) at `at`, as a file manager's drag
     /// does.
@@ -2018,7 +2097,10 @@ pub trait Native: Send + Sync {
     /// Lets go of the button [`Native::drag_and_hold`] holds, at `at`.
     fn drop_at(&self, at: Point<Points>) -> Result<(), String> {
         let _ = at;
-        Err("`drop` runs headless, on Linux, Windows and iOS for now".into())
+        Err(crate::failure::unsupported_here(
+            "drop",
+            "it runs headless, on Linux, macOS, Windows, iOS and Android for now",
+        ))
     }
     /// Holds modifier keys down (`down`) or lets go of them: the presses,
     /// drags and hovers until then carry them. One that cannot refuses it.
@@ -2401,6 +2483,16 @@ fn is_still(settled: Option<u64>, activity: Activity, changing: bool) -> bool {
         && !changing
 }
 
+/// Active pointer owned by [`Agent::drag_and_hold`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct HeldPointer {
+    at: Point<Points>,
+    /// Remaining milliseconds of the velocity window that a moving held drag
+    /// must rest through before lifting under a paused manual clock so it
+    /// releases at rest with zero velocity. Zero for stationary holds.
+    rest_ms: u64,
+}
+
 /// Takes test steps on a host's app ([`Model`], [`Native`]).
 pub struct Agent {
     scene: std::sync::Arc<dyn Scene>,
@@ -2408,7 +2500,7 @@ pub struct Agent {
     /// The window's size the scene was told last.
     viewport: Mutex<Option<Size<Points>>>,
     /// Where a `dragAndHold` left the pointer down.
-    held: Mutex<Option<Point<Points>>>,
+    held: Mutex<Option<HeldPointer>>,
     /// The batches the app had applied when a step last ended with it quiet
     /// ([`Agent::settled`]): a step that looks for a view next finds the app
     /// as quiet as it left it when no batch came since.
@@ -2564,7 +2656,7 @@ impl Agent {
                 done(self.check())
             }
             TestStep::Clock { change } => {
-                done(self.scene.move_clock(change).and_then(|()| self.settled()))
+                done(self.advance_clock(change).and_then(|()| self.settled()))
             }
             TestStep::WaitFor {
                 selector,
@@ -2778,6 +2870,7 @@ impl Agent {
             SceneQuery::ScrollAncestors { id } => {
                 scene.scroll_ancestors(id).and_then(|a| json(to_value(a)))
             }
+            SceneQuery::ScrollSnaps { id } => scene.scroll_snaps(id).map(Value::from),
             SceneQuery::DragTakers { id } => scene.drag_takers(id).map(Value::from),
             SceneQuery::LongPressDelay { id } => scene.long_press_delay(id).map(Value::from),
             SceneQuery::Horizontal { id } => scene.horizontal(id).map(Value::from),
@@ -2815,6 +2908,11 @@ impl Agent {
                     [b.origin.x.0, b.origin.y.0, b.size.width.0, b.size.height.0]
                 })))
             }
+            SceneQuery::ScrollRoom { id, horizontal } => json(to_value(
+                self.native
+                    .scroll_room(id, horizontal)
+                    .map(|(back, on)| [back.0, on.0]),
+            )),
             SceneQuery::Viewport => {
                 let v = self.native.viewport();
                 json(to_value([v.width.0, v.height.0]))
@@ -2906,7 +3004,7 @@ impl Agent {
         layout.clipped = scrollers.iter().any(|&(scroller, _)| {
             self.native
                 .layout_bounds(scroller)
-                .is_some_and(|b| b.intersect(&bounds) != bounds)
+                .is_some_and(|b| crate::screen::cuts(&b, &bounds))
         });
         Ok(Some(layout))
     }
@@ -3107,10 +3205,34 @@ impl Agent {
         // before the step acts, once: between the gestures only the view's
         // own movement is waited for ([`Agent::stopped`]).
         self.settled()?;
-        Ok(self
+        let at = self
             .native
             .bounds(id)
-            .map_or(at, |b| local.map_or(b.center(), |p| b.origin + p)))
+            .map_or(at, |b| local.map_or(b.center(), |p| b.origin + p));
+        // Where it rests now, a scroll view may still hide it, or hide it
+        // again (a page that went back): a press there would reach what is
+        // beside the scroll view, and the step would pass.
+        for (scroller, horizontal) in self.scene.scroll_ancestors(id)? {
+            let Some(b) = self.native.bounds(scroller) else {
+                continue;
+            };
+            let (start, length, along) = if horizontal {
+                (b.origin.x.0, b.size.width.0, at.x.0)
+            } else {
+                (b.origin.y.0, b.size.height.0, at.y.0)
+            };
+            // One collapsed to nothing shows nothing wherever it is.
+            if length >= 1.0 && !(start - 1.0..=start + length + 1.0).contains(&along) {
+                return Err(format!(
+                    "`{selector}` did not come into view: scrolling left its middle at {along:.0} \
+                     {}, outside the scroll view around it ({start:.0} to {:.0}); {}",
+                    if horizontal { "across" } else { "down" },
+                    start + length,
+                    self.on_screen()
+                ));
+            }
+        }
+        Ok(at)
     }
 
     /// [`Agent::scroll_into_view`]'s gestures: the view's middle, and
@@ -3186,6 +3308,9 @@ impl Agent {
         // The gestures that moved nothing: each moves the finger elsewhere
         // ([`anchor`]).
         let mut misses = 0;
+        // The scroll view the last drag past half a page went in, and
+        // whether towards its end.
+        let mut turned = None;
         for _ in 0..SCROLLS_INTO_VIEW {
             let bounds = self.native.bounds(id).ok_or_else(not_on_screen)?;
             let at = local.map_or(bounds.center(), |p| bounds.origin + p);
@@ -3213,17 +3338,30 @@ impl Agent {
             // out, or near its edge (where a finger does not press and bars,
             // the home indicator and fades sit), else the outermost one
             // when the window does.
-            let hiding = scrollers.iter().find_map(|&(scroller, horizontal)| {
-                let b = shown(scroller, horizontal)?;
-                (!well_inside(&b, at, horizontal) && can_move(scroller, horizontal, &b))
-                    .then_some((scroller, horizontal, b))
-            });
-            let hiding = hiding.or_else(|| {
-                let &(s, h) = scrollers.last()?;
-                (!well_inside(&window, at, h)).then_some(())?;
-                let b = shown(s, h)?;
-                can_move(s, h, &b).then_some((s, h, b))
-            });
+            let mut hiding = None;
+            for (index, &(scroller, horizontal)) in scrollers.iter().enumerate() {
+                let Some(b) = shown(scroller, horizontal) else {
+                    continue;
+                };
+                let outer = index + 1 == scrollers.len();
+                if well_inside(&b, at, horizontal)
+                    && (!outer || well_inside(&window, at, horizontal))
+                {
+                    continue;
+                }
+                // Even a small wheel gesture can turn a page. Once the
+                // point shows, trying to center it can flip back and forth.
+                if b.contains(&at)
+                    && (!outer || window.contains(&at))
+                    && self.scene.scroll_snaps(scroller)?
+                {
+                    continue;
+                }
+                if can_move(scroller, horizontal, &b) {
+                    hiding = Some((scroller, horizontal, b));
+                    break;
+                }
+            }
             let Some((scroll, horizontal, scroller)) = hiding else {
                 return arrived(at, before.is_some());
             };
@@ -3257,6 +3395,12 @@ impl Agent {
                 at.y.0 > scroller.center().y.0
             };
             let Some(along) = anchor(misses, to_start) else {
+                if turned.is_some() && self.native.bounds(scroll).is_some_and(|b| !b.contains(&at))
+                {
+                    // Not even the longer drags showed it: a press there
+                    // would reach what is beside the scroll view.
+                    break;
+                }
                 // No gesture moves it any more (its scroll view's end): it
                 // is pressed where it is when it shows.
                 return arrived(at, before.is_some());
@@ -3283,7 +3427,49 @@ impl Agent {
             // end) less a tenth, a tenth at least.
             let toward = if distance > 0.0 { along } else { 1.0 - along };
             let room = extent * (toward - 0.1).max(0.1);
-            let mut step = distance.clamp(-room, room);
+            let mut far = distance.abs().min(room);
+            // A finger that lifts before half a page sees the page go back,
+            // and so does the wheel of some platforms.
+            // After a drag that moved nothing, the next one goes past the
+            // half, by a quarter more at most: out of a short scroll view
+            // where it has to, but not out of the window. Snap points are
+            // taken to lie as far apart as pages; where they lie closer, it
+            // is no longer than brings the view to the middle, or to the
+            // far quarter of what little shows.
+            let to_end = distance > 0.0;
+            if turned == Some((scroll, !to_end)) {
+                // It took the view past what shows: the view lies between
+                // two stops, and more drags would take it to and fro.
+                break;
+            }
+            let wheel = self.native.mouse();
+            if misses > 0
+                && (!wheel || self.native.wheel_goes_back())
+                && self.scene.scroll_snaps(scroll)?
+            {
+                turned = Some((scroll, to_end));
+                let page = self.native.bounds(scroll).map_or(extent, |b| length(&b));
+                let half = page * 0.5;
+                let past = DRAG_START.min(half);
+                let along = |p: Point<Points>| if horizontal { p.x.0 } else { p.y.0 };
+                let away = (along(at) - along(scroller.center())).abs();
+                let start = along(window.origin);
+                let edge = if to_end {
+                    along(middle) - start
+                } else {
+                    start + length(&window) - along(middle)
+                };
+                let turn = away.clamp(half + past, half + past.max(page * 0.25));
+                // The pointer stays where it is as its wheel turns.
+                let reach = if wheel {
+                    f32::INFINITY
+                } else {
+                    edge - length(&window) * 0.1
+                };
+                let most = reach.min(away + extent * 0.25);
+                far = far.max(turn.min(most));
+            }
+            let mut step = far.copysign(distance);
             // Do not cross the content's edge within this gesture either:
             // its remainder can pull a sheet down or start a refresh.
             if let Some((start, end)) = self.native.scroll_room(scroll, horizontal) {
@@ -3295,8 +3481,9 @@ impl Agent {
                 Point::new(Points(0.0), Points(step))
             };
             self.clear_quiet();
-            self.native.scroll(middle, delta);
-            self.stopped(id)?;
+            self.play(|| self.native.scroll(middle, delta))?;
+            let ends = self.native.scroll_ending(scroll) && self.scene.scroll_snaps(scroll)?;
+            self.stopped(id, ends.then_some(scroll))?;
             before = Some(at);
         }
         Err(format!(
@@ -3429,10 +3616,54 @@ impl Agent {
             s.spawn(|| self.native.long_press(at, hold));
             std::thread::sleep(LANDING);
             let ms = hold.saturating_sub(LANDING).as_millis() as u64;
-            self.scene
-                .move_clock(nsh_dev::protocol::ClockChange::RunFor { ms })
+            self.advance_clock(nsh_dev::protocol::ClockChange::RunFor { ms })
         });
         moved.and_then(|()| self.settled())
+    }
+
+    /// Moves the app's manual clock and deducts elapsed app time from any
+    /// active held drag's remaining rest window.
+    fn advance_clock(&self, change: nsh_dev::protocol::ClockChange) -> Result<(), String> {
+        self.scene.move_clock(change)?;
+        if let nsh_dev::protocol::ClockChange::RunFor { ms }
+        | nsh_dev::protocol::ClockChange::FastForward { ms } = change
+            && let Some(held) = self.held.lock().unwrap().as_mut()
+        {
+            held.rest_ms = held.rest_ms.saturating_sub(ms);
+        }
+        Ok(())
+    }
+
+    /// Plays a gesture, which takes the platform some frames. While a test
+    /// holds the app's clock, the clock moves along by the time it takes, a
+    /// display frame at a time, as headless: the platform times by it where
+    /// the gesture brings what it moves.
+    fn play<T: Send>(&self, gesture: impl FnOnce() -> T + Send) -> Result<T, String> {
+        if !self.scene.clock_held() {
+            return Ok(gesture());
+        }
+        let mut at = Instant::now();
+        let mut move_to = |now: Instant| {
+            let ms = now.saturating_duration_since(at).as_millis() as u64;
+            at += Duration::from_millis(ms);
+            self.advance_clock(nsh_dev::protocol::ClockChange::RunFor { ms })
+        };
+        std::thread::scope(|s| {
+            let gesture = s.spawn(|| (gesture(), Instant::now()));
+            loop {
+                std::thread::sleep(FRAME);
+                if gesture.is_finished() {
+                    break;
+                }
+                move_to(Instant::now())?;
+            }
+            let (done, ended) = gesture
+                .join()
+                .unwrap_or_else(|e| std::panic::resume_unwind(e));
+            // No further, however long the app took over the last frame:
+            // the test moves the clock from there.
+            move_to(ended).map(|()| done)
+        })
     }
 
     /// Focuses the input `selector` names by pressing it.
@@ -3491,7 +3722,7 @@ impl Agent {
         } else {
             Point::new(Points(0.0), Points(distance))
         };
-        self.native.scroll(at, delta);
+        self.play(|| self.native.scroll(at, delta))?;
         self.settled()
     }
 
@@ -3609,18 +3840,41 @@ impl Agent {
         y: f32,
         options: DragOptions,
     ) -> Result<(), String> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
         self.release_held()?;
         let (_, at) = self.find(selector, "view", PickTarget::View)?;
         let to = Point::new(at.x + Points(x), at.y + Points(y));
-        self.native.drag_and_hold(at, to, options)?;
-        *self.held.lock().unwrap() = Some(to);
+        let held_down = AtomicBool::new(false);
+        let played = self.play(|| {
+            self.native.drag_and_hold(at, to, options)?;
+            held_down.store(true, Ordering::Release);
+            Ok::<(), String>(())
+        });
+        if held_down.load(Ordering::Acquire) {
+            let rest_ms = if to == at {
+                0
+            } else {
+                nsh_core::input::VELOCITY_WINDOW as u64
+            };
+            *self.held.lock().unwrap() = Some(HeldPointer { at: to, rest_ms });
+        }
+        played??;
         self.settled()
     }
 
     /// Clearing the owner follows a successful Up; a failed release can be retried.
     fn release_held(&self) -> Result<bool, String> {
         let mut held = self.held.lock().unwrap();
-        let Some(at) = *held else { return Ok(false) };
+        let Some(state) = held.as_mut() else {
+            return Ok(false);
+        };
+        if self.scene.clock_held() && state.rest_ms > 0 {
+            self.scene
+                .move_clock(nsh_dev::protocol::ClockChange::RunFor { ms: state.rest_ms })?;
+            state.rest_ms = 0;
+        }
+        let at = state.at;
         self.native.drop_at(at)?;
         *held = None;
         Ok(true)
@@ -3637,7 +3891,7 @@ impl Agent {
         self.release_held()?;
         let (_, at) = self.find(selector, "view", PickTarget::View)?;
         let to = Point::new(at.x + Points(x), at.y + Points(y));
-        self.native.drag(at, to, options)?;
+        self.play(|| self.native.drag(at, to, options))??;
         self.settled()
     }
 
@@ -3680,10 +3934,10 @@ impl Agent {
             let clock_left = moved.map(|moved| timeout.saturating_sub(moved));
             let left = timeout.saturating_sub(started.elapsed());
             if left.is_zero() && clock_left.is_none_or(|l| l.is_zero()) {
-                let what = if gone { "gone" } else { "showing" };
+                let what = crate::failure::waited_for(selector, gone);
                 return Err(format!(
                     "{}; {}",
-                    crate::failure::never_happened(&format!("`{selector}` {what}"), timeout),
+                    crate::failure::never_happened(&what, timeout),
                     self.on_screen()
                 ));
             }
@@ -3703,8 +3957,7 @@ impl Agent {
     fn next_frame(&self, seen: u64, left: Duration) -> Result<Duration, String> {
         // Whole milliseconds, one at least: the wait's time runs out.
         let ms = left.min(FRAME).as_millis().max(1) as u64;
-        self.scene
-            .move_clock(nsh_dev::protocol::ClockChange::RunFor { ms })?;
+        self.advance_clock(nsh_dev::protocol::ClockChange::RunFor { ms })?;
         self.scene.wait_for_batch(seen, FRAME_LOOK);
         Ok(Duration::from_millis(ms))
     }
@@ -3798,8 +4051,10 @@ impl Agent {
     /// bounds the same over a few polls ([`SETTLE`] at most). What else the
     /// app does meanwhile (a ticking timer, an animation of its own) does
     /// not hold the next gesture back, as it holds a step's end
-    /// ([`Agent::settled`]).
-    fn stopped(&self, id: NodeId) -> Result<(), String> {
+    /// ([`Agent::settled`]). `ends`: only once that scroll view has come to
+    /// rest too ([`Native::scroll_ending`]), on the page it turns or goes
+    /// back to (on a clock the test holds it does not by itself).
+    fn stopped(&self, id: NodeId, ends: Option<NodeId>) -> Result<(), String> {
         const STILL: usize = 3;
         let start = Instant::now();
         let mut last = self.native.bounds(id);
@@ -3807,7 +4062,10 @@ impl Agent {
         while still < STILL && start.elapsed() < SETTLE {
             std::thread::sleep(POLL);
             let now = self.native.bounds(id);
-            if now == last {
+            if !self.scene.clock_held() && ends.is_some_and(|id| self.native.scroll_ending(id)) {
+                still = 0;
+                last = now;
+            } else if now == last {
                 still += 1;
             } else {
                 still = 0;
@@ -3994,6 +4252,11 @@ mod tests {
     /// gives them, as the engine's events.
     struct Fake(EngineControl, Arc<Mutex<Vec<String>>>, Option<Arc<Model>>);
 
+    impl Fake {
+        /// How long a scroll or a drag takes.
+        const GESTURE: Duration = Duration::from_millis(100);
+    }
+
     impl Native for Fake {
         fn bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
             Some(Bounds::new(
@@ -4020,8 +4283,11 @@ mod tests {
             }
         }
         fn long_press(&self, _: Point<Points>, _: Duration) {}
-        fn scroll(&self, _: Point<Points>, _: Point<Points>) {}
+        fn scroll(&self, _: Point<Points>, _: Point<Points>) {
+            std::thread::sleep(Fake::GESTURE);
+        }
         fn drag(&self, _: Point<Points>, _: Point<Points>, _: DragOptions) -> Result<(), String> {
+            std::thread::sleep(Fake::GESTURE);
             Ok(())
         }
         fn type_text(&self, text: &str) {
@@ -4052,6 +4318,68 @@ mod tests {
             Ok(())
         }
         fn quit(&self) {}
+    }
+
+    #[component]
+    fn Rows() -> impl IntoElement {
+        // Is busy for longer than the gesture that comes to it takes.
+        set_timeout(Fake::GESTURE / 2, || {
+            std::thread::sleep(Fake::GESTURE * 3);
+        });
+        scroll().child(text("Row"))
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_gesture_moves_a_held_clock_by_the_time_it_takes() {
+        use nsh_dev::protocol::ClockChange;
+        let model = Arc::new(Model::default());
+        let mut environment = nsh_dev::protocol::TestEnvironment::default();
+        environment.clock = Some(0.0);
+        model.set_up(Vec::new(), false, environment, Arc::new(|_| {}));
+        let mut config = EngineConfig::new(crate::windowed_root::<Rows>());
+        model.set_up_engine(&mut config);
+        let clock = config.clock.clone();
+        let (engine, batches) = crate::start(config).unwrap();
+        model.engine_started(engine.control());
+        let feeding = model.clone();
+        std::thread::spawn(move || {
+            while let Ok(batch) = batches.recv() {
+                feeding.apply(&batch);
+            }
+        });
+        let agent = Agent::new(
+            model.clone(),
+            Box::new(Fake(engine.control(), Arc::default(), Some(model.clone()))),
+        );
+        let moved = |step: TestStep| {
+            let before = clock.now();
+            let done = StepOutcome::Done {
+                value: serde_json::Value::Null,
+            };
+            assert_eq!(agent.take(step), done);
+            clock.now() - before
+        };
+        moved(TestStep::Ready { timeout_ms: 5000 });
+        moved(TestStep::Clock {
+            change: ClockChange::Pause,
+        });
+        let scroll = TestStep::Scroll {
+            selector: "Row".into(),
+            distance: 100.0,
+        };
+        let by = moved(scroll);
+        assert!(
+            (Fake::GESTURE..Fake::GESTURE * 3).contains(&by),
+            "no longer than the gesture: {by:?}"
+        );
+        let drag = TestStep::Drag {
+            selector: "Row".into(),
+            x: 0.0,
+            y: 100.0,
+            hold_ms: None,
+        };
+        assert!(moved(drag) >= Fake::GESTURE);
     }
 
     #[test]
@@ -4100,14 +4428,58 @@ mod tests {
         pressed: Arc<Mutex<Vec<f32>>>,
         /// Where each press landed, across the window.
         pressed_x: Arc<Mutex<Vec<f32>>>,
+        /// How far apart it stops, when it does: a finger that lifts leaves
+        /// it at the nearest stop.
+        stops: Option<f32>,
+        /// A mouse's wheel scrolls it.
+        mouse: bool,
+        /// Its wheel's scroll ends only this much later, and the scroll view
+        /// goes to a stop then: the nearest one if it `goes_back`, else the
+        /// next one the wheel's way.
+        ends_after: Option<Duration>,
+        goes_back: bool,
+        /// Another scroll comes as soon as one ends.
+        endless: bool,
+        /// Where it goes once the last scroll ends.
+        rest: Mutex<Option<(Instant, f32)>>,
+        /// How far a finger goes before the content moves with it.
+        taken: f32,
+        /// The scroll view is this tall instead, in the middle of the window.
+        short: Option<f32>,
+        /// Such a scroll view starts here instead, down the window.
+        start: Option<f32>,
     }
 
     impl Page {
         const LENGTH: f32 = 560.0;
         const CONTENT: f32 = 3000.0;
 
+        /// How far it is scrolled now.
+        fn offset(&self) -> f32 {
+            let mut offset = self.offset.lock().unwrap();
+            if let Some((_, to)) = self
+                .rest
+                .lock()
+                .unwrap()
+                .take_if(|(since, _)| self.ends_after.is_some_and(|t| since.elapsed() >= t))
+            {
+                *offset = to;
+            }
+            *offset
+        }
+
         fn length(&self) -> f32 {
-            if self.collapsed { 0.5 } else { Page::LENGTH }
+            match self.short {
+                Some(short) => short,
+                None if self.collapsed => 0.5,
+                None => Page::LENGTH,
+            }
+        }
+
+        /// Where the scroll view starts, down the window.
+        fn top(&self) -> f32 {
+            let middle = self.short.map_or(0.0, |short| (640.0 - short) / 2.0);
+            self.start.unwrap_or(middle)
         }
 
         /// How far it scrolls at most.
@@ -4124,8 +4496,8 @@ mod tests {
         }
         fn layout_bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
             let y = match id {
-                2 => 0.0,
-                4 => self.insets.0 + self.target - *self.offset.lock().unwrap(),
+                2 => self.top(),
+                4 => self.top() + self.insets.0 + self.target - self.offset(),
                 _ => return None,
             };
             let height = if id == 2 { self.length() } else { 40.0 };
@@ -4135,7 +4507,7 @@ mod tests {
             ))
         }
         fn scroll_room(&self, _: NodeId, _: bool) -> Option<(Points, Points)> {
-            let offset = *self.offset.lock().unwrap();
+            let offset = self.offset();
             Some((px(offset), px(self.end() - offset)))
         }
         fn scroll_insets(&self, _: NodeId, _: bool) -> (Points, Points) {
@@ -4147,6 +4519,16 @@ mod tests {
         fn viewport(&self) -> Size<Points> {
             size(px(320.0), px(640.0))
         }
+        fn mouse(&self) -> bool {
+            self.mouse
+        }
+        fn wheel_goes_back(&self) -> bool {
+            self.goes_back
+        }
+        fn scroll_ending(&self, _: NodeId) -> bool {
+            self.offset();
+            self.endless || self.rest.lock().unwrap().is_some()
+        }
         fn press(&self, at: Point<Points>) {
             self.pressed.lock().unwrap().push(at.y.0);
             self.pressed_x.lock().unwrap().push(at.x.0);
@@ -4156,8 +4538,34 @@ mod tests {
             let mut landed = self.landed.lock().unwrap();
             landed.push(at.y.0);
             if !self.undone.contains(&landed.len()) {
+                let from = self.offset();
                 let mut offset = self.offset.lock().unwrap();
-                *offset = (*offset + delta.y.0).clamp(0.0, self.end());
+                let moved = (delta.y.0.abs() - self.taken).max(0.0);
+                let mut to = from + moved.copysign(delta.y.0);
+                if self.ends_after.is_some() {
+                    let stops = self.stops.expect("where it goes to");
+                    let rest = if self.goes_back {
+                        (to / stops).round()
+                    } else if delta.y.0 > 0.0 {
+                        (to / stops).ceil()
+                    } else {
+                        (to / stops).floor()
+                    };
+                    let rest = (rest * stops).clamp(0.0, self.end());
+                    *self.rest.lock().unwrap() = Some((Instant::now(), rest));
+                } else if let Some(stops) = self.stops {
+                    to = (to / stops).round() * stops;
+                    // The finger stays clear of the window's edges, what a
+                    // wheel turns by within the scroll view.
+                    let lifted = at.y.0 - delta.y.0;
+                    let inside = if self.mouse {
+                        self.top()..=self.top() + self.length()
+                    } else {
+                        56.0..=584.0
+                    };
+                    assert!(inside.contains(&lifted), "{lifted}");
+                }
+                *offset = to.clamp(0.0, self.end());
             }
         }
         fn drag(&self, _: Point<Points>, _: Point<Points>, _: DragOptions) -> Result<(), String> {
@@ -4342,6 +4750,411 @@ mod tests {
             ],
         });
         model
+    }
+
+    #[test]
+    fn a_visible_point_at_a_page_edge_does_not_turn_the_page() {
+        use nsh_core::{MountItem, ScrollBehavior};
+
+        let model = page_model();
+        model.apply(&MountBatch {
+            items: vec![
+                MountItem::ScrollConfig {
+                    id: 2,
+                    horizontal: true,
+                    scrollbar_visible: false,
+                    replaced: false,
+                    scroll_value: None,
+                    pull_value: None,
+                    keyboard_dismiss: Default::default(),
+                    mirrored: false,
+                },
+                MountItem::ScrollBehavior {
+                    id: 2,
+                    behavior: Box::new(ScrollBehavior {
+                        paging: true,
+                        ..Default::default()
+                    }),
+                },
+            ],
+        });
+        let remote_model = model.clone();
+        let remote = Arc::new(RemoteScene::new(move |step| {
+            answer(&remote_model, &step).unwrap()
+        }));
+        for scene in [model as Arc<dyn Scene>, remote] {
+            let page = Page {
+                offset: Mutex::new(Page::LENGTH),
+                target: Page::LENGTH + 200.0,
+                ..Page::default()
+            };
+            let landed = page.landed.clone();
+            let agent = Agent::new(scene, Box::new(page));
+            // The two points lie in the outer tenth of both the page and the
+            // window. A wheel gesture in either direction would turn the page.
+            for x in [28.0, 292.0] {
+                let local = point(px(x), px(20.0));
+                let (at, scrolled) = agent.bring_into_view(4, "view:4", Some(local)).unwrap();
+                assert_eq!(at, point(px(x), px(220.0)));
+                assert!(!scrolled);
+            }
+            assert!(landed.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_snap_point_keeps_visible_rows_but_scrolls_covered_ones_into_view() {
+        use nsh_core::{MountItem, ScrollBehavior};
+
+        let model = page_model();
+        model.apply(&MountBatch {
+            items: vec![MountItem::ScrollBehavior {
+                id: 2,
+                behavior: Box::new(ScrollBehavior {
+                    snap_interval: px(280.0),
+                    ..Default::default()
+                }),
+            }],
+        });
+        let bring = |y: f32| {
+            let page = Page {
+                offset: Mutex::new(280.0),
+                target: 280.0 + y - 20.0,
+                insets: (60.0, 0.0),
+                ..Page::default()
+            };
+            Agent::new(model.clone(), Box::new(page))
+                .bring_into_view(4, "view:4", None)
+                .unwrap()
+        };
+        // Positions relative to the first point clear of the top bar.
+        assert_eq!(bring(28.0), (point(px(160.0), px(88.0)), false));
+        for y in [-20.0, 525.0] {
+            let (at, scrolled) = bring(y);
+            assert!(scrolled);
+            assert!((60.0..Page::LENGTH).contains(&at.y.0), "{at:?}");
+        }
+    }
+
+    /// Presses view 4 in a scroll view that stops at pages, or `stops`
+    /// apart: where the press landed, if it did, and how many drags came
+    /// before it.
+    fn press_snapping(stops: Option<f32>, page: Page) -> (Option<f32>, usize) {
+        use nsh_core::{MountItem, ScrollBehavior};
+
+        let model = page_model();
+        model.apply(&MountBatch {
+            items: vec![MountItem::ScrollBehavior {
+                id: 2,
+                behavior: Box::new(ScrollBehavior {
+                    paging: stops.is_none(),
+                    snap_interval: px(stops.unwrap_or_default()),
+                    ..Default::default()
+                }),
+            }],
+        });
+        let page = Page {
+            stops: stops.or(Some(page.length())),
+            ..page
+        };
+        let (pressed, landed) = (page.pressed.clone(), page.landed.clone());
+        let outcome = Agent::new(model, Box::new(page)).take(TestStep::Press {
+            selector: "view:4".into(),
+        });
+        let pressed = pressed.lock().unwrap().first().copied();
+        match outcome {
+            StepOutcome::Done { .. } => assert!(pressed.is_some()),
+            StepOutcome::Failed { message } => {
+                assert!(
+                    message.starts_with("`view:4` did not come into view"),
+                    "{message}"
+                );
+                assert_eq!(pressed, None);
+            }
+        }
+        (pressed, landed.lock().unwrap().len())
+    }
+
+    #[test]
+    fn a_finger_turns_the_page_to_a_view_near_its_edge() {
+        // What the start of a drag takes: nothing, as on iOS, and more.
+        for taken in [0.0, 10.0, 24.0] {
+            let press = |target: f32, offset: f32| {
+                let page = Page {
+                    offset: Mutex::new(offset),
+                    target,
+                    taken,
+                    ..Page::default()
+                };
+                press_snapping(None, page)
+            };
+            // At the top of the next page and at the bottom of the one
+            // before: the first drag ends before half the page, which goes
+            // back.
+            assert_eq!(press(560.0, 0.0), (Some(20.0), 2), "{taken}");
+            assert_eq!(press(1080.0, 1120.0), (Some(540.0), 2), "{taken}");
+            // Two pages on and back, a page a drag.
+            assert_eq!(press(1120.0, 0.0), (Some(20.0), 3), "{taken}");
+            assert_eq!(press(520.0, 1120.0), (Some(540.0), 3), "{taken}");
+        }
+        // Short pages: the finger leaves them to go half of one, and turns
+        // one at a time.
+        for (short, target, offset, taken, drags) in [
+            (40.0, 40.0, 0.0, 10.0, 2),
+            (40.0, 40.0, 80.0, 10.0, 2),
+            (20.0, 50.0, 0.0, 0.0, 4),
+        ] {
+            let page = Page {
+                offset: Mutex::new(offset),
+                target,
+                taken,
+                short: Some(short),
+                ..Page::default()
+            };
+            let pressed = (Some(320.0), drags);
+            assert_eq!(press_snapping(None, page), pressed, "{target} {offset}");
+        }
+    }
+
+    #[test]
+    fn a_wheel_turns_a_page_from_inside_it() {
+        // One undone makes the next no longer than the scroll view.
+        let page = Page {
+            target: 40.0,
+            undone: vec![1],
+            mouse: true,
+            short: Some(40.0),
+            ..Page::default()
+        };
+        assert_eq!(press_snapping(None, page), (Some(320.0), 2));
+    }
+
+    #[test]
+    fn a_wheel_that_goes_back_turns_the_page_to_a_view_near_its_edge() {
+        // Pages as tall as the fixture's of the gallery are wide and tall,
+        // and short ones.
+        for length in [390.0, 210.0, 40.0] {
+            let press = |target: f32, offset: f32| {
+                let page = Page {
+                    offset: Mutex::new(offset),
+                    target,
+                    mouse: true,
+                    goes_back: true,
+                    ends_after: Some(Duration::from_millis(150)),
+                    short: Some(length),
+                    ..Page::default()
+                };
+                press_snapping(None, page)
+            };
+            // The view is 40 points tall: its middle at the start of a page,
+            // and at the end of one.
+            let top = (640.0 - length) / 2.0;
+            let (first, last) = (Some(top + 20.0), Some(top + length - 20.0));
+            // The next page and the one before: the first scroll goes back.
+            assert_eq!(press(length, 0.0), (first, 2), "{length}");
+            let before = length * 2.0 - 40.0;
+            assert_eq!(press(before, length * 2.0), (last, 2), "{length}");
+            // Two pages on and back, a page a scroll.
+            assert_eq!(press(length * 2.0, 0.0), (first, 3), "{length}");
+            assert_eq!(press(length - 40.0, length * 2.0), (last, 3), "{length}");
+        }
+        // At the window's top and bottom, where a finger that stays clear of
+        // the window's edge has no room for half a page: the wheel does.
+        for (start, target, offset, pressed) in
+            [(0.0, 210.0, 0.0, 20.0), (430.0, 380.0, 420.0, 620.0)]
+        {
+            let page = Page {
+                offset: Mutex::new(offset),
+                target,
+                mouse: true,
+                goes_back: true,
+                ends_after: Some(Duration::from_millis(150)),
+                short: Some(210.0),
+                start: Some(start),
+                ..Page::default()
+            };
+            assert_eq!(press_snapping(None, page), (Some(pressed), 2), "{start}");
+        }
+    }
+
+    #[test]
+    fn a_page_that_turns_after_a_pause_is_pressed_once_it_has() {
+        // Longer than the agent waits for the app to be quiet, as the pause
+        // and the turn take together.
+        let page = |target: f32, offset: f32| Page {
+            offset: Mutex::new(offset),
+            target,
+            mouse: true,
+            ends_after: Some(Duration::from_millis(400)),
+            short: Some(390.0),
+            ..Page::default()
+        };
+        let (first, last) = (Some(145.0), Some(495.0));
+        for (page, pressed) in [(page(390.0, 0.0), first), (page(740.0, 780.0), last)] {
+            let start = Instant::now();
+            assert_eq!(press_snapping(None, page), (pressed, 1));
+            // No longer than the page takes: not all the time it may take.
+            assert!(start.elapsed() < SETTLE, "{:?}", start.elapsed());
+        }
+    }
+
+    #[test]
+    fn a_scroll_is_not_waited_for_while_the_clock_is_held() {
+        // Its page turns only once the test moves the clock.
+        let model = page_model();
+        model.clock_held.store(true, Ordering::Release);
+        let page = Page {
+            target: 390.0,
+            mouse: true,
+            ends_after: Some(Duration::from_millis(1)),
+            endless: true,
+            short: Some(390.0),
+            ..Page::default()
+        };
+        let agent = Agent::new(model, Box::new(page));
+        let start = Instant::now();
+        agent.stopped(4, Some(2)).unwrap();
+        assert!(start.elapsed() < SETTLE, "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn a_scroll_view_that_never_rests_does_not_hold_the_step() {
+        let page = Page {
+            target: 390.0,
+            mouse: true,
+            ends_after: Some(Duration::from_millis(1)),
+            endless: true,
+            short: Some(390.0),
+            ..Page::default()
+        };
+        let start = Instant::now();
+        assert_eq!(press_snapping(None, page), (Some(145.0), 1));
+        assert!(start.elapsed() < SETTLE * 2, "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn a_view_scrolling_leaves_outside_its_scroll_view_fails_the_press() {
+        // A wheel that moves nothing, with pages and without: the view stays
+        // in the window, below the scroll view.
+        let page = |undone| Page {
+            target: 170.0,
+            mouse: true,
+            short: Some(160.0),
+            undone,
+            ..Page::default()
+        };
+        assert_eq!(press_snapping(None, page(vec![1, 2, 3])), (None, 3));
+        let press = |page: Page| {
+            let pressed = page.pressed.clone();
+            let outcome = Agent::new(page_model(), Box::new(page)).take(TestStep::Press {
+                selector: "view:4".into(),
+            });
+            let pressed = pressed.lock().unwrap().first().copied();
+            (outcome, pressed)
+        };
+        let (outcome, pressed) = press(page(vec![1, 2, 3]));
+        let StepOutcome::Failed { message } = outcome else {
+            panic!("pressed at {pressed:?}");
+        };
+        let left = "`view:4` did not come into view: scrolling left its middle at 430 down, \
+                    outside the scroll view around it (240 to 400); ";
+        assert!(message.starts_with(left), "{message}");
+        assert_eq!(pressed, None);
+        // One that moves shows it, and one that shows is pressed.
+        assert!(matches!(press(page(Vec::new())), (_, Some(y)) if (240.0..=400.0).contains(&y)));
+    }
+
+    #[test]
+    fn a_finger_goes_no_further_than_stops_closer_than_pages_need() {
+        // The first drag undone, a longer one goes one stop back, not two,
+        // which would take the view under the bar at the bottom.
+        let page = Page {
+            offset: Mutex::new(1008.0),
+            target: 967.0,
+            undone: vec![1],
+            insets: (0.0, 83.0),
+            ..Page::default()
+        };
+        assert_eq!(press_snapping(Some(252.0), page), (Some(231.0), 2));
+        // Where little shows between a header and the keyboard.
+        let page = Page {
+            offset: Mutex::new(2244.0),
+            target: 1789.0,
+            undone: vec![1],
+            taken: 10.0,
+            insets: (60.0, 300.0),
+            ..Page::default()
+        };
+        assert_eq!(press_snapping(Some(187.0), page).0, Some(186.0));
+    }
+
+    #[test]
+    fn a_view_no_drag_shows_between_two_stops_fails_the_press_soon() {
+        // One stop leaves it below and the next one above; no drag reaches
+        // half the way to the next one.
+        for (stops, drags) in [(620.0, 2), (900.0, 3)] {
+            let page = Page {
+                target: 570.0,
+                ..Page::default()
+            };
+            assert_eq!(press_snapping(Some(stops), page), (None, drags), "{stops}");
+        }
+    }
+
+    #[test]
+    fn only_a_page_that_does_not_know_about_snap_points_has_none() {
+        // As an older runtime answers: its protocol has no such question.
+        let older = |question: &'static str| {
+            RemoteScene::new(move |step| {
+                let step = serde_json::to_string(&step).unwrap();
+                assert!(step.contains(question));
+                let error = serde_json::from_str::<TestStep>(&step.replace(question, "newer"));
+                let error = error.unwrap_err().to_string().replace("newer", question);
+                Err(format!("not a step: {error}"))
+            })
+        };
+        assert_eq!(older("scroll_snaps").scroll_snaps(2), Ok(false));
+        // Another question it does not know fails the step, and so does what
+        // else goes wrong with this one.
+        assert!(older("drag_takers").drag_takers(2).is_err());
+        let gone = RemoteScene::new(|_| Err("the page is gone".into()));
+        assert_eq!(gone.scroll_snaps(2), Err("the page is gone".into()));
+        let odd = RemoteScene::new(|_| Ok(serde_json::json!("yes")));
+        assert!(odd.scroll_snaps(2).is_err());
+    }
+
+    #[test]
+    fn the_platform_says_how_far_a_scroll_view_can_still_scroll() {
+        let step = TestStep::Scene {
+            query: SceneQuery::ScrollRoom {
+                id: 2,
+                horizontal: false,
+            },
+        };
+        let model = page_model();
+        // The web's page measures it: the model does not know.
+        assert!(answer(&model, &step).is_none());
+        let page = Page {
+            offset: Mutex::new(280.0),
+            ..Page::default()
+        };
+        assert_eq!(
+            Agent::new(model.clone(), Box::new(page)).take(step.clone()),
+            StepOutcome::Done {
+                value: serde_json::json!([280.0, 2160.0])
+            }
+        );
+        // One that does not say.
+        let field = Field {
+            did: Arc::default(),
+            focused: Mutex::new(false),
+        };
+        assert_eq!(
+            Agent::new(model, Box::new(field)).take(step),
+            StepOutcome::Done {
+                value: serde_json::Value::Null
+            }
+        );
     }
 
     #[test]
@@ -6097,6 +6910,56 @@ mod tests {
             Ok(())
         }
         fn quit(&self) {}
+    }
+
+    /// `nsh/test`'s `waitFor` looks with it, so the test's other steps take
+    /// their turn between two looks.
+    #[test]
+    fn a_wait_of_no_time_is_one_look() {
+        let model = Arc::new(Model::default());
+        let mut environment = nsh_dev::protocol::TestEnvironment::default();
+        environment.clock = Some(0.0);
+        model.set_up(Vec::new(), false, environment, Arc::new(|_| {}));
+        let mut config = EngineConfig::new(crate::windowed_root::<Tally>());
+        model.set_up_engine(&mut config);
+        let clock = config.clock.clone();
+        let (engine, batches) = crate::start(config).unwrap();
+        model.engine_started(engine.control());
+        let feeding = model.clone();
+        std::thread::spawn(move || {
+            while let Ok(batch) = batches.recv() {
+                feeding.apply(&batch);
+            }
+        });
+        let agent = Agent::new(
+            model.clone(),
+            Box::new(Fake(engine.control(), Arc::default(), Some(model.clone()))),
+        );
+        let ok = StepOutcome::Done {
+            value: serde_json::Value::Null,
+        };
+        assert_eq!(agent.take(TestStep::Ready { timeout_ms: 5000 }), ok);
+        let before = clock.now();
+        let look = |selector: &str, gone| {
+            agent.take(TestStep::WaitFor {
+                selector: selector.into(),
+                timeout_ms: 0,
+                gone,
+            })
+        };
+        assert_eq!(look("Add", false), ok);
+        assert_eq!(look("Remove", true), ok);
+        assert_eq!(
+            look("Remove", false),
+            StepOutcome::Failed {
+                message: "`Remove` showing never happened in 0 ms; \
+                          on screen: [\"Count: 0\", \"Add\"]"
+                    .into()
+            }
+        );
+        // It leaves the manual clock to `NextFrame`.
+        assert_eq!(clock.now(), before);
+        drop(engine);
     }
 
     #[test]

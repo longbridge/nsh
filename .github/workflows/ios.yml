@@ -3,11 +3,12 @@ name: iOS
 # Clippy on the iOS backend, its hosts and nsh-extra's iOS modules for
 # `aarch64-apple-ios`. They compile only for `target_os = "ios"` (empty on
 # the desktops), so without this job a compile error in them surfaced only
-# in the release's and nightly's builds. It compiles, links nothing and runs
-# nothing (the simulator's tests are `nsh test --target ios-simulator`, by
-# hand). macOS runners are scarce: pull requests run it only when they touch
-# what it builds; main runs it every three hours when it moved, which saves
-# the dependencies' cache pull requests restore.
+# in the release's and nightly's builds. It type-checks, links nothing and
+# runs nothing (the simulator's tests are `nsh test --target ios-simulator`,
+# by hand), so it needs neither a Mac, whose runners are scarce, nor Apple's
+# SDK; Rust application's macOS check compiles nsh-platform-apple's C for iOS.
+# Pull requests run it only when they touch what it builds; main runs it every
+# three hours when it moved.
 
 on:
   schedule:
@@ -41,6 +42,7 @@ on:
       - ".cargo/**"
       - "rust-toolchain.toml"
       - ".github/actions/cargo/**"
+      - ".github/ci/apple-cc.sh"
       - ".github/workflows/ios.yml"
   merge_group:
     types: [checks_requested]
@@ -80,20 +82,34 @@ jobs:
     environment:
       name: ci-debounce
       deployment: false
-    runs-on: macos-15
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
+      # QuickJS is C (bindgen needs libclang).
+      - name: Install clang
+        run: (grep -rls packages.microsoft.com /etc/apt/sources.list.d || true) | xargs -r sudo rm -f && sudo apt-get update && sudo apt-get install -y clang libclang-dev
+      # C code is not compiled, and bindgen reads the dependencies' headers
+      # with this machine's libc, whose types have the same sizes.
+      # `cc` asks `xcrun` for the SDK unless SDKROOT names a directory.
+      - name: Stand in for Apple's compiler and SDK
+        run: |
+          mkdir -p "$RUNNER_TEMP/no-sdk"
+          {
+            echo "CC_aarch64_apple_ios=$GITHUB_WORKSPACE/.github/ci/apple-cc.sh"
+            echo "CXX_aarch64_apple_ios=$GITHUB_WORKSPACE/.github/ci/apple-cc.sh"
+            echo "AR_aarch64_apple_ios=$GITHUB_WORKSPACE/.github/ci/apple-cc.sh"
+            echo "BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios=--target=aarch64-unknown-linux-gnu"
+            echo "SDKROOT=$RUNNER_TEMP/no-sdk"
+          } >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           targets: aarch64-apple-ios
           components: clippy
-      # huacnlee/cargo, and the dependencies' builds: main's runs save
-      # them, pull requests restore them.
-      - name: Cargo
-        uses: ./.github/actions/cargo
-        with:
-          cache: ios
+      # With rustup's cargo and no cache: huacnlee/cargo builds the dependencies
+      # in full, and one links a library for iOS. Checking everything takes one
+      # to two minutes.
       # The release's features: the embedding API (`embed`) and the
       # development host (`dev`), and nsh-extra's iOS modules.
       - name: Clippy
@@ -102,3 +118,9 @@ jobs:
           -p nsh-platform-ios -p nsh-ios-host -p nsh-ios-app -p nsh-extra
           --features nsh-platform-ios/embed,nsh-platform-ios/dev,nsh-extra/camera,nsh-extra/photos,nsh-extra/location,nsh-extra/push,nsh-extra/share,nsh-extra/speech
           -- -D warnings
+      # `cargo xtask dist` builds the release runner with `link-gates`, where
+      # shaders and GPU views go through nsh-engine's `shader_gates`: a method
+      # missing there compiles everywhere else and fails the release, as it did
+      # on macOS (Rust application checks the desktops' runners).
+      - name: Check the release runner
+        run: cargo check --locked --target aarch64-apple-ios -p nsh-ios-app --features link-gates

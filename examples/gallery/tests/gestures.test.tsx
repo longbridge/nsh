@@ -25,3 +25,22 @@ test("the ball follows the finger through its PanResponder", async () => {
   expect(app.shows("Dragging")).toBe(false);
   expect(app.shows("Idle")).toBe(false);
 });
+
+test("a press on the next page near its edge turns the page to it", async () => {
+  const app = await open("./fixtures/pager.tsx");
+  for (const list of ["across", "down"]) {
+    await app.waitFor(`id:${list}-b0`);
+    const first = app.layout(`id:${list}-b0`)!;
+    // On the page shown, at both of its edges: it stays.
+    for (const button of ["b0", "b6"]) {
+      await app.press(`id:${list}-${button}`);
+      await app.waitFor(`text:picked ${list}-${button}`);
+      expect(app.layout(`id:${list}-b0`)).toEqual(first);
+    }
+    // The first of the next page, and the last of the one before.
+    for (const button of ["c0", "b6", "a6"]) {
+      await app.press(`id:${list}-${button}`);
+      await app.waitFor(`text:picked ${list}-${button}`);
+    }
+  }
+});

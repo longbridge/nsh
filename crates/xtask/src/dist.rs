@@ -12,11 +12,13 @@
 //! dist/nsh/runtime/linux/nsh-linux-app.link/                   the runner's link kit (x86_64), linker/ its linker
 //! dist/nsh/runtime/windows/{nsh-windows-host,nsh-windows-app}.exe  development host, packaged app runner
 //! dist/nsh/runtime/windows/dxcompiler.dll                     the DirectX Shader Compiler (shader views)
+//! dist/nsh/runtime/windows/WebView2Loader.dll                 starts WebView2 (web views of the x86_64 runner)
 //! dist/nsh/runtime/windows/nsh-windows-app.link/               the runner's link kit (x86_64), bin/ld.lld.exe its linker
 //! dist/nsh/runtime/gpui/nsh-gpui-host[.exe]                   development host (GPUI; apps embed it, never package it)
 //! dist/nsh/runtime/tui/nsh-tui-host[.exe]                     development host (the terminal, `nsh run --target tui`)
 //! dist/nsh/runtime/android/{release,dev}/                      classes.dex, lib/<abi>/libnsh.so (stripped),
 //!                                                              symbols/<abi>/libnsh.so (with symbols)
+//! dist/nsh/runtime/android/release/link/<abi>/                 the release library's link kit
 //! dist/nsh/runtime/web/{nsh-browser.wasm,nsh-dev.wasm,nsh.js,browser/}  the web runtimes (published apps' to link from, the dev host's)
 //! dist/nsh/runtime/web/nsh-syntaxes.bin                       the syntaxes they fetch to highlight code
 //! dist/nsh/embed/ios/{NativeShell,NativeShellDev}.xcframework  embedding in iOS apps
@@ -36,6 +38,8 @@
 //! everywhere: it needs a clang that targets wasm32 and `llvm-ar`
 //! (`docs/dev/web.md`). `NSH_DIST_NO_ANDROID` and `NSH_DIST_NO_WEB` leave the
 //! Android and web runtimes out, which the release builds only once.
+//! `--part` builds only some of it ([`Part`]): no file is in two parts, so the
+//! `dist/nsh` of every part, built apart, make the whole distribution.
 
 use std::{
     env,
@@ -69,7 +73,54 @@ const WITH_IOS: bool = cfg!(target_os = "macos");
 /// runner.
 const WITH_IOS_DEVICES: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
 
-pub(crate) fn dist() -> anyhow::Result<()> {
+/// A part of the distribution that builds on its own.
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Part {
+    /// The CLI (`bin`).
+    Cli,
+    /// This desktop's development host and release runner
+    /// (`runtime/{macos,linux,windows}`).
+    Desktop,
+    /// The GPUI development host (`runtime/gpui`).
+    Gpui,
+    /// The terminal's development host (`runtime/tui`).
+    Tui,
+    /// The iOS runners and development hosts (`runtime/ios`).
+    Ios,
+    /// The iOS embedding SDK (`embed/ios`).
+    IosEmbed,
+    /// The web runtimes (`runtime/web`).
+    Web,
+    /// The Android runtimes and embedding SDK (`runtime/android`,
+    /// `embed/android`).
+    Android,
+}
+
+/// Whether this machine is a desktop NSH has a backend for.
+const WITH_DESKTOP: bool = cfg!(any(target_os = "linux", target_os = "macos", windows));
+
+impl Part {
+    /// Whether this system builds the part at all; the web and Android
+    /// runtimes also need their tools, which their builds look for.
+    fn available(self) -> bool {
+        match self {
+            Part::Cli | Part::Web | Part::Android => true,
+            Part::Desktop | Part::Gpui | Part::Tui => WITH_DESKTOP,
+            Part::Ios => WITH_IOS,
+            Part::IosEmbed => WITH_IOS_DEVICES,
+        }
+    }
+}
+
+/// Builds the distribution, or only `parts` of it when any is named. A named
+/// part that this machine cannot build is an error, where the whole
+/// distribution goes without it.
+pub(crate) fn dist(parts: &[Part]) -> anyhow::Result<()> {
+    if let Some(part) = parts.iter().find(|part| !part.available()) {
+        bail!("this machine does not build the part {part:?}");
+    }
+    let named = |part: Part| parts.contains(&part);
+    let wants = |part: Part| part.available() && (parts.is_empty() || named(part));
     let root = android::root();
     let out = root.join("dist/nsh");
     if out.exists() {
@@ -80,7 +131,7 @@ pub(crate) fn dist() -> anyhow::Result<()> {
     // The GPUI host comes after every other build, `--locked` as they all
     // are: its workspace's lock is checked first, so that a stale one fails
     // in seconds rather than once the long builds are done.
-    if cfg!(any(target_os = "linux", target_os = "macos", windows)) {
+    if wants(Part::Gpui) {
         let step = term::Step::start("checking crates/gpui/Cargo.lock");
         term::run(
             crate::cargo::command("fetch")
@@ -92,16 +143,18 @@ pub(crate) fn dist() -> anyhow::Result<()> {
     }
 
     // The CLI for this machine.
-    cargo(&["build", "--release", "-p", "nsh-cli"], "nsh")?;
-    copy_executable(
-        &release.join("release").join(exe("nsh")),
-        &out.join("bin").join(exe("nsh")),
-    )?;
-
-    if WITH_IOS {
-        ios_runtimes(&release, &out)?;
+    if wants(Part::Cli) {
+        cargo(&["build", "--release", "-p", "nsh-cli"], "nsh")?;
+        copy_executable(
+            &release.join("release").join(exe("nsh")),
+            &out.join("bin").join(exe("nsh")),
+        )?;
     }
-    if cfg!(target_os = "macos") {
+
+    if wants(Part::Ios) {
+        ios_runtimes(&root, &release, &out)?;
+    }
+    if cfg!(target_os = "macos") && wants(Part::Desktop) {
         let package = "nsh-macos-host";
         cargo(
             &["build", "--release", "-p", package],
@@ -113,7 +166,7 @@ pub(crate) fn dist() -> anyhow::Result<()> {
         )?;
         macos_runner(&root, &release, &out.join("runtime/macos"))?;
     }
-    if cfg!(target_os = "linux") {
+    if cfg!(target_os = "linux") && wants(Part::Desktop) {
         // Web views need WebKitGTK 6.0 to build (and then to run packaged
         // apps): without its development files the runtime is made with
         // placeholders for web views rather than not at all.
@@ -138,7 +191,7 @@ pub(crate) fn dist() -> anyhow::Result<()> {
         )?;
         linux_runner(&root, &release, &out.join("runtime/linux"), webkit)?;
     }
-    if cfg!(windows) {
+    if cfg!(windows) && wants(Part::Desktop) {
         let package = "nsh-windows-host";
         cargo(
             &["build", "--release", "-p", package],
@@ -150,11 +203,15 @@ pub(crate) fn dist() -> anyhow::Result<()> {
         )?;
         windows_runner(&root, &release, &out.join("runtime/windows"))?;
         dxc(&release, &out.join("runtime/windows"))?;
+        webview2_loader(
+            &package_dir(&root, WEBVIEW2_SYS)?,
+            &out.join("runtime/windows"),
+        )?;
     }
 
     // GPUI is the backend for embedding in GPUI apps: its development
     // host only, no release runner.
-    if cfg!(any(target_os = "linux", target_os = "macos", windows)) {
+    if wants(Part::Gpui) {
         let package = "nsh-gpui-host";
         // The GPUI backend is a workspace of its own (`crates/gpui`), built
         // into the same target directory; huacnlee/cargo ignores
@@ -184,7 +241,9 @@ pub(crate) fn dist() -> anyhow::Result<()> {
             .find(|file| file.exists())
             .context("the GPUI build wrote no development host")?;
         copy_executable(host, &out.join("runtime/gpui").join(exe(package)))?;
+    }
 
+    if wants(Part::Tui) {
         // The terminal's development host (`nsh run --target tui`).
         let package = "nsh-tui-host";
         cargo(
@@ -197,6 +256,31 @@ pub(crate) fn dist() -> anyhow::Result<()> {
         )?;
     }
 
+    if wants(Part::Web) {
+        web(&root, &out, &release, named(Part::Web))?;
+    }
+    if wants(Part::Android) {
+        android_runtimes(&root, &out, named(Part::Android))?;
+    }
+
+    if wants(Part::IosEmbed) {
+        // iOS embedding: a static framework per platform (Rust + the Swift
+        // module) in an XCFramework.
+        crate::ios::xcframeworks(
+            &out.join("embed/ios"),
+            &out.join("work"),
+            &crate::ios::Options::default(),
+            None,
+        )?;
+        fs::remove_dir_all(out.join("work"))?;
+    }
+    term::note(out.strip_prefix(&root).unwrap_or(&out).display());
+    Ok(())
+}
+
+/// The web runtimes, where a C compiler targets wasm32. `named`: asked for by
+/// name, so not having them is an error.
+fn web(root: &Path, out: &Path, release: &Path, named: bool) -> anyhow::Result<()> {
     // The web runtimes, the same files on every machine, all running TSX on
     // the browser's JavaScript engine: the linkable one `nsh package` links
     // each published app's from (only what the app uses), and the
@@ -226,7 +310,10 @@ pub(crate) fn dist() -> anyhow::Result<()> {
         &compiler,
     )?;
     match web {
-        WebRuntimes::Build => web_runtimes(&root, &out, &release)?,
+        WebRuntimes::Build => web_runtimes(root, out, release)?,
+        WebRuntimes::OptedOut | WebRuntimes::NoCompiler if named => {
+            bail!("the part `web` was asked for and cannot be built here: {web:?}")
+        }
         WebRuntimes::OptedOut => {
             term::warn("NSH_DIST_NO_WEB is set: the distribution has no web runtime")
         }
@@ -235,7 +322,12 @@ pub(crate) fn dist() -> anyhow::Result<()> {
              the distribution has no web runtime",
         ),
     }
+    Ok(())
+}
 
+/// The Android runtimes and embedding SDK, where an Android SDK is found.
+/// `named`: asked for by name, so not having them is an error.
+fn android_runtimes(root: &Path, out: &Path, named: bool) -> anyhow::Result<()> {
     // Android runtimes. Windows machines often have no Android SDK: the
     // distribution is then made without them. The NDK has no toolchain that
     // runs on arm64 Linux: there it never has them. `NSH_DIST_NO_ANDROID`
@@ -247,15 +339,15 @@ pub(crate) fn dist() -> anyhow::Result<()> {
         || !cfg!(windows) || android::Sdk::find().is_ok(),
     );
     if let Some(reason) = skip_android {
+        if named {
+            bail!("the part `android` was asked for and cannot be built here: {reason}");
+        }
         term::warn(format!("{reason}: the distribution has no Android runtime"));
+        return Ok(());
     }
-    let android = skip_android.is_none();
     let abis: Vec<String> = android::ABIS.iter().map(|a| a.to_string()).collect();
-    for (dev, name) in [(false, "release"), (true, "dev")]
-        .into_iter()
-        .filter(|_| android)
-    {
-        let built = android::build(true, dev, &abis, false, None)?;
+    for (dev, name) in [(false, "release"), (true, "dev")] {
+        let built = android::build(true, dev, &abis, false, !dev, None)?;
         let dest = out.join("runtime/android").join(name);
         copy(&built.join("classes.dex"), &dest.join("classes.dex"))?;
         for abi in &abis {
@@ -266,28 +358,19 @@ pub(crate) fn dist() -> anyhow::Result<()> {
                 )?;
             }
         }
+        if !dev {
+            // What `nsh package` links an app's own library from.
+            copy_dir(&built.join("link"), &dest.join("link"))?;
+        }
         let aar = out
             .join("embed/android")
             .join(if dev { "nsh-dev.aar" } else { "nsh.aar" });
         android::make_aar(&built, &abis, dev, &aar)?;
         term::done(format!(
             "packed {}",
-            aar.strip_prefix(&root).unwrap_or(&aar).display()
+            aar.strip_prefix(root).unwrap_or(&aar).display()
         ));
     }
-
-    if WITH_IOS_DEVICES {
-        // iOS embedding: a static framework per platform (Rust + the Swift
-        // module) in an XCFramework.
-        crate::ios::xcframeworks(
-            &out.join("embed/ios"),
-            &out.join("work"),
-            &crate::ios::Options::default(),
-            None,
-        )?;
-        fs::remove_dir_all(out.join("work"))?;
-    }
-    term::note(out.strip_prefix(&root).unwrap_or(&out).display());
     Ok(())
 }
 
@@ -442,29 +525,67 @@ fn web_runtimes(root: &Path, out: &Path, release: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The iOS runtimes: release runners, development hosts.
-fn ios_runtimes(release: &Path, out: &Path) -> anyhow::Result<()> {
+/// The iOS runtimes: release runners (with link kits on Apple silicon,
+/// reusing `macos-linker`), and development hosts.
+fn ios_runtimes(root: &Path, release: &Path, out: &Path) -> anyhow::Result<()> {
     let release_runners: &[(&str, &str)] = if WITH_IOS_DEVICES {
         &[(IOS, "iphoneos"), (IOS_SIM, "iphonesimulator")]
     } else {
         &[(IOS_SIM, "iphonesimulator")]
     };
     for &(triple, dir) in release_runners {
+        let package = "nsh-ios-app";
+        let what = format!("the release runner for {triple}");
+        let built = release.join(triple).join("release");
+        let runner = built.join(package);
+        let runtime = out.join("runtime/ios").join(dir);
+        if !cfg!(target_arch = "aarch64") {
+            cargo(
+                &["build", "--release", "-p", package, "--target", triple],
+                &what,
+            )?;
+            copy_executable(&runner, &runtime.join(package))?;
+            continue;
+        }
+        let link_args = built.join("nsh-ios-app.link-args.txt");
+        remove(&runner)?;
+        remove(&link_args)?;
+        let print = format!("link-args={}", link_args.display());
         cargo(
             &[
-                "build",
+                "rustc",
                 "--release",
                 "-p",
-                "nsh-ios-app",
+                package,
+                "--bin",
+                package,
                 "--target",
                 triple,
+                "--features",
+                "link-gates",
+                "--config",
+                "profile.release.lto=\"fat\"",
+                "--config",
+                "profile.release.codegen-units=1",
+                "--",
+                "-C",
+                "save-temps",
+                "--print",
+                &print,
             ],
-            &format!("the release runner for {triple}"),
+            &what,
         )?;
-        copy_executable(
-            &release.join(triple).join("release/nsh-ios-app"),
-            &out.join("runtime/ios").join(dir).join("nsh-ios-app"),
+        copy_executable(&runner, &runtime.join(package))?;
+        let kit = runtime.join("nsh-ios-app.link");
+        let step = term::Step::start(format!("making the {dir} runner's link kit"));
+        term::run(
+            Command::new("node")
+                .arg(root.join("crates/nsh-macos-app/script/link-kit.js"))
+                .arg(&link_args)
+                .arg(&runner)
+                .arg(&kit),
         )?;
+        step.done(format!("made the {dir} runner's link kit"));
     }
     let hosts: &[(&str, &str)] = if WITH_IOS_DEVICES {
         // The device's: `nsh run`/`nsh test --target ios --device <paired>`.
@@ -560,6 +681,8 @@ fn windows_runner(root: &Path, release: &Path, runtime: &Path) -> anyhow::Result
             package,
             "--target",
             WINDOWS_GNULLVM,
+            "--features",
+            "link-gates",
             "--config",
             "profile.release.lto=\"fat\"",
             "--config",
@@ -622,6 +745,8 @@ fn macos_runner(root: &Path, release: &Path, runtime: &Path) -> anyhow::Result<(
             package,
             "--bin",
             package,
+            "--features",
+            "link-gates",
             "--config",
             "profile.release.lto=\"fat\"",
             "--config",
@@ -703,6 +828,8 @@ fn linux_runner(root: &Path, release: &Path, runtime: &Path, webkit: bool) -> an
     let mut args = vec!["rustc", "--release", "-p", package, "--bin", package];
     args.extend(&features);
     args.extend([
+        "--features",
+        "link-gates",
         "--config",
         "profile.release.lto=\"fat\"",
         "--config",
@@ -921,6 +1048,32 @@ fn dxc(release: &Path, runtime: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The crate whose bindings the Windows backend uses, with WebView2's
+/// loader libraries in it.
+const WEBVIEW2_SYS: &str = "webview2-com-sys";
+/// The licence of the WebView2 SDK, which that crate leaves out and a copy
+/// of the loader must come with.
+const WEBVIEW2_LICENSE: &str = include_str!("WebView2Loader.LICENSE.txt");
+
+/// `WebView2Loader.dll` and its licence, into the Windows runtime, from
+/// `package`, the directory of [`WEBVIEW2_SYS`]. The x86_64 release runner
+/// is built for gnullvm, which cannot link the loader's MSVC library: it
+/// loads the DLL from next to the executable, where `nsh package` copies it
+/// for an app that may show a web view.
+fn webview2_loader(package: &Path, runtime: &Path) -> anyhow::Result<()> {
+    let arch = if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        "x64"
+    };
+    copy(
+        &package.join(arch).join("WebView2Loader.dll"),
+        &runtime.join("WebView2Loader.dll"),
+    )?;
+    fs::write(runtime.join("WebView2Loader.LICENSE.txt"), WEBVIEW2_LICENSE)?;
+    Ok(())
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -933,11 +1086,25 @@ pub(crate) fn copy(from: &Path, to: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Copies the files under `from` to `to`.
+fn copy_dir(from: &Path, to: &Path) -> anyhow::Result<()> {
+    for entry in fs::read_dir(from).with_context(|| format!("read {}", from.display()))? {
+        let entry = entry?;
+        let dest = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir(&entry.path(), &dest)?;
+        } else {
+            copy(&entry.path(), &dest)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::{OsStr, OsString};
 
-    use super::{WebRuntimes, android_skip, wasm_cc, wasm_compiles, web_runtimes_plan};
+    use super::{Part, WebRuntimes, android_skip, dist, wasm_cc, wasm_compiles, web_runtimes_plan};
 
     #[test]
     fn the_configured_wasm_compiler_is_probed_not_a_bare_clang() {
@@ -991,6 +1158,54 @@ mod tests {
         // runtime/web.
         let error = plan(true, false).unwrap_err().to_string();
         assert!(error.contains("/opt/llvm/bin/clang"), "{error}");
+    }
+
+    /// The Windows runtime gets WebView2's loader from the crate the
+    /// workspace resolves, whatever its layout becomes.
+    #[test]
+    fn the_windows_runtime_has_the_webview2_loader() {
+        let dir = std::env::temp_dir().join(format!("nsh-webview2-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let package = super::package_dir(&crate::android::root(), super::WEBVIEW2_SYS).unwrap();
+        super::webview2_loader(&package, &dir).unwrap();
+        let dll = std::fs::read(dir.join("WebView2Loader.dll")).unwrap();
+        assert!(dll.starts_with(b"MZ"));
+        let license = std::fs::read_to_string(dir.join("WebView2Loader.LICENSE.txt")).unwrap();
+        assert!(license.contains("Copyright (C) Microsoft Corporation"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The release asks each machine for parts by these names
+    /// (native-shell/publisher's `nsh.yml`).
+    #[test]
+    fn the_parts_have_the_names_the_release_asks_for() {
+        use clap::ValueEnum as _;
+        let names: Vec<_> = Part::value_variants()
+            .iter()
+            .map(|part| part.to_possible_value().unwrap().get_name().to_owned())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "cli",
+                "desktop",
+                "gpui",
+                "tui",
+                "ios",
+                "ios-embed",
+                "web",
+                "android"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_part_of_another_system_is_refused() {
+        // Before anything is built or removed.
+        if !Part::IosEmbed.available() {
+            let error = dist(&[Part::Cli, Part::IosEmbed]).unwrap_err();
+            assert!(error.to_string().contains("IosEmbed"), "{error}");
+        }
     }
 
     #[test]

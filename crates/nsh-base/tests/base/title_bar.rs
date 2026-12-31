@@ -25,6 +25,8 @@ thread_local! {
     static AT_RIGHT: Cell<bool> = const { Cell::new(false) };
     /// Whether the pane takes the rest of the window (else 200 points).
     static FLEXIBLE: Cell<bool> = const { Cell::new(false) };
+    /// Whether the bar has the app's horizontal padding on this mount.
+    static PADDED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// A sidebar 120 points wide that a press hides, and beside it a pane
@@ -38,6 +40,11 @@ fn Sidebar() -> impl IntoElement {
     let bar = title_bar()
         .test_id("bar")
         .child(view().test_id("title").flex_1().h(px(18.0)));
+    let bar = if PADDED.take() {
+        bar.app_class("px-4")
+    } else {
+        bar
+    };
     let toggle = view()
         .test_id("toggle")
         .absolute()
@@ -162,6 +169,24 @@ fn controls(left: f32, right: f32) -> Edges<Points> {
 fn toggle(core: &mut Core<ApproxTextEngine>, views: &Views) -> MountBatch {
     assert!(core.component_event(views.toggle, EventKind::Press, &EventPayload::None));
     core.commit().expect("the pane moves")
+}
+
+#[test]
+fn app_padding_adds_to_window_control_insets() {
+    for (os, left, right) in [
+        (Os::MacOs, 77.0, 0.0),
+        (Os::Windows, 0.0, 138.0),
+        (Os::Linux, 40.0, 80.0),
+    ] {
+        let area = Edges {
+            top: px(52.0),
+            ..controls(left, right)
+        };
+        PADDED.set(true);
+        let (_core, batch, views) = start(os, area, false, false, true);
+        let padded = (left + 16.0, 800.0 - left - right - 32.0);
+        assert_eq!(titles(&batch, &views).last(), Some(&padded), "{os:?}");
+    }
 }
 
 #[test]

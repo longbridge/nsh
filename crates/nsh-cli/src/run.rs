@@ -134,7 +134,8 @@ pub(crate) struct HostFlags {
 }
 
 /// The host window's own options: the desktop hosts take the size
-/// ([`HostWindow::check`]), the macOS host the name and the display too.
+/// ([`HostWindow::check`]), the macOS host the name and the display too, and
+/// iOS whether the simulators' window stays in the background.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct HostWindow<'a> {
     /// The app's name in the host (the menu bar, the window title).
@@ -183,9 +184,12 @@ impl HostWindow<'_> {
                 "--window-size needs a desktop host (--target macos, linux, windows or gpui) and a TSX entry"
             );
         }
-        if self.background && (!crate::test_host::runs_in_background(target) || rust_root) {
+        if self.background
+            && target != Target::Ios
+            && (!crate::test_host::runs_in_background(target) || rust_root)
+        {
             bail!(
-                "--background needs a desktop host (--target macos, linux, windows or gpui) and a TSX entry"
+                "--background needs --target ios, or a desktop host (--target macos, linux, windows or gpui) and a TSX entry"
             );
         }
         if self.headless
@@ -198,6 +202,15 @@ impl HostWindow<'_> {
             );
         }
         Ok(())
+    }
+
+    /// How `--target ios` shows the simulators' window.
+    fn simulator_window(&self) -> SimulatorWindow {
+        if self.background {
+            SimulatorWindow::Behind
+        } else {
+            SimulatorWindow::Front
+        }
     }
 
     /// The arguments of the size, the display and the background, for a
@@ -335,6 +348,7 @@ pub(crate) fn run(
             &work,
             sign.as_deref(),
             &app_args,
+            window.simulator_window(),
         );
     }
     if target == Target::Android {
@@ -352,9 +366,14 @@ pub(crate) fn run(
         return run_web(entry, listen, release, limits);
     }
     if let Some(device) = ios_device {
-        if window.headless {
+        if window.headless || window.background {
             bail!(
-                "--headless needs a simulator: {} shows the app on its screen",
+                "--{} needs a simulator: {} shows the app on its screen",
+                if window.headless {
+                    "headless"
+                } else {
+                    "background"
+                },
                 device.name
             );
         }
@@ -371,7 +390,7 @@ pub(crate) fn run(
             let simulator = if window.headless {
                 Simulator::headless(device)?
             } else {
-                Simulator::shown(simulator(device, SimulatorWindow::Front)?)
+                Simulator::shown(simulator(device, window.simulator_window())?)
             };
             let id = dev_host_id(config.id.as_deref()).to_owned();
             let _ = simulator.simctl(&["terminate", &simulator.udid, &id]);
@@ -561,14 +580,10 @@ fn run_ios_device(
     };
     let session = DevSession::start(entry, listen, release, limits, None)?;
     let url = if listen.host.is_unspecified() {
-        crate::ios_device::dev_server_url(device, session.server())?
+        crate::ios_device::dev_server_url(device, session.server(), session.host_token())?
     } else {
-        format!(
-            "ws://{}:{}{}",
-            listen.host,
-            session.port(),
-            nsh_dev::protocol::WS_PATH
-        )
+        // The address `--host` named.
+        session.local_url()
     };
     let mut args = vec!["--dev-server".to_owned(), url];
     if trace {
@@ -737,6 +752,7 @@ fn write_dev_desktop_entry(
 /// and Android a package of it, the web the dev server's page. A change to
 /// the app's Rust code ends the command with [`crate::rust_app::Restart`]:
 /// `nsh` builds it again and runs it anew.
+#[allow(clippy::too_many_arguments, reason = "the flags of `nsh run`")]
 fn run_rust_app(
     entry: &Path,
     listen: crate::dev::Listen,
@@ -745,11 +761,13 @@ fn run_rust_app(
     work: &Path,
     sign: Option<&str>,
     app_args: &[String],
+    simulator_window: SimulatorWindow,
 ) -> anyhow::Result<()> {
     let app =
         crate::rust_app::current().context("nsh.json: \"root\" needs \"rust\", the app's crate")?;
     let entry = dunce::canonicalize(entry)?;
     let config = crate::package::read_config(&entry)?;
+    crate::rust_app::set_rust_kept_features(config.features.clone());
     let (name, id) = crate::package::name_and_id(&entry, &config);
     let built = crate::build::rust_root();
     // The package's `nsh` directory for the runners that run in place:
@@ -855,7 +873,7 @@ fn run_rust_app(
             run_rust_local(&app, &mut command)
         }
         Target::Ios => {
-            let udid = simulator(device, SimulatorWindow::Front)?;
+            let udid = simulator(device, simulator_window)?;
             let env = simctl_app_env(&config);
             let out = run.join("ios");
             package_for_run(
@@ -916,7 +934,6 @@ fn run_rust_app(
             result
         }
         Target::Web => {
-            crate::rust_app::set_rust_kept_features(config.features.clone());
             crate::runtime::web(crate::runtime::WebKind::Dev, true)?.context("no web runtime")?;
             let session = DevSession::start(&entry, listen, false, None, None)?;
             session.print_web_url();
@@ -1344,6 +1361,7 @@ fn android_host_manifest(
 ) -> anyhow::Result<crate::package::AndroidConfig> {
     let mut android = app.cloned().unwrap_or_default();
     android.permissions = android.permissions()?;
+    android.features = android.features()?;
     meta.apply_android(&mut android)?;
     Ok(android)
 }
@@ -1371,6 +1389,9 @@ fn android_host_version(
     if !android.permissions.is_empty() {
         let permissions: Vec<String> = android.permissions.iter().map(|p| p.stamp()).collect();
         version.push_str(&format!("\npermissions {permissions:?}"));
+    }
+    if !android.features.is_empty() {
+        version.push_str(&format!("\nfeatures {:?}", android.features));
     }
     // When libraries are present, app vs crate provenance changes how AAR
     // `<uses-permission>` entries merge (app wins; crates widen/clash).
@@ -1425,7 +1446,7 @@ fn android_host_version(
     version
 }
 
-/// The PNGs of the launcher icon `icon`.
+/// The images of the launcher icon `icon`.
 fn android_icon_files(icon: crate::android::Icon<'_>) -> Vec<&Path> {
     use crate::android::{Icon, IconBackground};
     match icon {
@@ -1459,7 +1480,7 @@ fn android_icon_found(icon: crate::android::Icon<'_>) -> bool {
     missing.is_empty()
 }
 
-/// Identifies the launcher icon `icon` by its PNGs' contents and its
+/// Identifies the launcher icon `icon` by its images' contents and its
 /// background color, so the host is built again when it changes.
 fn android_icon_version(icon: crate::android::Icon<'_>) -> String {
     let mut version: Vec<String> = android_icon_files(icon)
@@ -1548,6 +1569,7 @@ pub(crate) fn install_android_host(
                 manifest_placeholders: placeholders,
                 permissions: &manifest.permissions,
                 permission_owners: Some(&manifest.crate_permission_owners),
+                features: &manifest.features,
                 queries: &manifest.queries,
                 application: &manifest.application,
                 schemes,
@@ -1689,7 +1711,7 @@ fn prepare_macos_dev_host(
         return Ok(package_macos_dev(work, &host, name, id, sign, assets)?.1);
     }
     let rel_app = Path::new("macos").join(format!("{APP_NAME}.app"));
-    ensure_no_symlinks(work, &rel_app.join("Contents/Resources/nsh/assets"))?;
+    crate::output_dir::ensure_no_symlinks(work, &rel_app.join("Contents/Resources/nsh/assets"))?;
     let app = work.join(&rel_app);
     for ext in ["binary", "signing"] {
         let _ = fs::remove_file(app.with_extension(ext));
@@ -1750,8 +1772,8 @@ fn package_macos_dev_with(
         .and_then(|n| n.to_str())
         .context("the host's file name")?;
     let rel_app = Path::new("macos").join(format!("{APP_NAME}.app"));
-    ensure_no_symlinks(work, &rel_app.join("Contents/MacOS"))?;
-    ensure_no_symlinks(work, &rel_app.join("Contents/Resources"))?;
+    crate::output_dir::ensure_no_symlinks(work, &rel_app.join("Contents/MacOS"))?;
+    crate::output_dir::ensure_no_symlinks(work, &rel_app.join("Contents/Resources"))?;
     let app = work.join(&rel_app);
     let contents = app.join("Contents");
     fs::create_dir_all(contents.join("MacOS"))?;
@@ -1868,7 +1890,7 @@ pub(crate) fn package_ios_with(
     sign: impl FnOnce(&Path, &[crate::app_extensions::Embedded], &Path) -> anyhow::Result<()>,
 ) -> anyhow::Result<PathBuf> {
     let rel_app = Path::new(dir).join(format!("{APP_NAME}.app"));
-    ensure_no_symlinks(work, &rel_app)?;
+    crate::output_dir::ensure_no_symlinks(work, &rel_app)?;
     let app = work.join(&rel_app);
     fs::create_dir_all(&app)?;
     // The signature seals the Info.plist, localized strings and registered
@@ -1946,7 +1968,7 @@ fn sync_dev_host_assets(
     assets: &[crate::build::Asset],
     before_mutate: impl FnOnce() -> std::io::Result<()>,
 ) -> anyhow::Result<bool> {
-    ensure_no_symlinks(base, rel_assets)?;
+    crate::output_dir::ensure_no_symlinks(base, rel_assets)?;
     let assets_dir = base.join(rel_assets);
     let mut expected = std::collections::BTreeMap::new();
     for asset in assets {
@@ -2003,25 +2025,6 @@ fn sync_dev_host_assets(
         return Err(err);
     }
     Ok(true)
-}
-
-fn ensure_no_symlinks(base: &Path, rel: &Path) -> anyhow::Result<()> {
-    let mut cur = base.to_path_buf();
-    for comp in rel.components() {
-        cur.push(comp);
-        match fs::symlink_metadata(&cur) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                bail!(
-                    "refusing symlink in development host path: {}",
-                    cur.display()
-                );
-            }
-            Ok(_) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
-            Err(err) => return Err(err).with_context(|| format!("read {}", cur.display())),
-        }
-    }
-    Ok(())
 }
 
 fn relative_asset_path(path: &str) -> anyhow::Result<PathBuf> {
@@ -2112,10 +2115,11 @@ fn remove_tree_no_symlinks(path: &Path) -> anyhow::Result<()> {
 /// The development host's `Info.plist` (`info`) as the app's (`config`), so
 /// the simulator shows and keeps the host as the app: its id
 /// ([`dev_host_id`]), its name ([`dev_host_name`]) and its iOS icon
-/// (`nsh.json` `icon`), which `actool` compiles into `app` as it does into
-/// a package, again only when the icon changed (`dir` keeps what it was
-/// compiled from and the keys it gave). Returns the `Info.plist` and
-/// whether the icon in `app` changed, which the host's signature seals.
+/// (`nsh.json` `icon`) and asset catalog (`ios/Assets.xcassets`), which
+/// `actool` compiles into `app` as it does into a package, again only when
+/// they changed (`dir` keeps what it was compiled from and the keys it
+/// gave). Returns the `Info.plist` and whether the compiled files in `app`
+/// changed, which the host's signature seals.
 fn as_the_app(
     info: String,
     config: &crate::package::AppConfig,
@@ -2136,7 +2140,8 @@ fn as_the_app(
         }
     };
     let icon = icon.as_deref();
-    if icon.is_none() {
+    let catalog = config.ios.asset_catalog.as_deref();
+    if icon.is_none() && catalog.is_none() {
         let removed = remove_ios_host_icon(app, dir)?;
         if id == BUNDLE_ID && name == APP_NAME && keys.is_empty() {
             return Ok((info, removed));
@@ -2155,13 +2160,14 @@ fn as_the_app(
     dict.insert("CFBundleName".into(), name.into());
     dict.insert("CFBundleDisplayName".into(), name.into());
     let mut icon_changed = false;
-    if let Some(icon) = icon {
+    if icon.is_some() || catalog.is_some() {
         let minimum = crate::package::minimum_os(dict).to_owned();
         let sdk = keys
             .get("DTPlatformName")
             .and_then(plist::Value::as_string)
             .unwrap_or("iphonesimulator");
-        match ios_host_icon(icon, app, dir, sdk, &minimum) {
+        let had = app.join("Assets.car").exists();
+        match ios_host_icon(icon, catalog, app, dir, sdk, &minimum) {
             Ok((keys, changed)) => {
                 dict.extend(keys);
                 icon_changed = changed;
@@ -2169,10 +2175,15 @@ fn as_the_app(
             // As the desktop hosts do: the run goes on (a package refuses
             // it).
             Err(e) => {
+                let what = if catalog.is_some() {
+                    "the app's icon (nsh.json icon) and ios/Assets.xcassets"
+                } else {
+                    "the app's icon (nsh.json icon)"
+                };
                 ui::warn(format!(
-                    "the app's icon (nsh.json icon): {e:#}; the development host keeps its own"
+                    "{what}: {e:#}; the development host keeps its own icon"
                 ));
-                icon_changed = remove_ios_host_icon(app, dir)?;
+                icon_changed = remove_ios_host_icon(app, dir)? || had;
             }
         }
     }
@@ -2181,12 +2192,14 @@ fn as_the_app(
     Ok((String::from_utf8(out)?, icon_changed))
 }
 
-/// Compiles `icon` into the development host `app` (`Assets.car` and the
-/// icon files `actool` writes beside it) for iOS `minimum`, unless `dir`
-/// records that it already did for this very image, and returns the
+/// Compiles `icon` and the app's asset `catalog` into the development host
+/// `app` (`Assets.car` and the icon files `actool` writes beside it) for iOS
+/// `minimum`, unless `dir` records that it already did for these very files,
+/// in place of what it compiled before, and returns the
 /// `Info.plist` keys naming it and whether it compiled anew.
 fn ios_host_icon(
-    icon: &Path,
+    icon: Option<&Path>,
+    catalog: Option<&Path>,
     app: &Path,
     dir: &Path,
     sdk: &str,
@@ -2194,18 +2207,28 @@ fn ios_host_icon(
 ) -> anyhow::Result<(plist::Dictionary, bool)> {
     let stamp = dir.join("icon.stamp");
     let keys_file = dir.join("icon.plist");
-    let sha256 = if crate::package::is_composer_icon(icon) {
-        // Edits to a layer need not touch icon.json.
+    let hash_dir = |path: &Path| -> std::io::Result<String> {
         use sha2::Digest as _;
         let mut hash = sha2::Sha256::new();
-        crate::rust_app::hash_dir(&mut hash, icon)
-            .with_context(|| format!("read {} (nsh.json icon)", icon.display()))?;
-        crate::hex(&hash.finalize())
-    } else {
-        crate::android::file_sha256(icon)
-            .with_context(|| format!("read {} (nsh.json icon)", icon.display()))?
+        crate::rust_app::hash_dir(&mut hash, &dunce::canonicalize(path)?)?;
+        Ok(crate::hex(&hash.finalize()))
     };
-    let key = format!("{}\n{sha256}\n{sdk}\n{minimum}", icon.display());
+    let mut key = String::new();
+    if let Some(icon) = icon {
+        let sha256 = if crate::package::is_composer_icon(icon) {
+            // Edits to a layer need not touch icon.json.
+            hash_dir(icon).map_err(anyhow::Error::from)
+        } else {
+            crate::android::file_sha256(icon)
+        }
+        .with_context(|| format!("read {} (nsh.json icon)", icon.display()))?;
+        key = format!("{}\n{sha256}\n", icon.display());
+    }
+    key += &format!("{sdk}\n{minimum}");
+    if let Some(catalog) = catalog {
+        let sha256 = hash_dir(catalog).with_context(|| format!("read {}", catalog.display()))?;
+        key += &format!("\n{}\n{sha256}", catalog.display());
+    }
     if fs::read_to_string(&stamp).ok().as_deref() == Some(key.as_str())
         && app.join("Assets.car").exists()
         && let Some(keys) = plist::Value::from_file(&keys_file)
@@ -2215,19 +2238,56 @@ fn ios_host_icon(
         return Ok((keys, false));
     }
     let step = ui::Step::start("compiling the app's icon into the development host");
-    let keys = crate::package::compile_host_icon(icon, app, sdk, minimum)?;
+    remove_ios_host_icon(app, dir)?;
+    let keys = crate::package::compile_host_icon(icon, catalog, app, sdk, minimum)?;
     step.finish();
     plist::Value::Dictionary(keys.clone()).to_file_xml(&keys_file)?;
     fs::write(&stamp, key)?;
     Ok((keys, true))
 }
 
-/// Removes an icon [`ios_host_icon`] compiled into the development host
+/// The icon files the `Info.plist` `keys` of `actool` name, the app's own
+/// and its alternates', without their scale and device.
+fn icon_file_names(keys: &plist::Dictionary) -> Vec<String> {
+    let mut names = Vec::new();
+    for key in ["CFBundleIcons", "CFBundleIcons~ipad"] {
+        let Some(icons) = keys.get(key).and_then(plist::Value::as_dictionary) else {
+            continue;
+        };
+        let alternates = icons
+            .get("CFBundleAlternateIcons")
+            .and_then(plist::Value::as_dictionary);
+        for icon in icons
+            .get("CFBundlePrimaryIcon")
+            .into_iter()
+            .chain(alternates.into_iter().flat_map(plist::Dictionary::values))
+        {
+            let files = icon
+                .as_dictionary()
+                .and_then(|icon| icon.get("CFBundleIconFiles")?.as_array());
+            names.extend(
+                files
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|file| Some(file.as_string()?.to_owned())),
+            );
+        }
+    }
+    names
+}
+
+/// Removes what [`ios_host_icon`] compiled into the development host
 /// `app` (the app's `nsh.json` no longer has one, or another app runs in
 /// it): returns whether there was one.
 fn remove_ios_host_icon(app: &Path, dir: &Path) -> anyhow::Result<bool> {
+    let keys_file = dir.join("icon.plist");
+    let files = plist::Value::from_file(&keys_file)
+        .ok()
+        .and_then(plist::Value::into_dictionary)
+        .map(|keys| icon_file_names(&keys))
+        .unwrap_or_default();
     let _ = fs::remove_file(dir.join("icon.stamp"));
-    let _ = fs::remove_file(dir.join("icon.plist"));
+    let _ = fs::remove_file(keys_file);
     let Ok(entries) = fs::read_dir(app) else {
         return Ok(false);
     };
@@ -2235,7 +2295,13 @@ fn remove_ios_host_icon(app: &Path, dir: &Path) -> anyhow::Result<bool> {
     for entry in entries {
         let path = entry?.path();
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        if name == "Assets.car" || (name.starts_with("AppIcon") && name.ends_with(".png")) {
+        let icon = name.strip_suffix(".png").is_some_and(|stem| {
+            // `Sunset60x60` names `Sunset60x60@2x.png` and
+            // `Sunset60x60@2x~ipad.png`.
+            let base = stem.split(['@', '~']).next().unwrap_or(stem);
+            stem.starts_with("AppIcon") || files.iter().any(|file| file == base)
+        });
+        if name == "Assets.car" || icon {
             fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
             removed = true;
         }
@@ -2544,7 +2610,7 @@ fn android_env_extras(
 
 /// `text` as one word of a POSIX shell's command line: `adb shell` joins its
 /// arguments into a line the device's shell parses again.
-fn shell_quote(text: &str) -> String {
+pub(crate) fn shell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
 
@@ -2567,9 +2633,10 @@ struct Device {
 pub(crate) enum SimulatorWindow {
     /// In front, active: `nsh run`, where the user works with the app.
     Front,
-    /// Opened, or left where it is, without becoming the active app: `nsh
-    /// test`, whose input goes to the app in the simulator directly, so the
-    /// keyboard stays with the app the user types in.
+    /// Opened, or left where it is, without becoming the active app, so the
+    /// keyboard stays with the app the user types in: `nsh run
+    /// --background`, and `nsh test`, whose input goes to the app in the
+    /// simulator directly.
     Behind,
 }
 
@@ -3236,18 +3303,22 @@ mod tests {
 
     use super::{
         AndroidHost::{App, Test},
-        HostWindow, SimulatorWindow, Target, android_app_env, android_env_extras, open_args,
-        shell_quote, simctl_app_env, simctl_child_env,
+        HostWindow, Target, android_app_env, android_env_extras, open_args, shell_quote,
+        simctl_app_env, simctl_child_env,
     };
     use crate::android::DevRoute;
 
-    /// `nsh run` brings the simulators' window to the front; `nsh test`
-    /// opens it without activating it (`open -g`), so the keyboard stays
-    /// with the app the user types in.
+    /// `nsh run` brings the simulators' window to the front; `nsh run
+    /// --background` and `nsh test` open it without activating it (`open
+    /// -g`), so the keyboard stays with the app the user types in.
     #[test]
     fn only_a_run_brings_the_simulator_to_the_front() {
-        assert!(open_args(SimulatorWindow::Front).is_empty());
-        assert_eq!(open_args(SimulatorWindow::Behind), ["-g"]);
+        let window = |background| HostWindow {
+            background,
+            ..HostWindow::default()
+        };
+        assert!(open_args(window(false).simulator_window()).is_empty());
+        assert_eq!(open_args(window(true).simulator_window()), ["-g"]);
     }
 
     /// The simulator's app gets the declared variables this environment
@@ -3500,9 +3571,9 @@ mod tests {
     }
 
     /// `--background` reaches the desktop hosts that run tests in the
-    /// background, for a TSX entry.
+    /// background, for a TSX entry, and the simulators' window, for any app.
     #[test]
-    fn the_desktop_hosts_run_in_the_background() {
+    fn the_desktop_hosts_and_the_simulators_run_in_the_background() {
         let background = HostWindow {
             background: true,
             ..HostWindow::default()
@@ -3511,7 +3582,9 @@ mod tests {
             assert!(background.check(target, false).is_ok(), "{target:?}");
         }
         assert!(background.check(Target::Macos, true).is_err());
-        for target in [Target::Catalyst, Target::Ios, Target::Android, Target::Web] {
+        assert!(background.check(Target::Ios, false).is_ok());
+        assert!(background.check(Target::Ios, true).is_ok());
+        for target in [Target::Catalyst, Target::Android, Target::Web] {
             assert!(background.check(target, false).is_err(), "{target:?}");
         }
         assert_eq!(background.args(), ["--background"]);
@@ -4188,7 +4261,17 @@ mod tests {
         assert_ne!(permissions, queries);
         app.application
             .push(r#"<receiver android:name=".Widget"/>"#.into());
-        assert_ne!(queries, stamp(&app));
+        let application = stamp(&app);
+        assert_ne!(queries, application);
+        app.features.push(crate::package::AndroidFeature {
+            name: "android.hardware.camera".into(),
+            required: true,
+            owner: None,
+        });
+        let features = stamp(&app);
+        assert_ne!(application, features);
+        app.features[0].required = false;
+        assert_ne!(features, stamp(&app));
         let merged = super::android_host_manifest(Some(&app), &meta).unwrap();
         assert_eq!(
             merged.permissions,
@@ -4408,6 +4491,310 @@ mod tests {
 
     /// The host takes the app's name and icon: another of either builds it
     /// again, as does a new image under the same path.
+    #[test]
+    fn removes_the_icon_files_of_alternates() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("nsh-host-icons-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let app = dir.join("NshDev.app");
+        fs::create_dir_all(&app).unwrap();
+        let info = br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>CFBundleIcons~ipad</key><dict>
+<key>CFBundlePrimaryIcon</key><dict><key>CFBundleIconFiles</key><array><string>AppIcon60x60</string></array></dict>
+<key>CFBundleAlternateIcons</key><dict><key>Sunset</key><dict><key>CFBundleIconFiles</key><array><string>Sunset60x60</string></array></dict></dict>
+</dict></dict></plist>"#;
+        fs::write(dir.join("icon.plist"), info).unwrap();
+        for file in [
+            "Assets.car",
+            "AppIcon60x60@2x.png",
+            "Sunset60x60@2x.png",
+            "Sunset60x60@2x~ipad.png",
+            "Sunset.png",
+            "logo.png",
+        ] {
+            fs::write(app.join(file), "").unwrap();
+        }
+        assert!(super::remove_ios_host_icon(&app, &dir).unwrap());
+        let mut left: Vec<_> = fs::read_dir(&app)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["Sunset.png", "logo.png"]);
+        assert!(!dir.join("icon.plist").exists());
+        assert!(!super::remove_ios_host_icon(&app, &dir).unwrap());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The development host takes the app's asset catalog, with an `icon`
+    /// or without, and compiles it again only when a file in it changed.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires Xcode"]
+    fn ios_host_follows_the_apps_asset_catalog() {
+        use std::{fs, path::Path};
+        let dir = std::env::temp_dir().join(format!("nsh-host-catalog-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let app = dir.join("NshDev.app");
+        fs::create_dir_all(&app).unwrap();
+        let catalog = dir.join("Assets.xcassets");
+        crate::package::tests::write_icon_set(&catalog, "Sunset", [240, 110, 20]);
+        let icon = dir.join("icon.png");
+        fs::copy(catalog.join("Sunset.appiconset/icon.png"), &icon).unwrap();
+        let compile = |icon: Option<&Path>, catalog: Option<&Path>| {
+            super::ios_host_icon(icon, catalog, &app, &dir, "iphonesimulator", "15.0")
+        };
+        let alternates = |keys: &plist::Dictionary| -> Vec<String> {
+            keys["CFBundleIcons"]
+                .as_dictionary()
+                .and_then(|icons| icons.get("CFBundleAlternateIcons")?.as_dictionary())
+                .map(|icons| icons.keys().cloned().collect())
+                .unwrap_or_default()
+        };
+        let (keys, changed) = compile(Some(&icon), Some(&catalog)).unwrap();
+        assert!(changed);
+        assert_eq!(alternates(&keys), ["Sunset"]);
+        assert!(!compile(Some(&icon), Some(&catalog)).unwrap().1);
+        fs::copy(&icon, catalog.join("Sunset.appiconset/other.png")).unwrap();
+        assert!(compile(Some(&icon), Some(&catalog)).unwrap().1);
+        let (keys, changed) = compile(Some(&icon), None).unwrap();
+        assert!(changed);
+        assert!(alternates(&keys).is_empty());
+        assert!(compile(None, Some(&catalog)).is_err());
+        fs::remove_dir_all(catalog.join("Sunset.appiconset")).unwrap();
+        fs::create_dir(catalog.join("Brand.colorset")).unwrap();
+        fs::write(
+            catalog.join("Brand.colorset/Contents.json"),
+            r#"{"colors":[{"idiom":"universal","color":{"color-space":"srgb","components":{"red":"1","green":"0","blue":"0","alpha":"1"}}}],"info":{"author":"xcode","version":1}}"#,
+        )
+        .unwrap();
+        assert!(compile(None, Some(&catalog)).unwrap().1);
+        assert!(!compile(None, Some(&catalog)).unwrap().1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A transparent primary icon does not stop the iOS development host from
+    /// compiling `ios/Assets.xcassets` (colors, images and alternate icons),
+    /// while `nsh package --target ios` still refuses it up front.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires Xcode"]
+    fn ios_dev_host_keeps_asset_catalog_with_transparent_icon() {
+        use std::fs;
+
+        let dir = std::env::temp_dir().join(format!(
+            "nsh-host-catalog-transparent-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let app = dir.join("NshDev.app");
+        let work = dir.join("work");
+        fs::create_dir_all(&app).unwrap();
+        fs::create_dir_all(&work).unwrap();
+
+        let catalog = dir.join("Assets.xcassets");
+        crate::package::tests::write_icon_set(&catalog, "Sunset", [240, 110, 20]);
+        let color = catalog.join("Brand.colorset");
+        fs::create_dir_all(&color).unwrap();
+        fs::write(
+            color.join("Contents.json"),
+            r#"{"colors":[{"idiom":"universal","color":{"color-space":"srgb","components":{"red":"0.2","green":"0.4","blue":"0.8","alpha":"1"}}}],"info":{"author":"xcode","version":1}}"#,
+        )
+        .unwrap();
+        let hero = catalog.join("Hero.imageset");
+        fs::create_dir_all(&hero).unwrap();
+        image::RgbaImage::from_pixel(32, 32, image::Rgba([10, 200, 100, 255]))
+            .save(hero.join("hero.png"))
+            .unwrap();
+        fs::write(
+            hero.join("Contents.json"),
+            r#"{"images":[{"filename":"hero.png","idiom":"universal","scale":"1x"}],"info":{"author":"xcode","version":1}}"#,
+        )
+        .unwrap();
+
+        let transparent_png = dir.join("transparent.png");
+        let mut img = image::RgbaImage::from_pixel(1024, 1024, image::Rgba([20, 120, 220, 255]));
+        img.put_pixel(0, 0, image::Rgba([0, 0, 0, 0]));
+        img.save(&transparent_png).unwrap();
+
+        let transparent_svg = dir.join("transparent.svg");
+        fs::write(
+            &transparent_svg,
+            br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+                <circle cx="32" cy="32" r="24" fill="#112233"/>
+            </svg>"##,
+        )
+        .unwrap();
+
+        let base_info = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>MinimumOSVersion</key><string>16.0</string>
+</dict></plist>"#;
+
+        for icon_path in [&transparent_png, &transparent_svg] {
+            let mut config = crate::package::AppConfig::default();
+            config.icon = Some(crate::package::AppIcon::All(icon_path.clone()));
+            config.ios.asset_catalog = Some(catalog.clone());
+
+            // Development host (`nsh run --target ios`) compiles `Assets.car`
+            // and retains colorsets, imagesets and alternate icons.
+            let (plist_xml, changed) = super::as_the_app(
+                base_info.to_owned(),
+                &config,
+                "com.example.notes",
+                &plist::Dictionary::new(),
+                &app,
+                &work,
+            )
+            .unwrap();
+            assert!(changed);
+            assert!(app.join("Assets.car").is_file());
+            let plist_val = plist::Value::from_reader_xml(plist_xml.as_bytes()).unwrap();
+            let icons = plist_val.as_dictionary().unwrap()["CFBundleIcons"]
+                .as_dictionary()
+                .unwrap();
+            assert!(
+                icons["CFBundleAlternateIcons"]
+                    .as_dictionary()
+                    .unwrap()
+                    .contains_key("Sunset")
+            );
+            let output = std::process::Command::new("xcrun")
+                .args(["assetutil", "--info"])
+                .arg(app.join("Assets.car"))
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            let assets: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+            let names: Vec<_> = assets
+                .iter()
+                .filter_map(|item| item.get("Name").and_then(serde_json::Value::as_str))
+                .collect();
+            for expected in ["Brand", "Hero", "Sunset"] {
+                assert!(names.contains(&expected), "missing {expected} in {names:?}");
+            }
+
+            // Simulator builds (`nsh package --target ios-simulator` and Rust
+            // apps running `nsh run --target ios`) also accept transparent icons.
+            let mut sim_config = crate::package::AppConfig::default();
+            sim_config.icon = Some(crate::package::AppIcon::All(icon_path.clone()));
+            let _sim_staged = crate::package::prepare_package_icon(
+                &mut sim_config,
+                crate::package::PackageTarget::IosSimulator,
+                &dir.join(".nsh-sim"),
+            )
+            .unwrap();
+
+            // `nsh package --target ios` (device builds) still fails fast on
+            // the same transparent icon.
+            let err = crate::package::prepare_package_icon(
+                &mut config,
+                crate::package::PackageTarget::Ios,
+                &dir.join(".nsh-pkg"),
+            )
+            .err()
+            .unwrap()
+            .to_string();
+            assert!(err.contains("ITMS-90717"), "{err}");
+        }
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A Rust app running `nsh run --target ios` goes through
+    /// `package_for_run` with `PackageTarget::IosSimulator`: a transparent
+    /// icon must pass icon preparation rather than stopping with ITMS-90717,
+    /// while a device build (`PackageTarget::Ios`) still refuses it up front.
+    #[test]
+    fn rust_app_ios_run_allows_transparent_icon() {
+        use std::fs;
+
+        let dir = std::env::temp_dir().join(format!(
+            "nsh-rust-run-ios-transparent-icon-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("nsh.json");
+        let out = dir.join("out");
+
+        let transparent_png = dir.join("transparent.png");
+        let mut img = image::RgbaImage::from_pixel(16, 16, image::Rgba([20, 120, 220, 255]));
+        img.put_pixel(0, 0, image::Rgba([0, 0, 0, 0]));
+        img.save(&transparent_png).unwrap();
+
+        let transparent_svg = dir.join("transparent.svg");
+        fs::write(
+            &transparent_svg,
+            br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+                <circle cx="32" cy="32" r="24" fill="#112233"/>
+            </svg>"##,
+        )
+        .unwrap();
+
+        for icon_name in ["transparent.png", "transparent.svg"] {
+            // Omitting `id` stops packaging in `release_name_and_id` right
+            // after `prepare_package_icon`, without invoking Cargo or needing
+            // a simulator runner binary.
+            fs::write(
+                &entry,
+                serde_json::json!({
+                    "name": "Demo",
+                    "rust": ".",
+                    "root": "demo::App",
+                    "icon": icon_name,
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+            let sim_config = crate::package::read_config(&entry).unwrap();
+            let sim_err = super::package_for_run(
+                &entry,
+                crate::package::PackageTarget::IosSimulator,
+                &out,
+                sim_config,
+                &[],
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                sim_err.contains("needs an `id`") && !sim_err.contains("ITMS-90717"),
+                "Rust iOS simulator run should pass icon preparation for {icon_name}, got: {sim_err}"
+            );
+
+            let device_config = crate::package::read_config(&entry).unwrap();
+            let device_err = crate::package::package(crate::package::PackageOptions {
+                entry: &entry,
+                target: crate::package::PackageTarget::Ios,
+                out: &out,
+                config: device_config,
+                id: None,
+                sign: None,
+                profiles: &[],
+                installer_sign: None,
+                keystore: None,
+                abis: &[],
+                format: crate::android::Format::Apk,
+                arch: None,
+                run: false,
+                device: None,
+                asset_url: None,
+                shared_runtime: false,
+                development: false,
+            })
+            .unwrap_err()
+            .to_string();
+            assert!(
+                device_err.contains("ITMS-90717"),
+                "iOS device package should reject transparent {icon_name}, got: {device_err}"
+            );
+        }
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn android_host_stamp_tracks_the_apps_label_and_icon() {
         let dir =

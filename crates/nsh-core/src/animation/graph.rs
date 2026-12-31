@@ -232,6 +232,10 @@ pub struct Graph {
     /// values, composite programs and settling snaps). Steady ticking does
     /// not change it, so visibility reachability can stay cached.
     drivers_epoch: u64,
+    /// Monotonic stamp of what changes [`Graph::frame_rate`] or
+    /// [`Graph::is_finishing`] and leaves `drivers_epoch`: a composite's step
+    /// or part over, an animation in the place of a value's running one.
+    steps_epoch: u64,
     /// Monotonic stamp incremented for each dirty propagation pass.
     epoch: u64,
     /// Reusable DFS stack for dirty propagation.
@@ -661,6 +665,7 @@ impl Step {
                     match step.advance(g, now, at, finished)? {
                         (true, end) => {
                             *index += 1;
+                            g.steps_epoch += 1;
                             at = end;
                             *start = Some(end);
                         }
@@ -679,6 +684,7 @@ impl Step {
                 for (step, end) in steps.iter_mut().zip(ends.iter_mut()) {
                     if end.is_none() {
                         *end = step.advance(g, now, at, finished);
+                        g.steps_epoch += u64::from(end.is_some());
                         interrupted |= matches!(*end, Some((false, _)));
                     }
                 }
@@ -1395,6 +1401,8 @@ impl Graph {
                 finished.push(Finished::new(p.id, false));
                 self.unlink_program(idx, &p);
             } else {
+                // A part of it may be over, and the rest end with it.
+                self.steps_epoch += 1;
                 self.programs.put_program(idx, p);
             }
         }
@@ -1672,6 +1680,10 @@ impl Graph {
         else {
             return false;
         };
+        // A timing's is not kept with its frames.
+        if let Some(moving) = running.as_ref().and_then(Running::timing_velocity) {
+            *velocity = moving;
+        }
         let mut new = Running::new(animation, driver, *value, *velocity);
         // Replacing one in motion, it goes on from that one's last frame,
         // where `value` and `velocity` were taken: started on the next
@@ -1681,6 +1693,7 @@ impl Graph {
             new = new.starting_at(start);
         }
         if let Some(old) = running.replace(new) {
+            self.steps_epoch += 1;
             finished.push(Finished {
                 animation: old.id,
                 finished: false,
@@ -1940,8 +1953,11 @@ impl Graph {
         {
             if !preserve_velocity {
                 *velocity = 0.0;
-            } else if *velocity != 0.0 {
-                preserved = true;
+            } else {
+                if let Some(moving) = running.as_ref().and_then(Running::timing_velocity) {
+                    *velocity = moving;
+                }
+                preserved = *velocity != 0.0;
             }
             if let Some(old) = running.take() {
                 finished.push(Finished {
@@ -1977,6 +1993,7 @@ impl Graph {
     }
 
     /// True while any animation runs (the platform keeps its frame clock on).
+    #[inline]
     pub fn is_animating(&self) -> bool {
         !self.animating.is_empty() || !self.programs.is_empty() || !self.snaps.is_empty()
     }
@@ -1984,8 +2001,17 @@ impl Graph {
     /// Monotonic stamp of the active driver set: running leaf values,
     /// composite programs and settling snaps. Steady ticking leaves it
     /// unchanged; a driver starting or ending increments it.
+    #[inline]
     pub fn drivers_epoch(&self) -> u64 {
         self.drivers_epoch
+    }
+
+    /// Monotonic stamp of what [`Graph::frame_rate`] and
+    /// [`Graph::is_finishing`] answer from: steady ticking leaves it
+    /// unchanged.
+    #[inline]
+    pub(crate) fn running_epoch(&self) -> u64 {
+        self.drivers_epoch + self.steps_epoch
     }
 
     /// Visits every node reachable from currently active animation sources
@@ -2203,6 +2229,10 @@ impl Graph {
                 } else {
                     min
                 };
+                // An open side has no place to settle at.
+                if !to.is_finite() {
+                    continue;
+                }
                 if let Some(Node::DiffClamp { snapping, .. }) = self.node(i) {
                     snapping.set(Some(Snap {
                         from: out,
@@ -2227,13 +2257,15 @@ impl Graph {
     }
 
     /// The current `min..=max` of a `diffClamp` (`max` no lower than `min`).
+    /// A bound that is NaN does not limit, as in a decay.
     fn bounds(&self, min: &Arg, max: &Arg, depth: u32) -> (f32, f32) {
         let value = |o: &Arg| match o {
             Arg::Node(n) => self.eval_input(n, depth + 1).number(),
             Arg::Const(c) => *c,
         };
-        let min = value(min);
-        (min, value(max).max(min))
+        let or = |bound: f32, open: f32| if bound.is_nan() { open } else { bound };
+        let min = or(value(min), f32::NEG_INFINITY);
+        (min, or(value(max), f32::INFINITY).max(min))
     }
 
     /// Whether `node` reads `source`, directly or through other nodes
@@ -2679,19 +2711,10 @@ fn interpolate(
     match output {
         Output::Numbers(v) => AnimationValue::Number(v[seg] + (v[seg + 1] - v[seg]) * t),
         Output::Colors(v) => {
-            AnimationValue::Color(lerp_color(v[seg], v[seg + 1], t.clamp(0.0, 1.0)))
+            let (from, to) = (crate::Color(v[seg]), crate::Color(v[seg + 1]));
+            AnimationValue::Color(crate::effects::mix(from, to, t.clamp(0.0, 1.0)).0)
         }
     }
-}
-
-fn lerp_color(a: u32, b: u32, t: f32) -> u32 {
-    let mut out = 0u32;
-    for shift in [24, 16, 8, 0] {
-        let ca = ((a >> shift) & 0xff) as f32;
-        let cb = ((b >> shift) & 0xff) as f32;
-        out |= ((ca + (cb - ca) * t).round() as u32 & 0xff) << shift;
-    }
-    out
 }
 
 #[cfg(test)]
@@ -2756,6 +2779,13 @@ mod tests {
         assert_eq!(
             interpolate(0.5, &[0.0, 1.0], &colors, CLAMP, Easing::Linear),
             AnimationValue::Color(0x8000_00ff)
+        );
+        // A color that fades keeps its hue, as in a transition: `transparent`
+        // is black, and mixing its channels would darken the way there.
+        let fade = Output::Colors(vec![0xff00_00ff, 0x0000_0000]);
+        assert_eq!(
+            interpolate(0.5, &[0.0, 1.0], &fade, CLAMP, Easing::Linear),
+            AnimationValue::Color(0xff00_0080)
         );
     }
 
@@ -4127,6 +4157,48 @@ mod tests {
         assert_eq!(g.eval(3).number(), 330.0);
     }
 
+    /// A bound that is no number does not limit a `diffClamp`, a constant or
+    /// a node, and one that snaps does not settle at it.
+    #[test]
+    fn a_diff_clamp_bound_that_is_no_number_does_not_limit() {
+        let mut g = Graph::default();
+        let mut f = Vec::new();
+        values(&mut g, &mut f, &[1, 2]);
+        let nan = Operand::Const(f32::NAN);
+        let ten = Operand::Const(10.0);
+        for (node, min, max, snap) in [
+            (10, nan, ten, false),
+            (11, ten, nan, false),
+            (12, nan, nan, false),
+            (13, Operand::Node(2), ten, false),
+            (14, nan, ten, true),
+        ] {
+            let input = 1;
+            g.apply(
+                AnimationOp::CreateDiffClamp {
+                    node,
+                    input,
+                    min,
+                    max,
+                    snap,
+                },
+                &mut f,
+            );
+        }
+        g.set(2, f32::NAN, &mut f);
+        for (value, out) in [
+            (0.0, [0.0, 10.0, 0.0, 0.0]),
+            (50.0, [10.0, 60.0, 50.0, 10.0]),
+            (-50.0, [-90.0, 10.0, -50.0, -90.0]),
+        ] {
+            g.set(1, value, &mut f);
+            for (node, out) in (10..).zip(out) {
+                assert_eq!(g.eval(node).number(), out, "{node} at {value}");
+            }
+        }
+        assert!(!g.settle(1));
+    }
+
     /// A `diffClamp` whose bounds are nodes clamps at their current values
     /// and moves back right away when its input reverses at a bound
     /// (#2033: a drag range that shrinks while dragging).
@@ -5261,6 +5333,44 @@ mod tests {
             "spring should inherit sequence's active velocity (at_switch={at_switch}, got={:?})",
             g.value(2)
         );
+    }
+
+    /// A spring or a decay that takes over from a timing on its way goes on
+    /// as fast as the timing moved.
+    #[test]
+    fn a_timing_hands_its_velocity_on() {
+        let decay = Driver::Decay {
+            velocity: None,
+            deceleration: 0.998,
+            clamp: None,
+            bounce: 0.0,
+            frame_rate: None,
+        };
+        for next in [spring(50.0), decay] {
+            let mut g = Graph::default();
+            let mut f = Vec::new();
+            values(&mut g, &mut f, &[1]);
+            let start = |animation, driver| AnimationOp::Start {
+                node: 1,
+                animation,
+                driver,
+            };
+            // 1000 units a second, halfway there.
+            g.apply(start(1, timing(100.0, 100.0)), &mut f);
+            g.tick(0.0, &mut f);
+            g.tick(0.05, &mut f);
+            assert!((g.value(1).unwrap() - 50.0).abs() < 1e-3);
+            g.apply(start(2, next), &mut f);
+            g.tick(0.052, &mut f);
+            let moved = g.value(1).unwrap() - 50.0;
+            assert!((moved - 2.0).abs() < 0.1, "{next:?}: {moved}");
+            // One that ended left the value at rest.
+            g.apply(start(3, timing(100.0, 100.0)), &mut f);
+            g.tick(0.2, &mut f);
+            g.apply(start(4, spring(100.0)), &mut f);
+            g.tick(0.21, &mut f);
+            assert_eq!(g.value(1), Some(100.0), "{next:?}");
+        }
     }
 
     #[test]

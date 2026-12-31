@@ -402,10 +402,11 @@ Google Play 接收 Android App Bundle（`.aab`）。`nsh package --target androi
 | `name` | `android:label` | 图标下方显示的名称。商店中的名称在 Play Console 中设置。 |
 | `version` | `versionName` | 用户看到的版本号。 |
 | `build` | `versionCode` | 必须大于该应用在任何轨道上已上传的所有版本代码。 |
-| `icon` | 启动器图标 | 一张 PNG，或带单色图层（用于主题图标）的自适应图标（[图标](./packaging.md#icons)）。 |
+| `icon` | 启动器图标 | 一张 SVG 或 PNG，或带单色图层（用于主题图标）的自适应图标（[图标](./packaging.md#icons)）。 |
 | `android.targetSdk` | `targetSdkVersion` | 默认 35。Google Play 要求新应用和更新使用较新的级别（[目标 API 级别](./packaging.md#target-api-level)）。 |
 | `android.minSdk` | `minSdkVersion` | 默认 26。Google Play 不会向低于它的设备提供应用（[最低 API 级别](./packaging.md#最低-api-级别)）。 |
 | `android.permissions` | `<uses-permission>` | 声明的权限；其中一些需要在 Play Console 中填写声明（[权限](./packaging.md#permissions)）。 |
+| `android.features` | `<uses-feature>` | 应用用到的硬件。Google Play 只把应用提供给具备其必需特性的设备（[硬件特性](./packaging.md#硬件特性)）。 |
 
 ### 构建 bundle
 
@@ -416,7 +417,7 @@ NSH_KEYSTORE_PASSWORD=… nsh package --target android --format aab \
 
 这会写出 `.nsh/out/<Name>.aab`，由 JDK 中的 `jarsigner` 签名。它包含 `arm64-v8a` 和 `armeabi-v7a` 的原生代码；Google Play 据此构建每台设备安装的 APK。`NSH_KEYSTORE_PASSWORD` 能让密码不进入 shell 历史（`--keystore-password` 也可以）。不带 `--keystore` 时，bundle 用 debug 密钥签名，Google Play 会拒绝。环境要求（Android SDK、Rust 应用需要的 NDK、JDK）见[打包：Android](./packaging.md#android)。
 
-release bundle 中的 `libnsh.so` 不带符号；完整的库写在运行时旁的 `symbols/<abi>/libnsh.so`。在 Play Console 中上传它们（该 bundle 的“下载内容”→原生调试符号），就能在 Android Vitals 中看懂原生崩溃堆栈。
+release bundle 中的 `libnsh.so` 不带符号；完整的库在哪里，见 [Android](./android.md#打包)。在 Play Console 中上传它们（该 bundle 的“下载内容”→原生调试符号），就能在 Android Vitals 中看懂原生崩溃堆栈。
 
 上传前想在设备上试用 bundle，可以用 [bundletool](https://github.com/google/bundletool)：先 `bundletool build-apks --bundle .nsh/out/Notes.aab --output notes.apks --connected-device`，再 `bundletool install-apks --apks notes.apks`。
 

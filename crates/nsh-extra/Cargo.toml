@@ -31,8 +31,9 @@ location = [
   "dep:js-sys",
   "dep:web-sys",
 ]
-# `Photos`: the user's photo library, its recent photos, and `PhotosPicker`,
-# the system's photo picker embedded in the layout (iOS).
+# `Photos`: the user's photo library, its recent photos, `PhotosPicker`, the
+# system's photo picker embedded in the layout (iOS), and a video the user picks
+# (iOS, Android).
 photos = ["dep:tokio"]
 # `Push`: remote notifications with any push service (iOS, Android with a
 # push service's binding).
@@ -173,7 +174,8 @@ queries = ['<intent><action android:name="android.media.action.IMAGE_CAPTURE"/><
 
 # Reading the library needs the user's permission, which the system asks
 # with this text; without it the system would end the app for asking.
-# Android has no entry: the module reads no library there (see its docs).
+# Android has no entry: the module reads no library there (see its docs), and
+# its video picker needs no permission.
 [package.metadata.nsh.features.photos.ios.infoPlist]
 NSPhotoLibraryUsageDescription = "The app shows your recent photos so you can add them quickly."
 

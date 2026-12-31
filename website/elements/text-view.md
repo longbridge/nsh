@@ -129,8 +129,9 @@ The content is one of three props, read in this order:
   `<span style="color: …">` or a `<font color="…">` is a `textStyle` in its color); scripts, styles, form
   controls and hidden elements stay out. A fragment or a whole page both work (a page shows its body). A table has
   a header row only when it marks one (`<thead>`, or a first row of `<th>` cells): the `<td>` tables emails lay out
-  show none. An image that cannot load (a `cid:` part of an email, a failed download) shows its alt text in its
-  place, not an empty box its size.
+  show none. An image takes the size the document gives it, else its own, at most the text's width, and several in a
+  row stand side by side. One that cannot load (a `cid:` part of an email, a failed download) shows its alt text in
+  its place, not an empty box its size.
 - **`document`**: blocks the app builds or keeps: plain objects in TSX, `nsh_base::text_view::Document` in Rust
   ([The document model](#the-document-model)).
 
@@ -386,10 +387,10 @@ blocks can fade in with the app's animations.
 Links are [pressable spans](./text.md#links). A press on one calls `onLinkPress` with `{ url }`; the app decides what it opens (a page of its own, a
 [`WebView`](./web-view.md), a scroll to a heading). Headings have anchors (GitHub's: `## Getting started` is
 `#getting-started`), so a link to `#getting-started` arrives as that string, and a footnote reference arrives as
-`#footnote-<label>`. In a terminal and in a browser Tab reaches each link and footnote reference in turn, and Return
-presses the focused one: `onLinkPress` hears it as it hears a press. The event also has the modifier keys held when the press began
-(`modifiers`, as a press's), so an app can open a Command-click (Control off macOS) in the browser and route a plain
-one itself; a press from the keyboard or an assistive technology holds none.
+`#footnote-<label>`. On macOS, Windows and Android, in a terminal and in a browser Tab reaches each link and footnote
+reference in turn, and Return presses the focused one: `onLinkPress` hears it as it hears a press. The event also has
+the modifier keys held when the press began (`modifiers`, as a press's), so an app can open a Command-click (Control off
+macOS) in the browser and route a plain one itself; a press from the keyboard or an assistive technology holds none.
 
 ```tsx tabs
 <TextView
@@ -601,9 +602,11 @@ fn reply(markdown: Signal<SharedString>) -> impl IntoElement {
 }
 ```
 
-An image that stands on its own (a paragraph or a table cell of images) is laid out in a box as wide as the text:
-`w-full` fills that width, `max-w-full` keeps a wider image inside it, and an image of a fixed width keeps it, at the
-start of the line. An image in a line of text keeps the size it asks for.
+An image that is all of a paragraph or a table cell is laid out in a box as wide as the text: `w-full` fills that
+width, `max-w-full` keeps a wider image inside it, and an image of a fixed width keeps it, at the start of the line. An
+image with text or other images beside it keeps the size it asks for and counts as
+[a view in the text](./text.md#inline-views-and-images): several stand side by side and wrap, a percentage width is of
+the text's width, and `verticalAlign` places the image in the line (`align-middle` centers an icon on the letters).
 
 Screen readers announce a plain image from `renderImage` as a button named by its alt text. Activating it calls
 `onImagePress`. If you add controls to the image, screen readers reach those controls instead. An image in a link
@@ -612,11 +615,12 @@ stays a link.
 `Highlighted` and `MathView` (`highlighted` and `math_view` in Rust) stand for the app's own components (a
 highlighter, a formula renderer, or a component of its Rust crate). Without `renderMath` `TextView` typesets a formula itself (`math` and `mathBlock` parts) with KaTeX's TeX support and fonts, in the text's size and color, the same on every platform; TeX it cannot read shows as its source in monospace.
 
-A copy of a selected paragraph gives a formula in its text (`$…$`) as its source, `$x^2$`. Formula blocks (`$$…$$`)
-are not in a text and stay out of a copy. A formula of `renderMath` copies as its source when the
-view it returns has that as its [`copyText`](./text.md#inline-views-and-images):
+Copying a selection gives a typeset inline formula (`$…$`) as `$x^2$` and a typeset formula block (`$$…$$`) as
+`"$$\nx^2\n$$"`. TeX that cannot be typeset copies as its plain source without `$` delimiters. With `renderMath`,
+set [`copyText`](./text.md#inline-views-and-images) on the returned inline view to include its source in a copy:
 `` renderMath={(math) => <MathView tex={math.tex} copyText={`$${math.tex}$`} />} `` (in Rust,
-`.copy_text(format!("${}$", math.tex))`).
+`.copy_text(format!("${}$", math.tex))`). Formula blocks rendered by `renderMath` are standalone views and stay out
+of a copy.
 
 ## Markdown extensions
 

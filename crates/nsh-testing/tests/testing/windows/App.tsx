@@ -5,7 +5,7 @@
 // keeps itself open. Each window's button sits where the main window's
 // does: a press goes to the window the view is in. The app root declares
 // every window; there is no implicit main window.
-import { keymap, mount, signal, Text, View } from "nsh";
+import { keymap, mount, signal, Storage, Text, View } from "nsh";
 import { Application, currentWindow, focusedWindow, Window } from "nsh/desktop";
 
 const presses = signal("none");
@@ -54,6 +54,10 @@ function Main() {
 }
 
 function App() {
+  Application.on("quit", async () => {
+    await Promise.resolve();
+    await Storage.setItem("saved", "on quit");
+  });
   // An app-level shortcut is explicit and fires from every window.
   keymap.bind("mod+shift+a", () => log.set("app key"), { scope: "app" });
   const changed = (name: string, flag: { set(open: boolean): void }) => ({ open, reason }: { open: boolean; reason: string }) => {

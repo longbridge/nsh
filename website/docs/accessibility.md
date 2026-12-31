@@ -12,7 +12,7 @@ NSH renders with native views, so the platforms' assistive technologies (VoiceOv
 ## What you get without doing anything
 
 - **Text is read.** A text element is an accessibility element whose label is its text. A view without a label is read as the texts inside it.
-- **Links and inline views inside text are reached one by one.** With VoiceOver on iOS and macOS, each span of a text that takes presses (a nested `<Text onPress>`, a Markdown link) is a link of its own that activating presses, and the Links rotor moves between them; each inline view inside a text is an element of its own, read in its place in the sentence. On iOS, a text you give a label, a role or a press of its own stays one element.
+- **Links and inline views inside text are reached one by one.** With VoiceOver on iOS and macOS, each span of a text that takes presses (a nested `<Text onPress>`, a Markdown link) is a link of its own that activating presses, and the Links rotor moves between them; each inline view inside a text is an element of its own, read in its place in the sentence. On iOS, a text you give a label, a role or a press of its own stays one element. With TalkBack on Android, the Links reading control moves between the links and a double tap opens the one it is on, or the only link of the text; a text is read with the words of its inline views in their places, and each view is also an element of its own after it. On the web, an inline view is read in its place in the sentence too, and a text's name holds the words of its inline views.
 - **Pressable views are elements.** A view with a press or long press handler (`.on_press`, `onPress`) is an accessibility element by default, and activating it (double tap with VoiceOver or TalkBack) presses it. `.accessible(false)` (`accessible={false}`) makes such a view no element when its presses are reached another way, such as a text area drawn by the app that places a caret: what it holds is still read.
 - **Inputs are text fields**, with their placeholder, value and keyboard.
 - **Text follows the user's size setting.** See [Text size](#text-size).
@@ -69,7 +69,7 @@ A component (`<Switch>`, `switch()`) takes these on its own element, with no vie
 
 ### Roles
 
-The role (`.role(AccessibilityRole::Header)`, `role="header"`) tells the user what kind of element this is and how to operate it. In Rust it is an `AccessibilityRole` variant (`Button`, `Header`, `Switch`, ...); the TSX values are `"none"`, `"button"`, `"link"`, `"search"`, `"textbox"`, `"image"`, `"imagebutton"`, `"keyboardkey"`, `"text"`, `"adjustable"`, `"header"`, `"summary"`, `"alert"`, `"status"`, `"checkbox"`, `"combobox"`, `"menu"`, `"menubar"`, `"menuitem"`, `"progressbar"`, `"radio"`, `"radiogroup"`, `"scrollbar"`, `"spinbutton"`, `"switch"`, `"tab"`, `"tablist"`, `"timer"`, `"toolbar"`, `"list"`, `"grid"`, `"table"`, `"rowgroup"`, `"row"`, `"columnheader"` and `"cell"` (the roles of [`Table`](../elements/table.md)'s parts), `"listbox"` and `"option"` (a list of options to choose from, such as [`Select`](../elements/select.md)'s list, and its options, the chosen one marked by `accessibilityState.selected`), `"group"` (related elements that belong together), `"region"` (a section worth reaching on its own, such as an accordion's panel), `"navigation"` (links that move around the app, such as a pagination), `"tree"` and `"treeitem"` (items that expand and collapse, each at its `accessibilityLevel`), `"menuitemcheckbox"` and `"menuitemradio"` (menu items that are checked, alone or as one choice of a group), `"dialog"` and `"alertdialog"` (a dialog over the rest of the app, named by its `accessibilityLabel`, and one that asks the user to confirm something; [`Dialog`](../elements/dialog.md) is a `"dialog"` unless its `role` says otherwise), `"tabpanel"` (the content a tab list's selected tab shows, which its tabs name with `accessibilityControls`; each group of a [`DockArea`](../elements/dock.md) is one).
+The role (`.role(AccessibilityRole::Header)`, `role="header"`) tells the user what kind of element this is and how to operate it. In Rust it is an `AccessibilityRole` variant (`Button`, `Header`, `Switch`, ...); the TSX values are `"none"`, `"button"`, `"link"`, `"search"`, `"textbox"`, `"image"`, `"imagebutton"`, `"keyboardkey"`, `"text"`, `"adjustable"`, `"header"`, `"summary"`, `"alert"`, `"status"`, `"checkbox"`, `"combobox"`, `"menu"`, `"menubar"`, `"menuitem"`, `"progressbar"`, `"radio"`, `"radiogroup"`, `"scrollbar"`, `"spinbutton"`, `"switch"`, `"tab"`, `"tablist"`, `"timer"`, `"toolbar"`, `"list"`, `"grid"`, `"table"`, `"rowgroup"`, `"row"`, `"columnheader"` and `"cell"` (the roles of [`Table`](../elements/table.md)'s parts), `"listbox"` and `"option"` (a list of options to choose from, such as [`Select`](../elements/select.md)'s list, and its options, the chosen one marked by `accessibilityState.selected`), `"group"` (related elements that belong together), `"region"` (a section worth reaching on its own, such as an accordion's panel), `"navigation"` (links that move around the app, such as a pagination), `"tree"` and `"treeitem"` (items that expand and collapse, each at its `accessibilityLevel`), `"menuitemcheckbox"` and `"menuitemradio"` (menu items that are checked, alone or as one choice of a group), `"dialog"` and `"alertdialog"` (a dialog over the rest of the app, named by its `accessibilityLabel`, and one that asks the user to confirm something; [`Dialog`](../elements/dialog.md) is a `"dialog"` unless its `role` says otherwise), `"tabpanel"` (the content a tab list's selected tab shows, which its tabs name with `accessibilityControls`; each group of a [`DockArea`](../elements/dock.md) is one), `"splitter"` (a movable divider between resizable panes, such as [`ResizablePanelGroup`](../elements/resizable.md)'s handles).
 
 The most useful ones:
 
@@ -82,6 +82,7 @@ The most useful ones:
 - `"switch"`, `"checkbox"`, `"radio"` with `accessibilityState.checked`.
 - `"adjustable"` for sliders and steppers, with `accessibilityValue` and the `increment` / `decrement` actions
   (each thumb of a [`Slider`](../elements/slider.md) is one).
+- `"splitter"` for movable dividers between resizable panes, with `accessibilityValue` and the `increment` / `decrement` actions (each handle of a [`ResizablePanelGroup`](../elements/resizable.md), [`SplitView`](../elements/split-view.md) or [`DockArea`](../elements/dock.md) is one; iOS and Android report it as an adjustable control).
 - `"spinbutton"` for a field that holds a number the user can also step, with the same value and actions (the
   field of a [`NumberInput`](../elements/number-input.md)).
 - `"image"` for meaningful images, with a label; decorative images should be hidden instead.
@@ -143,7 +144,7 @@ view()
     )
 ```
 
-The state is `AccessibilityState { disabled, selected, checked: Option<Checked>, busy, expanded, pressed: Option<Checked>, current: Option<AccessibilityCurrent>, has_popup, invalid }` in Rust and `{ disabled?, selected?, checked?: boolean | "mixed", busy?, expanded?, pressed?: boolean | "mixed", current?: boolean | "page" | "step" | "location" | "date" | "time", hasPopup?, invalid? }` in TSX. `pressed` makes a button a toggle button (ARIA's `aria-pressed`); on the web, where ARIA has no selected state for a button, a `selected` button is read as pressed, and one that starts off is read as a toggle button from the first time it is selected (set `pressed` to have it read so from the start); `current` marks the current item of a set (ARIA's `aria-current`): a pagination's page, a wizard's step; `hasPopup` marks the trigger of a popup, a menu or a list (ARIA's `aria-haspopup`), whose `expanded` says whether it is open, where an `expanded` element without it is a disclosure that shows its content in place (`Popover`, `Menu`, `HoverCard`, `Select`, `Combobox` and `DatePicker` set it on their triggers); `invalid` marks content that does not pass the app's checks (ARIA's `aria-invalid`): a field whose text was rejected, a required select left empty. Screen readers read it with the element, and `aria-invalid:` classes style it. `disabled` is also implied by disabling the view (`.disabled(..)`, `disabled`). `accessibilityValue` with `min`, `max` and `now` is read as a percentage; with `text` it is read as given ("3 of 10", "Medium").
+The state is `AccessibilityState { disabled, selected, checked: Option<Checked>, busy, expanded, pressed: Option<Checked>, current: Option<AccessibilityCurrent>, has_popup, invalid, required }` in Rust and `{ disabled?, selected?, checked?: boolean | "mixed", busy?, expanded?, pressed?: boolean | "mixed", current?: boolean | "page" | "step" | "location" | "date" | "time", hasPopup?, invalid?, required? }` in TSX. `pressed` makes a button a toggle button (ARIA's `aria-pressed`); on the web, where ARIA has no selected state for a button, a `selected` button is read as pressed, and one that starts off is read as a toggle button from the first time it is selected (set `pressed` to have it read so from the start); `current` marks the current item of a set (ARIA's `aria-current`): a pagination's page, a wizard's step; `hasPopup` marks the trigger of a popup, a menu or a list (ARIA's `aria-haspopup`), whose `expanded` says whether it is open, where an `expanded` element without it is a disclosure that shows its content in place (`Popover`, `Menu`, `HoverCard`, `Select`, `Combobox` and `DatePicker` set it on their triggers); `invalid` marks content that does not pass the app's checks (ARIA's `aria-invalid`): a field whose text was rejected, a required select left empty. Screen readers read it with the element, and `aria-invalid:` classes style it. `required` marks a form control whose input or selection is required before submission (ARIA's `aria-required`). Screen readers read it with the element. `disabled` is also implied by disabling the view (`.disabled(..)`, `disabled`). `accessibilityValue` with `min`, `max` and `now` is read as a percentage; with `text` it is read as given ("3 of 10", "Medium").
 
 On iOS and Android, NSH supplies the words read for the states the system has no words of its own for (checked, mixed, expanded, collapsed, current, invalid). They are in the language the app's text shows in ([I18n](./i18n.md)), including one `setLocale` picks, and change with it: English, Chinese (simplified and traditional), Japanese or Korean. Other platforms read the states in the screen reader's own words.
 
@@ -283,9 +284,11 @@ Some action names are standard and map to the platforms' own gestures:
 | `magicTap` | Two-finger double tap | |
 | `escape` | Two-finger Z scrub | |
 
-An element with `increment` or `decrement` is adjustable whatever its role: a chart keeps its `"image"` role and steps through its points with VoiceOver's swipes and TalkBack's scrolls, its `accessibilityValue` read after each step.
+On iOS and Android, an element with `increment` or `decrement` is adjustable whatever its role: a chart keeps its `"image"` role and steps through its points with VoiceOver's swipes and TalkBack's scrolls, its `accessibilityValue` read after each step.
 
 On macOS, `activate` is the element's press and `increment` / `decrement` are its standard adjustable actions.
+
+On Windows, screen readers use UI Automation's `RangeValue.SetValue` to request an `increment` or `decrement`. A change of up to `SmallChange` (one twentieth of the range) requests one step in that direction. Your handler decides how far to step. NSH rejects larger jumps.
 
 Any other name becomes a custom action, listed in VoiceOver's actions rotor and TalkBack's actions menu with its `label` (or its name). Custom actions are the accessible form of swipe-to-delete and similar gestures:
 
@@ -434,34 +437,31 @@ See [Device and environment](./device-and-environment.md#text-size).
 
 ## Reduced motion
 
-`reduce_motion()` (Rust) and `reduceMotion()` (TSX) are `true` when the user turned on iOS's Reduce Motion or Android's remove animations setting. Your animations run as you write them, so use it, or the `motion-reduce:` and `motion-safe:` Tailwind variants, to replace large movement with a fade or an instant change:
+`reduce_motion()` (Rust) and `reduceMotion()` (TSX) are `true` when the user turned on iOS's Reduce Motion or Android's remove animations setting. Motions and layout animations [follow it on their own](./animation.md#reduced-motion). Your other animations run as you write them, so use it, or the `motion-reduce:` and `motion-safe:` Tailwind variants, to replace large movement with a fade or an instant change:
 
 ```tsx tabs
 import { View } from "nsh";
 import { reduceMotion } from "nsh";
-import { LayoutAnimation } from "nsh";
 
-const toggle = () => {
-  if (!reduceMotion()) LayoutAnimation.configureNext(LayoutAnimation.Presets.spring);
-  expanded.set(!expanded());
-};
+const open = () => (reduceMotion() ? panel.set(0) : panel.spring(0));
 
 <View onPress={open} class="transition active:scale-95 motion-reduce:transition-none" />
 <View class="motion-safe:animate-bounce" />
 ```
 
 ```rust tabs
-use nsh_core::{element::LayoutAnimation, prelude::*};
+use nsh_core::prelude::*;
 
-let toggle = move || {
-    if !reduce_motion() {
-        animate_layout(LayoutAnimation::SPRING);
+let open = move || {
+    if reduce_motion() {
+        panel.set(0.0);
+    } else {
+        panel.spring(0.0, Spring::default());
     }
-    expanded.update(|e| *e = !*e);
 };
 
 view()
-    .on_press(toggle)
+    .on_press(open)
     .when(!reduce_motion(), |v| v.active(|s| s.scale(0.95)))
 ```
 

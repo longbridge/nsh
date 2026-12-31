@@ -6,8 +6,12 @@
   `ios` / `macos` `infoPlist` keys and `entitlements` (`crates/nsh-cli/src/apple.rs`: JSON as property list values,
   the keys NSH sets refused with what to set instead; `MinimumOSVersion` / `LSMinimumSystemVersion` are the runtime's
   minimum, `IOS_MINIMUM` / `MACOS_MINIMUM`, which an app may raise but not lower (checked when `nsh.json` is read;
-  `actool` compiles Icon Composer `.icon` directories (iOS and macOS), iOS PNG icons and the
-  `ios.launchScreen` color and image named in `UILaunchScreen` for the version
+  `actool` compiles Icon Composer `.icon` directories (iOS and macOS), iOS PNG icons (`prepare_package_icon` rejects
+  transparent pixels for ITMS-90717 and strips unused alpha channels—preserving PNG color-space chunks—on fully opaque
+  PNGs/SVGs for `PackageTarget::Ios` device builds, leaving `PackageTarget::IosSimulator`, TSX/Rust `nsh run --target
+  ios` and `test_ios`'s `.icon`-only shared test host untouched), the
+  `ios.launchScreen` color and image named in `UILaunchScreen` and the app's own `ios/Assets.xcassets`, whose icon sets
+  are alternate icons (`--include-all-app-icons`), for the version
   declared, and the app's Rust builds for iOS and macOS compile for it unless the environment sets the deployment
   target); device builds check entitlements against the profile,
   which keeps the app's values in place of its own). iOS: `.app`, `.ipa` with `--sign <identity>
@@ -72,6 +76,8 @@
   core drops the links of other schemes and keeps the rest until the app listens (`UrlScheme.on("open")`,
   `next_url_scheme_open()`; a native module waiting for a link of one scheme, `next_url_scheme_open_for(scheme)`,
   takes those alone while it waits). Links are untrusted input: the app checks what they ask for, and nothing navigates on its own.
+  `mailto` is the one scheme of other apps it may name (`url_scheme::is_shared_scheme`): the user chooses who opens it, so a
+  backend adds the app to the choice and never takes the scheme (Windows: a ProgID and `RegisteredApplications`, `linking.rs`).
   A signed package embedded in another app claims no schemes: the embedding app owns them.
 - Handoff: `nsh.json` `"handoff": true` makes `nsh package` declare `<id>.url` in `NSUserActivityTypes` on macOS and
   iOS; the release runners turn it on when their bundle declares it (`nsh_platform_apple::handoff::declared`), and an
@@ -155,7 +161,8 @@
   events })`; the element is a `<native>` leaf: `component` names it, each own prop goes as `$name` (any JSON value,
   `nsh_core::JsonValue`, sent when it changes; `undefined` removes it), view props (style, classes, accessibility, `ref`)
   stay the box's. The core sends `Create` (`ViewKind::Native`, a box decorated and placed like any view), then
-  `MountItem::Component { name }` and `ComponentProps` (all props, then the changed ones). The component fills the box,
+  `MountItem::Component { name }` and `ComponentProps` (all props, then the changed ones). The component fills the box;
+  on Android its view is clipped to the box unless the element sets `overflow: "visible"` (`.overflow_visible()`). It
   emits events (`ComponentContext::emit` → `onNativeEvent` `{ name, data }` → the `on<Name>` handler) and may report
   its own size (`set_size`; the leaf measures to it where the style leaves a dimension open, like an image's natural
   size). A component is destroyed once, when its element is deleted or its app stops: on Android a stopped engine
@@ -306,7 +313,9 @@
     hands the URL to the platform (`Message::UrlHandled` → `Core::open_url_on_platform`: `Command::OpenUrl` on the
     root, answered by `EventKind::OpenUrl` `{ id, opened }`). Without a handler the platform opens it at once. The
     SDKs' handlers are synchronous on the main thread (Swift `(URL) -> Bool`, Java `boolean openUrl(String)`), reached
-    as the call handlers are.
+    as the call handlers are. On the web the page plays this part: `Command::OpenUrl` goes to the `openUrl(url)` of
+    `createPlayer`'s `host` first, which takes the URL (`true`, or a promise of it) or leaves it to `window.open`
+    (`nsh.js` `hostOpenUrl`, `web.md` "Platform services").
 - **The host's data in every app.** Host and apps stay in step through the host: it keeps the shared state (a
   `tokio::sync::watch` or `broadcast` channel in a static the module's functions reach), functions the apps call
   change it, and an `on(event, listener: Callback<State>, cx: CallCx) -> Result<Stop, String>` keeps every app
@@ -322,8 +331,9 @@
   `EngineContext::default().with(MyLink { .. })`, at most one value per type, `Send + Sync`. The set's Rust code
   reads the context of the engine running it with `engine_context::<MyLink>()` (`Option<Arc<MyLink>>`): plain
   functions in the call, `cx` functions as ops, `async` ones in their task, after awaits too, and components. The
-  engine makes its context its thread's for its whole run (`EngineContext::enter`, as its clock); work sent to other
-  threads (`background`) reads it first and moves the value there. The engine's `host_modules` tests and the GPUI
+  engine makes its context its thread's for its whole run (`EngineContext::enter`, as its clock), and
+  `blocking` takes it to the thread its work runs on; work on other threads (`background`, or one the app starts)
+  reads it first and moves the value there. The engine's `host_modules` tests and the GPUI
   backend's window tests run two engines reading their own.
 - **The host's own picker** (`nsh_core::picker::PickerBackend`): an embedding app that has a picker of its own answers
   the apps' `Picker.pickImages` with it: `EngineConfig::picker` (GPUI: `AppView::set_picker`, from the next load) gets
@@ -352,12 +362,14 @@
   view's `environment()` on iOS, `publishEnvironment` in Java), so they reach the engine as a system change would and
   are in the first frame of every app loaded later; the platform's own drawing that reads the environment (alerts)
   follows too. `None` / `nil` / `null` / 0 follows the system's again (its settings are read again). The text
-  size scales what allows font scaling (`Core::set_font_scale`): texts, inputs, the components' labels; lengths, `rem`
-  in classes included, stay as they are. The layout direction stays the system's language's. The app's own language
-  and text size (`setLocale`, `setFontScale`; Rust `set_locale`, `set_font_scale`) win over the host's while the app
-  sets them: the engine keeps them (`Core::take_locale_request`, `Core::take_font_scale_request`) and writes them
-  over the environment the platform reports, the host's values already in it, with `HostEnvironment::apply`, so they
-  hold through later reports until the app clears them.
+  size scales what allows font scaling, all of it as much (`HostEnvironment::apply` drops the system's
+  `Environment::font_curve`): texts, inputs, the components' labels; lengths, `rem`
+  in classes included, stay as they are. The host's language does not turn the layout around: the direction stays the
+  system's (`Core::lays_out_rtl`). The app's own language and text size (`setLocale`, `setFontScale`; Rust
+  `set_locale`, `set_font_scale`) win over the host's while the app sets them: the engine keeps them
+  (`Core::take_locale_request`, `Core::take_font_scale_request`) and writes them over the environment the platform
+  reports, the host's values already in it, with `HostEnvironment::apply`, so they hold through later reports until the
+  app clears them.
 - **The host's appearance** (not part of `HostEnvironment`: the app's own appearance must still win, which only the
   platform's resolution knows): Rust `AppView::set_appearance(Appearance)` on every platform (GPUI's takes `cx`),
   Swift `NshAppView.appearance` (C `nsh_app_set_appearance`). `Light` / `Dark` stand in for the system's mode and
@@ -403,6 +415,18 @@
   menus and context menus, alerts, pickers, the edit menu, scroll bars of the platform, title bars, carets and
   selection handles, pull-to-refresh spinners; the content of web views keeps its page zoom (the view's frame grows)
   and a shader's uniforms are the app's numbers.
+
+  A window's frame stays in the screen's points, as the displays are, whatever the scale: `defaultSize`,
+  `defaultPosition`, `minSize`, `maxSize`, `setBounds`, `setPlacement`, the bounds in `WindowState` and `displays()`, so
+  a zoom does not move or resize a window. A window that fits its content (`sizeToContent`) is sized to it in the
+  screen's points too: the content's size times the scale, rounded up once to whole points without the error of `f32`
+  (`Core::fit_window`; at 1.0 as it was). What a window command or report measures of the content is in the app's
+  points: `titleBar`'s `height` and `controlsOffset`, the areas of `titleBar()`, a popup menu's anchor
+  (`ui_scale::desktop_command`, on its way to a window backend too, `EventPayload::unscale`). The core sends the bar and
+  the fitted size again when the scale changes (`Core::resend_window_lengths`), and the engine reports each open
+  window's last title bar area again (`reapply_title_bars`, which forgets the windows closed since: nothing of it runs
+  with a commit), as the platform has nothing new to say: an app that draws its own title bar has the window's buttons
+  where its bar is.
 - **The host's own floating UI** (the safe area): a host that draws its own UI over the view (a tab bar floating over
   the content) adds it to the safe area, so the app's content scrolls under that UI and still ends clear of it
   (`safeAreaInsets()`, `env(safe-area-inset-*)`). On iOS that is UIKit's own: the surface reads the view's
@@ -581,7 +605,22 @@ NSH draws (`src/layers.rs`).
   `Notification.MediaStyle`, `navigator.mediaSession`) are process- or page-wide, so embedded views keep
   `Environment::media_session` `false` while standalone hosts (`run_app`, `AppActivity`, `DevActivity`, top-level web
   pages) turn it on: an embedded surface never claims its host app's media session.
-- **Caches.** An app's caches (today the images it downloads, `nsh_core::image::DiskCache`) live in
+- **What `fetch` keeps (macOS, iOS).** `net.rs` makes one pair of `NSURLSession`s for the process's own app, with the
+  system's shared cookies, credentials and HTTP cache, and one per embedded JS app
+  (`nsh_platform_apple::http_store::EmbeddedApp`: its directory name and HTTP cache directory), with an ephemeral
+  configuration: cookies and credentials in memory, for as long as the process runs, and an `NSURLCache` of its own in
+  `<root>/<app id>/http` (in memory only with `CacheLocation::Off`). An embedded Rust root is the host's own code and
+  uses the host's. The app's images download in its session, too (`Network::image_transport` on macOS,
+  `ImageLoader::download_with` on iOS). `MemoryOnly` keeps what `fetch` gets with credentials, or with
+  a cookie, out of the cache's files in both: its body is in a mapped file without a name (`unnamed_files.rs`), which
+  goes with the process. A session stores a permanent redirect (301, 308) before it asks its delegate, so the cache
+  itself, an `NSURLCache` subclass (`GuardedCache`), has those in memory only. `run_app` makes the system's shared cache
+  one, over the same files (`guard_shared_cache`), on another thread; the first session waits for it, so take the shared
+  one from `http_store::shared_session`. In a host's process that cache is
+  the host's and stays as it is, so a redirect an embedded Rust root gets with credentials may be in its files. NSH's
+  own image cache follows the server's caching headers alone. Hosts that want one
+  login pass a token over `nsh/host`.
+- **Caches.** An app's caches (the images it downloads, `nsh_core::image::DiskCache`, and the above) live in
   `<root>/<app id>/<kind>`, which the engine opens from `EngineConfig::cache` (`nsh_engine::CacheOptions`: a
   `CacheLocation` (`System`, `Dir`, `Off`) and a `CachePolicy` per kind (`Default`, `MaxSize(ByteSize)`, `Off`),
   sizes in `ByteSize::mib` / `gib`) and hands to the platform (`Engine::image_cache`). `EngineConfig::new` keeps none.

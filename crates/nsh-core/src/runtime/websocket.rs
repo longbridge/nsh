@@ -267,7 +267,11 @@ impl WebSocket {
         sys: System,
     ) -> Result<Later<WebSocketConnection>, JsError> {
         let Some(transport) = sys.websocket.clone() else {
-            #[cfg(all(not(target_arch = "wasm32"), feature = "websocket"))]
+            #[cfg(all(
+                not(target_arch = "wasm32"),
+                feature = "websocket",
+                not(feature = "websocket-gate")
+            ))]
             {
                 let connection = native::WebSocket::connect(url, options, sys)?;
                 return Ok(Later::new(async move {
@@ -275,6 +279,21 @@ impl WebSocket {
                         inner: Connection::Native(connection),
                     })
                 }));
+            }
+            #[cfg(all(
+                not(target_arch = "wasm32"),
+                feature = "websocket",
+                feature = "websocket-gate"
+            ))]
+            {
+                if let Some(connect) = NATIVE_CONNECT.get() {
+                    return connect(url, options, sys);
+                }
+                return Err(JsError::Error(
+                    "this build has no WebSocket transport: nsh-core's `websocket` feature is off"
+                        .into(),
+                )
+                .with_code(codes::UNAVAILABLE));
             }
             #[cfg(target_arch = "wasm32")]
             return Err(
@@ -356,9 +375,99 @@ impl WebSocket {
     }
 }
 
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    feature = "websocket",
+    feature = "websocket-gate"
+))]
+trait NativeConnectionOps {
+    fn write(&self, data: Data) -> Result<Later<()>, JsError>;
+    fn read(&self) -> Result<Later<Option<Data>>, JsError>;
+    fn close(&self, frame: CloseStatus) -> Later<()>;
+    fn status(&self) -> Option<CloseStatus>;
+}
+
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    feature = "websocket",
+    feature = "websocket-gate"
+))]
+impl NativeConnectionOps for native::WebSocketConnection {
+    fn write(&self, data: Data) -> Result<Later<()>, JsError> {
+        self.write(data)
+    }
+
+    fn read(&self) -> Result<Later<Option<Data>>, JsError> {
+        self.read()
+    }
+
+    fn close(&self, frame: CloseStatus) -> Later<()> {
+        self.close(frame)
+    }
+
+    fn status(&self) -> Option<CloseStatus> {
+        self.status()
+    }
+}
+
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    feature = "websocket",
+    feature = "websocket-gate"
+))]
+type NativeConnectFn =
+    fn(String, Option<ConnectOptions>, System) -> Result<Later<WebSocketConnection>, JsError>;
+
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    feature = "websocket",
+    feature = "websocket-gate"
+))]
+static NATIVE_CONNECT: std::sync::OnceLock<NativeConnectFn> = std::sync::OnceLock::new();
+
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    feature = "websocket",
+    feature = "websocket-gate"
+))]
+fn connect_native(
+    url: String,
+    options: Option<ConnectOptions>,
+    sys: System,
+) -> Result<Later<WebSocketConnection>, JsError> {
+    let connection = native::WebSocket::connect(url, options, sys)?;
+    Ok(Later::new(async move {
+        connection.await.map(|c| WebSocketConnection {
+            inner: Connection::Native(Box::new(c)),
+        })
+    }))
+}
+
+/// Installs the native tokio-tungstenite/rustls WebSocket transport behind the
+/// `nsh_feature_websocket` Link Kit gate.
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    feature = "websocket",
+    feature = "websocket-gate"
+))]
+#[doc(hidden)]
+pub fn install_native_websocket() {
+    let _ = NATIVE_CONNECT.set(std::hint::black_box(connect_native as NativeConnectFn));
+}
+
 enum Connection {
-    #[cfg(all(not(target_arch = "wasm32"), feature = "websocket"))]
+    #[cfg(all(
+        not(target_arch = "wasm32"),
+        feature = "websocket",
+        not(feature = "websocket-gate")
+    ))]
     Native(native::WebSocketConnection),
+    #[cfg(all(
+        not(target_arch = "wasm32"),
+        feature = "websocket",
+        feature = "websocket-gate"
+    ))]
+    Native(Box<dyn NativeConnectionOps>),
     Host(HostConnection),
 }
 

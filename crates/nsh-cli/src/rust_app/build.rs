@@ -226,16 +226,48 @@ impl RustApp {
             if triple == "wasm32-unknown-unknown" {
                 crate::runtime::web_build_flags(&mut cmd);
             }
+        } else {
+            apply_fast_linker(&mut cmd);
         }
+        let cache_dir = apply_rustc_cache(&mut cmd);
         if let Some(profile) = profile {
             cmd.args(["--profile", profile]);
         } else if release {
             cmd.arg("--release");
         }
+        // If this CLI process already built this exact target since the last
+        // Rust restart (e.g. `macos-host` built for `--nsh-describe` and then
+        // launched 100ms later by `nsh run`), reuse it in 0 ms without a
+        // second Cargo invocation.
+        let session_key = SessionBuildKey {
+            workspace: workspace.to_path_buf(),
+            package: package.to_owned(),
+            triple: triple.map(str::to_owned),
+            release,
+            profile: profile.map(str::to_owned),
+            extra: extra.iter().map(|s| (*s).to_owned()).collect(),
+        };
+        if let Some(cached) = SESSION_BUILT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&session_key)
+            .filter(|p| p.is_file())
+            .cloned()
+        {
+            ui::debug(format!(
+                "{what}: built already in this session ({})",
+                ui::path(&cached)
+            ));
+            return Ok(cached);
+        }
         // Built once with what cannot change since: nothing to ask Cargo.
         let once = BuiltOnce::of(workspace, package, &cmd);
         if let Some(path) = once.as_ref().and_then(BuiltOnce::built) {
             ui::debug(format!("{what}: built already ({})", ui::path(&path)));
+            SESSION_BUILT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(session_key, path.clone());
             return Ok(path);
         }
         let profile_dir = |mut path: PathBuf, triple: Option<&str>| {
@@ -262,7 +294,11 @@ impl RustApp {
         } else {
             Vec::new()
         };
-        if let Err(error) = ui::cargo(&mut cmd, what) {
+        let built = ui::cargo(&mut cmd, what);
+        if let Some(dir) = cache_dir {
+            crate::rustc_cache::trim(&dir, crate::rustc_cache::LIMIT);
+        }
+        if let Err(error) = built {
             put_back(&aside);
             // An nshm built for another nsh fails on mismatched types deep
             // in its build: say which one instead.
@@ -288,26 +324,19 @@ impl RustApp {
         if let Some(message) = linked_twice(workspace, triple) {
             bail!("{message}");
         }
-        let target = self.target_dir()?;
-        // A cargo that keeps its own target directory (a wrapper ignoring
-        // CARGO_TARGET_DIR) built it elsewhere: Cargo says where, or it is
-        // the generated workspace's own `target` (a cargo that always uses
-        // `./target`, whatever its metadata reports).
-        let root = if place(target.clone()).exists() {
-            target
-        } else {
-            cargo_target_directory(workspace)
-                .into_iter()
-                .chain([workspace.join("target")])
-                .find(|root| place(root.clone()).exists())
-                .with_context(|| {
-                    format!(
-                        "Cargo built {package} but {} is missing (another build \
-                         in the same target directory may have replaced it)",
-                        place(target).display()
-                    )
-                })?
-        };
+        let root = built_root(
+            self.target_dir()?,
+            workspace.join("target"),
+            |root| place(root.to_path_buf()).exists(),
+            |target| cargo_target_directory_with(workspace, Some(target)),
+        )
+        .map_err(|target| {
+            anyhow::anyhow!(
+                "Cargo built {package} but {} is missing (another build \
+                 in the same target directory may have replaced it)",
+                place(target).display()
+            )
+        })?;
         let path = place(root.clone());
         if let Some(once) = once {
             // A cross build runs build scripts and builds proc-macros for
@@ -316,8 +345,26 @@ impl RustApp {
             if triple.is_some() {
                 dirs.push(profile_dir(root, None));
             }
+            // Cargo configured with an external `build-dir` writes `build/`
+            // and `deps/` there rather than under `target_directory`: fall
+            // back to `build_directory` so `BuiltOnce` can still track unit
+            // env dependencies and skip redundant warm Cargo invocations.
+            if !dirs
+                .iter()
+                .any(|d| d.join("deps").is_dir() || d.join("build").is_dir())
+                && let Some(build_root) = cargo_build_directory(workspace)
+            {
+                dirs = vec![profile_dir(build_root.clone(), triple)];
+                if triple.is_some() {
+                    dirs.push(profile_dir(build_root, None));
+                }
+            }
             once.record(&path, &dirs);
         }
+        SESSION_BUILT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(session_key, path.clone());
         Ok(path)
     }
 
@@ -351,6 +398,19 @@ impl RustApp {
     /// client), which it runs when the test session says so.
     pub(crate) fn test_host(&self, platform: Platform) -> anyhow::Result<PathBuf> {
         self.host(platform, false, platform.triple())
+    }
+
+    /// Whether a development host or the headless runner, `what` of the build
+    /// step, builds with `--release` when `asked` to ([`release_hosts`]), and
+    /// what the step then says it builds. A shared workspace's `dev` profile
+    /// is optimized as `release` already (`write_workspace_manifest`): one
+    /// build serves both.
+    pub(super) fn development_build(&self, asked: bool, what: String) -> (bool, String) {
+        if asked {
+            (!self.shared, format!("{what} (release build)"))
+        } else {
+            (false, what)
+        }
     }
 
     /// The development host (`runner` false) or release runner for
@@ -412,14 +472,10 @@ impl RustApp {
             )?;
         }
         let package = self.bin(name);
-        let asked = RELEASE_HOSTS.load(std::sync::atomic::Ordering::Relaxed);
-        // A shared workspace's development host is optimized as a release
-        // one already (`write_workspace_manifest`): one build serves both.
-        let release = runner || asked && !self.shared;
-        let what = if asked && !runner {
-            format!("{what} (release build)")
+        let (release, what) = if runner {
+            (true, what)
         } else {
-            what
+            self.development_build(release_hosts(), what)
         };
         let what = format!("{what}{}", crate::runtime::other_triple(platform, triple));
         let profile = runner.then_some(RUNNER_PROFILE);
@@ -460,7 +516,11 @@ impl RustApp {
             if release { "" } else { " (debug)" },
             crate::runtime::other_triple(platform, triple)
         );
-        let features = self.rust_runner_args(platform, release);
+        let mut features = self.rust_runner_args(platform, release);
+        if use_rust_dev_dylib(platform, release, self.shared, triple) {
+            features.push("--features".into());
+            features.push("dev-dylib".into());
+        }
         let features: Vec<&str> = features.iter().map(String::as_str).collect();
         self.build_profiled(
             &self.workspace,
@@ -523,35 +583,11 @@ impl RustApp {
     /// Waits until `stop` returns true (or the user stops the command);
     /// a change to the app's Rust code ends it with [`Restart`] (a Rust
     /// app's `nsh run`: `nsh` builds the app again and runs it anew).
-    pub(crate) fn watch(
-        &self,
-        mut stop: impl FnMut() -> anyhow::Result<bool>,
-    ) -> anyhow::Result<()> {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let mut watcher =
-            notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-                if let Ok(event) = event {
-                    let _ = tx.send(event);
-                }
-            })?;
-        self.watch_with(&mut watcher)?;
-        loop {
-            if ui::stop_requested() || stop()? {
-                return Ok(());
-            }
-            let Ok(event) = rx.recv_timeout(std::time::Duration::from_millis(200)) else {
-                continue;
-            };
-            // Reads (inotify reports them) change nothing.
-            if !matches!(event.kind, notify::EventKind::Access(_))
-                && event
-                    .paths
-                    .iter()
-                    .any(|p| self.is_rust(p) && !self.in_watch_ignore(p))
-            {
-                return Err(Restart.into());
-            }
+    pub(crate) fn watch(&self, stop: impl FnMut() -> anyhow::Result<bool>) -> anyhow::Result<()> {
+        if self.wait_for_change(stop)? {
+            return Err(Restart.into());
         }
+        Ok(())
     }
 
     /// The Android runtime of the app: the prebuilt runtime's `classes.dex`
@@ -597,9 +633,10 @@ impl RustApp {
         abis: &[String],
     ) -> anyhow::Result<PathBuf> {
         let sdk = crate::android::Sdk::find()?;
+        let optimized = dev && self.development_build(release_hosts(), String::new()).0;
         let out = self
             .workspace
-            .join(android_runtime_dir(rust, dev, development));
+            .join(android_runtime_dir(rust, dev, development, optimized));
         fs::create_dir_all(&out)?;
         install(&prebuilt.join("classes.dex"), &out.join("classes.dex"))?;
         // Only what the APK takes: each ABI is a build of its own,
@@ -631,11 +668,21 @@ impl RustApp {
             };
             let package = self.bin(if rust { "rust-android" } else { "android" });
             let artifact = format!("lib{}.so", self.android_lib(rust));
+            let what = match self.packages() {
+                // A TSX app's own library (`runner_only`) has no crates.
+                p if p.is_empty() => format!("libnsh.so for {abi}"),
+                p => format!("libnsh.so of {p} for {abi}"),
+            };
+            let (release, what) = if dev {
+                self.development_build(release_hosts(), what)
+            } else {
+                (true, what)
+            };
             let build = Build {
                 workspace: &self.workspace,
                 package: &package,
                 triple: Some(triple),
-                release: !dev,
+                release,
                 // A release library is a runner like the desktop ones: fat
                 // LTO over one codegen unit. `release` alone has neither, and
                 // made an app's library far larger than its desktop runner.
@@ -645,11 +692,7 @@ impl RustApp {
                 profile: android_lib_profile(dev, development),
                 extra: features,
                 artifact: &artifact,
-                what: &match self.packages() {
-                    // A TSX app's own library (`runner_only`) has no crates.
-                    p if p.is_empty() => format!("libnsh.so for {abi}"),
-                    p => format!("libnsh.so of {p} for {abi}"),
-                },
+                what: &what,
             };
             let mut cargo = sdk.ndk_cargo(triple)?;
             // The runner profile strips, but `symbols/<abi>` below keeps the
@@ -989,9 +1032,61 @@ pub(super) fn put_back(aside: &[(PathBuf, PathBuf)]) {
     }
 }
 
+/// The target directory a build asked to write to `asked` wrote to, of those
+/// that hold its artifact (`holds`); `asked` as the error when none does.
+///
+/// A cargo that keeps its own target directory (a wrapper ignoring
+/// `CARGO_TARGET_DIR`) builds elsewhere: where it says (`reported`), or in
+/// the generated workspace's `own` target. An artifact in `asked` can then
+/// be one another cargo left there, of an older nsh or an older app, so with
+/// one in both places Cargo says which is this build's. With one in `asked`
+/// alone, the usual case, Cargo is not asked.
+pub(super) fn built_root(
+    asked: PathBuf,
+    own: PathBuf,
+    holds: impl Fn(&Path) -> bool,
+    reported: impl Fn(&Path) -> Option<PathBuf>,
+) -> Result<PathBuf, PathBuf> {
+    let in_asked = holds(&asked);
+    if in_asked && (own == asked || !holds(&own)) {
+        return Ok(asked);
+    }
+    if let Some(root) = reported(&asked).filter(|root| holds(root)) {
+        return Ok(root);
+    }
+    if in_asked {
+        Ok(asked)
+    } else if holds(&own) {
+        Ok(own)
+    } else {
+        Err(asked)
+    }
+}
+
 /// The target directory Cargo reports for the workspace at `workspace`.
 pub(crate) fn cargo_target_directory(workspace: &Path) -> Option<PathBuf> {
-    let out = cargo_command()
+    cargo_target_directory_with(workspace, None)
+}
+
+/// [`cargo_target_directory`] of a build whose `CARGO_TARGET_DIR` is `asked`
+/// (`None`: this process's).
+fn cargo_target_directory_with(workspace: &Path, asked: Option<&Path>) -> Option<PathBuf> {
+    cargo_metadata_dir(workspace, "target_directory", asked)
+}
+
+/// The build directory Cargo reports for the workspace at `workspace`
+/// (`build_directory` in `cargo metadata`, used when `build.build-dir` or a
+/// custom Cargo wrapper stores intermediate units outside `target_directory`).
+pub(crate) fn cargo_build_directory(workspace: &Path) -> Option<PathBuf> {
+    cargo_metadata_dir(workspace, "build_directory", None)
+}
+
+fn cargo_metadata_dir(workspace: &Path, key: &str, target: Option<&Path>) -> Option<PathBuf> {
+    let mut cargo = cargo_command();
+    if let Some(target) = target {
+        cargo.env("CARGO_TARGET_DIR", target);
+    }
+    let out = cargo
         .args([
             "metadata",
             "--format-version",
@@ -1005,7 +1100,7 @@ pub(crate) fn cargo_target_directory(workspace: &Path) -> Option<PathBuf> {
         .ok()
         .filter(|out| out.status.success())?;
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
-    json.get("target_directory")?.as_str().map(PathBuf::from)
+    json.get(key)?.as_str().map(PathBuf::from)
 }
 
 /// The `cargo` to run: Cargo's own when it runs `nsh`, else the one on
@@ -1079,14 +1174,25 @@ impl BuiltOnce {
         cmd: &Command,
         home: Option<&Path>,
     ) -> Option<Self> {
+        let process_env: Vec<_> = env::vars_os().collect();
+        Self::of_in_env(workspace, package, cmd, home, &process_env)
+    }
+
+    /// [`Self::of_in`] with an explicit snapshot of the parent process
+    /// environment `process_env`.
+    pub(super) fn of_in_env(
+        workspace: &Path,
+        package: &str,
+        cmd: &Command,
+        home: Option<&Path>,
+        process_env: &[(std::ffi::OsString, std::ffi::OsString)],
+    ) -> Option<Self> {
         use sha2::Digest as _;
         let installed =
             nsh_bundler::nshm::installed_dir().and_then(|d| dunce::canonicalize(d).ok());
         let given = (workspace, home);
         let workspace = dunce::canonicalize(workspace).ok()?;
-        if workspace.join("app-crates").exists() {
-            return None;
-        }
+        let retargeted_dir = workspace.join("app-crates");
         let home = home.and_then(|h| dunce::canonicalize(h).ok());
         let mut roots = vec![(workspace.clone(), "$WORKSPACE")];
         roots.extend(home.map(|h| (h, "$NSH_HOME")));
@@ -1105,11 +1211,14 @@ impl BuiltOnce {
         }
         aliases.sort_by_key(|(p, _)| std::cmp::Reverse(p.as_os_str().len()));
         let portable = |text: &std::ffi::OsStr| relative_to(&aliases, text);
+        let stat_cache_path = workspace.join(".built").join("stat-cache.json");
+        let mut stat_cache = StatCache::load(&stat_cache_path);
         let mut hash = sha2::Sha256::new();
         hash.update(concat!(env!("CARGO_PKG_VERSION"), "\n").as_bytes());
         // This nsh, by content: another build of it may generate other code.
-        let exe = env::current_exe().ok()?;
-        hash.update(content_hash(&exe)?.as_bytes());
+        // Indexed by `(len, mtime)` in `stat_cache` and cached in-process so
+        // warm invocations skip re-hashing the 80–440 MB CLI binary.
+        hash.update(current_exe_hash_cached(&mut stat_cache)?.as_bytes());
         for name in ["Cargo.toml", "Cargo.lock"] {
             hash.update(fs::read(workspace.join(name)).ok()?);
         }
@@ -1126,6 +1235,13 @@ impl BuiltOnce {
                 member = Some(entry.path());
             }
         }
+        if retargeted_dir.is_dir() {
+            for entry in fs::read_dir(&retargeted_dir).ok()?.flatten() {
+                if entry.path().join("Cargo.toml").is_file() {
+                    members.push(entry.path());
+                }
+            }
+        }
         let member = member?;
         // The dependency closure of `package`: the paths its manifest
         // (and the workspace root's, for `[patch]`) names, walked
@@ -1135,9 +1251,13 @@ impl BuiltOnce {
         // covers the latter); every other directory the closure reads
         // is hashed below, so an external crate's change is a miss here
         // instead of the bail-out this used to be — an app's own path
-        // crate, and a checkout CLI's crates, live out there.
+        // crate, and a checkout CLI's crates, live out there. Retargeted
+        // crates under `app-crates/` are traced back to their original
+        // source directories (bailing out if any retargeted manifest
+        // cannot be mapped to an existing source directory).
         let mut external: Vec<PathBuf> = Vec::new();
         let mut workspace_roots: Vec<PathBuf> = Vec::new();
+        let mut retargeted_manifests: Vec<PathBuf> = Vec::new();
         let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
         let mut queue = vec![member.clone(), workspace.clone()];
         while let Some(dir) = queue.pop() {
@@ -1147,6 +1267,20 @@ impl BuiltOnce {
             let Ok(text) = fs::read_to_string(dir.join("Cargo.toml")) else {
                 continue;
             };
+            if dir.starts_with(&retargeted_dir) {
+                retargeted_manifests.push(dir.join("Cargo.toml"));
+                let source_dir = retargeted_source_dir(&text)?;
+                let source_dir = dunce::canonicalize(&source_dir).unwrap_or(source_dir);
+                if !installed
+                    .as_deref()
+                    .is_some_and(|d| source_dir.starts_with(d))
+                {
+                    if !external.contains(&source_dir) {
+                        external.push(source_dir.clone());
+                    }
+                    queue.push(source_dir);
+                }
+            }
             // An external crate may inherit dependencies, features or
             // path patches from its own workspace root (`foo.workspace =
             // true`): that manifest, and the `path = "…"` values it
@@ -1194,22 +1328,45 @@ impl BuiltOnce {
             hash.update(relative_to(&aliases, root.as_os_str()).as_bytes());
             hash.update(fs::read(root.join("Cargo.toml")).ok()?);
         }
+        retargeted_manifests.sort();
+        retargeted_manifests.dedup();
+        for manifest in &retargeted_manifests {
+            hash.update(b"\0retargeted-manifest:");
+            hash.update(relative_to(&aliases, manifest.as_os_str()).as_bytes());
+            hash.update(fs::read(manifest).ok()?);
+        }
         hash_dir(&mut hash, &member).ok()?;
         let mut budget = EXTERNAL_HASH_CAP;
+        let now_nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
         for dir in &external {
             hash.update(b"\0external:");
             hash.update(relative_to(&aliases, dir.as_os_str()).as_bytes());
             if dir.is_dir() {
-                hash_dir_limited(&mut hash, dir, &mut budget).ok()?;
+                hash_dir_stat_cached(
+                    &mut hash,
+                    dir,
+                    &mut budget,
+                    &aliases,
+                    &mut stat_cache,
+                    now_nanos,
+                )
+                .ok()?;
             } else {
-                let bytes = fs::read(dir).ok()?;
-                if (bytes.len() as u64) > budget {
-                    return None;
-                }
-                budget -= bytes.len() as u64;
-                hash.update(&bytes);
+                hash_file_stat_cached(
+                    &mut hash,
+                    dir,
+                    &mut budget,
+                    &aliases,
+                    &mut stat_cache,
+                    now_nanos,
+                )
+                .ok()?;
             }
         }
+        stat_cache.save_if_dirty(&stat_cache_path);
         hash.update(cmd.get_program().as_encoded_bytes());
         for arg in cmd.get_args() {
             hash.update(b"\0");
@@ -1218,12 +1375,17 @@ impl BuiltOnce {
         let mut envs: Vec<_> = cmd.get_envs().collect();
         envs.sort();
         for (key, value) in envs {
-            hash.update(b"\0");
-            hash.update(key.as_encoded_bytes());
-            hash.update(b"=");
-            hash.update(value.map(portable).unwrap_or_default().as_bytes());
+            // `env_remove` yields `None`; skipping it matches a process where
+            // the variable was never set, while still suppressing the parent
+            // process's value below and in [`Self::var`].
+            if let Some(value) = value {
+                hash.update(b"\0");
+                hash.update(key.as_encoded_bytes());
+                hash.update(b"=");
+                hash.update(portable(value).as_bytes());
+            }
         }
-        for (key, value) in env::vars_os() {
+        for (key, value) in process_env {
             let key_text = key.to_string_lossy();
             let read = key_text.starts_with("CARGO_")
                 || key_text.starts_with("RUST")
@@ -1233,7 +1395,7 @@ impl BuiltOnce {
                 hash.update(b"\0");
                 hash.update(key.as_encoded_bytes());
                 hash.update(b"=");
-                hash.update(portable(&value).as_bytes());
+                hash.update(portable(value).as_bytes());
             }
         }
         let fingerprint = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
@@ -1260,9 +1422,18 @@ impl BuiltOnce {
     /// The value of `name` in Cargo's environment: the command's, else
     /// this process's.
     pub(super) fn var(&self, name: &std::ffi::OsStr) -> Option<std::ffi::OsString> {
+        self.var_in(name, &|key| env::var_os(key))
+    }
+
+    /// [`Self::var`] with `process_env` in place of this process's environment.
+    pub(super) fn var_in(
+        &self,
+        name: &std::ffi::OsStr,
+        process_env: &dyn Fn(&std::ffi::OsStr) -> Option<std::ffi::OsString>,
+    ) -> Option<std::ffi::OsString> {
         match self.envs.iter().find(|(k, _)| k == name) {
             Some((_, value)) => value.clone(),
-            None => env::var_os(name),
+            None => process_env(name),
         }
     }
 
@@ -1376,6 +1547,279 @@ impl BuiltOnce {
     }
 }
 
+/// Cross-workspace cache of an app's Rust description JSON
+/// (`<app>/.nsh/describe-cache.json`), shared between `.nsh/rust` (`nsh run`,
+/// `nsh dev`, `nsh test`) and `.nsh/rust-describe` (`nsh build`, `nsh check`,
+/// `nsh package`).
+///
+/// Once any command describes the app's crates, every other command reuses the
+/// cached JSON in milliseconds without building `.nsh/rust-describe` or
+/// spawning Cargo, while invalidating immediately on any edit to Rust sources,
+/// manifests, locks, NSH checkout crates, or tracked environment variables.
+pub(super) struct DescribeCache {
+    record: PathBuf,
+    fingerprint: String,
+    roots: Vec<(PathBuf, &'static str)>,
+}
+
+impl DescribeCache {
+    /// Computes the description fingerprint for `app`.
+    pub(super) fn of(app: &RustApp) -> Option<Self> {
+        let home = nsh_bundler::nshm::home();
+        Self::of_in(app, home.as_deref())
+    }
+
+    pub(super) fn of_in(app: &RustApp, home: Option<&Path>) -> Option<Self> {
+        use sha2::Digest as _;
+        let installed =
+            nsh_bundler::nshm::installed_dir().and_then(|d| dunce::canonicalize(d).ok());
+        let app_dir = dunce::canonicalize(&app.dir).ok()?;
+        let home = home.and_then(|h| dunce::canonicalize(h).ok());
+        let mut roots = vec![(app_dir.clone(), "$APP")];
+        roots.extend(home.map(|h| (h, "$NSH_HOME")));
+        roots.sort_by_key(|(p, _)| std::cmp::Reverse(p.as_os_str().len()));
+
+        let nsh_dir = app_dir.join(".nsh");
+        let stat_cache_path = nsh_dir.join("describe-stat-cache.json");
+        let mut stat_cache = StatCache::load(&stat_cache_path);
+        let mut hash = sha2::Sha256::new();
+        hash.update(concat!("describe-cache-v1\n", env!("CARGO_PKG_VERSION"), "\n").as_bytes());
+        hash.update(current_exe_hash_cached(&mut stat_cache)?.as_bytes());
+        hash.update(b"\0nsh:");
+        match &app.nsh {
+            Nsh::Registry => hash.update(b"registry"),
+            Nsh::Nightly(rev) => {
+                hash.update(b"nightly:");
+                hash.update(rev.as_bytes());
+            }
+            Nsh::Source(checkout) => {
+                hash.update(b"source:");
+                hash.update(relative_to(&roots, checkout.as_os_str()).as_bytes());
+            }
+            Nsh::Git { checkout, url, rev } => {
+                hash.update(b"git:");
+                hash.update(url.as_bytes());
+                hash.update(b":");
+                hash.update(rev.as_deref().unwrap_or_default().as_bytes());
+                hash.update(b":");
+                hash.update(relative_to(&roots, checkout.as_os_str()).as_bytes());
+            }
+        }
+        let (split_expr, split_fns) = app.describe_split_code("");
+        hash.update(b"\0split:");
+        hash.update(split_expr.as_bytes());
+        hash.update(b"\0");
+        hash.update(split_fns.as_bytes());
+        if let Ok(lock) = fs::read(app_dir.join("nsh.lock")) {
+            hash.update(b"\0nsh.lock:");
+            hash.update(&lock);
+        }
+
+        let mut external: Vec<PathBuf> = Vec::new();
+        let mut workspace_roots: Vec<PathBuf> = Vec::new();
+        let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+        let mut queue: Vec<PathBuf> = Vec::new();
+        for c in &app.crates {
+            hash.update(b"\0crate:");
+            hash.update(c.package.as_bytes());
+            hash.update(b":");
+            hash.update(if c.is_listed() { b"1" } else { b"0" });
+            hash.update(if c.is_fetched() { b"1" } else { b"0" });
+            for f in &c.features {
+                hash.update(b",");
+                hash.update(f.as_bytes());
+            }
+            let dir = dunce::canonicalize(&c.dir).unwrap_or_else(|_| c.dir.clone());
+            hash.update(b":");
+            hash.update(relative_to(&roots, dir.as_os_str()).as_bytes());
+            if !installed.as_deref().is_some_and(|d| dir.starts_with(d)) {
+                external.push(dir.clone());
+                queue.push(dir);
+            }
+        }
+        // When running against a local NSH checkout, edits to `nsh-core` or
+        // `nsh-macros` can change description output even if app crates did not.
+        if let Nsh::Source(checkout) = &app.nsh {
+            for name in ["nsh-core", "nsh-macros"] {
+                let dir = checkout.join("crates").join(name);
+                if dir.is_dir() {
+                    let dir = dunce::canonicalize(&dir).unwrap_or(dir);
+                    external.push(dir.clone());
+                    queue.push(dir);
+                }
+            }
+        }
+        while let Some(dir) = queue.pop() {
+            if !seen.insert(dir.clone()) {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(dir.join("Cargo.toml")) else {
+                continue;
+            };
+            if !installed.as_deref().is_some_and(|d| dir.starts_with(d))
+                && let Some(root) = owning_workspace_root(&dir)
+            {
+                if !workspace_roots.contains(&root) {
+                    workspace_roots.push(root.clone());
+                }
+                if root != dir && !seen.contains(&root) {
+                    queue.push(root);
+                }
+            }
+            for path in toml_paths(&text) {
+                let full = resolve_path(&dir, &path);
+                let full = dunce::canonicalize(&full).unwrap_or(full);
+                if installed.as_deref().is_some_and(|d| full.starts_with(d)) {
+                    continue;
+                }
+                if !external.contains(&full) {
+                    external.push(full.clone());
+                }
+                queue.push(full);
+            }
+        }
+        external.sort();
+        external.dedup_by(|b, a| b.starts_with(a));
+        workspace_roots.sort();
+        workspace_roots.dedup();
+        for root in &workspace_roots {
+            hash.update(b"\0workspace-root:");
+            hash.update(relative_to(&roots, root.as_os_str()).as_bytes());
+            hash.update(fs::read(root.join("Cargo.toml")).ok()?);
+            if let Ok(lock) = fs::read(root.join("Cargo.lock")) {
+                hash.update(b"\0workspace-lock:");
+                hash.update(&lock);
+            }
+        }
+        let mut budget = EXTERNAL_HASH_CAP;
+        let now_nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        for dir in &external {
+            hash.update(b"\0external:");
+            hash.update(relative_to(&roots, dir.as_os_str()).as_bytes());
+            if dir.is_dir() {
+                hash_dir_stat_cached(
+                    &mut hash,
+                    dir,
+                    &mut budget,
+                    &roots,
+                    &mut stat_cache,
+                    now_nanos,
+                )
+                .ok()?;
+            } else if dir.is_file() {
+                hash_file_stat_cached(
+                    &mut hash,
+                    dir,
+                    &mut budget,
+                    &roots,
+                    &mut stat_cache,
+                    now_nanos,
+                )
+                .ok()?;
+            } else {
+                return None;
+            }
+        }
+        stat_cache.save_if_dirty(&stat_cache_path);
+        let mut env_vars: Vec<_> = env::vars_os()
+            .filter(|(key, _)| {
+                let key_text = key.to_string_lossy();
+                key_text.starts_with("CARGO_")
+                    || key_text.starts_with("RUST")
+                    || key_text.ends_with("_DEPLOYMENT_TARGET")
+                    || matches!(&*key_text, "CC" | "CXX" | "CFLAGS" | "CXXFLAGS" | "SDKROOT")
+            })
+            .collect();
+        env_vars.sort();
+        for (key, value) in env_vars {
+            hash.update(b"\0");
+            hash.update(key.as_encoded_bytes());
+            hash.update(b"=");
+            hash.update(relative_to(&roots, &value).as_bytes());
+        }
+        let fingerprint = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        Some(DescribeCache {
+            record: nsh_dir.join("describe-cache.json"),
+            fingerprint,
+            roots,
+        })
+    }
+
+    fn env_hash(&self, names: &[&str]) -> String {
+        use sha2::Digest as _;
+        let mut hash = sha2::Sha256::new();
+        for name in names {
+            hash.update(name.as_bytes());
+            match env::var_os(name) {
+                Some(value) => {
+                    hash.update(b"=");
+                    hash.update(relative_to(&self.roots, &value).as_bytes());
+                }
+                None => hash.update(b"\x01"),
+            }
+            hash.update(b"\0");
+        }
+        hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// Returns the cached description JSON when fingerprint and tracked env vars match.
+    pub(super) fn load(&self) -> Option<String> {
+        let record: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&self.record).ok()?).ok()?;
+        if record["fingerprint"].as_str()? != self.fingerprint {
+            return None;
+        }
+        let names: Vec<&str> = record["env"]
+            .as_array()?
+            .iter()
+            .map(serde_json::Value::as_str)
+            .collect::<Option<_>>()?;
+        if record["env_hash"].as_str()? != self.env_hash(&names) {
+            return None;
+        }
+        record["description"].as_str().map(str::to_owned)
+    }
+
+    /// Saves `description` alongside the build's tracked environment variables.
+    pub(super) fn record(&self, app: &RustApp, profile: &str, description: &str) {
+        let mut candidates = Vec::new();
+        if let Ok(target) = app.target_dir() {
+            candidates.push(target.join(profile));
+        }
+        candidates.push(app.workspace.join("target").join(profile));
+        let mut dirs: Vec<PathBuf> = candidates
+            .into_iter()
+            .filter(|d| d.join("deps").is_dir() || d.join("build").is_dir())
+            .collect();
+        if dirs.is_empty()
+            && let Some(build_root) = cargo_build_directory(&app.workspace)
+        {
+            let dir = build_root.join(profile);
+            if dir.join("deps").is_dir() || dir.join("build").is_dir() {
+                dirs.push(dir);
+            }
+        }
+        let Some(names) = tracked_env(&dirs) else {
+            return;
+        };
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let record = serde_json::json!({
+            "fingerprint": self.fingerprint,
+            "env": names,
+            "env_hash": self.env_hash(&names),
+            "description": description,
+        });
+        if let Some(dir) = self.record.parent()
+            && fs::create_dir_all(dir).is_ok()
+        {
+            let _ = write(&self.record, &record.to_string());
+        }
+    }
+}
+
 /// The variables the units Cargo built in the profile directories `dirs`
 /// read, which Cargo builds them again for when they change: those a
 /// build script declared (`cargo:rerun-if-env-changed=NAME`) and those
@@ -1458,6 +1902,44 @@ pub(super) fn binary_stamp(path: &Path) -> Option<String> {
         .ok()?
         .as_nanos();
     Some(format!("{}:{time}", meta.len()))
+}
+
+/// SHA-256 of the running `nsh` executable, cached in-process and persisted
+/// by `(len, mtime)` in `stat_cache` so subsequent CLI invocations skip
+/// reading and hashing the 80–440 MB CLI binary.
+fn current_exe_hash_cached(stat_cache: &mut StatCache) -> Option<String> {
+    static HASH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    if let Some(cached) = HASH.get() {
+        return cached.clone();
+    }
+    let exe = env::current_exe().ok()?;
+    let meta = fs::metadata(&exe).ok()?;
+    let len = meta.len();
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    const KEY: &str = "__nsh_exe__";
+    if mtime_nanos > 0
+        && let Some((cached_len, cached_mtime, cached_digest)) = stat_cache.entries.get(KEY)
+        && *cached_len == len
+        && *cached_mtime == mtime_nanos
+    {
+        let digest = cached_digest.clone();
+        let _ = HASH.set(Some(digest.clone()));
+        return Some(digest);
+    }
+    let digest = content_hash(&exe)?;
+    if mtime_nanos > 0 {
+        stat_cache
+            .entries
+            .insert(KEY.to_owned(), (len, mtime_nanos, digest.clone()));
+        stat_cache.dirty = true;
+    }
+    let _ = HASH.set(Some(digest.clone()));
+    Some(digest)
 }
 
 /// The SHA-256 of a file's content.
@@ -1543,6 +2025,16 @@ pub(super) fn owning_workspace_root(dir: &Path) -> Option<PathBuf> {
     })
 }
 
+/// Extracts the original crate directory from the header written by
+/// [`write_retargeted`] (`# Generated by nsh from <dir>/Cargo.toml: do not edit.`).
+fn retargeted_source_dir(text: &str) -> Option<PathBuf> {
+    let first = text.lines().next()?;
+    let rest = first.strip_prefix("# Generated by nsh from ")?;
+    let manifest = rest.strip_suffix(": do not edit.")?;
+    let dir = Path::new(manifest).parent()?;
+    dir.is_dir().then(|| dir.to_path_buf())
+}
+
 /// The `path = "…"` values of a manifest.
 pub(super) fn toml_paths(text: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -1563,6 +2055,378 @@ pub(super) fn toml_paths(text: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// Racy-file safety margin for [`StatCache`]: files modified within the last
+/// two seconds are always re-read and hashed from disk so same-tick or
+/// same-length rapid edits never collide on coarse filesystem timestamps.
+const STAT_CACHE_RACY_WINDOW_NANOS: u128 = 2_000_000_000;
+
+/// Persistent per-workspace stat-to-SHA-256 index (`<workspace>/.built/stat-cache.json`)
+/// used by [`BuiltOnce`] to avoid re-reading hundreds of megabytes of unchanged
+/// external crate sources on every invocation.
+#[derive(Default)]
+struct StatCache {
+    entries: std::collections::BTreeMap<String, (u64, u128, String)>,
+    dirty: bool,
+}
+
+impl StatCache {
+    fn load(path: &Path) -> Self {
+        let entries = fs::read_to_string(path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
+        Self {
+            entries,
+            dirty: false,
+        }
+    }
+
+    fn save_if_dirty(&self, path: &Path) {
+        if !self.dirty {
+            return;
+        }
+        if let Some(dir) = path.parent()
+            && fs::create_dir_all(dir).is_ok()
+            && let Ok(text) = serde_json::to_string(&self.entries)
+        {
+            let _ = write(path, &text);
+        }
+    }
+}
+
+/// Hashes a single file into `hash` using `cache` when its `(len, mtime)` is
+/// unchanged and strictly older than [`STAT_CACHE_RACY_WINDOW_NANOS`].
+fn hash_file_stat_cached(
+    hash: &mut sha2::Sha256,
+    path: &Path,
+    budget: &mut u64,
+    aliases: &[(PathBuf, &str)],
+    cache: &mut StatCache,
+    now_nanos: u128,
+) -> std::io::Result<()> {
+    use sha2::Digest as _;
+    let meta = fs::metadata(path)?;
+    let len = meta.len();
+    if len > *budget {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "directory too large to hash",
+        ));
+    }
+    *budget -= len;
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let key = relative_to(aliases, path.as_os_str());
+    let safe_to_trust =
+        mtime_nanos > 0 && now_nanos.saturating_sub(mtime_nanos) > STAT_CACHE_RACY_WINDOW_NANOS;
+    if safe_to_trust
+        && let Some((cached_len, cached_mtime, cached_digest)) = cache.entries.get(&key)
+        && *cached_len == len
+        && *cached_mtime == mtime_nanos
+    {
+        hash.update(cached_digest.as_bytes());
+        return Ok(());
+    }
+    let bytes = fs::read(path)?;
+    let digest: String = sha2::Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if mtime_nanos > 0 {
+        cache
+            .entries
+            .insert(key, (len, mtime_nanos, digest.clone()));
+        cache.dirty = true;
+    }
+    hash.update(digest.as_bytes());
+    Ok(())
+}
+
+/// Walks `dir` in sorted order like [`hash_dir_limited`], using [`StatCache`]
+/// to skip reading unchanged external files older than the racy window.
+fn hash_dir_stat_cached(
+    hash: &mut sha2::Sha256,
+    dir: &Path,
+    budget: &mut u64,
+    aliases: &[(PathBuf, &str)],
+    cache: &mut StatCache,
+    now_nanos: u128,
+) -> std::io::Result<()> {
+    use sha2::Digest as _;
+    if fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()) && dir.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "symlinked directory in hashed crate",
+        ));
+    }
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)?
+        .map(|e| e.map(|e| e.path()))
+        .collect::<Result<_, _>>()?;
+    entries.sort();
+    for path in entries {
+        if path
+            .file_name()
+            .is_some_and(|n| matches!(n.to_str(), Some("target" | ".git" | "node_modules")))
+        {
+            continue;
+        }
+        hash.update(path.file_name().unwrap_or_default().as_encoded_bytes());
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() && path.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "symlinked directory in hashed crate",
+            ));
+        }
+        if meta.is_dir() {
+            hash_dir_stat_cached(hash, &path, budget, aliases, cache, now_nanos)?;
+        } else {
+            hash_file_stat_cached(hash, &path, budget, aliases, cache, now_nanos)?;
+        }
+    }
+    Ok(())
+}
+
+/// Build script emitted for `rust-macos` and `rust-linux` so debug builds
+/// using `--features dev-dylib` embed `@rpath` entries pointing at the build's
+/// `deps/` directory and the Rust toolchain's `target-libdir`, allowing the
+/// binary to launch standalone without `DYLD_LIBRARY_PATH` / `LD_LIBRARY_PATH`.
+pub(super) const RUST_DEV_DYLIB_BUILD_RS: &str = r#"//! Embeds runtime library search paths (`-Wl,-rpath`) when built with
+//! `--features dev-dylib` so the dynamically linked debug runner launches
+//! directly without `DYLD_LIBRARY_PATH` or `LD_LIBRARY_PATH`.
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=RUSTC");
+    if std::env::var_os("CARGO_FEATURE_DEV_DYLIB").is_none() {
+        return;
+    }
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_os != "macos" && target_os != "linux" {
+        return;
+    }
+    if let Ok(out) = std::env::var("OUT_DIR") {
+        if let Some(profile) = std::path::Path::new(&out).ancestors().nth(3) {
+            println!("cargo:rustc-link-arg-bins=-Wl,-rpath,{}", profile.display());
+            println!("cargo:rustc-link-arg-bins=-Wl,-rpath,{}/deps", profile.display());
+        }
+    }
+    if target_os == "macos" {
+        println!("cargo:rustc-link-arg-bins=-Wl,-rpath,@executable_path");
+        println!("cargo:rustc-link-arg-bins=-Wl,-rpath,@executable_path/deps");
+    } else {
+        println!("cargo:rustc-link-arg-bins=-Wl,-rpath,$ORIGIN");
+        println!("cargo:rustc-link-arg-bins=-Wl,-rpath,$ORIGIN/deps");
+    }
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    if let Ok(output) = std::process::Command::new(rustc)
+        .args(["--print", "target-libdir"])
+        .output()
+        && output.status.success()
+    {
+        let libdir = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if !libdir.is_empty() {
+            println!("cargo:rustc-link-arg-bins=-Wl,-rpath,{libdir}");
+        }
+    }
+}
+"#;
+
+/// Whether a pure Rust app's runner build should link dynamically against
+/// `<ws>/rust-dev-dylib` for fast incremental relinking: debug native builds
+/// on macOS and Linux in user workspaces, unless `NSH_DEV_DYLIB=0` opts out.
+pub(super) fn use_rust_dev_dylib(
+    platform: Platform,
+    release: bool,
+    shared: bool,
+    triple: Option<&str>,
+) -> bool {
+    use_rust_dev_dylib_with(
+        platform,
+        release,
+        shared,
+        triple,
+        env::var_os("NSH_DEV_DYLIB").as_deref(),
+    )
+}
+
+pub(super) fn use_rust_dev_dylib_with(
+    platform: Platform,
+    release: bool,
+    shared: bool,
+    triple: Option<&str>,
+    opt_out: Option<&std::ffi::OsStr>,
+) -> bool {
+    !release
+        && !shared
+        && triple.is_none()
+        && matches!(platform, Platform::MacOs | Platform::Linux)
+        && !opt_out.is_some_and(|v| v == "0")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SessionBuildKey {
+    workspace: PathBuf,
+    package: String,
+    triple: Option<String>,
+    release: bool,
+    profile: Option<String>,
+    extra: Vec<String>,
+}
+
+/// Binaries already built during the current CLI turn (cleared on Rust
+/// restarts via [`clear_session_builds`]) so `describe_with(host)` followed
+/// immediately by `runtime::file(host)` never runs Cargo twice in one turn.
+static SESSION_BUILT: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<SessionBuildKey, PathBuf>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Drops per-turn built binary cache entries (called on Rust restarts).
+pub(super) fn clear_session_builds() {
+    SESSION_BUILT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+}
+
+/// Whether `cargo` is `huacnlee/cargo`, which already maintains its own global
+/// `shared-deps` artifact cache (`~/.cargo/targets/shared-deps`). Setting
+/// `RUSTC_WRAPPER` on top of it would alter every unit hash and invalidate
+/// that shared cache, so NSH's built-in `rustc_cache` defers to it.
+fn cargo_has_shared_deps_cache(program: &std::ffi::OsStr) -> bool {
+    static CACHE: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<std::ffi::OsString, bool>>,
+    > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut map = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&val) = map.get(program) {
+        return val;
+    }
+    let has = Command::new(program)
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains("huacnlee/cargo"));
+    map.insert(program.to_os_string(), has);
+    has
+}
+
+/// Wires NSH's built-in content-addressed `rustc` artifact cache
+/// (`RUSTC_WRAPPER=<current_exe>`) when the user has not configured their own
+/// `RUSTC_WRAPPER`, disabled caching via `NSH_RUSTC_CACHE=0`, or uses
+/// `huacnlee/cargo` (which already provides native global `shared-deps`
+/// caching; set `NSH_RUSTC_CACHE=1` to force-enable). Returns the cache's
+/// directory where it did.
+pub(super) fn apply_rustc_cache(cmd: &mut Command) -> Option<PathBuf> {
+    if env::var_os("RUSTC_WRAPPER").is_some()
+        || env::var_os("NSH_RUSTC_CACHE").is_some_and(|v| v == "0")
+    {
+        return None;
+    }
+    let forced = env::var_os("NSH_RUSTC_CACHE").is_some_and(|v| v == "1");
+    if !forced && cargo_has_shared_deps_cache(cmd.get_program()) {
+        return None;
+    }
+    let exe = env::current_exe().ok()?;
+    let dir = crate::rustc_cache::cache_dir()?;
+    cmd.env("RUSTC_WRAPPER", exe)
+        .env(crate::rustc_cache::ACTIVE_ENV, &dir);
+    Some(dir)
+}
+
+/// Configures a faster native linker (`wild`, `mold`, `ld.lld` on Linux;
+/// `lld-link.exe` on Windows) for host builds when the user has not opted out
+/// (`NSH_FAST_LINKER=0`) or configured their own linker / rustflags.
+/// macOS leaves Apple's `ld` untouched (Xcode 15+ `ld_prime` is already fast
+/// and handles Mach-O signing/entitlements directly).
+pub(super) fn apply_fast_linker(cmd: &mut Command) {
+    if env::var_os("NSH_FAST_LINKER").is_some_and(|v| v == "0") {
+        return;
+    }
+    if env::var_os("RUSTFLAGS").is_some() || env::var_os("CARGO_ENCODED_RUSTFLAGS").is_some() {
+        return;
+    }
+    let Some(host) = crate::runtime::rustc_host(None) else {
+        return;
+    };
+    let upper = host.to_ascii_uppercase().replace('-', "_");
+    if env::var_os(format!("CARGO_TARGET_{upper}_RUSTFLAGS")).is_some()
+        || env::var_os(format!("CARGO_TARGET_{upper}_LINKER")).is_some()
+    {
+        return;
+    }
+    if let Some(config_arg) = detected_fast_linker_config(&host) {
+        cmd.args(["--config", config_arg]);
+    }
+}
+
+/// Cached `--config` argument selecting the fastest available native linker
+/// for `host`, computed once per process.
+fn detected_fast_linker_config(host: &str) -> Option<&'static str> {
+    static CONFIG: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            if cfg!(target_os = "linux") {
+                let path_var = env::var_os("PATH");
+                let bundled = crate::runtime::cli_exe().ok().and_then(|exe| {
+                    exe.parent().map(|bin| {
+                        bin.join("../runtime/linux/nsh-linux-app.link/linker/bin/ld.lld")
+                    })
+                });
+                fast_linker_config_linux(host, path_var.as_deref(), bundled.as_deref())
+            } else if cfg!(windows) {
+                let path_var = env::var_os("PATH");
+                fast_linker_config_windows(host, path_var.as_deref())
+            } else {
+                None
+            }
+        })
+        .as_deref()
+}
+
+/// Selects the fastest available Linux linker (`wild`, `mold`, `ld.lld` on
+/// `PATH`, or NSH's bundled `ld.lld`) and formats its Cargo `--config` flag.
+pub(super) fn fast_linker_config_linux(
+    host: &str,
+    path_var: Option<&std::ffi::OsStr>,
+    bundled_lld: Option<&Path>,
+) -> Option<String> {
+    if let Some(paths) = path_var {
+        for (bin, flag) in [("wild", "wild"), ("mold", "mold"), ("ld.lld", "lld")] {
+            if env::split_paths(paths).any(|dir| dir.join(bin).is_file()) {
+                return Some(format!(
+                    "target.{host}.rustflags=[\"-C\", \"link-arg=-fuse-ld={flag}\"]"
+                ));
+            }
+        }
+    }
+    if let Some(lld) = bundled_lld.filter(|p| p.is_file()) {
+        let escaped = lld
+            .to_string_lossy()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
+        return Some(format!(
+            "target.{host}.rustflags=[\"-C\", \"link-arg=-fuse-ld={escaped}\"]"
+        ));
+    }
+    None
+}
+
+/// Selects `lld-link.exe` on Windows when present on `PATH`.
+pub(super) fn fast_linker_config_windows(
+    host: &str,
+    path_var: Option<&std::ffi::OsStr>,
+) -> Option<String> {
+    let paths = path_var?;
+    if env::split_paths(paths).any(|dir| dir.join("lld-link.exe").is_file()) {
+        return Some(format!("target.{host}.linker=\"lld-link.exe\""));
+    }
+    None
 }
 
 /// The most content [`BuiltOnce`] hashes from external path
@@ -1678,15 +2542,34 @@ pub(super) fn web_runtime_file(kind: crate::runtime::WebKind, rust: bool) -> &'s
     }
 }
 
+/// The true per-frame / per-message hot-path dependency crates that stay at
+/// `opt-level = 3` in debug builds of generated user workspaces (JS
+/// interpreter, layout engine, and Objective-C message bridge). Cold-path
+/// crates (SVG, image codecs, regex/syntax) stay at `opt-level = 0` so cold
+/// dev builds avoid ~20+ seconds of LLVM `-O3` codegen.
+pub(super) const DEV_OPTIMIZED_CRATES: &[&str] =
+    &["quickjs-jit-sys", "taffy", "objc2", "objc2-encode"];
+
 /// The profile the generated workspace builds release runners with
-/// (`nsh package`): `release` with fat LTO over one codegen unit.
+/// (`nsh package`): `release` with fat LTO over one codegen unit and no
+/// symbol table.
 pub(super) const RUNNER_PROFILE: &str = "runner";
 /// The directory an Android runtime is written to: a Rust app's library
 /// (`rust`) has no development support, and a development session rebuilds
 /// it on every change, so it gets a directory of its own — `nsh run` and
-/// `nsh package` never invalidate each other's build.
-pub(super) fn android_runtime_dir(rust: bool, dev: bool, development: bool) -> &'static str {
+/// `nsh package` never invalidate each other's build. So does a development
+/// library built `optimized` (`--release`): an installed library is replaced
+/// only by a newer one ([`install_stripped`]), so in one directory a run
+/// without `--release` would keep the optimized one.
+pub(super) fn android_runtime_dir(
+    rust: bool,
+    dev: bool,
+    development: bool,
+    optimized: bool,
+) -> &'static str {
     match (rust, dev, development) {
+        (true, true, _) if optimized => "android-rust-dev-optimized",
+        (false, true, _) if optimized => "android-dev-optimized",
         // A debug build (`dev`) and a development session's plain-release one
         // never share a directory: alternating them would swap a debug library
         // and a release one in place, rebuilding both each time.
@@ -1718,6 +2601,10 @@ pub(super) const SIZE_OPTIMIZED_CRATES: &[&str] = &[
     "two-face",
     "resvg",
     "usvg",
+    "filtra",
+    "filtra_core",
+    "filtra_kernels",
+    "filtra_types",
     "harfrust",
     "fontdb",
     "skrifa",

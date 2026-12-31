@@ -37,6 +37,9 @@ pub(crate) struct UpdaterConfig {
     pub(crate) channels: std::collections::BTreeMap<String, String>,
     /// The manifests' Ed25519 key (`nsh keygen`'s `.pub`).
     pub(crate) public_key: Option<String>,
+    /// Ids the app had before: apps installed under them update to this one.
+    #[serde(default)]
+    pub(crate) replaces: Vec<String>,
     /// Signed packages of the app's code the app runs over the air.
     pub(crate) packages: Option<PackagesConfig>,
 }
@@ -108,7 +111,7 @@ pub(crate) fn android_update_platforms(abis: &[String]) -> Vec<&'static str> {
 }
 
 /// The checked configuration of an app with `"updater"` or `"extensions"`.
-fn runtime_config(config: &AppConfig, id: &str) -> anyhow::Result<Option<Config>> {
+pub(crate) fn runtime_config(config: &AppConfig, id: &str) -> anyhow::Result<Option<Config>> {
     let extensions = config
         .extensions
         .as_ref()
@@ -178,20 +181,24 @@ pub(crate) const SHIPPED_EXTENSIONS: &str = "extensions";
 /// Adds the configuration to the package's assets, where `nsh/updater` reads
 /// it on every platform, and the extension packages the app ships
 /// ([`SHIPPED_EXTENSIONS`] in `dir`, its `nsh.json`'s directory), each
-/// checked as the app will check it.
+/// checked as the app will check it. `manifest_id` is `nsh.json`'s id, which
+/// the app's manifests carry, when the package may have another (`id`).
 pub(crate) fn add_config(
     config: &AppConfig,
     id: &str,
+    manifest_id: Option<&str>,
     dir: &Path,
     out: &Path,
     built: &mut crate::build::Built,
 ) -> anyhow::Result<()> {
-    let Some(runtime) = runtime_config(config, id)? else {
+    let Some(mut runtime) = runtime_config(config, id)? else {
         return Ok(());
     };
-    fs::create_dir_all(out)?;
+    // The release archives' names have it (`platform_archive_name`).
+    crate::package::check_file_version(version(config))?;
+    runtime.manifest_id = manifest_id.filter(|m| *m != id).map(str::to_owned);
     let source = out.join(format!(".{CONFIG_ASSET}"));
-    fs::write(&source, serde_json::to_vec(&runtime)?)?;
+    crate::output_dir::write(out, &source, serde_json::to_vec(&runtime)?)?;
     built.assets.push(crate::build::Asset {
         path: CONFIG_ASSET.to_owned(),
         source,
@@ -216,6 +223,16 @@ pub(crate) fn add_config(
 /// the app (`runtime`) checks one at its first start: an extension of this
 /// app, signed by a key its `extensions.roots` certify, for an API it offers.
 fn shipped_extensions(dir: &Path, runtime: &Config) -> anyhow::Result<Vec<PathBuf>> {
+    map_shipped_extensions(dir, Some(runtime), |path, _| path)
+}
+
+/// Native hosts ship the files. The web packager needs the verified contents
+/// of those same files, without reading or trusting them a second time.
+pub(crate) fn map_shipped_extensions<T>(
+    dir: &Path,
+    runtime: Option<&Config>,
+    mut map: impl FnMut(PathBuf, nsh_package::VerifiedPackage) -> T,
+) -> anyhow::Result<Vec<T>> {
     let Ok(entries) = fs::read_dir(dir.join(SHIPPED_EXTENSIONS)) else {
         return Ok(Vec::new());
     };
@@ -226,9 +243,14 @@ fn shipped_extensions(dir: &Path, runtime: &Config) -> anyhow::Result<Vec<PathBu
         .collect();
     packages.sort();
     if packages.is_empty() {
-        return Ok(packages);
+        return Ok(Vec::new());
     }
-    let Some(extensions) = &runtime.extensions else {
+    let Some(Config {
+        id,
+        extensions: Some(extensions),
+        ..
+    }) = runtime
+    else {
         bail!(
             "{}: the app ships extension packages but declares no extension API (nsh.json \"extensions\")",
             dir.join(SHIPPED_EXTENSIONS).display()
@@ -238,8 +260,9 @@ fn shipped_extensions(dir: &Path, runtime: &Config) -> anyhow::Result<Vec<PathBu
     for root in &extensions.roots {
         trust.add_root(nsh_package::PublicKey::from_base64(root)?);
     }
-    for package in &packages {
-        let bytes = fs::read(package).with_context(|| format!("read {}", package.display()))?;
+    let mut checked = Vec::with_capacity(packages.len());
+    for package in packages {
+        let bytes = fs::read(&package).with_context(|| format!("read {}", package.display()))?;
         let file = package.display();
         let verified = trust
             .verify(&bytes, "")
@@ -247,11 +270,10 @@ fn shipped_extensions(dir: &Path, runtime: &Config) -> anyhow::Result<Vec<PathBu
         let Some(extension) = &verified.extension else {
             bail!("{file} is a package of an app, not an extension");
         };
-        if extension.host != runtime.id {
+        if &extension.host != id {
             bail!(
-                "{file} is an extension of {}, the app is {}",
-                extension.host,
-                runtime.id
+                "{file} is an extension of {}, the app is {id}",
+                extension.host
             );
         }
         if !extensions.api.accepts(extension.api) {
@@ -261,8 +283,9 @@ fn shipped_extensions(dir: &Path, runtime: &Config) -> anyhow::Result<Vec<PathBu
                 extensions.api
             );
         }
+        checked.push(map(package, verified));
     }
-    Ok(packages)
+    Ok(checked)
 }
 
 /// `<name>-<version>-<os>-<arch>.<extension>`: what a release publishes, one
@@ -311,7 +334,8 @@ pub(crate) fn copy_archive(
         platform,
         extension,
     ));
-    fs::copy(archive, &release).with_context(|| format!("copy {}", archive.display()))?;
+    crate::output_dir::copy(archive, out, &release)
+        .with_context(|| format!("copy {}", archive.display()))?;
     ui::done(format!("update archive {}", ui::path(&release)));
     Ok(())
 }
@@ -343,6 +367,7 @@ pub(crate) fn archive_macos_app(
         first,
         "tar.gz",
     ));
+    crate::output_dir::check(out, &release)?;
     let output = Command::new("tar")
         .env("COPYFILE_DISABLE", "1")
         .arg("-czf")
@@ -367,7 +392,8 @@ pub(crate) fn archive_macos_app(
             platform,
             "tar.gz",
         ));
-        fs::copy(&release, &copy).with_context(|| format!("copy {}", release.display()))?;
+        crate::output_dir::copy(&release, out, &copy)
+            .with_context(|| format!("copy {}", release.display()))?;
         ui::done(format!("update archive {}", ui::path(&copy)));
     }
     Ok(())
@@ -384,6 +410,7 @@ pub(crate) struct ManifestOptions<'a> {
     pub(crate) previous: &'a [PathBuf],
     pub(crate) previous_packages: &'a [PathBuf],
     pub(crate) base_url: Option<&'a str>,
+    pub(crate) channel: Option<&'a str>,
     pub(crate) out: &'a Path,
 }
 
@@ -422,9 +449,7 @@ fn write_delta(
     bytes: &[u8],
     options: &ManifestOptions<'_>,
 ) -> anyhow::Result<Option<nsh_updater::Delta>> {
-    let scratch = std::env::temp_dir().join(format!("nsh-delta-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&scratch);
-    fs::create_dir_all(&scratch)?;
+    let scratch = crate::temp::dir("delta")?;
     let made = (|| -> anyhow::Result<_> {
         let old = unpack(previous, &scratch.join("old"))?;
         let mut base = Vec::new();
@@ -441,16 +466,25 @@ fn write_delta(
             (tar, sha)
         };
         let mut patch = Vec::new();
-        nsh_updater::delta::make(&base, &result, &mut patch)?;
-        Ok((base_sha, result_sha, patch))
+        match nsh_updater::delta::make(&base, &result, &mut patch) {
+            Ok(()) => Ok(Ok((base_sha, result_sha, patch))),
+            Err(nsh_updater::Error::Download(too_large)) => Ok(Err(too_large)),
+            Err(e) => Err(e.into()),
+        }
     })();
     let _ = fs::remove_dir_all(&scratch);
-    let (base, result, patch) =
-        made.with_context(|| format!("a patch from {}", previous.display()))?;
+    let made = made.with_context(|| format!("a patch from {}", previous.display()))?;
     let file = archive
         .file_name()
         .and_then(|f| f.to_str())
         .context("the archive has no file name")?;
+    let (base, result, patch) = match made {
+        Ok(made) => made,
+        Err(too_large) => {
+            ui::warn(format!("no patch from {from} for {file}: {too_large}"));
+            return Ok(None);
+        }
+    };
     if patch.len() as u64 * 10 > bytes.len() as u64 * 9 {
         ui::plain(format!(
             "no patch from {from} for {file}: {} bytes, the archive {}",
@@ -464,9 +498,8 @@ fn write_delta(
         .or_else(|| file.strip_suffix(".zip"))
         .unwrap_or(file);
     let name = format!("{stem}.from-{from}.patch");
-    fs::create_dir_all(options.out)?;
     let path = options.out.join(&name);
-    fs::write(&path, &patch)?;
+    crate::output_dir::write(options.out, &path, &patch)?;
     ui::done(format!(
         "wrote {} ({}% of the archive)",
         ui::path(&path),
@@ -571,9 +604,8 @@ fn write_package_delta_within(
         old.build,
         &base_identity[..12]
     );
-    fs::create_dir_all(options.out)?;
     let path = options.out.join(&name);
-    fs::write(&path, &patch)?;
+    crate::output_dir::write(options.out, &path, &patch)?;
     ui::done(format!(
         "wrote {} ({}% of the package)",
         ui::path(&path),
@@ -683,6 +715,25 @@ pub(crate) fn manifest(options: ManifestOptions<'_>) -> anyhow::Result<()> {
     let Some(runtime) = runtime_config(&config, &id)? else {
         bail!("nsh.json has no \"updater\"");
     };
+    if let Some(channel) = options.channel
+        && !runtime.channels.contains_key(channel)
+    {
+        let names: Vec<&str> = runtime.channels.keys().map(String::as_str).collect();
+        bail!(
+            "--channel {channel}: nsh.json's updater.channels has {}",
+            if names.is_empty() {
+                "none".to_owned()
+            } else {
+                names.join(", ")
+            }
+        );
+    }
+    if options.channel.is_some() && options.package.is_some() {
+        ui::warn(
+            "--package with --channel: apps look for packages (checkForPackage) in the default \
+             source only, which does not take this manifest",
+        );
+    }
     let version = version(&config);
     if let Some(warning) = drifting_urls(runtime.github.as_deref(), options.base_url) {
         ui::warn(warning);
@@ -713,7 +764,6 @@ pub(crate) fn manifest(options: ManifestOptions<'_>) -> anyhow::Result<()> {
                 let Some(from) = previous_version(previous, &name, &platform) else {
                     continue;
                 };
-                fs::create_dir_all(options.out)?;
                 if let Some(delta) = write_delta(previous, &from, archive, &bytes, &options)? {
                     asset.deltas.push(delta);
                 }
@@ -765,20 +815,25 @@ pub(crate) fn manifest(options: ManifestOptions<'_>) -> anyhow::Result<()> {
     }
     let mut manifest = Manifest::default();
     manifest.id = id;
+    manifest.replaces = config
+        .updater
+        .as_ref()
+        .map(|updater| updater.replaces.clone())
+        .unwrap_or_default();
+    manifest.channel = options.channel.map(str::to_owned);
     manifest.version = version.to_owned();
     manifest.notes = notes;
     manifest.localized_notes = localized_notes;
     manifest.platforms = platforms;
     manifest.package = package;
     let bytes = serde_json::to_vec_pretty(&manifest)?;
-    fs::create_dir_all(options.out)?;
     for (file, bytes) in &notes_files {
         let path = options.out.join(file);
-        fs::write(&path, bytes)?;
+        crate::output_dir::write(options.out, &path, bytes)?;
         ui::done(format!("wrote {}", ui::path(&path)));
     }
     let path = options.out.join(MANIFEST);
-    fs::write(&path, &bytes)?;
+    crate::output_dir::write(options.out, &path, &bytes)?;
     ui::done(format!("wrote {}", ui::path(&path)));
     match (options.key, &runtime.public_key) {
         (Some(key), Some(public)) => {
@@ -789,7 +844,7 @@ pub(crate) fn manifest(options: ManifestOptions<'_>) -> anyhow::Result<()> {
             nsh_updater::verify(public, &bytes, signature.as_bytes())
                 .context("--key is not the key of nsh.json's updater.publicKey")?;
             let path = options.out.join(SIGNATURE);
-            fs::write(&path, format!("{signature}\n"))?;
+            crate::output_dir::write(options.out, &path, format!("{signature}\n"))?;
             ui::done(format!("wrote {}", ui::path(&path)));
         }
         (None, Some(_)) => {
@@ -1034,6 +1089,7 @@ mod tests {
             previous: &[],
             previous_packages: &[],
             base_url: Some("https://github.com/owner/repo/releases/download/v1.3.0"),
+            channel: None,
             out: &out,
         })
         .unwrap();
@@ -1055,6 +1111,111 @@ mod tests {
             written.platforms.get("android").unwrap().url,
             "https://play.google.com/store/apps/details?id=com.example.app"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A manifest names the ids `nsh.json` says it replaces and the channel
+    /// it was made for, which installed apps check; without them it is what
+    /// it was before.
+    #[test]
+    fn a_manifest_says_what_it_replaces_and_its_channel() {
+        let dir = std::env::temp_dir().join(format!("nsh-updater-channel-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("App.tsx"), "export default () => null;").unwrap();
+        let secret = nsh_package::SecretKey::generate().unwrap();
+        let key = dir.join("update.secret");
+        fs::write(&key, secret.to_base64()).unwrap();
+        let nsh_json = |id: &str, replaces: &str| {
+            let text = format!(
+                r#"{{ "id": "{id}", "version": "1.3.0", "updater": {{
+                    "url": "https://x.dev/latest.json", "publicKey": "{}", {replaces}
+                    "channels": {{ "beta": "https://x.dev/beta/latest.json" }} }} }}"#,
+                secret.public().to_base64()
+            );
+            fs::write(dir.join("nsh.json"), &text).unwrap();
+            serde_json::from_str::<AppConfig>(&text).unwrap()
+        };
+        let links = ["ios=https://apps.apple.com/app/id1".to_owned()];
+        let out = dir.join("out");
+        let write = |channel: Option<&str>| {
+            manifest(ManifestOptions {
+                archives: &[],
+                package: None,
+                entry: &dir,
+                key: Some(&key),
+                notes: &[],
+                links: &links,
+                previous: &[],
+                previous_packages: &[],
+                base_url: None,
+                channel,
+                out: &out,
+            })
+        };
+        let read = || {
+            (
+                fs::read(out.join(MANIFEST)).unwrap(),
+                fs::read(out.join(SIGNATURE)).unwrap(),
+            )
+        };
+
+        let old = nsh_json("com.acme.old", "");
+        let mut installed = runtime_config(&old, "com.acme.old").unwrap().unwrap();
+        installed.version = "1.2.0".into();
+        write(None).unwrap();
+        let (bytes, signature) = read();
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        assert!(
+            !text.contains("replaces") && !text.contains("channel"),
+            "{text}"
+        );
+        let offers = |config: &Config, bytes: &[u8], signature: &[u8]| {
+            config
+                .check(bytes, Some(signature), "ios")
+                .map(|a| a.is_some())
+        };
+        assert!(offers(&installed, &bytes, &signature).unwrap());
+
+        write(Some("beta")).unwrap();
+        let (bytes, signature) = read();
+        assert!(offers(&installed, &bytes, &signature).is_err());
+        let beta = installed.channel("beta").unwrap();
+        assert!(offers(&beta, &bytes, &signature).unwrap());
+        let error = write(Some("nightly")).unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "--channel nightly: nsh.json's updater.channels has beta"
+        );
+
+        nsh_json("com.acme.new", "");
+        write(None).unwrap();
+        let (bytes, signature) = read();
+        assert!(offers(&installed, &bytes, &signature).is_err());
+        nsh_json("com.acme.new", r#""replaces": ["com.acme.old"],"#);
+        write(None).unwrap();
+        let (bytes, signature) = read();
+        assert!(offers(&installed, &bytes, &signature).unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The package says which id its manifests carry only when it has
+    /// another itself.
+    #[test]
+    fn a_package_with_another_id_keeps_the_id_of_its_manifests() {
+        let config: AppConfig =
+            serde_json::from_str(r#"{ "version": "1.0.0", "updater": { "github": "a/b" } }"#)
+                .unwrap();
+        let dir = std::env::temp_dir().join(format!("nsh-updater-id-{}", std::process::id()));
+        let shipped = |id: &str| {
+            let mut built = crate::build::rust_root();
+            add_config(&config, id, Some("com.acme.my-app"), &dir, &dir, &mut built).unwrap();
+            Config::parse(&fs::read(&built.assets[0].source).unwrap()).unwrap()
+        };
+        assert_eq!(shipped("com.acme.my-app").manifest_id, None);
+        let android = shipped("com.acme.my_app");
+        assert_eq!(android.id, "com.acme.my_app");
+        assert_eq!(android.manifest_id.as_deref(), Some("com.acme.my-app"));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1149,6 +1310,7 @@ mod tests {
             previous: &[],
             previous_packages: &[],
             base_url: Some("https://x.dev/r"),
+            channel: None,
             out: &out,
         };
         let delta = write_delta(&old, "1.0.0", &new, &bytes, &options)
@@ -1333,6 +1495,7 @@ mod tests {
             previous: &[],
             previous_packages: &[],
             base_url: Some("https://x.dev/r"),
+            channel: None,
             out: &out,
         };
         let mut names = Vec::new();

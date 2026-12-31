@@ -15,15 +15,19 @@
 //! view a key or a focused field moves. Mirrored (right to left)
 //! horizontal lists keep their offsets left to right:
 //! [`ViewState::child_origin`] places each child at the mirror image of
-//! its frame, and keys are mirrored here.
+//! its frame, and the core mirrors wheels and keys.
 
-use std::rc::Rc;
+use std::{cell::Cell, iter::successors, rc::Rc};
 
 use nsh_core::{
-    Color, Command, EventKind, EventPayload, NodeId, Point, Points, ScrollBehavior, Size,
+    Bounds, Color, Command, EventKind, EventPayload, NodeId, Point, Points, ScrollBehavior, Size,
     StickyCell, ViewKind,
     geometry::{Percentage, Radians, point},
-    scroll::{self as shared, EdgeFade, INDICATOR_THICK, KeyMove, ScrollHost, ScrollState},
+    input::scroll_target,
+    scroll::{
+        self as shared, EdgeFade, INDICATOR_THICK, KeyMove, ScrollHost, ScrollState,
+        wheel_glide::Notches,
+    },
 };
 use rustc_hash::FxHashSet;
 use windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT;
@@ -40,11 +44,16 @@ use crate::{
 struct Host<'a> {
     surface: &'a Rc<Surface>,
     view: &'a NshView,
+    started: Cell<bool>,
 }
 
 impl<'a> Host<'a> {
     fn new(surface: &'a Rc<Surface>, view: &'a NshView) -> Self {
-        Self { surface, view }
+        Self {
+            surface,
+            view,
+            started: Cell::new(false),
+        }
     }
 }
 
@@ -134,7 +143,10 @@ impl ScrollHost for Host<'_> {
     }
 
     fn start_ticking(&self) {
+        self.started.set(true);
         let view = self.view.clone();
+        // The first frame comes by now even without frames: it pulls back
+        // an offset past the end of the content.
         self.surface.on_frame(move |surface, now| {
             let host = Host::new(surface, &view);
             if !view.attached() {
@@ -397,23 +409,19 @@ pub(crate) fn config(
     replaced: bool,
     mirrored: bool,
 ) {
-    shared::config(
-        &Host::new(surface, view),
-        horizontal,
-        indicator,
-        replaced,
-        mirrored,
-    );
+    run(surface, view, |host| {
+        shared::config(host, horizontal, indicator, replaced, mirrored);
+    });
 }
 
 /// `ScrollContent`.
 pub(crate) fn content(surface: &Rc<Surface>, view: &NshView, size: Size<Points>) {
-    shared::content(&Host::new(surface, view), size);
+    run(surface, view, |host| shared::content(host, size));
 }
 
 /// The scroll view's frame changed size (nothing for other views).
 pub(crate) fn resized(surface: &Rc<Surface>, view: &NshView) {
-    shared::resized(&Host::new(surface, view));
+    run(surface, view, shared::resized);
     // Its own bar sits on its visible part, which its size changes too (the
     // shared logic only pins it again when the offset moves).
     if has_bar(view) {
@@ -463,7 +471,7 @@ pub(crate) fn sticky(surface: &Rc<Surface>, view: &NshView, cells: Vec<StickyCel
 /// `ScrollBehavior`.
 pub(crate) fn behavior(surface: &Rc<Surface>, view: &NshView, behavior: &ScrollBehavior) {
     let fade = view.state().scroll.as_ref().map(|s| s.behavior.fading_edge);
-    shared::behavior(&Host::new(surface, view), behavior);
+    run(surface, view, |host| shared::behavior(host, behavior));
     // The fade is drawn from the behavior alone: the shared logic has
     // nothing to move or lay out for it, so it is redrawn here.
     if fade.is_some_and(|f| f != behavior.fading_edge) {
@@ -473,12 +481,26 @@ pub(crate) fn behavior(surface: &Rc<Surface>, view: &NshView, behavior: &ScrollB
 
 /// `Refreshing`.
 pub(crate) fn refreshing(surface: &Rc<Surface>, view: &NshView, refreshing: bool) {
-    shared::refreshing(&Host::new(surface, view), refreshing);
+    run(surface, view, |host| shared::refreshing(host, refreshing));
+}
+
+/// Runs `f` on `view`'s [`Host`], waking [`Surface::keep_deadline`] when a
+/// finite scroll motion joins an already-ticking drawing-only client (such as
+/// a fade or refresh spinner).
+fn run<'a, R>(surface: &'a Rc<Surface>, view: &'a NshView, f: impl FnOnce(&Host<'a>) -> R) -> R {
+    let host = Host::new(surface, view);
+    let out = f(&host);
+    if !host.started.get()
+        && let Some(ms) = shared::deadline(&host, host.now())
+    {
+        surface.note_frame_deadline(ms / 1000.0);
+    }
+    out
 }
 
 /// `scrollTo` and `scrollToEnd`.
 pub(crate) fn command(surface: &Rc<Surface>, view: &NshView, command: &Command) {
-    shared::command(&Host::new(surface, view), command);
+    run(surface, view, |host| shared::command(host, command));
 }
 
 // Input.
@@ -506,7 +528,9 @@ pub(crate) fn pinch(surface: &Rc<Surface>, view: &NshView, scale: f32, x: f32, y
 
 /// The pinch around `(x, y)` ended: past the limits it springs back.
 pub(crate) fn pinch_end(surface: &Rc<Surface>, view: &NshView, x: f32, y: f32) {
-    shared::pinch_end(&Host::new(surface, view), point(Points(x), Points(y)));
+    run(surface, view, |host| {
+        shared::pinch_end(host, point(Points(x), Points(y)));
+    });
 }
 
 /// A pointer went down in `view`: a running glide or snap after a fling stops
@@ -529,7 +553,7 @@ pub(crate) fn drag_move(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32)
 
 /// The drag ended with a velocity (points per second): a glide follows.
 pub(crate) fn drag_end(surface: &Rc<Surface>, view: &NshView, vx: f32, vy: f32) {
-    shared::drag_end(&Host::new(surface, view), vx, vy);
+    run(surface, view, |host| shared::drag_end(host, vx, vy));
 }
 
 /// The scroll view left the tree: cancel any active drag, thumb, wheel, or
@@ -649,7 +673,7 @@ pub(crate) fn thumb_move(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32
 
 /// The grabbed indicator was let go.
 pub(crate) fn thumb_end(surface: &Rc<Surface>, view: &NshView) {
-    shared::thumb_end(&Host::new(surface, view));
+    run(surface, view, shared::thumb_end);
 }
 
 /// Draws a scroll view's indicator, over its content (inside its clip),
@@ -774,39 +798,46 @@ pub(crate) fn wheel_begin(surface: &Rc<Surface>, view: &NshView) {
 /// Scrolls `view` by `(dx, dy)` points (positive toward the end). Without
 /// [`wheel_begin`] it is a mouse wheel, which settles when idle.
 pub(crate) fn wheel(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32) {
-    shared::wheel(&Host::new(surface, view), point(Points(dx), Points(dy)));
+    run(surface, view, |host| {
+        shared::wheel(host, point(Points(dx), Points(dy)));
+    });
 }
 
-/// A mouse wheel's notch of `(dx, dy)` points, `line` points a line along
-/// each axis: in the view's own lines (`wheelLineHeight`), and gliding on
-/// a `smoothWheel` view unless the system reduces motion. `None` once it
-/// glides, else the notch for the platform's own wheel to take.
+/// A mouse wheel's notch of `(dx, dy)` points (`notches` of them), `line`
+/// points a line along each axis: in the view's own lines
+/// (`wheelLineHeight`), and gliding on a `smoothWheel` or `wheelMomentum`
+/// view unless the system reduces motion. `None` once it glides, else the
+/// notch for the platform's own wheel to take.
 pub(crate) fn wheel_notch(
     surface: &Rc<Surface>,
     view: &NshView,
     dx: f32,
     dy: f32,
     line: Point<Points>,
+    notches: Notches,
 ) -> Option<(f32, f32)> {
-    let host = Host::new(surface, view);
-    let d = shared::wheel_line(&host, point(Points(dx), Points(dy)), line);
-    if !surface.environment.get().reduce_motion && shared::smooth_wheel(&host) {
-        shared::wheel_smooth(&host, d);
-        return None;
-    }
-    Some((d.x.0, d.y.0))
+    run(surface, view, |host| {
+        let d = shared::wheel_line(host, point(Points(dx), Points(dy)), line);
+        if !surface.environment.get().reduce_motion && shared::smooth_wheel(host) {
+            shared::wheel_smooth(host, d, notches);
+            return None;
+        }
+        Some((d.x.0, d.y.0))
+    })
 }
 
 /// A mouse wheel's notch, `(dx, dy)` points: an animated scroll, which
 /// later notches retarget.
 pub(crate) fn wheel_step(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32) {
-    shared::wheel_step(&Host::new(surface, view), point(Points(dx), Points(dy)));
+    run(surface, view, |host| {
+        shared::wheel_step(host, point(Points(dx), Points(dy)));
+    });
 }
 
 /// The touchpad scroll ended, its system glide spent: a snapping view
 /// settles on its nearest snap point.
 pub(crate) fn wheel_settle(surface: &Rc<Surface>, view: &NshView) {
-    shared::wheel_settle(&Host::new(surface, view));
+    run(surface, view, shared::wheel_settle);
 }
 
 // The keyboard.
@@ -822,18 +853,21 @@ fn key_move(event: &KeyEvent) -> Option<(bool, KeyMove)> {
     shared::vk_key_move(event.vk, m.shift, m.ctrl)
 }
 
-/// Scrolls the scroll views around `target` (animated) so that it shows,
-/// as iOS and Android do for the focused field: text inputs call it when
-/// they get the focus.
-pub(crate) fn reveal(surface: &Rc<Surface>, target: &NshView) {
+/// Scrolls the scroll views around `target` (animated) so that `local_rect`
+/// (in `target`'s local coordinates) shows.
+pub(crate) fn reveal_rect(surface: &Rc<Surface>, target: &NshView, local_rect: Bounds<Points>) {
     let Some(bounds) = target.to_root().and_then(|m| {
-        let s = target.state();
-        m.bounds(0.0, 0.0, s.frame.size.width.0, s.frame.size.height.0)
+        m.bounds(
+            local_rect.origin.x.0,
+            local_rect.origin.y.0,
+            local_rect.size.width.0,
+            local_rect.size.height.0,
+        )
     }) else {
         return;
     };
-    // Content moved by the scroll views inside, which bounds measured now
-    // do not show yet.
+    // How far the content of the scroll views inside has yet to go, which
+    // bounds measured now do not show.
     let (mut moved_x, mut moved_y) = (0.0, 0.0);
     let mut current = target.parent_view();
     while let Some(view) = current {
@@ -852,7 +886,9 @@ pub(crate) fn reveal(surface: &Rc<Surface>, target: &NshView) {
         } else {
             (bounds.1 - oy - moved_y, bounds.3)
         };
-        let moved = shared::reveal(&Host::new(surface, &view), Points(start), Points(len)).0;
+        let moved = run(surface, &view, |host| {
+            shared::reveal(host, Points(start), Points(len)).0
+        });
         if horizontal {
             moved_x += moved;
         } else {
@@ -861,12 +897,25 @@ pub(crate) fn reveal(surface: &Rc<Surface>, target: &NshView) {
     }
 }
 
+/// Scrolls the scroll views around `target` (animated) so that it shows,
+/// as iOS and Android do for the focused field: text inputs call it when
+/// they get the focus.
+pub(crate) fn reveal(surface: &Rc<Surface>, target: &NshView) {
+    let size = target.state().frame.size;
+    reveal_rect(
+        surface,
+        target,
+        crate::geom::rect(0.0, 0.0, size.width.0, size.height.0),
+    );
+}
+
 /// Keyboard scrolling (arrows by a line, Page Up / Page Down and Space /
 /// Shift+Space by a page, Home / End to the edges) of the innermost
-/// scroll view under `(x, y)` (in the window the key came to, as the
-/// pointer's input; its middle when the pointer is outside it) that can
-/// move that way. Fields keep their keys, also those they do not use: Down
-/// in a one-line field is no scroll. True when handled.
+/// scroll view around the focused view, or under `(x, y)` (in the window
+/// the key came to, as the pointer's input; its middle when the pointer
+/// is outside it) that can move that way. Fields keep their keys, also
+/// those they do not use: Down in a one-line field is no scroll. True
+/// when handled.
 pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent, x: f32, y: f32) -> bool {
     let Some((horizontal, m)) = key_move(event) else {
         return false;
@@ -878,93 +927,61 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent, x: f32, y: f32) -> bo
     if crate::text_input::focused_in(surface, root.id()).is_some() {
         return false;
     }
-    let (w, h) = {
-        let size = root.state().frame.size;
-        (size.width.0, size.height.0)
-    };
-    let (x, y) = if x >= 0.0 && y >= 0.0 && x < w && y < h {
-        (x, y)
-    } else {
-        (w / 2.0, h / 2.0)
-    };
-    let Some(view) = pick(&root, x, y).and_then(|v| key_scroll_view(&v, horizontal, m.sign()))
-    else {
+    let sign = m.sign();
+    let target = crate::keyboard::focused_in(surface, root.id())
+        .filter(|v| crate::navigation::in_focus_scope(surface, v))
+        .and_then(|v| key_scroll_view(&v, horizontal, sign))
+        .or_else(|| {
+            let (w, h) = {
+                let size = root.state().frame.size;
+                (size.width.0, size.height.0)
+            };
+            let (x, y) = if x >= 0.0 && y >= 0.0 && x < w && y < h {
+                (x, y)
+            } else {
+                (w / 2.0, h / 2.0)
+            };
+            crate::input::pick_view(&root, x, y).and_then(|v| key_scroll_view(&v, horizontal, sign))
+        });
+    let Some(view) = target else {
         return false;
     };
     // Left and Right follow what they show in a right-to-left list.
-    shared::desktop_key_scroll(&Host::new(surface, &view), m, horizontal);
+    run(surface, &view, |host| {
+        shared::desktop_key_scroll(host, m, horizontal);
+    });
     true
 }
 
-/// The innermost scroll view from `view` outwards that a key moving
-/// towards `sign` along an axis can move; for vertical keys one along
-/// that axis first, then a horizontal one (as vertical wheels move those).
-fn key_scroll_view(view: &NshView, horizontal: bool, sign: f32) -> Option<NshView> {
-    let mut chain = Vec::new();
-    let mut current = Some(view.clone());
-    while let Some(v) = current {
-        current = v.parent_view();
-        if v.kind() != ViewKind::Scroll {
-            continue;
-        }
-        let (dx, dy) = {
-            let state = v.state();
-            let mirrored = state.scroll.as_ref().is_some_and(|s| s.mirrored);
-            if horizontal {
-                // can_scroll mirrors horizontal deltas; keys are mirrored
-                // in `key`, so undo it here.
-                (if mirrored { -sign } else { sign }, 0.0)
-            } else {
-                (0.0, sign)
-            }
-        };
-        if can_scroll(&v, dx, dy) {
-            chain.push(v);
-        }
-    }
-    let along = |v: &NshView| v.state().scroll.as_ref().is_some_and(|s| s.horizontal) == horizontal;
-    let first = chain.iter().position(along).unwrap_or(0);
-    chain.into_iter().nth(first)
+#[cfg(test)]
+pub(crate) fn settle_key_scroll(surface: &Rc<Surface>, view: &NshView) -> Points {
+    let end = surface.clock() * 1000.0 + 10_000.0;
+    let _ = shared::frame(&Host::new(surface, view), end);
+    view.state().scroll.as_ref().unwrap().y
 }
 
-/// The innermost view at `(x, y)` (`view`'s coordinates).
-fn pick(view: &NshView, x: f32, y: f32) -> Option<NshView> {
-    let state = view.state();
-    if state.style.hidden || state.concealed {
-        return None;
-    }
-    let inside =
-        x >= 0.0 && y >= 0.0 && x < state.frame.size.width.0 && y < state.frame.size.height.0;
-    if !inside && (state.clips() || state.overflow.is_none()) {
-        return None;
-    }
-    // Outside its clip path, neither it nor anything in it.
-    if state.style.clip_path().is_some_and(|c| {
-        !c.contains(
-            state.frame.size,
-            nsh_core::geometry::point(Points(x), Points(y)),
-        )
-    }) {
-        return None;
-    }
-    let hit = view.with_children(|children| {
-        children.iter().rev().find_map(|child| {
-            let local = {
-                let cs = child.state();
-                state.child_matrix(&cs)
-            };
-            let (cx, cy) = local.unproject(x, y)?;
-            pick(child, cx, cy)
-        })
-    });
-    hit.or_else(|| inside.then(|| view.clone()))
+/// The scroll view a key moving towards `sign` along an axis moves, from
+/// `view` outwards: the one a wheel there would ([`scroll_target`]).
+fn key_scroll_view(view: &NshView, horizontal: bool, sign: f32) -> Option<NshView> {
+    let (dx, dy) = if horizontal { (sign, 0.0) } else { (0.0, sign) };
+    // Zoomed content scrolls along both axes.
+    let axis = |s: &ScrollState| {
+        if s.zooms() { horizontal } else { s.horizontal }
+    };
+    scroll_target(
+        successors(Some(view.clone()), NshView::parent_view).collect(),
+        Points(dx),
+        Points(dy),
+        |v| v.state().scroll.as_ref().map(axis),
+        |v| v.kind() == ViewKind::Scroll && can_scroll(v, dx, dy),
+    )
 }
 
 #[cfg(test)]
 mod tests {
-    use nsh_core::{Bounds, Point, Points, Size, scroll::KEY_LINE};
+    use nsh_core::{Bounds, Point, PointerEvents, Points, Size, scroll::KEY_LINE};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        VK_DOWN, VK_END, VK_HOME, VK_LEFT, VK_NEXT, VK_SPACE,
+        VK_DOWN, VK_END, VK_HOME, VK_LEFT, VK_NEXT, VK_SPACE, VK_UP,
     };
 
     use super::*;
@@ -1213,8 +1230,49 @@ mod tests {
         assert!(!can_scroll(&row, 10.0, 0.0));
         // Vertical wheels move horizontal lists, unmirrored.
         assert!(can_scroll(&row, 0.0, 10.0));
-        assert_eq!(key_scroll_view(&row, true, -1.0), None);
+        // And so does Left.
+        assert_eq!(key_scroll_view(&row, true, -1.0), Some(row.clone()));
+        assert_eq!(key_scroll_view(&row, true, 1.0), None);
+    }
+
+    #[test]
+    fn vertical_keys_leave_a_row_to_its_page() {
+        let page = scroll_view(300.0, 400.0, (300.0, 1000.0), false);
+        let row = scroll_view(300.0, 100.0, (1000.0, 100.0), true);
+        for view in [&page, &row] {
+            let state = &mut *view.state_mut();
+            state.scroll.as_mut().unwrap().behavior.enabled = true;
+        }
+        // Alone it moves with them, as with a wheel.
+        assert_eq!(key_scroll_view(&row, false, 1.0), Some(row.clone()));
+        row.insert_before(&page, None);
+        assert_eq!(key_scroll_view(&row, false, 1.0), Some(page.clone()));
+        // Not when the page is at its end either.
+        page.state_mut().scroll.as_mut().unwrap().y = Points(600.0);
+        assert_eq!(key_scroll_view(&row, false, 1.0), None);
         assert_eq!(key_scroll_view(&row, true, 1.0), Some(row.clone()));
+    }
+
+    #[test]
+    fn horizontal_keys_move_a_zoomed_photo_in_a_pager_at_its_end() {
+        let pager = scroll_view(300.0, 400.0, (300.0, 400.0), true);
+        let photo = scroll_view(300.0, 400.0, (300.0, 400.0), false);
+        for view in [&pager, &photo] {
+            let state = &mut *view.state_mut();
+            state.scroll.as_mut().unwrap().behavior.enabled = true;
+        }
+        photo.insert_before(&pager, None);
+        {
+            let state = &mut *photo.state_mut();
+            let s = state.scroll.as_mut().unwrap();
+            s.behavior.max_zoom = 3.0;
+            s.zoom = 3.0;
+        }
+        assert_eq!(key_scroll_view(&photo, true, 1.0), Some(photo.clone()));
+        assert_eq!(key_scroll_view(&photo, false, 1.0), Some(photo.clone()));
+        // At its right edge there is nothing left for Right to move.
+        photo.state_mut().scroll.as_mut().unwrap().x = Points(600.0);
+        assert_eq!(key_scroll_view(&photo, true, 1.0), None);
     }
 
     fn key(vk: u16, modifiers: Modifiers) -> KeyEvent {
@@ -1298,8 +1356,200 @@ mod tests {
             },
         };
         cell.insert_before(&scroll, None);
-        assert_eq!(pick(&root, 10.0, 10.0), Some(scroll.clone()));
+        assert_eq!(
+            crate::input::pick_view(&root, 10.0, 10.0),
+            Some(scroll.clone())
+        );
         scroll.state_mut().scroll.as_mut().unwrap().y = Points(480.0);
-        assert_eq!(pick(&root, 10.0, 30.0), Some(cell.clone()));
+        assert_eq!(
+            crate::input::pick_view(&root, 10.0, 30.0),
+            Some(cell.clone())
+        );
+    }
+
+    #[test]
+    fn key_scroll_penetrates_box_none_and_none_overlays() {
+        let surface = Surface::new(Default::default());
+        surface.root.state_mut().frame = Bounds {
+            origin: Point {
+                x: Points(0.0),
+                y: Points(0.0),
+            },
+            size: Size {
+                width: Points(300.0),
+                height: Points(400.0),
+            },
+        };
+        let scroll = scroll_view(300.0, 400.0, (300.0, 1000.0), false);
+        scroll.state_mut().scroll.as_mut().unwrap().behavior.enabled = true;
+        scroll.insert_before(&surface.root, None);
+
+        let box_none = NshView::new(4, ViewKind::View);
+        {
+            let mut s = box_none.state_mut();
+            s.frame = surface.root.state().frame;
+            s.props.pointer_events = PointerEvents::BoxNone;
+        }
+        box_none.insert_before(&surface.root, None);
+
+        let none_overlay = NshView::new(6, ViewKind::View);
+        {
+            let mut s = none_overlay.state_mut();
+            s.frame = surface.root.state().frame;
+            s.props.pointer_events = PointerEvents::None;
+        }
+        none_overlay.insert_before(&surface.root, None);
+
+        let none = Modifiers::default();
+        assert!(super::key(&surface, &key(VK_DOWN.0, none), 150.0, 200.0));
+        assert_eq!(settle_key_scroll(&surface, &scroll), KEY_LINE);
+
+        assert!(super::key(&surface, &key(VK_UP.0, none), 150.0, 200.0));
+        assert_eq!(settle_key_scroll(&surface, &scroll), Points(0.0));
+    }
+
+    #[test]
+    fn key_scroll_prefers_focused_descendant_over_pointer_position() {
+        let surface = Surface::new(Default::default());
+        surface.root.state_mut().frame = Bounds {
+            origin: Point {
+                x: Points(0.0),
+                y: Points(0.0),
+            },
+            size: Size {
+                width: Points(600.0),
+                height: Points(400.0),
+            },
+        };
+
+        let left_scroll = NshView::new(2, ViewKind::Scroll);
+        {
+            let mut s = left_scroll.state_mut();
+            s.frame = Bounds {
+                origin: Point {
+                    x: Points(0.0),
+                    y: Points(0.0),
+                },
+                size: Size {
+                    width: Points(200.0),
+                    height: Points(400.0),
+                },
+            };
+            let sc = s.scroll.as_mut().unwrap();
+            sc.content = nsh_core::geometry::size(Points(200.0), Points(1000.0));
+            sc.behavior.enabled = true;
+        }
+        left_scroll.insert_before(&surface.root, None);
+
+        let right_scroll = NshView::new(4, ViewKind::Scroll);
+        {
+            let mut s = right_scroll.state_mut();
+            s.frame = Bounds {
+                origin: Point {
+                    x: Points(200.0),
+                    y: Points(0.0),
+                },
+                size: Size {
+                    width: Points(400.0),
+                    height: Points(400.0),
+                },
+            };
+            let sc = s.scroll.as_mut().unwrap();
+            sc.content = nsh_core::geometry::size(Points(400.0), Points(1000.0));
+            sc.behavior.enabled = true;
+            sc.y = Points(200.0);
+        }
+        right_scroll.insert_before(&surface.root, None);
+
+        let focused = NshView::new(6, ViewKind::View);
+        {
+            let mut s = focused.state_mut();
+            s.frame = Bounds {
+                origin: Point {
+                    x: Points(20.0),
+                    y: Points(250.0),
+                },
+                size: Size {
+                    width: Points(100.0),
+                    height: Points(30.0),
+                },
+            };
+            s.props.focusable = Some(true);
+        }
+        focused.insert_before(&right_scroll, None);
+
+        assert!(crate::keyboard::focus_control(&surface, &focused));
+        assert_eq!(
+            crate::keyboard::focused_in(&surface, surface.root.id()),
+            Some(focused)
+        );
+
+        let none = Modifiers::default();
+        assert!(super::key(&surface, &key(VK_DOWN.0, none), 50.0, 50.0));
+        assert_eq!(
+            settle_key_scroll(&surface, &right_scroll),
+            Points(200.0 + KEY_LINE.0)
+        );
+        assert_eq!(settle_key_scroll(&surface, &left_scroll), Points(0.0));
+
+        assert!(super::key(&surface, &key(VK_UP.0, none), 50.0, 50.0));
+        assert_eq!(settle_key_scroll(&surface, &right_scroll), Points(200.0));
+        assert_eq!(settle_key_scroll(&surface, &left_scroll), Points(0.0));
+    }
+
+    #[test]
+    fn key_scroll_ignores_focused_descendant_behind_modal() {
+        let surface = Surface::new(Default::default());
+        surface.root.state_mut().frame = Bounds {
+            origin: Point {
+                x: Points(0.0),
+                y: Points(0.0),
+            },
+            size: Size {
+                width: Points(300.0),
+                height: Points(400.0),
+            },
+        };
+
+        let bg_scroll = scroll_view(300.0, 400.0, (300.0, 1000.0), false);
+        {
+            let mut s = bg_scroll.state_mut();
+            let sc = s.scroll.as_mut().unwrap();
+            sc.behavior.enabled = true;
+            sc.y = Points(200.0);
+        }
+        bg_scroll.insert_before(&surface.root, None);
+
+        let focused = NshView::new(4, ViewKind::View);
+        {
+            let mut s = focused.state_mut();
+            s.frame = Bounds {
+                origin: Point {
+                    x: Points(20.0),
+                    y: Points(250.0),
+                },
+                size: Size {
+                    width: Points(100.0),
+                    height: Points(30.0),
+                },
+            };
+            s.props.focusable = Some(true);
+        }
+        focused.insert_before(&bg_scroll, None);
+
+        let modal = NshView::new(6, ViewKind::Modal);
+        modal.state_mut().frame = surface.root.state().frame;
+        modal.insert_before(&surface.root, None);
+        crate::navigation::present(&surface, &modal);
+
+        assert!(crate::keyboard::focus_control(&surface, &focused));
+        assert_eq!(
+            crate::keyboard::focused_in(&surface, surface.root.id()),
+            Some(focused)
+        );
+
+        let none = Modifiers::default();
+        assert!(!super::key(&surface, &key(VK_DOWN.0, none), 150.0, 200.0));
+        assert_eq!(settle_key_scroll(&surface, &bg_scroll), Points(200.0));
     }
 }

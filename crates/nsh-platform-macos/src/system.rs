@@ -18,9 +18,12 @@
 //! app's other windows waits for the answer.
 //!
 //! The environment follows:
-//! - the color scheme: the app's appearance (`nsh.json` `"appearance"`,
-//!   `setColorScheme`; [`set_appearance`]) when it forces one, else the
-//!   root view's effective appearance (the window's, the system's), live;
+//! - the color scheme: the system's, live, whatever appearance the app
+//!   forces (`nsh.json` `"appearance"`, `setColorScheme`; the core resolves
+//!   it, and [`dark`] does for what this backend draws), so an app that
+//!   follows the system again shows it in the same turn: the application's
+//!   effective appearance, the host window's for an embedded `AppView`
+//!   ([`system_scheme`]);
 //! - the locale (`Intl`'s default): `NSLocale.currentLocale` (the region
 //!   format of System Settings), live;
 //! - the locale settings (`localeSettings()`), read together with the other
@@ -102,7 +105,7 @@ use nsh_engine::{
     LocaleSettings, MeasurementSystem, Os, TemperatureUnit, TimeZone, Weekday,
 };
 use objc2::{
-    AllocAnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+    AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::Retained,
     runtime::{AnyObject, ProtocolObject},
 };
@@ -128,8 +131,9 @@ use objc2_foundation::{
     NSDefaultRunLoopMode, NSDictionary, NSKeyValueObservingOptions, NSLocale,
     NSLocaleLanguageDirection, NSLocaleMeasurementSystem, NSNotification, NSNotificationCenter,
     NSObject, NSObjectNSKeyValueObserverRegistration, NSObjectProtocol, NSOperationQueue, NSPoint,
-    NSProcessInfo, NSPropertyListReadOptions, NSPropertyListSerialization, NSRange, NSRunLoop,
-    NSString, NSSystemTimeZoneDidChangeNotification, NSTimeZone, NSURL, NSUserDefaults, ns_string,
+    NSProcessInfo, NSPropertyListReadOptions, NSPropertyListSerialization, NSRange, NSRect,
+    NSRunLoop, NSString, NSSystemTimeZoneDidChangeNotification, NSTimeZone, NSURL, NSUserDefaults,
+    ns_string,
 };
 
 use crate::surface::Surface;
@@ -155,12 +159,16 @@ struct Shown {
 /// The focus to restore when an alert closes ([`Shown::focus_before`]).
 struct FocusBefore {
     window: objc2::rc::Weak<objc2_app_kit::NSWindow>,
-    view: Option<objc2::rc::Weak<NSView>>,
+    /// The view that had it, and which of its stops of Tab that was.
+    view: Option<(objc2::rc::Weak<NSView>, crate::links::Stop)>,
 }
 
 /// Where an alert shows ([`show_dialog`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Shows {
+    /// Nowhere yet: a sheet once the batch that raised it is applied
+    /// ([`show_sheet`]).
+    Opening,
     /// As a sheet of a window the user sees.
     Sheet,
     /// On its own, after the alert shown on its own now ([`run_alone`]).
@@ -212,8 +220,9 @@ struct System {
     surfaces: Vec<Weak<Surface>>,
     /// Notification observers, kept for as long as the thread runs.
     observers: Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
-    /// Observes `NSWorkspace.voiceOverEnabled`.
-    voice_over: Option<Retained<Observer>>,
+    /// Observes `NSWorkspace.voiceOverEnabled` and
+    /// `NSApplication.effectiveAppearance`.
+    observer: Option<Retained<Observer>>,
     /// Monitors OS memory pressure (`DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`).
     memory_pressure: Option<MemoryPressureWatcher>,
     /// The dialogs shown or waiting to show, oldest first.
@@ -257,6 +266,43 @@ define_class!(
     }
 );
 
+/// What the view around the root ([`Container`]) tells the surface.
+pub(crate) struct ContainerIvars {
+    surface: Weak<Surface>,
+}
+
+define_class!(
+    /// The view an `AppView` holds the root view in. The root takes the
+    /// appearance the app forces, so it hears nothing of its host window's
+    /// then; this view keeps the window's.
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "NshContainerView"]
+    #[ivars = ContainerIvars]
+    pub(crate) struct Container;
+
+    impl Container {
+        #[unsafe(method(viewDidChangeEffectiveAppearance))]
+        fn view_did_change_effective_appearance(&self) {
+            // SAFETY: NSView's method of that name, on the main thread.
+            let _: () = unsafe { msg_send![super(self), viewDidChangeEffectiveAppearance] };
+            if let Some(surface) = self.ivars().surface.upgrade() {
+                appearance_changed(&surface);
+            }
+        }
+    }
+);
+
+impl Container {
+    pub(crate) fn new(surface: &Rc<Surface>, frame: NSRect) -> Retained<Self> {
+        let this = Self::alloc(surface.mtm).set_ivars(ContainerIvars {
+            surface: Rc::downgrade(surface),
+        });
+        // SAFETY: NSView's designated initializer.
+        unsafe { msg_send![super(this), initWithFrame: frame] }
+    }
+}
+
 /// The window or its screen changed (scale, ...).
 pub(crate) fn window_changed(surface: &Rc<Surface>) {
     crate::chrome::window_changed(surface);
@@ -264,10 +310,10 @@ pub(crate) fn window_changed(surface: &Rc<Surface>) {
     update(surface);
 }
 
-/// The root view's effective appearance changed (the system's, the
-/// window's).
-pub(crate) fn appearance_changed(surface: &Rc<Surface>) {
-    // Skip callbacks fired while attaching the root view before
+/// The effective appearance around the root view changed (the host
+/// window's, the system's).
+fn appearance_changed(surface: &Rc<Surface>) {
+    // Skip callbacks fired while attaching the container before
     // `watch_environment` registers the surface and reads its initial state.
     let watched = SYSTEM.with(|s| {
         s.borrow()
@@ -295,22 +341,65 @@ pub(crate) fn appearance(surface: &Surface) -> nsh_core::platform::Appearance {
     }
 }
 
-/// The color scheme: the app's appearance, else the embedding app's, else
-/// the root view's.
-pub(crate) fn color_scheme(surface: &Surface) -> ColorScheme {
-    let system = if surface
-        .root
-        .ns()
-        .effectiveAppearance()
-        .name()
-        .to_string()
-        .contains("Dark")
-    {
+/// The system's color scheme as the surface follows it, under any
+/// appearance the app forces: the embedding app's, else the host window's
+/// for an embedded view, else the application's.
+///
+/// The runner never reads its host window's: that window stays off screen,
+/// deferred, and AppKit passes a new application appearance to such a
+/// window only on a timer about 250 ms later. The application's own is new
+/// at once, but it is the app's while the app forces one
+/// ([`apply_appearance`]); the setting behind it is read then.
+fn system_scheme(surface: &Surface) -> ColorScheme {
+    let is_dark = |a: &NSAppearance| a.name().to_string().contains("Dark");
+    let dark = if let Some(dark) = surface.host_dark.get().or_else(simulated_dark) {
+        dark
+    } else if !surface.standalone.get() {
+        let root = surface.root.ns();
+        let around = crate::view::superview(root);
+        is_dark(&around.as_deref().unwrap_or(root).effectiveAppearance())
+    } else if surface.appearance.get() == nsh_core::platform::Appearance::System {
+        is_dark(&NSApplication::sharedApplication(surface.mtm).effectiveAppearance())
+    } else {
+        NSUserDefaults::standardUserDefaults()
+            .stringForKey(ns_string!("AppleInterfaceStyle"))
+            .is_some_and(|style| style.to_string().contains("Dark"))
+    };
+    if dark {
         ColorScheme::Dark
     } else {
         ColorScheme::Light
-    };
-    appearance(surface).resolve(system)
+    }
+}
+
+/// Whether the surface shows in dark: the app's appearance, else the
+/// system's as the engine was last told.
+pub(crate) fn dark(surface: &Surface) -> bool {
+    let system = surface.environment.get().color_scheme;
+    surface.appearance.get().resolve(system) == ColorScheme::Dark
+}
+
+thread_local! {
+    /// The color scheme `nsh test` gave the system ([`simulate_system_scheme`]).
+    #[cfg(feature = "dev")]
+    static SIMULATED: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// The system's scheme while a test sets it.
+fn simulated_dark() -> Option<bool> {
+    #[cfg(feature = "dev")]
+    return SIMULATED.with(Cell::get);
+    #[cfg(not(feature = "dev"))]
+    None
+}
+
+/// Makes the system look dark (or light) from now on (`nsh test
+/// --target`'s color scheme): `surface` follows, unless its app forces an
+/// appearance, and does once the app follows the system again.
+#[cfg(feature = "dev")]
+pub(crate) fn simulate_system_scheme(surface: &Surface, dark: bool) {
+    SIMULATED.with(|s| s.set(Some(dark)));
+    host_appearance_changed(surface);
 }
 
 /// Starts following the system's settings.
@@ -461,16 +550,24 @@ fn install(mtm: MainThreadMarker) {
             },
         ])
         .collect();
-    // VoiceOver posts no notification: its setting is observed.
+    // VoiceOver posts no notification: its setting is observed. Nor does
+    // the appearance: the application's own tells of the system's at once,
+    // and does while the app forces another over it.
     // SAFETY: NSObject's initializer.
     let observer: Retained<Observer> = unsafe { msg_send![Observer::alloc(mtm), init] };
     // SAFETY: the observer is kept (and never removed) while the thread
-    // runs; `voiceOverEnabled` is a KVO-compliant property of the
-    // workspace.
+    // runs; `voiceOverEnabled` and `effectiveAppearance` are KVO-compliant
+    // properties of the workspace and the application.
     unsafe {
         workspace.addObserver_forKeyPath_options_context(
             &observer,
             ns_string!("voiceOverEnabled"),
+            NSKeyValueObservingOptions::New,
+            std::ptr::null_mut(),
+        );
+        NSApplication::sharedApplication(mtm).addObserver_forKeyPath_options_context(
+            &observer,
+            ns_string!("effectiveAppearance"),
             NSKeyValueObservingOptions::New,
             std::ptr::null_mut(),
         );
@@ -479,13 +576,13 @@ fn install(mtm: MainThreadMarker) {
     SYSTEM.with(|s| {
         let mut s = s.borrow_mut();
         s.observers = observers;
-        s.voice_over = Some(observer);
+        s.observer = Some(observer);
         s.memory_pressure = Some(memory_pressure);
     });
 }
 
 /// This thread's surfaces.
-fn surfaces() -> Vec<Rc<Surface>> {
+pub(crate) fn surfaces() -> Vec<Rc<Surface>> {
     SYSTEM.with(|s| {
         let mut s = s.borrow_mut();
         s.surfaces.retain(|w| w.strong_count() > 0);
@@ -614,6 +711,7 @@ pub(crate) fn host_environment_changed(surface: &Surface) {
 pub(crate) fn host_appearance_changed(surface: &Surface) {
     apply_appearance(surface);
     update(surface);
+    environment_applied(surface);
 }
 
 /// `nsh test --target macos` started driving the surface: its lifecycle
@@ -675,7 +773,10 @@ fn update(surface: &Surface) -> Lifecycle {
     let workspace = NSWorkspace::sharedWorkspace();
     let mut env: Environment = surface.environment.get();
     let (locale, settings, rtl) = cached_locale();
-    env.color_scheme = color_scheme(surface);
+    env.color_scheme = system_scheme(surface);
+    if !surface.appearance_set.get() {
+        env.color_scheme = surface.appearance.get().resolve(env.color_scheme);
+    }
     env.accent_color = accent_color();
     env.locale = locale;
     env.locale_settings = settings;
@@ -797,7 +898,7 @@ fn follow_background(surface: &Surface) {
         });
     let color = app.unwrap_or(if !surface.standalone.get() {
         nsh_core::Color::rgba(0, 0, 0, 0)
-    } else if surface.environment.get().color_scheme == ColorScheme::Dark {
+    } else if dark(surface) {
         nsh_core::Color::rgba(10, 10, 10, 255)
     } else {
         nsh_core::Color::rgba(255, 255, 255, 255)
@@ -901,8 +1002,9 @@ fn locale_settings(user_locale: Locale) -> LocaleSettings {
     preferences
 }
 
-/// Whether the user's first language is written right to left (as React
-/// Native decides; the app's own localizations do not matter).
+/// Whether the user's first language is written right to left. The engine
+/// lays out an app that has no translations in it in the direction of the
+/// one it shows (`Core::lays_out_rtl`).
 fn preferred_language_rtl() -> bool {
     NSLocale::preferredLanguages()
         .firstObject()
@@ -1031,7 +1133,7 @@ pub(crate) fn command(surface: &Rc<Surface>, id: NodeId, command: &Command) {
             );
         }
         Command::Haptic(haptic) => perform_haptic(*haptic),
-        Command::Back => crate::navigation::default_back(surface),
+        Command::Back => crate::navigation::default_back(surface, id),
         Command::ExitApp => {
             // Closing calls the window delegate synchronously, which stops
             // the surface and clears its mounter. Wait until this batch has
@@ -1045,12 +1147,15 @@ pub(crate) fn command(surface: &Rc<Surface>, id: NodeId, command: &Command) {
                 }
             });
         }
-        // The status bar is a phone's; layout animations arrive as mount
-        // items.
+        // The status bar and the screen's orientations are a phone's; layout
+        // animations arrive as mount items.
         Command::StatusBar(_)
         | Command::SetStatusBar(_)
+        | Command::Orientations(_)
         | Command::LayoutAnimation(_)
-        | Command::CancelPress => {}
+        | Command::CancelPress
+        // `SetJsResponder` ends them.
+        | Command::EndPresses => {}
         // The app's design tokens, for the platform's own controls: here
         // they are AppKit's (`NSAlert`, `NSMenu`), drawn in the system's
         // look, and the app's views already have the tokens resolved.
@@ -1135,7 +1240,7 @@ fn end_dialogs(surface: &Surface, only: Option<u32>) {
                     log::warn!("macos: an alert stays up under another app-modal window");
                 }
             }
-            Shows::Waiting => {}
+            Shows::Opening | Shows::Waiting => {}
         }
     }
 }
@@ -1143,11 +1248,17 @@ fn end_dialogs(surface: &Surface, only: Option<u32>) {
 /// The app's appearance (`setColorScheme`, `nsh.json`): the environment,
 /// the hosted AppKit views and the dialogs follow.
 pub(crate) fn set_appearance(surface: &Rc<Surface>, appearance: nsh_core::platform::Appearance) {
+    let first = !surface.appearance_set.replace(true);
     if surface.appearance.replace(appearance) == appearance {
+        if first {
+            update(surface);
+        }
         return;
     }
     apply_appearance(surface);
     update(surface);
+    // What the backend draws follows it, though the system's stayed.
+    environment_applied(surface);
 }
 
 /// Gives AppKit the surface's appearance: its root view (the AppKit views
@@ -1158,7 +1269,13 @@ pub(crate) fn set_appearance(surface: &Rc<Surface>, appearance: nsh_core::platfo
 /// app's alone. `System` clears them all: they follow the host window's or
 /// the system's again.
 pub(crate) fn apply_appearance(surface: &Surface) {
-    let appearance = ns_appearance(appearance(surface));
+    use nsh_core::platform::Appearance;
+    let appearance = match (appearance(surface), simulated_dark()) {
+        (Appearance::System, Some(true)) => Appearance::Dark,
+        (Appearance::System, Some(false)) => Appearance::Light,
+        (appearance, _) => appearance,
+    };
+    let appearance = ns_appearance(appearance);
     surface.root.ns().setAppearance(appearance.as_deref());
     crate::window::set_appearance(surface, appearance.as_deref());
     crate::popup::set_appearance(surface, appearance.as_deref());
@@ -1387,6 +1504,7 @@ fn show_dialog(surface: &Rc<Surface>, dialog: &AlertDialogRequest) {
     // The window the user is in (a window of the app's own when it has the
     // keyboard) while they see it; `None`: on its own, the app activated.
     let window = crate::window::panel_window(surface);
+    let id = dialog.id;
     SYSTEM.with(|s| {
         s.borrow_mut().dialogs.push(Shown {
             surface: Rc::downgrade(surface),
@@ -1395,21 +1513,63 @@ fn show_dialog(surface: &Rc<Surface>, dialog: &AlertDialogRequest) {
             order,
             focus_before: focus_before(surface),
             shows: if window.is_some() {
-                Shows::Sheet
+                Shows::Opening
             } else {
                 Shows::Waiting
             },
         })
     });
     match window {
-        Some(window) => {
+        // Not now: a batch is applied in a transaction of Core Animation's
+        // (`surface::quiet`), and AppKit runs a sheet's opening animation
+        // before `beginSheetModalForWindow:` returns. Begun in the batch, no
+        // frame of the animation reached the screen: the alert showed only
+        // once it was over, some 270 ms late (#8700).
+        Some(_) => {
+            let surface = Rc::downgrade(surface);
+            crate::surface::after_batch(move || {
+                if let Some(surface) = surface.upgrade() {
+                    show_sheet(&surface, id);
+                }
+            });
+        }
+        None => schedule_alone(),
+    }
+}
+
+/// Begins the sheet of `surface`'s dialog `id`, unless it was answered or
+/// taken back since [`show_dialog`]; on its own if its window went out of
+/// sight meanwhile.
+fn show_sheet(surface: &Rc<Surface>, id: u32) {
+    let opening = |d: &Shown| {
+        d.shows == Shows::Opening
+            && d.answer.id == id
+            && d.surface.upgrade().is_some_and(|s| Rc::ptr_eq(&s, surface))
+    };
+    if !SYSTEM.with(|s| s.borrow().dialogs.iter().any(opening)) {
+        return;
+    }
+    let window = crate::window::panel_window(surface);
+    let alert = SYSTEM.with(|s| {
+        let mut s = s.borrow_mut();
+        let shown = s.dialogs.iter_mut().find(|d| opening(d))?;
+        shown.shows = if window.is_some() {
+            Shows::Sheet
+        } else {
+            Shows::Waiting
+        };
+        Some(shown.alert.clone())
+    });
+    match (alert, window) {
+        (Some(alert), Some(window)) => {
             let handler = {
                 let alert = alert.clone();
                 RcBlock::new(move |response: NSModalResponse| closed(&alert, response))
             };
             alert.beginSheetModalForWindow_completionHandler(&window, Some(&handler));
         }
-        None => schedule_alone(),
+        (Some(_), None) => schedule_alone(),
+        (None, _) => {}
     }
 }
 
@@ -1453,10 +1613,15 @@ fn focused_view(window: &objc2_app_kit::NSWindow) -> Option<Retained<NSView>> {
 fn focus_before(surface: &Surface) -> Option<FocusBefore> {
     let window = surface.root.ns().window()?;
     let root = crate::input::root_in(surface, &window);
-    let view = focused_view(&window).filter(|v| !std::ptr::eq(&**v, root.ns()));
+    let view = focused_view(&window)
+        .filter(|v| !std::ptr::eq(&**v, root.ns()))
+        .and_then(|v| crate::view::NshView::from_ns(&v));
     Some(FocusBefore {
         window: objc2::rc::Weak::from_retained(&window),
-        view: view.map(|v| objc2::rc::Weak::from_retained(&v)),
+        view: view.map(|v| {
+            let stop = crate::links::focused_stop(&v);
+            (objc2::rc::Weak::new(v.ns()), stop)
+        }),
     })
 }
 
@@ -1472,14 +1637,16 @@ fn restore_focus(surface: &Surface, before: &FocusBefore) {
     let previous = before
         .view
         .as_ref()
-        .and_then(|w| w.load())
-        .filter(|v| {
+        .and_then(|(view, stop)| Some((view.load()?, *stop)))
+        .filter(|(v, _)| {
+            // A text can be only a layer again, in no window of its own.
+            let v = crate::access::hosting(v);
             v.window().is_some_and(|w| std::ptr::eq(&*w, &*window))
                 && !v.isHiddenOrHasHiddenAncestor()
         })
-        .and_then(|v| crate::view::NshView::from_ns(&v));
+        .and_then(|(v, stop)| Some((crate::view::NshView::from_ns(&v)?, stop)));
     let now = focused_view(&window);
-    if let Some(view) = previous {
+    if let Some((view, stop)) = previous {
         if now.as_deref().is_some_and(|n| std::ptr::eq(n, view.ns())) {
             return;
         }
@@ -1488,8 +1655,8 @@ fn restore_focus(surface: &Surface, before: &FocusBefore) {
                 crate::text_input::focus(&view);
                 return;
             }
-        } else if crate::input::is_key_stop(&view)
-            && crate::popup::make_first_responder(&window, Some(view.ns()))
+        } else if crate::links::takes(&view, stop)
+            && crate::links::move_to(&window, view.ns(), stop)
         {
             return;
         }
@@ -1645,7 +1812,9 @@ pub(crate) fn answer_dialog(surface: &Rc<Surface>, button: Option<&str>) -> Resu
         None => None,
     };
     match (shows, pressed) {
-        (Shows::Waiting, pressed) => {
+        // As a click on it: a disabled button does nothing.
+        (Shows::Opening | Shows::Waiting, Some((button, _))) if !button.isEnabled() => {}
+        (Shows::Opening | Shows::Waiting, pressed) => {
             let response = pressed.map_or(objc2_app_kit::NSModalResponseCancel, |(_, n)| {
                 NSAlertFirstButtonReturn + n as NSModalResponse
             });
@@ -2036,7 +2205,7 @@ mod tests {
 
     #[test]
     fn alerts_on_their_own_show_one_at_a_time_oldest_first() {
-        use Shows::{Alone, Sheet, Waiting};
+        use Shows::{Alone, Opening, Sheet, Waiting};
         // The oldest waiting one shows; sheets are no turn of theirs.
         assert_eq!(next_alone([Sheet, Waiting, Waiting]), Some(1));
         assert_eq!(next_alone([Waiting, Sheet, Waiting]), Some(0));
@@ -2047,6 +2216,9 @@ mod tests {
         assert_eq!(next_alone([Sheet, Alone, Waiting, Waiting]), None);
         // Nothing to show.
         assert_eq!(next_alone([Sheet, Sheet]), None);
+        // One about to be a sheet is no turn of theirs either.
+        assert_eq!(next_alone([Opening, Waiting]), Some(1));
+        assert_eq!(next_alone([Opening]), None);
         assert_eq!(next_alone([]), None);
     }
 
@@ -2075,8 +2247,7 @@ mod tests {
 
     /// A private pasteboard holding `bytes` as `kind`.
     fn board(kind: &str, bytes: &[u8]) -> objc2::rc::Retained<NSPasteboard> {
-        let board = NSPasteboard::pasteboardWithUniqueName();
-        board.clearContents();
+        let board = crate::test_appkit::pasteboard();
         board.setData_forType(Some(&NSData::with_bytes(bytes)), &NSString::from_str(kind));
         board
     }
@@ -2146,12 +2317,14 @@ mod tests {
 
     #[test]
     fn html_as_browsers_copy_it() {
+        let _appkit = crate::test_appkit::lock();
         let board = board("public.html", b"<p>a <b>b</b></p>");
         assert_eq!(pasted_html(&board).as_deref(), Some("<p>a <b>b</b></p>"));
     }
 
     #[test]
     fn web_archive_main_resource() {
+        let _appkit = crate::test_appkit::lock();
         let html = "<p>caf\u{e9} <b>b</b></p>";
         let main = NSDictionary::<NSString, AnyObject>::from_slices(
             &[
@@ -2183,6 +2356,7 @@ mod tests {
 
     #[test]
     fn rtf_as_html_with_inline_styles() {
+        let _appkit = crate::test_appkit::lock();
         let rtf = br"{\rtf1\ansi{\fonttbl\f0 Helvetica;}\f0 a \b bold\b0  \i it\i0\par}";
         let board = board("public.rtf", rtf);
         let html = pasted_html(&board).unwrap();
@@ -2193,15 +2367,16 @@ mod tests {
 
     #[test]
     fn no_formatted_content() {
+        let _appkit = crate::test_appkit::lock();
         let board = board("public.utf8-plain-text", b"plain");
         assert_eq!(pasted_html(&board), None);
     }
 
     #[test]
     fn pasted_falls_back_to_inline_image_when_file_url_is_unreadable() {
+        let _appkit = crate::test_appkit::lock();
         let board_of = |entries: &[(&str, &[u8])]| {
-            let board = NSPasteboard::pasteboardWithUniqueName();
-            board.clearContents();
+            let board = crate::test_appkit::pasteboard();
             let item = NSPasteboardItem::new();
             for (kind, bytes) in entries {
                 let _ = item.setData_forType(&NSData::with_bytes(bytes), &NSString::from_str(kind));
@@ -2252,8 +2427,8 @@ mod tests {
 
     #[test]
     fn pasteboard_types_include_custom_and_exclude_empty() {
-        let empty = NSPasteboard::pasteboardWithUniqueName();
-        empty.clearContents();
+        let _appkit = crate::test_appkit::lock();
+        let empty = crate::test_appkit::pasteboard();
         assert!(!has_pasted_types(&empty));
 
         let custom = board("com.example.custom-content", br#"{"text":"hi"}"#);

@@ -34,12 +34,13 @@ steps aside on the pane at the window's edge.
 use nsh_base::title_bar;
 use nsh_core::{desktop::{TitleBarOptions, TitleBarStyle, WindowAttributes}, prelude::*};
 
+let mut bar = TitleBarOptions::default();
+bar.style = TitleBarStyle::Hidden;
+let mut attributes = WindowAttributes::default();
+attributes.title_bar = Some(bar);
 app_window()
     .id("main")
-    .attributes(WindowAttributes {
-        title_bar: Some(TitleBarOptions { style: TitleBarStyle::Hidden, ..Default::default() }),
-        ..Default::default()
-    })
+    .attributes(attributes)
     .content(|| {
         view().flex_1().child(
             title_bar().h(px(44.0)).child(view().px_3().child(text("__APP_NAME__"))),

@@ -4,8 +4,12 @@ use super::*;
 
 impl<M: TextEngine> Core<M> {
     /// A page's `supportedOrientations` (0: none): changed in place, so it
-    /// keeps its place among the others.
+    /// keeps its place among the others. On the root it is the app's.
     pub(super) fn set_page_orientations(&mut self, key: Key, bits: u8) {
+        if key == self.root {
+            self.app_orientations = bits;
+            return;
+        }
         match self.orientation_pages.iter_mut().find(|(k, _)| *k == key) {
             Some(page) if bits != 0 => page.1 = bits,
             Some(_) => self.orientation_pages.retain(|&(k, _)| k != key),
@@ -17,10 +21,11 @@ impl<M: TextEngine> Core<M> {
     /// Sends the orientations of the page that decides them when they
     /// changed (once per commit): the last to get its setting of those in
     /// the tree and displayed, so a page kept in a tab that is not shown
-    /// (`display: none`) does not decide while another tab is. Pages with a
-    /// setting are few, and the walk is up their ancestors only.
+    /// (`display: none`) does not decide while another tab is. With no such
+    /// page the app's own setting stands. Pages with a setting are few, and
+    /// the walk is up their ancestors only.
     pub(super) fn sync_orientations(&mut self) {
-        if self.orientation_pages.is_empty() && self.orientations_shown == 0 {
+        if self.orientation_pages.is_empty() && self.orientations_shown == self.app_orientations {
             return;
         }
         let bits = self
@@ -28,7 +33,7 @@ impl<M: TextEngine> Core<M> {
             .iter()
             .rev()
             .find(|&&(key, _)| self.displayed_in_tree(key))
-            .map_or(0, |&(_, bits)| bits);
+            .map_or(self.app_orientations, |&(_, bits)| bits);
         if bits != self.orientations_shown {
             self.orientations_shown = bits;
             self.commands
@@ -469,7 +474,7 @@ impl<M: TextEngine> Core<M> {
     /// The input `item` of the batch makes with `autoFocus`: it takes the
     /// focus as it appears, with no command. Later configs repeat the prop,
     /// so one made in `before`, the items ahead of it.
-    fn auto_focused_by(&self, item: &MountItem, before: &[MountItem]) -> Option<Key> {
+    pub(super) fn auto_focused_by(&self, item: &MountItem, before: &[MountItem]) -> Option<Key> {
         let MountItem::Input { id, config } = item else {
             return None;
         };
@@ -479,12 +484,17 @@ impl<M: TextEngine> Core<M> {
             .flatten()
     }
 
-    /// Whether `key` is an input that takes the focus and text at once. One
-    /// hidden or out of the tree does not: Android keeps the focus where it
-    /// is until the input shows, and it may never.
-    pub(super) fn takes_text_now(&self, mut key: Key) -> bool {
+    /// Whether `key` is an input that takes the focus and text at once.
+    pub(super) fn takes_text_now(&self, key: Key) -> bool {
         let input = self.nodes[key as usize].input.as_ref();
-        if !input.is_some_and(|input| input.config.editable) || self.out_of_window(key) {
+        input.is_some_and(|input| input.config.editable) && self.shows_now(key)
+    }
+
+    /// Whether `key` can take the focus at once, as far as it shows. One
+    /// hidden or out of the tree does not: Android keeps the focus where it
+    /// is until the view shows, and it may never.
+    pub(super) fn shows_now(&self, mut key: Key) -> bool {
+        if self.out_of_window(key) {
             return false;
         }
         // A popup or a dialog is not in the view the app put it in, so

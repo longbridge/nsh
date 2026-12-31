@@ -536,9 +536,10 @@ fn sketch() -> impl IntoElement {
 }
 ```
 
-How it runs: a view with any touch or responder handler listens to touches natively; the platform reports the touches on it (and inside it) with the path of listening views, and the negotiation runs in NSH's Rust core, asking the claims and calling your handlers in order: the captures from the outermost view inwards, then the others from the target outwards. Two consequences:
+How it runs: a view with any touch or responder handler listens to touches natively; the platform reports the touches on it (and inside it) with the path of listening views, and the negotiation runs in NSH's Rust core, asking the claims and calling your handlers in order: the captures from the outermost view inwards, then the others from the target outwards. Three consequences:
 
 - **Native scroll views and responders compete.** While a responder blocks them, the scroll views and pans around it stop taking the touches until it ends: a drag on a list's index does not drag the sheet it is in. If a native scroll view starts dragging first, it wins: the responder gets the terminate handler and the touch handlers a cancel. A pan that started first is cancelled instead, and does not start again until the finger lifts.
+- **A responder that takes over a moving finger ends the presses inside it.** A button in a carousel gets its press-up handler and no press when the carousel claims the drag, even if the finger lifts on the button. A view that claims as the finger goes down leaves the presses inside it be.
 - **Each move is an event to your code.** Responder-driven drags are as smooth as your code is fast; for drags that only move views, prefer [bound values](#native-gestures-pan-pinch-and-rotation).
 
 ## PanResponder
@@ -649,7 +650,7 @@ view()
 | `direction` | `direction` | The one way it activates in (`left`, `right`, `up`, `down`): a drag the other way, or mostly across it, fails and stays with the views around. |
 | `edge` | `edge` | Only a finger that goes down at this edge (`left`, `right`, `top`, `bottom`) starts it, moving away from the edge. |
 
-`PanActivation::horizontal(active, fail)` and `PanActivation::vertical(active, fail)` set the usual pairs. Without active offsets the pan activates after 10 points in any direction. Until it activates, the scroll views around wait for it (iOS) and the view's other claims are not asked. A scroll view inside the view that cannot scroll along the pan's one axis (a vertical list inside a view that pans sideways) takes only the drags the pan fails on, as on the other platforms: a diagonal goes to whichever offset the finger passes first. When it activates, the scroll views can no longer take these touches and the view becomes the responder (the grant, then the moves); when it fails, the scroll view scrolls as usual. In TSX, `PanResponder`'s `panHandlers` work with it too: spread them next to the prop, and `onPanResponderGrant` runs at the activation.
+`PanActivation::horizontal(active, fail)` and `PanActivation::vertical(active, fail)` set the usual pairs. Without active offsets the pan activates after 10 points in any direction. Until it activates, the scroll views around wait for it (iOS) and the view's other claims are not asked. A scroll view inside the view that cannot scroll along the pan's one axis (a vertical list inside a view that pans sideways) takes only the drags the pan fails on, as on the other platforms: a diagonal goes to whichever offset the finger passes first. A scroll view inside a non-edge horizontal pan that can still scroll in the drag's direction keeps the drag (and text selection handles keep drags that start on them); a scroll view that does not overflow or is already at its edge in that direction yields to the outer pan. When it activates, the scroll views can no longer take these touches and the view becomes the responder (the grant, then the moves); when it fails, the scroll view scrolls as usual. In TSX, `PanResponder`'s `panHandlers` work with it too: spread them next to the prop, and `onPanResponderGrant` runs at the activation.
 
 ### One way, or from a screen edge
 

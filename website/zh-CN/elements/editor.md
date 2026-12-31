@@ -34,7 +34,7 @@ mount(() => (
 ```
 
 ```rust tabs
-use nsh_base::editor;
+use nsh_base::{EditorChange, editor};
 use nsh_core::prelude::*;
 
 const MAIN: &str = "fn main() {\n    println!(\"Hello, world!\");\n}\n";
@@ -44,7 +44,7 @@ fn code() -> impl IntoElement {
     editor()
         .value(move || Some(source.get()))
         .language("rust")
-        .on_change(move |value: &SharedString| source.set(value.clone()))
+        .on_change(move |change: &EditorChange| source.set(change.value.clone()))
         .flex_1()
 }
 ```
@@ -57,8 +57,29 @@ fn code() -> impl IntoElement {
 
 ## 文本
 
-- **受控**：传入 `value`，并在 `onChange` 中重新设置它，`onChange` 报告完整的新文本。应用修改的 `value`（加载了文件、格式化工具的输出）会作为一次可撤销的编辑替换文本，远离修改处的光标和折叠保持原位。
+- **受控**：传入 `value`，并在 `onChange` 中重新设置它，`onChange` 报告完整的新文本。应用修改的 `value`（加载了文件、格式化工具的输出）会作为一次可撤销的编辑替换文本，远离修改处的光标和折叠跟随各自的文本。
 - **非受控**：传入 `defaultValue`，从 `onChange` 或 ref 的 `value()` 读取文本。
+
+如果应用自己保存一份文本（语法树、语言服务器的文档等），可以用 `onChange` 的 `edits` 更新它，不必对比前后两份文本：
+
+```tsx
+<Editor
+  defaultValue={text}
+  onChange={({ edits }) => {
+    for (const { range, text } of edits) copy.replace(range.start, range.end, text);
+  }}
+/>
+```
+
+```rust tabs
+editor().default_value(text).on_change(move |change: &EditorChange| {
+    for edit in &change.edits {
+        copy.replace(edit.range.start, edit.range.end, &edit.text);
+    }
+})
+```
+
+每处编辑包含改变前文本中的 `range`，以及替换它的 `text`。每个光标、`replaceAll` 替换的每处匹配各有一处编辑（相接的编辑合并为一处），撤销和重做也会报告。编辑从文本末尾向前排列，依次应用即可，不需要调整位置。“改变前的文本”是 `onChange` 上次报告的文本，或应用在那之后设置的 `value`。如果应用在 `onChange` 中设置了另一个 `value`，应以下一次报告的 `value` 重建自己的文本，因为期间发生的编辑针对的是更早的文本。
 
 换行符是 `\n`：传入文本中的 `\r\n` 和 `\r` 都变成 `\n`。
 
@@ -68,7 +89,7 @@ fn code() -> impl IntoElement {
 
 `language` 用名称、别名、扩展名或文件名指定语言，不区分大小写：`"rust"`、`"rs"`、`"typescript"`、`"tsx"`、`"main.go"`、`"Dockerfile"`、`"Makefile"`。它决定高亮、`mod+/` 切换的注释、可匹配并参与缩进的括号、输入时自动闭合的符号对、组成单词的字符，以及默认的缩进：四个空格，Web 语言（JavaScript、TypeScript、JSON、HTML、CSS、YAML 等）两个空格，Go 和 Makefile 用制表符。`tabSize` 和 `hardTabs` 为所有语言设置缩进。其他名称都是纯文本，除非应用注册了它（[应用自己的语言](#your-own-languages)）。
 
-支持的语言：Rust、JavaScript、JSX、TypeScript、TSX、JSON、Python、Go、C、C++、C#、Java、Kotlin、Swift、Objective-C、Objective-C++、Ruby、PHP、Lua、Shell、Fish、PowerShell、SQL、HTML、XML、Vue、Svelte、CSS、SCSS、Sass、Less、Markdown、YAML、TOML、INI、Dockerfile、Makefile、CMake、Dart、Scala、Elixir、Erlang、Haskell、OCaml、F#、Clojure、Zig、Perl、R、Julia、Nix、Terraform、Protocol Buffers、GraphQL 和 Diff。
+支持的语言：Rust、JavaScript、JSX、TypeScript、TSX、JSON、Python、Go、C、C++、C#、Java、Kotlin、Swift、Objective-C、Objective-C++、Ruby、PHP、Lua、Shell、Fish、PowerShell、SQL、HTML、XML、Vue、Svelte、CSS、SCSS、Sass、Less、Markdown、LaTeX、BibTeX、YAML、TOML、INI、Dockerfile、Makefile、CMake、Dart、Scala、Elixir、Erlang、Haskell、OCaml、F#、Clojure、Zig、Perl、R、Julia、Nix、Terraform、Protocol Buffers、GraphQL 和 Diff。
 
 ```tsx
 <Editor value={source()} onChange={({ value }) => source.set(value)} language={file().name} tabSize={2} softWrap class="flex-1" />
@@ -131,6 +152,7 @@ fn native(registry: &mut Registry) {
 |---|---|---|
 | 方向键，加 Shift 选择 | 方向键，加 Shift 选择 | 按字符和行移动 |
 | `alt+left` / `alt+right` | `ctrl+left` / `ctrl+right` | 按单词移动 |
+| `cmd+right` | `ctrl+right` | 显示行内建议时，接受下一个词 |
 | `cmd+left` / `cmd+right`、`home` / `end`、`ctrl+a` / `ctrl+e` | `home` / `end` | 行的第一个非空白字符（再按到行首）/ 行尾 |
 | `cmd+up` / `cmd+down` | `ctrl+home` / `ctrl+end` | 文本的开头 / 结尾 |
 | `pageup` / `pagedown` | `pageup` / `pagedown` | 上翻 / 下翻一页 |
@@ -188,6 +210,10 @@ keymap.bind({
 ## 查找与替换
 
 `search` 是要查找的内容：`{ query, caseSensitive?, wholeWord?, regex?, inSelection? }`。它的匹配项会被高亮，选区所在的那一项更醒目，`onSearchChange` 报告 `{ result }`，即 `{ count, current, error }`：匹配项的数量、选区所在的是哪一项（从 0 开始），以及正则表达式无效的原因。`findNext` 和 `findPrevious` 选中下一个和上一个匹配项，到头后绕回；`replace(text)` 替换当前匹配项并选中下一个，`replaceAll(text)` 把所有匹配项作为一次编辑替换，并返回 `{ count }`，即替换的数量。正则表达式的替换文本用 `$1` 和 `${name}` 引用它的分组。
+
+要逐行添加后缀，可以用 `regex: true` 搜索 `$`。光标位于行末时，调用 `replace("!")` 会在行末加上 `!`，然后把光标移到下一行的末尾。
+
+要顺便去掉行尾空格，可以改搜 `[ ]*$`，选中第一个匹配项。调用 `replace("!")` 会把行尾空格换成 `!`，没有空格就直接加上 `!`，然后选中下一行的匹配项。
 
 `inSelection` 只在它打开时选中的内容里查找（没有选中内容时为光标所在的行）：只要它保持打开，这个范围就一直保留，随编辑移动，选区从一个匹配项移到另一个时也不变。`findWithSelection`（macOS 上为 `cmd+e`）用 `onFindWithSelection` 报告选中的文本或光标处的单词，供查找栏作为查询内容。
 
@@ -326,7 +352,7 @@ const range = (line: number, start: number, end: number) => ({ start: { line, co
 
 ### 应用自己的高亮
 
-装饰的 `token` 按内置高亮给这类记号的颜色给其文本着色（`comment`、`keyword`、`string`、`number`、`title`、`attr`、`built`、`deletion`），取代内置高亮器在那里找到的记号：应用自己的高亮器（语言服务器的语义记号、应用自己的解析器）把它的记号映射到这些种类上，就得到编辑器在浅色和深色下的颜色。最内层装饰的记号优先；`class` 和 `style` 作用在它之上。`highlighting={false}` 关闭内置高亮器，文本只由应用的记号着色，而 `language` 仍然决定注释、括号和缩进。
+装饰的 `token` 按内置高亮给这类记号的颜色给其文本着色（`comment`、`keyword`、`string`、`number`、`title`、`attr`、`built`、`deletion`、`bold`、`italic`、`operator`），取代内置高亮器在那里找到的记号：应用自己的高亮器（语言服务器的语义记号、应用自己的解析器）把它的记号映射到这些种类上，就得到编辑器在浅色和深色下的颜色。最内层装饰的记号优先；`class` 和 `style` 作用在它之上。`highlighting={false}` 关闭内置高亮器，文本只由应用的记号着色，而 `language` 仍然决定注释、括号和缩进。
 
 ```tsx
 const kinds: Record<string, EditorToken> = { keyword: "keyword", function: "title", string: "string", type: "built" };
@@ -530,10 +556,12 @@ const breakpoints = signal<number[]>([]);
 - 上下方向键（以及 Control+P / Control+N）在列表中移动，Page Up 和 Page Down 按页移动，Enter 和 Tab 接受，Escape 关闭。指针标记一项，点击（触摸屏上轻点）接受它。选中项的 `documentation` 显示在列表旁边。
 - 接受时，用该项的 `insertText`（默认用标签）替换 `range`（默认为查询范围）。编辑器也会替换其他光标前相同的文本，然后报告 `onCompletionAccept({ item })`。
 - 要在补全时一并导入符号，可在补全项的 `additionalTextEdits` 中传入一组与 `edit` 相同的 `{ range, text }`。坐标以发出请求时的文档为准。即使有多个光标，额外编辑也只执行一次。撤销一次即可恢复原文和选区。所有范围都须有效、互不重叠且起点不同。否则编辑器会关闭列表，保留原文，也不会触发 `onCompletionAccept`。继续输入时，列表会就地过滤。编辑器会随输入调整额外编辑的位置。如果输入改动了额外编辑要替换的内容，编辑器会取消整个补全操作。
-- 种类为 `"snippet"` 的项在主光标处插入一段 LSP 代码片段：`$n` 和 `${n}` 是空占位符，`${n:default}` 是带文本的占位符，`${n|one,two|}` 是选择（插入第一段文本），`${VAR:default}` 是变量（`$VAR` 和 `${VAR}` 不插入内容），`$0` 是最后一个位置，`\$`、`\}` 和 `\\` 是转义。嵌套的占位符插入它的默认文本。第一个占位符会被选中，Tab 和 Shift+Tab 在各位置之间移动，编号相同的占位符会一起选中、一起编辑。`$0`（没有时为代码片段的末尾）是最后一个位置；Escape 或在占位符之外编辑会结束这次移动。只有 `"snippet"` 项会被展开，其他项按原样插入文本。
+- 种类为 `"snippet"` 的项在主光标处插入一段 LSP 代码片段：`$n` 和 `${n}` 是空占位符，`${n:default}` 是带文本的占位符，`${n|one,two|}` 是选择（插入第一段文本，停在该占位符时打开候选列表），`${VAR:default}` 是变量（`$VAR` 和 `${VAR}` 不插入内容），`$0` 是最后一个位置，`\$`、`\}` 和 `\\` 是转义。在选项中，用 `\,` 表示逗号，用 `\|` 表示竖线。例如，在 TypeScript 中设置 `insertText: "${1|a\\,b,c|}"` 会插入 `a,b`。当选择占位符有多个选项时，可用上下方向键（或 Control+P / Control+N）、Page Up 和 Page Down 移动，按 Enter 或点击（触摸屏上轻点）在一次撤销步骤内替换该占位符及所有同编号占位符并跳到下一位置，不会再次触发 `onCompletionAccept` 或 `additionalTextEdits`；按 Tab 会在你主动高亮选项后应用它并跳到下一位置，否则只跳到下一位置而不覆盖当前文本（例如当前文本不在选项中时不会高亮任何项）。按 Shift+Tab 回到上一位置时会重新打开它的候选列表。第一次按 Escape（或点击列表外）只关闭候选列表并保留代码片段跳转，第二次按 Escape 才结束跳转。嵌套的占位符插入它的默认文本。第一个占位符会被选中，Tab 和 Shift+Tab 在各位置之间移动，编号相同的占位符会一起选中、一起编辑。`$0`（没有时为代码片段的末尾）是最后一个位置；Escape 或在占位符之外编辑会结束这次移动。只有 `"snippet"` 项会被展开，其他项按原样插入文本。
 - 光标离开单词、输入空格或其他标点、编辑器失去焦点，以及光标滚出视野时，列表关闭。
 
-在没有列表显示时停止输入一段时间（`inlineCompletionDelay`，默认 300 毫秒），会请求行内补全：`onInlineCompletionRequest({ id, offset, position })`。`presentInlineCompletion(id, text)` 以淡色在光标处显示 `text`，Tab 插入它，Escape、编辑或移动清除它。
+如果补全列表没有打开，停顿一段时间（`inlineCompletionDelay`，默认 300 毫秒）后，编辑器会请求行内补全：`onInlineCompletionRequest({ id, offset, position })`。`presentInlineCompletion(id, text)` 在光标处用淡色显示 `text`。建议显示时，按 Ctrl+Right（macOS 上按 Cmd+Right）插入下一个词，按 Tab 插入整条建议，按 Escape 忽略。编辑文本或移动光标也会清除建议。
+
+以 `request.user.name` 为例，逐词接受时，第一次按快捷键插入 `request`，第二次插入 `.user`，光标后仍显示 `.name`。每次插入都能单独撤销。分词规则与 `moveWordRight` 相同，词前的空格会一起插入。
 
 ```tsx
 let editor!: EditorRef;
@@ -878,7 +906,7 @@ let editor!: EditorRef;
 
 | 事件 | Rust | 说明 |
 |---|---|---|
-| `onChange` | `.on_change(\|value: &SharedString\| ..)` | 文本改变了：`{ value }`，完整的新文本。 |
+| `onChange` | `.on_change(\|change: &EditorChange\| ..)` | 文本改变了：`{ value, edits }`，完整的新文本，以及产生它的[各处编辑](#the-text)。 |
 | `onSelectionChange` | `.on_selection_change(\|selections: &Vec<EditorSelection>\| ..)` | 选区改变了：`{ selections }`，所有选区，主选区在最后。 |
 | `onFocus`、`onBlur` | `.on_focus(\|\| ..)`、`.on_blur(\|\| ..)` | 编辑器获得或失去焦点。 |
 | `onSearchChange` | `.on_search_change(\|result: &EditorSearchResult\| ..)` | 搜索的匹配项改变了：`{ result }`，即 `{ count, current, error }`。 |

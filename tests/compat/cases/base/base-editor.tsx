@@ -60,6 +60,7 @@ export default function BaseEditor() {
   const requested = signal("none");
   const completed = signal("none");
   const accepted = signal("none");
+  const acceptCount = signal(0);
   const inlined = signal("none");
   const tagged = signal("none");
   const defined = signal("none");
@@ -254,6 +255,7 @@ export default function BaseEditor() {
             completer.presentCompletions(e.id, [
               { label: "print", kind: "function", detail: "(value)" },
               { label: "println" },
+              { label: "mapType", kind: "snippet", insertText: "${1|Map<K\\, V> \\| null,string|} ${2|a,b" },
               {
                 label: "private",
                 additionalTextEdits: e.trigger === "character" ? [{
@@ -265,11 +267,12 @@ export default function BaseEditor() {
           }}
           onCompletionAccept={({ item }) => {
             const edit = item.additionalTextEdits?.[0];
+            acceptCount.set(acceptCount() + 1);
             accepted.set(edit ? `${item.label} with ${edit.text.trim()}` : item.label);
           }}
           onInlineCompletionRequest={e => {
             inlined.set(`${e.id}`);
-            completer.presentInlineCompletion(e.id, "value");
+            completer.presentInlineCompletion(e.id, "value.name");
           }}
           style={{ flex: 1 }}
         />
@@ -277,6 +280,7 @@ export default function BaseEditor() {
       <Text>{() => `Requested: ${requested()}`}</Text>
       <Text>{() => `Completed: ${completed()}`}</Text>
       <Text>{() => `Accepted: ${accepted()}`}</Text>
+      <Text>{() => `Accepted count: ${acceptCount()}`}</Text>
       <Text>{() => `Inlined: ${inlined()}`}</Text>
       <View style={{ width: 390, height: 60 }}>
         <Editor

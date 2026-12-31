@@ -64,6 +64,12 @@ pub(crate) fn no_menu_item(label: &str) -> String {
     format!("the menu has no item {label:?}")
 }
 
+/// What a wait for a view matching `selector` waits for (for none to match,
+/// when `gone`), as [`never_happened`] names it.
+pub(crate) fn waited_for(selector: &str, gone: bool) -> String {
+    format!("`{selector}` {}", if gone { "gone" } else { "showing" })
+}
+
 /// `what` (`` `Saved` showing ``) did not happen within `timeout`.
 pub(crate) fn never_happened(what: &str, timeout: Duration) -> String {
     format!("{what} never happened in {} ms", timeout.as_millis())

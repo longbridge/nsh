@@ -43,8 +43,9 @@
 //! without the view, what it holds and the layers that draw over it
 //! ([`over_reader`]), only the reader's box and overflow drawn
 //! ([`backdrop_picture`]). They are taken again on the frame after the
-//! core says they changed ([`input_changed`]) or the UI thread changed a
-//! view in them ([`ui_changed`]); a backdrop only when the changed view
+//! core says they changed ([`input_changed`]), the UI thread changed a
+//! view in them ([`ui_changed`]) or AppKit changed what an input's editor
+//! shows ([`editor_changed`]); a backdrop only when the changed view
 //! (or a shader's frame) draws under the reader where it reads
 //! ([`behind`]), and one with the pixels of the last is not uploaded
 //! again ([`picture_hash`]). Readers whose backdrops are due in the same
@@ -100,6 +101,10 @@ pub(crate) struct Shaders {
     /// The views whose shaders read pictures (effects, transitions,
     /// screens, backdrops): [`ui_changed`] looks among them.
     pictured: RefCell<Vec<NshView>>,
+    /// The inputs whose editors changed since the last picture
+    /// ([`editor_changed`]): AppKit lays them out and draws them before the
+    /// next ([`draw_editors`]).
+    edited: RefCell<Vec<objc2::rc::Weak<objc2_app_kit::NSView>>>,
     /// The running page and dialog overlays' marks ([`NavOverlay`]), which
     /// [`ui_changed`] sets when a view under one changes.
     overlays: RefCell<Vec<Weak<Mark>>>,
@@ -511,7 +516,9 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, layer: Option<Arc<Shade
 
 /// Hides the children the frames show instead of, in `window`, for an
 /// in-process picture of it ([`crate::synth::shot`]: `cacheDisplayInRect:`
-/// draws masked layers whole); the views to show again after.
+/// draws masked layers whole); the views to show again after, at an alpha
+/// of 1. They are made clear, not `setHidden`: AppKit takes the keyboard
+/// from a field in a view that hides, and does not give it back.
 #[cfg(feature = "dev")]
 pub(crate) fn hide_masked(
     window: &objc2_app_kit::NSWindow,
@@ -539,9 +546,9 @@ pub(crate) fn hide_masked(
         let host = host(&surface.0, &view, surface.1);
         if let Some(c) = host.container_view()
             && c.window().as_deref() == Some(window)
-            && !c.isHidden()
+            && c.alphaValue() > 0.0
         {
-            c.setHidden(true);
+            c.setAlphaValue(0.0);
             hidden.push(c);
         }
     }
@@ -571,7 +578,53 @@ pub(crate) fn input_changed(surface: &Rc<Surface>, view: &NshView) {
 /// that loaded): the effects around it take their pictures again, and so
 /// do the backdrop readers it draws under where they read ([`behind`]).
 pub(crate) fn ui_changed(view: &NshView) {
-    changed_in_surfaces(view, false);
+    changed_in_surfaces(view, false, |_| {});
+}
+
+/// AppKit changed what the editor of input `view` shows (typing, a
+/// selection, a scroll of its text): as [`ui_changed`], and the editor is
+/// laid out and drawn before the pictures are taken ([`draw_editors`]).
+pub(crate) fn editor_changed(view: &NshView) {
+    changed_in_surfaces(view, false, |surface| {
+        let mut edited = surface.shaders.edited.borrow_mut();
+        let listed = |v: &objc2::rc::Weak<objc2_app_kit::NSView>| {
+            v.load().is_some_and(|v| std::ptr::eq(&*v, view.ns()))
+        };
+        if !edited.iter().any(listed) {
+            edited.push(objc2::rc::Weak::new(view.ns()));
+        }
+    });
+}
+
+/// Has AppKit lay out and draw the editors that changed since the last
+/// picture. It does so once per turn of the run loop, which a display frame
+/// may come before (one that applies a batch always does), and until then
+/// the text a multiline editor just got has no layer in the tree: a picture
+/// would miss it, and nothing would ask for another.
+///
+/// AppKit displays no window that is not visible: the editors in one stay
+/// listed, and are pictured again once it shows ([`window_shown`]).
+fn draw_editors(surface: &Surface) {
+    let edited = take_edited(surface);
+    if !edited.is_empty() {
+        crate::text_input::draw_now(edited);
+    }
+}
+
+/// Takes the changed inputs whose window is visible off the list.
+fn take_edited(surface: &Surface) -> Vec<NshView> {
+    let mut visible = Vec::new();
+    surface.shaders.edited.borrow_mut().retain(|view| {
+        let Some(view) = view.load() else {
+            return false;
+        };
+        let shows = view.window().is_some_and(|w| w.isVisible());
+        if shows {
+            visible.extend(NshView::from_ns(&view));
+        }
+        !shows
+    });
+    visible
 }
 
 /// The UI thread is about to move or restyle `view`: a backdrop reader
@@ -579,39 +632,44 @@ pub(crate) fn ui_changed(view: &NshView) {
 /// it leaves there shows anew ([`ui_changed`] after the change sees only
 /// where it went).
 pub(crate) fn ui_changing(view: &NshView) {
-    changed_in_surfaces(view, true);
+    changed_in_surfaces(view, true, |_| {});
 }
 
-fn changed_in_surfaces(view: &NshView, backdrops_only: bool) {
+/// Marks the pictures `view`'s change makes due ([`ui_changed_in`]), and
+/// calls `due` with each surface that has any.
+fn changed_in_surfaces(view: &NshView, backdrops_only: bool, due: impl Fn(&Surface)) {
     // By index, not a copy of the keys: this runs on every animator
     // write (a surface leaving meanwhile only shifts the rest).
     let mut i = 0;
     while let Some(key) = PICTURING.with(|p| p.borrow().get(i).copied()) {
         i += 1;
-        if let Some(surface) = Surface::with_key(key) {
-            ui_changed_in(&surface, view, backdrops_only);
+        if let Some(surface) = Surface::with_key(key)
+            && ui_changed_in(&surface, view, backdrops_only)
+        {
+            due(&surface);
         }
     }
 }
 
 /// Marks the pictures `view`'s change makes due in `surface`: the
 /// overlays and effects around it (not `backdrops_only`) and the backdrop
-/// readers it draws under where they read.
-fn ui_changed_in(surface: &Rc<Surface>, view: &NshView, backdrops_only: bool) {
+/// readers it draws under where they read. Whether there are any.
+fn ui_changed_in(surface: &Rc<Surface>, view: &NshView, backdrops_only: bool) -> bool {
     // Another surface's view (an app embedding two): none of this one's
     // pictures holds it. A window of the app's own is this surface's.
     if crate::window::root_containing(surface, view).is_none() {
-        return;
+        return false;
     }
+    let mut under_overlay = false;
     // A page's or a dialog's overlay pictures its side again; one already
     // due needs no look.
     if !backdrops_only {
         for mark in surface.shaders.overlays.borrow().iter() {
             if let Some(mark) = mark.upgrade()
-                && !mark.dirty.get()
-                && view.is_within(&mark.host)
+                && (mark.dirty.get() || view.is_within(&mark.host))
             {
                 mark.dirty.set(true);
+                under_overlay = true;
             }
         }
     }
@@ -662,6 +720,7 @@ fn ui_changed_in(surface: &Rc<Surface>, view: &NshView, backdrops_only: bool) {
     if marked && surface.anim.try_borrow_mut().is_ok() {
         start(surface);
     }
+    marked || under_overlay
 }
 
 /// A transition starts ([`nsh_core::MountItem::ShaderTransition`], before
@@ -1691,6 +1750,48 @@ pub(crate) fn resized(surface: &Rc<Surface>, view: &NshView) {
     }
 }
 
+/// Screen shaders mounted before their window opened still cover the root
+/// it was under. Move them onto the new window root in `pictured` order.
+pub(crate) fn window_opened(surface: &Rc<Surface>, root: &NshView) {
+    let Some(parent) = root.ns().layer() else {
+        return;
+    };
+    let views = surface.shaders.pictured.borrow().clone();
+    let mut moved = false;
+    for view in views {
+        let layer = {
+            let state = view.state();
+            let Some(shader) = state.shader.as_ref() else {
+                continue;
+            };
+            if !is_screen(shader.role) || !view.is_within(root.ns()) {
+                continue;
+            }
+            shader.layer.clone()
+        };
+        // Skip unattached layers (disabled shader) and layers already on `root`.
+        if layer.superlayer().is_none_or(|s| same(&s, &parent)) {
+            continue;
+        }
+        root.ensure_container();
+        crate::surface::quiet(|| {
+            layer.removeFromSuperlayer();
+            layer.setZPosition(OVER);
+            parent.addSublayer(&layer);
+        });
+        moved = true;
+    }
+    if moved {
+        // A window declared inside another one was a dialog over it: the
+        // layers may come from any root.
+        sync_mask(surface, &surface.root);
+        for root in crate::window::roots(surface) {
+            sync_mask(surface, &root);
+        }
+        root_resized(surface, root);
+    }
+}
+
 /// A window root's size changed: screen shaders hosted on `root` follow it.
 pub(crate) fn root_resized(surface: &Rc<Surface>, root: &NshView) {
     let views: Vec<NshView> = surface
@@ -1740,6 +1841,31 @@ pub(crate) fn shown(view: &NshView) {
         && let Some(surface) = surface
     {
         start(&surface);
+    }
+}
+
+/// A window of the surface may have come on screen, by the app or by AppKit
+/// alone (restored from the Dock, the app unhidden), or its root into one
+/// that is: the screen shaders whose picture waited for that ([`frame`])
+/// take it, and so do the effects around the inputs that changed meanwhile
+/// ([`draw_editors`]).
+pub(crate) fn window_shown(surface: &Surface) {
+    for view in take_edited(surface) {
+        editor_changed(&view);
+    }
+    let views = surface.shaders.pictured.borrow().clone();
+    let mut queued = false;
+    for view in &views {
+        let due = view.try_state_mut().is_some_and(|state| {
+            state
+                .shader
+                .as_ref()
+                .is_some_and(|s| s.stale && !s.ticking && is_screen(s.role))
+        });
+        queued |= due && on_screen(surface, view) && tick_due(view);
+    }
+    if queued {
+        wake(surface);
     }
 }
 
@@ -1803,6 +1929,7 @@ pub(crate) fn clear(surface: &Surface) {
     let key = surface.key();
     PICTURING.with(|p| p.borrow_mut().retain(|&k| k != key));
     surface.shaders.views.borrow_mut().clear();
+    surface.shaders.edited.borrow_mut().clear();
     surface.shaders.drive.set(Drive::Idle);
 }
 
@@ -1962,6 +2089,11 @@ fn frame(surface: &Rc<Surface>) {
         return;
     };
     // Mounting: the views stay for the next pass.
+    if surface.mounter.try_borrow().is_err() {
+        return;
+    }
+    // Before anything is borrowed, as AppKit calls views back.
+    draw_editors(surface);
     let Ok(mounter) = surface.mounter.try_borrow() else {
         return;
     };
@@ -1977,6 +2109,18 @@ fn frame(surface: &Rc<Surface>) {
             .as_ref()
             .is_some_and(|s| is_screen(s.role));
         let hidden = !deleted && !screen && !view.shown();
+        if !deleted && screen && awaits_container(surface, &view) {
+            // AppKit puts the container in when it next displays the
+            // window. One off screen may not display, and takes no frames
+            // meanwhile: the picture stays due until it shows
+            // ([`window_shown`]).
+            if on_screen(surface, &view) {
+                kept.push(view);
+            } else if let Some(shader) = view.state_mut().shader.as_mut() {
+                shader.ticking = false;
+            }
+            continue;
+        }
         if !deleted && !hidden {
             take_pictures(surface, &view, renderer, now);
         }
@@ -1998,6 +2142,28 @@ fn frame(surface: &Rc<Surface>) {
     let mut views = shaders.views.borrow_mut();
     kept.append(&mut views);
     *views = kept;
+}
+
+/// Whether screen shader `view` is due a picture of a root whose new
+/// container AppKit has not put in its layer yet: the picture would be
+/// empty, and stay so.
+fn awaits_container(surface: &Surface, view: &NshView) -> bool {
+    let role = match view.state().shader.as_ref() {
+        Some(s) if s.stale => s.role,
+        _ => return false,
+    };
+    host(surface, view, role)
+        .container_view()
+        .and_then(|c| c.layer())
+        .is_some_and(|l| l.superlayer().is_none())
+}
+
+/// Whether the window screen shader `view` draws over is on screen.
+fn on_screen(surface: &Surface, view: &NshView) -> bool {
+    host(surface, view, ShaderRole::Screen)
+        .ns()
+        .window()
+        .is_some_and(|w| w.isVisible())
 }
 
 /// Renders and collects `view`'s frame, showing one that came back;
@@ -2403,14 +2569,19 @@ impl NavOverlay {
         let frame = self.frames.get();
         self.frames.set(frame.saturating_add(1));
         let first = frame == 0;
-        let mut view = self.view.borrow_mut();
         let now = Instant::now();
-        if !first && !view.transitioning(now) {
-            if view.collect_frame(renderer) {
-                display_frame(&self.layer, &view);
+        {
+            let mut view = self.view.borrow_mut();
+            if !first && !view.transitioning(now) {
+                if view.collect_frame(renderer) {
+                    display_frame(&self.layer, &view);
+                }
+                return;
             }
-            return;
         }
+        // Before anything is borrowed, as AppKit calls views back.
+        draw_editors(surface);
+        let mut view = self.view.borrow_mut();
         let dirty = self.mark.dirty.replace(false);
         let mut canvas = self.canvas.borrow_mut();
         for input in Self::due(frame, self.backwards, dirty) {
@@ -3005,10 +3176,7 @@ mod tests {
     /// A detached surface, and a view of it among the pictured views whose
     /// shader holds a children and a backdrop canvas.
     fn pictured_view() -> (Rc<Surface>, NshView) {
-        // SAFETY: the marker is used only for a detached hierarchy: the test
-        // opens no window, starts no application or event monitor, and keeps
-        // every view on this thread.
-        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let mtm = crate::test_appkit::marker();
         let surface = Surface::detached_for_tests(mtm, nsh_engine::Environment::default());
         let view = NshView::new(mtm, 10, nsh_core::ViewKind::View);
         let mut shader = Box::new(ShaderState::new(Rc::downgrade(&surface)));
@@ -3027,7 +3195,45 @@ mod tests {
     }
 
     #[test]
+    fn a_screen_effect_off_screen_keeps_its_picture_due_and_takes_no_frames() {
+        let _appkit = crate::test_appkit::lock();
+        let (surface, view) = pictured_view();
+        let renderer = Renderer::new(PixelFormat::Rgba);
+        if renderer.is_none() {
+            return;
+        }
+        assert!(surface.shaders.renderer.set(renderer).is_ok());
+        surface
+            .mounter
+            .borrow_mut()
+            .views
+            .insert(view.id(), view.clone());
+        **view.state_mut().shader.as_mut().expect("a shader") = ShaderState {
+            surface: Rc::downgrade(&surface),
+            stale: true,
+            ..state(ShaderRole::Screen)
+        };
+        // In no window, AppKit does not put the container in the root's layer.
+        surface.root.ensure_container();
+        assert!(awaits_container(&surface, &view));
+
+        assert!(tick_due(&view));
+        frame(&surface);
+        assert_eq!(needs(&surface), Need::None, "no pass runs for it");
+        let parked = |view: &NshView| {
+            let state = view.state();
+            let shader = state.shader.as_ref().expect("a shader");
+            shader.stale && !shader.ticking
+        };
+        assert!(parked(&view));
+        // Still off screen: nothing to take.
+        window_shown(&surface);
+        assert!(parked(&view));
+    }
+
+    #[test]
     fn trim_drops_the_pictured_views_canvases() {
+        let _appkit = crate::test_appkit::lock();
         let (surface, view) = pictured_view();
         trim(&surface.shaders);
         assert_eq!(canvases(&view), (false, false));
@@ -3042,6 +3248,7 @@ mod tests {
 
     #[test]
     fn trim_skips_a_view_whose_state_is_borrowed() {
+        let _appkit = crate::test_appkit::lock();
         let (surface, view) = pictured_view();
         {
             let _state = view.state();
@@ -3054,6 +3261,7 @@ mod tests {
 
     #[test]
     fn a_view_leaving_the_pictured_views_drops_its_canvases() {
+        let _appkit = crate::test_appkit::lock();
         let (surface, view) = pictured_view();
         // Its shader removed: no more pictures, and out of `trim`'s reach.
         set(&surface, &view, None);

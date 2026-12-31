@@ -334,14 +334,14 @@ pub fn App() -> impl IntoElement {
 
 | 样式 | Rust | 类型 | 说明 |
 |---|---|---|---|
-| `transitionProperty` | `.transition()`、`.transition_all()`、`.transition_colors()`、`.transition_opacity()`、`.transition_transform()`、`.transition_shadow()` | `string` | 参与动画的属性，用逗号分隔：`"all"`、`"colors"`、`"opacity"`、`"transform"`、`"box-shadow"`、`"border-radius"` 等。 |
+| `transitionProperty` | `.transition()`、`.transition_all()`、`.transition_colors()`、`.transition_opacity()`、`.transition_transform()`、`.transition_shadow()`、`.transition_filter()` | `string` | 参与动画的属性，用逗号分隔：`"all"`、`"colors"`、`"opacity"`、`"transform"`、`"box-shadow"`、`"filter"`、`"border-radius"` 等。 |
 | `transitionDuration` | `.duration(ms)` | `number \| "150ms" \| "0.2s"` | 数字表示毫秒，或 CSS 时间。 |
 | `transitionDelay` | `.delay(ms)` | `number \| "150ms" \| "0.2s"` | 开始前的延迟。 |
 | `transitionTimingFunction` | `.ease_linear()`、`.ease_in()`、`.ease_out()`、`.ease_in_out()`、`.ease_bezier(..)`、`.ease_spring(..)` | `"linear" \| "ease" \| "ease-in" \| "ease-out" \| "ease-in-out" \| "cubic-bezier(…)" \| "spring(…)"` | 缓动曲线，或一个弹簧（刚度、阻尼、质量）：它自己决定时长，持续到稳定为止，不使用时长。 |
 
-可过渡的属性按组划分：**颜色**（背景、边框、轮廓、阴影和文字的颜色，渐变色标）、**不透明度**、**变换**、**阴影**（`box-shadow`）以及**形状**（圆角和边框宽度）。CSS 名称及其驼峰形式都可以用（`background-color`、`backgroundColor`、`transform`、`scale` 等）。布局的变化用[布局动画](#layoutanimation)来呈现。
+可过渡的属性按组划分：**颜色**（背景、边框、轮廓、阴影和文字的颜色，渐变色标）、**不透明度**、**变换**、**阴影**（`box-shadow`）、**滤镜**（Windows、Linux 和 Web）以及**形状**（圆角和边框宽度）。CSS 名称及其驼峰形式都可以用（`background-color`、`backgroundColor`、`transform`、`scale` 等）。布局的变化用[布局动画](#layoutanimation)来呈现。
 
-用 Tailwind 时对应的是 `transition`（颜色、不透明度、阴影和变换）、`transition-all`、`transition-colors`、`transition-opacity`、`transition-transform`、`transition-shadow`，再配合 `duration-*`、`delay-*` 和 `ease-*`。与按下状态（`.active(..)`、`active:`）结合，就得到带动画的按下状态：
+用 Tailwind 时对应的是 `transition`（颜色、不透明度、阴影、变换和滤镜）、`transition-all`、`transition-colors`、`transition-opacity`、`transition-transform`、`transition-shadow`、`transition-[filter]`，再配合 `duration-*`、`delay-*` 和 `ease-*`。与按下状态（`.active(..)`、`active:`）结合，就得到带动画的按下状态：
 
 ```tsx tabs
 <View onPress={save} class="rounded-xl bg-blue-600 px-5 py-3 transition duration-150 active:scale-95 active:bg-blue-800">
@@ -613,7 +613,7 @@ view()
 | 选项 | Rust | 说明 |
 |---|---|---|
 | `inputRange` | 输入切片 | 递增的输入节点。 |
-| `outputRange` | 输出切片，或 `AnimationOutput` | 每个节点对应一个输出：数字、颜色（`"#rrggbb"`、`"rgba(…)"`、颜色名）或角度（`"45deg"`、`"1rad"`）。 |
+| `outputRange` | 输出切片，或 `AnimationOutput` | 每个节点对应一个输出：数字、颜色（`"#rrggbb"`、`"rgba(…)"`、颜色名）或角度（`"45deg"`、`"1rad"`）。颜色按预乘 alpha 混合，与 CSS 相同：渐变到 `"transparent"` 时色相不变。 |
 | `extrapolate` | `Interpolation::extrapolate(Extrapolate::Extend)` | 输入范围之外：`"clamp"`（默认，截断）、`"extend"`（延续两端的线段）或 `"identity"`（直接输出输入值）。 |
 | `extrapolateLeft`、`extrapolateRight` | `extrapolate_left`、`extrapolate_right` | 同上，只作用于一侧。 |
 | `easing` | `easing` | 塑造每一段的曲线。 |
@@ -870,7 +870,7 @@ animate_layout(LayoutAnimation {
 
 布局动画覆盖这次更新改变的所有帧，无论它们在屏幕上的什么位置：同一次更新中刷新的列表或到达的实时数据也会随之动画。
 
-在 `List` 中，已经显示的行滑到新位置，新来的行出现在它自己的位置，和 UIKit 的批量更新一样：`inverted` 列表底部来了一条新消息，它上面的消息被推上去，列表同时保持与末尾的距离。使用回收单元格的新行直接显示在它的位置。要只为一个元素的变化所移动的内容做动画，Rust 用 `ElementRef::animate_layout(transition)`，TSX 用 `ref.animateLayout(transition)`（`transition` 是上面的一个阶段；不传时 300 ms 缓入缓出）：元素自己和其内容的帧，被它的尺寸推动的视图（它的兄弟视图，以及各级祖先的兄弟视图）的帧，以及被它改变尺寸的视图的内容。这次更新的其他帧立即变化：同一次更新中增删行的列表，即使跟着变高，它的行也不会一起动画。插入和删除不做动画；同一次更新里调用了 `configureNext` 时，改为所有帧一起动画。`nsh/base` 的 `Collapsible` 和 `AccordionPanel` 就是这样展开内容的，header 在持续更新的列表上方折叠也是这样。
+在 `List` 中，已经显示的行滑到新位置，新来的行出现在它自己的位置，和 UIKit 的批量更新一样：`inverted` 列表底部来了一条新消息，它上面的消息被推上去，列表同时保持与末尾的距离。使用回收单元格的新行直接显示在它的位置，单元格原来的内容立即消失。要只为一个元素的变化所移动的内容做动画，Rust 用 `ElementRef::animate_layout(transition)`，TSX 用 `ref.animateLayout(transition)`（`transition` 是上面的一个阶段；不传时 300 ms 缓入缓出）：元素自己和其内容的帧，被它的尺寸推动的视图（它的兄弟视图，以及各级祖先的兄弟视图）的帧，以及被它改变尺寸的视图的内容。这次更新的其他帧立即变化：同一次更新中增删行的列表，即使跟着变高，它的行也不会一起动画。插入和删除不做动画，重新回到树上的视图（收起时保留的内容）直接显示在它们的位置；同一次更新里调用了 `configureNext` 时，改为所有帧一起动画。`nsh/base` 的 `Collapsible` 和 `AccordionPanel` 就是这样展开内容的，header 在持续更新的列表上方折叠也是这样。
 
 ```rust
 use nsh_core::element::{LayoutTransition, Spring};
@@ -1089,6 +1089,8 @@ glow.keyframes([Keyframe::new(0.4), Keyframe::new(1.0), Keyframe::new(0.4)], Key
 当用户要求减少动态效果时（iOS 的"减弱动态效果"、Android 的"移除动画"），Rust 中的 `reduce_motion()` 和 TSX 中 `nsh` 的 `reduceMotion()` 为 `true`，Tailwind 的 `motion-reduce:` / `motion-safe:` 变体随之生效。
 
 [动效](#动效)会自动遵循这一设置：`play` 和 `enter` 会立即落在动效的终点，不产生移动，结果与正常播放完一样是已完成（`true`）。退场依然以隐藏结束，入场依然以静止结束。对承载用户所需信息的动效（例如表示进度的旋转指示器），传入 `ignoreReduceMotion: true`（Rust 中用 `play_ignoring_reduce_motion`）。
+
+[布局动画](#layoutanimation)也遵循它：视图立即到达新位置。只有使用键盘曲线（`type: "keyboard"`）的布局动画照常播放，因为系统的键盘仍会滑入。
 
 过渡、关键帧动画、动画值、关键帧和组合动画按原样播放；用它们来选择更平和的替代方案：
 

@@ -124,8 +124,8 @@ A span with a press handler is a link: a press on its characters goes to the spa
 A span takes its hover styles (`hoverStyle`, `hover:`, `.hover(..)`) while the mouse is over its characters, and a
 link its press styles (`activeStyle`, `active:`, `.active(..)`) while a press on it is in; the other runs of the
 paragraph keep their look. Over a span inside a link, the link is the one hovered: style the link.
-In a terminal and in a browser each link is also a stop of the keyboard focus: Tab reaches the links of a paragraph in
-turn, and Return presses the focused one.
+On macOS, Windows and Android, in a terminal and in a browser each link is also a stop of the keyboard focus: Tab
+reaches the links of a paragraph in turn, and Return presses the focused one.
 
 ```tsx tabs
 <Text style={{ fontSize: 15 }} onPress={() => log("the sentence")}>
@@ -160,7 +160,8 @@ Any other element inside a text (a view, an image, even inside spans) is an inli
 text's content width as a CSS `inline-block` is (at its own size when narrower, wrapping its content when wider; a
 percentage width is of the text's width), sits on the baseline (or where its `verticalAlign` style puts it: `"text-top"`, `"text-bottom"`,
 `"middle"`, as in CSS; the line grows to hold it; on the baseline, a view that holds text stands by the baseline of
-its first line of text, as an `inline-flex` box) and wraps with the words. It takes presses of its own.
+its first line of text, as an `inline-flex` box) and wraps with the words. Its margins take room in the line
+around it. It takes presses of its own.
 
 ```tsx tabs
 <Text style={{ fontSize: 16, lineHeight: 26 }}>

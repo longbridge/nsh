@@ -45,6 +45,10 @@ fn scene() -> Vec<Op> {
                 ("borderWidth", Number(0.5)),
                 ("borderRadius", Number(8.0)),
                 ("boxShadow", Str("0 2px 4px rgba(0,0,0,0.5)")),
+                (
+                    "backgroundImage",
+                    Str("radial-gradient(12px 50%, red, blue)"),
+                ),
                 ("transform", Str("translateX(4px) rotate(10deg)")),
             ],
         ),
@@ -279,7 +283,16 @@ fn view_styles_scale_their_lengths() {
         })
         .unwrap();
     assert_eq!(style.border_radius, px(10.0));
-    let shadow = style.effects.as_ref().unwrap().box_shadows[0];
+    let effects = style.effects.as_ref().unwrap();
+    let shadow = effects.box_shadows[0];
+    let crate::GradientKind::Radial { circle, size, x, y } = effects.background_images[0].kind
+    else {
+        panic!();
+    };
+    assert_eq!(
+        size.radii(circle, point(x, y), size_pt(125.0, 50.0)),
+        size_pt(15.0, 25.0)
+    );
     assert_eq!((shadow.offset_y, shadow.blur), (px(2.5), px(5.0)));
     let ops = style.transform.ops();
     assert_eq!(ops[0].kind, TransformKind::TranslateX);
@@ -370,6 +383,107 @@ fn changing_the_scale_remounts_and_keeps_scroll_offsets() {
     assert_eq!(scrolled, Some(px(250.0)));
     // The app still reads its own offset.
     assert_eq!(c.measure(2).unwrap().frame.size, size_pt(100.0, 40.0));
+}
+
+/// A scroll view under a bar of the platform's (an iOS large title) rests
+/// at minus the bar's height. The bar does not grow with the scale, so the
+/// view stays there, through several changes the platform reports nothing
+/// of. The app's own `contentInset` before it does grow.
+#[test]
+fn a_scroll_view_resting_in_the_platforms_inset_stays_there() {
+    for (own, bar) in [(0.0, 168.0), (50.0, 0.0), (50.0, 168.0)] {
+        let mut c = approx();
+        apply(&mut c, scene());
+        c.commit().unwrap();
+        let key = c.key(6).unwrap();
+        let scroll = c.nodes[key as usize].scroll.as_mut().unwrap();
+        scroll.behavior.content_inset.top = Points(own);
+        // In steps shorter than the view: a longer one is a jump to the
+        // start, which the core holds at the inset it knows.
+        for part in [0.25, 0.5, 0.75, 1.0] {
+            let y = px((-own - bar) * part);
+            c.set_scroll_offset(6, point(px(0.0), y), u32::MAX);
+        }
+        c.commit();
+        for scale in [0.875, 1.25, 1.0] {
+            c.set_ui_scale(scale);
+            let batch = c.commit().unwrap();
+            let y = batch.items.iter().find_map(|i| match i {
+                MountItem::Command {
+                    id: 6,
+                    command: Command::ScrollTo { y, .. },
+                } => Some(y.0),
+                _ => None,
+            });
+            let rest = -own * scale - bar;
+            assert!(
+                (y.unwrap() - rest).abs() < 0.01,
+                "{own} {bar} {scale}: {y:?}"
+            );
+        }
+    }
+}
+
+/// Several changes before a commit (a zoom slider) keep the offset once, at
+/// the last scale.
+#[test]
+fn changes_of_one_turn_keep_the_offset_at_the_last_scale() {
+    for (offset, at_rest) in [(-168.0, -168.0), (200.0, 175.0)] {
+        let mut c = approx();
+        apply(&mut c, scene());
+        c.commit().unwrap();
+        for part in [0.25, 0.5, 0.75, 1.0] {
+            c.set_scroll_offset(6, point(px(0.0), px(offset * part)), u32::MAX);
+        }
+        c.commit();
+        for scale in [1.25, 2.0, 0.875] {
+            c.set_ui_scale(scale);
+        }
+        let batch = c.commit().unwrap();
+        let scrolled: Vec<_> = (batch.items.iter())
+            .filter_map(|i| match i {
+                MountItem::Command {
+                    id: 6,
+                    command: Command::ScrollTo { y, .. },
+                } => Some(y.0),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(scrolled.len(), 1, "{scrolled:?}");
+        assert!((scrolled[0] - at_rest).abs() < 0.01, "{scrolled:?}");
+    }
+}
+
+/// A scroll command of the app's in the turn that changes the scale comes
+/// after the one that keeps the offset, so it is where the view ends up.
+#[test]
+fn a_scroll_command_wins_over_keeping_the_offset() {
+    let mut c = approx();
+    apply(&mut c, scene());
+    c.commit().unwrap();
+    c.set_scroll_offset(6, point(px(0.0), px(200.0)), u32::MAX);
+    c.commit();
+    c.apply(Op::Command {
+        id: 6,
+        command: Command::ScrollTo {
+            x: px(0.0),
+            y: px(80.0),
+            animated: false,
+        },
+    })
+    .unwrap();
+    c.set_ui_scale(1.25);
+    let batch = c.commit().unwrap();
+    let scrolled: Vec<_> = (batch.items.iter())
+        .filter_map(|i| match i {
+            MountItem::Command {
+                id: 6,
+                command: Command::ScrollTo { y, .. },
+            } => Some(*y),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(scrolled.last(), Some(&px(100.0)), "{scrolled:?}");
 }
 
 #[test]
@@ -507,6 +621,269 @@ fn events_come_back_in_the_apps_points() {
     assert_eq!(fields[0].1, PayloadValue::Point(point(px(10.0), px(20.0))));
     assert_eq!(fields[1].1, PayloadValue::Size(size_pt(100.0, 50.0)));
     assert_eq!(fields[2].1, PayloadValue::Number(3.0));
+
+    // The room the window's buttons take in the app's own title bar.
+    let mut payload = EventPayload::Window(Box::new(crate::desktop::WindowEvent::TitleBar(
+        crate::geometry::Edges {
+            top: px(50.0),
+            left: px(75.0),
+            ..Default::default()
+        },
+    )));
+    payload.unscale(1.25);
+    assert!(matches!(
+        &payload,
+        EventPayload::Window(event) if matches!(
+            **event,
+            crate::desktop::WindowEvent::TitleBar(area)
+                if area.top == px(40.0) && area.left == px(60.0)
+        )
+    ));
+}
+
+/// The height a window that fits its content's height asks for, the
+/// content `content` points tall at UI scale `scale` ([`Core::fit_window`]).
+fn fitted_height(content: f32, scale: f32) -> Option<f32> {
+    use StyleValue::{Number, Str};
+
+    use crate::desktop::{
+        DesktopCommand, OpenWindow, SizeToContent, WindowAttributes, WindowRequest,
+    };
+
+    let mut c = approx();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::MacOs,
+        ..Default::default()
+    });
+    if scale != 1.0 {
+        c.set_ui_scale(scale);
+    }
+    let mut open = OpenWindow {
+        implicit: true,
+        ..OpenWindow::default()
+    };
+    open.options.id = "main".into();
+    open.options.default_size = Some(size_pt(600.0, 300.0));
+    open.options.attributes = WindowAttributes {
+        size_to_content: Some(SizeToContent::Height),
+        ..Default::default()
+    };
+    add(&mut c, 2, Tag::Modal, ROOT_ID, &[]);
+    add(
+        &mut c,
+        3,
+        Tag::View,
+        2,
+        &[("width", Str("100%")), ("height", Number(content))],
+    );
+    apply(
+        &mut c,
+        vec![Op::Command {
+            id: 2,
+            command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(open)))),
+        }],
+    );
+    let batch = c.commit()?;
+    batch.items.iter().find_map(|item| match item {
+        MountItem::Command {
+            id: 2,
+            command: Command::Desktop(command),
+        } => match &**command {
+            DesktopCommand::Request(WindowRequest::SetContentSize { height, .. }) => {
+                height.map(|h| h.0)
+            }
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+/// A window fits whole points of the screen that hold its content, rounded
+/// once after the scale and without the error of `f32`; at 1.0 as before.
+#[test]
+fn a_fitted_window_is_whole_points_of_its_content_rounded_once() {
+    // Rounded before the scale too, it would be 52.
+    assert_eq!(fitted_height(25.1, 2.0), Some(51.0));
+    // `30.000002` in `f32`.
+    assert_eq!(fitted_height(25.0, 1.2), Some(30.0));
+    assert_eq!(fitted_height(25.1, 1.2), Some(31.0));
+    assert_eq!(fitted_height(100.0, 1.5), Some(150.0));
+    assert_eq!(fitted_height(25.1, 1.0), Some(26.0));
+    assert_eq!(fitted_height(25.0, 1.0), Some(25.0));
+}
+
+/// A window backend (a host's own windows, a test's fake) gets a window's
+/// commands without the batch, which is converted as a whole: they are
+/// converted on their way to it.
+#[test]
+fn a_window_backend_gets_the_bar_in_the_screens_points() {
+    use std::sync::{Arc, Mutex};
+
+    use crate::desktop::{
+        DesktopCommand, OpenWindow, TitleBarOptions, TitleBarStyle, WindowAttributes, WindowBackend,
+    };
+
+    #[derive(Default)]
+    struct Recorder(Mutex<Vec<DesktopCommand>>);
+    impl WindowBackend for Recorder {
+        fn command(&self, _: NodeId, command: &DesktopCommand) {
+            self.0.lock().unwrap().push(command.clone());
+        }
+    }
+
+    let backend = Arc::new(Recorder::default());
+    let mut c = approx();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::MacOs,
+        ..Default::default()
+    });
+    c.set_window_backend(Some(backend.clone()));
+    c.set_ui_scale(1.5);
+    let bar = |height: f32, x: f32, y: f32| TitleBarOptions {
+        style: TitleBarStyle::Hidden,
+        height: Some(px(height)),
+        controls_offset: Some(point(px(x), px(y))),
+        ..Default::default()
+    };
+    let mut open = OpenWindow::default();
+    open.options.id = "panel".into();
+    open.options.default_size = Some(size_pt(400.0, 300.0));
+    open.options.attributes = WindowAttributes {
+        title_bar: Some(bar(40.0, 16.0, 12.0)),
+        ..Default::default()
+    };
+    add(&mut c, 2, Tag::Modal, ROOT_ID, &[]);
+    apply(
+        &mut c,
+        vec![Op::Command {
+            id: 2,
+            command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(open)))),
+        }],
+    );
+    let _ = c.commit();
+    let opened = backend
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|command| match command {
+            DesktopCommand::OpenWindow(open) => Some(open.options.attributes.title_bar),
+            _ => None,
+        });
+    assert_eq!(opened, Some(Some(bar(60.0, 24.0, 18.0))));
+
+    backend.0.lock().unwrap().clear();
+    c.set_ui_scale(2.0);
+    let _ = c.commit();
+    assert_eq!(
+        *backend.0.lock().unwrap(),
+        [DesktopCommand::SetAttributes(Box::new(WindowAttributes {
+            title_bar: Some(bar(80.0, 32.0, 24.0)),
+            ..Default::default()
+        }))]
+    );
+}
+
+/// A window's frame is in the screen's points at every scale; the bar the
+/// app draws in it and the content it fits are in the app's, and go out
+/// again when the scale changes.
+#[test]
+fn a_windows_own_bar_and_fitted_content_follow_the_scale() {
+    use StyleValue::{Number, Str};
+
+    use crate::desktop::{
+        DesktopCommand, OpenWindow, SizeToContent, TitleBarOptions, TitleBarStyle,
+        WindowAttributes, WindowRequest,
+    };
+
+    let mut c = approx();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::MacOs,
+        ..Default::default()
+    });
+    c.set_ui_scale(1.5);
+    let bar = |height: f32, x: f32, y: f32| TitleBarOptions {
+        style: TitleBarStyle::Hidden,
+        height: Some(px(height)),
+        controls_offset: Some(point(px(x), px(y))),
+        ..Default::default()
+    };
+    let min_size = Some(Some(size_pt(480.0, 200.0)));
+    let mut open = OpenWindow {
+        implicit: true,
+        ..OpenWindow::default()
+    };
+    open.options.id = "main".into();
+    open.options.default_size = Some(size_pt(600.0, 300.0));
+    open.options.attributes = WindowAttributes {
+        min_size,
+        size_to_content: Some(SizeToContent::Height),
+        title_bar: Some(bar(40.0, 16.0, 12.0)),
+        ..Default::default()
+    };
+    add(&mut c, 2, Tag::Modal, ROOT_ID, &[]);
+    add(
+        &mut c,
+        3,
+        Tag::View,
+        2,
+        &[("width", Str("100%")), ("height", Number(100.0))],
+    );
+    apply(
+        &mut c,
+        vec![Op::Command {
+            id: 2,
+            command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(open)))),
+        }],
+    );
+    let commands = |batch: &MountBatch| -> Vec<DesktopCommand> {
+        batch
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                MountItem::Command {
+                    id: 2,
+                    command: Command::Desktop(command),
+                } => Some((**command).clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let fitted = |height: f32| {
+        DesktopCommand::Request(WindowRequest::SetContentSize {
+            width: None,
+            height: Some(px(height)),
+        })
+    };
+
+    let batch = c.commit().unwrap();
+    let sent = commands(&batch);
+    let opened = sent.iter().find_map(|command| match command {
+        DesktopCommand::OpenWindow(open) => Some(&open.options),
+        _ => None,
+    });
+    let options = opened.expect("the window opens");
+    assert_eq!(options.default_size, Some(size_pt(600.0, 300.0)));
+    assert_eq!(options.attributes.min_size, min_size);
+    assert_eq!(options.attributes.title_bar, Some(bar(60.0, 24.0, 18.0)));
+    assert!(sent.contains(&fitted(150.0)), "{sent:?}");
+    // Laid out as wide as it opens, before the platform reports its size.
+    assert_eq!(frame_of(&batch, 3).map(|f| f.size.width), Some(px(600.0)));
+
+    c.set_ui_scale(2.0);
+    let batch = c.commit().unwrap();
+    let sent = commands(&batch);
+    assert_eq!(
+        sent,
+        [
+            DesktopCommand::SetAttributes(Box::new(WindowAttributes {
+                title_bar: Some(bar(80.0, 32.0, 24.0)),
+                ..Default::default()
+            })),
+            fitted(200.0),
+        ]
+    );
+    assert_eq!(frame_of(&batch, 3).map(|f| f.size.width), Some(px(600.0)));
 }
 
 #[test]
@@ -780,4 +1157,203 @@ fn overlay_anchor_bounds_scale_with_ui_scale_and_remount() {
             "scale {scale}"
         );
     }
+}
+
+#[test]
+fn text_selection_margins_follow_auto_margins_and_ui_scale() {
+    use crate::StyleValue::{Number, Str};
+    let mut c = approx();
+    at_ratio(&mut c, 2.0, 1.0);
+    add(
+        &mut c,
+        2,
+        Tag::View,
+        ROOT_ID,
+        &[("width", Number(300.0)), ("flexDirection", Str("column"))],
+    );
+    add(
+        &mut c,
+        3,
+        Tag::Text,
+        2,
+        &[("marginLeft", Str("auto")), ("marginRight", Str("auto"))],
+    );
+    add(&mut c, 4, Tag::Text, 2, &[("marginLeft", Str("auto"))]);
+    add(&mut c, 5, Tag::Text, 2, &[("marginLeft", Number(40.0))]);
+    apply(
+        &mut c,
+        vec![
+            Op::SetText {
+                id: 3,
+                text: "Center".into(),
+            },
+            Op::SetText {
+                id: 4,
+                text: "Right".into(),
+            },
+            Op::SetText {
+                id: 5,
+                text: "Fixed".into(),
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    let margins_of = |batch: &MountBatch, target: NodeId| {
+        batch.items.iter().rev().find_map(|item| match item {
+            MountItem::ViewProps { id, props } if *id == target => Some(props.selection_margins),
+            _ => None,
+        })
+    };
+    let f3 = frame_of(&batch, 3).expect("center text frame");
+    let m3 = margins_of(&batch, 3).expect("center text auto margins");
+    assert!(
+        m3.0.0 > 0.0 && m3.1.0 > 0.0,
+        "expected symmetric auto margins, got {m3:?}"
+    );
+    assert!((f3.size.width.0 + m3.0.0 + m3.1.0 - 300.0).abs() <= 1.0);
+
+    let f4 = frame_of(&batch, 4).expect("right text frame");
+    let m4 = margins_of(&batch, 4).expect("right text auto margins");
+    assert!(
+        m4.0.0 > 0.0 && m4.1 == Points::ZERO,
+        "expected left-only auto margin, got {m4:?}"
+    );
+    assert!((f4.size.width.0 + m4.0.0 - 300.0).abs() <= 1.0);
+
+    // Explicit non-auto margins must not expand selection hit frames.
+    assert_eq!(margins_of(&batch, 5), None);
+
+    // UI scale remounts selection margins in platform points.
+    at_ratio(&mut c, 2.0, 1.5);
+    c.set_ui_scale(1.5);
+    let scaled = c.commit().unwrap();
+    let m3_scaled = margins_of(&scaled, 3).expect("scaled center margins");
+    let m4_scaled = margins_of(&scaled, 4).expect("scaled right margins");
+    assert!((m3_scaled.0.0 - m3.0.0 * 1.5).abs() <= 0.5);
+    assert!((m3_scaled.1.0 - m3.1.0 * 1.5).abs() <= 0.5);
+    assert!((m4_scaled.0.0 - m4.0.0 * 1.5).abs() <= 0.5);
+    assert_eq!(m4_scaled.1, Points::ZERO);
+}
+
+#[test]
+fn culled_aligned_text_emits_selection_margins_on_first_display_and_after_offscreen_resize() {
+    use crate::StyleValue::{Number, Str};
+
+    let mut c = approx();
+    c.set_content_culling(true);
+    at_ratio(&mut c, 2.0, 1.0);
+    add(
+        &mut c,
+        2,
+        Tag::Scroll,
+        ROOT_ID,
+        &[("width", Number(300.0)), ("height", Number(100.0))],
+    );
+    // Push the aligned texts far below the viewport so content culling holds them back.
+    add(&mut c, 3, Tag::View, 2, &[("height", Number(2000.0))]);
+    add(
+        &mut c,
+        4,
+        Tag::View,
+        2,
+        &[("width", Number(300.0)), ("flexDirection", Str("column"))],
+    );
+    add(
+        &mut c,
+        5,
+        Tag::Text,
+        4,
+        &[("marginLeft", Str("auto")), ("marginRight", Str("auto"))],
+    );
+    add(&mut c, 6, Tag::Text, 4, &[("marginLeft", Str("auto"))]);
+    apply(
+        &mut c,
+        vec![
+            Op::SetText {
+                id: 5,
+                text: "Center".into(),
+            },
+            Op::SetText {
+                id: 6,
+                text: "Right".into(),
+            },
+        ],
+    );
+
+    let created = |batch: &MountBatch, target: NodeId| {
+        batch
+            .items
+            .iter()
+            .any(|item| matches!(item, MountItem::Create { id, .. } if *id == target))
+    };
+    let deleted = |batch: &MountBatch, target: NodeId| {
+        batch
+            .items
+            .iter()
+            .any(|item| matches!(item, MountItem::Delete { id } if *id == target))
+    };
+    let margins_of = |batch: &MountBatch, target: NodeId| {
+        batch.items.iter().rev().find_map(|item| match item {
+            MountItem::ViewProps { id, props } if *id == target => Some(props.selection_margins),
+            _ => None,
+        })
+    };
+
+    // Initial commit at y=0: both aligned texts are culled off-screen.
+    let initial = c.commit().unwrap();
+    assert!(!created(&initial, 5) && !created(&initial, 6));
+
+    // Scroll down so both texts materialize for the first time: selection_margins
+    // must arrive immediately in that same commit without a follow-up relayout.
+    c.set_scroll_offset(2, crate::geometry::point(Points::ZERO, Points(2000.0)), 0);
+    let first_show = c.commit().unwrap();
+    assert!(created(&first_show, 5) && created(&first_show, 6));
+    let f5 = frame_of(&first_show, 5).expect("center frame on first display");
+    let m5 = margins_of(&first_show, 5).expect("center selection_margins on first display");
+    assert!(
+        m5.0.0 > 0.0 && m5.1.0 > 0.0,
+        "expected symmetric margins, got {m5:?}"
+    );
+    assert!((f5.size.width.0 + m5.0.0 + m5.1.0 - 300.0).abs() <= 1.0);
+
+    let f6 = frame_of(&first_show, 6).expect("right frame on first display");
+    let m6 = margins_of(&first_show, 6).expect("right selection_margins on first display");
+    assert!(
+        m6.0.0 > 0.0 && m6.1 == Points::ZERO,
+        "expected left-only margin, got {m6:?}"
+    );
+    assert!((f6.size.width.0 + m6.0.0 - 300.0).abs() <= 1.0);
+
+    // Scroll back to top so both texts are reclaimed (culled again), widen the
+    // column while they are off-screen, then scroll back down.
+    c.set_scroll_offset(2, crate::geometry::point(Points::ZERO, Points::ZERO), 0);
+    let reclaimed = c.commit().unwrap();
+    assert!(deleted(&reclaimed, 5) && deleted(&reclaimed, 6));
+
+    apply(
+        &mut c,
+        vec![
+            style_op(2, &[("width", Number(500.0)), ("height", Number(100.0))]),
+            style_op(
+                4,
+                &[("width", Number(500.0)), ("flexDirection", Str("column"))],
+            ),
+        ],
+    );
+    let resized_offscreen = c.commit().unwrap();
+    assert!(!created(&resized_offscreen, 5) && !created(&resized_offscreen, 6));
+
+    c.set_scroll_offset(2, crate::geometry::point(Points::ZERO, Points(2000.0)), 0);
+    let reshow = c.commit().unwrap();
+    assert!(created(&reshow, 5) && created(&reshow, 6));
+    let f5_wide = frame_of(&reshow, 5).expect("center frame after offscreen resize");
+    let m5_wide = margins_of(&reshow, 5).expect("updated center selection_margins");
+    assert!((f5_wide.size.width.0 + m5_wide.0.0 + m5_wide.1.0 - 500.0).abs() <= 1.0);
+    assert!(m5_wide.0.0 > m5.0.0 + 90.0);
+
+    let f6_wide = frame_of(&reshow, 6).expect("right frame after offscreen resize");
+    let m6_wide = margins_of(&reshow, 6).expect("updated right selection_margins");
+    assert!((f6_wide.size.width.0 + m6_wide.0.0 - 500.0).abs() <= 1.0);
+    assert_eq!(m6_wide.1, Points::ZERO);
+    assert!(m6_wide.0.0 > m6.0.0 + 190.0);
 }

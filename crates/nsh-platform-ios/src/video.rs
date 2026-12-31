@@ -8,7 +8,10 @@ use std::{
     ffi::CStr,
     ptr::NonNull,
     rc::Rc,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU32, Ordering},
+    },
 };
 
 use block2::RcBlock;
@@ -249,6 +252,8 @@ pub(crate) struct VideoHost {
     repeat: Rc<Cell<bool>>,
     /// The item played to its end (and does not loop).
     ended: Rc<Cell<bool>>,
+    /// The player's seeks under way ([`Self::hold`]); they end on any thread.
+    seeking: Arc<AtomicU32>,
     /// Its key in [`audio_playing`].
     audio_key: u64,
 }
@@ -279,6 +284,7 @@ impl VideoHost {
             props: VideoProps::default(),
             repeat: Rc::default(),
             ended: Rc::default(),
+            seeking: Arc::default(),
             audio_key: NEXT_AUDIO_KEY.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         }
     }
@@ -320,7 +326,23 @@ impl VideoHost {
             // SAFETY: a Core Animation setter.
             poster.setContentsGravity(gravity(p.resize_mode));
         }
+        // `paused` is acted on when it changes (or for a new source): a
+        // video the system controls paused would play on whenever another
+        // prop (the volume, say) changed.
+        let toggled = reopened || p.paused != self.props.paused;
+        // Before the view changes: one made just before a pause gets no
+        // frame, and the video is black.
+        if p.paused
+            && toggled
+            && let Some(player) = &self.player
+        {
+            // SAFETY: AVPlayer's documented API.
+            let _: () = unsafe { msg_send![player, pause] };
+        }
         if p.controls != self.props.controls || self.layer.is_none() && self.controller.is_none() {
+            if !reopened {
+                self.hold();
+            }
             self.attach(p.controls);
         }
         if p.progress_interval_ms != self.props.progress_interval_ms || self.time_observer.is_none()
@@ -332,7 +354,7 @@ impl VideoHost {
             // Played from the end, a video starts over: a seek the app
             // makes in the same turn arrives after these props.
             if !p.paused && self.props.paused && self.ended.replace(false) {
-                seek_exactly(player, 0.0);
+                self.seek_exactly(player, CMTime::from_seconds(0.0));
             }
             // SAFETY: AVPlayer's documented API.
             unsafe {
@@ -357,17 +379,9 @@ impl VideoHost {
                 if default_rate.as_bool() {
                     let _: () = msg_send![player, setDefaultRate: p.rate];
                 }
-                // `paused` is acted on when it changes (or for a new
-                // source): a video the system controls paused would play
-                // on whenever another prop (the volume, say) changed. A
-                // new rate applies to a video that plays.
-                let toggled = reopened || p.paused != self.props.paused;
+                // A new rate applies to a video that plays.
                 let rate: f32 = msg_send![player, rate];
-                if p.paused {
-                    if toggled {
-                        let _: () = msg_send![player, pause];
-                    }
-                } else if toggled || p.rate != self.props.rate && rate != 0.0 {
+                if !p.paused && (toggled || p.rate != self.props.rate && rate != 0.0) {
                     let _: () = msg_send![player, setRate: p.rate];
                 }
             }
@@ -451,6 +465,7 @@ impl VideoHost {
     fn open(&mut self, source: Option<&str>) {
         self.close();
         self.ended.set(false);
+        self.seeking = Arc::default();
         let Some(source) = source.filter(|s| !s.is_empty()) else {
             return;
         };
@@ -562,6 +577,55 @@ impl VideoHost {
         if let Some(player) = &self.player {
             // SAFETY: AVPlayer's documented API.
             let _: () = unsafe { msg_send![player, pause] };
+        }
+    }
+
+    /// Keeps a video that stands still at its position through a change of
+    /// the view showing it: a new view of a paused player starts from the
+    /// position last sought (the start, without a seek), not from the one
+    /// it played to.
+    fn hold(&self) {
+        let Some(player) = &self.player else { return };
+        // SAFETY: AVPlayer's getters.
+        let (rate, at): (f32, CMTime) =
+            unsafe { (msg_send![player, rate], msg_send![player, currentTime]) };
+        // A seek under way stands, and the new view shows where it leads:
+        // the player may still tell the position before it.
+        if rate == 0.0
+            && ready(player)
+            && self.seeking.load(Ordering::Acquire) == 0
+            && at.seconds().is_finite()
+        {
+            self.seek_exactly(player, at);
+        }
+    }
+
+    /// Seeks `player` to `to`, to the frame.
+    fn seek_exactly(&self, player: &AnyObject, to: CMTime) {
+        let zero = CMTime::from_seconds(0.0);
+        // An item that is not ready refuses a seek with a handler.
+        if !ready(player) {
+            // SAFETY: AVPlayer's documented API.
+            return unsafe {
+                msg_send![player, seekToTime: to, toleranceBefore: zero, toleranceAfter: zero]
+            };
+        }
+        self.seeking.fetch_add(1, Ordering::AcqRel);
+        let seeking = self.seeking.clone();
+        let ended = RcBlock::new(move |_finished: Bool| {
+            seeking.fetch_sub(1, Ordering::AcqRel);
+        });
+        // SAFETY: AVPlayer's documented API, which calls the handler once,
+        // also for a seek another one replaces; it is sendable, as it only
+        // holds an atomic.
+        unsafe {
+            msg_send![
+                player,
+                seekToTime: to,
+                toleranceBefore: zero,
+                toleranceAfter: zero,
+                completionHandler: &*ended
+            ]
         }
     }
 
@@ -682,7 +746,7 @@ impl VideoHost {
 
     pub(crate) fn seek(&self, seconds: f64) {
         let Some(player) = &self.player else { return };
-        seek_exactly(player, seconds);
+        self.seek_exactly(player, CMTime::from_seconds(seconds.max(0.0)));
         // The player stopped itself at the end; a video the app has not
         // paused plays on from where it was sought.
         if self.ended.replace(false) && !self.props.paused {
@@ -700,15 +764,6 @@ fn gravity(mode: ResizeMode) -> &'static objc2_quartz_core::CALayerContentsGravi
         ResizeMode::Stretch => unsafe { objc2_quartz_core::kCAGravityResize },
         _ => unsafe { objc2_quartz_core::kCAGravityResizeAspect },
     }
-}
-
-/// Seeks `player` to `seconds`, to the frame.
-fn seek_exactly(player: &AnyObject, seconds: f64) {
-    let zero = CMTime::from_seconds(0.0);
-    // SAFETY: AVPlayer's documented API.
-    let _: () = unsafe {
-        msg_send![player, seekToTime: CMTime::from_seconds(seconds.max(0.0)), toleranceBefore: zero, toleranceAfter: zero]
-    };
 }
 
 impl Drop for VideoHost {
@@ -740,6 +795,18 @@ fn poll(player: &AnyObject, control: EngineControl, id: NodeId, status: Rc<Statu
             }
         })
         .ok();
+}
+
+/// Whether the player's item is ready to play.
+fn ready(player: &AnyObject) -> bool {
+    // SAFETY: AVPlayer / AVPlayerItem getters.
+    unsafe {
+        let item: Option<Retained<AnyObject>> = msg_send![player, currentItem];
+        item.is_some_and(|item| {
+            let status: isize = msg_send![&item, status];
+            status == 1
+        })
+    }
 }
 
 fn item_duration(player: &AnyObject) -> f64 {
@@ -814,11 +881,8 @@ mod tests {
 
     use super::*;
 
-    /// A video that runs out of data freezes: no time passes for the time
-    /// observer to report that it waits, only a notification says so.
-    #[test]
-    #[ignore = "requires a UIKit main-thread harness"]
-    fn a_video_out_of_data_waits() {
+    /// A paused video of a three-second clip, and the engine it reports to.
+    fn clip() -> (VideoHost, impl Sized) {
         struct NoopSink;
         impl nsh_engine::MountSink for NoopSink {
             fn submit(&self, _batch: MountBatch) {}
@@ -843,7 +907,17 @@ mod tests {
         let mut props = VideoProps::default();
         props.source = Some(clip.into());
         props.paused = true;
+        props.muted = true;
         video.configure(props);
+        (video, engine)
+    }
+
+    /// A video that runs out of data freezes: no time passes for the time
+    /// observer to report that it waits, only a notification says so.
+    #[test]
+    #[ignore = "requires a UIKit main-thread harness"]
+    fn a_video_out_of_data_waits() {
+        let (video, _engine) = clip();
         assert!(!video.status.buffering.get());
         // SAFETY: AVPlayer's documented API; the notification as AVFoundation
         // posts it, for the player's own item.
@@ -856,5 +930,93 @@ mod tests {
             );
         }
         assert!(video.status.buffering.get());
+    }
+
+    /// Whether the view showing `video` has a frame, and the position.
+    fn picture(video: &VideoHost) -> (bool, f64) {
+        let shown = video.layer.as_ref().or(video.controller.as_ref());
+        // SAFETY: AVPlayerLayer's / AVPlayerViewController's and AVPlayer's
+        // getters.
+        unsafe {
+            let ready: Bool = msg_send![shown.expect("a view"), isReadyForDisplay];
+            let player = video.player.as_ref().expect("a player");
+            let at: CMTime = msg_send![player, currentTime];
+            (ready.as_bool(), at.seconds())
+        }
+    }
+
+    /// Runs the main loop until `done`, for at most `seconds`; whether it was.
+    fn until(seconds: f64, done: impl Fn() -> bool) -> bool {
+        use objc2_foundation::{NSDate, NSRunLoop};
+
+        let end = std::time::Instant::now() + std::time::Duration::from_secs_f64(seconds);
+        while !done() {
+            if std::time::Instant::now() > end {
+                return false;
+            }
+            NSRunLoop::currentRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.005));
+        }
+        true
+    }
+
+    /// AVFoundation gives a view made just before the player pauses no
+    /// frame (the video is black), and one made after shows the position
+    /// last sought rather than the one it played to.
+    #[test]
+    #[ignore = "requires a UIKit main-thread harness"]
+    fn a_change_of_controls_keeps_the_picture_and_the_position() {
+        let mut wrong = Vec::new();
+        for (paused_before, controls, round) in [true, false]
+            .into_iter()
+            .flat_map(|p| [true, false].map(|c| (p, c)))
+            .flat_map(|(p, c)| (0..3).map(move |round| (p, c, round)))
+        {
+            let (mut video, _engine) = clip();
+            let mut props = video.props.clone();
+            props.controls = !controls;
+            video.configure(props.clone());
+            assert!(until(10.0, || picture(&video).0), "no first frame");
+            props.paused = false;
+            video.configure(props.clone());
+            assert!(until(5.0, || picture(&video).1 > 0.6), "it never played");
+            if paused_before {
+                props.paused = true;
+                video.configure(props.clone());
+                until(0.3, || false);
+            }
+            let (_, before) = picture(&video);
+            props.controls = controls;
+            props.paused = true;
+            video.configure(props);
+            let ready = until(1.5, || picture(&video).0);
+            // A jump shows a moment after the change.
+            until(0.3, || false);
+            let (_, after) = picture(&video);
+            if !ready || (after - before).abs() > 0.1 {
+                wrong.push(format!(
+                    "controls {controls}, paused before {paused_before}, round {round}: \
+                     picture {ready}, {before:.2} s -> {after:.2} s"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Right after a seek the player may still tell the position before it.
+    #[test]
+    #[ignore = "requires a UIKit main-thread harness"]
+    fn a_change_of_controls_lets_a_seek_under_way_finish() {
+        let (mut video, _engine) = clip();
+        assert!(until(10.0, || picture(&video).0), "no first frame");
+        let mut props = video.props.clone();
+        for (controls, to) in [(true, 2.0), (false, 1.0), (true, 2.5)] {
+            video.seek(to);
+            props.controls = controls;
+            video.configure(props.clone());
+            assert!(until(1.5, || picture(&video).0), "no picture");
+            until(0.3, || false);
+            let (_, at) = picture(&video);
+            assert!((at - to).abs() < 0.05, "sought {to} s, shows {at:.2} s");
+        }
     }
 }

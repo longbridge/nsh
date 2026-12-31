@@ -147,7 +147,8 @@ release 构建（所有并非从开发服务器加载的代码）在加载时会
 ### `network`
 
 涵盖 `fetch`（包括每一次重定向）、WebSocket、远程图片（`<Image>`、`placeholder`、canvas 图片、`Image.getSize` /
-`Image.prefetch`）、视频和声音源以及原始 TCP socket（`net.connect`）。
+`Image.prefetch`）、视频和声音源以及原始 TCP socket（`net.connect`）。在原生平台中，只有 Android 会检查
+[视频和声音的重定向](#视频和声音的重定向)。
 
 | 键 | 类型 | 说明 |
 |---|---|---|
@@ -205,15 +206,32 @@ Web 上它沿用页面的协议，按补全后的 URL 检查；原生应用没�
 | `runtimeOrigin` | `boolean` | web view 的 `allowOrigin` 可以在应用运行时为这个 web view 增加一个可显示的源（[`allowOrigin`](../elements/web-view.md)）。只有声明了才会授予，没有 `"capabilities"` 的应用也不例外。 |
 
 web view 内的顶层导航也会在加载前由平台的导航代理检查。页面自身的子资源（脚本、图片、XHR）属于网页内容自己的事，
-不做检查。`about:blank` 和内联 HTML（`html`）只要求 web view 被授予即可：`"webview": { "hosts": [] }`
+不做检查。在 Windows 上，被拒绝的页面不会显示，`onError` 也会报告，但对方服务器仍可能收到它的请求：
+WebView2 一边询问应用，一边就发出了导航的 `GET`。表单的 `POST` 不会发出。
+所以 `hosts` 限制的是 web view 显示什么，并不能阻止页面向外发送数据。
+`about:blank` 和内联 HTML（`html`）只要求 web view 被授予即可：`"webview": { "hosts": [] }`
 允许它们，但不允许任何远程页面。在原生 web view 中，`baseUrl` 让内联 HTML 获得该 URL 的源，
 所以基准 URL 需要与该地址的页面相同的授权：它的主机在 `hosts` 中。
+`javascript:` 地址从不加载，没有 `"capabilities"` 的应用也一样。
 应用自己提供的 URL scheme 的页面同样不需要主机：web view 可以显示
 [应用在其中打开的](./web-view-and-video.md#应用自带的页面)那个 scheme 的页面。
 
+[在 Web 上](./web.md)，web view 是一个 `<iframe>`，由浏览器执行这项检查：`nsh package` 生成的页面把 `hosts` 写进
+Content-Security-Policy（`frame-src`），web view 里的链接、重定向和脚本都打不开其他主机的页面。它与原生 web view 有这些不同：
+
+- 被拒绝的页面处显示浏览器自己的提示，`onError` 不会触发。
+- 内联 HTML（`html`）里的 frame 也会检查：在其中嵌入视频或地图时，请把它们的主机写进 `hosts`。已列出主机的页面里的
+  frame 不检查。
+- 声明了 `"runtimeOrigin": true` 时，只检查应用给出的 URL，不检查页面之后跳到哪里：发布的页面无法写出应用运行时才知道的源。
+  `nsh run`、`nsh test` 以及其他页面用 [`createPlayer`](./web.md#嵌入到页面) 运行的应用也是如此。
+- 邮件、电话和短信链接（`mailto:`、`tel:`、`sms:`）会打开对应的应用；指向其他应用 scheme 的链接和未列出的页面一样被拒绝。
+- 浏览器在新标签页打开的页面（`target="_blank"`、`window.open`）不检查。
+- `allowNavigation` 不起作用。
+- IPv6 地址（`[::1]`）的页面不会显示，因为浏览器的策略无法写出这种地址。
+
 页面可以显示和下载它自己创建的 `blob:` URL（`URL.createObjectURL`、`<a download>` 链接）：blob URL
 内嵌创建它的文档的源，因此只有当该源是 `hosts` 中的主机时才允许；页面不能显示的主机的 blob，以及不透明
-blob（`blob:null/…`），都不允许。所有平台的检查方式相同。
+blob（`blob:null/…`），都不允许。各原生平台的检查方式相同；在 Web 上，页面可以显示它自己创建的任何 `blob:` URL。
 
 来自主机的下载遵循同一规则：响应来自不在 `hosts` 中的主机的下载不会被保存，`onDownload` 报告 `failed`，`code` 为
 `"ERR_ACCESS_DENIED"`。在 iOS、macOS 和 Linux 上，无论经过怎样的重定向都是如此；在 iOS 和 macOS 上，指向这类主机的
@@ -227,7 +245,10 @@ blob（`blob:null/…`），都不允许。所有平台的检查方式相同。
 系统第一次仍会询问用户，所以安装包要声明系统需要的内容：`nsh package` 会写入 `NSMicrophoneUsageDescription` /
 `NSCameraUsageDescription`（可以用 `ios.infoPlist` / `macos.infoPlist` 改成自己的措辞）、macOS 的
 `com.apple.security.device.audio-input` / `com.apple.security.device.camera` 权利（entitlements），以及 Android 的
-`RECORD_AUDIO` / `CAMERA` 权限，应用会在页面第一次需要时请求它们。开发宿主（`nsh run`）为任何应用都带有这些用途说明。页面需要处于安全上下文（`https:` 或 `localhost`）才能使用 `getUserMedia`。
+`RECORD_AUDIO` / `CAMERA` 权限，应用会在页面第一次需要时请求它们。在 Android 上，麦克风还需要 `MODIFY_AUDIO_SETTINGS`，系统会直接授予、不询问用户；`nsh package` 同样会写入它，嵌入 NSH 的应用则要在自己的 manifest 里把它和 `RECORD_AUDIO` 一起声明。开发宿主（`nsh run`）为任何应用都带有这些用途说明。页面需要处于安全上下文（`https:` 或 `localhost`）才能使用 `getUserMedia`。
+
+页面里的 frame（带 `allow="camera; microphone"` 的 `iframe`）只有与页面同源，或来自 web view 可以显示的来源时才能采集：要嵌入会议服务的通话，
+请把它的主机写进 `hosts`。`allowOrigin` 和 `allowNavigation` 在这里与对页面一样有效。
 
 ```json
 { "capabilities": { "webview": { "hosts": ["phone.example.com"], "media": ["microphone"] } } }
@@ -235,7 +256,7 @@ blob（`blob:null/…`），都不允许。所有平台的检查方式相同。
 
 ### `statusBar`
 
-`"statusBar": true` 允许应用修改状态栏（[`nsh/base`](../modules/nsh-base.md#status-bar) 中页面和对话框的 `statusBar`，以及 `nsh.json` 中 `"statusBar"` 的默认值）。
+`"statusBar": true` 允许应用修改状态栏（[`nsh/base`](../modules/nsh-base.md#status-bar) 中页面和对话框的 `statusBar`，以及 `nsh.json` 中 `"statusBar"` 的默认值），并在页面或对话框全屏显示内容时隐藏系统栏（`systemBarsHidden`）：状态栏、Android 的导航栏和 iOS 的主屏幕指示条（[系统栏](../modules/nsh-base.md#system-bars)）。
 
 ### `clipboard`
 
@@ -245,7 +266,7 @@ blob（`blob:null/…`），都不允许。所有平台的检查方式相同。
 
 `"picker": true` 允许应用显示系统的照片选择器（[`Picker`](../modules/nsh.md#picker)）：由用户决定哪些内容交给应用。
 
-开启了 `nsh-extra` 的 [`Photos`](./nshm.md#photos) 的应用，也由它授予相册：读取最近的照片、它们的缩略图和照片本身。用户允许的范围对整个应用有效，所以由这项能力决定哪些代码能拿到照片。
+开启了 `nsh-extra` 的 [`Photos`](./nshm.md#photos) 的应用，也由它授予相册：读取最近的照片、它们的缩略图和照片本身，以及选择视频。用户允许的范围对整个应用有效，所以由这项能力决定哪些代码能拿到照片。
 
 ### `share`
 
@@ -283,7 +304,7 @@ blob（`blob:null/…`），都不允许。所有平台的检查方式相同。
 
 ### `openUrl`
 
-允许应用在应用之外打开 URL（[`openUrl`](../modules/nsh.md#openurl)，以及 `links="open"` 的 `TextView` 中的链接）：`"openUrl": true` 允许所有 scheme，`"openUrl": { "schemes": ["https", "mailto"] }` 只允许列出的 scheme。scheme 未被授予的 URL 以 `ERR_ACCESS_DENIED` reject（`permission` 为 `"openUrl"`，`resource` 为该 URL）。会执行代码或访问应用自身数据的 URL（`javascript:`、`data:`、`file:` 等）无论能力如何都不会打开。
+允许应用在应用之外打开 URL（[`openUrl`](../modules/nsh.md#openurl)，以及 `links="open"` 的 `TextView` 中的链接）：`"openUrl": true` 允许所有 scheme，`"openUrl": { "schemes": ["https", "mailto"] }` 只允许列出的 scheme。scheme 未被授予的 URL 以 `ERR_ACCESS_DENIED` reject（`permission` 为 `"openUrl"`，`resource` 为该 URL）。会执行代码或访问应用自身数据的 URL（`javascript:`、`data:`、`file:` 等）无论能力如何都不会打开。在 Windows 上，系统自己用于文件夹、搜索和帮助的 scheme（`shell:`、`search-ms:` 等）同样不会打开。
 
 ### `windows`
 
@@ -349,7 +370,7 @@ if (host.available()) {
 | 文件（`fs/promises`） | Promise 以 `ERR_ACCESS_DENIED` 被 reject，`permission` 为 `"fs"`，`resource` 为该路径；不会访问磁盘。 |
 | 进程（`process`） | `run` 被 reject，`spawn` 和 `exit` 抛出，错误为 `ERR_ACCESS_DENIED`，`permission` 为 `"process"`，`resource` 为该命令（`exit` 为 `"exit"`）；不会启动子进程。 |
 | TCP socket（`net.connect`） | Promise 以 `ERR_ACCESS_DENIED` 被 reject，`permission` 为 `"network"`，`resource` 为 `"host:port"`；发生在任何 DNS 查询之前。 |
-| 窗口（`Window.open`、`<Window>`） | 抛出 `ERR_ACCESS_DENIED`，`permission` 为 `"windows"`，`resource` 为窗口的 id；不会打开任何窗口。`set()` 中未授权的属性保持不变，并给出警告。 |
+| 窗口（`Window.open`、`<Window>`） | 抛出 `ERR_ACCESS_DENIED`，`permission` 为 `"windows"`，`resource` 为窗口的 id；不会打开任何窗口。`set()` 中未授权的属性保持不变，并给出警告。没有声明 `<Window>` 的应用，其主窗口总会打开，但会去掉需要授权而未授权的属性（点击穿透、`"screenSaver"`、`levels` 未列出的层级），并给出警告。 |
 | WebSocket | `websocket` 模块的 `connect` 以 `ERR_ACCESS_DENIED` 被 reject，`permission` 为 `"network"`，`resource` 为该 URL；全局 `WebSocket` 像连接失败时那样先触发 `error`，再触发 `close`（code 为 1006）。 |
 
 [标准模块](../modules/standard-modules.md#失败)的错误带有 `code` `"ERR_ACCESS_DENIED"`，应用借此区分被拒绝与操作失败；
@@ -378,6 +399,21 @@ fetch GET https://evil.example.org/x is not granted: add `evil.example.org` to c
 
 重定向由 NSH 跟随，而不是由平台的 HTTP 栈跟随，因此每一跳都会按能力检查。（流式请求体不会发送两次，所以流式上传遇到
 `307` / `308` 重定向会失败。）
+
+#### 视频和声音的重定向
+
+在每个平台上，NSH 都会检查传给 `<Video>` 或 `AudioPlayer` 的 URL。之后由系统播放器加载，重定向如何处理取决于平台：
+
+| 平台 | 重定向到 `network` 未授权的主机时 |
+|---|---|
+| Android | 加载失败并触发 `onError`（播放器的 `error` 事件），不会请求那个主机。 |
+| iOS、macOS、Windows、Linux | **不检查**：系统播放器会跟随重定向。 |
+
+- 在 iOS、macOS、Windows 和 Linux 上，只授权你信任其重定向的媒体主机。
+- 在 Android 上，播放前会跟随到已授权主机的重定向，起播会稍慢。播放期间再重定向到其他主机都会失败，已授权的主机也一样。
+- HLS 流的播放列表可以指向任何主机上的分段，分段也可以重定向到任何主机。原生平台都不检查它们：Android 只检查播放列表自身地址的重定向。
+- 在 Web 上由浏览器加载媒体，受发布页面的 Content-Security-Policy 约束（[Web](./web.md#部署)）。
+- 没有限制 `network` 的应用按平台原本的方式播放，不会多发请求。
 
 ### 能力随应用传递
 

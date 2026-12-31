@@ -10,8 +10,8 @@ use std::{
 };
 
 use nsh_core::{
-    PressEvent, TextLineBreak,
-    element::{ElementRef, Os},
+    PressEvent, TextLineBreak, TouchEvent, TouchPhase,
+    element::{ElementRef, Os, class_text_measurer},
     keymap::{Modifiers, When},
     prelude::*,
 };
@@ -19,14 +19,17 @@ use rustc_hash::FxHashMap;
 
 use super::{
     DataTableCellClass, DataTableCellPosition, DataTableCellRange, DataTableColumn,
-    DataTableColumnPress, DataTableContextMenu, DataTableDump, DataTableEvent, DataTablePress,
-    DataTableProps, DataTableRange, DataTableSelection, DataTableSort, DataTableSortDirection,
-    DataTableTarget,
+    DataTableColumnPress, DataTableContextMenu, DataTableDump, DataTableEvent, DataTablePart,
+    DataTablePress, DataTableProps, DataTableRange, DataTableSelection, DataTableSort,
+    DataTableSortDirection, DataTableTarget,
     axis::{Anchor, Axis},
     columns::{Columns, Spec},
     selection::{self, Move, Nav, Selectable, Selection},
 };
-use crate::window::RowWindow;
+use crate::{
+    autoscroll::{AUTOSCROLL_INNER_ZONE, AUTOSCROLL_PERIOD_MS, edge_speed},
+    window::RowWindow,
+};
 
 /// A column's width unless it says another.
 const DEFAULT_WIDTH: f32 = 120.0;
@@ -39,6 +42,12 @@ pub(crate) const SORT_WIDTH: f32 = 20.0;
 const FIT_ROWS: usize = 500;
 /// Rows copied from a column or a rectangular range, at most.
 const COPY_ROWS: usize = 100_000;
+/// Largest cell range (rows × columns) that also writes clipboard HTML.
+const COPY_HTML_CELLS: usize = 10_000;
+/// Largest clipboard HTML payload emitted for a cell range (1 MiB).
+const COPY_HTML_BYTES: usize = 1 << 20;
+const TABLE_HTML_OPEN: &str = r#"<table style="white-space: pre-wrap;"><tbody>"#;
+const TABLE_HTML_CLOSE: &str = "</tbody></table>";
 /// A drag of a title moves its column once the pointer is this far from
 /// where it went down.
 pub(crate) const MOVE_SLOP: f32 = 4.0;
@@ -90,6 +99,9 @@ pub(crate) struct State {
     pub(crate) columns: Columns,
     pub(crate) defs: Vec<DataTableColumn>,
     pub(crate) selection: Selection,
+    /// The app's `selection`, until the selection is changed otherwise: it
+    /// applies once its row and column are there.
+    given: Selection,
     /// The row and column a context menu was asked for.
     pub(crate) active: Option<(Option<usize>, Option<usize>)>,
     /// The width of a digit in the font, for the row header's width.
@@ -98,8 +110,31 @@ pub(crate) struct State {
     pending_fits: Vec<usize>,
     reported_rows: Option<Range<usize>>,
     reported_cols: Option<Range<usize>>,
-    /// The row count `onLoadMore` fired for last.
+    /// The row count `onLoadMore` fired at, until the count changes. Not also
+    /// until `hasMore` turns true again: an app that turns it off during a load
+    /// would repeat a failing one without end.
     load_more_at: Option<usize>,
+}
+
+/// A drag of a column's resize handle.
+#[derive(Clone, Copy)]
+struct ColumnDrag {
+    /// The column, by its definition's place.
+    def: usize,
+    /// Its width when the drag started.
+    from: f32,
+    /// It went past [`MOVE_SLOP`]: no tap, wherever it ends.
+    moved: bool,
+}
+
+/// What the pointer does with the columns' resize handles.
+#[derive(Default)]
+struct Handles {
+    /// The resize drag under way.
+    drag: RefCell<Option<ColumnDrag>>,
+    /// The column whose handle was last pressed without a drag, and when:
+    /// a second press within `DOUBLE_PRESS` fits the column.
+    tap: RefCell<Option<(usize, nsh_core::time::Instant)>>,
 }
 
 /// A drag of a title that moves its column.
@@ -107,10 +142,8 @@ pub(crate) struct State {
 pub(crate) struct MoveDrag {
     /// The display index of the column.
     pub(crate) from: usize,
-    /// The display index it would drop at.
-    pub(crate) to: usize,
-    /// Moved far enough to be a drag.
-    pub(crate) moving: bool,
+    /// The pointer in the viewport when the title claimed the drag.
+    pub(crate) origin: Points,
 }
 
 pub(crate) type CellMarks = (
@@ -120,8 +153,27 @@ pub(crate) type CellMarks = (
 );
 pub(crate) type RowMarks = (Option<usize>, Option<usize>);
 
+/// The direction a column's title shows; `None` while the table is not sorted
+/// by it.
+pub(crate) type ShownSort = Signal<Option<DataTableSortDirection>>;
+
+/// The handle of a table: its props, signals and state, shared. Most
+/// closures and memos of a cell, row and title keep one, some 1,800 in a
+/// window of 20 columns, so it is a pointer rather than the fields.
 #[derive(Clone)]
-pub(crate) struct Dt {
+pub(crate) struct Dt(Rc<Table>);
+
+impl std::ops::Deref for Dt {
+    type Target = Table;
+
+    #[inline(always)]
+    fn deref(&self) -> &Table {
+        &self.0
+    }
+}
+
+/// What a [`Dt`] points to.
+pub(crate) struct Table {
     pub(crate) props: DataTableProps,
     pub(crate) cx: Scope<DataTableEvent>,
     pub(crate) st: Rc<RefCell<State>>,
@@ -157,6 +209,7 @@ pub(crate) struct Dt {
     /// The hit layer: the view that holds the platform focus.
     pub(crate) hit: ElementRef,
     pub(crate) column_drag: Signal<Option<MoveDrag>>,
+    pub(crate) move_x: Signal<Points>,
     pub(crate) vscroll: ElementRef,
     pub(crate) hscroll: ElementRef,
     pub(crate) strip: ElementRef,
@@ -175,11 +228,7 @@ pub(crate) struct Dt {
     scroll_goal_y: Rc<Cell<Option<f64>>>,
     rows_window: RowWindow,
     cols_window: RowWindow,
-    /// The width a resize drag started from.
-    resizing: Rc<RefCell<Option<(usize, f32)>>>,
-    /// The column whose handle was last pressed without a drag, and when:
-    /// a second press within `DOUBLE_PRESS` fits the column.
-    handle_tap: Rc<RefCell<Option<(usize, nsh_core::time::Instant)>>>,
+    handles: Rc<Handles>,
     /// What the last press of a row, cell or title hit, and its clicks as
     /// reported: the platform counts presses in a row wherever they land,
     /// so a press of another target starts over at one ([`Dt::clicks_on`]).
@@ -190,6 +239,12 @@ pub(crate) struct Dt {
     /// The cell `renderCell` draws that the hit layer last passed the
     /// pointer on to ([`Dt::hover_at`]).
     hovered_cell: Rc<Cell<Option<(u64, ElementRef)>>>,
+    /// The cell `renderCell` draws that a pointer went down on, until it is
+    /// up or taken over ([`Dt::press_state`]).
+    pressed_cell: Rc<Cell<Option<ElementRef>>>,
+    /// The titles on screen, by column, and the direction each shows
+    /// ([`Dt::sorted`]).
+    titles: Rc<RefCell<Vec<(usize, ShownSort)>>>,
     /// `cellClasses` by row and column: every cell on screen asks.
     cell_classes: Memo<FxHashMap<(u32, u32), SharedString>>,
 }
@@ -278,13 +333,14 @@ impl Dt {
     pub(crate) fn new(props: DataTableProps, cx: Scope<DataTableEvent>) -> Dt {
         let classes = props.cell_classes;
         let cell_classes = computed(move || classes.with(|list| index_cell_classes(list)));
-        let dt = Dt {
+        let dt = Dt(Rc::new(Table {
             props,
             cx,
             st: Rc::new(RefCell::new(State {
                 columns: Columns::default(),
                 defs: Vec::new(),
                 selection: Selection::None,
+                given: Selection::None,
                 active: None,
                 digit: None,
                 pending_fits: Vec::new(),
@@ -310,6 +366,7 @@ impl Dt {
             tab_edges: signal((true, true)),
             hit: element_ref(),
             column_drag: signal(None),
+            move_x: signal(Points::ZERO),
             vscroll: element_ref(),
             hscroll: element_ref(),
             strip: element_ref(),
@@ -329,14 +386,16 @@ impl Dt {
             // less far.
             rows_window: RowWindow::following(4),
             cols_window: RowWindow::following(1),
-            resizing: Rc::default(),
-            handle_tap: Rc::default(),
+            handles: Rc::default(),
             last_press: Rc::default(),
             custom_cells: Rc::default(),
             hovered_cell: Rc::default(),
+            pressed_cell: Rc::default(),
+            titles: Rc::default(),
             cell_classes,
-        };
+        }));
         dt.sync_columns();
+        dt.sync_sort();
         dt.sync_room();
         dt.sync_auto_fit();
         dt.sync_selection();
@@ -393,6 +452,46 @@ impl Dt {
 
     // Props to state.
 
+    /// The direction the title of column `def` shows, while the title that
+    /// asks lives. A sort changes one or two titles, so one effect tells
+    /// those ([`Self::sync_sort`]): a memo for each would run for all.
+    pub(crate) fn sorted(&self, def: usize) -> ShownSort {
+        let shown = signal(untracked(|| self.direction_of(def)));
+        self.titles.borrow_mut().push((def, shown));
+        let titles = self.titles.clone();
+        cleanup(move || titles.borrow_mut().retain(|(_, s)| *s != shown));
+        shown
+    }
+
+    /// The direction `sort` gives column `def`.
+    fn direction_of(&self, def: usize) -> Option<DataTableSortDirection> {
+        let st = self.st.borrow();
+        let key = &st.defs.get(def)?.key;
+        self.props
+            .sort
+            .with(|s| s.as_ref().filter(|s| s.key == *key).map(|s| s.direction))
+    }
+
+    /// Tells the titles whose direction a new `sort` changes.
+    fn sync_sort(&self) {
+        let dt = self.clone();
+        effect(move || {
+            dt.props.sort.with(|_| ());
+            untracked(|| {
+                let changed: Vec<_> = dt
+                    .titles
+                    .borrow()
+                    .iter()
+                    .map(|&(def, shown)| (shown, dt.direction_of(def)))
+                    .filter(|(shown, now)| shown.get_untracked() != *now)
+                    .collect();
+                for (shown, now) in changed {
+                    shown.set(now);
+                }
+            });
+        });
+    }
+
     /// Widths follow keys. A change in the app's key sequence replaces the
     /// dragged order; edits to the same sequence leave it alone.
     fn sync_columns(&self) {
@@ -418,7 +517,7 @@ impl Dt {
                         old.get(c)
                             .and_then(|d| defs.iter().position(|n| n.key == d.key))
                     };
-                    st.selection = match st.selection {
+                    let moved = |selection| match selection {
                         Selection::Column(c) => kept(c).map_or(Selection::None, Selection::Column),
                         Selection::Cell(r, c) => {
                             kept(c).map_or(Selection::None, |c| Selection::Cell(r, c))
@@ -439,6 +538,12 @@ impl Dt {
                         }
                         other => other,
                     };
+                    // One not showing yet keeps the places the app gave, and
+                    // so does any while the table has no columns.
+                    if st.given == st.selection && !defs.is_empty() {
+                        st.given = moved(st.given);
+                    }
+                    st.selection = moved(st.selection);
                     // Keep a column context-menu mark on its column while it stays visible.
                     st.active = match st.active {
                         Some((row, Some(c))) => kept(c)
@@ -454,15 +559,18 @@ impl Dt {
                         .collect();
                     st.defs = defs;
                 }
-                // Cancel active column drags, resizes and pending double-press
-                // fits because their display/definition indexes belong to the
-                // previous column set.
+                // A moving column is held by its display index, which hiding or
+                // fixing a column changes too.
                 if dt.column_drag.get_untracked().is_some() {
                     dt.column_drag.set(None);
                 }
-                dt.resizing.borrow_mut().take();
-                dt.handle_tap.borrow_mut().take();
+                // A resize and the first tap of a double press hold a
+                // definition index, good while the keys are the same: an app
+                // that gives back the widths of `onColumnResize` edits
+                // `columns` at every step of the drag.
                 if keys_changed {
+                    dt.handles.drag.borrow_mut().take();
+                    dt.handles.tap.borrow_mut().take();
                     dt.columns_rev.update(|r| *r += 1);
                 }
                 dt.bump_layout();
@@ -566,6 +674,7 @@ impl Dt {
                     let mut st = dt.st.borrow_mut();
                     changed = st.selection != next;
                     st.selection = next;
+                    st.given = next;
                 }
                 if !dt.clamp_selection_quiet(allowed) && changed {
                     dt.bump_data();
@@ -657,10 +766,17 @@ impl Dt {
             let mut st = self.st.borrow_mut();
             // A definition index, not a place: hidden columns keep theirs.
             let columns = st.defs.len();
-            let mut next = selection::clamp(st.selection, allowed, rows, columns);
-            if shows_hidden_column(next, &st.columns) {
-                next = Selection::None;
-            }
+            let kept = |selection| {
+                let selection = selection::clamp(selection, allowed, rows, columns);
+                match shows_hidden_column(selection, &st.columns) {
+                    true => Selection::None,
+                    false => selection,
+                }
+            };
+            let next = match kept(st.selection) {
+                Selection::None => kept(st.given),
+                selection => selection,
+            };
             let changed = next != st.selection;
             st.selection = next;
             changed
@@ -982,6 +1098,9 @@ impl Dt {
                     if cols_changed {
                         st.reported_cols = Some(cols.clone());
                     }
+                    if st.load_more_at != Some(total) {
+                        st.load_more_at = None;
+                    }
                     let near = has_more && !loading && total > 0 && rows.end + threshold >= total;
                     let load = near && st.load_more_at != Some(total);
                     if load {
@@ -1048,6 +1167,9 @@ impl Dt {
             let mut st = self.st.borrow_mut();
             let changed = st.selection != next;
             st.selection = next;
+            if st.given != next {
+                st.given = Selection::None;
+            }
             changed
         };
         if changed {
@@ -1474,6 +1596,7 @@ impl Dt {
     /// Explicit desktop drags (the web scrollbar) use the whole range;
     /// wheels use the local anchor. Both start from the content now shown.
     pub(crate) fn drag_started(&self, horizontal: bool, offset: Point<Points>) {
+        self.release_cell();
         if horizontal {
             self.wheel_x.set(None);
         } else {
@@ -2112,6 +2235,42 @@ impl Dt {
         }
     }
 
+    /// The pointers of the body: the app's views in a cell `renderCell`
+    /// draws show pressed while one is down on them, as they show hovered.
+    pub(crate) fn press_state(&self, event: &TouchEvent) {
+        // A pinch or a second finger presses nothing.
+        let point = match event.points.as_slice() {
+            [point] => point,
+            _ => return self.release_cell(),
+        };
+        match event.phase {
+            TouchPhase::Start => {
+                self.release_cell();
+                let hit = self.target_at(point.location);
+                if let (Some(row), Some(def), false) = (hit.row, hit.column, hit.header)
+                    && let Some((_, view)) = self.custom_cells.borrow().showing(row, def)
+                {
+                    view.press_down_at(Some(point.page));
+                    self.pressed_cell.set(Some(view));
+                }
+            }
+            TouchPhase::Move => {
+                if let Some(view) = self.pressed_cell.get() {
+                    view.press_down_at(Some(point.page));
+                }
+            }
+            TouchPhase::End | TouchPhase::Cancel => self.release_cell(),
+        }
+    }
+
+    /// No view in a cell shows pressed any more: the pointer is up, or a
+    /// scroll or a range selection took it.
+    pub(crate) fn release_cell(&self) {
+        if let Some(view) = self.pressed_cell.take() {
+            view.press_down_at(None);
+        }
+    }
+
     fn set_cell_cursor(&self, cursor: Cursor) {
         if self.cell_cursor.get_untracked() != cursor {
             self.cell_cursor.set(cursor);
@@ -2218,15 +2377,24 @@ impl Dt {
             }
             st.columns.width(def)
         };
-        *self.resizing.borrow_mut() = Some((def, width));
+        *self.handles.drag.borrow_mut() = Some(ColumnDrag {
+            def,
+            from: width,
+            moved: false,
+        });
     }
 
     pub(crate) fn resize_move(&self, offset: Points) {
-        let Some((def, from)) = *self.resizing.borrow() else {
-            return;
+        let (def, from) = {
+            let mut resizing = self.handles.drag.borrow_mut();
+            let Some(drag) = resizing.as_mut() else {
+                return;
+            };
+            drag.moved |= offset.0.abs() > MOVE_SLOP;
+            (drag.def, drag.from)
         };
         if self.st.borrow().columns.display_of(def).is_none() {
-            self.resizing.borrow_mut().take();
+            self.handles.drag.borrow_mut().take();
             return;
         }
         self.set_width(def, from + offset.0, true);
@@ -2257,23 +2425,25 @@ impl Dt {
         }
     }
 
-    /// The drag ended at `offset`. A press that did not move the handle,
-    /// twice in a row, fits the column.
+    /// The drag ended at `offset`. A press that did not move the handle
+    /// (nor moved it and came back, as a drag the system took does), twice
+    /// in a row, fits the column.
     pub(crate) fn resize_end(&self, offset: Points) {
-        let Some((def, _)) = self.resizing.borrow_mut().take() else {
+        let Some(ColumnDrag { def, moved, .. }) = self.handles.drag.borrow_mut().take() else {
             return;
         };
-        if offset.0.abs() > MOVE_SLOP || self.st.borrow().columns.display_of(def).is_none() {
-            *self.handle_tap.borrow_mut() = None;
+        if moved || offset.0.abs() > MOVE_SLOP || self.st.borrow().columns.display_of(def).is_none()
+        {
+            *self.handles.tap.borrow_mut() = None;
             return;
         }
         let now = nsh_core::time::now();
-        let previous = self.handle_tap.borrow_mut().take();
+        let previous = self.handles.tap.borrow_mut().take();
         match previous {
             Some((last, at)) if last == def && now.duration_since(at) < DOUBLE_PRESS => {
                 self.fit(def);
             }
-            _ => *self.handle_tap.borrow_mut() = Some((def, now)),
+            _ => *self.handles.tap.borrow_mut() = Some((def, now)),
         }
     }
 
@@ -2351,6 +2521,7 @@ impl Dt {
     /// An explicit fit can use the title alone. Auto-fit waits for a nonempty cell.
     fn measure(&self, def: usize, rows: Range<usize>, auto: bool) -> Option<f32> {
         let mut css = None;
+        let mut fonts = self.cell_fonts(def);
         let mut widest = 0.0_f32;
         let mut text = String::new();
         let mut flat = String::new();
@@ -2366,7 +2537,11 @@ impl Dt {
                     text.as_str()
                 };
                 let font = css.get_or_insert_with(|| self.font_css());
-                widest = widest.max(measure_text(font, measured).0);
+                let width = match &mut fonts {
+                    Some(fonts) => fonts.measure(self, font, row, measured),
+                    None => measure_text(font, measured),
+                };
+                widest = widest.max(width.0);
             }
         }
         if auto && css.is_none() {
@@ -2383,49 +2558,85 @@ impl Dt {
         Some((widest.max(title) + padding).ceil())
     }
 
-    /// A title was grabbed to move its column.
-    pub(crate) fn move_start(&self, display: usize) {
-        if display >= self.st.borrow().columns.len() {
-            return;
+    /// The fonts of column `def`'s cells, `None` while no class of its own
+    /// or of its cells can change the table's.
+    fn cell_fonts(&self, def: usize) -> Option<CellFonts> {
+        let given = |class: &Option<SharedString>| class.clone().filter(|c| !c.trim().is_empty());
+        let st = self.st.borrow();
+        let column = st.defs.get(def)?;
+        let own = given(&column.cell_class);
+        let positive = given(&column.positive_class);
+        let negative = given(&column.negative_class);
+        let marked = self
+            .cell_classes
+            .with_untracked(|map| map.keys().any(|&(_, c)| c as usize == def));
+        if own.is_none() && positive.is_none() && negative.is_none() && !marked {
+            return None;
         }
-        self.column_drag.set(Some(MoveDrag {
-            from: display,
-            to: display,
-            moving: false,
-        }));
+        let part = self
+            .props
+            .classes
+            .with_untracked(|c| c.get(DataTablePart::Cell).cloned());
+        Some(CellFonts {
+            def,
+            base: [part, own].into_iter().flatten().collect(),
+            positive,
+            negative,
+            marked,
+            measurers: FxHashMap::default(),
+        })
     }
 
-    /// The drag is at `x`, in the table's viewport: where it would drop.
-    pub(crate) fn move_to(&self, x: f32, travelled: f32) {
-        let Some(drag) = self.column_drag.get_untracked() else {
-            return;
-        };
-        let g = untracked(|| self.geo());
-        let to = {
-            let st = self.st.borrow();
-            if drag.from >= st.columns.len() {
-                drop(st);
-                self.column_drag.set(None);
-                return;
+    /// Scroll while a title is held at an edge, even between pointer moves.
+    pub(crate) fn watch_move(&self) {
+        let dt = self.clone();
+        let scrolling = computed(move || dt.move_step().is_some());
+        let dt = self.clone();
+        effect(move || {
+            if scrolling.get() {
+                let dt = dt.clone();
+                let tick = set_interval(Duration::from_millis(AUTOSCROLL_PERIOD_MS), move || {
+                    if let Some((g, to)) = untracked(|| dt.move_step()) {
+                        dt.scroll_columns_to(&g, to, false);
+                    }
+                });
+                cleanup(move || tick.cancel());
             }
-            let table_x = (x - g.lead) as f64;
-            let at = st
-                .columns
-                .display_at(table_x.max(0.0), g.cx, g.columns_view());
-            // Within the zone the column is in.
-            let zone = st.columns.zone_of(drag.from);
-            let (low, high) = (zone.start, zone.end.saturating_sub(1).max(zone.start));
-            at.unwrap_or(if table_x < 0.0 { low } else { high })
-                .clamp(low, high)
-        };
-        let next = MoveDrag {
-            from: drag.from,
-            to,
-            moving: drag.moving || travelled.abs() > MOVE_SLOP,
-        };
-        if next != drag {
-            self.column_drag.set(Some(next));
+        });
+    }
+
+    fn move_step(&self) -> Option<(Geo, f64)> {
+        let drag = self.column_drag.get()?;
+        if self.st.borrow().columns.is_fixed(drag.from) {
+            return None;
         }
+        let g = self.geo();
+        let dx = edge_speed(
+            self.move_x.get() - px(g.lead + g.fixed),
+            px(g.x.viewport as f32),
+            AUTOSCROLL_INNER_ZONE,
+        );
+        let to = auto_scroll_offset(&g.x, g.cx, f64::from(dx.0));
+        (to != g.cx).then_some((g, to))
+    }
+
+    /// The indicator and the drop follow the column now under the pointer.
+    /// Past a fixed edge, stop at the last visible scrolling column.
+    pub(crate) fn move_target(&self, g: &Geo, from: usize) -> usize {
+        let st = self.st.borrow();
+        let zone = if st.columns.is_fixed(from) {
+            st.columns.zone_of(from)
+        } else {
+            self.cols_in(g)
+        };
+        if zone.is_empty() {
+            return from;
+        }
+        let x = f64::from(self.move_x.get().0 - g.lead);
+        st.columns
+            .display_at(x.max(0.0), g.cx, g.columns_view())
+            .unwrap_or(zone.end - 1)
+            .clamp(zone.start, zone.end - 1)
     }
 
     pub(crate) fn move_end(&self, drop: bool) {
@@ -2433,12 +2644,13 @@ impl Dt {
             return;
         };
         self.column_drag.set(None);
-        if !drop || !drag.moving || drag.from == drag.to {
+        if !drop {
             return;
         }
+        let to = untracked(|| self.move_target(&self.geo(), drag.from));
         let event = {
             let mut st = self.st.borrow_mut();
-            if drag.from >= st.columns.len() || drag.to >= st.columns.len() {
+            if drag.from >= st.columns.len() || to >= st.columns.len() {
                 return;
             }
             let def = st.columns.def(drag.from);
@@ -2446,7 +2658,7 @@ impl Dt {
                 return;
             };
             let key = column.key.clone();
-            if !st.columns.move_to(drag.from, drag.to) {
+            if !st.columns.move_to(drag.from, to) {
                 return;
             }
             let order = st
@@ -2458,7 +2670,7 @@ impl Dt {
             super::DataTableColumnMove {
                 key,
                 from: drag.from as u32,
-                to: drag.to as u32,
+                to: to as u32,
                 order,
             }
         };
@@ -2492,8 +2704,10 @@ impl Dt {
         DataTableDump { headers, rows }
     }
 
-    /// The rectangle's fields in display order, including rows outside the viewport.
-    fn range_text(&self, range: DataTableCellRange) -> Option<String> {
+    /// The clipboard item for a cell rectangle in display order, including
+    /// rows outside the viewport. Only multi-cell rectangles within the cell
+    /// and byte limits (and outside a terminal) carry HTML.
+    fn range_clipboard_item(&self, range: DataTableCellRange) -> Option<ClipboardItem> {
         if range.start == range.end {
             let mut text = String::new();
             self.write_cell(
@@ -2501,39 +2715,114 @@ impl Dt {
                 range.start.column as usize,
                 &mut text,
             );
-            return Some(text);
+            let mut item = ClipboardItem::default();
+            item.text = text;
+            return Some(item);
         }
         let columns = untracked(|| self.range_columns(range))?;
         let start = self.props.data_start.get_untracked();
         let st = self.st.borrow();
         let columns = &st.columns.order()[columns];
+        let bounds = range.rows();
+        let row_count = (u64::from(*bounds.end()) - u64::from(*bounds.start()) + 1)
+            .min(COPY_ROWS as u64) as usize;
+        let cells = columns.len().saturating_mul(row_count);
+        let write_html = cells > 1 && cells <= COPY_HTML_CELLS && !crate::terminal::is_terminal();
         let mut text = String::new();
+        let mut html = write_html.then(|| {
+            let estimate = TABLE_HTML_OPEN
+                .len()
+                .saturating_add(TABLE_HTML_CLOSE.len())
+                .saturating_add(row_count.saturating_mul("<tr></tr>".len()))
+                .saturating_add(cells.saturating_mul("<td></td>".len()))
+                .min(COPY_HTML_BYTES);
+            let mut out = String::with_capacity(estimate);
+            out.push_str(TABLE_HTML_OPEN);
+            out
+        });
+        let html_body_limit = COPY_HTML_BYTES - TABLE_HTML_CLOSE.len();
         self.props.data.with_untracked(|data| {
+            if !write_html {
+                for (i, row) in range.rows().take(COPY_ROWS).enumerate() {
+                    if i > 0 {
+                        text.push('\n');
+                    }
+                    let at = row
+                        .checked_sub(start)
+                        .filter(|&at| (at as usize) < data.len());
+                    for (j, &def) in columns.iter().enumerate() {
+                        if j > 0 {
+                            text.push('\t');
+                        }
+                        if let Some(at) = at {
+                            data.cell(at as usize, &st.defs[def].key, def)
+                                .write_tsv(&mut text);
+                        }
+                    }
+                }
+                return;
+            }
             for (i, row) in range.rows().take(COPY_ROWS).enumerate() {
                 if i > 0 {
                     text.push('\n');
                 }
-                let at = row.checked_sub(start);
+                let at = row
+                    .checked_sub(start)
+                    .filter(|&at| (at as usize) < data.len());
+                if let Some(out) = html.as_mut() {
+                    if out.len().saturating_add("<tr>".len()) > html_body_limit {
+                        html = None;
+                    } else {
+                        out.push_str("<tr>");
+                    }
+                }
                 for (j, &def) in columns.iter().enumerate() {
                     if j > 0 {
                         text.push('\t');
                     }
                     if let Some(at) = at {
-                        data.cell(at as usize, &st.defs[def].key, def)
-                            .write_tsv(&mut text);
+                        let cell = data.cell(at as usize, &st.defs[def].key, def);
+                        if let Some(out) = html.as_mut() {
+                            if !cell.write_tsv_and_html(&mut text, out, html_body_limit) {
+                                html = None;
+                            }
+                        } else {
+                            cell.write_tsv(&mut text);
+                        }
+                    } else if let Some(out) = html.as_mut() {
+                        if out.len().saturating_add("<td></td>".len()) > html_body_limit {
+                            html = None;
+                        } else {
+                            out.push_str("<td></td>");
+                        }
+                    }
+                }
+                if let Some(out) = html.as_mut() {
+                    if out.len().saturating_add("</tr>".len()) > html_body_limit {
+                        html = None;
+                    } else {
+                        out.push_str("</tr>");
                     }
                 }
             }
         });
-        Some(text)
+        if let Some(out) = html.as_mut() {
+            debug_assert!(out.len() + TABLE_HTML_CLOSE.len() <= COPY_HTML_BYTES);
+            out.push_str(TABLE_HTML_CLOSE);
+        }
+        let mut item = ClipboardItem::default();
+        item.text = text;
+        item.html = html;
+        Some(item)
     }
 
-    /// The text of the selection, with tabs between columns and line breaks between rows.
+    /// The text of a single cell, row or column selection, with tabs between
+    /// columns and line breaks between rows. Cell ranges go through
+    /// [`Self::range_clipboard_item`].
     pub(crate) fn selection_text(&self) -> Option<String> {
         let st = self.st.borrow();
         let (rows, columns) = match &st.selection {
-            Selection::None => return None,
-            Selection::Range(range) => return self.range_text(*range),
+            Selection::None | Selection::Range(_) => return None,
             Selection::Cell(row, def) => (*row..*row + 1, std::slice::from_ref(def)),
             Selection::Row(row) => (*row..*row + 1, st.columns.order()),
             Selection::Column(def) => (
@@ -2565,7 +2854,20 @@ impl Dt {
     }
 
     pub(crate) fn copy_selection(&self) {
-        if let Some(text) = self.selection_text() {
+        let range = match self.st.borrow().selection {
+            Selection::Range(range) => Some(range),
+            Selection::None => return,
+            Selection::Cell(..) | Selection::Row(..) | Selection::Column(..) => None,
+        };
+        if let Some(range) = range {
+            if let Some(item) = self.range_clipboard_item(range) {
+                if item.html.is_some() {
+                    drop(set_clipboard_item(item));
+                } else {
+                    drop(set_clipboard_text(item.text));
+                }
+            }
+        } else if let Some(text) = self.selection_text() {
             drop(set_clipboard_text(text));
         }
     }
@@ -2640,6 +2942,58 @@ fn from_public(selection: DataTableSelection) -> Selection {
 /// reaches its content's end, past [`super::axis::MAX_EXTENT`].
 fn auto_scroll_offset(axis: &Axis, at: f64, delta: f64) -> f64 {
     (at + delta).clamp(0.0, (axis.total - axis.viewport).max(0.0))
+}
+
+/// How a fit measures the cells of a column with classes: each set of
+/// classes they are drawn with (`column_parts`) resolves once.
+struct CellFonts {
+    def: usize,
+    /// The `cell` part's classes, then the column's `cellClass`.
+    base: Vec<SharedString>,
+    positive: Option<SharedString>,
+    negative: Option<SharedString>,
+    /// `cellClasses` names cells of the column.
+    marked: bool,
+    /// By rise or fall and the cell's `cellClasses` entry.
+    measurers: FxHashMap<(Option<bool>, Option<SharedString>), TextMeasurer>,
+}
+
+type TextMeasurer = Box<dyn Fn(&str) -> Points>;
+
+impl CellFonts {
+    fn measure(&mut self, dt: &Dt, font: &str, row: usize, text: &str) -> Points {
+        let sign = (self.positive.is_some() || self.negative.is_some())
+            .then(|| untracked(|| dt.cell_sign(row, self.def)))
+            .flatten();
+        let mark = self
+            .marked
+            .then(|| untracked(|| dt.cell_class(row, self.def)))
+            .flatten();
+        let Self {
+            base,
+            positive,
+            negative,
+            measurers,
+            ..
+        } = self;
+        let measure = measurers
+            .entry((sign, mark))
+            .or_insert_with_key(|(sign, mark)| {
+                let tone = match sign {
+                    Some(true) => positive.as_ref(),
+                    Some(false) => negative.as_ref(),
+                    None => None,
+                };
+                let classes: Vec<&str> = base
+                    .iter()
+                    .chain(tone)
+                    .chain(mark)
+                    .map(SharedString::as_str)
+                    .collect();
+                Box::new(class_text_measurer(font, &classes.join(" ")))
+            });
+        measure(text)
+    }
 }
 
 /// The `cellClasses` of each cell, the first with a class for a cell.

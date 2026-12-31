@@ -191,6 +191,7 @@ view()
 - **`borderCurve: "continuous"`** (`.border_curve(BorderCurve::Continuous)`, the class `corner-squircle`) draws superellipse corners, whose curvature eases into the edges, like iOS app icons: on iOS, Android, macOS, Linux and Windows, and on the web where the browser has CSS `corner-shape` (Chromium); elsewhere circular corners of the same radius. A pill (`borderRadius` of half the height) stays a pill.
 - **`cornerShape`** sets the CSS shape of all four corners. `"squircle"` means `"superellipse(2)"`, not `borderCurve: "continuous"`. If you set both properties, the last one wins.
 - **`overflow: "hidden"`** (`.overflow_hidden()`) clips children to the rounded shape. What it clips away is clipped in layout too: it does not reach an enclosing scroll view's content size, so a box that lays a child out wider than itself and scales it down with a `transform` (transforms do not affect layout) leaves the scroll view alone.
+- **Android [native components](./native-components.md)** clip their view to the element's box like any Android child. Setting `overflow: "visible"` (`.overflow_visible()`) lets the view draw past the box. `overflow: "hidden"` follows the rounded corners.
 
 Radii larger than half the side are clamped, so `borderRadius: 9999` (`.rounded_full()`) makes a circle or a pill.
 
@@ -282,6 +283,8 @@ view()
     .gradient_to_position(percentage(0.3))
 ```
 
+A radial gradient takes one length for a circle (`radial-gradient(40px, white, transparent)`) or two radii for an ellipse (`radial-gradient(66% 76% at 50% 40%, white, transparent)`). You can name the shape: `circle 40px` or `ellipse 60% 24px`. Radii must be nonnegative. Percentages refer to the view's width and height respectively, so an ellipse can grow with the view.
+
 Color stops are placed by percentages or lengths (`px`, `pt`, `rem`; plain numbers are points) along a linear or radial gradient, and by percentages or angles (`deg`, `turn`, `rad`, `grad`) around a conic one. A stop with two positions (`#8250df 0 12px`) is a band of one color, as are two stops at the same position. Lengths are measured along the gradient line at the view's current size, so a 12px band stays 12px wide as the view resizes.
 
 Colors mix between stops as in CSS: in the space a gradient names (`linear-gradient(in oklab, …)`; also `srgb`, `srgb-linear`, `xyz`, `oklch` with a hue method such as `longer hue`, and `hsl`), and otherwise in sRGB when every color is a hex, `rgb()`, `hsl()` or named color, and in Oklab when one is `oklch()`, `oklab()`, `lab()`, `lch()` or `color()`.
@@ -308,7 +311,7 @@ Text elements do not draw gradients on iOS.
 <Text class="bg-clip-text text-transparent bg-linear-to-r from-sky-500 to-purple-600">Gradient</Text>
 ```
 
-GPUI cannot fill glyphs with a gradient: it draws the text in the gradient's first visible color, and no box behind it. Windows fills the glyphs with the top gradient layer only. In a terminal each character takes the gradient's color at its place.
+GPUI cannot fill glyphs with a gradient: it draws the text in the gradient's first visible color, and no box behind it. In a terminal each character takes the gradient's color at its place.
 
 ## Filters and blending
 
@@ -564,10 +567,15 @@ view()
 
 | Property | Value | Rust |
 |---|---|---|
-| `transitionProperty` | What animates: `"all"`, or names separated by commas: colors (`"colors"`, `"backgroundColor"`, `"borderColor"`, ...), `"opacity"`, `"transform"` (every transform property), `"boxShadow"`, `"borderRadius"` / `"borderWidth"`, `"filter"` (lone `blur()` radius), `"clip-path"`, `"mask-image"` | `.transition()`, `.transition_all()`, `.transition_colors()`, `.transition_opacity()`, `.transition_transform()`, `.transition_shadow()`, `.transition_filter()`, `.transition_clip_path()`, `.transition_mask()` |
+| `transitionProperty` | What animates: `"all"`, or names separated by commas: colors (`"colors"`, `"backgroundColor"`, `"borderColor"`, ...), `"opacity"`, `"transform"` (every transform property), `"boxShadow"`, `"borderRadius"` / `"borderWidth"`, `"filter"`, `"clip-path"`, `"mask-image"` | `.transition()`, `.transition_all()`, `.transition_colors()`, `.transition_opacity()`, `.transition_transform()`, `.transition_shadow()`, `.transition_filter()`, `.transition_clip_path()`, `.transition_mask()` |
 | `transitionDuration` | `300`, `"300ms"`, `"0.3s"` | `.duration(300.0)` |
 | `transitionDelay` | As the duration | `.delay(100.0)` |
 | `transitionTimingFunction` | `"linear"`, `"ease"`, `"ease-in"`, `"ease-out"`, `"ease-in-out"`, `"cubic-bezier(x1, y1, x2, y2)"`, `"spring(stiffness, damping)"`, `"spring(stiffness, damping, mass)"` | `.ease_linear()`, `.ease_in()`, `.ease_out()`, `.ease_in_out()`, `.ease_bezier(x1, y1, x2, y2)`, `.ease_spring(Spring { .. })` |
+
+On Windows and Linux, `filter` transitions animate matching functions in order. For example, halfway from
+`"none"` to `"brightness(0.5) blur(6px)"` with linear easing, the view has `"brightness(0.75) blur(3px)"`.
+If neither list is `"none"`, both must have the same functions in the same order or the change is immediate.
+The web uses CSS transitions.
 
 A `cubic-bezier()` whose `y` goes past 0..1 overshoots, as in CSS (`"cubic-bezier(0.3, 1.25, 0.6, 1)"`). `spring()` runs
 the transition on a spring's physics instead: its stiffness, its damping (the coefficient, not a ratio) and its mass

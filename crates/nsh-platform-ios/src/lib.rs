@@ -80,6 +80,7 @@ mod input;
 mod interaction;
 mod keyboard;
 mod keymap;
+mod main_menu;
 mod mount;
 mod native_view;
 mod navigation;
@@ -87,6 +88,7 @@ mod net;
 mod picker;
 mod presenting;
 mod press;
+mod preview;
 mod scroll_edge;
 mod scroll_handoff;
 mod scroll_watch;
@@ -269,13 +271,17 @@ pub use nsh_core::element::Registry;
 pub use crate::{
     app::{AppOptions, AppSource, in_app_bundle, run_app},
     application::{
-        ApplicationEvent, FetchCompletion, FetchResult, NativeDictionary, on_application_event,
+        ApplicationEvent, FetchCompletion, FetchResult, NativeDictionary, SessionCompletion,
+        on_application_event,
     },
     component::{ComponentContext, ComponentFactory, Components, NativeComponent},
     image::AssetBase,
     scroll_watch::{ScrollHandle, ScrollWatcher, ScrollWatchers},
     surface::{Surface, SurfaceOptions},
-    system::{preferred_status_bar_style, prefers_status_bar_hidden, status_bar_animation},
+    system::{
+        preferred_status_bar_style, prefers_home_indicator_auto_hidden, prefers_status_bar_hidden,
+        status_bar_animation,
+    },
     text::CoreTextEngine,
     view::AppView,
 };

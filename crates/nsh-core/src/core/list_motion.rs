@@ -23,6 +23,15 @@
 //! animate each frame with the layout animation before it, from where the
 //! view shows. A turn is the engine's (`Core::begin_mount_turn`), whose
 //! commits reach the platform as one batch.
+//!
+//! What such a cell showed before was never at its new place: what is taken
+//! out of it goes at once too, rather than fade out there under the
+//! animation's `delete`.
+//!
+//! A list virtualized against a view around it (`parent_viewport.rs`) leaves
+//! the scrolling to that view, and leads the cells placed for another row
+//! only. A layout animation scoped to a node (`layout_scope.rs`) skips those
+//! cells too: they are where their row is, not coming from another's place.
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -30,13 +39,15 @@ use super::{Core, Key, NO_KEY};
 use crate::{
     LayoutAnimation, MountItem, NodeId,
     geometry::{Bounds, Points},
+    ops::CellSlot,
     text::TextEngine,
 };
 
 /// What this turn's layout animation needs to know about lists.
 #[derive(Default)]
 pub(super) struct ListMotion {
-    /// The turn's layout animation, while it moves frames.
+    /// The turn's layout animation, while it moves frames or fades out what
+    /// goes.
     layout: Option<LayoutAnimation>,
     /// Where each cell was when the turn began (when its list was first
     /// updated in it).
@@ -45,12 +56,29 @@ pub(super) struct ListMotion {
     scrolled: FxHashMap<Key, f32>,
     /// The cells placed for another row in the turn: they stay put.
     appeared: FxHashSet<Key>,
+    /// The views taken out of a cell in the commit, each with that cell.
+    taken_out: Vec<(NodeId, Key)>,
+    /// The parent the last view was taken out of in the commit, and the view
+    /// around that parent, each with the cell it shows in: until another
+    /// view, maybe one around them, changes its place.
+    pub(super) taken_from: Option<[(Key, Option<Key>); 2]>,
 }
 
 impl ListMotion {
-    /// The turn's layout animation, when it moves frames.
+    /// Whether the turn has a layout animation that lists' rows take part in.
     pub(super) fn active(&self) -> bool {
         self.layout.is_some()
+    }
+
+    /// A list placed `placed`: the cells that show another row than they
+    /// did stay put for the rest of the turn.
+    pub(super) fn appear(&mut self, placed: &Placed) {
+        self.appeared.extend(placed.new.iter().copied());
+    }
+
+    /// The cells placed for another row in the turn.
+    pub(super) fn appeared(&self) -> &FxHashSet<Key> {
+        &self.appeared
     }
 }
 
@@ -71,11 +99,167 @@ impl<M: TextEngine> Core<M> {
         motion.start.clear();
         motion.scrolled.clear();
         motion.appeared.clear();
+        motion.taken_out.clear();
+        motion.taken_from = None;
     }
 
     /// The commit animates its layout with `animation`.
     pub(super) fn note_list_motion(&mut self, animation: LayoutAnimation) {
-        self.list_motion.layout = animation.update.is_some().then_some(animation);
+        self.list_motion.layout =
+            (animation.update.is_some() || animation.delete.is_some()).then_some(animation);
+    }
+
+    /// View `key` is about to leave its parent: noted when it fades out and is
+    /// in a list's cell, which the commit may give to another row.
+    pub(super) fn note_taken_out(&mut self, key: Key) {
+        let fades = |a: &Option<LayoutAnimation>| a.as_ref().is_some_and(|a| a.delete.is_some());
+        let node = &self.nodes[key as usize];
+        let (id, parent) = (node.id, node.parent);
+        if !(fades(&self.layout_animation) || fades(&self.list_motion.layout))
+            || !node.created
+            || node.shows_apart()
+        {
+            self.list_motion.taken_from = None;
+            return;
+        }
+        // Views that go together share their parent, or the view around it.
+        let cell = match self.list_motion.taken_from {
+            Some([(from, cell), _]) if from == parent => cell,
+            last => {
+                let node = &self.nodes[parent as usize];
+                let around = match last {
+                    Some([_, around]) if around.0 == node.parent => around,
+                    _ => (node.parent, self.row_cell(node.parent)),
+                };
+                let cell = if matches!(node.slot, Some(CellSlot::Item(_))) {
+                    Some(parent)
+                } else if node.shows_apart() {
+                    None
+                } else {
+                    around.1
+                };
+                self.list_motion.taken_from = Some([(parent, cell), around]);
+                cell
+            }
+        };
+        if let Some(cell) = cell {
+            self.list_motion.taken_out.push((id, cell));
+        }
+    }
+
+    /// What was taken out of cells that show another row elsewhere goes at
+    /// once, not with the turn's layout animation. Those that go one after
+    /// another share the animations around them, so that the platforms can
+    /// take them out together (`detach_batch.rs`).
+    pub(super) fn drop_left_rows(&mut self) {
+        self.list_motion.taken_from = None;
+        if self.list_motion.taken_out.is_empty() {
+            return;
+        }
+        let mut left = std::mem::take(&mut self.list_motion.taken_out);
+        if let Some(animation) = self.list_motion.layout.filter(|a| a.delete.is_some()) {
+            let mut last = (NO_KEY, false);
+            left.retain(|&(_, cell)| {
+                if last.0 != cell {
+                    last = (cell, self.left_its_place(cell));
+                }
+                last.1
+            });
+            if !left.is_empty() {
+                left.sort_unstable();
+                self.take_out_at_once(&mut left, animation);
+            }
+        }
+        left.clear();
+        self.list_motion.taken_out = left;
+    }
+
+    /// Takes the views `left` (sorted) out at once, and leaves the rest of
+    /// the commit to the layout animations it has, `current` first.
+    fn take_out_at_once(&mut self, left: &mut [(NodeId, Key)], mut current: LayoutAnimation) {
+        let mut at_once = false;
+        // Where a layout animation goes, and which.
+        let mut switches = Vec::new();
+        for (at, item) in self.mount.iter().enumerate() {
+            let out = match item {
+                MountItem::Remove { id } | MountItem::Delete { id } => {
+                    left.binary_search_by_key(id, |&(id, _)| id).ok()
+                }
+                _ => None,
+            };
+            if let MountItem::LayoutAnimation(animation) = item {
+                current = *animation;
+                at_once = false;
+            } else if let Some(out) = out {
+                // Once it is out, deleting it animates nothing.
+                let out = std::mem::replace(&mut left[out].1, NO_KEY) == NO_KEY;
+                if !out && !at_once && current.delete.is_some() {
+                    at_once = true;
+                    switches.push((at, LayoutAnimation::default()));
+                }
+            } else if std::mem::take(&mut at_once) {
+                switches.push((at, current));
+            }
+        }
+        if at_once {
+            switches.push((self.mount.len(), current));
+        }
+        // In one pass from the back: a list can take out many rows in one
+        // turn, each apart from the next.
+        let mut from = self.mount.len();
+        let mut to = from + switches.len();
+        self.mount
+            .resize(to, MountItem::LayoutAnimation(LayoutAnimation::default()));
+        for (at, animation) in switches.into_iter().rev() {
+            while from > at {
+                from -= 1;
+                to -= 1;
+                self.mount.swap(from, to);
+            }
+            to -= 1;
+            self.mount[to] = MountItem::LayoutAnimation(animation);
+        }
+    }
+
+    /// The cell of a list's row that `key` is, or shows in.
+    fn row_cell(&self, mut key: Key) -> Option<Key> {
+        while let Some(node) = self.nodes.get(key as usize) {
+            if matches!(node.slot, Some(CellSlot::Item(_))) {
+                return Some(key);
+            }
+            if node.shows_apart() {
+                return None;
+            }
+            key = node.parent;
+        }
+        None
+    }
+
+    /// Whether the turn took `cell`, or a cell around it, from where it was:
+    /// for another row, or out of sight.
+    fn left_its_place(&self, mut cell: Key) -> bool {
+        loop {
+            let Some(node) = self.nodes.get(cell as usize) else {
+                return false;
+            };
+            let motion = &self.list_motion;
+            if motion.appeared.contains(&cell)
+                && (motion.start.get(&cell)).is_none_or(|start| start.origin != node.frame.origin)
+            {
+                return true;
+            }
+            if let Some(CellSlot::Item(slot)) = node.slot
+                && let Some(list) =
+                    (self.nodes.get(node.parent as usize)).and_then(|p| p.list.as_ref())
+                && (list.slots.get(slot as usize)).is_some_and(|s| s.ready().is_none())
+            {
+                return true;
+            }
+            match self.row_cell(node.parent) {
+                Some(around) => cell = around,
+                None => return false,
+            }
+        }
     }
 
     /// Notes where `cells` are before their list places them, the first
@@ -105,7 +289,10 @@ impl<M: TextEngine> Core<M> {
             return;
         };
         let motion = &mut self.list_motion;
-        motion.appeared.extend(placed.new.iter().copied());
+        // Without an `update` every frame applies at once as it is.
+        if layout.update.is_none() {
+            return;
+        }
         let total = {
             let s = motion.scrolled.entry(list).or_insert(0.0);
             *s += scrolled;
@@ -195,7 +382,7 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Whether `key` is one of `cells` of list `list`, or inside one.
-    fn within(&self, mut key: Key, list: Key, cells: &FxHashSet<Key>) -> bool {
+    pub(super) fn within(&self, mut key: Key, list: Key, cells: &FxHashSet<Key>) -> bool {
         while key != NO_KEY && key != list {
             if cells.contains(&key) {
                 return true;

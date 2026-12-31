@@ -34,7 +34,7 @@ impl<M: TextEngine> Core<M> {
 
     /// Whether list `key` (`id`) or a nested `viewport="parent"` list whose
     /// spacer contributes to `key`'s layout still has visible cells waiting
-    /// for JS binds (`self.list_binds`) or JS render-slot holders
+    /// for binds (`self.list_binds`) or JS render-slot holders
     /// (`self.awaiting_renders`) before their real heights can be measured.
     pub(super) fn list_has_pending_rows(&self, key: Key, id: NodeId) -> bool {
         let affects = |list_key: Key| -> bool {
@@ -302,6 +302,8 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         node.hidden_in_text = hidden;
+        self.selected_texts_changed(key);
+        let node = &self.nodes[key as usize];
         if !node.created {
             // Its new view gets both (`ensure_created`).
             return;
@@ -322,6 +324,7 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         node.spare = spare;
+        self.selected_texts_changed(key);
         // A spare cell shows no row for views to follow (`follow.rs`).
         self.follow_changed |= !self.followers.is_empty();
         let node = &self.nodes[key as usize];
@@ -512,6 +515,7 @@ impl<M: TextEngine> Core<M> {
         // Not on the first layout: there is nothing to clamp yet.
         let grew = outer.is_none() && list.viewport > 0.0 && main > list.viewport;
         list.resized |= list.viewport > 0.0 && main != list.viewport;
+        list.grew |= grew;
         list.viewport = main;
         list.border_start = if outer.is_none() { cells_inset.0 } else { 0.0 };
         list.inset = inset;
@@ -534,21 +538,45 @@ impl<M: TextEngine> Core<M> {
             && list.follow_end.is_some()
             && !list.inverted
             && !list.pinned()
-            && list.content_len() + borders.0 < old_len
+            && list.content_len() + borders.0 < old_len - list.held
             && !list.user_owns_scroll()
         {
             let clamped = list.offset.min(list.end_offset());
             anchor += clamped - list.offset;
             list.offset = clamped;
         }
-        // A row growing under its own layout animation (a reveal) moves
-        // the end while its frames slide: a scroll to the new end would
-        // land at once, ahead of them, so the list keeps its place.
+        // A row or section growing along the list's axis under its own
+        // layout animation (a reveal) moves the end while its frames slide:
+        // a scroll to the new end would land at once, ahead of them, so the
+        // list keeps its place. A cross-axis or frame-only animation inside
+        // a cell does not push the end along.
         let revealing = !self.scoped_layout.is_empty() && {
+            let ratio = main_of(self.frame_ratio());
+            // A box's rounded extent can vary by 1 device pixel as content above
+            // shifts its origin; require growth beyond 1 device pixel to count as
+            // a reveal.
+            let one_px = if ratio > 0.0 { 1.01 / ratio } else { 0.0 };
             let scoped = &self.scoped_layout;
-            scoped.iter().any(|&(scope, ..)| {
-                self.key(scope)
-                    .is_ok_and(|k| k != key && self.is_within(k, key))
+            scoped.iter().any(|&(scope, _, own_frame)| {
+                if own_frame {
+                    return false;
+                }
+                let Ok(k) = self.key(scope) else {
+                    return false;
+                };
+                if k == key || !self.is_within(k, key) {
+                    return false;
+                }
+                let size = self.nodes[k as usize].frame.size;
+                let prev = if horizontal {
+                    size.width.0
+                } else {
+                    size.height.0
+                };
+                let prev = if prev.is_nan() { 0.0 } else { prev };
+                self.nodes[k as usize]
+                    .layout
+                    .is_some_and(|layout| main_of(self.rounded_layout(layout).size) - prev > one_px)
             })
         };
         let list = self.nodes[key as usize].list.as_mut().expect("list");
@@ -556,6 +584,8 @@ impl<M: TextEngine> Core<M> {
         // Inverted lists keep their distance from the end instead;
         // `maintainVisibleContentPosition` follows the end near it.
         anchor += list.anchor_end(anchor);
+        // Before the commands, which may send the list past its end.
+        list.hold_end();
         // The last scroll command's target moves as its cells are
         // measured: the list follows it.
         let mut retarget = None;
@@ -673,6 +703,13 @@ impl<M: TextEngine> Core<M> {
             self.commands.push((id, command));
         }
 
+        // Before new rows are bound: a row that changed is not measured yet.
+        let node = &mut self.nodes[key as usize];
+        if let (Some(list), Some(scroll)) = (&mut node.list, &node.scroll) {
+            let (x, y) = scroll.offset;
+            list.land_in_place(if horizontal { x } else { y }, anchor, &scrolls_to);
+        }
+
         // The components' own lists bind in the core, at once (their first
         // window's overscan a round of this commit later, within the cap
         // their viewport's rows set); the runtime's pace their overscan.
@@ -681,7 +718,16 @@ impl<M: TextEngine> Core<M> {
         list.paced = paced;
         list.cost_first = !paced;
         let mut binds = Vec::new();
-        let edges = list.update_window(&mut binds);
+        let turn = self.pace.turn;
+        let scrolled = list.has_turn_scroll();
+        let edges = list.update_window_for_turn(&mut binds, turn);
+        if !self.pace.in_turn && scrolled && !binds.is_empty() && list.sight_until == turn {
+            // Standalone commits without `begin_mount_turn` cover both this
+            // scroll commit (`turn`) and the immediate follow-up commit
+            // (`turn + 1`) that lays out the newly bound cells, without
+            // re-arming on subsequent idle commits.
+            list.sight_until = turn + 1;
+        }
         if edges.end {
             self.events.push(crate::element::JsEvent::Event(
                 id,
@@ -750,13 +796,13 @@ impl<M: TextEngine> Core<M> {
                 continue;
             }
             // A reclaimed row can become ready without a render. Measure
-            // it before computing any positions, without moving the anchor.
+            // it before computing any positions.
             *entry = geometry(self, index, slot.cell);
             if let Some(row) = entry
                 && self.awaiting_renders.binary_search(&row.cell).is_err()
             {
                 let list = self.nodes[key as usize].list.as_mut().expect("list");
-                list.measured_unknown(index, main_of(row.size));
+                anchor += list.measured_unknown(index, main_of(row.size));
             }
         }
         let list = self.nodes[key as usize].list.as_ref().expect("list");
@@ -807,8 +853,8 @@ impl<M: TextEngine> Core<M> {
                 bound_end = bound_end.max(cell_end);
             }
         }
-        let motion = outer.is_none() && self.list_motion.active();
-        if motion {
+        let motion = self.list_motion.active();
+        if motion && outer.is_none() {
             let cells: Vec<Key> = list
                 .slots
                 .iter()
@@ -1003,7 +1049,13 @@ impl<M: TextEngine> Core<M> {
             size_pt(cross, content_len)
         };
         self.note_list_content_size(key, content);
+        self.list_motion.appear(&placed);
         if let Some(o) = &outer {
+            if motion {
+                // Its scrolling is the view's around it: only the cells
+                // that show another row than they did are led here.
+                self.move_list_cells(key, id, horizontal, 0.0, placed);
+            }
             // The view around the list scrolls (the commit sends it at
             // its end; a scroll to an offset after the anchoring, which
             // it supersedes), and the list takes its new length in layout.
@@ -1017,7 +1069,8 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         // What the platforms scroll in the list's whole frame.
-        let content_len = content_len + borders.0;
+        let list = self.nodes[key as usize].list.as_ref().expect("list");
+        let content_len = content_len + borders.0 + list.held;
         let content = if horizontal {
             size_pt(content_len, cross + borders.1)
         } else {

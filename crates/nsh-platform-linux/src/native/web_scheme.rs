@@ -10,9 +10,9 @@
 //! request of a web view that does not serve the scheme fails.
 //!
 //! An answer is an HTTP 200 response with its `Content-Type`,
-//! `Content-Length` and `Access-Control-Allow-Origin: *` headers, so a
-//! page's scripts can `fetch` it whatever the page's origin (a page loaded
-//! from HTML has an opaque one) and read its type.
+//! `Content-Length` and, as `Access-Control-Allow-Origin`, the page's own
+//! origin ([`reader_origin`]), so the page's scripts can `fetch` it and read
+//! its type, and those of a frame of another site cannot.
 //!
 //! Each request is kept, on the main thread, until it is answered: an
 //! answer the app gives on the main thread finishes it at once, one given
@@ -32,7 +32,9 @@ use std::{
 };
 
 use gtk4::{gio, glib, prelude::*};
-use nsh_core::web_resource::{WebResource, WebResourceCancel, WebResourceRequest, WebUrlScheme};
+use nsh_core::web_resource::{
+    WebResource, WebResourceCancel, WebResourceRequest, WebUrlScheme, reader_origin,
+};
 
 use super::webkit::{LoadEvent, MessageHeaders, URISchemeRequest, URISchemeResponse, WebView};
 
@@ -40,12 +42,18 @@ use super::webkit::{LoadEvent, MessageHeaders, URISchemeRequest, URISchemeRespon
 struct Served {
     web: glib::WeakRef<WebView>,
     schemes: Vec<WebUrlScheme>,
+    /// The origin of the page shown ([`reader_origin`]), from when it
+    /// replaced the one before: the web view's URI can already be that of a
+    /// page still to come.
+    origin: String,
 }
 
 /// A request the app has not answered yet.
 struct Pending {
     request: URISchemeRequest,
     web: glib::WeakRef<WebView>,
+    /// The origin whose scripts may read the answer ([`reader_origin`]).
+    origin: String,
     cancel: WebResourceCancel,
 }
 
@@ -109,6 +117,7 @@ pub(super) fn serve(web: &WebView, schemes: &[WebUrlScheme]) -> Option<SchemeSer
         served.borrow_mut().push(Served {
             web: web.downgrade(),
             schemes: schemes.to_vec(),
+            origin: reader_origin(""),
         })
     });
     let server = SchemeServer {
@@ -116,6 +125,14 @@ pub(super) fn serve(web: &WebView, schemes: &[WebUrlScheme]) -> Option<SchemeSer
         committed: Some(web.connect_load_changed(|web, event| {
             if event == LoadEvent::Committed {
                 cancel_pending(web);
+                let origin = reader_origin(&web.uri().unwrap_or_default());
+                SERVED.with(|served| {
+                    for s in served.borrow_mut().iter_mut() {
+                        if s.web.upgrade().is_some_and(|w| &w == web) {
+                            s.origin.clone_from(&origin);
+                        }
+                    }
+                });
             }
         })),
     };
@@ -156,9 +173,12 @@ fn start(request: &URISchemeRequest) {
             .borrow()
             .iter()
             .find(|s| s.web.upgrade().is_some_and(|w| w == web))
-            .and_then(|s| s.schemes.iter().find(|s| s.scheme() == scheme).cloned())
+            .and_then(|s| {
+                let scheme = s.schemes.iter().find(|s| s.scheme() == scheme)?;
+                Some((scheme.clone(), s.origin.clone()))
+            })
     });
-    let Some(served) = served else {
+    let Some((served, origin)) = served else {
         fail(request);
         return;
     };
@@ -176,6 +196,7 @@ fn start(request: &URISchemeRequest) {
             Pending {
                 request: request.clone(),
                 web: web.downgrade(),
+                origin,
                 cancel,
             },
         )
@@ -202,7 +223,8 @@ fn finish(id: u64, answer: Option<WebResource>) {
     let headers = MessageHeaders::new_response();
     headers.append("Content-Type", &mime_type);
     headers.append("Content-Length", &length.to_string());
-    headers.append("Access-Control-Allow-Origin", "*");
+    headers.append("Access-Control-Allow-Origin", &pending.origin);
+    headers.append("Vary", "Origin");
     response.set_http_headers(headers);
     pending.request.finish_with_response(&response);
 }
@@ -211,4 +233,97 @@ fn finish(id: u64, answer: Option<WebResource>) {
 fn fail(request: &URISchemeRequest) {
     let error = glib::Error::new(gio::IOErrorEnum::NotFound, "the app does not serve it");
     request.finish_error(&error);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        rc::Rc,
+        time::{Duration, Instant},
+    };
+
+    use super::*;
+    use crate::native::webkit::{NetworkSession, UserContentManager};
+
+    /// Who reads `nsh-test-served:` in a page at `base`: the page, a frame of
+    /// its own origin and one of another.
+    fn reads(base: &str) -> Option<Vec<String>> {
+        let content = match UserContentManager::new() {
+            Ok(content) => content,
+            Err(err) => {
+                eprintln!("{err}: skipped");
+                return None;
+            }
+        };
+        assert!(content.register_script_message_handler("test"));
+        let heard = Rc::new(RefCell::new(Vec::new()));
+        content.connect_script_message_received("test", {
+            let heard = heard.clone();
+            move |message| heard.borrow_mut().push(message)
+        });
+        let session = NetworkSession::new_ephemeral().unwrap();
+        let web = WebView::new(&session, &content).unwrap();
+        let read = |who: &str| {
+            format!(
+                "<script>fetch('nsh-test-served://a/1').then((r) => r.text()).catch(() => 'refused')\
+                 .then((r) => top.postMessage('{who} ' + r, '*'))</script>"
+            )
+        };
+        let page = format!(
+            "<!doctype html><script>addEventListener('message', (e) => \
+             webkit.messageHandlers.test.postMessage(e.data))</script>{}\
+             <iframe srcdoc=\"{}\"></iframe>\
+             <iframe sandbox='allow-scripts' srcdoc=\"{}\"></iframe>",
+            read("page"),
+            read("own"),
+            read("other")
+        );
+        let served = WebUrlScheme::new("nsh-test-served", |request: WebResourceRequest| {
+            request.respond(WebResource::new("text/plain", *b"served"));
+        });
+        let pages = WebUrlScheme::new("nsh-test-page", {
+            let page = page.clone();
+            move |request: WebResourceRequest| {
+                request.respond(WebResource::new("text/html", page.clone().into_bytes()));
+            }
+        });
+        let _server = serve(&web, &[served.unwrap(), pages.unwrap()]);
+        if base.starts_with("nsh-test-page:") {
+            web.load_uri(base);
+        } else {
+            web.load_html(&page, Some(base));
+        }
+        let end = Instant::now() + Duration::from_secs(20);
+        let context = glib::MainContext::default();
+        while heard.borrow().len() < 3 {
+            assert!(Instant::now() < end, "{base}: only {:?}", heard.borrow());
+            context.iteration(false);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let mut heard = heard.take();
+        heard.sort();
+        Some(heard)
+    }
+
+    /// The page and a frame of its own origin read what the app serves; a
+    /// frame of another origin does not.
+    #[test]
+    fn the_page_reads_a_scheme_and_other_origins_do_not() {
+        crate::gtk_test::run(|| {
+            for base in [
+                "https://app.example/",
+                "https://App.example:8443/a",
+                "nsh-test-page://app/index.html",
+                "nsh-test-page://App:81/index.html",
+            ] {
+                if let Some(reads) = reads(base) {
+                    assert_eq!(
+                        reads,
+                        ["other refused", "own served", "page served"],
+                        "{base}"
+                    );
+                }
+            }
+        });
+    }
 }

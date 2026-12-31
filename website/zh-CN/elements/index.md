@@ -166,7 +166,7 @@ TSX 从 `nsh/base` 导入，Rust 从 `nsh_base` crate 导入。它们负责行�
 | `delayLongPress` | `.long_press_delay(ms)` | `number` | `500` | 按压变为长按前的毫秒数。 |
 | `hitSlop` | `.hit_slop(EdgeInsets::all(px(8.0)))` | `number \| Partial<Edges>` | | 把触摸区域扩展到边界之外，单位为点。 |
 
-`PressEvent` 为 `{ position, pagePosition, modifiers, clickCount }`：指针在视图中和在其根视图中的位置（`Point`）、按压开始时按住的修饰键，以及连续点击的次数（双击为 2）。平台不报告指针时，它是视图的原点，没有修饰键，点击一次。
+`PressEvent` 为 `{ position, pagePosition, modifiers, clickCount }`：指针在视图中和在其根视图中的位置（`Point`）、按压开始时按住的修饰键，以及连续点击的次数（双击为 2）。平台不报告指针时，它是视图的原点，没有修饰键，`clickCount` 为 0。在 Android 上，无障碍服务以操作形式执行的长按（TalkBack 的键盘快捷键）位于视图底部的起始角，与没有指针的 `onContextMenu` 相同，因此放在该处的菜单会在视图下方打开。TalkBack 的双击并按住则是在视图中央的一次触摸。
 
 样式键 `pointerEvents`（Rust 中为 `.pointer_events(PointerEvents::BoxNone)`，类为 `pointer-events-*`）决定视图及其中的视图接收哪些触摸：`"none"` 都不接收（其中设置了 `"auto"` 的视图会重新接收），`"box-none"` 只有其中的视图接收，`"box-only"` 只有视图本身接收（[触摸与手势](../docs/touch-and-gestures.md#pointerevents)）。
 
@@ -309,7 +309,7 @@ view()
 
 ### 滚轮
 
-`onWheel` 在鼠标滚轮或触控板在视图上滚动时触发：macOS、Windows、Linux、GPUI 后端和 Web 都支持，Android 支持平板或 Chromebook 所接鼠标的滚轮（DOM 的 `wheel`、GPUI 的 `ScrollWheelEvent`）。指针下方视图及其外层中，最近的监听者收到它。若该视图比指针下方所有滚动视图都更近，它就接管这次滚轮：系统不再滚动、缩放或捏合，因此页面里的画布可以在 Control + 滚轮时缩放、其他时候平移。若监听者的 `panActivation` 只指定了一个方向（如 `{ activeOffsetX, failOffsetY }`，Rust 为 `PanActivation::horizontal(..)`），它只接管这个方向的滚轮和 Control + 滚轮，其他方向交给外层的滚动视图，与横向滚动视图让纵向滚轮滚动页面相同：纵向页面里的时间轴接管横向滚轮，纵向滚轮照常滚动页面。监听的滚动视图，或包着滚动视图的外层视图，只是旁观：滚动视图照常滚动。一次滚动始终留在它去的地方，与滚动视图相同：接管了它的视图会收到这次滚动剩下的部分（触控板手势及其惯性、连续滚动的滚轮），即使指针离开了它；滚动视图已经开始的滚动，也不会被中途移到指针下的监听者抢走，那个监听者只是旁观。JS 无法事后取消原生滚动（主线程不等待 JS），所以是否接管由挂载的内容决定，与 `onContextMenu` 相同。
+`onWheel` 在鼠标滚轮或触控板在视图上滚动时触发：macOS、Windows、Linux、GPUI 后端和 Web 都支持，Android 支持平板或 Chromebook 所接鼠标的滚轮（DOM 的 `wheel`、GPUI 的 `ScrollWheelEvent`）。指针下方视图及其外层中，最近的监听者收到它。若该视图比指针下方所有滚动视图都更近，它就接管这次滚轮：系统不再滚动、缩放或捏合，因此页面里的画布可以在 Control + 滚轮时缩放、其他时候平移。若监听者的 `panActivation` 只指定了一个方向（如 `{ activeOffsetX, failOffsetY }`，Rust 为 `PanActivation::horizontal(..)`），它只接管这个方向的滚轮和 Control + 滚轮，其他方向交给外层的滚动视图，与横向滚动视图让纵向滚轮滚动页面相同：纵向页面里的时间轴接管横向滚轮，纵向滚轮照常滚动页面。监听的滚动视图，或包着滚动视图的外层视图，只是旁观：滚动视图照常滚动。一次滚动始终留在它去的地方，与滚动视图相同：收到这次滚动开头的视图，无论接管还是旁观，都会收到剩下的部分，即使列表把别的行滚到了指针下。触控板手势和随后的惯性滚动，以及网页版的连续滚轮，不论指针移到哪里都留在原来的视图。在 macOS、Windows、Linux 上和 GPUI 的同一个嵌入视图内，指针离第一格滚轮的位置达到 10 点时，下一格会在指针下方开始新的滚动。移动不足 10 点时仍留在原来的视图。滚动视图已经开始的滚动，也不会被中途移到指针下的监听者抢走：没有其他视图收到开头时，它才旁观剩下的部分。JS 无法事后取消原生滚动（主线程不等待 JS），所以是否接管由挂载的内容决定，与 `onContextMenu` 相同。
 
 | 属性 | Rust | 类型 | 说明 |
 |---|---|---|---|
@@ -430,6 +430,8 @@ view()
 | `onContextMenu` | `.on_context_menu(..)` | `(e: ContextMenuEvent) => void` | 在视图或其内部的视图上请求了上下文菜单。 |
 
 `ContextMenuEvent` 包含视图中的 `position`、根视图中的 `pagePosition`（`Menu.popup` 放置菜单的位置：`Menu.popup(items, e.pagePosition)`）、`modifiers` 以及 DOM 的 `pointerType`：指针为 `"mouse"`、`"pen"` 或 `"touch"`，键盘或读屏软件为 `null`，此时位置是视图的底部起始角，菜单放在这里就会出现在视图下方；Rust 中为 `position`、`page_position`、`modifiers` 和 `pointer_type`（`Option<PointerType>`）。从指针下方的视图向外，最近的一个监听者收到事件。如果比它更近的是文本输入框，或带有编辑菜单的可选中文本（Windows、GPUI 后端、浏览器），则显示它们自己的菜单。平台在按钮按下时根据已挂载的内容做出决定，因此处理函数在事后得到通知，不需要取消任何东西。`disabled` 的视图把这次点击留给外层最近的、未停用的监听者。在触摸屏上用长按打开菜单：用同一个函数处理 `onLongPress`。
+
+在 Windows 上，`Input` 获得焦点后，可以右键单击或按 Shift+F10、菜单键打开上下文菜单。如果有尚未报告的选区变化，输入框会先触发 `onSelectionChange`，再调用 `onContextMenu`。你可以根据最新选区决定是否启用“复制”和“剪切”。
 
 每个组件也都接受 `onContextMenu`（`<Button onContextMenu>`、`button().on_context_menu(..)`），以同样的 `ContextMenuEvent` 报告组件的根视图。在那里显示自己菜单的组件（`ContextMenu` 的 trigger）保留这个事件。`DataTable` 和 `Editor` 有自己的 `onContextMenu`，报告的是行和列，或文本中的位置。
 
@@ -647,7 +649,7 @@ view()
 | `measure()` | `measure()` | `ViewRef` | [视图的位置](../docs/touch-and-gestures.md)。 |
 | `reveal({ vertical?, horizontal?, animated? })` | `reveal(options)` | `ViewRef` | [滚动视图外围的滚动视图](../docs/scrolling.md#把视图滚到可见处)，让它显示出来。 |
 | `setSelection(start, end?)` | `set_selection(start, end)` | `InputRef` | 选中 `start..end`（UTF-16 单位）；省略 `end` 时为光标。 |
-| `insertText(text)` | `insert_text(text)` | `InputRef` | 以用户编辑的方式用 `text` 替换选区，是撤销历史中的一步（iOS、macOS、Linux、Web、无头测试）。 |
+| `insertText(text)` | `insert_text(text)` | `InputRef` | 以用户编辑的方式用 `text` 替换选区，是撤销历史中的一步（iOS、macOS、Linux、Windows、Android、Web、无头测试）。 |
 | `scrollTo({ x?, y?, animated? })` | `scroll_to(point, animated)` | `ScrollRef`、`ListRef` | 滚动到某个偏移量。 |
 | `zoomTo({ scale, x?, y?, animated? })` | `zoom_to(scale, center, animated)` | `ScrollRef`（可缩放的 `<Scroll>`） | 围绕内容中的某点缩放到 `scale`。 |
 | `scrollToOffset({ offset, animated? })` | `scroll_to_offset(offset, animated)` | `ListRef` | 沿列表方向滚动到某个偏移量。 |

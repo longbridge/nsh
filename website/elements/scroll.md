@@ -51,15 +51,16 @@ are methods of the `Scrollable` trait, which lists share.
 | `scrollable` | `.scrollable(..)` | `boolean` | `true` | The user can scroll it. |
 | `scrollbar` | `.scrollbar(..)` | `boolean \| ScrollbarTheme` | `true` | The scroll indicator shows: the platform's, or the app's [built-in bar](./scrollbar.md#built-in-bars) once it set a theme; an object is a theme of the view's own. |
 | `bounces` | `.bounces(..)` | `boolean` | `true` | Overscroll past the edges. |
-| `smoothWheel` | `.smooth_wheel(..)` | `boolean` | `false` | A mouse wheel's notches glide to where they point, eased in and out over 100–200 ms as in Chrome, a run of notches one motion. macOS, Windows, Linux and GPUI (not while the system reduces motion); iOS, Android and the web keep the system's and the browser's scrolling. Trackpads are unchanged. |
+| `smoothWheel` | `.smooth_wheel(..)` | `boolean` | the window's | A mouse wheel's notches glide to where they point, eased in and out over 100–200 ms as in Chrome, a run of notches one motion. macOS, Windows, Linux and GPUI (not while the system reduces motion); iOS, Android and the web keep the system's and the browser's scrolling. Trackpads are unchanged. A view that does not set it follows its window's [`smoothWheel`](../modules/nsh-desktop.md#attributes), `false` by default; set it there to include the scroll views inside `Tree`, `Editor` and other components. |
+| `wheelMomentum` | `.wheel_momentum(..)` | `boolean` | `false` | A mouse wheel scrolls with momentum: a notch moves at once and eases to rest, a fast run goes farther by the notch and coasts on a little once it stops, and turning back stops it. In place of `smoothWheel`'s glide, on the same platforms (not while the system reduces motion). Trackpads are unchanged. |
 | `wheelLineHeight` | `.wheel_line_height(px(..))` | `number` | `0` | How far a mouse wheel's line scrolls, in points; 0 keeps the platform's (10 on macOS, 16 on Windows, a length after the view's on Linux). 40 is what Chrome and Safari scroll a line on macOS. The desktops. |
 | `pagingEnabled` | `.paging(..)` | `boolean` | `false` | Stops at multiples of the viewport. |
 | `snapToInterval` | `.snap_interval(px(..))` | `number` | `0` | Stops at multiples of this length (0: off). |
-| `snapToOffsets` | `.snap_offsets(..)` | `number[]` | | Stops at these offsets. |
+| `snapToOffsets` | `.snap_offsets(..)` | `number[]` | | Stops at these offsets. A fling past the last or first one goes on to that end of the content, except on the web. |
 | `snapToAlignment` | `.snap_alignment(SnapAlignment::Center)` | `"start" \| "center" \| "end"` | `"start"` | Which point of an item aligns with the viewport with `snapToInterval`. |
 | `disableIntervalMomentum` | `.disable_interval_momentum(..)` | `boolean` | `false` | A fling moves one snap point at most. |
 | `decelerationRate` | `.deceleration(rate)` | `"normal" \| "fast" \| number` | platform | How fast a fling slows down: the velocity kept per millisecond (`normal` 0.998, `fast` 0.99). |
-| `contentInset` | `.content_inset(EdgeInsets { .. })` | `Partial<Edges>` | | Room around the content. |
+| `contentInset` | `.content_inset(EdgeInsets { .. })` | `Partial<Edges>` | | Room around the content. On macOS, Windows and Linux a view that gets the keyboard focus scrolls clear of it. |
 | `scrollbarInset` | `.scrollbar_inset(EdgeInsets { .. })` | `Partial<Edges>` | | Keeps the scroll indicator this far from the view's edges, clear of bars floating over it; the content still scrolls under them. |
 | `fadingEdgeLength` | `.fading_edge_length(FadingEdge { .. })` | `number \| { start?: number; end?: number }` | | Fades the content out over this many points at an edge with more content beyond it (`start`: top or left, `end`: bottom or right); the scroll indicator stays whole. |
 | `contentOffset` | `.content_offset(point(..))` | `{ x?, y? }` | | Where it starts. |
@@ -74,7 +75,7 @@ are methods of the `Scrollable` trait, which lists share.
 
 | Prop | Rust | Type | Description |
 |---|---|---|---|
-| `refreshing` | `.refreshing(..)` | `boolean` | The refresh spinner shows. |
+| `refreshing` | `.refreshing(..)` | `boolean` | The refresh spinner shows, on iOS and Android [below `contentInset`](../docs/scrolling.md#pull-to-refresh). |
 | `onRefresh` | `.on_refresh(..)` | `() => void` | The user pulled to refresh: start loading and set `refreshing` until it ends. |
 | `refreshIndicator` | `.refresh_indicator(Some(height))` | `{ height: number }` | The app draws its own indicator, `height` points tall: the platform's spinner is hidden, a pull refreshes once it reaches `height`, and refreshing keeps `height` above the content. A height of 0 or less is none. |
 | `pullValue` | `.pull_value(&value)` | `AnimatedValue` | An animated value fed with how far the view is pulled past its top (0 at rest, growing with the pull; the room kept above the content while it refreshes: `height` with `refreshIndicator`), for the app's indicator. |

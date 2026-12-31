@@ -1,0 +1,15 @@
+[package]
+name = "web-random-fixture"
+description = "Asks getrandom 0.3 and 0.4 for random bytes: the web's check that an app's Rust crates get them (tests/web/random)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nsh-core.workspace = true
+getrandom.workspace = true
+getrandom-04.workspace = true

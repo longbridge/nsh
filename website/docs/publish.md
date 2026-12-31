@@ -484,10 +484,11 @@ Once per app:
 | `name` | `android:label` | The name under the icon. The store name is set in Play Console. |
 | `version` | `versionName` | The version users see. |
 | `build` | `versionCode` | Must be higher than every version code uploaded for the app, on any track. |
-| `icon` | The launcher icon | One PNG, or an adaptive icon with a monochrome layer for themed icons ([Icons](./packaging.md#icons)). |
+| `icon` | The launcher icon | One SVG or PNG, or an adaptive icon with a monochrome layer for themed icons ([Icons](./packaging.md#icons)). |
 | `android.targetSdk` | `targetSdkVersion` | Default 35. Google Play requires a recent level for new apps and updates ([Target API level](./packaging.md#target-api-level)). |
 | `android.minSdk` | `minSdkVersion` | Default 26. Google Play does not offer the app to devices below it ([Minimum API level](./packaging.md#minimum-api-level)). |
 | `android.permissions` | `<uses-permission>` | Declared permissions; Play Console asks for a declaration for some of them ([Permissions](./packaging.md#permissions)). |
+| `android.features` | `<uses-feature>` | Hardware the app uses. Google Play offers the app only to devices with the features it requires ([Hardware features](./packaging.md#hardware-features)). |
 
 ### Build the bundle
 
@@ -502,8 +503,8 @@ of the shell history (`--keystore-password` works too). Without `--keystore` the
 which Google Play rejects. [Packaging: Android](./packaging.md#android) has the requirements (Android SDK, NDK for
 Rust apps, JDK).
 
-A release bundle carries `libnsh.so` without its symbols; the complete libraries are written beside the runtime in
-`symbols/<abi>/libnsh.so`. Upload them in Play Console (the bundle's Downloads → native debug symbols) to read native
+A release bundle carries `libnsh.so` without its symbols; [Android](./android.md#packaging) says where
+the complete libraries are. Upload them in Play Console (the bundle's Downloads → native debug symbols) to read native
 crash stacks in Android vitals.
 
 To try a bundle on a device before uploading, use [bundletool](https://github.com/google/bundletool):

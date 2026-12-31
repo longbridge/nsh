@@ -168,6 +168,41 @@ selects and date pickers that a phone shows as sheets keep their own limit, and 
 `popupClass` takes its place: a lower one subtracts the room the keyboard takes past the safe area
 (`keyboardFrame().height - safeArea().bottom`) itself.
 
+## The window buttons
+
+A sheet at the left, right or top reaches the window's top edge. In a window with a hidden title bar the system's
+window buttons are drawn over it: the traffic lights at the left on macOS, the window buttons at the right on Windows
+and usually on Linux. A close button in the panel's top corner then lies under the window's own. Start the panel below
+the title bar on the side that has the buttons, with [`titleBar()`](../modules/nsh-desktop.md#titlebar):
+
+```tsx tabs
+import { Sheet } from "nsh/base";
+import { titleBar } from "nsh/desktop";
+
+<Sheet
+  side="right"
+  popupClass="w-96 bg-white"
+  popupStyle={{ top: titleBar().right > 0 ? titleBar().height : 0 }}
+>
+  {/* … */}
+</Sheet>
+```
+
+```rust tabs
+use nsh_base::sheet;
+use nsh_core::{element::desktop::title_bar, prelude::*};
+
+sheet().side(Placement::Right).popup_style(move |s| {
+    let bar = title_bar();
+    s.w(px(384.0))
+        .top(if bar.right.0 > 0.0 { bar.top } else { px(0.0) })
+})
+```
+
+Leave out `h-full`: the panel is already as tall as the room it has, and a full height would push its bottom out of
+the window. A panel that should reach the top edge, such as a sidebar drawer, starts with a
+[`TitleBar`](./title-bar.md) row instead, which keeps its content clear of the buttons.
+
 ## Screen readers and keyboard focus
 
 A sheet is a modal dialog on every platform, as a [Dialog](./dialog.md) is. Screen readers hear it as a dialog named

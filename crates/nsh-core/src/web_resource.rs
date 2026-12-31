@@ -120,6 +120,32 @@ fn page_scheme(url: &str) -> Option<&str> {
     url.split_once(':').map(|(scheme, _)| scheme)
 }
 
+/// The origin whose scripts may read what a scheme serves
+/// (`Access-Control-Allow-Origin`): that of the page at `page`, the web
+/// view's own (its top document), as a request's `Origin` header names it.
+/// A frame of another site is refused by the engine, which still shows it
+/// the images it embeds. `null` for a page of no origin (HTML without a
+/// base URL, a file). Platform plumbing, not for apps.
+#[doc(hidden)]
+pub fn reader_origin(page: &str) -> String {
+    let page = crate::access::blob_origin(page).unwrap_or(page);
+    let Ok(url) = crate::url_host::ParsedUrl::parse(page) else {
+        return "null".into();
+    };
+    let scheme = url.scheme();
+    if matches!(scheme, "about" | "data" | "file" | "javascript") {
+        return "null".into();
+    }
+    // Engines write the host of an app's scheme in lower case too, and an
+    // origin without one as `scheme://`.
+    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    // `port` leaves out the scheme's default one, as an origin does.
+    match url.port() {
+        Some(port) => format!("{scheme}://{host}:{port}"),
+        None => format!("{scheme}://{host}"),
+    }
+}
+
 /// The scheme a web view's navigations may stay within besides what
 /// `webview.hosts` grants: that of the page the app itself opened last in
 /// it (`src`, `baseUrl` or `load`), when the web view serves that scheme.
@@ -316,6 +342,27 @@ mod tests {
             move |answer| answers.lock().unwrap().push(answer)
         });
         (request, cancel, answers)
+    }
+
+    #[test]
+    fn only_the_page_reads_a_scheme() {
+        for (page, origin) in [
+            ("https://app.example/a?b#c", "https://app.example"),
+            ("https://app.example:443/", "https://app.example"),
+            ("http://LOCALHOST:8080/", "http://localhost:8080"),
+            ("http://[::1]:8080/", "http://[::1]:8080"),
+            ("https://ada:pw@app.example/", "https://app.example"),
+            ("app-assets://app/index.html", "app-assets://app"),
+            ("app-assets://App:81/index.html", "app-assets://app:81"),
+            ("app-assets:///index.html", "app-assets://"),
+            ("blob:https://app.example/1-2", "https://app.example"),
+            ("about:blank", "null"),
+            ("data:text/html,hi", "null"),
+            ("file:///home/ada/index.html", "null"),
+            ("", "null"),
+        ] {
+            assert_eq!(reader_origin(page), origin, "{page}");
+        }
     }
 
     #[test]

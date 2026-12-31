@@ -349,7 +349,7 @@ pub struct DockAreaProps {
     /// (`ResizablePanelGroup`'s `renderHandle`). The handles at the docks'
     /// edges keep the indicator the classes style.
     pub render_handle: Prop<Option<Renderer<ResizeHandleContext>>>,
-    /// What screen readers say for each handle (an `adjustable` element):
+    /// What screen readers say for each handle (a `splitter` element):
     /// what dragging it resizes.
     pub handle_accessibility_label: Prop<Option<SharedString>>,
     /// The classes of each dock's frame.
@@ -1564,6 +1564,12 @@ fn dock_frame(a: AreaCx, placement: DockPlacement) -> AnyElement {
                                 return;
                             };
                             a.dock_drag.set(None);
+                            // Back where it started (the system took the
+                            // drag, or it never moved): the dock keeps its
+                            // size, which the area may show clamped.
+                            if *offset == Points::ZERO {
+                                return;
+                            }
                             end_dock_drag(a, placement, drag.from + *offset * sign);
                         })
                         .child(
@@ -1602,7 +1608,9 @@ fn dock_sizing(a: AreaCx, placement: DockPlacement) -> DockSizing {
         DockPlacement::Right => Some(DockPlacement::Left),
         _ => None,
     };
+    // An empty dock takes no room from the one across, open or not.
     let opposite = opposite
+        .filter(|&p| !a.is_dock_empty(p))
         .and_then(|p| {
             a.area.with(|area| {
                 area.dock(p)

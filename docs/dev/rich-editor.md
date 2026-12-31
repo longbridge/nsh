@@ -24,7 +24,7 @@ what is ported. A module ported from one names its source in its module doc; kee
 | `extensions/` | optional behavior as plugins: `history`, `keymap`, `input_rules`, `markdown` (Markdown shortcuts as you type, Markdown paste and copy, mapped by `MarkdownNames`); `starter`, the optional starter schema (paragraphs, headings, quotes, code, lists, images, the common marks) with its keymap and input rules |
 | `tables/` | prosemirror-tables: `TableMap`, `CellSelection`, `fix_tables`, the `table_editing` plugin, the table commands and Tiptap's table node specs (see "Tables") |
 | `details` | a foldable block (`details`): Tiptap's `details` / `detailsSummary` / `detailsContent`, the summary a block edited in place, the fold kept by the view (`extensions::kit::details_kit`, not in the starter) |
-| `formats/` | `DocFormat`: `JsonFormat`, `PlainTextFormat`, `MarkdownFormat` (names mapped by `MarkdownNames`; GFM task items read as `taskList` / `taskItem`, a run of them splitting a bullet list, and write as `- [x]` / `- [ ]`; Markdown read to 64 levels of blocks and inline content, deeper content as its text, so a paste of thousands of nested quotes cannot run the stack out), the clipboard's `slice_to_text` / `slice_from_text` |
+| `formats/` | `DocFormat`: `JsonFormat`, `PlainTextFormat`, `MarkdownFormat` (names mapped by `MarkdownNames`; GFM task items read as `taskList` / `taskItem`, a run of them splitting a bullet list, and write as `- [x]` / `- [ ]`; schemas with `details`, `detailsSummary`, `detailsContent` and `open` read paired `<details>` / `</details>` blocks around Markdown and single complete `<details>...</details>` HTML blocks, write `<details>` or `<details open>` with a single-line `<summary>` HTML element and Markdown body, omit them from `losses()`, leave `part_ends` unchanged, and pair `<details>` blocks across 16 KiB parts and adjacent `</details>` / `<details>` lines in a single linear pass; Markdown read to 64 levels of blocks and inline content, deeper content as its text, so a paste of thousands of nested quotes cannot run the stack out), the clipboard's `slice_to_text` / `slice_from_text` |
 
 The starter schema requires a paragraph at the start of each list item. When the reader fills in an empty
 paragraph before another block, the writer puts that block on the indented line immediately below the marker.
@@ -33,6 +33,11 @@ A blank line there would end the item.
 Blank lines can separate items in one Markdown list. The writer alternates `.` and `)` between adjacent ordered lists
 and `-` and `+` between adjacent bullet or task lists of the same type. Each container starts its own sequence.
 
+The Markdown reader takes its syntax tree from `TextView`'s (`text_view::markdown::read_tree`): emphasis beside
+Chinese, Japanese and Korean text follows the CJK-friendly rule, a bare URL ends where such text starts, and
+strikethrough takes two tildes. So what `TextView` shows bold is bold in the editor too, and stays so when the writer's
+Markdown is read again.
+
 The Markdown writer uses backtick fences for code blocks. It writes backticks and ASCII whitespace in a
 language as character references. This keeps the language in one token and line endings out of the code.
 
@@ -40,6 +45,8 @@ At the start of a paragraph line, the writer encodes the first space or tab as `
 The reference prevents Markdown from consuming the indentation or starting a new block. At the end of a
 paragraph or before a soft break, it encodes the last space or tab so Markdown keeps the whitespace and
 does not turn the soft break into a hard break. These rules also apply to copied inline content.
+At the start of a line, the writer encodes a soft break as a character reference. This keeps
+blank lines inside the paragraph and preserves its marks. A CRLF pair counts as one break.
 Explicit hard breaks and code keep their usual Markdown forms.
 
 Markdown trims both ends of a heading. After closing the inline marks, the writer encodes the outermost
@@ -57,6 +64,18 @@ When bold and italic start together, the Markdown writer opens the longer run fi
 marks and keeps schema order for ties. Closing both and reopening bold would write `*****`, which can leave
 literal asterisks on import. If a link or strikethrough splits the run, a character reference keeps an
 internal space or tab inside the reopened emphasis.
+
+The Markdown writer moves leading and trailing spaces, tabs, Unicode spaces and soft breaks outside
+emphasis and strikethrough delimiters. A mark that spans both lines stays open across the break.
+The delimiters touch the text, and adjacent words stay searchable in the Markdown source.
+If moving a space would leave a delimiter against a soft break, a character reference keeps
+that space inside the mark. A link whose label consists of Unicode spaces moves with its label
+when the enclosing mark has to close before it.
+
+CommonMark cannot open emphasis or strikethrough between a letter and punctuation, or close it
+between punctuation and a letter. The writer encodes the letter next to the delimiter as a
+character reference. For example, `**Plan.**&#78;ext` keeps the period bold and `Next` plain.
+The writer and `TextView` share the Unicode punctuation and symbol check in `mdast_parse.rs`.
 
 ## Steps and transactions
 
@@ -77,7 +96,9 @@ keystroke, a paste, a command, an IME commit. `EditorState::apply_transaction` a
 
 Positions are ProseMirror's linear positions: a text counts its length, a leaf node one, a node with content its two
 boundaries. Text lengths are UTF-16 code units, as the platforms' text systems and JS count them (texts are stored as
-UTF-8; `model::utf16_to_byte` converts). Commands and the view move by grapheme clusters, never inside one, and never
+UTF-8; `model::utf16_to_byte` converts). A single logical step keeps the UTF-16 offset
+at the converted byte boundary and counts only the units between it and the new stop. The grapheme cursor
+still sees the whole paragraph for context. Commands and the view move by grapheme clusters, never inside one, and never
 split a surrogate pair. An exception is a Backspace key in a script typed a code point per key (Hebrew,
 Arabic and the scripts beside them up to U+08FF, the Indic scripts from Devanagari to Sinhala, Thai, Lao,
 Tibetan, Myanmar, Khmer): it takes the code point before the caret alone (a vowel sign, a virama, the last
@@ -124,7 +145,15 @@ created. Its hooks:
 - Events: `handle_key_down`, `handle_text_input`, `handle_paste` are asked in plugin order and the first that returns
   `true` consumes the event; the view's default handling runs only when none does. Keymaps and input rules are plugins
   of this kind, so their order in the plugin list is their priority.
-- `decorations`: inline, view and node decorations the view draws without changing the document.
+- `decorations`: inline, replacement, view and node decorations change how the view draws the document.
+  An inline decoration with `display: none` in `attrs.style` hides text like Rust's `Decoration::conceal(from, to)`.
+  The editor checks the style directly, not `attrs.class`. Inline leaves such as images and mentions stay visible.
+  Both the native transaction and its JSON form carry the range and its `spec`. The view maps each run of
+  hidden text to a single drawn offset. The keyboard uses the inline map's zero-width text runs:
+  arrow keys step from the far edge in the direction of travel. When only hidden text separates a caret
+  from the block edge, the Backspace and Delete keymaps see the caret at that edge so they can join
+  blocks or lift list items without a separate selection transaction. Word deletion includes any hidden
+  text inside the deleted span. Linux visual movement keeps one caret stop per hidden range.
 - `view_created` / `view_updated` / `view_destroyed`: the plugin's part of a view's life.
 
 Asynchronous work (a link preview, a spell check, a server's answer) never edits a stored state: when the result comes
@@ -275,14 +304,17 @@ when the caret moves and once it holds 256 bytes; on iOS it is set to the text o
 instead (`sink_context`, 128 bytes at most), as UIKit's keyboard repeats a held Delete (and speeds up to words) only
 over text it sees before the input's caret; on macOS to the last 8 bytes of it (whole characters), what input methods
 that put a space between Chinese and Latin text read before the caret, and no more: the sink is a point wide, so each
-character it holds is a line of it, and the candidates open where its text ends. Because `empty_sink` can run more than
+character it holds is a line of it, and the candidates open where its text ends. The sink holds that context from the
+moment the view is made, as the keyboard `auto_focus` opens reads there whether a sentence begins. Because `empty_sink` can run more than
 once before the platform's next text report (for example a caret move or 8-byte context refill applied by AppKit,
 followed by a `Backspace` whose replacement `InputValue` is dropped when the next character lands first), `Sink::emptied`
 keeps both the text the platform last reported and any intermediate context values until the next `sink_edited`, matching
 the longest prefix the platform's text still extends. The platform's text stays while it still ends with that text, or is a
 shorter end of it that is not empty (a held Delete in a sink of 128 bytes leaves it shorter than the context, which reaches
-further back): setting it again would stop the held Delete. A platform drops a value that arrives after the user typed (iOS's
-`Input::set_value`) without telling the engine, so while `Sink::emptied` keeps a text, a move of the sink's caret waits
+further back): setting it again would stop the held Delete. Once a held Delete has emptied the sink, or was a key that
+left the deleted text in it, Android's `InputBox` edits the sink's text into the next context (`refill`): `setText` would
+restart the keyboard, which stops the held Delete as well. A platform drops a value that arrives after the user typed
+(iOS's `Input::set_value`) without telling the engine, so while `Sink::emptied` keeps a text, a move of the sink's caret waits
 50 ms for the text of an edit made there, as a forward move waits for an insertion's; a move followed without one shows
 the platform holds the value, and the kept texts are dropped (`follow_sink_caret`). Android and GPUI report an edit's caret
 after its text (UIKit and AppKit before it), so an app that answers the edit with a transaction (a space put before an "@")
@@ -337,7 +369,10 @@ shows it as `selected`, the caret being hidden. An atom drawn without a node vie
 turns `selectable` off (a mention, a hard break), is stepped over as one character. An Escape none of them takes collapses
 a selection to its head; with nothing selected, in a terminal, it blurs the editor, so the focus can leave it, and elsewhere it
 passes the key on to the binding below the editor's (`KeyBindingHandle::pass_on`), so the app's Escape shortcut
-runs (Escape stays bound for the plugins' own, a suggestion's). What follows the plugins is `key_default`. A key a JS plugin
+runs (Escape stays bound for the plugins' own, a suggestion's). With no such binding, an Escape inside a dialog goes
+back in its window (`Command::Back` to the window's root, from the core's `pass_key`), as one nothing used would: the
+platform took the key for the editor's. Any other key left at the end goes on to the app's bindings the same way, an app's
+Command+S, unless it repeats while held (`Rv::pass_on`). What follows the plugins is `key_default`. A key a JS plugin
 captured (`captureKeys`) is taken at once, so the press never waits for JS; `hand_back_later` awaits the handler's
 answer and, when it is `false` (ProseMirror's `handleKeyDown` returning `false`), runs `key_default` for the key in
 the focused view, outside a composition, unless the document or selection changed meanwhile (a key typed after it):
@@ -362,11 +397,14 @@ view's box is the range box the text engine placed its attachment at);
 a caret the pointer places at the caret's own position (a press or tap on it) keeps the stored marks, as in
 prosemirror-view, which dispatches no equal selection (`updateSelection`); the position decides, since such a press
 may change the caret's affinity;
-a drag extends through `create_selection_between`, and past the viewport's top or bottom it scrolls the view on a timer (the code `Editor`'s `AutoScroll` and `edge_speed`) and extends again at each step;
+a drag extends through `create_selection_between`. After a double or triple press, `DragOrigin` keeps both ends of
+the pressed word or textblock. As in a long press's sweep, dragging back past it anchors at its end.
+Past the viewport's top or bottom the drag scrolls the view on a timer (the code `Editor`'s `AutoScroll` and `edge_speed`) and extends again at each step;
 a drag from a press that selected a node keeps the node selected, and moves nothing, until the pointer gets past the
 node (`at_pressed_node`), so a click whose pointer wobbles is still a click. Paste: HTML through `transform_pasted_html` and the
 `clipboard_parser` (else the schema's), read by `DomParser::parse_from_clipboard`: HTML an editor copied carries
-`data-pm-slice` and comes back as the copied slice (its open depths, its whitespace, wrapped in its context again),
+`data-pm-slice` and comes back as the copied slice (its open depths, its whitespace, wrapped in its context again,
+at most as deep as HTML is read),
 other HTML is fitted to the selection (`parse_with_context`); else text through `transform_pasted_text`,
 `clipboard_text_parser` (else `slice_from_text`, its text with the stored marks when set and only else the marks at the
 selection: a format chosen with nothing selected goes on pasted text as on typed text, where ProseMirror's paste takes
@@ -701,7 +739,8 @@ not.
   `^` / `$` per line). Unless `literal`, `\n` `\r` `\t` `\\` in a plain `search` and in `replace` are the
   characters. A replacement expands `$&` (the match), `$1`..`$9` (a regexp's groups) and `$$`, one digit as
   `prosemirror-search`'s `parseReplacement`. Empty matches (`^`) are found for
-  replacement and get no decoration.
+  replacement and get no decoration. The caret selects an empty match at its position. Navigation skips that
+  match on both passes, including the scan after wrapping. A nonempty match at the caret remains eligible.
 - State: `apply` rebuilds the matches and decorations when the meta sets a query, and when a transaction changes
   the document or sets the selection (the range mapped through it), as `prosemirror-search` does: the match equal to
   the selection gets the active class. The plugin finds matches once per such transaction; a find bar showing
@@ -734,9 +773,13 @@ view reads: `cellMinWidth`, `resizable`, `lastColumnResizable`, `fullWidth`), `t
 
 - `TableMap` (`map.rs`): the grid of a table, each slot the offset of the cell covering it, computed as
   prosemirror-tables does with its `problems` (`TableProblem`: collisions, missing cells, overlong row spans,
-  disagreeing column widths, zero size). Spans read clamped to HTML's bounds (`colspan` 1..=1000, `rowspan`
+  disagreeing column widths, zero size). The width pass visits each cell once. It carries the column count of
+  active rowspans forward and subtracts each span's columns at the first row it no longer covers.
+  Spans read clamped to HTML's bounds (`colspan` 1..=1000, `rowspan`
   1..=65534), and a grid past `TableMap::MAX_SLOTS` (2^20) maps empty with `TableProblem::TooLarge`, which
-  `fix_tables` leaves alone, so untrusted JSON cannot size an allocation. `TableMap::get` computes it on every call so
+  `fix_tables` leaves alone, so untrusted JSON cannot size an allocation. What makes or grows a table refuses to go
+  past it too: `create_table`, adding a row or column, a paste of cells (its content then goes in as any other), a
+  repair, and the empty cells that fill a Markdown table's short rows. `TableMap::get` computes it on every call so
   no process-wide cache keeps table subtrees and schemas alive; `EditorState::table_map` (`state/editor_state.rs`)
   caches up to two recent tables by node identity across calls on the same document (shared across `fix_tables`,
   commands, `can()` checks, and view seeding), and the view keeps each drawn table's `TableData` (`TableMemo`) per

@@ -19,6 +19,7 @@
 
 use std::{
     cell::{Cell, Ref, RefCell, RefMut},
+    ops::ControlFlow,
     rc::{Rc, Weak},
 };
 
@@ -27,8 +28,8 @@ pub(crate) use nsh_core::scroll::ScrollState;
 use nsh_core::{
     Bounds, EventMask, NodeId, Points, TransformKind, ViewKind, ViewProps, ViewStyle,
     animation::AnimValues,
+    geometry::{Size, point},
 };
-use rustc_hash::FxHashSet;
 
 use crate::{geom::Mat4, render::DrawCx};
 
@@ -135,6 +136,9 @@ pub(crate) struct ViewState {
     pub(crate) overflow: Option<nsh_core::Bounds<Points>>,
     /// Running layout / style transitions and keyframes.
     pub(crate) live: Option<Box<crate::transition::Live>>,
+    /// The number of what it leaves the tree with, or of when it was found
+    /// not to leave ([`crate::transition::Removals`]).
+    pub(crate) leaves_with: std::cell::Cell<u32>,
 }
 
 impl ViewState {
@@ -165,6 +169,7 @@ impl ViewState {
             natives: Vec::new(),
             overflow: None,
             live: None,
+            leaves_with: Default::default(),
         }
     }
 
@@ -215,12 +220,19 @@ impl ViewState {
     /// `overflow`, its kind, or a shared element's move
     /// ([`nsh_core::transition::Live::clips_content`]).
     pub(crate) fn clips(&self) -> bool {
+        self.clips_at(false)
+    }
+
+    /// [`ViewState::clips`], or whether it does at `rest`: a running move may
+    /// clip only until it ends.
+    #[inline]
+    pub(crate) fn clips_at(&self, rest: bool) -> bool {
         self.style.overflow_hidden
             || matches!(
                 self.kind,
                 ViewKind::Scroll | ViewKind::Image | ViewKind::Stack | ViewKind::Input
             )
-            || self.live.as_ref().is_some_and(|l| l.clips_content())
+            || (!rest && self.live.as_ref().is_some_and(|l| l.clips_content()))
     }
 
     /// While a shared element's move scales its children
@@ -233,14 +245,84 @@ impl ViewState {
     /// Its transform (static entries, overridden by animated ones) around
     /// its transform origin, or `None` when it has none.
     pub(crate) fn transform(&self) -> Option<Mat4> {
-        let t = &self.style.transform;
-        let animated = self.anim.transform.iter().any(Option::is_some);
         let extra = self.live.as_ref().and_then(|l| l.extra());
-        if extra.is_none() && (t.ops().is_empty() || (!animated && t.is_identity())) {
+        self.transform_of(&self.style, self.frame.size, extra)
+    }
+
+    /// The frame it has once a running layout animation ends.
+    pub(crate) fn resting_frame(&self) -> nsh_core::Bounds<Points> {
+        let target = self.live.as_ref().and_then(|l| l.frame_target());
+        target.unwrap_or(self.frame)
+    }
+
+    /// Its frame, shift and transform once what moves it ends: a transition, a
+    /// layout animation, appearing, a page or a modal on its way (their
+    /// shift). A bound value counts as it is now.
+    fn resting_place(&self) -> (nsh_core::Bounds<Points>, (f32, f32), Option<Mat4>) {
+        let frame = self.resting_frame();
+        let shift = match self.kind {
+            ViewKind::Screen | ViewKind::Modal => (0.0, 0.0),
+            _ => self.shift,
+        };
+        let own = self.transform_of(self.resting_style(), frame.size, None);
+        (frame, shift, own)
+    }
+
+    /// Whether its frame alone says where it is: no transform (bound values
+    /// only change entries it has), shift or motion.
+    fn only_placed(&self) -> bool {
+        self.live.is_none() && self.shift == (0.0, 0.0) && self.style.transform.ops().is_empty()
+    }
+
+    /// Its style once a running transition ends.
+    fn resting_style(&self) -> &ViewStyle {
+        let target = self.live.as_ref().and_then(|l| l.style_target());
+        target.unwrap_or(&self.style)
+    }
+
+    /// Whether `style`, about to be its style, clips or comes to rest
+    /// elsewhere than the one it has or is on its way to.
+    pub(crate) fn rests_elsewhere(&self, style: &ViewStyle) -> bool {
+        let old = self.resting_style();
+        old.overflow_hidden != style.overflow_hidden
+            || old.transform != style.transform
+            || (!style.transform.ops().is_empty() && old.transform_origin != style.transform_origin)
+    }
+
+    /// Whether a new frame at rest, `to` after `from`, may move what is in
+    /// sight of what it holds. A new size alone does where it clips, scrolls
+    /// or has a transform: not in a column that grows with its last row.
+    pub(crate) fn moves_bars(
+        &self,
+        from: nsh_core::Bounds<Points>,
+        to: nsh_core::Bounds<Points>,
+    ) -> bool {
+        from.origin != to.origin || self.clips() || !self.resting_style().transform.ops().is_empty()
+    }
+
+    fn size_at(&self, rest: bool) -> Size<Points> {
+        if rest {
+            self.resting_frame().size
+        } else {
+            self.frame.size
+        }
+    }
+
+    /// The transform `style` gives a view of `size`, its bound entries as
+    /// they are now, with `extra` added.
+    fn transform_of(
+        &self,
+        style: &ViewStyle,
+        size: Size<Points>,
+        extra: Option<nsh_core::transition::Extra>,
+    ) -> Option<Mat4> {
+        let t = &style.transform;
+        let animated = || self.anim.transform.iter().any(Option::is_some);
+        if extra.is_none() && (t.ops().is_empty() || (!animated() && t.is_identity())) {
             return None;
         }
-        let (w, h) = (self.frame.size.width.0, self.frame.size.height.0);
-        let o = self.style.transform_origin;
+        let (w, h) = (size.width.0, size.height.0);
+        let o = style.transform_origin;
         let at = |l: nsh_core::geometry::DefiniteLength, side: f32| {
             l.to_points(
                 nsh_core::geometry::AbsoluteLength::Points(Points(side)),
@@ -250,8 +332,8 @@ impl ViewState {
         };
         let (ox, oy, oz) = (at(o.x, w), at(o.y, h), o.z.0);
         let mut m = Mat4::new().translate_3d(ox, oy, oz);
-        for (i, op) in t.ops().iter().enumerate() {
-            let v = self.anim.transform[i].unwrap_or(op.value);
+        for op in t.animated_ops(&self.anim.transform) {
+            let v = op.value;
             m = match op.kind {
                 TransformKind::TranslateX => m.translate(v, 0.0),
                 TransformKind::TranslateY => m.translate(0.0, v),
@@ -283,12 +365,22 @@ impl ViewState {
         frame: nsh_core::Bounds<Points>,
         shift: (f32, f32),
     ) -> (f32, f32) {
+        self.child_origin_in(self.frame.size, frame, shift)
+    }
+
+    /// [`ViewState::child_origin`] were this view of `size`.
+    fn child_origin_in(
+        &self,
+        size: Size<Points>,
+        frame: nsh_core::Bounds<Points>,
+        shift: (f32, f32),
+    ) -> (f32, f32) {
         if let Some(s) = self.scroll.as_ref().filter(|s| s.zooms() || s.zoom != 1.0) {
             let at = nsh_core::geometry::point(
                 frame.origin.x + Points(shift.0),
                 frame.origin.y + Points(shift.1),
             );
-            let p = s.to_viewport(self.frame.size, at);
+            let p = s.to_viewport(size, at);
             return (p.x.0, p.y.0);
         }
         let (sx, sy) = self.scroll.as_ref().map_or((0.0, 0.0), |s| {
@@ -297,7 +389,7 @@ impl ViewState {
         });
         let mut x = frame.origin.x.0 - sx + shift.0;
         if self.scroll.as_ref().is_some_and(|s| s.mirrored) {
-            x = self.frame.size.width.0 - x - frame.size.width.0;
+            x = size.width.0 - x - frame.size.width.0;
         }
         (x, frame.origin.y.0 - sy + shift.1)
     }
@@ -325,6 +417,29 @@ impl ViewState {
         self.scale_content(m)
     }
 
+    /// [`ViewState::child_matrix`], or at `rest` the one once what moves the
+    /// child or this view ends: `Err` with the move of a child that is only
+    /// placed.
+    fn child_place(&self, child: &ViewState, rest: bool) -> Result<Mat4, (f32, f32)> {
+        let (f, shift, own) = if rest {
+            child.resting_place()
+        } else {
+            (child.frame, child.shift, child.transform())
+        };
+        let (x, y) = self.child_origin_in(self.size_at(rest), f, shift);
+        let z = self.child_scale();
+        let scales = !rest && self.live.is_some();
+        if z == 1.0 && own.is_none() && !scales {
+            return Err((x, y));
+        }
+        let local = Mat4::new().translate(x, y).scale(z, z);
+        let m = match own {
+            Some(t) => Mat4::mul(&t, &local),
+            None => local,
+        };
+        Ok(if scales { self.scale_content(m) } else { m })
+    }
+
     /// `m`, a child's transform into its coordinates, then the scale a
     /// shared element's move draws its children at ([`Self::content_scale`]):
     /// drawing and hit testing both go through it.
@@ -339,6 +454,9 @@ impl ViewState {
 /// Called when a view of the tree changed: the root's surface draws again.
 pub(crate) type Invalidate = Rc<dyn Fn()>;
 
+/// One built-in bar off its edge in [`Node::scrolls`].
+const BAR_OFF: u64 = 1 << 32;
+
 struct Node {
     state: RefCell<ViewState>,
     parent: RefCell<Weak<Node>>,
@@ -347,7 +465,38 @@ struct Node {
     invalidate: RefCell<Option<Invalidate>>,
     /// Scroll views in this subtree, including this view. Nested bars
     /// follow a parent that scrolled without walking the other children.
-    scrolls: Cell<u32>,
+    /// In the upper half ([`BAR_OFF`]) those whose built-in bar is off its
+    /// edge.
+    scrolls: Cell<u64>,
+}
+
+impl Node {
+    /// The node it is in, without a reference of its own to it: a look up the
+    /// tree takes none at each step.
+    ///
+    /// # Safety
+    ///
+    /// No view may be put in the tree, taken out of it or let go while the
+    /// result is used.
+    #[inline]
+    unsafe fn parent(&self) -> Option<&Node> {
+        let parent = self.parent.borrow();
+        // SAFETY: the count says that something owns the parent, and by the
+        // contract above it still does while the result is used.
+        (parent.strong_count() != 0).then(|| unsafe { &*parent.as_ptr() })
+    }
+
+    /// Reads what redraws the surface it is in: its outermost node has it.
+    /// `read` must not change the tree.
+    fn with_invalidate<R>(&self, read: impl FnOnce(&Option<Invalidate>) -> R) -> R {
+        let mut node = self;
+        // SAFETY: only links are read on the way, and `read`, which gets no
+        // view, does not change the tree.
+        while let Some(parent) = unsafe { node.parent() } {
+            node = parent;
+        }
+        read(&node.invalidate.borrow())
+    }
 }
 
 thread_local! {
@@ -366,6 +515,71 @@ pub(crate) fn a11y_epoch() -> u64 {
 pub(crate) fn bump_a11y_epoch() {
     A11Y_EPOCH.with(|e| e.set(e.get().wrapping_add(1)));
 }
+
+/// The parent of the views a batch placed last ([`NshView::moved_beside`]).
+#[derive(Default)]
+pub(crate) struct Placed {
+    /// Its address, 0 for none.
+    parent: usize,
+    /// [`NshView::scrolls_across`] of its views, once asked.
+    scrolls: Option<Option<bool>>,
+    /// [`NshView::sight_of_children`] of the parent, once asked.
+    sight: Option<Option<Edges>>,
+}
+
+impl Placed {
+    /// Whether every bar in `view`, just placed `from` one frame `to` another,
+    /// stays at the edge of its scroll view: it is there, and that side of
+    /// `view` is in sight, or nothing of `view` is. A row that only goes on
+    /// along the scroll view it is in needs only the first: its bars are
+    /// placed as that scrolls.
+    #[inline]
+    pub(crate) fn keeps_bars(
+        &mut self,
+        view: &NshView,
+        from: Bounds<Points>,
+        to: Bounds<Points>,
+    ) -> bool {
+        if from.size != to.size {
+            return false;
+        }
+        let across = *self.scrolls.get_or_insert_with(|| view.scrolls_across());
+        if across.is_some_and(|across| {
+            if across {
+                from.origin.y == to.origin.y
+            } else {
+                from.origin.x == to.origin.x
+            }
+        }) {
+            // One that is off would be left hanging over the content.
+            return view.0.scrolls.get() < BAR_OFF;
+        }
+        self.has_bars_at_edge(view, to)
+    }
+
+    /// [`Placed::keeps_bars`] of a view that goes anywhere else.
+    #[inline(never)]
+    fn has_bars_at_edge(&mut self, view: &NshView, to: Bounds<Points>) -> bool {
+        let Some((right, bottom)) = view.bars_at() else {
+            return false;
+        };
+        if !right && !bottom {
+            return true;
+        }
+        let sight = self
+            .sight
+            .get_or_insert_with(|| view.parent_view()?.sight_of_children());
+        sight.is_some_and(|[left, top, sight_right, sight_bottom]| {
+            let (x, y) = (to.origin.x.0, to.origin.y.0);
+            let (end, foot) = (x + to.size.width.0, y + to.size.height.0);
+            let hidden = x >= sight_right || y >= sight_bottom || end <= left || foot <= top;
+            hidden || ((!right || end <= sight_right) && (!bottom || foot <= sight_bottom))
+        })
+    }
+}
+
+/// Left, top, right and bottom.
+type Edges = [f32; 4];
 
 /// The view of one node (a cheap, reference-counted handle).
 #[derive(Clone)]
@@ -402,7 +616,7 @@ impl NshView {
             parent: RefCell::new(Weak::new()),
             children: RefCell::new(Vec::new()),
             invalidate: RefCell::new(None),
-            scrolls: Cell::new(u32::from(kind == ViewKind::Scroll)),
+            scrolls: Cell::new(u64::from(kind == ViewKind::Scroll)),
         }))
     }
 
@@ -448,15 +662,7 @@ impl NshView {
     /// one).
     pub(crate) fn changed(&self) {
         bump_a11y_epoch();
-        let mut node = self.0.clone();
-        loop {
-            let parent = node.parent.borrow().upgrade();
-            match parent {
-                Some(p) => node = p,
-                None => break,
-            }
-        }
-        let invalidate = node.invalidate.borrow().clone();
+        let invalidate = self.0.with_invalidate(Clone::clone);
         if let Some(f) = invalidate {
             f();
         }
@@ -467,22 +673,125 @@ impl NshView {
         self.changed();
     }
 
-    /// True when it is in a tree with a surface (its root draws).
-    pub(crate) fn attached(&self) -> bool {
-        let mut node = self.0.clone();
-        loop {
-            let parent = node.parent.borrow().upgrade();
-            match parent {
-                Some(p) => node = p,
-                None => break,
+    /// [`NshView::moved`] of one of the views a batch places or restyles one
+    /// after the other: those of one parent, as the rows of a list, ask for a
+    /// frame once.
+    pub(crate) fn moved_beside(&self, last: &mut Placed) {
+        let parent = {
+            let parent = self.0.parent.borrow();
+            let inside = parent.strong_count() > 0;
+            if inside { parent.as_ptr() as usize } else { 0 }
+        };
+        if parent != 0 && parent == last.parent {
+            bump_a11y_epoch();
+        } else {
+            self.changed();
+            *last = Placed {
+                parent,
+                ..Placed::default()
+            };
+        }
+    }
+
+    /// Whether the scroll view it is a row of, itself the parent or around a
+    /// parent that clips nothing, scrolls across (`Some(true)`) or down; `None`
+    /// for no row.
+    fn scrolls_across(&self) -> Option<bool> {
+        let across = |s: &ViewState| s.scroll.as_ref().map(|s| s.horizontal);
+        let parent = self.0.parent.borrow().upgrade()?;
+        let state = parent.state.borrow();
+        if state.scroll.is_some() || state.clips() {
+            return across(&state);
+        }
+        let around = parent.parent.borrow().upgrade()?;
+        across(&around.state.borrow())
+    }
+
+    /// Whether built-in bars in this view are at the right edge of their
+    /// scroll views, and whether some are at the bottom one. `None` when one
+    /// was moved from there, or that is not easy to say: each scroll view in
+    /// this one is a child that lies within it and holds no other. Nor are
+    /// all children read of a view with many.
+    #[inline]
+    fn bars_at(&self) -> Option<(bool, bool)> {
+        const MANY: u32 = 32;
+        let s = self.state();
+        let (mut right, mut bottom) = (false, false);
+        let mut bar = |s: &ScrollState| {
+            let any = s.sticky.iter().any(|c| c.pinned);
+            right |= any && !s.horizontal;
+            bottom |= any && s.horizontal;
+            let at = s.bar_shift;
+            any.then_some(at.x.0 == 0.0 && at.y.0 == 0.0)
+        };
+        let own = s.scroll.as_ref();
+        if own.and_then(&mut bar) == Some(false) {
+            return None;
+        }
+        let mut others = 0;
+        for child in self.0.children.borrow().iter() {
+            match child.scroll_count() {
+                0 if others < MANY => {
+                    others += 1;
+                    continue;
+                }
+                1 if own.is_none() => {}
+                _ => return None,
+            }
+            let c = child.state();
+            let Some(at_edge) = bar(c.scroll.as_ref()?) else {
+                continue;
+            };
+            let (at, size) = (c.frame.origin, c.frame.size);
+            let within = (at.x.0 >= 0.0 && at.y.0 >= 0.0)
+                && at.x.0 + size.width.0 <= s.frame.size.width.0
+                && at.y.0 + size.height.0 <= s.frame.size.height.0;
+            if !(at_edge && within && c.only_placed()) {
+                return None;
             }
         }
-        node.invalidate.borrow().is_some()
+        (!(right || bottom) || s.only_placed()).then_some((right, bottom))
+    }
+
+    /// True when it is in a tree with a surface (its root draws).
+    pub(crate) fn attached(&self) -> bool {
+        self.0.with_invalidate(Option::is_some)
     }
 
     /// The view's parent view, if it is attached to one.
     pub(crate) fn parent_view(&self) -> Option<NshView> {
         self.0.parent.borrow().upgrade().map(NshView)
+    }
+
+    /// Whether it is in another view.
+    #[inline]
+    pub(crate) fn has_parent(&self) -> bool {
+        self.0.parent.borrow().strong_count() != 0
+    }
+
+    /// Whether `parent` is the view it is in.
+    #[inline]
+    pub(crate) fn is_in(&self, parent: &NshView) -> bool {
+        std::ptr::eq(self.0.parent.borrow().as_ptr(), Rc::as_ptr(&parent.0))
+    }
+
+    /// The nearest view around it at whose state `f` breaks with true; none
+    /// if it breaks with false first. `f` must not change the tree: it only
+    /// gets the state of each, and those in [`crate::transition`] read it.
+    pub(crate) fn find_around(
+        &self,
+        mut f: impl FnMut(&ViewState) -> ControlFlow<bool>,
+    ) -> Option<NshView> {
+        let mut node = &*self.0;
+        // SAFETY: nothing here changes the tree, nor does `f` (above).
+        while let Some(parent) = unsafe { node.parent() } {
+            match f(&parent.state.borrow()) {
+                ControlFlow::Continue(()) => node = parent,
+                ControlFlow::Break(true) => return node.parent.borrow().upgrade().map(NshView),
+                ControlFlow::Break(false) => return None,
+            }
+        }
+        None
     }
 
     /// Its child views, bottom to top.
@@ -545,7 +854,8 @@ impl NshView {
     /// through them: a scroll view's, and a list's in its parent's viewport
     /// (`ViewProps::screen_order`), as they are on screen (a list's
     /// recycled cells are not in their rows' order in the tree:
-    /// [`nsh_core::scroll::reading_order`]), any other view's bottom to top.
+    /// [`nsh_core::scroll::reading_order`]; from the right where it is laid
+    /// out so, `ViewProps::right_to_left`), any other view's bottom to top.
     pub(crate) fn with_children_in_reading_order<R>(&self, f: impl FnOnce(&[NshView]) -> R) -> R {
         let sorted = self.try_state().and_then(|s| {
             let axis = match &s.scroll {
@@ -553,6 +863,20 @@ impl NshView {
                 Some(_) => nsh_core::geometry::Axis::Vertical,
                 None => s.props.screen_order?,
             };
+            if s.props.right_to_left {
+                let mut placed: Vec<_> = self.with_children(|kids| {
+                    let from_right = |v: &NshView| {
+                        v.try_state().map_or_else(Default::default, |s| {
+                            // The sum is rounded: `reading_order`.
+                            let right = s.frame.right().0 + 196_608.0;
+                            point(Points(-right), s.frame.origin.y)
+                        })
+                    };
+                    kids.iter().map(|v| (from_right(v), v.clone())).collect()
+                });
+                nsh_core::scroll::reading_order(axis, &mut placed, |(at, _)| *at);
+                return Some(placed.into_iter().map(|(_, v)| v).collect());
+            }
             let mut kids = self.child_views();
             nsh_core::scroll::reading_order(axis, &mut kids, |v| {
                 v.try_state()
@@ -578,8 +902,7 @@ impl NshView {
             .unwrap_or(children.len());
         children.insert(at, self.clone());
         drop(children);
-        parent.track_scrolls(self.scroll_count(), true);
-        parent.changed();
+        parent.scrolls_changed(self.0.scrolls.get(), true);
     }
 
     /// Takes this view out of its parent.
@@ -587,10 +910,13 @@ impl NshView {
         bump_a11y_epoch();
         let parent = self.0.parent.replace(Weak::new()).upgrade();
         if let Some(parent) = parent {
-            parent.children.borrow_mut().retain(|c| c != self);
+            let mut children = parent.children.borrow_mut();
+            if let Some(at) = children.iter().position(|c| c == self) {
+                children.remove(at);
+            }
+            drop(children);
             let parent = NshView(parent);
-            parent.track_scrolls(self.scroll_count(), false);
-            parent.changed();
+            parent.scrolls_changed(self.0.scrolls.get(), false);
         }
     }
 
@@ -601,28 +927,25 @@ impl NshView {
             return;
         }
         if children.len() == 1 {
-            if children[0].parent_view().as_ref() == Some(self) {
+            if children[0].is_in(self) {
                 children[0].unparent();
             }
             return;
         }
-        let mut removed = FxHashSet::with_capacity_and_hasher(children.len(), Default::default());
-        let mut removed_scrolls = 0u32;
+        let mut removed = false;
+        let mut removed_scrolls = 0u64;
         for child in children {
-            if child.parent_view().as_ref() == Some(self) && removed.insert(child.ptr_id()) {
-                removed_scrolls += child.scroll_count();
+            if child.is_in(self) {
+                removed = true;
+                removed_scrolls += child.0.scrolls.get();
                 child.0.parent.replace(Weak::new());
             }
         }
-        if removed.is_empty() {
+        if !removed {
             return;
         }
-        self.track_scrolls(removed_scrolls, false);
-        self.0
-            .children
-            .borrow_mut()
-            .retain(|c| !removed.contains(&c.ptr_id()));
-        self.changed();
+        self.0.children.borrow_mut().retain(|c| c.is_in(self));
+        self.scrolls_changed(removed_scrolls, false);
     }
 
     /// Drops parent and child links on a detached view in $O(1)$ (used by
@@ -631,17 +954,29 @@ impl NshView {
         bump_a11y_epoch();
         self.0.parent.replace(Weak::new());
         self.0.children.borrow_mut().clear();
+        if let Some(s) = &mut self.0.state.borrow_mut().scroll {
+            s.bar_shift = Default::default();
+        }
         self.0
             .scrolls
-            .set(u32::from(self.kind() == ViewKind::Scroll));
+            .set(u64::from(self.kind() == ViewKind::Scroll));
     }
 
-    fn track_scrolls(&self, count: u32, attached: bool) {
+    /// The built-in bar of this scroll view goes off its edge, or back.
+    pub(crate) fn bar_goes_off(&self, off: bool) {
+        self.scrolls_changed(BAR_OFF, off);
+    }
+
+    /// [`NshView::changed`] as views with `count` scroll views in them
+    /// ([`Node::scrolls`]) come into this view (`attached`) or leave it: every
+    /// view up to the root counts them.
+    fn scrolls_changed(&self, count: u64, attached: bool) {
         if count == 0 {
-            return;
+            return self.changed();
         }
-        let mut cur = Some(self.0.clone());
-        while let Some(node) = cur {
+        bump_a11y_epoch();
+        let mut node = &*self.0;
+        loop {
             let current = node.scrolls.get();
             debug_assert!(attached || current >= count);
             node.scrolls.set(if attached {
@@ -649,13 +984,22 @@ impl NshView {
             } else {
                 current.saturating_sub(count)
             });
-            cur = node.parent.borrow().upgrade();
+            // SAFETY: only counts are written on the way, not the tree.
+            match unsafe { node.parent() } {
+                Some(parent) => node = parent,
+                None => break,
+            }
+        }
+        let invalidate = node.invalidate.borrow().clone();
+        if let Some(f) = invalidate {
+            f();
         }
     }
 
     /// Scroll views in this subtree, including this view.
+    #[inline]
     pub(crate) fn scroll_count(&self) -> u32 {
-        self.0.scrolls.get()
+        self.0.scrolls.get() as u32
     }
 
     /// Hosts `item` at `rect` (or moves it there).
@@ -707,32 +1051,87 @@ impl NshView {
     /// ([`ScrollState::thumb_within`]), so its bar stays in view. Its own
     /// bounds when nothing clips it.
     pub(crate) fn visible_bounds(&self) -> Bounds<Points> {
-        let size = self.state().frame.size;
-        let full = Bounds::new(Default::default(), size);
-        let (mut left, mut top) = (0.0f32, 0.0f32);
-        let (mut right, mut bottom) = (size.width.0, size.height.0);
-        // This view's coordinates to `view`'s.
-        let mut m = Mat4::new();
+        self.visible_part(false)
+    }
+
+    /// [`NshView::visible_bounds`] with every view around it where it comes
+    /// to rest, so a built-in bar placed while a page slides in is in its
+    /// place when that ends.
+    pub(crate) fn resting_visible_bounds(&self) -> Bounds<Points> {
+        self.visible_part(true)
+    }
+
+    fn visible_part(&self, rest: bool) -> Bounds<Points> {
+        let size = self.state().size_at(rest);
+        let full = [0.0, 0.0, size.width.0, size.height.0];
+        let [left, top, right, bottom] = self.in_sight(full, rest).unwrap_or(full);
+        Bounds::new(
+            nsh_core::geometry::point(Points(left), Points(top)),
+            nsh_core::geometry::size(
+                Points((right - left).max(0.0)),
+                Points((bottom - top).max(0.0)),
+            ),
+        )
+    }
+
+    /// What of its plane will be in sight, for the frames of its children;
+    /// `None` where they are not only placed. A size that clips nothing does
+    /// not count: it may still change in the same batch.
+    fn sight_of_children(&self) -> Option<Edges> {
+        let (part, by) = {
+            let s = self.state();
+            let by = match &s.scroll {
+                Some(scroll) if scroll.zooms() || scroll.zoom != 1.0 || scroll.mirrored => {
+                    return None;
+                }
+                _ => s.child_origin_in(Size::default(), Bounds::default(), (0.0, 0.0)),
+            };
+            let part = if s.clips_at(true) {
+                let size = s.size_at(true);
+                [0.0, 0.0, size.width.0, size.height.0]
+            } else {
+                [f32::MIN, f32::MIN, f32::MAX, f32::MAX]
+            };
+            (part, by)
+        };
+        let [left, top, right, bottom] = self.in_sight(part, true)?;
+        Some([left - by.0, top - by.1, right - by.0, bottom - by.1])
+    }
+
+    /// What the views around it leave of `part` of this view, or `None` when
+    /// a transform cannot be undone.
+    fn in_sight(&self, part: Edges, rest: bool) -> Option<Edges> {
+        let [mut left, mut top, mut right, mut bottom] = part;
+        // This view's coordinates to `view`'s: `at` alone while the views are
+        // only placed, `turned` from the first with a transform or zoom.
+        let mut at = (0.0f32, 0.0f32);
+        let mut turned: Option<Mat4> = None;
         let mut view = self.clone();
         while let Some(parent) = view.parent_view() {
-            {
-                let local = parent.state().child_matrix(&view.state());
-                m = Mat4::mul(&m, &local);
-            }
-            let clip = {
-                let p = parent.state();
-                p.clips()
-                    .then_some((p.frame.size.width.0, p.frame.size.height.0))
+            let (local, clip) = {
+                let (p, c) = (parent.state(), view.state());
+                let clip = p.clips_at(rest).then(|| p.size_at(rest));
+                (p.child_place(&c, rest), clip)
             };
-            if let Some((w, h)) = clip {
-                let mut min = (f32::MAX, f32::MAX);
-                let mut max = (f32::MIN, f32::MIN);
-                for (cx, cy) in [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)] {
-                    let Some((x, y)) = m.unproject(cx, cy) else {
-                        return full;
-                    };
-                    min = (min.0.min(x), min.1.min(y));
-                    max = (max.0.max(x), max.1.max(y));
+            match (local, &mut turned) {
+                (Err((x, y)), None) => at = (at.0 + x, at.1 + y),
+                (Err((x, y)), Some(m)) => *m = Mat4::mul(m, &Mat4::new().translate(x, y)),
+                (Ok(local), m) => {
+                    let inner = m.take().unwrap_or(Mat4::new().translate(at.0, at.1));
+                    *m = Some(Mat4::mul(&inner, &local));
+                }
+            }
+            if let Some(clip) = clip {
+                let (w, h) = (clip.width.0, clip.height.0);
+                let (mut min, mut max) = ((-at.0, -at.1), (w - at.0, h - at.1));
+                if let Some(m) = &turned {
+                    min = (f32::MAX, f32::MAX);
+                    max = (f32::MIN, f32::MIN);
+                    for (cx, cy) in [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)] {
+                        let (x, y) = m.unproject(cx, cy)?;
+                        min = (min.0.min(x), min.1.min(y));
+                        max = (max.0.max(x), max.1.max(y));
+                    }
                 }
                 left = left.max(min.0);
                 top = top.max(min.1);
@@ -741,13 +1140,7 @@ impl NshView {
             }
             view = parent;
         }
-        Bounds::new(
-            nsh_core::geometry::point(Points(left), Points(top)),
-            nsh_core::geometry::size(
-                Points((right - left).max(0.0)),
-                Points((bottom - top).max(0.0)),
-            ),
-        )
+        Some([left, top, right, bottom])
     }
 
     fn attached_root(&self, root: &NshView) -> bool {
@@ -897,6 +1290,28 @@ mod tests {
         assert_eq!(branch.scroll_count(), 0);
         inner.clear_detached_links();
         assert_eq!(inner.scroll_count(), 1);
+    }
+
+    #[test]
+    fn bars_off_their_edge_are_counted_up_to_the_root() {
+        let new = NshView::new;
+        let [root, other] = [0, 1].map(|id| new(id, ViewKind::View));
+        let [a, b] = [2, 3].map(|id| new(id, ViewKind::Scroll));
+        let off = |v: &NshView| v.0.scrolls.get() / BAR_OFF;
+        other.insert_before(&root, None);
+        a.insert_before(&root, None);
+        b.bar_goes_off(true);
+        b.insert_before(&other, None);
+        a.bar_goes_off(true);
+        assert_eq!([&root, &other, &a, &b].map(off), [2, 1, 1, 1]);
+        assert_eq!(root.scroll_count(), 2, "counted apart");
+        b.insert_before(&a, None);
+        assert_eq!([&root, &other, &a].map(off), [2, 0, 2]);
+        b.bar_goes_off(false);
+        assert_eq!([&root, &a, &b].map(off), [1, 1, 0]);
+        b.insert_before(&root, None);
+        root.unparent_children(&[a, b]);
+        assert_eq!((off(&root), root.scroll_count()), (0, 0));
     }
 
     #[test]

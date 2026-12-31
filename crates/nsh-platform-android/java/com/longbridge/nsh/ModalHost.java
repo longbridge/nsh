@@ -41,10 +41,12 @@ final class ModalHost {
     private boolean closing;
     /** Predictive back: how far the running gesture has taken the content. */
     private final ModalBackPreview backPreview = new ModalBackPreview();
-    /** A cancelled or completed gesture settling the content back to rest, while it runs. */
+    /** A cancelled or completed gesture's follow on its way back to rest, while it runs. */
     private ValueAnimator backSettle;
-    /** What the preview last wrote as each panel's translation, in `backPanels` order. */
-    private float[] backWritten;
+    /** The panels the preview shows over, until it is reset. */
+    private final java.util.ArrayList<BackPanel> backHeld = new java.util.ArrayList<>();
+    /** How many children the root had as `backHeld` was found ({@link #heldAll}). */
+    private int backChildren;
     /**
      * Ends the presentation or dismissal through the shader that runs (or
      * waits for its layout to start), or the entrance waiting for the
@@ -230,6 +232,7 @@ final class ModalHost {
             window.setWindowAnimations(0);
             window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
             window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
+            SystemUi.matchSecure(mounter.host, window);
             if (!WindowSetup.systemDrawsEdgeToEdge(Build.VERSION.SDK_INT, context.getApplicationInfo().targetSdkVersion)) {
                 LegacySystemBars.edgeToEdge(window);
             }
@@ -385,6 +388,21 @@ final class ModalHost {
         if (dialog != null && !closing) SystemUi.statusBar(dialog.getWindow(), style, hidden, night);
     }
 
+    /** The navigation bar while the dialog is up, as its {@link #statusBar}. */
+    void navigationBar(boolean hidden) {
+        if (dialog != null && !closing) SystemUi.navigationBar(dialog.getWindow(), hidden);
+    }
+
+    /** The navigation bar as the activity's window has it, the host's own: hidden with what a swipe does there. */
+    void matchNavigationBar() {
+        if (dialog == null || closing || dialog.getWindow() == null) return;
+        if (SystemUi.navigationBarHidden(mounter.host)) {
+            SystemUi.matchNavigationBar(mounter.host, dialog.getWindow());
+        } else {
+            SystemUi.navigationBar(dialog.getWindow(), false);
+        }
+    }
+
     /** The dialog's bar icons as the activity's again (they changed with the appearance), then its status bar. */
     void systemBars(int style, boolean hidden, boolean night) {
         if (dialog == null || closing) return;
@@ -392,10 +410,11 @@ final class ModalHost {
         statusBar(style, hidden, night);
     }
 
-    /** The dialog's bar icons as the activity's. */
+    /** The dialog's bar icons as the activity's, and its navigation bar hidden where the app's window hides it. */
     private void matchSystemBars(Window window) {
         android.app.Activity activity = SystemUi.activity(mounter.context);
         if (window == null || activity == null) return;
+        SystemUi.matchNavigationBar(mounter.host, window);
         if (Build.VERSION.SDK_INT >= 30) {
             android.view.WindowInsetsController from = activity.getWindow().getInsetsController();
             android.view.WindowInsetsController to = window.getInsetsController();
@@ -405,8 +424,8 @@ final class ModalHost {
             to.setSystemBarsAppearance(from.getSystemBarsAppearance() & mask, mask);
         } else {
             int mask = LegacySystemBars.LIGHT_BARS;
-            int own = LegacySystemBars.lightBars(activity.getWindow().getDecorView(), mask);
-            LegacySystemBars.setLightBars(window.getDecorView(), own, mask);
+            int own = LegacySystemBars.flags(activity.getWindow().getDecorView(), mask);
+            LegacySystemBars.setFlags(window.getDecorView(), own, mask);
         }
     }
 
@@ -446,6 +465,11 @@ final class ModalHost {
         if (closing) return;
         // A page in full screen (in this dialog's window, as a rule) leaves it first, as in the activity.
         if (mounter.leaveWebFullScreen()) return;
+        // So does an overlay open in this dialog, such as a menu.
+        if (overlayTakesBack()) {
+            mounter.event(id, Native.BACK_PRESS);
+            return;
+        }
         mounter.requestClose(id, "cancel");
         if (closeOnEscape) {
             dismiss();
@@ -453,13 +477,19 @@ final class ModalHost {
         }
     }
 
+    /** Whether going back is for an overlay in this dialog: the core listens to it here while one takes it. */
+    private boolean overlayTakesBack() {
+        return mounter.wants(id, Native.BACK_PRESS);
+    }
+
     /**
      * Predictive back (Android 14+): the gesture that will ask this dialog
      * to close follows the finger first: the panel slides down and shrinks
      * a little while it runs ({@link ModalBackPreview}; the backdrop behind
      * it stays put), settles back when the gesture is cancelled, and on
-     * completion hands over to {@link #backPressed} — the close, or the
-     * panel's own exit under it, carries on from where the gesture left it.
+     * completion hands over to {@link #backPressed} — the close, or a
+     * sheet's own exit under it, carries on from where the gesture left it
+     * ({@link #keepBackPreview}), or it settles when neither comes.
      * With the animators off (less motion) nothing moves, and the press
      * still runs on completion; below Android 14 the plain callback in
      * {@link #present} runs the press at once, as before.
@@ -468,6 +498,8 @@ final class ModalHost {
     private final class ModalBack implements OnBackAnimationCallback {
         @Override
         public void onBackStarted(BackEvent event) {
+            // A second gesture over a sheet already leaving does not pull it back up.
+            if (backPreview.leaving()) return;
             cancelBackSettle();
             applyBackPreview(event.getProgress());
         }
@@ -479,135 +511,216 @@ final class ModalHost {
 
         @Override
         public void onBackCancelled() {
-            settleBackPreview();
+            if (!backPreview.leaving()) settleBackPreview(0);
         }
 
         @Override
         public void onBackInvoked() {
             backPressed();
             // Closing now (closeOnEscape): dismiss owns the exit, the settle
-            // returns at once and present() resets the preview next show.
-            settleBackPreview();
+            // returns at once, and the preview stays until the dialog is gone.
+            if (!backPreview.leaving()) settleBackPreview(ModalBackPreview.HOLD_MS);
         }
     }
 
-    /** The running gesture at `progress`: the content follows it. */
+    /** The running gesture at `progress`: the content follows it, unless an overlay in it goes instead. */
     private void applyBackPreview(float progress) {
-        if (dialog == null || closing || !ValueAnimator.areAnimatorsEnabled()) return;
+        if (dialog == null || closing || backPreview.leaving() || !ValueAnimator.areAnimatorsEnabled()) return;
+        if (overlayTakesBack()) return;
         backPreview.follow(progress);
         applyBackTransform();
     }
 
     /**
      * The modal root's panel views: the presented layers after the
-     * full-bounds backdrop behind them (see {@link ModalBackPreview#panels}).
-     * Empty before layout, and when the only child is ambiguous.
+     * full-bounds backdrop behind them, omitting side and top panels
+     * (see {@link ModalBackPreview#panels}). Empty before layout, and when
+     * the only child is ambiguous.
      */
     private java.util.List<View> backPanels() {
         java.util.List<View> panels = new java.util.ArrayList<>();
-        if (root.getWidth() <= 0) return panels;
-        boolean[] fullBounds = new boolean[root.getChildCount()];
-        for (int i = 0; i < fullBounds.length; i++) {
+        int rootW = root.getWidth();
+        int rootH = root.getHeight();
+        if (rootW <= 0 || rootH <= 0) return panels;
+        int count = root.getChildCount();
+        int[] left = new int[count];
+        int[] top = new int[count];
+        int[] right = new int[count];
+        int[] bottom = new int[count];
+        for (int i = 0; i < count; i++) {
             View child = root.getChildAt(i);
-            fullBounds[i] = child.getLeft() <= 0 && child.getTop() <= 0
-                    && child.getRight() >= root.getWidth()
-                    && child.getBottom() >= root.getHeight();
+            left[i] = child.getLeft();
+            top[i] = child.getTop();
+            right[i] = child.getRight();
+            bottom[i] = child.getBottom();
         }
-        boolean[] panelFlags = ModalBackPreview.panels(fullBounds);
+        boolean[] panelFlags = ModalBackPreview.panels(left, top, right, bottom, rootW, rootH);
         for (int i = 0; i < panelFlags.length; i++) {
             if (panelFlags[i]) panels.add(root.getChildAt(i));
         }
         return panels;
     }
 
-    /** Puts each panel where the preview's follow puts it, about its bottom edge. */
+    /** A panel the preview shows over, and the properties it changes. */
+    private static final class BackPanel {
+        final View view;
+        final ModalBackPreview.Held translationY, scaleX, scaleY, alpha;
+        private float x;
+        /** The size its pivot is set for; none once the core may have set it. */
+        private int width, height;
+
+        BackPanel(View view) {
+            this.view = view;
+            translationY = new ModalBackPreview.Held(view.getTranslationY());
+            scaleX = new ModalBackPreview.Held(view.getScaleX());
+            scaleY = new ModalBackPreview.Held(view.getScaleY());
+            alpha = new ModalBackPreview.Held(view.getAlpha());
+            x = view.getTranslationX();
+        }
+
+        /** Whether the core has written a property the preview changes since it last did. */
+        boolean takenOver() {
+            return translationY.takenOver(view.getTranslationY()) || scaleX.takenOver(view.getScaleX())
+                    || scaleY.takenOver(view.getScaleY()) || alpha.takenOver(view.getAlpha());
+        }
+
+        /** Which way the core has moved the panel since asked last: 1 down only, -1 any other way, 0 not at all. */
+        int moved() {
+            float wasX = x, wasY = translationY.rest();
+            x = view.getTranslationX();
+            float y = translationY.rest(view.getTranslationY());
+            return x != wasX || y < wasY ? -1 : y > wasY ? 1 : 0;
+        }
+
+        /** Shrinks about the bottom edge's middle: set as the size changes, not at every step. */
+        void pivot() {
+            int w = view.getWidth(), h = view.getHeight();
+            if (w <= 0 || (w == width && h == height)) return;
+            width = w;
+            height = h;
+            view.setPivotX(w / 2f);
+            view.setPivotY(h);
+        }
+
+        /** Shows the panel `down` px below its own place, its own scale and alpha times these. */
+        void follow(float down, float scale, float dim) {
+            view.setTranslationY(translationY.write(translationY.rest(view.getTranslationY()) + down));
+            view.setScaleX(scaleX.write(scaleX.rest(view.getScaleX()) * scale));
+            view.setScaleY(scaleY.write(scaleY.rest(view.getScaleY()) * scale));
+            view.setAlpha(alpha.write(alpha.rest(view.getAlpha()) * dim));
+        }
+    }
+
+    /** Whether `backHeld` is found, and the root still has the children it was found among. */
+    private boolean heldAll() {
+        if (backHeld.isEmpty() || root.getChildCount() != backChildren) return false;
+        for (int i = 0; i < backHeld.size(); i++) {
+            if (backHeld.get(i).view.getParent() != root) return false;
+        }
+        return true;
+    }
+
+    /**
+     * The panels the preview shows over: once found, they are not looked for
+     * at every step of the gesture, only as the root's children change.
+     */
+    private java.util.ArrayList<BackPanel> held() {
+        if (heldAll()) return backHeld;
+        backChildren = root.getChildCount();
+        java.util.List<View> panels = backPanels();
+        for (int i = backHeld.size() - 1; i >= 0; i--) {
+            View view = backHeld.get(i).view;
+            // One that is no panel any more, but still there, is to be given its own place back.
+            if (!panels.remove(view) && view.getParent() != root) backHeld.remove(i);
+        }
+        for (int i = 0; i < panels.size(); i++) backHeld.add(new BackPanel(panels.get(i)));
+        if (!mounter.backPreviews.contains(this)) mounter.backPreviews.add(this);
+        return backHeld;
+    }
+
+    /** Puts each panel where the preview's follow puts it, from its own place and about its bottom edge. */
     private void applyBackTransform() {
         boolean fade = animation == 1;
         float density = container.getResources().getDisplayMetrics().density;
         float translationY = backPreview.translationY(density, fade);
         float scale = backPreview.scale(fade);
         float alpha = backPreview.alpha();
-        java.util.List<View> panels = backPanels();
-        backWritten = new float[panels.size()];
+        java.util.ArrayList<BackPanel> panels = held();
         for (int i = 0; i < panels.size(); i++) {
-            View panel = panels.get(i);
-            if (panel.getWidth() > 0) {
-                panel.setPivotX(panel.getWidth() / 2f);
-                panel.setPivotY(panel.getHeight());
-            }
-            panel.setTranslationY(translationY);
-            backWritten[i] = translationY;
-            panel.setScaleX(scale);
-            panel.setScaleY(scale);
-            panel.setAlpha(alpha);
+            BackPanel panel = panels.get(i);
+            panel.pivot();
+            panel.follow(translationY, scale, alpha);
+            mounter.transformed(panel.view);
         }
     }
 
-    /** A cancelled or completed gesture: the panels settle back to rest. */
-    private void settleBackPreview() {
+    /**
+     * A cancelled or completed gesture: the panels stay `hold` ms, then settle
+     * back to rest, over whatever the core does with them meanwhile.
+     */
+    private void settleBackPreview(long hold) {
         if (dialog == null || closing) return;
         if (backPreview.atRest() || !ValueAnimator.areAnimatorsEnabled()) {
             resetBackTransform();
             return;
         }
         cancelBackSettle();
-        backSettle = ValueAnimator.ofFloat(backPreview.eased(), 0f);
-        backSettle.setDuration(200);
-        backSettle.addUpdateListener(a -> {
-            backPreview.setEased((float) a.getAnimatedValue());
-            if (backTakenOver()) {
-                a.cancel();
-                return;
-            }
-            applyBackTransform();
+        backPreview.release(0, hold);
+        ValueAnimator settle = ValueAnimator.ofFloat(0f, 1f);
+        // Runs until the follow is at rest: the core's moves put that off.
+        settle.setRepeatCount(ValueAnimator.INFINITE);
+        settle.addUpdateListener(a -> {
+            if (backSettle != a) return;
+            if (backPreview.settle(a.getCurrentPlayTime())) applyBackTransform();
+            else resetBackTransform();
         });
-        backSettle.addListener(new AnimatorListenerAdapter() {
+        settle.addListener(new AnimatorListenerAdapter() {
             @Override
             public void onAnimationEnd(Animator a) {
-                backSettle = null;
-                if (dialog != null && !closing) resetBackTransform();
-            }
-
-            @Override
-            public void onAnimationCancel(Animator a) {
-                backSettle = null;
+                // Not cancelled here: the animators went off.
+                if (backSettle == a) resetBackTransform();
             }
         });
-        backSettle.start();
+        backSettle = settle;
+        settle.start();
     }
 
     /**
-     * Whether the core's animation driver has written a panel since the
-     * preview last did: its exit (or entrance) owns the panel's animated
-     * properties from there, and the settle must not write over them.
+     * The core has written a batch's or a frame's values, a panel's own place
+     * perhaps among them: the preview shows over it again before anything
+     * draws. So a sheet leaves from where the gesture left it, not from its
+     * own place above.
      */
-    private boolean backTakenOver() {
-        if (backWritten == null) return false;
-        java.util.List<View> panels = backPanels();
-        if (panels.size() != backWritten.length) return true;
-        for (int i = 0; i < panels.size(); i++) {
-            if (panels.get(i).getTranslationY() != backWritten[i]) return true;
+    void keepBackPreview() {
+        boolean written = false, down = false, other = false;
+        for (int i = 0; i < backHeld.size(); i++) {
+            BackPanel panel = backHeld.get(i);
+            panel.width = 0;
+            written |= panel.takenOver();
+            int moved = panel.moved();
+            down |= moved > 0;
+            other |= moved < 0;
         }
-        return false;
+        if (backSettle != null && (down || other)) backPreview.moved(backSettle.getCurrentPlayTime(), !other);
+        if (written) applyBackTransform();
     }
 
     private void cancelBackSettle() {
-        if (backSettle != null) {
-            backSettle.cancel();
-            backSettle = null;
-        }
+        ValueAnimator settle = backSettle;
+        backSettle = null;
+        if (settle != null) settle.cancel();
     }
 
-    /** Every panel at rest at once: no follow, no settle. */
+    /** Every panel at its own place at once: no follow, no settle. */
     private void resetBackTransform() {
         cancelBackSettle();
         backPreview.reset();
-        for (View panel : backPanels()) {
-            panel.setTranslationY(0);
-            panel.setScaleX(1);
-            panel.setScaleY(1);
-            panel.setAlpha(1);
+        for (int i = 0; i < backHeld.size(); i++) {
+            backHeld.get(i).follow(0, 1, 1);
+            mounter.transformed(backHeld.get(i).view);
         }
+        backHeld.clear();
+        mounter.backPreviews.remove(this);
     }
 
     void dismiss() {
@@ -627,7 +740,10 @@ final class ModalHost {
         Dialog d = dialog;
         Runnable done = () -> {
             d.dismiss();
-            if (dialog == d) dialog = null;
+            if (dialog == d) {
+                dialog = null;
+                resetBackTransform();
+            }
             closing = false;
             mounter.event(id, Native.DISMISS);
         };
@@ -691,6 +807,8 @@ final class ModalHost {
             setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
             touches = new TouchTracker(mounter, this);
             mounter.touchTrackers.add(touches);
+            // A drag tells the window it is over: the app's view hears none of what is over the dialog.
+            setOnDragListener(new FileDrops(mounter, this));
             // The core places the root (`Box.place`) inside it.
             content = new ViewGroup(context) {
                 @Override
@@ -718,6 +836,7 @@ final class ModalHost {
 
         @Override
         public boolean dispatchTouchEvent(android.view.MotionEvent e) {
+            mounter.landPops(this, e);
             if (mounter.contextClick(this, e)) return true;
             android.view.MotionEvent t = mounter.keyboardTap(e);
             boolean tracking = touches.onTouch(t);

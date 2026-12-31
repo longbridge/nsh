@@ -417,6 +417,19 @@ ground it was made on, inside its tile or its stage.
   demo starts when nothing moves any more. A pressed tile gives a little. With
   reduced motion the pages only fade, in 120ms.
 
+## Directory
+
+`/directory` lists community projects as cards (`Directory.astro`), without pictures of its own making.
+
+- The columns follow the width, not breakpoints: as many of at least 19.5rem as fit, three on a desktop, two on a
+  tablet, one on a phone. A row's cards end together: the
+  description takes three lines at most, then the stars and the platforms.
+- A card's icon is a line icon of what the project is about, in the text colour on a raised tile
+  (`src/lib/directory-icons.ts`), never a letter or a colour made from its name. A new project takes its
+  category's icon until it is named there.
+- The whole card opens the project. The install command and the source are quiet buttons in its corner; the
+  command is taken out of the description, so a card opens with what the project does.
+
 ## Motion
 
 Entrances: `rise` 620ms `cubic-bezier(.16, 1, .3, 1)`, staggered 70ms,

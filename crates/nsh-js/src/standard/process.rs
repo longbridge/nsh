@@ -7,11 +7,13 @@ use std::ffi::c_int;
 
 use rquickjs::{Ctx, Error, Result, qjs};
 
+use crate::web::{js::V, web};
+
 type JsValue = qjs::JSValue;
 type JsContext = qjs::JSContext;
 
-/// Makes the `process` module's default object the global `process`, before
-/// application code runs (the module and the global are one object).
+/// Makes the `process` module's default object the global `process` (the module
+/// and the global are one object).
 pub(crate) fn install(cx: &Ctx<'_>) -> Result<()> {
     let raw = cx.as_raw().as_ptr();
     // SAFETY: the state is installed before the standard globals.
@@ -25,12 +27,8 @@ pub(crate) fn install(cx: &Ctx<'_>) -> Result<()> {
     if unsafe { qjs::JS_IsException(object) } {
         return Err(Error::Exception);
     }
-    // SAFETY: the global object takes the owned value.
-    unsafe {
-        let global = qjs::JS_GetGlobalObject(raw);
-        qjs::JS_SetPropertyStr(raw, global, c"process".as_ptr(), object);
-        qjs::JS_FreeValue(raw, global);
-    }
+    // Not through `globalThis`, where the name may be the app's.
+    web(raw).standard_globals[super::PROCESS] = V::own(raw, object);
     Ok(())
 }
 

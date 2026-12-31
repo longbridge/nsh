@@ -242,6 +242,7 @@ CPU, memory, the JS heap and the nodes alive, over a curve of the last 120 frame
 expands it again. On Linux and Windows, `--target linux --fps` and
 `--target windows --fps` also log readings once a second, with the time of each phase of a frame, which `-v` shows;
 `nsh test --target linux --fps -v` (or `windows`) takes them while a test drives the app.
+With `--target android --fps`, the Android host logs a line once a second too. `hop` in it measures how long a batch waits from handoff by the engine until the UI thread starts applying it.
 
 The environment variable `NSH_FPS=1` turns the monitor on however the app is started: a development host, a packaged
 app, a Rust app, an app that embeds NSH. A packaged macOS app opened from the Dock or Finder gets it from its

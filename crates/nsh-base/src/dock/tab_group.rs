@@ -634,14 +634,15 @@ fn slot_line(
 }
 
 /// Watch the strips and bind Escape only for the lifetime of a drag.
-/// Escape cancels a drag of one of `a`'s tabs, as a desktop's own drags
-/// do: the drop indicator goes and the release moves nothing. The key is
+/// Escape, whatever modifiers are held, cancels a drag of one of `a`'s
+/// tabs: the drop indicator goes and the release moves nothing. The key is
 /// the area's only while a drag runs (in a text field, or over a focused
 /// control's own Escape, too); otherwise it goes on to what else takes it,
-/// such as a compact drawer's dismissal. An open overlay's Escape comes
-/// before every binding: the compact drawer's cancels the drag itself
-/// (`compact`), while an area inside another overlay with `onCancel` (a
-/// dialog, a sheet) loses Escape to it, which closes it and drops nothing.
+/// such as a compact drawer's dismissal. An open overlay's Escape (alone:
+/// overlays take none with a modifier) comes before every binding: the
+/// compact drawer's cancels the drag itself (`compact`), while an area
+/// inside another overlay with `onCancel` (a dialog, a sheet) loses Escape
+/// to it, which closes it and drops nothing.
 pub(crate) fn watch_drag(a: AreaCx) {
     let dragging = computed(move || a.drag.with(|d| d.is_some()));
     effect(move || {
@@ -649,15 +650,26 @@ pub(crate) fn watch_drag(a: AreaCx) {
             return;
         }
         a.measure_groups();
-        on_key_with(
-            "escape",
-            KeyOptions {
-                when: When::Always,
-                over_focused: OverFocused::Always,
-                ..Default::default()
-            },
-            move |_| a.cancel_drag(),
-        );
+        // A binding matches its modifiers exactly: one for every set held.
+        const MODIFIERS: [&str; 4] = ["ctrl+", "alt+", "shift+", "cmd+"];
+        for held in 0..1u8 << MODIFIERS.len() {
+            let mut keys = String::new();
+            for (bit, modifier) in MODIFIERS.into_iter().enumerate() {
+                if held & (1 << bit) != 0 {
+                    keys.push_str(modifier);
+                }
+            }
+            keys.push_str("escape");
+            on_key_with(
+                &keys,
+                KeyOptions {
+                    when: When::Always,
+                    over_focused: OverFocused::Always,
+                    ..Default::default()
+                },
+                move |_| a.cancel_drag(),
+            );
+        }
     });
 
     // Only the transition into or out of an edge starts or stops the

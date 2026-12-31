@@ -38,10 +38,10 @@ use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSString};
 use objc2_quartz_core::{CAMediaTiming, CATransaction, CATransform3D, CATransition};
 use objc2_ui_kit::{
-    NSDirectionalRectEdge, NSForegroundColorAttributeName, UIAction,
+    NSDirectionalRectEdge, NSForegroundColorAttributeName, NSObjectUIAccessibility, UIAction,
     UIAdaptivePresentationControllerDelegate, UIBarButtonItem, UIBarButtonItemBadge,
     UIBarButtonItemStyle, UIBarButtonSystemItem, UIBehavioralStyle, UIButton,
-    UIButtonConfiguration, UIColor, UIControlEvents, UIEdgeInsets, UIFont, UIGestureRecognizer,
+    UIButtonConfiguration, UIColor, UIControlEvents, UIEdgeInsets, UIGestureRecognizer,
     UIGestureRecognizerDelegate, UIImage, UIImageRenderingMode, UIImageSymbolConfiguration,
     UIInterfaceOrientationMask, UIMenu, UIMenuElement, UIMenuElementAttributes, UIMenuElementState,
     UIMenuOptions, UIModalPresentationStyle, UIModalTransitionStyle, UINavigationBar,
@@ -403,7 +403,7 @@ fn scroll_under_header(root: &UIView) -> Option<Retained<UIScrollView>> {
     best.map(|(_, scroll)| scroll)
 }
 
-fn first_responder(view: &UIView) -> Option<Retained<UIView>> {
+pub(crate) fn first_responder(view: &UIView) -> Option<Retained<UIView>> {
     if view.isFirstResponder() {
         return Some(view.retain());
     }
@@ -412,7 +412,149 @@ fn first_responder(view: &UIView) -> Option<Retained<UIView>> {
         .find_map(|child| first_responder(&child))
 }
 
+/// What is presented last over `window`'s app, if that is a modal.
+fn front_modal(window: &objc2_ui_kit::UIWindow) -> Option<Retained<ModalController>> {
+    let mut top = window.rootViewController()?;
+    while let Some(next) = top.presentedViewController() {
+        top = next;
+    }
+    top.downcast::<ModalController>().ok()
+}
+
+// During a focus handoff the scrub can reach the presenter. Consume it
+// only when the top modal actually blocks what is behind it (leaving
+// undimmed sheets at or below largestUndimmedDetent to let the page
+// behind handle escape).
+pub(crate) fn escape_modal(view: &UIView) -> bool {
+    let Some(modal) = view.window().and_then(|window| front_modal(&window)) else {
+        return false;
+    };
+    if !modal.blocks_behind() {
+        return false;
+    }
+    modal.cancel();
+    true
+}
+
+/// Closes the overlay open in the modal in front (a menu in a sheet) that
+/// hears the escape gesture before the modal; false without one.
+#[cfg(feature = "dev")]
+pub(crate) fn escape_overlay(window: &objc2_ui_kit::UIWindow) -> bool {
+    let Some(modal) = front_modal(window).filter(|modal| modal.ivars().hears_back.get()) else {
+        return false;
+    };
+    modal.cancel();
+    true
+}
+
+/// Detent heights reported by UIKit's live
+/// `UISheetPresentationControllerDetentResolutionContext`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DetentMetrics {
+    /// `context.maximumDetentValue()`, used by custom Height/Fraction resolvers.
+    max: f64,
+    /// `mediumDetent().resolvedValueInContext(context)`.
+    medium: f64,
+    /// `largeDetent().resolvedValueInContext(context)`.
+    large: f64,
+}
+
+fn resolved_detent_height(detent: SheetDetent, metrics: DetentMetrics) -> f64 {
+    let max = metrics.max.max(0.0);
+    match detent {
+        SheetDetent::Medium => metrics.medium.clamp(0.0, max),
+        SheetDetent::Large => metrics.large.clamp(0.0, max),
+        SheetDetent::Height(height) => f64::from(height.0).clamp(0.0, max),
+        SheetDetent::Fraction(fraction) => (max * f64::from(fraction.0)).clamp(0.0, max),
+    }
+}
+
+/// Scale-invariant ordering check used before UIKit invokes a custom detent
+/// resolver (or for built-in-only sheets that never run a custom resolver).
+/// Returns `None` when comparing mixed fixed/relative detents without live
+/// UIKit resolution metrics.
+fn detent_exceeds_without_metrics(current: SheetDetent, undimmed: SheetDetent) -> Option<bool> {
+    if current == undimmed || undimmed == SheetDetent::Large {
+        return Some(false);
+    }
+    match (current, undimmed) {
+        (SheetDetent::Large, SheetDetent::Medium) => Some(true),
+        (SheetDetent::Large, SheetDetent::Fraction(f)) => Some(f.0 < 1.0),
+        (SheetDetent::Height(a), SheetDetent::Height(b)) => Some(a.0 > b.0),
+        (SheetDetent::Fraction(a), SheetDetent::Fraction(b)) => Some(a.0 > b.0),
+        _ => None,
+    }
+}
+
+/// Whether a sheet presentation with `detents` dims and blocks interaction
+/// with the page behind it at its current `selected` detent, using UIKit's
+/// resolved detent heights when custom detents are present.
+fn sheet_blocks_behind(
+    detents: &[SheetDetent],
+    selected: Option<SheetDetent>,
+    largest_undimmed: Option<SheetDetent>,
+    metrics: Option<DetentMetrics>,
+) -> bool {
+    let Some(undimmed) = largest_undimmed else {
+        return true;
+    };
+    if !detents.contains(&undimmed) {
+        return true;
+    }
+    let Some(current) = selected.filter(|detent| detents.contains(detent)) else {
+        // Without an explicit selection UIKit opens at the smallest detent,
+        // which is always <= largest_undimmed because undimmed is in detents.
+        return false;
+    };
+    if current == undimmed {
+        return false;
+    }
+    if let Some(metrics) = metrics {
+        resolved_detent_height(current, metrics) > resolved_detent_height(undimmed, metrics)
+    } else {
+        detent_exceeds_without_metrics(current, undimmed).unwrap_or(true)
+    }
+}
+
+fn accessibility_view(element: &AnyObject) -> Option<Retained<UIView>> {
+    // A text link is a virtual element; its container owns the view.
+    let container = element
+        .downcast_ref::<objc2_ui_kit::UIAccessibilityElement>()
+        .and_then(|element| element.accessibilityContainer());
+    container
+        .as_deref()
+        .unwrap_or(element)
+        .downcast_ref::<UIView>()
+        .map(Message::retain)
+}
+
+fn voice_over_focus() -> Weak<AnyObject> {
+    if !objc2_ui_kit::UIAccessibilityIsVoiceOverRunning() {
+        return Weak::default();
+    }
+    // SAFETY: UIKit exports this constant for the lifetime of the process.
+    let voice_over = unsafe { objc2_ui_kit::UIAccessibilityNotificationVoiceOverIdentifier };
+    objc2_ui_kit::UIAccessibilityFocusedElement(Some(voice_over))
+        .as_ref()
+        .map(Weak::from_retained)
+        .unwrap_or_default()
+}
+
+fn screen_changed(target: Option<&AnyObject>) {
+    if objc2_ui_kit::UIAccessibilityIsVoiceOverRunning() {
+        // SAFETY: a screen change accepts an accessibility element or nil
+        // to let UIKit pick the first accessible item on the new screen.
+        unsafe {
+            objc2_ui_kit::UIAccessibilityPostNotification(
+                objc2_ui_kit::UIAccessibilityScreenChangedNotification,
+                target,
+            )
+        }
+    }
+}
+
 pub(crate) struct ModalIvars {
+    return_focus: Cell<Weak<AnyObject>>,
     id: NodeId,
     control: EngineControl,
     reported: Cell<Option<(CGSize, EdgeInsets)>>,
@@ -423,6 +565,9 @@ pub(crate) struct ModalIvars {
     /// `closeOnEscape`: the Escape key (and VoiceOver's escape gesture)
     /// closes it natively.
     close_on_escape: Cell<bool>,
+    /// An overlay open in it (a menu) takes those first: the core listens
+    /// to `BackPress` on it.
+    hears_back: Cell<bool>,
     /// It appears and leaves with an animation.
     animated: Cell<bool>,
     /// The user closed it natively; the app has not hidden it yet.
@@ -437,12 +582,22 @@ pub(crate) struct ModalIvars {
     /// a picker, a share sheet) to close ([`hold_under_system_ui`]): a
     /// modal presented over it meanwhile would go with it once it runs.
     held: Cell<bool>,
-    /// The identifiers of the sheet's UIKit detents and the detents
-    /// (`detents`) they stand for, to report the one the user picks.
-    detents: RefCell<Vec<(Retained<NSString>, SheetDetent)>>,
+    /// Runs when it is gone after the user closed it natively
+    /// ([`ModalController::when_closed_natively`]).
+    closed_natively: RefCell<Option<Box<dyn Fn()>>>,
+    /// The identifiers of the sheet's UIKit detents, the configured detent to
+    /// report to JS, and the effective detent kind UIKit uses (for iOS 15
+    /// medium/large fallback).
+    detents: RefCell<Vec<(Retained<NSString>, SheetDetent, SheetDetent)>>,
     /// The height of the window it was presented over, which decides
     /// between medium and large for a custom detent before iOS 16.
     screen: Cell<CGFloat>,
+    /// Live detent heights captured from UIKit's custom detent resolver.
+    detent_metrics: Cell<Option<DetentMetrics>>,
+    /// Whether this presentation is a sheet (false for FullScreen).
+    is_sheet: Cell<bool>,
+    /// The sheet's configured `largestUndimmedDetent`, if any.
+    largest_undimmed: Cell<Option<SheetDetent>>,
 }
 
 define_class!(
@@ -497,6 +652,7 @@ define_class!(
                 {
                     return;
                 }
+                this.restore_focus();
                 ivars.closed.set(true);
                 ivars
                     .control
@@ -526,8 +682,12 @@ define_class!(
         /// VoiceOver's escape gesture (a two-finger scrub).
         #[unsafe(method(accessibilityPerformEscape))]
         fn accessibility_perform_escape(&self) -> bool {
-            self.cancel();
-            true
+            if self.presentedViewController().is_some() {
+                self.viewIfLoaded().is_some_and(|view| escape_modal(&view))
+            } else {
+                self.cancel();
+                true
+            }
         }
     }
 
@@ -540,6 +700,11 @@ define_class!(
         #[unsafe(method(prefersStatusBarHidden))]
         fn prefers_status_bar_hidden(&self) -> bool {
             crate::system::prefers_status_bar_hidden()
+        }
+
+        #[unsafe(method(prefersHomeIndicatorAutoHidden))]
+        fn prefers_home_indicator_auto_hidden(&self) -> bool {
+            crate::system::prefers_home_indicator_auto_hidden()
         }
 
         #[unsafe(method(preferredStatusBarUpdateAnimation))]
@@ -575,6 +740,7 @@ define_class!(
         /// The user swiped a `closeOnSwipe` sheet away.
         #[unsafe(method(presentationControllerDidDismiss:))]
         fn did_dismiss(&self, _controller: &UIPresentationController) {
+            self.restore_focus();
             let ivars = self.ivars();
             ivars.closed.set(true);
             ivars
@@ -608,9 +774,10 @@ define_class!(
                 .detents
                 .borrow()
                 .iter()
-                .find(|(identifier, _)| identifier.isEqualToString(&selected))
-                .map(|&(_, detent)| detent);
+                .find(|(identifier, _, _)| identifier.isEqualToString(&selected))
+                .map(|&(_, detent, _)| detent);
             if let Some(detent) = detent {
+                self.sync_accessibility_modal();
                 ivars.control.dispatch_event(
                     ivars.id,
                     EventKind::DetentChange,
@@ -624,23 +791,71 @@ define_class!(
 impl ModalController {
     fn new(mtm: MainThreadMarker, id: NodeId, control: EngineControl) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(ModalIvars {
+            return_focus: Cell::default(),
             id,
             control,
             reported: Cell::new(None),
             orientations: Cell::new(UIInterfaceOrientationMask::empty()),
             close_on_swipe: Cell::new(false),
             close_on_escape: Cell::new(false),
+            hears_back: Cell::new(false),
             animated: Cell::new(true),
             closed: Cell::new(false),
             dismissing: Cell::new(false),
             deferred: Cell::new(false),
             held: Cell::new(false),
+            closed_natively: RefCell::new(None),
             detents: RefCell::new(Vec::new()),
             screen: Cell::new(0.0),
+            detent_metrics: Cell::new(None),
+            is_sheet: Cell::new(false),
+            largest_undimmed: Cell::new(None),
         });
         // SAFETY: UIViewController's designated initializer.
         unsafe {
             msg_send![super(this), initWithNibName: Option::<&NSString>::None, bundle: Option::<&NSObject>::None]
+        }
+    }
+
+    /// Drops `return_focus` when this modal does not block interaction behind
+    /// it and VoiceOver is already focused on an element in the presenting page.
+    fn keep_behind_focus(&self) {
+        if self.blocks_behind() {
+            return;
+        }
+        let Some(current) = voice_over_focus().load() else {
+            return;
+        };
+        let Some(view) = accessibility_view(&current) else {
+            return;
+        };
+        let inside_modal = self
+            .viewIfLoaded()
+            .is_some_and(|modal| view.isDescendantOfView(&modal));
+        if !inside_modal
+            && let Some(presenter) = self.presentingViewController()
+            && let Some(root) = presenter.viewIfLoaded()
+            && view.isDescendantOfView(&root)
+        {
+            self.ivars().return_focus.set(Weak::default());
+        }
+    }
+
+    fn restore_focus(&self) {
+        let Some(target) = self.ivars().return_focus.take().load() else {
+            return;
+        };
+        let Some(view) = accessibility_view(&target) else {
+            return;
+        };
+        let Some(top) = crate::system::top_controller(&view) else {
+            return;
+        };
+        let Some(root) = top.viewIfLoaded() else {
+            return;
+        };
+        if crate::keyboard::visible(&view) && view.isDescendantOfView(&root) {
+            screen_changed(Some(&target));
         }
     }
 
@@ -672,6 +887,11 @@ impl ModalController {
         };
         // A sheet without the options keeps UIKit's own defaults untouched.
         if !has(c) && !old.is_some_and(has) {
+            if old.is_none() {
+                self.ivars().detents.borrow_mut().clear();
+                self.ivars().detent_metrics.set(None);
+                self.ivars().largest_undimmed.set(None);
+            }
             return;
         }
         let same = old.is_some_and(|o| {
@@ -684,7 +904,8 @@ impl ModalController {
             return;
         }
         let mtm = self.mtm();
-        let made = sheet_detents(mtm, &c.detents, self.ivars().screen.get());
+        let weak = MainThreadBound::new(Weak::from_retained(&self.retain()), mtm);
+        let made = sheet_detents(mtm, &c.detents, self.ivars().screen.get(), &weak);
         let identifier = |detent: Option<SheetDetent>| {
             let detent = detent?;
             made.iter()
@@ -703,8 +924,10 @@ impl ModalController {
         } else {
             made.iter().map(|d| d.native.clone()).collect()
         };
-        *self.ivars().detents.borrow_mut() =
-            made.into_iter().map(|d| (d.identifier, d.detent)).collect();
+        *self.ivars().detents.borrow_mut() = made
+            .into_iter()
+            .map(|d| (d.identifier, d.detent, d.resolved))
+            .collect();
         let apply = || {
             sheet.setDetents(&NSArray::from_retained_slice(&natives));
             sheet.setPrefersGrabberVisible(c.grabber);
@@ -718,29 +941,101 @@ impl ModalController {
         } else {
             apply();
         }
+        self.ivars().largest_undimmed.set(c.largest_undimmed_detent);
+        if old.is_some() {
+            self.sync_accessibility_modal();
+        }
     }
 
-    /// Escape: reported as `cancel`, and closed natively with
-    /// `closeOnEscape` (reported when done).
+    fn update_detent_metrics(&self, metrics: DetentMetrics) {
+        if self.ivars().detent_metrics.replace(Some(metrics)) != Some(metrics) {
+            self.sync_accessibility_modal();
+        }
+    }
+
+    /// Whether this modal currently dims and blocks interaction with the page behind it.
+    fn blocks_behind(&self) -> bool {
+        let ivars = self.ivars();
+        if !ivars.is_sheet.get() {
+            return true;
+        }
+        let Some(sheet) = self.sheetPresentationController() else {
+            return true;
+        };
+        let entries = ivars.detents.borrow();
+        let detents: Vec<SheetDetent> = entries.iter().map(|&(_, _, resolved)| resolved).collect();
+        let selected = sheet.selectedDetentIdentifier().and_then(|id| {
+            entries
+                .iter()
+                .find(|(ident, _, _)| ident.isEqualToString(&id))
+                .map(|&(_, _, resolved)| resolved)
+        });
+        let largest_undimmed = ivars.largest_undimmed.get().and_then(|target| {
+            entries
+                .iter()
+                .find(|&&(_, configured, _)| configured == target)
+                .map(|&(_, _, resolved)| resolved)
+        });
+        sheet_blocks_behind(
+            &detents,
+            selected,
+            largest_undimmed,
+            ivars.detent_metrics.get(),
+        )
+    }
+
+    /// Syncs `accessibilityViewIsModal` on the controller's root view with whether
+    /// the modal currently blocks interaction behind it.
+    fn sync_accessibility_modal(&self) {
+        if let Some(root) = self.viewIfLoaded() {
+            root.setAccessibilityViewIsModal(self.blocks_behind(), self.mtm());
+        }
+    }
+
+    /// Whether an overlay open in it takes Escape before it does.
+    pub(crate) fn set_hears_back(&self, hears: bool) {
+        self.ivars().hears_back.set(hears);
+    }
+
+    /// Escape: for an overlay open in it, else reported as `cancel`, and
+    /// closed natively with `closeOnEscape` (reported when done).
     fn cancel(&self) {
         let ivars = self.ivars();
-        // Not presented, or under another modal (the top one handles it).
+        // Not presented, already dismissing, or under another modal (the top one handles it).
         if ivars.closed.get()
+            || ivars.dismissing.get()
             || self.presentingViewController().is_none()
             || self.presentedViewController().is_some()
         {
             return;
         }
         let (id, control) = (ivars.id, ivars.control.clone());
+        if ivars.hears_back.get() {
+            control.dispatch_event(id, EventKind::BackPress, EventPayload::None);
+            return;
+        }
         control.dispatch_event(id, EventKind::RequestClose, close_reason("cancel"));
         if !ivars.close_on_escape.get() {
             return;
         }
         ivars.closed.set(true);
+        let dismissed = self.retain();
         let block = block2::RcBlock::new(move || {
+            dismissed.restore_focus();
             control.dispatch_event(id, EventKind::Dismiss, EventPayload::None);
+            if let Some(done) = dismissed.ivars().closed_natively.take() {
+                done();
+            }
         });
         self.dismissViewControllerAnimated_completion(ivars.animated.get(), Some(&block));
+    }
+
+    /// Runs `done` when it is gone, if the user closed it natively
+    /// ([`ModalController::cancel`]): the app's own dismissal
+    /// ([`ModalHost::dismiss`]) tells nothing then, and may have come (and
+    /// cleared `closed`) in an earlier batch.
+    pub(crate) fn when_closed_natively(&self, done: impl Fn() + 'static) {
+        *self.ivars().closed_natively.borrow_mut() = Some(Box::new(done));
     }
 
     /// Lays the modal's content out at the size it is presented at.
@@ -778,6 +1073,9 @@ struct MadeDetent {
     /// identifier]` needs iOS 16.
     identifier: Retained<NSString>,
     detent: SheetDetent,
+    /// The effective detent kind UIKit uses (`Medium`/`Large` when iOS 15
+    /// falls back from custom detents).
+    resolved: SheetDetent,
 }
 
 /// The UIKit detents of `detents`: UIKit's medium and large, and a custom
@@ -789,6 +1087,7 @@ fn sheet_detents(
     mtm: MainThreadMarker,
     detents: &[SheetDetent],
     screen: CGFloat,
+    modal: &MainThreadBound<Weak<ModalController>>,
 ) -> Vec<MadeDetent> {
     let class = <UISheetPresentationControllerDetent as ClassType>::class();
     // SAFETY: `respondsToSelector:` on the class object.
@@ -801,6 +1100,7 @@ fn sheet_detents(
         (
             UISheetPresentationControllerDetent::mediumDetent(mtm),
             identifier,
+            SheetDetent::Medium,
         )
     };
     let large = || {
@@ -809,25 +1109,34 @@ fn sheet_detents(
         (
             UISheetPresentationControllerDetent::largeDetent(mtm),
             identifier,
+            SheetDetent::Large,
         )
     };
     let mut out: Vec<MadeDetent> = Vec::new();
     for &detent in detents {
-        let (native, identifier) = match detent {
+        let (native, identifier, resolved) = match detent {
             SheetDetent::Medium => medium(),
             SheetDetent::Large => large(),
             // Named by their value, so a detent the app moves in its list
             // keeps its identifier and UIKit keeps it selected.
-            SheetDetent::Height(height) if custom => custom_detent(
-                mtm,
-                &format!("nsh.height.{:08x}", height.0.to_bits()),
-                detent,
-            ),
-            SheetDetent::Fraction(fraction) if custom => custom_detent(
-                mtm,
-                &format!("nsh.fraction.{:08x}", fraction.0.to_bits()),
-                detent,
-            ),
+            SheetDetent::Height(height) if custom => {
+                let (n, id) = custom_detent(
+                    mtm,
+                    &format!("nsh.height.{:08x}", height.0.to_bits()),
+                    detent,
+                    MainThreadBound::new(modal.get(mtm).clone(), mtm),
+                );
+                (n, id, detent)
+            }
+            SheetDetent::Fraction(fraction) if custom => {
+                let (n, id) = custom_detent(
+                    mtm,
+                    &format!("nsh.fraction.{:08x}", fraction.0.to_bits()),
+                    detent,
+                    MainThreadBound::new(modal.get(mtm).clone(), mtm),
+                );
+                (n, id, detent)
+            }
             SheetDetent::Height(_) | SheetDetent::Fraction(_) => {
                 let share = match detent {
                     SheetDetent::Height(height) => height.0 as CGFloat / screen,
@@ -847,6 +1156,7 @@ fn sheet_detents(
             native,
             identifier,
             detent,
+            resolved,
         });
     }
     out
@@ -858,6 +1168,7 @@ fn custom_detent(
     mtm: MainThreadMarker,
     name: &str,
     detent: SheetDetent,
+    modal: MainThreadBound<Weak<ModalController>>,
 ) -> (
     Retained<UISheetPresentationControllerDetent>,
     Retained<NSString>,
@@ -869,7 +1180,27 @@ fn custom_detent(
         >|
               -> CGFloat {
             // SAFETY: UIKit passes a live context for the call.
-            let max = unsafe { context.as_ref() }.maximumDetentValue();
+            let ctx = unsafe { context.as_ref() };
+            let max = ctx.maximumDetentValue();
+            if let Some(mtm) = MainThreadMarker::new()
+                && let Some(controller) = modal.get(mtm).load()
+            {
+                let medium_val = UISheetPresentationControllerDetent::mediumDetent(mtm)
+                    .resolvedValueInContext(ctx);
+                let large_val = UISheetPresentationControllerDetent::largeDetent(mtm)
+                    .resolvedValueInContext(ctx);
+                let large = if large_val.is_finite() && large_val > 0.0 {
+                    large_val
+                } else {
+                    max
+                };
+                let medium = if medium_val.is_finite() && medium_val > 0.0 {
+                    medium_val
+                } else {
+                    max * 0.5
+                };
+                controller.update_detent_metrics(DetentMetrics { max, medium, large });
+            }
             let height = match detent {
                 SheetDetent::Height(height) => height.0 as CGFloat,
                 SheetDetent::Fraction(fraction) => max * fraction.0 as CGFloat,
@@ -932,6 +1263,12 @@ struct TopChange {
 /// animation, UIKit puts the bar at its place at once; it slides in here
 /// along the transition, from the side the page comes in from, as UIKit's
 /// own does.
+///
+/// What slides is the bar's content, not the bar: UIKit works out the bar's
+/// layout margins from where the bar is. When a large title makes the bar
+/// taller while it is moved off its place, a bar past the trailing edge gets
+/// no leading margin, and keeps none once it is back: the title stayed at the
+/// very edge of the screen.
 pub(crate) fn show_bar_along_transition(nav: &UINavigationController) -> bool {
     if !nav.isNavigationBarHidden() {
         return false;
@@ -966,11 +1303,11 @@ pub(crate) fn show_bar_along_transition(nav: &UINavigationController) -> bool {
     let dx = if push != rtl { width } else { -width };
     let rest = CATransform3D::new_translation(0.0, 0.0, 0.0);
     bar.layer()
-        .setTransform(CATransform3D::new_translation(dx, 0.0, 0.0));
+        .setSublayerTransform(CATransform3D::new_translation(dx, 0.0, 0.0));
     let sliding = bar.clone();
     let along = RcBlock::new(
         move |_: NonNull<ProtocolObject<dyn UIViewControllerTransitionCoordinatorContext>>| {
-            sliding.layer().setTransform(rest);
+            sliding.layer().setSublayerTransform(rest);
         },
     );
     // A cancelled transition runs the slide back; the page that stays then
@@ -978,11 +1315,11 @@ pub(crate) fn show_bar_along_transition(nav: &UINavigationController) -> bool {
     let settling = bar.clone();
     let done = RcBlock::new(
         move |_: NonNull<ProtocolObject<dyn UIViewControllerTransitionCoordinatorContext>>| {
-            settling.layer().setTransform(rest);
+            settling.layer().setSublayerTransform(rest);
         },
     );
     if !coordinator.animateAlongsideTransition_completion(Some(&along), Some(&done)) {
-        bar.layer().setTransform(rest);
+        bar.layer().setSublayerTransform(rest);
     }
     true
 }
@@ -1003,6 +1340,15 @@ pub(crate) fn back_swipes(nav: &UINavigationController) -> Vec<Retained<UIGestur
         .collect()
 }
 
+/// The way a drag goes back in `view`.
+fn back_direction(view: &UIView) -> nsh_core::PanDirection {
+    if view.effectiveUserInterfaceLayoutDirection() == UIUserInterfaceLayoutDirection::RightToLeft {
+        nsh_core::PanDirection::Left
+    } else {
+        nsh_core::PanDirection::Right
+    }
+}
+
 /// Whether a `panActivation` can recognize a mid-page drag in `back_dir`,
 /// so iOS 26's content pop recognizer should wait for it to fail first.
 /// Edge pans defer to back swipes instead; vertical-only pans and pans
@@ -1020,10 +1366,21 @@ fn activation_competes_with_content_pop(
     }
 }
 
-/// Whether `recognizer` is a stack's iOS 26 content pop recognizer and
-/// `other` is a descendant view's horizontal pan that should win over a
-/// mid-page swipe back.
-fn content_pop_defers_to(
+/// Which of a stack's two swipes back.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BackSwipe {
+    /// The screen edge's (`interactivePopGestureRecognizer`).
+    Edge,
+    /// iOS 26's, from anywhere in the page.
+    Content,
+}
+
+/// Whether `recognizer` is a stack's `swipe` and `other` a descendant
+/// view's pan, not one from an edge, that a drag in the swipe's direction
+/// can start: the content's swipe waits for that pan to fail, and that pan
+/// waits for the edge's, which fails at once for a drag from elsewhere.
+fn swipe_meets_pan(
+    swipe: BackSwipe,
     recognizer: &UIGestureRecognizer,
     other: &UIGestureRecognizer,
     is_plain_horizontal_pan: impl FnOnce() -> bool,
@@ -1043,18 +1400,14 @@ fn content_pop_defers_to(
     else {
         return false;
     };
-    let is_content_pop = content_back_swipe(&nav)
-        .is_some_and(|r| std::ptr::eq::<UIGestureRecognizer>(&*r, recognizer));
-    if !is_content_pop {
+    let own = match swipe {
+        BackSwipe::Edge => nav.interactivePopGestureRecognizer(),
+        BackSwipe::Content => content_back_swipe(&nav),
+    };
+    if !own.is_some_and(|r| std::ptr::eq::<UIGestureRecognizer>(&*r, recognizer)) {
         return false;
     }
-    let back_dir = if nav_view.effectiveUserInterfaceLayoutDirection()
-        == UIUserInterfaceLayoutDirection::RightToLeft
-    {
-        nsh_core::PanDirection::Left
-    } else {
-        nsh_core::PanDirection::Right
-    };
+    let back_dir = back_direction(&nav_view);
     if let Some(pan) = other.downcast_ref::<crate::touch::ActivatedPan>() {
         return activation_competes_with_content_pop(pan.activation(), back_dir);
     }
@@ -1081,6 +1434,36 @@ pub(crate) fn is_back_swipe(view: &UIView, other: &UIGestureRecognizer) -> bool 
             .iter()
             .any(|r| std::ptr::eq::<UIGestureRecognizer>(&**r, other))
         {
+            return true;
+        }
+        nav = n.navigationController();
+    }
+    false
+}
+
+/// Whether the finger on `view` may still become, or is, the swipe back from
+/// the screen's edge of a stack around it, and `activation` could take that
+/// drag: it activates once the swipe fails (at once for a finger that went
+/// down elsewhere, and as it would begin on a page with nothing to go back
+/// to or without `popOnSwipe`).
+pub(crate) fn edge_swipe_goes_first(view: &UIView, activation: nsh_core::PanActivation) -> bool {
+    if !activation_competes_with_content_pop(activation, back_direction(view)) {
+        return false;
+    }
+    let Some(controller) = controller_of(view) else {
+        return false;
+    };
+    let mut nav = match controller.clone().downcast::<UINavigationController>() {
+        Ok(nav) => Some(nav),
+        Err(_) => controller.navigationController(),
+    };
+    while let Some(n) = nav {
+        if n.interactivePopGestureRecognizer().is_some_and(|r| {
+            use objc2_ui_kit::UIGestureRecognizerState as State;
+            r.isEnabled()
+                && r.numberOfTouches() > 0
+                && matches!(r.state(), State::Possible | State::Began | State::Changed)
+        }) {
             return true;
         }
         nav = n.navigationController();
@@ -1495,7 +1878,11 @@ impl NavController {
         compensating.set(false);
     }
 
-    fn new(mtm: MainThreadMarker, stack: NodeId, mounter: SharedMounter) -> Retained<Self> {
+    pub(crate) fn new(
+        mtm: MainThreadMarker,
+        stack: NodeId,
+        mounter: SharedMounter,
+    ) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(NavIvars {
             stack,
             mounter,
@@ -1683,14 +2070,21 @@ define_class!(
             recognizer: &UIGestureRecognizer,
             other: &UIGestureRecognizer,
         ) -> bool {
-            let mtm = self.mtm();
-            content_pop_defers_to(recognizer, other, || {
-                self.ivars()
-                    .mounter
-                    .get(mtm)
-                    .try_borrow()
-                    .ok()
-                    .is_some_and(|m| m.as_ref().is_some_and(|m| m.is_horizontal_plain_pan(other)))
+            swipe_meets_pan(BackSwipe::Content, recognizer, other, || {
+                self.is_plain_horizontal_pan(other)
+            })
+        }
+
+        /// Without this the two race: a pan with a small `activeOffsetX`
+        /// recognized first and took the drags from the screen's edge.
+        #[unsafe(method(gestureRecognizer:shouldBeRequiredToFailByGestureRecognizer:))]
+        fn required_to_fail_by(
+            &self,
+            recognizer: &UIGestureRecognizer,
+            other: &UIGestureRecognizer,
+        ) -> bool {
+            swipe_meets_pan(BackSwipe::Edge, recognizer, other, || {
+                self.is_plain_horizontal_pan(other)
             })
         }
     }
@@ -1856,12 +2250,12 @@ fn make_bar_button(
 }
 
 /// An SF Symbol image, or `None` when the name is unknown.
-fn system_image(name: &str) -> Option<Retained<UIImage>> {
+pub(crate) fn system_image(name: &str) -> Option<Retained<UIImage>> {
     UIImage::systemImageNamed(&NSString::from_str(name))
 }
 
 /// Dispatches a menu / press id as the root's `Menu` event.
-fn menu_select(
+pub(crate) fn menu_select(
     mounter: &SharedMounter,
     mtm: MainThreadMarker,
     id: u32,
@@ -1959,6 +2353,7 @@ fn menu_element(
             items,
             icon: _,
             symbol,
+            subtitle: _,
             inline,
         } => {
             let child_enabled = enabled && *submenu_enabled;
@@ -2255,7 +2650,7 @@ fn dot_badge(mtm: MainThreadMarker) -> Retained<UIBarButtonItemBadge> {
     let badge = UIBarButtonItemBadge::badgeWithString(&NSString::from_str(DOT_GLYPH), mtm);
     badge.setBackgroundColor(Some(&UIColor::clearColor()));
     badge.setForegroundColor(Some(&UIColor::systemRedColor()));
-    badge.setFont(Some(&UIFont::systemFontOfSize(DOT_FONT_SIZE)));
+    badge.setFont(crate::text::ui_system_font(DOT_FONT_SIZE, 400).as_deref());
     badge
 }
 
@@ -2432,6 +2827,14 @@ impl StackDelegate {
         });
         // SAFETY: NSObject's designated initializer.
         unsafe { msg_send![super(this), init] }
+    }
+
+    /// Whether `page` is the page on top UIKit showed last (`didShow`).
+    fn showed(&self, page: &UIViewController) -> bool {
+        let top = self.ivars().top.borrow();
+        top.as_ref()
+            .and_then(Weak::load)
+            .is_some_and(|top| std::ptr::eq::<UIViewController>(&*top, page))
     }
 
     /// `willShow`: the page that comes (a push) or goes (a pop, a swipe
@@ -2668,6 +3071,15 @@ impl StackDelegate {
         }
     }
 
+    fn is_plain_horizontal_pan(&self, pan: &UIGestureRecognizer) -> bool {
+        self.ivars()
+            .mounter
+            .get(self.mtm())
+            .try_borrow()
+            .ok()
+            .is_some_and(|m| m.as_ref().is_some_and(|m| m.is_horizontal_plain_pan(pan)))
+    }
+
     fn with_mounter(&self, f: impl FnOnce(&mut crate::mount::Mounter)) {
         // Navigation callbacks can come while a batch is applied (setting
         // the view controllers): then the mounter catches up at its end.
@@ -2741,7 +3153,7 @@ pub(crate) struct StackHost {
     /// Placed by the core; hosts the navigation controller's view.
     pub(crate) container: Retained<NshView>,
     pub(crate) nav: Retained<NavController>,
-    _delegate: Retained<StackDelegate>,
+    delegate: Retained<StackDelegate>,
     /// The screens, bottom to top, as the app has them.
     pub(crate) screens: Vec<NodeId>,
     /// Screens the user popped natively, until the app removes them.
@@ -2782,7 +3194,7 @@ impl StackHost {
         Self {
             container,
             nav,
-            _delegate: delegate,
+            delegate,
             screens: Vec::new(),
             popped: Vec::new(),
             applied: Default::default(),
@@ -2912,9 +3324,16 @@ impl StackHost {
             (Some(shader), Some(view)) => before(&view, shader, !pushing),
             _ => false,
         };
-        // UIKit's own push or pop.
+        // UIKit's own push or pop, over a page that was on screen. UIKit puts
+        // an animated change off while the page on top still waits for its
+        // first layout pass (a stack just mounted), and tells `didShow` of
+        // that page before it makes the change: the new page would read as
+        // popped by the user.
         let slides = matches!(animation, ScreenAnimation::Default | ScreenAnimation::Slide);
-        let animated = !through && top_changed && current.count() > 0 && slides;
+        let shown = current
+            .lastObject()
+            .is_some_and(|top| self.delegate.showed(&top));
+        let animated = !through && top_changed && shown && slides;
         // Without UIKit's animation no coordinator says when the change is
         // over: the pages hear its end after the motion run here.
         let settles_in = match shader {
@@ -3155,6 +3574,8 @@ pub(crate) struct ScreenHost {
     right_items: RefCell<Option<ItemsBar>>,
     /// The screen's root view, placed by the core.
     pub(crate) view: Retained<NshView>,
+    /// The page's own background color, behind it as well.
+    background: Cell<Color>,
     pub(crate) config: ScreenConfig,
     /// A pop UIKit makes of this page moves its heroes
     /// ([`crate::mount::Mounter::hero_flights`]): its `Dismiss` comes after
@@ -3163,6 +3584,23 @@ pub(crate) struct ScreenHost {
 }
 
 impl ScreenHost {
+    /// Shows the page's opaque `color` where its content does not reach yet:
+    /// UIKit sizes the controller's view at once (as the keyboard goes away),
+    /// the core the page at its next layout.
+    pub(crate) fn set_background(&self, color: Color) {
+        if self.background.replace(color) == color {
+            return;
+        }
+        if let Some(root) = self.controller.view() {
+            let shown = if color.0 & 0xff == 0xff {
+                ui_color(color)
+            } else {
+                UIColor::systemBackgroundColor()
+            };
+            root.setBackgroundColor(Some(&shown));
+        }
+    }
+
     pub(crate) fn new(mtm: MainThreadMarker, id: NodeId, control: EngineControl) -> Self {
         let controller = ScreenController::new(mtm, id, control);
         let view = NshView::new(mtm);
@@ -3172,6 +3610,7 @@ impl ScreenHost {
         }
         Self {
             controller,
+            background: Cell::new(Color::TRANSPARENT),
             view,
             config: ScreenConfig::default(),
             heroes_flying: Cell::new(false),
@@ -3393,13 +3832,16 @@ impl ScreenHost {
             return;
         };
         // Weak: the page below may let the view go (a list recycling its
-        // cell); UIKit then zooms from the page's center.
+        // cell), or hide, fade out, detach, or scroll it out of sight; UIKit
+        // then zooms from the page's center instead of towards an off-screen
+        // or invisible position.
         let source = objc2::rc::Weak::from(source);
         type Context = objc2_ui_kit::UIZoomTransitionSourceViewProviderContext;
         let provider = block2::RcBlock::new(move |_: std::ptr::NonNull<Context>| -> *mut UIView {
             // Autoreleased, as the block's return is not retained.
             source
                 .load()
+                .filter(|view| crate::keyboard::visible(view) && crate::sight::shown(view))
                 .map_or(std::ptr::null_mut(), Retained::autorelease_return)
         });
         // SAFETY: the block returns a view or null, as UIKit expects.
@@ -3526,6 +3968,7 @@ impl ModalHost {
         let controller = ModalController::new(mtm, id, control);
         let view = NshView::new(mtm);
         if let Some(root) = controller.view() {
+            root.setAccessibilityViewIsModal(true, mtm);
             root.addSubview(&view);
         }
         Self {
@@ -3623,6 +4066,7 @@ impl ModalHost {
         // Kept under system UI last time it went (`hold_under_system_ui`).
         if let Some(view) = self.controller.view() {
             view.setUserInteractionEnabled(true);
+            view.setHidden(false);
         }
         let Some(mut presenter) = controller_of(from) else {
             return log::warn!("cannot present a modal: no view controller shows the app");
@@ -3640,6 +4084,7 @@ impl ModalHost {
         // Full screen, the modal has no look of its own: the app's popup
         // and backdrop show over what is behind. Sheets are the system's.
         let sheet = c.presentation != ModalPresentation::FullScreen;
+        controller.ivars().is_sheet.set(sheet);
         controller.setModalPresentationStyle(match c.presentation {
             ModalPresentation::FullScreen => UIModalPresentationStyle::OverFullScreen,
             ModalPresentation::PageSheet => UIModalPresentationStyle::PageSheet,
@@ -3658,10 +4103,8 @@ impl ModalHost {
                 (size.height - 60.0).max(0.0),
             ));
         }
-        controller.setModalTransitionStyle(match c.animation {
-            ModalAnimation::Fade => UIModalTransitionStyle::CrossDissolve,
-            _ => UIModalTransitionStyle::CoverVertical,
-        });
+        controller.setModalTransitionStyle(transition_style(c.animation));
+        controller.ivars().return_focus.set(voice_over_focus());
         if let Some(view) = controller.view() {
             let color = if sheet {
                 UIColor::systemBackgroundColor()
@@ -3681,6 +4124,7 @@ impl ModalHost {
             controller.ivars().screen.set(window.bounds().size.height);
         }
         controller.apply_sheet(c, None);
+        controller.sync_accessibility_modal();
         // Presented outside the surface: the app's appearance is set on
         // it too.
         controller.setOverrideUserInterfaceStyle(crate::system::appearance());
@@ -3689,6 +4133,12 @@ impl ModalHost {
         let shown = controller.clone();
         let done = RcBlock::new(move || {
             crate::system::style_presented(&shown, crate::system::appearance());
+            if !shown.ivars().dismissing.get()
+                && !shown.ivars().closed.get()
+                && shown.presentedViewController().is_none()
+            {
+                screen_changed(None);
+            }
         });
         presenter.presentViewController_animated_completion(
             controller,
@@ -3705,6 +4155,11 @@ impl ModalHost {
         self.controller.set_flags(&config);
         if self.presented && !self.controller.ivars().closed.get() {
             self.controller.apply_sheet(&config, Some(&self.config));
+        }
+        // UIKit reads it again as the modal goes.
+        if config.animation != self.config.animation {
+            self.controller
+                .setModalTransitionStyle(transition_style(config.animation));
         }
         self.config = config;
     }
@@ -3734,6 +4189,14 @@ impl ModalHost {
         // modal together). The presenter dismisses this modal and every
         // controller above it.
         dismiss_settled(self.controller.clone(), animated, block, false);
+    }
+}
+
+/// How UIKit brings a modal of `animation` in and takes it away.
+fn transition_style(animation: ModalAnimation) -> UIModalTransitionStyle {
+    match animation {
+        ModalAnimation::Fade => UIModalTransitionStyle::CrossDissolve,
+        _ => UIModalTransitionStyle::CoverVertical,
     }
 }
 
@@ -3803,6 +4266,12 @@ fn dismiss_settled(
     if system_ui_over(&controller) {
         return hold_under_system_ui(controller, animated, done);
     }
+    controller.keep_behind_focus();
+    let dismissed = controller.clone();
+    let done = RcBlock::new(move || {
+        dismissed.restore_focus();
+        done.call(());
+    });
     match controller.presentingViewController() {
         Some(presenter) => {
             presenter.dismissViewControllerAnimated_completion(animated, Some(&done))
@@ -3833,7 +4302,8 @@ fn system_ui_over(controller: &UIViewController) -> bool {
 /// milliseconds.
 const HELD_LOOK_MS: u64 = 250;
 
-/// Keeps `controller` presented, its content gone and taking no touches,
+/// Keeps `controller` presented and taking no touches, a sheet with what
+/// it still shows and a full-screen modal (which has no look of its own) hidden,
 /// until the system UI over it closes, then dismisses it. Dismissed through
 /// its presenter now, it would take that UI along, and UIKit tells no one:
 /// an alert's actions, a picker's delegate, a share sheet's completion
@@ -3850,6 +4320,7 @@ fn hold_under_system_ui(
     controller.ivars().held.set(true);
     if let Some(view) = controller.view() {
         view.setUserInteractionEnabled(false);
+        view.setHidden(!controller.ivars().is_sheet.get());
     }
     let mtm = controller.mtm();
     let bound = MainThreadBound::new((controller, done), mtm);
@@ -4220,6 +4691,134 @@ mod tests {
         assert!(!activation_competes_with_content_pop(
             edge,
             PanDirection::Right
+        ));
+    }
+
+    #[test]
+    fn sheet_blocks_behind_tracks_largest_undimmed_and_selected_detent() {
+        use nsh_core::geometry::Percentage;
+
+        use super::{DetentMetrics, SheetDetent, sheet_blocks_behind};
+
+        // 844pt window whose UIKit sheet maximumDetentValue is 760pt (medium = 380pt).
+        let metrics = DetentMetrics {
+            max: 760.0,
+            medium: 380.0,
+            large: 760.0,
+        };
+        let detents = [
+            SheetDetent::Height(nsh_core::Points(200.0)),
+            SheetDetent::Medium,
+            SheetDetent::Large,
+        ];
+
+        // No largestUndimmedDetent or missing from active detents: always blocks.
+        assert!(sheet_blocks_behind(
+            &detents,
+            Some(SheetDetent::Medium),
+            None,
+            Some(metrics),
+        ));
+        assert!(sheet_blocks_behind(
+            &[],
+            None,
+            Some(SheetDetent::Medium),
+            Some(metrics),
+        ));
+        assert!(sheet_blocks_behind(
+            &[SheetDetent::Large],
+            Some(SheetDetent::Large),
+            Some(SheetDetent::Medium),
+            Some(metrics),
+        ));
+
+        // Built-in detents work even without custom resolver metrics (metrics = None).
+        assert!(!sheet_blocks_behind(
+            &[SheetDetent::Medium, SheetDetent::Large],
+            Some(SheetDetent::Medium),
+            Some(SheetDetent::Medium),
+            None,
+        ));
+        assert!(sheet_blocks_behind(
+            &[SheetDetent::Medium, SheetDetent::Large],
+            Some(SheetDetent::Large),
+            Some(SheetDetent::Medium),
+            None,
+        ));
+        assert!(!sheet_blocks_behind(
+            &[SheetDetent::Medium, SheetDetent::Large],
+            None,
+            Some(SheetDetent::Medium),
+            None,
+        ));
+
+        // Mixed Height(400) and Fraction(0.5) in arbitrary order when maximumDetentValue = 760:
+        // Fraction(0.5) resolves to 380pt < Height(400) = 400pt (opposite of 844 * 0.5 = 422pt!).
+        let h400 = SheetDetent::Height(nsh_core::Points(400.0));
+        let f50 = SheetDetent::Fraction(Percentage(0.5));
+        let mixed_unsorted = [h400, f50];
+
+        // largestUndimmedDetent = Fraction(0.5) (380pt): Fraction(0.5) is undimmed, Height(400) blocks.
+        assert!(!sheet_blocks_behind(
+            &mixed_unsorted,
+            Some(f50),
+            Some(f50),
+            Some(metrics),
+        ));
+        assert!(sheet_blocks_behind(
+            &mixed_unsorted,
+            Some(h400),
+            Some(f50),
+            Some(metrics),
+        ));
+        // Unselected opens at the smallest detent (380pt <= 380pt): undimmed.
+        assert!(!sheet_blocks_behind(
+            &mixed_unsorted,
+            None,
+            Some(f50),
+            Some(metrics),
+        ));
+
+        // largestUndimmedDetent = Height(400) (400pt): both 380pt and 400pt stay undimmed.
+        assert!(!sheet_blocks_behind(
+            &mixed_unsorted,
+            Some(f50),
+            Some(h400),
+            Some(metrics),
+        ));
+        assert!(!sheet_blocks_behind(
+            &mixed_unsorted,
+            Some(h400),
+            Some(h400),
+            Some(metrics),
+        ));
+
+        // On a taller sheet (maximumDetentValue = 900pt), Fraction(0.5) = 450pt > Height(400) = 400pt.
+        let taller = DetentMetrics {
+            max: 900.0,
+            medium: 450.0,
+            large: 900.0,
+        };
+        assert!(!sheet_blocks_behind(
+            &mixed_unsorted,
+            Some(h400),
+            Some(f50),
+            Some(taller),
+        ));
+        assert!(sheet_blocks_behind(
+            &mixed_unsorted,
+            Some(f50),
+            Some(h400),
+            Some(taller),
+        ));
+
+        // Height larger than max clamps to max, matching Large.
+        let clamped_tall = SheetDetent::Height(nsh_core::Points(900.0));
+        assert!(!sheet_blocks_behind(
+            &[SheetDetent::Medium, clamped_tall, SheetDetent::Large],
+            Some(clamped_tall),
+            Some(SheetDetent::Large),
+            Some(metrics),
         ));
     }
 }

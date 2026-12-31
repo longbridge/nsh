@@ -14,7 +14,7 @@ impl<M: TextEngine> Core<M> {
         launch: bool,
     ) {
         use crate::desktop::{
-            DesktopCommand, WindowLevel, WindowPlacement, WindowRequest,
+            DesktopCommand, WindowPlacement, WindowRequest,
             window::{WindowRecord, placement_key},
         };
         match command {
@@ -62,11 +62,13 @@ impl<M: TextEngine> Core<M> {
                     self.layout.mark_dirty(layout);
                     self.needs_layout = true;
                 }
-                self.windows
-                    .entry(id)
-                    .or_default()
-                    .pending
-                    .merge(&attributes);
+                let record = self.windows.entry(id).or_default();
+                let smooth = record.smooth_wheel();
+                record.pending.merge(&attributes);
+                if record.smooth_wheel() != smooth {
+                    self.smooth_windows = true;
+                    self.smooth_stale = true;
+                }
             }
             DesktopCommand::SetQuitMode(mode) => {
                 self.quit_mode = Some(mode);
@@ -131,15 +133,17 @@ impl<M: TextEngine> Core<M> {
                     }
                 }
                 // The implicit first window and NSH's own windows can open
-                // without a grant, but an inherited ScreenSaver level needs one.
+                // without a grant, but not with every attribute, their own or
+                // inherited from the launch defaults.
                 if open.implicit || options.builtin {
-                    if let Some(level @ WindowLevel::ScreenSaver) = options.attributes.level
-                        && !self.access.allows_window_level(level)
-                    {
-                        options.attributes.level = None;
-                        self.deny(
-                            "nsh/desktop: `screenSaver` requires a grant in capabilities.windows.levels".into(),
-                        );
+                    let denied = self
+                        .access
+                        .deny_exempt_window_attributes(&mut options.attributes);
+                    if !denied.is_empty() {
+                        self.deny(format!(
+                            "nsh/desktop: the window attributes {} are not granted by capabilities.windows: the window opens without them",
+                            denied.join(", ")
+                        ));
                     }
                 } else if let Err(message) =
                     self.access
@@ -184,6 +188,9 @@ impl<M: TextEngine> Core<M> {
                 {
                     options.default_size = Some(viewport);
                 }
+                // An implicit window opens around content made already.
+                self.smooth_windows |= options.attributes.smooth_wheel == Some(true);
+                self.smooth_stale |= self.smooth_windows;
                 let size = open
                     .placement
                     .map(|p| p.bounds.size)
@@ -312,8 +319,9 @@ impl<M: TextEngine> Core<M> {
 
     /// A window that fits its content (`sizeToContent`), the main one or
     /// one of the app's own: its root was laid out at its content's size on
-    /// those sides; the window is sized to it when it changes. The platforms do nothing for
-    /// it but carry out the request.
+    /// those sides; the window is sized to it when it changes, in the
+    /// screen's points (the content's times the UI scale). The platforms do
+    /// nothing for it but carry out the request.
     pub(super) fn fit_window(&mut self, key: Key, layout: LayoutId) {
         let id = self.nodes[key as usize].id;
         let Some(record) = self.windows.get_mut(&id) else {
@@ -325,10 +333,17 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         let laid_out = self.layout.unrounded_layout(layout).size;
-        let size = crate::geometry::size(
-            Points(laid_out.width.ceil()),
-            Points(laid_out.height.ceil()),
-        );
+        // Whole points of the screen that hold the content, rounded once:
+        // 25.1 at 2.0 is 51, and 25 at 1.2, `30.000002` in `f32`, is 30.
+        let scale = self.ui_scale;
+        let whole = |length: f32| {
+            if scale == 1.0 {
+                return Points(length.ceil());
+            }
+            let drawn = length * scale;
+            Points((drawn - drawn * 4.0 * f32::EPSILON).ceil())
+        };
+        let size = crate::geometry::size(whole(laid_out.width), whole(laid_out.height));
         if record.fitted == Some(size) {
             return;
         }
@@ -342,6 +357,48 @@ impl<M: TextEngine> Core<M> {
                 },
             ))),
         ));
+    }
+
+    /// Whether window `id`, one of the app's own, is open: what the core
+    /// keeps of it goes with its root (the engine's reports of it too).
+    #[doc(hidden)]
+    pub fn window_open(&self, id: NodeId) -> bool {
+        self.windows.contains_key(&id)
+    }
+
+    /// Sends each window again what it was given in the app's points, whose
+    /// size changed with the UI scale ([`Core::set_ui_scale`]): the height
+    /// and the controls' place in the app's own title bar, and, with the
+    /// layout that follows, the size of the content it fits. Nothing else
+    /// would send them: they are the same to the app.
+    pub(super) fn resend_window_lengths(&mut self) {
+        use crate::desktop::{DesktopCommand, WindowAttributes};
+        let mut ids: Vec<NodeId> = self.windows.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            let Some(record) = self.windows.get_mut(&id) else {
+                continue;
+            };
+            if record.fits() != (false, false) {
+                record.fitted = None;
+            }
+            let Some(bar) = record
+                .sent
+                .title_bar
+                .filter(|bar| bar.height.is_some() || bar.controls_offset.is_some())
+            else {
+                continue;
+            };
+            self.commands.push((
+                id,
+                Command::Desktop(Box::new(DesktopCommand::SetAttributes(Box::new(
+                    WindowAttributes {
+                        title_bar: Some(bar),
+                        ..WindowAttributes::default()
+                    },
+                )))),
+            ));
+        }
     }
 
     /// The size of modal `key`'s root view: what the platform reported
@@ -364,7 +421,9 @@ impl<M: TextEngine> Core<M> {
             return Some(size);
         }
         if self.window_ids.values().any(|(id, _)| *id == node.id) {
-            return self.windows.get(&node.id).and_then(|r| r.fitted.or(r.size));
+            // Windows are sized in the screen's points, laid out in the app's.
+            let size = self.windows.get(&node.id).and_then(|r| r.fitted.or(r.size));
+            return size.map(|size| size / self.ui_scale);
         }
         let window = self.window_of(key);
         if window != crate::ROOT_ID
@@ -391,6 +450,50 @@ impl<M: TextEngine> Core<M> {
             k = n.parent;
         }
         crate::ROOT_ID
+    }
+
+    /// Gives scroll view `key` its window's `smoothWheel` where it does not
+    /// set its own; whether that changed its behavior. A view out of the
+    /// tree keeps what it has until it is put back.
+    pub(super) fn follow_smooth_wheel(&mut self, key: Key) -> bool {
+        let node = &self.nodes[key as usize];
+        // A list in its parent's viewport scrolls with the view around it.
+        if node.scroll.is_none()
+            || node.prop_bits & prop_bit::OWN_SMOOTH_WHEEL != 0
+            || node.list.as_ref().is_some_and(|l| l.parent)
+        {
+            return false;
+        }
+        let window = self.window_of(key);
+        if window == crate::ROOT_ID {
+            let mut top = key;
+            while self.nodes[top as usize].parent != NO_KEY {
+                top = self.nodes[top as usize].parent;
+            }
+            if top != self.root {
+                return false;
+            }
+        }
+        let smooth = self.windows.get(&window).is_some_and(|w| w.smooth_wheel());
+        let scroll = self.nodes[key as usize].scroll.as_mut();
+        let behavior = &mut scroll.expect("a scroll view").behavior;
+        std::mem::replace(&mut behavior.smooth_wheel, smooth) != smooth
+    }
+
+    /// Gives every scroll view its window's `smoothWheel` again: a window's
+    /// changed, one opened around its content, or views moved.
+    pub(super) fn sync_smooth_wheel(&mut self) {
+        let views: Vec<Key> = self
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.scroll.is_some())
+            .map(|(key, _)| key as Key)
+            .collect();
+        for key in views {
+            if self.follow_smooth_wheel(key) && self.nodes[key as usize].created {
+                self.mark(key, dirty::SCROLL_BEHAVIOR);
+            }
+        }
     }
 
     /// The surface is in a window whose attributes its platform applies: a

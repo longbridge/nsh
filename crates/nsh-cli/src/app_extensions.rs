@@ -121,6 +121,19 @@ pub(crate) fn read(
         .collect()
 }
 
+/// Fails unless `id`, the identifier of the extension at `at`, has only the
+/// characters of one (Apple's letters, digits, `-` and `.`, and the `_` macOS
+/// takes): the name of its entitlements file is made from it.
+fn check_identifier(at: &str, id: &str) -> anyhow::Result<()> {
+    if id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+    {
+        return Ok(());
+    }
+    bail!("{at}: its identifier {id:?} may have only letters, digits, `-`, `.` and `_`")
+}
+
 /// An extension copied into a package, to sign.
 #[derive(Debug)]
 pub(crate) struct Embedded {
@@ -204,6 +217,7 @@ pub(crate) fn embed(
         {
             bail!("{at}: its identifier {id} does not start with the app's, `{app_id}.`");
         }
+        check_identifier(&at, &id)?;
         let executable = extension_info
             .get("CFBundleExecutable")
             .and_then(plist::Value::as_string)
@@ -245,7 +259,9 @@ pub(crate) fn embed(
             }
         }
         extension_info.insert("CFBundleIdentifier".to_owned(), id.clone().into());
-        plist::Value::Dictionary(extension_info).to_file_xml(bundle.join("Info.plist"))?;
+        crate::output_dir::ensure_links_stay_inside(&bundle)?;
+        let info = plist::Value::Dictionary(extension_info);
+        crate::output_dir::write_plist(app, &bundle.join("Info.plist"), &info)?;
         embedded.push(Embedded {
             index,
             bundle,
@@ -308,6 +324,7 @@ pub(crate) fn embed_macos(
         {
             bail!("{at}: its identifier {id} does not start with the app's, `{app_id}.`");
         }
+        check_identifier(&at, &id)?;
         let executable = extension_info
             .get("CFBundleExecutable")
             .and_then(plist::Value::as_string)
@@ -349,7 +366,9 @@ pub(crate) fn embed_macos(
                 extension_info.insert(key.to_owned(), value.clone());
             }
         }
-        plist::Value::Dictionary(extension_info).to_file_xml(bundle.join("Contents/Info.plist"))?;
+        crate::output_dir::ensure_links_stay_inside(&bundle)?;
+        let info = plist::Value::Dictionary(extension_info);
+        crate::output_dir::write_plist(app, &bundle.join("Contents/Info.plist"), &info)?;
         embedded.push(Embedded {
             index,
             bundle,
@@ -467,7 +486,8 @@ pub(crate) fn sign_macos(
                 }
             }
             let file = out.join(format!("{}.entitlements", extension.id));
-            plist::Value::Dictionary(entitlements.clone()).to_file_xml(&file)?;
+            let entitlements = plist::Value::Dictionary(entitlements.clone());
+            crate::output_dir::write_plist(out, &file, &entitlements)?;
             path = Some(file);
         }
         if let Some(identity) = identity {
@@ -485,7 +505,8 @@ pub(crate) fn sign_ad_hoc(embedded: &[Embedded], out: &Path) -> anyhow::Result<(
         let mut path = None;
         if !entitlements.is_empty() {
             let file = out.join(format!("{}.entitlements", extension.id));
-            plist::Value::Dictionary(entitlements.clone()).to_file_xml(&file)?;
+            let entitlements = plist::Value::Dictionary(entitlements.clone());
+            crate::output_dir::write_plist(out, &file, &entitlements)?;
             path = Some(file);
         }
         sign(extension, "-", path.as_deref())?;
@@ -505,15 +526,16 @@ pub(crate) fn sign_device(
 ) -> anyhow::Result<()> {
     for extension in embedded {
         let profile = Profile::choose(profiles, &extension.id, true)?;
-        fs::copy(
+        crate::output_dir::copy(
             &profile.path,
-            extension.bundle.join("embedded.mobileprovision"),
+            &extension.bundle,
+            &extension.bundle.join("embedded.mobileprovision"),
         )
         .with_context(|| format!("copy {}", profile.path.display()))?;
         let (requested, section) = &extension.entitlements;
         let entitlements = profile.entitlements(&extension.id, requested.clone(), section)?;
         let path = out.join(format!("{}.entitlements", extension.id));
-        entitlements.to_file_xml(&path)?;
+        crate::output_dir::write_plist(out, &path, &entitlements)?;
         sign(extension, identity, Some(&path))?;
     }
     Ok(())
@@ -876,6 +898,40 @@ mod tests {
         assert_eq!(ignored[2], "unknown key `ios.extensions[2].entitlments`");
     }
 
+    /// The copy keeps the extension's links, which name something else from
+    /// where it is: what is written to it afterwards stays in it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_embedded_extension_is_not_written_through_its_links() {
+        use std::os::unix::fs::symlink;
+        let dir = temp("embed-links");
+        let source = appex(&dir, "Widget", "com.example.app.Widget", "iPhoneOS");
+        let extensions = [AppExtension {
+            path: source.clone(),
+            ..AppExtension::default()
+        }];
+        let app = dir.join("a/b/Demo.app");
+        fs::create_dir_all(&app).unwrap();
+        // Beside the source, its own file; from the copy, another.
+        fs::rename(source.join("Info.plist"), dir.join("Info.plist")).unwrap();
+        symlink("../Info.plist", source.join("Info.plist")).unwrap();
+        fs::create_dir(app.join("PlugIns")).unwrap();
+        let other = app.join("PlugIns/Info.plist");
+        fs::write(&other, "keep").unwrap();
+        embed(&extensions, &app, &app_info(), false).unwrap_err();
+        assert_eq!(fs::read(&other).unwrap(), b"keep");
+
+        fs::remove_dir_all(app.join("PlugIns")).unwrap();
+        fs::remove_file(source.join("Info.plist")).unwrap();
+        fs::rename(dir.join("Info.plist"), source.join("Info.plist")).unwrap();
+        fs::write(dir.join("lib.dylib"), "keep").unwrap();
+        fs::create_dir(source.join("Frameworks")).unwrap();
+        symlink(dir.join("lib.dylib"), source.join("Frameworks/lib.dylib")).unwrap();
+        let error = embed(&extensions, &app, &app_info(), false).unwrap_err();
+        assert!(error.to_string().contains("is a symbolic link"), "{error}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn extensions_go_into_plugins_with_the_apps_version() {
@@ -975,6 +1031,27 @@ mod tests {
             fs::remove_dir_all(&bundle).unwrap();
         }
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_extensions_identifier_is_no_path() {
+        for id in ["com.example.app.Widget", "com.example.app.share_2-b"] {
+            check_identifier("at", id).unwrap();
+        }
+        for id in [
+            "com.example.app.x/../../../tmp/file",
+            "com.example.app.x\\..\\file",
+            "com.example.app.a b",
+            "com.example.app.x\n",
+        ] {
+            let error = check_identifier("nsh.json macos.extensions[0].path", id)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.starts_with("nsh.json macos.extensions[0].path: its identifier "),
+                "{error}"
+            );
+        }
     }
 
     #[cfg(target_os = "macos")]

@@ -10,7 +10,7 @@
 //! under.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, VecDeque},
     future::Future,
     pin::Pin,
@@ -73,6 +73,14 @@ pub(crate) enum Action {
         takes: bool,
     },
     Command(NodeId, Command),
+    /// A listener a ref adds to its element's node, or takes off it
+    /// ([`super::ElementRef::listen_mouse_move`]).
+    Listen {
+        id: NodeId,
+        kind: crate::EventKind,
+        listener: super::Listener<crate::EventPayload>,
+        on: bool,
+    },
     /// The temporary file of a video's `blob:` or `data:` source is written,
     /// or could not be.
     #[cfg(not(target_arch = "wasm32"))]
@@ -193,6 +201,9 @@ pub(crate) enum Action {
     /// The distance overlays without a `margin` keep from the window's
     /// edges ([`crate::element::set_snap_to_window_margin`]).
     SnapToWindowMargin(crate::geometry::Points),
+    /// The orientations the screen may take while no page sets its own
+    /// ([`crate::mobile::set_supported_orientations`]).
+    Orientations(u8),
     /// Chooses the application menu's item `id`, as the platform reports
     /// a choice of its menu bar ([`super::desktop::choose_application_menu_item`]).
     ChooseMenuItem(u32),
@@ -327,6 +338,9 @@ pub(crate) enum Action {
     /// the node, with the layout of the last commit; `None`: the pointer
     /// left.
     HoverAt(NodeId, Option<crate::MouseEvent>, AnswerSlot<crate::Cursor>),
+    /// Holds what a pointer down at the page position would press inside
+    /// the node, with the layout of the last commit; `None`: it is up.
+    PressDownAt(NodeId, Option<crate::Point<crate::Points>>),
 }
 
 /// What a sound or a player asks of the core ([`Action::Audio`]).
@@ -581,7 +595,7 @@ pub(crate) struct Executor {
     inner: RefCell<Inner>,
     ready: Arc<Ready>,
     /// The task being polled.
-    current: std::cell::Cell<Option<u64>>,
+    current: Cell<Option<u64>>,
     /// The runtime tasks are polled in the context of.
     runtime: RefCell<TaskRuntime>,
     /// Native animation nodes and animations made so far (their ids are
@@ -630,6 +644,8 @@ pub(crate) struct Executor {
     /// What waits for the views of the commit being made
     /// ([`super::after_render`]).
     rendered: RefCell<Vec<AfterAnswer>>,
+    /// How many rounds rendered ([`super::render_round`]).
+    pub(crate) rounds: std::cell::Cell<u64>,
     /// The engine's sounds ([`super::audio`]).
     pub(crate) sounds: RefCell<super::audio::Sounds>,
 }
@@ -1228,6 +1244,16 @@ pub(crate) fn spawn_future<R: 'static>(
         output,
         detached: true,
     }
+}
+
+/// [`spawn_future`], cancelled when the task is dropped.
+pub(crate) fn spawn_scoped(
+    executor: &Rc<Executor>,
+    future: impl Future<Output = ()> + 'static,
+) -> Task<()> {
+    let mut task = spawn_future(executor, future);
+    task.detached = false;
+    task
 }
 
 /// What cancels a task, apart from its handle.

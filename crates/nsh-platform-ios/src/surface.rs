@@ -1,5 +1,5 @@
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     io,
     ptr::NonNull,
     sync::{Arc, Condvar, Mutex, MutexGuard},
@@ -13,9 +13,9 @@ use nsh_core::{
 };
 use nsh_engine::{
     App, AppError, AppErrorKind, ColorScheme, Edges, Engine, EngineConfig, Environment, Idiom,
-    Lifecycle, MainThreadTask, MountSink, Policy,
+    Lifecycle, MainThreadTask, MountSink,
 };
-use nsh_platform_apple::core_text::DeviceScale;
+use nsh_platform_apple::{core_text::DeviceScale, http_store::EmbeddedApp};
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
     rc::{Allocated, Retained, Weak},
@@ -34,8 +34,9 @@ use objc2_ui_kit::{
     UIApplicationWillEnterForegroundNotification, UIApplicationWillResignActiveNotification,
     UIDevice, UIFocusAnimationCoordinator, UIFocusUpdateContext, UIFont, UIFontTextStyleBody,
     UIKeyboardAnimationCurveUserInfoKey, UIKeyboardAnimationDurationUserInfoKey,
-    UIKeyboardDidChangeFrameNotification, UIKeyboardFrameEndUserInfoKey,
-    UIKeyboardWillChangeFrameNotification, UIKeyboardWillHideNotification, UIPress, UIPressesEvent,
+    UIKeyboardDidChangeFrameNotification, UIKeyboardDidShowNotification,
+    UIKeyboardFrameEndUserInfoKey, UIKeyboardWillChangeFrameNotification,
+    UIKeyboardWillHideNotification, UIKeyboardWillShowNotification, UIPress, UIPressesEvent,
     UIResponder, UISceneActivationState, UISceneDidActivateNotification,
     UISceneDidEnterBackgroundNotification, UISceneWillDeactivateNotification,
     UISceneWillEnterForegroundNotification, UITraitCollection, UITraitEnvironment,
@@ -137,9 +138,18 @@ impl MountSink for MainThreadSink {
             model.error(error.to_string());
         }
         let on_error = self.on_error.clone();
+        let mounter = self.mounter.clone();
         let error = error.clone();
         DispatchQueue::main().exec_async(move || {
             let mtm = MainThreadMarker::new().expect("main queue runs on the main thread");
+            // An app that never shows anything gives back what the one
+            // before it left.
+            if error.is_fatal()
+                && let Some(mounter) = mounter.get(mtm).borrow_mut().as_mut()
+            {
+                mounter.give_back_left();
+                mounter.apply_orientations();
+            }
             if let Some(handler) = on_error.get(mtm).borrow().as_ref() {
                 handler(&error);
             }
@@ -171,6 +181,11 @@ impl Keyboard {
         }
     }
 
+    /// Whether the keyboard is still on its way at `now`.
+    fn moving(self, now: f64) -> bool {
+        matches!(self, Self::Transitioning { until, .. } if now < until)
+    }
+
     fn settle(self, guide_inset: impl FnOnce() -> f32) -> Self {
         match self {
             Self::Hidden => Self::Hidden,
@@ -192,19 +207,28 @@ pub(crate) struct RootViewIvars {
     keyboard: Cell<(Keyboard, f32)>,
     /// The keyboard's end frame, in screen coordinates, as the last frame
     /// notification said (`None` once it hides): what stands in for the
-    /// keyboard layout guide before iOS 26, and until a keyboard first shows
-    /// ([`RootView::keyboard_guide`]).
+    /// keyboard layout guide before iOS 26, and until the guide follows the
+    /// keyboard ([`RootView::keyboard_guide`]).
     keyboard_frame: Cell<Option<CGRect>>,
-    /// Whether [`RootView::keyboard_guide`] reads UIKit's keyboard layout
-    /// guide: from iOS 26 on, once a keyboard has shown
+    /// Where [`RootView::keyboard_guide`] reads the docked keyboard from
     /// ([`RootView::track_keyboard_guide`]).
-    keyboard_guide_tracked: Cell<bool>,
+    keyboard_guide: Cell<GuideSource>,
+    /// What moves together with the keyboard ([`mark_keyboard`]), once one
+    /// has shown.
+    keyboard_marker: OnceCell<Retained<UIView>>,
     /// Whether the app is in use where the surface shows, as the
     /// notifications of its window's scene said last (the application's
     /// while it has none: [`RootView::observe_lifecycle`]).
     lifecycle: Cell<Lifecycle>,
     /// Last environment sent to the engine.
     environment: Cell<Option<Environment>>,
+    /// Whether the running app set its appearance. Until then one an app
+    /// before it left on the view is the system's to the engine, which does
+    /// not know of it.
+    appearance_set: Cell<bool>,
+    /// The scene whose traits it follows and the registration for them
+    /// ([`RootView::observe_scene_traits`]).
+    scene_traits: RefCell<Option<(Retained<UIWindowScene>, Retained<AnyObject>)>>,
     /// Its pixel ratio, for the text engine, which puts baselines on its
     /// device pixels. Set before the core hears of a new one: the core then
     /// prepares every text again.
@@ -286,7 +310,7 @@ define_class!(
                 .map(|r| r.engine.control());
             if let Some(control) = control {
                 control.resize(viewport);
-                if !self.reconcile_keyboard(false) {
+                if !self.reconcile_keyboard() {
                     self.publish_environment();
                 }
                 return;
@@ -304,20 +328,24 @@ define_class!(
         /// so this is how a VoiceOver user leaves it.
         #[unsafe(method(accessibilityPerformEscape))]
         fn accessibility_perform_escape(&self) -> bool {
-            let shared = self
-                .ivars()
-                .running
-                .borrow()
-                .as_ref()
-                .map(|r| r.mounter.clone());
-            let taken = shared.is_some_and(|shared| {
-                shared
-                    .get(self.mtm())
-                    .try_borrow()
-                    .is_ok_and(|m| m.as_ref().is_some_and(Mounter::escape))
-            });
-            // SAFETY: calling the superclass implementation.
-            taken || unsafe { msg_send![super(self), accessibilityPerformEscape] }
+            if crate::navigation::escape_modal(self) {
+                true
+            } else {
+                let shared = self
+                    .ivars()
+                    .running
+                    .borrow()
+                    .as_ref()
+                    .map(|r| r.mounter.clone());
+                let taken = shared.is_some_and(|shared| {
+                    shared
+                        .get(self.mtm())
+                        .try_borrow()
+                        .is_ok_and(|m| m.as_ref().is_some_and(Mounter::escape))
+                });
+                // SAFETY: calling the superclass implementation.
+                taken || unsafe { msg_send![super(self), accessibilityPerformEscape] }
+            }
         }
 
         #[unsafe(method(didMoveToWindow))]
@@ -326,6 +354,10 @@ define_class!(
             let _: () = unsafe { msg_send![super(self), didMoveToWindow] };
             // Another window may be another scene, in another state.
             self.ivars().lifecycle.set(self.scene_state());
+            self.observe_scene_traits();
+            if let Some(window) = self.window() {
+                self.ivars().options.asked.moved_to(&window);
+            }
             // Keys held through a window move lose their releases.
             if let Some(target) = self.target() {
                 target.keyboard().clear();
@@ -341,9 +373,12 @@ define_class!(
                 return;
             };
             // On the next turn: a batch being applied may hold the mounter.
+            let surface = MainThreadBound::new(Weak::from(self), self.mtm());
             DispatchQueue::main().exec_async(move || {
                 let mtm = MainThreadMarker::new().expect("main queue");
+                let surface = surface.get(mtm).load();
                 if let Some(m) = mounter.get(mtm).borrow_mut().as_mut() {
+                    m.suspend(surface.is_some_and(|v| v.in_background()));
                     m.window_changed();
                 }
             });
@@ -478,9 +513,12 @@ impl RootView {
             on_hot_failed: Arc::new(MainThreadBound::new(RefCell::new(None), mtm)),
             keyboard: Cell::new((Keyboard::Hidden, 250.0)),
             keyboard_frame: Cell::new(None),
-            keyboard_guide_tracked: Cell::new(false),
+            keyboard_guide: Cell::new(GuideSource::Notified),
+            keyboard_marker: OnceCell::new(),
             lifecycle: Cell::new(lifecycle(mtm)),
             environment: Cell::new(None),
+            appearance_set: Cell::new(false),
+            scene_traits: RefCell::new(None),
             text_scale: DeviceScale::default(),
             host: Cell::default(),
             host_tokens: RefCell::new(None),
@@ -621,6 +659,92 @@ impl RootView {
         let () = unsafe { msg_send![&**this, addInteraction: &*interaction] };
     }
 
+    /// Hears of the system's appearance from the window's scene, as UIKit
+    /// tells a view that forces a style of no change around it (from iOS 17
+    /// on; before, and on Mac Catalyst, whose scene takes the window's style,
+    /// the change is read as the app sets its appearance).
+    fn observe_scene_traits(&self) {
+        if let Some((scene, registration)) = self.ivars().scene_traits.take() {
+            // SAFETY: `registration` is the scene's own.
+            let () = unsafe { msg_send![&*scene, unregisterForTraitChanges: &*registration] };
+        }
+        let Some(scene) = self.window().and_then(|window| window.windowScene()) else {
+            return;
+        };
+        if cfg!(target_abi = "macabi")
+            || !scene.respondsToSelector(sel!(registerForTraitChanges:withHandler:))
+        {
+            return;
+        }
+        let Some(style) = AnyClass::get(c"UITraitUserInterfaceStyle") else {
+            return;
+        };
+        let weak = Weak::new(self);
+        let block = RcBlock::new(move |_: NonNull<AnyObject>, _: NonNull<AnyObject>| {
+            if let Some(view) = weak.load() {
+                view.publish_environment();
+            }
+        });
+        let traits = NSArray::from_slice(&[style.as_ref() as &AnyObject]);
+        // SAFETY: an array of trait classes and a handler of the documented
+        // signature, which the scene copies and calls on the main thread.
+        let registration: Retained<AnyObject> =
+            unsafe { msg_send![&*scene, registerForTraitChanges: &*traits, withHandler: &*block] };
+        self.ivars()
+            .scene_traits
+            .replace(Some((scene, registration)));
+    }
+
+    /// The system's color scheme as the surface follows it, under any
+    /// appearance the app forces, which the core resolves over it: in a
+    /// standalone app, whose window and controller are forced too
+    /// ([`crate::system::set_appearance`]), its scene's, whether or not the
+    /// view forces one now: its style is cleared before theirs, and its
+    /// traits are theirs until then. On Mac Catalyst a window's style reaches
+    /// its scene, so the screen's there; elsewhere the screen's change only
+    /// after the scene told of a new one. Around an embedded view, its
+    /// superview's.
+    fn system_scheme(&self) -> ColorScheme {
+        let forced = self.overrideUserInterfaceStyle() != UIUserInterfaceStyle::Unspecified;
+        let around = if forced && !self.ivars().appearance_set.get() {
+            None
+        } else if crate::app::RootController::for_surface(self).is_some() {
+            self.window().map(|window| match window.windowScene() {
+                Some(scene) if !cfg!(target_abi = "macabi") => {
+                    UITraitEnvironment::traitCollection(&*scene)
+                }
+                _ => UITraitEnvironment::traitCollection(&*window.screen()),
+            })
+        } else if forced {
+            self.superview().map(|view| view.traitCollection())
+        } else {
+            None
+        };
+        let traits = around.unwrap_or_else(|| self.traitCollection());
+        // SAFETY: a plain getter.
+        if unsafe { traits.userInterfaceStyle() } == UIUserInterfaceStyle::Dark {
+            ColorScheme::Dark
+        } else {
+            ColorScheme::Light
+        }
+    }
+
+    /// The app sets its appearance, which `apply` gives the view: the
+    /// engine hears the system's from now on. UIKit tells a view that forces
+    /// a style of no change around it, so what changed meanwhile is read
+    /// again.
+    pub(crate) fn with_app_appearance(&self, apply: impl FnOnce()) {
+        self.ivars().appearance_set.set(true);
+        apply();
+        // From iOS 17 on a view's traits follow its styles later in the turn:
+        // read now, a style just cleared would pass for the system's.
+        if self.respondsToSelector(sel!(updateTraitsIfNeeded)) {
+            // SAFETY: a `UIView` method without arguments, checked above.
+            let () = unsafe { msg_send![self, updateTraitsIfNeeded] };
+        }
+        self.publish_environment();
+    }
+
     /// What JS sees through `windowSize()`, `safeArea()`, `keyboard()`...
     fn environment(&self) -> Environment {
         // Chinese and Japanese words for long presses (once per process).
@@ -628,10 +752,9 @@ impl RootView {
         let size = self.bounds().size;
         let (keyboard, keyboard_duration) = self.ivars().keyboard.get();
         // SAFETY: plain getters.
-        let (style, body, scale, horizontal, vertical) = unsafe {
+        let (body, scale, horizontal, vertical) = unsafe {
             let traits = self.traitCollection();
             (
-                traits.userInterfaceStyle(),
                 UIFont::preferredFontForTextStyle(UIFontTextStyleBody).pointSize(),
                 traits.displayScale(),
                 traits.horizontalSizeClass(),
@@ -657,11 +780,7 @@ impl RootView {
             title_bar: Edges::default(),
             keyboard_height: Points(keyboard.inset()),
             keyboard_duration,
-            color_scheme: if style == UIUserInterfaceStyle::Dark {
-                ColorScheme::Dark
-            } else {
-                ColorScheme::Light
-            },
+            color_scheme: self.system_scheme(),
             // The body text style is 17pt at the default size.
             font_scale: (body / 17.0) as f32,
             rtl: preferred_language_rtl(),
@@ -710,7 +829,7 @@ impl RootView {
             // (`nsh_platform_apple::web_download`).
             webview_requests: true,
             // wgpu on Metal, in builds with it, until it finds no GPU.
-            shaders: nsh_engine::shader::LINKED,
+            shaders: nsh_engine::shader::linked(),
             // No file dialogs, file manager or trash (Catalyst included):
             // the default, so the core answers those requests.
             ..Environment::default()
@@ -861,6 +980,7 @@ impl RootView {
                     crate::native_view::cancel_ime_composition_in(&view);
                 }
                 view.publish_environment();
+                view.follow_background_state();
                 // Nothing of the surface shows until it comes back: its
                 // decoded images no view holds only add to what the
                 // system weighs when it ends background apps. The app's
@@ -912,6 +1032,41 @@ impl RootView {
         self.window()?.windowScene()
     }
 
+    /// Whether the surface's scene (the application without one) is in the
+    /// background now, as against a scene not attached yet, whose first
+    /// frames are about to show.
+    fn in_background(&self) -> bool {
+        match self.scene() {
+            Some(scene) => scene.activationState() == UISceneActivationState::Background,
+            None => lifecycle(self.mtm()) == Lifecycle::Background,
+        }
+    }
+
+    /// The surface's display links rest while [`Self::lifecycle`] is the
+    /// background ([`Mounter::suspend`]).
+    fn follow_background_state(&self) {
+        let running = self.ivars().running.borrow();
+        let Some(running) = running.as_ref() else {
+            return;
+        };
+        let mtm = self.mtm();
+        if let Ok(mut mounter) = running.mounter.get(mtm).try_borrow_mut() {
+            if let Some(m) = mounter.as_mut() {
+                m.suspend(self.ivars().lifecycle.get() == Lifecycle::Background);
+            }
+            return;
+        }
+        // The mounter is at work (a run loop inside it delivers the
+        // notification): on a later turn, or the links would rest for good.
+        let view = MainThreadBound::new(Weak::from(self), mtm);
+        DispatchQueue::main().exec_async(move || {
+            let mtm = MainThreadMarker::new().expect("main queue");
+            if let Some(view) = view.get(mtm).load() {
+                view.follow_background_state();
+            }
+        });
+    }
+
     /// The state of the surface's scene now, before its notifications say
     /// more (the application's without one). An unattached scene shows
     /// nothing, as one in the background.
@@ -941,8 +1096,10 @@ impl RootView {
         let names = unsafe {
             [
                 UIKeyboardWillChangeFrameNotification,
+                UIKeyboardWillShowNotification,
                 UIKeyboardWillHideNotification,
                 UIKeyboardDidChangeFrameNotification,
+                UIKeyboardDidShowNotification,
             ]
         };
         let mut observers = this.ivars().observers.borrow_mut();
@@ -987,17 +1144,23 @@ impl RootView {
     fn keyboard_changed(&self, note: &NSNotification) {
         let name = note.name();
         // SAFETY: immutable UIKit constants.
-        let (completed, hiding) = unsafe {
+        let (completed, hiding, showing) = unsafe {
             (
                 name.isEqualToString(UIKeyboardDidChangeFrameNotification),
                 name.isEqualToString(UIKeyboardWillHideNotification),
+                name.isEqualToString(UIKeyboardWillShowNotification)
+                    || name.isEqualToString(UIKeyboardDidShowNotification),
             )
         };
-        if completed && self.ivars().keyboard.get().0 == Keyboard::Hidden {
+        let start = objc2_quartz_core::CACurrentMediaTime();
+        let current = self.ivars().keyboard.get().0;
+        // A movement ends before its time when another takes its place, which
+        // UIKit announces next: the keyboard is not at rest. In the simulator
+        // the first one of a process is replaced as it starts.
+        if completed && (current == Keyboard::Hidden || current.moving(start)) {
             return;
         }
 
-        let start = objc2_quartz_core::CACurrentMediaTime();
         let info = note.userInfo();
         let get = |key| info.as_ref().and_then(|info| info.objectForKey(key));
         // SAFETY: UIKit documents these user info keys and their value types
@@ -1019,6 +1182,38 @@ impl RootView {
             self.ivars().keyboard_frame.set(None);
         } else if frame.is_some() {
             self.ivars().keyboard_frame.set(frame);
+        }
+        // UIKit can bring a keyboard up with an empty end frame, as it does
+        // for one asked for while the interface turns: only the docked guide
+        // says where that keyboard is.
+        let unplaced = frame.is_none_or(|frame| frame.size.height <= 0.0);
+        if showing {
+            if unplaced {
+                // Until it is tracked, the notified frame, empty here, stands
+                // in for the guide: the first keyboard of the process.
+                self.track_keyboard_guide();
+            }
+            let inset = docked_guide_inset(
+                self.bounds(),
+                self.keyboard_guide(),
+                self.safeAreaInsets().bottom,
+            );
+            if unplaced && inset > 0.0 && self.ivars().keyboard.get().0.inset() != inset {
+                self.publish_keyboard(
+                    Keyboard::Shown(inset),
+                    crate::mount::KeyboardMotion {
+                        curve,
+                        duration,
+                        start,
+                        marker: Some(mark_keyboard(
+                            self,
+                            &self.ivars().keyboard_marker,
+                            self.mtm(),
+                        )),
+                    },
+                );
+            }
+            return;
         }
         let target = if hiding {
             None
@@ -1043,9 +1238,9 @@ impl RootView {
             self.track_keyboard_guide();
         }
         if completed {
-            if frame.is_none() || target.is_some() {
+            if unplaced || target.is_some() {
                 self.layoutIfNeeded();
-                self.reconcile_keyboard(true);
+                self.reconcile_keyboard();
             } else {
                 self.publish_keyboard(
                     Keyboard::Hidden,
@@ -1053,6 +1248,7 @@ impl RootView {
                         curve: 0,
                         duration: 0.0,
                         start,
+                        marker: None,
                     },
                 );
             }
@@ -1073,11 +1269,17 @@ impl RootView {
                 curve,
                 duration,
                 start,
+                marker: Some(mark_keyboard(
+                    self,
+                    &self.ivars().keyboard_marker,
+                    self.mtm(),
+                )),
             },
         );
     }
 
-    /// Reads the docked keyboard from UIKit's layout guide from now on.
+    /// Makes UIKit's keyboard layout guide, which [`Self::keyboard_guide`]
+    /// reads once it follows the keyboard.
     ///
     /// Not before a keyboard shows: a view with the guide has UIKit load its
     /// whole keyboard as the view enters a window, which would hold back the
@@ -1088,17 +1290,17 @@ impl RootView {
     /// breaks its interactive pop from a collapsed large title (#6855): the
     /// frame notifications stand in for it throughout.
     fn track_keyboard_guide(&self) {
-        if uses_keyboard_layout_guide(self.mtm())
-            && !self.ivars().keyboard_guide_tracked.replace(true)
-        {
+        let source = &self.ivars().keyboard_guide;
+        if uses_keyboard_layout_guide(self.mtm()) && source.get() == GuideSource::Notified {
+            source.set(GuideSource::Made);
             let _ = self.keyboardLayoutGuide();
         }
     }
 
-    fn reconcile_keyboard(&self, completed: bool) -> bool {
+    fn reconcile_keyboard(&self) -> bool {
         let (keyboard, duration) = self.ivars().keyboard.get();
         let now = objc2_quartz_core::CACurrentMediaTime();
-        if !completed && matches!(keyboard, Keyboard::Transitioning { until, .. } if now < until) {
+        if keyboard.moving(now) {
             return false;
         }
         let settled = keyboard.settle(|| {
@@ -1118,6 +1320,7 @@ impl RootView {
                 curve: 0,
                 duration: 0.0,
                 start: now,
+                marker: None,
             },
         );
         true
@@ -1130,21 +1333,31 @@ impl RootView {
     /// the panned bounds as it is, the guide would cover the pan's height
     /// more, and each pan would ask for a larger one.
     ///
-    /// Before iOS 26, and until a keyboard first shows
-    /// ([`RootView::track_keyboard_guide`]), this is the docked keyboard's
-    /// last notified frame instead ([`notified_guide`]).
+    /// Before iOS 26, and until the guide follows the keyboard
+    /// ([`GuideSource`]), this is the docked keyboard's last notified frame
+    /// instead ([`notified_guide`]).
     fn keyboard_guide(&self) -> CGRect {
-        let bounds = self.bounds();
-        if self.ivars().keyboard_guide_tracked.get() {
-            let guide = guide_in_bounds(self.keyboardLayoutGuide().layoutFrame(), bounds);
-            return match self.window() {
-                Some(window) => guide_across_window(
-                    guide,
-                    self.convertRect_fromView(window.bounds(), Some(&window)),
-                ),
-                None => guide,
-            };
+        let source = self.ivars().keyboard_guide.get();
+        if source == GuideSource::Notified {
+            return self.notified_guide();
         }
+        let bounds = self.bounds();
+        let guide = guide_in_bounds(self.keyboardLayoutGuide().layoutFrame(), bounds);
+        let guide = match self.window() {
+            Some(window) => guide_across_window(
+                guide,
+                self.convertRect_fromView(window.bounds(), Some(&window)),
+            ),
+            None => guide,
+        };
+        let (guide, source) = read_guide(source, guide, || self.notified_guide());
+        self.ivars().keyboard_guide.set(source);
+        guide
+    }
+
+    /// [`notified_guide`] in the surface's bounds.
+    fn notified_guide(&self) -> CGRect {
+        let bounds = self.bounds();
         let frame = self.ivars().keyboard_frame.get().and_then(|frame| {
             let window = self.window()?;
             let space = window.windowScene()?.screen().coordinateSpace();
@@ -1180,7 +1393,7 @@ impl RootView {
         let busy = match mounter.get(self.mtm()).try_borrow_mut() {
             Ok(mut m) => {
                 if let Some(m) = m.as_mut() {
-                    m.keyboard_changed(height, motion);
+                    m.keyboard_changed(height, motion.clone());
                 }
                 false
             }
@@ -1188,10 +1401,11 @@ impl RootView {
         };
         let settled = mounter.clone();
         if busy {
+            let motion = MainThreadBound::new(motion, self.mtm());
             DispatchQueue::main().exec_async(move || {
                 let mtm = MainThreadMarker::new().expect("main queue");
                 if let Some(m) = mounter.get(mtm).borrow_mut().as_mut() {
-                    m.keyboard_changed(height, motion);
+                    m.keyboard_changed(height, motion.into_inner(mtm));
                 }
             });
         }
@@ -1218,25 +1432,31 @@ impl RootView {
 
     fn start(&self, mut app: App, viewport: Size<Points>) {
         let mtm = self.mtm();
-        let access = Arc::new(match &mut app {
-            App::Js(bundle) => {
-                if let Some(granted) = &self.ivars().options.granted {
-                    bundle.policy.granted = Some(granted.clone());
-                }
-                bundle.policy.access()
+        if let App::Js(bundle) = &mut app
+            && let Some(granted) = &self.ivars().options.granted
+        {
+            bundle.policy.granted = Some(granted.clone());
+        }
+        let access = Arc::new(app.access());
+        let cache = system_cache(self.ivars().options.cache.clone());
+        let (network, images) = match &app {
+            App::Js(bundle) if !self.ivars().options.own_app => {
+                let app = EmbeddedApp::new(bundle.app_id.as_deref(), &cache);
+                let (network, images) = crate::net::embedded_network(app);
+                (network, Some(images))
             }
-            // Native code reaches what the platform allows.
-            App::Rust(_) => Policy::default().access(),
-        });
+            _ => (crate::net::network(), None),
+        };
         let mounter: SharedMounter = Arc::new(MainThreadBound::new(RefCell::new(None), mtm));
-        crate::system::observe_shaders(&mounter);
+        crate::system::observe_mounter(&mounter);
+        self.ivars().appearance_set.set(false);
         #[allow(unused_mut)]
         let mut config = EngineConfig {
             app,
             viewport,
             trace: self.ivars().options.trace,
             content_culling: self.ivars().content_culling.get(),
-            network: Some(crate::net::network()),
+            network: Some(network),
             websocket: None,
             refuse_connections: None,
             filesystem: None,
@@ -1251,7 +1471,7 @@ impl RootView {
             runtime: self.ivars().options.runtime.clone(),
             support_dir: self.ivars().options.support_dir.clone(),
             data_dir: None,
-            cache: system_cache(self.ivars().options.cache.clone()),
+            cache,
             storage: self.ivars().options.storage.as_ref().map(|dir| {
                 nsh_engine::FileStorage::open(dir) as Arc<dyn nsh_engine::StorageBackend>
             }),
@@ -1336,14 +1556,19 @@ impl RootView {
             access,
             self.ivars().options.components.clone(),
         );
+        if let Some(session) = images {
+            installed.images.download_with(session);
+        }
         installed.watch_scrolls(self.ivars().options.scroll_watchers.clone());
         if self.ivars().options.handoff {
             installed.hand_off();
         }
+        installed.ask_as(self.ivars().options.asked.clone());
         *self.ivars().images.borrow_mut() = Some(installed.image_caches());
         if self.ivars().options.fps || nsh_engine::perf::enabled_by_env() {
             installed.measure();
         }
+        installed.suspend(self.in_background());
         *mounter.get(mtm).borrow_mut() = Some(installed);
         *self.ivars().running.borrow_mut() = Some(Running {
             header: ReleaseHeader(header),
@@ -1373,12 +1598,46 @@ impl RootView {
             drop(header);
             drop(engine);
             // Queued batches become no-ops.
-            mounter.get(self.mtm()).borrow_mut().take();
+            let mounter = mounter.get(self.mtm()).borrow_mut().take();
+            if let Some(mut mounter) = mounter {
+                mounter.close_modals();
+            }
         }
         for view in self.subviews() {
             view.removeFromSuperview();
         }
     }
+}
+
+/// Has UIKit move a hidden view in `root` as it moves the keyboard, for what
+/// makes room to take its spring and start from ([`KeyboardMotion::aligned`]).
+/// `kept` holds the view from the first time on.
+///
+/// UIKit posts the keyboard's notification inside the animation that moves
+/// it, so a view changed here moves on the same spring, from the same moment.
+/// Outside of one (a keyboard that does not animate) the view just moves, and
+/// has no animation to read.
+///
+/// [`KeyboardMotion::aligned`]: crate::mount::KeyboardMotion::aligned
+fn mark_keyboard(
+    root: &UIView,
+    kept: &OnceCell<Retained<UIView>>,
+    mtm: MainThreadMarker,
+) -> Retained<UIView> {
+    let marker = kept.get_or_init(|| {
+        let marker = UIView::new(mtm);
+        marker.setHidden(true);
+        marker
+    });
+    // Not there yet, or removed with the views of the app before.
+    if marker.superview().is_none() {
+        root.addSubview(marker);
+    }
+    // Only the animation of the keyboard's last change is of interest.
+    marker.layer().removeAllAnimations();
+    // Any change will do.
+    marker.setCenter(CGPoint::new(0.0, 1.0 - marker.center().y));
+    marker.clone()
 }
 
 /// The navigation bar's heights, measured on the main thread when the engine
@@ -1502,6 +1761,12 @@ pub struct SurfaceOptions {
     /// viewport (true, the default), or all of it
     /// ([`Surface::set_content_culling`]).
     pub content_culling: bool,
+    /// Its apps are the one this process runs ([`crate::run_app`]), not
+    /// embedded in another: they share the process's cookies and HTTP cache.
+    pub(crate) own_app: bool,
+    /// What its apps ask of the controllers around the view, one after the
+    /// other, on every surface of the view.
+    pub(crate) asked: crate::system::Asked,
 }
 
 impl Default for SurfaceOptions {
@@ -1521,6 +1786,8 @@ impl Default for SurfaceOptions {
             fps: false,
             handoff: false,
             content_culling: true,
+            own_app: false,
+            asked: Default::default(),
         }
     }
 }
@@ -1563,6 +1830,19 @@ impl Surface {
         mtm: MainThreadMarker,
         app: impl Into<App>,
         frame: CGRect,
+        mut options: SurfaceOptions,
+    ) -> io::Result<Surface> {
+        // Its own, also with options cloned for several surfaces.
+        options.asked = Default::default();
+        Surface::in_view(mtm, app.into(), frame, options)
+    }
+
+    /// [`Surface::new`] for an [`crate::AppView`], whose surfaces ask the
+    /// controllers around them as one.
+    pub(crate) fn in_view(
+        mtm: MainThreadMarker,
+        app: App,
+        frame: CGRect,
         options: SurfaceOptions,
     ) -> io::Result<Surface> {
         // Font and text-layout caches are process-wide: warm them while UIKit
@@ -1570,7 +1850,7 @@ impl Surface {
         std::thread::Builder::new()
             .name("nsh-prewarm".into())
             .spawn(crate::text::prewarm)?;
-        let view = RootView::new(mtm, frame, app.into(), options);
+        let view = RootView::new(mtm, frame, app, options);
         RootView::observe_keyboard(&view);
         RootView::observe_lifecycle(&view);
         crate::system::observe_memory(&view.ivars().images);
@@ -1654,6 +1934,18 @@ impl Surface {
     pub fn set_host_environment(&self, host: nsh_engine::HostEnvironment) {
         self.view.ivars().host.set(host);
         self.view.publish_environment();
+    }
+
+    /// The embedding app's appearance changed: a surface whose app forces its
+    /// own hears of no trait change, though the system's the app sees did.
+    pub(crate) fn host_appearance_changed(&self) {
+        self.view.publish_environment();
+    }
+
+    /// The color scheme the engine hears ([`RootView::system_scheme`]).
+    #[cfg(test)]
+    pub(crate) fn system_scheme(&self) -> ColorScheme {
+        self.view.system_scheme()
     }
 
     /// The embedding app's theme overrides (`nsh_base::theme_overrides`),
@@ -1744,8 +2036,9 @@ impl Drop for Surface {
     }
 }
 
-/// Whether the user's first language is written right to left (as React
-/// Native decides; the app's own localizations do not matter).
+/// Whether the user's first language is written right to left. The engine
+/// lays out an app that has no translations in it in the direction of the
+/// one it shows (`Core::lays_out_rtl`).
 fn preferred_language_rtl() -> bool {
     use objc2_foundation::{NSLocale, NSLocaleLanguageDirection};
     NSLocale::preferredLanguages()
@@ -1835,7 +2128,7 @@ fn time_zone() -> nsh_engine::TimeZone {
 
 /// The app's state as UIApplication reports it now, before its
 /// notifications say more.
-fn lifecycle(mtm: MainThreadMarker) -> Lifecycle {
+pub(crate) fn lifecycle(mtm: MainThreadMarker) -> Lifecycle {
     match UIApplication::sharedApplication(mtm).applicationState() {
         UIApplicationState::Active => Lifecycle::Active,
         UIApplicationState::Background => Lifecycle::Background,
@@ -1859,6 +2152,48 @@ pub(crate) fn os_version(mtm: MainThreadMarker) -> (u16, u16) {
 /// keyboard's frame notifications.
 fn uses_keyboard_layout_guide(mtm: MainThreadMarker) -> bool {
     os_version(mtm).0 >= 26
+}
+
+/// Where the docked keyboard is read from ([`RootView::keyboard_guide`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum GuideSource {
+    /// The keyboard's notified frames ([`notified_guide`]): before iOS 26,
+    /// and until a keyboard first shows.
+    Notified,
+    /// UIKit's keyboard layout guide, made as a keyboard showed
+    /// ([`RootView::track_keyboard_guide`]). It may not follow that keyboard:
+    /// the first time a hardware keyboard's bar shows (iOS 26), it stays where
+    /// no keyboard is, and taken as the keyboard's place it would have the bar
+    /// hide. The notified frames stand in for it until it is where they say.
+    Made,
+    /// UIKit's keyboard layout guide, which has followed the keyboard.
+    Followed,
+}
+
+/// The docked keyboard as `source` says it is, of UIKit's layout `guide` and
+/// the `notified` one, and the source from now on: a guide that was made is
+/// read once it agrees with the notified frames.
+fn read_guide(
+    source: GuideSource,
+    guide: CGRect,
+    notified: impl FnOnce() -> CGRect,
+) -> (CGRect, GuideSource) {
+    match source {
+        GuideSource::Notified => (notified(), source),
+        GuideSource::Followed => (guide, source),
+        GuideSource::Made => {
+            let notified = notified();
+            // What the inset is made of, to within half a point of the
+            // conversions between coordinate spaces.
+            if (guide.origin.y - notified.origin.y).abs() <= 0.5
+                && (guide.size.height - notified.size.height).abs() <= 0.5
+            {
+                (guide, GuideSource::Followed)
+            } else {
+                (notified, source)
+            }
+        }
+    }
 }
 
 /// What the keyboard layout guide would be, in the coordinates of `bounds`,
@@ -2101,6 +2436,55 @@ mod tests {
                 .inset(),
             192.0
         );
+    }
+
+    #[test]
+    fn a_guide_made_for_a_keyboard_is_read_once_it_follows_one() {
+        // An iPhone 17 (iOS 26.5) the first time the bar of a hardware
+        // keyboard shows: the guide made for it stays over the home
+        // indicator, where no keyboard is, while the notified frame has the
+        // bar. Read, it would have the bar hide as its movement completes.
+        let iphone = rect(0.0, 0.0, 402.0, 874.0);
+        let bar = rect(0.0, 806.0, 402.0, 68.0);
+        let nothing = rect(0.0, 840.0, 402.0, 34.0);
+        let inset = |guide| docked_guide_inset(iphone, guide, 34.0);
+        let (guide, source) = read_guide(GuideSource::Made, nothing, || bar);
+        assert_eq!((inset(guide), source), (68.0, GuideSource::Made));
+        // The bar hides and shows again, and the guide is where it is.
+        let hidden = notified_guide(iphone, None);
+        let (guide, source) = read_guide(source, nothing, || hidden);
+        assert_eq!((inset(guide), source), (0.0, GuideSource::Made));
+        let (guide, source) = read_guide(source, bar, || bar);
+        assert_eq!((inset(guide), source), (68.0, GuideSource::Followed));
+        // From then on the guide is read alone, also where a notification
+        // after a modal leaves out what the guide covers.
+        let keys = rect(0.0, 583.0, 402.0, 291.0);
+        let asked = std::cell::Cell::new(false);
+        let (guide, source) = read_guide(source, keys, || {
+            asked.set(true);
+            bar
+        });
+        assert_eq!((inset(guide), source), (291.0, GuideSource::Followed));
+        assert!(!asked.get());
+        // Before iOS 26 the notified frames are all there is.
+        let (guide, source) = read_guide(GuideSource::Notified, keys, || bar);
+        assert_eq!((inset(guide), source), (68.0, GuideSource::Notified));
+    }
+
+    /// A surface that loads another app removes the views it showed, the
+    /// marker too. Out of the tree the marker would lose its animation before
+    /// the app's batch comes to read it.
+    #[test]
+    fn the_keyboards_marker_is_back_for_the_next_app() {
+        // SAFETY: the views live on this test thread alone, in no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let (root, kept) = (UIView::new(mtm), OnceCell::new());
+        for _ in 0..2 {
+            let marker = mark_keyboard(&root, &kept, mtm);
+            assert_eq!(marker.superview().as_deref(), Some(&*root));
+            assert_eq!(root.subviews().len(), 1);
+            marker.removeFromSuperview();
+        }
     }
 
     #[test]

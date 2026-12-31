@@ -15,6 +15,7 @@ workspace = true
 [dependencies]
 unicode-linebreak.workspace = true
 unicode-properties.workspace = true
+unicode-segmentation.workspace = true
 rustc-hash.workspace = true
 taffy.workspace = true
 serde.workspace = true
@@ -25,6 +26,8 @@ tokio = { workspace = true, features = ["rt", "time"] }
 log.workspace = true
 ordered-float.workspace = true
 resvg = { workspace = true, optional = true }
+# How many buffers an SVG filter takes (`svg/layers.rs`).
+filtra = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
 url.workspace = true
 percent-encoding.workspace = true
@@ -37,6 +40,8 @@ image = { workspace = true, optional = true }
 gif = { workspace = true, optional = true }
 # Inline SVG style declarations, parsed as usvg parses them (`svg/mod.rs`).
 simplecss = { workspace = true, optional = true }
+# An SVG's XML, in the version of usvg.
+roxmltree = { workspace = true, optional = true }
 naga = { workspace = true, optional = true }
 # WOFF and WOFF2 fonts (`text::woff`; feature `woff-gate` leaves it to a gate).
 wuff.workspace = true
@@ -46,7 +51,7 @@ skrifa.workspace = true
 [features]
 # SVG images for the native backends (`svg`: sniffing, sizes and rasters with
 # resvg). The web runtime leaves it off: the browser draws SVG itself.
-svg = ["dep:resvg", "dep:flate2", "dep:gif", "dep:simplecss"]
+svg = ["dep:resvg", "dep:filtra", "dep:flate2", "dep:gif", "dep:simplecss", "dep:roxmltree"]
 # Animated GIF and WebP for the native backends that decode with the
 # `image` crate (`image::animation`: frames kept decoded, or streamed when
 # too large to keep).
@@ -60,6 +65,9 @@ loader = ["dep:ureq"]
 # The shader compiler (`Shader::compile`, on naga). Without it every shader
 # source is refused, and the views and transitions asking for one draw none.
 shader = ["dep:naga"]
+# Route native `compile_source` through `shader::install_compile` so Link Kits
+# can dead-strip naga when `nsh_feature_shader` is aliased to a no-op.
+shader-gate = []
 # Shaders as GLSL ES 3.00 (`Shader::glsl_es`), for the web runtime's WebGL 2.
 glsl = ["shader", "naga/glsl-out"]
 # What only the toolchain reads of a UI set. The text of declarations
@@ -79,6 +87,10 @@ websocket = [
   "dep:rustls",
   "dep:rustls-platform-verifier",
 ]
+# Route native `websocket` transport through `runtime::install_native_websocket`
+# so Link Kits can dead-strip tokio-tungstenite and rustls when
+# `nsh_feature_websocket` is aliased to a no-op.
+websocket-gate = []
 # The WOFF and WOFF2 decoder from a gate (`text::woff`): the runtime starts
 # without it and gets it from `woff::set_decoder`, asking for it the first
 # time a font needs it, so that a web runtime can leave `wuff` and brotli's
@@ -158,17 +170,21 @@ libc.workspace = true
 
 # `process`'s children on Windows: their jobs (`runtime/process.rs`); the
 # machine's memory for the image budget (`image/memory.rs`); Windows OS error
-# names (`element/system.rs`).
+# names (`element/system.rs`); the local time zone (`platform/windows_zone.rs`).
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
   "Win32_Foundation",
   "Win32_Networking_WinSock",
+  "Win32_Security",
   "Win32_Storage_FileSystem",
   "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_IO",
   "Win32_System_JobObjects",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Registry",
   "Win32_System_SystemInformation",
   "Win32_System_Threading",
+  "Win32_System_Time",
 ] }
 
 [dev-dependencies]

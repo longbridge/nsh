@@ -2,6 +2,7 @@ package com.longbridge.nsh;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.Base64;
 
 /** {@code DataUrls.percentDecoded}: a {@code data:} URL's escapes are its bytes. */
 public final class DataUrlsTest {
@@ -22,6 +23,13 @@ public final class DataUrlsTest {
         check("100%", "100%".getBytes(StandardCharsets.UTF_8));
         check("%zz%4", "%zz%4".getBytes(StandardCharsets.UTF_8));
         check("", new byte[0]);
+        // A base64 body keeps its alphabet: `+` is no space, written as it is or escaped (#8161).
+        for (String body : new String[] {"Pj4+", "Pj4%2B", "Pj4%2b"}) {
+            check(body, "Pj4+".getBytes(StandardCharsets.UTF_8));
+            String text = new String(Base64.getDecoder().decode(DataUrls.percentDecoded(body)), StandardCharsets.UTF_8);
+            if (!text.equals(">>>")) throw new AssertionError(body + ": " + text);
+        }
+        check("+/8%3D", "+/8=".getBytes(StandardCharsets.UTF_8));
         System.out.println("DataUrlsTest: ok");
     }
 }

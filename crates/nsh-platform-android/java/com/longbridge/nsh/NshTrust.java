@@ -10,7 +10,11 @@ import java.io.File;
  * until {@link #addRoot}. Call {@link #close} when done.
  */
 public final class NshTrust implements AutoCloseable {
+    /** The native store: 0 once it is freed. */
     private long handle;
+    /** The calls that use {@link #handle} now: the last one of a closed store frees it. */
+    private int calls;
+    private boolean closed;
 
     /**
      * Opens (or creates) the store in {@code stateDir}.
@@ -45,7 +49,13 @@ public final class NshTrust implements AutoCloseable {
      * @return false for an invalid key
      */
     public boolean addRoot(String publicKey) {
-        return Native.trustAddRoot(handle(), publicKey.trim());
+        String key = publicKey.trim();
+        long store = enter();
+        try {
+            return Native.trustAddRoot(store, key);
+        } finally {
+            leave();
+        }
     }
 
     /**
@@ -56,7 +66,12 @@ public final class NshTrust implements AutoCloseable {
      * @return false if it is invalid, untrusted or not newer
      */
     public boolean updateRevocations(String json) {
-        return Native.trustUpdateRevocations(handle(), json);
+        long store = enter();
+        try {
+            return Native.trustUpdateRevocations(store, json);
+        } finally {
+            leave();
+        }
     }
 
     /**
@@ -73,21 +88,39 @@ public final class NshTrust implements AutoCloseable {
      */
     public NshPackage openPackage(File file) throws NshPackage.RefusedException {
         String[] info = new String[4];
-        long pkg = Native.trustOpenPackage(handle(), file.getAbsolutePath(), info);
+        long pkg;
+        long store = enter();
+        try {
+            pkg = Native.trustOpenPackage(store, file.getAbsolutePath(), info);
+        } finally {
+            leave();
+        }
         if (pkg == 0) throw new NshPackage.RefusedException(info[0] != null ? info[0] : "refused package");
         return new NshPackage(pkg, info[0], info[1], info[2], Long.parseLong(info[3]));
     }
 
-    long handle() {
-        if (handle == 0) throw new IllegalStateException("NshTrust is closed");
+    /** The native store, kept until {@link #leave}. */
+    private synchronized long enter() {
+        if (closed) throw new IllegalStateException("NshTrust is closed");
+        calls++;
         return handle;
     }
 
+    private synchronized void leave() {
+        calls--;
+        free();
+    }
+
+    /** Never waits: a call running on another thread ends as it would have. */
     @Override
     public synchronized void close() {
-        if (handle != 0) {
-            Native.trustDestroy(handle);
-            handle = 0;
-        }
+        closed = true;
+        free();
+    }
+
+    private void free() {
+        if (!closed || calls > 0 || handle == 0) return;
+        Native.trustDestroy(handle);
+        handle = 0;
     }
 }

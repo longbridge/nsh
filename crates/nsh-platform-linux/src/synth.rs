@@ -106,14 +106,15 @@ pub(crate) fn focused_text(window: &gtk::Window) -> Option<gtk::Widget> {
 /// Types `text` into the focused field at its caret, as a keyboard's
 /// characters come in (the field's checks see each insertion).
 pub(crate) fn type_text(window: &gtk::Window, text: &str) {
+    let text = crate::text::sanitize_nul(text);
     match focused_text(window) {
         Some(w) => {
             if let Some(t) = w.downcast_ref::<gtk::Text>() {
                 let mut pos = t.position();
-                t.insert_text(text, &mut pos);
+                t.insert_text(&text, &mut pos);
                 t.set_position(pos);
             } else if let Some(v) = w.downcast_ref::<gtk::TextView>() {
-                v.buffer().insert_interactive_at_cursor(text, true);
+                v.buffer().insert_interactive_at_cursor(&text, true);
             }
         }
         None => log::warn!("test: no focused text field to type into"),

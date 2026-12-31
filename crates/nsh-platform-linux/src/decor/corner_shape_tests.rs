@@ -1,5 +1,7 @@
 //! Native regression coverage for shared corner-shape decoration paths.
 
+use std::sync::Arc;
+
 use super::*;
 use crate::{gtk_test, view::NshView};
 
@@ -58,9 +60,9 @@ fn corner_shapes_share_native_background_clip_border_and_shadow_paths() {
                 border_radius: Points(20.0),
                 background_color: Color(0xff00_00ff),
                 overflow_hidden: true,
-                corner_shape,
                 ..Default::default()
             };
+            view.state_mut().style.set_corner_shape(corner_shape);
             view.sync_overflow();
             assert_eq!(view.overflow(), gtk::Overflow::Visible);
             let state = view.state();
@@ -142,21 +144,18 @@ fn corner_shapes_share_native_background_clip_border_and_shadow_paths() {
                 "custom clip",
                 corner_shape,
             );
-            let effects = nsh_core::Effects {
-                clip_path: Some(custom),
-                ..Default::default()
-            };
-            view.state_mut().style.effects = Some(std::sync::Arc::new(effects));
+            Arc::make_mut(view.state_mut().style.effects.as_mut().unwrap()).clip_path =
+                Some(custom);
             matches(
                 &render(&renderer, |s| view.draw(s)),
                 &custom_reference,
                 "view snapshot with custom clip",
                 corner_shape,
             );
-            view.state_mut().style.effects = None;
 
             {
                 let mut state = view.state_mut();
+                Arc::make_mut(state.style.effects.as_mut().unwrap()).clip_path = None;
                 state.style.background_color = Color::TRANSPARENT;
                 state.style.borders.widths = nsh_core::EdgeInsets::all(Points(4.0));
                 state.style.borders.colors = [Color(0xff00_00ff); 4];
@@ -206,16 +205,16 @@ fn corner_shapes_share_native_background_clip_border_and_shadow_paths() {
             }
             view.state_mut().style.borders.style = BorderStyle::Solid;
             for inset in [false, true] {
-                let mut effects = nsh_core::Effects::default();
-                effects.box_shadows.push(nsh_core::BoxShadow {
+                let shadow = nsh_core::BoxShadow {
                     color: Color(0xff00_00ff),
                     offset_x: Points(2.0),
                     offset_y: Points(3.0),
                     spread: Points(1.0),
                     blur: Points(6.0),
                     inset,
-                });
-                view.state_mut().style.effects = Some(std::sync::Arc::new(effects));
+                };
+                Arc::make_mut(view.state_mut().style.effects.as_mut().unwrap()).box_shadows =
+                    vec![shadow];
                 let params = (2.0, 3.0, 1.0, 6.0);
                 matches(
                     &render(&renderer, |s| {

@@ -593,6 +593,8 @@ struct Palette {
     visible: Stored<Option<(usize, usize)>>,
     /// A row to reveal once the list says what is in view.
     reveal: Stored<Option<usize>>,
+    /// The row the list last scrolled to, until it says it is in view.
+    landing: Stored<Option<usize>>,
     /// The list, which scrolls its scroll view to a row.
     list: ElementRef,
     /// Where the pointer last was over the rows.
@@ -719,13 +721,12 @@ impl Palette {
                 self.shown
                     .with_untracked(|s| matches!(s.rows.get(r), Some(Row::Header { .. })))
             });
-            self.list.scroll_to_index(
-                header.unwrap_or(row) as u32,
-                Percentage(0.0),
-                px(0.0),
-                false,
-            );
+            let row = header.unwrap_or(row);
+            self.landing.replace(Some(row));
+            self.list
+                .scroll_to_index(row as u32, Percentage(0.0), px(0.0), false);
         } else {
+            self.landing.replace(Some(row));
             self.list
                 .scroll_to_index(row as u32, Percentage(1.0), px(0.0), false);
         }
@@ -734,6 +735,10 @@ impl Palette {
     /// The rows wholly in view changed.
     fn viewable(self, items: &ViewableItems) {
         self.visible.replace(items.viewable);
+        if let Some(row) = self.landing.replace(None) {
+            let rows = self.shown.with_untracked(|shown| shown.rows.len());
+            listbox::show_padding(self.listbox, row, rows);
+        }
         if let Some(visible) = items.viewable
             && let Some(row) = self.reveal.replace(None)
         {
@@ -900,6 +905,7 @@ pub fn Command(props: CommandProps, cx: Scope<CommandEvent>) -> impl IntoElement
         highlighted: stored(None),
         visible: stored(None),
         reveal: stored(None),
+        landing: stored(None),
         list: element_ref(),
         pointer: stored(None),
         typeahead: stored(Typeahead::default()),
@@ -1133,14 +1139,28 @@ pub fn Command(props: CommandProps, cx: Scope<CommandEvent>) -> impl IntoElement
     })
     .on_viewable_items_change(move |v: &ViewableItems| palette.viewable(v))
     .element_ref(&palette.list);
+    // The listbox is the view with the keyboard's focus, which screen
+    // readers name: the root without a search field, else the list the
+    // field controls.
+    let listbox = |here: bool| match here {
+        true => AccessibilityRole::Listbox,
+        false => AccessibilityRole::None,
+    };
+    let busy = move |here: bool| AccessibilityState {
+        busy: here && props.loading.get(),
+        ..AccessibilityState::default()
+    };
     let list = scroll()
-        .role(AccessibilityRole::Listbox)
+        .role(move || listbox(props.searchable.get()))
         .element_ref(&palette.listbox)
-        .optional_label(props.accessibility_label)
-        .accessibility_state(move || AccessibilityState {
-            busy: props.loading.get(),
-            ..AccessibilityState::default()
+        .optional_label(move || {
+            props
+                .searchable
+                .get()
+                .then(|| props.accessibility_label.get())
+                .flatten()
         })
+        .accessibility_state(move || busy(props.searchable.get()))
         .flex_shrink(1.0)
         .min_h(px(0.0))
         // A command runs on the first tap while the software keyboard is up
@@ -1157,6 +1177,13 @@ pub fn Command(props: CommandProps, cx: Scope<CommandEvent>) -> impl IntoElement
     );
     view()
         .element_ref(&root)
+        .role(move || listbox(!props.searchable.get()))
+        .optional_label(move || {
+            (!props.searchable.get())
+                .then(|| props.accessibility_label.get())
+                .flatten()
+        })
+        .accessibility_state(move || busy(!props.searchable.get()))
         .focusable(move || !props.searchable.get())
         .on_focus(move || {
             if !props.searchable.get_untracked() {

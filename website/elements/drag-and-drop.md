@@ -107,8 +107,9 @@ scroll views around stop taking the gesture.
 
 The innermost destination under the pointer that takes the value is the one the drag is over. Releasing over it drops
 there (the destination's `onDrop`). Releasing anywhere else,
-pressing Escape, or the system taking the touch away cancels the drag, and nothing is dropped. A disabled view starts
-no drag and takes no drop.
+pressing Escape (with Ctrl, Shift or another modifier held too), or the system taking the touch away cancels the drag,
+and nothing is dropped. During a drag, that Escape comes before the app's shortcuts, an open popup and `captureKeys`.
+A disabled view starts no drag and takes no drop.
 
 ## canDrop
 
@@ -118,6 +119,14 @@ frame; until it answers the destination takes nothing. Its answer holds for the 
 at again on every move from the current layout: whether the view is still a destination, still enabled, and where it is
 now. A destination that moved, scrolled or was removed during the drag is never hit at its old place, and a release
 drops on what is under the pointer then. Without `canDrop` a destination takes every value.
+
+A destination cut off by a scroll view, a `List`, `overflow-hidden` or a `clipPath` takes a drag only on the part that
+shows; where the pointer is in it is still measured on its whole box. A view that is scaled, rotated or moved by an
+animated `transform`, and the views in it, cut nothing off for a drag.
+
+A `<Scroll>` can be [zoomed](./scroll.md#zooming), by the user's pinch or by your app (`zoomScale`, `zoomTo`). A
+destination in it takes a drag over its box at the size on screen. The pointer's place in the destination and the
+destination's size stay in unzoomed points, so they are the same at every zoom.
 
 ## Where the pointer is
 

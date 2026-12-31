@@ -26,6 +26,7 @@ A Rust app runs from its directory, a TSX app names its entry:
 nsh run --target ios                                  # a Rust app
 nsh run --target ios --device "iPhone 16 Pro"
 nsh run App.tsx --target ios                          # a TSX app
+nsh run --target ios --background                     # the simulator's window stays behind the app you use
 ```
 
 `nsh` uses a booted simulator, or boots the newest iPhone. For a Rust app it builds the app's own runner with your
@@ -103,7 +104,7 @@ as the subsystem: Console shows a connected iPhone's, and
 ## Application events
 
 A standalone app's `UIApplicationDelegate` belongs to NSH. The Rust code of the app's crate or of an
-[nshm](./nshm.md) receives its launch and remote-notification callbacks with
+[nshm](./nshm.md) receives its launch, remote-notification and background-transfer callbacks with
 `nsh_platform_ios::on_application_event`. Call it once, from the `#[native_module]` entry, which runs on the main
 thread before the app starts; each call adds another handler, so code that runs the entry again (its `registry()`)
 adds it again. The crate depends on `nsh-platform-ios` for iOS only, at the version and from the source of its other
@@ -131,13 +132,17 @@ nsh_platform_ios::on_application_event(|event| match event {
 ```
 
 The events are `Launched` (with the launch options), `RegisteredForRemoteNotifications`,
-`FailedToRegisterForRemoteNotifications` and `RemoteNotification`. NSH only passes them on: the app's code asks for
-remote notifications itself (`registerForRemoteNotifications`). The `aps-environment` entitlement comes from the
-provisioning profile the app is signed with, and the app declares the `remote-notification` background mode in
-`nsh.json` ([Info.plist keys and entitlements](./packaging.md#infoplist-keys-and-entitlements)); `nsh-extra`'s
-[`push`](./nshm.md#push) feature adds that mode itself. An app with no handler has a
-delegate without these methods. An app that embeds NSH in its own UIKit app keeps its own delegate and receives them
-there.
+`FailedToRegisterForRemoteNotifications`, `RemoteNotification` and `BackgroundUrlSession`. NSH only passes them on:
+the app's code asks for remote notifications itself (`registerForRemoteNotifications`). The `aps-environment`
+entitlement comes from the provisioning profile the app is signed with, and the app declares the `remote-notification`
+background mode in `nsh.json` ([Info.plist keys and entitlements](./packaging.md#infoplist-keys-and-entitlements));
+`nsh-extra`'s [`push`](./nshm.md#push) feature adds that mode itself. An app with no handler has a delegate without
+these methods. An app that embeds NSH in its own UIKit app keeps its own delegate and receives them there.
+
+`BackgroundUrlSession` comes when the transfers of a background `NSURLSession` ended while the app was suspended or not
+running. Make a session with the event's `identifier` unless the app still has it, and keep a clone of `completion`
+until the session's delegate hears `URLSessionDidFinishEventsForBackgroundURLSession:`. Dropping the last clone tells
+the system that the app is done.
 
 ## Embedding in an iOS app
 
@@ -287,6 +292,8 @@ final class EmbedController: UIViewController {
     override var preferredStatusBarUpdateAnimation: UIStatusBarAnimation {
         NshAppView.preferredStatusBarUpdateAnimation
     }
+    // A page or dialog with `systemBarsHidden` hides the home indicator too.
+    override var prefersHomeIndicatorAutoHidden: Bool { NshAppView.prefersHomeIndicatorAutoHidden }
 
     // Let the page shown decide the orientations (`supportedOrientations`).
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
@@ -320,7 +327,7 @@ The complete sample, a UIKit app that shows an NSH app below its own native head
 | `registerFont(_ data: Data) throws` | Registers a font file (TrueType, OpenType, WOFF or WOFF2) the host ships. Apps name its family in `fontFamily` and do not bundle the file. A font registered before a load is in that app's first frame; one registered while an app runs is used from the next layout. Throws `NshError` when `data` is not a font. |
 | `storageDirectory: URL?` | Where the apps loaded from now on keep their [storage](../modules/nsh.md#storage); `nil`: `Library/Application Support/nsh/<app id>`, by the app's own id. |
 | `cacheOptions: NshCacheOptions` | Where the apps loaded from now on keep their caches, the [images they download](./images-and-assets.md#kept-on-disk), and how much each keeps: `location` `.system` (`Library/Caches/nsh`, each app in `<app id>`), `.directory(URL)` or `.off`; `images` `.default` (256 MB), `.maxSize(megabytes:)` or `.off`. |
-| `loadBundle(at url: URL) throws` | Runs a bundle written by `nsh build`. Assets come from `assets/` next to it; `bundle.js.map` and `capabilities.json` next to it are read too. When `assets/nsh-updater.json` is there, a newer [signed package](ota-updates.md) the app downloaded runs instead, on trial; one that fails is reported to `onError` and not run again. |
+| `loadBundle(at url: URL) throws` | Runs a bundle written by `nsh build`. Assets come from `assets/` next to it; `bundle.js.map` and `capabilities.json` next to it are read too. When the bundle is inside the app bundle and has `assets/nsh-updater.json`, a newer [signed package](ota-updates.md) the app downloaded runs instead, on trial; one that fails is reported to `onError` and not run again. A bundle loaded from anywhere else runs as it is and takes no updates through `nsh/updater`. |
 | `run(_ package: NshPackage)` | Runs a verified signed package (see below). A package runs once. |
 | `loadPackage(at:trust:) async throws -> NshPackage.Info` | Verifies the package at a URL off the main thread, then runs it. Throws why it was refused; the running app stays. |
 | `connectDevServer(_ url: URL) throws` | Development: loads from a `nsh dev` server and reloads on every change. Throws with `NativeShell.xcframework`, which has no development support. |
@@ -332,7 +339,8 @@ The complete sample, a UIKit app that shows an NSH app below its own native head
 | `handle(_ name: String, _ handler:)` | Handles the app's calls (`host.call`) and posts (`host.post`) of `name` on the main thread: `{ data, reply in … }`, or an `async throws` function `{ data in … }` whose result answers the call. |
 | `removeHandler(_ name: String)` | Removes the handler of `name`: the app's calls of it fail at once. |
 | `static preferredStatusBarStyle`, `prefersStatusBarHidden`, `preferredStatusBarUpdateAnimation` | What the running apps asked for (their pages' and dialogs' `statusBar`, `nsh.json`'s default): return them from the hosting view controller's overrides. |
-| `static supportedInterfaceOrientations` | The orientations the page shown asked for (`NavPage`'s `supportedOrientations`): return it from the hosting view controller's override, its own when `nil`. |
+| `static prefersHomeIndicatorAutoHidden` | Whether a running app's page or dialog hides the system's bars ([`systemBarsHidden`](../modules/nsh-base.md#system-bars)): return it from the hosting view controller's override, or the home indicator stays. |
+| `static supportedInterfaceOrientations` | The orientations the page shown (`NavPage`'s `supportedOrientations`) or the app (`setSupportedOrientations`) asked for: return it from the hosting view controller's override, its own when `nil`. |
 
 > [!IMPORTANT]
 > `bundle.nshc` (bytecode) loads only from inside the app bundle. QuickJS does not validate bytecode, so bytecode from
@@ -340,6 +348,8 @@ The complete sample, a UIKit app that shows an NSH app below its own native head
 > [signed package](./signed-packages.md).
 
 `limits`, `handoff`, `grantCapabilities`, `storageDirectory` and `cacheOptions` apply from the next load: set them before `loadBundle` / `run`.
+
+What an app's `fetch` keeps is its own as well: its cookies, in memory and shared by the views that run the same app, and its HTTP cache, in `http` beside its images. Neither is your app's or another app's (apps without an id share them, as they share their storage). Its images download with the same cookies. To give an app the session of a user signed in to yours, hand it a token through [`params` or `handle`](#talking-to-the-app), which it sends in a header.
 
 Each app keeps its storage under its own id with no setting: a signed package under the id its release key's certificate vouches for, a bundle under the `id` of its `nsh.json` (`app.json` next to it, written by `nsh build`). Set `storageDirectory` to keep an app's data somewhere of the host's choosing:
 
@@ -564,7 +574,8 @@ try app.loadBundle(at: bundledURL)
 ```
 
 Run `nsh dev App.tsx` on your Mac. The simulator shares the Mac's network, so `127.0.0.1` reaches the server; a
-device uses the LAN address `nsh dev` prints (`devices on this network: ws://192.168.1.20:8790/ws`). Every save
+device uses the LAN address `nsh dev --server-only` prints, with its token
+(`devices on this network: ws://192.168.1.20:8790/ws?token=…`), which stays the same for the app. Every save
 updates the app in place, logs appear in the `nsh dev` terminal, and errors show over the app. See
 [Dev server and debugging](./dev-server-and-debugging.md).
 
@@ -577,9 +588,11 @@ updates the app in place, logs appear in the `nsh dev` terminal, and errors show
 - **Threads.** `NshAppView` is main-actor isolated. `NshTrust`, `NshPackage` and `NshComponentContext` are thread-safe.
   The JS engine runs on its own thread; the main thread never waits for it.
 - **Status bar.** The embedded app's pages and dialogs (`statusBar`) change what `NshAppView.preferredStatusBarStyle` and friends return;
-  the hosting view controller must forward them, as in the example above.
-- **Orientations.** A page's `supportedOrientations` changes what `NshAppView.supportedInterfaceOrientations` returns;
+  the hosting view controller must forward them, as in the example above. So it must `prefersHomeIndicatorAutoHidden`,
+  for `systemBarsHidden` to hide the home indicator. They go with the app when it stops.
+- **Orientations.** A page's `supportedOrientations` and the app's `setSupportedOrientations` change what `NshAppView.supportedInterfaceOrientations` returns;
   the hosting view controller forwards it, as in the example above, and the screen turns as its controllers allow.
+  When the app stops, what it and its pages asked for goes with it, and the controller's own orientations apply again.
 - **Safe area.** Apps use `safe_area()` in Rust, and `env(safe-area-inset-*)` in padding or
   `safeAreaInsets()` from [`nsh`](../modules/nsh.md#safe-area-and-keyboard) in TSX, as usual. An `NshAppView` placed below your own header gets the insets that apply to it, not the window's.
 - **Mac Catalyst.** The same framework works in Catalyst apps.

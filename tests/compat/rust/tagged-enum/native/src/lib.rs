@@ -47,7 +47,30 @@ pub enum CellValue {
     },
 }
 
-/// Native module bridging [`RowChange`] and [`CellValue`] values.
+/// A page of rows.
+#[derive(Debug, Clone, PartialEq, JsObject)]
+pub struct Page<T: JsValue> {
+    /// The rows.
+    pub rows: Vec<T>,
+}
+
+/// A call's outcome.
+#[derive(Debug, Clone, PartialEq, JsObject)]
+#[prop(tag = "type")]
+pub enum Outcome<T: JsValue, E: JsValue> {
+    /// Its value.
+    Ok {
+        /// The value.
+        value: T,
+    },
+    /// Why it failed.
+    Err {
+        /// The error.
+        error: E,
+    },
+}
+
+/// Native module bridging [`RowChange`], [`CellValue`] and [`Outcome`] values.
 #[module]
 pub struct Changes;
 
@@ -61,6 +84,24 @@ impl Changes {
     /// Echoes an adjacently tagged cell value back to JS.
     pub fn echo_cell(cell: CellValue) -> CellValue {
         cell
+    }
+
+    /// Reads a page of IDs, or says which change is in the way.
+    pub fn ids(blocked: bool) -> Outcome<Page<u32>, RowChange> {
+        if blocked {
+            Outcome::Err {
+                error: RowChange::Reset,
+            }
+        } else {
+            Outcome::Ok {
+                value: Page { rows: vec![3, 4] },
+            }
+        }
+    }
+
+    /// Joins a page of names.
+    pub fn join(names: Page<String>) -> String {
+        names.rows.join("+")
     }
 
     /// Formats a tagged enum value as a short summary string.
@@ -89,6 +130,8 @@ mod tests {
         registry.module::<Changes>();
         let decl = declarations(&registry, &[]);
         assert!(decl.contains("export type RowChange ="), "{decl}");
+        assert!(decl.contains("export type Outcome<T, E> ="), "{decl}");
+        assert!(decl.contains("export interface Page<T> {"), "{decl}");
 
         let edited: RowChange = from_json(&serde_json::json!({ "kind": "edit", "id": 7 })).unwrap();
         assert_eq!(

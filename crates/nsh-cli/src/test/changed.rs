@@ -33,7 +33,6 @@
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
-    process::Command,
 };
 
 use anyhow::bail;
@@ -94,7 +93,7 @@ enum GitChanges {
 }
 
 fn git_repo_root(dir: &Path) -> Option<PathBuf> {
-    let output = Command::new("git")
+    let output = crate::git::command()
         .arg("-C")
         .arg(dir)
         .args(["rev-parse", "--show-toplevel"])
@@ -109,7 +108,7 @@ fn git_repo_root(dir: &Path) -> Option<PathBuf> {
 }
 
 fn git_verify_commit(repo_root: &Path, rev: &str) -> bool {
-    Command::new("git")
+    crate::git::command()
         .arg("-C")
         .arg(repo_root)
         .args([
@@ -123,7 +122,7 @@ fn git_verify_commit(repo_root: &Path, rev: &str) -> bool {
 }
 
 fn git_merge_base(repo_root: &Path, a: &str, b: &str) -> Option<String> {
-    let output = Command::new("git")
+    let output = crate::git::command()
         .arg("-C")
         .arg(repo_root)
         .args(["merge-base", a, b])
@@ -191,7 +190,7 @@ fn collect_git_changes(repo_root: &Path, base: Option<&str>) -> anyhow::Result<G
 }
 
 fn diff_and_untracked(repo_root: &Path, rev: &str) -> Result<ChangeSet, String> {
-    let diff = Command::new("git")
+    let diff = crate::git::command()
         .arg("-C")
         .arg(repo_root)
         .args(["diff", "--name-status", "-z", rev])
@@ -204,7 +203,7 @@ fn diff_and_untracked(repo_root: &Path, rev: &str) -> Result<ChangeSet, String> 
 
     let mut changes = parse_name_status_z(repo_root, &diff.stdout);
 
-    let untracked = Command::new("git")
+    let untracked = crate::git::command()
         .arg("-C")
         .arg(repo_root)
         .args(["ls-files", "--others", "--exclude-standard", "-z"])
@@ -572,7 +571,7 @@ mod tests {
     }
 
     fn git(dir: &Path, args: &[&str]) {
-        let out = Command::new("git")
+        let out = crate::git::command()
             .arg("-C")
             .arg(dir)
             .args(args)

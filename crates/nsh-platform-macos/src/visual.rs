@@ -31,6 +31,7 @@ use nsh_core::{
     canvas::FillRule,
     geometry::{Points, px},
 };
+use nsh_platform_apple::gradient_layer::set_colors;
 use objc2::{
     DefinedClass as _, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::{Allocated, Retained},
@@ -66,7 +67,7 @@ const GRADIENT_Z: CGFloat = -1024.0 + 0.25;
 /// Inset shadows sit above backgrounds, below borders.
 const INSET_Z: CGFloat = -1024.0 + 0.5;
 /// Outlines and the brightness veil are above everything.
-const OUTLINE_Z: CGFloat = 2048.0;
+pub(crate) const OUTLINE_Z: CGFloat = 2048.0;
 const VEIL_Z: CGFloat = 2049.0;
 
 /// `mixBlendMode` as a Core Animation compositing filter name: `None` for
@@ -1726,7 +1727,7 @@ impl InsetCaster {
             let slice = CALayer::new();
             // SAFETY: a CGImage is valid layer contents.
             unsafe { slice.setContents(Some(picture.as_ref())) };
-            slice.setContentsScale(SLICE_SCALE);
+            slice.setContentsScale(PICTURE_SCALE);
             let side = 2.0 * edge + SLICE_MIDDLE;
             slice.setContentsCenter(CGRect::new(
                 CGPoint::new(edge / side, edge / side),
@@ -1746,10 +1747,10 @@ impl InsetCaster {
     }
 }
 
-/// The scale of an inset shadow's picture: a Retina display's, which a
-/// display of a lower scale draws as well, so it outlives a move between
-/// displays.
-const SLICE_SCALE: CGFloat = 2.0;
+/// The scale of an inset shadow's and a gradient line's picture: a Retina
+/// display's, which a display of a lower scale draws as well, so it outlives a
+/// move between displays.
+const PICTURE_SCALE: CGFloat = 2.0;
 /// The stretched middle of the picture, in points.
 const SLICE_MIDDLE: CGFloat = 2.0;
 /// The widest edge a picture is made for, in points: about 650 KB.
@@ -1786,7 +1787,7 @@ impl InsetShape {
         };
         let s = &self.shadow;
         let side = 2.0 * self.edge() + SLICE_MIDDLE;
-        let pixels = (side * SLICE_SCALE) as usize;
+        let pixels = (side * PICTURE_SCALE) as usize;
         let bounds = CGRect::new(CGPoint::ZERO, CGSize::new(side, side));
         let color = cg_color(Color(s.color.0 | 0xff));
         let hole = offset(
@@ -1816,14 +1817,14 @@ impl InsetShape {
             )?;
             // Points, y down, as the layer's.
             CGContext::translate_ctm(Some(&cx), 0.0, pixels as CGFloat);
-            CGContext::scale_ctm(Some(&cx), SLICE_SCALE, -SLICE_SCALE);
+            CGContext::scale_ctm(Some(&cx), PICTURE_SCALE, -PICTURE_SCALE);
             CGContext::translate_ctm(Some(&cx), -away, 0.0);
             // Core Graphics takes both in pixels, whatever the transform; its
             // blur is twice the deviation, as CSS's.
             CGContext::set_shadow_with_color(
                 Some(&cx),
-                CGSize::new(away * SLICE_SCALE, 0.0),
-                s.blur.0 as CGFloat * SLICE_SCALE,
+                CGSize::new(away * PICTURE_SCALE, 0.0),
+                s.blur.0 as CGFloat * PICTURE_SCALE,
                 color.as_deref(),
             );
             CGContext::set_fill_color_with_color(Some(&cx), color.as_deref());
@@ -1932,42 +1933,7 @@ fn shape_gradient(g: &CAGradientLayer, gradient: &Gradient, size: CGSize) {
     // line, but a repeating radial gradient's rings past the ending shape
     // to the farthest corner (Core Animation repeats nothing).
     let reach = shape_gradient_geometry(g, gradient, w, h);
-    let stops = gradient.unrolled_stops(
-        nsh_core::Size::new(nsh_core::Points(w as f32), nsh_core::Points(h as f32)),
-        nsh_core::geometry::Percentage(reach as f32),
-    );
-    // A transparent stop takes its neighbor's hue (as CSS's premultiplied
-    // mixing does), so fades to transparent do not darken.
-    let colors: Vec<Retained<objc2::runtime::AnyObject>> = (0..stops.len())
-        .map(|i| {
-            let c = stops[i].0;
-            let c = if c.is_transparent() {
-                let neighbor = stops[i + 1..]
-                    .iter()
-                    .chain(stops[..i].iter().rev())
-                    .map(|(n, _)| *n)
-                    .find(|n| !n.is_transparent());
-                neighbor.map_or(c, |n| Color(n.0 & 0xffff_ff00))
-            } else {
-                c
-            };
-            // Transparent stops too: `cg_color` gives none for them.
-            let (r, g, b, a) = c.to_f64();
-            let color = objc2_core_graphics::CGColor::new_srgb(r, g, b, a);
-            // SAFETY: a CGColor, which `colors` takes; CF objects are
-            // Objective-C objects.
-            unsafe {
-                Retained::from_raw(CFRetained::into_raw(color).as_ptr().cast()).expect("color")
-            }
-        })
-        .collect();
-    let locations: Vec<Retained<NSNumber>> = stops
-        .iter()
-        .map(|(_, p)| NSNumber::new_f64(p.0 as f64))
-        .collect();
-    // SAFETY: an array of CGColors, as `colors` documents.
-    unsafe { g.setColors(Some(&NSArray::from_retained_slice(&colors))) };
-    g.setLocations(Some(&NSArray::from_retained_slice(&locations)));
+    set_colors(g, gradient, size, reach, PICTURE_SCALE);
 }
 
 /// Sets `g`'s type and its start and end points for `gradient` over a
@@ -1988,30 +1954,17 @@ fn shape_gradient_geometry(
             // SAFETY: an immutable Core Animation constant.
             g.setType(unsafe { kCAGradientLayerRadial });
             let (cx, cy) = (x.0 as CGFloat * w, y.0 as CGFloat * h);
-            let (dx, dy) = match extent {
-                GradientSize::ClosestSide => (cx.min(w - cx), cy.min(h - cy)),
-                GradientSize::FarthestSide => (cx.max(w - cx), cy.max(h - cy)),
-                GradientSize::ClosestCorner => {
-                    let (a, b) = (cx.min(w - cx), cy.min(h - cy));
-                    (a * std::f64::consts::SQRT_2, b * std::f64::consts::SQRT_2)
-                }
-                GradientSize::FarthestCorner => {
-                    let (a, b) = (cx.max(w - cx), cy.max(h - cy));
-                    (a * std::f64::consts::SQRT_2, b * std::f64::consts::SQRT_2)
-                }
-            };
-            let (rx, ry) = if circle {
-                let r = match extent {
-                    GradientSize::ClosestSide => dx.min(dy),
-                    GradientSize::FarthestSide => dx.max(dy),
-                    _ => {
-                        let (a, b) = (dx / std::f64::consts::SQRT_2, dy / std::f64::consts::SQRT_2);
-                        (a * a + b * b).sqrt()
-                    }
-                };
-                (r, r)
+            let radii = extent.radii(
+                circle,
+                nsh_core::geometry::point(x, y),
+                nsh_core::Size::new(nsh_core::Points(w as f32), nsh_core::Points(h as f32)),
+            );
+            let (rx, ry) = (radii.width.0 as CGFloat, radii.height.0 as CGFloat);
+            // Avoid a singular layer for an explicit zero radius.
+            let (rx, ry) = if matches!(extent, GradientSize::Radii { .. }) {
+                (rx.max(0.01), ry.max(0.01))
             } else {
-                (dx, dy)
+                (rx, ry)
             };
             // The farthest corner, in radii of the ending shape.
             let reach = if gradient.repeating && rx > 0.0 && ry > 0.0 {
@@ -2043,13 +1996,15 @@ fn shape_gradient_geometry(
                 .linear_angle(box_size)
                 .unwrap_or(nsh_core::geometry::deg(180.0));
             // CSS: the gradient line through the center at `angle` (0 up,
-            // clockwise), long enough that corners get the end colors.
+            // clockwise), long enough that corners get the end colors. Core
+            // Animation has a color at right angles to its line in the unit
+            // square, not in the box, so its ends are not that line's but
+            // those that give every point of the box the same color.
             let (s, c) = (angle.0 as f64).sin_cos();
-            let len = (w * s).abs() + (h * c).abs();
-            let (dx, dy) = (s * len / 2.0, -c * len / 2.0);
-            let (cx, cy) = (w / 2.0, h / 2.0);
-            g.setStartPoint(CGPoint::new((cx - dx) / w, (cy - dy) / h));
-            g.setEndPoint(CGPoint::new((cx + dx) / w, (cy + dy) / h));
+            let (x, y) = (w * s, -h * c);
+            let k = (x.abs() + y.abs()) / (2.0 * (x * x + y * y));
+            g.setStartPoint(CGPoint::new(0.5 - x * k, 0.5 - y * k));
+            g.setEndPoint(CGPoint::new(0.5 + x * k, 0.5 + y * k));
             1.0
         }
     }
@@ -2131,7 +2086,7 @@ mod tests {
             let side = CGImage::width(Some(&image));
             assert_eq!(
                 side,
-                ((2.0 * shape.edge() + SLICE_MIDDLE) * SLICE_SCALE) as usize
+                ((2.0 * shape.edge() + SLICE_MIDDLE) * PICTURE_SCALE) as usize
             );
             let row = CGImage::bytes_per_row(Some(&image));
             let data = CGDataProvider::data(CGImage::data_provider(Some(&image)).as_deref())
@@ -2158,6 +2113,71 @@ mod tests {
     fn sublayer_count(layer: &CALayer) -> usize {
         // SAFETY: reading the layer's sublayers, which this test owns.
         unsafe { layer.sublayers() }.map_or(0, |s| s.count())
+    }
+
+    /// The colors of a linear gradient change along its line only, at any angle
+    /// in a box of any shape.
+    #[test]
+    fn a_gradient_keeps_its_angle_in_a_wide_box() {
+        use nsh_core::{ColorStop, geometry::deg};
+        use objc2_core_graphics::{
+            CGBitmapContextCreate, CGBitmapContextGetData, CGColorSpace, CGImageAlphaInfo,
+        };
+
+        let (w, h) = (300, 100);
+        let size = CGSize::new(w as CGFloat, h as CGFloat);
+        for kind in [
+            GradientKind::Linear { angle: deg(45.0) },
+            GradientKind::Linear { angle: deg(200.0) },
+            GradientKind::LinearCorner {
+                right: true,
+                bottom: true,
+            },
+        ] {
+            let stops = [0xff00_00ff, 0x0000_ffff].map(|c| ColorStop {
+                color: Color(c),
+                position: None,
+            });
+            let gradient = Gradient {
+                kind,
+                stops: stops.to_vec(),
+                repeating: false,
+            };
+            let g = CAGradientLayer::new();
+            g.setFrame(CGRect::new(CGPoint::ZERO, size));
+            shape_gradient(&g, &gradient, size);
+            // SAFETY: CoreGraphics owns the bitmap of `h` rows of `w` RGBA
+            // pixels, copied while the context lives.
+            let pixels = unsafe {
+                let context = CGBitmapContextCreate(
+                    std::ptr::null_mut(),
+                    w,
+                    h,
+                    8,
+                    w * 4,
+                    CGColorSpace::new_device_rgb().as_deref(),
+                    CGImageAlphaInfo::PremultipliedLast.0,
+                )
+                .unwrap();
+                g.renderInContext(&context);
+                let data = CGBitmapContextGetData(Some(&context)).cast::<[u8; 4]>();
+                std::slice::from_raw_parts(data, w * h).to_vec()
+            };
+            let box_size = nsh_core::Size::new(px(w as f32), px(h as f32));
+            let (s, c) = (kind.linear_angle(box_size).unwrap().0 as f64).sin_cos();
+            // The blue of the pixel `along` the line from the box's center and
+            // `across` it. The first row is the layer's last.
+            let blue = |along: f64, across: f64| {
+                let x = size.width / 2.0 + s * along + c * across;
+                let y = size.height / 2.0 - c * along + s * across;
+                pixels[(h - 1 - y as usize) * w + x as usize][2] as i32
+            };
+            for across in [-60.0, 60.0] {
+                let apart = blue(0.0, across) - blue(0.0, 0.0);
+                assert!(apart.abs() < 4, "{kind:?}: {apart} apart at {across}");
+            }
+            assert!(blue(40.0, 0.0) - blue(-40.0, 0.0) > 40, "{kind:?}");
+        }
     }
 
     #[test]

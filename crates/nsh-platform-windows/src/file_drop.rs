@@ -1,27 +1,30 @@
-//! OLE file and web-link drop destinations, using the surface's retained
-//! hit-test tree.
+//! OLE file, promised-file, inline-image and web-link drop destinations,
+//! using the surface's retained hit-test tree.
 use std::{
     cell::{Cell, RefCell},
     ffi::OsString,
+    io::Read,
     os::windows::ffi::OsStringExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::{Rc, Weak},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use nsh_core::{
-    EventKind, EventPayload, FileContents, NodeId, Point, Points, ROOT_ID,
+    EventKind, EventPayload, FileContents, MouseButton, MouseEvent, NodeId, Point, Points, ROOT_ID,
     image::ImageData,
+    keymap::Modifiers,
     picker::{FilePickRequest, MAX_PICKED_FILE_BYTES, PickedFile, finish_files},
 };
 use windows::{
     Win32::{
-        Foundation::{HGLOBAL, HWND, POINT, POINTL, S_FALSE},
+        Foundation::{FILETIME, HGLOBAL, HWND, POINT, POINTL, S_FALSE},
         Globalization::{CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar},
         Graphics::Gdi::ScreenToClient,
         System::{
             Com::{
                 DVASPECT_CONTENT, FORMATETC, IDataObject, IStream, STATFLAG_NONAME, STATSTG,
-                STGMEDIUM, STREAM_SEEK_SET, TYMED, TYMED_HGLOBAL, TYMED_ISTREAM,
+                STGMEDIUM, STREAM_SEEK_SET, TYMED, TYMED_FILE, TYMED_HGLOBAL, TYMED_ISTREAM,
             },
             DataExchange::RegisterClipboardFormatW,
             Memory::{GlobalLock, GlobalSize, GlobalUnlock},
@@ -29,14 +32,69 @@ use windows::{
                 CF_DIB, CF_DIBV5, CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE,
                 IDropTarget, IDropTarget_Impl, RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop,
             },
-            SystemServices::MODIFIERKEYS_FLAGS,
+            SystemServices::{
+                MK_CONTROL, MK_LBUTTON, MK_MBUTTON, MK_RBUTTON, MK_SHIFT, MODIFIERKEYS_FLAGS,
+            },
         },
-        UI::Shell::{CFSTR_INETURLA, CFSTR_INETURLW, DragQueryFileW, HDROP},
+        UI::{
+            Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LWIN, VK_RWIN},
+            Shell::{
+                CFSTR_FILECONTENTS, CFSTR_FILEDESCRIPTORA, CFSTR_FILEDESCRIPTORW, CFSTR_INETURLA,
+                CFSTR_INETURLW, DragQueryFileW, FD_ATTRIBUTES, FD_FILESIZE, FD_WRITESTIME,
+                FILEDESCRIPTORA, FILEDESCRIPTORW, HDROP,
+            },
+        },
     },
     core::{PCWSTR, Ref, Result, implement},
 };
 
 use crate::{input, surface::Surface, view::NshView};
+
+/// `MK_ALT` (oleidl.h): OLE's drag callbacks give Alt the bit the mouse
+/// messages give the first X button.
+const MK_ALT: u32 = 0x20;
+
+/// `FILE_ATTRIBUTE_DIRECTORY` (winnt.h): directory bit in
+/// `FILEDESCRIPTOR::dwFileAttributes`.
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+
+/// Storage media queried and accepted for `CFSTR_FILECONTENTS`.
+const PROMISED_TYMEDS: [TYMED; 3] = [TYMED_ISTREAM, TYMED_HGLOBAL, TYMED_FILE];
+
+/// The modifier keys of a drag callback's `keys`, OLE's state at that very
+/// move or release. It has no bit for the Windows key, which is asked for
+/// (of the system: the source's thread hears the keys, not this one).
+fn modifiers(keys: MODIFIERKEYS_FLAGS) -> Modifiers {
+    // SAFETY: a plain state query.
+    let down = |vk: u16| unsafe { GetAsyncKeyState(vk.into()) } < 0;
+    Modifiers {
+        ctrl: keys.0 & MK_CONTROL.0 != 0,
+        alt: keys.0 & MK_ALT != 0,
+        shift: keys.0 & MK_SHIFT.0 != 0,
+        cmd: down(VK_LWIN.0) || down(VK_RWIN.0),
+        alt_graph: false,
+    }
+}
+
+/// The button a drag callback's `keys` say the drag is held with.
+fn button(keys: MODIFIERKEYS_FLAGS) -> Option<MouseButton> {
+    [
+        (MK_LBUTTON, MouseButton::Left),
+        (MK_RBUTTON, MouseButton::Right),
+        (MK_MBUTTON, MouseButton::Middle),
+    ]
+    .into_iter()
+    .find(|(key, _)| keys.0 & key.0 != 0)
+    .map(|(_, button)| button)
+}
+
+/// Where a drag was let go, in the window's coordinates, and the modifier
+/// keys held then.
+#[derive(Clone, Copy, Debug)]
+struct DropAt {
+    position: Point<Points>,
+    modifiers: Modifiers,
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Offered {
@@ -68,17 +126,19 @@ impl Offered {
         }
     }
 
-    fn drop_payload(self, page_position: Point<Points>) -> EventPayload {
+    fn drop_payload(self, at: DropAt) -> EventPayload {
         if self.links.is_empty() && self.mime_types.is_empty() {
             EventPayload::FileDropAt {
                 uris: self.uris,
-                page_position,
+                page_position: at.position,
+                modifiers: at.modifiers,
             }
         } else {
             EventPayload::FileContents(Box::new(
-                FileContents::new(Vec::new(), self.mime_types, Some(page_position))
+                FileContents::new(Vec::new(), self.mime_types, Some(at.position))
                     .with_uris(self.uris)
-                    .with_links(self.links),
+                    .with_links(self.links)
+                    .with_modifiers(at.modifiers),
             ))
         }
     }
@@ -87,6 +147,9 @@ impl Offered {
 #[derive(Default)]
 pub(crate) struct State {
     target: RefCell<Option<NshView>>,
+    /// Where `target` last heard the drag is (`onFileDragOver`): OLE
+    /// repeats `DragOver` while a drag rests.
+    over: Cell<Option<MouseEvent>>,
     destinations: RefCell<Destinations>,
     /// The windows a destination is registered on: the main window's and
     /// those of the app's own (`<Window>`), each taking drops for the
@@ -199,7 +262,7 @@ pub(crate) fn deleted(surface: &Surface, id: NodeId) {
     }
 }
 
-/// Ends the active drag target when it lives inside a removed subtree,
+/// Ends the active drag target when it lives inside a removed or covered subtree,
 /// without discarding OLE's drag offer or sibling drop destinations.
 pub(crate) fn invalidate_subtree(surface: &Surface, view: &NshView) {
     let matches = surface
@@ -231,6 +294,7 @@ fn set_target(surface: &Surface, next: Option<NshView>) {
         }
         std::mem::replace(&mut *current, next.clone())
     };
+    surface.file_drop.over.set(None);
     if let Some(previous) = previous
         && previous.state().events.contains(EventKind::FileDragLeave)
     {
@@ -244,25 +308,41 @@ fn set_target(surface: &Surface, next: Option<NshView>) {
     }
 }
 
-fn update(surface: &Surface, place: Place, point: &POINTL, effect: *mut DROPEFFECT) {
+/// `onFileDragOver` of the drag's target, if it listens, with the drag at
+/// `(x, y)` (root coordinates): when it moved in the view or a modifier key
+/// changed since the last one.
+fn over(surface: &Surface, (x, y): (f32, f32), keys: MODIFIERKEYS_FLAGS) {
+    let target = surface.file_drop.target.borrow().clone();
+    let Some(view) = target.filter(|v| v.state().events.contains(EventKind::FileDragOver)) else {
+        return;
+    };
+    let event = input::mouse_at(&view, (x, y), modifiers(keys), button(keys));
+    if nsh_core::input::file_drag_moved(&surface.file_drop.over, event) {
+        surface.event(
+            view.id(),
+            EventKind::FileDragOver,
+            EventPayload::Mouse(event),
+        );
+    }
+}
+
+fn update(
+    surface: &Surface,
+    place: Place,
+    keys: MODIFIERKEYS_FLAGS,
+    point: &POINTL,
+    effect: *mut DROPEFFECT,
+) {
     if effect.is_null() {
         set_target(surface, None);
         return;
     }
     // SAFETY: OLE supplies an in/out effect pointer for this callback.
     let copy_allowed = unsafe { (*effect).0 & DROPEFFECT_COPY.0 != 0 };
-    let target = if copy_allowed
-        && surface.file_drop.offered.get()
-        && let Some((x, y)) = client_points(surface, place, point)
-    {
-        // A window of the app's own picks views in its own tree.
-        let _root = (place.window != ROOT_ID)
-            .then(|| crate::app_window::enter(surface, place.window))
-            .flatten();
-        input::file_drop_target(surface, x, y)
-    } else {
-        None
-    };
+    let at = (copy_allowed && surface.file_drop.offered.get())
+        .then(|| client_points(surface, place, point))
+        .flatten();
+    let target = at.and_then(|(x, y)| input::file_drop_target(surface, place.window, x, y));
     // SAFETY: checked above; the effect is returned synchronously to OLE.
     unsafe {
         *effect = if target.is_some() {
@@ -272,6 +352,9 @@ fn update(surface: &Surface, place: Place, point: &POINTL, effect: *mut DROPEFFE
         }
     };
     set_target(surface, target);
+    if let Some(at) = at {
+        over(surface, at, keys);
+    }
 }
 
 /// OLE's drag point (`point`, screen pixels) in the window's client area,
@@ -295,24 +378,32 @@ fn client_points(surface: &Surface, place: Place, point: &POINTL) -> Option<(f32
         })
 }
 
-fn format_with_tymed(clipboard_format: u16, tymed: TYMED) -> FORMATETC {
+fn format_with(clipboard_format: u16, lindex: i32, tymed: TYMED) -> FORMATETC {
     FORMATETC {
         cfFormat: clipboard_format,
         dwAspect: DVASPECT_CONTENT.0,
-        lindex: -1,
+        lindex,
         tymed: tymed.0 as u32,
         ..Default::default()
     }
+}
+
+fn format_with_tymed(clipboard_format: u16, tymed: TYMED) -> FORMATETC {
+    format_with(clipboard_format, -1, tymed)
 }
 
 fn format(clipboard_format: u16) -> FORMATETC {
     format_with_tymed(clipboard_format, TYMED_HGLOBAL)
 }
 
-fn url_format(name: PCWSTR) -> Option<FORMATETC> {
+fn registered_cf(name: PCWSTR) -> Option<u16> {
     // SAFETY: a plain registration of a constant clipboard format name.
     let id = unsafe { RegisterClipboardFormatW(name) };
-    u16::try_from(id).ok().filter(|&id| id != 0).map(format)
+    u16::try_from(id).ok().filter(|&id| id != 0)
+}
+
+fn url_format(name: PCWSTR) -> Option<FORMATETC> {
+    registered_cf(name).map(format)
 }
 
 fn has_format(data: &IDataObject, format: &FORMATETC) -> bool {
@@ -324,6 +415,77 @@ fn has_url(data: &IDataObject) -> bool {
     [CFSTR_INETURLW, CFSTR_INETURLA]
         .into_iter()
         .any(|name| url_format(name).is_some_and(|f| has_format(data, &f)))
+}
+
+fn has_promised_descriptor(data: &IDataObject) -> bool {
+    [CFSTR_FILEDESCRIPTORW, CFSTR_FILEDESCRIPTORA]
+        .into_iter()
+        .any(|name| registered_cf(name).is_some_and(|cf| has_format(data, &format(cf))))
+}
+
+fn has_promised_contents(data: &IDataObject) -> bool {
+    let Some(cf) = registered_cf(CFSTR_FILECONTENTS) else {
+        return false;
+    };
+    // Probe lindex 0 and -1 with each storage medium separately: standard OLE
+    // virtual-file sources may require lindex 0 or -1 and compare tymed strictly.
+    for lindex in [0, -1] {
+        for tymed in PROMISED_TYMEDS {
+            if has_format(data, &format_with(cf, lindex, tymed)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Queries whether the drag advertises OLE virtual/promised files via
+/// `QueryGetData` only, without calling `GetData`.
+fn has_promised_files(data: &IDataObject) -> bool {
+    has_promised_descriptor(data) && has_promised_contents(data)
+}
+
+/// Whether `name` is a Windows Internet Shortcut (`.url`, case-insensitive)
+/// such as the promised file Chromium/Edge attach to dragged web links.
+fn is_url_shortcut_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".url")
+}
+
+/// Whether `group` consists solely of `.url` shortcut descriptors.
+fn is_url_shortcut_group(group: &PromisedGroup) -> bool {
+    !group.items.is_empty()
+        && group
+            .items
+            .iter()
+            .all(|item| is_url_shortcut_name(&item.name))
+}
+
+/// Whether a drag advertising promised files should be treated as a promised
+/// file drag on `DragEnter`. When no web link is offered, this stays purely
+/// `QueryGetData`-based. When a web link is also offered (as in Chromium/Edge
+/// link drags that pair `UniformResourceLocatorW` with a `<Title>.url`
+/// shortcut), this inspects only `CFSTR_FILEDESCRIPTOR*` metadata (never
+/// `CFSTR_FILECONTENTS`) and skips `.url`-only groups so the drag still enters
+/// and drops as a web link.
+fn offers_non_shortcut_promised(data: &IDataObject, web_link: Option<bool>) -> bool {
+    let has_web_link = web_link.unwrap_or_else(|| {
+        has_url(data)
+            .then(|| url_text(data))
+            .flatten()
+            .as_deref()
+            .and_then(nsh_core::platform::web_link)
+            .is_some()
+    });
+    if !has_web_link {
+        return true;
+    }
+    let limit = FilePickRequest::new(true, 0).limit.max(1) as usize;
+    match read_promised_descriptors(data, limit) {
+        Some(group) => !group.items.is_empty() && !is_url_shortcut_group(&group),
+        // Source deferred descriptor rendering until drop; accept tentatively.
+        None => true,
+    }
 }
 
 /// Queries whether the drag offers an inline image format without calling
@@ -392,6 +554,10 @@ impl LockedGlobal {
         // SAFETY: `ptr` is non-null and valid for `size` bytes while locked.
         unsafe { std::slice::from_raw_parts(self.ptr, size) }
     }
+
+    fn all_bytes(&self) -> &[u8] {
+        self.bytes(self.size())
+    }
 }
 
 impl Drop for LockedGlobal {
@@ -456,14 +622,11 @@ fn decode_wide(bytes: &[u8]) -> Option<String> {
     None
 }
 
-fn decode_ansi(bytes: &[u8]) -> Option<String> {
-    let bounded = &bytes[..bytes.len().min(MAX_ANSI_URL_BYTES)];
-    let end = bounded.iter().position(|&b| b == 0)?;
-    let slice = &bounded[..end];
+fn decode_ansi_bytes(slice: &[u8]) -> Option<String> {
     if slice.is_empty() {
         return None;
     }
-    // SAFETY: `slice` is non-empty and bounded by MAX_URL_LEN (< i32::MAX).
+    // SAFETY: `slice` is non-empty and bounded (< i32::MAX).
     let needed =
         unsafe { MultiByteToWideChar(CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), slice, None) };
     if needed <= 0 {
@@ -483,6 +646,221 @@ fn decode_ansi(bytes: &[u8]) -> Option<String> {
         return None;
     }
     String::from_utf16(&wide[..written as usize]).ok()
+}
+
+fn decode_ansi(bytes: &[u8]) -> Option<String> {
+    let bounded = &bytes[..bytes.len().min(MAX_ANSI_URL_BYTES)];
+    let end = bounded.iter().position(|&b| b == 0)?;
+    decode_ansi_bytes(&bounded[..end])
+}
+
+fn decode_wide_name(units: &[u16]) -> Option<String> {
+    let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+    if end == 0 {
+        return None;
+    }
+    String::from_utf16(&units[..end]).ok()
+}
+
+fn decode_ansi_name(chars: &[i8]) -> Option<String> {
+    let bytes: Vec<u8> = chars
+        .iter()
+        .take_while(|&&c| c != 0)
+        .map(|&c| c as u8)
+        .collect();
+    decode_ansi_bytes(&bytes)
+}
+
+/// Reduces a promised descriptor's `cFileName` to a safe basename without
+/// directory separators, drive prefixes, NULs, control characters, or `.`/`..`
+/// traversal segments, falling back to `file-<ordinal>` when empty.
+fn sanitize_promised_name(raw: &str, ordinal: usize) -> String {
+    let before_nul = raw.split('\0').next().unwrap_or_default();
+    let mut name = before_nul.rsplit(['/', '\\']).next().unwrap_or_default();
+    let bytes = name.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        name = &name[2..];
+    }
+    let cleaned: String = name.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        format!("file-{ordinal}")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn filetime_to_system_time(ft: FILETIME) -> Option<SystemTime> {
+    // 100-nanosecond ticks between 1601-01-01 and 1970-01-01 UTC.
+    const WINDOWS_TO_UNIX_EPOCH_TICKS: u64 = 116_444_736_000_000_000;
+    let ticks = (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime);
+    let unix_ticks = ticks.checked_sub(WINDOWS_TO_UNIX_EPOCH_TICKS)?;
+    let secs = unix_ticks / 10_000_000;
+    let nanos = ((unix_ticks % 10_000_000) * 100) as u32;
+    UNIX_EPOCH.checked_add(Duration::new(secs, nanos))
+}
+
+struct PromisedDescriptor {
+    lindex: i32,
+    name: String,
+    declared_size: Option<u64>,
+    last_modified: Option<SystemTime>,
+}
+
+struct PromisedGroup {
+    items: Vec<PromisedDescriptor>,
+    /// True only when the descriptor array's `cItems == 1`, enabling the
+    /// single-item `lindex = -1` fallback.
+    single_item: bool,
+}
+
+fn descriptor_count(bytes: &[u8], item_size: usize) -> Option<usize> {
+    let header = bytes.get(..std::mem::size_of::<u32>())?;
+    let c_items = u32::from_le_bytes(header.try_into().ok()?);
+    let count = usize::try_from(c_items).ok()?;
+    let required = count
+        .checked_mul(item_size)
+        .and_then(|n| n.checked_add(std::mem::size_of::<u32>()))?;
+    (required <= bytes.len()).then_some(count)
+}
+
+struct RawDescriptor {
+    flags: u32,
+    attrs: u32,
+    size_high: u32,
+    size_low: u32,
+    write_time: FILETIME,
+}
+
+fn build_promised_descriptor(
+    lindex: i32,
+    raw: RawDescriptor,
+    decoded_name: Option<String>,
+    ordinal: usize,
+) -> Option<PromisedDescriptor> {
+    if raw.flags & (FD_ATTRIBUTES.0 as u32) != 0 && raw.attrs & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        return None;
+    }
+    let decoded = decoded_name.unwrap_or_default();
+    let name = sanitize_promised_name(&decoded, ordinal);
+    let declared_size = (raw.flags & (FD_FILESIZE.0 as u32) != 0)
+        .then(|| (u64::from(raw.size_high) << 32) | u64::from(raw.size_low));
+    let last_modified = (raw.flags & (FD_WRITESTIME.0 as u32) != 0)
+        .then(|| filetime_to_system_time(raw.write_time))
+        .flatten();
+    Some(PromisedDescriptor {
+        lindex,
+        name,
+        declared_size,
+        last_modified,
+    })
+}
+
+fn parse_wide_descriptors(bytes: &[u8], limit: usize) -> Option<PromisedGroup> {
+    let item_size = std::mem::size_of::<FILEDESCRIPTORW>();
+    let count = descriptor_count(bytes, item_size)?;
+    let mut items = Vec::new();
+    for index in 0..count {
+        if items.len() >= limit {
+            break;
+        }
+        let Ok(lindex) = i32::try_from(index) else {
+            break;
+        };
+        let offset = std::mem::size_of::<u32>() + index * item_size;
+        // SAFETY: `descriptor_count` verified `4 + count * size_of::<FILEDESCRIPTORW>() <= bytes.len()`.
+        // `read_unaligned` safely loads the packed struct at any alignment.
+        let desc = unsafe {
+            bytes
+                .as_ptr()
+                .add(offset)
+                .cast::<FILEDESCRIPTORW>()
+                .read_unaligned()
+        };
+        let raw_name = desc.cFileName;
+        let raw = RawDescriptor {
+            flags: desc.dwFlags,
+            attrs: desc.dwFileAttributes,
+            size_high: desc.nFileSizeHigh,
+            size_low: desc.nFileSizeLow,
+            write_time: desc.ftLastWriteTime,
+        };
+        if let Some(item) =
+            build_promised_descriptor(lindex, raw, decode_wide_name(&raw_name), items.len() + 1)
+        {
+            items.push(item);
+        }
+    }
+    Some(PromisedGroup {
+        items,
+        single_item: count == 1,
+    })
+}
+
+fn parse_ansi_descriptors(bytes: &[u8], limit: usize) -> Option<PromisedGroup> {
+    let item_size = std::mem::size_of::<FILEDESCRIPTORA>();
+    let count = descriptor_count(bytes, item_size)?;
+    let mut items = Vec::new();
+    for index in 0..count {
+        if items.len() >= limit {
+            break;
+        }
+        let Ok(lindex) = i32::try_from(index) else {
+            break;
+        };
+        let offset = std::mem::size_of::<u32>() + index * item_size;
+        // SAFETY: `descriptor_count` verified `4 + count * size_of::<FILEDESCRIPTORA>() <= bytes.len()`.
+        // `read_unaligned` safely loads the packed struct at any alignment.
+        let desc = unsafe {
+            bytes
+                .as_ptr()
+                .add(offset)
+                .cast::<FILEDESCRIPTORA>()
+                .read_unaligned()
+        };
+        let raw_name = desc.cFileName;
+        let raw = RawDescriptor {
+            flags: desc.dwFlags,
+            attrs: desc.dwFileAttributes,
+            size_high: desc.nFileSizeHigh,
+            size_low: desc.nFileSizeLow,
+            write_time: desc.ftLastWriteTime,
+        };
+        if let Some(item) =
+            build_promised_descriptor(lindex, raw, decode_ansi_name(&raw_name), items.len() + 1)
+        {
+            items.push(item);
+        }
+    }
+    Some(PromisedGroup {
+        items,
+        single_item: count == 1,
+    })
+}
+
+fn read_hglobal_all<T>(
+    data: &IDataObject,
+    format: &FORMATETC,
+    read: impl FnOnce(&[u8]) -> Option<T>,
+) -> Option<T> {
+    // SAFETY: a typed HGLOBAL request; `OwnedMedium` releases it on drop.
+    let medium = OwnedMedium(unsafe { data.GetData(format) }.ok()?);
+    if medium.0.tymed != TYMED_HGLOBAL.0 as u32 {
+        return None;
+    }
+    // SAFETY: HGLOBAL is the active union member for this medium.
+    let locked = LockedGlobal::lock(unsafe { medium.0.u.hGlobal })?;
+    read(locked.all_bytes())
+}
+
+fn read_promised_descriptors(data: &IDataObject, limit: usize) -> Option<PromisedGroup> {
+    registered_cf(CFSTR_FILEDESCRIPTORW)
+        .and_then(|cf| read_hglobal_all(data, &format(cf), |b| parse_wide_descriptors(b, limit)))
+        .or_else(|| {
+            registered_cf(CFSTR_FILEDESCRIPTORA).and_then(|cf| {
+                read_hglobal_all(data, &format(cf), |b| parse_ansi_descriptors(b, limit))
+            })
+        })
 }
 
 fn read_hglobal<T>(
@@ -511,7 +889,7 @@ fn max_drop_bytes() -> usize {
     usize::try_from(MAX_PICKED_FILE_BYTES).unwrap_or(usize::MAX)
 }
 
-fn read_stream_bytes(stream: &IStream, max_bytes: usize) -> ReadMedium {
+fn read_stream_bytes(stream: &IStream, max_bytes: usize, allow_empty: bool) -> ReadMedium {
     // Best-effort rewind in case the drag source leaves the cursor past 0.
     // SAFETY: `stream` is a live COM interface borrowed from the STGMEDIUM.
     let _ = unsafe { stream.Seek(0, STREAM_SEEK_SET, None) };
@@ -524,9 +902,10 @@ fn read_stream_bytes(stream: &IStream, max_bytes: usize) -> ReadMedium {
     let mut out = Vec::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
+        let to_read = buf.len().min((max_bytes - out.len()).saturating_add(1)) as u32;
         let mut read = 0u32;
-        // SAFETY: `buf` is writable for `buf.len()` bytes and `read` is writable.
-        let hr = unsafe { stream.Read(buf.as_mut_ptr().cast(), buf.len() as u32, Some(&mut read)) };
+        // SAFETY: `buf` is writable for `to_read` bytes and `read` is writable.
+        let hr = unsafe { stream.Read(buf.as_mut_ptr().cast(), to_read, Some(&mut read)) };
         if hr.is_err() {
             return ReadMedium::Missing;
         }
@@ -534,6 +913,9 @@ fn read_stream_bytes(stream: &IStream, max_bytes: usize) -> ReadMedium {
             break;
         }
         let chunk = read as usize;
+        if chunk > to_read as usize {
+            return ReadMedium::Missing;
+        }
         let Some(next) = out.len().checked_add(chunk) else {
             return ReadMedium::TooLarge(u64::MAX);
         };
@@ -545,11 +927,203 @@ fn read_stream_bytes(stream: &IStream, max_bytes: usize) -> ReadMedium {
             break;
         }
     }
-    if out.is_empty() {
+    if out.is_empty() && !allow_empty {
         ReadMedium::Missing
     } else {
         ReadMedium::Bytes(out)
     }
+}
+
+fn read_file_bytes(path: &Path, max_bytes: usize) -> ReadMedium {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return ReadMedium::Missing;
+    };
+    let Ok(meta) = file.metadata() else {
+        return ReadMedium::Missing;
+    };
+    if !meta.is_file() {
+        return ReadMedium::Missing;
+    }
+    if meta.len() > max_bytes as u64 {
+        return ReadMedium::TooLarge(meta.len());
+    }
+    let mut out = Vec::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let to_read = buf.len().min((max_bytes - out.len()).saturating_add(1));
+        let read = match file.read(&mut buf[..to_read]) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => return ReadMedium::Missing,
+        };
+        let Some(next) = out.len().checked_add(read) else {
+            return ReadMedium::TooLarge(u64::MAX);
+        };
+        if next > max_bytes {
+            return ReadMedium::TooLarge(next as u64);
+        }
+        out.extend_from_slice(&buf[..read]);
+    }
+    ReadMedium::Bytes(out)
+}
+
+fn read_promised_medium(
+    medium: &OwnedMedium,
+    declared_size: Option<u64>,
+    max_bytes: usize,
+) -> ReadMedium {
+    if medium.0.tymed == TYMED_ISTREAM.0 as u32 {
+        // SAFETY: `pstm` is the active union member for `TYMED_ISTREAM`.
+        // Borrow inside `ManuallyDrop` so `ReleaseStgMedium` releases it.
+        let Some(stream) = (unsafe { &*medium.0.u.pstm }).as_ref() else {
+            return ReadMedium::Missing;
+        };
+        read_stream_bytes(stream, max_bytes, true)
+    } else if medium.0.tymed == TYMED_HGLOBAL.0 as u32 {
+        // SAFETY: `hGlobal` is the active union member for `TYMED_HGLOBAL`.
+        let handle = unsafe { medium.0.u.hGlobal };
+        if handle.is_invalid() {
+            return ReadMedium::Missing;
+        }
+        if declared_size == Some(0) {
+            return ReadMedium::Bytes(Vec::new());
+        }
+        // Check size before locking or copying so oversized drags do not allocate.
+        // SAFETY: `handle` is valid and owned by the live `STGMEDIUM`.
+        let size = unsafe { GlobalSize(handle) };
+        if size == 0 {
+            return ReadMedium::Bytes(Vec::new());
+        }
+        if declared_size.is_none() && size > max_bytes {
+            return ReadMedium::TooLarge(size as u64);
+        }
+        let Some(locked) = LockedGlobal::lock(handle) else {
+            return ReadMedium::Missing;
+        };
+        let len = match declared_size {
+            // `GlobalSize` can be rounded up by the heap allocator; clamp to the
+            // declared `FD_FILESIZE` (already verified `<= max_bytes`).
+            Some(expected) => locked
+                .size()
+                .min(usize::try_from(expected).unwrap_or(usize::MAX)),
+            None => {
+                let len = locked.size();
+                if len > max_bytes {
+                    return ReadMedium::TooLarge(len as u64);
+                }
+                len
+            }
+        };
+        ReadMedium::Bytes(locked.bytes(len).to_vec())
+    } else if medium.0.tymed == TYMED_FILE.0 as u32 {
+        // SAFETY: `lpszFileName` is the active union member for `TYMED_FILE`.
+        let name = unsafe { medium.0.u.lpszFileName };
+        if name.is_null() {
+            return ReadMedium::Missing;
+        }
+        // SAFETY: `name` is a non-null NUL-terminated UTF-16 path valid while
+        // `medium` stays alive before `ReleaseStgMedium`.
+        let wide = unsafe { name.as_wide() };
+        if wide.is_empty() {
+            return ReadMedium::Missing;
+        }
+        let path = PathBuf::from(OsString::from_wide(wide));
+        // `read_file_bytes` closes its `File` before returning, strictly before
+        // `OwnedMedium` drops and `ReleaseStgMedium` may delete the file.
+        read_file_bytes(&path, max_bytes)
+    } else {
+        ReadMedium::Missing
+    }
+}
+
+fn read_promised_item_bytes(
+    data: &IDataObject,
+    contents_cf: u16,
+    lindex: i32,
+    allow_minus_one: bool,
+    declared_size: Option<u64>,
+    max_bytes: usize,
+) -> ReadMedium {
+    let indices: &[i32] = if allow_minus_one {
+        &[lindex, -1]
+    } else {
+        &[lindex]
+    };
+    for &idx in indices {
+        for tymed in PROMISED_TYMEDS {
+            let fmt = format_with(contents_cf, idx, tymed);
+            // SAFETY: request one medium type at a time; `OwnedMedium` releases it.
+            let Ok(medium) = (unsafe { data.GetData(&fmt) }) else {
+                continue;
+            };
+            let medium = OwnedMedium(medium);
+            match read_promised_medium(&medium, declared_size, max_bytes) {
+                ReadMedium::Missing => continue,
+                other => return other,
+            }
+        }
+    }
+    ReadMedium::Missing
+}
+
+/// Reads promised virtual files on the UI thread during `IDropTarget::Drop`,
+/// honoring `FilePickRequest::new(true, 0)` item limits and a total byte budget
+/// of `max_bytes` across the drop. When `skip_url_shortcuts` is true (the drag
+/// also carries a web link), a group consisting solely of `.url` shortcuts is
+/// ignored without calling `GetData(CFSTR_FILECONTENTS)`.
+fn read_promised_files(
+    data: &IDataObject,
+    max_bytes: usize,
+    skip_url_shortcuts: bool,
+) -> Vec<PickedFile> {
+    let Some(contents_cf) = registered_cf(CFSTR_FILECONTENTS) else {
+        return Vec::new();
+    };
+    let limit = FilePickRequest::new(true, 0).limit.max(1) as usize;
+    let Some(group) = read_promised_descriptors(data, limit) else {
+        return Vec::new();
+    };
+    if group.items.is_empty() || (skip_url_shortcuts && is_url_shortcut_group(&group)) {
+        return Vec::new();
+    }
+    let mut remaining = max_bytes;
+    let mut files = Vec::new();
+    for desc in group.items {
+        if let Some(size) = desc.declared_size
+            && size > remaining as u64
+        {
+            let mut file = PickedFile::too_large(desc.name, "", size);
+            file.last_modified = desc.last_modified;
+            files.push(file);
+            continue;
+        }
+        match read_promised_item_bytes(
+            data,
+            contents_cf,
+            desc.lindex,
+            group.single_item,
+            desc.declared_size,
+            remaining,
+        ) {
+            ReadMedium::Bytes(bytes) => {
+                remaining = remaining.saturating_sub(bytes.len());
+                let mut file = PickedFile::default();
+                file.name = desc.name;
+                file.size = nsh_core::picker::image_size(&bytes).unwrap_or_default();
+                file.len = bytes.len() as u64;
+                file.data = ImageData::from(bytes);
+                file.last_modified = desc.last_modified;
+                files.push(file);
+            }
+            ReadMedium::TooLarge(len) => {
+                let mut file = PickedFile::too_large(desc.name, "", len);
+                file.last_modified = desc.last_modified;
+                files.push(file);
+            }
+            ReadMedium::Missing => {}
+        }
+    }
+    files
 }
 
 fn read_medium_bytes(
@@ -602,7 +1176,7 @@ fn read_medium_bytes(
             let Some(stream) = (unsafe { &*medium.0.u.pstm }).as_ref() else {
                 continue;
             };
-            match read_stream_bytes(stream, max_bytes) {
+            match read_stream_bytes(stream, max_bytes, false) {
                 ReadMedium::Missing => continue,
                 other => return other,
             }
@@ -713,13 +1287,17 @@ fn classify_enter(offered_files: bool, uris: Vec<String>, url: Option<&str>) -> 
 fn read_enter(data: &IDataObject) -> (bool, Offered) {
     // Eligibility for CF_HDROP stays with QueryGetData; the filenames are
     // best effort, so a source whose CF_HDROP fails to render at entry is
-    // still accepted. Only probe disk when an inline image format is also
-    // offered, so regular Explorer drags do zero filesystem checks.
+    // still accepted. Only probe disk when promised files or an inline image
+    // format are also offered, so regular Explorer drags do zero filesystem
+    // checks.
     if has_format(data, &format(CF_HDROP.0)) {
         let uris = files(data);
+        let promised_raw = has_promised_files(data);
         let image_mime = offered_image_mime(data);
         if !uris.is_empty() {
-            if image_mime.is_none() || uris.iter().any(|uri| is_readable_uri(uri)) {
+            if (!promised_raw && image_mime.is_none())
+                || uris.iter().any(|uri| is_readable_uri(uri))
+            {
                 return (
                     true,
                     Offered {
@@ -729,16 +1307,31 @@ fn read_enter(data: &IDataObject) -> (bool, Offered) {
                     },
                 );
             }
+            if promised_raw && offers_non_shortcut_promised(data, None) {
+                return (true, Offered::default());
+            }
+            if let Some(mime) = image_mime {
+                return (
+                    true,
+                    Offered {
+                        uris: Vec::new(),
+                        mime_types: vec![mime.to_owned()],
+                        links: Vec::new(),
+                    },
+                );
+            }
             return (
                 true,
                 Offered {
-                    uris: Vec::new(),
-                    mime_types: vec![image_mime.unwrap_or_default().to_owned()],
+                    uris,
+                    mime_types: Vec::new(),
                     links: Vec::new(),
                 },
             );
         }
-        return if let Some(mime) = image_mime {
+        return if promised_raw && offers_non_shortcut_promised(data, None) {
+            (true, Offered::default())
+        } else if let Some(mime) = image_mime {
             (
                 true,
                 Offered {
@@ -753,9 +1346,17 @@ fn read_enter(data: &IDataObject) -> (bool, Offered) {
     }
 
     let url = has_url(data).then(|| url_text(data)).flatten();
-    let image_mime = offered_image_mime(data);
+    let has_web_link = url
+        .as_deref()
+        .and_then(nsh_core::platform::web_link)
+        .is_some();
+    let promised_offered =
+        has_promised_files(data) && offers_non_shortcut_promised(data, Some(has_web_link));
+    let image_mime = (!promised_offered)
+        .then(|| offered_image_mime(data))
+        .flatten();
     if let Some(file_uri) = url.as_deref().and_then(local_file_url) {
-        if image_mime.is_none() || is_readable_uri(&file_uri) {
+        if (!promised_offered && image_mime.is_none()) || is_readable_uri(&file_uri) {
             return (
                 true,
                 Offered {
@@ -765,6 +1366,9 @@ fn read_enter(data: &IDataObject) -> (bool, Offered) {
                 },
             );
         }
+        if promised_offered {
+            return (true, Offered::default());
+        }
         return (
             true,
             Offered {
@@ -773,6 +1377,9 @@ fn read_enter(data: &IDataObject) -> (bool, Offered) {
                 links: Vec::new(),
             },
         );
+    }
+    if promised_offered {
+        return (true, Offered::default());
     }
     if let Some(mime) = image_mime {
         return (
@@ -807,10 +1414,38 @@ enum TakenImage {
 enum DropData {
     Empty,
     Urls(Offered),
+    Files(Vec<PickedFile>),
     Image {
         image: TakenImage,
-        fallback_link: Option<String>,
+        fallback: Option<Offered>,
     },
+}
+
+fn fallback_offered(
+    hdrop_uris: Vec<String>,
+    file_uri: Option<String>,
+    url: Option<&str>,
+) -> Option<Offered> {
+    if !hdrop_uris.is_empty() {
+        return Some(Offered {
+            uris: hdrop_uris,
+            mime_types: Vec::new(),
+            links: Vec::new(),
+        });
+    }
+    if let Some(file_uri) = file_uri {
+        return Some(Offered {
+            uris: vec![file_uri],
+            mime_types: Vec::new(),
+            links: Vec::new(),
+        });
+    }
+    url.and_then(nsh_core::platform::web_link)
+        .map(|link| Offered {
+            uris: Vec::new(),
+            mime_types: Vec::new(),
+            links: vec![link],
+        })
 }
 
 fn read_image(data: &IDataObject, stem: &str, max_bytes: usize) -> Option<TakenImage> {
@@ -877,9 +1512,11 @@ fn read_drop(data: &IDataObject) -> DropData {
 
 fn read_drop_limited(data: &IDataObject, max_bytes: usize) -> DropData {
     let hdrop_uris = files(data);
+    let promised_offered = has_promised_files(data);
     let image_offered = offered_image_mime(data).is_some();
     if !hdrop_uris.is_empty()
-        && (!image_offered || hdrop_uris.iter().any(|uri| is_readable_uri(uri)))
+        && ((!promised_offered && !image_offered)
+            || hdrop_uris.iter().any(|uri| is_readable_uri(uri)))
     {
         return DropData::Urls(Offered {
             uris: hdrop_uris,
@@ -888,14 +1525,18 @@ fn read_drop_limited(data: &IDataObject, max_bytes: usize) -> DropData {
         });
     }
 
-    let url = url_text(data);
+    let url = has_url(data).then(|| url_text(data)).flatten();
+    let has_web_link = url
+        .as_deref()
+        .and_then(nsh_core::platform::web_link)
+        .is_some();
     let file_uri = if hdrop_uris.is_empty() {
         url.as_deref().and_then(local_file_url)
     } else {
         None
     };
     if let Some(file_uri) = &file_uri
-        && (!image_offered || is_readable_uri(file_uri))
+        && ((!promised_offered && !image_offered) || is_readable_uri(file_uri))
     {
         return DropData::Urls(Offered {
             uris: vec![file_uri.clone()],
@@ -904,51 +1545,47 @@ fn read_drop_limited(data: &IDataObject, max_bytes: usize) -> DropData {
         });
     }
 
-    let stem = if !hdrop_uris.is_empty() {
-        fallback_stem(&hdrop_uris)
-    } else if let Some(file_uri) = &file_uri {
-        fallback_stem(std::slice::from_ref(file_uri))
-    } else {
-        "image-1".to_owned()
-    };
-
-    if image_offered && let Some(image) = read_image(data, &stem, max_bytes) {
-        let fallback_link = url.as_deref().and_then(nsh_core::platform::web_link);
-        return DropData::Image {
-            image,
-            fallback_link,
-        };
+    if promised_offered {
+        let promised = read_promised_files(data, max_bytes, has_web_link);
+        if !promised.is_empty() {
+            return DropData::Files(promised);
+        }
     }
 
-    if !hdrop_uris.is_empty() {
-        return DropData::Urls(Offered {
-            uris: hdrop_uris,
-            mime_types: Vec::new(),
-            links: Vec::new(),
-        });
-    }
-    if let Some(file_uri) = file_uri {
-        return DropData::Urls(Offered {
-            uris: vec![file_uri],
-            mime_types: Vec::new(),
-            links: Vec::new(),
-        });
-    }
-    if let Some(link) = url.as_deref().and_then(nsh_core::platform::web_link) {
-        return DropData::Urls(Offered {
-            uris: Vec::new(),
-            mime_types: Vec::new(),
-            links: vec![link],
-        });
+    let fallback = fallback_offered(hdrop_uris, file_uri, url.as_deref());
+    if image_offered {
+        let stem = fallback
+            .as_ref()
+            .filter(|offered| !offered.uris.is_empty())
+            .map(|offered| fallback_stem(&offered.uris))
+            .unwrap_or_else(|| "image-1".to_owned());
+        if let Some(image) = read_image(data, &stem, max_bytes) {
+            return DropData::Image { image, fallback };
+        }
     }
 
-    DropData::Empty
+    match fallback {
+        Some(offered) => DropData::Urls(offered),
+        None => DropData::Empty,
+    }
+}
+
+fn build_files_payload(files: Vec<PickedFile>, at: DropAt) -> Option<EventPayload> {
+    let request = FilePickRequest::new(true, 0);
+    let files = finish_files(&request, files);
+    if files.is_empty() {
+        return None;
+    }
+    let mime_types = files.iter().map(|file| file.mime.clone()).collect();
+    Some(EventPayload::FileContents(Box::new(
+        FileContents::new(files, mime_types, Some(at.position)).with_modifiers(at.modifiers),
+    )))
 }
 
 fn build_image_payload(
     image: TakenImage,
-    fallback_link: Option<String>,
-    page_position: Point<Points>,
+    fallback: Option<Offered>,
+    at: DropAt,
 ) -> Option<EventPayload> {
     let request = FilePickRequest::new(true, 0);
     let file = match image {
@@ -963,25 +1600,16 @@ fn build_image_payload(
         TakenImage::NeedsPng { stem, bmp_or_tiff } => {
             let Some(png) = crate::system::image_to_png(&bmp_or_tiff) else {
                 log::warn!("windows: dropped image could not be converted to PNG");
-                return fallback_link.map(|link| {
-                    Offered {
-                        uris: Vec::new(),
-                        mime_types: Vec::new(),
-                        links: vec![link],
-                    }
-                    .drop_payload(page_position)
-                });
+                return fallback.map(|offered| offered.drop_payload(at));
             };
             PickedFile::new(format!("{stem}.png"), "image/png", ImageData::from(png))
         }
     };
     let files = finish_files(&request, vec![file]);
     let mime_types = files.iter().map(|file| file.mime.clone()).collect();
-    Some(EventPayload::FileContents(Box::new(FileContents::new(
-        files,
-        mime_types,
-        Some(page_position),
-    ))))
+    Some(EventPayload::FileContents(Box::new(
+        FileContents::new(files, mime_types, Some(at.position)).with_modifiers(at.modifiers),
+    )))
 }
 
 #[cfg(any(feature = "dev", test))]
@@ -994,14 +1622,15 @@ fn split_dropped(uris: Vec<String>) -> std::result::Result<Offered, String> {
     })
 }
 
-#[cfg(feature = "dev")]
+#[cfg(any(feature = "dev", test))]
 pub(crate) fn drop_uris(
     surface: &Surface,
     x: f32,
     y: f32,
     uris: Vec<String>,
 ) -> std::result::Result<(), String> {
-    let Some(destination) = input::file_drop_target(surface, x, y) else {
+    let Some(destination) = input::file_drop_target(surface, surface.input_root().id(), x, y)
+    else {
         return Err("no view there listens to `onFileDrop`".into());
     };
     let offered = split_dropped(uris)?;
@@ -1010,11 +1639,14 @@ pub(crate) fn drop_uris(
     }
     *surface.file_drop.payload.borrow_mut() = offered.clone();
     set_target(surface, Some(destination.clone()));
-    let page_position = nsh_core::prelude::point(Points(x), Points(y));
+    let at = DropAt {
+        position: nsh_core::prelude::point(Points(x), Points(y)),
+        modifiers: Modifiers::default(),
+    };
     surface.event(
         destination.id(),
         EventKind::FileDrop,
-        offered.drop_payload(page_position),
+        offered.drop_payload(at),
     );
     surface.file_drop.payload.borrow_mut().clear();
     set_target(surface, None);
@@ -1050,7 +1682,7 @@ impl IDropTarget_Impl for Destination_Impl {
     fn DragEnter(
         &self,
         data: Ref<IDataObject>,
-        _keys: MODIFIERKEYS_FLAGS,
+        keys: MODIFIERKEYS_FLAGS,
         point: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> Result<()> {
@@ -1058,7 +1690,7 @@ impl IDropTarget_Impl for Destination_Impl {
             let (offered, payload) = data.as_ref().map(read_enter).unwrap_or_default();
             surface.file_drop.offered.set(offered);
             *surface.file_drop.payload.borrow_mut() = payload;
-            update(&surface, self.place(), point, effect);
+            update(&surface, self.place(), keys, point, effect);
         } else if !effect.is_null() {
             // SAFETY: OLE's callback output pointer.
             unsafe { *effect = DROPEFFECT_NONE };
@@ -1068,12 +1700,12 @@ impl IDropTarget_Impl for Destination_Impl {
 
     fn DragOver(
         &self,
-        _keys: MODIFIERKEYS_FLAGS,
+        keys: MODIFIERKEYS_FLAGS,
         point: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> Result<()> {
         if let Some(surface) = self.surface.upgrade() {
-            update(&surface, self.place(), point, effect);
+            update(&surface, self.place(), keys, point, effect);
         } else if !effect.is_null() {
             // SAFETY: OLE's callback output pointer.
             unsafe { *effect = DROPEFFECT_NONE };
@@ -1093,36 +1725,45 @@ impl IDropTarget_Impl for Destination_Impl {
     fn Drop(
         &self,
         data: Ref<IDataObject>,
-        _keys: MODIFIERKEYS_FLAGS,
+        keys: MODIFIERKEYS_FLAGS,
         point: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> Result<()> {
         if let Some(surface) = self.surface.upgrade() {
-            update(&surface, self.place(), point, effect);
+            // Before the data is read, which a slow source holds up.
+            let modifiers = modifiers(keys);
+            update(&surface, self.place(), keys, point, effect);
             let target = surface.file_drop.target.borrow().clone();
             let dropped = if target.is_some() {
                 data.as_ref().map(read_drop).unwrap_or(DropData::Empty)
             } else {
                 DropData::Empty
             };
-            let position = client_points(&surface, self.place(), point)
-                .map(|(x, y)| nsh_core::prelude::point(Points(x), Points(y)));
+            let at = client_points(&surface, self.place(), point).map(|(x, y)| DropAt {
+                position: nsh_core::prelude::point(Points(x), Points(y)),
+                modifiers,
+            });
             let mut accepted = false;
+            // Calling the source's GetData can reenter the UI thread.
+            // A dialog or removal may have ended the hover in the meantime.
             if let Some(target) = target
-                && let Some(page_position) = position
+                && surface.file_drop.target.borrow().as_ref() == Some(&target)
+                && let Some(at) = at
             {
                 match dropped {
                     DropData::Urls(offered) if !offered.is_empty() => {
                         accepted = true;
-                        surface.event(
-                            target.id(),
-                            EventKind::FileDrop,
-                            offered.drop_payload(page_position),
-                        );
+                        surface.event(target.id(), EventKind::FileDrop, offered.drop_payload(at));
+                    }
+                    DropData::Files(files) => {
+                        if let Some(payload) = build_files_payload(files, at) {
+                            accepted = true;
+                            surface.event(target.id(), EventKind::FileDrop, payload);
+                        }
                     }
                     DropData::Image {
                         image: image @ TakenImage::NeedsPng { .. },
-                        fallback_link,
+                        fallback,
                     } => {
                         let mut control = None;
                         surface.control(|c| control = Some(c.clone()));
@@ -1132,8 +1773,7 @@ impl IDropTarget_Impl for Destination_Impl {
                                 .name("nsh-file-drop".into())
                                 .spawn(move || {
                                     let _cover = crate::headless::cover_thread();
-                                    if let Some(payload) =
-                                        build_image_payload(image, fallback_link, page_position)
+                                    if let Some(payload) = build_image_payload(image, fallback, at)
                                     {
                                         control.dispatch_event(
                                             target_id,
@@ -1150,20 +1790,13 @@ impl IDropTarget_Impl for Destination_Impl {
                                     )
                                 }
                             }
-                        } else if let Some(payload) =
-                            build_image_payload(image, fallback_link, page_position)
-                        {
+                        } else if let Some(payload) = build_image_payload(image, fallback, at) {
                             accepted = true;
                             surface.event(target.id(), EventKind::FileDrop, payload);
                         }
                     }
-                    DropData::Image {
-                        image,
-                        fallback_link,
-                    } => {
-                        if let Some(payload) =
-                            build_image_payload(image, fallback_link, page_position)
-                        {
+                    DropData::Image { image, fallback } => {
+                        if let Some(payload) = build_image_payload(image, fallback, at) {
                             accepted = true;
                             surface.event(target.id(), EventKind::FileDrop, payload);
                         }
@@ -1192,6 +1825,61 @@ mod tests {
 
     use super::*;
 
+    fn drop_at(x: f32, y: f32) -> DropAt {
+        DropAt {
+            position: nsh_core::prelude::point(Points(x), Points(y)),
+            modifiers: Modifiers {
+                ctrl: true,
+                ..Modifiers::default()
+            },
+        }
+    }
+
+    #[test]
+    fn a_resting_drag_tells_only_its_key_changes_and_the_button_is_never_the_drops() {
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        let view = NshView::new(2, ViewKind::View);
+        view.state_mut().events.set(EventKind::FileDragOver, true);
+        set_target(&surface, Some(view));
+        let keys = |bits: u32| MODIFIERKEYS_FLAGS(bits);
+        over(&surface, (4.0, 6.0), keys(MK_LBUTTON.0));
+        over(&surface, (4.0, 6.0), keys(MK_LBUTTON.0));
+        over(&surface, (4.0, 6.0), keys(MK_LBUTTON.0 | MK_CONTROL.0));
+        over(&surface, (4.0, 6.0), keys(MK_CONTROL.0));
+        over(
+            &surface,
+            (5.0, 6.0),
+            keys(MK_RBUTTON.0 | MK_ALT | MK_SHIFT.0),
+        );
+        let heard: Vec<_> = surface
+            .take_events()
+            .into_iter()
+            .map(|(id, kind, payload)| {
+                let EventPayload::Mouse(e) = payload else {
+                    panic!("expected a mouse payload");
+                };
+                let m = e.modifiers;
+                (
+                    id,
+                    kind,
+                    e.page_position.x.0,
+                    (m.ctrl, m.alt, m.shift),
+                    e.pressed_button,
+                )
+            })
+            .collect();
+        let kind = EventKind::FileDragOver;
+        assert_eq!(
+            heard,
+            [
+                (2, kind, 4.0, (false, false, false), Some(MouseButton::Left)),
+                (2, kind, 4.0, (true, false, false), Some(MouseButton::Left)),
+                (2, kind, 5.0, (false, true, true), Some(MouseButton::Right)),
+            ]
+        );
+    }
+
     #[test]
     fn removing_subtree_clears_active_drop_target_without_dropping_offer() {
         let surface = Surface::new(Default::default());
@@ -1219,7 +1907,7 @@ mod tests {
 
     #[test]
     fn classify_prefers_files_over_links_and_filters_web_links() {
-        let at = nsh_core::prelude::point(Points(12.0), Points(34.0));
+        let at = drop_at(12.0, 34.0);
 
         let files = vec![
             "file:///C:/docs/report.pdf".to_owned(),
@@ -1236,7 +1924,8 @@ mod tests {
             with_files.drop_payload(at),
             EventPayload::FileDropAt {
                 uris: files.clone(),
-                page_position: at,
+                page_position: at.position,
+                modifiers: at.modifiers,
             }
         );
 
@@ -1257,8 +1946,9 @@ mod tests {
         assert_eq!(
             http_only.drop_payload(at),
             EventPayload::FileContents(Box::new(
-                FileContents::new(Vec::new(), Vec::new(), Some(at))
-                    .with_links(vec!["http://example.org/docs".to_owned()]),
+                FileContents::new(Vec::new(), Vec::new(), Some(at.position))
+                    .with_links(vec!["http://example.org/docs".to_owned()])
+                    .with_modifiers(at.modifiers),
             ))
         );
 
@@ -1412,7 +2102,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "dev")]
     #[test]
     fn drop_uris_delivers_links_and_rejects_non_web_urls() {
         let surface = Surface::new(Default::default());
@@ -1431,6 +2120,18 @@ mod tests {
             state.events.set(EventKind::FileDragLeave, true);
             state.events.set(EventKind::FileDrop, true);
         }
+
+        show_drop_dialog(&surface, ROOT_ID, 1, false);
+        let blocked = drop_uris(
+            &surface,
+            50.0,
+            25.0,
+            vec!["file:///C:/tmp/notes.pdf".to_owned()],
+        );
+        assert!(blocked.is_err());
+        assert!(drag_events(&surface).is_empty());
+        crate::system::command(&surface, ROOT_ID, &nsh_core::Command::CloseDialog(1));
+        surface.take_events();
 
         drop_uris(
             &surface,
@@ -1521,13 +2222,16 @@ mod tests {
     fn hglobal_medium(bytes: &[u8]) -> Result<STGMEDIUM> {
         use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc};
         // SAFETY: allocates a moveable HGLOBAL owned by the returned STGMEDIUM.
-        let handle = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1)) }?;
-        let ptr = unsafe { GlobalLock(handle) } as *mut u8;
-        if !ptr.is_null() {
-            // SAFETY: `handle` has room for `bytes.len()` bytes.
-            unsafe {
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
-                let _ = GlobalUnlock(handle);
+        let handle = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) }?;
+        if !bytes.is_empty() {
+            // SAFETY: `handle` is a valid non-empty HGLOBAL.
+            let ptr = unsafe { GlobalLock(handle) } as *mut u8;
+            if !ptr.is_null() {
+                // SAFETY: `handle` has room for `bytes.len()` bytes.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+                    let _ = GlobalUnlock(handle);
+                }
             }
         }
         Ok(STGMEDIUM {
@@ -1539,8 +2243,10 @@ mod tests {
 
     fn stream_medium(bytes: &[u8]) -> Result<STGMEDIUM> {
         use windows::Win32::UI::Shell::SHCreateMemStream;
-        // SAFETY: `SHCreateMemStream` copies `bytes` into an owned COM stream.
-        let stream = unsafe { SHCreateMemStream(Some(bytes)) }.ok_or_else(|| {
+        let init = (!bytes.is_empty()).then_some(bytes);
+        // SAFETY: `SHCreateMemStream` copies `init` (or makes an empty stream)
+        // into an owned COM stream.
+        let stream = unsafe { SHCreateMemStream(init) }.ok_or_else(|| {
             windows::core::Error::from_hresult(windows::Win32::Foundation::E_OUTOFMEMORY)
         })?;
         Ok(STGMEDIUM {
@@ -1550,6 +2256,245 @@ mod tests {
             },
             pUnkForRelease: std::mem::ManuallyDrop::new(None),
         })
+    }
+
+    fn file_medium(path: &Path) -> Result<STGMEDIUM> {
+        use std::os::windows::ffi::OsStrExt;
+
+        use windows::{Win32::System::Com::CoTaskMemAlloc, core::PWSTR};
+
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let byte_len = wide.len() * std::mem::size_of::<u16>();
+        // SAFETY: `CoTaskMemAlloc` allocates a NUL-terminated path buffer owned
+        // by `STGMEDIUM` and freed by `ReleaseStgMedium`.
+        let raw = unsafe { CoTaskMemAlloc(byte_len) }.cast::<u16>();
+        if raw.is_null() {
+            return Err(windows::core::Error::from_hresult(
+                windows::Win32::Foundation::E_OUTOFMEMORY,
+            ));
+        }
+        // SAFETY: `raw` is non-null and holds `wide.len()` UTF-16 code units.
+        unsafe { std::ptr::copy_nonoverlapping(wide.as_ptr(), raw, wide.len()) };
+        Ok(STGMEDIUM {
+            tymed: TYMED_FILE.0 as u32,
+            u: windows::Win32::System::Com::STGMEDIUM_0 {
+                lpszFileName: PWSTR(raw),
+            },
+            pUnkForRelease: std::mem::ManuallyDrop::new(None),
+        })
+    }
+
+    fn unique_temp_path(tag: &str, ext: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "nsh-file-drop-{tag}-{}-{id}.{ext}",
+            std::process::id()
+        ))
+    }
+
+    #[implement(IStream)]
+    struct TrackingStream {
+        bytes: Vec<u8>,
+        pos: Cell<usize>,
+        fail_stat: bool,
+        fail_read: bool,
+        chunk_limit: Option<usize>,
+        dropped: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Drop for TrackingStream {
+        fn drop(&mut self) {
+            self.dropped
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    impl windows::Win32::System::Com::ISequentialStream_Impl for TrackingStream_Impl {
+        fn Read(
+            &self,
+            pv: *mut core::ffi::c_void,
+            cb: u32,
+            pcbread: *mut u32,
+        ) -> windows::core::HRESULT {
+            if self.fail_read {
+                return windows::Win32::Foundation::E_FAIL;
+            }
+            if pv.is_null() {
+                return windows::Win32::Foundation::STG_E_INVALIDPOINTER;
+            }
+            let pos = self.pos.get().min(self.bytes.len());
+            let avail = self.bytes.len() - pos;
+            let cap = self
+                .chunk_limit
+                .map_or(cb as usize, |limit| (cb as usize).min(limit));
+            let count = avail.min(cap);
+            if count > 0 {
+                // SAFETY: caller provides a writable buffer of at least `cb >= count` bytes.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        self.bytes[pos..].as_ptr(),
+                        pv.cast::<u8>(),
+                        count,
+                    );
+                }
+                self.pos.set(pos + count);
+            }
+            if !pcbread.is_null() {
+                // SAFETY: caller provides a writable `u32` out pointer.
+                unsafe { *pcbread = count as u32 };
+            }
+            if pos + count >= self.bytes.len() && count < cb as usize {
+                S_FALSE
+            } else {
+                windows::Win32::Foundation::S_OK
+            }
+        }
+
+        fn Write(
+            &self,
+            _pv: *const core::ffi::c_void,
+            _cb: u32,
+            _pcbwritten: *mut u32,
+        ) -> windows::core::HRESULT {
+            windows::Win32::Foundation::STG_E_ACCESSDENIED
+        }
+    }
+
+    impl windows::Win32::System::Com::IStream_Impl for TrackingStream_Impl {
+        fn Seek(
+            &self,
+            dlibmove: i64,
+            dworigin: windows::Win32::System::Com::STREAM_SEEK,
+            plibnewposition: *mut u64,
+        ) -> Result<()> {
+            let base = match dworigin {
+                STREAM_SEEK_SET => 0u64,
+                windows::Win32::System::Com::STREAM_SEEK_CUR => self.pos.get() as u64,
+                windows::Win32::System::Com::STREAM_SEEK_END => self.bytes.len() as u64,
+                _ => {
+                    return Err(windows::core::Error::from_hresult(
+                        windows::Win32::Foundation::STG_E_INVALIDFUNCTION,
+                    ));
+                }
+            };
+            let moved = base.checked_add_signed(dlibmove).ok_or_else(|| {
+                windows::core::Error::from_hresult(
+                    windows::Win32::Foundation::STG_E_INVALIDFUNCTION,
+                )
+            })?;
+            self.pos.set(usize::try_from(moved).unwrap_or(usize::MAX));
+            if !plibnewposition.is_null() {
+                // SAFETY: caller provides a writable `u64` out pointer.
+                unsafe { *plibnewposition = moved };
+            }
+            Ok(())
+        }
+
+        fn SetSize(&self, _libnewsize: u64) -> Result<()> {
+            Err(windows::core::Error::from_hresult(
+                windows::Win32::Foundation::STG_E_ACCESSDENIED,
+            ))
+        }
+
+        fn CopyTo(
+            &self,
+            _pstm: Ref<IStream>,
+            _cb: u64,
+            _pcbread: *mut u64,
+            _pcbwritten: *mut u64,
+        ) -> Result<()> {
+            Err(windows::core::Error::from_hresult(
+                windows::Win32::Foundation::E_NOTIMPL,
+            ))
+        }
+
+        fn Commit(&self, _grfcommitflags: &windows::Win32::System::Com::STGC) -> Result<()> {
+            Ok(())
+        }
+
+        fn Revert(&self) -> Result<()> {
+            Ok(())
+        }
+
+        fn LockRegion(
+            &self,
+            _liboffset: u64,
+            _cb: u64,
+            _dwlocktype: &windows::Win32::System::Com::LOCKTYPE,
+        ) -> Result<()> {
+            Err(windows::core::Error::from_hresult(
+                windows::Win32::Foundation::STG_E_INVALIDFUNCTION,
+            ))
+        }
+
+        fn UnlockRegion(&self, _liboffset: u64, _cb: u64, _dwlocktype: u32) -> Result<()> {
+            Err(windows::core::Error::from_hresult(
+                windows::Win32::Foundation::STG_E_INVALIDFUNCTION,
+            ))
+        }
+
+        fn Stat(
+            &self,
+            pstatstg: *mut STATSTG,
+            _grfstatflag: &windows::Win32::System::Com::STATFLAG,
+        ) -> Result<()> {
+            if self.fail_stat {
+                return Err(windows::core::Error::from_hresult(
+                    windows::Win32::Foundation::E_NOTIMPL,
+                ));
+            }
+            if pstatstg.is_null() {
+                return Err(windows::core::Error::from_hresult(
+                    windows::Win32::Foundation::STG_E_INVALIDPOINTER,
+                ));
+            }
+            // SAFETY: caller provides a writable `STATSTG` out pointer.
+            unsafe {
+                *pstatstg = STATSTG {
+                    r#type: windows::Win32::System::Com::STGTY_STREAM.0 as u32,
+                    cbSize: self.bytes.len() as u64,
+                    ..STATSTG::default()
+                };
+            }
+            Ok(())
+        }
+
+        fn Clone(&self) -> Result<IStream> {
+            Err(windows::core::Error::from_hresult(
+                windows::Win32::Foundation::E_NOTIMPL,
+            ))
+        }
+    }
+
+    fn tracked_stream_medium(
+        bytes: Vec<u8>,
+        fail_stat: bool,
+        fail_read: bool,
+        chunk_limit: Option<usize>,
+        dropped: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> STGMEDIUM {
+        let stream: IStream = TrackingStream {
+            bytes,
+            pos: Cell::new(0),
+            fail_stat,
+            fail_read,
+            chunk_limit,
+            dropped,
+        }
+        .into();
+        STGMEDIUM {
+            tymed: TYMED_ISTREAM.0 as u32,
+            u: windows::Win32::System::Com::STGMEDIUM_0 {
+                pstm: std::mem::ManuallyDrop::new(Some(stream)),
+            },
+            pUnkForRelease: std::mem::ManuallyDrop::new(None),
+        }
     }
 
     fn reg_cf(name: PCWSTR) -> u16 {
@@ -1564,43 +2509,165 @@ mod tests {
         bytes: Vec<u8>,
     }
 
+    #[derive(Clone)]
+    enum MockCarrier {
+        HGlobal(Vec<u8>),
+        Stream(Vec<u8>),
+        TrackedStream {
+            bytes: Vec<u8>,
+            fail_stat: bool,
+            fail_read: bool,
+            chunk_limit: Option<usize>,
+            dropped: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        },
+        File(PathBuf),
+        Error(windows::core::HRESULT),
+    }
+
+    #[derive(Clone)]
+    struct MockFormat {
+        cf: u16,
+        lindex: i32,
+        tymed: TYMED,
+        carrier: MockCarrier,
+    }
+
+    impl MockFormat {
+        fn hglobal(cf: u16, lindex: i32, bytes: Vec<u8>) -> Self {
+            Self {
+                cf,
+                lindex,
+                tymed: TYMED_HGLOBAL,
+                carrier: MockCarrier::HGlobal(bytes),
+            }
+        }
+
+        fn stream(cf: u16, lindex: i32, bytes: Vec<u8>) -> Self {
+            Self {
+                cf,
+                lindex,
+                tymed: TYMED_ISTREAM,
+                carrier: MockCarrier::Stream(bytes),
+            }
+        }
+
+        fn file(cf: u16, lindex: i32, path: PathBuf) -> Self {
+            Self {
+                cf,
+                lindex,
+                tymed: TYMED_FILE,
+                carrier: MockCarrier::File(path),
+            }
+        }
+    }
+
+    type RequestLog = Rc<RefCell<Vec<(u16, i32)>>>;
+
     #[implement(IDataObject)]
     struct MockDataObject {
-        entries: Vec<MockEntry>,
+        on_read: Cell<Option<Box<dyn FnOnce()>>>,
+        formats: Vec<MockFormat>,
         get_data_calls: Rc<RefCell<Vec<u16>>>,
+        get_data_requests: RequestLog,
     }
 
     impl MockDataObject {
         fn object(entries: Vec<MockEntry>) -> (IDataObject, Rc<RefCell<Vec<u16>>>) {
+            let formats = entries
+                .into_iter()
+                .map(|entry| {
+                    let carrier = if entry.tymed == TYMED_ISTREAM {
+                        MockCarrier::Stream(entry.bytes)
+                    } else {
+                        MockCarrier::HGlobal(entry.bytes)
+                    };
+                    MockFormat {
+                        cf: entry.cf,
+                        lindex: -1,
+                        tymed: entry.tymed,
+                        carrier,
+                    }
+                })
+                .collect();
             let calls = Rc::new(RefCell::new(Vec::new()));
+            let requests = Rc::new(RefCell::new(Vec::new()));
             let obj = Self {
-                entries,
+                on_read: Cell::default(),
+                formats,
                 get_data_calls: calls.clone(),
+                get_data_requests: requests,
             };
             (obj.into(), calls)
         }
 
-        fn find(&self, fmt: *const FORMATETC) -> Option<&MockEntry> {
+        fn from_formats(formats: Vec<MockFormat>) -> (IDataObject, RequestLog) {
+            let calls = Rc::new(RefCell::new(Vec::new()));
+            let requests = Rc::new(RefCell::new(Vec::new()));
+            let obj = Self {
+                on_read: Cell::default(),
+                formats,
+                get_data_calls: calls,
+                get_data_requests: requests.clone(),
+            };
+            (obj.into(), requests)
+        }
+
+        fn find(&self, fmt: *const FORMATETC) -> Option<&MockFormat> {
             // SAFETY: caller supplies a valid FORMATETC pointer.
             let fmt = unsafe { fmt.as_ref()? };
-            self.entries
+            self.formats.iter().find(|entry| {
+                entry.cf == fmt.cfFormat
+                    && entry.lindex == fmt.lindex
+                    && entry.tymed.0 as u32 == fmt.tymed
+            })
+        }
+
+        fn has_other_lindex(&self, fmt: *const FORMATETC) -> bool {
+            // SAFETY: caller supplies a valid FORMATETC pointer.
+            let Some(fmt) = (unsafe { fmt.as_ref() }) else {
+                return false;
+            };
+            self.formats
                 .iter()
-                .find(|entry| entry.cf == fmt.cfFormat && entry.tymed.0 as u32 == fmt.tymed)
+                .any(|entry| entry.cf == fmt.cfFormat && entry.tymed.0 as u32 == fmt.tymed)
         }
     }
 
     impl windows::Win32::System::Com::IDataObject_Impl for MockDataObject_Impl {
         fn GetData(&self, pformatetcin: *const FORMATETC) -> Result<STGMEDIUM> {
             let Some(entry) = self.find(pformatetcin) else {
-                return Err(windows::core::Error::from_hresult(
-                    windows::Win32::Foundation::DV_E_FORMATETC,
-                ));
+                let hr = if self.has_other_lindex(pformatetcin) {
+                    windows::Win32::Foundation::DV_E_LINDEX
+                } else {
+                    windows::Win32::Foundation::DV_E_FORMATETC
+                };
+                return Err(windows::core::Error::from_hresult(hr));
             };
             self.get_data_calls.borrow_mut().push(entry.cf);
-            if entry.tymed == TYMED_ISTREAM {
-                stream_medium(&entry.bytes)
-            } else {
-                hglobal_medium(&entry.bytes)
+            if let Some(on_read) = self.on_read.take() {
+                on_read();
+            }
+            self.get_data_requests
+                .borrow_mut()
+                .push((entry.cf, entry.lindex));
+            match &entry.carrier {
+                MockCarrier::HGlobal(bytes) => hglobal_medium(bytes),
+                MockCarrier::Stream(bytes) => stream_medium(bytes),
+                MockCarrier::TrackedStream {
+                    bytes,
+                    fail_stat,
+                    fail_read,
+                    chunk_limit,
+                    dropped,
+                } => Ok(tracked_stream_medium(
+                    bytes.clone(),
+                    *fail_stat,
+                    *fail_read,
+                    *chunk_limit,
+                    dropped.clone(),
+                )),
+                MockCarrier::File(path) => file_medium(path),
+                MockCarrier::Error(hr) => Err(windows::core::Error::from_hresult(*hr)),
             }
         }
 
@@ -1617,6 +2684,8 @@ mod tests {
         fn QueryGetData(&self, pformatetc: *const FORMATETC) -> windows::core::HRESULT {
             if self.find(pformatetc).is_some() {
                 windows::Win32::Foundation::S_OK
+            } else if self.has_other_lindex(pformatetc) {
+                windows::Win32::Foundation::DV_E_LINDEX
             } else {
                 windows::Win32::Foundation::DV_E_FORMATETC
             }
@@ -1743,6 +2812,191 @@ mod tests {
         assert!(classify(Vec::new(), Some("file://attacker.com/share/a.txt")).is_empty());
     }
 
+    fn show_drop_dialog(surface: &Rc<Surface>, window: NodeId, id: u32, sheet: bool) {
+        crate::system::show_dialog(
+            surface,
+            window,
+            &nsh_core::AlertDialogRequest {
+                id,
+                title: Some("Confirm import".into()),
+                message: Some("Choose an action to continue.".into()),
+                buttons: vec![nsh_core::DialogButton {
+                    text: "Cancel".into(),
+                    style: nsh_core::DialogButtonStyle::Cancel,
+                }],
+                cancelable: true,
+                sheet,
+                input: None,
+            },
+        );
+        assert!(crate::system::dialog_shown_in(surface, window));
+    }
+
+    fn destination(surface: &Rc<Surface>, window: NodeId, hwnd: HWND) -> (IDropTarget, POINTL) {
+        let mut pt = POINT { x: 32, y: 32 };
+        // SAFETY: a live test window and a writable client point.
+        assert!(unsafe { windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut pt) }.as_bool());
+        let target = Destination {
+            surface: Rc::downgrade(surface),
+            window,
+            hwnd,
+        };
+        (target.into(), POINTL { x: pt.x, y: pt.y })
+    }
+
+    fn listen(root: &NshView, id: NodeId) {
+        let area = crate::geom::rect(0., 0., 400., 300.);
+        root.state_mut().frame = area;
+        let view = NshView::new(id, ViewKind::View);
+        view.insert_before(root, None);
+        let mut state = view.state_mut();
+        state.frame = area;
+        for kind in [
+            EventKind::FileDragEnter,
+            EventKind::FileDragOver,
+            EventKind::FileDragLeave,
+            EventKind::FileDrop,
+        ] {
+            state.events.set(kind, true);
+        }
+    }
+
+    fn drag_events(surface: &Surface) -> Vec<(NodeId, EventKind)> {
+        surface
+            .take_events()
+            .into_iter()
+            .filter_map(|(id, kind, _)| {
+                matches!(
+                    kind,
+                    EventKind::FileDragEnter
+                        | EventKind::FileDragOver
+                        | EventKind::FileDragLeave
+                        | EventKind::FileDrop
+                )
+                .then_some((id, kind))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_dialog_blocks_drops_only_in_its_window_and_ends_the_hover() {
+        use nsh_core::EventKind::{FileDragEnter, FileDragLeave, FileDragOver, FileDrop};
+        let app = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let hwnd = crate::app_window::tests::open_test_window(surface, 7, None);
+        listen(&surface.root, 2);
+        listen(&crate::app_window::root_view(surface, 7).unwrap(), 8);
+        let (main, a) = destination(surface, ROOT_ID, app.hwnd());
+        let (other, b) = destination(surface, 7, hwnd);
+        let (data, calls) = MockDataObject::object(vec![MockEntry {
+            cf: reg_cf(windows::core::w!("PNG")),
+            tymed: TYMED_HGLOBAL,
+            bytes: RED_1X1_PNG.to_vec(),
+        }]);
+        surface.record_events();
+        let mut effect = DROPEFFECT_COPY;
+        // SAFETY: both destinations and the data object live on this thread.
+        unsafe {
+            main.DragEnter(&data, MK_LBUTTON, a, &mut effect).unwrap();
+            assert_eq!(effect, DROPEFFECT_COPY);
+            assert_eq!(
+                drag_events(surface),
+                [(2, FileDragEnter), (2, FileDragOver)]
+            );
+            show_drop_dialog(surface, 7, 1, true);
+            assert!(drag_events(surface).is_empty());
+            show_drop_dialog(surface, ROOT_ID, 2, false);
+            assert_eq!(drag_events(surface), [(2, FileDragLeave)]);
+            main.DragOver(MK_LBUTTON, a, &mut effect).unwrap();
+            assert_eq!(effect, DROPEFFECT_NONE);
+            assert!(drag_events(surface).is_empty());
+
+            // The same drag may enter again when the alert closes.
+            crate::system::command(surface, ROOT_ID, &nsh_core::Command::CloseDialog(2));
+            effect = DROPEFFECT_COPY;
+            {
+                let _outer = crate::app_window::enter(surface, 7).unwrap();
+                main.DragOver(MK_LBUTTON, a, &mut effect).unwrap();
+                assert_eq!(effect, DROPEFFECT_COPY);
+                assert_eq!(surface.input_root().id(), 7);
+            }
+            assert_eq!(
+                drag_events(surface),
+                [(2, FileDragEnter), (2, FileDragOver)]
+            );
+            main.DragLeave().unwrap();
+            assert_eq!(drag_events(surface), [(2, FileDragLeave)]);
+
+            other.DragEnter(&data, MK_LBUTTON, b, &mut effect).unwrap();
+            assert_eq!(effect, DROPEFFECT_NONE);
+            effect = DROPEFFECT_COPY;
+            other
+                .Drop(&data, MODIFIERKEYS_FLAGS(0), b, &mut effect)
+                .unwrap();
+            assert_eq!(effect, DROPEFFECT_NONE);
+            assert!(drag_events(surface).is_empty());
+            assert!(
+                calls.borrow().is_empty(),
+                "blocked Drop must not render the image"
+            );
+
+            crate::system::command(surface, 7, &nsh_core::Command::CloseDialog(1));
+            effect = DROPEFFECT_COPY;
+            other.DragEnter(&data, MK_LBUTTON, b, &mut effect).unwrap();
+            show_drop_dialog(surface, ROOT_ID, 3, false);
+            other
+                .Drop(&data, MODIFIERKEYS_FLAGS(0), b, &mut effect)
+                .unwrap();
+            assert_eq!(effect, DROPEFFECT_COPY);
+            assert_eq!(
+                drag_events(surface),
+                [
+                    (8, FileDragEnter),
+                    (8, FileDragOver),
+                    (8, FileDrop),
+                    (8, FileDragLeave)
+                ]
+            );
+        }
+        crate::system::command(surface, ROOT_ID, &nsh_core::Command::CloseDialog(3));
+        crate::app_window::close_all(surface);
+    }
+
+    #[test]
+    fn a_dialog_opened_during_get_data_cancels_the_drop() {
+        use windows::core::Interface;
+
+        let app = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        listen(&surface.root, 2);
+        let (main, at) = destination(surface, ROOT_ID, app.hwnd());
+        let (data, _) = MockDataObject::object(vec![MockEntry {
+            cf: reg_cf(windows::core::w!("PNG")),
+            tymed: TYMED_HGLOBAL,
+            bytes: RED_1X1_PNG.to_vec(),
+        }]);
+        let mut effect = DROPEFFECT_COPY;
+        // SAFETY: the test owns the destination and data object on this thread.
+        unsafe {
+            main.DragEnter(&data, MK_LBUTTON, at, &mut effect).unwrap();
+            assert_eq!(effect, DROPEFFECT_COPY);
+            surface.record_events();
+            let host = surface.clone();
+            data.cast_object_ref::<MockDataObject>()
+                .unwrap()
+                .on_read
+                .set(Some(Box::new(move || {
+                    show_drop_dialog(&host, ROOT_ID, 1, false);
+                })));
+            main.Drop(&data, MODIFIERKEYS_FLAGS(0), at, &mut effect)
+                .unwrap();
+        }
+        assert!(crate::system::dialog_shown_in(surface, ROOT_ID));
+        assert_eq!(effect, DROPEFFECT_NONE);
+        assert_eq!(drag_events(surface), [(2, EventKind::FileDragLeave)]);
+        crate::system::command(surface, ROOT_ID, &nsh_core::Command::CloseDialog(1));
+    }
+
     #[test]
     fn browser_file_url_drops_as_file_drop() {
         let cf_url_w = reg_cf(CFSTR_INETURLW);
@@ -1760,13 +3014,14 @@ mod tests {
             EventPayload::FileDrop(vec!["file:///C:/tmp/a%20b.obj".to_owned()])
         );
 
-        let at = nsh_core::prelude::point(Points(10.0), Points(20.0));
+        let at = drop_at(10.0, 20.0);
         match read_drop(&data) {
             DropData::Urls(offered) => assert_eq!(
                 offered.drop_payload(at),
                 EventPayload::FileDropAt {
                     uris: vec!["file:///C:/tmp/a%20b.obj".to_owned()],
-                    page_position: at,
+                    page_position: at.position,
+                    modifiers: at.modifiers,
                 }
             ),
             _ => panic!("expected file URLs drop"),
@@ -1776,7 +3031,7 @@ mod tests {
     #[test]
     fn inline_png_hglobal_and_istream_skip_getdata_on_enter_and_deliver_file() {
         let cf_png = reg_cf(windows::core::w!("PNG"));
-        let at = nsh_core::prelude::point(Points(5.0), Points(6.0));
+        let at = drop_at(5.0, 6.0);
         for tymed in [TYMED_HGLOBAL, TYMED_ISTREAM] {
             let (data, calls) = MockDataObject::object(vec![MockEntry {
                 cf: cf_png,
@@ -1789,23 +3044,20 @@ mod tests {
             assert_eq!(entered.mime_types, ["image/png"]);
             assert!(calls.borrow().is_empty(), "DragEnter must not call GetData");
 
-            let DropData::Image {
-                image,
-                fallback_link,
-            } = read_drop(&data)
-            else {
+            let DropData::Image { image, fallback } = read_drop(&data) else {
                 panic!("expected inline image drop");
             };
-            assert!(fallback_link.is_none());
+            assert!(fallback.is_none());
             let Some(EventPayload::FileContents(contents)) =
-                build_image_payload(image, fallback_link, at)
+                build_image_payload(image, fallback, at)
             else {
                 panic!("expected FileContents payload");
             };
             assert!(contents.uris.is_empty());
             assert!(contents.links.is_empty());
             assert_eq!(contents.mime_types, ["image/png"]);
-            assert_eq!(contents.page_position, Some(at));
+            assert_eq!(contents.page_position, Some(at.position));
+            assert_eq!(contents.modifiers, at.modifiers);
             assert_eq!(contents.files.len(), 1);
             let file = &contents.files[0];
             assert_eq!(file.name, "image-1.png");
@@ -1821,7 +3073,7 @@ mod tests {
         let cf_jpeg = reg_cf(windows::core::w!("JPEG"));
         let cf_png = reg_cf(windows::core::w!("PNG"));
         let cf_url_w = reg_cf(CFSTR_INETURLW);
-        let at = nsh_core::prelude::point(Points(1.0), Points(2.0));
+        let at = drop_at(1.0, 2.0);
 
         let (data, _) = MockDataObject::object(vec![
             MockEntry {
@@ -1840,15 +3092,10 @@ mod tests {
         assert_eq!(entered.mime_types, ["image/jpeg"]);
         assert!(entered.links.is_empty());
 
-        let DropData::Image {
-            image,
-            fallback_link,
-        } = read_drop(&data)
-        else {
+        let DropData::Image { image, fallback } = read_drop(&data) else {
             panic!("expected inline JPEG");
         };
-        let Some(EventPayload::FileContents(contents)) =
-            build_image_payload(image, fallback_link, at)
+        let Some(EventPayload::FileContents(contents)) = build_image_payload(image, fallback, at)
         else {
             panic!("expected FileContents");
         };
@@ -1880,7 +3127,7 @@ mod tests {
 
     #[test]
     fn dib_and_dibv5_convert_to_png_preserving_v5_alpha() {
-        let at = nsh_core::prelude::point(Points(3.0), Points(4.0));
+        let at = drop_at(3.0, 4.0);
         let cases = [
             (CF_DIB.0, dib_rgb_1x1(), [255, 0, 0, 255]),
             (CF_DIBV5.0, dibv5_1x1_alpha(), [0xC0, 0x40, 0x10, 0x80]),
@@ -1896,15 +3143,11 @@ mod tests {
             assert_eq!(entered.mime_types, ["image/png"]);
             assert!(calls.borrow().is_empty());
 
-            let DropData::Image {
-                image,
-                fallback_link,
-            } = read_drop(&data)
-            else {
+            let DropData::Image { image, fallback } = read_drop(&data) else {
                 panic!("expected DIB image drop");
             };
             let Some(EventPayload::FileContents(contents)) =
-                build_image_payload(image, fallback_link, at)
+                build_image_payload(image, fallback, at)
             else {
                 panic!("expected FileContents");
             };
@@ -1920,7 +3163,7 @@ mod tests {
     #[test]
     fn unreadable_hdrop_falls_back_to_image_with_stem_while_readable_keeps_uris() {
         let cf_png = reg_cf(windows::core::w!("PNG"));
-        let at = nsh_core::prelude::point(Points(2.0), Points(2.0));
+        let at = drop_at(2.0, 2.0);
 
         let (unreadable, _) = MockDataObject::object(vec![
             MockEntry {
@@ -1938,15 +3181,10 @@ mod tests {
         assert!(accepted);
         assert!(entered.uris.is_empty());
         assert_eq!(entered.mime_types, ["image/png"]);
-        let DropData::Image {
-            image,
-            fallback_link,
-        } = read_drop(&unreadable)
-        else {
+        let DropData::Image { image, fallback } = read_drop(&unreadable) else {
             panic!("expected inline image fallback");
         };
-        let Some(EventPayload::FileContents(contents)) =
-            build_image_payload(image, fallback_link, at)
+        let Some(EventPayload::FileContents(contents)) = build_image_payload(image, fallback, at)
         else {
             panic!("expected FileContents");
         };
@@ -2010,22 +3248,18 @@ mod tests {
     #[test]
     fn oversized_image_medium_reports_too_large() {
         let cf_png = reg_cf(windows::core::w!("PNG"));
-        let at = nsh_core::prelude::point(Points(0.0), Points(0.0));
+        let at = drop_at(0.0, 0.0);
         for tymed in [TYMED_HGLOBAL, TYMED_ISTREAM] {
             let (data, _) = MockDataObject::object(vec![MockEntry {
                 cf: cf_png,
                 tymed,
                 bytes: RED_1X1_PNG.to_vec(),
             }]);
-            let DropData::Image {
-                image,
-                fallback_link,
-            } = read_drop_limited(&data, 16)
-            else {
+            let DropData::Image { image, fallback } = read_drop_limited(&data, 16) else {
                 panic!("expected TooLarge image");
             };
             let Some(EventPayload::FileContents(contents)) =
-                build_image_payload(image, fallback_link, at)
+                build_image_payload(image, fallback, at)
             else {
                 panic!("expected FileContents");
             };
@@ -2035,6 +3269,1094 @@ mod tests {
             );
             assert!(contents.files[0].data.is_empty());
             assert!(contents.files[0].len > 16);
+        }
+    }
+
+    fn descriptor_w(
+        name: &str,
+        attrs: Option<u32>,
+        size: Option<u64>,
+        write_time: Option<FILETIME>,
+    ) -> FILEDESCRIPTORW {
+        let mut desc = FILEDESCRIPTORW::default();
+        let mut flags = 0u32;
+        if let Some(attrs) = attrs {
+            flags |= FD_ATTRIBUTES.0 as u32;
+            desc.dwFileAttributes = attrs;
+        }
+        if let Some(size) = size {
+            flags |= FD_FILESIZE.0 as u32;
+            desc.nFileSizeHigh = (size >> 32) as u32;
+            desc.nFileSizeLow = size as u32;
+        }
+        if let Some(ft) = write_time {
+            flags |= FD_WRITESTIME.0 as u32;
+            desc.ftLastWriteTime = ft;
+        }
+        desc.dwFlags = flags;
+        let mut buf = [0u16; 260];
+        for (dst, src) in buf.iter_mut().zip(name.encode_utf16().take(259)) {
+            *dst = src;
+        }
+        desc.cFileName = buf;
+        desc
+    }
+
+    fn descriptor_a(
+        name: &[u8],
+        attrs: Option<u32>,
+        size: Option<u64>,
+        write_time: Option<FILETIME>,
+    ) -> FILEDESCRIPTORA {
+        let mut desc = FILEDESCRIPTORA::default();
+        let mut flags = 0u32;
+        if let Some(attrs) = attrs {
+            flags |= FD_ATTRIBUTES.0 as u32;
+            desc.dwFileAttributes = attrs;
+        }
+        if let Some(size) = size {
+            flags |= FD_FILESIZE.0 as u32;
+            desc.nFileSizeHigh = (size >> 32) as u32;
+            desc.nFileSizeLow = size as u32;
+        }
+        if let Some(ft) = write_time {
+            flags |= FD_WRITESTIME.0 as u32;
+            desc.ftLastWriteTime = ft;
+        }
+        desc.dwFlags = flags;
+        let mut buf = [0i8; 260];
+        for (dst, &src) in buf.iter_mut().zip(name.iter().take(259)) {
+            *dst = src as i8;
+        }
+        desc.cFileName = buf;
+        desc
+    }
+
+    fn fgd_w_bytes(items: &[FILEDESCRIPTORW]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(4 + std::mem::size_of_val(items));
+        out.extend_from_slice(&(items.len() as u32).to_le_bytes());
+        for item in items {
+            // SAFETY: `FILEDESCRIPTORW` is `#[repr(C, packed(1))]` and zero-initialized,
+            // with no uninitialized padding bytes.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    std::ptr::from_ref(item).cast::<u8>(),
+                    std::mem::size_of::<FILEDESCRIPTORW>(),
+                )
+            };
+            out.extend_from_slice(bytes);
+        }
+        out
+    }
+
+    fn fgd_a_bytes(items: &[FILEDESCRIPTORA]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(4 + std::mem::size_of_val(items));
+        out.extend_from_slice(&(items.len() as u32).to_le_bytes());
+        for item in items {
+            // SAFETY: `FILEDESCRIPTORA` is `#[repr(C, packed(1))]` and zero-initialized,
+            // with no uninitialized padding bytes.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    std::ptr::from_ref(item).cast::<u8>(),
+                    std::mem::size_of::<FILEDESCRIPTORA>(),
+                )
+            };
+            out.extend_from_slice(bytes);
+        }
+        out
+    }
+
+    #[test]
+    fn promised_files_wide_and_ansi_deliver_single_and_multi_file_contents() {
+        let cf_desc_w = reg_cf(CFSTR_FILEDESCRIPTORW);
+        let cf_desc_a = reg_cf(CFSTR_FILEDESCRIPTORA);
+        let cf_contents = reg_cf(CFSTR_FILECONTENTS);
+        let at = drop_at(14.0, 28.0);
+
+        // 2026-01-01T00:00:00Z in Win32 FILETIME (100ns ticks since 1601-01-01).
+        let unix_secs = 1_767_225_600u64;
+        let ticks = 116_444_736_000_000_000u64 + unix_secs * 10_000_000;
+        let write_time = FILETIME {
+            dwLowDateTime: ticks as u32,
+            dwHighDateTime: (ticks >> 32) as u32,
+        };
+
+        // Single-file FileGroupDescriptorW over TYMED_ISTREAM.
+        let (single, calls) = MockDataObject::from_formats(vec![
+            MockFormat::hglobal(
+                cf_desc_w,
+                -1,
+                fgd_w_bytes(&[descriptor_w("notes.txt", None, Some(5), Some(write_time))]),
+            ),
+            MockFormat::stream(cf_contents, 0, b"hello".to_vec()),
+        ]);
+        let (accepted, entered) = read_enter(&single);
+        assert!(accepted);
+        assert!(entered.is_empty());
+        assert!(
+            calls.borrow().is_empty(),
+            "DragEnter must not call GetData for promised files"
+        );
+        let DropData::Files(files) = read_drop(&single) else {
+            panic!("expected promised files drop");
+        };
+        let Some(EventPayload::FileContents(contents)) = build_files_payload(files, at) else {
+            panic!("expected FileContents payload");
+        };
+        assert!(contents.uris.is_empty());
+        assert!(contents.links.is_empty());
+        assert_eq!(contents.mime_types, ["text/plain"]);
+        assert_eq!(contents.page_position, Some(at.position));
+        assert_eq!(contents.modifiers, at.modifiers);
+        assert_eq!(contents.files.len(), 1);
+        assert_eq!(contents.files[0].name, "notes.txt");
+        assert_eq!(contents.files[0].mime, "text/plain");
+        assert_eq!(&*contents.files[0].data, b"hello");
+        assert_eq!(contents.files[0].len, 5);
+        assert_eq!(
+            contents.files[0].status,
+            nsh_core::picker::PickedStatus::Read
+        );
+        assert_eq!(
+            contents.files[0].last_modified,
+            Some(UNIX_EPOCH + Duration::from_secs(unix_secs))
+        );
+
+        // Multi-file FileGroupDescriptorW mixing TYMED_ISTREAM, TYMED_HGLOBAL (with
+        // declared size clamping trailing bytes), TYMED_FILE, and a 0-byte file.
+        let temp_file = unique_temp_path("promised-tymed-file", "png");
+        std::fs::write(&temp_file, RED_1X1_PNG).unwrap();
+        let (multi_w, calls_w) = MockDataObject::from_formats(vec![
+            MockFormat::hglobal(
+                cf_desc_w,
+                -1,
+                fgd_w_bytes(&[
+                    descriptor_w("a.txt", None, Some(3), None),
+                    descriptor_w("b.json", None, Some(2), None),
+                    descriptor_w("c.png", None, None, None),
+                    descriptor_w("empty.md", None, Some(0), None),
+                ]),
+            ),
+            MockFormat::stream(cf_contents, 0, b"abc".to_vec()),
+            MockFormat::hglobal(cf_contents, 1, b"{}\0\0\0\0".to_vec()),
+            MockFormat::file(cf_contents, 2, temp_file.clone()),
+            MockFormat::hglobal(cf_contents, 3, Vec::new()),
+        ]);
+        let (accepted, entered) = read_enter(&multi_w);
+        assert!(accepted);
+        assert!(entered.is_empty());
+        assert!(calls_w.borrow().is_empty());
+        let DropData::Files(files) = read_drop(&multi_w) else {
+            panic!("expected multi-file promised drop");
+        };
+        // ReleaseStgMedium with null pUnkForRelease deletes the TYMED_FILE path
+        // once our File handle has been closed.
+        assert!(!temp_file.exists(), "TYMED_FILE should be released cleanly");
+        let Some(EventPayload::FileContents(contents)) = build_files_payload(files, at) else {
+            panic!("expected FileContents payload");
+        };
+        assert_eq!(contents.files.len(), 4);
+        assert_eq!(
+            contents.mime_types,
+            [
+                "text/plain",
+                "application/json",
+                "image/png",
+                "text/markdown"
+            ]
+        );
+        assert_eq!(contents.files[0].name, "a.txt");
+        assert_eq!(&*contents.files[0].data, b"abc");
+        assert_eq!(contents.files[1].name, "b.json");
+        assert_eq!(&*contents.files[1].data, b"{}");
+        assert_eq!(contents.files[2].name, "c.png");
+        assert_eq!(&*contents.files[2].data, RED_1X1_PNG);
+        assert_eq!(contents.files[2].size.width.0, 1);
+        assert_eq!(contents.files[2].size.height.0, 1);
+        assert_eq!(contents.files[3].name, "empty.md");
+        assert!(contents.files[3].data.is_empty());
+        assert_eq!(contents.files[3].len, 0);
+
+        // Multi-file FileGroupDescriptorA fallback.
+        let (multi_a, calls_a) = MockDataObject::from_formats(vec![
+            MockFormat::hglobal(
+                cf_desc_a,
+                -1,
+                fgd_a_bytes(&[
+                    descriptor_a(b"first.csv", None, Some(7), None),
+                    descriptor_a(b"second.bin", None, None, None),
+                ]),
+            ),
+            MockFormat::stream(cf_contents, 0, b"a,b\n1,2".to_vec()),
+            MockFormat::hglobal(cf_contents, 1, vec![1, 2, 3, 4]),
+        ]);
+        let (accepted, entered) = read_enter(&multi_a);
+        assert!(accepted);
+        assert!(entered.is_empty());
+        assert!(calls_a.borrow().is_empty());
+        let DropData::Files(files) = read_drop(&multi_a) else {
+            panic!("expected ANSI promised drop");
+        };
+        let Some(EventPayload::FileContents(contents)) = build_files_payload(files, at) else {
+            panic!("expected FileContents payload");
+        };
+        assert_eq!(contents.files.len(), 2);
+        assert_eq!(contents.files[0].name, "first.csv");
+        assert_eq!(contents.files[0].mime, "text/csv");
+        assert_eq!(&*contents.files[0].data, b"a,b\n1,2");
+        assert_eq!(contents.files[1].name, "second.bin");
+        assert_eq!(contents.files[1].mime, "application/octet-stream");
+        assert_eq!(&*contents.files[1].data, &[1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn promised_single_item_falls_back_to_minus_one_lindex_and_multi_item_does_not() {
+        let cf_desc_w = reg_cf(CFSTR_FILEDESCRIPTORW);
+        let cf_contents = reg_cf(CFSTR_FILECONTENTS);
+        let at = drop_at(4.0, 8.0);
+
+        // Single-item source that serves CFSTR_FILECONTENTS only at lindex = -1.
+        let (single, calls) = MockDataObject::from_formats(vec![
+            MockFormat::hglobal(
+                cf_desc_w,
+                -1,
+                fgd_w_bytes(&[descriptor_w("solo.txt", None, None, None)]),
+            ),
+            MockFormat::stream(cf_contents, -1, b"fallback-lindex".to_vec()),
+        ]);
+        let (accepted, entered) = read_enter(&single);
+        assert!(accepted);
+        assert!(entered.is_empty());
+        assert!(calls.borrow().is_empty());
+
+        let DropData::Files(files) = read_drop(&single) else {
+            panic!("expected single-item lindex=-1 promised drop");
+        };
+        let Some(EventPayload::FileContents(contents)) = build_files_payload(files, at) else {
+            panic!("expected FileContents payload");
+        };
+        assert_eq!(contents.files.len(), 1);
+        assert_eq!(contents.files[0].name, "solo.txt");
+        assert_eq!(&*contents.files[0].data, b"fallback-lindex");
+        assert!(calls.borrow().contains(&(cf_contents, -1)));
+
+        // Multi-item source must NOT fall back to lindex = -1 for missing item 1.
+        let (multi, multi_calls) = MockDataObject::from_formats(vec![
+            MockFormat::hglobal(
+                cf_desc_w,
+                -1,
+                fgd_w_bytes(&[
+                    descriptor_w("zero.txt", None, None, None),
+                    descriptor_w("one.txt", None, None, None),
+                ]),
+            ),
+            MockFormat::stream(cf_contents, 0, b"item0".to_vec()),
+            MockFormat::stream(cf_contents, -1, b"wrong-item".to_vec()),
+        ]);
+        let DropData::Files(files) = read_drop(&multi) else {
+            panic!("expected multi-item promised drop");
+        };
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "zero.txt");
+        assert!(!multi_calls.borrow().contains(&(cf_contents, -1)));
+    }
+
+    #[test]
+    fn promised_files_precedence_and_deduplication() {
+        let cf_desc_w = reg_cf(CFSTR_FILEDESCRIPTORW);
+        let cf_contents = reg_cf(CFSTR_FILECONTENTS);
+        let cf_png = reg_cf(windows::core::w!("PNG"));
+        let cf_url_w = reg_cf(CFSTR_INETURLW);
+        let at = drop_at(9.0, 12.0);
+
+        // 1. Readable CF_HDROP beats promised files without reading descriptor/contents.
+        let temp_path = unique_temp_path("precedence-readable", "txt");
+        std::fs::write(&temp_path, b"disk").unwrap();
+        let expected_uri: String = url::Url::from_file_path(&temp_path).unwrap().into();
+        let (readable_hdrop, calls) = MockDataObject::from_formats(vec![
+            MockFormat::hglobal(CF_HDROP.0, -1, hdrop_bytes(&[&temp_path.to_string_lossy()])),
+            MockFormat::hglobal(
+                cf_desc_w,
+                -1,
+                fgd_w_bytes(&[descriptor_w("virtual.txt", None, None, None)]),
+            ),
+            MockFormat::stream(cf_contents, 0, b"virtual".to_vec()),
+        ]);
+        let (accepted, entered) = read_enter(&readable_hdrop);
+        assert!(accepted);
+        assert_eq!(entered.uris, [expected_uri.as_str()]);
+        assert!(entered.mime_types.is_empty());
+        assert!(entered.links.is_empty());
+        assert!(
+            !calls
+                .borrow()
+                .iter()
+                .any(|&(cf, _)| cf == cf_desc_w || cf == cf_contents)
+        );
+        match read_drop(&readable_hdrop) {
+            DropData::Urls(offered) => assert_eq!(offered.uris, [expected_uri.as_str()]),
+            _ => panic!("expected readable CF_HDROP to beat promised files"),
+        }
+        assert!(
+            !calls
+                .borrow()
+                .iter()
+                .any(|&(cf, _)| cf == cf_desc_w || cf == cf_contents)
+        );
+
+        // 2. Readable file: URL beats promised files.
+        let (readable_url, url_calls) = MockDataObject::from_formats(vec![
+            MockFormat::hglobal(cf_url_w, -1, wide_nul(&expected_uri)),
+            MockFormat::hglobal(
+                cf_desc_w,
+                -1,
+                fgd_w_bytes(&[descriptor_w("virtual.txt", None, None, None)]),
+            ),
+            MockFormat::stream(cf_contents, 0, b"virtual".to_vec()),
+        ]);
+        let (accepted, entered) = read_enter(&readable_url);
+        assert!(accepted);
+        assert_eq!(entered.uris, [expected_uri.as_str()]);
+        match read_drop(&readable_url) {
+            DropData::Urls(offered) => assert_eq!(offered.uris, [expected_uri.as_str()]),
+            _ => panic!("expected readable file: URL to beat promised files"),
+        }
+        assert!(
+            !url_calls
+                .borrow()
+                .iter()
+                .any(|&(cf, _)| cf == cf_desc_w || cf == cf_contents)
+        );
+        let _ = std::fs::remove_file(&temp_path);
+
+        // 3. Unreadable CF_HDROP + promised files -> delivers promised files only.
+        let (unreadable_plus_promised, unread_calls) = MockDataObject::from_formats(vec![
+            MockFormat::hglobal(
+                CF_HDROP.0,
+                -1,
+                hdrop_bytes(&[r"C:\nonexistent-nsh-drop\missing.txt"]),
+            ),
+            MockFormat::hglobal(
+                cf_desc_w,
+                -1,
+                fgd_w_bytes(&[descriptor_w("promised.txt", None, None, None)]),
+            ),
+            MockFormat::stream(cf_contents, 0, b"real-content".to_vec()),
+        ]);
+        let (accepted, entered) = read_enter(&unreadable_plus_promised);
+        assert!(accepted);
+        assert!(entered.is_empty());
+        assert!(
+            !unread_calls
+                .borrow()
+                .iter()
+                .any(|&(cf, _)| cf == cf_desc_w || cf == cf_contents)
+        );
+        let DropData::Files(files) = read_drop(&unreadable_plus_promised) else {
+            panic!("expected promised files over unreadable CF_HDROP");
+        };
+        let Some(EventPayload::FileContents(contents)) = build_files_payload(files, at) else {
+            panic!("expected FileContents");
+        };
+        assert!(contents.uris.is_empty());
+        assert!(contents.links.is_empty());
+        assert_eq!(contents.files.len(), 1);
+        assert_eq!(contents.files[0].name, "promised.txt");
+        assert_eq!(&*contents.files[0].data, b"real-content");
+
+        // 4. Promised files beat inline PNG and web link (no duplicates).
+        let (promised_over_image_and_link, pil_calls) = MockDataObject::from_formats(vec![
+            MockFormat::hglobal(
+                cf_desc_w,
+                -1,
+                fgd_w_bytes(&[descriptor_w("doc.pdf", None, None, None)]),
+            ),
+            MockFormat::stream(cf_contents, 0, b"%PDF-1.7".to_vec()),
+            MockFormat::hglobal(cf_png, -1, RED_1X1_PNG.to_vec()),
+            MockFormat::hglobal(cf_url_w, -1, wide_nul("https://example.com/doc.pdf")),
+        ]);
+        let (accepted, entered) = read_enter(&promised_over_image_and_link);
+        assert!(accepted);
+        assert!(entered.is_empty());
+        assert!(
+            !pil_calls
+                .borrow()
+                .iter()
+                .any(|&(cf, _)| cf == cf_contents || cf == cf_png),
+            "DragEnter must not read CFSTR_FILECONTENTS or inline images"
+        );
+        let DropData::Files(files) = read_drop(&promised_over_image_and_link) else {
+            panic!("expected promised files to beat inline image and web link");
+        };
+        let Some(EventPayload::FileContents(contents)) = build_files_payload(files, at) else {
+            panic!("expected FileContents");
+        };
+        assert!(contents.uris.is_empty());
+        assert!(contents.links.is_empty());
+        assert_eq!(contents.mime_types, ["application/pdf"]);
+        assert_eq!(contents.files.len(), 1);
+        assert_eq!(contents.files[0].name, "doc.pdf");
+        assert_eq!(&*contents.files[0].data, b"%PDF-1.7");
+    }
+
+    #[test]
+    fn promised_files_enforce_size_limits_without_oversized_reads() {
+        let cf_desc_w = reg_cf(CFSTR_FILEDESCRIPTORW);
+        let cf_contents = reg_cf(CFSTR_FILECONTENTS);
+        let at = drop_at(1.0, 1.0);
+
+        // 1. FD_FILESIZE > limit records TooLarge without calling GetData(CFSTR_FILECONTENTS).
+        let (declared_big, calls) = MockDataObject::from_formats(vec![
+            MockFormat::hglobal(
+                cf_desc_w,
+                -1,
+                fgd_w_bytes(&[descriptor_w("huge.pdf", None, Some(1024), None)]),
+            ),
+            MockFormat::stream(cf_contents, 0, vec![b'x'; 1024]),
+        ]);
+        let DropData::Files(files) = read_drop_limited(&declared_big, 16) else {
+            panic!("expected TooLarge promised file");
+        };
+        assert!(
+            !calls.borrow().iter().any(|&(cf, _)| cf == cf_contents),
+            "FD_FILESIZE > limit must not call GetData(CFSTR_FILECONTENTS)"
+        );
+        let Some(EventPayload::FileContents(contents)) = build_files_payload(files, at) else {
+            panic!("expected FileContents");
+        };
+        assert_eq!(contents.files.len(), 1);
+        assert_eq!(contents.files[0].name, "huge.pdf");
+        assert_eq!(contents.files[0].mime, "application/pdf");
+        assert_eq!(contents.files[0].len, 1024);
+        assert!(contents.files[0].data.is_empty());
+        assert_eq!(
+            contents.files[0].status,
+            nsh_core::picker::PickedStatus::TooLarge
+        );
+
+        // 2. Streaming read without Stat > limit reports TooLarge without unbounded copies.
+        let dropped = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (stream_big, _) = MockDataObject::from_formats(vec![
+            MockFormat::hglobal(
+                cf_desc_w,
+                -1,
+                fgd_w_bytes(&[descriptor_w("stream.txt", None, None, None)]),
+            ),
+            MockFormat {
+                cf: cf_contents,
+                lindex: 0,
+                tymed: TYMED_ISTREAM,
+                carrier: MockCarrier::TrackedStream {
+                    bytes: vec![b'a'; 64],
+                    fail_stat: true,
+                    fail_read: false,
+                    chunk_limit: Some(5),
+                    dropped: dropped.clone(),
+                },
+            },
+        ]);
+        let DropData::Files(files) = read_drop_limited(&stream_big, 16) else {
+            panic!("expected TooLarge from streaming read");
+        };
+        assert_eq!(dropped.load(std::sync::atomic::Ordering::Relaxed), 1);
+        let Some(EventPayload::FileContents(contents)) = build_files_payload(files, at) else {
+            panic!("expected FileContents");
+        };
+        assert_eq!(
+            contents.files[0].status,
+            nsh_core::picker::PickedStatus::TooLarge
+        );
+        assert!(contents.files[0].data.is_empty());
+        assert!(contents.files[0].len > 16);
+
+        // 3. HGLOBAL without FD_FILESIZE > limit reports TooLarge.
+        let (hglobal_big, _) = MockDataObject::from_formats(vec![
+            MockFormat::hglobal(
+                cf_desc_w,
+                -1,
+                fgd_w_bytes(&[descriptor_w("mem.bin", None, None, None)]),
+            ),
+            MockFormat::hglobal(cf_contents, 0, vec![0xAB; 64]),
+        ]);
+        let DropData::Files(files) = read_drop_limited(&hglobal_big, 16) else {
+            panic!("expected TooLarge from HGLOBAL");
+        };
+        let Some(EventPayload::FileContents(contents)) = build_files_payload(files, at) else {
+            panic!("expected FileContents");
+        };
+        assert_eq!(
+            contents.files[0].status,
+            nsh_core::picker::PickedStatus::TooLarge
+        );
+        assert!(contents.files[0].data.is_empty());
+        assert!(contents.files[0].len >= 64);
+
+        // 4. TYMED_FILE without FD_FILESIZE > limit reports TooLarge and releases file.
+        let big_file = unique_temp_path("oversized-tymed-file", "dat");
+        std::fs::write(&big_file, vec![0xCD; 64]).unwrap();
+        let (file_big, _) = MockDataObject::from_formats(vec![
+            MockFormat::hglobal(
+                cf_desc_w,
+                -1,
+                fgd_w_bytes(&[descriptor_w("disk.bin", None, None, None)]),
+            ),
+            MockFormat::file(cf_contents, 0, big_file.clone()),
+        ]);
+        let DropData::Files(files) = read_drop_limited(&file_big, 16) else {
+            panic!("expected TooLarge from TYMED_FILE");
+        };
+        assert!(
+            !big_file.exists(),
+            "oversized TYMED_FILE should be released"
+        );
+        let Some(EventPayload::FileContents(contents)) = build_files_payload(files, at) else {
+            panic!("expected FileContents");
+        };
+        assert_eq!(
+            contents.files[0].status,
+            nsh_core::picker::PickedStatus::TooLarge
+        );
+        assert!(contents.files[0].data.is_empty());
+        assert_eq!(contents.files[0].len, 64);
+
+        // 5. Total drop byte budget applies across multiple promised files:
+        //    files exceeding remaining budget report TooLarge without consuming
+        //    remaining capacity, while later smaller or 0-byte files still read.
+        let (multi_budget, budget_calls) = MockDataObject::from_formats(vec![
+            MockFormat::hglobal(
+                cf_desc_w,
+                -1,
+                fgd_w_bytes(&[
+                    descriptor_w("a.bin", None, Some(6), None),
+                    descriptor_w("b-declared.bin", None, Some(6), None),
+                    descriptor_w("c-stream.bin", None, None, None),
+                    descriptor_w("d-fits.bin", None, Some(4), None),
+                    descriptor_w("e-over.bin", None, Some(1), None),
+                    descriptor_w("f-empty.txt", None, None, None),
+                ]),
+            ),
+            MockFormat::stream(cf_contents, 0, vec![1u8; 6]),
+            MockFormat::stream(cf_contents, 1, vec![2u8; 6]),
+            MockFormat::stream(cf_contents, 2, vec![3u8; 6]),
+            MockFormat::stream(cf_contents, 3, vec![4u8; 4]),
+            MockFormat::stream(cf_contents, 4, vec![5u8; 1]),
+            MockFormat::stream(cf_contents, 5, Vec::new()),
+        ]);
+        let DropData::Files(files) = read_drop_limited(&multi_budget, 10) else {
+            panic!("expected multi-file budgeted promised files");
+        };
+        assert!(
+            !budget_calls.borrow().contains(&(cf_contents, 1)),
+            "declared size over remaining budget must not call GetData(CFSTR_FILECONTENTS)"
+        );
+        assert!(
+            !budget_calls.borrow().contains(&(cf_contents, 4)),
+            "declared size over exhausted budget must not call GetData(CFSTR_FILECONTENTS)"
+        );
+        let Some(EventPayload::FileContents(contents)) = build_files_payload(files, at) else {
+            panic!("expected FileContents");
+        };
+        assert_eq!(contents.files.len(), 6);
+        assert_eq!(
+            contents.files[0].status,
+            nsh_core::picker::PickedStatus::Read
+        );
+        assert_eq!(contents.files[0].len, 6);
+        assert_eq!(
+            contents.files[1].status,
+            nsh_core::picker::PickedStatus::TooLarge
+        );
+        assert_eq!(contents.files[1].len, 6);
+        assert_eq!(
+            contents.files[2].status,
+            nsh_core::picker::PickedStatus::TooLarge
+        );
+        assert_eq!(
+            contents.files[3].status,
+            nsh_core::picker::PickedStatus::Read
+        );
+        assert_eq!(contents.files[3].len, 4);
+        assert_eq!(
+            contents.files[4].status,
+            nsh_core::picker::PickedStatus::TooLarge
+        );
+        assert_eq!(contents.files[4].len, 1);
+        assert_eq!(
+            contents.files[5].status,
+            nsh_core::picker::PickedStatus::Read
+        );
+        assert_eq!(contents.files[5].len, 0);
+    }
+
+    #[test]
+    fn chromium_link_drag_with_url_shortcut_promise_delivers_web_link() {
+        let cf_desc_w = reg_cf(CFSTR_FILEDESCRIPTORW);
+        let cf_contents = reg_cf(CFSTR_FILECONTENTS);
+        let cf_url_w = reg_cf(CFSTR_INETURLW);
+        let cf_png = reg_cf(windows::core::w!("PNG"));
+        let at = drop_at(14.0, 22.0);
+        let shortcut = b"[InternetShortcut]\r\nURL=https://example.com/article\r\n".to_vec();
+
+        // 1. Chromium/Edge link drag: UniformResourceLocatorW + `<Title>.url`
+        //    promised file -> enters and drops as `links`, never reading contents.
+        let (chrome_link, calls) = MockDataObject::from_formats(vec![
+            MockFormat::hglobal(
+                cf_desc_w,
+                -1,
+                fgd_w_bytes(&[descriptor_w(
+                    "Example Article.url",
+                    None,
+                    Some(shortcut.len() as u64),
+                    None,
+                )]),
+            ),
+            MockFormat::hglobal(cf_contents, 0, shortcut.clone()),
+            MockFormat::hglobal(cf_url_w, -1, wide_nul("https://example.com/article")),
+        ]);
+        let (accepted, entered) = read_enter(&chrome_link);
+        assert!(accepted);
+        assert!(entered.uris.is_empty());
+        assert!(entered.mime_types.is_empty());
+        assert_eq!(entered.links, ["https://example.com/article"]);
+        assert!(
+            !calls.borrow().iter().any(|&(cf, _)| cf == cf_contents),
+            "DragEnter must not read CFSTR_FILECONTENTS for a browser link drag"
+        );
+        match read_drop(&chrome_link) {
+            DropData::Urls(offered) => {
+                assert!(offered.uris.is_empty());
+                assert_eq!(offered.links, ["https://example.com/article"]);
+                let EventPayload::FileContents(contents) = offered.drop_payload(at) else {
+                    panic!("expected FileContents link payload");
+                };
+                assert!(contents.files.is_empty());
+                assert_eq!(contents.links, ["https://example.com/article"]);
+            }
+            _ => panic!("expected Chromium link drag to deliver web link, not .url file"),
+        }
+        assert!(
+            !calls.borrow().iter().any(|&(cf, _)| cf == cf_contents),
+            "Drop must not read CFSTR_FILECONTENTS for a .url-only browser link drag"
+        );
+
+        // 2. Uppercase `.URL` shortcut paired with an inline image and web link
+        //    falls through the shortcut promise so the inline image wins over the link.
+        let (linked_image, img_calls) = MockDataObject::from_formats(vec![
+            MockFormat::hglobal(
+                cf_desc_w,
+                -1,
+                fgd_w_bytes(&[descriptor_w("Docs.URL", None, None, None)]),
+            ),
+            MockFormat::hglobal(cf_contents, 0, shortcut.clone()),
+            MockFormat::hglobal(cf_png, -1, RED_1X1_PNG.to_vec()),
+            MockFormat::hglobal(cf_url_w, -1, wide_nul("https://example.com/docs")),
+        ]);
+        let (accepted, entered) = read_enter(&linked_image);
+        assert!(accepted);
+        assert_eq!(entered.mime_types, ["image/png"]);
+        assert!(entered.links.is_empty());
+        assert!(!img_calls.borrow().iter().any(|&(cf, _)| cf == cf_contents));
+        match read_drop(&linked_image) {
+            DropData::Image { image, .. } => match image {
+                TakenImage::Ready { mime, .. } => assert_eq!(mime, "image/png"),
+                _ => panic!("expected ready inline PNG"),
+            },
+            _ => panic!("expected inline image after ignoring .URL shortcut promise"),
+        }
+        assert!(!img_calls.borrow().iter().any(|&(cf, _)| cf == cf_contents));
+
+        // 3. A promised group containing real files alongside a `.url` shortcut
+        //    is not `.url`-only and stays a promised-file drop.
+        let (mixed, _) = MockDataObject::from_formats(vec![
+            MockFormat::hglobal(
+                cf_desc_w,
+                -1,
+                fgd_w_bytes(&[
+                    descriptor_w("report.pdf", None, None, None),
+                    descriptor_w("Reference.url", None, None, None),
+                ]),
+            ),
+            MockFormat::stream(cf_contents, 0, b"%PDF-1.7".to_vec()),
+            MockFormat::stream(cf_contents, 1, shortcut.clone()),
+            MockFormat::hglobal(cf_url_w, -1, wide_nul("https://example.com/report")),
+        ]);
+        let (accepted, entered) = read_enter(&mixed);
+        assert!(accepted);
+        assert!(entered.is_empty());
+        let DropData::Files(files) = read_drop(&mixed) else {
+            panic!("expected mixed promised group to deliver files");
+        };
+        let names: Vec<&str> = files.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["report.pdf", "Reference.url"]);
+
+        // 4. A standalone `.url` promised file without a web link (e.g. dragged
+        //    out of a ZIP archive) still delivers as a promised file.
+        let (zip_url, zip_calls) = MockDataObject::from_formats(vec![
+            MockFormat::hglobal(
+                cf_desc_w,
+                -1,
+                fgd_w_bytes(&[descriptor_w("bookmark.url", None, None, None)]),
+            ),
+            MockFormat::stream(cf_contents, 0, shortcut.clone()),
+        ]);
+        let (accepted, entered) = read_enter(&zip_url);
+        assert!(accepted);
+        assert!(entered.is_empty());
+        assert!(
+            zip_calls.borrow().is_empty(),
+            "non-link promised drag must make zero GetData calls on DragEnter"
+        );
+        let DropData::Files(files) = read_drop(&zip_url) else {
+            panic!("expected standalone .url promised file to deliver in files");
+        };
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "bookmark.url");
+        assert_eq!(&*files[0].data, shortcut.as_slice());
+    }
+
+    #[test]
+    fn promised_descriptor_validation_directory_skipping_limit_and_name_sanitization() {
+        let cf_desc_w = reg_cf(CFSTR_FILEDESCRIPTORW);
+        let cf_contents = reg_cf(CFSTR_FILECONTENTS);
+
+        // Corrupt / truncated / cItems == 0 / overflow cItems.
+        assert!(parse_wide_descriptors(&[], 100).is_none());
+        assert!(parse_wide_descriptors(&[1, 0, 0], 100).is_none());
+        let mut truncated = fgd_w_bytes(&[descriptor_w("a.txt", None, None, None)]);
+        truncated.pop();
+        assert!(parse_wide_descriptors(&truncated, 100).is_none());
+        assert!(parse_wide_descriptors(&u32::MAX.to_le_bytes(), 100).is_none());
+        let mut overflow = Vec::new();
+        overflow.extend_from_slice(&(u32::MAX / 2).to_le_bytes());
+        overflow.extend_from_slice(&[0u8; 64]);
+        assert!(parse_wide_descriptors(&overflow, 100).is_none());
+        assert!(parse_ansi_descriptors(&u32::MAX.to_le_bytes(), 100).is_none());
+
+        let zero_items = parse_wide_descriptors(&0u32.to_le_bytes(), 100).unwrap();
+        assert!(zero_items.items.is_empty());
+
+        // Directory skipping preserves original lindex and skips GetData on directories.
+        let (with_dirs, dir_calls) = MockDataObject::from_formats(vec![
+            MockFormat::hglobal(
+                cf_desc_w,
+                -1,
+                fgd_w_bytes(&[
+                    descriptor_w("folder", Some(FILE_ATTRIBUTE_DIRECTORY), None, None),
+                    descriptor_w(r"folder\..\..\secret.txt", None, None, None),
+                    descriptor_w("nested", Some(FILE_ATTRIBUTE_DIRECTORY), None, None),
+                    descriptor_w("..", None, None, None),
+                    descriptor_w(r"C:\Windows\System32\calc.txt", None, None, None),
+                    descriptor_w("C:drive-rel.log", None, None, None),
+                    descriptor_w("C:", None, None, None),
+                    descriptor_w("   ", None, None, None),
+                    descriptor_w("dir/", None, None, None),
+                ]),
+            ),
+            MockFormat::stream(cf_contents, 0, b"should-not-read-dir".to_vec()),
+            MockFormat::stream(cf_contents, 1, b"1".to_vec()),
+            MockFormat::stream(cf_contents, 3, b"3".to_vec()),
+            MockFormat::stream(cf_contents, 4, b"4".to_vec()),
+            MockFormat::stream(cf_contents, 5, b"5".to_vec()),
+            MockFormat::stream(cf_contents, 6, b"6".to_vec()),
+            MockFormat::stream(cf_contents, 7, b"7".to_vec()),
+            MockFormat::stream(cf_contents, 8, b"8".to_vec()),
+        ]);
+        let DropData::Files(files) = read_drop(&with_dirs) else {
+            panic!("expected promised files after skipping directories");
+        };
+        assert!(!dir_calls.borrow().contains(&(cf_contents, 0)));
+        assert!(!dir_calls.borrow().contains(&(cf_contents, 2)));
+        let names: Vec<&str> = files.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "secret.txt",
+                "file-2",
+                "calc.txt",
+                "drive-rel.log",
+                "file-5",
+                "file-6",
+                "file-7",
+            ]
+        );
+        assert_eq!(sanitize_promised_name("ok\0ignored.txt", 1), "ok");
+        assert_eq!(sanitize_promised_name("a\r\nb.txt", 1), "ab.txt");
+        assert_eq!(sanitize_promised_name(".", 9), "file-9");
+        assert_eq!(sanitize_promised_name("sub/..", 4), "file-4");
+
+        // cItems cap against FilePickRequest::new(true, 0).limit (MAX_PICKED = 100).
+        let limit = FilePickRequest::new(true, 0).limit as usize;
+        let total = limit + 5;
+        let descs: Vec<_> = (0..total)
+            .map(|i| descriptor_w(&format!("f{i}.txt"), None, Some(1), None))
+            .collect();
+        let mut formats = vec![MockFormat::hglobal(cf_desc_w, -1, fgd_w_bytes(&descs))];
+        for i in 0..total {
+            formats.push(MockFormat::stream(cf_contents, i as i32, vec![b'x']));
+        }
+        let (many, many_calls) = MockDataObject::from_formats(formats);
+        let DropData::Files(files) = read_drop(&many) else {
+            panic!("expected capped promised files");
+        };
+        assert_eq!(files.len(), limit);
+        assert!(
+            many_calls
+                .borrow()
+                .iter()
+                .filter(|&&(cf, _)| cf == cf_contents)
+                .all(|&(_, idx)| (idx as usize) < limit)
+        );
+    }
+
+    #[test]
+    fn promised_files_partial_failure_keeps_readable_and_total_failure_falls_back() {
+        let cf_desc_w = reg_cf(CFSTR_FILEDESCRIPTORW);
+        let cf_desc_a = reg_cf(CFSTR_FILEDESCRIPTORA);
+        let cf_contents = reg_cf(CFSTR_FILECONTENTS);
+        let cf_png = reg_cf(windows::core::w!("PNG"));
+        let cf_url_w = reg_cf(CFSTR_INETURLW);
+
+        // 1. Partial read failure keeps readable items in order.
+        let (partial, _) = MockDataObject::from_formats(vec![
+            MockFormat::hglobal(
+                cf_desc_w,
+                -1,
+                fgd_w_bytes(&[
+                    descriptor_w("ok0.txt", None, None, None),
+                    descriptor_w("fail1.txt", None, None, None),
+                    descriptor_w("ok2.txt", None, None, None),
+                ]),
+            ),
+            MockFormat::stream(cf_contents, 0, b"zero".to_vec()),
+            MockFormat {
+                cf: cf_contents,
+                lindex: 1,
+                tymed: TYMED_ISTREAM,
+                carrier: MockCarrier::Error(windows::Win32::Foundation::E_FAIL),
+            },
+            MockFormat::hglobal(cf_contents, 2, b"two".to_vec()),
+        ]);
+        let DropData::Files(files) = read_drop(&partial) else {
+            panic!("expected partial promised files");
+        };
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].name, "ok0.txt");
+        assert_eq!(&*files[0].data, b"zero");
+        assert_eq!(files[1].name, "ok2.txt");
+        assert_eq!(&*files[1].data, b"two");
+
+        // 2. Corrupt FileGroupDescriptorW falls back to valid FileGroupDescriptorA.
+        let (wide_corrupt_ansi_ok, _) = MockDataObject::from_formats(vec![
+            MockFormat::hglobal(cf_desc_w, -1, vec![0xFF, 0xFF, 0xFF, 0xFF]),
+            MockFormat::hglobal(
+                cf_desc_a,
+                -1,
+                fgd_a_bytes(&[descriptor_a(b"ansi.txt", None, None, None)]),
+            ),
+            MockFormat::stream(cf_contents, 0, b"ansi-ok".to_vec()),
+        ]);
+        let DropData::Files(files) = read_drop(&wide_corrupt_ansi_ok) else {
+            panic!("expected FileGroupDescriptorA fallback");
+        };
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "ansi.txt");
+        assert_eq!(&*files[0].data, b"ansi-ok");
+
+        // 3. Total promised failure falls back to inline PNG (over web link).
+        let (fallback_image, _) = MockDataObject::from_formats(vec![
+            MockFormat::hglobal(
+                cf_desc_w,
+                -1,
+                fgd_w_bytes(&[descriptor_w(
+                    "dir",
+                    Some(FILE_ATTRIBUTE_DIRECTORY),
+                    None,
+                    None,
+                )]),
+            ),
+            MockFormat::stream(cf_contents, 0, b"ignored".to_vec()),
+            MockFormat::hglobal(cf_png, -1, RED_1X1_PNG.to_vec()),
+            MockFormat::hglobal(cf_url_w, -1, wide_nul("https://example.com/fallback")),
+        ]);
+        match read_drop(&fallback_image) {
+            DropData::Image { image, .. } => match image {
+                TakenImage::Ready { mime, .. } => assert_eq!(mime, "image/png"),
+                _ => panic!("expected ready PNG fallback"),
+            },
+            _ => panic!("expected inline image fallback when promised items are all directories"),
+        }
+
+        // 4. Total promised failure + corrupt PNG falls back to web link.
+        let (fallback_link, _) = MockDataObject::from_formats(vec![
+            MockFormat::hglobal(
+                cf_desc_w,
+                -1,
+                fgd_w_bytes(&[descriptor_w("broken.txt", None, None, None)]),
+            ),
+            MockFormat {
+                cf: cf_contents,
+                lindex: 0,
+                tymed: TYMED_ISTREAM,
+                carrier: MockCarrier::Error(windows::Win32::Foundation::E_FAIL),
+            },
+            MockFormat::hglobal(cf_png, -1, b"not png".to_vec()),
+            MockFormat::hglobal(cf_url_w, -1, wide_nul("https://example.com/page")),
+        ]);
+        match read_drop(&fallback_link) {
+            DropData::Urls(offered) => {
+                assert!(offered.uris.is_empty());
+                assert_eq!(offered.links, ["https://example.com/page"]);
+            }
+            _ => panic!("expected web link fallback"),
+        }
+
+        // 5. Total promised failure + unreadable CF_HDROP preserves the unreadable URI.
+        let (fallback_uri, _) = MockDataObject::from_formats(vec![
+            MockFormat::hglobal(
+                CF_HDROP.0,
+                -1,
+                hdrop_bytes(&[r"C:\nonexistent-nsh-drop\kept.txt"]),
+            ),
+            MockFormat::hglobal(cf_desc_w, -1, 0u32.to_le_bytes().to_vec()),
+            MockFormat::stream(cf_contents, 0, b"unused".to_vec()),
+        ]);
+        match read_drop(&fallback_uri) {
+            DropData::Urls(offered) => {
+                assert_eq!(offered.uris, ["file:///C:/nonexistent-nsh-drop/kept.txt"]);
+                assert!(offered.links.is_empty());
+            }
+            _ => panic!("expected unreadable CF_HDROP URI fallback"),
+        }
+    }
+
+    #[test]
+    fn broken_dib_png_conversion_preserves_unreadable_uri_and_web_link_fallbacks() {
+        let cf_url_w = reg_cf(CFSTR_INETURLW);
+        let at = drop_at(7.0, 9.0);
+
+        // Valid 40-byte BITMAPINFOHEADER that passes `bmp_file` wrapping into
+        // `TakenImage::NeedsPng` but fails WIC/image PNG decoding.
+        let mut broken_dib = vec![0u8; 40];
+        broken_dib[0..4].copy_from_slice(&40u32.to_le_bytes());
+        broken_dib[14..16].copy_from_slice(&99u16.to_le_bytes());
+        broken_dib[16..20].copy_from_slice(&99u32.to_le_bytes());
+
+        // 1. Unreadable CF_HDROP URI + broken CF_DIB preserves the CF_HDROP URI.
+        let (hdrop_dib, _) = MockDataObject::object(vec![
+            MockEntry {
+                cf: CF_HDROP.0,
+                tymed: TYMED_HGLOBAL,
+                bytes: hdrop_bytes(&[r"C:\nonexistent-nsh-drop\broken.bmp"]),
+            },
+            MockEntry {
+                cf: CF_DIB.0,
+                tymed: TYMED_HGLOBAL,
+                bytes: broken_dib.clone(),
+            },
+        ]);
+        let DropData::Image { image, fallback } = read_drop(&hdrop_dib) else {
+            panic!("expected NeedsPng image drop");
+        };
+        assert_eq!(
+            build_image_payload(image, fallback, at),
+            Some(EventPayload::FileDropAt {
+                uris: vec!["file:///C:/nonexistent-nsh-drop/broken.bmp".to_owned()],
+                page_position: at.position,
+                modifiers: at.modifiers,
+            })
+        );
+
+        // 2. Unreadable file: URL + broken CF_DIB preserves the file: URL.
+        let (file_url_dib, _) = MockDataObject::object(vec![
+            MockEntry {
+                cf: cf_url_w,
+                tymed: TYMED_HGLOBAL,
+                bytes: wide_nul("file:///C:/nonexistent-nsh-drop/link.bmp"),
+            },
+            MockEntry {
+                cf: CF_DIB.0,
+                tymed: TYMED_HGLOBAL,
+                bytes: broken_dib.clone(),
+            },
+        ]);
+        let DropData::Image { image, fallback } = read_drop(&file_url_dib) else {
+            panic!("expected NeedsPng image drop");
+        };
+        assert_eq!(
+            build_image_payload(image, fallback, at),
+            Some(EventPayload::FileDropAt {
+                uris: vec!["file:///C:/nonexistent-nsh-drop/link.bmp".to_owned()],
+                page_position: at.position,
+                modifiers: at.modifiers,
+            })
+        );
+
+        // 3. Web link + broken CF_DIB preserves the web link.
+        let (web_dib, _) = MockDataObject::object(vec![
+            MockEntry {
+                cf: cf_url_w,
+                tymed: TYMED_HGLOBAL,
+                bytes: wide_nul("https://example.com/broken.bmp"),
+            },
+            MockEntry {
+                cf: CF_DIB.0,
+                tymed: TYMED_HGLOBAL,
+                bytes: broken_dib,
+            },
+        ]);
+        let DropData::Image { image, fallback } = read_drop(&web_dib) else {
+            panic!("expected NeedsPng image drop");
+        };
+        assert_eq!(
+            build_image_payload(image, fallback, at),
+            Some(EventPayload::FileContents(Box::new(
+                FileContents::new(Vec::new(), Vec::new(), Some(at.position))
+                    .with_links(vec!["https://example.com/broken.bmp".to_owned()])
+                    .with_modifiers(at.modifiers),
+            )))
+        );
+    }
+
+    #[test]
+    fn promised_stream_and_file_mediums_release_cleanly_on_all_paths() {
+        let cf_desc_w = reg_cf(CFSTR_FILEDESCRIPTORW);
+        let cf_contents = reg_cf(CFSTR_FILECONTENTS);
+
+        // Success, Stat-based TooLarge, streaming TooLarge, and Read error all
+        // release their IStream exactly once via ReleaseStgMedium.
+        for (fail_stat, fail_read, bytes, limit, expect_files) in [
+            (false, false, b"small".to_vec(), 32, true),
+            (false, false, vec![b'x'; 64], 16, true),
+            (true, false, vec![b'y'; 64], 16, true),
+            (false, true, b"err".to_vec(), 32, false),
+        ] {
+            let dropped = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (data, _) = MockDataObject::from_formats(vec![
+                MockFormat::hglobal(
+                    cf_desc_w,
+                    -1,
+                    fgd_w_bytes(&[descriptor_w("tracked.txt", None, None, None)]),
+                ),
+                MockFormat {
+                    cf: cf_contents,
+                    lindex: 0,
+                    tymed: TYMED_ISTREAM,
+                    carrier: MockCarrier::TrackedStream {
+                        bytes,
+                        fail_stat,
+                        fail_read,
+                        chunk_limit: Some(4),
+                        dropped: dropped.clone(),
+                    },
+                },
+            ]);
+            let drop = read_drop_limited(&data, limit);
+            assert_eq!(matches!(drop, DropData::Files(_)), expect_files);
+            assert_eq!(
+                dropped.load(std::sync::atomic::Ordering::Relaxed),
+                1,
+                "IStream must be released exactly once"
+            );
         }
     }
 }

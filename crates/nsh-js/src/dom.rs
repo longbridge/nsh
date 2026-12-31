@@ -44,7 +44,7 @@ type JsContext = qjs::JSContext;
 
 const UNDEFINED: JsValue = qjs::JS_UNDEFINED;
 /// No parent.
-const DETACHED: NodeId = 0;
+pub(crate) const DETACHED: NodeId = 0;
 /// The surface's root view.
 const ROOT: NodeId = 1;
 /// How deep nested arrays and accessors are unwrapped (and menus nested).
@@ -124,6 +124,8 @@ pub(crate) struct Dom {
     merge_live: Cell<Option<JsValue>>,
     /// The atoms of [`ELEMENT_PROPS`] (owned).
     element_atoms: [qjs::JSAtom; ELEMENT_PROPS.len()],
+    /// The atoms of [`STATE_FIELDS`], only held (owned).
+    state_atoms: [qjs::JSAtom; STATE_FIELDS.len()],
 }
 
 #[derive(Clone, Copy)]
@@ -188,6 +190,9 @@ struct NodeData {
     /// Values of props that may hold native animation nodes (`style`,
     /// `pan`, ...), kept alive with the view (owned).
     retained: Vec<(std::borrow::Cow<'static, str>, JsValue)>,
+    /// The first of the functions Rust keeps for the view (0: none), as
+    /// the functions' table numbers them (`classes::new_view_callback`).
+    functions: u32,
     /// A `<Scroll>`'s content container (`contentStyle` /
     /// `contentClass`), one of its children that takes the others
     /// ([`DETACHED`]: none).
@@ -213,6 +218,13 @@ fn dom<'a>(cx: *mut JsContext) -> &'a Dom {
     // SAFETY: a projection of the state's field; the renderer is only ever
     // reached by shared reference.
     unsafe { &(*crate::state::state(cx)).dom }
+}
+
+/// The most values a canvas may record ([`Limits::max_canvas_ops`]).
+///
+/// [`Limits::max_canvas_ops`]: nsh_core::js::Limits::max_canvas_ops
+pub(crate) fn max_canvas_ops(cx: *mut JsContext) -> usize {
+    dom(cx).shared.limits.max_canvas_ops
 }
 
 /// Whether a plain app root mounts in the host surface.
@@ -459,6 +471,10 @@ impl Dom {
             element_atoms: ELEMENT_PROPS.map(|name| unsafe {
                 qjs::JS_NewAtomLen(raw, name.as_ptr().cast(), name.len() as _)
             }),
+            // SAFETY: as above.
+            state_atoms: STATE_FIELDS.map(|name| unsafe {
+                qjs::JS_NewAtomLen(raw, name.as_ptr().cast(), name.len() as _)
+            }),
         })
     }
 
@@ -472,6 +488,10 @@ impl Dom {
         }
         for atom in std::mem::take(&mut self.element_atoms) {
             // SAFETY: made in `new`; the null atom it leaves needs no free.
+            unsafe { qjs::JS_FreeAtom(raw, atom) };
+        }
+        for atom in std::mem::take(&mut self.state_atoms) {
+            // SAFETY: as above.
             unsafe { qjs::JS_FreeAtom(raw, atom) };
         }
         for page in self.departing.take() {
@@ -942,6 +962,7 @@ fn new_node(cx: *mut JsContext, id: NodeId, text: bool, tag: Option<Tag>) -> JsV
         context_menu: false,
         platform_keys: Vec::new(),
         retained: Vec::new(),
+        functions: 0,
         parent_ptr: ptr::null_mut(),
         first_child: ptr::null_mut(),
         last_child: ptr::null_mut(),
@@ -1049,6 +1070,24 @@ pub(crate) fn retain(cx: *mut JsContext, node: JsValue, key: &'static str, value
     if !p.is_null() {
         retain_in(cx, p, key.into(), value);
     }
+}
+
+/// Reads or moves the head of the functions Rust keeps for node `id`
+/// (`NodeData::functions`); `None` with no such node, or with the renderer
+/// going. `f` runs no JS.
+pub(crate) fn kept_functions<R>(
+    cx: *mut JsContext,
+    id: NodeId,
+    f: impl FnOnce(&mut u32) -> R,
+) -> Option<R> {
+    let state = crate::state::state(cx);
+    if state.is_null() {
+        return None;
+    }
+    // SAFETY: a projection of the live state's renderer.
+    let p = unsafe { &(*state).dom }.by_id(id);
+    // SAFETY: live node data, read by no one else until `f` returns.
+    (!p.is_null()).then(|| f(unsafe { &mut (*p).functions }))
 }
 
 /// Whether the value the node keeps under `key` is an animated value.
@@ -1435,7 +1474,15 @@ unsafe extern "C" fn node_finalize(rt: *mut qjs::JSRuntime, obj: JsValue) {
         }
     }
     let data = unsafe { Box::from_raw(p) };
+    let mut functions = None;
     if let Some(state) = crate::state::of_runtime(rt) {
+        // Before anything else is freed: a callback going with it would
+        // look for the head of its view's functions. With no state, the
+        // context frees them.
+        if data.functions != 0 {
+            // SAFETY: a projection of the live state's field.
+            functions = Some(unsafe { &(*state).classes }.take_functions(data.functions));
+        }
         // SAFETY: a projection of the live state's renderer.
         let d = unsafe { &(*state).dom };
         let index = (data.id >> 1) as usize;
@@ -1469,6 +1516,13 @@ unsafe extern "C" fn node_finalize(rt: *mut qjs::JSRuntime, obj: JsValue) {
     {
         unsafe { qjs::JS_FreeValueRT(rt, v) };
     }
+    if let Some((first, rest)) = functions {
+        // SAFETY: the references the functions' table owned.
+        unsafe { qjs::JS_FreeValueRT(rt, first) };
+        for v in rest {
+            unsafe { qjs::JS_FreeValueRT(rt, v) };
+        }
+    }
     unsafe { qjs::JS_FreeValueRT(rt, data.popped) };
 }
 
@@ -1500,6 +1554,9 @@ unsafe extern "C" fn node_mark(rt: *mut qjs::JSRuntime, obj: JsValue, mark: qjs:
         .chain(data.retained.iter().map(|&(_, v)| v))
     {
         unsafe { qjs::JS_MarkValue(rt, v, mark) };
+    }
+    if data.functions != 0 {
+        crate::classes::mark_functions_rt(rt, data.functions, mark);
     }
     unsafe { qjs::JS_MarkValue(rt, data.popped, mark) };
 }
@@ -1791,8 +1848,23 @@ fn part_style(
     }
 }
 
-/// Removes node `child` from `parent` (nothing when it is not a child).
+/// Removes node `child` (the caller holds it) from `parent` (nothing when it
+/// is not a child), then tells a responder that went with it.
 fn remove_child(cx: *mut JsContext, parent: JsValue, child: JsValue) -> Result<(), JsValue> {
+    let mut terminated = None;
+    let result = take_out(cx, parent, child, &mut terminated);
+    crate::touch::terminate(cx, terminated, result)
+}
+
+/// [`remove_child`] running no app code: a responder that went with `child`
+/// is left in `terminated`, for [`crate::touch::terminate`] once the caller's
+/// whole change is done.
+fn take_out(
+    cx: *mut JsContext,
+    parent: JsValue,
+    child: JsValue,
+    terminated: &mut Option<Box<crate::touch::Terminated>>,
+) -> Result<(), JsValue> {
     let parent = content_of(cx, parent, child);
     let (p, c) = (node_ptr(cx, parent), node_ptr(cx, child));
     if p.is_null() || c.is_null() {
@@ -1814,17 +1886,20 @@ fn remove_child(cx: *mut JsContext, parent: JsValue, child: JsValue) -> Result<(
     if dom(cx).dialogs.get() > 0 {
         keep_dismissals(cx, child);
     }
-    let pushed = dom(cx).push(
+    let mut result = dom(cx).push(
         cx,
         Op::Remove {
             parent: parent_id,
             child: child_id,
         },
     );
-    let terminated = crate::touch::on_removed(cx, child_id, pushed.is_ok());
+    if crate::touch::following(cx) {
+        let released = crate::touch::on_removed(cx, child_id, result.is_ok(), terminated);
+        result = result.and(released);
+    }
     // Last: this may finalize the child.
     unsafe { qjs::JS_FreeValue(cx, owned) };
-    pushed.and(terminated)
+    result
 }
 
 // A native animation can outlive both the JS route and a QuickJS collection.
@@ -2652,6 +2727,14 @@ fn set_prop(
 /// them changed, and a `Tooltip` on screen would go with the one replaced.
 const ELEMENT_PROPS: [&str; 2] = ["tooltip", "dragPreview"];
 
+/// The fields of `accessibilityState`, which decoding one looks up by name.
+/// Most are not there, and the atom of a name nothing else in the app uses
+/// would be made and freed again at each lookup, for each view.
+const STATE_FIELDS: [&str; 10] = [
+    "disabled", "selected", "checked", "busy", "expanded", "pressed", "current", "hasPopup",
+    "invalid", "required",
+];
+
 /// Whether prop `name` is one of [`ELEMENT_PROPS`].
 pub(crate) fn takes_element(name: &str) -> bool {
     ELEMENT_PROPS.contains(&name)
@@ -2834,6 +2917,25 @@ pub(crate) fn pan_gated(cx: *mut JsContext, id: NodeId) -> bool {
     let p = dom(cx).by_id(id);
     // SAFETY: live node data.
     !p.is_null() && unsafe { (*p).pan_gated }
+}
+
+/// The closest of node `id` and its ancestors that `is` accepts.
+pub(crate) fn closest(
+    cx: *mut JsContext,
+    id: NodeId,
+    is: impl Fn(NodeId) -> bool,
+) -> Option<NodeId> {
+    let mut at = dom(cx).by_id(id);
+    while !at.is_null() {
+        // SAFETY: live node data; `parent_ptr` points to a live parent or null.
+        unsafe {
+            if is((*at).id) {
+                return Some((*at).id);
+            }
+            at = (*at).parent_ptr;
+        }
+    }
+    None
 }
 
 /// Whether `node` is `of` or an ancestor of it.
@@ -4524,7 +4626,8 @@ fn show(
 }
 
 /// Reconciles `parent` from `shown`'s current nodes to owned `new`, then
-/// replaces `shown`'s nodes with `new` and frees the old ones.
+/// replaces `shown`'s nodes with `new`, tells a responder that was removed
+/// and frees the old ones.
 fn reconcile_shown(
     cx: *mut JsContext,
     parent: JsValue,
@@ -4540,7 +4643,18 @@ fn reconcile_shown(
     } else {
         Vec::new()
     };
-    let result = reconcile(cx, parent, &old, &new, marker);
+    let mut terminated = None;
+    let result = match (old.as_slice(), new.as_slice()) {
+        // Most runs show their first nodes, or a lone text updated in place:
+        // nothing to compare.
+        ([], _) => new
+            .iter()
+            .try_for_each(|&node| insert_before(cx, parent, node, marker)),
+        (&[a], &[b]) if same(a, b) => Ok(()),
+        _ => reconcile(cx, parent, &old, &new, marker, &mut terminated),
+    };
+    // The old nodes are freed after the reconcile: a node it removes stays
+    // alive until then, and until its handler ran.
     match result {
         Ok(()) => {
             if !sp.is_null() {
@@ -4549,8 +4663,11 @@ fn reconcile_shown(
             } else {
                 free_values(cx, new);
             }
-            // The old nodes are freed after the reconcile: a node it removes
-            // stays alive until then.
+            if terminated.is_some() {
+                let result = crate::touch::terminate(cx, terminated, Ok(()));
+                free_values(cx, old);
+                return result;
+            }
             free_values(cx, old);
             Ok(())
         }
@@ -4560,8 +4677,9 @@ fn reconcile_shown(
             } else {
                 free_values(cx, old);
             }
+            let result = crate::touch::terminate(cx, terminated, Err(e));
             free_values(cx, new);
-            Err(e)
+            result
         }
     }
 }
@@ -4581,17 +4699,16 @@ fn reconcile_shown_borrowed(
     } else {
         Vec::new()
     };
-    if let Err(e) = reconcile(cx, parent, &old, new, marker) {
-        if !sp.is_null() {
-            unsafe { (*sp).nodes = old };
-        } else {
-            free_values(cx, old);
-        }
-        return Err(e);
-    }
+    let mut terminated = None;
+    let result = reconcile(cx, parent, &old, new, marker, &mut terminated);
     if sp.is_null() {
+        let result = crate::touch::terminate(cx, terminated, result);
         free_values(cx, old);
-        return Ok(());
+        return result;
+    }
+    if result.is_err() {
+        unsafe { (*sp).nodes = old };
+        return crate::touch::terminate(cx, terminated, result);
     }
     let mut pre = 0usize;
     let min_len = old.len().min(new.len());
@@ -4624,20 +4741,24 @@ fn reconcile_shown_borrowed(
             .map(|&v| unsafe { qjs::JS_DupValue(cx, v) });
         old.splice(pre..old_end, replacement).collect()
     };
-    // SAFETY: live shown data; restored before freeing any removed nodes.
+    // SAFETY: live shown data; restored before the handler and before freeing
+    // any removed nodes.
     unsafe { (*sp).nodes = old };
+    let result = crate::touch::terminate(cx, terminated, Ok(()));
     free_values(cx, freed);
-    Ok(())
+    result
 }
 
 /// Solid's `reconcileArrays`: changes `parent`'s children from `old` to
-/// `new` (the nodes of one insert, before `marker`) with few moves.
+/// `new` (the nodes of one insert, before `marker`) with few moves. Runs no
+/// app code: a removed responder is left in `terminated` ([`take_out`]).
 fn reconcile(
     cx: *mut JsContext,
     parent: JsValue,
     old: &[JsValue],
     new: &[JsValue],
     marker: Option<JsValue>,
+    terminated: &mut Option<Box<crate::touch::Terminated>>,
 ) -> Result<(), JsValue> {
     let a = old;
     let b = new;
@@ -4675,7 +4796,7 @@ fn reconcile(
                     .as_ref()
                     .is_none_or(|m| !m.contains_key(&ptr_of(a[a_start])))
                 {
-                    remove_child(cx, parent, a[a_start])?;
+                    take_out(cx, parent, a[a_start], terminated)?;
                 }
                 a_start += 1;
             }
@@ -4725,7 +4846,7 @@ fn reconcile(
                         // view).
                         insert_before(cx, parent, b[b_start], Some(a[a_start]))?;
                         if !map.contains_key(&ptr_of(a[a_start])) {
-                            remove_child(cx, parent, a[a_start])?;
+                            take_out(cx, parent, a[a_start], terminated)?;
                         }
                         b_start += 1;
                         a_start += 1;
@@ -4733,7 +4854,7 @@ fn reconcile(
                 }
                 Some(_) => a_start += 1,
                 None => {
-                    remove_child(cx, parent, a[a_start])?;
+                    take_out(cx, parent, a[a_start], terminated)?;
                     a_start += 1;
                 }
             }
@@ -6499,10 +6620,10 @@ unsafe extern "C" fn provider_run(
 }
 
 /// A memo of `props.children` (owned), made under the owner that set a
-/// context for them (an `ErrorBoundary`, a `Loading`, a provider): it reads
-/// them, so that owner does not run again, which would set the context
-/// again on top of itself.
-fn children_memo(cx: *mut JsContext, props: JsValue) -> JsValue {
+/// context for them (an `ErrorBoundary`, a `Loading`, a provider, a
+/// `<Window>` off the desktops): it reads them, so that owner does not run
+/// again, which would set the context again on top of itself.
+pub(crate) fn children_memo(cx: *mut JsContext, props: JsValue) -> JsValue {
     let mut data = [props];
     // SAFETY: the function keeps a dup of the props; the memo takes it.
     let func =
@@ -11306,6 +11427,237 @@ mod tests {
         .unwrap();
     }
 
+    /// A finger goes down on view `id`, which takes the touches.
+    fn hold(host: &Host, id: NodeId) {
+        use nsh_core::{TouchEvent, TouchPhase, TouchPoint};
+
+        host.dispatch_event(
+            id,
+            EventKind::Touch,
+            &EventPayload::Touch(Box::new(TouchEvent {
+                phase: TouchPhase::Start,
+                timestamp: 0.0,
+                modifiers: Default::default(),
+                activated: None,
+                points: vec![TouchPoint {
+                    id: 1,
+                    target: id,
+                    path: vec![id],
+                    page: Default::default(),
+                    location: Default::default(),
+                    changed: true,
+                    pointer_type: nsh_core::PointerType::Touch,
+                    pressure: 0.5,
+                    tilt_x: 0.0,
+                    tilt_y: 0.0,
+                    coalesced: Vec::new(),
+                    eraser: false,
+                    barrel: false,
+                }],
+            })),
+        );
+    }
+
+    /// The held row of a list leaves it, and the row's `onResponderTerminate`
+    /// changes and reads the list, or what holds it, again: the update that
+    /// removed the row still shows its own rows, then the handler's. The
+    /// cases ending in `control` only change the state.
+    #[test]
+    fn a_removed_responder_may_read_the_list_again() {
+        use std::collections::HashMap;
+
+        // What makes the children, what the handler does, and the texts of
+        // the children after it.
+        let each = "each(() => list(), (item) => row(item()))";
+        let show_each = format!("rows = {each}; insert(root, rows);");
+        let show_memo =
+            format!("body = computed(() => (open() ? {each} : null)); insert(root, () => body());");
+        let show_array = "insert(root, () => list().map(row));";
+        let make = "for (let i = 0; i < 100; i++) kept.push(text('made ' + i));";
+        let cases: [(&str, &str, String, &[&str]); 9] = [
+            ("control", &show_each, "list.set([]);".into(), &[]),
+            ("handle", &show_each, "list.set([]); rows();".into(), &[]),
+            (
+                "handle, other rows",
+                &show_each,
+                "list.set(['X', 'D', 'Y']); rows();".into(),
+                &["X", "D", "Y"],
+            ),
+            (
+                "handle, then new nodes",
+                &show_each,
+                format!("list.set(['X', 'Y']); rows(); {make}"),
+                &["X", "Y"],
+            ),
+            ("array", show_array, "list.set([]); list();".into(), &[]),
+            (
+                "array, other rows",
+                show_array,
+                "list.set(['X', 'D', 'Y']); kept.push(list().map(row));".into(),
+                &["X", "D", "Y"],
+            ),
+            ("memo control", &show_memo, "open.set(false);".into(), &[]),
+            (
+                "memo",
+                &show_memo,
+                "open.set(false); if (body()) log.push('still open');".into(),
+                &[],
+            ),
+            (
+                "memo, then new nodes",
+                &show_memo,
+                format!("open.set(false); body(); {make}"),
+                &[],
+            ),
+        ];
+        for (name, show, handler, expected) in &cases {
+            // A change of every row, and one that keeps a row in the middle.
+            for (first, next) in [
+                ("'A'", "'C', 'D', 'E', 'F'"),
+                ("'A', 'D', 'B'", "'C', 'D', 'E', 'F'"),
+            ] {
+                let mut host = Host::new().unwrap();
+                let errors = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+                let seen = errors.clone();
+                host.set_error_handler(Box::new(move |e| {
+                    seen.borrow_mut().push(e.message.clone())
+                }));
+                host.eval_source(&format!(
+                    r#"
+                    import {{ mount, signal, computed }} from "nsh";
+                    import {{ append, each, element, insert, spread, text }} from "nsh:rt";
+                    const list = signal([{first}]);
+                    const open = signal(true);
+                    const log = globalThis.log = [];
+                    const kept = globalThis.kept = [];
+                    let rows, body;
+                    const row = (name) => {{
+                        const v = element("text");
+                        append(v, text(name));
+                        spread(v, {{
+                            onStartShouldSetResponder: () => true,
+                            onResponderTerminate: () => {{ log.push(name); {handler} }},
+                        }});
+                        return v;
+                    }};
+                    globalThis.change = () => list.set([{next}]);
+                    mount(() => {{
+                        const root = element("view");
+                        {show}
+                        return root;
+                    }});
+                    "#
+                ))
+                .unwrap();
+                let (mut children, mut texts) = (HashMap::new(), HashMap::new());
+                replay_tree(&host, &mut children, &mut texts);
+                let root = children[&1][0];
+                hold(&host, children[&root][0]);
+                let changed = host.eval_script("change.js", "change()");
+                assert!(changed.is_ok(), "{name}: {changed:?}");
+                replay_tree(&host, &mut children, &mut texts);
+                assert_eq!(row_texts(root, &children, &texts), *expected, "{name}");
+                assert!(
+                    host.eval_script("log.js", "log.join() === 'A'").unwrap(),
+                    "{name}: the handler ran once"
+                );
+                assert!(errors.borrow().is_empty(), "{name}: {:?}", errors.borrow());
+                // Only rows were ever put in the view.
+                let unshown = host.with_raw(super::unshown_text_tags);
+                assert_eq!(unshown, 0, "{name}");
+                // The list goes on as any.
+                if !show.starts_with("body") {
+                    host.eval_script("change.js", "change()").unwrap();
+                    replay_tree(&host, &mut children, &mut texts);
+                    assert_eq!(
+                        row_texts(root, &children, &texts),
+                        ["C", "D", "E", "F"],
+                        "{name}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// What the `onResponderTerminate` of a removed view does comes after the
+    /// update that removed it: one that throws does not leave the update half
+    /// done, one of an update that fails runs all the same, and the update is
+    /// not made again when what the handler read changes.
+    #[test]
+    fn a_removed_responder_hears_of_it_after_the_update() {
+        use std::collections::HashMap;
+
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { mount, signal } from "nsh";
+            import { append, element, insert, spread, text } from "nsh:rt";
+            const names = signal(["A"]);
+            const read = signal(0);
+            let made = 0;
+            const inside = signal(false);
+            const log = globalThis.log = [];
+            const row = (name) => {
+                made++;
+                const v = element("view");
+                append(v, text(name));
+                spread(v, {
+                    onStartShouldSetResponder: () => true,
+                    onResponderTerminate: () => {
+                        log.push(name + read());
+                        throw new Error("terminate threw");
+                    },
+                });
+                return v;
+            };
+            globalThis.change = (next) => names.set(next);
+            globalThis.nest = () => inside.set(true);
+            globalThis.rowsMadeByRead = () => {
+                const before = made;
+                read.set(read() + 1);
+                return made - before;
+            };
+            mount(() => {
+                const root = element("view");
+                insert(root, () => (inside() ? [row("Z"), root] : names().map(row)));
+                return root;
+            });
+            "#,
+        )
+        .unwrap();
+        let (mut children, mut texts) = (HashMap::new(), HashMap::new());
+        replay_tree(&host, &mut children, &mut texts);
+        let root = children[&1][0];
+
+        hold(&host, children[&root][0]);
+        let error = host
+            .eval_script("change.js", "change(['B', 'C', 'D'])")
+            .unwrap_err();
+        assert!(error.to_string().contains("terminate threw"), "{error}");
+        replay_tree(&host, &mut children, &mut texts);
+        assert_eq!(row_texts(root, &children, &texts), ["B", "C", "D"]);
+        // The update does not follow what the handler read.
+        assert!(
+            host.eval_script("read.js", "rowsMadeByRead() === 0")
+                .unwrap()
+        );
+        host.eval_script("change.js", "change(['E', 'F'])").unwrap();
+        replay_tree(&host, &mut children, &mut texts);
+        assert_eq!(row_texts(root, &children, &texts), ["E", "F"]);
+
+        // The update's own error is the one reported.
+        hold(&host, children[&root][0]);
+        let error = host.eval_script("nest.js", "nest()").unwrap_err();
+        assert!(
+            error.to_string().contains("inserted into itself"),
+            "{error}"
+        );
+        assert!(
+            host.eval_script("log.js", "log.join() === 'A0,E1'")
+                .unwrap()
+        );
+    }
+
     /// Release microbenchmark for DOM sibling ops, `<Each>` mount/update/clear/
     /// reorder, and lazy row batch rendering (`cargo test --release -p nsh-js
     /// --lib bench_dom_each -- --ignored --nocapture`).
@@ -12171,5 +12523,153 @@ mod tests {
             expected_sibling = serde_json::to_string(expected_sibling).unwrap(),
         );
         host.eval_source(&source).unwrap();
+    }
+
+    /// Functions Rust keeps of a prop's data.
+    #[derive(Clone)]
+    struct Kept(Vec<std::rc::Rc<dyn nsh_core::element::CallbackHandle>>);
+
+    impl PartialEq for Kept {
+        fn eq(&self, _: &Self) -> bool {
+            false
+        }
+    }
+
+    impl nsh_core::element::JsValue for Kept {
+        fn ts_type(_: &mut nsh_core::element::TsTypes) -> String {
+            "(() => unknown)[]".into()
+        }
+
+        fn from_js(
+            value: nsh_core::element::JsIn<'_>,
+        ) -> Result<Self, nsh_core::element::PropError> {
+            let mut kept = Vec::new();
+            for i in 0..value.array_len()?.unwrap_or(0) {
+                kept.extend(value.host().callback(value.index(i)?.get().raw()));
+            }
+            Ok(Kept(kept))
+        }
+
+        fn to_js<'a>(
+            &self,
+            host: &'a dyn nsh_core::element::JsHost,
+        ) -> Result<nsh_core::element::JsOwned<'a>, nsh_core::element::PropError> {
+            Ok(nsh_core::element::JsOwned::new(host, host.undefined()))
+        }
+    }
+
+    /// A component given functions in a prop's data.
+    #[derive(Default)]
+    struct Keeper;
+
+    #[derive(Clone, PartialEq, nsh_core::prelude::Props)]
+    struct KeeperProps {
+        #[prop(default)]
+        items: nsh_core::element::Prop<Option<Kept>>,
+    }
+
+    impl nsh_core::prelude::Component for Keeper {
+        type Props = KeeperProps;
+        type Event = nsh_core::prelude::NoEvent;
+
+        fn view(
+            _: KeeperProps,
+            _: nsh_core::prelude::Scope<Self::Event>,
+        ) -> impl nsh_core::prelude::IntoElement {
+            nsh_core::prelude::view()
+        }
+    }
+
+    fn keeper_host() -> Host {
+        let mut registry = nsh_core::element::Registry::ui_set("test/keeper");
+        registry.register::<Keeper>();
+        let host = Host::with_options(crate::HostOptions {
+            ui_sets: vec![registry],
+            ..Default::default()
+        })
+        .unwrap();
+        host.with_raw(|raw| {
+            // SAFETY: the host owns the live context for this closure.
+            let cx = unsafe { rquickjs::Ctx::from_raw(std::ptr::NonNull::new_unchecked(raw)) };
+            crate::reactive::install_globals(&cx);
+        });
+        // A component whose owner is gone, as one closed.
+        host.eval_source(
+            r#"
+            import { Keeper } from "test/keeper";
+            globalThis.closed = (props) => {
+                let node;
+                __nsh_reactive.createRoot(dispose => { node = Keeper(props); dispose(); });
+                return node;
+            };
+            "#,
+        )
+        .unwrap();
+        host
+    }
+
+    /// What Rust keeps of `ops`' props, as the core does: by node.
+    fn kept_of(ops: Vec<Op>) -> Vec<(NodeId, Kept)> {
+        let mut kept = Vec::new();
+        for op in ops {
+            if let Op::SetProp {
+                id,
+                prop: nsh_core::Prop::RustProp(_, Some(value)),
+            } = op
+            {
+                kept.extend(value.take::<Option<Kept>>().flatten().map(|v| (id, v)));
+            }
+        }
+        kept
+    }
+
+    /// What the function `handle` keeps returns, as a string; `None` once
+    /// it is gone.
+    fn call_kept(host: &Host, handle: &dyn nsh_core::element::CallbackHandle) -> Option<String> {
+        host.with_raw(|cx| {
+            let call = crate::classes::host_outside_calls(cx);
+            let f = crate::web::js::V::own(cx, crate::classes::from_raw(handle.value(&call)?));
+            let r = crate::web::js::call(cx, f.raw(), super::UNDEFINED, &[]).ok()?;
+            crate::web::js::to_string(cx, r.raw()).ok()
+        })
+    }
+
+    /// A render the core asked for before the component's node was collected
+    /// comes with a function that is gone: nothing is rendered, and the value
+    /// made for it goes too.
+    #[test]
+    fn rendering_with_a_function_that_is_gone_keeps_nothing() {
+        let host = keeper_host();
+        host.eval_source(
+            r#"
+            (() => { const node = closed({ items: [() => node] }); })();
+            "#,
+        )
+        .unwrap();
+        let kept = kept_of(host.take_ops().ops);
+        let (node, func) = (kept[0].0, kept[0].1.0[0].clone());
+        host.collect_garbage();
+        assert!(call_kept(&host, &*func).is_none(), "the node is collected");
+        let render = |call| {
+            host.deliver(nsh_core::element::JsEvent::Render {
+                host: node,
+                prop: "$data",
+                key: "a".into(),
+                value: std::rc::Rc::new(vec![1.0f64, 2.0]),
+                inline: false,
+                func: Some(func.clone()),
+                call,
+            });
+        };
+        render(true);
+        render(false);
+        host.collect_garbage();
+        let (_, before) = host.heap_usage();
+        for _ in 0..100 {
+            render(true);
+            render(false);
+        }
+        host.collect_garbage();
+        assert_eq!(host.heap_usage().1, before);
     }
 }

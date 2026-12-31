@@ -34,6 +34,8 @@ function App() {
           testID="inner"
           style={{ height: 40 }}
           onMouseEnter={() => note("in inner")}
+          onFileDragOver={(e) => note(`over ${e.position.x} ${e.modifiers.shift}`)}
+          onFileDrop={(e) => note(`drop ${e.modifiers.shift}`)}
           onMouseMove={(e) => note(`move ${e.position.x},${e.position.y} ${e.pagePosition.x},${e.pagePosition.y}${e.modifiers.shift ? " shift" : ""}${e.pressedButton ? " " + e.pressedButton : ""}`)}
         />
       </View>
@@ -187,7 +189,12 @@ fn mouse_handlers_are_in_the_event_masks_and_hear_their_events() {
     );
     assert_eq!(
         events(inner),
-        mask(&[EventKind::MouseEnter, EventKind::MouseMove])
+        mask(&[
+            EventKind::MouseEnter,
+            EventKind::MouseMove,
+            EventKind::FileDragOver,
+            EventKind::FileDrop
+        ])
     );
 
     // As a desktop raises them: out from the inside, in from the outside.
@@ -262,6 +269,33 @@ fn a_move_with_a_button_down_reaches_on_mouse_move_with_the_button() {
     assert!(moves.len() < 20, "moves are merged: {log}");
     assert!(moves.iter().all(|m| m.ends_with(" left")), "{log}");
     assert_eq!(moves.last(), Some(&"move 20,2 30,12 left"), "{log}");
+}
+
+#[test]
+fn a_file_drags_moves_are_merged_and_all_come_before_the_drop() {
+    let (engine, rx) = start("file-drag");
+    let (_, _, inner) = first_frame(&rx);
+    let control = engine.control();
+    for x in 1..=20 {
+        control.dispatch_event(inner, EventKind::FileDragOver, at(x as f32, x == 20, None));
+    }
+    control.dispatch_event(
+        inner,
+        EventKind::FileDrop,
+        EventPayload::FileDropAt {
+            uris: vec!["file:///tmp/a.txt".into()],
+            page_position: nsh_core::geometry::point(px(20.0), px(2.0)),
+            modifiers: Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+        },
+    );
+    let log = until(&rx, "the drag's moves followed by the drop", |l| {
+        l.contains("drop ")
+    });
+    assert!(log.ends_with("over 20 true|drop true"), "{log}");
+    assert!(log.matches("over ").count() < 20, "moves are merged: {log}");
 }
 
 #[test]

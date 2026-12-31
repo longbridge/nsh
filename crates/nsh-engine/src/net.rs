@@ -30,7 +30,7 @@ use std::{
 };
 
 use ureq::{
-    Agent, ResponseExt, SendBody, http,
+    Agent, AsSendBody, Body, ResponseExt, SendBody, http,
     unversioned::{
         resolver::DefaultResolver,
         transport::{
@@ -414,6 +414,23 @@ impl Read for BodyReader {
     }
 }
 
+/// Runs `request`, on Windows through the proxy set there when the
+/// environment names none.
+fn send(
+    agent: &Agent,
+    #[cfg_attr(not(windows), allow(unused_variables))] url: &str,
+    request: http::Request<impl AsSendBody>,
+) -> Result<http::Response<Body>, ureq::Error> {
+    #[cfg(windows)]
+    if agent.config().proxy().is_none()
+        && let Some(proxy) = nsh_core::system_proxy::for_url(url)
+        && let Ok(proxy) = ureq::Proxy::new(&proxy)
+    {
+        return agent.run(agent.configure_request(request).proxy(Some(proxy)).build());
+    }
+    agent.run(request)
+}
+
 /// Makes the request and reports its response, on the request's thread.
 fn run(
     agent: &Agent,
@@ -433,7 +450,8 @@ fn run(
         builder = builder.header(name, value);
     }
     let mut response = match (request.body, body) {
-        (HttpBody::Bytes(bytes), _) => agent.run(builder.body(bytes)?)?,
+        (HttpBody::Bytes(bytes), _) => send(agent, &request.url, builder.body(bytes)?)?,
+        (HttpBody::Shared(bytes), _) => send(agent, &request.url, builder.body(bytes.bytes())?)?,
         (HttpBody::Stream, Some(chunks)) => {
             let reader = BodyReader {
                 chunks,
@@ -442,9 +460,13 @@ fn run(
                 events: events.clone(),
                 done: false,
             };
-            agent.run(builder.body(SendBody::from_owned_reader(reader))?)?
+            send(
+                agent,
+                &request.url,
+                builder.body(SendBody::from_owned_reader(reader))?,
+            )?
         }
-        _ => agent.run(builder.body(())?)?,
+        _ => send(agent, &request.url, builder.body(())?)?,
     };
     let url = response.get_uri();
     let redirected = *url != requested;
@@ -848,6 +870,24 @@ mod tests {
         drop(task);
         assert!(closes(&mut peer), "the connection stayed open");
         ends(&rx);
+    }
+
+    #[test]
+    fn shared_bytes_are_sent_at_their_length() {
+        use std::io::Read as _;
+        let (tx, received) = channel();
+        let base = serve(move |s, _, headers| {
+            let length = (headers.iter()).find(|(name, _)| name == "content-length");
+            let mut body = vec![0; length.map_or(0, |(_, n)| n.parse().expect("length"))];
+            s.read_exact(&mut body).expect("body");
+            let _ = tx.send(body);
+            respond(s, "200 OK", b"");
+        });
+        let bytes: Vec<u8> = (0..200_000u32).map(|n| n as u8).collect();
+        let mut r = request("PUT", &base);
+        r.body = HttpBody::Shared(bytes.clone().into());
+        let (_task, _rx) = start(r);
+        assert!(received.recv_timeout(WAIT).expect("no request") == bytes);
     }
 
     #[test]

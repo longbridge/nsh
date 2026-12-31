@@ -1,13 +1,163 @@
 ---
 title: nshm
-description: "nshm (NSH modules): packages of components, modules and classes that any Native Shell app installs with nsh add, as Rust crates or pure TSX; versions, the lock file, the shared installation, platform nshm, and how to write and publish one."
+description: "nshm (NSH modules): write your app's own Rust in ext/ and import it from TSX, or install published packages of components, modules and classes with nsh add; versions, the lock file, nsh-extra, platform nshm, and how to write and publish one."
 order: 20
 group: rust
 ---
 
 # nshm
 
-An **nshm** (NSH module) is a package that gives Native Shell apps components, modules and classes, as a crate gives Rust programs code. It comes in two kinds:
+An **nshm** (NSH module) is a package of components, modules and classes that a Native Shell app imports. An app gets its nshm in two ways:
+
+- **Write your own in `ext/`.** This is how a TSX app adds Rust of its own, and where most apps start. The code stays in the app's repository, and nothing is published. See [An app's own Rust](#an-apps-own-rust-ext).
+- **Install a published one.** `nsh add` installs components and features that others wrote, including NSH's official [`nsh-extra`](#nsh-extra). See [Using an nshm](#using-an-nshm).
+
+TSX imports both the same way.
+
+## An app's own Rust: `ext/`
+
+A TSX app that needs Rust of its own (a scanner, a parser, a database, a native view) keeps it in `ext/`, beside `src/`: `src/` holds the app's TSX, `ext/` its Rust, one nshm crate per directory. The app lists each in `nsh.json` `"dependencies"` by path and imports it from TSX like any other nshm.
+
+Start a new app this way with the `mixed` template:
+
+```sh
+nsh init my-app --template mixed
+```
+
+In an app you already have, create the crate and add `nsh-core` to it:
+
+```sh
+cargo new --lib ext/my-app-native
+cargo add nsh-core --manifest-path ext/my-app-native/Cargo.toml
+```
+
+Write the Rust, and register what TSX can import in `#[native_module]`:
+
+```rust
+// ext/my-app-native/src/lib.rs
+use nsh_core::prelude::*;
+
+/// Text helpers.
+#[module]
+pub struct Format;
+
+#[module]
+impl Format {
+    /// "once", "twice", "3 times".
+    pub fn times(count: u32) -> String {
+        match count {
+            1 => "once".to_owned(),
+            2 => "twice".to_owned(),
+            n => format!("{n} times"),
+        }
+    }
+}
+
+#[native_module("my-app-native")]
+fn native(registry: &mut Registry) {
+    registry.module::<Format>();
+}
+```
+
+List the crate in `nsh.json`:
+
+```sh
+nsh add --path ext/my-app-native
+```
+
+Then import it from TSX. `nsh` generates its TypeScript declarations from the Rust signatures and builds the crate into the app:
+
+```tsx
+// App.tsx
+import { mount, signal, Text, View } from "nsh";
+import { Format } from "my-app-native";
+
+function App() {
+  const count = signal(1);
+  return (
+    <View class="flex-1 items-center justify-center" onPress={() => count.set(count() + 1)}>
+      <Text class="text-foreground">{`Opened ${Format.times(count())}`}</Text>
+    </View>
+  );
+}
+
+mount(() => <App />);
+```
+
+A crate can also export classes, and components for views that must be native ([A Rust nshm](#a-rust-nshm)). If it needs a permission or a system library, it declares that in its own `Cargo.toml` ([What the packaged app needs](#what-the-packaged-app-needs)). It can also [wrap a native SDK](#wrapping-a-native-sdk).
+
+The app's directory then looks like this:
+
+```text
+my-app/
+├── App.tsx                    the entry
+├── src/                       the app's TSX modules
+├── ext/                       the app's Rust
+│   └── my-app-native/
+│       ├── Cargo.toml         nsh-core and the crate's own dependencies
+│       └── src/lib.rs         #[native_module("my-app-native")]
+├── nsh.json                   "dependencies": { "my-app-native": { "path": "ext/my-app-native" } }
+└── nsh.lock
+```
+
+[Disktree](https://github.com/huacnlee/disktree), a disk usage analyzer, is built this way: its UI is TSX in `App.tsx` and `src/`, and its file system scanner, an SQLite index and file removal are Rust in `ext/disktree-native`:
+
+```json
+// nsh.json
+{
+  "name": "disktree",
+  "dependencies": {
+    "disktree-native": { "path": "ext/disktree-native" }
+  }
+}
+```
+
+```rust
+// ext/disktree-native/src/lib.rs (abridged)
+mod scanner;
+
+use nsh_core::prelude::*;
+
+/// Scans, browses and removes entries using the native disk index.
+#[module]
+pub struct DiskTree;
+
+#[module]
+impl DiskTree {
+    /// Runs a filesystem operation with a JSON payload and returns its JSON result.
+    pub async fn request(route: String, body: String) -> Result<String, String> {
+        // An `async fn` returns a Promise to TSX; `blocking` keeps the
+        // file system work off the UI thread.
+        blocking(move || scanner::dispatch(&route, &body)).await
+    }
+}
+
+#[native_module("disktree-native")]
+fn native(registry: &mut Registry) {
+    registry.module::<DiskTree>();
+}
+```
+
+```ts
+// src/runtime.ts
+import { DiskTree } from "disktree-native";
+
+const result = JSON.parse(await DiskTree.request("/scan", JSON.stringify({ path })));
+```
+
+Why `ext/` rather than a crate at the app's root (`"rust": "."`):
+
+- **The same way as every other nshm.** The app's own Rust and the nshm it installs are listed, locked and built the same way, and moving a crate from `ext/` to crates.io or its own repository later only changes its `nsh.json` entry.
+- **Each crate on its own.** It has its own `Cargo.toml`, dependencies and tests (`cargo test` in its directory), and builds once, optimized, in `~/.nsh/builds` until it changes. The app's root stays a TSX project.
+- **Small interfaces.** TSX reaches the Rust only through what `#[native_module]` registers, with declarations generated from the Rust signatures (`.nsh/types/<crate>.d.ts`), so the boundary is typed and easy to see in review.
+
+Commit the crate's `Cargo.lock` with it: the first build in a checkout starts from the versions it pins. With several crates in `ext/`, make them members of one Cargo workspace so they share one lock; crates with a lock each start from none.
+
+Add another crate the same way. Keep UI in TSX and put in Rust what needs native speed, the platform, or the crates.io ecosystem.
+
+## Using an nshm
+
+A published nshm is how a feature reaches the apps that need it without being part of NSH: it ships on its own schedule, and only the apps that install it pay its size, build time and dependencies. It comes in two kinds:
 
 - A **Rust nshm** is a Rust crate, published on crates.io or Git. An app uses it from Rust and from TSX: the same implementation, native on every platform.
 - A **TSX nshm** is TSX, published as a Git repository with version tags or on crates.io. The app's bundle includes it, so an app that uses only TSX nshm needs no Rust, and the nshm ships with the app's packages and over-the-air updates.
@@ -85,10 +235,6 @@ pub fn App() -> impl IntoElement {
 }
 ```
 
-An nshm is how a feature reaches the apps that need it without being part of NSH: it ships on its own schedule, and only the apps that install it pay its size, build time and dependencies.
-
-## Using an nshm
-
 `nsh add` installs an nshm from crates.io, GitHub, any Git URL or a local directory:
 
 ```sh
@@ -118,7 +264,7 @@ nsh update nsh-omarchy     # only this one
 nsh remove nsh-omarchy     # out of nsh.json, nsh.lock and the app's crate
 ```
 
-Each version is installed once per machine, in `~/.nsh/nshms` (`NSH_HOME` moves `~/.nsh`), and every app that uses it shares that copy: `nsh-omarchy/0.3.2/` from crates.io, `github.com/acme/ui/1.4.0/` from a tag, `github.com/acme/ui/<commit>/` from a commit. A directory added with `--path` is read where it is.
+Each version is installed once per machine, in `~/.nsh/nshms` (`NSH_HOME` moves `~/.nsh`), and every app that uses it shares that copy: `nsh-omarchy/0.3.2/` from crates.io, `github.com/acme/ui/<commit>/` from Git. A Git nshm is installed by its commit, so every build takes the commit `nsh.lock` pins, also after a tag moved. A directory added with `--path` is read where it is.
 
 A target whose Rust comes entirely from installed nshm builds them once, optimized, in `~/.nsh/builds`. Apps with the same nshm share that build. After the first `nsh run`, the next start skips compiling until an nshm or nsh changes. Switching to this target keeps the local Cargo workspace for targets that link the app's own crates. Shared builds unused for 30 days are removed.
 
@@ -158,7 +304,8 @@ The other targets build none of its Rust: here `nsh run --target web` and `nsh p
 web runtime. `nsh.lock` is the same on every target. `nsh run`, `nsh dev` and `nsh package` link the nshm for the
 target they build, and `nsh test` for the one it runs on (this machine's OS when headless). `nsh check`, `nsh build`,
 `nsh publish` and `nsh dev --server-only` serve every target and link every nshm, so the app's TSX is checked against
-its declarations, and `.nsh/types` keeps them when a command for another target runs.
+its declarations, and `.nsh/types` keeps them when a command for another target runs. In a fresh checkout, where nothing
+is written yet, that command writes the declarations of what it links.
 
 On a target that leaves the nshm out, its module is not there. A static `import` of it fails the build, unless
 `"resolve"` `"alias"` gives the specifier a stand-in, as above: only the targets without the nshm use it, and the
@@ -180,7 +327,7 @@ crate, imported from `nsh-extra` in TSX and called as `nsh_extra::<module>` in R
 |---|---|---|
 | `camera` | `Camera` | Takes a photo with the system's camera on iOS and Android |
 | `location` | `Location` | Reads the device's position once the user allows it, on macOS, iOS, Android, Windows and the web |
-| `photos` | `Photos` | Reads the user's recent photos on iOS, once the user allows it |
+| `photos` | `Photos` | Reads the user's recent photos on iOS, once the user allows it, and lets the user pick a video on iOS and Android |
 | `push` | `Push` | Receives remote notifications from any push service on iOS, and on Android through the service's binding |
 | `share` | `Share` | Hands text, a link or local files to the system's share sheet on iOS, Android, macOS, Windows and the web |
 | `speech` | `Speech` | Turns what the user says into text as they speak, on macOS, iOS, Android, Windows and the web |
@@ -321,6 +468,49 @@ Photos.on("change", () => refreshStrip());
 The feature adds the library's usage description to the packaged iOS app (an app sets its own wording with
 `ios.infoPlist`'s `NSPhotoLibraryUsageDescription`). Rust code uses `nsh_extra::photos`, and a `PhotosBackend` set with
 `set_backend` answers in place of the system's library (an embedding app's own, or a test's).
+
+#### Picking a video
+
+`Photos.pickVideo()` shows the system's photo picker with the user's videos and resolves with the one the user chose,
+`null` when the user cancels. It needs no access to the library, so the app asks for none.
+
+```tsx
+import { signal, Text, Video, View } from "nsh";
+import { Photos } from "nsh-extra";
+
+function Clip() {
+  const src = signal("");
+  const pick = async () => {
+    const video = await Photos.pickVideo();
+    // video.size in pixels, upright; video.duration in seconds.
+    if (video) src.set(URL.createObjectURL(video.file));
+  };
+  return (
+    <View>
+      <View onPress={pick}><Text>Pick a video</Text></View>
+      <Video src={src()} class="h-80" />
+    </View>
+  );
+}
+```
+
+- `file` is a `File` with the video's name, type and size in bytes. Its bytes stay on disk, so a clip of hundreds of
+  megabytes does not fill the app's memory, and the file goes once the app holds the `File` no longer. Revoke its object
+  URL when it is not needed.
+- The video can hold the place it was filmed at, as its other metadata. Remove it before others get the video.
+- `duration` is 0 when the file does not say how long it is, as some screen recordings on Android.
+- The promise resolves after the picker has closed, so show that the app is waiting. A video stored only in the cloud is
+  downloaded first. iOS converts one in HEVC to H.264, which takes a while for a long video. On Android the video comes
+  as it is, so another device may not play its format.
+- It rejects when the video cannot be read, with the code `ENOSPC` when the device has no room for it. A cancel is always
+  `null`. One picker shows at a time.
+- It is available on iOS and Android. An Android device without the system's photo picker shows its file picker with
+  videos. Elsewhere it rejects with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`. Desktop apps choose a video with
+  `FileDialog.openFile`, web apps with `Picker.pickFiles`.
+- It needs the `picker` capability, as the rest of `Photos` does.
+
+Rust code calls `nsh_extra::photos::pick_video`, whose `PickedVideo` has the `file`, with its bytes and its size in
+pixels, and the `duration`; a `PhotosBackend` answers it with its `pick_video`.
 
 #### The embedded picker
 
@@ -748,77 +938,6 @@ await app.waitFor("text:hello");
 await app.fake("nsh-extra/speech", "end");
 ```
 
-## An app's own Rust: `ext/`
-
-A TSX app that needs Rust of its own (a scanner, a parser, a database, a native view) keeps it in `ext/`, beside `src/`: `src/` holds the app's TSX, `ext/` its Rust, one nshm crate per directory. The app lists each in `nsh.json` `"dependencies"` by path and imports it from TSX like any other nshm. `nsh init --template mixed` starts an app this way.
-
-```text
-my-app/
-├── App.tsx                    the entry
-├── src/                       the app's TSX modules
-├── ext/                       the app's Rust
-│   └── my-app-native/
-│       ├── Cargo.toml         nsh-core and the crate's own dependencies
-│       └── src/lib.rs         #[native_module("my-app-native")]
-├── nsh.json                   "dependencies": { "my-app-native": { "path": "ext/my-app-native" } }
-└── nsh.lock
-```
-
-[Disktree](https://github.com/huacnlee/disktree), a disk usage analyzer, is built this way: its UI is TSX in `App.tsx` and `src/`, and its file system scanner, an SQLite index and file removal are Rust in `ext/disktree-native`:
-
-```json
-// nsh.json
-{
-  "name": "disktree",
-  "dependencies": {
-    "disktree-native": { "path": "ext/disktree-native" }
-  }
-}
-```
-
-```rust
-// ext/disktree-native/src/lib.rs (abridged)
-mod scanner;
-
-use nsh_core::prelude::*;
-
-/// Scans, browses and removes entries using the native disk index.
-#[module]
-pub struct DiskTree;
-
-#[module]
-impl DiskTree {
-    /// Runs a filesystem operation with a JSON payload and returns its JSON result.
-    pub async fn request(route: String, body: String) -> Result<String, String> {
-        // An `async fn` returns a Promise to TSX; `blocking` keeps the
-        // file system work off the UI thread.
-        blocking(move || scanner::dispatch(&route, &body)).await
-    }
-}
-
-#[native_module("disktree-native")]
-fn native(registry: &mut Registry) {
-    registry.module::<DiskTree>();
-}
-```
-
-```ts
-// src/runtime.ts
-import { DiskTree } from "disktree-native";
-
-const result = JSON.parse(await DiskTree.request("/scan", JSON.stringify({ path })));
-```
-
-Why `ext/` rather than a crate at the app's root (`"rust": "."`):
-
-- **The same way as every other nshm.** The app's own Rust and the nshm it installs are listed, locked and built the same way, and moving a crate from `ext/` to crates.io or its own repository later only changes its `nsh.json` entry.
-- **Each crate on its own.** It has its own `Cargo.toml`, dependencies and tests (`cargo test` in its directory), and builds once, optimized, in `~/.nsh/builds` until it changes. The app's root stays a TSX project.
-- **Small interfaces.** TSX reaches the Rust only through what `#[native_module]` registers, with declarations generated from the Rust signatures (`.nsh/types/<crate>.d.ts`), so the boundary is typed and easy to see in review.
-
-Commit the crate's `Cargo.lock` with it: the first build in a checkout starts from the versions it pins. With several crates in `ext/`, make them members of one Cargo workspace so they share one lock; crates with a lock each start from none.
-
-Add another crate with `cargo new --lib ext/<name>`, give it a `#[native_module("<name>")]`, and run `nsh add --path ext/<name>`. Keep UI in TSX and put in Rust what needs native speed, the platform, or the crates.io ecosystem; a crate exports components too when a view must be native ([A Rust nshm](#a-rust-nshm)).
-
 ## Writing an nshm
 
 ### A Rust nshm
@@ -869,7 +988,7 @@ pub fn Gauge(props: GaugeProps) -> impl IntoElement {
 }
 ```
 
-The NSH versions an nshm builds with are its own `nsh-core` requirement (`nsh-core = "0.6"`, or its workspace's with `nsh-core.workspace = true`), which `nsh add` checks against the running `nsh` before anything compiles. An nshm developed in a Cargo workspace takes its version and this requirement from the workspace as Cargo does, its own manifest's when it is the workspace's root package. Its TypeScript declarations are generated from its Rust types, so apps check their TSX against it as they do against their own crate.
+The NSH versions an nshm builds with are its own `nsh-core` requirement (`nsh-core = "0.6"`, or its workspace's with `nsh-core.workspace = true`), which `nsh` checks before anything compiles: one written for an earlier NSH builds with the running one, and one that needs a later NSH is refused. An nshm developed in a Cargo workspace takes its version and this requirement from the workspace as Cargo does, its own manifest's when it is the workspace's root package. Its TypeScript declarations are generated from its Rust types, so apps check their TSX against it as they do against their own crate.
 
 [nsh-omarchy's `src/lib.rs`](https://github.com/native-shell/nsh-omarchy/blob/main/src/lib.rs) is a complete one: its components, exported to TSX by `#[native_module("nsh-omarchy")]`, with the `Omarchy` theme module.
 
@@ -963,6 +1082,7 @@ libraries = ["android/libs/scanner-glue.jar"]
 | `macos.infoPlistStrings` | The text of those keys in other languages, as `ios.infoPlistStrings` |
 | `macos.entitlements` | The macOS app's entitlements |
 | `android.permissions` | `<uses-permission>` elements, named as in `nsh.json` (`CAMERA` is `android.permission.CAMERA`), either a string or `{ name, maxSdkVersion?, usesPermissionFlags? }` (for example `{ name = "BLUETOOTH_SCAN", usesPermissionFlags = "neverForLocation" }`) |
+| `android.features` | `<uses-feature>` elements, by their full names, either a string (required) or `{ name, required? }`. An nshm that declares `CAMERA` and works without a camera adds `{ name = "android.hardware.camera", required = false }` and the same for `android.hardware.camera.autofocus`, which `CAMERA` also stands for, so Google Play goes on offering the app to devices without one ([Hardware features](./packaging.md#hardware-features)) |
 | `android.queries` | `<intent>`, `<package>` and `<provider>` elements of the manifest's `<queries>` |
 | `android.application` | `<service>`, `<receiver>`, `<provider>`, `<activity>` and `<meta-data>` elements of `<application>`; `${applicationId}` is the app's package, other placeholders the app's `android.manifestPlaceholders` |
 | `android.libraries` | Java libraries, jar, Android library (`.aar`) and dex files relative to the crate's `Cargo.toml`, packaged as `nsh.json`'s `android.libraries` are ([Java code](./packaging.md#java-code)) |
@@ -980,7 +1100,7 @@ the app's, set in its `nsh.json`. The version of an Android library two crates c
 the app lists in its own `android.libraries`. When two libraries define a resource of one name, a library the app
 lists wins, then the crate whose name sorts first ([Java code](./packaging.md#java-code)).
 
-The app's own `nsh.json` wins: a key it sets keeps its value, arrays (such as `UIBackgroundModes`) are joined, and any permission it lists in `android.permissions` keeps its own attributes (overriding crates and AAR libraries, except permissions NSH declares unconditionally for its own built-in features). Across crates and AAR libraries, the wider `maxSdkVersion` wins (leaving it out covers all API levels). When two crates set one key to different values (two usage descriptions of the camera, or different `usesPermissionFlags` for the same Android permission across crates or AAR libraries, including setting `"neverForLocation"` vs leaving it out), the app chooses by setting the key in `ios.infoPlist`, `ios.entitlements`, `macos.infoPlist`, `macos.entitlements` or `android.permissions`; until it does, Android builds (both packaging and `nsh run --target android`) or packaging for the affected Apple platform stop with an error naming both sources. Keys NSH sets itself (the bundle's identifier, version and the like) are not the crates'.
+The app's own `nsh.json` wins: a key it sets keeps its value, arrays (such as `UIBackgroundModes`) are joined, and any permission it lists in `android.permissions` keeps its own attributes (overriding crates and AAR libraries, except permissions NSH declares unconditionally for its own built-in features). Across crates and AAR libraries, the wider `maxSdkVersion` wins (leaving it out covers all API levels), and a feature is required when one of them requires it, unless the app lists it in `android.features`. When two crates set one key to different values (two usage descriptions of the camera, or different `usesPermissionFlags` for the same Android permission across crates or AAR libraries, including setting `"neverForLocation"` vs leaving it out), the app chooses by setting the key in `ios.infoPlist`, `ios.entitlements`, `macos.infoPlist`, `macos.entitlements` or `android.permissions`; until it does, Android builds (both packaging and `nsh run --target android`) or packaging for the affected Apple platform stop with an error naming both sources. Keys NSH sets itself (the bundle's identifier, version and the like) are not the crates'.
 
 A crate translates the keys the crates set in `ios.infoPlist` (`macos.infoPlist` in `macos.infoPlistStrings`), as
 they word them; a translation of a key no crate sets with the app's features (one of a feature that is off) is left out
@@ -1047,7 +1167,7 @@ fn main() {
 
 ### A TSX nshm
 
-A TSX nshm is a folder, usually a whole Git repository, whose `nsh.json` describes it: its package name and version, the NSH versions it works with, and what it exports, each specifier with its TSX entry file:
+A TSX nshm is a folder, usually a whole Git repository, whose `nsh.json` describes it: its package name and version, the earliest NSH it works with (`"nsh"`; later releases accept it too), and what it exports, each specifier with its TSX entry file:
 
 ```json
 {
@@ -1098,6 +1218,8 @@ include = ["nsh.json", "src/**"]
 Leave `name` and `version` out of this `nsh.json`: they come from the crate. Publish it with `cargo publish`, and apps install it with `nsh add acme-badge`. The crate only carries the TSX, so these apps still need no Rust. They need NSH 0.9 or later.
 
 A Rust nshm can export TSX as well, by the same `"exports"` in an `nsh.json` beside its `Cargo.toml`: TSX helpers written on top of its native module. Its name and version are then its crate's.
+
+A TSX nshm that ships translated UI text loads its strings with `addTranslations` and declares its keys on `Translations` in `nsh/i18n` so `nsh check` accepts them in apps with their own `locales/` ([Translations in packages](./i18n.md#translations-in-packages)).
 
 ### Dependencies
 

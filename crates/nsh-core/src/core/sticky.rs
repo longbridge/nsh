@@ -43,6 +43,7 @@ impl<M: TextEngine> Core<M> {
         }
         self.sticky_changed = true;
         if was != is {
+            self.anchor_path_changed(key);
             self.invalidate_parent_column(key);
             self.sync_reclaim_self(key);
             self.restack(key);
@@ -221,7 +222,7 @@ impl<M: TextEngine> Core<M> {
 
     /// The scroll view around `key` (a `Scroll`, or a list of its own) and
     /// whether it scrolls sideways; `None` at a root view.
-    fn sticky_scroller(&self, key: Key) -> Option<(Key, bool)> {
+    pub(super) fn sticky_scroller(&self, key: Key) -> Option<(Key, bool)> {
         let mut k = self.nodes[key as usize].parent;
         while k != NO_KEY {
             let n = &self.nodes[k as usize];

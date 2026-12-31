@@ -320,6 +320,10 @@ impl Script {
     pub(crate) fn host_reply(&self, id: u64, result: Result<nsh_core::JsonValue, String>) {
         self.0.host_reply(id, result);
     }
+    // No stand-in answers here: they are `nsh test`'s, headless.
+    pub(crate) fn throw_module_fake(&self, id: u64, e: &nsh_core::element::Exception) {
+        self.0.host_reply(id, Err(e.message.clone()));
+    }
     pub(crate) fn animations_finished(&self, finished: &[nsh_core::animation::Finished]) {
         self.0.animations_finished(finished);
     }

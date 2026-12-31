@@ -8,7 +8,13 @@
 //! leave; the preview shows while it drags. A held drag scrolls the scroll
 //! view near whose edge it is.
 
-use nsh_core::{Size, geometry::point, platform::Os, prelude::*};
+use nsh_core::{
+    Size,
+    geometry::point,
+    keymap::{OverFocused, When},
+    platform::Os,
+    prelude::*,
+};
 use nsh_engine::EngineConfig;
 use nsh_testing::{DragOptions, Headless};
 
@@ -58,9 +64,16 @@ fn Board() -> impl IntoElement {
 }
 
 fn start() -> Headless {
+    start_with::<Board>()
+}
+
+fn start_with<C: Component>() -> Headless
+where
+    C::Props: Default,
+{
     let mut config = EngineConfig {
         viewport: Size::new(px(400.0), px(600.0)),
-        ..EngineConfig::new(nsh_testing::windowed_root::<Board>())
+        ..EngineConfig::new(nsh_testing::windowed_root::<C>())
     };
     config.environment.os = Os::MacOs;
     let mut app = Headless::start(config).unwrap();
@@ -138,6 +151,42 @@ fn escape_cancels_a_drag_in_flight() {
     let log = log(&app);
     assert!(log.ends_with("leave accepting"), "{log}");
     assert!(!log.contains("dropped bot"), "{log}");
+}
+
+/// [`Board`] with a component's own Shift+Escape, over whatever has the
+/// focus.
+#[component]
+fn BoundBoard() -> impl IntoElement {
+    let pressed = signal(0);
+    on_key_with(
+        "shift+escape",
+        KeyOptions {
+            when: When::Always,
+            over_focused: OverFocused::Always,
+            ..Default::default()
+        },
+        move |_| pressed.update(|n| *n += 1),
+    );
+    view()
+        .child(Board::element(()))
+        .child(text(move || format!("Bound: {}", pressed.get())))
+}
+
+#[test]
+fn escape_with_shift_held_cancels_the_drag_before_a_components_binding() {
+    let mut app = start_with::<BoundBoard>();
+    let by = offset(&app, "id:bot", "id:accepting", 0.0);
+    app.drag_and_hold("id:bot", by, DragOptions::default())
+        .unwrap();
+    app.wait_for("text:/enter accepting/").unwrap();
+    app.press_key("shift+escape").unwrap();
+    app.wait_for("text:/leave accepting/").unwrap();
+    app.drop_held().unwrap();
+    assert!(!log(&app).contains("dropped bot"), "{}", log(&app));
+    app.wait_for("text:Bound: 0").unwrap();
+    // Without a drag it is the component's.
+    app.press_key("shift+escape").unwrap();
+    app.wait_for("text:Bound: 1").unwrap();
 }
 
 #[test]

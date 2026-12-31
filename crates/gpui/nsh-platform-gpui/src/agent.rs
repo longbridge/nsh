@@ -16,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gpui::{App, Context, Window, WindowHandle};
+use gpui::{AnyWindowHandle, App, Context, Entity, Pixels, WeakEntity, Window};
 use nsh_core::{
     NodeId, ROOT_ID,
     desktop::WindowState,
@@ -46,9 +46,10 @@ const CLICK_INTERVAL: Duration = Duration::from_millis(500);
 /// in points either way.
 const CLICK_DISTANCE: f32 = 5.0;
 
-/// The surface the agent acts on, by key (its calls must be `Send`).
+/// The view the agent acts on, wherever it is shown: filling a window (the
+/// development host's) or anywhere in an embedding app's.
 pub(crate) struct GpuiNative {
-    key: u64,
+    view: WeakEntity<AppView>,
     /// The root node of the window pointer input goes to.
     target: AtomicU32,
     /// The last primary press, which the next one may follow.
@@ -91,21 +92,77 @@ fn next_click(last: Option<Click>, target: NodeId, x: f32, y: f32, now: Instant)
     }
 }
 
-/// The window showing the surface `key`.
-fn window_of(key: u64, cx: &App) -> Option<WindowHandle<AppView>> {
-    cx.windows().into_iter().find_map(|handle| {
-        let handle = handle.downcast::<AppView>()?;
-        let shows = handle
-            .read_with(cx, |view, _| view.surface().key() == key)
-            .unwrap_or(false);
-        shows.then_some(handle)
-    })
+/// `view` and the open window it was drawn in last; `None` once either is
+/// gone.
+fn shown_in(view: &WeakEntity<AppView>, cx: &App) -> Option<(Entity<AppView>, AnyWindowHandle)> {
+    let view = view.upgrade()?;
+    let window = view.read(cx).surface().main_window.get()?;
+    cx.windows().contains(&window).then_some((view, window))
+}
+
+/// Whether `view` is all its window shows (its root view); else it is
+/// embedded among an embedding app's own views.
+fn fills_window(view: &Entity<AppView>, window: &Window) -> bool {
+    window.root::<AppView>().flatten().as_ref() == Some(view)
+}
+
+/// The part of `window` a picture of `view` shows, from its last frame:
+/// all of it (`None`) when the view fills it, else the view's own area less
+/// what the host's views clip.
+pub(crate) fn picture_area(
+    view: &WeakEntity<AppView>,
+    window: AnyWindowHandle,
+    cx: &mut App,
+) -> Result<Option<gpui::Bounds<Pixels>>, String> {
+    let gone = || "the window is gone".to_owned();
+    let (view, shown) = shown_in(view, cx).ok_or_else(gone)?;
+    if shown != window {
+        return Err("the app's view moved to another window".into());
+    }
+    window
+        .update(cx, |_, window, cx| {
+            if fills_window(&view, window) {
+                return Ok(None);
+            }
+            let rendered = gpui::Focusable::focus_handle(&view, cx).is_rendered(window);
+            rendered
+                .then(|| crate::beyond::surface_area(view.read(cx).surface()))
+                .flatten()
+                .filter(|area| !area.is_empty())
+                .map(Some)
+                .ok_or_else(|| {
+                    "the app's view is not on screen in the window it is embedded in".into()
+                })
+        })
+        .map_err(|_| gone())?
+}
+
+/// The pixels of `frame`, a picture of a window of `viewport` points, that
+/// are wholly inside `area` (window points): no pixel at a fractional edge
+/// has the host's content in it. `None` when there are none.
+fn crop(
+    frame: &::image::RgbaImage,
+    viewport: gpui::Size<Pixels>,
+    area: gpui::Bounds<Pixels>,
+) -> Option<::image::RgbaImage> {
+    /// Rounding errors of a whole pixel's edge.
+    const SLACK: f32 = 0.01;
+    let span = |from: Pixels, to: Pixels, points: Pixels, pixels: u32| {
+        let scale = pixels as f32 / f32::from(points);
+        let from = (f32::from(from) * scale - SLACK).ceil().max(0.0) as u32;
+        let to = (f32::from(to) * scale + SLACK).floor().max(0.0) as u32;
+        let to = to.min(pixels);
+        (from < to).then(|| (from, to - from))
+    };
+    let (x, width) = span(area.left(), area.right(), viewport.width, frame.width())?;
+    let (y, height) = span(area.top(), area.bottom(), viewport.height, frame.height())?;
+    Some(::image::imageops::crop_imm(frame, x, y, width, height).to_image())
 }
 
 impl GpuiNative {
-    pub(crate) fn new(key: u64) -> Self {
+    pub(crate) fn new(view: WeakEntity<AppView>) -> Self {
         GpuiNative {
-            key,
+            view,
             target: AtomicU32::new(ROOT_ID),
             last_click: Mutex::new(None),
         }
@@ -136,11 +193,10 @@ impl GpuiNative {
         f: impl FnOnce(&Rc<Surface>, &mut App) -> R + Send + 'static,
     ) -> Option<R> {
         let (tx, rx) = std::sync::mpsc::channel();
-        let key = self.key;
+        let view = self.view.clone();
         crate::rt::invoke(move || {
             crate::rt::on_app(move |cx| {
-                let surface = window_of(key, cx)
-                    .and_then(|h| h.read_with(cx, |view, _| view.surface().clone()).ok());
+                let surface = shown_in(&view, cx).map(|(view, _)| view.read(cx).surface().clone());
                 let r = surface.map(|surface| {
                     let r = f(&surface, cx);
                     crate::rt::flush(cx);
@@ -224,22 +280,24 @@ impl GpuiNative {
         })
     }
 
-    /// `f` with the window's view on the main thread, waited for (what it
-    /// changed drawn after); `None` once the window is gone.
+    /// `f` with the view and the window it is in on the main thread, waited
+    /// for (what it changed drawn after); `None` once the window is gone.
     fn on_main<R: Send + 'static>(
         &self,
         f: impl FnOnce(&mut AppView, &mut Window, &mut Context<AppView>) -> R + Send + 'static,
     ) -> Option<R> {
         let (tx, rx) = std::sync::mpsc::channel();
-        let key = self.key;
+        let view = self.view.clone();
         crate::rt::invoke(move || {
             crate::rt::on_app(move |cx| {
-                let r = window_of(key, cx).and_then(|handle| {
-                    handle
-                        .update(cx, |view, window, cx| {
-                            let r = f(view, window, cx);
-                            crate::rt::flush(cx);
-                            r
+                let r = shown_in(&view, cx).and_then(|(view, window)| {
+                    window
+                        .update(cx, |_, window, cx| {
+                            view.update(cx, |view, cx| {
+                                let r = f(view, window, cx);
+                                crate::rt::flush(cx);
+                                r
+                            })
                         })
                         .ok()
                 });
@@ -255,16 +313,13 @@ impl GpuiNative {
     /// draws no frames of its own.
     fn draw_dialog(&self) {
         let (tx, rx) = std::sync::mpsc::channel();
-        let key = self.key;
+        let view = self.view.clone();
         crate::rt::invoke(move || {
             crate::rt::on_app(move |cx| {
-                if let Some(handle) = window_of(key, cx)
-                    && handle
-                        .read_with(cx, |view, _| !crate::system::dialog_drawn(view.surface()))
-                        .unwrap_or(false)
+                if let Some((view, window)) = shown_in(&view, cx)
+                    && !crate::system::dialog_drawn(view.read(cx).surface())
                 {
-                    // The window's, not the view's: drawing renders the view.
-                    let window: gpui::AnyWindowHandle = handle.into();
+                    // Outside the view's update: drawing renders the view.
                     let _ = window.update(cx, |_, window, cx| window.draw(cx).clear(cx));
                 }
                 let _ = tx.send(());
@@ -333,7 +388,13 @@ impl GpuiNative {
                     crate::window::focus_window(window, cx);
                 }
                 let focus = gpui::Focusable::focus_handle(view, cx);
-                if !focus.is_focused(window) {
+                // In a window of its host's, a press takes the focus from
+                // the host's views only where the user's does.
+                let takes = surface.chrome.standalone()
+                    || crate::events::takes_focus(false, window.focused(cx).is_some(), || {
+                        crate::input::focusable_at(&surface, x, y)
+                    });
+                if takes && !focus.is_focused(window) {
                     window.focus(&focus, cx);
                 }
             }
@@ -381,12 +442,16 @@ impl Native for GpuiNative {
     }
 
     fn viewport(&self) -> Size<Points> {
-        self.on_main(|_, window, _| {
-            let size = window.viewport_size();
-            Size::new(
-                Points(f32::from(size.width)),
-                Points(f32::from(size.height)),
-            )
+        self.on_main(|view, window, cx| {
+            // Embedded, the app's window is the view: `bounds` and the
+            // points of the input are in it.
+            let (width, height) = if fills_window(&cx.entity(), window) {
+                let size = window.viewport_size();
+                (f32::from(size.width), f32::from(size.height))
+            } else {
+                view.surface().size()
+            };
+            Size::new(Points(width), Points(height))
         })
         .unwrap_or(Size::new(Points(0.0), Points(0.0)))
     }
@@ -425,6 +490,7 @@ impl Native for GpuiNative {
                         dx: dx / n as f32,
                         dy: dy / n as f32,
                         precise: true,
+                        notches: 0.0,
                         modifiers: Modifiers::default(),
                         time: surface.clock(),
                     },
@@ -504,6 +570,13 @@ impl Native for GpuiNative {
 
     fn mouse(&self) -> bool {
         true
+    }
+
+    // A touchpad's scroll without phases ends once it paused, and a snapping
+    // view then moves on to the next snap point.
+    fn scroll_ending(&self, id: NodeId) -> bool {
+        self.with_surface(move |s| scroll_in_motion(s, id))
+            .unwrap_or(false)
     }
 
     fn focused(&self) -> Option<NodeId> {
@@ -639,16 +712,13 @@ impl Native for GpuiNative {
 
     fn window_screenshot(&self, window: NodeId) -> Result<Vec<u8>, String> {
         let (tx, rx) = std::sync::mpsc::channel();
-        let key = self.key;
+        let view = self.view.clone();
         crate::rt::invoke(move || {
             crate::rt::on_app(move |cx| {
-                let main = window_of(key, cx);
-                let handle = match window {
-                    ROOT_ID => main.map(Into::into),
-                    id => main
-                        .and_then(|h| h.read_with(cx, |view, _| view.surface().clone()).ok())
-                        .and_then(|surface| crate::window::handle(&surface, id)),
-                };
+                let handle = shown_in(&view, cx).and_then(|(view, main)| match window {
+                    ROOT_ID => Some(main),
+                    id => crate::window::handle(view.read(cx).surface(), id),
+                });
                 let Some(handle) = handle else {
                     let _ = tx.send(Err(if window == ROOT_ID {
                         "the window is gone".to_owned()
@@ -661,12 +731,25 @@ impl Native for GpuiNative {
                     let png = match synth::frame(handle, cx).await {
                         None => Err("the window is gone".to_owned()),
                         Some(Err(err)) => Err(format!("{err:#}")),
-                        Some(Ok((frame, _))) => {
-                            let mut png = std::io::Cursor::new(Vec::new());
-                            frame
-                                .write_to(&mut png, ::image::ImageFormat::Png)
-                                .map(|()| png.into_inner())
-                                .map_err(|e| e.to_string())
+                        Some(Ok((frame, viewport))) => {
+                            // An embedded view's picture has nothing of its
+                            // host's around it.
+                            let area = match window {
+                                ROOT_ID => cx.update(|cx| picture_area(&view, handle, cx)),
+                                _ => Ok(None),
+                            };
+                            area.and_then(|area| match area {
+                                None => Ok(frame),
+                                Some(area) => crop(&frame, viewport, area)
+                                    .ok_or_else(|| "the app's view shows no pixel".to_owned()),
+                            })
+                            .and_then(|frame| {
+                                let mut png = std::io::Cursor::new(Vec::new());
+                                frame
+                                    .write_to(&mut png, ::image::ImageFormat::Png)
+                                    .map(|()| png.into_inner())
+                                    .map_err(|e| e.to_string())
+                            })
                         }
                     };
                     let _ = tx.send(png);
@@ -679,10 +762,14 @@ impl Native for GpuiNative {
     }
 
     fn resize(&self, width: Points, height: Points) -> Result<(), String> {
-        self.on_main(move |_, window, _| {
+        self.on_main(move |view, window, _| {
+            if !view.surface().chrome.standalone() {
+                return Err("the app is embedded: its host sizes the window".to_owned());
+            }
             window.resize(gpui::size(gpui::px(width.0), gpui::px(height.0)));
+            Ok(())
         })
-        .ok_or_else(|| "the window is gone".to_owned())
+        .unwrap_or_else(|| Err("the window is gone".to_owned()))
     }
 
     fn set_dark(&self, dark: bool) -> Result<(), String> {
@@ -694,8 +781,19 @@ impl Native for GpuiNative {
     }
 
     fn quit(&self) {
-        self.on_main(|_, window, _| window.remove_window());
+        self.on_main(|view, window, _| {
+            // An embedded view's window is its host's to close.
+            if view.surface().chrome.standalone() {
+                window.remove_window();
+            }
+        });
     }
+}
+
+/// Whether scroll view `id` has not come to rest.
+fn scroll_in_motion(surface: &Surface, id: NodeId) -> bool {
+    let view = surface.mounter.borrow().views.get(id);
+    view.is_some_and(|v| v.state().scroll.as_ref().is_some_and(|s| s.in_motion()))
 }
 
 /// The box `(x, y, width, height)` of a view (in its coordinates) in the
@@ -729,7 +827,67 @@ fn mapped_bounds(
 
 #[cfg(test)]
 mod tests {
+    use nsh_core::{MountItem, ScrollBehavior, ViewKind};
+
     use super::*;
+
+    #[test]
+    fn a_touchpad_scroll_is_ending_until_its_page_has_turned() {
+        let surface = Surface::new(Default::default());
+        let apply = |items: &[MountItem]| {
+            let mut mounter = surface.mounter.borrow_mut();
+            for item in items {
+                mounter.apply(&surface, item);
+            }
+            mounter.end_batch(&surface);
+        };
+        apply(&[
+            MountItem::Create {
+                id: 2,
+                kind: ViewKind::Scroll,
+            },
+            MountItem::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+            MountItem::Frame {
+                id: 2,
+                frame: Bounds::new(
+                    point(Points(0.0), Points(0.0)),
+                    Size::new(Points(200.0), Points(200.0)),
+                ),
+            },
+            MountItem::ScrollContent {
+                id: 2,
+                size: Size::new(Points(200.0), Points(1000.0)),
+            },
+            MountItem::ScrollBehavior {
+                id: 2,
+                behavior: Box::new(ScrollBehavior {
+                    paging: true,
+                    ..Default::default()
+                }),
+            },
+        ]);
+        let view = surface.mounter.borrow().views.get(2).unwrap();
+        let offset = || view.state().scroll.as_ref().unwrap().y.0;
+        assert!(!scroll_in_motion(&surface, 2));
+        // Less than half a page: it stands still, then moves on.
+        crate::scroll::wheel_begin(&surface, &view);
+        crate::scroll::wheel(&surface, &view, 0.0, 40.0);
+        assert_eq!(offset(), 40.0);
+        assert!(scroll_in_motion(&surface, 2));
+        crate::scroll::wheel_end(&surface, &view, 0.0, 0.0);
+        assert!(scroll_in_motion(&surface, 2));
+        let start = Instant::now();
+        while scroll_in_motion(&surface, 2) {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+            surface.tick();
+        }
+        assert_eq!(offset(), 200.0);
+    }
 
     #[test]
     fn presses_near_each_other_in_time_count_up() {
@@ -757,9 +915,55 @@ mod tests {
         );
     }
 
+    /// A window of 6 x 4 points whose view is at (2, 1), 3 x 2 points: its
+    /// pixels are white, the host's around it black.
+    fn window_with_a_view(scale: u32) -> ::image::RgbaImage {
+        ::image::RgbaImage::from_fn(6 * scale, 4 * scale, |x, y| {
+            let inside = (2 * scale..5 * scale).contains(&x) && (scale..3 * scale).contains(&y);
+            ::image::Rgba([if inside { 255 } else { 0 }; 4])
+        })
+    }
+
+    fn cropped(frame: &::image::RgbaImage, area: [f32; 4]) -> Option<::image::RgbaImage> {
+        let [x, y, width, height] = area.map(gpui::px);
+        let viewport = gpui::size(gpui::px(6.0), gpui::px(4.0));
+        let area = gpui::Bounds::new(gpui::point(x, y), gpui::size(width, height));
+        crop(frame, viewport, area)
+    }
+
+    #[test]
+    fn a_picture_of_an_embedded_view_has_only_its_own_pixels() {
+        for scale in [1, 2, 3] {
+            let frame = window_with_a_view(scale);
+            let view = cropped(&frame, [2.0, 1.0, 3.0, 2.0]).unwrap();
+            assert_eq!(view.dimensions(), (3 * scale, 2 * scale));
+            assert!(view.pixels().all(|p| p.0 == [255; 4]), "at {scale}x");
+        }
+    }
+
+    #[test]
+    fn a_picture_leaves_out_pixels_shared_with_the_host() {
+        // Edges at a third of a pixel: the pixels they cut are not the
+        // view's alone.
+        let frame = window_with_a_view(2);
+        let view = cropped(&frame, [1.8, 0.8, 3.4, 2.4]).unwrap();
+        assert_eq!(view.dimensions(), (6, 4));
+        assert!(view.pixels().all(|p| p.0 == [255; 4]));
+    }
+
+    #[test]
+    fn a_picture_stops_at_the_windows_edges() {
+        let frame = window_with_a_view(2);
+        let past = cropped(&frame, [4.0, -3.0, 10.0, 20.0]).unwrap();
+        assert_eq!(past.dimensions(), (4, 8));
+        assert!(cropped(&frame, [6.0, 0.0, 3.0, 2.0]).is_none());
+        assert!(cropped(&frame, [-3.0, 0.0, 2.0, 2.0]).is_none());
+        assert!(cropped(&frame, [2.0, 1.0, 0.2, 2.0]).is_none());
+    }
+
     #[test]
     fn the_agents_quick_presses_double_click_and_others_end_the_run() {
-        let native = GpuiNative::new(0);
+        let native = GpuiNative::new(WeakEntity::new_invalid());
         let at = point(Points(20.0), Points(20.0));
         assert_eq!(native.click_count(at), 1);
         assert_eq!(native.click_count(at), 2);
@@ -769,7 +973,7 @@ mod tests {
 
     #[test]
     fn the_agents_wait_for_the_app_to_settle_is_not_time_between_clicks() {
-        let native = GpuiNative::new(0);
+        let native = GpuiNative::new(WeakEntity::new_invalid());
         let at = point(Points(20.0), Points(20.0));
         assert_eq!(native.click_count(at), 1);
         // As if the last press had been a whole interval ago, and the

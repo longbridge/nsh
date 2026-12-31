@@ -19,8 +19,13 @@ function play(tile: HTMLElement) {
   if (!video.src) {
     video.src = video.dataset.src!;
     // Shown from its first frame on, which is the still: nothing jumps.
-    video.addEventListener('playing', () => {
+    const shown = () => {
       if (tile.dataset.active !== undefined && !video.paused) video.dataset.playing = '';
+    };
+    video.addEventListener('playing', shown);
+    // WebKit on Linux may play a loop that was taken back to its start and never say `playing`: its clock tells.
+    video.addEventListener('timeupdate', () => {
+      if (video.dataset.playing === undefined && video.currentTime > 0) shown();
     });
   }
   // Refused in a power-saving mode, or stopped before it started: the still stays.

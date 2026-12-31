@@ -524,11 +524,17 @@ list(move || messages.with(Vec::len), move |at| bubble(messages, at))
     .flex_1()
 ```
 
+<a id="following-the-end-of-a-list-that-is-not-inverted"></a>
+
 ### 让非倒置列表跟随末尾
 
 按阅读顺序排列（最早的在前）的列表也可以跟随末尾：在 Rust 中用 `.follow_end(px(40.0))`，在 TSX 中用 `maintainVisibleContentPosition={{ autoscrollToBottomThreshold: 40 }}`，当用户停在末尾（或距离末尾不超过 40 点）时，列表会随内容增长停留在末尾：流式写入最后一项的回复、追加的新消息、键盘让列表变矮。用户往上滚得更远时，可见内容保持不动，新内容在其下方增长。在可见条目之上插入的条目从不会移动它们，无论是否设置该选项。
 
 设置 `animated: true`（Rust 中为 `.follow_end_animated(true)`）后，当末尾一次后移很多（达到列表高度的四分之一或更多，例如回复中出现一张图表或卡片），列表会以动画滚动到末尾而不是直接跳过去，内容继续增长时动画也会跟上。较小的增长（例如逐字写入的文字），以及列表自身宽度或高度变化引起的后移（条目重新排版，例如旁边的侧边栏展开），仍立即跟随。用户把列表拖离末尾后，跟随停止，与不设置时相同。
+
+如果某一行或页脚带着自己的布局动画变高，列表会保持原位。这类动画包括 `ref.animateLayout`（Rust 中为 `ElementRef::animate_layout`），以及 [Collapsible](../elements/collapsible.md) 和 [AccordionPanel](../elements/accordion.md) 的 `reveal`。展开处上方的内容不动，下方的内容被推下去。展开后如果离末尾超过了阈值，用户滚回末尾，列表就恢复跟随。
+
+想让列表继续跟随，就不要给这一行加布局动画。用户开启[减少动态效果](./animation.md#减少动态效果)时，或者用 [`LayoutAnimation.configureNext`](./animation.md#layoutanimation)（Rust 中为 `animate_layout(..)`）为整次更新加动画时，列表也照常跟随。
 
 当用户的手势持有滚动时——手指或滚动条滑块按住列表，或轻扫后的惯性滑行——跟随会暂停，而不会把列表从手势下拽回去。按住期间内容的增长仍会计入阈值（`alignment="bottom"` 未显式设置阈值时使用其 2 点容差），因此如果内容在按住期间远远越过阈值，列表会停在用户留下的位置；在阈值内松手后，下一次增长会重新跟随。`scrollToEnd()` 总是能夺回滚动权，即使在拖拽中。
 
@@ -690,6 +696,8 @@ list(move || posts.with(Vec::len), move |at| post_row(posts, at))
 ## 在开头加载：onLoadMoreAtStart
 
 列表也可以从数据的中间打开：从搜索结果或引用跳到一条旧消息的聊天，显示的是它附近的一页，更新的消息还没有加载。当视口距离开头不到 `loadMoreAtStartThreshold` 个视口时（默认 1），触发 `onLoadMoreAtStart`（`.on_load_more_at_start(..)`）。开头是第 0 项所在的一侧：普通列表的顶部，倒置列表的底部。把这一页插到前面：新内容到达时，屏幕上的行保持原位（倒置列表离开底部后也是如此）；下一次接近开头时会再次触发，如果新的一页插入后仍在开头附近，则立即再次触发。
+
+列表通过行数变化来识别新到的一页；对于保持固定行数的带键列表（前面插入多少行，末尾就丢弃多少行），则通过出现新的第一行来识别。新的一页需要让原来开头的行整体下移，并从末尾移除同样多的行（固定在最后的行可以保留）；只对已有的行重新排序不会触发请求。保留的行应超过 `loadMoreAtStartThreshold + 1` 个视口的高度：行数更少的列表永远离不开开头区域，因此行数不变的一页不会让它再次请求。
 
 只有在用户滚动到开头，或滚动命令（包括 `initialScrollIndex`）把列表带到那里之后才会触发：从最新一项打开的列表不会请求任何内容，而用 `initialScrollIndex` 打开在开头附近的列表会立刻请求它之前的一页。
 
@@ -955,6 +963,6 @@ pub fn settings_list(settings: Rc<Vec<Setting>>, on_select: impl Fn(&Setting) + 
 ## 相关内容
 
 - [`List` 元素](../elements/list.md)：参考。
-- [滚动](./scrolling.md)：列表与滚动视图共用的滚动属性。
+- [滚动](./scrolling.md)：列表与滚动视图共用的滚动属性，以及[侧滑露出按钮的行](./scrolling.md#侧滑露出按钮的行)。
 - [响应式](./reactivity.md)：为什么行要在绑定中读取位置。
 - [性能](./performance.md)：测量列表。

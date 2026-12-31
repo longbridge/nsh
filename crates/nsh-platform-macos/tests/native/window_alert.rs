@@ -10,7 +10,10 @@
 //!   Escape the cancel button;
 //! - two alerts, the second raised while the first shows, show one at a
 //!   time, in order;
-//! - with the main window shown, the alert is a sheet of it, as before;
+//! - with the main window shown, the alert is a sheet of it, as before,
+//!   begun outside the transaction its batch is applied in: AppKit runs the
+//!   opening animation as the sheet begins, and in that transaction none of
+//!   its frames reached the screen (#8700);
 //! - the app stopping while one shows on its own takes it away, unanswered.
 //!
 //! An alert on its own runs a modal loop, so the checks inside it run from
@@ -39,17 +42,19 @@ use nsh_base::alert_dialog;
 use nsh_core::prelude::*;
 use nsh_platform_macos::{
     self as platform,
-    objc2::{MainThreadMarker, MainThreadOnly, Message, rc::Retained},
+    objc2::{MainThreadMarker, MainThreadOnly, Message, rc::Retained, runtime::AnyObject},
     objc2_app_kit::{
         NSAccessibility, NSApplication, NSApplicationActivationPolicy, NSBackingStoreType,
         NSButton, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSModalResponseAbort,
         NSView, NSWindow, NSWindowOcclusionState, NSWindowStyleMask,
+        NSWindowWillBeginSheetNotification,
     },
     objc2_foundation::{
-        NSDate, NSDefaultRunLoopMode, NSPoint, NSProcessInfo, NSRect, NSRunLoop,
-        NSRunLoopCommonModes, NSSize, NSString, NSTimer,
+        NSDate, NSDefaultRunLoopMode, NSNotification, NSNotificationCenter, NSPoint, NSProcessInfo,
+        NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSTimer,
     },
 };
+use objc2_quartz_core::CATransaction;
 
 /// What the app does next: each new step raises its alerts once.
 static STEP: AtomicUsize = AtomicUsize::new(0);
@@ -583,10 +588,39 @@ pub(super) fn run() {
     until("the main window in front", Duration::from_secs(5), || {
         (on_screen(&main) && main.isKeyWindow()).then_some(())
     });
+    // Whether Core Animation's actions were off as the sheet began, as they
+    // are in the transaction a batch is applied in.
+    let in_batch = Rc::new(Cell::new(None));
+    let began = {
+        let in_batch = in_batch.clone();
+        let block = RcBlock::new(move |_: NonNull<NSNotification>| {
+            in_batch.set(Some(CATransaction::disableActions()));
+        });
+        // SAFETY: AppKit posts it on the main thread, where the block was
+        // made and runs (no queue); the observer is removed below.
+        unsafe {
+            NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+                Some(NSWindowWillBeginSheetNotification),
+                Some(&main),
+                None,
+                &block,
+            )
+        }
+    };
     STEP.store(4, Ordering::SeqCst);
     let sheet = until("the alert as a sheet", Duration::from_secs(5), || {
         main.attachedSheet()
     });
+    // SAFETY: the observer added above.
+    unsafe {
+        let began: &AnyObject = (*began).as_ref();
+        NSNotificationCenter::defaultCenter().removeObserver(began);
+    }
+    assert_eq!(
+        in_batch.get(),
+        Some(false),
+        "the sheet begins outside its batch's transaction"
+    );
     assert!(
         button(&sheet, "Fifth OK").is_some(),
         "the sheet is the alert's"

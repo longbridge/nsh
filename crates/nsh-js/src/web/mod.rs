@@ -243,8 +243,24 @@ pub(crate) struct Web {
     /// By [`Class`]: prototype and constructor.
     protos: Vec<V>,
     ctors: Vec<V>,
+    /// The functions of the globals' lazy accessors ([`define_lazy`]).
+    lazy_class: qjs::JSClassID,
+    /// The globals that are not classes, in [`global_names`]' order, once a
+    /// global was read.
+    functions: Vec<V>,
+    /// The lazy standard globals' values (`crate::standard`), once their
+    /// group is installed.
+    pub(crate) standard_globals: [V; crate::standard::LAZY_COUNT],
     /// The intrinsic `Promise.prototype.then`.
     then: V,
+    /// The intrinsic `%IteratorPrototype%`.
+    iterator_proto: V,
+    /// The intrinsic getters `js::view` reads a DataView with.
+    data_view: Vec<V>,
+    /// The intrinsic `WeakRef` constructor.
+    weak_ref: V,
+    /// The intrinsic `WeakRef.prototype.deref`.
+    weak_ref_deref: V,
     pub(crate) blob_urls: blob::BlobUrls,
     /// Functions that are one per context (the strategies' `size`).
     cached: Vec<V>,
@@ -269,7 +285,13 @@ impl Web {
     pub(crate) fn free_all(&mut self) {
         self.protos.clear();
         self.ctors.clear();
+        self.functions.clear();
+        self.standard_globals = Default::default();
         self.then = V::undefined();
+        self.iterator_proto = V::undefined();
+        self.data_view.clear();
+        self.weak_ref = V::undefined();
+        self.weak_ref_deref = V::undefined();
         self.blob_urls = Default::default();
         self.cached.clear();
         self.fetches.clear();
@@ -476,8 +498,21 @@ pub(crate) fn abort_signal(cx: Ctx, signal: Raw) -> R<()> {
 
 /// The intrinsic `Promise.prototype.then`.
 pub(crate) fn intrinsic_then(cx: Ctx) -> R<V> {
-    build(cx)?;
     Ok(web(cx).then.clone_ref())
+}
+
+/// A `WeakRef` to `target`, made with the intrinsic `WeakRef` constructor
+/// saved before app code ran.
+pub(crate) fn weak_ref(cx: Ctx, target: Raw) -> R<V> {
+    let ctor = web(cx).weak_ref.clone_ref();
+    js::construct(cx, ctor.raw(), &[target])
+}
+
+/// Dereferences `weak` with the intrinsic `WeakRef.prototype.deref` saved
+/// before app code ran.
+pub(crate) fn weak_deref(cx: Ctx, weak: Raw) -> R<V> {
+    let deref = web(cx).weak_ref_deref.clone_ref();
+    js::call(cx, deref.raw(), weak, &[])
 }
 
 /// The function cached at `index` (made on first use).
@@ -567,6 +602,24 @@ pub(crate) fn peek<T: Object, R>(cx: Ctx, v: Raw, f: impl FnOnce(&T) -> R) -> Op
     (data.as_ref() as &dyn Any).downcast_ref::<T>().map(f)
 }
 
+/// The class of `v` when it is a web object whose content none of its
+/// properties hold, as [`JsHost::describe`] names it.
+///
+/// [`JsHost::describe`]: nsh_core::element::JsHost::describe
+pub(crate) fn content_class(cx: Ctx, v: Raw) -> Option<&'static str> {
+    if is::<url::UrlData>(cx, v) {
+        Some("URL")
+    } else if is::<url::Params>(cx, v) {
+        Some("URLSearchParams")
+    } else if is::<fetch::Headers>(cx, v) {
+        Some("Headers")
+    } else if is::<blob::FormData>(cx, v) {
+        Some("FormData")
+    } else {
+        None
+    }
+}
+
 /// Whether `v` holds a `T`.
 pub(crate) fn is<T: Object>(cx: Ctx, v: Raw) -> bool {
     slot(cx, v).is_some_and(|s| {
@@ -605,11 +658,6 @@ fn build(cx: Ctx) -> R<()> {
     if web(cx).built {
         return Ok(());
     }
-    web(cx).built = true;
-    let g = js::global(cx);
-    let promise = js::get(cx, g.raw(), "Promise")?;
-    let promise_proto = js::get(cx, promise.raw(), "prototype")?;
-    let then = js::get(cx, promise_proto.raw(), "then")?;
     let mut protos: Vec<Option<V>> = (0..CLASS_COUNT).map(|_| None).collect();
     let mut ctors: Vec<Option<V>> = (0..CLASS_COUNT).map(|_| None).collect();
     for spec in specs() {
@@ -618,20 +666,21 @@ fn build(cx: Ctx) -> R<()> {
         ctors[spec.class as usize] = Some(ctor);
     }
     // The iterators inherit `%IteratorPrototype%`'s helpers.
-    let array = js::new_array(cx, Vec::new())?;
-    let array_iterator = js::invoke(cx, array.raw(), "values", &[])?;
-    // SAFETY: live objects; the prototypes are borrowed.
-    unsafe {
-        let array_iterator_proto = V::own(cx, qjs::JS_GetPrototype(cx, array_iterator.raw()));
-        let iterator_proto = V::own(cx, qjs::JS_GetPrototype(cx, array_iterator_proto.raw()));
-        if let Some(p) = &protos[Class::Iterator as usize] {
-            qjs::JS_SetPrototype(cx, p.raw(), iterator_proto.raw());
+    let iterator_proto = web(cx).iterator_proto.clone_ref();
+    if let Some(p) = &protos[Class::Iterator as usize]
+        && js::is_object(iterator_proto.raw())
+    {
+        // SAFETY: live objects.
+        unsafe {
+            if qjs::JS_SetPrototype(cx, p.raw(), iterator_proto.raw()) < 0 {
+                return Err(Throw);
+            }
         }
     }
     let w = web(cx);
     w.protos = protos.into_iter().map(Option::unwrap_or_default).collect();
     w.ctors = ctors.into_iter().map(Option::unwrap_or_default).collect();
-    w.then = then;
+    w.built = true;
     Ok(())
 }
 
@@ -643,16 +692,17 @@ fn make_class(cx: Ctx, spec: &Spec, protos: &[Option<V>], ctors: &[Option<V>]) -
         unsafe { qjs::JS_SetPrototype(cx, proto.raw(), p.raw()) };
     }
     let (f, length) = spec.constructor.unwrap_or((illegal_constructor, 0));
-    // SAFETY: a constructor-only C function (`this` is `new.target`).
+    // ECMA-402 lets these three be called without `new`.
+    let kind = match spec.class {
+        Class::NumberFormat | Class::DateTimeFormat | Class::Collator => {
+            qjs::JSCFunctionEnum_JS_CFUNC_constructor_or_func
+        }
+        _ => qjs::JSCFunctionEnum_JS_CFUNC_constructor,
+    };
+    // SAFETY: a constructor C function: `this` is `new.target`, `undefined`
+    // when called without `new`.
     let ctor = V::checked(cx, unsafe {
-        qjs::JS_NewCFunction2(
-            cx,
-            Some(f),
-            spec.name.as_ptr(),
-            length,
-            qjs::JSCFunctionEnum_JS_CFUNC_constructor,
-            0,
-        )
+        qjs::JS_NewCFunction2(cx, Some(f), spec.name.as_ptr(), length, kind, 0)
     })?;
     // SAFETY: links `prototype` / `constructor` both ways.
     unsafe { qjs::JS_SetConstructor(cx, ctor.raw(), proto.raw()) };
@@ -752,21 +802,6 @@ fn make_class(cx: Ctx, spec: &Spec, protos: &[Option<V>], ctors: &[Option<V>]) -
     Ok((proto, ctor))
 }
 
-/// The value of global `name` (a class or a function).
-fn global_value(cx: Ctx, name: &CStr) -> R<V> {
-    build(cx)?;
-    if name == INTL {
-        return format::namespace(cx);
-    }
-    if let Some(spec) = specs().find(|s| s.global && s.name == name) {
-        return constructor(cx, spec.class);
-    }
-    let f = functions()
-        .find(|f| f.name == name)
-        .ok_or_else(|| js::type_error(cx, "unknown global"))?;
-    js::function(cx, f.name, f.native, f.length)
-}
-
 /// `Intl`: a namespace, not a class.
 const INTL: &CStr = c"Intl";
 
@@ -783,82 +818,123 @@ fn global_names() -> impl Iterator<Item = &'static CStr> {
         .chain([INTL])
 }
 
-/// Replaces the lazy accessors still in place with the values.
+/// Makes the globals' values and replaces the lazy accessors still in place
+/// with them, once. A property the app defined in place of one is the app's,
+/// an accessor too. An app that froze or sealed `globalThis` keeps the lazy
+/// accessors, which go on giving these same values.
 fn materialize(cx: Ctx) -> R<()> {
-    let g = js::global(cx);
-    for name in global_names() {
-        // SAFETY: reading an own property's descriptor of the global.
-        let accessor = unsafe {
-            let atom = qjs::JS_NewAtom(cx, name.as_ptr());
-            let mut desc = std::mem::zeroed::<qjs::JSPropertyDescriptor>();
-            let r = qjs::JS_GetOwnProperty(cx, &mut desc, g.raw(), atom);
-            qjs::JS_FreeAtom(cx, atom);
-            if r < 0 {
-                return Err(Throw);
-            }
-            let accessor = r == 1 && (desc.flags & qjs::JS_PROP_GETSET as c_int) != 0;
-            if r == 1 {
-                qjs::JS_FreeValue(cx, desc.value);
-                qjs::JS_FreeValue(cx, desc.getter);
-                qjs::JS_FreeValue(cx, desc.setter);
-            }
-            accessor
-        };
-        if accessor {
-            let value = global_value(cx, name)?;
-            js::define(cx, g.raw(), &name.to_string_lossy(), value, false)?;
-        }
+    if !web(cx).functions.is_empty() {
+        return Ok(());
     }
+    build(cx)?;
+    let g = js::global(cx);
+    let mut names = global_names().enumerate();
+    // Each value takes its accessor's place before the next is made.
+    for spec in declared_specs() {
+        let (index, name) = names.next().expect("a name for each class");
+        let ctor = web(cx).ctors[spec.class as usize].clone_ref();
+        replace_lazy(cx, g.raw(), index, name, ctor)?;
+    }
+    let mut made = Vec::with_capacity(functions().count() + 1);
+    for (index, name) in names {
+        let value = match functions().nth(made.len()) {
+            Some(f) => js::function(cx, f.name, f.native, f.length)?,
+            None => format::namespace(cx)?,
+        };
+        made.push(value.clone_ref());
+        replace_lazy(cx, g.raw(), index, name, value)?;
+    }
+    web(cx).functions = made;
     Ok(())
 }
 
-/// The lazy accessor of the globals: makes everything, then returns
-/// global `magic`.
-unsafe extern "C" fn lazy_get(
-    cx: Ctx,
-    _this: Raw,
-    _argc: c_int,
-    _argv: *mut Raw,
-    magic: c_int,
-    _data: *mut Raw,
-) -> Raw {
-    let Some(name) = global_names().nth(magic as usize) else {
-        return UNDEFINED;
+/// The value of the global at `index` of [`global_names`]: undefined before
+/// [`materialize`].
+fn global_value(cx: Ctx, index: usize) -> V {
+    let w = web(cx);
+    let value = match declared_specs().nth(index) {
+        Some(spec) => w.ctors.get(spec.class as usize),
+        None => w.functions.get(index - declared_specs().count()),
     };
-    let result = (|| {
-        materialize(cx)?;
-        let g = js::global(cx);
-        js::get(cx, g.raw(), &name.to_string_lossy())
-    })();
-    match result {
-        Ok(v) => v.take(),
-        Err(Throw) => qjs::JS_EXCEPTION,
+    value.map_or_else(V::undefined, V::clone_ref)
+}
+
+/// Replaces global `name`, at `index` of [`global_names`], with `value` if it
+/// still is the lazy accessor.
+fn replace_lazy(cx: Ctx, global: Raw, index: usize, name: &CStr, value: V) -> R<()> {
+    // SAFETY: the descriptor's values are owned when the property is found;
+    // the atom is ours to free, and the property takes its value.
+    unsafe {
+        let atom = qjs::JS_NewAtom(cx, name.as_ptr());
+        if atom == qjs::JS_ATOM_NULL {
+            return Err(Throw);
+        }
+        let mut desc = std::mem::zeroed::<qjs::JSPropertyDescriptor>();
+        let mut r = qjs::JS_GetOwnProperty(cx, &mut desc, global, atom);
+        if r > 0 {
+            let lazy = is_lazy(cx, &desc, index);
+            qjs::JS_FreeValue(cx, desc.value);
+            qjs::JS_FreeValue(cx, desc.getter);
+            qjs::JS_FreeValue(cx, desc.setter);
+            if lazy {
+                let flags = (qjs::JS_PROP_WRITABLE | qjs::JS_PROP_CONFIGURABLE) as c_int;
+                r = qjs::JS_DefinePropertyValue(cx, global, atom, value.take(), flags);
+            }
+        }
+        qjs::JS_FreeAtom(cx, atom);
+        if r < 0 { Err(Throw) } else { Ok(()) }
     }
 }
 
-/// An app assigning a global before reading it: its value wins.
-unsafe extern "C" fn lazy_set(
+/// The index of the first lazy standard global (`crate::standard`), after
+/// every one of [`global_names`].
+pub(crate) const STANDARD: usize = 1 << 10;
+
+/// What a lazy accessor's function holds: its global's index (in
+/// [`global_names`], or from [`STANDARD`]), and whether it is the setter. No
+/// pointer to anything, and never null.
+fn lazy_opaque(index: usize, setter: bool) -> *mut c_void {
+    ptr::without_provenance_mut(((index + 1) << 1) | setter as usize)
+}
+
+/// Whether own property `desc` still is the lazy accessor of the global at
+/// `index`. Only NSH makes functions of the class, one of each per context.
+pub(crate) fn is_lazy(cx: Ctx, desc: &qjs::JSPropertyDescriptor, index: usize) -> bool {
+    let class = web(cx).lazy_class;
+    // SAFETY: reads the opaques of the descriptor's live values.
+    let holds = |f, setter| unsafe { qjs::JS_GetOpaque(f, class) } == lazy_opaque(index, setter);
+    desc.flags & qjs::JS_PROP_GETSET as c_int != 0
+        && holds(desc.getter, false)
+        && holds(desc.setter, true)
+}
+
+/// A lazy accessor's function: the getter makes everything, then returns the
+/// global's value, not what the global object now has, which may still be
+/// this accessor. The setter is an app assigning the global before reading
+/// it: its value wins.
+unsafe extern "C" fn call_lazy(
     cx: Ctx,
+    func: Raw,
     _this: Raw,
     argc: c_int,
     argv: *mut Raw,
-    magic: c_int,
-    _data: *mut Raw,
+    _flags: c_int,
 ) -> Raw {
-    let Some(name) = global_names().nth(magic as usize) else {
-        return UNDEFINED;
-    };
+    // SAFETY: reads the opaque of a live object.
+    let opaque = unsafe { qjs::JS_GetOpaque(func, web(cx).lazy_class) }.addr();
+    let index = (opaque >> 1).wrapping_sub(1);
     // SAFETY: QuickJS passes `argc` live arguments.
-    let value = unsafe { Args::new(argc, argv) }.get(0);
-    let g = js::global(cx);
-    match js::define(
-        cx,
-        g.raw(),
-        &name.to_string_lossy(),
-        V::dup(cx, value),
-        false,
-    ) {
-        Ok(()) => UNDEFINED,
+    let assigned = (opaque & 1 != 0).then(|| V::dup(cx, unsafe { Args::new(argc, argv) }.get(0)));
+    let result = match assigned {
+        _ if index >= STANDARD => crate::standard::lazy(cx, index - STANDARD, assigned),
+        None => materialize(cx).map(|()| global_value(cx, index)),
+        Some(value) => {
+            let name = global_names().nth(index).unwrap_or_default();
+            js::assign_global(cx, &name.to_string_lossy(), value, false).map(|()| V::undefined())
+        }
+    };
+    match result {
+        Ok(value) => value.take(),
         Err(Throw) => qjs::JS_EXCEPTION,
     }
 }
@@ -891,43 +967,114 @@ pub(crate) fn forget_dropped_fetches(cx: Ctx) {
     fetch::forget_dropped(cx);
 }
 
+/// Captures the intrinsics `build` and `js::upon` rely on, before app code runs.
+fn capture_intrinsics(cx: Ctx) -> R<(V, V)> {
+    let g = js::global(cx);
+    let promise = js::get(cx, g.raw(), "Promise")?;
+    let promise_proto = js::get(cx, promise.raw(), "prototype")?;
+    let then = js::get(cx, promise_proto.raw(), "then")?;
+    let array = js::new_array(cx, Vec::new())?;
+    let array_iterator = js::invoke(cx, array.raw(), "values", &[])?;
+    // SAFETY: live objects; the prototypes are checked for exceptions.
+    let iterator_proto = unsafe {
+        let array_iterator_proto = V::checked(cx, qjs::JS_GetPrototype(cx, array_iterator.raw()))?;
+        V::checked(cx, qjs::JS_GetPrototype(cx, array_iterator_proto.raw()))?
+    };
+    Ok((then, iterator_proto))
+}
+
 /// Defines the globals as accessors that make the classes on first use
 /// (an app that uses none pays nothing).
 pub(crate) fn install(cx: Ctx) -> rquickjs::Result<()> {
     format::install(cx).map_err(|Throw| rquickjs::Error::Exception)?;
+    let data_view = js::data_view_getters(cx).map_err(|Throw| rquickjs::Error::Exception)?;
+    let (then, iterator_proto) =
+        capture_intrinsics(cx).map_err(|Throw| rquickjs::Error::Exception)?;
+    {
+        let w = web(cx);
+        w.data_view = data_view;
+        w.then = then;
+        w.iterator_proto = iterator_proto;
+    }
     let g = js::global(cx);
-    for (i, name) in global_names().enumerate() {
-        // SAFETY: new functions the property takes.
+    let weak_ref = js::get(cx, g.raw(), "WeakRef").map_err(|Throw| rquickjs::Error::Exception)?;
+    let weak_ref_proto =
+        js::get(cx, weak_ref.raw(), "prototype").map_err(|Throw| rquickjs::Error::Exception)?;
+    let weak_ref_deref =
+        js::get(cx, weak_ref_proto.raw(), "deref").map_err(|Throw| rquickjs::Error::Exception)?;
+    {
+        let w = web(cx);
+        w.weak_ref = weak_ref;
+        w.weak_ref_deref = weak_ref_deref;
+    }
+    let names = global_names().map(CStr::to_bytes);
+    register_lazy(cx)
+        .and_then(|()| define_lazy(cx, 0, names, false))
+        .map_err(|Throw| rquickjs::Error::Exception)
+}
+
+/// Registers the class of the lazy accessors' functions. Every VM makes them
+/// when it starts, and most replace them soon: of a class of their own, each
+/// is one object, without the record, `name` and `length` of a C function.
+fn register_lazy(cx: Ctx) -> R<()> {
+    let class = &mut web(cx).lazy_class;
+    let def = qjs::JSClassDef {
+        class_name: c"WebGlobal".as_ptr(),
+        finalizer: None,
+        gc_mark: None,
+        call: Some(call_lazy),
+        exotic: ptr::null_mut(),
+    };
+    // SAFETY: registers a class on the context's runtime.
+    let r = unsafe {
+        let rt = qjs::JS_GetRuntime(cx);
+        qjs::JS_NewClassID(rt, class);
+        qjs::JS_NewClass(rt, *class, &def)
+    };
+    if r < 0 { Err(Throw) } else { Ok(()) }
+}
+
+/// Defines globals `names`, whose indices start at `first`, as accessors
+/// that make their values on first use.
+pub(crate) fn define_lazy(
+    cx: Ctx,
+    first: usize,
+    names: impl Iterator<Item = &'static [u8]>,
+    enumerable: bool,
+) -> R<()> {
+    let mut flags = qjs::JS_PROP_CONFIGURABLE;
+    if enumerable {
+        flags |= qjs::JS_PROP_ENUMERABLE;
+    }
+    let class = web(cx).lazy_class;
+    let global = js::global(cx);
+    // SAFETY: a new reference to the intrinsic.
+    let proto = V::own(cx, unsafe { qjs::JS_GetFunctionProto(cx) });
+    let function = |index, setter| {
+        // SAFETY: a new object of the class, whose opaque is no pointer.
         unsafe {
-            let get =
-                qjs::JS_NewCFunctionData(cx, Some(lazy_get), 0, i as c_int, 0, ptr::null_mut());
-            if qjs::JS_IsException(get) {
-                return Err(rquickjs::Error::Exception);
-            }
-            let set =
-                qjs::JS_NewCFunctionData(cx, Some(lazy_set), 1, i as c_int, 0, ptr::null_mut());
-            if qjs::JS_IsException(set) {
-                qjs::JS_FreeValue(cx, get);
-                return Err(rquickjs::Error::Exception);
-            }
-            let atom = qjs::JS_NewAtom(cx, name.as_ptr());
+            let f = V::checked(cx, qjs::JS_NewObjectProtoClass(cx, proto.raw(), class))?;
+            qjs::JS_SetOpaque(f.raw(), lazy_opaque(index, setter));
+            Ok(f)
+        }
+    };
+    for (index, name) in (first..).zip(names) {
+        let (getter, setter) = (function(index, false)?, function(index, true)?);
+        // SAFETY: QuickJS copies the name; the atom is ours to free, and the
+        // property takes the functions.
+        let r = unsafe {
+            let atom = qjs::JS_NewAtomLen(cx, name.as_ptr().cast(), name.len() as _);
             if atom == qjs::JS_ATOM_NULL {
-                qjs::JS_FreeValue(cx, get);
-                qjs::JS_FreeValue(cx, set);
-                return Err(rquickjs::Error::Exception);
+                return Err(Throw);
             }
-            let r = qjs::JS_DefinePropertyGetSet(
-                cx,
-                g.raw(),
-                atom,
-                get,
-                set,
-                qjs::JS_PROP_CONFIGURABLE as c_int,
-            );
+            let (getter, setter) = (getter.take(), setter.take());
+            let flags = flags as c_int;
+            let r = qjs::JS_DefinePropertyGetSet(cx, global.raw(), atom, getter, setter, flags);
             qjs::JS_FreeAtom(cx, atom);
-            if r < 0 {
-                return Err(rquickjs::Error::Exception);
-            }
+            r
+        };
+        if r < 0 {
+            return Err(Throw);
         }
     }
     Ok(())

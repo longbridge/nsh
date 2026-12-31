@@ -35,15 +35,22 @@ use rustc_hash::FxHashMap;
 
 use crate::{animation::UiAnimation, mount::Mounter, text::PangoTextEngine, view::NshView};
 
-/// The main loop's priority for taking what the engine thread sent: after
-/// input (`G_PRIORITY_DEFAULT`), before the frame clock lays out and paints
-/// (`GDK_PRIORITY_REDRAW`, 120). At GLib's idle priority (200, what
-/// `MainContext::invoke` uses) a wake-up waits for the loop to have nothing
-/// else to do, and while a frame costs more than a refresh and something
-/// animates, the next paint is always due first: no batch was applied and no
-/// frame reached JS until a frame came in under a refresh, so an app that
-/// drew slowly did not slow down, it stopped.
-const DRAIN_PRIORITY: glib::Priority = glib::Priority::HIGH_IDLE;
+/// The main loop's priority for taking what another thread sent (the
+/// engine's batches, loaded images): after input (`G_PRIORITY_DEFAULT`),
+/// before the frame clock lays out and paints (`GDK_PRIORITY_REDRAW`, 120).
+/// At GLib's idle priority (200, what `MainContext::invoke` uses) a wake-up
+/// waits for the loop to have nothing else to do, and while a frame costs
+/// more than a refresh and something animates, the next paint is always due
+/// first: no batch was applied, no frame reached JS and no image showed
+/// until a frame came in under a refresh, so an app that drew slowly did not
+/// slow down, it stopped.
+pub(crate) const DRAIN_PRIORITY: glib::Priority = glib::Priority::HIGH_IDLE;
+
+/// Runs `f` on the main thread: here and now when called there, else at
+/// [`DRAIN_PRIORITY`], after what was sent before it.
+pub(crate) fn run_on_main(f: impl FnOnce() + Send + 'static) {
+    glib::MainContext::default().invoke_with_priority(DRAIN_PRIORITY, f);
+}
 
 /// What the engine thread sends the main thread.
 enum Message {
@@ -197,7 +204,7 @@ impl Sink {
         let _ = self.tx.send(message);
         if !self.pending.swap(true, Ordering::AcqRel) {
             let key = self.key;
-            glib::MainContext::default().invoke_with_priority(DRAIN_PRIORITY, move || {
+            run_on_main(move || {
                 let surface = SURFACES.with(|s| s.borrow().get(&key).and_then(Weak::upgrade));
                 if let Some(surface) = surface {
                     surface.drain();
@@ -210,6 +217,14 @@ impl Sink {
 impl MountSink for Sink {
     fn submit(&self, batch: MountBatch) {
         self.send(Message::Batch(batch));
+    }
+
+    fn needs_icons(&self) -> bool {
+        true
+    }
+
+    fn decode_icons(&self, icons: Vec<nsh_core::image::Request>) {
+        crate::image::decode_icons(icons);
     }
 
     fn report_error(&self, message: &str) {
@@ -247,6 +262,11 @@ pub(crate) struct Surface {
     pub(crate) root: NshView,
     /// Views by node id, and what mounting needs between items.
     pub(crate) mounter: RefCell<Mounter>,
+    /// The views whose scroll views' built-in bars are to be placed again.
+    pub(crate) moved_bars: RefCell<nsh_core::scroll::MovedBars>,
+    /// Counts up when the views bound values move are to be told to
+    /// `moved_bars` again: in between, each is told once, not in every frame.
+    pub(crate) bars_round: Cell<u32>,
     /// The native animation graph.
     pub(crate) anim: RefCell<UiAnimation>,
     /// Stacks, screens and modals.
@@ -286,9 +306,15 @@ pub(crate) struct Surface {
     draining: Cell<bool>,
     /// The environment the engine was last told about.
     pub(crate) environment: Cell<Environment>,
-    /// The app's appearance (`nsh.json`, `setColorScheme`): the color
-    /// scheme is the system's resolved with it ([`crate::system`]).
+    /// The app's appearance (`nsh.json`, `setColorScheme`): what is drawn
+    /// follows it over the environment's color scheme, which stays the
+    /// system's ([`crate::system::dark`]).
     pub(crate) appearance: Cell<nsh_core::platform::Appearance>,
+    /// Whether the running app set `appearance` itself. Until then it is the
+    /// launch value (`AppOptions::appearance`, or what an app before it
+    /// left), which the engine does not know: it hears that one as the
+    /// system's.
+    pub(crate) appearance_set: Cell<bool>,
     /// The embedding app's light or dark mode
     /// ([`crate::AppView::set_appearance`]), which stands in for the
     /// system's (`None`: the system's).
@@ -332,6 +358,8 @@ pub(crate) struct Surface {
     /// they are done, each with its deadline ([`Next::At`]; a new one's is
     /// when it was added).
     frame_callbacks: RefCell<Vec<(FrameCallback, Option<f64>)>>,
+    /// The removals that animate.
+    pub(crate) removals: crate::transition::Removals,
     /// The time of the last frame run (seconds, the frame clock's): the
     /// clock's, or one a deadline ran without it. Frames never go back
     /// before it.
@@ -445,6 +473,8 @@ impl Surface {
             key,
             root: root.clone(),
             mounter: RefCell::new(Mounter::new(root.clone())),
+            moved_bars: RefCell::default(),
+            bars_round: Cell::new(1),
             anim: RefCell::new(UiAnimation::default()),
             nav: RefCell::default(),
             windows: RefCell::default(),
@@ -464,6 +494,7 @@ impl Surface {
             draining: Cell::new(false),
             environment: Cell::new(environment),
             appearance: Cell::default(),
+            appearance_set: Cell::new(false),
             host_dark: Cell::new(None),
             host_environment: Cell::default(),
             host_tokens: RefCell::new(None),
@@ -477,6 +508,7 @@ impl Surface {
             resize_costs: RefCell::default(),
             resize_clocks: RefCell::default(),
             frame_callbacks: RefCell::default(),
+            removals: Default::default(),
             last_frame: Cell::new(0.0),
             drawn: Cell::new(false),
             frames: Cell::new(0),
@@ -540,11 +572,14 @@ impl Surface {
             }
         });
         let weak = Rc::downgrade(&surface);
-        root.connect_unmap(move |_| {
+        root.connect_unmap(move |root| {
+            crate::popup::close_menus(root.upcast_ref());
             if let Some(surface) = weak.upgrade() {
+                crate::chrome::close_bar_menus(&surface);
                 surface.ensure_ticking();
             }
         });
+        crate::popup::watch(&surface, &surface.root);
         crate::input::install(&surface);
         crate::scroll::install_keyboard(&surface);
         crate::key_focus::install(&surface);
@@ -603,6 +638,14 @@ impl Surface {
         SURFACES.with(|s| s.borrow().values().filter_map(Weak::upgrade).collect())
     }
 
+    /// Whether `f` holds for a surface.
+    pub(crate) fn any(f: impl Fn(&Surface) -> bool) -> bool {
+        SURFACES.with(|s| {
+            let surfaces = s.borrow();
+            surfaces.values().filter_map(Weak::upgrade).any(|s| f(&s))
+        })
+    }
+
     /// The surface `key` names, while it exists.
     pub(crate) fn by_key(key: u64) -> Option<Rc<Surface>> {
         SURFACES.with(|s| s.borrow().get(&key).and_then(Weak::upgrade))
@@ -646,11 +689,14 @@ impl Surface {
     /// Starts `config`'s app, replacing what ran.
     pub(crate) fn start(self: &Rc<Self>, mut config: EngineConfig) {
         self.stop();
-        *self.access.borrow_mut() = Arc::new(match &config.app {
-            nsh_engine::App::Js(bundle) => bundle.policy.access(),
-            nsh_engine::App::Rust(_) => nsh_engine::Policy::default().access(),
-        });
-        let env = self.environment.get();
+        *self.access.borrow_mut() = Arc::new(config.app.access());
+        let mut env = self.environment.get();
+        // The app that ran may have left an appearance it forced, which is a
+        // launch value to the one that starts.
+        if self.appearance_set.replace(false) {
+            env.color_scheme = self.appearance.get().resolve(env.color_scheme);
+            self.environment.set(env);
+        }
         config.viewport = Size::new(env.window.width, env.window.height);
         config.environment = env;
         // A test session's app: the test's storage, network and trace.
@@ -731,6 +777,9 @@ impl Surface {
         crate::media_session::clear(self);
         crate::window::clear(self);
         self.mounter.borrow_mut().clear();
+        // One may be all that keeps its view, whose end may add another.
+        drop(self.frame_callbacks.take());
+        self.removals.clear();
         self.native.clear();
         *self.anim.borrow_mut() = UiAnimation::default();
         self.nav.borrow_mut().reset();
@@ -1185,6 +1234,12 @@ impl Surface {
         let mut deferred: Option<(NodeId, usize, &MountItem)> = None;
         let mut dismiss_keyboard = false;
         for (idx, item) in batch.items.iter().enumerate() {
+            // Now and then in a long batch, while the CPU has the views that
+            // moved at hand: 3,000 later they are no longer in its cache. One
+            // that a later item moves again is placed again.
+            if idx % 128 == 127 {
+                crate::scroll::pin_moved_bars(self);
+            }
             self.anim.borrow_mut().apply(item);
             if let MountItem::Command {
                 id,
@@ -1266,6 +1321,7 @@ impl Surface {
             }
         }
         self.mounter.borrow_mut().end_batch(self);
+        crate::scroll::pin_moved_bars(self);
         self.anim.borrow().invalidate_visibility();
         if was_suppressed && self.anim_wants_frames() {
             self.anim.borrow_mut().mark_bound_dirty();
@@ -1285,10 +1341,11 @@ impl Surface {
 
     /// Writes the animated values to the views and reports finished
     /// animations.
-    pub(crate) fn write_animations(&self) {
+    pub(crate) fn write_animations(self: &Rc<Self>) {
         let (finished, moved) = {
             let mut anim = self.anim.borrow_mut();
-            anim.write(&self.mounter.borrow());
+            let round = self.bars_round.get();
+            anim.write(&self.mounter.borrow(), &self.moved_bars, round);
             let mut moved = Vec::new();
             anim.write_components(
                 |id| crate::native::has_component(self, id) || crate::gpu::has(self, id),
@@ -1301,6 +1358,7 @@ impl Surface {
         // No surface state borrowed while the app's components run.
         crate::native::component_animated(self, moved);
         crate::scroll::pin_animated_sticky(self);
+        crate::scroll::settle_bars(self);
         if !finished.is_empty() {
             self.control(|c| c.animations_finished(finished));
         }
@@ -1632,6 +1690,7 @@ pub(crate) fn reveal_on_frames(toplevel: &gtk::Widget) {
             clock.connect_layout(|_| {
                 crate::canvas::reveal();
                 crate::shader::reveal();
+                crate::composite::settle();
             });
         }
     });
@@ -1667,6 +1726,76 @@ mod tests {
             surface.set_test_model(None, true);
             assert!(!surface.testing());
         });
+    }
+
+    /// A frame callback keeps a view while its removal animates, and no
+    /// longer: not once the app stops, nor when the view is put back with an
+    /// animation that repeats for good and then goes with a view around it.
+    #[test]
+    fn a_view_that_animated_out_is_let_go() {
+        use nsh_core::{KeyframeAnimation, Keyframes, MountItem, ViewKind, ViewStyle};
+
+        fn batch(surface: &Rc<Surface>, items: &[MountItem]) {
+            gtk_test::apply(surface, items);
+            surface.mounter.borrow_mut().end_batch(surface);
+        }
+        fn fade(id: nsh_core::NodeId) -> [MountItem; 2] {
+            let delete = Some(nsh_core::LayoutTransition::new(
+                nsh_core::LayoutCurve::Linear,
+                100.0,
+            ));
+            let animation = nsh_core::LayoutAnimation {
+                delete,
+                ..Default::default()
+            };
+            [
+                MountItem::LayoutAnimation(animation),
+                MountItem::Remove { id },
+            ]
+        }
+        for stops in [true, false] {
+            gtk_test::run(move || {
+                let surface = gtk_test::surface();
+                let insert = |parent, child| MountItem::Insert {
+                    parent,
+                    child,
+                    before: None,
+                };
+                for (id, parent) in [(10, nsh_core::ROOT_ID), (11, 10)] {
+                    let create = MountItem::Create {
+                        id,
+                        kind: ViewKind::View,
+                    };
+                    batch(&surface, &[create, insert(parent, id)]);
+                }
+                let card = gtk_test::view(&surface, 11).downgrade();
+                let now = surface.now();
+                batch(&surface, &fade(11));
+                surface.frame(now, true);
+                if stops {
+                    surface.stop();
+                } else {
+                    let style = Box::new(ViewStyle {
+                        animation: Some(KeyframeAnimation::new(Keyframes::Spin)),
+                        ..Default::default()
+                    });
+                    batch(
+                        &surface,
+                        &[MountItem::ViewStyle { id: 11, style }, insert(10, 11)],
+                    );
+                    surface.frame(now + 0.01, true);
+                    batch(&surface, &fade(10));
+                    let deletes = [11, 10].map(|id| MountItem::Delete { id });
+                    batch(&surface, &deletes);
+                    for ms in [20.0, 60.0, 200.0, 220.0] {
+                        surface.frame(now + ms / 1000.0, true);
+                    }
+                }
+                assert!(surface.frame_callbacks.borrow().is_empty(), "{stops}");
+                assert!(!surface.removals.any(), "{stops}");
+                assert!(card.upgrade().is_none(), "{stops}: it is still held");
+            });
+        }
     }
 
     /// Without frames (the root is in no window, as in a hidden one), a
@@ -1877,19 +2006,11 @@ mod tests {
                 tx,
                 pending,
             };
-            // A source at the frame clock's paint priority that is ready at
-            // every turn of the loop, as the clock's own is while each frame
-            // takes longer than the refresh interval.
-            let painting = glib::idle_add_local_full(
-                glib::Priority::from(gtk::gdk::PRIORITY_REDRAW as i32),
-                || glib::ControlFlow::Continue,
-            );
             // From another thread, as the engine's is: JS asks for a frame.
             std::thread::spawn(move || sink.request_frame())
                 .join()
                 .expect("the request is sent");
-            let asked = gtk_test::wait_until(|| surface.js_frame.get());
-            painting.remove();
+            let asked = gtk_test::wait_while_painting(|| surface.js_frame.get());
             assert!(asked, "the request waited for the paints to end");
         });
     }

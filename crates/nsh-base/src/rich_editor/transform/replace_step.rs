@@ -38,19 +38,26 @@ impl ReplaceStep {
     }
 
     pub(crate) fn from_json(schema: &Schema, json: &Value) -> Result<Self, StepError> {
-        Ok(Self::new(
+        let step = Self::new(
             json_usize(json, "from")?,
             json_usize(json, "to")?,
             json_slice(schema, json)?,
             json.get("structure")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
-        ))
+        );
+        if step.from > step.to {
+            return Err(StepError::Json("`from` is after `to`".into()));
+        }
+        Ok(step)
     }
 }
 
 impl Step for ReplaceStep {
     fn apply(&self, doc: &Node) -> StepResult {
+        if self.from > self.to {
+            return Err(StepError::Apply("inverted range".into()));
+        }
         if self.structure && content_between(doc, self.from, self.to)? {
             return Err(StepError::Apply(
                 "structure replace would overwrite content".into(),
@@ -193,8 +200,17 @@ impl ReplaceAroundStep {
         }
     }
 
+    // Whether the gap is in the range and `insert` in the slice; the step's
+    // map subtracts them.
+    fn is_ordered(&self) -> bool {
+        self.from <= self.gap_from
+            && self.gap_from <= self.gap_to
+            && self.gap_to <= self.to
+            && self.insert <= self.slice.size()
+    }
+
     pub(crate) fn from_json(schema: &Schema, json: &Value) -> Result<Self, StepError> {
-        Ok(Self::new(
+        let step = Self::new(
             json_usize(json, "from")?,
             json_usize(json, "to")?,
             json_usize(json, "gapFrom")?,
@@ -204,12 +220,19 @@ impl ReplaceAroundStep {
             json.get("structure")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
-        ))
+        );
+        if !step.is_ordered() {
+            return Err(StepError::Json("gap out of range".into()));
+        }
+        Ok(step)
     }
 }
 
 impl Step for ReplaceAroundStep {
     fn apply(&self, doc: &Node) -> StepResult {
+        if !self.is_ordered() || self.gap_to > doc.content().size() {
+            return Err(StepError::Apply("gap out of range".into()));
+        }
         if self.structure
             && (content_between(doc, self.from, self.gap_from)?
                 || content_between(doc, self.gap_to, self.to)?)
@@ -217,9 +240,6 @@ impl Step for ReplaceAroundStep {
             return Err(StepError::Apply(
                 "structure gap-replace would overwrite content".into(),
             ));
-        }
-        if self.gap_from > self.gap_to || self.gap_to > doc.content().size() {
-            return Err(StepError::Apply("gap out of range".into()));
         }
         let gap = doc
             .slice(self.gap_from, self.gap_to, false)
@@ -278,7 +298,12 @@ impl Step for ReplaceAroundStep {
         } else {
             mapping.map(self.gap_to, 1)
         };
-        if (from.deleted_across && to.deleted_across) || gap_from < from.pos || gap_to > to.pos {
+        // An insertion at an empty step maps its ends past each other.
+        if (from.deleted_across && to.deleted_across)
+            || gap_from < from.pos
+            || gap_from > gap_to
+            || gap_to > to.pos
+        {
             return None;
         }
         Some(Box::new(ReplaceAroundStep::new(
@@ -344,4 +369,63 @@ fn content_between(doc: &Node, from: usize, to: usize) -> Result<bool, StepError
         }
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rich_editor::model::{Fragment, test_schema::*};
+
+    #[test]
+    fn content_moved_into_an_open_node_is_checked_in_the_document() {
+        let s = schema();
+        let doc = doc(&s, vec![p(&s, vec![t(&s, "ab")]), p(&s, vec![t(&s, "c")])]);
+        // Moves the second paragraph into the end of the first.
+        let open = Slice::new(Fragment::from(p(&s, vec![])), 1, 0);
+        assert!(
+            open.insert_at(0, &Fragment::from(p(&s, vec![]))).is_some(),
+            "the slice alone cannot tell"
+        );
+        let step = ReplaceAroundStep::new(3, 7, 4, 7, open, 0, true);
+        assert!(matches!(step.apply(&doc), Err(StepError::Apply(_))));
+    }
+
+    #[test]
+    fn a_step_that_maps_out_of_order_is_dropped() {
+        let map = StepMap::new(vec![2, 0, 5], false);
+        let empty = ReplaceAroundStep::new(2, 2, 2, 2, Slice::empty(), 0, false);
+        assert!(empty.map(&map).is_none(), "7..2 is not a range");
+        // Beside the insertion it still maps.
+        for (at, mapped) in [(1, 1), (3, 8)] {
+            let step = ReplaceAroundStep::new(at, at, at, at, Slice::empty(), 0, false);
+            assert_eq!(positions(&*step.map(&map).unwrap()), [mapped; 4]);
+        }
+    }
+
+    #[test]
+    fn a_wrap_maps_across_an_insertion() {
+        let s = schema();
+        // Wraps the paragraph at 4..8 in a blockquote.
+        let quote = Slice::new(Fragment::from(n(&s, "blockquote", vec![])), 0, 0);
+        let wrap = ReplaceAroundStep::new(4, 8, 4, 8, quote, 1, true);
+        for (at, mapped) in [
+            (1, [7, 11, 7, 11]),
+            (4, [7, 11, 7, 11]),
+            (6, [4, 11, 4, 11]),
+            (8, [4, 8, 4, 8]),
+            (9, [4, 8, 4, 8]),
+        ] {
+            let step = wrap.map(&StepMap::new(vec![at, 0, 3], false)).unwrap();
+            assert_eq!(positions(&*step), mapped, "3 inserted at {at}");
+            let step = step.as_any().downcast_ref::<ReplaceAroundStep>().unwrap();
+            assert_eq!((step.insert, step.slice.size()), (1, 2));
+            assert!(step.structure);
+        }
+    }
+
+    /// `from`, `to`, `gap_from` and `gap_to` of a replace-around step.
+    fn positions(step: &dyn Step) -> [usize; 4] {
+        let step = step.as_any().downcast_ref::<ReplaceAroundStep>().unwrap();
+        [step.from, step.to, step.gap_from, step.gap_to]
+    }
 }

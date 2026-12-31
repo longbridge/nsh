@@ -437,6 +437,312 @@ fn screens_fill_their_stack_below_the_header() {
     assert_eq!(frame_of(&batch, 4), Some(rect(0.0, 0.0, 320.0, 480.0)));
 }
 
+/// The header height the platform got for screen `id` in `batch`.
+fn header_height(batch: &MountBatch, id: NodeId) -> Option<Points> {
+    batch.items.iter().rev().find_map(|i| match i {
+        MountItem::ScreenConfig { id: screen, config } if *screen == id => {
+            Some(config.header_height)
+        }
+        _ => None,
+    })
+}
+
+/// A 20pt status bar, and `nodes` (their tags and parents) in the root view
+/// in that order, each but the screens filling what it is in.
+fn under_a_status_bar(nodes: &[(NodeId, Tag, NodeId)]) -> Core<FakeEngine> {
+    let mut c = core();
+    c.set_safe_area(crate::EdgeInsets {
+        top: px(20.0),
+        ..Default::default()
+    });
+    let mut ops = Vec::new();
+    for &(id, tag, parent) in nodes {
+        ops.push(Op::Create { id, tag });
+        if tag != Tag::Screen {
+            ops.push(style_op(id, &[("flex", StyleValue::Number(1.0))]));
+        }
+        ops.push(Op::Insert {
+            parent,
+            child: id,
+            before: None,
+        });
+    }
+    apply(&mut c, ops);
+    c
+}
+
+/// A page (3) whose content (4) holds a stack of its own (5): its page (6)
+/// and that one's content (7).
+fn stack_in_a_page() -> Core<FakeEngine> {
+    under_a_status_bar(&[
+        (2, Tag::Stack, ROOT_ID),
+        (3, Tag::Screen, 2),
+        (4, Tag::View, 3),
+        (5, Tag::Stack, 4),
+        (6, Tag::Screen, 5),
+        (7, Tag::View, 6),
+    ])
+}
+
+fn set_screen(c: &mut Core<FakeEngine>, id: NodeId, prop: crate::ScreenProp) {
+    apply(
+        c,
+        vec![Op::SetProp {
+            id,
+            prop: Prop::Screen(prop),
+        }],
+    );
+}
+
+/// The headers of a stack inside a page (a column beside the main content)
+/// make room for what covers the page's top there: the status bar, where the
+/// page shows no header, and a header the page's content is under.
+#[test]
+fn a_stack_in_a_page_keeps_its_headers_clear_of_what_covers_the_page() {
+    use crate::ScreenProp::{HeaderTransparent, HeaderVisible};
+    let mut c = stack_in_a_page();
+    // Below the page's own bar nothing covers the inner one.
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 4), Some(rect(0.0, 64.0, 320.0, 416.0)));
+    assert_eq!(frame_of(&batch, 7), Some(rect(0.0, 44.0, 320.0, 372.0)));
+    assert_eq!(header_height(&batch, 6), Some(px(44.0)));
+    // Without one, the status bar does.
+    set_screen(&mut c, 3, HeaderVisible(false));
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 4), Some(rect(0.0, 0.0, 320.0, 480.0)));
+    assert_eq!(frame_of(&batch, 7), Some(rect(0.0, 64.0, 320.0, 416.0)));
+    assert_eq!(header_height(&batch, 6), Some(px(64.0)));
+    // Under a bar that shows the content behind it, the inner one starts
+    // where that ends.
+    set_screen(&mut c, 3, HeaderVisible(true));
+    set_screen(&mut c, 3, HeaderTransparent(true));
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 7), Some(rect(0.0, 108.0, 320.0, 372.0)));
+    assert_eq!(header_height(&batch, 6), Some(px(108.0)));
+    // An opaque bar covers what is out of the page's flow.
+    set_screen(&mut c, 3, HeaderTransparent(false));
+    let top = [
+        ("position", StyleValue::Str("absolute")),
+        ("top", StyleValue::Number(10.0)),
+        ("height", StyleValue::Number(300.0)),
+    ];
+    apply(&mut c, vec![style_op(4, &top)]);
+    let batch = c.commit().unwrap();
+    assert_eq!(header_height(&batch, 6), Some(px(98.0)));
+}
+
+/// How far the status bar reaches into a stack goes by all that is above it:
+/// in its page, and above the stack its page is in.
+#[test]
+fn a_header_in_a_page_counts_what_is_above_the_stacks_around_it() {
+    for (outer, inner, header) in [(8.0, 4.0, 52.0), (30.0, 0.0, 44.0), (0.0, 30.0, 44.0)] {
+        let mut c = stack_in_a_page();
+        set_screen(&mut c, 3, crate::ScreenProp::HeaderVisible(false));
+        let down = |id, top| {
+            style_op(
+                id,
+                &[
+                    ("flex", StyleValue::Number(1.0)),
+                    ("marginTop", StyleValue::Number(top)),
+                ],
+            )
+        };
+        apply(&mut c, vec![down(2, outer), down(5, inner)]);
+        let batch = c.commit().unwrap();
+        assert_eq!(
+            header_height(&batch, 6),
+            Some(px(header)),
+            "{outer} and {inner} above"
+        );
+    }
+}
+
+/// A new view `id` in `content`, `height` tall, above `before`.
+fn strip(id: NodeId, height: f32, content: NodeId, before: NodeId) -> Vec<Op> {
+    vec![
+        Op::Create { id, tag: Tag::View },
+        style_op(id, &[("height", StyleValue::Number(height))]),
+        Op::Insert {
+            parent: content,
+            child: id,
+            before: Some(before),
+        },
+    ]
+}
+
+/// Puts a strip above `stack` in `content` and takes it away: the header of
+/// its `page` reaches as far up as the status bar comes down to it in the
+/// same layout. `content`'s size does not depend on what is in it, and the
+/// row it starts with keeps its baseline, so it is laid out alone.
+fn follows_its_stack(mut c: Core<FakeEngine>, content: NodeId, stack: NodeId, page: NodeId) {
+    let row = |id, height| strip(id, height, content, stack);
+    apply(&mut c, row(8, 4.0));
+    let batch = c.commit().unwrap();
+    assert_eq!(header_height(&batch, page), Some(px(60.0)));
+    for (strip, header) in [(10.0, 50.0), (30.0, 44.0)] {
+        apply(&mut c, row(9, strip));
+        let batch = c.commit().unwrap();
+        assert_eq!(header_height(&batch, page), Some(px(header)));
+        let gone = Op::Remove {
+            parent: content,
+            child: 9,
+        };
+        apply(&mut c, vec![gone, Op::Release { id: 9 }]);
+        let batch = c.commit().unwrap();
+        assert_eq!(header_height(&batch, page), Some(px(60.0)));
+    }
+}
+
+#[test]
+fn a_header_follows_its_stack_down_from_the_status_bar() {
+    let c = under_a_status_bar(&[
+        (2, Tag::View, ROOT_ID),
+        (3, Tag::Stack, 2),
+        (4, Tag::Screen, 3),
+    ]);
+    follows_its_stack(c, 2, 3, 4);
+}
+
+#[test]
+fn a_header_in_a_page_follows_its_stack_down_from_the_status_bar() {
+    let mut c = stack_in_a_page();
+    set_screen(&mut c, 3, crate::ScreenProp::HeaderVisible(false));
+    follows_its_stack(c, 4, 5, 6);
+}
+
+/// What is laid out alone in a page is laid out again with the page: its
+/// views get the frames of the last layout only.
+#[test]
+fn a_page_whose_header_and_content_change_together_sends_each_frame_once() {
+    let mut c = stack_in_a_page();
+    set_screen(&mut c, 3, crate::ScreenProp::HeaderVisible(false));
+    apply(&mut c, strip(8, 4.0, 4, 5));
+    c.commit();
+    apply(&mut c, strip(9, 10.0, 4, 5));
+    set_screen(&mut c, 3, crate::ScreenProp::HeaderVisible(true));
+    let batch = c.commit().unwrap();
+    let frames = |id| {
+        let of = |i: &MountItem| matches!(i, MountItem::Frame { id: view, .. } if *view == id);
+        batch.items.iter().filter(|i| of(i)).count()
+    };
+    assert_eq!(frame_of(&batch, 5), Some(rect(0.0, 14.0, 320.0, 402.0)));
+    assert_eq!([4, 5, 6, 7, 9].map(frames), [1; 5]);
+    assert_eq!(header_height(&batch, 6), Some(px(44.0)));
+}
+
+/// A page fills its stack: a margin of its own moves nothing.
+#[test]
+fn a_header_in_a_page_does_not_count_the_pages_margin() {
+    let mut c = stack_in_a_page();
+    set_screen(&mut c, 3, crate::ScreenProp::HeaderVisible(false));
+    apply(
+        &mut c,
+        vec![style_op(3, &[("marginTop", StyleValue::Number(20.0))])],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(header_height(&batch, 6), Some(px(64.0)));
+}
+
+/// A page is as large as its stack on the screen, and its header reaches up
+/// from the pixel the stack starts on, where its edges are between two.
+#[test]
+fn a_page_takes_the_pixels_of_its_stack() {
+    for ratio in [1.0, 1.5, 2.625] {
+        for (top, height) in [(0.0, 100.3), (3.3, 100.3), (4.5, 99.5), (-2.7, 90.2)] {
+            let mut c = under_a_status_bar(&[(2, Tag::Stack, ROOT_ID), (3, Tag::Screen, 2)]);
+            at_ratio(&mut c, ratio);
+            let place = [
+                ("marginTop", top),
+                ("height", height),
+                ("marginLeft", top),
+                ("width", height),
+            ];
+            let place = place.map(|(key, value)| (key, StyleValue::Number(value)));
+            apply(&mut c, vec![style_op(2, &place)]);
+            let batch = c.commit().unwrap();
+            let stack = frame_of(&batch, 2).unwrap();
+            let page = frame_of(&batch, 3).unwrap();
+            assert_eq!(page.size, stack.size, "{top}, {height} at {ratio}");
+            let covered = (20.0 - stack.origin.y.0).max(0.0);
+            assert_eq!(
+                header_height(&batch, 3),
+                Some(px(44.0 + covered)),
+                "{top}, {height} at {ratio}"
+            );
+        }
+    }
+}
+
+/// A stack in a list's row, 40pt down in the window: the status bar does not
+/// reach it.
+#[test]
+fn a_header_in_a_list_counts_what_is_above_the_list() {
+    let mut c = under_a_status_bar(&[(2, Tag::View, ROOT_ID)]);
+    let height = |id, h| style_op(id, &[("height", StyleValue::Number(h))]);
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    let list = |prop| Op::SetProp { id: 4, prop };
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            height(3, 40.0),
+            insert(2, 3),
+            Op::Create {
+                id: 4,
+                tag: Tag::List,
+            },
+            style_op(4, &[("flex", StyleValue::Number(1.0))]),
+            list(Prop::EstimatedItemSize(px(200.0))),
+            list(Prop::Count(1)),
+            insert(2, 4),
+        ],
+    );
+    c.commit();
+    let mut binds = Vec::new();
+    c.take_list_binds(&mut binds);
+    let (slot, index) = binds[0].binds[0];
+    let cell = |prop| Op::SetProp { id: 5, prop };
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 5,
+                tag: Tag::Cell,
+            },
+            cell(Prop::Slot(CellSlot::Item(slot))),
+            insert(4, 5),
+            cell(Prop::CellIndex(index)),
+            Op::Create {
+                id: 6,
+                tag: Tag::Stack,
+            },
+            height(6, 200.0),
+            insert(5, 6),
+            Op::Create {
+                id: 7,
+                tag: Tag::Screen,
+            },
+            insert(6, 7),
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(header_height(&batch, 7), Some(px(44.0)));
+    // And once its row is placed.
+    c.set_safe_area(crate::EdgeInsets {
+        top: px(50.0),
+        ..Default::default()
+    });
+    let batch = c.commit().unwrap();
+    assert_eq!(header_height(&batch, 7), Some(px(54.0)));
+}
+
 /// Only UIKit draws a large title, and its scroll views inset themselves
 /// under it: on iOS the content starts at the top. Android has no large
 /// title, so its content stays below the opaque bar, as without one.
@@ -2789,4 +3095,188 @@ fn first_window_size_yields_to_restored_placement_and_still_consumes_override() 
         Some(size_pt(420.0, 280.0)),
         "restoring the first Normal window still consumes the override"
     );
+}
+
+/// A window's `smoothWheel` reaches the scroll views in it that do not set
+/// their own, also when it changes, and no other window's.
+#[test]
+fn scroll_views_follow_their_windows_smooth_wheel() {
+    use crate::desktop::{DesktopCommand, OpenWindow, WindowAttributes};
+    fn glides(batch: &MountBatch, id: NodeId) -> Option<bool> {
+        batch.items.iter().rev().find_map(|i| match i {
+            MountItem::ScrollBehavior { id: at, behavior } if *at == id => {
+                Some(behavior.smooth_wheel)
+            }
+            _ => None,
+        })
+    }
+    let open =
+        |node: NodeId, name: &str, smooth: Option<bool>, views: &[(NodeId, Option<bool>)]| {
+            let mut open = OpenWindow::default();
+            open.options.id = name.into();
+            open.options.attributes.smooth_wheel = smooth;
+            let mut ops = vec![
+                Op::Create {
+                    id: node,
+                    tag: Tag::Modal,
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: node,
+                    before: None,
+                },
+                Op::Command {
+                    id: node,
+                    command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(open)))),
+                },
+            ];
+            for &(id, own) in views {
+                ops.push(Op::Create {
+                    id,
+                    tag: Tag::Scroll,
+                });
+                if own.is_some() {
+                    ops.push(Op::SetProp {
+                        id,
+                        prop: Prop::Scroll(ScrollProp::SmoothWheel(own)),
+                    });
+                }
+                ops.push(Op::Insert {
+                    parent: node,
+                    child: id,
+                    before: None,
+                });
+            }
+            ops
+        };
+    let set = |node: NodeId, smooth: bool| Op::Command {
+        id: node,
+        command: Command::Desktop(Box::new(DesktopCommand::SetAttributes(Box::new(
+            WindowAttributes {
+                smooth_wheel: Some(smooth),
+                ..Default::default()
+            },
+        )))),
+    };
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::Windows,
+        ..Default::default()
+    });
+    apply(
+        &mut c,
+        open(2, "main", Some(true), &[(3, None), (4, Some(false))]),
+    );
+    apply(
+        &mut c,
+        open(5, "other", None, &[(6, None), (7, Some(true))]),
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(glides(&batch, 3), Some(true), "follows its window");
+    assert_ne!(glides(&batch, 4), Some(true), "keeps its own");
+    assert_eq!(glides(&batch, 6), None, "the other window does not");
+    assert_eq!(glides(&batch, 7), Some(true), "sets its own");
+
+    apply(&mut c, vec![set(2, false), set(5, true)]);
+    let batch = c.commit().unwrap();
+    assert_eq!(glides(&batch, 3), Some(false));
+    assert_eq!(glides(&batch, 4), None);
+    assert_eq!(glides(&batch, 6), Some(true));
+    assert_eq!(glides(&batch, 7), None);
+
+    // Dropping its own, it follows its window again.
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: 7,
+            prop: Prop::Scroll(ScrollProp::SmoothWheel(None)),
+        }],
+    );
+    apply(&mut c, vec![set(5, false)]);
+    assert_eq!(glides(&c.commit().unwrap(), 7), Some(false));
+}
+
+/// A view follows the window it is in: one whose `smoothWheel` changed
+/// while the view was out of the tree, one it moves to (in a new view too),
+/// and one opened after its content was made (a plain root's).
+#[test]
+fn scroll_views_follow_the_smooth_wheel_of_the_window_they_come_to() {
+    use crate::desktop::{DesktopCommand, OpenWindow, WindowAttributes};
+    let smooth = |on: bool| WindowAttributes {
+        smooth_wheel: Some(on),
+        ..Default::default()
+    };
+    let create = |id: NodeId, tag: Tag| Op::Create { id, tag };
+    let insert = |parent: NodeId, child: NodeId| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    let remove = |parent: NodeId, child: NodeId| Op::Remove { parent, child };
+    let open = |id: NodeId, name: &str, on: bool| {
+        let mut open = OpenWindow::default();
+        open.options.id = name.into();
+        open.options.attributes = smooth(on);
+        Op::Command {
+            id,
+            command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(open)))),
+        }
+    };
+    let set = |id: NodeId, on: bool| Op::Command {
+        id,
+        command: Command::Desktop(Box::new(DesktopCommand::SetAttributes(Box::new(smooth(
+            on,
+        ))))),
+    };
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::Windows,
+        ..Default::default()
+    });
+    // Whether the platform's view 4 glides after `ops`.
+    let mut shown = false;
+    let mut after = |ops: Vec<Op>| {
+        apply(&mut c, ops);
+        for item in c.commit().map(|b| b.items).unwrap_or_default() {
+            match item {
+                MountItem::Create { id: 4, .. } => shown = false,
+                MountItem::ScrollBehavior { id: 4, behavior } => shown = behavior.smooth_wheel,
+                _ => {}
+            }
+        }
+        shown
+    };
+    // Content first, then the window around it.
+    assert!(after(vec![
+        create(2, Tag::Modal),
+        insert(ROOT_ID, 2),
+        create(3, Tag::View),
+        insert(2, 3),
+        create(4, Tag::Scroll),
+        insert(3, 4),
+        open(2, "main", true),
+    ]));
+    // Turned off, then on, while its panel is out of the tree.
+    after(vec![remove(2, 3)]);
+    after(vec![set(2, false)]);
+    assert!(!after(vec![insert(2, 3)]));
+    after(vec![remove(2, 3)]);
+    after(vec![set(2, true)]);
+    assert!(after(vec![insert(2, 3)]));
+    // To a window without it and back, the second time in a new view.
+    after(vec![
+        create(5, Tag::Modal),
+        insert(ROOT_ID, 5),
+        open(5, "panel", false),
+    ]);
+    assert!(!after(vec![insert(5, 3)]));
+    after(vec![remove(5, 3)]);
+    after(vec![create(6, Tag::View), insert(6, 3)]);
+    assert!(after(vec![insert(2, 6)]));
+    // Put back into a text, as an attachment of it.
+    after(vec![create(7, Tag::Text), insert(2, 7), remove(6, 3)]);
+    assert!(after(vec![insert(7, 3)]));
+    after(vec![remove(7, 3)]);
+    after(vec![set(2, false)]);
+    assert!(!after(vec![insert(7, 3)]));
 }

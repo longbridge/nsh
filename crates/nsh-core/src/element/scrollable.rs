@@ -53,7 +53,8 @@ pub trait Scrollable: Element {
         self
     }
 
-    /// Stops at these offsets (TS: `snapToOffsets`).
+    /// Stops at these offsets (TS: `snapToOffsets`). A fling past the last
+    /// or first one goes on to that end of the content, except on the web.
     fn snap_offsets(mut self, offsets: impl IntoReactive<Vec<Points>>) -> Self {
         host::bind_prop(self.node(), offsets, |offsets: Vec<Points>| {
             Prop::Scroll(ScrollProp::SnapOffsets(offsets))
@@ -112,10 +113,22 @@ pub trait Scrollable: Element {
     }
 
     /// A mouse wheel's notches glide, eased as Chromium's do, instead of the
-    /// platform's own step (default no; the desktops; TS: `smoothWheel`).
+    /// platform's own step (the desktops; TS: `smoothWheel`). Unset, it
+    /// follows its window's
+    /// ([`smooth_wheel`](crate::desktop::WindowAttributes::smooth_wheel)).
     fn smooth_wheel(mut self, on: impl IntoReactive<bool>) -> Self {
         host::bind_prop(self.node(), on, |on| {
-            Prop::Scroll(ScrollProp::SmoothWheel(on))
+            Prop::Scroll(ScrollProp::SmoothWheel(Some(on)))
+        });
+        self
+    }
+
+    /// A mouse wheel scrolls with momentum: a notch moves at once, a fast
+    /// run goes farther and coasts on (default no; the desktops; TS:
+    /// `wheelMomentum`).
+    fn wheel_momentum(mut self, on: impl IntoReactive<bool>) -> Self {
+        host::bind_prop(self.node(), on, |on| {
+            Prop::Scroll(ScrollProp::WheelMomentum(on))
         });
         self
     }

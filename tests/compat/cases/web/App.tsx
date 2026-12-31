@@ -10,6 +10,7 @@ import WebEncoding from "./web-encoding";
 import WebEvents from "./web-events";
 import WebFetch from "./web-fetch";
 import WebFetchStream from "./web-fetch-stream";
+import WebIntl from "./web-intl";
 import WebStreams from "./web-streams";
 import WebTimers from "./web-timers";
 import WebUrl from "./web-url";
@@ -21,6 +22,7 @@ const cases: Record<string, () => JSX.Element> = {
   "web-events": WebEvents,
   "web-fetch": WebFetch,
   "web-fetch-stream": WebFetchStream,
+  "web-intl": WebIntl,
   "web-streams": WebStreams,
   "web-timers": WebTimers,
   "web-url": WebUrl,

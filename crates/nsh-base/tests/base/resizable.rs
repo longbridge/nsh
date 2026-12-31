@@ -10,7 +10,7 @@ use nsh_base::{
     resize_handle, v_resizable,
 };
 use nsh_core::{
-    Bounds, Command, EventKind, EventPayload, Size,
+    Bounds, Command, Cursor, EventKind, EventPayload, Size,
     geometry::{Along, Axis, point},
     keymap::When,
     prelude::*,
@@ -207,10 +207,10 @@ fn a_drag_resizes_the_panels_and_reports_once_it_ends() {
     app.wait_for("Widths 150 249 0").unwrap();
     assert!(app.shows("Reported none"));
     // One handle: the third panel is hidden.
-    assert_eq!(app.screen().count("role:adjustable").unwrap(), 1);
+    assert_eq!(app.screen().count("role:splitter").unwrap(), 1);
 
     app.drag(
-        "role:adjustable",
+        "role:splitter",
         point(px(30.0), px(5.0)),
         DragOptions::default(),
     )
@@ -221,7 +221,7 @@ fn a_drag_resizes_the_panels_and_reports_once_it_ends() {
 
     // Past its maximum, it stops at 200; the handle follows the boundary.
     app.drag(
-        "role:adjustable",
+        "role:splitter",
         point(px(60.0), px(0.0)),
         DragOptions::default(),
     )
@@ -231,7 +231,7 @@ fn a_drag_resizes_the_panels_and_reports_once_it_ends() {
 
     // Below its minimum, it stops at 100.
     app.drag(
-        "role:adjustable",
+        "role:splitter",
         point(px(-150.0), px(0.0)),
         DragOptions::default(),
     )
@@ -244,7 +244,7 @@ fn a_drag_resizes_the_panels_and_reports_once_it_ends() {
 #[test]
 fn a_double_click_restores_the_declared_width_after_a_drag() {
     let mut app = start::<Columns>();
-    let handle = "role:adjustable";
+    let handle = "role:splitter";
     app.wait_for("Widths 150 249 0").unwrap();
     // Double-clicking before any drag changes nothing and reports nothing.
     app.press(handle).unwrap();
@@ -259,8 +259,8 @@ fn a_double_click_restores_the_declared_width_after_a_drag() {
     app.wait_for("Count 1/1").unwrap();
 
     app.press("id:lock").unwrap();
-    app.press(handle).unwrap();
-    app.press(handle).unwrap();
+    // A locked group's handles are disabled: they take no press.
+    assert!(app.press(handle).is_err());
     assert!(app.shows("Widths 180 219 0"));
     assert!(app.shows("Count 1/1"));
     app.press("id:lock").unwrap();
@@ -284,7 +284,7 @@ fn a_double_click_resets_only_the_panels_beside_that_handle() {
     let mut app = start::<Columns>();
     app.wait_for("Widths 150 249 0").unwrap();
     app.drag(
-        "role:adjustable",
+        "role:splitter",
         point(px(20.0), px(0.0)),
         DragOptions::default(),
     )
@@ -293,7 +293,7 @@ fn a_double_click_resets_only_the_panels_beside_that_handle() {
     app.wait_for("Count 1/1").unwrap();
     app.press("id:third").unwrap();
     app.wait_for("Widths 170 128 100").unwrap();
-    let second = "role:adjustable >> nth=1";
+    let second = "role:splitter >> nth=1";
     app.drag(second, point(px(-20.0), px(0.0)), DragOptions::default())
         .unwrap();
     app.wait_for("Widths 170 108 120").unwrap();
@@ -316,11 +316,11 @@ fn a_panel_shown_takes_its_space_from_the_others_and_gives_it_back() {
     app.press("id:third").unwrap();
     // Its 100 come from the middle, which has no size of its own.
     app.wait_for("Widths 150 148 100").unwrap();
-    assert_eq!(app.screen().count("role:adjustable").unwrap(), 2);
+    assert_eq!(app.screen().count("role:splitter").unwrap(), 2);
 
     // The second handle moves the space between the middle and the third.
     app.drag(
-        "role:adjustable >> nth=1",
+        "role:splitter >> nth=1",
         point(px(-40.0), px(0.0)),
         DragOptions::default(),
     )
@@ -331,7 +331,7 @@ fn a_panel_shown_takes_its_space_from_the_others_and_gives_it_back() {
     app.press("id:third").unwrap();
     // Its space goes back to the middle.
     app.wait_for("Widths 150 249 0").unwrap();
-    assert_eq!(app.screen().count("role:adjustable").unwrap(), 1);
+    assert_eq!(app.screen().count("role:splitter").unwrap(), 1);
 }
 
 #[test]
@@ -431,7 +431,7 @@ fn a_vertical_group_shares_its_height_and_resizes_up_and_down() {
     // Neither has a size: flex shares the height.
     app.wait_for("Heights 150 149").unwrap();
     app.drag(
-        "role:adjustable",
+        "role:splitter",
         point(px(0.0), px(50.0)),
         DragOptions::default(),
     )
@@ -441,8 +441,8 @@ fn a_vertical_group_shares_its_height_and_resizes_up_and_down() {
 
     // Both panels have an override after the drag. They share the height again
     // and report their restored sizes.
-    app.press("role:adjustable").unwrap();
-    app.press("role:adjustable").unwrap();
+    app.press("role:splitter").unwrap();
+    app.press("role:splitter").unwrap();
     app.wait_for("Heights 150 149").unwrap();
     app.wait_for("Reported 150, 149").unwrap();
 }
@@ -454,7 +454,7 @@ fn a_panel_shown_again_comes_back_at_its_size() {
     app.press("id:third").unwrap();
     app.wait_for("Widths 150 148 100").unwrap();
     app.drag(
-        "role:adjustable >> nth=1",
+        "role:splitter >> nth=1",
         point(px(-40.0), px(0.0)),
         DragOptions::default(),
     )
@@ -508,7 +508,7 @@ fn a_new_size_from_the_app_resizes_the_panel_without_a_report() {
     assert!(app.shows("Resizes 0"));
     // A drag reports, and the size passed back changes nothing more.
     app.drag(
-        "role:adjustable",
+        "role:splitter",
         point(px(-50.0), px(0.0)),
         DragOptions::default(),
     )
@@ -520,8 +520,8 @@ fn a_new_size_from_the_app_resizes_the_panel_without_a_report() {
     app.wait_for("Widths 200 399").unwrap();
     // Controlled size already became the panel's declared size, so
     // double-clicking changes nothing and emits no extra resize.
-    app.press("role:adjustable").unwrap();
-    app.press("role:adjustable").unwrap();
+    app.press("role:splitter").unwrap();
+    app.press("role:splitter").unwrap();
     assert!(app.shows("Widths 200 399"));
     assert!(app.shows("Resizes 1"));
 }
@@ -628,7 +628,7 @@ fn a_screen_reader_adjusts_a_handle_a_step_at_a_time() {
         app.observe(move |_, batch| {
             for item in &batch.items {
                 if let MountItem::ViewProps { id, props } = item
-                    && props.accessibility.role == AccessibilityRole::Adjustable
+                    && props.accessibility.role == AccessibilityRole::Splitter
                 {
                     let mut seen = seen.lock().unwrap();
                     seen.id = Some(*id);
@@ -763,7 +763,7 @@ fn main_axis_resize_ends_active_drag_and_resets_handle_while_cross_axis_keeps_it
 
     // Start dragging and hold mid-drag (+40px -> 190 / 210).
     app.drag_and_hold(
-        "role:adjustable",
+        "role:splitter",
         point(px(40.0), px(0.0)),
         DragOptions::default(),
     )
@@ -793,7 +793,7 @@ fn main_axis_resize_ends_active_drag_and_resets_handle_while_cross_axis_keeps_it
     // A zero-delta press interrupted by a main-axis resize still resets the
     // handle to Idle without emitting a redundant resize report.
     app.drag_and_hold(
-        "role:adjustable",
+        "role:splitter",
         point(px(0.0), px(0.0)),
         DragOptions::default(),
     )
@@ -814,7 +814,7 @@ fn switching_axis_mid_drag_drops_stale_handle_and_does_not_report_old_axis_sizes
 
     // Hold a horizontal drag (+40px -> 190 / 210).
     app.drag_and_hold(
-        "role:adjustable",
+        "role:splitter",
         point(px(40.0), px(0.0)),
         DragOptions::default(),
     )
@@ -881,7 +881,7 @@ fn a_panel_with_max_size_below_default_min_size_does_not_panic_on_drag_or_step()
         app.observe(move |_, batch| {
             for item in &batch.items {
                 if let MountItem::ViewProps { id, props } = item
-                    && props.accessibility.role == AccessibilityRole::Adjustable
+                    && props.accessibility.role == AccessibilityRole::Splitter
                 {
                     let mut seen = seen.lock().unwrap();
                     seen.id = Some(*id);
@@ -897,7 +897,7 @@ fn a_panel_with_max_size_below_default_min_size_does_not_panic_on_drag_or_step()
     // maxSize (80) wins over default minSize (100) in layout and accessibility,
     // with the desktop split handle taking 1pt between the two panels.
     app.wait_for("Widths 80 319").unwrap();
-    assert_eq!(app.screen().count("role:adjustable").unwrap(), 1);
+    assert_eq!(app.screen().count("role:splitter").unwrap(), 1);
     let id = {
         let seen = seen.lock().unwrap();
         assert_eq!(
@@ -910,7 +910,7 @@ fn a_panel_with_max_size_below_default_min_size_does_not_panic_on_drag_or_step()
     // Dragging the handle in either direction must not panic and must keep the
     // first panel within maxSize (80).
     app.drag(
-        "role:adjustable",
+        "role:splitter",
         point(px(40.0), px(0.0)),
         DragOptions::default(),
     )
@@ -919,7 +919,7 @@ fn a_panel_with_max_size_below_default_min_size_does_not_panic_on_drag_or_step()
     assert!(app.shows("Reported none"));
 
     app.drag(
-        "role:adjustable",
+        "role:splitter",
         point(px(-40.0), px(0.0)),
         DragOptions::default(),
     )
@@ -1041,6 +1041,88 @@ fn DisabledStandaloneHandleHarness() -> impl IntoElement {
         .child(text(move || format!("Width {}", width.get().round())))
         .child(text(move || format!("Ends {:?}", ends.get())))
         .child(text(move || format!("States {:?}", states.get())))
+}
+
+/// A locked group in a card that takes presses.
+#[component]
+fn LockedGroupInCard() -> impl IntoElement {
+    let presses = signal(0);
+    view()
+        .on_press(move || presses.update(|n| *n += 1))
+        .child(
+            h_resizable()
+                .w(px(400.0))
+                .h(px(100.0))
+                .disabled(true)
+                .handle_accessibility_label("Locked divider")
+                .child(resizable_panel())
+                .child(resizable_panel()),
+        )
+        .child(text(move || format!("Presses {}", presses.get())))
+}
+
+#[test]
+fn a_touch_on_a_locked_handle_does_not_press_the_view_around_it() {
+    let mut app = start::<LockedGroupInCard>();
+    app.wait_for("Presses 0").unwrap();
+    app.touch(&[TouchPointer::new(
+        1,
+        vec![
+            TouchAction::Down {
+                target: "label:Locked divider".into(),
+                position: Some(point(px(4.0), px(50.0))),
+            },
+            TouchAction::Up,
+        ],
+    )])
+    .unwrap();
+    app.idle(Duration::from_millis(50)).unwrap();
+    assert!(app.shows("Presses 0"));
+}
+
+/// The cursor of view `handle` of `C` before `f8` disables it, after, and
+/// once it is enabled again.
+fn cursors_as_disabled_flips<C: Component>(handle: &str) -> [Cursor; 3]
+where
+    C::Props: Default,
+{
+    use std::{
+        collections::HashMap,
+        sync::{Arc, Mutex},
+    };
+
+    use nsh_core::MountItem;
+
+    let mut app = start::<C>();
+    let seen = Arc::new(Mutex::new(HashMap::new()));
+    let log = seen.clone();
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            if let MountItem::ViewStyle { id, style } = item {
+                log.lock().unwrap().insert(*id, style.cursor);
+            }
+        }
+    });
+    ["Disabled false", "Disabled true", "Disabled false"].map(|shown| {
+        app.wait_for(shown).unwrap();
+        let id = app.screen().id(handle).unwrap();
+        let cursor = seen.lock().unwrap()[&id];
+        app.press_key("f8").unwrap();
+        cursor
+    })
+}
+
+#[test]
+fn a_handle_has_the_resize_cursor_only_while_it_is_enabled() {
+    let expected = [Cursor::ColResize, Cursor::Default, Cursor::ColResize];
+    assert_eq!(
+        cursors_as_disabled_flips::<DisabledGroupHarness>("label:Group divider"),
+        expected
+    );
+    assert_eq!(
+        cursors_as_disabled_flips::<DisabledStandaloneHandleHarness>("label:Sidebar edge"),
+        expected
+    );
 }
 
 #[test]
@@ -1167,6 +1249,65 @@ fn disabling_during_drag_ends_active_drag_and_blocks_subsequent_moves() {
     assert!(app.shows("Width 230"));
     assert!(app.shows("States [Pressed, Dragging, Idle]"));
     assert!(app.shows("Ends [30]"));
+}
+
+/// The finger `id` goes down on `target`, moves 40 points right in two
+/// steps, and `end`s there.
+fn drag_ending(app: &mut Headless, id: u32, target: &str, end: TouchAction) {
+    app.touch(&[TouchPointer::new(
+        id,
+        vec![
+            TouchAction::Down {
+                target: target.into(),
+                position: Some(point(px(4.0), px(50.0))),
+            },
+            TouchAction::Move {
+                position: point(px(24.0), px(50.0)),
+            },
+            TouchAction::Move {
+                position: point(px(44.0), px(50.0)),
+            },
+            end,
+        ],
+    )])
+    .unwrap();
+}
+
+#[test]
+fn a_drag_the_system_cancels_goes_back_to_where_it_started() {
+    // 1. A group: its panels take their sizes again, and nothing is reported.
+    let mut app = start::<DisabledGroupHarness>();
+    app.wait_for("Widths 150 249").unwrap();
+    drag_ending(
+        &mut app,
+        1,
+        "label:Group divider",
+        TouchAction::Pause { duration: None },
+    );
+    app.wait_for("Widths 190 209").unwrap();
+    app.touch(&[TouchPointer::new(1, vec![TouchAction::Cancel])])
+        .unwrap();
+    app.wait_for("Widths 150 249").unwrap();
+    app.wait_for("Handle Idle").unwrap();
+    assert!(app.shows("Reports 0 []"));
+    assert!(app.shows("PanelReports 0"));
+
+    // The next drag is a normal one.
+    drag_ending(&mut app, 2, "label:Group divider", TouchAction::Up);
+    app.wait_for("Widths 190 209").unwrap();
+    app.wait_for("Reports 1 [190, 209]").unwrap();
+
+    // 2. A handle of its own: a move back to 0, then its end at 0.
+    let mut app = start::<DisabledStandaloneHandleHarness>();
+    app.wait_for("Width 200").unwrap();
+    drag_ending(&mut app, 1, "label:Sidebar edge", TouchAction::Cancel);
+    app.wait_for("Ends [0]").unwrap();
+    app.wait_for("Width 200").unwrap();
+    app.wait_for("States [Pressed, Dragging, Idle]").unwrap();
+
+    drag_ending(&mut app, 2, "label:Sidebar edge", TouchAction::Up);
+    app.wait_for("Ends [0, 40]").unwrap();
+    app.wait_for("Width 240").unwrap();
 }
 
 /// `C` on a desktop headless surface 400 wide (with a mouse for hover tests).
@@ -1470,7 +1611,7 @@ fn multi_move_three_panel_drag_does_not_compound_and_reverses_to_origin() {
 
     // 1. Drag handle 1 (between B and C) left in multiple ticks past B's
     //    360pt minimum so it pushes into A, then reverse direction slightly.
-    let second = "role:adjustable >> nth=1";
+    let second = "role:splitter >> nth=1";
     let origin = point(px(4.0), px(50.0));
     app.touch(&[TouchPointer::new(
         1,
@@ -1513,7 +1654,7 @@ fn multi_move_three_panel_drag_does_not_compound_and_reverses_to_origin() {
 
     // 2. Drag handle 0 (between A and B) right past B's 360pt minimum to
     //    squeeze C to 48pt, then pull all the way back to the press point.
-    let first = "role:adjustable >> nth=0";
+    let first = "role:splitter >> nth=0";
     app.touch(&[TouchPointer::new(
         2,
         vec![
@@ -1546,4 +1687,71 @@ fn multi_move_three_panel_drag_does_not_compound_and_reverses_to_origin() {
     app.wait_for("Widths 394 394 394").unwrap();
     app.idle(Duration::from_millis(50)).unwrap();
     assert!(app.shows("Reported none (0)"));
+}
+
+#[component]
+fn OrientationCases() -> impl IntoElement {
+    view()
+        .w(px(400.0))
+        .h(px(400.0))
+        .child(
+            h_resizable()
+                .w(px(400.0))
+                .h(px(120.0))
+                .handle_accessibility_label("Horizontal split")
+                .child(resizable_panel().size(px(150.0)).child(text("Left")))
+                .child(resizable_panel().child(text("Right"))),
+        )
+        .child(
+            v_resizable()
+                .w(px(400.0))
+                .h(px(120.0))
+                .handle_accessibility_label("Vertical split")
+                .child(resizable_panel().size(px(60.0)).child(text("Top")))
+                .child(resizable_panel().child(text("Bottom"))),
+        )
+        .child(
+            resize_handle()
+                .axis(Axis::Horizontal)
+                .accessibility_label("Standalone vertical bar"),
+        )
+        .child(
+            resize_handle()
+                .axis(Axis::Vertical)
+                .accessibility_label("Standalone horizontal bar"),
+        )
+}
+
+#[test]
+fn handles_expose_splitter_role_and_bar_orientation() {
+    let mut app = start::<OrientationCases>();
+    app.wait_for("Left").unwrap();
+    assert_eq!(app.screen().count("role:splitter").unwrap(), 4);
+    assert_eq!(app.screen().count("role:adjustable").unwrap(), 0);
+    // ARIA orientation is the direction of the separator bar itself:
+    // horizontal panes are separated by a vertical bar and vice versa.
+    assert_eq!(
+        app.screen()
+            .accessibility_orientation("role:splitter[Horizontal split]")
+            .unwrap(),
+        Some(Axis::Vertical)
+    );
+    assert_eq!(
+        app.screen()
+            .accessibility_orientation("role:splitter[Vertical split]")
+            .unwrap(),
+        Some(Axis::Horizontal)
+    );
+    assert_eq!(
+        app.screen()
+            .accessibility_orientation("role:splitter[Standalone vertical bar]")
+            .unwrap(),
+        Some(Axis::Vertical)
+    );
+    assert_eq!(
+        app.screen()
+            .accessibility_orientation("role:splitter[Standalone horizontal bar]")
+            .unwrap(),
+        Some(Axis::Horizontal)
+    );
 }

@@ -55,6 +55,8 @@ come from ([channels](../modules/nsh-updater.md#channels)).
 }
 ```
 
+Write the beta's manifest with `nsh update-manifest --channel beta …`: only the users of that channel are then offered it.
+
 ### A feed chosen at run time
 
 An app that learns its server address at run time can ship a signing key and let its code choose the manifest.
@@ -186,12 +188,16 @@ device.
 ## What is checked
 
 - The manifest's signature, when there is a `publicKey`.
+- The app: a manifest of another `id` is refused, so apps can share a signing key. For an app you moved to a new `id`,
+  list the ids it had in the new app's `nsh.json` (`"updater": { "replaces": ["com.example.old"] }`): apps installed
+  under them then take its manifests.
+- The channel: a manifest written with `nsh update-manifest --channel beta` is taken only by
+  `checkForUpdate({ channel: "beta" })`. One written without `--channel` is taken from any source.
 - The version: only a newer one is offered, so an old manifest cannot downgrade the app.
 - URLs: HTTPS only (plain HTTP only to this machine, for local tests).
 - The archive's size and SHA-256.
-- The new app: one runnable app (its executable, and on macOS its code signature). Its id and executable name may
-  differ from the installed app's, so an update can rename the app or move it to a new id: the manifest's signature is
-  what binds an update to the app. Apps sharing a signing key install whatever their `"updater"` source serves.
+- The new app: one runnable app (its executable, and on macOS its code signature). Its executable name may differ from
+  the installed app's, so an update can rename the app.
 - That this run is the package itself: an NSH module running inside another app cannot replace it.
 - An OTA package: its signature against `packages.roots`, the app id, a build newer than the running one
   and than any the app ran before, the runtime and the native code it needs (nshm and runtime parts, from the

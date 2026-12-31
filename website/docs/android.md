@@ -59,9 +59,21 @@ keystore. Signing for release and icons: [Packaging](./packaging.md#android).
 
 NSH builds `libnsh.so` with 16 KB ELF alignment. A release APK compresses its native libraries, which Android extracts
 when it installs the app; development APKs and App Bundles keep them uncompressed on 16 KB ZIP boundaries.
-A release APK carries `libnsh.so` without its symbol tables and debug info. The complete library sits next to the
-runtime in `symbols/<abi>/libnsh.so` (a Rust app's in `.nsh/rust/android-rust-release/symbols/<abi>/`): give it to
-`ndk-stack` or upload it to Play Console as native debug symbols to read native crash stacks.
+
+A TSX app's `libnsh.so` has only the parts of `nsh/base` the app imports. `nsh package` links nsh's release library
+again from its prebuilt objects, the `android-link-kit` [component](./installation.md#components), and leaves out the
+other parts. This takes seconds and needs neither Rust nor the NDK; the first package downloads the component. If the
+link fails, the app gets the prebuilt library, with every part.
+
+A release APK carries `libnsh.so` without its symbol tables and debug info. To read native crash stacks, give the
+complete library to `ndk-stack` or upload it to Play Console as native debug symbols:
+
+| App | Complete library |
+|---|---|
+| TSX | `.nsh/android/symbols/<abi>/libnsh.so` |
+| TSX, with the prebuilt library | `runtime/android/release/symbols/<abi>/libnsh.so` of nsh, from the `android-symbols` component |
+| TSX with Rust crates | `.nsh/rust/android-release/symbols/<abi>/libnsh.so` |
+| Rust | `.nsh/rust/android-rust-release/symbols/<abi>/libnsh.so` |
 
 ## Upload to Google Play
 
@@ -230,6 +242,35 @@ ViewCompat.setOnApplyWindowInsetsListener(webView, (v, insets) -> {
 });
 ```
 
+### A folding display
+
+Android tells of a fold only in the Jetpack library WindowManager (`androidx.window:window` and, for Java,
+`androidx.window:window-java`). NSH does not bring it: a host that does passes a fold that divides the display to
+`setWindowFold`, and the app lays out around it with `reservedRegions()`
+([Reserved regions](./device-and-environment.md#reserved-regions)). The fold is the window's; the app gets the part
+that crosses its view, so a view beside the fold has none. An app NSH packages on its own has no host to pass it and
+gets no fold on Android.
+
+A fold divides the display while `FoldingFeature.isSeparating()`: a display folded part way, or two panels with a hinge
+between them, even lying flat. Its bounds are the fold itself, without the margin UIKit adds to them: on a display that
+folds without a gap it is a line. A host may pass a wider rectangle to keep the app's content further from it.
+
+```java
+WindowInfoTrackerCallbackAdapter tracker =
+        new WindowInfoTrackerCallbackAdapter(WindowInfoTracker.getOrCreate(activity));
+Consumer<WindowLayoutInfo> folds = info -> {
+    Rect fold = null;
+    for (DisplayFeature feature : info.getDisplayFeatures()) {
+        if (feature instanceof FoldingFeature && ((FoldingFeature) feature).isSeparating()) {
+            fold = feature.getBounds(); // in the window's pixels
+        }
+    }
+    nshView.setWindowFold(fold);
+};
+// In onStart; tracker.removeWindowLayoutInfoListener(folds) in onStop.
+tracker.addWindowLayoutInfoListener(activity, ContextCompat.getMainExecutor(activity), folds);
+```
+
 ## `NshView`
 
 | Method | Description |
@@ -243,12 +284,13 @@ ViewCompat.setOnApplyWindowInsetsListener(webView, (v, insets) -> {
 | `setFontScale(float scale)` | The text size in place of the system's font size (1 is the default): texts and inputs are laid out again at it and `fontScale()` reads it, at once and for the apps loaded later; lengths keep their size. `0` follows the system's. |
 | `setUiScale(float scale)` | The interface zoom (1 is the default, 0.5 to 3): text, spacing, sizes, borders and images grow together and the app lays out in a view that many times smaller, at once and for the apps loaded later ([Interface zoom](./device-and-environment.md#interface-zoom)). |
 | `setAdditionalSafeAreaInsets(int left, int top, int right, int bottom)` | Pixels the host adds to the safe area for its own UI floating over the view (a tab bar drawn over the content), like UIKit's `additionalSafeAreaInsets`: `safeAreaInsets()` reads them on top of the system bars the view sits under, so content can scroll under that UI and still end clear of it, and pages already shown follow a change. All `0` removes them. Call it on the UI thread. |
+| `setWindowFold(Rect bounds)` | A fold that divides the display (`FoldingFeature.isSeparating()`), in the window's pixels, from the Jetpack library WindowManager, which the host brings; `null` while none does. The bounds are the fold itself, without a margin; a host may pass a wider rectangle. The app reads a `"division"` among `reservedRegions()` where it crosses the view, none where it does not, following the view as it moves ([A folding display](#a-folding-display)). Call it on the UI thread. |
 | `setThemeOverrides(String json)` | The host's brand over the app's [theme](./tailwind.md#theme-tokens): a theme file in the format of `nsh.json`'s `"theme"`. Its tokens win over the app's of the same names, in light and dark mode, and the app's others stay. Applies at once and to the apps loaded later; `null` gives the app its own theme back. Throws `IllegalArgumentException` for a file that does not parse. |
 | `registerFont(byte[] data)` | Registers a font file (TrueType, OpenType, WOFF or WOFF2) the host ships. Apps name its family in `fontFamily` and do not bundle the file. A font registered before a load is in that app's first frame; one registered while an app runs is used from the next layout. Throws `IllegalArgumentException` when `data` is not a font. Registering the same file again does nothing. |
 | `setStorageDirectory(File dir)` | Where the apps loaded next keep their [storage](../modules/nsh.md#storage); `null`: `files/nsh/<app id>` in the app's private directory, by the app's own id. |
 | `setCacheOptions(NshCacheOptions options)` | Where the apps loaded next keep their caches, the [images they download](./images-and-assets.md#kept-on-disk), and how much each keeps. Build one with `NshCacheOptions.builder()`: `location(File)`, `systemLocation()` (the default: `nsh` in the cache directory, each app in `<app id>`) or `noDiskCache()`; `imagesMaxMegabytes(int)` (256 by default) or `imagesOff()`. |
 | `loadAssetBundle(String dir)` | Runs `dir/bundle.nshc` from the APK's assets; app assets come from `dir/assets/`. Returns `false` if it cannot be read (also reported to the error listener). When `dir/assets/nsh-updater.json` is there, a newer [signed package](ota-updates.md) the app downloaded runs instead, on trial; one that fails is reported to the error listener and not run again. |
-| `loadBundleFile(File file)` | Runs a `bundle.js` file; assets come from `assets/` next to it. Refuses `.nshc` files. |
+| `loadBundleFile(File file)` | Runs a `bundle.js` file; assets come from `assets/` next to it. Refuses `.nshc` files. The file runs as it is and takes no updates through `nsh/updater`. |
 | `runPackage(NshPackage pkg)` | Runs a verified signed package, replacing the running app. A package runs once. |
 | `registerComponent(String name, NshComponent.Factory factory)` | Registers a [native component](./native-components.md). |
 | `watchScroll(String nativeId, ScrollWatcher watcher)` | Follows and drives the app's `<Scroll>` with that `nativeID` from the UI thread, in the frame of the scroll ([Following a scroll view](#following-a-scroll-view)); `null` stops watching. |
@@ -595,7 +637,8 @@ Run `nsh dev App.tsx` on your computer. For an emulator or a USB device, forward
 adb reverse tcp:8790 tcp:8790
 ```
 
-Otherwise use the LAN address `nsh dev` prints. Assets come from the dev server over plain HTTP, so `nsh-dev.aar`
+Otherwise use the LAN address `nsh dev --server-only` prints, with its token (`ws://192.168.1.20:8790/ws?token=…`),
+which stays the same for the app. Assets come from the dev server over plain HTTP, so `nsh-dev.aar`
 declares `android:usesCleartextTraffic="true"`, which the manifest merger applies to the app (a network security
 config of the app may override it). The release `nsh.aar` does not.
 
@@ -616,18 +659,25 @@ config of the app may override it). The release `nsh.aar` does not.
 - **Safe area.** The view reports as insets only the parts of the system bars and the keyboard that overlap it, so an
   `NshView` below a toolbar gets no top inset. For edge-to-edge content, draw behind the system bars and let the app use
   `env(safe-area-inset-*)` padding / `safeAreaInsets()` (`safe_area()` in Rust).
+- **Hidden system bars.** The status and navigation bars the host hid stay hidden while a dialog or an alert of the
+  app's is open. An app that sets [`statusBar`](../modules/nsh-base.md#status-bar) decides on the status bar itself.
+- **The status bar after the app.** The host has its own status bar back once `destroy()` returns, or once an app that
+  sets none runs in the view. To set another one as you remove the view, do it after `destroy()`.
 - **Configuration changes.** An activity recreated on rotation or a theme change destroys the view, and the app starts
   again from scratch. To keep it running, declare the changes the activity handles itself; packaged NSH apps use:
 
   ```xml
   <activity android:name=".MainActivity"
-      android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|locale|layoutDirection"
+      android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|fontWeightAdjustment|locale|layoutDirection"
       android:windowSoftInputMode="adjustResize" />
   ```
 
-  `NshView` follows the new size, color scheme, font scale, display density and layout direction itself; the app keeps
-  its state. Scroll positions are restored in logical coordinates within the new content bounds. Sticky views and
-  open modal windows follow the new density too.
+  `NshView` follows the new size, color scheme, font scale, bold text setting, display density and layout direction
+  itself; the app keeps its state. `fontWeightAdjustment` (the bold text setting) needs `compileSdk` 31 or later; leave
+  it out with an earlier one. Scroll positions are restored in logical coordinates within the new content bounds.
+  Sticky views and open modal windows follow the new density too.
+- **Screenshots.** Where the window the view is in has `FLAG_SECURE`, the dialogs and alerts the app opens over it are
+  kept out of screenshots, recordings and Recents too. They take the flag as they open: set it before.
 - **Lifecycle.** Call `destroy()` when the hosting activity or fragment goes away.
 
 ## See also

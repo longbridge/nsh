@@ -7,6 +7,11 @@ const resetText = Changes.describe(Changes.echo({ kind: "reset" }));
 const cellInt = Changes.echoCell({ type: "int", value: 42 });
 const cellRange = Changes.echoCell({ type: "range", value: [1, 9] });
 const cellText = `${cellInt.type === "int" ? cellInt.value : "?"}:${cellRange.type === "range" ? cellRange.value.join("-") : "?"}`;
+const ids = Changes.ids(false);
+const blocked = Changes.ids(true);
+// `Page` holds numbers in one and strings in the other.
+const sum = ids.type === "ok" ? ids.value.rows.reduce((a, b) => a + b, 0) : -1;
+const genericText = `${sum}:${blocked.type === "err" ? blocked.error.kind : "?"}:${Changes.join({ rows: ["a", "b"] })}`;
 const errorText = signal("");
 
 function triggerError() {
@@ -24,6 +29,7 @@ mount(() => (
     <Text>Update {updateText}</Text>
     <Text>Reset {resetText}</Text>
     <Text>Cell {cellText}</Text>
+    <Text>Generic {genericText}</Text>
     <View testID="check-error" class="px-4 py-2" onPress={triggerError}>
       <Text>Check error</Text>
     </View>

@@ -376,6 +376,9 @@ pub(crate) fn image_source(value: Value<'_>) -> Option<nsh_core::ImageSource> {
 /// pending. The decoder's caller throws it again ([`Reads::checked`]) or
 /// logs it ([`Reads::logged`]).
 struct Reads<'js> {
+    /// The view whose prop is read (`DETACHED`: none): the functions in it
+    /// live through that view.
+    view: NodeId,
     left: Cell<u32>,
     refused: std::cell::RefCell<Option<Value<'js>>>,
 }
@@ -388,6 +391,7 @@ impl<'js> Reads<'js> {
     /// Reads within `left` items.
     fn within(left: u32) -> Self {
         Reads {
+            view: crate::dom::DETACHED,
             left: Cell::new(left),
             refused: std::cell::RefCell::new(None),
         }
@@ -572,7 +576,8 @@ impl<'r, 'js> HostInput for Js<'r, 'js> {
     fn callback(&self) -> Option<std::rc::Rc<dyn nsh_core::element::CallbackHandle>> {
         let cx = self.value.ctx().as_raw().as_ptr();
         let v = self.value.as_raw();
-        crate::web::js::is_function(cx, v).then(|| crate::classes::new_callback(cx, v))
+        crate::web::js::is_function(cx, v)
+            .then(|| crate::classes::new_view_callback(cx, self.reads.view, v))
     }
 }
 
@@ -611,7 +616,10 @@ pub(crate) fn decode_prop<'js>(
         return Ok(Some(Op::SetStyle { id, style, patch }));
     }
     let mut cx = tag.map_or_else(HostCx::default, HostCx::for_element);
-    let reads = Reads::new();
+    let reads = Reads {
+        view: id,
+        ..Reads::new()
+    };
     let input = Js::new(value, &reads);
     // `captureKeys` holds keystrokes: `mod` is Command where the platform
     // follows Apple's conventions, which this runtime knows from its

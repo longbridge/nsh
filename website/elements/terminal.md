@@ -16,6 +16,12 @@ input method composes at the cursor: what it composes shows there, underlined, a
 The terminal cursor stays hidden during composition and returns when it ends. `onData` receives the committed
 text once composition ends, including any parts confirmed during that composition; cancelling sends no composed text.
 
+While the program tracks the mouse (tmux, Vim and htop can), clicks, drags and the wheel go to it through `onData`.
+Hold Shift to select text or scroll back instead (in a browser, Shift and the wheel do not scroll back); while you are
+scrolled back the mouse stays with the terminal. A right click that opens the app's own context menu is not sent. The
+reports are in SGR form (mode 1006), which current programs ask for. Fingers keep scrolling the terminal, and iOS
+sends no mouse reports.
+
 The program is the app's. A `Terminal` starts nothing: the app connects it to a source of bytes (a pseudo-terminal
 on the desktop, a WebSocket, an SSH channel) with the ref's `write` and the `onData` event, and tells the program the
 size in cells that `onResize` reports.
@@ -84,7 +90,7 @@ default).
 
 | Event | Payload | When |
 |---|---|---|
-| `onData` | `{ data }` | Text for the program: what the user typed or pasted (bracketed when the program asks), the keys with no text as the program expects them, and answers to the program's queries. |
+| `onData` | `{ data }` | Text for the program: what the user typed or pasted (bracketed when the program asks), the keys with no text as the program expects them, the mouse while the program tracks it, and answers to the program's queries. |
 | `onResize` | `{ cols, rows }` | The size in cells changed, first once laid out. |
 | `onTitleChange` | `{ title }` | The program set the title. |
 | `onBell` | | The program rang the bell. |
@@ -116,6 +122,28 @@ The emulator built in is NSH's own, written in Rust on `vte`. A Rust app uses an
 provide_context(TerminalEmulatorFactory::new(|size, scrollback| {
     Box::new(MyEmulator::new(size, scrollback))
 }));
+```
+
+The emulator's `modes()` says what the program asked of the keys, pastes and the mouse. Set `mouse_tracking` there to
+have the terminal send mouse reports:
+
+```rust
+fn modes(&self) -> TerminalModes {
+    let mode = self.term.mode();
+    let mut modes = TerminalModes::default();
+    modes.mouse_tracking = if !mode.contains(TermMode::SGR_MOUSE) {
+        None
+    } else if mode.contains(TermMode::MOUSE_MOTION) {
+        Some(TerminalMouseTracking::Move)
+    } else if mode.contains(TermMode::MOUSE_DRAG) {
+        Some(TerminalMouseTracking::Drag)
+    } else if mode.contains(TermMode::MOUSE_REPORT_CLICK) {
+        Some(TerminalMouseTracking::Press)
+    } else {
+        None
+    };
+    modes
+}
 ```
 
 An app that wants another terminal's whole view, its renderer included, registers it as a

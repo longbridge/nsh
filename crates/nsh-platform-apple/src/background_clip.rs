@@ -7,7 +7,7 @@
 //! an opaque color draws its glyphs over the background, as in CSS.
 //! Color emoji have no outline and show none of it.
 
-use std::{f64::consts::SQRT_2, ptr::NonNull, sync::Arc};
+use std::{ptr::NonNull, sync::Arc};
 
 use nsh_core::{
     AttributedText, Color, Gradient, GradientKind, GradientSize, Points, Size,
@@ -15,8 +15,7 @@ use nsh_core::{
     geometry::{Percentage, Point, Radians},
 };
 use objc2_core_foundation::{
-    CFDictionary, CFIndex, CFRange, CFString, CFType, CGAffineTransform, CGFloat, CGPoint, CGRect,
-    CGSize,
+    CFDictionary, CFIndex, CFRange, CFString, CFType, CGAffineTransform, CGPoint, CGRect, CGSize,
 };
 use objc2_core_graphics::{CGContext, CGMutablePath, CGPath};
 use objc2_core_text::{CTFont, CTLine, CTRun, kCTFontAttributeName};
@@ -166,7 +165,13 @@ fn paint_gradient(cx: &CGContext, gradient: &Gradient, size: CGSize) {
             y,
         } => {
             let (cx0, cy0) = (x.0 as f64 * w, y.0 as f64 * h);
-            let (rx, ry) = radii(circle, extent, cx0, cy0, w, h);
+            let radii = extent.radii(circle, Point { x, y }, box_size);
+            let (rx, ry) = (radii.width.0 as f64, radii.height.0 as f64);
+            let (rx, ry) = if matches!(extent, GradientSize::Radii { .. }) {
+                (rx.max(0.01), ry.max(0.01))
+            } else {
+                (rx, ry)
+            };
             if rx <= 0.0 || ry <= 0.0 {
                 return;
             }
@@ -225,31 +230,4 @@ fn draw(c: Option<&CGContext>, shape: GradientShape, stops: Vec<(Color, Percenta
     let stops = stops.into_iter().map(|(color, at)| (at, color)).collect();
     let paint = Paint::Gradient(Arc::new(CanvasGradient { shape, stops }));
     crate::canvas_colors::draw_gradient(c, &paint);
-}
-
-/// A radial gradient's ending shape radii, centered at (`cx`, `cy`) in a
-/// `w` × `h` box (CSS `radial-gradient` sizes).
-fn radii(
-    circle: bool,
-    extent: GradientSize,
-    cx: CGFloat,
-    cy: CGFloat,
-    w: CGFloat,
-    h: CGFloat,
-) -> (CGFloat, CGFloat) {
-    let (dx, dy) = match extent {
-        GradientSize::ClosestSide => (cx.min(w - cx), cy.min(h - cy)),
-        GradientSize::FarthestSide => (cx.max(w - cx), cy.max(h - cy)),
-        GradientSize::ClosestCorner => (cx.min(w - cx) * SQRT_2, cy.min(h - cy) * SQRT_2),
-        GradientSize::FarthestCorner => (cx.max(w - cx) * SQRT_2, cy.max(h - cy) * SQRT_2),
-    };
-    if !circle {
-        return (dx, dy);
-    }
-    let r = match extent {
-        GradientSize::ClosestSide => dx.min(dy),
-        GradientSize::FarthestSide => dx.max(dy),
-        _ => (dx / SQRT_2).hypot(dy / SQRT_2),
-    };
-    (r, r)
 }

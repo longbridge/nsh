@@ -45,7 +45,7 @@
 //! (`TouchEvent::activated`), where the view becomes the responder.
 //!
 //! A scroll stays on the scroll view it began in (a touchpad gesture until
-//! it pauses, mouse wheel notches while they come within 200 ms), as in
+//! it pauses, mouse wheel notches within 200 ms near the first one), as in
 //! browsers: inner views passing under the pointer do not take it over, and
 //! its view reaching an edge does not hand the rest to an outer one.
 //! Windows has no touchpad gesture phases for wheel messages: a precise
@@ -69,11 +69,12 @@ use nsh_core::{
     geometry::point,
     input::{
         self, AuxClickTracker, Candidate, CrossScroll, Gate, Grab, GrabOptions, HitArea, Link,
-        PAN_SLOP, PRESS_SLOP, Pinch, SCROLL_PRESS_DELAY, TOUCHPAD_IDLE, TapCounter,
+        PAN_SLOP, PRESS_SLOP, Pinch, SCROLL_PRESS_DELAY, ScrollShare, TOUCHPAD_IDLE, TapCounter,
         VelocityTracker, WheelLatch, WheelStep, ZOOM_IDLE, ZOOM_NOTCH, has_press, laid_out,
         latch_holds, touchpad_wait, transforms,
     },
     platform::InputModality,
+    scroll::wheel_glide::Notches,
     tailwind::state::{HOVERED, PRESSED},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -254,12 +255,18 @@ pub(crate) enum Cursor {
     Hand,
     /// The I-beam (text).
     Text,
+    /// The I-beam on its side (vertical text).
+    VerticalText,
     /// A crosshair.
     Crosshair,
     /// Four arrows.
     Move,
     /// Not allowed.
     NotAllowed,
+    /// A magnifier with a plus.
+    ZoomIn,
+    /// A magnifier with a minus.
+    ZoomOut,
     /// Resize left and right.
     ResizeEw,
     /// Resize up and down.
@@ -331,6 +338,8 @@ pub(crate) struct Input {
     latch: RefCell<Option<(NshView, bool, f64)>>,
     /// The `onWheel` listener a scroll went to, which keeps the rest of it.
     wheel_listener: RefCell<WheelLatch<NshView>>,
+    /// Window of the wheel burst's origin, including one with no listener.
+    wheel_window: Cell<Option<NodeId>>,
     /// Views that track `HOVERED`.
     hover_tracked: RefCell<FxHashSet<NodeId>>,
     /// Views listening to mouse motion; other apps skip the extra hit test.
@@ -371,6 +380,9 @@ pub(crate) struct Input {
     /// The pointer device of [`Self::last`] (mouse or pen), used by
     /// content-driven hover repicks.
     last_key: Cell<Key>,
+    /// Whether the content moved since the mouse or pen did
+    /// ([`content_moved`]).
+    pub(crate) rest: input::MouseRest,
     /// The pen state of the last mouse-style pointer event at [`Self::last`],
     /// `None` when the mouse moved last (used for modifier-only `onMouseMove`).
     last_pen: Cell<Option<PenPointer>>,
@@ -705,6 +717,7 @@ pub(crate) fn reset(surface: &Surface) {
     input.wheel.borrow_mut().take();
     input.latch.borrow_mut().take();
     input.wheel_listener.borrow_mut().clear();
+    input.wheel_window.set(None);
     input.hover_tracked.borrow_mut().clear();
     input.mouse_tracked.borrow_mut().clear();
     input.window_parts.borrow_mut().clear();
@@ -773,7 +786,10 @@ fn update_hover_tracking(surface: &Surface, view: &NshView) {
 /// ref can keep a removed view, and its gone component's handlers, alive
 /// until a collection. Returns the view that had the focus, which hears the
 /// blur only if the batch puts it back (`Mounter::report_moved_blurs`).
-pub(crate) fn removed(surface: &Rc<Surface>, view: &NshView) -> Option<NshView> {
+pub(crate) fn removed(
+    surface: &Rc<Surface>,
+    view: &NshView,
+) -> Option<crate::keyboard::FocusedStop> {
     let input = &surface.input;
     if matches!(
         view.state().style.cursor,
@@ -791,7 +807,9 @@ pub(crate) fn removed(surface: &Rc<Surface>, view: &NshView) -> Option<NshView> 
     } else {
         crate::keyboard::forget(surface, view)
     };
-    let focused = crate::text_input::removed(surface, view).or(focused);
+    let focused = crate::text_input::removed(surface, view)
+        .map(crate::keyboard::FocusedStop::view)
+        .or(focused);
     clear_removed_captures(surface, view);
     let mut left = Vec::new();
     input.hovered.borrow_mut().retain(|v| {
@@ -1125,9 +1143,7 @@ fn clear_removed_captures(surface: &Rc<Surface>, view: &NshView) {
     {
         input.latch.borrow_mut().take();
     }
-    if input.wheel_listener.borrow().taker().is_some_and(inside) {
-        input.wheel_listener.borrow_mut().clear();
-    }
+    input.wheel_listener.borrow_mut().removed(inside);
     if input.hover_item.borrow().as_ref().is_some_and(item_inside) {
         let at =
             last_in(surface, crate::app_window::window_of(surface, view)).unwrap_or((0.0, 0.0));
@@ -1159,6 +1175,35 @@ pub(crate) fn set_state(surface: &Surface, view: &NshView, bit: u16, on: bool) {
         (s.id, next)
     };
     surface.control(|c| c.set_states(id, next));
+}
+
+/// Reports `FOCUSED` (`on`) for inline link `node`, preserving `HOVERED` and
+/// `PRESSED` from current pointer state so `Core::set_states` does not drop
+/// active hover or press styles on a hovered or pressed link when keyboard
+/// focus moves onto or off it.
+pub(crate) fn set_link_focused(surface: &Surface, node: NodeId, on: bool) {
+    let mut states = if on {
+        nsh_core::tailwind::state::FOCUSED
+    } else {
+        0
+    };
+    if surface
+        .input
+        .link_hovered
+        .borrow()
+        .as_ref()
+        .is_some_and(|(_, link)| link.node == node && link.events.contains(EventKind::MouseEnter))
+    {
+        states |= HOVERED;
+    }
+    if surface.input.pointers.borrow().iter().any(|p| {
+        p.press.as_ref().is_some_and(|press| {
+            press.node == node && press.pressed && press.events.contains(EventKind::PressDown)
+        })
+    }) {
+        states |= PRESSED;
+    }
+    surface.control(|c| c.set_states(node, states));
 }
 
 /// `Gestures`.
@@ -1280,6 +1325,7 @@ pub(crate) fn css_cursor(cursor: nsh_core::Cursor) -> Option<Cursor> {
         C::Default => Cursor::Arrow,
         C::Pointer => Cursor::Hand,
         C::Text => Cursor::Text,
+        C::VerticalText => Cursor::VerticalText,
         C::Wait => Cursor::Wait,
         C::Progress => Cursor::Progress,
         C::Help => Cursor::Help,
@@ -1290,8 +1336,8 @@ pub(crate) fn css_cursor(cursor: nsh_core::Cursor) -> Option<Cursor> {
         C::Grab => Cursor::Hand,
         C::Grabbing => Cursor::Move,
         C::NotAllowed => Cursor::NotAllowed,
-        // Nor zoom cursors.
-        C::ZoomIn | C::ZoomOut => Cursor::Crosshair,
+        C::ZoomIn => Cursor::ZoomIn,
+        C::ZoomOut => Cursor::ZoomOut,
         // Nor single-arrow or barred resize cursors: each resize cursor
         // shows its axis's double arrow.
         C::ColResize | C::EwResize | C::EResize | C::WResize => Cursor::ResizeEw,
@@ -1529,6 +1575,7 @@ pub(crate) fn show_context_menu_span(
 /// listens excepted: [`menu_area`]). True when a view
 /// heard it.
 pub(crate) fn show_context_menu(surface: &Rc<Surface>, view: &NshView) -> bool {
+    crate::text_input::flush_focused_in(surface, crate::app_window::window_of(surface, view));
     surface.chrome.context_area.take();
     let menu_area = menu_area(view);
     let app_menu = menu_area.is_some();
@@ -1588,6 +1635,7 @@ fn context_menu_for(
     modifiers: Modifiers,
     pointer_type: nsh_core::PointerType,
 ) -> bool {
+    crate::text_input::flush_focused_in(surface, surface.input_root().id());
     if crate::system::context_menu(surface, x, y) {
         return true;
     }
@@ -1768,7 +1816,7 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
     match event.kind {
         PointerKind::Down => {
             if hovers && event.button == 1 {
-                surface.input.last.set(Some((root_id, x, y)));
+                remember_pointer(surface, (root_id, x, y));
                 let pointer_type = if event.pen {
                     nsh_core::PointerType::Pen
                 } else {
@@ -1792,7 +1840,7 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
                 crate::selectable_view::window_pressed(surface, x, y);
             }
             if hovers {
-                surface.input.last.set(Some((root_id, x, y)));
+                remember_pointer(surface, (root_id, x, y));
                 match event.button {
                     0 => {}
                     // The mouse's or stylus's back button goes back, as in browsers.
@@ -1831,7 +1879,7 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
         }
         PointerKind::Move => {
             if hovers {
-                surface.input.last.set(Some((root_id, x, y)));
+                remember_pointer(surface, (root_id, x, y));
                 surface.input.aux_clicks.borrow_mut().move_pointer(
                     &root_id,
                     &key,
@@ -1846,7 +1894,7 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
         }
         PointerKind::Up => {
             if hovers {
-                surface.input.last.set(Some((root_id, x, y)));
+                remember_pointer(surface, (root_id, x, y));
                 if let Some(released) = released_button(event.button) {
                     mouse_up(surface, x, y, event.modifiers, released, pen);
                     if let Some(aux) = AuxClickButton::from_mouse_button(released) {
@@ -2036,19 +2084,23 @@ fn raw_wheel(surface: &Rc<Surface>, event: &WheelEvent) -> bool {
     })
 }
 
-/// `onWheel` for a wheel from the window: the nearest view around the one
+/// Hosted items and `onWheel` for a wheel from the window. The nearest view around the one
 /// under the pointer that listens hears it ([`input::wheel_listener`]),
 /// in lines of 16 points for notches (`WM_MOUSEWHEEL`'s default), in
 /// points for precise deltas, and one scroll stays where it went
-/// ([`WheelLatch`]: a view that took it keeps it while it keeps coming; a
-/// scroll going on in a scroll view is only observed). Returns whether
-/// that view takes the wheel, so nothing scrolls or zooms natively.
+/// ([`WheelLatch`]: the view that heard it first hears it while it keeps
+/// coming; a scroll going on in a scroll view is only observed). Returns
+/// whether that view takes the wheel, so nothing scrolls or zooms natively.
 fn wheel_event(surface: &Rc<Surface>, event: &WheelEvent) -> bool {
     let (x, y) = (event.x, event.y);
-    if event.dx == 0.0 && event.dy == 0.0 {
-        return false;
-    }
+    let moved = event.dx != 0.0 || event.dy != 0.0;
     let input = &surface.input;
+    let root = surface.input_root();
+    if moved && input.wheel_window.replace(Some(root.id())) != Some(root.id()) {
+        // The pointer slop for notches is in this window's coordinates.
+        input.wheel_listener.borrow_mut().clear();
+        input.latch.borrow_mut().take();
+    }
     let time = event.time * 1000.0;
     // The axis the scroll views take it on: Shift turns a mouse's vertical
     // notches horizontal (`wheel`), and the latch is kept on that axis.
@@ -2063,7 +2115,25 @@ fn wheel_event(surface: &Rc<Surface>, event: &WheelEvent) -> bool {
         precise: event.precise,
         time,
     };
-    let root = surface.input_root();
+    // Precise steps include touchpad momentum. Only mouse notches can
+    // change target before the deltas pause.
+    if moved
+        && !event.precise
+        && input
+            .wheel_listener
+            .borrow_mut()
+            .retarget(step, point(Points(x), Points(y)))
+    {
+        input.latch.borrow_mut().take();
+    }
+    // A hosted view under the pointer gets the first notch after a move.
+    if raw_wheel(surface, event) {
+        return true;
+    }
+    input.last.set(Some((root.id(), x, y)));
+    if !moved {
+        return false;
+    }
     let scrolling = wheel_latched_in(input, &root, horizontal, time);
     let routed = input.wheel_listener.borrow_mut().route(
         step,
@@ -2109,16 +2179,37 @@ fn wheel_event(surface: &Rc<Surface>, event: &WheelEvent) -> bool {
     takes
 }
 
+/// A drawn alert or action sheet interrupts the wheel gesture in its
+/// window. End it now, even if no more steps arrive before dismissal.
+pub(crate) fn interrupt_wheel(surface: &Rc<Surface>, window: NodeId) {
+    let Some(root) = root_view(surface, window) else {
+        return;
+    };
+    let input = &surface.input;
+    let covered = |view: &NshView| view.is_under(&root);
+    if input.wheel_window.get() == Some(window) {
+        input.wheel_window.set(None);
+        input.wheel_listener.borrow_mut().clear();
+        input.latch.borrow_mut().take();
+    }
+    // Release the borrows before settling: ending a gesture can scroll
+    // the view and deliver events. The idle timers see no gesture left.
+    let wheel = input.wheel.borrow_mut().take_if(|w| covered(&w.view));
+    let zoom = input.zoom.borrow_mut().take_if(|(t, _)| covered(&t.view));
+    if let Some(wheel) = wheel {
+        settle_wheel(surface, &wheel);
+    }
+    if let Some((t, _)) = zoom {
+        transform_end(surface, &t);
+    }
+}
+
 /// A wheel event from the window.
 pub(crate) fn wheel(surface: &Rc<Surface>, event: WheelEvent) {
-    let (x, y) = (event.x, event.y);
-    if raw_wheel(surface, &event) {
+    if crate::system::dialog_shown(surface) {
         return;
     }
-    surface
-        .input
-        .last
-        .set(Some((surface.input_root().id(), x, y)));
+    let (x, y) = (event.x, event.y);
     if wheel_event(surface, &event) {
         return;
     }
@@ -2128,13 +2219,17 @@ pub(crate) fn wheel(surface: &Rc<Surface>, event: WheelEvent) {
     if event.modifiers.ctrl && dy != 0.0 && wheel_zoom(surface, x, y, dy) {
         return;
     }
+    // A notch is as many lines as the user set for its axis.
+    let notches = (dx / (16.0 * crate::window::chars_per_notch()))
+        .abs()
+        .max((dy / (16.0 * crate::window::lines_per_notch())).abs());
     if !event.precise && dx == 0.0 && event.modifiers.shift {
         (dx, dy) = (dy, dx);
     }
     let kind = if event.precise {
         WheelInput::Touchpad
     } else {
-        WheelInput::Step
+        WheelInput::Step { notches }
     };
     wheel_input(surface, x, y, dx, dy, event.time * 1000.0, kind);
 }
@@ -2244,6 +2339,14 @@ pub(crate) fn tab(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     tab_from(surface, None, m.shift)
 }
 
+/// One stop in the Tab order: a focusable view (field or custom view), or an
+/// inline link node inside a text view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TabStop {
+    View(NshView),
+    Link(NshView, NodeId),
+}
+
 /// Moves the keyboard focus to the stop after (before, with `back`) `from`,
 /// or the focused stop when `None`, as Tab does: a native component hands
 /// the focus back with it ([`crate::ComponentContext::focus_next`]). True
@@ -2251,39 +2354,57 @@ pub(crate) fn tab(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
 pub(crate) fn tab_from(surface: &Rc<Surface>, from: Option<&NshView>, back: bool) -> bool {
     let mut stops = Vec::new();
     collect_stops(&crate::navigation::focus_scope(surface), from, &mut stops);
+    let window = surface.input_root().id();
     let current = match from {
-        Some(from) => stops.iter().position(|v| v == from),
-        None => crate::keyboard::focused_in(surface, surface.input_root().id())
-            .and_then(|f| stops.iter().position(|v| *v == f))
+        Some(from) => stops
+            .iter()
+            .position(|stop| matches!(stop, TabStop::View(v) if v == from)),
+        None => crate::keyboard::focused_stop_in(surface, window)
+            .and_then(|focused| {
+                let target = match focused.link {
+                    Some(link) => TabStop::Link(focused.view, link),
+                    None => TabStop::View(focused.view),
+                };
+                stops.iter().position(|stop| *stop == target)
+            })
             .or_else(|| {
-                crate::text_input::focused(surface).and_then(|f| stops.iter().position(|v| *v == f))
+                crate::text_input::focused(surface).and_then(|f| {
+                    stops
+                        .iter()
+                        .position(|stop| matches!(stop, TabStop::View(v) if *v == f))
+                })
             }),
     };
     let Some(next) = input::tab_stop(current, stops.len(), back, true) else {
         return false;
     };
-    let target = &stops[next];
-    if target.kind() == ViewKind::Input {
-        crate::text_input::tab_to(target);
-    } else {
-        let direction = if back {
-            nsh_core::FocusDirection::Backward
-        } else {
-            nsh_core::FocusDirection::Forward
-        };
-        crate::keyboard::focus_control_toward(surface, target, direction);
+    match &stops[next] {
+        TabStop::View(target) if target.kind() == ViewKind::Input => {
+            crate::text_input::tab_to(target);
+        }
+        TabStop::View(target) => {
+            let direction = if back {
+                nsh_core::FocusDirection::Backward
+            } else {
+                nsh_core::FocusDirection::Forward
+            };
+            crate::keyboard::focus_control_toward(surface, target, direction);
+        }
+        TabStop::Link(target, link_node) => {
+            crate::keyboard::focus_link(surface, target, *link_node);
+        }
     }
     true
 }
 
 /// The enabled focus stops shown under `view`, in tree order (a scroll
 /// view's content as it is on screen; a shown overlay's content after the
-/// view it follows, [`input::tab_order`]).
+/// view it follows, [`input::tab_order`]), with eligible inline text links
+/// immediately after their owning text view in document order.
 /// `from`, when it is shown, is among them where it is in the order (a
 /// component that is no stop hands the focus on from its place).
-fn collect_stops(view: &NshView, from: Option<&NshView>, out: &mut Vec<NshView>) {
-    let skipped = |view: &NshView| {
-        let s = view.state();
+fn collect_stops(view: &NshView, from: Option<&NshView>, out: &mut Vec<TabStop>) {
+    let skip = |s: &crate::view::ViewState| {
         // A disabled view takes everything in it out of the order, as a
         // browser's disabled `fieldset` does (#4612). `pointerEvents:
         // "none"` keeps a text field in it, as in CSS: a RichEditor's
@@ -2293,6 +2414,7 @@ fn collect_stops(view: &NshView, from: Option<&NshView>, out: &mut Vec<NshView>)
             || (s.props.pointer_events == PointerEvents::None && s.kind != ViewKind::Input)
             || s.props.accessibility.state.disabled
     };
+    let skipped = |view: &NshView| skip(&view.state());
     let order = input::tab_order(
         view.clone(),
         |view| {
@@ -2304,18 +2426,42 @@ fn collect_stops(view: &NshView, from: Option<&NshView>, out: &mut Vec<NshView>)
         NshView::id,
         |view| view.state().props.tab_after,
     );
-    out.extend(order.into_iter().filter(|view| {
-        if skipped(view) {
-            return false;
-        }
-        if from == Some(view) {
-            return true;
-        }
-        let field = view.state().kind == ViewKind::Input;
+    let mut links = Vec::new();
+    for view in order {
+        let (field, control, link_stops) = {
+            let s = view.state();
+            if skip(&s) {
+                continue;
+            }
+            (
+                s.kind == ViewKind::Input,
+                crate::keyboard::takes_focus(&s),
+                s.text.as_ref().is_some_and(|text| text.link_stops),
+            )
+        };
         // A field in a `display: none` view has no area, as a custom stop
         // there has none (`keyboard::has_area`).
-        (field && crate::keyboard::has_area(view)) || crate::keyboard::is_stop(view)
-    }));
+        let stop = from == Some(&view)
+            || (field && crate::keyboard::has_area(&view))
+            || (control && crate::keyboard::is_stop(&view));
+        if !link_stops {
+            if stop {
+                out.push(TabStop::View(view));
+            }
+            continue;
+        }
+        if stop {
+            out.push(TabStop::View(view.clone()));
+        }
+        if crate::keyboard::can_focus_links(&view) {
+            crate::text::visible_link_stops(&view.state(), &mut links);
+            out.extend(
+                links
+                    .drain(..)
+                    .map(|node| TabStop::Link(view.clone(), node)),
+            );
+        }
+    }
 }
 
 // --- Hit testing --------------------------------------------------------------------
@@ -2329,8 +2475,19 @@ struct Hit {
 }
 
 /// Finds the nearest mounted destination, bounded by the native modal root.
-pub(crate) fn file_drop_target(surface: &Surface, x: f32, y: f32) -> Option<NshView> {
-    let mut view = pick(&surface.input_root(), x, y, false)?.view;
+pub(crate) fn file_drop_target(
+    surface: &Surface,
+    window: NodeId,
+    x: f32,
+    y: f32,
+) -> Option<NshView> {
+    // Drawn alerts and action sheets are hosted items, skipped by this pick.
+    // OLE can call back during another window's dispatch, so use the
+    // destination's own window for both the modal check and the hit test.
+    if crate::system::dialog_shown_in(surface, window) {
+        return None;
+    }
+    let mut view = pick(&root_view(surface, window)?, x, y, false)?.view;
     loop {
         if view.state().events.contains(EventKind::FileDrop) {
             return Some(view);
@@ -2347,6 +2504,11 @@ pub(crate) fn file_drop_target(surface: &Surface, x: f32, y: f32) -> Option<NshV
 /// window whose `pointerEvents` is `"box-none"` takes the pointer.
 pub(crate) fn takes_pointer(root: &NshView, x: f32, y: f32) -> bool {
     pick(root, x, y, true).is_some_and(|hit| hit.item.is_some() || hit.view.id() != root.id())
+}
+
+/// The innermost view at `(x, y)` (root coordinates).
+pub(crate) fn pick_view(root: &NshView, x: f32, y: f32) -> Option<NshView> {
+    pick(root, x, y, true).map(|hit| hit.view)
 }
 
 /// Whether `(x, y)` (root coordinates) is covered for `own`: what the
@@ -2554,7 +2716,9 @@ fn pick_in(view: &NshView, x: f32, y: f32, items: bool) -> Option<Hit> {
 
 /// `view` and its ancestors, innermost first.
 fn chain(view: &NshView) -> Vec<NshView> {
-    let mut out = vec![view.clone()];
+    // Every move of the mouse asks: no growing for the first few.
+    let mut out = Vec::with_capacity(8);
+    out.push(view.clone());
     let mut current = view.parent_view();
     while let Some(v) = current {
         current = v.parent_view();
@@ -2791,18 +2955,23 @@ fn down(
         _ => {
             if let Some(target) = crate::keyboard::focus_target(surface, &hit.view) {
                 crate::keyboard::focus_pointer(surface, &target);
-            } else if !matches!(item, Some(Item::Text(_) | Item::Area(..)))
-                && let Some(field) = crate::text_input::focused(surface)
-                && crate::app_window::window_of(surface, &field)
-                    == crate::app_window::window_of(surface, &hit.view)
-            {
-                // A press on no stop (blank space) leaves the field of its
-                // window, as one on a stop does: the field is drawn here,
-                // not a system control that would lose the focus to the
-                // click itself. A press that starts a text selection keeps
-                // the field focused, so Ctrl+C copies the selection around
-                // a chat's composer (copy-selection-windows.test.tsx).
-                crate::text_input::blur(&field);
+            } else {
+                let window = crate::app_window::window_of(surface, &hit.view);
+                if crate::keyboard::focused_link_in(surface, window).is_some() {
+                    crate::keyboard::blur_window(surface, window);
+                }
+                if !matches!(item, Some(Item::Text(_) | Item::Area(..)))
+                    && let Some(field) = crate::text_input::focused(surface)
+                    && crate::app_window::window_of(surface, &field) == window
+                {
+                    // A press on no stop (blank space) leaves the field of its
+                    // window, as one on a stop does: the field is drawn here,
+                    // not a system control that would lose the focus to the
+                    // click itself. A press that starts a text selection keeps
+                    // the field focused, so Ctrl+C copies the selection around
+                    // a chat's composer (copy-selection-windows.test.tsx).
+                    crate::text_input::blur(&field);
+                }
             }
         }
     }
@@ -2882,6 +3051,18 @@ fn down(
             p.clicked(modifiers.core(), clicks)
         })
     };
+    // RichEditor handles PressDown on an ancestor of the text, whereas
+    // selectable texts and views handle the click here on the window thread.
+    if button == 0
+        && clicks == 1
+        && (selects
+            || press
+                .as_ref()
+                .is_some_and(|p| p.events.contains(EventKind::PressDown)))
+        && let Some(drawn) = &hit.view.state().text
+    {
+        crate::words::prepare(&drawn.text);
+    }
     if matches!(key, Key::Touch(_)) && press.is_none() {
         input.taps.take();
     }
@@ -3845,6 +4026,15 @@ fn clear_root_pointer(
     }
 }
 
+/// The mouse or pen is at `at` now: a root view and a place in it. Windows
+/// tells of a move where it is already when a window above it goes: that is
+/// none.
+fn remember_pointer(surface: &Surface, at: (NodeId, f32, f32)) {
+    if surface.input.last.replace(Some(at)) != Some(at) {
+        surface.input.rest.moved();
+    }
+}
+
 /// The resting pointer and the root view of the window that owns it, when
 /// that window is eligible for a hover/cursor repick.
 fn pointer_root(surface: &Surface) -> Option<((f32, f32), NshView)> {
@@ -3893,6 +4083,7 @@ fn pointer_root(surface: &Surface) -> Option<((f32, f32), NshView)> {
 /// Non-scroll changes coalesce into one repick on the next message-loop turn.
 pub(crate) fn content_moved(surface: &Surface, scrolled: Option<&NshView>) {
     let input = &surface.input;
+    input.rest.rest();
     let Some(((x, y), root)) = pointer_root(surface) else {
         return;
     };
@@ -4154,8 +4345,13 @@ fn set_hovered(
     if views.is_empty() {
         surface.input.hover_target.borrow_mut().take();
     }
-    let old = std::mem::replace(&mut *surface.input.hovered.borrow_mut(), views.clone());
-    let (left, entered) = input::hover_changes(&old, &views);
+    let mut hovered = surface.input.hovered.borrow_mut();
+    if *hovered == views {
+        return;
+    }
+    let old = std::mem::replace(&mut *hovered, views.clone());
+    drop(hovered);
+    let (left, entered) = surface.input.rest.hover_changes(&old, &views);
     for v in left {
         set_state(surface, v, HOVERED, false);
         hover_event(
@@ -4251,7 +4447,7 @@ fn hover_link(
             surface.event(
                 l.node,
                 kind,
-                mouse_payload(&view, at, modifiers, button, pen),
+                mouse_payload(surface, &view, at, modifiers, button, pen),
             );
         }
     }
@@ -4273,7 +4469,8 @@ fn hover_event(
         (s.id, s.events.contains(kind))
     };
     if listens {
-        surface.event(id, kind, mouse_payload(view, at, modifiers, button, pen));
+        let payload = mouse_payload(surface, view, at, modifiers, button, pen);
+        surface.event(id, kind, payload);
     }
 }
 
@@ -4289,6 +4486,16 @@ fn mouse_moved(
     button: Option<MouseButton>,
     pen: Option<PenPointer>,
 ) {
+    let input = &surface.input;
+    if input.rest.is_first_move() {
+        let brought = input
+            .rest
+            .first_move(&input.hovered.borrow(), |v| v.state().events);
+        for view in &brought {
+            let payload = mouse_payload(surface, view, (x, y), modifiers, button, pen);
+            surface.event(view.state().id, EventKind::MouseMove, payload);
+        }
+    }
     if surface.input.mouse_tracked.borrow().is_empty() {
         return;
     }
@@ -4303,7 +4510,7 @@ fn mouse_moved(
             }
             state.id
         };
-        let payload = mouse_payload(&view, (x, y), modifiers, button, pen);
+        let payload = mouse_payload(surface, &view, (x, y), modifiers, button, pen);
         surface.event(id, EventKind::MouseMove, payload);
     }
 }
@@ -4516,22 +4723,32 @@ pub(crate) fn released_button(button: u8) -> Option<MouseButton> {
 /// `onMouseEnter` / `onMouseMove` / `onMouseLeave` hear it: the position
 /// in the view (its transforms undone) and in the root view.
 fn mouse_payload(
+    surface: &Surface,
     view: &NshView,
     (x, y): (f32, f32),
     modifiers: Modifiers,
     button: Option<MouseButton>,
     pen: Option<PenPointer>,
 ) -> EventPayload {
+    let mut event = mouse_at(view, (x, y), modifiers.core(), button);
+    event.at_rest = surface.input.rest.is_at_rest();
+    EventPayload::Mouse(with_pen(event, pen))
+}
+
+/// The mouse at `(x, y)` (root coordinates) over `view`.
+pub(crate) fn mouse_at(
+    view: &NshView,
+    (x, y): (f32, f32),
+    modifiers: nsh_core::keymap::Modifiers,
+    button: Option<MouseButton>,
+) -> nsh_core::MouseEvent {
     let (location_x, location_y) = local(view, x, y);
-    EventPayload::Mouse(with_pen(
-        nsh_core::MouseEvent::new(
-            point(Points(location_x), Points(location_y)),
-            point(Points(x), Points(y)),
-            modifiers.core(),
-            button,
-        ),
-        pen,
-    ))
+    nsh_core::MouseEvent::new(
+        point(Points(location_x), Points(location_y)),
+        point(Points(x), Points(y)),
+        modifiers,
+        button,
+    )
 }
 
 /// The button of [`PointerEvent::buttons`] a drag reports: the first held
@@ -4613,8 +4830,8 @@ fn set_hover_item(
 /// How a scroll event scrolls.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum WheelInput {
-    /// A mouse wheel notch (points).
-    Step,
+    /// A mouse wheel moved by points, turned by so many notches.
+    Step { notches: f32 },
     /// A precise (touchpad) scroll moved by points.
     Touchpad,
     /// The precise scroll paused: it ended.
@@ -4648,12 +4865,9 @@ fn touchpad_target(
     let delta = nsh_core::geometry::point(Points(dx), Points(dy));
     let takes = |v: &NshView| takes_delta(v, delta);
     let target = input::scroll_target(views.clone(), delta.x, delta.y, scroll_axis, takes);
+    // A multiline input's text has a scroll to itself.
     input::touchpad_target(views, target, delta, scroll_axis, takes_delta, |v| {
-        v.kind() == ViewKind::Scroll
-            && v.state()
-                .scroll
-                .as_ref()
-                .is_some_and(|s| s.behavior.pans_freely())
+        (v.state().scroll.as_ref()).map_or(ScrollShare::Alone, |s| s.behavior.scroll_share())
     })
 }
 
@@ -4735,7 +4949,7 @@ fn wheel_input(
 ) -> bool {
     let input = &surface.input;
     match kind {
-        WheelInput::Step => {
+        WheelInput::Step { notches } => {
             if dx == 0.0 && dy == 0.0 {
                 return false;
             }
@@ -4759,10 +4973,11 @@ fn wheel_input(
             *input.latch.borrow_mut() = Some((view.clone(), horizontal, time));
             // Lines of 16 points (`WM_MOUSEWHEEL`'s default), or the view's
             // own (`wheelLineHeight`); a `smoothWheel` view glides them on
-            // Chromium's curve.
+            // Chromium's curve, a `wheelMomentum` one with momentum.
             let notch = if view.kind() == ViewKind::Scroll {
                 let line = nsh_core::geometry::point(Points(16.0), Points(16.0));
-                crate::scroll::wheel_notch(surface, &view, dx, dy, line)
+                let turned = Notches::new(notches, time);
+                crate::scroll::wheel_notch(surface, &view, dx, dy, line, turned)
             } else {
                 Some((dx, dy))
             };
@@ -4826,6 +5041,18 @@ fn wheel_input(
                 let delta = nsh_core::geometry::point(Points(dx), Points(dy));
                 (w.view.clone(), w.cross.step(delta, takes_delta))
             };
+            if let Some(next) = &step.turned {
+                if view.kind() == ViewKind::Scroll {
+                    crate::scroll::wheel_settle(surface, &view);
+                }
+                if next.kind() == ViewKind::Scroll {
+                    crate::scroll::wheel_begin(surface, next);
+                }
+                if let Some(w) = input.wheel.borrow_mut().as_mut() {
+                    w.view = next.clone();
+                }
+            }
+            let view = step.turned.unwrap_or(view);
             if step.own != nsh_core::Point::default() {
                 scroll_wheel(surface, &view, step.own.x.0, step.own.y.0);
             }
@@ -5259,7 +5486,46 @@ mod tests {
         let after = stop(5, 130.0);
         let mut stops = Vec::new();
         collect_stops(&surface.root, None, &mut stops);
-        assert_eq!(stops, vec![before, sink, after]);
+        assert_eq!(
+            stops,
+            vec![
+                TabStop::View(before),
+                TabStop::View(sink),
+                TabStop::View(after),
+            ]
+        );
+    }
+
+    /// Tab goes through a horizontal scroll view laid out right to left
+    /// (`ViewProps::right_to_left`) from its right.
+    #[test]
+    fn tab_goes_through_a_right_to_left_scroll_view_from_its_right() {
+        let surface = Surface::new(nsh_core::platform::Environment::default());
+        surface.root.state_mut().frame = rect(0.0, 0.0, 400.0, 400.0);
+        let row = view(
+            &surface.root,
+            2,
+            ViewKind::Scroll,
+            rect(0.0, 0.0, 300.0, 40.0),
+        );
+        row.state_mut().scroll.as_mut().unwrap().horizontal = true;
+        for (id, x) in [(4, 200.0), (6, 100.0), (8, 0.0)] {
+            let stop = view(&row, id, ViewKind::View, rect(x, 0.0, 100.0, 40.0));
+            stop.state_mut().events.set(EventKind::Press, true);
+        }
+        let stops = || {
+            let mut stops = Vec::new();
+            collect_stops(&surface.root, None, &mut stops);
+            stops
+                .iter()
+                .map(|stop| match stop {
+                    TabStop::View(v) | TabStop::Link(v, _) => v.id(),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(stops(), [8, 6, 4]);
+        row.state_mut().props.right_to_left = true;
+        assert_eq!(stops(), [4, 6, 8]);
     }
 
     #[test]
@@ -5849,6 +6115,7 @@ mod tests {
 
     #[test]
     fn mouse_events_are_local_to_the_view() {
+        let surface = Surface::new(Default::default());
         let root = root();
         let s = view(&root, 2, ViewKind::Scroll, rect(10.0, 10.0, 200.0, 200.0));
         s.state_mut().scroll.as_mut().unwrap().y = Points(40.0);
@@ -5857,9 +6124,14 @@ mod tests {
             ctrl: true,
             ..Modifiers::default()
         };
-        let EventPayload::Mouse(e) =
-            mouse_payload(&c, (20.0, 30.0), modifiers, Some(MouseButton::Left), None)
-        else {
+        let EventPayload::Mouse(e) = mouse_payload(
+            &surface,
+            &c,
+            (20.0, 30.0),
+            modifiers,
+            Some(MouseButton::Left),
+            None,
+        ) else {
             panic!("not a mouse event");
         };
         assert!((e.position.x.0 - 5.0).abs() < 1e-4, "{:?}", e.position);
@@ -5879,6 +6151,9 @@ mod tests {
         assert_eq!(css_cursor(C::None), Some(Cursor::Hidden));
         assert_eq!(css_cursor(C::NwseResize), Some(Cursor::ResizeNwse));
         assert_eq!(css_cursor(C::NeswResize), Some(Cursor::ResizeNesw));
+        assert_eq!(css_cursor(C::VerticalText), Some(Cursor::VerticalText));
+        assert_eq!(css_cursor(C::ZoomIn), Some(Cursor::ZoomIn));
+        assert_eq!(css_cursor(C::ZoomOut), Some(Cursor::ZoomOut));
     }
 
     #[test]
@@ -6652,6 +6927,28 @@ mod tests {
     }
 
     #[test]
+    fn the_first_points_say_whether_a_row_that_swipes_has_a_scroll() {
+        for (events, moved) in [
+            ([(1.0, 0.0), (0.0, 2.0), (0.0, 12.0)], (0.0, 14.0)),
+            ([(0.0, 1.0), (2.0, 0.0), (12.0, 0.0)], (14.0, 1.0)),
+        ] {
+            let (surface, list, row) = two_axes();
+            {
+                let mut state = row.state_mut();
+                state.scroll.as_mut().unwrap().behavior.snap_offsets = vec![Points(0.0)];
+            }
+            for (i, (dx, dy)) in events.into_iter().enumerate() {
+                let time = 1000.0 + i as f64;
+                let touchpad = WheelInput::Touchpad;
+                assert!(wheel_input(&surface, 100.0, 100.0, dx, dy, time, touchpad));
+            }
+            let x = row.state().scroll.as_ref().unwrap().x.0;
+            let y = list.state().scroll.as_ref().unwrap().y.0;
+            assert_eq!((x, y), moved);
+        }
+    }
+
+    #[test]
     fn removing_and_reinserting_overzoomed_scroll_clamps_zoom_to_max() {
         let surface = Surface::new(Default::default());
         surface.root.state_mut().frame = rect(0.0, 0.0, 200.0, 200.0);
@@ -7394,6 +7691,212 @@ mod tests {
             vec![(80, EventKind::MouseLeave)],
             "real WM_MOUSELEAVE of window 8 must emit MouseLeave"
         );
+    }
+
+    fn show_wheel_dialog(surface: &Rc<Surface>, window: NodeId, id: u32, sheet: bool) {
+        crate::system::show_dialog(
+            surface,
+            window,
+            &nsh_core::AlertDialogRequest {
+                id,
+                title: Some("Confirm changes".into()),
+                message: Some("Choose an action to continue.".into()),
+                buttons: vec![nsh_core::DialogButton {
+                    text: "Cancel".into(),
+                    style: nsh_core::DialogButtonStyle::Cancel,
+                }],
+                cancelable: true,
+                sheet,
+                input: None,
+            },
+        );
+        assert!(crate::system::dialog_shown_in(surface, window));
+    }
+
+    fn wheel_at(surface: &Rc<Surface>, x: f32, time: f64, precise: bool, ctrl: bool) {
+        wheel(
+            surface,
+            WheelEvent {
+                x,
+                y: 20.,
+                dx: 0.,
+                dy: if precise { 12. } else { 48. },
+                precise,
+                time,
+                modifiers: Modifiers {
+                    ctrl,
+                    ..Default::default()
+                },
+            },
+        );
+    }
+
+    #[test]
+    fn a_dialog_ends_the_covered_scroll_and_the_next_step_picks_again() {
+        let app = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let mut env = surface.environment.get();
+        env.reduce_motion = true;
+        surface.environment.set(env);
+        surface.root.state_mut().frame = rect(0., 0., 400., 300.);
+        let left = view(&surface.root, 2, ViewKind::Scroll, rect(0., 0., 100., 100.));
+        let right = view(
+            &surface.root,
+            3,
+            ViewKind::Scroll,
+            rect(100., 0., 100., 100.),
+        );
+        let edge = view(
+            &surface.root,
+            4,
+            ViewKind::Scroll,
+            rect(108., 0., 100., 100.),
+        );
+        for v in [&left, &right, &edge] {
+            crate::scroll::content(surface, v, nsh_core::Size::new(Points(100.), Points(600.)));
+            v.state_mut().events.set(EventKind::ScrollDragEnd, true);
+        }
+        let offset = |v: &NshView| v.state().scroll.as_ref().unwrap().y.0;
+        surface.record_events();
+        for (precise, time) in [(false, 1.), (true, 2.)] {
+            let before = offset(&left);
+            wheel_at(surface, 99., time, precise, false);
+            let at = offset(&left);
+            assert!(at > before);
+            let other = offset(&right);
+            surface.take_events();
+            show_wheel_dialog(surface, ROOT_ID, 42, precise);
+            wheel_at(surface, 99., time + 0.01, precise, false);
+            assert_eq!(offset(&left), at, "covered scroll, precise={precise}");
+            assert!(surface.input.latch.borrow().is_none());
+            assert!(surface.input.wheel.borrow().is_none());
+            if precise {
+                assert_eq!(
+                    surface
+                        .take_events()
+                        .iter()
+                        .filter(|(id, kind, _)| *id == 2 && *kind == EventKind::ScrollDragEnd)
+                        .count(),
+                    1
+                );
+            }
+            crate::system::command(surface, ROOT_ID, &nsh_core::Command::CloseDialog(42));
+            // Still within the same burst and the pointer slop.
+            wheel_at(surface, 101., time + 0.02, precise, false);
+            assert_eq!(offset(&left), at);
+            assert!(offset(&right) > other);
+            // Eight points from the new origin, ten from the old one.
+            // The next notch must stay with the new target.
+            let resumed = offset(&right);
+            wheel_at(surface, 109., time + 0.03, precise, false);
+            assert!(offset(&right) > resumed);
+            assert_eq!(offset(&edge), 0.);
+            wheel_input(surface, 0., 0., 0., 0., 0., WheelInput::Stop);
+        }
+    }
+
+    #[test]
+    fn a_sheet_ends_ctrl_wheel_zoom_once_in_its_own_window() {
+        let app = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        crate::app_window::tests::open_test_window(surface, 7, None);
+        let root = crate::app_window::root_view(surface, 7).unwrap();
+        root.state_mut().frame = rect(0., 0., 400., 300.);
+        let zoom = view(&root, 70, ViewKind::View, rect(0., 0., 200., 100.));
+        for kind in [EventKind::PinchStart, EventKind::Pinch, EventKind::PinchEnd] {
+            zoom.state_mut().events.set(kind, true);
+        }
+        surface.record_events();
+        let send = |time| {
+            let _window = crate::app_window::enter(surface, 7).unwrap();
+            wheel_at(surface, 20., time, false, true);
+        };
+        let events = || {
+            surface
+                .take_events()
+                .into_iter()
+                .filter(|(id, _, _)| *id == 70)
+                .map(|(_, kind, _)| kind)
+                .collect::<Vec<_>>()
+        };
+        send(1.);
+        assert_eq!(events(), [EventKind::PinchStart]);
+        let first_scale = surface.input.zoom.borrow().as_ref().unwrap().0.scale;
+        show_wheel_dialog(surface, ROOT_ID, 41, false);
+        send(1.01);
+        assert!(events().is_empty());
+        assert_ne!(
+            surface.input.zoom.borrow().as_ref().unwrap().0.scale,
+            first_scale
+        );
+        show_wheel_dialog(surface, 7, 42, true);
+        send(1.02);
+        assert_eq!(events(), [EventKind::PinchEnd]);
+        assert!(surface.input.zoom.borrow().is_none());
+        crate::system::command(surface, 7, &nsh_core::Command::CloseDialog(42));
+        send(1.03);
+        assert_eq!(events(), [EventKind::PinchStart]);
+        assert_eq!(
+            surface.input.zoom.borrow().as_ref().unwrap().0.scale,
+            first_scale
+        );
+        crate::system::command(surface, ROOT_ID, &nsh_core::Command::CloseDialog(41));
+        crate::app_window::close_all(surface);
+    }
+
+    #[test]
+    fn a_nested_main_window_wheel_cannot_reach_a_secondary_window() {
+        use windows::Win32::{
+            Foundation::{LPARAM, POINT, WPARAM},
+            Graphics::Gdi::ClientToScreen,
+            UI::WindowsAndMessaging::{SendMessageW, WM_MOUSEHWHEEL, WM_MOUSEWHEEL},
+        };
+        let app = crate::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        crate::app_window::tests::open_test_window(surface, 7, None);
+        let root = crate::app_window::root_view(surface, 7).unwrap();
+        for (parent, id) in [(&surface.root, 2), (&root, 70)] {
+            parent.state_mut().frame = rect(0., 0., 400., 300.);
+            view(parent, id, ViewKind::View, rect(0., 0., 200., 100.))
+                .state_mut()
+                .events
+                .set(EventKind::Wheel, true);
+        }
+        surface.record_events();
+        let heard = || {
+            surface
+                .take_events()
+                .into_iter()
+                .filter(|(_, kind, _)| *kind == EventKind::Wheel)
+                .map(|(id, _, _)| id)
+                .collect::<Vec<_>>()
+        };
+        wheel_at(surface, 20., 1., false, false);
+        assert_eq!(heard(), [2]);
+        show_wheel_dialog(surface, ROOT_ID, 42, false);
+        wheel_at(surface, 20., 1.01, false, false);
+        assert!(heard().is_empty());
+        {
+            let _other = crate::app_window::enter(surface, 7).unwrap();
+            wheel_at(surface, 20., 1.02, false, false);
+            assert_eq!(heard(), [70]);
+            // SAFETY: wheel messages to this test's own window.
+            let send = || unsafe {
+                let mut p = POINT { x: 20, y: 20 };
+                assert!(ClientToScreen(app.hwnd(), &mut p).as_bool());
+                let at = LPARAM((p.x as u16 as usize | (p.y as u16 as usize) << 16) as isize);
+                for msg in [WM_MOUSEWHEEL, WM_MOUSEHWHEEL] {
+                    SendMessageW(app.hwnd(), msg, Some(WPARAM(120 << 16)), Some(at));
+                }
+            };
+            send();
+            assert!(heard().is_empty());
+            crate::system::command(surface, ROOT_ID, &nsh_core::Command::CloseDialog(42));
+            send();
+            assert_eq!(heard(), [2, 2]);
+            assert_eq!(surface.input_root().id(), 7);
+        }
+        crate::app_window::close_all(surface);
     }
 
     #[test]
@@ -8594,6 +9097,76 @@ mod tests {
         assert_eq!(deadline, at2);
         // An unarmed non-scroll batch schedules immediately on the next turn.
         assert_eq!(repick_deadline(false, 0.0, 2000.0, false), 2000.0);
+    }
+
+    #[test]
+    fn what_comes_under_a_resting_pointer_is_told_from_what_it_moves_to() {
+        use nsh_core::{EventMask, MountBatch, MountItem};
+
+        let surface = Surface::new(nsh_core::platform::Environment::default());
+        surface.root.state_mut().frame = rect(0.0, 0.0, 400.0, 400.0);
+        surface.record_events();
+        let mut events = EventMask::default();
+        events.set(EventKind::MouseEnter, true);
+        events.set(EventKind::MouseMove, true);
+        let frame = |x| MountItem::Frame {
+            id: 2,
+            frame: rect(x, 0.0, 100.0, 40.0),
+        };
+        surface.apply_for_test(&MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id: 2,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+                frame(200.0),
+                MountItem::Events { id: 2, events },
+            ],
+        });
+        let heard = || -> Vec<(EventKind, bool)> {
+            surface
+                .take_events()
+                .into_iter()
+                .filter_map(|(_, kind, payload)| match payload {
+                    EventPayload::Mouse(mouse) => Some((kind, mouse.at_rest)),
+                    _ => None,
+                })
+                .collect()
+        };
+        mouse_move_at(&surface, 50.0, 20.0);
+        assert!(heard().is_empty());
+        surface.apply_for_test(&MountBatch {
+            items: vec![frame(0.0)],
+        });
+        pump_messages();
+        assert_eq!(heard(), [(EventKind::MouseEnter, true)]);
+        // The move Windows makes up where the pointer is already is none.
+        mouse_move_at(&surface, 50.0, 20.0);
+        assert_eq!(heard(), [(EventKind::MouseMove, true)]);
+        mouse_move_at(&surface, 51.0, 20.0);
+        assert_eq!(heard(), [(EventKind::MouseMove, false)]);
+        // With a tooltip it hears the first move also when it listens to
+        // enters only.
+        let mut events = EventMask::default();
+        events.set(EventKind::MouseEnter, true);
+        events.set_first_move(true);
+        for items in [
+            vec![MountItem::Events { id: 2, events }, frame(200.0)],
+            vec![frame(0.0)],
+        ] {
+            surface.apply_for_test(&MountBatch { items });
+            pump_messages();
+        }
+        assert_eq!(heard(), [(EventKind::MouseEnter, true)]);
+        mouse_move_at(&surface, 52.0, 20.0);
+        assert_eq!(heard(), [(EventKind::MouseMove, false)]);
+        mouse_move_at(&surface, 53.0, 20.0);
+        assert!(heard().is_empty());
     }
 
     #[test]
@@ -11118,6 +11691,92 @@ mod tests {
         );
 
         reset(&surface);
+    }
+
+    #[test]
+    fn precise_steps_keep_one_drag_across_views() {
+        let (surface, left, _) = scroll_scene(false);
+        surface.root.state_mut().frame = rect(0.0, 0.0, 600.0, 300.0);
+        let right = view(
+            &surface.root,
+            4,
+            ViewKind::Scroll,
+            rect(300.0, 0.0, 300.0, 300.0),
+        );
+        right.state_mut().scroll.as_mut().unwrap().behavior.enabled = true;
+        right.state_mut().scroll.as_mut().unwrap().content =
+            nsh_core::Size::new(Points(300.0), Points(2000.0));
+        for (x, time) in [(50.0, 1.0), (70.0, 1.03), (450.0, 1.06)] {
+            wheel(
+                &surface,
+                WheelEvent {
+                    x,
+                    y: 50.0,
+                    dx: 0.0,
+                    dy: 10.0,
+                    precise: true,
+                    time,
+                    modifiers: Default::default(),
+                },
+            );
+        }
+        assert_eq!(left.state().scroll.as_ref().unwrap().y.0, 30.0);
+        assert_eq!(right.state().scroll.as_ref().unwrap().y.0, 0.0);
+        wheel_input(&surface, 450.0, 50.0, 0.0, 0.0, 1300.0, WheelInput::Stop);
+        let drag: Vec<_> = surface
+            .take_events()
+            .into_iter()
+            .filter_map(|(_, kind, _)| {
+                matches!(kind, EventKind::ScrollDragStart | EventKind::ScrollDragEnd)
+                    .then_some(kind)
+            })
+            .collect();
+        assert_eq!(drag, [EventKind::ScrollDragStart, EventKind::ScrollDragEnd]);
+    }
+
+    #[test]
+    fn first_notch_over_a_hosted_view_reaches_it() {
+        struct Receiver(Rc<Cell<u32>>);
+        impl Hosted for Receiver {
+            fn draw(&self, _: &mut crate::render::DrawCx<'_>, _: (f32, f32)) {}
+            fn raw(&self) -> bool {
+                true
+            }
+            fn wheel(&self, _: f32, _: f32, _: &WheelEvent) -> bool {
+                self.0.set(self.0.get() + 1);
+                true
+            }
+        }
+        let (surface, _, _) = scroll_scene(false);
+        surface.root.state_mut().frame = rect(0.0, 0.0, 600.0, 300.0);
+        let host = view(
+            &surface.root,
+            4,
+            ViewKind::Native,
+            rect(300.0, 0.0, 300.0, 300.0),
+        );
+        let hits = Rc::new(Cell::new(0));
+        let receiver: Rc<dyn Hosted> = Rc::new(Receiver(hits.clone()));
+        host.set_native(&receiver, rect(0.0, 0.0, 300.0, 300.0));
+        let turn = |x, time| {
+            wheel(
+                &surface,
+                WheelEvent {
+                    x,
+                    y: 50.0,
+                    dx: 0.0,
+                    dy: 48.0,
+                    precise: false,
+                    time,
+                    modifiers: Default::default(),
+                },
+            )
+        };
+        turn(50.0, 1.0);
+        assert!(surface.input.latch.borrow().is_some());
+        turn(450.0, 1.05);
+        assert_eq!(hits.get(), 1);
+        assert!(surface.input.latch.borrow().is_none());
     }
 
     #[test]

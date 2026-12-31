@@ -13,6 +13,7 @@ use std::{
 use nsh_core::{
     element::FontWeight,
     geometry::{Bounds, Point as Pt, Points, Size, px},
+    platform::FontScaling,
 };
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 
@@ -24,6 +25,7 @@ use super::{
     commands::{EditOptions, Editing},
     diagnostics::{self, Mark},
     display::{DisplayMap, FontRun, Label},
+    edit_log::EditLog,
     fold::{self, FoldRange},
     fold_set,
     highlight::{Highlighter, LineEdit, Syntax},
@@ -68,17 +70,17 @@ pub(crate) type MeasureFont = Rc<dyn Fn(&Font) -> Rc<dyn Fn(&str) -> Points>>;
 
 /// The font of a decoration's text (`family`, `size` and / or `weight`
 /// set, the editor's `base` otherwise), as drawn: its size grown by the
-/// user's text size (`scale`) as the editor's is. A row with larger text
+/// user's text size (`scaling`) as the editor's is. A row with larger text
 /// is taller in proportion: the editor's row height times the sizes'
 /// ratio, in whole points, never less than the editor's.
 pub(crate) fn face_font(
     base: &Font,
-    scale: f32,
+    scaling: &FontScaling,
     family: Option<&nsh_core::element::SharedString>,
     size: Option<Points>,
     weight: Option<FontWeight>,
 ) -> Font {
-    let size = size.map_or(base.size, |size| size * scale);
+    let size = size.map_or(base.size, |size| scaling.drawn(size));
     let line_height = if size > base.size && base.size.0 > 0.0 {
         Points((base.line_height.0 * size.0 / base.size.0).ceil())
     } else {
@@ -307,9 +309,9 @@ pub(crate) struct State {
     pub(crate) language: &'static LanguageConfig,
     pub(crate) options: EditOptions,
     pub(crate) font: Font,
-    /// How much the user's text size grows the app's font sizes
-    /// (`fontScale`; 1 in a terminal).
-    pub(crate) font_scale: f32,
+    /// How the user's text size grows the app's font sizes (`fontScale`;
+    /// not at all in a terminal).
+    pub(crate) font_scaling: FontScaling,
     /// The measures of the decorations' fonts.
     measure_font: MeasureFont,
     /// A decoration sets a font.
@@ -379,6 +381,8 @@ pub(crate) struct State {
     /// the buffer's version then: an unchanged version is an unchanged
     /// text, with no need to make or compare the whole text.
     pub(crate) reported: Option<(u64, nsh_core::element::SharedString)>,
+    /// The edits made since (`onChange`'s `edits`).
+    pub(crate) edit_log: EditLog,
     /// The texts reported before `reported` that the app has not passed
     /// back as `value` yet, oldest first: `onChange` round trips through
     /// the app, so a busy app passes back a text the user has typed past.
@@ -388,7 +392,9 @@ pub(crate) struct State {
     /// copies of the document.
     pub(crate) unechoed: std::collections::VecDeque<(usize, u64)>,
     /// The app has passed a reported text back as `value` (it is
-    /// controlled): only then is a `value` in `unechoed` read as an echo.
+    /// controlled): until then, `unechoed` matches only its oldest pending
+    /// report (`front`), so a non-echoing app can still set an earlier
+    /// text.
     pub(crate) echoes: bool,
     /// `reported` is a text `onChange` reported (not the app's `value`)
     /// that the app has not passed back yet.
@@ -421,6 +427,7 @@ impl State {
         let mut display = DisplayMap::new(measure, options.tab_size);
         display.set_line_height(font.line_height);
         display.rebuild(&buffer);
+        let edit_log = EditLog::new(&buffer);
         State {
             buffer,
             selections: Selections::default(),
@@ -437,7 +444,7 @@ impl State {
             language,
             options,
             font,
-            font_scale: 1.0,
+            font_scaling: FontScaling::NONE,
             measure_font,
             has_fonts: false,
             diagnostics: Vec::new(),
@@ -466,6 +473,7 @@ impl State {
             reported_folds: Vec::new(),
             composition: None,
             reported: None,
+            edit_log,
             unechoed: std::collections::VecDeque::new(),
             echoes: false,
             reported_pending: false,
@@ -543,7 +551,7 @@ impl State {
                 .and_then(|d| valid_size(d.font_size));
             let weight = innermost(&|d| valid_weight(d.font_weight).is_some())
                 .and_then(|d| valid_weight(d.font_weight));
-            let font = face_font(&self.font, self.font_scale, family, size, weight);
+            let font = face_font(&self.font, &self.font_scaling, family, size, weight);
             if font == self.font {
                 continue;
             }
@@ -609,6 +617,7 @@ impl State {
         if changes.is_empty() {
             return;
         }
+        self.edit_log.push(changes);
         self.decoration_reach.adjust(&mut self.decorations, changes);
         // The fonts' runs move with the text as the decorations do; the
         // lines the edit touched are laid out again with them.
@@ -974,7 +983,17 @@ impl State {
     pub(crate) fn fold_all(&mut self, fold: bool) -> bool {
         if fold {
             let ranges = self.fold_candidates().to_vec();
-            self.add_folds(ranges)
+            // Both lists are ordered. If every existing fold is a candidate,
+            // the candidates are already the normalized union. A manual fold
+            // outside that set still takes precedence over any crossing it.
+            let mut candidates = ranges.iter();
+            let mut is_candidate =
+                |fold: &FoldRange| candidates.find(|r| r.start >= fold.start) == Some(fold);
+            if self.folded.iter().all(&mut is_candidate) {
+                self.apply_folds(ranges)
+            } else {
+                self.add_folds(ranges)
+            }
         } else if self.folded.is_empty() {
             false
         } else {
@@ -990,7 +1009,11 @@ impl State {
         if !self.folding {
             return false;
         }
-        let folds = fold_set::normalize(ranges, self.buffer.line_count());
+        self.apply_folds(fold_set::normalize(ranges, self.buffer.line_count()))
+    }
+
+    /// Installs a normalized set of folds, including the nested ones.
+    fn apply_folds(&mut self, folds: Vec<FoldRange>) -> bool {
         if folds == self.folded {
             return false;
         }
@@ -1035,20 +1058,14 @@ impl State {
             (a.start < b.start && b.start <= a.end && a.end < b.end)
                 || (b.start < a.start && a.start <= b.end && b.end < a.end)
         };
-        let mut folds = self.folded.clone();
+        let mut folds = Vec::with_capacity(self.folded.len() + ranges.len());
+        folds.extend_from_slice(&self.folded);
         folds.extend(
             ranges
                 .into_iter()
                 .filter(|range| !self.folded.iter().any(|f| crosses(f, range))),
         );
-        let folds = fold_set::normalize(folds, self.buffer.line_count());
-        if folds == self.folded {
-            return false;
-        }
-        self.folded = folds;
-        self.sync_folds();
-        self.move_carets_out_of_folds();
-        true
+        self.apply_folds(fold_set::normalize(folds, self.buffer.line_count()))
     }
 
     /// The display map hides the outermost folded ranges.
@@ -1104,11 +1121,15 @@ impl State {
     }
 
     pub(crate) fn editor_selections(&self) -> Vec<EditorSelection> {
-        self.selections
+        let mut selections: Vec<_> = self
+            .selections
             .all()
             .iter()
             .map(|s| EditorSelection::new(self.position(s.anchor), self.position(s.head)))
-            .collect()
+            .collect();
+        // The model keeps document order. The ref and event put the primary last.
+        selections[self.selections.primary_index()..].rotate_left(1);
+        selections
     }
 
     pub(crate) fn set_editor_selections(&mut self, selections: &[EditorSelection]) {
@@ -1260,7 +1281,6 @@ impl State {
         }
         // The decorations' fonts, as the display map measures them (the
         // app's sizes: the core grows them as it grows the editor's).
-        let scale = self.font_scale.max(f32::EPSILON);
         let fonts: Vec<(Range<usize>, SpanFont)> = self
             .display
             .row_fonts(row)
@@ -1268,7 +1288,7 @@ impl State {
             .map(|(r, font)| {
                 let font = SpanFont {
                     family: font.family.clone(),
-                    size: font.size / scale,
+                    size: self.font_scaling.undrawn(font.size),
                     weight: font.weight,
                 };
                 (r, font)
@@ -1472,7 +1492,11 @@ impl State {
             folded,
             cut,
             line_decorations,
-            line_height: (height != self.line_height()).then(|| height / scale),
+            // The core grows it as it grows the editor's font.
+            line_height: (height != self.line_height()).then(|| {
+                let size = self.font_scaling.undrawn(self.font.size);
+                height / self.font_scaling.multiplier(size)
+            }),
         }
     }
 
@@ -1791,10 +1815,9 @@ impl State {
     /// The font of a label at byte `at`: the decorations' font around it
     /// (the app's size, as spans take it); `None`: the editor's.
     pub(crate) fn label_font(&self, at: usize) -> Option<SpanFont> {
-        let scale = self.font_scale.max(f32::EPSILON);
         self.display.font_at(at).map(|font| SpanFont {
             family: font.family.clone(),
-            size: font.size / scale,
+            size: self.font_scaling.undrawn(font.size),
             weight: font.weight,
         })
     }
@@ -2552,6 +2575,20 @@ mod tests {
     }
 
     #[test]
+    fn reading_and_restoring_selections_keeps_the_primary_and_its_direction() {
+        let mut st = state("abc def ghi");
+        let at = |column| EditorPosition::new(0, column);
+        let first = EditorSelection::new(at(3), at(0));
+        let second = EditorSelection::new(at(4), at(7));
+        let third = EditorSelection::caret(at(11));
+        st.set_editor_selections(&[second, third, first]);
+        let reported = st.editor_selections();
+        assert_eq!(reported, [second, third, first]);
+        st.set_editor_selections(&reported);
+        assert_eq!(st.selections.primary(), Selection::new(3, 0));
+    }
+
+    #[test]
     fn a_wrapped_rows_carets_and_selections_count_its_indent_once() {
         let mut st = state("    aaaa bbbb cccc dddd\n");
         st.display.set_wrap_width(Some(px(80.0)));
@@ -2685,6 +2722,39 @@ mod tests {
         assert!(st.folded().is_empty() && st.display.folds().is_empty());
         st.fold_all(true);
         assert_eq!(pairs(st.folded()), vec![(0, 4), (1, 2)]);
+    }
+
+    #[test]
+    fn folding_all_keeps_nested_folds_and_moves_the_caret_once() {
+        let mut st = state(TEXT);
+        assert!(st.fold_level(2));
+        st.selections = Selections::single(Selection::caret(st.buffer.line_start(4)));
+        assert!(st.fold_all(true));
+        assert_eq!(pairs(st.folded()), [(0, 4), (1, 2)]);
+        assert_eq!(pairs(st.display.folds()), [(0, 4)]);
+        assert_eq!(
+            st.selections.all(),
+            &[Selection::caret(st.buffer.line_end(0))]
+        );
+        assert!(!st.fold_all(true));
+        assert!(st.set_fold(0, Some(false)));
+        assert_eq!(pairs(st.display.folds()), [(1, 2)]);
+    }
+
+    #[test]
+    fn folding_all_respects_manual_folds_when_the_candidates_change() {
+        let mut st = state(TEXT);
+        assert!(st.fold_lines(1, 3));
+        // Same start as 1..=2, but the manual fold extends farther.
+        assert!(st.fold_all(true));
+        assert_eq!(pairs(st.folded()), [(0, 4), (1, 3)]);
+        st.set_app_folds(Some(vec![
+            FoldRange { start: 2, end: 4 },
+            FoldRange { start: 5, end: 6 },
+        ]));
+        assert!(st.fold_all(true));
+        assert_eq!(pairs(st.folded()), [(0, 4), (1, 3), (5, 6)]);
+        assert!(!st.fold_all(true));
     }
 
     #[test]
@@ -3947,7 +4017,7 @@ mod tests {
             weight: FontWeight::NORMAL,
             line_height: px(40.0),
         };
-        st.font_scale = 2.0;
+        st.font_scaling = FontScaling::new(2.0, None);
         st.relayout();
         decorate(
             &mut st,
@@ -3968,6 +4038,43 @@ mod tests {
                 size: px(26.0),
                 weight: FontWeight::NORMAL,
             })
+        );
+    }
+
+    #[test]
+    fn a_decorations_size_grows_by_the_font_curve() {
+        let mut st = state("ab\n");
+        // The editor's 14 points as drawn at 26, its rows of 28 at 52.
+        st.font = Font {
+            family: "monospace".into(),
+            size: px(26.0),
+            weight: FontWeight::NORMAL,
+            line_height: px(52.0),
+        };
+        st.font_scaling = FontScaling::new(
+            2.0,
+            Some([16.0, 20.0, 24.0, 26.0, 30.0, 34.0, 36.0, 38.0, 100.0].map(Points)),
+        );
+        st.relayout();
+        decorate(
+            &mut st,
+            vec![EditorDecoration {
+                font_size: Some(px(24.0)),
+                ..decoration(0, 0, 2)
+            }],
+        );
+        // Drawn at 36 points in a 72 point row, which the core grows with
+        // the editor's font: 26 for its 14 points.
+        assert_eq!(st.display.row_height(0), px(72.0));
+        let content = st.row_content(0, None);
+        let line_height = content.line_height.expect("a taller row").0;
+        assert!(
+            (line_height * 26.0 / 14.0 - 72.0).abs() < 0.01,
+            "{line_height}"
+        );
+        assert_eq!(
+            content.spans[0].font.as_ref().map(|f| f.size),
+            Some(px(24.0))
         );
     }
 

@@ -397,6 +397,14 @@ impl Attrs {
         self.rare.as_mut().and_then(|r| r.component_ref.take())
     }
 
+    /// Its refs alone, without the props.
+    pub(crate) fn refs(&self) -> Self {
+        let mut refs = Self::default();
+        refs.set_element_ref(self.element_ref().cloned());
+        refs.set_component_ref(self.component_ref().cloned());
+        refs
+    }
+
     #[inline]
     pub(crate) fn insets(&self) -> (Option<EdgeInsets>, Option<EdgeInsets>) {
         match &self.rare {
@@ -414,25 +422,32 @@ impl Attrs {
         }
     }
 
+    /// The rare attributes of `self` and of `old`: `empty`, made when it is
+    /// needed, for the one without.
+    #[inline]
+    pub(crate) fn rare_pair<'a>(
+        &'a self,
+        old: &'a Attrs,
+        empty: &'a std::cell::OnceCell<RareAttrs>,
+    ) -> (&'a RareAttrs, &'a RareAttrs) {
+        let of = |attrs: &'a Attrs| match &attrs.rare {
+            Some(rare) => &**rare,
+            None => empty.get_or_init(RareAttrs::default),
+        };
+        (of(self), of(old))
+    }
+
     /// The props of the fields that differ from `old`, in a fixed order.
     pub(crate) fn changes(&self, old: &Attrs, out: &mut Vec<Prop>) {
         use AccessibilityProp as A;
         if self.disabled != old.disabled {
             out.push(Prop::Native(NativeProp::Disabled(self.disabled)));
         }
-        let check_rare = self.rare.is_some() || old.rare.is_some();
-        let default_rare;
-        let (sr, or) = if check_rare {
-            default_rare = RareAttrs::default();
-            (
-                self.rare.as_deref().unwrap_or(&default_rare),
-                old.rare.as_deref().unwrap_or(&default_rare),
-            )
-        } else {
-            default_rare = RareAttrs::default();
-            (&default_rare, &default_rare)
-        };
-        if check_rare && sr.accessible != or.accessible {
+        let empty = std::cell::OnceCell::new();
+        let rare = (self.rare.is_some() || old.rare.is_some()).then(|| self.rare_pair(old, &empty));
+        if let Some((sr, or)) = rare
+            && sr.accessible != or.accessible
+        {
             out.push(Prop::Accessibility(A::Accessible(sr.accessible)));
         }
         if self.label != old.label {
@@ -440,12 +455,16 @@ impl Attrs {
                 self.label.as_ref().map(SharedString::to_arc),
             )));
         }
-        if check_rare && sr.hint != or.hint {
+        if let Some((sr, or)) = rare
+            && sr.hint != or.hint
+        {
             out.push(Prop::Accessibility(A::Hint(
                 sr.hint.as_ref().map(SharedString::to_arc),
             )));
         }
-        if check_rare && sr.description != or.description {
+        if let Some((sr, or)) = rare
+            && sr.description != or.description
+        {
             out.push(Prop::Accessibility(A::Description(
                 sr.description.as_ref().map(SharedString::to_arc),
             )));
@@ -456,13 +475,15 @@ impl Attrs {
         if self.state != old.state {
             out.push(Prop::Accessibility(A::State(self.state)));
         }
-        if check_rare && sr.value != or.value {
+        if let Some((sr, or)) = rare
+            && sr.value != or.value
+        {
             out.push(Prop::Accessibility(A::Value(sr.value.clone())));
         }
         if self.pointer_events != old.pointer_events {
             out.push(Prop::PointerEvents(self.pointer_events));
         }
-        if check_rare {
+        if let Some((sr, or)) = rare {
             if sr.src != or.src {
                 out.push(Prop::Source(sr.src.as_ref().map(|src| ImageSource {
                     uri: src.uri.to_arc(),
@@ -747,8 +768,9 @@ pub(crate) enum ElKind {
     /// children, placed as they are where the nested view places the slot.
     Fill(&'static str),
     /// What a view gives a nested component as its root's tooltip
-    /// ([`ComponentElement::tooltip`]): its one child, an element of that
-    /// view, which the root's node shows as a `tooltip` prop's.
+    /// ([`ComponentElement::tooltip`]), or a slot as its element's: its one
+    /// child, an element of that view, which the root's node (the slot's
+    /// target) shows as a `tooltip` prop's.
     Tooltip,
     /// Where the nested view places what a view filled slot `name` with
     /// (no node of its own).
@@ -1295,8 +1317,11 @@ pub trait Element: IntoElement + Sized {
     /// view's place, not theirs among its children. For a view that only
     /// wraps its content, as the root an [`each`](super::each) row needs
     /// around a [`dynamic`](super::dynamic): the content then styles as
-    /// though it were the row. Off by default. Internal: only the base
-    /// components (`TextView`) use it; not part of the public API.
+    /// though it were the row. In a text its one child counts as the view
+    /// there: the child's `vertical_align` places it in the line, its
+    /// `copy_text` is what a copy has, and its percentages are of the
+    /// text's width. Off by default. Internal: only the base components
+    /// (`TextView`) use it; not part of the public API.
     #[doc(hidden)]
     fn __pass_position(mut self, pass: impl IntoReactive<bool>) -> Self {
         self.node().bind_attr(pass, |a, pass| {
@@ -2058,9 +2083,9 @@ fn give_host(node: &mut ElNode, set: impl FnOnce(GivenHost) -> GivenHost) {
     *node = set(GivenHost(taken)).0;
 }
 
-/// Gives component element `node` `tooltip` for its root (in place of one
-/// given before): the element as [`Interactive::tooltip`] makes it for a
-/// view, out of the component's content.
+/// Gives component element `node` `tooltip` for its root, or a slot's for
+/// the element in it (in place of one given before): the element as
+/// [`Interactive::tooltip`] makes it for a view, out of the content.
 fn give_tooltip(node: &mut ElNode, tooltip: impl IntoTooltip) {
     let mut given = ElNode::new(Tag::View);
     given.kind = ElKind::Tooltip;
@@ -2088,6 +2113,19 @@ pub trait Interactive: Element {
         self.on(
             EventKind::FileDragEnter,
             events::typed(listener.into_listener(), events::file_drag),
+        )
+    }
+
+    /// A local file drag moved over this drop destination (an element with
+    /// [`Interactive::on_file_drop`]), or a modifier key changed while it
+    /// rests there: where, in it and in its root view, and with which
+    /// modifier keys, at most once per frame, on the desktops, Android and the
+    /// Web.
+    /// The files are those [`Interactive::on_file_drag_enter`] told.
+    fn on_file_drag_over<M>(self, listener: impl IntoListener<MouseEvent, M>) -> Self {
+        self.on(
+            EventKind::FileDragOver,
+            events::typed(listener.into_listener(), events::mouse),
         )
     }
 
@@ -2739,6 +2777,17 @@ pub trait Interactive: Element {
         self
     }
 
+    /// Where its content gives the view's size along its flex direction, its
+    /// items share it by the largest flex fraction any of them needs (CSS
+    /// Flexbox's intrinsic main size), rather than by what each needs: items
+    /// sharing it equally (`flex_1`) are each as wide as the widest. For
+    /// components whose rows are columns of equal width.
+    #[doc(hidden)]
+    fn intrinsic_flex_fraction(mut self) -> Self {
+        super::host::set(self.node(), Prop::IntrinsicFlexFraction(true));
+        self
+    }
+
     /// The elevation shadow (Android).
     fn elevation(mut self, elevation: impl Into<Points>) -> Self {
         super::host::set(self.node(), Prop::Elevation(elevation.into()));
@@ -3252,7 +3301,14 @@ impl View {
         self
     }
 }
-impl Interactive for SlotElement {}
+impl Interactive for SlotElement {
+    /// Goes to the app's element in the slot, as what else the slot's
+    /// element is given does: the slot's children stay the app's.
+    fn tooltip(mut self, tooltip: impl IntoTooltip) -> Self {
+        give_tooltip(self.node(), tooltip);
+        self
+    }
+}
 impl Interactive for Text {}
 impl Interactive for Image {}
 
@@ -4144,6 +4200,13 @@ pub trait ComponentBuilder: Element {
     fn on_file_drag_enter<M>(self, listener: impl IntoListener<events::FileDragEvent, M>) -> Self {
         let listener = events::typed(listener.into_listener(), events::file_drag);
         self.__listen(EventKind::FileDragEnter, listener)
+    }
+
+    /// A local file drag moved over its root, or a modifier key changed
+    /// while it rests there, as [`Interactive::on_file_drag_over`].
+    fn on_file_drag_over<M>(self, listener: impl IntoListener<MouseEvent, M>) -> Self {
+        let listener = events::typed(listener.into_listener(), events::mouse);
+        self.__listen(EventKind::FileDragOver, listener)
     }
 
     /// A local file drag left its root, as

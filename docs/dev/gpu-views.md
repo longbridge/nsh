@@ -23,10 +23,20 @@ handle) and `crates/nsh-engine/src/gpu.rs` (the runtime) are the reference; this
   (`Registry::registered_gpu_renderer`), `Prop::GpuRenderer` takes a Rust element's source. The platform gets
   `MountItem::GpuView { id, source }` after the view's `Create`, then its own props as a native component's
   (`ComponentProps`, `ComponentPropSlots` for animated values); a new source resends all props. A name nothing
-  registered logs a warning and the view draws nothing of its own.
+  registered logs a warning and the view draws nothing of its own. The core reports that failure at commit,
+  after the listener is installed, unless a different renderer replaced it first.
 - **JS**: `gpuView(name, spec)` (`platform_modules.rs`, beside `nativeComponent`) returns a component taking the view
   props, children, the renderer's props (`spec.props`, plain or animated values) and its events (`spec.events` as
   `on<Name>`). Its declaration is generated with the module's.
+- **Failure**: `onError({ message })` (Rust `GpuView::on_error`) uses `EventKind::Error`, never a renderer's
+  `NativeEvent`. A renderer declaring an `error` event or its own `onError` prop still owns that name.
+  The view reports one error per renderer if the GPU, renderer or WebGPU canvas fails to start, or if
+  a native renderer panics. Driver diagnostics stay in the log. The render thread wakes the host even
+  without a frame. Only the current renderer can deliver the error; the browser checks the generation
+  after mount, when the engine is free again.
+  A hidden view, an absent window or a busy frame target is not an error. Android can replace a refused
+  window, so the renderer waits for the new window without reporting a failure. Device loss after startup
+  does not trigger this event. GPUI does not draw GPU views or report rendering errors.
 - **The runtime** (`nsh_engine::gpu::GpuViews`, feature `shader`; `gpu_off.rs` without it) is one per surface. The first
   view starts a render thread that opens the device (the default adapter on Windows Direct3D 12 so it matches the
   window's Direct3D 11 device for shared textures, otherwise a high-performance adapter; the shaders' backend order and
@@ -40,7 +50,7 @@ handle) and `crates/nsh-engine/src/gpu.rs` (the runtime) are the reference; this
   renders into a `FrameTarget` (`frames.rs`, the shaders' frame targets), whose lock is held only to pick a destination
   and to submit, never while the renderer encodes. A view with no destination free (the GPU is behind) waits for the
   next tick: the main thread never waits for the GPU or a renderer. Events the renderer emits come back with
-  `take_events` and reach the view's `NativeEvent` listeners. A surface left without views closes its device after a
+  `take_view_events` and reach the view's `NativeEvent` listeners. A surface left without views closes its device after a
   while and gives its memory back; the next view opens another, so a renderer never relies on an earlier one's device.
   Renderers that are driven by external threads (such as a media clock or off-screen producer) clone
   [`GpuContext::waker`] in `prepare` and call `GpuWaker::wake()` to schedule a single frame on demand without setting
@@ -66,14 +76,18 @@ running for it. On the web a panic ends the page's engine.
   the `false -> true` transition invokes `GpuViews::on_ready`, coalescing multiple wakes per frame into one host
   notification. Every native GPU backend gates `on_ready` on an atomic `ticking` flag (`SeqCst`) so running display
   clocks do not hop to the main thread per frame, and performs a Dekker trailing re-check (clear `ticking`, then drain
-  `take_events()` and re-check `wants_frame()` / `due_out_of_sight()`) before stopping:
-  - **macOS**: `DispatchQueue::main().exec_async` → `ready(&surface)` (delivers events, calls `start`); re-schedules on
-    `try_borrow_mut()` contention.
+  `take_view_events()` and re-check `wants_frame()` / `due_out_of_sight()`) before stopping:
+  - **macOS**: `ready` delivers events and calls `start` on the main queue, retrying on `try_borrow_mut()` contention.
+    On an idle surface the first change and changes at least one display frame after the last pass run on the main
+    queue (`Drive::Soon`). Earlier changes share the next display frame (`Drive::Link`), as do animations, retries
+    when the frame pool is full and changes while the link runs. A running link stays up while the render thread
+    takes the requested frame, so a burst can use the same draw callback throughout.
   - **iOS**: `DispatchQueue::main().exec_async` → `Mounter::gpu_ready` (delivers events, calls `reveal`); re-schedules on
     `try_borrow_mut()` contention.
-  - **Linux**: `glib::idle_add_once` (strictly asynchronous, avoiding `MainContext::invoke` main-thread reentrancy) →
-    `ready(&surface)`; `ticking_active` mirrors `ticking: Option<NshView>`.
-  - **Android**: `NshView.gpuReady` when `!ticking`; `tick()` clears `ticking` then re-checks both `take_events()` and
+  - **Linux**: `glib::idle_add_full` at `DRAIN_PRIORITY`, before the frame clock paints (strictly asynchronous, avoiding
+    `MainContext::invoke` main-thread reentrancy) → `ready(&surface)`; `ticking_active` mirrors
+    `ticking: Option<NshView>`.
+  - **Android**: `NshView.gpuReady` when `!ticking`; `tick()` clears `ticking` then re-checks both `take_view_events()` and
     `wants_frame() || due_out_of_sight()`.
   - **Windows**: existing `surface.gpu_waker()` → `WM_NSH_SHADER_READY` → `ready(&surface)` (delivers events and calls
     `start`).
@@ -97,10 +111,10 @@ running for it. On the web a panic ends the page's engine.
 | Platform | Shows frames | Status |
 |---|---|---|
 | Linux (GTK) | read back into a `GdkMemoryTexture` drawn under the children, clipped to the rounded box; tick callback on the root (`crates/nsh-platform-linux/src/gpu.rs`) | done |
-| macOS, iOS (and Mac Catalyst) | each frame's IOSurface set as the contents of a sublayer under the children, shaped as a shader's fill (rounded, continuous corners), no copy; a frame without a surface is read back as a CGImage. macOS ticks on the surface's display link draw callback (`crates/nsh-platform-macos/src/gpu_view.rs`), iOS on a `CADisplayLink` up to 120 Hz (`crates/nsh-platform-ios/src/gpu.rs`) | done |
+| macOS, iOS (and Mac Catalyst) | each frame's IOSurface set as the contents of a sublayer under the children, shaped as a shader's fill (rounded, continuous corners), no copy; a frame without a surface is read back as a CGImage. On macOS, isolated changes at least a display frame apart run on the main queue. Bursts, animations and retries with a full frame pool use the surface's display link, as do changes while it runs (`crates/nsh-platform-macos/src/gpu_view.rs`). iOS ticks on a `CADisplayLink` up to 120 Hz (`crates/nsh-platform-ios/src/gpu.rs`) | done |
 | Android | presented by the render thread straight into the window (`ANativeWindow`) of a `TextureView` under the children (`Box.setGpuView`), clipped to the box's shape, never read back; ticks on the `NshView`'s `Choreographer` frames, which park while its window does not show (`crates/nsh-platform-android/src/gpu.rs`) | done |
 | Windows | each frame rendered on a texture shared with the window's Direct3D 11 device (Direct3D 12 on the same adapter) and drawn as a Direct2D bitmap under the children, clipped to the rounded box as a shader's fill, no copy; the fence is signalled after `EndDraw`; a texture that cannot be opened (another adapter, no shared fences) sends the view back to frames read back into a bitmap. Ticks on the surface's frame ticker; the render thread wakes the window for events (`crates/nsh-platform-windows/src/gpu_view.rs`) | done |
-| Web | a WebGPU `<canvas>` first among the view's children (`nsh.js`, `op_gpu`), inheriting its corners, composited by the browser with no copy; the renderer runs on the page's main thread (no render thread on `wasm32`), the device requested once asynchronously, frames on `requestAnimationFrame`, sized by a `ResizeObserver` (`devicePixelContentBoxSize`) times zoom and paused out of sight by an `IntersectionObserver` (`crates/nsh-gpu/src/web.rs`, `crates/nsh-platform-web/src/gpu.rs`). Only apps whose crate makes GPU renderers link it (`nsh_core::gpu::web`); browsers without WebGPU show the view's own style and children and log once | in progress: no animated props yet |
+| Web | a WebGPU `<canvas>` first among the view's children (`nsh.js`, `op_gpu`), inheriting its corners, composited by the browser with no copy; the renderer runs on the page's main thread (no render thread on `wasm32`), the device requested once asynchronously, frames on `requestAnimationFrame`, sized by a `ResizeObserver` (`devicePixelContentBoxSize`) times zoom and paused out of sight by an `IntersectionObserver` (`crates/nsh-gpu/src/web.rs`, `crates/nsh-platform-web/src/gpu.rs`). The renderer receives animated numbers through `set_animated_number` and colors through `set_animated_color`. Only apps whose crate makes GPU renderers link it (`nsh_core::gpu::web`); browsers without WebGPU show the view's own style and children, log once and send `onError` | done |
 | GPUI | readback / a canvas of its own | not yet: draws nothing |
 
 A view out of sight (unmapped, or outside a clipping ancestor or the window) renders nothing until it comes into sight.
@@ -115,6 +129,15 @@ which wgpu does not survive on a surface never configured. Frames come only from
 window does not show; a renderer's events after the last tick ask Java for one (`NshView.gpuReady`). The `GpuViews` of a
 surface are dropped on a thread of their own: the render thread may be waiting for one of the window's buffers, which
 HWUI releases, and the UI thread never waits for it.
+
+OpenGL ES is taken only from the entry of `backend_order` that offers it alone (`reaches_windows`): wgpu makes a
+window's surface for every backend of its instance, and Vulkan's loader connects to the window even without a device,
+which then refuses EGL.
+
+On OpenGL ES (a phone without Vulkan, or whose Vulkan driver is passed over) the UI thread does not poll the device
+(`main_thread_polls`): a poll takes the lock of the GL context, which the render thread holds while `eglSwapBuffers`
+waits for the GPU and for a free buffer, and HWUI frees one only once the UI thread draws. The render thread polls
+instead, until the GPU finished each frame, as it does for `on_gpu_done` callbacks.
 
 ## Tests
 

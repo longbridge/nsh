@@ -10,8 +10,8 @@
 )]
 mod fixture {
     use nsh_core::element::{
-        Children, Event, IntoElement, JsObject, ModuleCx, PropEnum, Props, Renderer, Scope, Slot,
-        class, component, methods, module, view,
+        Children, Event, IntoElement, JsHost, JsIn, JsObject, JsOwned, JsValue, ModuleCx, PropEnum,
+        PropError, Props, Renderer, Scope, Slot, TsTypes, class, component, methods, module, view,
     };
 
     /// Visual tone.
@@ -123,6 +123,55 @@ mod fixture {
         Done,
     }
 
+    /// A page of rows.
+    #[derive(Debug, Clone, PartialEq, JsObject)]
+    pub struct SamplePage<T: JsValue> {
+        /// The rows.
+        pub rows: Vec<T>,
+        pub next: Option<String>,
+    }
+
+    /// A call's outcome.
+    #[derive(Debug, Clone, PartialEq, JsObject)]
+    #[prop(tag = "type")]
+    pub enum SampleOutcome<T: JsValue, E: JsValue> {
+        Ok { value: T },
+        Err { error: E },
+    }
+
+    /// A tree of values, naming itself.
+    #[derive(Debug, Clone, PartialEq, JsObject)]
+    #[prop(tag = "kind", content = "of", rename = "Tree")]
+    pub enum SampleTree<T: JsValue> {
+        Leaf(T),
+        Branch(Vec<Self>),
+        Pages(SamplePage<T>, SamplePage<SampleChange>),
+    }
+
+    /// A typed ID: a `JsValue` whatever it is the ID of.
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct SampleId<T>(pub String, pub std::marker::PhantomData<T>);
+
+    impl<T> JsValue for SampleId<T> {
+        fn ts_type(types: &mut TsTypes) -> String {
+            String::ts_type(types)
+        }
+
+        fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
+            String::from_js(value).map(|id| Self(id, std::marker::PhantomData))
+        }
+
+        fn to_js<'a>(&self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
+            self.0.to_js(host)
+        }
+    }
+
+    /// A struct whose parameter is no `JsValue`, so TypeScript has none.
+    #[derive(Debug, Clone, PartialEq, JsObject)]
+    pub struct SampleRef<T> {
+        pub id: SampleId<T>,
+    }
+
     /// Props for [`Sample`].
     #[derive(Clone, PartialEq, Props)]
     pub struct SampleProps {
@@ -219,6 +268,31 @@ mod fixture {
 
         /// Echoes a field-nullable struct.
         pub fn echo_field_nullable(value: FieldNullableSpec) -> FieldNullableSpec {
+            value
+        }
+
+        /// Reads a page of numbers.
+        pub fn numbers() -> SamplePage<u32> {
+            SamplePage {
+                rows: vec![1],
+                next: None,
+            }
+        }
+
+        /// Reads a page of changes, or says why not.
+        pub fn changes() -> SampleOutcome<SamplePage<SampleChange>, SampleChange> {
+            SampleOutcome::Err {
+                error: SampleChange::Reset,
+            }
+        }
+
+        /// Echoes a tree.
+        pub fn echo_tree(tree: SampleTree<String>) -> SampleTree<String> {
+            tree
+        }
+
+        /// Echoes a reference to a change.
+        pub fn echo_ref(value: SampleRef<SampleChange>) -> SampleRef<SampleChange> {
             value
         }
 
@@ -398,6 +472,25 @@ fn spec_metadata_respects_declarations_while_preserving_runtime_shape() {
                 && dts.contains(r#"| { type: "done" }"#),
             "{dts}"
         );
+        // A generic type is declared once, with its parameters, and named
+        // with its arguments.
+        for text in [
+            "export interface SamplePage<T> {\n  /** The rows. */\n  rows: (T)[];\n  next?: string | null;\n}",
+            r#"export type SampleOutcome<T, E> =
+  | { type: "ok"; value: T }
+  | { type: "err"; error: E };"#,
+            r#"export type Tree<T> =
+  | { kind: "leaf"; of: T }
+  | { kind: "branch"; of: (Tree<T>)[] }
+  | { kind: "pages"; of: [SamplePage<T>, SamplePage<SampleChange>] };"#,
+            "export interface SampleRef {\n  id: string;\n}",
+            "numbers(): SamplePage<number>;",
+            "changes(): SampleOutcome<SamplePage<SampleChange>, SampleChange>;",
+            "echoTree(tree: Tree<string>): Tree<string>;",
+            "echoRef(value: SampleRef): SampleRef;",
+        ] {
+            assert_eq!(dts.matches(text).count(), 1, "{text}\n\nin\n\n{dts}");
+        }
         assert!(!nsh_core::js::host::declarations().is_empty());
         assert!(!nsh_core::js::style::declarations().is_empty());
         assert!(!nsh_core::js::animation::declarations().is_empty());

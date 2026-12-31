@@ -122,6 +122,26 @@ limit its height:
 An overlay limited this way still chooses its side at its full size: when its content grows past the room below, or it
 opens again with that room still set, it goes above as soon as it fits there whole, and `available` tells the new room.
 
+An overlay uses its anchor's layout position and follows scrolling. If the anchor or one of its ancestors sticks as a
+`sticky` view or a sticky list row, the overlay follows its on-screen position. A menu stays beside its tab while the tab
+bar sticks and the list scrolls.
+
+The overlay skips shifts driven by animated `top`, `left` or `stickyHeaderOffset`. It also skips the sideways shift that a
+right-to-left horizontal list applies to a pinned row.
+
+A transform such as `translate`, on the anchor or on a view around it, does not count either. The overlay opens where the
+anchor would be without it.
+
+To move an anchor, change its layout, for example `top` on an absolutely positioned view. If it has to move by a
+transform, pass `anchor` the `Bounds` where it is drawn instead of the view:
+
+- `measure()` leaves the transform out as well, so add the offset to its result yourself.
+  In a zoomed scroll view its size is the one before the zoom: multiply it by the `zoomScale` that `onScroll` reports,
+  and the offset too when the transform is inside that scroll view.
+- The overlay stays at those `Bounds`. Pass new ones when the view scrolls or moves.
+- A press on the view is then a press outside. A trigger that toggles the overlay closes it in `onPressOutside` and opens
+  it again in its own `onPress`.
+
 ## Dismissing
 
 An overlay reports what usually closes a popup and leaves the decision to you:
@@ -270,8 +290,8 @@ It also takes the [common props](./index.md#common-props) of a view.
   shows in a popup window of its own over the window, so it reaches past the window's edges to the edges of the
   screen, as the system's menus do. It keeps everything else of the window's: the window keeps the keyboard focus,
   and presses, the wheel and the pointer's position are the window's at the same place. A press on the window's
-  title bar or in another app is outside it (`onPressOutside`). Its shadow and rounded corners show over what is
-  behind it, and presses on its shadow reach what is below.
+  title bar or in another app is outside it (`onPressOutside`), and switching to another window or app counts as
+  one. Its shadow and rounded corners show over what is behind it, and presses on its shadow reach what is below.
 - On Linux the compositor places the popup, as it places the system's menus: NSH asks for the side and alignment
   you gave, and the compositor flips or slides the popup to keep it on screen; `onPosition` reports where it went.
   On an X11 desktop without a compositing manager, which cannot show a popup's see-through shadow, overlays stay

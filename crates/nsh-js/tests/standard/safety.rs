@@ -113,3 +113,72 @@ fn compression_matches_direct_llrt_under_the_output_ceiling() {
     );
     assert_eq!(run(SCRIPT), expected);
 }
+
+/// #8277: a key whose `alg` is not one of the known names is refused.
+#[test]
+fn importing_a_jwk_with_another_alg_rejects() {
+    let out = run(r#"
+        const importKey = async (alg, algorithm, usage) => {
+            const jwk = { kty: 'oct', k: 'AAAAAAAAAAAAAAAAAAAAAA', alg };
+            try {
+                await crypto.subtle.importKey('jwk', jwk, algorithm, true, [usage]);
+                return 'imported';
+            } catch (error) {
+                return error instanceof Error ? 'rejected' : typeof error;
+            }
+        };
+        const aes = { name: 'AES-GCM' };
+        globalThis.out = [
+            await importKey('A128GCM', aes, 'encrypt'),
+            await importKey('', aes, 'encrypt'),
+            await importKey('é', aes, 'encrypt'),
+            await importKey('A12é', aes, 'encrypt'),
+            await importKey('Hé', { name: 'HMAC', hash: 'SHA-256' }, 'sign'),
+        ];
+    "#);
+    assert_eq!(
+        out,
+        r#"["imported","rejected","rejected","rejected","rejected"]"#
+    );
+}
+
+/// #8278: an offset too large for any buffer is out of range, in a release
+/// build too.
+#[test]
+fn reading_a_buffer_far_past_its_end_throws() {
+    let out = run(r#"
+        const read = (size, method) => {
+            try { return Buffer.alloc(size)[method](2 ** 64); }
+            catch (error) { return error.name; }
+        };
+        globalThis.out = [read(0, 'readUInt8'), read(8, 'readUInt32LE'), read(8, 'readDoubleBE')];
+    "#);
+    assert_eq!(out, r#"["RangeError","RangeError","RangeError"]"#);
+}
+
+/// #8294, #8295: a getter that runs during the call can detach the buffer;
+/// the call then throws, as for a buffer detached before it.
+#[test]
+fn a_buffer_detached_during_the_call_throws() {
+    let out = run(r#"
+        import * as zlib from 'zlib';
+        const attempt = (use) => {
+            const buffer = new ArrayBuffer(1 << 20);
+            const detach = () => { if (!buffer.detached) buffer.transfer(); };
+            try { use(buffer, detach); return 'returned'; }
+            catch (error) { return error.message; }
+        };
+        const results = [attempt((buffer, detach) => {
+            Object.defineProperty(buffer, 'meta', { get() { detach(); return 'Buffer'; } });
+            Buffer.from(buffer);
+        })];
+        for (const method of ['gzipSync', 'deflateSync', 'deflateRawSync', 'brotliCompressSync', 'zstdCompressSync'])
+            results.push(attempt((buffer, detach) =>
+                zlib[method](buffer, {
+                    get level() { detach(); return 1; },
+                    get maxOutputLength() { detach(); return 1 << 24; },
+                })));
+        globalThis.out = [...new Set(results)];
+    "#);
+    assert_eq!(out, r#"["ArrayBuffer is detached"]"#);
+}

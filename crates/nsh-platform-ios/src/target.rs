@@ -2,6 +2,8 @@
 //! gesture actions, pull-to-refresh, scroll view and text input delegate
 //! calls and display link ticks. Views are identified by their `tag` (the node id).
 
+use std::time::Duration;
+
 use dispatch2::{DispatchQueue, MainThreadBound};
 use nsh_core::{
     EventKind, EventMask, EventPayload, KeyboardTaps, NodeId, SubmitBehavior,
@@ -38,6 +40,9 @@ pub(crate) struct TargetIvars {
     scrolls_applied: std::cell::RefCell<rustc_hash::FxHashMap<NodeId, u32>>,
     /// While [`EventTarget::set_offset`] scrolls.
     scrolling_to: std::cell::Cell<bool>,
+    /// While a non-animated programmatic scroll applies an offset that emits
+    /// no `ScrollEnd`.
+    discrete_scroll: std::cell::Cell<bool>,
     /// The app's keyboard shortcuts, matched as keys are pressed.
     keymap: crate::keymap::KeymapState,
     /// Hardware keys a focused custom view holds and its modifiers.
@@ -112,7 +117,7 @@ define_class!(
             let Some(view) = recognizer.view() else { return };
             let id = view.tag() as NodeId;
             let state = recognizer.state();
-            let in_window = recognizer.locationInView(None);
+            let in_window = crate::touch::recognizer_in_window(recognizer);
             // SAFETY: UIGestureRecognizer's `modifierFlags` (iOS 13.4), a
             // UIKeyModifierFlags (NSInteger).
             let modifiers: isize = unsafe { msg_send![recognizer, modifierFlags] };
@@ -206,7 +211,7 @@ define_class!(
             }
             let Some(view) = recognizer.view() else { return };
             let id = view.tag() as NodeId;
-            let in_window = recognizer.locationInView(None);
+            let in_window = crate::touch::recognizer_in_window(recognizer);
             // SAFETY: UIGestureRecognizer's `modifierFlags` (iOS 13.4), a
             // UIKeyModifierFlags (NSInteger).
             let modifiers: isize = unsafe { msg_send![recognizer, modifierFlags] };
@@ -473,7 +478,7 @@ define_class!(
             {
                 return self
                     .still_tap(
-                        recognizer.locationInView(None),
+                        crate::touch::recognizer_in_window(recognizer),
                         objc2_quartz_core::CACurrentMediaTime(),
                     )
                     .into();
@@ -525,7 +530,7 @@ define_class!(
                 m.pan_touch(
                     view.tag() as NodeId,
                     &touched,
-                    first.then(|| touch.locationInView(None)),
+                    first.then(|| crate::touch::in_window(touch)),
                 );
             }
             if !recognizer.isKindOfClass(UITapGestureRecognizer::class()) {
@@ -538,15 +543,18 @@ define_class!(
             let never = touch
                 .view()
                 .is_some_and(|v| self.keyboard_tap(&v) == Some(KeyboardTaps::Never));
+            // Kept for every touch that dismisses if it is a tap: a long
+            // press it becomes keeps the keyboard (`should_begin`), also on
+            // a "handled" view that takes only long presses.
             *self.ivars().tap_start.borrow_mut() = self
                 .focused()
-                .filter(|_| dismisses && (never || !typing))
+                .filter(|_| dismisses)
                 .map(|input| KeyboardTap {
                     touch: touch.retain(),
-                    start: touch.locationInView(None),
+                    start: crate::touch::in_window(touch),
                     since: touch.timestamp(),
                     input,
-                    only_dismisses: typing,
+                    only_dismisses: typing && never,
                 });
             dismisses
         }
@@ -571,7 +579,10 @@ define_class!(
             self.ivars()
                 .control
                 .scroll(id, point(px(offset.x as f32), px(offset.y as f32)), applied);
-            self.with_mounter(move |m| m.scrolled(id, offset));
+            let discrete = self.ivars().discrete_scroll.get()
+                && !scroll.isDragging()
+                && !scroll.isDecelerating();
+            self.with_mounter(move |m| m.scrolled(id, offset, discrete));
             // The host's handle hears it in this frame, without the mounter
             // (its listener may scroll, which calls back in).
             self.ivars().scrolls.scrolled(id);
@@ -626,6 +637,9 @@ define_class!(
             // UIKit ends a running animation inside the call that replaces
             // it: the view does not rest there.
             if self.ivars().scrolling_to.get() {
+                if self.ivars().discrete_scroll.get() && !scroll.isDragging() {
+                    self.with_mounter(|m| m.flush_preview_gesture_nodes());
+                }
                 return;
             }
             if self.takes_handoff_glide(scroll) {
@@ -727,8 +741,9 @@ struct KeyboardTap {
     since: f64,
     /// The input that was being edited.
     input: NodeId,
-    /// The software keyboard is up: the tap only dismisses it, and reaches
-    /// nothing under it.
+    /// The software keyboard is up and the scroll view's taps are "never":
+    /// the tap only dismisses it, and reaches nothing under it, JS
+    /// responders included.
     only_dismisses: bool,
 }
 
@@ -747,21 +762,16 @@ fn on_input(view: &UIView) -> bool {
     false
 }
 
-/// Whether something under the touch handles it: a pressable, a control
-/// or an input.
-fn handles_touches(view: &UIView) -> bool {
+/// Whether something under a touch at `location` on `view` (in its
+/// coordinates) handles it if it is a tap: a view or text span that takes
+/// taps ([`crate::press::takes_tap`]), a control or an input.
+fn handles_tap(view: &UIView, location: CGPoint) -> bool {
     let mut current = Some(view.retain());
     while let Some(v) = current {
         if v.isKindOfClass(UIControl::class())
             || v.isKindOfClass(UITextField::class())
             || v.isKindOfClass(UITextView::class())
-        {
-            return true;
-        }
-        if let Some(recognizers) = v.gestureRecognizers()
-            && recognizers
-                .iter()
-                .any(|r| r.isEnabled() && r.isKindOfClass(PressRecognizer::class()))
+            || crate::press::takes_tap(&v, view.convertPoint_toView(location, Some(&v)))
         {
             return true;
         }
@@ -785,6 +795,7 @@ impl EventTarget {
             mounter,
             scrolls_applied: Default::default(),
             scrolling_to: Default::default(),
+            discrete_scroll: Default::default(),
             keymap: Default::default(),
             keyboard: Default::default(),
             scrolls,
@@ -811,9 +822,18 @@ impl EventTarget {
     /// Scrolls `scroll` to `offset`. The end of an animation this replaces
     /// is not reported.
     pub(crate) fn set_offset(&self, scroll: &UIScrollView, offset: CGPoint, animated: bool) {
-        self.ivars().scrolling_to.set(true);
+        let prev_scrolling_to = self.ivars().scrolling_to.replace(true);
+        let prev_discrete = self.ivars().discrete_scroll.replace(!animated);
         scroll.setContentOffset_animated(offset, animated);
-        self.ivars().scrolling_to.set(false);
+        self.ivars().discrete_scroll.set(prev_discrete);
+        self.ivars().scrolling_to.set(prev_scrolling_to);
+    }
+
+    /// Runs a non-animated programmatic offset change that emits no `ScrollEnd`.
+    pub(crate) fn with_discrete_scroll(&self, f: impl FnOnce()) {
+        let prev = self.ivars().discrete_scroll.replace(true);
+        f();
+        self.ivars().discrete_scroll.set(prev);
     }
 
     /// Reports that input `view` took or lost the focus without the
@@ -987,9 +1007,16 @@ impl EventTarget {
         }
     }
 
-    /// A finger went down on (or left) pressable view `id`.
-    pub(crate) fn press_changed(&self, id: NodeId, pressed: bool, at: PressAt) {
-        self.with_mounter(move |m| m.press_changed(id, pressed, at));
+    /// A finger went down on (or left) pressable view `id`, whose pressed look
+    /// stays for `hold` more.
+    pub(crate) fn press_changed(
+        &self,
+        id: NodeId,
+        pressed: bool,
+        hold: Option<Duration>,
+        at: PressAt,
+    ) {
+        self.with_mounter(move |m| m.press_changed(id, pressed, hold, at));
     }
 
     /// A press of the current touch became a long press.
@@ -1006,7 +1033,7 @@ impl EventTarget {
             .borrow()
             .as_ref()
             .is_some_and(|t| t.only_dismisses && std::ptr::eq::<UITouch>(&*t.touch, touch));
-        same && self.still_tap(touch.locationInView(None), touch.timestamp())
+        same && self.still_tap(crate::touch::in_window(touch), touch.timestamp())
     }
 
     /// Whether the touch `tap_start` holds, at `at` (in the window) at
@@ -1128,7 +1155,7 @@ impl EventTarget {
 
     /// `onCaretMove` of the input `view` belongs to if its caret moved:
     /// with the selection, or as a text area scrolled or the input was laid
-    /// out again, while it edits.
+    /// out again, while it edits. The scroll view around the input follows.
     pub(crate) fn caret_moved(&self, view: &UIView) {
         if !view.isFirstResponder() {
             return;
@@ -1136,12 +1163,14 @@ impl EventTarget {
         let Some(caret) = input::caret(view) else {
             return;
         };
-        if !input::caret_changed(view, caret) {
-            return;
-        }
+        let moved = input::caret_changed(view, caret);
         let id = view.tag() as NodeId;
         self.with_mounter(move |m| {
-            m.input_event(id, EventKind::CaretMove, EventPayload::caret(caret))
+            // Also where it did not move: a selection collapsed to its end.
+            m.follow_caret(id, false);
+            if moved {
+                m.input_event(id, EventKind::CaretMove, EventPayload::caret(caret));
+            }
         });
     }
 
@@ -1209,7 +1238,7 @@ impl EventTarget {
         };
         match self.keyboard_tap(&view) {
             Some(KeyboardTaps::Never) => !on_input(&view),
-            Some(KeyboardTaps::Handled) => !handles_touches(&view),
+            Some(KeyboardTaps::Handled) => !handles_tap(&view, touch.locationInView(Some(&view))),
             Some(KeyboardTaps::Always) | None => false,
         }
     }
@@ -1293,4 +1322,181 @@ fn drop_listener(interaction: &AnyObject) -> Option<Retained<crate::native_view:
     // SAFETY: UIInteraction's `view` (weak: nil once the view is gone).
     let view: Option<Retained<UIView>> = unsafe { msg_send![interaction, view] };
     view?.downcast().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::RefCell, sync::Arc};
+
+    use dispatch2::MainThreadBound;
+    use nsh_core::{
+        AttributedText, EventKind, EventMask, MountBatch, ResolvedTextStyle, TextEngine, TextLink,
+        TextSpan,
+        geometry::{Bounds, Size, point, px},
+        prelude::*,
+    };
+    use objc2::MainThreadOnly;
+    use objc2_core_foundation::{CGRect, CGSize};
+    use objc2_ui_kit::{UIButton, UIScrollView, UIView};
+
+    use super::*;
+    use crate::text_view::TextView;
+
+    struct NoopSink;
+    impl nsh_engine::MountSink for NoopSink {
+        fn submit(&self, _batch: MountBatch) {}
+    }
+
+    #[component]
+    fn EmptyApp() -> impl IntoElement {
+        view()
+    }
+
+    fn frame(x: f64, y: f64, w: f64, h: f64) -> CGRect {
+        CGRect::new(CGPoint::new(x, y), CGSize::new(w, h))
+    }
+
+    /// A text view at `frame` whose first line is a span with `first` and
+    /// second line one with `second`.
+    fn text_with_links(
+        mtm: MainThreadMarker,
+        at: CGRect,
+        first: EventMask,
+        second: EventMask,
+    ) -> Retained<TextView> {
+        let link = |start, end, node, events| TextLink {
+            start,
+            end,
+            node,
+            events,
+            focus_stop: false,
+        };
+        let text = AttributedText {
+            text: "first\nsecond".into(),
+            spans: vec![TextSpan {
+                start: 0,
+                end: 12,
+                style: ResolvedTextStyle::default(),
+            }],
+            links: vec![link(0, 5, 10, first), link(6, 12, 11, second)],
+            ..Default::default()
+        };
+        let ct = crate::text::CoreTextEngine::default();
+        let size = Size::new(px(at.size.width as f32), px(at.size.height as f32));
+        let layout = ct.layout(&ct.prepare(&text), size);
+        let view = TextView::new(mtm);
+        view.setFrame(at);
+        view.set_layout(
+            Arc::new(text),
+            layout,
+            Bounds::new(point(px(0.0), px(0.0)), size),
+        );
+        view
+    }
+
+    /// `keyboardShouldPersistTaps` "handled" keeps the keyboard only for a
+    /// tap that something takes: a view with tap handlers, a text span with
+    /// one, a control or an input. A view that only takes long presses or
+    /// only shows a pressed style leaves the tap to dismiss it.
+    #[test]
+    #[ignore = "requires a UIKit main-thread harness"]
+    fn a_handled_tap_needs_something_that_takes_taps() {
+        let mtm = MainThreadMarker::new().expect("UIKit needs the main thread");
+        let engine = nsh_engine::Engine::start(
+            nsh_engine::EngineConfig::new(
+                nsh_engine::App::Rust(nsh_engine::Root::of::<EmptyApp>()),
+            ),
+            crate::text::CoreTextEngine::default,
+            NoopSink,
+        )
+        .expect("engine starts");
+        let shared = SharedMounter::new(MainThreadBound::new(RefCell::new(None), mtm));
+        let target = EventTarget::new(
+            mtm,
+            engine.control(),
+            shared,
+            crate::scroll_watch::SurfaceScrolls::default(),
+        );
+
+        // window > outer > scroll > row > leaf
+        let outer = UIView::initWithFrame(UIView::alloc(mtm), frame(0.0, 0.0, 300.0, 400.0));
+        let scroll =
+            UIScrollView::initWithFrame(UIScrollView::alloc(mtm), frame(0.0, 0.0, 300.0, 400.0));
+        let row = UIView::initWithFrame(UIView::alloc(mtm), frame(0.0, 0.0, 300.0, 60.0));
+        let leaf = UIView::initWithFrame(UIView::alloc(mtm), frame(10.0, 10.0, 100.0, 40.0));
+        row.addSubview(&leaf);
+        scroll.addSubview(&row);
+        outer.addSubview(&scroll);
+        let on_leaf = CGPoint::new(5.0, 5.0);
+
+        // Nothing takes it.
+        assert!(!handles_tap(&leaf, on_leaf));
+
+        let press = PressRecognizer::new(mtm, &target);
+        row.addGestureRecognizer(&press);
+        // A recognizer that tracks only a pressed style.
+        press.set_own(true, false, false);
+        assert!(!handles_tap(&leaf, on_leaf), "a pressed style takes no tap");
+        // Only a long press (`on_long_press`), on the row or the leaf itself.
+        press.set_own(true, true, false);
+        assert!(!handles_tap(&leaf, on_leaf), "a long press takes no tap");
+        assert!(
+            !handles_tap(&row, CGPoint::new(200.0, 30.0)),
+            "a long press takes no tap"
+        );
+        // A press (`on_press`, with or without a long press).
+        press.set_own(true, true, true);
+        assert!(handles_tap(&leaf, on_leaf));
+        assert!(handles_tap(&row, CGPoint::new(200.0, 30.0)));
+        // Disabled.
+        press.setEnabled(false);
+        assert!(!handles_tap(&leaf, on_leaf));
+        press.setEnabled(true);
+
+        // A long press on the leaf inside a row that takes the tap.
+        let inner = PressRecognizer::new(mtm, &target);
+        inner.set_own(true, true, false);
+        leaf.addGestureRecognizer(&inner);
+        assert!(handles_tap(&leaf, on_leaf), "the row around takes the tap");
+        press.set_own(true, true, false);
+        assert!(!handles_tap(&leaf, on_leaf), "neither takes the tap");
+        leaf.removeGestureRecognizer(&inner);
+
+        // Only the views inside the scroll view count: a press around it is
+        // not under the tap's scroll view.
+        let around = PressRecognizer::new(mtm, &target);
+        around.set_own(true, true, true);
+        outer.addGestureRecognizer(&around);
+        assert!(!handles_tap(&leaf, on_leaf));
+
+        // Text spans: one that takes taps, one with only a long press.
+        let mut tap = EventMask::default();
+        tap.set(EventKind::Press, true);
+        let mut long = EventMask::default();
+        long.set(EventKind::LongPress, true);
+        let text = text_with_links(mtm, frame(0.0, 100.0, 200.0, 60.0), tap, long);
+        scroll.addSubview(&text);
+        let on_first = CGPoint::new(10.0, 8.0);
+        let on_second = CGPoint::new(10.0, 28.0);
+        assert_eq!(text.link_at(on_first).map(|l| l.node), Some(10));
+        assert_eq!(text.link_at(on_second).map(|l| l.node), Some(11));
+        assert!(handles_tap(&text, on_first), "a span with a tap takes it");
+        assert!(
+            !handles_tap(&text, on_second),
+            "a span with only a long press takes no tap"
+        );
+        // The text's own long press, around its spans.
+        let text_press = PressRecognizer::new(mtm, &target);
+        text_press.set_own(true, true, false);
+        text.addGestureRecognizer(&text_press);
+        assert!(!handles_tap(&text, on_second));
+        assert!(handles_tap(&text, on_first));
+
+        // Controls take their taps.
+        let button = UIButton::initWithFrame(UIButton::alloc(mtm), frame(0.0, 200.0, 100.0, 40.0));
+        scroll.addSubview(&button);
+        assert!(handles_tap(&button, CGPoint::new(5.0, 5.0)));
+
+        drop(engine);
+    }
 }

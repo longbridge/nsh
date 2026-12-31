@@ -4,13 +4,13 @@
 //! to change, the split sides scrolling sideways together, and the text
 //! box's width that soft wrap follows.
 
-use std::{ops::Range, time::Duration};
+use std::{cell::RefCell, ops::Range, rc::Rc, time::Duration};
 
 use nsh_core::prelude::*;
 
 use super::{
     DiffHunkBounds, DiffLine, DiffLineRange, DiffSide, DiffViewEvent, DiffVisibleRange,
-    controller::{Dv, line_at, wrap_columns},
+    controller::{Dv, State, line_at, wrap_columns},
     files,
     geometry::Geometry,
     layout::{self, Row},
@@ -263,6 +263,30 @@ pub(crate) fn current_of(
                 .find(|(_, top, _)| *top >= y && *top < y + height)
         })
         .map(|(hunk, ..)| *hunk)
+}
+
+/// Where the rows are ([`Dv::placing`]).
+#[derive(Clone)]
+pub(crate) struct Placing {
+    rev: Signal<u64>,
+    geo: Signal<u64>,
+    st: Rc<RefCell<State>>,
+}
+
+impl Placing {
+    /// The top of row `row`.
+    pub(crate) fn top(&self, row: usize) -> Points {
+        self.rev.get();
+        self.geo.get();
+        self.st.borrow().geometry.top(row)
+    }
+
+    /// The height of row `row`'s lines.
+    pub(crate) fn height(&self, row: usize) -> Points {
+        self.rev.get();
+        self.geo.get();
+        self.st.borrow().geometry.text_height(row)
+    }
 }
 
 impl Dv {
@@ -544,16 +568,17 @@ impl Dv {
 
     /// The top of row `row`.
     pub(crate) fn row_top(&self, row: usize) -> Points {
-        self.rev.get();
-        self.geo.get();
-        self.st.borrow().geometry.top(row)
+        self.placing().top(row)
     }
 
-    /// The height of row `row`'s lines.
-    pub(crate) fn row_height(&self, row: usize) -> Points {
-        self.rev.get();
-        self.geo.get();
-        self.st.borrow().geometry.text_height(row)
+    /// What says where the rows are, for a row to keep: a clone of the
+    /// whole controller costs more than reading it.
+    pub(crate) fn placing(&self) -> Placing {
+        Placing {
+            rev: self.rev,
+            geo: self.geo,
+            st: self.st.clone(),
+        }
     }
 
     /// The height of every row.

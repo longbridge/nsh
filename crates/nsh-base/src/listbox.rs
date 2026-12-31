@@ -194,10 +194,10 @@ struct Narrow {
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Shown {
     /// The rows: the items whose title or a keyword holds the query,
-    /// ignoring case (every item for an empty one), in their order; a
-    /// header before the first shown item of each section (adjacent items
-    /// of the same `group`), none for a section with no item shown or no
-    /// group.
+    /// ignoring case and the spaces around the query (every item for an
+    /// empty one), in their order; a header before the first shown item of
+    /// each section (adjacent items of the same `group`), none for a section
+    /// with no item shown or no group.
     pub(crate) rows: Vec<Row>,
     /// The items shown, `(row, item)`, in order (both increase).
     items: Vec<(u32, u32)>,
@@ -298,6 +298,17 @@ impl Shown {
             .find(|(_, i)| items[*i as usize].value == value)
             .or_else(|| self.enabled.first())
             .map(|(_, i)| *i as usize)
+    }
+}
+
+/// Shows the padding of `scroll`, the scroll view around a list of `rows`,
+/// beyond the first or the last row once the list scrolled to it: a list
+/// scrolls only as far as its own rows go.
+pub(crate) fn show_padding(scroll: ElementRef, row: usize, rows: usize) {
+    if row + 1 == rows {
+        scroll.scroll_to_end(false);
+    } else if row == 0 {
+        scroll.scroll_to_offset(px(0.0), false);
     }
 }
 
@@ -513,6 +524,8 @@ pub(crate) struct Listbox {
     visible: Stored<Option<(usize, usize)>>,
     /// A row to reveal once the list says what is in view.
     reveal: Stored<Option<usize>>,
+    /// The row the list last scrolled to, until it says it is in view.
+    landing: Stored<Option<usize>>,
     /// The list, which scrolls the popup to a row.
     list: ElementRef,
     /// Where the pointer last was over the rows.
@@ -553,7 +566,9 @@ impl Listbox {
             // Without a search field or with filtering off, nothing filters:
             // neither what the field held nor the app's query (as `Command`'s).
             let query = match searchable.get() && filterable.get() {
-                true => crate::fold::fold(&query_of(query, own_query)),
+                // As `Command`'s, without the spaces around it: a phone's
+                // keyboard leaves one after a completed word.
+                true => crate::fold::fold(query_of(query, own_query).trim()),
                 false => String::new(),
             };
             items.with(|items| {
@@ -589,6 +604,7 @@ impl Listbox {
             there: stored(false),
             visible: stored(None),
             reveal: stored(None),
+            landing: stored(None),
             list: element_ref(),
             pointer: stored(None),
             pointed: stored(None),
@@ -764,6 +780,7 @@ impl Listbox {
         self.pointer.replace(None);
         self.visible.replace(None);
         self.reveal.replace(None);
+        self.landing.replace(None);
         self.a11y.set(None);
         self.typeahead.with(Typeahead::clear);
         let item = self
@@ -846,13 +863,12 @@ impl Listbox {
                 self.shown
                     .with_untracked(|s| matches!(s.rows.get(r), Some(Row::Header { .. })))
             });
-            self.list.scroll_to_index(
-                header.unwrap_or(row) as u32,
-                Percentage(0.0),
-                px(0.0),
-                false,
-            );
+            let row = header.unwrap_or(row);
+            self.landing.replace(Some(row));
+            self.list
+                .scroll_to_index(row as u32, Percentage(0.0), px(0.0), false);
         } else {
+            self.landing.replace(Some(row));
             self.list
                 .scroll_to_index(row as u32, Percentage(1.0), px(0.0), false);
         }
@@ -861,6 +877,10 @@ impl Listbox {
     /// The rows wholly in view changed.
     fn viewable(self, items: &ViewableItems) {
         self.visible.replace(items.viewable);
+        if let Some(row) = self.landing.replace(None) {
+            let rows = self.shown.with_untracked(|shown| shown.rows.len());
+            show_padding(self.listbox, row, rows);
+        }
         if let Some(visible) = items.viewable
             && let Some(row) = self.reveal.replace(None)
         {

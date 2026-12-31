@@ -52,6 +52,30 @@ pub(crate) fn clear(surface: &Surface) {
 /// held, repeats one). A binding passing the key through fires and leaves
 /// it to the window.
 pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
+    take(surface, event, false)
+}
+
+/// [`key`] for a key down a native view took (a web view's page), which
+/// the window never hears, in window `window`: where the user types, a
+/// focused text input to the bindings' `when`.
+#[cfg(feature = "webview")]
+pub(crate) fn component_key(surface: &Rc<Surface>, window: NodeId, vk: u16, repeat: bool) -> bool {
+    let _root = crate::app_window::enter_any(surface, window);
+    let event = KeyEvent {
+        vk,
+        down: true,
+        repeat,
+        modifiers: crate::window::modifiers(),
+        scan: 0,
+        extended: false,
+        sys: false,
+        translated: false,
+        time: None,
+    };
+    take(surface, &event, true)
+}
+
+fn take(surface: &Rc<Surface>, event: &KeyEvent, in_component: bool) -> bool {
     let Some(table) = surface.keymap.table.borrow().clone() else {
         return false;
     };
@@ -74,7 +98,11 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     if types_secret(surface, window, event, keystroke) {
         return false;
     }
-    let focus = key_focus(surface, window);
+    let mut focus = key_focus(surface, window);
+    if in_component {
+        focus.editing = true;
+        focus.control = false;
+    }
     let found = keystroke.map_or(KeyMatch::None, |keystroke| {
         table.find_with(window, keystroke, focus, event.repeat)
     });
@@ -126,13 +154,14 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
 /// Where the keyboard focus is in `window` as a key is matched against
 /// the surface's bindings.
 fn key_focus(surface: &Surface, window: NodeId) -> KeyFocus {
+    let link_focused = crate::keyboard::focused_link_in(surface, window).is_some();
     let editing = crate::text_input::focused_in(surface, window).is_some()
-        || crate::text_input::ime_focused_in(surface, window).is_some()
+        || (!link_focused && crate::text_input::ime_focused_in(surface, window).is_some())
         || crate::keyboard::focused_is_hosted(surface, window);
-    // Return and Space press a focused control: a binding of the focus
-    // takes them first, any other leaves them to the control
-    // (`crate::keyboard::activate`).
-    let control = !editing && crate::keyboard::focused_control(surface).is_some();
+    // Return and Space press a focused control or inline link: a binding of
+    // the focus takes them first, any other leaves them to
+    // `crate::keyboard::activate`.
+    let control = !editing && crate::keyboard::has_focused_control(surface, window);
     let covered = crate::keyboard::focus_covered(surface, window);
     let mut focus = KeyFocus::default();
     focus.editing = editing;

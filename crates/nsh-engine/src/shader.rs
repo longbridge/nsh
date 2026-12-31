@@ -60,7 +60,7 @@ use crate::frames::{FrameTarget, Submission, Writes, texture_format};
 use crate::frames::{WindowFrame, write};
 #[cfg(windows)]
 pub use crate::shader_frame::SharedTexture;
-pub use crate::shader_frame::{Frame, MAX_SIDE, PixelFormat};
+pub use crate::shader_frame::{Frame, MAX_SIDE, PixelFormat, SizeChange};
 #[doc(hidden)]
 pub use crate::vulkan_guard::{ExitReason, PendingLookup, PreviousExit, VulkanGuard};
 
@@ -68,6 +68,14 @@ pub use crate::vulkan_guard::{ExitReason, PendingLookup, PreviousExit, VulkanGua
 /// `Environment::shaders` from it as it starts (`false` without the
 /// feature), and [`Renderer::new`] says whether a GPU answers.
 pub const LINKED: bool = true;
+
+/// Whether this runtime links the shader renderer (`LINKED`, or dynamically
+/// determined by the `nsh_feature_shader` Link Kit gate when `link-gates` is
+/// enabled).
+#[doc(hidden)]
+pub fn linked() -> bool {
+    LINKED
+}
 
 /// [`Renderer::new`] found no GPU adapter or device in this process: the
 /// machine's answer, the same for every surface, so engines started after
@@ -242,7 +250,8 @@ enum Submit {
 /// no host-visible memory both coherent and cached, so wgpu maps its
 /// read-back buffers write-combined and reading a frame out costs several
 /// milliseconds of the main thread (a 2000×300 frame: 8–17 ms against
-/// 0.2 ms through OpenGL). Elsewhere the platform's own API first. Windows
+/// 0.2 ms through OpenGL), unless it loses the bindings there
+/// ([`loses_bindings`]). Elsewhere the platform's own API first. Windows
 /// asks for Direct3D 12 alone first: offered Vulkan and Direct3D 12 at
 /// once, wgpu takes the Vulkan adapter where the driver has one, and its
 /// instance alone takes some 200 ms to open (Direct3D 12's: a few). Then
@@ -317,6 +326,39 @@ pub(crate) fn takes(
     last_entry || !cfg!(windows) || adapter.device_type != wgpu::DeviceType::Cpu
 }
 
+/// Whether `adapter` is an OpenGL context on Linux in which wgpu 30 leaves
+/// every uniform block and texture of a shader reading slot 0
+/// ([`leaves_slots_unset`]). Vulkan is next there.
+#[cfg(target_os = "linux")]
+pub(crate) fn loses_bindings(adapter: &wgpu::Adapter) -> bool {
+    // SAFETY: the adapter is only read, and outlives the guard.
+    let Some(gl) = (unsafe { adapter.as_hal::<wgpu::hal::api::Gles>() }) else {
+        return false;
+    };
+    let compute = adapter
+        .get_downlevel_capabilities()
+        .flags
+        .contains(wgpu::DownlevelFlags::COMPUTE_SHADERS);
+    leaves_slots_unset(gl.get_glsl_version(), compute)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn loses_bindings(_: &wgpu::Adapter) -> bool {
+    false
+}
+
+/// Whether neither naga nor wgpu-hal sets the slots of a program's bindings
+/// in a context of version `glsl` that has `compute` shaders.
+///
+/// naga writes `layout(binding = …)` where the GLSL has it, from 4.20 on.
+/// wgpu-hal sets the slots itself only where it finds no compute shaders, and
+/// it goes by the extension too. wgpu asks for OpenGL 3.3: NVIDIA's driver
+/// (620.85) gives GLSL 3.30 with `GL_ARB_compute_shader`, Mesa (26.3) 4.60.
+#[cfg(target_os = "linux")]
+fn leaves_slots_unset(glsl: wgpu::naga::back::glsl::Version, compute: bool) -> bool {
+    compute && !glsl.supports_explicit_locations()
+}
+
 /// Imagination's PCI vendor id.
 const IMAGINATION: u32 = 0x1010;
 
@@ -370,10 +412,10 @@ impl Renderer {
                 // None, in debug builds as in release ones (wgpu's `WGPU_*`
                 // variables still turn them on). Shader views never draw or
                 // dispatch indirectly, and the validation of indirect calls
-                // needs compute shaders: an OpenGL context without them
-                // (NVIDIA's driver) would refuse the device, wgpu logging its
-                // pipeline's failure as an error. The backends' validation
-                // layers are for wgpu's own development: OpenGL's debug
+                // needs compute shaders: an OpenGL context that has them
+                // as an extension only (NVIDIA's driver) would refuse the
+                // device, wgpu logging its pipeline's failure as an error.
+                // The backends' validation layers are for wgpu's own development: OpenGL's debug
                 // output logs the driver's performance notes as warnings.
                 flags: wgpu::InstanceFlags::empty().with_env(),
                 ..wgpu::InstanceDescriptor::new_without_display_handle()
@@ -390,7 +432,9 @@ impl Renderer {
                     }
                 };
             let info = adapter.get_info();
-            if !takes(&info, i + 1 == order.len(), vulkan_guard.as_deref()) {
+            if !takes(&info, i + 1 == order.len(), vulkan_guard.as_deref())
+                || loses_bindings(&adapter)
+            {
                 log::debug!(
                     "shaders: passing over the adapter on {backends:?}; trying the next backends"
                 );
@@ -889,14 +933,17 @@ impl Renderer {
 }
 
 /// Compiles `job`'s pipeline into `cache` (on the renderer's worker) and
-/// tells the backend ([`Renderer::on_pipeline_ready`]). The error scope is
-/// this thread's: what it catches is this pipeline's alone.
+/// tells the backend ([`Renderer::on_pipeline_ready`]). The error scopes are
+/// this thread's: what they catch is this pipeline's alone.
 fn compile(device: &wgpu::Device, cache: &Cache, job: Job) {
     let Job {
         shader,
         format,
         layout,
     } = job;
+    // A driver compiler refusing what naga wrote (Windows' FXC) is an internal
+    // error, not a validation one.
+    let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("nsh shader"),
@@ -927,7 +974,8 @@ fn compile(device: &wgpu::Device, cache: &Cache, job: Job) {
         multiview_mask: None,
         cache: None,
     });
-    let pipeline = match pollster::block_on(scope.pop()) {
+    let refused = pollster::block_on(scope.pop());
+    let pipeline = match refused.or(pollster::block_on(internal.pop())) {
         Some(e) => {
             log::warn!(target: "js", "a shader the GPU refused: {e}");
             None
@@ -1057,18 +1105,6 @@ impl Clock {
         }
         self.next += step;
     }
-}
-
-/// How a call to [`ShaderView::update_size`] changed the view's geometry.
-#[doc(hidden)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SizeChange {
-    /// Same size and scale as before.
-    Unchanged,
-    /// New non-zero size or scale.
-    Resized,
-    /// Collapsed to zero pixels: frames and active transitions were retired.
-    Collapsed,
 }
 
 /// A shader view's state on the main thread: what it shows, at what size,
@@ -1296,7 +1332,10 @@ impl ShaderView {
         if elapsed >= duration || self.collapsed() || !self.has_input(ShaderInput::To) {
             return false;
         }
-        self.transition = Some((now - (duration - elapsed), duration));
+        // A clock may not reach back past the computer's start (Windows): a
+        // longer run starts over.
+        let since = now.checked_sub(duration - elapsed).unwrap_or(now);
+        self.transition = Some((since, duration));
         self.backwards = !self.backwards;
         self.to_held = !self.to_held;
         self.dirty = true;
@@ -2869,6 +2908,37 @@ mod tests {
     }
 
     #[test]
+    fn crossfade_to_transparent_stays_premultiplied() {
+        let Some(renderer) = Renderer::new(PixelFormat::Rgba) else {
+            eprintln!("no GPU: skipped");
+            return;
+        };
+        let mut view = ShaderView::default();
+        view.set_size(size(px(1.0), px(1.0)), 1.0);
+        let Some(crossfade) = nsh_core::shader::crossfade() else {
+            eprintln!("no cross-fade: skipped");
+            return;
+        };
+        let fade =
+            ShaderLayer::new(crossfade, &[], &mut Vec::new()).with_role(ShaderRole::Transition);
+        view.set_layer(Some(Arc::new(fade)));
+        let start = Instant::now();
+        view.set_input(
+            &renderer,
+            ShaderInput::From,
+            Some((&[255, 255, 255, 255], 1, 1, 4)),
+        );
+        view.set_input(&renderer, ShaderInput::To, Some((&[0, 0, 0, 0], 1, 1, 4)));
+        view.start_transition(Duration::from_millis(1000), start);
+        let f = frame_at(&mut view, &renderer, start + Duration::from_millis(500));
+        let p = pixel(&f, 0, 0);
+        assert!(
+            p.iter().all(|c| (120..=135).contains(c)),
+            "expected premultiplied halfway fade near [128, 128, 128, 128], got {p:?}"
+        );
+    }
+
+    #[test]
     fn a_reversed_transition_goes_back_from_where_it_is() {
         let Some(renderer) = Renderer::new(PixelFormat::Rgba) else {
             eprintln!("no GPU: skipped");
@@ -3214,6 +3284,37 @@ mod tests {
     }
 
     #[test]
+    fn a_shader_only_the_driver_compiler_refuses_is_refused() {
+        let Some(renderer) = Renderer::new(PixelFormat::Rgba) else {
+            eprintln!("no GPU: skipped");
+            return;
+        };
+        // naga takes it; FXC, Direct3D 12's compiler, finds a path without a
+        // return value (error X3507).
+        let source = "fn on(id: i32) -> bool {
+              switch id {
+                case 1: {
+                  for (var i = 0; i < 3; i++) { if (i == id) { return true; } }
+                  return false;
+                }
+                default: { if (id > 4) { return true; } return id == 0; }
+              }
+            }
+            fn shade(uv: vec2f) -> vec4f { return select(vec4f(0.0), vec4f(1.0), on(i32(uv.x * 8.0))); }";
+        let mut view = ShaderView::default();
+        view.set_size(size(px(2.0), px(2.0)), 1.0);
+        let mut fill = layer(source, &[]);
+        Arc::make_mut(&mut fill).source_revision = 1;
+        view.set_layer(Some(fill));
+        let mut refused = false;
+        view.render_with_refusal(&renderer, Instant::now(), &mut |_| refused = true);
+        assert!(renderer.wait_for_pipelines(Duration::from_secs(30)));
+        view.render_with_refusal(&renderer, Instant::now(), &mut |_| refused = true);
+        let fxc = renderer.device.adapter_info().backend == wgpu::Backend::Dx12;
+        assert_eq!(refused, fxc, "the app hears of a refusal, and only then");
+    }
+
+    #[test]
     fn a_device_opens_off_the_calling_thread() {
         let (tx, rx) = std::sync::mpsc::channel();
         Renderer::open(PixelFormat::Rgba, move |renderer| {
@@ -3360,6 +3461,20 @@ mod tests {
                 "OpenGL ES alone comes after a passed-over Vulkan adapter"
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_context_that_leaves_binding_slots_unset_is_told_by_its_glsl() {
+        use wgpu::naga::back::glsl::Version;
+        // NVIDIA's: OpenGL 3.3 with the extension.
+        assert!(leaves_slots_unset(Version::Desktop(330), true));
+        // Without it wgpu-hal sets the slots.
+        assert!(!leaves_slots_unset(Version::Desktop(330), false));
+        // From 4.20 on, and in OpenGL ES 3.1, naga names them.
+        assert!(leaves_slots_unset(Version::Desktop(410), true));
+        assert!(!leaves_slots_unset(Version::Desktop(420), true));
+        assert!(!leaves_slots_unset(Version::new_gles(310), true));
     }
 
     #[test]

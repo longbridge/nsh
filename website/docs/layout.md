@@ -252,7 +252,7 @@ The root view covers the whole screen, under the status bar and the home indicat
 
 ## Right to left
 
-The app's layout direction follows the system language, and a view's `direction` style (`"ltr"`, `"rtl"` or `"inherit"`; `.direction(LayoutDirection::Rtl)` in Rust) sets the direction of its subtree. When the app lays out right to left:
+The app's layout direction follows [the language it shows](./device-and-environment.md#right-to-left), and a view's `direction` style (`"ltr"`, `"rtl"` or `"inherit"`; `.direction(LayoutDirection::Rtl)` in Rust) sets the direction of its subtree. When the app lays out right to left:
 
 - rows run from the right;
 - `left` and `right` keep their sides, as in a browser, in style keys and classes alike: `paddingLeft`, `marginLeft`, `left`, `borderLeftWidth`, `borderTopLeftRadius`, `textAlign: "left"` and `pl-4`, `ml-2`, `left-0`, `border-l`, `rounded-tl-lg`, `text-left` stay on the left;

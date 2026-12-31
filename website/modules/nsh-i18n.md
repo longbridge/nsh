@@ -94,6 +94,10 @@ addTranslations({
 });
 ```
 
+A package or module that loads a known set of keys with `addTranslations` can declare them by augmenting `interface
+Translations` in `declare module "nsh/i18n"` (`Record<never, never>` without parameters, `{ name: string | number }`
+with `%{name}` parameters). See [Translations in packages](../docs/i18n.md#translations-in-packages).
+
 ## Files
 
 `locales/`, beside `nsh.json`, holds rust-i18n's files: YAML, JSON or TOML, one per language (`en.yml`,

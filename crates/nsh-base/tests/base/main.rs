@@ -40,6 +40,7 @@ mod list_row_width;
 mod menu;
 mod menu_bar;
 mod menu_list;
+mod menu_list_submenu;
 mod menu_presentation;
 mod menu_room;
 mod menu_typeahead;
@@ -58,6 +59,7 @@ mod select;
 mod sheet;
 mod shortcut_input;
 mod slider;
+mod smooth_wheel;
 mod split_view;
 mod submenu;
 mod switch;
@@ -68,6 +70,8 @@ mod term;
 mod term_cells;
 #[cfg(feature = "term")]
 mod term_input;
+#[cfg(feature = "term")]
+mod term_mouse;
 #[cfg(feature = "term")]
 mod term_updates;
 mod terminal;

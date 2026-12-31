@@ -43,7 +43,7 @@ mount(() => (
 ```
 
 ```rust tabs
-use nsh_base::editor;
+use nsh_base::{EditorChange, editor};
 use nsh_core::prelude::*;
 
 const MAIN: &str = "fn main() {\n    println!(\"Hello, world!\");\n}\n";
@@ -53,7 +53,7 @@ fn code() -> impl IntoElement {
     editor()
         .value(move || Some(source.get()))
         .language("rust")
-        .on_change(move |value: &SharedString| source.set(value.clone()))
+        .on_change(move |change: &EditorChange| source.set(change.value.clone()))
         .flex_1()
 }
 ```
@@ -73,8 +73,34 @@ of more than 20,000 characters show without the built-in highlighting.
 
 - **Controlled**: pass `value` and set it again in `onChange`, which reports the whole new text. A `value` the app
   changes (a file loaded, a formatter's output) replaces the text as one edit undo takes back, and the carets and
-  folds away from what changed stay where they are.
+  folds away from what changed stay with their text.
 - **Uncontrolled**: pass `defaultValue` and read the text from `onChange` or the ref's `value()`.
+
+An app that keeps its own copy of the text, such as a syntax tree or a language server's document, updates it from
+`onChange`'s `edits` instead of comparing the two texts:
+
+```tsx
+<Editor
+  defaultValue={text}
+  onChange={({ edits }) => {
+    for (const { range, text } of edits) copy.replace(range.start, range.end, text);
+  }}
+/>
+```
+
+```rust tabs
+editor().default_value(text).on_change(move |change: &EditorChange| {
+    for edit in &change.edits {
+        copy.replace(edit.range.start, edit.range.end, &edit.text);
+    }
+})
+```
+
+Each edit is a `range` of the text before the change and the `text` that takes its place. There is one for every caret
+and for every match `replaceAll` replaced (edits that touch are joined into one), and undo and redo report theirs too.
+The last in the text comes first, so applying them in order needs no adjusting. The text before is the last one
+`onChange` reported, or the `value` the app set since then. An app that sets another `value` from inside `onChange`
+starts its copy again from the next `value` reported, since edits made in the meantime are of the earlier text.
 
 Line breaks are `\n`: `\r\n` and `\r` in a text that comes in become `\n`.
 
@@ -89,8 +115,8 @@ unless the app registered it ([its own languages](#your-own-languages)).
 
 The languages: Rust, JavaScript, JSX, TypeScript, TSX, JSON, Python, Go, C, C++, C#, Java, Kotlin, Swift, Objective-C,
 Objective-C++, Ruby, PHP, Lua, Shell, Fish, PowerShell, SQL, HTML, XML, Vue, Svelte, CSS, SCSS, Sass, Less, Markdown,
-YAML, TOML, INI, Dockerfile, Makefile, CMake, Dart, Scala, Elixir, Erlang, Haskell, OCaml, F#, Clojure, Zig, Perl, R,
-Julia, Nix, Terraform, Protocol Buffers, GraphQL and Diff.
+LaTeX, BibTeX, YAML, TOML, INI, Dockerfile, Makefile, CMake, Dart, Scala, Elixir, Erlang, Haskell, OCaml, F#, Clojure,
+Zig, Perl, R, Julia, Nix, Terraform, Protocol Buffers, GraphQL and Diff.
 
 ```tsx
 <Editor value={source()} onChange={({ value }) => source.set(value)} language={file().name} tabSize={2} softWrap class="flex-1" />
@@ -179,6 +205,7 @@ elsewhere (`keymap`'s keystrokes).
 |---|---|---|
 | Arrows, with Shift to select | Arrows, with Shift to select | Move by character and row |
 | `alt+left` / `alt+right` | `ctrl+left` / `ctrl+right` | Move by word |
+| `cmd+right` | `ctrl+right` | Accept the next word while an inline suggestion is visible |
 | `cmd+left` / `cmd+right`, `home` / `end`, `ctrl+a` / `ctrl+e` | `home` / `end` | The line's first non-blank character (then its start) / the line's end |
 | `cmd+up` / `cmd+down` | `ctrl+home` / `ctrl+end` | The start / end of the text |
 | `pageup` / `pagedown` | `pageup` / `pagedown` | Up / down a page |
@@ -243,6 +270,12 @@ the selection is on (from 0), and why a regular expression is not valid. `findNe
 and previous match, wrapping around; `replace(text)` replaces the current match and selects the next one, and
 `replaceAll(text)` replaces every match as one edit and returns `{ count }`, how many. A regular expression's replacement refers to
 its groups as `$1` and `${name}`.
+
+To add a suffix one line at a time, search for `$` with `regex: true`. Once the caret is at a line end,
+`replace("!")` appends `!` and moves the caret to the end of the next line.
+
+To trim trailing spaces too, search for `[ ]*$` and select the first match. Each call to `replace("!")`
+replaces the spaces with `!` or appends `!` if there are none. It then selects the next line's match.
 
 `inSelection` finds only inside what was selected when it turned on (the carets' lines when nothing was): the scope
 stays while it stays on, through edits, as the selection moves from match to match. `findWithSelection` (`cmd+e` on
@@ -405,7 +438,7 @@ decoration's range does; an edit that deletes a marked range leaves an empty one
 ### Your own highlighting
 
 A decoration's `token` colors its text as the built-in highlighting colors that kind of token (`comment`, `keyword`,
-`string`, `number`, `title`, `attr`, `built`, `deletion`), in place of what the built-in highlighter found there: the
+`string`, `number`, `title`, `attr`, `built`, `deletion`, `bold`, `italic`, `operator`), in place of what the built-in highlighter found there: the
 app's own highlighter (a language server's semantic tokens, a parser of its own) maps its tokens onto these and gets
 the editor's colors in light and dark. The innermost decoration's token wins; `class` and `style` apply over it.
 `highlighting={false}` turns the built-in highlighter off, so the app's tokens color the text alone, while `language`
@@ -670,9 +703,19 @@ it near the bottom of the window):
   or firing `onCompletionAccept`. Typing filters these items in place. The editor shifts the ranges to follow what
   you type and cancels acceptance if you edit inside an extra replacement.
 - An item of kind `"snippet"` inserts an LSP snippet at the primary caret: `$n` and `${n}` are empty placeholders,
-  `${n:default}` a placeholder with text, `${n|one,two|}` a choice (the first text), `${VAR:default}` a variable (`$VAR` and
-  `${VAR}` insert nothing), `$0` the final stop, and `\$`, `\}` and `\\` escapes. A nested placeholder inserts its
-  default text. The first placeholder is selected, Tab and Shift+Tab walk the stops, and placeholders with the same
+  `${n:default}` a placeholder with text, `${n|one,two|}` a choice (the first text, opening a list of its options while
+  on that stop), `${VAR:default}` a variable (`$VAR` and
+  `${VAR}` insert nothing), `$0` the final stop, and `\$`, `\}` and `\\` escapes.
+  Within a choice, use `\,` for a literal comma and `\|` for a literal pipe. In TypeScript, for example,
+  `insertText: "${1|a\\,b,c|}"` inserts `a,b`. When a choice stop has multiple options, use Up and Down
+  (or Control+P / Control+N), Page Up and Page Down, and Enter or click (tap on touch screens) to replace the stop
+  and its linked placeholders in one undo step without firing `onCompletionAccept` or `additionalTextEdits` again
+  and move on to the next stop; Tab commits an option after you highlight one and moves on, or just moves on when
+  none is highlighted (for example when the current text is not one of the options). Shift+Tab reopens a previous
+  stop's choices. The first Escape (or pressing outside the list)
+  closes only the choice list while keeping snippet navigation active; a second Escape ends the walk.
+  A nested placeholder inserts its default text.
+  The first placeholder is selected, Tab and Shift+Tab walk the stops, and placeholders with the same
   number are selected and edited together. `$0` (else the snippet's end) is last; Escape or an edit outside the
   placeholders ends the walk. Only `"snippet"` items are expanded; another item inserts its text as it is.
 - The list closes as the caret leaves the word, on a space or other punctuation, when the editor loses the focus and
@@ -680,7 +723,12 @@ it near the bottom of the window):
 
 A pause in typing (`inlineCompletionDelay`, 300 ms by default) with no list showing asks for an inline completion:
 `onInlineCompletionRequest({ id, offset, position })`. `presentInlineCompletion(id, text)` shows `text` at the caret in
-a muted color, Tab inserts it, and Escape, an edit or a move clears it.
+a muted color. While the suggestion is visible, press Ctrl+Right (Cmd+Right on macOS) to insert the next word,
+Tab to insert the whole suggestion or Escape to dismiss it. Editing the text or moving the caret also clears it.
+
+For example, with `request.user.name`, pressing the word shortcut twice inserts `request` and then `.user`.
+The editor still shows `.name` at the caret. Each press is one undo step. The editor uses the same word
+boundaries as `moveWordRight` and includes any leading spaces.
 
 ```tsx
 let editor!: EditorRef;
@@ -1053,7 +1101,7 @@ with the user's text size (`fontScale()`), and the rows grow with it.
 
 | Event | Rust | Description |
 |---|---|---|
-| `onChange` | `.on_change(\|value: &SharedString\| ..)` | The text changed: `{ value }`, the whole new text. |
+| `onChange` | `.on_change(\|change: &EditorChange\| ..)` | The text changed: `{ value, edits }`, the whole new text and the [separate edits](#the-text) that made it. |
 | `onSelectionChange` | `.on_selection_change(\|selections: &Vec<EditorSelection>\| ..)` | The selections changed: `{ selections }`, every one, the primary last. |
 | `onFocus`, `onBlur` | `.on_focus(\|\| ..)`, `.on_blur(\|\| ..)` | The editor took or lost the focus. |
 | `onSearchChange` | `.on_search_change(\|result: &EditorSearchResult\| ..)` | The search's matches changed: `{ result }`, a `{ count, current, error }`. |

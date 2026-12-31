@@ -95,7 +95,8 @@ pub enum HandleEdge {
 }
 
 /// What a band reports of a drag: its start, the pointer's offset since
-/// along the band's axis, and its end with the last offset.
+/// along the band's axis, and its end with the last offset (none when the
+/// system took the drag: a move back to where it started comes first).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Drag {
     Start,
@@ -172,9 +173,45 @@ pub(crate) fn band(
             end_active(by);
         }
     };
+    // The system took the pointer (a call, the notification shade, another
+    // window): what was dragged goes back to where the drag started.
+    let cancel = {
+        let (drag, end_active) = (drag.clone(), end_active.clone());
+        move |_: &ResponderEvent| {
+            if state.get_untracked() == ResizeHandleState::Dragging {
+                drag(Drag::Move(Points::ZERO));
+            }
+            end_active(Points::ZERO);
+        }
+    };
+    // ARIA `aria-orientation` is the direction of the separator bar itself:
+    // a vertical bar separates horizontal panes, and a horizontal bar separates
+    // vertical panes.
+    let bar_orientation = match axis {
+        Axis::Horizontal => Axis::Vertical,
+        Axis::Vertical => Axis::Horizontal,
+    };
     let band = view()
         .group()
-        .role(AccessibilityRole::Adjustable)
+        // Assistive technologies cannot drag one kept to the pointer. A view
+        // without a role is nothing to them in a desktop's window; a terminal
+        // and Android know a handle by its role (Android with its direction,
+        // to keep a drag of it from the back gesture), so there it is hidden.
+        .map(|v| {
+            let pointer_only = use_context::<PointerOnly>().is_some();
+            if pointer_only && is_desktop() && cell.is_none() {
+                return v;
+            }
+            let v = v
+                .role(AccessibilityRole::Splitter)
+                .accessibility_orientation(Some(bar_orientation));
+            if pointer_only {
+                v.accessibility_elements_hidden(true)
+            } else {
+                v
+            }
+        })
+        .disabled(disabled)
         .map(|v| match axis {
             Axis::Horizontal => v.flex_row().w(extent).cursor(Cursor::ColResize),
             Axis::Vertical => v.flex_col().h(extent).cursor(Cursor::RowResize),
@@ -186,10 +223,9 @@ pub(crate) fn band(
         })
         // A terminal shows no pointer's shape, and its layout knows a
         // divider by its cursor: a disabled band stays one Cell there.
-        .style_when(
-            move || disabled.get() && cell.is_none(),
-            |s| s.cursor(Cursor::Default),
-        )
+        .when(cell.is_none(), |v| {
+            v.disabled_style(|s| s.cursor(Cursor::Default))
+        })
         .when(!is_desktop(), |v| {
             let slop = match axis {
                 Axis::Horizontal => Edges {
@@ -250,8 +286,8 @@ pub(crate) fn band(
             moved(Drag::Move(by));
         }
     })
-    .on_responder_release(finish.clone())
-    .on_responder_terminate(finish)
+    .on_responder_release(finish)
+    .on_responder_terminate(cancel)
 }
 
 /// One Cell of the terminal's grid, when the app runs in a terminal.
@@ -391,9 +427,10 @@ fn terminal_band(
 }
 
 /// Provided around a [`ResizeHandle`], it keeps the handle to the pointer:
-/// no stop of Tab in a terminal either (a table's column handles, which
-/// would otherwise put a stop per column after the table, as
-/// `gpui-component`'s table resizes with the mouse only).
+/// hidden from assistive technologies, and no stop of Tab in a terminal
+/// either (a table's column handles, which would otherwise put a stop per
+/// column after the table, as `gpui-component`'s table resizes with the
+/// mouse only).
 #[derive(Clone, Copy)]
 pub(crate) struct PointerOnly;
 
@@ -437,8 +474,9 @@ pub enum ResizeHandleEvent {
     /// down (right and down are positive).
     #[args(offset)]
     DragMove(Points),
-    /// The drag ended (the pointer lifted, or the system took it), with
-    /// its last offset.
+    /// The drag ended, with its last offset. When the system took the
+    /// pointer, a move back to 0 comes first and it ends there: what was
+    /// resized is as it was when the drag started.
     #[args(offset)]
     DragEnd(Points),
     /// The pointer came over it, left it, pressed or dragged it.

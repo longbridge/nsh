@@ -20,7 +20,7 @@ use anyhow::{Context as _, bail};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 
-use crate::ui;
+use crate::{package::check_one_line, ui};
 
 /// What Linux stores show of the app, written into the AppStream metainfo
 /// ([`metainfo`]). It comes from the store listing every store shares
@@ -279,13 +279,17 @@ pub(crate) fn metainfo(app: &LinuxApp<'_>) -> String {
 
 /// The `.desktop` entry's `Categories=` line for the app's store
 /// categories (default `Utility`).
-pub(crate) fn desktop_categories(store: &StoreConfig) -> String {
+pub(crate) fn desktop_categories(store: &StoreConfig) -> anyhow::Result<String> {
     if store.categories.is_empty() {
-        "Categories=Utility;".to_owned()
-    } else {
-        let list: String = store.categories.iter().map(|c| format!("{c};")).collect();
-        format!("Categories={list}")
+        return Ok("Categories=Utility;".to_owned());
     }
+    let mut out = "Categories=".to_owned();
+    for category in &store.categories {
+        check_one_line("nsh.json store.linux.categories", category)?;
+        out.push_str(category);
+        out.push(';');
+    }
+    Ok(out)
 }
 
 /// Writes the app's icon as a `ICON_SIZE`×`ICON_SIZE` PNG, what Flathub
@@ -397,6 +401,51 @@ pub(crate) fn which(tool: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+/// `text` as one word of a shell command: as it is when the shell reads
+/// nothing into it, else quoted.
+fn shell_word(text: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_./+,:=@%".contains(c);
+    if !text.is_empty() && text.chars().all(plain) {
+        text.to_owned()
+    } else {
+        crate::run::shell_quote(text)
+    }
+}
+
+/// `text` as a value of a block YAML document: as it is when YAML reads it
+/// as that string, else in double quotes.
+fn yaml_scalar(text: &str) -> String {
+    let line_end = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+    let other_type = ["null", "true", "false", "yes", "no", "on", "off", "y", "n"]
+        .iter()
+        .any(|word| text.eq_ignore_ascii_case(word));
+    let starts_plain = text.starts_with(|c: char| c.is_ascii_alphabetic())
+        || ["/", "./", "../", "--"].iter().any(|p| text.starts_with(p));
+    if starts_plain
+        && !other_type
+        && !text.contains(": ")
+        && !text.contains(" #")
+        && !text.ends_with([':', ' '])
+        && !text.contains(line_end)
+    {
+        return text.to_owned();
+    }
+    // YAML's double quotes take JSON's escapes; JSON leaves these two raw,
+    // which YAML reads as line breaks.
+    serde_json::Value::from(text)
+        .to_string()
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
+/// The AppImage's `AppRun`: starts the executable beside it.
+fn app_run_script(app: &LinuxApp<'_>) -> String {
+    let program = shell_word(&format!("/usr/lib/{}/{}", app.id, app.executable));
+    format!(
+        "#!/bin/sh\nHERE=\"$(dirname \"$(readlink -f \"$0\")\")\"\nexec \"$HERE\"{program} \"$@\"\n"
+    )
+}
+
 /// `<out>/<stem>-<arch>.AppImage` ([`crate::package::output_stem`]) from
 /// the packaged directory `dir`, with `appimagetool`; the AppDir it is
 /// made of stays in `<out>/<stem>.AppDir`.
@@ -405,9 +454,7 @@ pub(crate) fn appimage(dir: &Path, out: &Path, app: &LinuxApp<'_>) -> anyhow::Re
     let id = app.id;
     let stem = crate::package::output_stem(app.name);
     let appdir = out.join(format!("{stem}.AppDir"));
-    if appdir.exists() {
-        fs::remove_dir_all(&appdir)?;
-    }
+    crate::output_dir::remove(out, &appdir)?;
     install_prefix(dir, &appdir.join("usr"), app)?;
     fs::copy(
         dir.join(format!("{id}.desktop")),
@@ -422,13 +469,7 @@ pub(crate) fn appimage(dir: &Path, out: &Path, app: &LinuxApp<'_>) -> anyhow::Re
         bail!("an AppImage needs an icon: set `icon` in nsh.json");
     }
     let app_run = appdir.join("AppRun");
-    fs::write(
-        &app_run,
-        format!(
-            "#!/bin/sh\nHERE=\"$(dirname \"$(readlink -f \"$0\")\")\"\nexec \"$HERE/usr/lib/{id}/{}\" \"$@\"\n",
-            app.executable
-        ),
-    )?;
+    fs::write(&app_run, app_run_script(app))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -442,7 +483,7 @@ pub(crate) fn appimage(dir: &Path, out: &Path, app: &LinuxApp<'_>) -> anyhow::Re
         );
     };
     let image = out.join(format!("{stem}-{}.AppImage", arch()));
-    let _ = fs::remove_file(&image);
+    crate::output_dir::remove_file(out, &image)?;
     let output = Command::new(&tool)
         .env("ARCH", arch())
         // Runs without FUSE, as in containers and CI.
@@ -477,53 +518,92 @@ pub(crate) fn flatpak_manifest(
     source: &ArchiveSource<'_>,
     arch: &str,
     icon: bool,
-) -> String {
+) -> anyhow::Result<String> {
     let id = app.id;
     let exe = app.executable;
     let runtime = config.runtime_version.as_deref().unwrap_or(GNOME_RUNTIME);
+    check_one_line("the app's id", id)?;
+    check_one_line("nsh.json linux.flatpak.runtimeVersion", runtime)?;
     let mut out = format!(
-        "id: {id}\nruntime: org.gnome.Platform\nruntime-version: '{runtime}'\nsdk: org.gnome.Sdk\ncommand: {exe}\nfinish-args:\n"
+        "id: {}\nruntime: org.gnome.Platform\nruntime-version: '{}'\nsdk: org.gnome.Sdk\ncommand: {}\nfinish-args:\n",
+        yaml_scalar(id),
+        runtime.replace('\'', "''"),
+        yaml_scalar(exe),
     );
     match &config.finish_args {
-        Some(args) => args
-            .iter()
-            .for_each(|a| out.push_str(&format!("  - {a}\n"))),
+        Some(args) => {
+            for arg in args {
+                check_one_line("nsh.json linux.flatpak.finishArgs", arg)?;
+                out.push_str(&format!("  - {}\n", yaml_scalar(arg)));
+            }
+        }
         None => DEFAULT_FINISH_ARGS
             .iter()
             .for_each(|a| out.push_str(&format!("  - {a}\n"))),
     }
     out.push_str(&format!(
         "modules:\n  - name: {}\n    buildsystem: simple\n    build-commands:\n",
-        exe.to_ascii_lowercase()
+        yaml_scalar(&exe.to_ascii_lowercase())
     ));
+    let word = |text: String| shell_word(&text);
+    // A file of the archive, which must not read as an option.
+    let file = |extension: &str| {
+        let dir = if id.starts_with('-') { "./" } else { "" };
+        word(format!("{dir}{id}.{extension}"))
+    };
+    let lib = word(format!("/app/lib/{id}"));
     let mut commands = vec![
-        format!("mkdir -p /app/lib/{id} /app/bin"),
-        format!("cp -a . /app/lib/{id}/"),
+        format!("mkdir -p {lib} /app/bin"),
+        format!("cp -a . {}", word(format!("/app/lib/{id}/"))),
         format!(
-            "rm -f /app/lib/{id}/{id}.desktop /app/lib/{id}/{id}.png /app/lib/{id}/{id}.metainfo.xml"
+            "rm -f {} {} {}",
+            word(format!("/app/lib/{id}/{id}.desktop")),
+            word(format!("/app/lib/{id}/{id}.png")),
+            word(format!("/app/lib/{id}/{id}.metainfo.xml")),
         ),
-        format!("ln -s ../lib/{id}/{exe} /app/bin/{exe}"),
-        format!("install -Dm644 {id}.desktop /app/share/applications/{id}.desktop"),
-        format!("install -Dm644 {id}.metainfo.xml /app/share/metainfo/{id}.metainfo.xml"),
+        format!(
+            "ln -s {} {}",
+            word(format!("../lib/{id}/{exe}")),
+            word(format!("/app/bin/{exe}")),
+        ),
+        format!(
+            "install -Dm644 {} {}",
+            file("desktop"),
+            word(format!("/app/share/applications/{id}.desktop")),
+        ),
+        format!(
+            "install -Dm644 {} {}",
+            file("metainfo.xml"),
+            word(format!("/app/share/metainfo/{id}.metainfo.xml")),
+        ),
     ];
     if icon {
         commands.push(format!(
-            "install -Dm644 {id}.png /app/share/icons/hicolor/{ICON_SIZE}x{ICON_SIZE}/apps/{id}.png"
+            "install -Dm644 {} {}",
+            file("png"),
+            word(format!(
+                "/app/share/icons/hicolor/{ICON_SIZE}x{ICON_SIZE}/apps/{id}.png"
+            )),
         ));
     }
     for c in commands {
-        out.push_str(&format!("      - {c}\n"));
+        out.push_str(&format!("      - {}\n", yaml_scalar(&c)));
     }
     out.push_str("    sources:\n");
     out.push_str(&format!("      {ARCHIVE_MARK}\n      - type: archive\n"));
     match source {
-        ArchiveSource::Path(path) => out.push_str(&format!("        path: {path}\n")),
+        ArchiveSource::Path(path) => {
+            out.push_str(&format!("        path: {}\n", yaml_scalar(path)));
+        }
         ArchiveSource::Url { url, sha256 } => {
-            out.push_str(&format!("        url: {url}\n        sha256: {sha256}\n"));
+            out.push_str(&format!(
+                "        url: {}\n        sha256: {sha256}\n",
+                yaml_scalar(url)
+            ));
         }
     }
     out.push_str(&format!("        only-arches:\n          - {arch}\n"));
-    out
+    Ok(out)
 }
 
 /// Whether `path` in a release archive names the top-level `executable`
@@ -619,7 +699,7 @@ fn update_manifest(text: &str, url: &str, sha256: &str, arch: &str) -> Option<St
             continue;
         }
         if trimmed.starts_with("url:") || trimmed.starts_with("path:") {
-            *line = format!("{indent}url: {url}");
+            *line = format!("{indent}url: {}", yaml_scalar(url));
             url_at = Some(i);
         } else if trimmed.starts_with("sha256:") {
             *line = format!("{indent}sha256: {sha256}");
@@ -648,13 +728,23 @@ pub(crate) fn flatpak(
     icon: bool,
 ) -> anyhow::Result<Option<PathBuf>> {
     let dir = out.join("flatpak");
-    fs::create_dir_all(&dir)?;
+    let stem = crate::package::output_stem(app.name);
+    let bundle = out.join(format!("{stem}.flatpak"));
+    // flatpak-builder empties the one and writes the other, flatpak the
+    // bundle.
+    for used in [&dir.join("build"), &dir.join("repo"), &bundle] {
+        crate::output_dir::check(out, used)?;
+    }
+    if dir.join("repo").exists() {
+        crate::output_dir::ensure_links_stay_inside(&dir.join("repo"))?;
+    }
     let archive_path = format!(
         "../{}",
         archive.file_name().unwrap_or_default().to_string_lossy()
     );
     let manifest = dir.join(format!("{}.yml", app.id));
-    fs::write(
+    crate::output_dir::write(
+        out,
         &manifest,
         flatpak_manifest(
             app,
@@ -662,9 +752,8 @@ pub(crate) fn flatpak(
             &ArchiveSource::Path(&archive_path),
             arch(),
             icon,
-        ),
+        )?,
     )?;
-    let stem = crate::package::output_stem(app.name);
     let (Some(builder), Some(flatpak)) = (which("flatpak-builder"), which("flatpak")) else {
         ui::warn(format!(
             "flatpak-builder is not installed: wrote {} only; install flatpak-builder to build {stem}.flatpak",
@@ -683,7 +772,6 @@ pub(crate) fn flatpak(
     if !status.success() {
         bail!("flatpak-builder failed");
     }
-    let bundle = out.join(format!("{stem}.flatpak"));
     let status = Command::new(flatpak)
         .arg("build-bundle")
         .arg(&repo)
@@ -762,6 +850,7 @@ pub(crate) fn publish(args: &Args) -> anyhow::Result<()> {
     if !url.starts_with("https://") {
         bail!("Flathub downloads the archive over HTTPS: the archive URL must start with https://");
     }
+    check_one_line("the archive URL", url)?;
     let mut hasher = Sha256::new();
     let mut file =
         fs::File::open(archive).with_context(|| format!("open {}", archive.display()))?;
@@ -777,13 +866,16 @@ pub(crate) fn publish(args: &Args) -> anyhow::Result<()> {
     // The archive may have been built on another machine (CI): its executable,
     // not this host, says which processor Flathub builds it for.
     let arch = archive_arch(archive, &app.executable)?;
-    let out = args.out.clone().unwrap_or_else(|| {
-        crate::package::config_dir(&args.entry)
-            .join(".nsh/out/flathub")
-            .join(&app.id)
-    });
-    fs::create_dir_all(&out)?;
-    let manifest = out.join(format!("{}.yml", app.id));
+    let file = format!("{}.yml", app.id);
+    let (out, manifest) = match &args.out {
+        Some(out) => (out.clone(), out.join(file)),
+        None => {
+            let out = crate::output_dir::of(None, &crate::package::config_dir(&args.entry))?;
+            let manifest = out.join("flathub").join(&app.id).join(file);
+            (out, manifest)
+        }
+    };
+    crate::output_dir::check(&out, &manifest)?;
     let existing = fs::read_to_string(&manifest).ok();
     let text = match existing
         .as_deref()
@@ -818,10 +910,10 @@ pub(crate) fn publish(args: &Args) -> anyhow::Result<()> {
                 },
                 arch,
                 icon,
-            )
+            )?
         }
     };
-    fs::write(&manifest, text)?;
+    crate::output_dir::write(&out, &manifest, text)?;
     ui::done(format!(
         "{} → {} {}",
         ui::path(&manifest),
@@ -995,8 +1087,7 @@ pub(crate) fn doctor(entry: &Path) -> anyhow::Result<()> {
             Err(e) => r.fail(format!("icon {}: {e}", icon.display())),
         },
     }
-    let tmp = std::env::temp_dir().join(format!("nsh-doctor-{}", std::process::id()));
-    fs::create_dir_all(&tmp)?;
+    let tmp = crate::temp::dir("doctor")?;
     let linux = LinuxApp {
         name: &app.name,
         localized_names: &app.config.localized_names,
@@ -1017,7 +1108,7 @@ pub(crate) fn doctor(entry: &Path) -> anyhow::Result<()> {
             &app.id,
             &app.executable,
             true,
-        ),
+        )?,
     )?;
     match which("appstreamcli") {
         Some(tool) => {
@@ -1156,6 +1247,154 @@ mod tests {
         assert!(xml.contains("<p>First &amp; one.</p>\n    <p>Second line.</p>"));
     }
 
+    /// Ids `nsh.json` takes that mean something to a shell or to YAML.
+    #[cfg(unix)]
+    const ODD_IDS: &[&str] = &[
+        "com.example.$(touch pwned)",
+        "com.example.`touch pwned`",
+        "com.example.\"; touch pwned; \"",
+        "com.example.'; touch pwned; '",
+        "com.example.a && touch pwned",
+        "com.example.a: b #c",
+        "-t com.example",
+    ];
+
+    #[cfg(unix)]
+    #[test]
+    fn app_run_starts_the_app_whatever_its_id() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = crate::temp::dir("app-run").unwrap();
+        let store = StoreConfig::default();
+        for id in ODD_IDS {
+            let app = LinuxApp { id, ..app(&store) };
+            let root = dir.join("App.AppDir");
+            let lib = root.join("usr/lib").join(id);
+            fs::create_dir_all(&lib).unwrap();
+            for (file, text) in [
+                (root.join("AppRun"), app_run_script(&app)),
+                (
+                    lib.join(app.executable),
+                    "#!/bin/sh\necho \"started $1\"\n".to_owned(),
+                ),
+            ] {
+                fs::write(&file, text).unwrap();
+                fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let output = Command::new("/bin/sh")
+                .arg(root.join("AppRun"))
+                .arg("a b")
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            let printed = String::from_utf8_lossy(&output.stdout);
+            assert_eq!(printed, "started a b\n", "{id}: {output:?}");
+            assert!(!dir.join("pwned").exists(), "{id}");
+            fs::remove_dir_all(&root).unwrap();
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The build commands of `manifest`, each read as YAML reads a plain or
+    /// a double-quoted scalar.
+    #[cfg(unix)]
+    fn build_commands(manifest: &str) -> Vec<String> {
+        manifest
+            .lines()
+            .skip_while(|line| *line != "    build-commands:")
+            .skip(1)
+            .map_while(|line| line.strip_prefix("      - "))
+            .map(|line| {
+                if line.starts_with('"') {
+                    return serde_json::from_str(line).unwrap();
+                }
+                assert!(!line.contains(": ") && !line.contains(" #"), "{line}");
+                line.to_owned()
+            })
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manifest_commands_keep_an_id_one_word() {
+        let dir = crate::temp::dir("flatpak-words").unwrap();
+        let store = StoreConfig::default();
+        for id in ODD_IDS {
+            let app = LinuxApp { id, ..app(&store) };
+            let source = ArchiveSource::Path("../a.tar.gz");
+            let text =
+                flatpak_manifest(&app, &FlatpakConfig::default(), &source, "x86_64", true).unwrap();
+            let commands = build_commands(&text);
+            assert_eq!(commands.len(), 7, "{text}");
+            // The words each command's program is given, one a line.
+            let words = |command: &str| {
+                let output = Command::new("/bin/sh")
+                    .arg("-c")
+                    .arg(format!("printf '%s\\n' {command}"))
+                    .current_dir(&dir)
+                    .output()
+                    .unwrap();
+                String::from_utf8(output.stdout).unwrap()
+            };
+            let dot = if id.starts_with('-') { "./" } else { "" };
+            assert_eq!(
+                words(&commands[0]),
+                format!("mkdir\n-p\n/app/lib/{id}\n/app/bin\n")
+            );
+            assert_eq!(
+                words(&commands[4]),
+                format!(
+                    "install\n-Dm644\n{dot}{id}.desktop\n/app/share/applications/{id}.desktop\n"
+                )
+            );
+            for command in &commands {
+                words(command);
+            }
+            assert!(!dir.join("pwned").exists(), "{id}\n{text}");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn manifest_values_stay_on_their_line() {
+        let store = StoreConfig::default();
+        let source = ArchiveSource::Path("../a.tar.gz");
+        let manifest = |app: &LinuxApp<'_>, runtime: &str, arg: &str| {
+            let config = FlatpakConfig {
+                runtime_version: Some(runtime.into()),
+                finish_args: Some(vec![arg.into()]),
+            };
+            flatpak_manifest(app, &config, &source, "x86_64", true)
+        };
+        let plain = app(&store);
+        let text = manifest(&plain, "4'9", "--env=A=b #c").unwrap();
+        assert!(text.contains("\nruntime-version: '4''9'\n"), "{text}");
+        assert!(text.contains("\n  - \"--env=A=b #c\"\n"), "{text}");
+        assert!(manifest(&plain, "49'\nmodules: []", "--share=ipc").is_err());
+        assert!(manifest(&plain, "49", "--share=ipc\nmodules: []").is_err());
+        let broken = LinuxApp {
+            id: "com.example.a\nmodules: []",
+            ..app(&store)
+        };
+        assert!(manifest(&broken, "49", "--share=ipc").is_err());
+    }
+
+    #[test]
+    fn yaml_scalars_are_strings() {
+        for plain in [
+            "com.example.Counter",
+            "../My App.tar.gz",
+            "--share=ipc",
+            "https://e.com/a-1.tar.gz?x=1&y=#z",
+            "cp -a . /app/lib/'a b'/",
+        ] {
+            assert_eq!(yaml_scalar(plain), plain);
+        }
+        assert_eq!(yaml_scalar("No"), "\"No\"");
+        assert_eq!(yaml_scalar("1.5"), "\"1.5\"");
+        assert_eq!(yaml_scalar("a: \"b\""), r#""a: \"b\"""#);
+        assert_eq!(yaml_scalar("a\u{2028}b"), r#""a\u2028b""#);
+    }
+
     #[test]
     fn civil_dates() {
         assert_eq!(civil_date(0), "1970-01-01");
@@ -1175,7 +1414,8 @@ mod tests {
             },
             "aarch64",
             true,
-        );
+        )
+        .unwrap();
         assert!(text.contains("runtime-version: '49'"));
         assert!(text.contains("command: Counter"));
         assert!(text.contains("hicolor/256x256/apps/com.example.Counter.png"));
@@ -1195,7 +1435,8 @@ mod tests {
             &ArchiveSource::Path("../a.tar.gz"),
             "x86_64",
             false,
-        );
+        )
+        .unwrap();
         let updated = update_manifest(&local, "https://e.com/a.tar.gz", "ccc", "x86_64").unwrap();
         assert!(updated.contains("url: https://e.com/a.tar.gz\n        sha256: ccc\n"));
         assert!(update_manifest("id: x\n", "u", "s", "x86_64").is_none());
@@ -1258,7 +1499,8 @@ mod tests {
             &ArchiveSource::Path("../a.tar.gz"),
             "x86_64",
             false,
-        );
+        )
+        .unwrap();
         let with_dep = local.replace(
             "modules:\n",
             concat!(
@@ -1343,10 +1585,16 @@ mod tests {
     #[test]
     fn desktop_categories_default_to_utility() {
         assert_eq!(
-            desktop_categories(&StoreConfig::default()),
+            desktop_categories(&StoreConfig::default()).unwrap(),
             "Categories=Utility;"
         );
-        assert_eq!(desktop_categories(&store()), "Categories=Development;");
+        assert_eq!(
+            desktop_categories(&store()).unwrap(),
+            "Categories=Development;"
+        );
+        let mut broken = store();
+        broken.categories = vec!["Utility;\nExec=other".into()];
+        assert!(desktop_categories(&broken).is_err());
     }
 
     #[cfg(unix)]

@@ -17,6 +17,7 @@
 
 use std::{
     cell::{Cell, RefMut},
+    ops::Deref,
     rc::Rc,
 };
 
@@ -342,11 +343,31 @@ native!(
 
 // --- Bodies ---------------------------------------------------------------
 
+/// The bytes of a body, shared by its clones.
+#[derive(Clone)]
+enum BodyBytes {
+    Own(Rc<[u8]>),
+    /// A `Blob`'s, shared with it: a `File`'s may be a file mapped into
+    /// memory, which a copy would load whole.
+    Blob(nsh_core::ImageData),
+}
+
+impl Deref for BodyBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            BodyBytes::Own(b) => b,
+            BodyBytes::Blob(b) => b,
+        }
+    }
+}
+
 /// A body: bytes known up front (until something asks for its stream),
 /// or a stream.
 #[derive(Default)]
 pub(crate) struct Body {
-    bytes: Option<Rc<[u8]>>,
+    bytes: Option<BodyBytes>,
     stream: V,
     /// Consumed while still bytes.
     used: bool,
@@ -360,8 +381,12 @@ impl Body {
     }
 
     fn bytes(bytes: Vec<u8>) -> Body {
+        Body::known(BodyBytes::Own(bytes.into()))
+    }
+
+    fn known(bytes: BodyBytes) -> Body {
         Body {
-            bytes: Some(bytes.into()),
+            bytes: Some(bytes),
             stream: V::undefined(),
             used: false,
         }
@@ -380,7 +405,7 @@ fn body<'a>(cx: Ctx, v: Raw) -> R<RefMut<'a, Body>> {
 fn extract_body(cx: Ctx, init: Raw) -> R<(Body, Option<String>)> {
     if let Some(b) = blob::blob_of(cx, init)? {
         let mime = (!b.mime.is_empty()).then(|| b.mime.clone());
-        return Ok((Body::bytes(b.bytes().to_vec()), mime));
+        return Ok((Body::known(BodyBytes::Blob(b.image_data())), mime));
     }
     if let Some(bytes) = js::buffer_source(cx, init) {
         return Ok((Body::bytes(bytes), None));
@@ -857,8 +882,7 @@ fn construct_request(cx: Ctx, new_target: Raw, input: Raw, init: Raw) -> R<V> {
     };
     let signal = match source_signal {
         Some(s) => {
-            let g = js::global(cx);
-            let abort_signal = js::get(cx, g.raw(), "AbortSignal")?;
+            let abort_signal = super::constructor(cx, Class::AbortSignal)?;
             let list = js::new_array(cx, vec![s])?;
             js::invoke(cx, abort_signal.raw(), "any", &[list.raw()])?
         }
@@ -1025,8 +1049,7 @@ native!(
         let list = headers(cx, h.raw())?.list.clone();
         let headers = new_headers(cx, list, Guard::None)?;
         let signal = request(cx, this)?.signal.clone_ref();
-        let g = js::global(cx);
-        let abort_signal = js::get(cx, g.raw(), "AbortSignal")?;
+        let abort_signal = super::constructor(cx, Class::AbortSignal)?;
         let list = js::new_array(cx, vec![signal])?;
         let signal = js::invoke(cx, abort_signal.raw(), "any", &[list.raw()])?;
         let data = {
@@ -1527,10 +1550,17 @@ fn start_fetch(cx: Ctx, input: Raw, init: Raw) -> R<V> {
         let reason = super::event::reason(cx, signal.raw())?;
         return js::rejected(cx, reason.raw());
     }
-    let (method, url, redirect, cache) = {
+    let (method, url, redirect, cache, omit) = {
         let r = request(cx, req.raw())?;
         let cache = HttpCache::parse(&r.cache).unwrap_or_default();
-        (r.method.clone(), r.url.clone(), r.redirect.clone(), cache)
+        let omit = r.credentials == "omit";
+        (
+            r.method.clone(),
+            r.url.clone(),
+            r.redirect.clone(),
+            cache,
+            omit,
+        )
     };
     let scheme = url
         .split(':')
@@ -1585,8 +1615,10 @@ fn start_fetch(cx: Ctx, input: Raw, init: Raw) -> R<V> {
         HttpBody::Stream
     } else {
         match body_bytes {
-            Some(b) if !b.is_empty() => HttpBody::Bytes(b.to_vec()),
-            _ => HttpBody::Empty,
+            Some(b) if b.is_empty() => HttpBody::Empty,
+            Some(BodyBytes::Own(b)) => HttpBody::Bytes(b.to_vec()),
+            Some(BodyBytes::Blob(b)) => HttpBody::Shared(b),
+            None => HttpBody::Empty,
         }
     };
     let streamed = http_body == HttpBody::Stream;
@@ -1622,18 +1654,19 @@ fn start_fetch(cx: Ctx, input: Raw, init: Raw) -> R<V> {
         },
     );
     let url = url.split('#').next().unwrap_or(&url).to_owned();
-    push_op(
-        cx,
-        id,
-        FetchOp::Start(HttpRequest {
-            method,
-            url,
-            headers: list,
-            body: http_body,
-            follow_redirects: redirect == "follow",
-            cache,
-        }),
-    );
+    let request = HttpRequest {
+        method,
+        url,
+        headers: list,
+        body: http_body,
+        follow_redirects: redirect == "follow",
+        cache,
+    };
+    let start = match omit {
+        true => FetchOp::StartWithoutCookies(request),
+        false => FetchOp::Start(request),
+    };
+    push_op(cx, id, start);
     Ok(promise)
 }
 
@@ -1646,10 +1679,9 @@ fn abort_fetch(cx: Ctx, id: RequestId, reason: Raw) -> R<()> {
     {
         let shared = crate::dom::shared(cx);
         let mut net = shared.net.borrow_mut();
-        let queued = net
-            .ops
-            .iter()
-            .any(|(r, op)| *r == id && matches!(op, FetchOp::Start(_)));
+        let queued = net.ops.iter().any(|(r, op)| {
+            *r == id && matches!(op, FetchOp::Start(_) | FetchOp::StartWithoutCookies(_))
+        });
         if queued {
             net.ops.retain(|(r, _)| *r != id);
         } else {
@@ -1659,16 +1691,21 @@ fn abort_fetch(cx: Ctx, id: RequestId, reason: Raw) -> R<()> {
     fail(cx, id, V::dup(cx, reason))
 }
 
-/// The body controller of `entry`, if it is alive.
-fn controller(cx: Ctx, entry: &Inflight) -> R<Option<V>> {
-    if !entry.controller.is_undefined() {
-        return Ok(Some(entry.controller.clone_ref()));
+/// The body controller held by `strong` or `weak`, if it is alive.
+fn deref_controller(cx: Ctx, strong: &V, weak: &V) -> R<Option<V>> {
+    if !strong.is_undefined() {
+        return Ok(Some(strong.clone_ref()));
     }
-    if entry.weak_controller.is_undefined() {
+    if weak.is_undefined() {
         return Ok(None);
     }
-    let c = js::invoke(cx, entry.weak_controller.raw(), "deref", &[])?;
+    let c = super::weak_deref(cx, weak.raw())?;
     Ok((!c.is_undefined()).then_some(c))
+}
+
+/// The body controller of `entry`, if it is alive.
+fn controller(cx: Ctx, entry: &Inflight) -> R<Option<V>> {
+    deref_controller(cx, &entry.controller, &entry.weak_controller)
 }
 
 /// Delivers `event` of request `id`.
@@ -1801,9 +1838,7 @@ fn on_head(cx: Ctx, id: RequestId, head: HttpHead) -> R<()> {
         })?;
         let (stream, controller) =
             readable::new_byte_stream(cx, Algo::native(pull), Algo::native(cancel), 0.0)?;
-        let g = js::global(cx);
-        let weak_ref = js::get(cx, g.raw(), "WeakRef")?;
-        let weak = js::construct(cx, weak_ref.raw(), &[controller.raw()])?;
+        let weak = super::weak_ref(cx, controller.raw())?;
         if let Some(e) = web(cx).fetches.get_mut(&id) {
             e.weak_controller = weak;
         }
@@ -1849,16 +1884,16 @@ fn on_pull(cx: Ctx, id: RequestId, c: Raw) -> R<()> {
 }
 
 fn on_data(cx: Ctx, id: RequestId, bytes: &[u8]) -> R<()> {
-    let entry_controller = {
+    let (strong, weak) = {
         let Some(e) = web(cx).fetches.get(&id) else {
             return Ok(());
         };
         if e.null_body {
             return Ok(());
         }
-        controller(cx, e)?
+        (e.controller.clone_ref(), e.weak_controller.clone_ref())
     };
-    let Some(c) = entry_controller else {
+    let Some(c) = deref_controller(cx, &strong, &weak)? else {
         // The response was collected unread.
         let upload = cancel_response(cx, id)?;
         return cancel_upload(cx, upload, js::UNDEFINED);

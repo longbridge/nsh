@@ -32,6 +32,8 @@ use nsh_core::js::Limits;
 use nsh_core::time::Instant;
 use rquickjs::{Ctx, allocator::Allocator};
 
+use crate::standard::scheduler::VmThread;
+
 /// The VM's allocator: enforces the heap limit itself and records a refused
 /// allocation. QuickJS reports running out in several ways (an
 /// `InternalError`, a `null` exception when even that cannot be allocated,
@@ -214,6 +216,8 @@ pub(crate) struct Budget {
     tripped: Rc<Cell<Option<Phase>>>,
     /// The running call's kind.
     phase: Rc<Cell<Phase>>,
+    /// [`Budget::cut_off`].
+    cut_off: Rc<Cell<bool>>,
 }
 
 /// A call's clock ([`Budget::run`]), stopped when it drops.
@@ -236,7 +240,13 @@ impl Budget {
             deadline: Rc::default(),
             tripped: Rc::default(),
             phase: Rc::new(Cell::new(Phase::Call)),
+            cut_off: Rc::default(),
         }
+    }
+
+    /// A call was cut off because the engine is stopping.
+    pub(crate) fn cut_off(&self) -> bool {
+        self.cut_off.get()
     }
 
     pub(crate) fn limits(&self) -> &Limits {
@@ -301,15 +311,24 @@ impl Budget {
     pub(crate) fn interrupt_handler(
         &self,
         stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    ) -> Box<dyn FnMut() -> bool> {
-        let deadline = self.deadline.clone();
-        let tripped = self.tripped.clone();
-        let phase = self.phase.clone();
+    ) -> Box<dyn FnMut() -> bool + Send> {
+        // SAFETY: only the runtime it is set on calls and drops the handler, on
+        // the VM's thread (see `VmThread`).
+        let budget = unsafe {
+            VmThread::new((
+                self.deadline.clone(),
+                self.tripped.clone(),
+                self.phase.clone(),
+                self.cut_off.clone(),
+            ))
+        };
         Box::new(move || {
+            let (deadline, tripped, phase, cut_off) = budget.get();
             if stop
                 .as_ref()
                 .is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed))
             {
+                cut_off.set(true);
                 return true;
             }
             match deadline.get() {

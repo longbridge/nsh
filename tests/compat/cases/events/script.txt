@@ -233,8 +233,10 @@ expect Hover: move -2,0 page 18,121 left down out -2,0
 # Files dragged over, away, back and dropped.
 event id:drop onFileDragEnter uris=file:///tmp/a.txt uris="file:///tmp/b%20c.png"
 expect Drop: enter 2: file:///tmp/a.txt file:///tmp/b%20c.png [text/plain image/png]
+event id:drop onFileDragOver
+expect Drop: enter 2: file:///tmp/a.txt file:///tmp/b%20c.png [text/plain image/png] over
 event id:drop onFileDragLeave
-expect Drop: enter 2: file:///tmp/a.txt file:///tmp/b%20c.png [text/plain image/png] leave
+expect Drop: enter 2: file:///tmp/a.txt file:///tmp/b%20c.png [text/plain image/png] over leave
 event id:drop onFileDrop uris=file:///tmp/a.txt uris="file:///tmp/b c.png" uris=file:///tmp/c.pdf
 expect Drop: dropped 3: file:///tmp/a.txt file:///tmp/b c.png file:///tmp/c.pdf [text/plain image/png application/pdf]
 # An assistive technology performs an action.
@@ -255,6 +257,7 @@ covers [events] onMouseEnter
 covers [events] onMouseMove
 covers [events] onMouseLeave
 covers [events] onFileDragEnter
+covers [events] onFileDragOver
 covers [events] onFileDragLeave
 covers [events] onFileDrop
 covers [events] onAccessibilityAction

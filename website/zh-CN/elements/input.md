@@ -80,14 +80,15 @@ fn name_field() -> impl IntoElement {
 
 | 属性 | Rust | 类型 | 默认值 | 说明 |
 |---|---|---|---|---|
-| `keyboardType` | `.keyboard_type(KeyboardType::Email)` | `"default" \| "number-pad" \| "decimal-pad" \| "numeric" \| "numbers-and-punctuation" \| "email-address" \| "phone-pad" \| "url"` | `"default"` | 键盘布局（[各取值](../docs/forms-and-keyboard.md#键盘与自动填充)；`numbers-and-punctuation` 在 iOS 上有负号）。 |
+| `keyboardType` | `.keyboard_type(KeyboardType::Email)` | `"default" \| "number-pad" \| "decimal-pad" \| "numeric" \| "numbers-and-punctuation" \| "ascii-capable" \| "email-address" \| "phone-pad" \| "url"` | `"default"` | 键盘布局（[各取值](../docs/forms-and-keyboard.md#键盘与自动填充)；`numbers-and-punctuation` 在 iOS 上有负号）。 |
 | `returnKeyType` | `.return_key_type(ReturnKeyType::Next)` | `"default" \| "done" \| "go" \| "next" \| "search" \| "send"` | `"default"` | 回车键的标签。 |
 | `autoCapitalize` | `.auto_capitalize(AutoCapitalize::None)` | `"none" \| "sentences" \| "words" \| "characters"` | `"sentences"` | 自动大写。 |
-| `autoCorrect` | `.auto_correct(..)` | `boolean` | `true` | 系统的自动更正：拼写，以及 iOS、macOS 上的智能引号、破折号和文本替换。输入代码或标识符时关掉它。 |
+| `autoCorrect` | `.auto_correct(..)` | `boolean` | `true` | 系统的自动更正，以及 iOS、macOS 上的智能引号、破折号和文本替换。输入代码或标识符时关掉它。拼写由 `spellCheck` 控制。 |
+| `spellCheck` | `.spell_check(..)` | `boolean` | 平台默认 | 是否用下划线标出拼写错误的单词，并提供系统建议。未设置时，Android、Windows、Web 和 macOS 多行输入框跟随 `autoCorrect`。iOS 由系统决定，`autoCorrect` 关闭时不绘制下划线。macOS 单行输入框保留 AppKit 自身状态。Linux 忽略该项，不绘制下划线。密码和 Windows 只读字段从不检查。Android 和 Windows 上的键盘行为见[键盘与自动填充](../docs/forms-and-keyboard.md#键盘与自动填充)。 |
 | `autoComplete` | `.auto_fill(AutoFill::OneTimeCode)` | `AutoComplete \| TextContentType` | | 输入框内容的类型，用于 iOS、Android 和 Web 上的自动填充：`"username"`、`"current-password"`、`"new-password"`、`"one-time-code"`、`"email"`、`"tel"`、`"postal-code"`、`"cc-number"`、`"off"` 等。 |
 | `pasteBehavior` | `.paste_behavior(PasteBehavior::Report)` | `"insert" \| "report"` | `"insert"` | 粘贴做什么：`"insert"` 插入粘贴的文本，`"report"` 不插入任何内容，由应用处理 `onPaste` 报告的内容。图片和文件从不插入。 |
 | `pasteMaxSize` | `.paste_max_size(20 << 20)` | `number` | 读取所有文件 | 读取的粘贴文件的最大字节数。更大的文件只带名称、类型和大小，在 `onPaste` 的 `tooLarge` 中到达；iOS、Android 和 Web 在复制字节前先检查大小（[表单与键盘](../docs/forms-and-keyboard.md#粘贴图片和文件)）。 |
-| `submitBehavior` | `.submit_behavior(SubmitBehavior::Submit)` | `"submit" \| "blurAndSubmit" \| "newline"` | `"blurAndSubmit"`（单行），`"newline"`（多行） | 回车键做什么：`"submit"` 触发 `onSubmit` 并保持焦点，`"blurAndSubmit"` 提交后再失去焦点，`"newline"` 插入换行（多行；单行总是提交）。会提交的多行输入框在硬件键盘上仍可用 Shift+Return 或 Option / Alt+Return 换行。`"submit"` 让键盘保持弹出（例如连续发送多条消息）。 |
+| `submitBehavior` | `.submit_behavior(SubmitBehavior::Submit)` | `"submit" \| "blurAndSubmit" \| "newline"` | `"blurAndSubmit"`（单行），`"newline"`（多行） | 回车键做什么：`"submit"` 触发 `onSubmit` 并保持焦点，`"blurAndSubmit"` 提交后再失去焦点，`"newline"` 插入换行（多行；单行总是提交）。会提交的多行输入框在硬件键盘上仍可用 Shift+Return 或 Option / Alt+Return 换行，在 Android 上也接受屏幕键盘输入的换行。`"submit"` 让键盘保持弹出（例如连续发送多条消息）。 |
 | `autoFocus` | `.auto_focus(..)` | `boolean` | `false` | 出现时自动获得焦点。 |
 | `selectTextOnFocus` | `.select_text_on_focus(..)` | `boolean` | `false` | 输入框获得焦点时（点击、Tab、`focus()`、`autoFocus`）选中全部文本；拖动选择、Shift 点击或双击选词时保留用户的选区。 |
 
@@ -189,7 +190,7 @@ input()
 | `focus()` | `focus()` | 让输入框获得焦点并弹出键盘。 |
 | `blur()` | `blur()` | 让它失去焦点。 |
 | `setSelection(start, end?)` | `set_selection(start, end)` | 选中 `start..end`（UTF-16 单位）；两者相等时为光标。 |
-| `insertText(text)` | `insert_text(text)` | 以用户编辑的方式用 `text` 替换选区：遵守 `maxLength` 与单行规则，由 `onChange` 报告，并且是输入框撤销历史中的一步。目前只在 iOS、macOS、Linux、Web 和无头测试中生效，其它平台不做任何事并打印警告。 |
+| `insertText(text)` | `insert_text(text)` | 以用户编辑的方式用 `text` 替换选区：遵守 `maxLength` 与单行规则，由 `onChange` 报告，在保留撤销历史的平台上是其中的一步。在 iOS、macOS、Linux、Windows、Android、Web 和无头测试中生效。GPUI 目前不做任何事并打印警告。 |
 | `commitComposition()` | `commit_composition()` | 像用户确认上屏那样结束输入法的组字，并让组字期间设置的 `value` 立即生效，而不是等到组字结束（[表单与键盘](../docs/forms-and-keyboard.md#输入法)）。没有组字时什么也不做。 |
 
 按回车把焦点移到下一个输入框：
@@ -218,7 +219,8 @@ view()
 
 - 在 macOS 上，单行文字、提示文字和光标使用原生输入框一致的字体度量，在内容区域内一起垂直居中。
   `lineHeight` 参与布局；多行编辑器同时用它控制段落行高。
-- 在 iOS 和 Mac Catalyst 上，多行输入框按 `onContentSizeChange` 量出的高度排每一行（包括 `lineHeight`），所以高度跟随文字的输入框在文字放得下时不会滚动。字体自带行间距（如 Times New Roman）又设了 `lineHeight` 时，第一行之后的行距等于第一行的高度，比 `Text` 里约近 1 点。
+- 在 iOS 和 Mac Catalyst 上，多行输入框按 `onContentSizeChange` 量出的高度排每一行（包括 `lineHeight`），所以高度跟随文字的输入框在文字放得下时不会滚动。
+- 在 Android 上，多行输入框会将显式 `lineHeight` 按设备整像素取整，从而在 Android 9+ 上无需逐行 span 即可与布局测量完全对齐（与同字号非整像素 `lineHeight` 的 `Text` 相比每行最多差 ±0.5 物理像素）。在 Android 8（API 26–27）上，末尾换行符之后的空行在输入字符前仍保持字体自然高度。
 - [滚动视图](./scroll.md#键盘)中的输入框会在原生侧自动避开键盘。其他位置请使用 [`env(keyboard-inset-height)`](./keyboard.md) 作为底部内边距或外边距。
 - `disabled` 除了应用禁用样式，还会禁用输入框（不能获得焦点）；`readonly` 的输入框仍可获得焦点和选择文本。
 - `inputAccessoryViewID` 在 iOS 上生效，那里的键盘有附件栏。

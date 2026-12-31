@@ -2,13 +2,17 @@
 //! `BackHandler.on("press", ...)`) and the back gesture's progress
 //! ([`super::on_back_progress`]; TS: `BackHandler.on("progress", ...)`).
 //!
-//! The newest modal takes the button first, natively. Without one, the
-//! root's `BackPress` event comes when the app listens: the views'
-//! listeners run newest first until one returns true; then JS's, if it
-//! listens. When no one handles it, the core sends [`crate::Command::Back`]:
-//! the innermost stack pops (or asks, with `popOnBack` false), else the app
-//! exits. The root listens while a listener of either side exists, so with
-//! none the platform goes back on the spot, as `Command::Back` would.
+//! The root view in front hears the button first, as `BackPress`, while it
+//! listens: the newest modal's, or without one the root's. The top overlay
+//! in that view that hears `onCancel` takes it (`Core::overlay_cancel`),
+//! for which alone a modal listens; with none, the modal takes the button
+//! natively. On the root the views' listeners come next, newest first until
+//! one returns true; then JS's, if it listens. When no one handles it, the
+//! core sends [`crate::Command::Back`]: the innermost stack pops (or asks,
+//! with `popOnBack` false), else the app exits. The root listens while an
+//! overlay or a listener of either side does, so with none the platform
+//! goes back on the spot, as `Command::Back` would. `Command::Back` goes to
+//! the root of the window to go back in.
 //!
 //! The root's `BackProgress` event comes while the app listens to it, for
 //! gestures that no modal takes: every listener hears every step, the

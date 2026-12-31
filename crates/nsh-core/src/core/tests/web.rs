@@ -902,3 +902,107 @@ fn allow_navigation_reaches_the_web_view() {
         "{denied:?}"
     );
 }
+
+/// A `javascript:` address is no page: it is refused as `src`, as a source
+/// and by `load()`, as a browser reads it, whether or not the app declares
+/// capabilities. Scripts still go to the page with `injectJavaScript`.
+#[test]
+fn web_views_load_no_script_addresses() {
+    let declared = [
+        None,
+        Some(serde_json::json!({ "webview": { "hosts": ["*"] } })),
+        Some(serde_json::json!({ "webview": { "hosts": ["*"], "runtimeOrigin": true } })),
+    ];
+    for capabilities in declared {
+        let view = |props: Vec<Prop>| {
+            let mut c = core();
+            if let Some(capabilities) = &capabilities {
+                c.set_access(Arc::new(crate::access::Access {
+                    declared: crate::access::Capabilities::from_json(capabilities).unwrap(),
+                    granted: None,
+                }));
+            }
+            let mut ops = vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::WebView,
+                },
+                Op::Listen {
+                    id: 2,
+                    event: EventKind::Error,
+                    enabled: true,
+                },
+            ];
+            ops.extend(props.into_iter().map(|prop| Op::SetProp { id: 2, prop }));
+            ops.push(Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            });
+            apply(&mut c, ops);
+            let batch = c.commit().unwrap();
+            let errors = access_errors(&mut c, 2);
+            (c, web_source(&batch, 2), errors)
+        };
+        // Whether the platform gets the command.
+        let sends = |c: &mut Core<FakeEngine>, command: Command| {
+            apply(c, vec![Op::Command { id: 2, command }]);
+            c.commit().is_some_and(|b| {
+                b.items
+                    .iter()
+                    .any(|i| matches!(i, MountItem::Command { id: 2, .. }))
+            })
+        };
+        let load = |url: &str| {
+            Command::Load(crate::WebLoad {
+                src: url.into(),
+                headers: Vec::new(),
+            })
+        };
+        for url in [
+            "javascript:void(0)",
+            "JavaScript:void(0)",
+            " \u{1}javascript:void(0)",
+            "java\tscr\r\nipt:void(0)",
+            "javascript://example.com/%0Avoid(0)",
+            // Android's WebView drops these too.
+            "\u{85}javascript:void(0)",
+            "\u{a0}javascript:void(0)",
+            "\u{2028}javascript:void(0)",
+            "\u{1}\u{3000} \u{a0}java\tscript:void(0)",
+        ] {
+            for prop in [
+                NativeProp::Src(Some(url.into())),
+                NativeProp::Source(crate::WebSource::Uri(url.into())),
+            ] {
+                let (_, source, errors) = view(vec![Prop::Native(prop)]);
+                assert_eq!(
+                    source.unwrap_or(crate::WebSource::None),
+                    crate::WebSource::None,
+                    "{url:?} {capabilities:?}"
+                );
+                assert!(
+                    matches!(&errors[..], [m] if m.contains("`javascript:`")),
+                    "{url:?} {capabilities:?}: {errors:?}"
+                );
+            }
+            let (mut c, _, _) = view(Vec::new());
+            assert!(!sends(&mut c, load(url)), "{url:?} {capabilities:?}");
+            assert!(
+                c.denied.iter().any(|m| m.contains("`javascript:`")),
+                "{url:?} {capabilities:?}: {:?}",
+                c.denied
+            );
+        }
+        // What only looks like one is a page, and injected scripts run.
+        let page = "https://example.com/javascript:void(0)";
+        let (mut c, source, errors) = view(vec![Prop::Native(NativeProp::Src(Some(page.into())))]);
+        assert_eq!(source, Some(crate::WebSource::Uri(page.into())));
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(sends(&mut c, load(page)));
+        assert!(sends(
+            &mut c,
+            Command::InjectJavaScript("javascript:void(0)".into())
+        ));
+    }
+}

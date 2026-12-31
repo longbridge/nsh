@@ -13,7 +13,7 @@
 //! A browser link offered as `public.url` drops in `links` when that
 //! pasteboard item offers no file.
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     path::{Path, PathBuf},
     ptr::NonNull,
     sync::{Arc, Mutex},
@@ -22,8 +22,9 @@ use std::{
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchQueueGlobalPriority, GlobalQueueIdentifier};
 use nsh_core::{
-    EventKind, EventPayload, FileContents,
+    EventKind, EventPayload, FileContents, MouseEvent,
     geometry::{Point, Points, point},
+    keymap::Modifiers,
     picker::{FilePickRequest, PickedFile, finish_files, read_picked_files},
     platform::web_link,
 };
@@ -38,7 +39,7 @@ use objc2_app_kit::{
 use objc2_foundation::{NSArray, NSDictionary, NSError, NSOperationQueue, NSString, NSURL};
 
 use crate::{
-    input,
+    input::{self, Mouse},
     surface::Surface,
     system::{IMAGE_TYPES, prefer_file_url, to_png},
     view::NshView,
@@ -51,6 +52,9 @@ const WEB_URL: &str = "public.url";
 pub(crate) struct State {
     target: RefCell<Option<NshView>>,
     metadata: RefCell<DragMetadata>,
+    /// Where `target` last heard the drag is (`onFileDragOver`): AppKit
+    /// repeats its updates while a drag rests.
+    over: Cell<Option<MouseEvent>>,
     /// The queue promised files are read on, kept while they are written.
     promise_queue: std::cell::OnceCell<Retained<NSOperationQueue>>,
     destinations: RefCell<Destinations>,
@@ -156,15 +160,37 @@ impl DropUrls {
         )
     }
 
-    fn drop_payload(self, at: Point<Points>) -> EventPayload {
+    fn drop_payload(self, at: DropAt) -> EventPayload {
         if self.links.is_empty() {
             EventPayload::FileDropAt {
                 uris: self.uris,
-                page_position: at,
+                page_position: at.position,
+                modifiers: at.modifiers,
             }
         } else {
-            EventPayload::FileContents(self.contents(Vec::new(), Vec::new(), Some(at)))
+            EventPayload::FileContents(at.contents(self, Vec::new(), Vec::new()))
         }
+    }
+}
+
+/// Where a drag was let go, in the window's coordinates, and the modifier
+/// keys held then.
+#[derive(Clone, Copy)]
+struct DropAt {
+    position: Point<Points>,
+    modifiers: Modifiers,
+}
+
+impl DropAt {
+    /// `urls` and `files` let go here.
+    fn contents(
+        self,
+        urls: DropUrls,
+        files: Vec<PickedFile>,
+        mime_types: Vec<String>,
+    ) -> Box<FileContents> {
+        let contents = urls.contents(files, mime_types, Some(self.position));
+        Box::new(contents.with_modifiers(self.modifiers))
     }
 }
 
@@ -214,14 +240,42 @@ fn operation(sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
     drop_operation(sender.draggingSourceOperationMask())
 }
 
-fn target(surface: &Surface, sender: &ProtocolObject<dyn NSDraggingInfo>) -> Option<NshView> {
-    if operation(sender).is_empty() {
-        return None;
-    }
+/// Where `sender`'s drag is, in the coordinates of the root view under it.
+fn location(surface: &Surface, sender: &ProtocolObject<dyn NSDraggingInfo>) -> (f32, f32) {
     let point = input::event_root(surface)
         .ns()
         .convertPoint_fromView(sender.draggingLocation(), None);
-    input::file_drop_target(surface, point.x as f32, point.y as f32)
+    (point.x as f32, point.y as f32)
+}
+
+/// Where the drag is when a drop there could be taken: it offers files or
+/// links, and an operation a drop makes.
+fn offered_at(
+    surface: &Surface,
+    sender: &ProtocolObject<dyn NSDraggingInfo>,
+) -> Option<(f32, f32)> {
+    (offered(surface) && !operation(sender).is_empty()).then(|| location(surface, sender))
+}
+
+/// `onFileDragOver` of the drag's target, if it listens, with the drag at
+/// `(x, y)` (root coordinates): when it moved in the view or a modifier key
+/// changed since the last one.
+fn over(surface: &Surface, x: f32, y: f32, mouse: impl FnOnce() -> Mouse) {
+    let target = surface.file_drop.target.borrow();
+    let Some(view) = target
+        .as_ref()
+        .filter(|view| view.state().events.contains(EventKind::FileDragOver))
+    else {
+        return;
+    };
+    let event = input::mouse_at(surface, view, x, y, mouse());
+    if nsh_core::input::file_drag_moved(&surface.file_drop.over, event) {
+        surface.event(
+            view.id(),
+            EventKind::FileDragOver,
+            EventPayload::Mouse(event),
+        );
+    }
 }
 
 fn set_target(surface: &Surface, target: Option<NshView>) {
@@ -229,6 +283,7 @@ fn set_target(surface: &Surface, target: Option<NshView>) {
     if current.as_ref().map(NshView::id) == target.as_ref().map(NshView::id) {
         return;
     }
+    surface.file_drop.over.set(None);
     if let Some(previous) = current.take()
         && previous.state().events.contains(EventKind::FileDragLeave)
     {
@@ -272,17 +327,17 @@ pub(crate) fn update(
     surface: &Surface,
     sender: &ProtocolObject<dyn NSDraggingInfo>,
 ) -> NSDragOperation {
-    let next = if offered(surface) {
-        target(surface, sender)
-    } else {
-        None
-    };
+    let at = offered_at(surface, sender);
+    let next = at.and_then(|(x, y)| input::file_drop_target(surface, x, y));
     let operation = if next.is_some() {
         operation(sender)
     } else {
         NSDragOperation::None
     };
     set_target(surface, next);
+    if let Some((x, y)) = at {
+        over(surface, x, y, Mouse::now);
+    }
     operation
 }
 
@@ -291,20 +346,27 @@ pub(crate) fn perform(surface: &Surface, sender: &ProtocolObject<dyn NSDraggingI
         clear(surface);
         return false;
     }
-    let point = input::event_root(surface)
-        .ns()
-        .convertPoint_fromView(sender.draggingLocation(), None);
-    let (x, y) = (point.x as f32, point.y as f32);
-    perform_board(surface, x, y, &sender.draggingPasteboard())
+    let (x, y) = location(surface, sender);
+    let modifiers = Mouse::now().modifiers;
+    perform_board(surface, x, y, modifiers, &sender.draggingPasteboard())
 }
 
-fn perform_board(surface: &Surface, x: f32, y: f32, board: &NSPasteboard) -> bool {
+fn perform_board(
+    surface: &Surface,
+    x: f32,
+    y: f32,
+    modifiers: Modifiers,
+    board: &NSPasteboard,
+) -> bool {
     let drag = drag_offers(board);
     let Some(destination) = input::file_drop_target(surface, x, y) else {
         clear(surface);
         return false;
     };
-    let at = point(Points(x), Points(y));
+    let at = DropAt {
+        position: point(Points(x), Points(y)),
+        modifiers,
+    };
     if drag.contents.is_empty() {
         if drag.urls.uris.is_empty() && drag.urls.links.is_empty() {
             clear(surface);
@@ -686,7 +748,7 @@ struct ContentsDrop {
 }
 
 impl ContentsDrop {
-    fn finish(mut self, at: Point<Points>) -> Option<Box<FileContents>> {
+    fn finish(mut self, at: DropAt) -> Option<Box<FileContents>> {
         let files = if self.urls.links.is_empty() && !self.written.is_empty() {
             self.written.sort_by_key(|(order, _)| *order);
             let paths = self
@@ -709,14 +771,14 @@ impl ContentsDrop {
             return None;
         }
         let mime_types = files.iter().map(|file| file.mime.clone()).collect();
-        Some(self.urls.contents(files, mime_types, Some(at)))
+        Some(at.contents(self.urls, files, mime_types))
     }
 }
 
 fn drop_contents(
     surface: &Surface,
     id: nsh_core::NodeId,
-    at: Point<Points>,
+    at: DropAt,
     pending: ContentsDrop,
 ) -> bool {
     if pending.taken.is_empty() && pending.urls.links.is_empty() {
@@ -750,7 +812,7 @@ fn drop_contents(
 fn drop_promises(
     surface: &Surface,
     id: nsh_core::NodeId,
-    at: Point<Points>,
+    at: DropAt,
     receivers: Vec<(usize, Retained<NSFilePromiseReceiver>)>,
     pending: ContentsDrop,
 ) -> bool {
@@ -846,7 +908,7 @@ impl PendingPromises {
 /// Files promised by a drop, gathered as AppKit writes them.
 struct PromisedDrop {
     /// Where they were let go, in the event root's coordinates.
-    at: Point<Points>,
+    at: DropAt,
     /// The folder they are written to.
     folder: PathBuf,
     pending: Mutex<Option<PendingPromises>>,
@@ -988,7 +1050,7 @@ fn mime_type(identifier: &str) -> String {
     .unwrap_or_default()
 }
 
-fn drop_urls(surface: &Surface, destination: NshView, at: Point<Points>, urls: DropUrls) {
+fn drop_urls(surface: &Surface, destination: NshView, at: DropAt, urls: DropUrls) {
     *surface.file_drop.metadata.borrow_mut() = DragMetadata {
         urls: urls.clone(),
         mime_types: Vec::new(),
@@ -1026,6 +1088,10 @@ pub(crate) fn drop_test_urls(
         clear(surface);
         return Ok(false);
     };
+    let at = DropAt {
+        position: at,
+        modifiers: Modifiers::default(),
+    };
     drop_urls(surface, destination, at, split_test_urls(uris)?);
     Ok(true)
 }
@@ -1061,7 +1127,9 @@ pub(crate) fn text_performed(
     surface: &Surface,
     sender: &ProtocolObject<dyn NSDraggingInfo>,
 ) -> Option<bool> {
-    (offered(surface) && target(surface, sender).is_some()).then(|| perform(surface, sender))
+    offered_at(surface, sender)
+        .and_then(|(x, y)| input::file_drop_target(surface, x, y))
+        .map(|_| perform(surface, sender))
 }
 
 /// The `file:` URL with the path of the local file or directory `uri`
@@ -1098,7 +1166,10 @@ mod tests {
         let dropped = Arc::new(Mutex::new(Vec::new()));
         let seen = dropped.clone();
         let delivery = PromisedDrop {
-            at: point(Points(40.), Points(50.)),
+            at: DropAt {
+                position: point(Points(40.), Points(50.)),
+                modifiers: Modifiers::default(),
+            },
             folder: folder.clone(),
             pending: Mutex::new(Some(PendingPromises::new(
                 vec![(0, 1), (1, 1), (2, 1)],
@@ -1355,6 +1426,7 @@ mod tests {
         use objc2_app_kit::{NSPasteboardItem, NSPasteboardWriting};
         use objc2_foundation::NSData;
 
+        let _appkit = crate::test_appkit::lock();
         let folder = std::env::temp_dir().join(format!("nsh-drop-data-{}", std::process::id()));
         std::fs::create_dir_all(folder.join("dir")).unwrap();
         std::fs::write(folder.join("a.txt"), b"hello").unwrap();
@@ -1375,8 +1447,7 @@ mod tests {
         let jpeg = [0xff, 0xd8, 0xff, 0xe0];
         let file_url = NSString::from_str("public.file-url");
 
-        let board = Board(NSPasteboard::pasteboardWithUniqueName());
-        board.0.clearContents();
+        let board = Board(crate::test_appkit::pasteboard());
         let item = |uri: Option<&Path>, data: &[(&str, &[u8])]| {
             let item = NSPasteboardItem::new();
             if let Some(path) = uri {
@@ -1505,8 +1576,7 @@ mod tests {
     fn board_with_items(items: impl IntoIterator<Item = Retained<NSPasteboardItem>>) -> Board {
         use objc2_app_kit::NSPasteboardWriting;
 
-        let board = Board(NSPasteboard::pasteboardWithUniqueName());
-        board.0.clearContents();
+        let board = Board(crate::test_appkit::pasteboard());
         let items = items
             .into_iter()
             .map(ProtocolObject::<dyn NSPasteboardWriting>::from_retained)
@@ -1517,6 +1587,7 @@ mod tests {
 
     #[test]
     fn a_picture_with_no_data_of_its_first_type_drops_its_next() {
+        let _appkit = crate::test_appkit::lock();
         let tiff = tiff();
         let board = board_of(&[
             &[("public.png", b""), ("public.tiff", &tiff)],
@@ -1547,6 +1618,7 @@ mod tests {
 
     #[test]
     fn no_more_pictures_than_drop_are_copied() {
+        let _appkit = crate::test_appkit::lock();
         let png: &[u8] = b"\x89PNG";
         let picture: &[(&str, &[u8])] = &[("public.png", png)];
         let board = board_of(&[picture; 3]);
@@ -1664,7 +1736,7 @@ mod tests {
 
     #[test]
     fn file_reference_urls_become_the_paths_urls() {
-        let dir = std::env::temp_dir().join("nsh file drop 中");
+        let dir = std::env::temp_dir().join(format!("nsh file drop 中 {}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("a b.txt");
         std::fs::write(&file, "x").unwrap();
@@ -1699,7 +1771,16 @@ mod tests {
     const FILE_A: &str = "file:///tmp/nsh-link-a.txt";
     const FILE_B: &str = "file:///tmp/nsh-link-b.pdf";
     const PROMISED_TYPE: &str = "com.apple.pasteboard.promised-file-content-type";
-    const DROP_AT: Point<Points> = point(Points(40.), Points(50.));
+    const DROP_AT: DropAt = DropAt {
+        position: point(Points(40.), Points(50.)),
+        modifiers: Modifiers {
+            ctrl: false,
+            alt: true,
+            shift: false,
+            cmd: false,
+            alt_graph: false,
+        },
+    };
 
     const LINK_ITEMS: [&[(&str, &[u8])]; 2] = [
         &[("public.url", b"https://Example.TEST/a%20b?q=1")],
@@ -1730,17 +1811,20 @@ mod tests {
         assert_eq!(dropped.links, entered.links);
         assert!(dropped.files.is_empty());
         assert!(dropped.mime_types.is_empty());
-        assert_eq!(dropped.page_position, Some(DROP_AT));
+        assert_eq!(dropped.page_position, Some(DROP_AT.position));
+        assert_eq!(dropped.modifiers, DROP_AT.modifiers);
     }
 
     #[test]
     fn link_only_pasteboard_uses_file_contents() {
+        let _appkit = crate::test_appkit::lock();
         let board = board_of(&LINK_ITEMS);
         check_url_payloads(&board.0, &[]);
     }
 
     #[test]
     fn files_and_links_keep_their_order_in_both_drag_orders() {
+        let _appkit = crate::test_appkit::lock();
         let [link_a, link_b] = LINK_ITEMS;
         let file_a: &[(&str, &[u8])] = &[
             ("public.file-url", FILE_A.as_bytes()),
@@ -1761,6 +1845,7 @@ mod tests {
 
     #[test]
     fn file_only_pasteboard_keeps_legacy_payloads() {
+        let _appkit = crate::test_appkit::lock();
         let board = board_of(&[
             &[("public.file-url", FILE_A.as_bytes())],
             &[("public.file-url", FILE_B.as_bytes())],
@@ -1771,8 +1856,10 @@ mod tests {
         assert!(drop.contents.is_empty());
         assert!(matches!(
             drop.urls.drop_payload(DROP_AT),
-            EventPayload::FileDropAt { uris, page_position }
-                if uris == [FILE_A, FILE_B] && page_position == DROP_AT
+            EventPayload::FileDropAt { uris, page_position, modifiers }
+                if uris == [FILE_A, FILE_B]
+                    && page_position == DROP_AT.position
+                    && modifiers == DROP_AT.modifiers
         ));
     }
 
@@ -1786,6 +1873,7 @@ mod tests {
 
     #[test]
     fn promised_files_win_over_their_web_links() {
+        let _appkit = crate::test_appkit::lock();
         let board = board_of(&[
             &[
                 (PROMISED_TYPE, b"public.png"),
@@ -1825,11 +1913,13 @@ mod tests {
         assert_eq!(file_names(&dropped), ["promised.png", "promised.jpg"]);
         assert!(dropped.uris.is_empty());
         assert!(dropped.links.is_empty());
-        assert_eq!(dropped.page_position, Some(DROP_AT));
+        assert_eq!(dropped.page_position, Some(DROP_AT.position));
+        assert_eq!(dropped.modifiers, DROP_AT.modifiers);
     }
 
     #[test]
     fn inline_pictures_win_over_their_web_links() {
+        let _appkit = crate::test_appkit::lock();
         let jpeg = b"\xff\xd8\xff\xe0";
         let board = board_of(&[
             &[
@@ -1851,11 +1941,13 @@ mod tests {
         assert_eq!(&*dropped.files[1].data, jpeg);
         assert!(dropped.uris.is_empty());
         assert!(dropped.links.is_empty());
-        assert_eq!(dropped.page_position, Some(DROP_AT));
+        assert_eq!(dropped.page_position, Some(DROP_AT.position));
+        assert_eq!(dropped.modifiers, DROP_AT.modifiers);
     }
 
     #[test]
     fn unacceptable_urls_and_plain_text_offer_no_drop() {
+        let _appkit = crate::test_appkit::lock();
         for (kind, a, b) in [
             ("public.utf8-plain-text", LINK_A, LINK_B),
             ("public.url", "javascript:alert(1)", "javascript:void(0)"),
@@ -1877,6 +1969,7 @@ mod tests {
 
     #[test]
     fn enter_and_drop_agree_on_mixed_item_representations() {
+        let _appkit = crate::test_appkit::lock();
         let [link_a, link_b] = LINK_ITEMS;
         let board = board_of(&[
             link_a,
@@ -1943,7 +2036,8 @@ mod tests {
             file_names(&dropped),
             ["image-1.png", "promised.jpg", "promised.gif", "image-4.png"]
         );
-        assert_eq!(dropped.page_position, Some(DROP_AT));
+        assert_eq!(dropped.page_position, Some(DROP_AT.position));
+        assert_eq!(dropped.modifiers, DROP_AT.modifiers);
     }
 
     #[test]
@@ -1967,6 +2061,7 @@ mod tests {
 
     #[test]
     fn empty_promise_receivers_leave_their_pictures_beside_links() {
+        let _appkit = crate::test_appkit::lock();
         let [link_a, link_b] = LINK_ITEMS;
         let jpeg = b"\xff\xd8\xff\xe0";
         let empty_promise = |kind, data| {
@@ -1995,6 +2090,7 @@ mod tests {
 
     #[test]
     fn unreadable_file_urls_fall_back_to_pictures_beside_links() {
+        let _appkit = crate::test_appkit::lock();
         let [link_a, link_b] = LINK_ITEMS;
         let folder = promise_folder().unwrap();
         let uri = |name| {
@@ -2042,6 +2138,7 @@ mod tests {
 
     #[test]
     fn unpaired_receivers_use_drag_wide_promises_beside_independent_links() {
+        let _appkit = crate::test_appkit::lock();
         let [link_a, link_b] = LINK_ITEMS;
         let board = board_of(&[
             link_a,

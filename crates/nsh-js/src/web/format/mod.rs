@@ -25,13 +25,14 @@
 //! the language has for that system, as browsers do (`locale.rs`).
 //! `resolvedOptions().numberingSystem` names the system and `locale` the
 //! tag with it. Local time is
-//! `Date`'s, and is named as the zone it is computed in: as the C library
-//! computing it reads that zone (`TZ`, `/etc/localtime`; the browser's on
-//! the web), or where that is out of its sight (Windows, Android) as the
-//! platform reports it (`LocaleSettings::time_zone`, `localeSettings()`'s
+//! `Date`'s, and is named as the zone it is computed in: the system's
+//! setting on Windows, the browser's on the web, or the C library's
+//! (`TZ`, `/etc/localtime`). Where the name is unavailable, the platform
+//! reports it (`LocaleSettings::time_zone`, `localeSettings()`'s
 //! `timeZone`), so on a device `localeSettings()` names it too.
-//! `resolvedOptions().timeZone` gives the name and a `timeZone` naming it
-//! is local time; a `TZ` holding a POSIX rule
+//! `resolvedOptions().timeZone` gives the name. An explicit `timeZone` uses
+//! the app's rules if shipped, else a match with that name is local time.
+//! A `TZ` holding a POSIX rule
 //! (`CET-1CEST,M3.5.0,M10.5.0/3`) is named by its text, so its daylight
 //! saving time stays. A test's zone
 //! (`open({ localeSettings: { timeZone } })`) names the device's zone
@@ -57,7 +58,7 @@
 //! calendars other than the Gregorian, `NumberFormat`'s `numberingSystem`
 //! option (the tag's extension is honored),
 //! `currencySign: "accounting"` (written as `standard`) and currency names
-//! (written as codes). The constructors need `new`.
+//! (written as codes).
 
 mod collate;
 mod date;
@@ -893,9 +894,9 @@ enum Defaults {
 
 /// The local time zone's name: the zone local times are computed in
 /// (`Date`'s, and so these formats'), so that a `timeZone` naming it
-/// formats as local time does. The system's as the C library computing
-/// them reads it ([`system_zone`]); where that is out of its sight
-/// (Windows, Android), the platform's report of the same setting
+/// formats as local time does. The system's as `Date` reads it
+/// ([`system_zone`]); where that is out of sight (Android), the
+/// platform's report of the same setting
 /// ([`reported_zone_name`]); `None` for a zone without a name, where
 /// `resolvedOptions()` reports the current offset instead, local time
 /// only in the half of the year it was taken from.
@@ -916,17 +917,26 @@ enum SystemZone {
     /// daylight saving time included, which no offset would be.
     Named(String),
     /// A zone without a name: a `TZ` of nothing but its `:`.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg_attr(any(windows, target_arch = "wasm32"), allow(dead_code))]
     Unnamed,
-    /// Nothing: the C library reads the system's setting itself (Windows,
-    /// Android).
+    /// The system zone could not be named.
     Unknown,
+}
+
+/// QuickJS on Windows reads the system setting for each instant, ignoring
+/// `TZ`. A headless device can report a different zone in `localeSettings()`.
+#[cfg(windows)]
+fn system_zone() -> SystemZone {
+    match TimeZone::windows() {
+        Some(zone) => SystemZone::Named(zone.as_str().to_owned()),
+        None => SystemZone::Unknown,
+    }
 }
 
 /// The system's time zone: the zone `TZ` names, as the C library that
 /// computes `Date`'s local times reads it, else the zone `/etc/localtime`
 /// links to (`/var/db/timezone/zoneinfo/Europe/Berlin`).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(windows, target_arch = "wasm32")))]
 fn system_zone() -> SystemZone {
     system_zone_of(std::env::var("TZ").ok().as_deref(), || {
         std::fs::read_link("/etc/localtime")
@@ -941,7 +951,7 @@ fn system_zone() -> SystemZone {
 /// system's own file (`:/etc/localtime`) is named by its text: a POSIX
 /// rule (`JST-9`), which the C library follows, or what it cannot read,
 /// which it takes for UTC.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), any(not(windows), test)))]
 fn system_zone_of(tz: Option<&str>, system: impl FnOnce() -> Option<TimeZone>) -> SystemZone {
     let mut asked = false;
     let mut known = true;
@@ -1064,11 +1074,13 @@ fn zone_option(cx: Ctx, o: &Option<V>) -> R<date::Zone> {
     if let Some(zone) = fixed_zone(&name) {
         return Ok(zone);
     }
-    if local_zone_name(cx)?.is_some_and(|local| local.eq_ignore_ascii_case(&name)) {
-        return Ok(date::Zone::Local);
-    }
+    // An explicit zone keeps its bundled rules and display names even
+    // when the machine happens to be in that zone.
     if let Some(index) = super::web(cx).zones.find(&name) {
         return Ok(date::Zone::Named(index));
+    }
+    if local_zone_name(cx)?.is_some_and(|local| local.eq_ignore_ascii_case(&name)) {
+        return Ok(date::Zone::Local);
     }
     Err(js::range_error(
         cx,
@@ -1530,9 +1542,9 @@ native!(
         }
         for (key, value) in [("day", f.day), ("hour", f.hour), ("minute", f.minute), ("second", f.second)] {
             if let Some(n) = value {
-                // Minutes and seconds are written with two digits next to
-                // the hour, as browsers report.
-                let n = if (key == "minute" && f.hour.is_some()) || (key == "second" && f.minute.is_some()) {
+                // The two digits a minute or a second is written with,
+                // as browsers report them.
+                let n = if (key == "minute" && f.pads_minute(&locale.dates)) || (key == "second" && f.minute.is_some()) {
                     Num::TwoDigit
                 } else {
                     n

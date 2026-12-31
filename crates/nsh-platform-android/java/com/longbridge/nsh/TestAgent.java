@@ -7,7 +7,9 @@ import android.content.ContextWrapper;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Matrix;
 import android.graphics.Rect;
+import android.graphics.RectF;
 import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
@@ -20,6 +22,7 @@ import android.view.MotionEvent;
 import android.view.PixelCopy;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewParent;
 import android.view.Window;
 import android.view.WindowManager;
 import android.widget.EditText;
@@ -39,10 +42,38 @@ import java.util.concurrent.TimeUnit;
  * window's views, so they take the path real ones take (scroll views, text
  * fields, gesture detectors). The agent calls from a thread of its own;
  * each call does its work on the main thread and returns when it is done.
- * Coordinates are pixels from the window's top left.
+ * Coordinates are pixels from the window's top left, but for
+ * {@link #layoutBounds}.
  */
 final class TestAgent {
     private TestAgent() {}
+
+    /** Registers the test host's own components (`nsh/` names, reserved from apps). */
+    static void registerComponents(NshView host) {
+        host.mounter().components.put("nsh/test-fill", Fill::new);
+    }
+
+    /** `nsh/test-fill`: fills its view in `onDraw`, for tests of component clipping. */
+    private static final class Fill implements NshComponent {
+        private final View view;
+
+        Fill(NshComponentContext context) {
+            view = new View(context.getContext()) {
+                @Override
+                protected void onDraw(Canvas canvas) {
+                    canvas.drawColor(Color.RED);
+                }
+            };
+        }
+
+        @Override
+        public View view() {
+            return view;
+        }
+
+        @Override
+        public void setProp(String name, Object value) {}
+    }
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
 
@@ -61,15 +92,54 @@ final class TestAgent {
         }
     }
 
-    /** The view of node `id`'s bounds in the window: x, y, width, height; null when it does not show. */
-    static float[] bounds(NshView host, int id) {
+    /**
+     * Where the window shows the box {@code x}, {@code y}, {@code width}, {@code height} of node `id`'s view, or the
+     * whole view when {@code width} is negative: x, y, width, height; null when it does not show.
+     */
+    static float[] bounds(NshView host, int id, float x, float y, float width, float height) {
+        return onMain(() -> {
+            View v = host.mounter().views.get(id);
+            if (v == null || !v.isShown()) return null;
+            return inWindow(v, width < 0 ? new RectF(0, 0, v.getWidth(), v.getHeight())
+                    : new RectF(x, y, x + width, y + height));
+        });
+    }
+
+    /**
+     * Node `id`'s view for `app.layout`: its top left from {@code host}'s, which an embedding app puts anywhere in
+     * its window, and its size as laid out. A view in another window (a modal's) keeps its place there.
+     */
+    static float[] layoutBounds(NshView host, int id) {
         return onMain(() -> {
             View v = host.mounter().views.get(id);
             if (v == null || !v.isShown()) return null;
             int[] at = new int[2];
             v.getLocationInWindow(at);
-            return new float[] {at[0], at[1], v.getWidth(), v.getHeight()};
+            int[] root = new int[2];
+            if (v.getRootView() == host.getRootView()) host.getLocationInWindow(root);
+            return new float[] {at[0] - root[0], at[1] - root[1], v.getWidth(), v.getHeight()};
         });
+    }
+
+    /**
+     * The box around {@code r} of {@code v} as the window shows it, as x, y, width, height: through the transforms of
+     * the view and of those around it, as touches find it ({@link TouchTracker#deepest}).
+     */
+    private static float[] inWindow(View v, RectF r) {
+        View at = v;
+        while (true) {
+            Matrix m = Skew.matrix(at);
+            if (!m.isIdentity()) m.mapRect(r);
+            ViewParent p = at.getParent();
+            if (!(p instanceof View)) break;
+            View parent = (View) p;
+            r.offset(at.getLeft() - parent.getScrollX(), at.getTop() - parent.getScrollY());
+            at = parent;
+        }
+        // The window's own root: a window panned for the keyboard shows it higher.
+        int[] root = new int[2];
+        at.getLocationInWindow(root);
+        return new float[] {r.left + root[0], r.top + root[1], r.width(), r.height()};
     }
 
     /** The scroll view's room left, right, up and down (px); null for another kind of view. */
@@ -96,14 +166,8 @@ final class TestAgent {
             // for an empty range, or one past the text).
             float[] boxes = TextLayouts.rangeRects(layout, start, end, 1f);
             if (boxes.length < 4) return null;
-            int[] at = new int[2];
-            v.getLocationInWindow(at);
-            return new float[] {
-                at[0] + text.contentX() + boxes[0],
-                at[1] + text.contentY() + boxes[1],
-                boxes[2],
-                boxes[3],
-            };
+            float x = text.contentX() + boxes[0], y = text.contentY() + boxes[1];
+            return inWindow(v, new RectF(x, y, x + boxes[2], y + boxes[3]));
         });
     }
 
@@ -419,21 +483,24 @@ final class TestAgent {
     /**
      * Drops local files ({@code file:} URLs) at ({@code x}, {@code y}) of the
      * window, as another app's drag does: the destination there (one that
-     * listens to `onFileDrop`) hears the drag enter, the drop and the leave.
+     * listens to `onFileDrop`) hears the drag enter, where it is, the drop and
+     * the leave.
      * False when no view there takes a drop.
      */
     static boolean dropFiles(NshView host, float x, float y, String[] uris) {
         Boolean done = onMain(() -> {
             Mounter mounter = host.mounter();
             // The window's pixels, as the agent's; the drop's in the view's.
+            View modal = mounter.topModalWindow(), root = modal != null ? modal : host;
             int[] origin = new int[2];
-            host.getLocationInWindow(origin);
+            root.getLocationInWindow(origin);
             float vx = x - origin[0], vy = y - origin[1];
-            int id = FileDrops.targetAt(mounter, host, vx, vy);
+            int id = FileDrops.targetAt(mounter, root, vx, vy);
             if (id == 0) return false;
             if (mounter.wants(id, Native.FILE_DRAG_ENTER)) {
                 mounter.fileDrop(id, Native.FILE_DRAG_ENTER, new String[0], 0, 0);
             }
+            FileDrops.over(mounter, root, id, vx, vy);
             mounter.fileDrop(id, Native.FILE_DROP, uris, vx, vy);
             if (mounter.wants(id, Native.FILE_DRAG_LEAVE)) mounter.event(id, Native.FILE_DRAG_LEAVE);
             return true;

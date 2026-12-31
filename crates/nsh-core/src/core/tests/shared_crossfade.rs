@@ -589,6 +589,52 @@ fn an_opaque_old_view_in_a_list_stays_in_its_cell() {
     assert!(fades_in(&batch, 6), "{:?}", batch.items);
 }
 
+/// What a cell showed goes at once when another row takes the cell
+/// (`list_motion.rs`), but not a card on its way out of it.
+#[test]
+fn an_old_view_in_a_recycled_cell_fades_out() {
+    let mut c = core();
+    let rows = [Prop::EstimatedItemSize(px(50.0)), Prop::Count(3)];
+    let rows = rows.map(|prop| Op::SetProp { id: 3, prop });
+    pane_scene(&mut c, Tag::List, Tag::View, rows.into());
+    let (mut next_id, mut cells) = (100, Vec::new());
+    render_binds(&mut c, &mut next_id, &mut cells, 50.0);
+    c.commit();
+    apply(&mut c, opaque_card(5, cells[0], 60.0, 40.0));
+    c.commit();
+    c.begin_mount_turn();
+    let turn = Command::LayoutAnimation(crate::LayoutAnimation::EASE_IN_EASE_OUT);
+    let last_takes_the_first = crate::list_diff::ListDiff::new(&[0, 1, 2], &[1, 2, 3]).unwrap();
+    apply(
+        &mut c,
+        vec![
+            Op::Command {
+                id: ROOT_ID,
+                command: turn,
+            },
+            Op::SetProp {
+                id: 3,
+                prop: Prop::ListDiff(Rc::new(last_takes_the_first)),
+            },
+        ],
+    );
+    c.commit();
+    render_binds(&mut c, &mut next_id, &mut cells, 50.0);
+    c.commit();
+    assert_eq!(cell_showing(&c, 3, 2), cells[0]);
+    let batch = card_to_detail(&mut c, cells[0], 4);
+    assert_eq!(fade_holder(&batch, 5), Some(cells[0]), "{:?}", batch.items);
+    let mut animation = crate::LayoutAnimation::default();
+    for item in &batch.items {
+        match item {
+            MountItem::LayoutAnimation(a) => animation = *a,
+            MountItem::Remove { id: 5 } => break,
+            _ => {}
+        }
+    }
+    assert!(animation.delete.is_some(), "{:?}", batch.items);
+}
+
 /// The window's root holds overlays above its content: an old view is not
 /// drawn over them.
 #[test]

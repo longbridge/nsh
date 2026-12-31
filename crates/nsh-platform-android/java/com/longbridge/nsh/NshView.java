@@ -117,6 +117,7 @@ public class NshView extends FrameLayout {
 
     @Override
     public boolean dispatchTouchEvent(android.view.MotionEvent e) {
+        mounter.landPops(this, e);
         if (mounter.contextClick(this, e)) return true;
         android.view.MotionEvent t = mounter.keyboardTap(e);
         boolean tracking = touches.onTouch(t);
@@ -253,6 +254,7 @@ public class NshView extends FrameLayout {
         super(context);
         density = getResources().getDisplayMetrics().density;
         TextLayouts.cacheDir = context.getCacheDir();
+        boldText();
         // Rust code's permission requests ask through the activity in front.
         Permissions.track(context);
         // What is kept only to draw faster goes under memory pressure and in the background.
@@ -547,10 +549,59 @@ public class NshView extends FrameLayout {
     }
 
     /**
+     * A fold across the window that divides the display, which the app then reads as a {@code "division"} among
+     * {@code reservedRegions()} where it crosses this view, and none where it does not; {@code null}: none. Android
+     * tells of it in the Jetpack library WindowManager only ({@code FoldingFeature} while it
+     * {@code isSeparating()}: folded part way, or two panels with a hinge between them), which the embedding app
+     * brings: NSH reads no fold by itself, and an app it packages has none. The region follows the view as it moves
+     * in the window. It is the fold as given, without the margin UIKit adds to it: a host may pass a wider rectangle
+     * to keep the app's content further from it. Call it on the UI thread.
+     *
+     * @param bounds the fold in the window's pixels; a hinge that hides nothing is a line, with no width or no height
+     */
+    public void setWindowFold(android.graphics.Rect bounds) {
+        int[] window = bounds == null ? null : new int[] {bounds.left, bounds.top, bounds.right, bounds.bottom};
+        if (!fold.set(window)) return;
+        watchFold(isAttachedToWindow());
+        publishEnvironment(getRootWindowInsets());
+    }
+
+    /** {@link #setWindowFold}'s, cut to the view. */
+    private final WindowFold fold = new WindowFold();
+    /** Where the view is in the window (px), as the fold is read. */
+    private final int[] foldAt = new int[2];
+
+    /** Publishes the environment again when the view moves across the fold, which nothing else reports. */
+    private final android.view.ViewTreeObserver.OnPreDrawListener foldMoves = () -> {
+        getLocationInWindow(foldAt);
+        if (fold.moved(foldAt[0], foldAt[1], getWidth(), getHeight(), density)) {
+            publishEnvironment(getRootWindowInsets());
+        }
+        return true;
+    };
+
+    /** {@link #foldMoves} is registered. */
+    private boolean watchingFold;
+
+    /** Watches the view move while there is a fold and the view is in a window ({@code attached}). */
+    private void watchFold(boolean attached) {
+        boolean watch = attached && fold.any();
+        if (watch == watchingFold) return;
+        android.view.ViewTreeObserver observer = getViewTreeObserver();
+        if (watch) {
+            observer.addOnPreDrawListener(foldMoves);
+        } else if (observer.isAlive()) {
+            observer.removeOnPreDrawListener(foldMoves);
+        }
+        watchingFold = watch;
+    }
+
+    /**
      * Runs a JS bundle written by `nsh build` (`bundle.js`); assets come from
      * `assets/` next to it. Bytecode only loads from the APK's own assets
      * ({@link #loadAssetBundle}) or a signed package ({@link #runPackage}):
-     * files can be replaced, and QuickJS does not validate bytecode.
+     * files can be replaced, and QuickJS does not validate bytecode. It
+     * runs as it is and takes no updates through {@code nsh/updater}.
      *
      * @param file the bundle
      * @return false (reported to the error listener) if it cannot be read
@@ -571,7 +622,7 @@ public class NshView extends FrameLayout {
             assetApk = null;
             extensionAssets = installedExtensionAssets = null;
             assetDirs = new File[] {new File(file.getParentFile(), "assets")};
-            Native.load(handle, code, false, map, capabilities, app, null, null);
+            Native.load(handle, code, false, map, capabilities, app, null, null, null);
             return true;
         } catch (Exception e) {
             reportLoadError("cannot read bundle " + file + ": " + e);
@@ -611,12 +662,23 @@ public class NshView extends FrameLayout {
                 // Those already installed still run.
                 android.util.Log.e("nsh", "cannot read the app's extensions: " + e);
             }
-            Native.load(handle, code, true, null, capabilities, app, updater, extensions);
+            Native.load(handle, code, true, null, capabilities, app, updater, extensions, dir);
             return true;
         } catch (Exception e) {
             reportLoadError("cannot read the app bundle: " + e);
             return false;
         }
+    }
+
+    /**
+     * Launches the app {@link #loadAssetBundle} runs again, in its place: its {@code restartToPackage}. Called by native
+     * code in a function that app ran on the UI thread, so no other app has been loaded since.
+     *
+     * @param dir the directory in the APK's assets that app was loaded from
+     */
+    @SuppressWarnings("unused") // by native code
+    void relaunch(String dir) {
+        loadAssetBundle(dir);
     }
 
     /**
@@ -926,16 +988,15 @@ public class NshView extends FrameLayout {
     }
 
     /**
-     * Hands the app the URL {@code intent} carries, if it is an {@code ACTION_VIEW} intent with one ({@link #openUrl}).
-     * The activity showing this view calls it from {@code onCreate} (with the launch intent, when it is not being
-     * recreated) and {@code onNewIntent}. Does nothing for a launch from the recent apps list, which repeats the
-     * intent the task started with.
+     * Hands the app the URL {@code intent} carries, if it is an {@code ACTION_VIEW} intent with one ({@link #openUrl}),
+     * or ChromeOS's own of a link opened from its browser. The activity showing this view calls it from {@code
+     * onCreate} (with the launch intent, when it is not being recreated) and {@code onNewIntent}. Does nothing for a
+     * launch from the recent apps list, which repeats the intent the task started with.
      *
      * @param intent the activity's intent
      */
     public void handleUrlSchemeIntent(android.content.Intent intent) {
-        if (intent == null || !android.content.Intent.ACTION_VIEW.equals(intent.getAction())) return;
-        if ((intent.getFlags() & android.content.Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return;
+        if (intent == null || !LinkIntents.opens(intent.getAction(), intent.getFlags())) return;
         android.net.Uri data = intent.getData();
         if (data != null) openUrl(data.toString());
     }
@@ -1003,7 +1064,7 @@ public class NshView extends FrameLayout {
         // Joining the engine needs no Java lock.
         if (taken != 0) Native.destroy(taken);
         mounter.closeModals();
-        mounter.destroyComponents();
+        mounter.destroyComponents(false);
         mounter.cancelAnimations();
         endShaders();
     }
@@ -1053,9 +1114,10 @@ public class NshView extends FrameLayout {
      */
     void appStopped() {
         toUi(() -> {
-            mounter.destroyComponents();
+            mounter.destroyComponents(true);
             mounter.cancelAnimations();
             endShaders();
+            mounter.forgetViews();
         });
     }
 
@@ -1119,6 +1181,14 @@ public class NshView extends FrameLayout {
      * otherwise.
      */
     private int activityLifecycle;
+    /** The videos, which hear when the activity stops and starts again ({@link VideoBox#stoppedChanged}). */
+    final java.util.ArrayList<VideoBox> videos = new java.util.ArrayList<>();
+
+    /** Whether the activity is stopped: the app is in the background, or another activity covers this one. */
+    boolean stopped() {
+        return activityLifecycle == 2;
+    }
+
     /** The app's windows gained or lost the focus. */
     private final Runnable appFocusChanged = this::updateLifecycle;
     /** How long the keyboard's last move took (ms; `keyboardFrame().duration`). */
@@ -1133,7 +1203,9 @@ public class NshView extends FrameLayout {
 
     @Override
     public WindowInsets onApplyWindowInsets(WindowInsets insets) {
-        publishEnvironment(insets);
+        // The window's, not these: a parent that keeps clear of a bar (the decor view, above the navigation bar) takes
+        // it out of them, the keyboard's too, and {@link #gaps} would take it out again.
+        publishEnvironment(getRootWindowInsets());
         return super.onApplyWindowInsets(insets);
     }
 
@@ -1150,6 +1222,7 @@ public class NshView extends FrameLayout {
             density = d;
             mounter.setDensity(d);
         }
+        mounter.glassAppearance();
         // Out of a window ({@link #enterActivity} before its window comes) the view has no insets: they and the rest
         // of the environment go out as the window applies them.
         if (isAttachedToWindow()) publishEnvironment(getRootWindowInsets());
@@ -1190,6 +1263,23 @@ public class NshView extends FrameLayout {
         firstLayoutInWindow = false;
     }
 
+    /** The {@link TextLayouts#weightAdjustment} this view's texts are laid out with. */
+    private int weightAdjustment;
+
+    /**
+     * Follows the user's bold text: laid out texts and inputs are laid out again, canvases drawn again. Read from the
+     * application's configuration, which every view of the process agrees on.
+     */
+    private void boldText() {
+        int next = TextLayouts.weightAdjustment(getContext().getApplicationContext().getResources().getConfiguration());
+        TextLayouts.weightAdjustment = next;
+        if (next == weightAdjustment) return;
+        weightAdjustment = next;
+        if (handle == 0) return;
+        Native.fontsChanged(handle);
+        mounter.fontsChanged();
+    }
+
     /**
      * Publishes the safe area and keyboard as the parts of the system bars
      * and the keyboard that overlap this view, like UIKit's safe area: an
@@ -1197,6 +1287,7 @@ public class NshView extends FrameLayout {
      */
     private void publishEnvironment(WindowInsets insets) {
         if (handle == 0) return;
+        boldText();
         float top = 0, right = 0, bottom = 0, left = 0, ime = 0;
         if (insets != null) {
             int[] bars = SafeInsets.from(this, insets);
@@ -1237,9 +1328,17 @@ public class NshView extends FrameLayout {
         float[] previous = safe;
         safe = new float[] {top / density, right / density, bottom / density, left / density};
         java.util.Locale locale = hostLocale != null ? hostLocale : java.util.Locale.getDefault();
-        float fontScale = hostFontScale > 0 && !Float.isInfinite(hostFontScale) ? hostFontScale : c.fontScale;
+        boolean ownScale = hostFontScale > 0 && !Float.isInfinite(hostFontScale);
+        float fontScale = ownScale ? hostFontScale : c.fontScale;
         float reported = modalKeyboard > 0 ? modalKeyboard : ime;
-        Native.environment(handle, new float[] {
+        // Where the host's fold crosses the view (`reservedRegions()`), or zeros.
+        float[] division = new float[4];
+        if (fold.any()) {
+            getLocationInWindow(foldAt);
+            float[] crossing = fold.publish(foldAt[0], foldAt[1], getWidth(), getHeight(), density);
+            if (crossing != null) division = crossing;
+        }
+        float[] values = {
             top / density, right / density, bottom / density, left / density, reported / density, (float) keyboardDuration, fontScale,
             android.text.TextUtils.getLayoutDirectionFromLocale(java.util.Locale.getDefault()) == LAYOUT_DIRECTION_RTL ? 1 : 0,
             // "Remove animations" sets the animator scale to 0.
@@ -1256,7 +1355,9 @@ public class NshView extends FrameLayout {
             // `network()`: the process's default network.
             network.kind, network.expensive ? 1 : 0, network.constrained ? 1 : 0,
             hostUiScale,
-        }, dark, locale.toLanguageTag(), timeZone,
+            division[0], division[1], division[2], division[3],
+        };
+        Native.environment(handle, withFontCurve(values, !ownScale), dark, locale.toLanguageTag(), timeZone,
                 // The user's list (an app's own language first, Android 13's
                 // per-app language included), after the embedding app's own.
                 (hostLocale != null ? hostLocale.toLanguageTag() + "," : "") + c.getLocales().toLanguageTags(),
@@ -1276,6 +1377,25 @@ public class NshView extends FrameLayout {
         // Screens report their own insets only when their options change, so
         // a page already shown would keep the old safe area.
         if (!java.util.Arrays.equals(previous, safe)) mounter.reportAllScreenInsets();
+    }
+
+    /** The font sizes a curve is sampled at (`FONT_CURVE_SIZES` in `nsh-core`): the points of the system's own tables. */
+    private static final float[] CURVE_SIZES = {8, 10, 12, 14, 18, 20, 24, 30, 100};
+
+    /**
+     * {@code values} and the size the system draws text of each of {@link #CURVE_SIZES} at: from Android 14 on, a large
+     * font size setting grows large text less than small text. 0 where every text grows as much: at the default setting,
+     * without {@code system}, for the embedding app's own text size, and before Android 14.
+     */
+    private float[] withFontCurve(float[] values, boolean system) {
+        float[] all = java.util.Arrays.copyOf(values, values.length + CURVE_SIZES.length);
+        if (!system || Build.VERSION.SDK_INT < 34 || getResources().getConfiguration().fontScale == 1) return all;
+        android.util.DisplayMetrics metrics = getResources().getDisplayMetrics();
+        for (int i = 0; i < CURVE_SIZES.length; i++) {
+            all[values.length + i] = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, CURVE_SIZES[i], metrics)
+                    / metrics.density;
+        }
+        return all;
     }
 
     /**
@@ -1344,7 +1464,11 @@ public class NshView extends FrameLayout {
     /** The view's activity reported `state` (`lifecycle()`'s values). */
     private void activityState(Activity activity, int state) {
         if (activity != activity(getContext())) return;
+        boolean wasStopped = stopped();
         activityLifecycle = state;
+        if (stopped() != wasStopped) {
+            for (VideoBox video : new java.util.ArrayList<>(videos)) video.stoppedChanged();
+        }
         if (state != 2 && jsFrameHeld) {
             jsFrameHeld = false;
             Choreographer.getInstance().postFrameCallback(jsFrame);
@@ -1613,8 +1737,11 @@ public class NshView extends FrameLayout {
     @Override
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
+        // The system's appearance may have changed while the view was in no window.
+        mounter.glassAppearance();
         firstLayoutInWindow = true;
         getViewTreeObserver().addOnTouchModeChangeListener(keyboardFocus);
+        watchFold(true);
         accessibility().addTouchExplorationStateChangeListener(screenReader);
         Activity activity = activity(getContext());
         if (activity != null) {
@@ -1652,6 +1779,9 @@ public class NshView extends FrameLayout {
         getViewTreeObserver().removeOnTouchModeChangeListener(keyboardFocus);
         // While the window's observer is still the view's.
         cancelUnfocusedReport();
+        // The keyboard may go while the view is out: back in, it would still wait for it to come.
+        mounter.keyboardMotionEnds(this);
+        watchFold(false);
         super.onDetachedFromWindow();
         keys.focusLost();
         backKeyDown = false;
@@ -1725,9 +1855,10 @@ public class NshView extends FrameLayout {
 
     /**
      * The performance monitor runs ({@code fps.rs}): the UI thread's work on the surface is timed and every display
-     * refresh closes a frame ({@link #perfFrame}). Nothing is timed while it is off.
+     * refresh closes a frame ({@link #perfFrame}). Nothing is timed while it is off. Written on the UI thread; the
+     * engine thread reads it as it hands over a batch ({@link #submit}).
      */
-    boolean measuring;
+    volatile boolean measuring;
 
     private final Choreographer.FrameCallback perfFrame = new Choreographer.FrameCallback() {
         @Override
@@ -1893,12 +2024,16 @@ public class NshView extends FrameLayout {
     }
 
     void submit(byte[] ops, Object[] objects, long seq) {
+        long sent = measuring ? System.nanoTime() : 0;
         toUi(() -> {
             if (handle == 0) return;
             long start = measuring ? System.nanoTime() : 0;
             mounter.apply(ops, objects, seq);
             if (start != 0 && measuring && handle != 0) {
-                Native.perfWork(handle, PERF_DRAIN, System.nanoTime() - start, true);
+                long drained = System.nanoTime() - start;
+                // A batch sent before the monitor started has no wait to tell.
+                if (sent != 0) Native.perfHop(handle, start - sent);
+                Native.perfWork(handle, PERF_DRAIN, drained, true);
             }
         });
     }
@@ -1948,6 +2083,7 @@ public class NshView extends FrameLayout {
     void engineFailed(String message) {
         NshAppError error = new NshAppError(NshAppError.Kind.LOAD, message, null);
         toUi(() -> {
+            mounter.settleLeft();
             if (appErrorListener != null) appErrorListener.onAppError(error);
         });
     }
@@ -1956,6 +2092,8 @@ public class NshView extends FrameLayout {
         String text = error.text();
         android.util.Log.e("nsh", text);
         toUi(() -> {
+            // No batch of this app comes to do it.
+            if (error.isFatal()) mounter.settleLeft();
             if (errorListener != null) errorListener.onError(text);
             if (appErrorListener != null) appErrorListener.onAppError(error);
         });
@@ -1985,6 +2123,11 @@ public class NshView extends FrameLayout {
             android.util.Log.w("nsh", "cannot read " + uri + ": " + e);
         }
         return null;
+    }
+
+    /** The video or sound {@code uri}, for a player to prepare. */
+    MediaSources media(String uri) {
+        return new MediaSources(this, handle, uri);
     }
 
     /**
@@ -2045,10 +2188,10 @@ public class NshView extends FrameLayout {
     }
 
     /**
-     * Between the view and its window's edges (px: left, top, right, bottom), without the window's pan ({@link
-     * WindowGaps}). None before the window's first layout: the view's own frame is still the one it had in the window
-     * it was in before, if any (the activity made again for a configuration change), and the layout publishes the
-     * environment again ({@link #onLayout}).
+     * Between the view and its window's edges (px: left, top, right, bottom), without the window's pan, and from
+     * the nearest place inside the window when it is out of it ({@link WindowGaps}). None before the window's first
+     * layout: the view's own frame is still the one it had in the window it was in before, if any (the activity made
+     * again for a configuration change), and the layout publishes the environment again ({@link #onLayout}).
      */
     private int[] gaps() {
         View window = getRootView();

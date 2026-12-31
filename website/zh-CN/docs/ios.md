@@ -25,6 +25,7 @@ Rust 应用在自己的目录里运行，TSX 应用写明入口：
 nsh run --target ios                                  # Rust 应用
 nsh run --target ios --device "iPhone 16 Pro"
 nsh run App.tsx --target ios                          # TSX 应用
+nsh run --target ios --background                     # 模拟器窗口留在你正在用的应用后面
 ```
 
 `nsh` 会使用已启动的模拟器，或者启动最新的 iPhone。对 Rust 应用，它用你的 crate 构建应用自己的 runner 并安装，在终端显示日志；
@@ -92,7 +93,7 @@ nsh package --target ios --sign "Apple Distribution: Example Inc (ABCDE12345)" -
 ## 应用事件
 
 独立应用的 `UIApplicationDelegate` 归 NSH 所有。应用 crate 或 [nshm](./nshm.md) 的 Rust 代码用
-`nsh_platform_ios::on_application_event` 接收它的启动和远程通知回调。在 `#[native_module]` 入口里调用一次：入口在主线程上、应用启动前执行；
+`nsh_platform_ios::on_application_event` 接收它的启动、远程通知和后台传输回调。在 `#[native_module]` 入口里调用一次：入口在主线程上、应用启动前执行；
 每次调用都会再添加一个处理函数，所以重新运行入口的代码（它的 `registry()`）会重复添加。crate 只在 iOS 上依赖 `nsh-platform-ios`，
 版本和来源与它的其他 NSH crate 一致（[从应用的 crate 注册](./native-components.md#从应用的-crate-注册)）：
 
@@ -117,11 +118,15 @@ nsh_platform_ios::on_application_event(|event| match event {
 });
 ```
 
-事件有 `Launched`（带启动选项）、`RegisteredForRemoteNotifications`、`FailedToRegisterForRemoteNotifications` 和
-`RemoteNotification`。NSH 只负责转交：申请远程通知（`registerForRemoteNotifications`）由应用自己的代码调用。
+事件有 `Launched`（带启动选项）、`RegisteredForRemoteNotifications`、`FailedToRegisterForRemoteNotifications`、
+`RemoteNotification` 和 `BackgroundUrlSession`。NSH 只负责转交：申请远程通知（`registerForRemoteNotifications`）由应用自己的代码调用。
 `aps-environment` entitlement 来自应用签名所用的描述文件，`remote-notification` 后台模式由应用写在 `nsh.json` 里
 （[Info.plist 键与 entitlements](./packaging.md#infoplist-键与-entitlements)）；`nsh-extra` 的 [`push`](./nshm.md#push) feature 会自己加上这个后台模式。没有处理函数的应用，其 delegate 不实现这些方法。
 把 NSH 嵌入自己 UIKit 应用的应用保留自己的 delegate，在那里接收这些回调。
+
+后台 `NSURLSession` 的传输在应用挂起或没有运行时结束，系统会叫醒应用，应用收到 `BackgroundUrlSession`。如果应用里已经没有这个 session，
+就用事件里的 `identifier` 重新创建一个。留一份 `completion` 的克隆，等 session 的 delegate 收到
+`URLSessionDidFinishEventsForBackgroundURLSession:` 再放掉：最后一份克隆被丢弃时，系统就知道应用处理完了。
 
 ## 嵌入 iOS 应用
 
@@ -263,6 +268,8 @@ final class EmbedController: UIViewController {
     override var preferredStatusBarUpdateAnimation: UIStatusBarAnimation {
         NshAppView.preferredStatusBarUpdateAnimation
     }
+    // 设置了 `systemBarsHidden` 的页面或对话框也会隐藏主屏幕指示条。
+    override var prefersHomeIndicatorAutoHidden: Bool { NshAppView.prefersHomeIndicatorAutoHidden }
 
     // 由显示中的页面决定方向（`supportedOrientations`）。
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
@@ -295,7 +302,7 @@ final class EmbedController: UIViewController {
 | `registerFont(_ data: Data) throws` | 注册宿主自带的字体文件（TrueType、OpenType、WOFF 或 WOFF2）。应用在 `fontFamily` 里写它的字体族名，不必把文件打进 bundle。加载前注册的字体在该应用的第一帧就可用；应用运行中注册的，从下一次排版开始使用。`data` 不是字体时抛出 `NshError`。 |
 | `storageDirectory: URL?` | 此后加载的应用保存其[存储](../modules/nsh.md#storage)的目录；`nil`：`Library/Application Support/nsh/<app id>`，按应用自己的 id。 |
 | `cacheOptions: NshCacheOptions` | 此后加载的应用保存缓存（[下载的图片](./images-and-assets.md#磁盘缓存)）的位置和每种缓存的大小：`location` 为 `.system`（`Library/Caches/nsh`，每个应用在 `<app id>`）、`.directory(URL)` 或 `.off`；`images` 为 `.default`（256 MB）、`.maxSize(megabytes:)` 或 `.off`。 |
-| `loadBundle(at url: URL) throws` | 运行 `nsh build` 写出的 bundle。资源取自同目录下的 `assets/`；同目录下的 `bundle.js.map` 和 `capabilities.json` 也会被读取。若有 `assets/nsh-updater.json`，则改为运行应用已下载的更新的[签名包](ota-updates.md)，先试运行；失败的包会报给 `onError`，之后不再运行。 |
+| `loadBundle(at url: URL) throws` | 运行 `nsh build` 写出的 bundle。资源取自同目录下的 `assets/`；同目录下的 `bundle.js.map` 和 `capabilities.json` 也会被读取。若 bundle 位于 app bundle 内且带有 `assets/nsh-updater.json`，则改为运行应用已下载的更新的[签名包](ota-updates.md)，先试运行；失败的包会报给 `onError`，之后不再运行。从其他位置加载的 bundle 按原样运行，不通过 `nsh/updater` 更新。 |
 | `run(_ package: NshPackage)` | 运行一个已验证的签名包（见下文）。一个包只能运行一次。 |
 | `loadPackage(at:trust:) async throws -> NshPackage.Info` | 在主线程之外验证指定 URL 的包，然后运行它。被拒绝时抛出原因；正在运行的应用保持不变。 |
 | `connectDevServer(_ url: URL) throws` | 开发用：从 `nsh dev` 服务器加载，每次修改后重新加载。使用不含开发支持的 `NativeShell.xcframework` 时会抛出错误。 |
@@ -307,13 +314,16 @@ final class EmbedController: UIViewController {
 | `handle(_ name: String, _ handler:)` | 在主线程处理应用对 `name` 的调用（`host.call`）和投递（`host.post`）：`{ data, reply in … }`，或一个 `async throws` 函数 `{ data in … }`，其结果即调用的回答。 |
 | `removeHandler(_ name: String)` | 移除 `name` 的处理函数：应用对它的调用随即失败。 |
 | `static preferredStatusBarStyle`、`prefersStatusBarHidden`、`preferredStatusBarUpdateAnimation` | 正在运行的应用请求的状态栏设置（其页面和对话框的 `statusBar`、`nsh.json` 的默认值）：在宿主视图控制器的对应重写中返回它们。 |
-| `static supportedInterfaceOrientations` | 显示中的页面请求的方向（`NavPage` 的 `supportedOrientations`）：在宿主视图控制器的对应重写中返回它，为 `nil` 时返回控制器自己的。 |
+| `static prefersHomeIndicatorAutoHidden` | 正在运行的应用当前的页面或对话框是否隐藏了系统栏（[`systemBarsHidden`](../modules/nsh-base.md#system-bars)）：在宿主视图控制器的对应重写中返回它，否则主屏幕指示条一直显示。 |
+| `static supportedInterfaceOrientations` | 显示中的页面（`NavPage` 的 `supportedOrientations`）或应用（`setSupportedOrientations`）请求的方向：在宿主视图控制器的对应重写中返回它，为 `nil` 时返回控制器自己的。 |
 
 > [!IMPORTANT]
 > `bundle.nshc`（字节码）只能从应用包内部加载。QuickJS 不校验字节码，其他来源的字节码可能破坏内存：对于应用包之外的文件，请加载
 > `bundle.js`（JS 源码），更好的做法是使用[签名包](./signed-packages.md)。
 
 `limits`、`handoff`、`grantCapabilities`、`storageDirectory` 和 `cacheOptions` 从下一次加载开始生效：请在 `loadBundle` / `run` 之前设置。
+
+应用的 `fetch` 所保存的内容同样属于应用自己：它的 Cookie 保存在内存中，由运行同一个应用的视图共用；它的 HTTP 缓存在图片缓存旁边的 `http` 目录中。两者都不与你的应用或其他应用共用（没有 id 的应用彼此共用，和它们的存储一样）。它的图片下载时使用同样的 Cookie。如果要让应用使用已在你的应用中登录的用户会话，请通过 [`params` 或 `handle`](#与应用通信) 把令牌交给它，由它放在请求头中发送。
 
 每个应用无需任何设置就按自己的 id 保存存储：签名包使用其发布密钥证书担保的 id，bundle 使用其 `nsh.json` 中的 `id`（`nsh build` 写在它旁边的 `app.json`）。如果宿主想把应用的数据放到自己选择的位置，设置 `storageDirectory`：
 
@@ -516,8 +526,8 @@ try app.loadBundle(at: bundledURL)
 #endif
 ```
 
-在 Mac 上运行 `nsh dev App.tsx`。模拟器与 Mac 共享网络，所以 `127.0.0.1` 就能访问服务器；真机则使用 `nsh dev`
-打印的局域网地址（`devices on this network: ws://192.168.1.20:8790/ws`）。每次保存都会就地更新应用，日志显示在 `nsh dev`
+在 Mac 上运行 `nsh dev App.tsx`。模拟器与 Mac 共享网络，所以 `127.0.0.1` 就能访问服务器；真机则使用 `nsh dev --server-only`
+打印的局域网地址，连同其中的令牌（`devices on this network: ws://192.168.1.20:8790/ws?token=…`），同一应用的令牌保持不变。每次保存都会就地更新应用，日志显示在 `nsh dev`
 终端中，错误显示在应用上方。参见[开发服务器与调试](./dev-server-and-debugging.md)。
 
 > [!NOTE]
@@ -529,7 +539,8 @@ try app.loadBundle(at: bundledURL)
 - **线程。** `NshAppView` 隔离在 main actor 上。`NshTrust`、`NshPackage` 和 `NshComponentContext` 是线程安全的。JS
   引擎运行在自己的线程上；主线程从不等待它。
 - **状态栏。** 嵌入应用的页面和对话框（`statusBar`）会改变 `NshAppView.preferredStatusBarStyle` 等属性的返回值；宿主视图控制器必须像上面的示例那样转发它们。
-- **方向。** 页面的 `supportedOrientations` 会改变 `NshAppView.supportedInterfaceOrientations` 的返回值；宿主视图控制器像上面的示例那样转发它，屏幕按其控制器允许的方向转动。
+  `prefersHomeIndicatorAutoHidden` 也要转发，`systemBarsHidden` 才能隐藏主屏幕指示条。应用停止后，这些设置随之失效。
+- **方向。** 页面的 `supportedOrientations` 和应用的 `setSupportedOrientations` 会改变 `NshAppView.supportedInterfaceOrientations` 的返回值；宿主视图控制器像上面的示例那样转发它，屏幕按其控制器允许的方向转动。应用停止后，应用及其页面请求的方向随之失效，重新使用控制器自己的方向。
 - **安全区域。** 应用照常在 Rust 中使用 `safe_area()`，在 TSX 中在内边距里使用
   `env(safe-area-inset-*)` 或 [`nsh`](../modules/nsh.md#safe-area-and-keyboard) 的 `safeAreaInsets()`。放在你自己标题栏下方的 `NshAppView` 拿到的是适用于它自身的 insets，而不是整个窗口的。
 - **Mac Catalyst。** 同一个 framework 也可用于 Catalyst 应用。

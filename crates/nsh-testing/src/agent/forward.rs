@@ -57,6 +57,8 @@ struct Pending {
     /// The request, for the host's network to make if the test lets it
     /// through.
     request: HttpRequest,
+    /// Whether it goes with the cookies the host's network keeps.
+    cookies: bool,
     /// The host's network ([`ForwardNetwork::platform`]).
     platform: Option<Arc<dyn Network>>,
     /// The host's network's task, once the test let it through.
@@ -76,10 +78,12 @@ impl Forwarder {
         self.pending.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Forwards `request`: the test's answer goes to `events`.
+    /// Forwards `request` (`cookies`: with those the host's network keeps):
+    /// the test's answer goes to `events`.
     fn forward(
         &self,
         request: HttpRequest,
+        cookies: bool,
         events: FetchEvents,
         platform: Option<Arc<dyn Network>>,
     ) -> u64 {
@@ -88,10 +92,7 @@ impl Forwarder {
             method: request.method.clone(),
             url: request.url.clone(),
             headers: request.headers.clone(),
-            body: match &request.body {
-                HttpBody::Bytes(bytes) => bytes.clone(),
-                HttpBody::Empty | HttpBody::Stream => Vec::new(),
-            },
+            body: request.body.as_bytes().unwrap_or_default().to_vec(),
             follow_redirects: request.follow_redirects,
             cache: match request.cache {
                 nsh_engine::HttpCache::Default => String::new(),
@@ -103,6 +104,7 @@ impl Forwarder {
             Pending {
                 events: Some(events),
                 request,
+                cookies,
                 platform,
                 task: None,
             },
@@ -124,7 +126,11 @@ impl Forwarder {
                 };
                 match entry.platform.clone() {
                     Some(network) => {
-                        entry.task = Some(network.fetch(entry.request.clone(), events));
+                        let request = entry.request.clone();
+                        entry.task = Some(match entry.cookies {
+                            true => network.fetch(request, events),
+                            false => network.fetch_without_cookies(request, events),
+                        });
                     }
                     None => {
                         let mut events = events;
@@ -192,7 +198,26 @@ pub(crate) struct ForwardNetwork {
 }
 
 impl Network for ForwardNetwork {
-    fn fetch(&self, request: HttpRequest, mut events: FetchEvents) -> Box<dyn FetchTask> {
+    fn fetch(&self, request: HttpRequest, events: FetchEvents) -> Box<dyn FetchTask> {
+        self.start(request, true, events)
+    }
+
+    fn fetch_without_cookies(
+        &self,
+        request: HttpRequest,
+        events: FetchEvents,
+    ) -> Box<dyn FetchTask> {
+        self.start(request, false, events)
+    }
+}
+
+impl ForwardNetwork {
+    fn start(
+        &self,
+        request: HttpRequest,
+        cookies: bool,
+        mut events: FetchEvents,
+    ) -> Box<dyn FetchTask> {
         if request.body == HttpBody::Stream {
             // The body first, gathered, as the test answers whole requests.
             events(FetchEvent::BodyWanted);
@@ -201,6 +226,7 @@ impl Network for ForwardNetwork {
                 platform: self.platform.clone(),
                 state: State::Gathering {
                     request,
+                    cookies,
                     events,
                     body: Vec::new(),
                 },
@@ -208,7 +234,7 @@ impl Network for ForwardNetwork {
         }
         let id = self
             .forwarder
-            .forward(request, events, self.platform.clone());
+            .forward(request, cookies, events, self.platform.clone());
         Box::new(ForwardTask {
             forwarder: self.forwarder.clone(),
             platform: self.platform.clone(),
@@ -228,6 +254,7 @@ enum State {
     /// JS still streams the body.
     Gathering {
         request: HttpRequest,
+        cookies: bool,
         events: FetchEvents,
         body: Vec<u8>,
     },
@@ -248,6 +275,7 @@ impl FetchTask for ForwardTask {
     fn finish(&mut self) {
         if let State::Gathering {
             mut request,
+            cookies,
             events,
             body,
         } = std::mem::replace(&mut self.state, State::Gone)
@@ -255,7 +283,7 @@ impl FetchTask for ForwardTask {
             request.body = HttpBody::Bytes(body);
             let id = self
                 .forwarder
-                .forward(request, events, self.platform.clone());
+                .forward(request, cookies, events, self.platform.clone());
             self.state = State::Sent(id);
         }
     }

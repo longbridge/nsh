@@ -213,8 +213,9 @@ Both paths are scoped to the loaded NSH app. The data path matches `process.data
 root. On Android the defaults are `filesDir/nsh/<app id>` and `cacheDir/nsh/<app id>`.
 
 Handle `None` when a path is unavailable, such as on the web, in headless tests without configured paths,
-or for the cache path when disk caching is off. Create the directory before writing. To use a path in background
-work, read it on the engine thread and pass the returned `PathBuf` to the worker.
+or for the cache path when disk caching is off. Create the directory before writing. `nsh_core::data_dir()`
+and `nsh_core::cache_dir()` also work inside `blocking`. In `background`, or on a thread you start yourself, they return
+`None`: read the path first and move the returned `PathBuf` there.
 
 ```rust
 let database = nsh_core::data_dir().map(|dir| dir.join("app.sqlite"));
@@ -229,7 +230,9 @@ selected in Finder, File Explorer or the file manager) and `move_to_trash` (wher
 item went, when macOS says). Single-path dialogs answer `Ok(None)` and multi-path
 dialogs answer `Ok(vec![])` when the user cancels, and an error when they cannot show
 (on Linux without a file chooser portal, or on platforms without file dialogs). Every
-request that fails answers its error, never `false`.
+request that fails answers its error, never `false`. `open_path` also opens a file of
+the app's own on the phones: in Quick Look over the app on iOS, where it answers once
+the file shows, and in the user's viewer on Android.
 
 ```rust
 use nsh_core::prelude::*;
@@ -429,7 +432,7 @@ the core from `cx` or `async` tasks) or by returning a Rust `AnimatedValue` from
 `#[args(price)]` on the variant names (`onSelect({ price })`), and `#[args(open, reason)]` names the fields of a
 variant of several. An argument of
 the wrong type throws a `TypeError` in the call, or rejects the Promise of one that returns a Promise; an `Err`
-throws (or rejects) with its message. A class's object owns its Rust value: it is freed when the object is collected, or at
+throws (or rejects) with its message, and can carry a [`code`](#errors-tsx-can-tell-apart). A class's object owns its Rust value: it is freed when the object is collected, or at
 once with `ledger.dispose()` (also `using ledger = new Ledger()`). Name the TSX entry to run it, `nsh run App.tsx` or `nsh package App.tsx --target …`: TSX edits are hot
 updates, Rust edits rebuild and restart the app. The CLI bundles and compiles the TSX itself, knowing your crate's
 exports from its description; the development hosts and `nsh test`'s headless runner are built with your crate and
@@ -444,6 +447,97 @@ in TypeScript (`App.test.tsx`), that press through the app and check what each o
 `examples/gallery-rs` in the repository is a complete Rust app: every demo is Rust, `nsh run examples/gallery-rs
 --target web` (or `ios`, `android`, …) runs its root, `nsh test examples/gallery-rs` runs its tests headless, and
 `cargo run -p gallery-native` starts it on the desktop backend.
+
+### Errors TSX can tell apart
+
+A function that returns your own error type gives TSX an `Error` with only its message. To let TSX handle each
+failure differently, return `Result<T, JsError>` and give the error a `code`. Convert your error type once with
+`From`, and `?` does the rest:
+
+```rust
+use nsh_core::prelude::*;
+
+/// Why a sign-in failed.
+#[derive(Debug)]
+pub enum LoginError {
+    InvalidCredentials,
+    EmailTooLong { max: u32 },
+}
+
+impl From<LoginError> for JsError {
+    fn from(error: LoginError) -> Self {
+        match error {
+            LoginError::InvalidCredentials => {
+                JsError::Error("wrong email or password".into()).with_code("INVALID_CREDENTIALS")
+            }
+            LoginError::EmailTooLong { max } => {
+                JsError::Error(format!("the email is longer than {max} characters"))
+                    .with_code("EMAIL_TOO_LONG")
+                    .with("max", max)
+            }
+        }
+    }
+}
+
+fn check_email(email: &str) -> Result<(), LoginError> {
+    let max = 254;
+    if email.chars().count() > max as usize {
+        return Err(LoginError::EmailTooLong { max });
+    }
+    Ok(())
+}
+
+/// Signing in.
+#[module]
+pub struct Auth;
+
+#[module]
+impl Auth {
+    /// Signs in; rejects with a `LoginError`.
+    pub async fn login(email: String, password: String) -> Result<(), JsError> {
+        check_email(&email)?; // `?` converts the `LoginError`
+        if password.is_empty() {
+            return Err(LoginError::InvalidCredentials.into());
+        }
+        Ok(())
+    }
+}
+```
+
+Register the module with `registry.module::<Auth>()`. In TSX, branch on `code`. Messages are for people and may
+change:
+
+```tsx
+import { Auth } from "app/native";
+
+type LoginError = Error &
+  ({ code: "INVALID_CREDENTIALS" } | { code: "EMAIL_TOO_LONG"; max: number });
+
+async function signIn(email: string, password: string): Promise<string> {
+  try {
+    await Auth.login(email, password);
+    return "Signed in.";
+  } catch (e) {
+    const error = e as LoginError;
+    switch (error.code) {
+      case "EMAIL_TOO_LONG":
+        return `Use at most ${error.max} characters.`;
+      case "INVALID_CREDENTIALS":
+        return "Check your email and password.";
+      default:
+        throw e;
+    }
+  }
+}
+```
+
+- `with_code(code)` sets `code`, and `with(name, value)` adds any other property. Values cross as JSON.
+- `JsError::Error` makes an `Error`, `JsError::Type` a `TypeError` and `JsError::Range` a `RangeError`.
+- A synchronous function throws the same error, and one that returns a Promise rejects with it.
+- Return `JsError` in the signature. NSH does not use the conversion for `Result<T, LoginError>`: that needs a
+  `LoginError` with `Display`, and TSX gets only its message.
+- The generated declarations do not describe errors. Write the TypeScript type by hand and update it with the Rust
+  enum. TypeScript does not check the `as LoginError` cast, so keep the `default` branch for other errors.
 
 ### Reading string children
 

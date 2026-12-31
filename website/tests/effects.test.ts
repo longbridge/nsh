@@ -11,6 +11,7 @@ const play = join(website, 'public/play');
 // `site.ts` reads the base once as it is loaded: it is set first.
 (import.meta as unknown as { env: Record<string, string | undefined> }).env.BASE_URL ??= '/';
 const { builtEffects, effectSource, loadEffects, mediaFiles, mediaHref, moreEffects, openings, photographers, pictureSets } = await import('../src/lib/effects');
+const { effectPrompt } = await import('../src/lib/effects-markdown');
 const { lineHtml, sourceParts } = await import('../src/lib/effect-source');
 
 let root: string;
@@ -28,6 +29,7 @@ beforeAll(() => {
   put('photos/photos.json', { shore: { of: [by('Someone', 'https://example.com/1')] }, sheet: { of: [by('Someone', 'https://example.com/1'), by('Other', 'https://example.com/2'), by('Someone', 'https://example.com/3')] } });
   put('effects/a/App.tsx', '<Image src="/effects/photos/shore-small.webp" /> <Image src="/effects/photos/sheet.webp" />');
   put('effects/a/effect.json', { ...about, stage: 'phone' });
+  put('effects/a/prompt.md', 'Build a thing that moves.\n\n## Scene\n- A thing.\n');
   for (const file of ['still.webp', 'loop.mp4', 'stage.webp']) put(`effects/a/${file}`, '');
   put('effects/b/App.tsx', '');
   put('effects/b/effect.json', { ...about, since: '0.12.0' });
@@ -49,6 +51,17 @@ test('the catalog is read in its order, without an effect that cannot be read or
   expect(b).toMatchObject({ id: 'b', demo: 'fx-b', since: '0.12.0', photos: [], media: { stage: 'effects/b/stage.webp', tall: 'effects/b/stage-tall.webp', square: 'effects/b/stage-square.webp' } });
   expect(a.media).toEqual({ poster: 'effects/a/still.webp', loop: 'effects/a/loop.mp4', stage: 'effects/a/stage.webp' });
   expect(mediaHref(a.media.poster!)).toBe('/effects/a/still.webp');
+});
+
+test('a prompt is the brief of the catalog, then where the documentation and the source are', () => {
+  const [b, a] = loadEffects(root);
+  const prompt = effectPrompt(a)!;
+  expect(prompt).toStartWith('Build a thing that moves.\n\n## Scene\n- A thing.\n\n## Build with\n');
+  for (const page of ['/llms.txt', '/effects/a.md', '/effects/a']) expect(prompt).toMatch(new RegExp(`: https://\\S+${page}\n`));
+  // A thumbnail's picture is named once, as itself.
+  expect(prompt.trimEnd().split('\n').at(-1)).toMatch(/: https:\/\/\S+\/effects\/photos\/shore\.webp https:\/\/\S+\/effects\/photos\/sheet\.webp$/);
+  // An effect without one has no button.
+  expect(effectPrompt(b)).toBeUndefined();
 });
 
 test('a page opens on the pictures its catalog has for the shapes of a stage', () => {

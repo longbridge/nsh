@@ -46,6 +46,36 @@ fn Scrolled() -> impl IntoElement {
         .child(at(30., "Second"))
 }
 
+/// Rows side by side, the first furthest right.
+#[component]
+fn RightToLeft() -> impl IntoElement {
+    scroll()
+        .horizontal()
+        .direction(LayoutDirection::Rtl)
+        .w(px(600.))
+        .h(px(40.))
+        .child(row().child(text("First")))
+        .child(row().child(text("Second")))
+        .child(row().child(text("Third")))
+}
+
+/// A button around a scroll view, whose rows stay in reach.
+#[component]
+fn Pressed() -> impl IntoElement {
+    view()
+        .child(
+            view()
+                .role(AccessibilityRole::Button)
+                .on_press(|_: &PressEvent| {})
+                .child(
+                    scroll()
+                        .h(px(20.))
+                        .child(view().h(px(60.)).child(text("Copy"))),
+                ),
+        )
+        .child(text("Last"))
+}
+
 pub(super) fn run() {
     check(
         Root::of::<Rows>(),
@@ -53,7 +83,30 @@ pub(super) fn run() {
     );
     check(
         Root::of::<Scrolled>(),
-        &["First", "Second", "Third"].map(|t| ("AXStaticText", t)),
+        &[
+            ("AXScrollArea", ""),
+            ("AXStaticText", "First"),
+            ("AXStaticText", "Second"),
+            ("AXStaticText", "Third"),
+        ],
+    );
+    check(
+        Root::of::<Pressed>(),
+        &[
+            ("AXButton", ""),
+            ("AXScrollArea", ""),
+            ("AXStaticText", "Copy"),
+            ("AXStaticText", "Last"),
+        ],
+    );
+    check(
+        Root::of::<RightToLeft>(),
+        &[
+            ("AXScrollArea", ""),
+            ("AXStaticText", "First"),
+            ("AXStaticText", "Second"),
+            ("AXStaticText", "Third"),
+        ],
     );
     println!("accessibility ruled rows: ok");
 }
@@ -81,7 +134,7 @@ fn check(root: Root, expected: &[(&str, &str)]) {
         },
     );
     window.setContentView(Some(&app.view()));
-    window.orderFrontRegardless();
+    crate::test_window::show_background(&window);
     app.load(root.into());
     let texts = expected.iter().filter(|(_, text)| !text.is_empty()).count();
     let mut read = Vec::new();
@@ -105,7 +158,7 @@ fn check(root: Root, expected: &[(&str, &str)]) {
 }
 
 /// The role and the text of each element below `element`, but for scroll
-/// bars.
+/// bars, which every scroll area has one of.
 fn gather(element: &AnyObject, out: &mut Vec<(String, String)>) {
     // SAFETY: an accessibility child implements NSAccessibility.
     let children: Option<Retained<NSArray>> = unsafe { msg_send![element, accessibilityChildren] };
@@ -115,6 +168,16 @@ fn gather(element: &AnyObject, out: &mut Vec<(String, String)>) {
         let role = role.map_or_else(String::new, |r| r.to_string());
         if role == "AXScrollBar" {
             continue;
+        }
+        if role == "AXScrollArea" {
+            // SAFETY: as above.
+            let bars: [Option<Retained<AnyObject>>; 2] = unsafe {
+                [
+                    msg_send![&*child, accessibilityVerticalScrollBar],
+                    msg_send![&*child, accessibilityHorizontalScrollBar],
+                ]
+            };
+            assert_eq!(bars.iter().flatten().count(), 1);
         }
         // SAFETY: as above.
         let value: Option<Retained<AnyObject>> = unsafe { msg_send![&*child, accessibilityValue] };

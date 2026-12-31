@@ -2,6 +2,7 @@ package com.longbridge.nsh;
 
 import android.annotation.TargetApi;
 import android.graphics.Canvas;
+import android.graphics.ColorMatrixColorFilter;
 import android.graphics.RecordingCanvas;
 import android.graphics.RenderEffect;
 import android.graphics.RenderNode;
@@ -11,7 +12,7 @@ import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
 
 /**
- * `backdrop-filter: blur()` (API 31+): before every frame what lies behind
+ * `backdrop-filter`, its blur and color filters (API 31+): before every frame what lies behind
  * the view is recorded into a render node (display lists only, nothing is
  * rasterized here): from the window's root down to the view, each
  * ancestor's background and the siblings drawn before the next ancestor.
@@ -41,7 +42,8 @@ import android.view.ViewTreeObserver;
  * whole), take the whole layer of every backdrop as damaged, replaying and
  * blurring each again (`RenderNode::prepareTreeImpl`). A picture is drawn in
  * software, which cannot draw a WebView, a video, a view with a render effect
- * or on a layer of its own, nor the blur of a backdrop over this one: when
+ * or on a layer of its own, a scroll view while it is stretched past its end,
+ * nor the blur of a backdrop over this one: when
  * the backdrop holds any of those ({@link #needsRenderNodes}), it is recorded
  * into the node directly, as it is every frame. So is a backdrop whatever is
  * behind it changes on frame after frame (an animation under it) when drawing
@@ -54,9 +56,12 @@ import android.view.ViewTreeObserver;
  * RenderThread walk every view of the siblings it refers to, for each
  * backdrop. Once nothing behind it changed
  * for a frame, it is recorded into a picture again, which lets go of those
- * references; while it keeps changing, every {@link #RETRY}th frame tries a
- * picture again, its cost having maybe been a first frame's (classes loaded,
- * code compiled) or what is behind having become cheaper to draw.
+ * references; while it keeps changing, a picture is tried again after
+ * {@link #RETRY} frames, and after four times as long for each try that was
+ * still costly, the wait back to {@link #RETRY} once the picture is not costly
+ * or the content stands still (three or more drawn backdrops keep
+ * {@link #RETRY_MANY}), its cost having maybe been a first frame's (classes
+ * loaded, code compiled) or what is behind having become cheaper to draw.
  *
  * A modal's content is in a dialog window of its own, whose tree holds
  * nothing of the app under it: a backdrop that reaches that window's root
@@ -79,6 +84,8 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
     private View window;
     final RenderNode node = new RenderNode("nsh-backdrop");
     private float blurPx;
+    /** The color filters after the blur, as one matrix (`Effects.Filters.matrix`), or null. */
+    private float[] matrix;
     /** The node's size, of the view's: its blur's deviation is at most {@link #SIGMA}. */
     private float scale = 1;
     /** The largest deviation Skia's GPU blur blurs by without scaling its input down (px). */
@@ -118,17 +125,81 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
     private boolean wasStale;
     /** How long drawing the last picture took, in nanoseconds. */
     private long pictureNanos;
-    /** How many views the last picture drew from, in its reach or not: what the node would refer to instead. */
-    private int pictureViews;
-    /** Views counted by {@link #softwareCannotDraw} since {@link #needsRenderNodes} began. */
-    private int views;
     /** A picture slower than this to draw may not be drawn again on every frame ({@link #costly}). */
     private static final long COSTLY = 1_000_000;
-    /** What the RenderThread takes to walk one view a node refers to, at the least (ns); several times that under other blurs. */
-    private static final long WALK = 20_000;
-    /** Frames recorded into the node in a row because a picture was costly, and how many before one is tried again. */
+    /**
+     * What the RenderThread takes to walk one view one backdrop's node refers to, at the
+     * least (ns). Each backdrop in the window makes that walk again, and backdrops that
+     * draw one another repeat it; {@link #costly} uses this for up to two backdrops
+     * attached to the window and drawn (have a display list; hidden screens keep their
+     * backdrops attached without one).
+     */
+    private static final long WALK = 2_500;
+    /** What it takes to walk a view when several backdrops are drawn: the estimate before scaling. */
+    private static final long WALK_MANY = 20_000;
+    /** Frames to record into the node in a row before a picture is tried again, for up to two backdrops. */
+    private static final int RETRY = 120;
+    /** The longest that wait grows to. */
+    private static final int RETRY_MAX = 960;
+    /** The wait for three or more drawn backdrops, as before this change. */
+    private static final int RETRY_MANY = 30;
+    /**
+     * The most backdrops the RenderThread may visit to prepare one ({@link #walks}), and how many more for each time
+     * it draws one: a bar over a list visits every card once, with the few in it, which does not double.
+     * Past that a backdrop keeps the blur of one of those behind it and leaves out the others ({@link #bound}).
+     */
+    private static final int WALKS_MAX = 16, WALKS_EACH = 3;
+    /**
+     * With so many backdrops in windows nothing is counted: each drawing all before it, the last takes 65 thousand
+     * visits, about 3 ms of the RenderThread, while counting took the UI thread 0.3 ms a frame of a moving list.
+     * Boxes that draw a backdrop in {@link Box#PIECES} pieces multiply by eight: with one, fewer are free.
+     */
+    private static final int WALKS_FREE = 17, WALKS_FREE_IN_PIECES = 5;
+    /** Whether a box around any of them draws its children in pieces ({@link #counts}). */
+    private static boolean inPieces;
+    /**
+     * How many backdrops preparing this one's node visits, itself included. The RenderThread walks
+     * what a node refers to again for every reference (`RenderNode::prepareTreeImpl`), and lists the
+     * images it meets there each time, so backdrops that each draw the ones before double it every
+     * time: twenty-four on a page took half a gigabyte (#8715). {@link #WALKS_FLAT} when there would be
+     * too many: the node is {@link #flat} then, and so is any over it.
+     */
+    private int walks = 1;
+    private static final int WALKS_FLAT = 1 << 20;
+    /**
+     * As {@link #walks}, but what a {@link #flat} node really visits, without the blurs it leaves out.
+     * A scroll view behind a flat one is drawn with the blurs in it while that stays under {@link #VISITS_MAX}: only a new picture of it
+     * every frame would leave them out, which costs the UI thread more than the visits cost the RenderThread (50 us).
+     */
+    private int visits = 1;
+    private static final int VISITS_MAX = 1024;
+    /** The frame ({@link View#getDrawingTime}) one over it had it recorded in before its turn ({@link #findBehind}). */
+    private long early = -1;
+    /** While {@link #findBehind} runs: the place of the backdrop whose turn it is, those after it not recorded yet. */
+    private static int turn = -1;
+    /** Whether the node leaves out the blur of the backdrops behind it, all but {@link #kept}. */
+    private boolean flat;
+    /** The views from the window's root down to this one, at its last pre-draw. */
+    private View[] path;
+    /** While it is recorded: the backdrops it draws, and where their paths part from its own ({@link #findBehind}). */
+    private final java.util.ArrayList<Backdrop> behind = new java.util.ArrayList<>();
+    private int[] parts = {};
+    /** What {@link #bound} found of the recording under way: views behind that do not show in this one. */
+    private static final java.util.ArrayList<View> beyond = new java.util.ArrayList<>();
+    /** While a {@link #flat} one is recorded: the views behind that blur, and those they are in. */
+    private static final java.util.Set<View> blurring = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+    /** Those of {@link #blurring} in a group behind that is no box: left alone up to {@link #VISITS_MAX}. */
+    private static final java.util.Set<View> held = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+    /** The one behind a {@link #flat} backdrop that covers most of it, which it draws with its blur. */
+    private static Backdrop kept;
+    /** Whether {@link #bound} left anything out of the recording under way: otherwise nothing below looks for it. */
+    static boolean flattening;
+    /** The view being drawn without the blur behind it, into the node of a {@link #flat} backdrop. */
+    private static View unblurred;
+    /** Frames recorded into the node in a row because a picture was costly. */
     private int costlyFrames;
-    private static final int RETRY = 30;
+    /** Frames to go on recording into the node before a picture is tried again; grows after each try. */
+    private int retry = RETRY;
 
     Backdrop(View view) {
         this.view = view;
@@ -138,21 +209,29 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         if (view.isAttachedToWindow()) onViewAttachedToWindow(view);
     }
 
-    void setBlur(float px) {
-        if (px == blurPx) return;
+    /** What is behind the view shows blurred by {@code px} (0: sharp), its colors through {@code matrix} (null: as they are). */
+    void setFilters(float px, float[] matrix) {
+        if (px == blurPx && java.util.Arrays.equals(matrix, this.matrix)) return;
         blurPx = px;
+        this.matrix = matrix;
         stale = true;
         // The deviation of a blur radius, as hwui converts it (`Blur::convertRadiusToSigma`).
         float sigma = 0.57735f * px + 0.5f;
         scale = px > 0 && sigma > SIGMA ? SIGMA / sigma : 1;
         float radius = scale < 1 ? (SIGMA - 0.5f) / 0.57735f : px;
-        node.setRenderEffect(px > 0 ? RenderEffect.createBlurEffect(radius, radius, Shader.TileMode.CLAMP) : null);
+        RenderEffect effect = px > 0 ? RenderEffect.createBlurEffect(radius, radius, Shader.TileMode.CLAMP) : null;
+        if (matrix != null) {
+            ColorMatrixColorFilter colors = new ColorMatrixColorFilter(matrix);
+            effect = effect == null ? RenderEffect.createColorFilterEffect(colors) : RenderEffect.createColorFilterEffect(colors, effect);
+        }
+        node.setRenderEffect(effect);
         view.invalidate();
     }
 
     /** Stops recording (the view no longer blurs its backdrop). */
     void release() {
         attached.remove(this);
+        Box.piecesStale = true;
         view.removeOnAttachStateChangeListener(this);
         view.getViewTreeObserver().removeOnPreDrawListener(this);
         node.discardDisplayList();
@@ -165,6 +244,7 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         v.getViewTreeObserver().addOnPreDrawListener(this);
         window = v.getRootView();
         if (!attached.contains(this)) attached.add(this);
+        Box.piecesStale = true;
         stale = true;
     }
 
@@ -172,7 +252,10 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
     public void onViewDetachedFromWindow(View v) {
         v.getViewTreeObserver().removeOnPreDrawListener(this);
         attached.remove(this);
+        Box.piecesStale = true;
         window = null;
+        path = null;
+        early = -1;
         node.discardDisplayList();
         releaseWebViews();
         under = java.util.Collections.emptyList();
@@ -240,6 +323,11 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         View root = view.getRootView();
         int w = view.getWidth(), h = view.getHeight();
         if (recording) return true;
+        if (early != -1) {
+            boolean done = early == view.getDrawingTime() && !stale;
+            early = -1;
+            if (done) return true;
+        }
         if (!(root instanceof ViewGroup) || root == view || w == 0 || h == 0) {
             releaseWebViews();
             return true;
@@ -267,8 +355,15 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         // Nothing that shows in the backdrop changed since it was recorded, which only boxes can tell.
         View start = chain.get(from);
         boolean observed = from > 0 && start instanceof Box && chain.get(from - 1) instanceof Box;
-        boolean animating = stale && wasStale && costly() && costlyFrames < RETRY;
-        costlyFrames = animating ? costlyFrames + 1 : 0;
+        boolean changing = stale && wasStale && costly(chain, from);
+        int backdrops = drawn();
+        boolean animating = changing && costlyFrames < (backdrops > 2 ? RETRY_MANY : retry);
+        if (animating) {
+            costlyFrames++;
+        } else {
+            retry = !changing ? RETRY : backdrops > 2 ? RETRY_MANY : Math.min(retry * 4, RETRY_MAX);
+            costlyFrames = 0;
+        }
         wasStale = stale;
         if (pictured && observed && this.observed && !stale && node.hasDisplayList() && start == recordedFrom
                 && scale == recordedScale && recordedAt[0] == at[0] && recordedAt[1] == at[1]
@@ -287,6 +382,14 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         int reach = (int) Math.ceil(blurPx) + 1;
         recorded.set(visible);
         recorded.inset(-reach, -reach);
+        boolean counts = counts();
+        if (counts) {
+            path = chain.toArray(new View[0]);
+            findBehind(from);
+        }
+        recordings++;
+        walks = visits = 1;
+        flat = false;
         pictured = !animating && !needsRenderNodes(chain, from);
         if (pictured) {
             long started = System.nanoTime();
@@ -294,18 +397,27 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
             record(picture.beginRecording(sw, sh), chain, from, sw, sh, w, h, null);
             picture.endRecording();
             pictureNanos = System.nanoTime() - started;
-            pictureViews = views;
             RecordingCanvas canvas = node.beginRecording(sw, sh);
             canvas.drawPicture(picture);
             node.endRecording();
         } else {
+            if (counts) bound();
             RecordingCanvas canvas = node.beginRecording(sw, sh);
             try {
                 record(canvas, chain, from, sw, sh, w, h, this);
             } finally {
                 node.endRecording();
+                if (flattening) {
+                    flattening = false;
+                    beyond.clear();
+                    blurring.clear();
+                    held.clear();
+                    kept = null;
+                    unblurred = null;
+                }
             }
         }
+        if (counts) behind.clear();
         this.observed = observed;
         stale = false;
         recordedAt[0] = at[0];
@@ -332,8 +444,407 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
      * single view; cards with shadows scrolling under several blurs are
      * hundreds, and a picture of them takes a millisecond or two.
      */
-    private boolean costly() {
-        return pictureNanos > Math.max(COSTLY, pictureViews * WALK);
+    private boolean costly(java.util.List<View> chain, int from) {
+        int backdrops = drawn();
+        // Up to two drawn backdrops: the walk is made once per backdrop at WALK a view.
+        // From three on, keep the estimate before scaling: scaling it down did not measure faster.
+        long walk = backdrops <= 2 ? WALK * Math.max(1, backdrops) : WALK_MANY;
+        return pictureNanos > COSTLY && pictureNanos > viewsBehind(chain, from) * walk;
+    }
+
+    /** How many backdrops attached to the window are drawn: they have a display list. */
+    private int drawn() {
+        int backdrops = 0;
+        for (int i = 0; i < attached.size(); i++) {
+            Backdrop b = attached.get(i);
+            if (b.window == window && b.node.hasDisplayList()) backdrops++;
+        }
+        return backdrops;
+    }
+
+    /** The views from the window's root down to {@code view}. */
+    private static View[] path(View view) {
+        int depth = 0;
+        for (android.view.ViewParent p = view.getParent(); p instanceof View; p = p.getParent()) depth++;
+        View[] path = new View[depth + 1];
+        path[depth] = view;
+        while (depth-- > 0) path[depth] = (View) path[depth + 1].getParent();
+        return path;
+    }
+
+    /**
+     * Before recording into the node, of what {@link #findBehind} found: counts {@link #walks}, and keeps them
+     * from doubling past {@link #WALKS_MAX}. The views behind that hold a backdrop but do not show in
+     * this one are left out ({@link #beyond}): their walk is all they would add. When those that do
+     * show take too many, the node is {@link #flat}: it draws the views behind without the blur of
+     * what is behind them in turn, but for the one that covers most of this ({@link #kept}), so each
+     * more adds one visit. The render nodes of those that blur, and of the views they are in, hold
+     * their blur, so these are drawn without theirs ({@link #drawContent}).
+     */
+    private void bound() {
+        beyond.clear();
+        blurring.clear();
+        held.clear();
+        kept = null;
+        boolean moves = true;
+        for (int i = 0; i < path.length && moves; i++) moves = onlyMoves(path[i]);
+        int most = 0, drawn = 0, all = 1, inHeld = 0;
+        // Those in one child of a group come one after another.
+        View last = null, located = null;
+        boolean lost = false;
+        for (int i = 0; i < behind.size(); i++) {
+            Backdrop b = behind.get(i);
+            // One without a display list is off screen: all behind have been recorded in this pre-draw.
+            if (!b.node.hasDisplayList()) continue;
+            int depth = parts[i];
+            boolean keeps = moves, holds = false;
+            int times = 1;
+            if (depth < b.path.length) {
+                View child = b.path[depth];
+                if (child != last) {
+                    last = child;
+                    lost = beyond.contains(child);
+                    if (!lost && moves) {
+                        View group = path[depth - 1];
+                        if (group != located) {
+                            located = group;
+                            group.getLocationInWindow(groupAt);
+                        }
+                        lost = !shows(child, groupAt[0] - group.getScrollX(), groupAt[1] - group.getScrollY());
+                        if (lost) beyond.add(child);
+                    }
+                }
+                if (lost) continue;
+                for (int k = depth; k < b.path.length; k++) {
+                    View v = b.path[k];
+                    holds |= v instanceof ViewGroup && !(v instanceof Box);
+                    if (holds) held.add(v);
+                    else blurring.add(v);
+                    if (v == b.view) break;
+                    keeps &= v instanceof Box && v.getBackground() == null;
+                    if (v instanceof Box && ((Box) v).drawsInPieces()) times = Math.min(times * Box.PIECES, 1024);
+                }
+            }
+            drawn += times;
+            walks = (int) Math.min(walks + (long) b.walks * times, WALKS_FLAT);
+            int adds = (int) Math.min((long) b.visits * times, WALKS_FLAT);
+            all = Math.min(all + adds, WALKS_FLAT);
+            if (holds) inHeld = Math.min(inHeld + adds, WALKS_FLAT);
+            int covers = keeps ? b.covers(at[0], at[1], view.getWidth(), view.getHeight()) : 0;
+            if (covers > 0 && covers >= most) {
+                most = covers;
+                kept = b;
+            }
+        }
+        flat = walks > WALKS_MAX + WALKS_EACH * drawn;
+        if (flat) {
+            walks = WALKS_FLAT;
+            visits = Math.min(1 + (kept == null ? 0 : kept.visits) + inHeld, WALKS_FLAT);
+            // Counted all the same: a video or a ripple in one has it drawn from its node ({@link #drawContent}).
+            if (visits >= VISITS_MAX) {
+                blurring.addAll(held);
+                held.clear();
+            }
+        } else {
+            visits = all;
+            blurring.clear();
+            held.clear();
+            kept = null;
+        }
+        flattening = flat || !beyond.isEmpty();
+    }
+
+    /**
+     * Finds the backdrops this one's recording from `path[from]` on draws ({@link #behind}). Those attached after it
+     * (rows a list made since, under its bar), which the window's pre-draw would reach after it, are recorded now:
+     * {@link #bound} counts what their nodes visit in this frame. Every backdrop looks at all others in every frame,
+     * so it goes on from what it found of the one before: the next is mostly in the same group, or the same child.
+     */
+    private void findBehind(int from) {
+        behind.clear();
+        boolean outermost = turn < 0;
+        if (outermost) turn = attached.indexOf(this);
+        long frame = view.getDrawingTime();
+        View[] path = this.path;
+        View last = null;
+        boolean before = false;
+        try {
+            for (int i = 0, depth = 0, size = attached.size(); i < size; i++) {
+                Backdrop b = attached.get(i);
+                if (b == this || b.window != window) continue;
+                View[] other = b.path;
+                if (other == null) other = b.path = path(b.view);
+                int shared = Math.min(path.length, other.length);
+                if (depth == 0 || depth > shared || path[depth - 1] != other[depth - 1]) depth = 0;
+                while (depth < shared && path[depth] == other[depth]) depth++;
+                if (depth == path.length || depth <= from) continue;
+                // One it is in has its path end in this one's.
+                if (depth < other.length) {
+                    View child = other[depth];
+                    if (child != last) {
+                        last = child;
+                        ViewGroup group = (ViewGroup) path[depth - 1];
+                        int index = group.indexOfChild(child);
+                        before = index >= 0 && index < group.indexOfChild(path[depth])
+                                && child.getVisibility() == View.VISIBLE && !onlyBlurs(child);
+                    }
+                    if (!before) continue;
+                }
+                if (i > turn && b.early != frame) {
+                    b.onPreDraw();
+                    b.early = frame;
+                }
+                if (behind.size() == parts.length) parts = java.util.Arrays.copyOf(parts, parts.length * 2 + 8);
+                parts[behind.size()] = depth;
+                behind.add(b);
+            }
+        } finally {
+            if (outermost) turn = -1;
+        }
+    }
+
+    /** Whether so many backdrops may draw one another that their visits are counted ({@link #WALKS_FREE}). */
+    private static boolean counts() {
+        int size = attached.size();
+        if (size > WALKS_FREE) return true;
+        if (size <= WALKS_FREE_IN_PIECES) return false;
+        if (Box.piecesStale) {
+            Box.piecesStale = false;
+            inPieces = false;
+            for (int i = 0; i < size && !inPieces; i++) {
+                for (android.view.ViewParent p = attached.get(i).view.getParent(); p != null && !inPieces; p = p.getParent()) {
+                    inPieces = p instanceof Box && ((Box) p).clip && ((Box) p).decor.continuous;
+                }
+            }
+        }
+        return inPieces;
+    }
+
+    /** How many pixels of a box in the window this one covered when it was recorded. */
+    private int covers(int x, int y, int w, int h) {
+        int across = Math.min(x + w, recordedAt[0] + recordedAt[2]) - Math.max(x, recordedAt[0]);
+        int down = Math.min(y + h, recordedAt[1] + recordedAt[3]) - Math.max(y, recordedAt[1]);
+        return across > 0 && down > 0 ? across * down : 0;
+    }
+
+    /** Whether {@code v} moves what is in it, but does not scale or turn it. */
+    private static boolean onlyMoves(View v) {
+        return movesOnly(Skew.matrix(v)) && !(v instanceof Box && ((Box) v).scalesChildren());
+    }
+
+    /**
+     * Whether {@code v} may draw anything where the view is, its parent's content being at {@code x}, {@code y} in the
+     * window and nothing around it doing more than move it.
+     */
+    private boolean shows(View v, int x, int y) {
+        if (!onlyMoves(v) || v.getElevation() != 0) return true;
+        x += v.getLeft() + Math.round(v.getTranslationX());
+        y += v.getTop() + Math.round(v.getTranslationY());
+        if (near(v, x, y, 0)) return true;
+        if (Box.drawsInside(v)) return false;
+        if (v.getClass() != Box.class) return true;
+        Box box = (Box) v;
+        if (!box.drawsOnlyViews() || near(v, x, y, box.decor.reach())) return true;
+        if (box.contained()) return false;
+        for (int i = 0; i < box.getChildCount(); i++) {
+            View child = box.getChildAt(i);
+            if (child.getVisibility() == View.VISIBLE && shows(child, x, y)) return true;
+        }
+        return false;
+    }
+
+    /** Whether {@code v}, at {@code x}, {@code y} in the window, comes within {@code pad} px of the view. */
+    private boolean near(View v, int x, int y, int pad) {
+        pad += 2; // Moves land on fractions of a pixel.
+        return x - pad < at[0] + view.getWidth() && x + v.getWidth() + pad > at[0]
+                && y - pad < at[1] + view.getHeight() && y + v.getHeight() + pad > at[1];
+    }
+
+    /** How many views are behind, in the blur's reach or not: those the node would refer to. */
+    private static int viewsBehind(java.util.List<View> chain, int from) {
+        int views = 0;
+        for (int depth = from; depth + 1 < chain.size(); depth++) {
+            ViewGroup group = (ViewGroup) chain.get(depth);
+            for (int i = 0; i < group.getChildCount(); i++) {
+                View child = group.getChildAt(i);
+                if (child == chain.get(depth + 1)) break;
+                if (child.getVisibility() == View.VISIBLE && !onlyBlurs(child)) views += views(child);
+            }
+        }
+        return views;
+    }
+
+    private static int views(View v) {
+        int views = 1;
+        if (v instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) v;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                View child = group.getChildAt(i);
+                if (child.getVisibility() == View.VISIBLE) views += views(child);
+            }
+        }
+        return views;
+    }
+
+    // --- Pictures kept of what a backdrop draws ------------------------------------------
+    //
+    // While a page scrolls under a blur the backdrop records on every frame, though what is behind it only moves: the
+    // cards of a list were drawn anew each time, their text shaped and their paths built, 1–3 ms of the UI thread a
+    // frame. So a box of the size of a card is drawn into a picture of its own once, and that picture into each
+    // recording, until anything in the box changes. A box's invalidations reach the box around it, as those that make
+    // a backdrop record again do ({@link #changed}), which forgets the picture ({@link Box#onDescendantInvalidated}).
+
+    /** Tag of a child of a box: its picture ({@link Kept}). */
+    private static final int R_PICTURE = 0x7f0e7f05;
+    /** Tag of a child of a box: its picture without the blur of the backdrops in it ({@link Plain}). */
+    private static final int R_PLAIN = 0x7f0e7f06;
+    /** Whether any view may have one: until then {@link #forget}, which runs for every change, looks for none. */
+    private static boolean plains;
+    /** Counts the recordings, of every backdrop: the last one that left a box out ({@link Box#outOfReach}). */
+    private static int recordings;
+    /** The views that have a picture. */
+    private static final java.util.Set<View> KEPT = java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>());
+    /** A box is being drawn into the picture kept of it: those in it are drawn as they are. */
+    private static boolean keeping;
+
+    /** A box as it draws, from {@code pad} px left of it and above it. */
+    private static final class Kept {
+        final android.graphics.Picture picture = new android.graphics.Picture();
+        int pad;
+    }
+
+    /** Whether a box is drawn from a picture ({@link #drawKept}): one holding views, no larger than half the screen. */
+    private static boolean keeps(Box box) {
+        if (box.getChildCount() == 0 || !box.contained()) return false;
+        android.util.DisplayMetrics screen = box.getResources().getDisplayMetrics();
+        return (long) box.getWidth() * box.getHeight() * 2 <= (long) screen.widthPixels * screen.heightPixels
+                && Skew.matrix(box).isIdentity();
+    }
+
+    /**
+     * Draws {@code child} of {@code parent} into a backdrop's picture from the picture kept of it, taken first if there
+     * is none, or not at all where the backdrop does not reach it. False: not such a child, nothing was drawn.
+     */
+    static boolean drawKept(Canvas canvas, Box parent, View child) {
+        if (!(child instanceof Box) || canvas.isHardwareAccelerated() || keeping) return false;
+        Box box = (Box) child;
+        if (box.outOfReach == recordings) return true;
+        // What a flat one draws of a glass view ({@link #leftOut}) is not for the others.
+        if (flattening || !keeps(box)) return false;
+        int pad = box.decor.reach();
+        int left = child.getLeft() - pad, top = child.getTop() - pad;
+        if (canvas.quickReject(left, top, child.getRight() + pad, child.getBottom() + pad)) return true;
+        Object tag = child.getTag(R_PICTURE);
+        Kept kept = tag instanceof Kept ? (Kept) tag : null;
+        if (kept == null || kept.pad != pad) {
+            kept = new Kept();
+            kept.pad = pad;
+            parent.keepsPictures = true;
+            // Its drawing may invalidate it (a fade's next frame): it is then not kept.
+            child.setTag(R_PICTURE, kept);
+            keeping = true;
+            try {
+                Canvas own = kept.picture.beginRecording(child.getWidth() + 2 * pad, child.getHeight() + 2 * pad);
+                own.translate(-left, -top);
+                parent.drawChildAnew(own, child);
+            } finally {
+                keeping = false;
+                kept.picture.endRecording();
+            }
+            if (child.getTag(R_PICTURE) != null) KEPT.add(child);
+        }
+        int save = canvas.save();
+        canvas.translate(left, top);
+        canvas.drawPicture(kept.picture);
+        canvas.restoreToCount(save);
+        return true;
+    }
+
+    /** What a box draws at its origin, without its opacity and transform, from {@code bounds} of it on. */
+    private static final class Plain {
+        final android.graphics.Picture picture = new android.graphics.Picture();
+        final android.graphics.Rect bounds = new android.graphics.Rect();
+    }
+
+    /**
+     * Draws {@code v} at the origin of {@code canvas}, without the blur of the backdrops in it, from a picture kept
+     * until anything in it changes, which every {@link #flat} backdrop over it draws. False: it has none.
+     */
+    private static boolean drawPlain(Canvas canvas, View v) {
+        if (!(v instanceof Box) || !(v.getParent() instanceof Box)) return false;
+        Object tag = v.getTag(R_PLAIN);
+        Plain plain = tag instanceof Plain ? (Plain) tag : null;
+        if (plain == null) {
+            Box box = (Box) v;
+            android.util.DisplayMetrics screen = box.getResources().getDisplayMetrics();
+            plain = new Plain();
+            if (!box.drawsOnlyViews() || needsNode(box, true) || !reach(box, 0, 0, plain.bounds)) return false;
+            if ((long) plain.bounds.width() * plain.bounds.height() * 2 > (long) screen.widthPixels * screen.heightPixels) {
+                return false;
+            }
+            ((Box) box.getParent()).keepsPictures = true;
+            // Its drawing may invalidate it (a fade's next frame): it is then not kept.
+            box.setTag(R_PLAIN, plain);
+            plains = true;
+            keeping = true;
+            try {
+                Canvas own = plain.picture.beginRecording(plain.bounds.width(), plain.bounds.height());
+                own.translate(-plain.bounds.left, -plain.bounds.top);
+                box.draw(own);
+            } finally {
+                keeping = false;
+                plain.picture.endRecording();
+            }
+            if (box.getTag(R_PLAIN) != null) KEPT.add(box);
+        }
+        int save = canvas.save();
+        canvas.translate(plain.bounds.left, plain.bounds.top);
+        canvas.drawPicture(plain.picture);
+        canvas.restoreToCount(save);
+        return true;
+    }
+
+    /**
+     * Adds to {@code bounds} what {@code v}, at {@code x}, {@code y} in it, and the views in it draw over. False:
+     * one of them is scaled or turned.
+     */
+    private static boolean reach(View v, int x, int y, android.graphics.Rect bounds) {
+        // Glyphs may reach past the lines of a text.
+        int pad = v instanceof Box ? ((Box) v).decor.reach() : Box.drawsInside(v) ? 0 : v.getHeight();
+        bounds.union(x - pad, y - pad, x + v.getWidth() + pad, y + v.getHeight() + pad);
+        if (!(v instanceof Box) || Box.drawsInside(v)) return true;
+        Box box = (Box) v;
+        for (int i = 0; i < box.getChildCount(); i++) {
+            View child = box.getChildAt(i);
+            if (child.getVisibility() == View.VISIBLE && !(onlyMoves(child)
+                    && reach(child, x + child.getLeft() + Math.round(child.getTranslationX()),
+                            y + child.getTop() + Math.round(child.getTranslationY()), bounds))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Something in {@code child} changed, or it left its box: its pictures go. */
+    static void forget(View child) {
+        if (child.getTag(R_PICTURE) == null && (!plains || child.getTag(R_PLAIN) == null)) return;
+        child.setTag(R_PICTURE, null);
+        child.setTag(R_PLAIN, null);
+        KEPT.remove(child);
+    }
+
+    /** Whether any view has a picture, which a change in it has to reach. */
+    static boolean keepsAny() {
+        return !KEPT.isEmpty();
+    }
+
+    /** Lets go of every picture, and of the bitmaps they draw ({@link Caches}). */
+    static void clearCaches() {
+        for (View v : KEPT) {
+            v.setTag(R_PICTURE, null);
+            v.setTag(R_PLAIN, null);
+        }
+        KEPT.clear();
     }
 
     /**
@@ -381,18 +892,28 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
      * recorded into the node directly.
      */
     private boolean needsRenderNodes(java.util.List<View> chain, int from) {
-        views = 0;
+        boolean placed = true;
+        for (View v : chain) placed &= placesAsLaidOut(v);
         for (int depth = from; depth + 1 < chain.size(); depth++) {
             ViewGroup group = (ViewGroup) chain.get(depth);
             View next = chain.get(depth + 1);
+            group.getLocationInWindow(groupAt);
+            int x = groupAt[0] - rootAt[0] - group.getScrollX(), y = groupAt[1] - rootAt[1] - group.getScrollY();
             for (int i = 0; i < group.getChildCount(); i++) {
                 View child = group.getChildAt(i);
                 if (child == next) break;
                 if (child.getVisibility() != View.VISIBLE || onlyBlurs(child)) continue;
-                if (softwareCannotDraw(child)) return true;
+                if (softwareCannotDraw(child, x + child.getLeft(), y + child.getTop(), placed)) return true;
             }
         }
         return false;
+    }
+
+    private final int[] groupAt = new int[2];
+
+    /** Whether what is in {@code v} shows where it is laid out: no transform, skew or shared element's scale moves it. */
+    private static boolean placesAsLaidOut(View v) {
+        return Skew.matrix(v).isIdentity() && !(v instanceof Box && ((Box) v).scalesChildren());
     }
 
     /**
@@ -404,10 +925,21 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
      * on the screen (a blurred picture in a card the blur is not over) is
      * drawn into the picture without its effect, where the picture's bounds
      * cut it out: it would otherwise keep every backdrop drawn after it in
-     * recording into the node, its whole backdrop again on every frame.
+     * recording into the node, its whole backdrop again on every frame. Nor
+     * does it look into a box out of reach that the picture leaves out
+     * ({@link #drawKept}): of a list's rows, those under the blur are few.
+     * {@code v} is at {@code x}, {@code y} in the root, when {@code placed}:
+     * everything around it shows where it is laid out ({@link #placesAsLaidOut}).
      */
-    private boolean softwareCannotDraw(View v) {
-        views++;
+    private boolean softwareCannotDraw(View v, int x, int y, boolean placed) {
+        if (placed && v instanceof Box) {
+            Box box = (Box) v;
+            int pad = box.decor.reach();
+            if (!recorded.intersects(x - pad, y - pad, x + v.getWidth() + pad, y + v.getHeight() + pad) && keeps(box)) {
+                box.outOfReach = recordings;
+                return false;
+            }
+        }
         if (v instanceof WebBox || v instanceof VideoBox || v instanceof android.view.TextureView
                 || v instanceof android.view.SurfaceView) {
             return true;
@@ -419,11 +951,17 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         }
         // A picture leaves out ripples (`Ripple.draw`): one animating here must show in the blur.
         if (Ripple.animatingIn(v) && overlapsRecorded(v)) return true;
+        // It leaves out the overscroll stretch too, a property of the scroller's render node.
+        if (v instanceof ScrollBox && ((ScrollBox) v).stretching() && overlapsRecorded(v)) return true;
         if (v instanceof ViewGroup) {
             ViewGroup group = (ViewGroup) v;
+            placed = placed && placesAsLaidOut(v);
             for (int i = 0; i < group.getChildCount(); i++) {
                 View child = group.getChildAt(i);
-                if (child.getVisibility() == View.VISIBLE && softwareCannotDraw(child)) return true;
+                if (child.getVisibility() == View.VISIBLE && softwareCannotDraw(child, x + child.getLeft() - group.getScrollX(),
+                        y + child.getTop() - group.getScrollY(), placed)) {
+                    return true;
+                }
             }
         }
         return false;
@@ -474,11 +1012,20 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
                     || bounds.height() != group.getHeight()) {
                 background.setBounds(0, 0, group.getWidth(), group.getHeight());
             }
+            if (flattening && capture != null && capture.flat && (kept == null || kept.view != group)) {
+                unblurred = group;
+            }
             background.draw(canvas);
+            unblurred = null;
         }
         for (int i = 0; i < group.getChildCount(); i++) {
             View child = group.getChildAt(i);
             if (child != next && (depth < from || child.getVisibility() != View.VISIBLE)) continue;
+            if (flattening && capture != null && child != next && beyond.contains(child)) continue;
+            if (recording && !canvas.isHardwareAccelerated() && child instanceof Box
+                    && ((Box) child).outOfReach == recordings) {
+                continue;
+            }
             int save = canvas.save();
             canvas.translate(child.getLeft() - group.getScrollX(), child.getTop() - group.getScrollY());
             android.graphics.Matrix matrix = Skew.matrix(child);
@@ -494,15 +1041,101 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
                 continue;
             }
             if (capture != null) capture.sampleWebViews(child);
-            // `View.draw` leaves out the child's render node and with it its outline clip (`Decor.drawClipped`).
-            Decor.drawnWithoutNode = child;
-            try {
-                child.draw(canvas);
-            } finally {
-                Decor.drawnWithoutNode = null;
+            if (flattening) {
+                drawContent(canvas, child);
+            } else {
+                // `View.draw` leaves out the child's render node and with it its outline clip (`Decor.drawClipped`).
+                Decor.drawnWithoutNode = child;
+                try {
+                    child.draw(canvas);
+                } finally {
+                    Decor.drawnWithoutNode = null;
+                }
             }
             canvas.restoreToCount(save);
         }
+    }
+
+    /**
+     * While {@link #flattening}: draws `v` at the origin of `canvas` into a backdrop, with its display list but not
+     * its render node, and without the blurs in {@link #blurring}.
+     */
+    private static void drawContent(Canvas canvas, View v) {
+        if (blurring.contains(v) && (kept == null || kept.view != v)) {
+            if ((kept == null || !java.util.Arrays.asList(kept.path).contains(v)) && drawPlain(canvas, v)) return;
+            // Only a box draws its children itself ({@link #drawWithoutNode}), and a background the platform
+            // draws has a render node, which the view on screen draws too. A filter in it is lost rather than all
+            // the blurs that node brings.
+            if ((v instanceof ViewGroup && !(v instanceof Box) || v.getBackground() != null) && !needsNode(v, false)) {
+                drawPicture(canvas, v);
+                return;
+            }
+            if (v.getBackground() == null) unblurred = v;
+        }
+        View around = Decor.drawnWithoutNode;
+        Decor.drawnWithoutNode = v;
+        try {
+            v.draw(canvas);
+        } finally {
+            Decor.drawnWithoutNode = around;
+            unblurred = null;
+        }
+    }
+
+    /**
+     * Whether a picture of `v` would leave out a WebView, a video, a stretch or, with `filters`, a filter or a blur
+     * that stays ({@link #held}) in it, or stop what moves there.
+     */
+    private static boolean needsNode(View v, boolean filters) {
+        if (v instanceof WebBox || v instanceof VideoBox || v instanceof android.view.TextureView
+                || v instanceof android.view.SurfaceView || v instanceof ScrollBox && ((ScrollBox) v).stretching() || Ripple.animatingIn(v)
+                || v instanceof ImageBox && ((ImageBox) v).playsAnimation()) {
+            return true;
+        }
+        if (!(v instanceof ViewGroup)) return false;
+        ViewGroup group = (ViewGroup) v;
+        for (int i = 0; i < group.getChildCount(); i++) {
+            View child = group.getChildAt(i);
+            if (child.getVisibility() == View.VISIBLE && (filters && (Effects.layered(child) || held.contains(child))
+                    || needsNode(child, filters))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Draws what shows of `v` on `canvas` through a picture, which refers to none of its render nodes. */
+    private static void drawPicture(Canvas canvas, View v) {
+        android.graphics.Rect clip = new android.graphics.Rect();
+        if (!canvas.getClipBounds(clip)) return;
+        android.graphics.Picture picture = new android.graphics.Picture();
+        Canvas own = picture.beginRecording(clip.width(), clip.height());
+        own.translate(-clip.left, -clip.top);
+        v.draw(own);
+        picture.endRecording();
+        int save = canvas.save();
+        canvas.translate(clip.left, clip.top);
+        canvas.drawPicture(picture);
+        canvas.restoreToCount(save);
+    }
+
+    /**
+     * Draws `child` of `parent`, itself drawn without its render node ({@link #drawContent}), without the
+     * child's too when that would bring blurs a {@link #flat} backdrop leaves out ({@link #blurring}): as
+     * the node places it, but without a filter of its own. False: it does not, nothing was drawn.
+     */
+    static boolean drawWithoutNode(Canvas canvas, ViewGroup parent, View child) {
+        if (Decor.drawnWithoutNode != parent || !canvas.isHardwareAccelerated() || !blurring.contains(child)) return false;
+        int save = canvas.save();
+        canvas.translate(child.getLeft(), child.getTop());
+        android.graphics.Matrix matrix = Skew.matrix(child);
+        if (!matrix.isIdentity()) canvas.concat(matrix);
+        if (parent.getClipChildren()) canvas.clipRect(0, 0, child.getWidth(), child.getHeight());
+        if (child.getClipBounds() != null) canvas.clipRect(child.getClipBounds());
+        if (child.getAlpha() < 1) canvas.saveLayerAlpha(null, Math.round(child.getAlpha() * 255));
+        drawContent(canvas, child);
+        canvas.restoreToCount(save);
+        return true;
     }
 
     /**
@@ -586,6 +1219,21 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         Box box = (Box) view;
         return box.decor.onlyBackdrop() && box.getChildCount() == 0
                 && !box.hasShader() && view.getForeground() == null;
+    }
+
+    /** While {@link #flattening}: whether {@code box} is being drawn without its node, a blur in it. */
+    static boolean drawsFlat(Box box) {
+        return Decor.drawnWithoutNode == box && blurring.contains(box);
+    }
+
+    /** While {@link #flattening}: whether its view is being drawn into another backdrop without this blur. */
+    boolean leftOut(Canvas canvas) {
+        return unblurred == view || !canvas.isHardwareAccelerated();
+    }
+
+    /** Whether it changes colors, beside blurring them. */
+    boolean colors() {
+        return matrix != null;
     }
 
     /** Draws the blurred backdrop (the caller clips to the view's shape). */

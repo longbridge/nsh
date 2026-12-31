@@ -9,6 +9,8 @@
 //! - The hot key's id is this module's (0 to `0xBFFF`, what an app may use),
 //!   mapped to the app's; a press arrives as `WM_HOTKEY` on the window that
 //!   registered it ([`pressed`]) and is reported as the root's `Menu` event.
+//!   The window the app opens for it comes to the front: another app has the
+//!   keyboard then, and showing a window does not take it from there.
 //! - A window's hot keys go with it ([`destroyed`]).
 
 use std::{
@@ -151,6 +153,7 @@ pub(crate) fn pressed(hwnd: HWND, wparam: WPARAM) {
     let Some(surface) = surface.upgrade() else {
         return;
     };
+    crate::notifications::user_called();
     surface.event(
         ROOT_ID,
         EventKind::Menu,
@@ -228,6 +231,35 @@ mod tests {
         assert_eq!(virtual_key(Key::Space), Some(0x20));
         assert_eq!(virtual_key(Key::F(5)), Some(0x74));
         assert_eq!(virtual_key(Key::Enter), Some(0x0D));
+    }
+
+    /// Another app has the keyboard at a press: the window opened for it takes
+    /// the front, once and only soon after (#8387).
+    #[test]
+    fn a_press_brings_the_next_window_to_the_front_once() {
+        use std::time::Instant;
+
+        use crate::notifications::{CALLED_LIFETIME, take_front};
+
+        let hwnd = HWND(8387 as _);
+        let surface = Surface::new(nsh_engine::Environment::default());
+        HOT_KEYS.with_borrow_mut(|keys| {
+            keys.push(HotKey {
+                id: 1,
+                hot_key: 7,
+                hwnd,
+                surface: Rc::downgrade(&surface),
+            })
+        });
+        assert!(!take_front(Instant::now()));
+        pressed(hwnd, WPARAM(8));
+        assert!(!take_front(Instant::now()), "not one of its hot keys");
+        pressed(hwnd, WPARAM(7));
+        assert!(take_front(Instant::now()));
+        assert!(!take_front(Instant::now()));
+        pressed(hwnd, WPARAM(7));
+        assert!(!take_front(Instant::now() + CALLED_LIFETIME * 2));
+        HOT_KEYS.with_borrow_mut(Vec::clear);
     }
 
     #[test]

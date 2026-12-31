@@ -390,7 +390,7 @@ impl Editing<'_> {
             SelectAll => self.set_selections(vec![Selection::new(0, self.buffer.len())], 0),
             SelectLine => self.select_lines(),
             SelectWord => self.select_words(),
-            SelectNextOccurrence => self.select_next_occurrence(),
+            SelectNextOccurrence => self.select_occurrence(true),
             SelectAllOccurrences => self.select_all_occurrences(),
             AddCaretAbove => self.add_caret(-1),
             AddCaretBelow => self.add_caret(1),
@@ -436,7 +436,7 @@ impl Editing<'_> {
             TransposeChars => self.transpose(),
             Undo => self.history(true),
             Redo => self.history(false),
-            SelectPreviousOccurrence => self.select_previous_occurrence(),
+            SelectPreviousOccurrence => self.select_occurrence(false),
             SubwordLeft { select } => self.move_each(select, |cx, s| {
                 movement::prev_subword_start(cx.buffer, s.head, cx.language.word_chars)
             }),
@@ -825,35 +825,6 @@ impl Editing<'_> {
         }
         let range = movement::word_range(self.buffer, s.head, self.language.word_chars);
         (!range.is_empty()).then(|| Selection::new(range.start, range.end))
-    }
-
-    fn select_next_occurrence(&mut self) -> Outcome {
-        let primary = self.selections.primary();
-        if primary.is_empty() {
-            let Some(word) = self.word_at(primary) else {
-                return Outcome::Nothing;
-            };
-            let mut all = self.selections.all().to_vec();
-            all[self.selections.primary_index()] = word;
-            return self.set_selections(all, self.selections.primary_index());
-        }
-        let needle = self.buffer.slice(primary.range());
-        let text = self.buffer.text();
-        let selected = |start: usize| {
-            self.selections
-                .all()
-                .iter()
-                .any(|s| s.start() == start && s.end() == start + needle.len())
-        };
-        let from = primary.end();
-        let after = text[from..].match_indices(&needle).map(|(i, _)| from + i);
-        let wrapped = text[..from].match_indices(&needle).map(|(i, _)| i);
-        let Some(start) = after.chain(wrapped).find(|&start| !selected(start)) else {
-            return Outcome::Nothing;
-        };
-        let mut selections = self.selections.clone();
-        selections.push(Selection::new(start, start + needle.len()));
-        self.replace_selections(selections)
     }
 
     fn select_all_occurrences(&mut self) -> Outcome {
@@ -1386,19 +1357,22 @@ impl Editing<'_> {
                 continue;
             }
             let mut join = 0;
+            let mut has_text = false;
             for line in block.first..last {
                 // The line's trailing blanks and the next one's indentation
-                // become one space (none next to an empty side).
+                // become one space (none before the first text, after the
+                // last one or for a blank line between them).
                 let text = self.buffer.line_text(line);
                 let next = self.buffer.line_text(line + 1);
                 let kept = text.trim_end_matches(is_blank);
                 let rest = next.trim_start_matches(is_blank);
                 let start = self.buffer.line_start(line) + kept.len();
                 let end = self.buffer.line_start(line + 1) + (next.len() - rest.len());
-                let space = if kept.is_empty() || rest.is_empty() {
-                    ""
-                } else {
+                has_text |= !kept.is_empty();
+                let space = if has_text && !rest.is_empty() {
                     " "
+                } else {
+                    ""
                 };
                 join = plan.edit(start..end, space);
             }
@@ -1753,6 +1727,20 @@ mod tests {
         t.options.auto_close = false;
         t.insert("(");
         t.assert("fn f(ˇ");
+
+        // `\"` accents in LaTeX and BibTeX leave no stray quote.
+        for (file, typed) in [
+            ("a.tex", r#"G\"odel"#),
+            ("a.tex", r#"G{\"o}del"#),
+            ("a.bib", r#"author = {G{\"o}del},"#),
+            ("a.bib", r#"title = "A","#),
+        ] {
+            let mut t = Test::with(language::language(file), "ˇ");
+            for ch in typed.chars() {
+                t.insert(&ch.to_string());
+            }
+            t.assert(&format!("{typed}ˇ"));
+        }
     }
 
     #[test]
@@ -1940,6 +1928,16 @@ mod tests {
         t.run(Command::JoinLines);
         t.assert("aˇ b");
 
+        let mut t = Test::plain("«a\n\n  \nb\nc\n»\nd");
+        t.run(Command::JoinLines);
+        t.assert("«a b c\n»\nd");
+        t.run(Command::Undo);
+        t.assert("«a\n\n  \nb\nc\n»\nd");
+
+        let mut t = Test::plain("«\n  \n  a»");
+        t.run(Command::JoinLines);
+        t.assert("«a»");
+
         let mut t = Test::plain("abˇc");
         t.run(Command::TransposeChars);
         t.assert("acbˇ");
@@ -2007,6 +2005,40 @@ mod tests {
         t.run(Command::SelectAllOccurrences);
         t.assert("«foo» bar «foo»");
         assert_eq!(t.selections.primary().start(), 8);
+    }
+
+    #[test]
+    fn an_occurrence_can_contain_another_caret() {
+        for command in [
+            Command::SelectNextOccurrence,
+            Command::SelectPreviousOccurrence,
+        ] {
+            let mut t = Test::plain("foˇo b foˇo");
+            t.run(command);
+            t.assert("foˇo b «foo»");
+            t.run(command);
+            t.assert("«foo» b «foo»");
+            assert_eq!(t.selections.primary().start(), 0);
+        }
+    }
+
+    #[test]
+    fn selecting_an_occurrence_never_widens_a_selection() {
+        let mut t = Test::plain("ban«ana»");
+        assert_eq!(t.run(Command::SelectNextOccurrence), Outcome::Nothing);
+        t.insert("X");
+        t.assert("banXˇ");
+
+        // An overlapping match can hide one touching a secondary selection.
+        let mut t = Test::plain("«an»ana «ana»");
+        t.run(Command::SelectNextOccurrence);
+        t.assert("«an»«ana» «ana»");
+        assert_eq!(t.selections.primary().start(), 2);
+
+        let mut t = Test::plain("ana«na» «ana»");
+        t.run(Command::SelectPreviousOccurrence);
+        t.assert("«ana»«na» «ana»");
+        assert_eq!(t.selections.primary().start(), 0);
     }
 
     #[test]

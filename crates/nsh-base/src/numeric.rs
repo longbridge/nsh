@@ -433,7 +433,9 @@ fn decimals(x: f64) -> i32 {
     // a millisecond on a Unix timestamp still counts. Scaling a large
     // value can itself round by a few units in the last place.
     let tolerance = |v: f64| (1e-9 * v).clamp(1e-9, 1e-6).max(4.0 * f64::EPSILON * v);
-    while d < 10 && (v - v.round()).abs() > tolerance(v) {
+    // Tolerance can hide rounding noise near an integer, but a nonzero
+    // step still needs its first significant digit before we round it.
+    while d < 10 && v != 0.0 && (v < 0.5 || (v - v.round()).abs() > tolerance(v)) {
         v *= 10.0;
         d += 1;
     }
@@ -567,6 +569,16 @@ mod tests {
         // No step: any value in the range.
         let free = linear(0.0, 1.0, 0.0);
         assert_eq!(free.snap(0.123), 0.123);
+    }
+
+    #[test]
+    fn small_steps_keep_their_first_significant_digit() {
+        let r = linear(0.0, 1e-8, 1e-10);
+        assert_eq!(r.step_by(0.0, 1.0), 1e-10);
+        assert_eq!(r.snap(2.1e-10), 2e-10);
+        assert_eq!(r.format(1e-10), "0.0000000001");
+        assert_eq!(steps(1e-9, 1.0), 1e-9);
+        assert_eq!(steps(1e-9, 10.0), 1e-8);
     }
 
     #[test]

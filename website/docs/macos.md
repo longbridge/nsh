@@ -113,7 +113,8 @@ while it is off.
 A click on the panel collapses it to a pill with the frame rate alone, green, amber or red as the frames' 95th percentile
 main-thread time is within half of one refresh, within it, or over it (the bars' colors); another click expands it.
 VoiceOver reads it as a button with that value and presses it the same way. The panel takes the clicks on it and no
-others: the rest of the app gets the mouse as it does without it. The app sets how it shows with `setFpsMode`
+others: the rest of the app gets the mouse as it does without it. In `nsh test --target macos --fps`,
+test actions such as `app.press()` reach controls under the panel. The app sets how it shows with `setFpsMode`
 (`"expanded"`, `"collapsed"`, or `"hidden"`, which shows nothing while it still measures and logs; Rust:
 `set_fps_mode(FpsMode::Collapsed)`, `AppView::set_fps_mode` when embedding), now and whenever it shows later;
 `NSH_FPS=collapsed` or `NSH_FPS=hidden` start it so.
@@ -314,6 +315,12 @@ never launches at login; the runner of the apps `nsh package` builds sets it.
 `AppOptions::cache` (or `AppView::set_cache`, for the apps loaded next) sets where the apps keep their caches, the
 [images they download](./images-and-assets.md#kept-on-disk), and how much each keeps (`CacheOptions`: the system's
 cache directory and 256 MiB of images by default).
+
+What the `fetch` of an embedded TSX app keeps is its own: its cookies, in memory and shared by the views that run the
+same app, and its HTTP cache, in `http` beside its images. Neither is your app's or another app's (apps without an id
+share them, as they share their storage). Its images download with the same cookies. To give an app the session of a user
+signed in to yours, hand it a token through `AppView::host`, which it sends in a header. An embedded Rust root is your
+app's own code, and uses your app's cookies and cache, as `run_app` does.
 
 The app's [anchored overlays](../elements/overlay.md) (menus, popovers, a `Select`'s list, tooltips) reach past your
 window's edges, each in a borderless panel of its own over it, as the system's menus show. The panels are child windows

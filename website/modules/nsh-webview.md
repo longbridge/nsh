@@ -66,8 +66,8 @@ mount(() => (
 | `injectedJavaScriptBeforeContentLoaded` | `string` | | Runs before each page's own scripts. |
 | `userAgent` | `string` | platform's | The user agent string. |
 | `scrollable` | `boolean` | `true` | The user can scroll the page. Off, the page still receives its touches, so its own drag handlers (sliders, sortable lists) work, and its scripts still scroll it. Inside a `Scroll`, a drag the page does not use (for its own scroll areas, or claimed with `preventDefault` or `touch-action: none`) scrolls the `Scroll`, as on iOS. |
-| `javaScriptEnabled` | `boolean` | `true` | Pages run scripts. |
-| `incognito` | `boolean` | `false` | The pages' website data (cookies, storage, the cache) lives only as long as the web view, apart from the app's; on Android the web view loads without the HTTP cache and saves no form data ([website data](../docs/web-view-and-video.md#website-data)). Read when the web view is made. |
+| `javaScriptEnabled` | `boolean` | `true` | Pages run scripts. Off, a page's own scripts do not run; the app's (`injectedJavaScript`, `injectJavaScript`) still do on iOS, macOS and Linux, and do not on Android and the web; Windows has not been checked ([running only the app's scripts](../docs/web-view-and-video.md#running-only-the-apps-scripts)). |
+| `incognito` | `boolean` | `false` | The pages' website data (cookies, storage, the cache) lives only as long as the web view, apart from the app's; on Windows the incognito web views open at the same time share theirs; on Android cookies and storage stay the app's, and the web view only loads without the HTTP cache and saves no form data ([website data](../docs/web-view-and-video.md#website-data)). Read when the web view is made. |
 | `zoomable` | `boolean` | `false` | The person can pinch to zoom the page, also past its viewport's scale limits: built-in zoom without on-screen buttons on Android, the viewport's limits ignored on iOS, magnification on macOS. Off keeps each platform's own behavior (Android and macOS do not zoom, iOS zooms as far as the viewport allows, Windows zooms). Read when the web view is made. |
 | `ios` | `{ allowsBackForwardNavigationGestures?: boolean }` | | iOS only: swipe from the edges to go back and forward. |
 | `desktop` | `{ allowsBackForwardNavigationGestures?: boolean }` | | macOS: two-finger trackpad swipes go back and forward; Windows: touchscreen swipes; Linux: touchpad swipes. |
@@ -171,6 +171,24 @@ Same-document history updates, subframe loads and refused navigations keep it
 running. Its result is the page's: treat it as untrusted input. The page's Content
 Security Policy applies to the script. `injectJavaScript(script)` runs a script
 without waiting for it.
+
+`timeout` ends the wait, not the script: a loop that never returns blocks its page
+for good. On macOS 27.2 it also keeps a CPU core busy after the web view is removed,
+until the app quits ([WebKit bug 325090](https://bugs.webkit.org/show_bug.cgi?id=325090),
+fixed in WebKit's sources). Run work that may take long in a `Worker`, on data the
+script copies out of the page: `terminate()` stops it at any point.
+
+```tsx
+const { value: count } = await web.evaluate(`
+  new Promise((resolve, reject) => {
+    const source = "onmessage = e => { postMessage(e.data.split('hello').length - 1) }";
+    const worker = new Worker(URL.createObjectURL(new Blob([source])));
+    const late = setTimeout(() => { worker.terminate(); reject(new Error("too slow")); }, 2000);
+    worker.onmessage = e => { clearTimeout(late); worker.terminate(); resolve(e.data); };
+    worker.postMessage(document.body.textContent);
+  })
+`);
+```
 
 `WebView.evaluateAvailable()` resolves whether this platform evaluates scripts
 in web views: iOS, Android, macOS, Windows (WebView2) and Linux (WebKitGTK) do. A failure rejects with an `Error`

@@ -23,6 +23,7 @@ mod app;
 mod audio;
 mod canvas;
 mod chrome;
+mod composite;
 mod decor;
 mod desktop_file;
 #[cfg(feature = "dev")]
@@ -48,6 +49,7 @@ mod native;
 mod navigation;
 mod notifications;
 mod popup;
+mod popup_present;
 mod presenting;
 mod quit_request;
 mod scroll;
@@ -70,6 +72,7 @@ mod transition;
 mod tray;
 mod view;
 mod window;
+mod x11;
 #[cfg(feature = "dev")]
 mod xtest;
 

@@ -276,6 +276,7 @@ fn root_call(method: &str) {
             if surface.standalone.get() {
                 crate::window::reopen(&surface);
             } else if let Some(window) = surface.root.root().and_downcast::<gtk::Window>() {
+                crate::window::forget_minimized(&window);
                 window.present();
             }
         }

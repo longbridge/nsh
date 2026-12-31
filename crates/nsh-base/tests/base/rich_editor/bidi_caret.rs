@@ -301,6 +301,27 @@ fn heads(
 //   1 2 3 4 5/13 12 11 10 9 8 7 6
 
 #[test]
+fn visual_arrows_cross_concealed_text_in_one_step() {
+    use nsh_base::rich_editor::state::{Decoration, DecorationSet, PluginSpec};
+
+    struct Delimiters;
+    impl PluginSpec for Delimiters {
+        fn decorations(&self, state: &EditorState) -> Option<DecorationSet> {
+            Some(DecorationSet::create(
+                state.doc(),
+                vec![Decoration::conceal(1, 3), Decoration::conceal(5, 7)],
+            ))
+        }
+    }
+
+    let (mut app, ed) = open(paragraphs(&["**مر**"]), Os::Linux);
+    ed.update_state(ed.state().reconfigure(vec![Arc::new(Delimiters)]).unwrap());
+    app.wait_for("text:مر").unwrap();
+    assert_eq!(heads(&mut app, &ed, 1, "left", 2), [4, 7]);
+    assert_eq!(heads(&mut app, &ed, 7, "right", 2), [4, 3]);
+}
+
+#[test]
 fn left_goes_left_through_arabic_after_latin() {
     let (mut app, ed) = open(paragraphs(&["abc مرحبا بك"]), Os::Linux);
     assert_eq!(

@@ -19,9 +19,10 @@ use dispatch2::{DispatchQueue, DispatchQueueGlobalPriority, GlobalQueueIdentifie
 use nsh_core::{
     ImageData, ImageSource, NodeId, ResizeMode,
     geometry::{Points, Size},
-    image::{CacheHeaders, DiskCache, Fetched, Lookup},
+    image::{CacheHeaders, DiskCache, Fetched, Lookup, loader},
 };
 use nsh_platform_apple::{
+    http_store,
     image_source::{self, source_size},
     notifications::{ICON_PIXELS, IconLoaded},
 };
@@ -34,9 +35,9 @@ use objc2_core_foundation::{
 };
 use objc2_core_graphics::CGImage;
 use objc2_foundation::{
-    NSCache, NSData, NSDataReadingOptions, NSError, NSHTTPURLResponse, NSMutableURLRequest,
-    NSObject, NSObjectProtocol, NSString, NSURL, NSURLRequest, NSURLResponse, NSURLSession,
-    NSURLSessionDataDelegate, NSURLSessionDataTask, NSURLSessionDelegate,
+    NSCache, NSCachedURLResponse, NSData, NSDataReadingOptions, NSError, NSHTTPURLResponse,
+    NSMutableURLRequest, NSObject, NSObjectProtocol, NSString, NSURL, NSURLRequest, NSURLResponse,
+    NSURLSession, NSURLSessionDataDelegate, NSURLSessionDataTask, NSURLSessionDelegate,
     NSURLSessionResponseDisposition, NSURLSessionTask, NSURLSessionTaskDelegate,
 };
 use objc2_image_io::{
@@ -80,7 +81,7 @@ impl DecodedImage {
         }) {
             return (size.width.0, size.height.0);
         }
-        let density = source.map_or(1.0, |s| nsh_core::image::loader::density(&s.uri));
+        let density = source.map_or(1.0, |s| loader::density(&s.uri));
         let points = self.natural.points(density);
         (points.width.0, points.height.0)
     }
@@ -255,6 +256,22 @@ impl ImageCaches {
 }
 
 #[cfg(test)]
+impl DecodedImage {
+    pub(crate) fn from_test_image(image: Retained<UIImage>, width: u32, height: u32) -> Self {
+        Self {
+            image,
+            width,
+            height,
+            natural: nsh_core::image::Natural::Pixels(width, height),
+            cost: (width as usize)
+                .saturating_mul(height as usize)
+                .saturating_mul(4),
+            can_sharpen: false,
+        }
+    }
+}
+
+#[cfg(test)]
 impl ImageCaches {
     /// Keeps a decoded image and fetched bytes under `key`.
     pub(crate) fn fill(&self, key: &str) {
@@ -297,6 +314,9 @@ pub(crate) enum Request {
     Pending,
 }
 
+/// The session remote images download in: the process's, or an embedded app's.
+pub(crate) type ImageSession = Box<dyn Fn() -> Retained<NSURLSession>>;
+
 pub(crate) struct ImageLoader {
     cache: Retained<NSCache<NSString, CachedImage>>,
     /// Encoded images fetched by `Image.prefetch` / `Image.getSize`, until
@@ -312,9 +332,15 @@ pub(crate) struct ImageLoader {
     files: std::sync::Arc<nsh_core::access::MediaFiles>,
     /// The disk cache remote images go through.
     disk: Option<DiskCache>,
+    session: ImageSession,
 }
 
 impl ImageLoader {
+    /// Downloads in `session` from now on, with its cookies.
+    pub(crate) fn download_with(&mut self, session: ImageSession) {
+        self.session = session;
+    }
+
     /// Where `asset:/` URIs resolve.
     pub(crate) fn asset_base(&self) -> Option<&AssetBase> {
         self.asset_base.as_ref()
@@ -347,6 +373,7 @@ impl ImageLoader {
             access,
             files,
             disk,
+            session: Box::new(nsh_platform_apple::http_store::shared_session),
         }
     }
 
@@ -522,6 +549,7 @@ impl ImageLoader {
                 None
             }
             Some(Source::Url(url)) => Some(crate::image::download(
+                &(self.session)(),
                 id,
                 &url,
                 uri.to_owned(),
@@ -544,7 +572,7 @@ impl ImageLoader {
                     DispatchQueueGlobalPriority::Default,
                 ))
                 .exec_async(move || {
-                    let result = nsh_core::image::loader::read_file(&path, &files)
+                    let result = loader::read_file(&path, &files)
                         .map(|bytes| ns_data(&bytes))
                         .map_err(|e| format!("{}: {e}", path.display()));
                     on_main(&notify, LoadEvent::Bytes { id, uri, result });
@@ -602,6 +630,7 @@ impl ImageLoader {
             return;
         };
         let task = crate::image::download(
+            &(self.session)(),
             id,
             &url,
             uri.to_owned(),
@@ -859,28 +888,7 @@ fn first_frame(decoded: &DecodedImage) -> Result<CFRetained<CGImage>, String> {
 /// `data`'s bytes as an `NSData`, not copied: the `NSData` keeps `data`
 /// alive until it is deallocated.
 fn ns_data(data: &ImageData) -> Retained<NSData> {
-    use std::ffi::c_void;
-
-    use block2::{DynBlock, RcBlock};
-    let keep = data.clone();
-    let bytes = keep.bytes();
-    let (ptr, len) = (bytes.as_ptr() as *mut c_void, bytes.len());
-    // Dropping the block (when the NSData goes) drops `keep`.
-    let dealloc = RcBlock::new(move |_: *mut c_void, _: usize| {
-        let _ = &keep;
-    });
-    let dealloc: &DynBlock<dyn Fn(*mut c_void, usize) + 'static> = &dealloc;
-    // SAFETY: an immutable NSData only reads the bytes, which the
-    // deallocator block keeps alive (`ImageData` is shared and immutable)
-    // for as long as the NSData lives.
-    unsafe {
-        msg_send![
-            NSData::alloc(),
-            initWithBytesNoCopy: ptr,
-            length: len,
-            deallocator: dealloc,
-        ]
-    }
+    nsh_platform_apple::shared_data::shared_data(data.clone())
 }
 
 /// An object moved to another thread.
@@ -952,6 +960,39 @@ struct DownloadState {
     /// copy and checks them again before it serves it.
     redirects: Vec<String>,
     reported: Option<std::time::Instant>,
+    /// It is larger than [`loader::MAX_BYTES`]: cancelled, what it had let
+    /// go.
+    too_large: bool,
+}
+
+impl DownloadState {
+    /// Whether `more` bytes still fit; else it is over, and holds nothing.
+    fn takes(&mut self, more: u64) -> bool {
+        if self.too_large || more > loader::MAX_BYTES - self.bytes.len() as u64 {
+            self.too_large = true;
+            self.bytes = Vec::new();
+        }
+        !self.too_large
+    }
+
+    /// The next hop of `uri`'s download, granted by `access`, as the shared
+    /// loader follows them: a few, and never from `https` to `http`.
+    fn follow(&mut self, access: &nsh_engine::Access, uri: &str, next: &str) -> bool {
+        if self.redirects.len() >= loader::MAX_REDIRECTS {
+            return false;
+        }
+        let from = self.redirects.last().map_or(uri, String::as_str);
+        match loader::redirect(access, from, next) {
+            Ok(next) => {
+                self.redirects.push(next);
+                true
+            }
+            Err(refusal) => {
+                log::debug!("image: {uri}: {refusal}");
+                false
+            }
+        }
+    }
 }
 
 define_class!(
@@ -986,15 +1027,8 @@ define_class!(
             let granted = if ivars.uri.starts_with("asset:/") {
                 true
             } else {
-                let followed =
-                    next.and_then(|next| ivars.access.media_redirect(&ivars.uri, &next).ok());
-                match followed {
-                    Some(next) => {
-                        ivars.data.lock().expect("download").redirects.push(next);
-                        true
-                    }
-                    None => false,
-                }
+                let mut state = ivars.data.lock().expect("download");
+                next.is_some_and(|next| state.follow(&ivars.access, &ivars.uri, &next))
             };
             let next = if granted {
                 request as *const NSURLRequest as *mut NSURLRequest
@@ -1013,12 +1047,16 @@ define_class!(
         ) {
             let ivars = self.ivars();
             let state = std::mem::take(&mut *ivars.data.lock().expect("download"));
+            let error = match error {
+                _ if state.too_large => Some(format!("larger than {} bytes", loader::MAX_BYTES)),
+                error => error.map(|e| e.localizedDescription().to_string()),
+            };
             let result = match (&ivars.cache, error) {
                 // Delegates run on the session's queue, off the main
                 // thread: the cache's file IO is done here.
                 (Some(cache), error) => {
                     let response = match error {
-                        Some(e) => Err(e.localizedDescription().to_string()),
+                        Some(e) => Err(e),
                         None => Ok(
                             Fetched::new(state.status as u16, state.headers, state.bytes)
                                 .redirected(state.redirects),
@@ -1028,7 +1066,7 @@ define_class!(
                         .complete(&ivars.uri, &ivars.access, response)
                         .map(|b| ns_data(&b))
                 }
-                (None, Some(e)) => Err(e.localizedDescription().to_string()),
+                (None, Some(e)) => Err(e),
                 (None, None) if state.status >= 400 => Err(format!("HTTP {}", state.status)),
                 (None, None) if (300..400).contains(&state.status) => {
                     Err(format!("redirect refused (HTTP {})", state.status))
@@ -1047,6 +1085,17 @@ define_class!(
     }
 
     unsafe impl NSURLSessionDataDelegate for ImageDownload {
+        #[unsafe(method(URLSession:dataTask:willCacheResponse:completionHandler:))]
+        fn will_cache_response(
+            &self,
+            session: &NSURLSession,
+            task: &NSURLSessionDataTask,
+            proposed: &NSCachedURLResponse,
+            completion: &block2::DynBlock<dyn Fn(*mut NSCachedURLResponse)>,
+        ) {
+            http_store::store_image(session, task, proposed, completion);
+        }
+
         #[unsafe(method(URLSession:dataTask:didReceiveResponse:completionHandler:))]
         fn did_receive_response(
             &self,
@@ -1063,20 +1112,34 @@ define_class!(
                     state.headers = cache_headers(http);
                 }
             }
+            let total = state.total;
+            let fits = state.takes(total);
             drop(state);
-            completion.call((NSURLSessionResponseDisposition::Allow,));
+            completion.call((if fits {
+                NSURLSessionResponseDisposition::Allow
+            } else {
+                NSURLSessionResponseDisposition::Cancel
+            },));
         }
 
         #[unsafe(method(URLSession:dataTask:didReceiveData:))]
         fn did_receive_data(
             &self,
             _session: &NSURLSession,
-            _task: &NSURLSessionDataTask,
+            task: &NSURLSessionDataTask,
             data: &NSData,
         ) {
             let ivars = self.ivars();
             let mut state = ivars.data.lock().expect("download");
-            state.bytes.extend_from_slice(&data.to_vec());
+            if !state.takes(data.length() as u64) {
+                drop(state);
+                task.cancel();
+                return;
+            }
+            // SAFETY: the data is immutable, and only read in this call.
+            state
+                .bytes
+                .extend_from_slice(unsafe { data.as_bytes_unchecked() });
             let now = std::time::Instant::now();
             let due = state.reported.is_none_or(|t| now - t >= PROGRESS_INTERVAL);
             let done = state.total > 0 && state.bytes.len() as u64 >= state.total;
@@ -1113,10 +1176,12 @@ fn cache_headers(response: &NSHTTPURLResponse) -> CacheHeaders {
     CacheHeaders::from_pairs(pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())))
 }
 
-/// Downloads `url` with `headers` (a revalidation's conditions), through
+/// Downloads `url` in `session` with `headers` (a revalidation's conditions), through
 /// `cache` when there is one, reporting progress and then
 /// [`LoadEvent::Bytes`].
+#[allow(clippy::too_many_arguments)]
 fn download(
+    session: &NSURLSession,
     id: u64,
     url: &NSURL,
     uri: String,
@@ -1150,7 +1215,7 @@ fn download(
             &NSString::from_str(name),
         );
     }
-    let task = NSURLSession::sharedSession().dataTaskWithRequest(&request);
+    let task = session.dataTaskWithRequest(&request);
     // The task keeps its delegate until it completes.
     task.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
     task.resume();
@@ -1452,6 +1517,10 @@ fn decode(data: &CFData, d: Decoding) -> Option<DecodedImage> {
     unsafe {
         let source = CGImageSource::with_data(data, None)?;
         let (width, height) = source_size(&source);
+        if image_source::too_large_for_thumbnail(bytes, (width, height)) {
+            log::warn!("the image is too large: {width} × {height}");
+            return None;
+        }
         let shown = image_source::shown(&source, max_pixels, MAX_FRAMES);
         let yes: &CFType = kCFBooleanTrue?;
         let keys = [
@@ -1690,6 +1759,42 @@ mod tests {
             assert!(writer.finalize());
         }
         out.to_vec()
+    }
+
+    #[test]
+    fn a_download_past_the_limit_is_let_go() {
+        let mut state = DownloadState::default();
+        assert!(state.takes(loader::MAX_BYTES));
+        assert!(!state.takes(loader::MAX_BYTES + 1));
+        let mut state = DownloadState {
+            bytes: vec![0; 10],
+            ..DownloadState::default()
+        };
+        assert!(state.takes(loader::MAX_BYTES - 10));
+        assert!(!state.takes(loader::MAX_BYTES - 9));
+        assert_eq!(state.bytes.capacity(), 0);
+        // What still comes before the task is cancelled is not kept.
+        assert!(!state.takes(1));
+    }
+
+    #[test]
+    fn a_download_follows_the_redirects_the_shared_loader_does() {
+        let access = nsh_engine::Access::all();
+        let first = "https://a.example/image.png";
+        let mut state = DownloadState::default();
+        assert!(!state.follow(&access, first, "http://a.example/image.png"));
+        assert!(state.follow(&access, first, "https://b.example/image.png"));
+        assert!(!state.follow(&access, first, "http://b.example/image.png"));
+        assert_eq!(state.redirects, ["https://b.example/image.png"]);
+        // From `http`, up to `https`, then no way back.
+        let mut state = DownloadState::default();
+        assert!(state.follow(&access, "http://a.example/", "https://a.example/"));
+        assert!(!state.follow(&access, "http://a.example/", "http://a.example/"));
+        let mut state = DownloadState::default();
+        for _ in 0..loader::MAX_REDIRECTS {
+            assert!(state.follow(&access, first, first));
+        }
+        assert!(!state.follow(&access, first, first));
     }
 
     #[test]

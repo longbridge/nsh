@@ -132,7 +132,8 @@
 /* As a link in the docs' prose. */
 .effect :is(.effect__credit, .effect__photos, .effect__set) a { color: var(--doc-link); text-decoration: underline; text-decoration-color: color-mix(in srgb, currentColor 40%, transparent); text-decoration-thickness: 1px; text-underline-offset: 0.18em; }
 .effect :is(.effect__credit, .effect__photos, .effect__set) a:hover { text-decoration-color: currentColor; }
-.effect__actions { display: flex; flex-shrink: 0; gap: 0.5rem; padding-top: 0.25rem; }
+.effect__actions { display: flex; flex-wrap: wrap; flex-shrink: 0; gap: 0.5rem; padding-top: 0.25rem; }
+.effect__prompt-icon { display: contents; }
 
 .effect__body { display: grid; grid-template-columns: minmax(0, 1fr) 17rem; gap: 2.5rem 3rem; align-items: start; }
 .effect h2 { margin: 0; font-size: 1.5rem; font-weight: 620; line-height: 1.3; }

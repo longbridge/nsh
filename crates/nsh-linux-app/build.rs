@@ -40,4 +40,28 @@ fn main() {
         }
         println!("cargo:rustc-link-arg-bins=-Wl,--defsym=nsh_part_{part}=nsh_have_{part}");
     }
+    if std::env::var_os("CARGO_FEATURE_LINK_GATES").is_some() {
+        for (std_mod, feature) in [("zlib", "ZLIB"), ("crypto", "CRYPTO")] {
+            if std::env::var_os(format!("CARGO_FEATURE_{feature}")).is_some() {
+                println!(
+                    "cargo:rustc-link-arg-bins=-Wl,--defsym=nsh_std_{std_mod}=nsh_have_std_{std_mod}"
+                );
+            }
+        }
+        if std::env::var_os("CARGO_FEATURE_SHADER").is_some() {
+            println!(
+                "cargo:rustc-link-arg-bins=-Wl,--defsym=nsh_feature_shader=nsh_have_feature_shader"
+            );
+        }
+        if std::env::var_os("CARGO_FEATURE_WEBSOCKET").is_some() {
+            println!(
+                "cargo:rustc-link-arg-bins=-Wl,--defsym=nsh_feature_websocket=nsh_have_feature_websocket"
+            );
+        }
+        for extra in ["camera", "location", "photos", "push", "share", "speech"] {
+            println!(
+                "cargo:rustc-link-arg-bins=-Wl,--defsym=nsh_part_extra_{extra}=nsh_have_extra_{extra}"
+            );
+        }
+    }
 }

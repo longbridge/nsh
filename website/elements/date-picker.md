@@ -192,6 +192,9 @@ through `open`. Escape, a press outside and the backdrop still ask to close it, 
 it, while the trigger's content shows the applied one. The clear button and Delete on the trigger clear the value while
 the popup is closed, with no Apply to press, so `onChange` commits a change made while it is closed at once.
 
+To cancel a pending date and time, set `value` back to the applied value. The time field and the next day you pick
+use the restored time.
+
 A range's first press is reported with `onChangeStart({ value })`, `[start, null]`, and asks for no close: keep it as
 the pending value, so the calendar keeps showing the start and Apply has no complete range to commit yet. Enable Apply
 only while the pending value is complete, as below.

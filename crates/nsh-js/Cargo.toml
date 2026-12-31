@@ -21,8 +21,13 @@ zlib = ["quickjs-jit-stdlib/zlib", "quickjs-jit-stdlib/zlib-zstd"]
 crypto = ["quickjs-jit-stdlib/crypto"]
 # The global `WebSocket` on native hosts (tokio-tungstenite, rustls). Without
 # it, and with no host transport, the constructor throws
-# ERR_FEATURE_UNAVAILABLE_ON_PLATFORM.
-websocket = ["dep:tokio-tungstenite", "dep:rustls", "dep:rustls-platform-verifier", "dep:futures-util"]
+# ERR_FEATURE_UNAVAILABLE_ON_PLATFORM. The code follows `nsh-core`'s feature:
+# any crate that turns that one on adds the global here too.
+websocket = ["nsh-core/websocket"]
+# Route optional standard modules (`zlib`, `crypto`) through runtime-installed
+# hooks populated by Link Kit release runners (`nsh-*-app`) via linker aliases
+# so `runner_link` dead-strips unused standard modules without recompiling.
+link-gates = []
 
 [dependencies]
 rquickjs.workspace = true
@@ -60,18 +65,6 @@ quickjs-jit-stdlib = { workspace = true, features = ["url"] }
 # The heap's allocator: the system's `malloc` (as QuickJS's own).
 libc.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "time", "net", "sync", "io-util", "macros"] }
-futures-util = { workspace = true, optional = true }
-tokio-tungstenite = { workspace = true, optional = true }
-# The global `WebSocket`'s TLS: its own crypto provider (ring), since the
-# runner of an app that never imports `websocket` selects none.
-rustls = { workspace = true, optional = true }
-# Its trust roots: the system trust store, as `fetch` and the `websocket`
-# module (nsh-core). On Android the host initializes it over JNI.
-rustls-platform-verifier = { workspace = true, optional = true }
-
-# The browser uses the same QuickJS and portable standard library.
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-getrandom-stdlib.workspace = true
 
 [dev-dependencies]
 # The declarations tests read the specs' text (nsh-core `declarations`).
@@ -81,6 +74,6 @@ flate2.workspace = true
 zstd.workspace = true
 # The typed API check reads the crate's public API.
 syn = { workspace = true, features = ["visit"] }
-nsh-base = { workspace = true, features = ["editor", "highlight", "plot", "rich-editor", "term"] }
+nsh-base = { workspace = true, features = ["editor", "emoji-picker", "highlight", "plot", "rich-editor", "term"] }
 # The named time zones' data, as the toolchain packs it (`nsh_i18n::zones`).
 nsh-i18n = { workspace = true, features = ["build"] }

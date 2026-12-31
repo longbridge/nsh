@@ -22,12 +22,14 @@ use axum::{
 use tokio::sync::broadcast;
 
 use crate::{
+    host_token::{ASSETS_ROUTE, Admission, HostToken, admit},
     protocol::{
         ATTACH_PATH, AttachHost, AttachReply, AttachRequest, BundleFormat, ClientMessage,
         FetchReply, HostPlatform, LogLevel, MAX_MESSAGE_SIZE, PROTOCOL_VERSION, RunningBuild,
         ServerMessage, StepOutcome, TestNetwork, TestStep, WS_PATH,
     },
     range::no_delay,
+    terminal,
 };
 
 /// What a dev host did, for the server's owner to show ([`DevServer::start`]).
@@ -190,6 +192,8 @@ struct Shared {
     /// development session ([`DevServer::set_attach_token`]); `None`: it
     /// takes no attached steps.
     attach_token: Mutex<Option<String>>,
+    /// What hosts on other machines need, and which are connected.
+    host_token: Arc<HostToken>,
     /// The connected hosts, oldest first.
     hosts: Mutex<Vec<ConnectedHost>>,
     /// The steps waiting for an outcome, by id: their host's connection and
@@ -245,10 +249,46 @@ impl DevServer {
     /// whose page is not the server's own ([`allowed_origin`]); the other
     /// paths refuse a `Host` that is not an IP address or `localhost`
     /// ([`address_host`]).
+    ///
+    /// Any machine that reaches `addr` is answered: to listen on the
+    /// network, use [`DevServer::start_with_host_token`].
     pub fn start(
         addr: SocketAddr,
         bytecode_version: impl Into<String>,
         assets_root: Option<std::path::PathBuf>,
+        on_event: impl Fn(ClientEvent) + Send + Sync + 'static,
+    ) -> io::Result<DevServer> {
+        Self::start_with(addr, bytecode_version, assets_root, None, on_event)
+    }
+
+    /// [`DevServer::start`] answering other machines only when they bring
+    /// `token`, from its first connection on: in the query of the URL they
+    /// connect to ([`crate::protocol::HOST_TOKEN_QUERY`]), or for the web host in
+    /// the cookie its page got by opening such a URL. This machine
+    /// (connections from a loopback address) needs none. `token` is
+    /// ASCII letters and digits, which a URL and a cookie carry as they are.
+    pub fn start_with_host_token(
+        addr: SocketAddr,
+        bytecode_version: impl Into<String>,
+        assets_root: Option<std::path::PathBuf>,
+        token: impl Into<String>,
+        on_event: impl Fn(ClientEvent) + Send + Sync + 'static,
+    ) -> io::Result<DevServer> {
+        let token = token.into();
+        if token.is_empty() || !token.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a host token is letters and digits",
+            ));
+        }
+        Self::start_with(addr, bytecode_version, assets_root, Some(token), on_event)
+    }
+
+    fn start_with(
+        addr: SocketAddr,
+        bytecode_version: impl Into<String>,
+        assets_root: Option<std::path::PathBuf>,
+        host_token: Option<String>,
         on_event: impl Fn(ClientEvent) + Send + Sync + 'static,
     ) -> io::Result<DevServer> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -274,6 +314,7 @@ impl DevServer {
             prompting: AtomicUsize::new(0),
             restart_ready: AtomicBool::new(false),
             attach_token: Mutex::new(None),
+            host_token: Arc::new(HostToken::new(host_token)),
             hosts: Mutex::default(),
             steps: Mutex::default(),
             next_step: AtomicU64::new(1),
@@ -805,6 +846,7 @@ pub(crate) fn wants_page(method: &Method, uri: &Uri, headers: &HeaderMap) -> boo
 
 async fn upgrade(
     ws: WebSocketUpgrade,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     State(shared): State<Arc<Shared>>,
 ) -> Response {
@@ -821,6 +863,7 @@ async fn upgrade(
     ws.max_message_size(MAX_MESSAGE_SIZE)
         .max_frame_size(MAX_MESSAGE_SIZE)
         .on_upgrade(move |socket| async move {
+            let _connected = shared.host_token.connect(peer);
             if let Err(err) = serve_client(socket, shared).await {
                 log::debug!("dev client disconnected: {err}");
             }
@@ -837,15 +880,24 @@ fn serve(
     let addr = listener.local_addr()?;
     // The layer wraps the routes and the fallback added before it; `/ws`
     // checks a browser's `Origin` itself ([`allowed_origin`]).
+    let admission = Admission {
+        hosts: shared.host_token.clone(),
+        port: addr.port(),
+    };
+    let admit = axum::middleware::from_fn_with_state(admission, admit);
     let app = Router::new()
         .route("/bundle.js", get(bundle_source))
-        .route("/assets/{*path}", get(asset))
-        .route(ATTACH_PATH, get(attach_upgrade))
+        .route(ASSETS_ROUTE, get(asset))
         .fallback(web_file)
+        // Every route above needs the token from another machine, one added
+        // later too; `/attach` takes no other machine at all.
+        .layer(admit.clone())
+        .route(ATTACH_PATH, get(attach_upgrade))
         .layer(axum::middleware::from_fn(addresses_only))
-        .route(WS_PATH, get(upgrade))
+        .route(WS_PATH, get(upgrade).layer(admit))
         .with_state(shared.clone())
-        // `/attach` takes only this machine's connections.
+        // `/attach` takes only this machine's connections, and the others
+        // need the token from another.
         .into_make_service_with_connect_info::<SocketAddr>();
     runtime.spawn(async move {
         if let Err(err) = axum::serve(listener.tap_io(no_delay), app).await {
@@ -933,6 +985,38 @@ fn host_name(host: &str) -> Option<&str> {
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
+/// Decodes a host's message. What it holds for people to read is made fit
+/// for a terminal here, before anything of the server's owner sees it
+/// ([`terminal`]); what a query gives and the app's requests are data and
+/// stay exact.
+fn received(text: &str) -> serde_json::Result<ClientMessage> {
+    let clean = |text: &mut String| {
+        if let std::borrow::Cow::Owned(cleaned) = terminal::message(text) {
+            *text = cleaned;
+        }
+    };
+    let mut received = serde_json::from_str(text)?;
+    match &mut received {
+        ClientMessage::Hello { device, .. } => *device = terminal::label(device),
+        ClientMessage::Log {
+            target, message, ..
+        } => {
+            *target = terminal::label(target);
+            clean(message);
+        }
+        ClientMessage::StepDone {
+            outcome: StepOutcome::Failed { message },
+            ..
+        } => clean(message),
+        ClientMessage::Trace { items } => items.iter_mut().for_each(clean),
+        ClientMessage::StepDone { .. }
+        | ClientMessage::Fetch { .. }
+        | ClientMessage::FetchCancel { .. }
+        | ClientMessage::Reload => {}
+    }
+    Ok(received)
+}
+
 async fn serve_client(mut socket: WebSocket, shared: Arc<Shared>) -> Result<(), BoxError> {
     let hello = tokio::time::timeout(Duration::from_secs(5), socket.recv())
         .await
@@ -951,7 +1035,7 @@ async fn serve_client(mut socket: WebSocket, shared: Arc<Shared>) -> Result<(), 
         attach,
         running,
         reload_prompt,
-    } = serde_json::from_str(&text)?
+    } = received(&text)?
     else {
         return Err("expected hello".into());
     };
@@ -1010,7 +1094,7 @@ async fn serve_client(mut socket: WebSocket, shared: Arc<Shared>) -> Result<(), 
     let (step_tx, mut steps) = tokio::sync::mpsc::unbounded_channel();
     let testing = tests && test;
     let takes_steps = testing || (attach && attachable);
-    let _connection = Connection::new(
+    let connection = Connection::new(
         &shared,
         &device,
         host.platform,
@@ -1052,11 +1136,15 @@ async fn serve_client(mut socket: WebSocket, shared: Arc<Shared>) -> Result<(), 
     if shared.restart_ready.load(Ordering::Relaxed) {
         send_event(&mut socket, &shared, &mut host, &Event::RestartReady).await?;
     }
+    let mut pending_step = None;
     loop {
+        // A build and then a step can arrive between select! polling
+        // events and polling steps. Check for builds again after taking
+        // the step, keeping it ahead of any later steps.
+        if let Some(step) = pending_step.take_if(|_| events.is_empty()) {
+            send(&mut socket, &step).await?;
+        }
         tokio::select! {
-            // In this order: a step taken after a build was published goes
-            // out after the build, so it acts on the app that build runs
-            // (both may be waiting by the time the loop looks).
             biased;
             event = events.recv() => match event {
                 Ok(event) => send_event(&mut socket, &shared, &mut host, &event).await?,
@@ -1068,14 +1156,18 @@ async fn serve_client(mut socket: WebSocket, shared: Arc<Shared>) -> Result<(), 
                 }
                 Err(broadcast::error::RecvError::Closed) => return Ok(()),
             },
-            Some(step) = steps.recv() => send(&mut socket, &step).await?,
+            Some(step) = steps.recv(), if pending_step.is_none() => pending_step = Some(step),
             msg = socket.recv() => match msg {
-                Some(Ok(Message::Text(text))) => match serde_json::from_str(&text) {
+                Some(Ok(Message::Text(text))) => match received(&text) {
                     Ok(ClientMessage::Log { level, target, message }) => {
                         (shared.on_event)(ClientEvent::Log(ClientLog { device: device.clone(), level, target, message }));
                     }
                     Ok(ClientMessage::StepDone { id, outcome }) => {
-                        if let Some((_, waiting)) = shared.steps.lock().expect("steps lock").remove(&id) {
+                        // Only the host a step went to ends it.
+                        let mut steps = shared.steps.lock().expect("steps lock");
+                        if steps.get(&id).is_some_and(|(host, _)| *host == connection.id)
+                            && let Some((_, waiting)) = steps.remove(&id)
+                        {
                             let _ = waiting.send(outcome);
                         }
                     }
@@ -1383,7 +1475,7 @@ async fn serve_attach(mut socket: WebSocket, shared: Arc<Shared>) -> Result<(), 
 
 /// Whether `given` is the session's token, compared in a time that does not
 /// depend on where they differ.
-fn same_token(expected: &str, given: &str) -> bool {
+pub(crate) fn same_token(expected: &str, given: &str) -> bool {
     expected.len() == given.len()
         && expected
             .bytes()

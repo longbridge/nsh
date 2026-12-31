@@ -49,13 +49,14 @@ pub(crate) fn clear_thread_cache() {
 
 use std::{
     cell::{OnceCell, RefCell},
-    hash::Hasher,
+    hash::{Hash, Hasher},
 };
 
 use nsh_core::{
-    BorderStyle, Borders, Bounds, ClipPath, Color, CornerRadii, CornerShape, Outline, Point,
-    Points, Size,
+    BorderStyle, Borders, Bounds, ClipPath, Color, CornerRadii, CornerShape, Gradient,
+    GradientKind, GradientSize, Outline, Point, Points, Size,
     canvas::FillRule,
+    geometry::{AbsoluteLength, DefiniteLength},
     shape::{self, Segment},
 };
 use rustc_hash::FxHasher;
@@ -195,10 +196,28 @@ pub(crate) fn mask_brush(cx: &DrawCx<'_>, state: &ViewState) -> Option<ID2D1Brus
 fn paint_brush(cx: &DrawCx<'_>, paint: Paint) -> Option<ID2D1Brush> {
     match paint {
         Paint::Brush(brush) => Some(brush),
-        // A conic gradient's bitmap covers the box in its points.
+        // A bitmap covering the box in its points (conic gradient or composited
+        // `backgroundClip: "text"` layers).
         Paint::Bitmap(baked) => {
+            // SAFETY: COM calls on a live bitmap.
+            let (px, (dx, dy)) = unsafe {
+                let px = baked.bitmap.GetPixelSize();
+                let (mut dx, mut dy) = (96.0, 96.0);
+                baked.bitmap.GetDpi(&mut dx, &mut dy);
+                (px, (dx, dy))
+            };
+            let max_w = if dx > 0.0 {
+                px.width as f32 * 96.0 / dx
+            } else {
+                baked.width
+            };
+            let max_h = if dy > 0.0 {
+                px.height as f32 * 96.0 / dy
+            } else {
+                baked.height
+            };
             let props = D2D1_IMAGE_BRUSH_PROPERTIES {
-                sourceRectangle: rect_f(0.0, 0.0, baked.width, baked.height),
+                sourceRectangle: rect_f(0.0, 0.0, baked.width.min(max_w), baked.height.min(max_h)),
                 extendModeX: D2D1_EXTEND_MODE_CLAMP,
                 extendModeY: D2D1_EXTEND_MODE_CLAMP,
                 interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
@@ -215,6 +234,268 @@ fn paint_brush(cx: &DrawCx<'_>, paint: Paint) -> Option<ID2D1Brush> {
     }
 }
 
+/// Most pixels along a side of a composited `backgroundClip: "text"` bitmap.
+const MAX_TEXT_CLIP_SIDE: u32 = 4096;
+/// Most total pixels in a composited `backgroundClip: "text"` bitmap (16 MiB BGRA).
+const MAX_TEXT_CLIP_PIXELS: u64 = 4 * 1024 * 1024;
+
+/// Pixel dimensions and DPI for baking a `w` x `h` (points) multi-layer
+/// `backgroundClip: "text"` background at `scale` pixels per point, bounded
+/// by `max_bitmap_size`, [`MAX_TEXT_CLIP_SIDE`], and [`MAX_TEXT_CLIP_PIXELS`].
+fn text_clip_surface(w: f32, h: f32, scale: f32, max_bitmap_size: u32) -> ((u32, u32), (f32, f32)) {
+    let base = scale.max(0.01);
+    let max_side = max_bitmap_size.clamp(1, MAX_TEXT_CLIP_SIDE);
+    let mut sx = base.min(max_side as f32 / w);
+    let mut sy = base.min(max_side as f32 / h);
+    let area = (f64::from(w) * f64::from(sx)) * (f64::from(h) * f64::from(sy));
+    let area_clamped = area > MAX_TEXT_CLIP_PIXELS as f64;
+    if area_clamped {
+        let factor = (MAX_TEXT_CLIP_PIXELS as f64 / area).sqrt() as f32;
+        sx *= factor;
+        sy *= factor;
+    }
+    let round_px = |len: f32, s: f32| {
+        let px = if area_clamped {
+            (len * s).floor()
+        } else {
+            (len * s).ceil()
+        };
+        (px.max(1.0) as u32).min(max_side)
+    };
+    let px_w = round_px(w, sx);
+    let px_h = round_px(h, sy);
+    // Keep exact native DPI whenever the pixel count covers the full box at
+    // native scale; when downscaled, match the bitmap's DIP size to `(w, h)`.
+    let dpi_x = if !area_clamped && sx == base && px_w as f32 >= w * sx {
+        96.0 * sx
+    } else {
+        96.0 * px_w as f32 / w
+    };
+    let dpi_y = if !area_clamped && sy == base && px_h as f32 >= h * sy {
+        96.0 * sy
+    } else {
+        96.0 * px_h as f32 / h
+    };
+    ((px_w, px_h), (dpi_x, dpi_y))
+}
+
+fn length_is_finite(len: DefiniteLength) -> bool {
+    match len {
+        DefiniteLength::Absolute(AbsoluteLength::Points(p)) => p.0.is_finite(),
+        DefiniteLength::Absolute(AbsoluteLength::Rems(r)) => r.0.is_finite(),
+        DefiniteLength::Fraction(f) => f.0.is_finite(),
+    }
+}
+
+/// True when `g` is drawable and every stop has full alpha, so nothing
+/// painted beneath `g` can show through it.
+fn gradient_is_opaque(g: &Gradient) -> bool {
+    if g.stops.len() < 2
+        || !g
+            .stops
+            .iter()
+            .all(|s| s.color.0 & 0xff == 0xff && s.position.is_none_or(length_is_finite))
+    {
+        return false;
+    }
+    match g.kind {
+        GradientKind::Linear { angle } => angle.0.is_finite(),
+        GradientKind::LinearCorner { .. } => true,
+        GradientKind::Radial { size, x, y, .. } => {
+            x.0.is_finite()
+                && y.0.is_finite()
+                && match size {
+                    GradientSize::Radii { x, y } => length_is_finite(x) && length_is_finite(y),
+                    _ => true,
+                }
+        }
+        GradientKind::Conic { from, x, y } => {
+            from.0.is_finite() && x.0.is_finite() && y.0.is_finite()
+        }
+    }
+}
+
+/// Trims `bg` and any lower gradients obscured by the topmost opaque gradient
+/// in `gradients` (CSS top-first order).
+fn visible_text_clip_layers(bg: Color, gradients: &[Gradient]) -> (Color, &[Gradient]) {
+    match gradients.iter().position(gradient_is_opaque) {
+        Some(end) => (Color::TRANSPARENT, &gradients[..=end]),
+        None => {
+            let bg = if bg.is_transparent() {
+                Color::TRANSPARENT
+            } else {
+                bg
+            };
+            (bg, gradients)
+        }
+    }
+}
+
+/// Cache key of a composited `backgroundClip: "text"` background.
+fn text_clip_key(
+    w: f32,
+    h: f32,
+    px: (u32, u32),
+    dpi: (f32, f32),
+    bg: Color,
+    gradients: &[Gradient],
+) -> u64 {
+    let (bg, gradients) = visible_text_clip_layers(bg, gradients);
+    let mut hasher = FxHasher::default();
+    hasher.write_u8(b't');
+    hasher.write_u32(w.to_bits());
+    hasher.write_u32(h.to_bits());
+    hasher.write_u32(px.0);
+    hasher.write_u32(px.1);
+    hasher.write_u32(dpi.0.to_bits());
+    hasher.write_u32(dpi.1.to_bits());
+    hasher.write_u32(bg.0);
+    let count = gradients.iter().filter(|g| g.stops.len() >= 2).count();
+    hasher.write_usize(count);
+    for g in gradients.iter().filter(|g| g.stops.len() >= 2) {
+        hasher.write_u8(g.repeating as u8);
+        match g.kind {
+            GradientKind::Linear { angle } => {
+                hasher.write_u8(0);
+                hasher.write_u32(angle.0.to_bits());
+            }
+            GradientKind::LinearCorner { right, bottom } => {
+                hasher.write_u8(1);
+                hasher.write_u8(right as u8);
+                hasher.write_u8(bottom as u8);
+            }
+            GradientKind::Radial { circle, size, x, y } => {
+                hasher.write_u8(2);
+                hasher.write_u8(circle as u8);
+                hasher.write_u32(x.0.to_bits());
+                hasher.write_u32(y.0.to_bits());
+                match size {
+                    GradientSize::ClosestSide => hasher.write_u8(0),
+                    GradientSize::ClosestCorner => hasher.write_u8(1),
+                    GradientSize::FarthestSide => hasher.write_u8(2),
+                    GradientSize::FarthestCorner => hasher.write_u8(3),
+                    GradientSize::Radii { x, y } => {
+                        hasher.write_u8(4);
+                        x.hash(&mut hasher);
+                        y.hash(&mut hasher);
+                    }
+                }
+            }
+            GradientKind::Conic { from, x, y } => {
+                hasher.write_u8(3);
+                hasher.write_u32(from.0.to_bits());
+                hasher.write_u32(x.0.to_bits());
+                hasher.write_u32(y.0.to_bits());
+            }
+        }
+        hasher.write_usize(g.stops.len());
+        for s in &g.stops {
+            hasher.write_u32(s.color.0);
+            s.position.hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
+/// Composites `bg` and `gradients` (CSS top-first order, painted bottom to top)
+/// over the `w` x `h` box into a cached bitmap for `backgroundClip: "text"`.
+fn bake_text_clip_background(
+    cx: &DrawCx<'_>,
+    bg: Color,
+    gradients: &[Gradient],
+    w: f32,
+    h: f32,
+) -> Option<Baked> {
+    let (bg, gradients) = visible_text_clip_layers(bg, gradients);
+    // SAFETY: a COM call on the live context.
+    let max_bitmap_size = unsafe { cx.dc.GetMaximumBitmapSize() };
+    let (px, dpi) = text_clip_surface(w, h, cx.scale, max_bitmap_size);
+    let key = text_clip_key(w, h, px, dpi, bg, gradients);
+    cache::get_or_make(key, || {
+        layer::with_context(cx.gfx, |dc| {
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: dpi.0,
+                dpiY: dpi.1,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                colorContext: std::mem::ManuallyDrop::new(None),
+            };
+            // SAFETY: a COM call on the offscreen context with valid dimensions.
+            let bitmap = unsafe {
+                dc.CreateBitmap(
+                    D2D_SIZE_U {
+                        width: px.0,
+                        height: px.1,
+                    },
+                    None,
+                    0,
+                    &props,
+                )
+            }
+            .map_err(|err| log::debug!("decor: text-clip bitmap not made: {err}"))
+            .ok()?;
+            let bmp_w = px.0 as f32 * 96.0 / dpi.0;
+            let bmp_h = px.1 as f32 * 96.0 / dpi.1;
+            let fill_rect = rect_f(0.0, 0.0, w.max(bmp_w), h.max(bmp_h));
+            let inner_scale = (dpi.0.max(dpi.1) / 96.0).max(0.01);
+            // SAFETY: COM calls on the offscreen context; `EndDraw` always
+            // closes `BeginDraw` below and `SetTarget(None)` detaches `bitmap`.
+            unsafe {
+                dc.SetTarget(&bitmap);
+                dc.SetDpi(dpi.0, dpi.1);
+                dc.BeginDraw();
+                dc.SetTransform(&Matrix3x2::identity());
+                dc.Clear(Some(&color_f(Color::TRANSPARENT)));
+            }
+            let drawn = match cx.nested(dc, inner_scale) {
+                Ok(inner) => {
+                    let mut painted = false;
+                    if !bg.is_transparent() {
+                        // SAFETY: a COM call between BeginDraw and EndDraw.
+                        unsafe { inner.dc.FillRectangle(&fill_rect, inner.solid(bg)) };
+                        painted = true;
+                    }
+                    for g in gradients.iter().rev() {
+                        if let Some(paint) = gradient::paint(&inner, g, w, h)
+                            && let Some(brush) = paint_brush(&inner, paint)
+                        {
+                            // SAFETY: a COM call between BeginDraw and EndDraw.
+                            unsafe { inner.dc.FillRectangle(&fill_rect, &brush) };
+                            painted = true;
+                        }
+                    }
+                    painted
+                }
+                Err(err) => {
+                    log::debug!("decor: text-clip pass not started: {err}");
+                    false
+                }
+            };
+            // SAFETY: closes the `BeginDraw` above and detaches the target.
+            let ended = unsafe {
+                let res = dc.EndDraw(None, None);
+                dc.SetTarget(None);
+                res
+            };
+            if let Err(err) = ended {
+                log::debug!("decor: text-clip bitmap not drawn: {err}");
+                return None;
+            }
+            drawn.then_some(Baked {
+                bitmap,
+                x: 0.0,
+                y: 0.0,
+                width: w,
+                height: h,
+            })
+        })
+        .flatten()
+    })
+}
+
 /// Whether `state` paints its background inside its text's glyphs
 /// (`backgroundClip: "text"`) instead of its box.
 pub(crate) fn clips_background_to_text(state: &ViewState) -> bool {
@@ -227,27 +508,49 @@ pub(crate) fn clips_background_to_text(state: &ViewState) -> bool {
 }
 
 /// The brush a `backgroundClip: "text"` view draws its glyphs with, in its
-/// coordinates: its topmost background gradient, else its background
-/// color. Direct2D fills a glyph run with one brush, so lower gradient
-/// layers do not show. `None` when the view does not clip its background
-/// to its text, or has no background.
+/// coordinates: its visible background layers composited bottom to top as in
+/// CSS, stopping at the topmost opaque layer. When only one solid color or one
+/// gradient is visible (including an opaque topmost gradient over a fallback
+/// `backgroundColor` or lower gradients), returns a direct brush with no
+/// offscreen composite bitmap; otherwise composites the visible layers into a
+/// cached bitmap wrapped in an image brush. `None` when the view does not clip
+/// its background to its text, has an empty box, or has no visible background.
 pub(crate) fn text_clip_brush(cx: &DrawCx<'_>, state: &ViewState) -> Option<ID2D1Brush> {
     if !clips_background_to_text(state) {
         return None;
     }
     let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
-    let gradients = state
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let bg = state.background();
+    let mut gradients = state
         .style
         .effects
         .as_deref()
         .map_or(&[][..], |e| &e.background_images[..]);
-    if let Some(brush) = gradients
-        .iter()
-        .find_map(|g| paint_brush(cx, gradient::paint(cx, g, w, h)?))
-    {
-        return Some(brush);
+    while let Some(pos) = gradients.iter().position(|g| g.stops.len() >= 2) {
+        let top = &gradients[pos];
+        let lower = &gradients[pos + 1..];
+        let has_lower = !bg.is_transparent() || lower.iter().any(|g| g.stops.len() >= 2);
+        // Fast path: when the topmost drawable gradient is opaque or nothing
+        // lies beneath it, return its direct brush without baking an offscreen
+        // composite bitmap. If painting `top` fails, fall through to `lower`.
+        if gradient_is_opaque(top) || !has_lower {
+            if let Some(paint) = gradient::paint(cx, top, w, h)
+                && let Some(brush) = paint_brush(cx, paint)
+            {
+                return Some(brush);
+            }
+            gradients = lower;
+            continue;
+        }
+        // Multi-layer path: composite visible layers bottom to top before
+        // masking by the glyphs so antialiased edges never double-cover or
+        // show lower-layer halos.
+        let baked = bake_text_clip_background(cx, bg, &gradients[pos..], w, h)?;
+        return paint_brush(cx, Paint::Bitmap(baked));
     }
-    let bg = state.background();
     if bg.is_transparent() {
         return None;
     }
@@ -290,7 +593,9 @@ pub(crate) fn layered(state: &ViewState) -> bool {
 /// Draws `view` (at `world`, set on the context) offscreen, then through
 /// its filters and its blend mode.
 pub(crate) fn draw_layered(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4) {
+    let text_reference = cx.text_reference;
     let Some(list) = layer::record(cx, |inner| {
+        inner.text_reference = text_reference;
         inner.set_transform(world);
         // Filters and blend modes draw the subtree as one image: the view
         // paints all of it.
@@ -2264,5 +2569,195 @@ mod tests {
         // Translucent border fills to the border box.
         v.state_mut().style.borders.colors = [Color::rgba(0, 0, 0, 128); 4];
         assert_eq!(under_border(&v.state(), round, 1.5), 0.0);
+    }
+
+    #[test]
+    fn text_clip_surface_bounds_size_and_keeps_native_dpi() {
+        // Normal boxes keep exact native DPI at all desktop scales.
+        for scale in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+            let ((px_w, px_h), (dpi_x, dpi_y)) = text_clip_surface(140.0, 80.0, scale, 16384);
+            assert!(close(dpi_x, 96.0 * scale) && close(dpi_y, 96.0 * scale));
+            assert!(px_w as f32 * 96.0 / dpi_x + 1e-3 >= 140.0);
+            assert!(px_h as f32 * 96.0 / dpi_y + 1e-3 >= 80.0);
+        }
+
+        // Single oversized axis clamps only that axis and preserves the other.
+        let ((px_w, px_h), (dpi_x, dpi_y)) = text_clip_surface(10_000.0, 40.0, 1.0, 16384);
+        assert_eq!((px_w, px_h), (MAX_TEXT_CLIP_SIDE, 40));
+        assert!(close(dpi_y, 96.0));
+        assert!((px_w as f32 * 96.0 / dpi_x - 10_000.0).abs() < 0.01);
+
+        // Oversized 2D box bounds total pixels while preserving box DIPs.
+        let ((px_w, px_h), (dpi_x, dpi_y)) = text_clip_surface(8_000.0, 8_000.0, 1.0, 16384);
+        assert!(px_w <= MAX_TEXT_CLIP_SIDE && px_h <= MAX_TEXT_CLIP_SIDE);
+        assert!(u64::from(px_w) * u64::from(px_h) <= MAX_TEXT_CLIP_PIXELS);
+        assert!((px_w as f32 * 96.0 / dpi_x - 8_000.0).abs() < 0.01);
+        assert!((px_h as f32 * 96.0 / dpi_y - 8_000.0).abs() < 0.01);
+
+        // Tight device limit caps the bitmap side safely.
+        let ((px_w, px_h), (dpi_x, _)) = text_clip_surface(4_000.0, 100.0, 1.0, 2048);
+        assert_eq!((px_w, px_h), (2048, 100));
+        assert!((px_w as f32 * 96.0 / dpi_x - 4_000.0).abs() < 0.01);
+
+        // Sub-pixel boxes keep at least 1 x 1 pixels and finite DPI.
+        let ((px_w, px_h), (dpi_x, dpi_y)) = text_clip_surface(0.2, 0.2, 1.0, 16384);
+        assert_eq!((px_w, px_h), (1, 1));
+        assert!(dpi_x.is_finite() && dpi_x > 0.0 && dpi_y.is_finite() && dpi_y > 0.0);
+    }
+
+    #[test]
+    fn text_clip_keys_distinguish_layers_and_order() {
+        use nsh_core::{
+            ColorStop,
+            geometry::{Percentage, deg},
+        };
+        let stop = |color| ColorStop {
+            color,
+            position: None,
+        };
+        let linear = Gradient {
+            kind: GradientKind::Linear { angle: deg(90.0) },
+            stops: vec![stop(Color(0xff00_0080)), stop(Color(0x0000_ff80))],
+            repeating: false,
+        };
+        let radial = Gradient {
+            kind: GradientKind::Radial {
+                circle: true,
+                size: GradientSize::FarthestCorner,
+                x: Percentage(0.5),
+                y: Percentage(0.5),
+            },
+            stops: vec![stop(Color(0x00ff_0080)), stop(Color(0x0000_0000))],
+            repeating: false,
+        };
+        let base = text_clip_key(
+            140.0,
+            80.0,
+            (140, 80),
+            (96.0, 96.0),
+            Color(0xff00_00ff),
+            &[linear.clone(), radial.clone()],
+        );
+        // Layer order matters (CSS top-first compositing).
+        let reversed = text_clip_key(
+            140.0,
+            80.0,
+            (140, 80),
+            (96.0, 96.0),
+            Color(0xff00_00ff),
+            &[radial.clone(), linear.clone()],
+        );
+        assert_ne!(base, reversed);
+        // Base background color changes the key.
+        assert_ne!(
+            base,
+            text_clip_key(
+                140.0,
+                80.0,
+                (140, 80),
+                (96.0, 96.0),
+                Color(0x00ff_00ff),
+                &[linear.clone(), radial.clone()],
+            )
+        );
+        // DPI changes the key.
+        assert_ne!(
+            base,
+            text_clip_key(
+                140.0,
+                80.0,
+                (280, 160),
+                (192.0, 192.0),
+                Color(0xff00_00ff),
+                &[linear.clone(), radial.clone()],
+            )
+        );
+
+        // An opaque intermediate gradient omits every layer beneath it (both
+        // lower gradients and `backgroundColor`) from the cache key.
+        let opaque_mid = Gradient {
+            kind: GradientKind::Linear { angle: deg(45.0) },
+            stops: vec![stop(Color(0x7c3a_edff)), stop(Color(0xf59e_0bff))],
+            repeating: false,
+        };
+        let trimmed = text_clip_key(
+            140.0,
+            80.0,
+            (140, 80),
+            (96.0, 96.0),
+            Color::TRANSPARENT,
+            &[linear.clone(), opaque_mid.clone()],
+        );
+        assert_eq!(
+            trimmed,
+            text_clip_key(
+                140.0,
+                80.0,
+                (140, 80),
+                (96.0, 96.0),
+                Color(0xff00_00ff),
+                &[linear.clone(), opaque_mid.clone(), radial.clone()],
+            )
+        );
+        assert_eq!(
+            trimmed,
+            text_clip_key(
+                140.0,
+                80.0,
+                (140, 80),
+                (96.0, 96.0),
+                Color(0x00ff_00ff),
+                &[linear.clone(), opaque_mid],
+            )
+        );
+
+        // Even a single non-opaque stop (alpha 0xfe) keeps lower layers active.
+        let nearly_opaque = Gradient {
+            kind: GradientKind::Linear { angle: deg(45.0) },
+            stops: vec![stop(Color(0x7c3a_edff)), stop(Color(0xf59e_0bfe))],
+            repeating: false,
+        };
+        assert_ne!(
+            text_clip_key(
+                140.0,
+                80.0,
+                (140, 80),
+                (96.0, 96.0),
+                Color(0xff00_00ff),
+                &[linear.clone(), nearly_opaque.clone()],
+            ),
+            text_clip_key(
+                140.0,
+                80.0,
+                (140, 80),
+                (96.0, 96.0),
+                Color(0x00ff_00ff),
+                &[linear.clone(), nearly_opaque],
+            )
+        );
+
+        // Degenerate `< 2`-stop gradients (even with opaque stops) must never
+        // mask layers beneath them.
+        let degenerate_one_stop = Gradient {
+            kind: GradientKind::Linear { angle: deg(0.0) },
+            stops: vec![stop(Color(0x0000_ffff))],
+            repeating: false,
+        };
+        let degenerate_empty = Gradient {
+            kind: GradientKind::Linear { angle: deg(0.0) },
+            stops: Vec::new(),
+            repeating: false,
+        };
+        assert_eq!(
+            base,
+            text_clip_key(
+                140.0,
+                80.0,
+                (140, 80),
+                (96.0, 96.0),
+                Color(0xff00_00ff),
+                &[degenerate_empty, degenerate_one_stop, linear, radial,],
+            )
+        );
     }
 }

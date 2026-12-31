@@ -169,7 +169,8 @@ impl Drop for ClassObject {
 
 /// The callbacks the instance keeps, when the object is its only owner
 /// (otherwise a task or another instance keeps them alive, and they are
-/// roots).
+/// roots). Not a function that lives through a view: the view reports it,
+/// and the table has one reference of it.
 impl Trace for ClassObject {
     fn trace(&self, mark: &mut dyn FnMut(Raw)) {
         if Rc::strong_count(&self.instance) != 1 {
@@ -177,6 +178,7 @@ impl Trace for ClassObject {
         }
         self.instance.trace(&mut Tracer::new(&mut |handle| {
             if let Some(callback) = (handle as &dyn Any).downcast_ref::<JsCallback>()
+                && !callback.of_view
                 && let Some(v) = callback.peek()
             {
                 mark(v);
@@ -601,6 +603,9 @@ pub(crate) struct CallHost<'a> {
     /// The array items and fields read so far: a call reads at most
     /// [`crate::protocol::JSON_ENTRIES`], as JSON conversion does.
     entries: Cell<usize>,
+    /// The view whose prop is being converted: the functions in it live
+    /// through that view ([`new_view_callback`]).
+    view: Option<nsh_core::NodeId>,
 }
 
 impl<'a> CallHost<'a> {
@@ -612,6 +617,7 @@ impl<'a> CallHost<'a> {
             args,
             pending: Cell::new(false),
             entries: Cell::new(0),
+            view: None,
         }
     }
 
@@ -1089,7 +1095,10 @@ impl JsHost for CallHost<'_> {
             JsKind::Function => "a function".to_owned(),
             JsKind::Object => match instance_of(self.cx, from_raw(v)) {
                 Some(i) => format!("a {}", i.def().name),
-                None => "an object".to_owned(),
+                None => match web::content_class(self.cx, from_raw(v)) {
+                    Some(name) => format!("a {name}"),
+                    None => "an object".to_owned(),
+                },
             },
             JsKind::Other => "a symbol or bigint".to_owned(),
         }
@@ -1133,7 +1142,10 @@ impl JsHost for CallHost<'_> {
 
     fn callback(&self, v: JsRaw) -> Option<Rc<dyn CallbackHandle>> {
         let v = from_raw(v);
-        js::is_function(self.cx, v).then(|| new_callback(self.cx, v))
+        js::is_function(self.cx, v).then(|| match self.view {
+            Some(view) => new_view_callback(self.cx, view, v),
+            None => new_callback(self.cx, v),
+        })
     }
 
     fn retain(&self, v: JsRaw) -> Option<Rc<dyn CallbackHandle>> {
@@ -1410,15 +1422,115 @@ impl JsHost for CallHost<'_> {
 
 // --- Callbacks ----------------------------------------------------------------------
 
-/// The JS functions Rust's callbacks hold, by key: one reference each,
-/// freed when the callback goes or, with whatever Rust still holds, with
-/// the context.
+/// The JS functions Rust's callbacks hold: one reference each, freed when
+/// the callback goes, with the view the function lives through
+/// ([`new_view_callback`]) or, with whatever Rust still holds, with the
+/// context.
 #[derive(Default)]
 pub(crate) struct Functions {
     /// Null once the context is gone.
     cx: Cell<Ctx>,
-    values: RefCell<FxHashMap<u64, Raw>>,
-    next: Cell<u64>,
+    table: RefCell<FunctionTable>,
+}
+
+/// Slots of functions, numbered from 1 (0: none). Those of a view are
+/// linked, from the number its node data keeps (`dom::kept_functions`), so
+/// a view with a function costs no allocation of its own.
+#[derive(Default)]
+struct FunctionTable {
+    slots: Vec<FunctionSlot>,
+    /// The first free slot; `next` links the rest.
+    free: u32,
+}
+
+struct FunctionSlot {
+    value: Raw,
+    /// How many functions had the slot before: a key of one of them finds
+    /// nothing.
+    turn: u32,
+    /// The view the function lives through (`DETACHED`: none), and that
+    /// view's other functions.
+    view: nsh_core::NodeId,
+    prev: u32,
+    next: u32,
+}
+
+/// A function's slot, and which of the slot's functions it is.
+#[derive(Clone, Copy)]
+struct FunctionKey {
+    slot: u32,
+    turn: u32,
+}
+
+impl FunctionTable {
+    fn at(&mut self, slot: u32) -> &mut FunctionSlot {
+        &mut self.slots[slot as usize - 1]
+    }
+
+    /// Puts `value` in a slot, before `head` of `view`'s functions.
+    fn insert(&mut self, value: Raw, view: nsh_core::NodeId, head: u32) -> FunctionKey {
+        let new = FunctionSlot {
+            value,
+            turn: 0,
+            view,
+            prev: 0,
+            next: head,
+        };
+        let key = if self.free == 0 {
+            self.slots.push(new);
+            FunctionKey {
+                slot: self.slots.len() as u32,
+                turn: 0,
+            }
+        } else {
+            let slot = self.free;
+            let s = self.at(slot);
+            let (turn, free) = (s.turn, s.next);
+            *s = FunctionSlot { turn, ..new };
+            self.free = free;
+            FunctionKey { slot, turn }
+        };
+        if head != 0 {
+            self.at(head).prev = key.slot;
+        }
+        key
+    }
+
+    fn get(&self, key: FunctionKey) -> Option<Raw> {
+        let s = self.slots.get(key.slot as usize - 1)?;
+        (s.turn == key.turn).then_some(s.value)
+    }
+
+    /// Empties a slot, for the next function.
+    fn empty(&mut self, slot: u32) -> FunctionSlot {
+        let free = std::mem::replace(&mut self.free, slot);
+        let s = self.at(slot);
+        let turn = s.turn.wrapping_add(1);
+        std::mem::replace(
+            s,
+            FunctionSlot {
+                value: UNDEFINED,
+                turn,
+                view: crate::dom::DETACHED,
+                prev: 0,
+                next: free,
+            },
+        )
+    }
+
+    /// Takes a function out, and its view's list past it: the caller moves
+    /// the head when it was the first (no `prev`).
+    fn remove(&mut self, key: FunctionKey) -> Option<FunctionSlot> {
+        self.get(key)?;
+        let gone = self.empty(key.slot);
+        if gone.prev != 0 {
+            self.at(gone.prev).next = gone.next;
+        }
+        if gone.next != 0 {
+            self.at(gone.next).prev = gone.prev;
+        }
+        Some(gone)
+    }
 }
 
 impl Functions {
@@ -1426,11 +1538,11 @@ impl Functions {
     /// do nothing after.
     fn free_all(&self) {
         let cx = self.cx.replace(std::ptr::null_mut());
-        let values: Vec<Raw> = self.values.borrow_mut().drain().map(|(_, v)| v).collect();
+        let table = self.table.take();
         if !cx.is_null() {
-            for v in values {
-                // SAFETY: references the table owned.
-                unsafe { qjs::JS_FreeValue(cx, v) };
+            for slot in table.slots {
+                // SAFETY: references the table owned (none in a free slot).
+                unsafe { qjs::JS_FreeValue(cx, slot.value) };
             }
         }
     }
@@ -1439,8 +1551,10 @@ impl Functions {
 /// A JS function as Rust keeps it.
 pub(crate) struct JsCallback {
     functions: Rc<Functions>,
-    key: u64,
+    key: FunctionKey,
     posts: Posts,
+    /// The function lives through a view ([`new_view_callback`]).
+    of_view: bool,
 }
 
 impl JsCallback {
@@ -1450,18 +1564,13 @@ impl JsCallback {
         if cx.is_null() {
             return None;
         }
-        let v = *self.functions.values.borrow().get(&self.key)?;
+        let v = self.functions.table.borrow().get(self.key)?;
         Some((cx, v))
     }
 
     /// The function, for the collector (nothing while the table is busy).
     fn peek(&self) -> Option<Raw> {
-        self.functions
-            .values
-            .try_borrow()
-            .ok()?
-            .get(&self.key)
-            .copied()
+        self.functions.table.try_borrow().ok()?.get(self.key)
     }
 }
 
@@ -1477,17 +1586,20 @@ impl JsCallback {
         let cx = self.functions.cx.get();
         // Taken out first: freeing it may finalize objects whose callbacks
         // leave the table too.
-        let v = self
+        let gone = self
             .functions
-            .values
+            .table
             .try_borrow_mut()
             .ok()
-            .and_then(|mut values| values.remove(&self.key));
-        if let Some(v) = v
+            .and_then(|mut table| table.remove(self.key));
+        if let Some(gone) = gone
             && !cx.is_null()
         {
+            if self.of_view && gone.prev == 0 {
+                crate::dom::kept_functions(cx, gone.view, |head| *head = gone.next);
+            }
             // SAFETY: the reference the table owned.
-            unsafe { qjs::JS_FreeValue(cx, v) };
+            unsafe { qjs::JS_FreeValue(cx, gone.value) };
         }
     }
 }
@@ -1561,19 +1673,81 @@ impl CallbackHandle for JsCallback {
 
 /// A callback holding JS function `v`.
 pub(crate) fn new_callback(cx: Ctx, v: Raw) -> Rc<dyn CallbackHandle> {
+    Rc::new(keep(cx, None, v))
+}
+
+/// A callback holding JS function `v`, given in a prop of view `view` (a
+/// table column's `renderCell`, an axis's `format`, `canDrop`): it lives
+/// through the view, whose object reports it to the collector as it does
+/// the view's listeners, so a function that reaches the view (its ref, or
+/// one of a view around it) is a cycle the collector frees. It goes with
+/// the view's object, before the core lets go of the view: a callback used
+/// until then finds its function gone.
+pub(crate) fn new_view_callback(cx: Ctx, view: nsh_core::NodeId, v: Raw) -> Rc<dyn CallbackHandle> {
+    Rc::new(keep(cx, Some(view), v))
+}
+
+/// JS function `v` in the functions' table, among those of `view`, if it
+/// is there.
+fn keep(cx: Ctx, view: Option<nsh_core::NodeId>, v: Raw) -> JsCallback {
     let c = classes(cx);
     let functions = c.functions.clone();
     functions.cx.set(cx);
-    let key = functions.next.get() + 1;
-    functions.next.set(key);
     // SAFETY: the table owns the new reference.
     let v = unsafe { qjs::JS_DupValue(cx, v) };
-    functions.values.borrow_mut().insert(key, v);
-    Rc::new(JsCallback {
+    let table = &functions.table;
+    let of_view = view.and_then(|view| {
+        crate::dom::kept_functions(cx, view, |head| {
+            let key = table.borrow_mut().insert(v, view, *head);
+            *head = key.slot;
+            key
+        })
+    });
+    let key = of_view.unwrap_or_else(|| table.borrow_mut().insert(v, crate::dom::DETACHED, 0));
+    JsCallback {
         functions,
         key,
         posts: c.posts.clone(),
-    })
+        of_view: of_view.is_some(),
+    }
+}
+
+/// Reports a view's functions, from `head`, to the collector
+/// ([`new_view_callback`]).
+pub(crate) fn mark_functions_rt(rt: *mut qjs::JSRuntime, head: u32, mark: qjs::JS_MarkFunc) {
+    let Some(state) = crate::state::of_runtime(rt) else {
+        return;
+    };
+    // SAFETY: a projection of the live state's field.
+    let classes = unsafe { &(*state).classes };
+    let Ok(table) = classes.functions.table.try_borrow() else {
+        return;
+    };
+    let mut next = head;
+    while next != 0 {
+        let slot = &table.slots[next as usize - 1];
+        // SAFETY: the table owns one reference of the function, and only
+        // its view reports it.
+        unsafe { qjs::JS_MarkValue(rt, slot.value, mark) };
+        next = slot.next;
+    }
+}
+
+impl Classes {
+    /// Takes a view's functions, from `head`, out of the table: the view
+    /// goes. The caller frees them, once nothing finds the list.
+    pub(crate) fn take_functions(&self, head: u32) -> (Raw, Vec<Raw>) {
+        let mut table = self.functions.table.borrow_mut();
+        let first = table.empty(head);
+        let mut rest = Vec::new();
+        let mut next = first.next;
+        while next != 0 {
+            let slot = table.empty(next);
+            rest.push(slot.value);
+            next = slot.next;
+        }
+        (first.value, rest)
+    }
 }
 
 /// The message of what JS threw.
@@ -1590,13 +1764,15 @@ fn message_of(cx: Ctx, e: Raw) -> String {
 }
 
 /// What `e`, thrown, is: its message, for an `Error` its stack, and for a
-/// traced call the value as JSON ([`thrown_json`]).
+/// traced call the value as JSON ([`thrown_json`]). An error made with no JS
+/// running (what a native promise rejects with) has an empty stack: a traced
+/// call keeps it, which tells the error from an object.
 fn thrown_of(cx: Ctx, e: Raw, traced: bool) -> Exception {
     let stack = js::is_object(e)
         .then(|| js::get(cx, e, "stack").ok())
         .flatten()
         .and_then(|s| js::opt_string(cx, s.raw()).ok().flatten())
-        .filter(|s| !s.is_empty());
+        .filter(|s| traced || !s.is_empty());
     let _ = js::take_exception(cx);
     let thrown = if traced { thrown_json(cx, e) } else { None };
     let mut exception = Exception::from(message_of(cx, e));
@@ -1725,6 +1901,14 @@ pub(crate) fn host_outside_calls<'a>(cx: Ctx) -> CallHost<'a> {
     CallHost::new(cx, UNDEFINED, UNDEFINED, args(0, std::ptr::null_mut()))
 }
 
+/// The host converting a prop of view `view`, outside calls.
+pub(crate) fn host_of_view<'a>(cx: Ctx, view: nsh_core::NodeId) -> CallHost<'a> {
+    CallHost {
+        view: Some(view),
+        ..host_outside_calls(cx)
+    }
+}
+
 /// Runs `call` of a callback of this context: its reply gets the result
 /// (a promise's, when it settles) or the message of what it threw; without
 /// a reply, what it throws is reported as uncaught.
@@ -1735,7 +1919,9 @@ pub(crate) fn run_call(cx: Ctx, mut call: JsCall) {
         .and_then(JsCallback::value)
         .filter(|(c, _)| *c == cx);
     let Some((_, function)) = function else {
-        call.reply(Err("the function belongs to another VM".to_owned().into()));
+        call.reply(Err("the function is gone or belongs to another VM"
+            .to_owned()
+            .into()));
         return;
     };
     let function = V::dup(cx, function);

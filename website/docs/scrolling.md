@@ -101,7 +101,7 @@ scroll().horizontal().scrollbar(false).child(
 
 Right to left (see [Device and environment](./device-and-environment.md#right-to-left)), a horizontal scroll view starts at its right end and keeps its distance from it.
 
-Fingers drag scroll views. On the desktop (macOS, Windows, Linux) and in the browser, the mouse scrolls as in desktop apps: with its wheel (Shift + wheel scrolls horizontally), the touchpad, the keyboard and the scroll indicator, which shows while the mouse moves over the view (on macOS only where the system's scrollers are the legacy ones: with overlay scrollers, which a trackpad or *Show scroll bars: When scrolling* gives, it shows while the view scrolls, as in AppKit) and drags as a scroll bar; mouse drags go to the app's pans, responders and text selection. Touchscreens on desktops drag scroll views as fingers do. A diagonal touchpad scroll over a horizontal scroll view inside a vertical one moves both, and where a view is at its end, the next scroll moves the one around it. `scrollbar={false}` hides the indicator on either axis: a mouse without a horizontal wheel moves a horizontal view with Shift + wheel, with the wheel where nothing around it scrolls vertically, and with the keyboard.
+Fingers drag scroll views. On the desktop (macOS, Windows, Linux) and in the browser, the mouse scrolls as in desktop apps: with its wheel (Shift + wheel scrolls horizontally), the touchpad, the keyboard and the scroll indicator, which shows while the mouse moves over the view (on macOS only where the system's scrollers are the legacy ones: with overlay scrollers, which a trackpad or *Show scroll bars: When scrolling* gives, it shows while the view scrolls, as in AppKit) and drags as a scroll bar; mouse drags go to the app's pans, responders and text selection. Touchscreens on desktops drag scroll views as fingers do. A diagonal touchpad scroll over a horizontal scroll view inside a vertical one moves both. Where one of them snaps or pages, it moves only the one that scrolls the way the fingers go. Where a view is at its end, the next scroll moves the one around it. `scrollbar={false}` hides the indicator on either axis: a mouse without a horizontal wheel moves a horizontal view with Shift + wheel, with the wheel where nothing around it scrolls vertically, and with the keyboard.
 
 ### Behavior props
 
@@ -110,10 +110,11 @@ Fingers drag scroll views. On the desktop (macOS, Windows, Linux) and in the bro
 | `horizontal` | `.horizontal()` | `boolean` | `false` | Scrolls sideways. |
 | `scrollable` | `.scrollable(..)` | `boolean` | `true` | The user can scroll it. Scrolling from code still works. |
 | `bounces` | `.bounces(..)` | `boolean` | `true` | Overscroll past the edges. |
-| `smoothWheel` | `.smooth_wheel(..)` | `boolean` | `false` | A mouse wheel's notches glide to where they point, eased in and out over 100–200 ms as in Chrome, a run of notches one motion. macOS, Windows, Linux and GPUI (not while the system reduces motion); iOS, Android and the web keep the system's and the browser's scrolling. Trackpads are unchanged. |
+| `smoothWheel` | `.smooth_wheel(..)` | `boolean` | the window's | A mouse wheel's notches glide to where they point, eased in and out over 100–200 ms as in Chrome, a run of notches one motion. macOS, Windows, Linux and GPUI (not while the system reduces motion); iOS, Android and the web keep the system's and the browser's scrolling. Trackpads are unchanged. A view that does not set it follows its window's [`smoothWheel`](../modules/nsh-desktop.md#attributes), `false` by default; set it there to include the scroll views inside `Tree`, `Editor` and other components. |
+| `wheelMomentum` | `.wheel_momentum(..)` | `boolean` | `false` | A mouse wheel scrolls with momentum: a notch moves at once and eases to rest, a fast run goes farther by the notch and coasts on a little once it stops, and turning back stops it. In place of `smoothWheel`'s glide, on the same platforms (not while the system reduces motion). Trackpads are unchanged. |
 | `wheelLineHeight` | `.wheel_line_height(px(..))` | `number` | `0` | How far a mouse wheel's line scrolls, in points; 0 keeps the platform's (10 on macOS, 16 on Windows, a length after the view's on Linux). 40 is what Chrome and Safari scroll a line on macOS. The desktops. |
 | `scrollbar` | `.scrollbar(..)` | `boolean` | `true` | The scroll indicator shows. |
-| `contentInset` | `.content_inset(EdgeInsets { .. })` | `Partial<Edges>` | | Room around the content, scrollable into. |
+| `contentInset` | `.content_inset(EdgeInsets { .. })` | `Partial<Edges>` | | Room around the content, scrollable into. On macOS, Windows and Linux a view that gets the keyboard focus scrolls clear of it. |
 | `scrollbarInset` | `.scrollbar_inset(EdgeInsets { .. })` | `Partial<Edges>` | | Keeps the scroll indicator this far from the view's edges. |
 | `fadingEdgeLength` | `.fading_edge_length(FadingEdge { .. })` | `number \| { start?: number; end?: number }` | | Fades the content out over this many points at an edge with more content beyond it (`start`: top or left, `end`: bottom or right); the scroll indicator stays whole. |
 | `contentOffset` | `.content_offset(point(..))` | `{ x?, y? }` | | Where it starts. |
@@ -127,7 +128,7 @@ Snapping is decided natively when the finger lifts, from the release offset, the
 |---|---|---|---|
 | `pagingEnabled` | `.paging(true)` | `boolean` | Stops at multiples of the viewport's size. |
 | `snapToInterval` | `.snap_interval(px(..))` | `number` | Stops at multiples of this length (0: off). |
-| `snapToOffsets` | `.snap_offsets(vec![..])` | `number[]` | Stops at these offsets. |
+| `snapToOffsets` | `.snap_offsets(vec![..])` | `number[]` | Stops at these offsets. A fling past the last or first one goes on to that end of the content, except on the web. |
 | `snapToAlignment` | `.snap_alignment(SnapAlignment::Center)` | `"start" \| "center" \| "end"` | With `snapToInterval`: which point of an item aligns with the viewport. |
 | `disableIntervalMomentum` | `.disable_interval_momentum(true)` | `boolean` | A fling moves one stop at most. |
 
@@ -252,6 +253,107 @@ scroll()
 
 Lists take the same snapping props, which makes them the better choice for a long carousel.
 
+### Rows that swipe open
+
+A row that swipes open to its buttons is a horizontal scroll view with two stops: closed, and open by the buttons' width. A scroll view that snaps does not share a diagonal touchpad scroll with the views around it. So scrolling the list never moves a row, and swiping a row never moves the list.
+
+```tsx tabs
+import { computed, effect, List, mount, Scroll, type ScrollRef, signal, Text, View } from "nsh";
+import { Window } from "nsh/desktop";
+
+type Message = { id: number; title: string };
+
+const messages = signal<Message[]>(Array.from({ length: 100 }, (_, i) => ({ id: i, title: `Message ${i + 1}` })));
+const remove = (id: number) => messages.update((all) => all.filter((message) => message.id !== id));
+const width = signal(0);
+
+function Row(props: { message: Message }) {
+  let row!: ScrollRef;
+  const id = computed(() => props.message.id);
+  // The list reuses the row for another message, which starts closed.
+  effect(() => {
+    id();
+    row.scrollTo({ x: 0, animated: false });
+  });
+  return (
+    <Scroll ref={row} horizontal snapToOffsets={[0, 80]} disableIntervalMomentum scrollbar={false}>
+      <View style={{ flexDirection: "row", height: 56 }}>
+        <View style={{ width: width(), justifyContent: "center", paddingHorizontal: 16 }}>
+          <Text>{props.message.title}</Text>
+        </View>
+        <View
+          onPress={() => remove(id())}
+          style={{ width: 80, alignItems: "center", justifyContent: "center", backgroundColor: "#cf222e" }}
+        >
+          <Text style={{ color: "#ffffff" }}>Delete</Text>
+        </View>
+      </View>
+    </Scroll>
+  );
+}
+
+mount(() => (
+  <Window id="main">
+    <List
+      each={messages()}
+      estimatedItemSize={56}
+      style={{ flex: 1, backgroundColor: "#ffffff" }}
+      onLayout={({ bounds }) => width.set(bounds.size.width)}
+    >
+      {(message) => <Row message={message()} />}
+    </List>
+  </Window>
+));
+```
+
+```rust tabs
+#[derive(Clone, PartialEq)]
+struct Message {
+    id: u32,
+    title: String,
+}
+
+fn inbox(messages: Signal<Vec<Message>>) -> impl IntoElement {
+    let width = signal(Points::ZERO);
+    list(move || messages.with(Vec::len), move |at| {
+        let message = computed(move || messages.with(|all| all[at.index()].clone()));
+        let id = computed(move || message.with(|m| m.id));
+        let title = view()
+            .w(move || width.get())
+            .justify_center()
+            .px_4()
+            .child(text(move || message.with(|m| m.title.clone())));
+        let delete = view()
+            .on_press(move || messages.update(|all| all.retain(|m| m.id != id.get_untracked())))
+            .w(px(80.0))
+            .items_center()
+            .justify_center()
+            .bg(rgb(0xcf222e))
+            .child(text("Delete").text_color(white()));
+        let row = element_ref();
+        let swipe = scroll()
+            .element_ref(&row)
+            .horizontal()
+            .snap_offsets(vec![px(0.0), px(80.0)])
+            .disable_interval_momentum(true)
+            .scrollbar(false)
+            .child(view().flex_row().h(px(56.0)).child(title).child(delete));
+        // The list reuses the row for another message, which starts closed.
+        effect(move || {
+            id.get();
+            row.scroll_to(point(px(0.0), px(0.0)), false);
+        });
+        swipe
+    })
+    .estimated_item_size(px(56.0))
+    .flex_1()
+    .bg(white())
+    .on_layout(move |frame: &Bounds<Points>| width.set(frame.size.width))
+}
+```
+
+A list [reuses its rows](./lists.md#how-recycling-works), and a reused row keeps its offset. That is why the example closes a row whose message changes. The example is for left-to-right layouts. Offsets count from the left, so [right to left](./device-and-environment.md#right-to-left) a row is closed at 80 and open at 0, and the effect has to scroll to 80.
+
 ## Scroll events
 
 | Prop | Rust | Payload | When |
@@ -265,6 +367,8 @@ Lists take the same snapping props, which makes them the better choice for a lon
 | `onScrollEnd` | `.on_scroll_end(..)` | `{ offset }` | Scrolling came to rest: after the glide, or at the end of a drag without one. `scrollTo` and `scrollToEnd` end with it too, animated or not, when the offset changed (on iOS only the animated ones). |
 
 `ScrollEvent` carries the offset (`offset`, a `Point`; the same in Rust), the content's size, zoomed (`contentSize`, a `Size`; `content_size`), the viewport (`size`) and `zoomScale` (`zoom_scale`). The other events carry the offset: `{ offset }` with a `Point` in TSX, a `Point<Points>` in Rust.
+
+Offsets count from the start of the content. With a `contentInset` before it, a view at its start is at minus that inset, and `scrollTo` there takes the same number.
 
 ```tsx tabs
 const atBottom = signal(false);
@@ -425,6 +529,24 @@ scroll().flex_1().refreshing(refreshing).on_refresh(reload).child(content)
 ```
 
 On iOS the control is UIRefreshControl; on Android it is Material's swipe-to-refresh indicator, a spinner on a disc that comes down over the content while the content stays in place; in the Mac idiom of Mac Catalyst, NSH shows its own spinner with the same behavior. Lists take the same props. On the desktop and in the browser the pull is a touchscreen's (or a macOS trackpad's, which pulls past the top) gesture, since the mouse scrolls without dragging; offer another way to refresh there, such as a button or a keyboard shortcut.
+
+On iOS and Android the control shows below the view's `contentInset`. A list that scrolls under the status bar or a transparent header takes their height there. Padding of the content moves the rows down but not the control, which stays behind the status bar.
+
+```tsx tabs
+const insets = safeAreaInsets();
+
+<Scroll style={{ flex: 1 }} contentInset={{ top: insets().top }} refreshing={refreshing()} onRefresh={reload}>…</Scroll>
+```
+
+```rust tabs
+// `cx` is the component's `Scope`.
+scroll()
+    .flex_1()
+    .content_inset(move || EdgeInsets { top: cx.insets().top, ..EdgeInsets::default() })
+    .refreshing(refreshing)
+    .on_refresh(reload)
+    .child(content)
+```
 
 ### An indicator of your own
 
@@ -597,8 +719,9 @@ with the layout of the update it goes out with. `vertical` places the view along
 `horizontal` along horizontal ones: `"start"` (the default for `vertical`), `"center"`, `"end"`, or `"nearest"` (the
 default for `horizontal`), which leaves a view in full view, or one covering the viewport, where it is and otherwise
 brings the edge it is past to that edge of the viewport (a view longer than the viewport: its other edge to the
-viewport's other edge). `"start"` and `"end"` are physical: top and bottom along vertical scroll views, left and right
-along horizontal ones, in left-to-right and right-to-left layouts alike. Each scroll view starts from where the scrolls
+viewport's other edge). For `"nearest"` the viewport is what the scroll view's `contentInset` leaves of it, so the view
+shows clear of bars that float there (not on the web). `"start"` and `"end"` are physical: top and bottom
+along vertical scroll views, left and right along horizontal ones, in left-to-right and right-to-left layouts alike. Each scroll view starts from where the scrolls
 sent to it before put it, reported or not, and stops at its content's ends, past them by its `contentInset`. The view
 is placed from the layout, as `measure()` places it, so transforms (animations included) are not taken into account,
 and neither is a `zoomTo` the platform has not applied yet. It animates by default; `animated: false` jumps. Rows of a

@@ -24,7 +24,7 @@ use anyhow::{Context as _, bail};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    NshOf,
+    NshOf, cargo_toml,
     dep::{Dep, Origin, Ref},
     fetch::{self, Candidate, Fetch},
     manifest::{Manifest, needs_later},
@@ -135,46 +135,20 @@ impl Locked {
             .with_context(|| format!("{}: {}: version {:?}", super::LOCK, self.name, self.version))
     }
 
-    /// The candidate the resolution took, as [`Fetch::candidates`] gives it,
-    /// so that it installs where it did: a commit of a repository has the
-    /// version of the tag it was taken by, and none when it was taken by
-    /// revision, by another tag or as the head of a repository without
-    /// version tags. Such a commit is installed by its hash, not by the
-    /// version its `nsh.json` says, which other commits say as well.
+    /// The candidate the resolution took, so that it installs where it did:
+    /// a repository's by its commit alone, whatever named that commit then
+    /// (a tag may have moved since), a crate's by its version.
     fn candidate(&self) -> anyhow::Result<Candidate> {
-        let version = self.version()?;
-        let commit = Candidate {
-            version: None,
+        let version = match self.origin()? {
+            Origin::Git { .. } => None,
+            Origin::Registry | Origin::Path(_) => Some(self.version()?),
+        };
+        Ok(Candidate {
+            version,
             commit: self.commit.clone(),
             checksum: self.checksum.clone(),
             yanked: false,
-        };
-        let origin = self.origin()?;
-        let version = match &origin {
-            Origin::Git {
-                reference: Ref::Rev(_),
-                ..
-            } => None,
-            Origin::Git {
-                reference: Ref::Tag(tag),
-                ..
-            } => fetch::tag_version(tag),
-            // The newest version tag of its default branch, or the head
-            // when there was none: the directory it was installed in says
-            // which.
-            Origin::Git {
-                reference: Ref::Default,
-                ..
-            } if self
-                .dir
-                .as_deref()
-                .is_some_and(|d| fetch::installs_at(&self.name, &origin, &commit, d)) =>
-            {
-                None
-            }
-            _ => Some(version),
-        };
-        Ok(Candidate { version, ..commit })
+        })
     }
 }
 
@@ -188,6 +162,21 @@ pub(crate) struct Resolved {
     pub manifest: Manifest,
     /// One of nsh's own nshm, taken from the nsh the app builds with.
     pub own: bool,
+}
+
+impl Resolved {
+    /// The Cargo features of its crate. Cargo cannot load nsh's own nshm
+    /// installed from nsh's repository, which is without the crates it
+    /// depends on there: its features are the names in its `[features]`.
+    pub(crate) fn features(&self) -> anyhow::Result<Vec<String>> {
+        let from_nsh = fetch::own_crate(&self.locked.name, &self.origin)
+            .is_some_and(|dir| self.dir.ends_with(dir));
+        if !from_nsh {
+            return cargo_toml::crate_features(&self.dir);
+        }
+        let manifest = fs::read_to_string(self.dir.join("Cargo.toml"))?;
+        Ok(cargo_toml::feature_table(&manifest))
+    }
 }
 
 /// Who requires a package, and how.
@@ -360,8 +349,8 @@ impl Search<'_> {
                 locked_version = Some(version);
                 let candidate = locked.candidate()?;
                 // Its directory as locked, while that is where it installs:
-                // an earlier nsh installed a locked commit by the version
-                // its `nsh.json` says, a directory another commit may hold.
+                // an earlier nsh installed a commit in the directory of its
+                // version, which another commit may hold.
                 let rel = match &locked.dir {
                     Some(rel)
                         if fetch::installs_at(name, &origin, &candidate, rel)
@@ -1027,12 +1016,11 @@ mod tests {
         fs::remove_dir_all(&f.root).unwrap();
     }
 
-    /// A Git nshm locked at a commit that no version tag names installs
-    /// again by that commit when its directory is gone (a lock from another
-    /// machine, a cleaned installation), as `fetch::Net` installs it: not by
-    /// the version its `nsh.json` says, which its other commits say too, so
-    /// that directory may hold one of them. A lock an earlier nsh pointed at
-    /// that directory goes back where a revision or a tag installs.
+    /// A build takes the commit the lock pins, whatever named it: also when
+    /// its directory is gone (a lock from another machine, a cleaned
+    /// installation), and when an earlier nsh installed another commit of
+    /// that version (a tag that moved, a commit between releases) in the
+    /// directory of the version, which its lock still points at.
     #[test]
     fn a_locked_commit_installs_again_by_its_commit() {
         use super::super::fetch::{Net, git, repo_dir};
@@ -1070,35 +1058,36 @@ mod tests {
             .unwrap();
             git(Some(&repo), &["rev-parse", "HEAD"]).unwrap()
         };
-        let old = commit("export const at = \"old\";\n");
+        commit("export const at = \"old\";\n");
         let new = commit("export const at = \"new\";\n");
         git(Some(&repo), &["tag", "latest"]).unwrap();
         let url = format!("file://{}", repo.display());
         let root = base.join("nshms");
         let net = || Net::new(root.clone());
-        let at = |commit: &str| format!("{}/{}", repo_dir(&url), &commit[..12]);
+        let at = |commit: &str| format!("{}/{commit}", repo_dir(&url));
 
-        // The version's directory holds the other commit.
-        let other = Candidate {
-            version: Some(semver::Version::new(0, 1, 0)),
-            commit: Some(old.clone()),
-            checksum: None,
-            yanked: false,
-        };
-        let by_old = Origin::Git {
-            url: url.clone(),
-            reference: Ref::Rev(old.clone()),
-        };
-        let stale = net().install("acme-ui", &by_old, &other).unwrap();
-        assert_eq!(stale, format!("{}/0.1.0", repo_dir(&url)));
+        // An earlier nsh left the other commit in the version's directory.
+        let stale = format!("{}/0.1.0", repo_dir(&url));
+        fs::create_dir_all(root.join(&stale)).unwrap();
+        fs::copy(repo.join("nsh.json"), root.join(&stale).join("nsh.json")).unwrap();
+        fs::write(
+            root.join(&stale).join("index.tsx"),
+            "export const at = \"old\";\n",
+        )
+        .unwrap();
 
-        for (reference, pointed_back) in [
-            (Ref::Rev(new.clone()), true),
-            (Ref::Tag("latest".into()), true),
-            // The head of a repository without version tags; its lock in a
-            // version's directory is one a version tag would have.
-            (Ref::Default, false),
+        for (reference, version_tag) in [
+            (Ref::Rev(new.clone()), None),
+            (Ref::Tag("latest".into()), None),
+            // The head of a repository without version tags.
+            (Ref::Default, None),
+            // A version's tag, moved since that installation.
+            (Ref::Default, Some("v0.1.0")),
+            (Ref::Tag("v0.1.0".into()), Some("v0.1.0")),
         ] {
+            if let Some(tag) = version_tag {
+                git(Some(&repo), &["tag", "--force", tag]).unwrap();
+            }
             let deps = [Dep {
                 name: "acme-ui".into(),
                 origin: Origin::Git {
@@ -1121,15 +1110,12 @@ mod tests {
             let body = fs::read_to_string(again[0].dir.join("index.tsx")).unwrap();
             assert!(body.contains("new"), "{reference:?}: {body}");
 
-            if pointed_back {
-                let mut pointed = lock.clone();
-                pointed.packages[0].dir = Some(stale.clone());
-                assert_eq!(
-                    Lock::of(&resolve_with(&pointed).unwrap()),
-                    lock,
-                    "{reference:?}"
-                );
-            }
+            let mut pointed = lock.clone();
+            pointed.packages[0].dir = Some(stale.clone());
+            let back = resolve_with(&pointed).unwrap();
+            assert_eq!(Lock::of(&back), lock, "{reference:?}");
+            let body = fs::read_to_string(back[0].dir.join("index.tsx")).unwrap();
+            assert!(body.contains("new"), "{reference:?}: {body}");
         }
         fs::remove_dir_all(&base).unwrap();
     }
@@ -1185,17 +1171,27 @@ mod tests {
     }
 
     /// Writes nsh's own `nsh-extra` crate in `dir` at `version`, or taking
-    /// its version from the workspace above when `version` is `None`, as
-    /// in nsh's repository.
+    /// its version and `nsh-core` from the workspace above when `version` is
+    /// `None`, as in nsh's repository.
     fn extra_crate(dir: &Path, version: Option<&str>) {
         fs::create_dir_all(dir.join("src")).unwrap();
-        let version = match version {
-            Some(v) => format!("version = {v:?}"),
-            None => "version.workspace = true".to_owned(),
+        let (version, dependency) = match version {
+            Some(v) => (
+                format!("version = {v:?}"),
+                "url = { version = \"2\", optional = true }",
+            ),
+            None => (
+                "version.workspace = true".to_owned(),
+                "nsh-core.workspace = true",
+            ),
         };
         fs::write(
             dir.join("Cargo.toml"),
-            format!("[package]\nname = \"nsh-extra\"\n{version}\n"),
+            format!(
+                "[package]\nname = \"nsh-extra\"\n{version}\n\n\
+                 [features]\nspeech = [\n  \"dep:tokio\", # its channel\n]\ncamera = [\"dep:tokio\"]\n\n\
+                 [dependencies]\n{dependency}\ntokio = {{ version = \"1\", optional = true }}\n"
+            ),
         )
         .unwrap();
         fs::write(
@@ -1210,7 +1206,10 @@ mod tests {
         fs::create_dir_all(dir).unwrap();
         fs::write(
             dir.join("Cargo.toml"),
-            format!("[workspace]\nmembers = [\"crates/*\"]\n\n[workspace.package]\nversion = {version:?}\n"),
+            format!(
+                "[workspace]\nmembers = [\"crates/*\"]\n\n[workspace.package]\nversion = {version:?}\n\n\
+                 [workspace.dependencies]\nnsh-core = {{ path = \"crates/nsh-core\" }}\n"
+            ),
         )
         .unwrap();
         extra_crate(&dir.join("crates/nsh-extra"), None);
@@ -1328,9 +1327,13 @@ mod tests {
         assert_eq!(locked.commit.as_deref(), Some(rev));
         assert_eq!(
             locked.dir.as_deref(),
-            Some("github.com/longbridge/nsh/f577c51901a2/crates/nsh-extra")
+            Some(
+                "github.com/longbridge/nsh/f577c51901a2857956f8ba0580da4db9ce3a3311/crates/nsh-extra"
+            )
         );
         assert!(r[0].own && r[0].dir.ends_with("crates/nsh-extra"));
+        // Installed without the `nsh-core` that Cargo needs to load it.
+        assert_eq!(r[0].features().unwrap(), ["camera", "speech"]);
         // Its lock, written and read back, is taken again with nothing
         // listed or installed; a release resolves it anew.
         let lock = Lock::of(&r);
@@ -1343,7 +1346,11 @@ mod tests {
         assert!(f.listed.is_empty(), "{:?}", f.listed);
         assert!(f.installed.is_empty(), "{:?}", f.installed);
         // Not installed (another machine): installed again at the commit.
-        fs::remove_dir_all(f.root.join("github.com/longbridge/nsh/f577c51901a2")).unwrap();
+        fs::remove_dir_all(
+            f.root
+                .join("github.com/longbridge/nsh/f577c51901a2857956f8ba0580da4db9ce3a3311"),
+        )
+        .unwrap();
         let again = resolve(&app, &deps, &lock, &|_| false, &nightly, &mut f).unwrap();
         assert_eq!(Lock::of(&again), lock);
         let release = resolve(&app, &deps, &lock, &|_| false, &registry, &mut f).unwrap();
@@ -1368,6 +1375,15 @@ mod tests {
         let r = resolve(&app, &[fork], &Lock::default(), &|_| false, &source, &mut f).unwrap();
         assert_eq!(r[0].locked.path.as_deref(), Some("../extra-fork"));
         assert!(!r[0].own);
+        // Cargo names a feature after an optional dependency, too.
+        let mut fork = r[0].clone();
+        assert_eq!(fork.features().unwrap(), ["camera", "speech", "url"]);
+        // From a repository of its own, it is installed whole.
+        fork.origin = Origin::Git {
+            url: "https://example.com/extra-fork".into(),
+            reference: Ref::Rev(rev.into()),
+        };
+        assert_eq!(fork.features().unwrap(), ["camera", "speech", "url"]);
         fs::remove_dir_all(&f.root).unwrap();
     }
 

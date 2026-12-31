@@ -38,6 +38,7 @@ impl Network for WebNetwork {
         let (body, kind) = match &request.body {
             HttpBody::Empty => (&[][..], ffi::BODY_EMPTY),
             HttpBody::Bytes(bytes) => (&bytes[..], ffi::BODY_BYTES),
+            HttpBody::Shared(bytes) => (&bytes[..], ffi::BODY_BYTES),
             HttpBody::Stream => (&[][..], ffi::BODY_STREAM),
         };
         ffi::fetch_start(

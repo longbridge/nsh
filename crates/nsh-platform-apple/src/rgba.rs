@@ -55,21 +55,38 @@ pub fn opaque_image(data: &ImageData) -> Option<CFRetained<CGImage>> {
         drop(unsafe { Box::from_raw(owner) });
         return None;
     };
-    image_over(width, height, &provider, CGImageAlphaInfo::NoneSkipLast)
+    image_over(
+        width,
+        height,
+        &provider,
+        CGImageAlphaInfo::NoneSkipLast,
+        &*srgb()?,
+    )
 }
 
 /// A premultiplied copy of the straight RGBA pixels `rgba` (`width` ×
 /// `height`) as an image, made in one pass into the image's own storage.
 pub fn premultiplied_image(width: u32, height: u32, rgba: &[u8]) -> Option<CFRetained<CGImage>> {
+    let row = width as usize * 4;
+    let mut pixels = vec![0u8; row * height as usize];
+    nsh_core::image::premultiply(rgba, width, height, 1, &mut pixels, row);
+    premultiplied(width, height, pixels, &*srgb()?)
+}
+
+/// The image in `space` of the premultiplied RGBA `pixels` (`width` ×
+/// `height`), which it keeps.
+pub fn premultiplied(
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+    space: &CGColorSpace,
+) -> Option<CFRetained<CGImage>> {
     unsafe extern "C-unwind" fn release(info: *mut c_void, _: NonNull<c_void>, _: usize) {
         // SAFETY: `info` is the Box transferred to this provider below,
         // and Core Graphics calls this exactly once when it releases it.
         drop(unsafe { Box::from_raw(info.cast::<Vec<u8>>()) });
     }
 
-    let row = width as usize * 4;
-    let mut pixels = vec![0u8; row * height as usize];
-    nsh_core::image::premultiply(rgba, width, height, 1, &mut pixels, row);
     let owner = Box::into_raw(Box::new(pixels));
     // SAFETY: the provider owns the boxed Vec, which nothing else reads or
     // changes, so its bytes outlive all the provider's readers.
@@ -92,19 +109,24 @@ pub fn premultiplied_image(width: u32, height: u32, rgba: &[u8]) -> Option<CFRet
         height,
         &provider,
         CGImageAlphaInfo::PremultipliedLast,
+        space,
     )
 }
 
-/// A `width` × `height` sRGB RGBA image over `provider`'s tightly packed
-/// rows, its alpha `alpha`.
+fn srgb() -> Option<CFRetained<CGColorSpace>> {
+    // SAFETY: a constant of Core Graphics.
+    CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))
+}
+
+/// A `width` × `height` RGBA image in `space` over `provider`'s tightly
+/// packed rows, its alpha `alpha`.
 fn image_over(
     width: u32,
     height: u32,
     provider: &CGDataProvider,
     alpha: CGImageAlphaInfo,
+    space: &CGColorSpace,
 ) -> Option<CFRetained<CGImage>> {
-    // SAFETY: a constant of Core Graphics.
-    let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))?;
     // SAFETY: the provider holds `width * height * 4` bytes (ImageData
     // checks a pixel buffer's length); the image retains the provider; a
     // null decode array uses the default mapping.
@@ -115,7 +137,7 @@ fn image_over(
             8,
             32,
             width as usize * 4,
-            Some(&space),
+            Some(space),
             CGBitmapInfo(alpha.0 | CGImageByteOrderInfo::Order32Big.0),
             Some(provider),
             std::ptr::null(),

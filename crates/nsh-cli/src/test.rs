@@ -29,7 +29,7 @@ mod failed;
 mod reporter;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     io::{BufRead as _, BufReader, IsTerminal as _, Read as _, Write as _},
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
@@ -43,6 +43,7 @@ use std::{
 use anyhow::{Context as _, bail};
 use nsh_bundler::BundleOptions;
 use nsh_core::element::description::SetDescription;
+use nsh_dev::terminal;
 use nsh_engine::Bundle;
 use nsh_js::CoverageSnapshot;
 use nsh_testing::{
@@ -138,11 +139,13 @@ pub(crate) fn test(
         vec![steps_file(&work_dir, &paths[0], false)?]
     } else {
         let mut files = Vec::new();
+        let runners = other_runners(&app_dir);
+        let mut others = BTreeMap::new();
         for path in paths {
             if is_test_file(path) {
                 files.push(path.to_owned());
             } else if path.is_dir() {
-                find_tests(&test_root(path), &mut files);
+                find_tests(&test_root(path), &runners, &mut files, &mut others);
             } else {
                 bail!(
                     "{}: cannot mix an app entry with multiple paths; pass test files or directories, or a single app entry",
@@ -152,6 +155,11 @@ pub(crate) fn test(
         }
         files.sort();
         files.dedup();
+        // One the command line names runs, whatever it imports.
+        others.retain(|file, _| files.binary_search(file).is_err());
+        if !others.is_empty() && reporter != Reporter::Json {
+            ui::note(others_line(&others));
+        }
         if files.is_empty() && (crates.is_empty() || target.is_some()) {
             let listed = paths
                 .iter()
@@ -692,7 +700,7 @@ impl Tally {
     fn failed(&mut self, file: &str, message: &str) {
         self.failed += 1;
         if self.reporter != Reporter::Json {
-            ui::error(format!("{file}: {message}"));
+            ui::error(format!("{file}: {}", terminal::message(message)));
         }
         self.file(file).2 = Some(message.to_owned());
     }
@@ -1246,13 +1254,14 @@ fn bytecode_of(
 /// Prints how a test of the file shown as `file` ended: a line, and for a
 /// failure what was thrown, where, and what was on screen.
 fn show(file: &str, result: &TestResult) {
+    // A failure quotes the app's texts, which may hold anything.
+    let name = terminal::message(&result.name);
     // `cargo test` does not time its tests: theirs show no time.
     let line = if result.elapsed.is_zero() {
-        format!("{file} › {}", result.name)
+        format!("{file} › {name}")
     } else {
         format!(
-            "{file} › {} {}",
-            result.name,
+            "{file} › {name} {}",
             ui::dim(format!("({})", ui::duration(result.elapsed)))
         )
     };
@@ -1263,9 +1272,8 @@ fn show(file: &str, result: &TestResult) {
         }
         (TestStatus::Todo, _) => {
             ui::plain(format!(
-                "{} {file} › {} {}",
+                "{} {file} › {name} {}",
                 ui::yellow("✎"),
-                result.name,
                 ui::yellow("todo")
             ));
             return;
@@ -1292,12 +1300,15 @@ fn show(file: &str, result: &TestResult) {
     } else {
         ui::plain(format!("{} {line}", ui::red("✗")));
     }
-    for text in failure.message.lines() {
+    for text in terminal::message(&failure.message).lines() {
         ui::detail(format!("  {text}"));
     }
     if let Some(stack) = &failure.stack {
         // The frames in the test file: the runtime's own say nothing.
-        for frame in stack.lines().filter(|l| !l.contains("(native)")) {
+        for frame in terminal::message(stack)
+            .lines()
+            .filter(|l| !l.contains("(native)"))
+        {
             ui::detail(ui::dim(format!("  {}", frame.trim_start())));
         }
     }
@@ -1497,16 +1508,17 @@ pub(crate) fn app_entry_for_paths(paths: &[PathBuf]) -> anyhow::Result<PathBuf> 
     Ok(first_entry)
 }
 
-/// The entry of the app `path` is part of: a directory's, a test file's
-/// (the nearest directory up with an app), or `path` itself.
+/// The entry of the app `path` is part of: for a directory or a test file,
+/// the nearest app from there up (a directory's own, when it is one); any
+/// other file is the entry itself.
 pub(crate) fn app_entry(path: &Path) -> anyhow::Result<PathBuf> {
-    if path.is_dir() {
-        return crate::entry::resolve(path);
-    }
-    if !is_test_file(path) {
+    let mut dir = if path.is_dir() {
+        Some(path)
+    } else if is_test_file(path) {
+        path.parent()
+    } else {
         return Ok(path.to_owned());
-    }
-    let mut dir = path.parent();
+    };
     while let Some(d) = dir {
         if d.join("nsh.json").exists() || crate::entry::resolve(d).is_ok() {
             return crate::entry::resolve(d);
@@ -1543,8 +1555,15 @@ fn is_test_file(path: &Path) -> bool {
 /// Adds the test files under `dir` to `out`, outside hidden directories
 /// (`.nsh`), `node_modules`, `target` and what Git ignores (`.gitignore`
 /// files, `.git/info/exclude`, the global excludes file). `dir` itself is
-/// searched even when Git ignores it: the command line named it.
-fn find_tests(dir: &Path, out: &mut Vec<PathBuf>) {
+/// searched even when Git ignores it: the command line named it. Files
+/// written for one of the other test `runners` ([`other_runner`]) go to
+/// `others`, with the runner's module.
+fn find_tests(
+    dir: &Path,
+    runners: &[&'static str],
+    out: &mut Vec<PathBuf>,
+    others: &mut BTreeMap<PathBuf, &'static str>,
+) {
     let walk = ignore::WalkBuilder::new(dir)
         .standard_filters(false)
         .git_ignore(true)
@@ -1561,9 +1580,78 @@ fn find_tests(dir: &Path, out: &mut Vec<PathBuf>) {
         .build();
     for entry in walk.flatten() {
         if is_test_file(entry.path()) {
-            out.push(entry.into_path());
+            let runner = std::fs::read_to_string(entry.path())
+                .ok()
+                .and_then(|text| other_runner(&text, runners));
+            match runner {
+                Some(runner) => {
+                    others.insert(entry.into_path(), runner);
+                }
+                None => out.push(entry.into_path()),
+            }
         }
     }
+}
+
+/// The modules other test runners' files import their `test` from, but for
+/// those the app in `app_dir` has a stand-in for (`nsh.json` `"resolve"`,
+/// `"alias"`): its test files are built with it.
+fn other_runners(app_dir: &Path) -> Vec<&'static str> {
+    let config = std::fs::read_to_string(app_dir.join("nsh.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .unwrap_or_default();
+    let mut runners = vec![
+        "bun:test",
+        "node:test",
+        "vitest",
+        "@jest/globals",
+        "@playwright/test",
+    ];
+    runners.retain(|module| config["resolve"]["alias"][module].is_null());
+    runners
+}
+
+/// The runner's module, when `text`, a test file, is written for one of the
+/// other `runners`: it imports from the module, and not from `nsh/test`.
+fn other_runner(text: &str, runners: &[&'static str]) -> Option<&'static str> {
+    if imports(text, "nsh/test") {
+        return None;
+    }
+    runners.iter().copied().find(|module| imports(text, module))
+}
+
+/// Whether `text` has an import of `module` that is there at run time: not
+/// one of types, nor one in a comment.
+fn imports(text: &str, module: &str) -> bool {
+    ['"', '\''].iter().any(|quote| {
+        text.match_indices(&format!("{quote}{module}{quote}"))
+            .any(|(at, _)| {
+                let before = text[..at].trim_end();
+                // The statement starts its line.
+                let names = before.rmatch_indices("import").find_map(|(start, word)| {
+                    let line = before[..start].rsplit('\n').next().unwrap_or_default();
+                    line.trim()
+                        .is_empty()
+                        .then(|| before[start + word.len()..].trim_start())
+                });
+                names.is_some_and(|names| {
+                    (names.is_empty() || names.ends_with("from"))
+                        && !names.starts_with("type ")
+                        // Else it is an earlier statement's.
+                        && !names.contains(['"', '\''])
+                })
+            })
+    })
+}
+
+/// What the run says of the files [`find_tests`] left to other runners.
+fn others_line(others: &BTreeMap<PathBuf, &'static str>) -> String {
+    let runners = others.values().copied().collect::<BTreeSet<_>>();
+    let runners = runners.into_iter().collect::<Vec<_>>().join(", ");
+    let count = others.len();
+    let files = if count == 1 { "file" } else { "files" };
+    format!("left out {count} test {files} written for another runner ({runners})")
 }
 
 /// A test file that opens the app at `entry` on the network, lets it run
@@ -1978,24 +2066,101 @@ test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out
         }
         let dir = dunce::canonicalize(&dir).unwrap();
         let mut found = Vec::new();
-        find_tests(&dir, &mut found);
+        find_tests(&dir, &[], &mut found, &mut BTreeMap::new());
         found.sort();
         assert_eq!(
             found,
             [dir.join("App.test.tsx"), dir.join("src/cart/Cart.test.ts")]
         );
-        // A test file's app is the nearest one up; a directory's is its own;
-        // any other file is an entry.
+        // The app of a test file or of a directory is the nearest one up; any
+        // other file is an entry.
         let entry = dir.join("App.tsx");
         assert_eq!(
             app_entry(&dir.join("src/cart/Cart.test.ts")).unwrap(),
             entry
         );
         assert_eq!(app_entry(&dir).unwrap(), entry);
+        assert_eq!(app_entry(&dir.join("src/cart")).unwrap(), entry);
         assert_eq!(
             app_entry(&dir.join("src/cart/Cart.tsx")).unwrap(),
             dir.join("src/cart/Cart.tsx")
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A package of the repository with tests of its own keeps them: they
+    /// are neither run nor counted as failures.
+    #[test]
+    fn test_files_of_another_runner_are_left_out() {
+        let runners = other_runners(Path::new("no-such-app"));
+        for (text, runner) in [
+            (
+                "import { expect, test } from \"bun:test\";",
+                Some("bun:test"),
+            ),
+            ("import test from 'node:test'", Some("node:test")),
+            ("import {\n  test,\n} from\n  'vitest';", Some("vitest")),
+            ("import \"@jest/globals\";", Some("@jest/globals")),
+            ("import { importMeta } from \"vitest\";", Some("vitest")),
+            (
+                "import { test } from \"@playwright/test\";",
+                Some("@playwright/test"),
+            ),
+            ("import { test } from \"nsh/test\";", None),
+            // Its `test` may come from a file that imports `nsh/test`.
+            ("import { test } from \"./setup\";", None),
+            ("const runner = \"bun:test\";", None),
+            (
+                "import { test } from \"./setup\";\nimport type { Mock } from \"vitest\";",
+                None,
+            ),
+            (
+                "import { test } from \"./setup\";\n// import { vi } from \"vitest\";",
+                None,
+            ),
+            // What a file of both does is for its author to see.
+            (
+                "import { test } from \"nsh/test\";\nimport { vi } from \"vitest\";",
+                None,
+            ),
+            ("", None),
+        ] {
+            assert_eq!(other_runner(text, &runners), runner, "{text}");
+        }
+
+        let dir = std::env::temp_dir().join(format!("nsh-test-others-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (file, module) in [
+            ("App.test.tsx", "nsh/test"),
+            ("packages/editor/a.test.ts", "bun:test"),
+            ("packages/editor/b.test.ts", "bun:test"),
+            ("e2e/site.test.ts", "@playwright/test"),
+        ] {
+            let path = dir.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, format!("import {{ test }} from \"{module}\";\n")).unwrap();
+        }
+        let dir = dunce::canonicalize(&dir).unwrap();
+        let (mut found, mut others) = (Vec::new(), BTreeMap::new());
+        find_tests(&dir, &runners, &mut found, &mut others);
+        // A directory named twice counts once.
+        find_tests(&dir.join("packages"), &runners, &mut found, &mut others);
+        assert_eq!(found, [dir.join("App.test.tsx")]);
+        assert_eq!(
+            others_line(&others),
+            "left out 3 test files written for another runner (@playwright/test, bun:test)"
+        );
+
+        // An app with a stand-in for the runner runs its files.
+        std::fs::write(
+            dir.join("nsh.json"),
+            r#"{ "resolve": { "alias": { "bun:test": "./test.ts" } } }"#,
+        )
+        .unwrap();
+        let (mut found, mut others) = (Vec::new(), BTreeMap::new());
+        find_tests(&dir, &other_runners(&dir), &mut found, &mut others);
+        assert_eq!(found.len(), 3);
+        assert_eq!(others.values().collect::<Vec<_>>(), [&"@playwright/test"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2024,7 +2189,7 @@ test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out
         let dir = dunce::canonicalize(&dir).unwrap();
         let found = |root: &Path| {
             let mut found = Vec::new();
-            find_tests(root, &mut found);
+            find_tests(root, &[], &mut found, &mut BTreeMap::new());
             found.sort();
             found
         };

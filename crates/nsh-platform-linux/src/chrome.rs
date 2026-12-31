@@ -48,8 +48,8 @@ use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
 use nsh_core::{
     EventKind, EventPayload, ImageSource, PayloadValue, ROOT_ID,
     desktop::{
-        CloseReason, DesktopCommand, Key, MenuItem, MenuRole, Shortcut, TitleBarControls,
-        TitleBarOptions, TitleBarStyle,
+        CloseReason, DesktopCommand, Key, MenuItem, MenuLabels, MenuRole, Shortcut,
+        TitleBarControls, TitleBarOptions, TitleBarStyle,
     },
     geometry::{Edges, Points},
 };
@@ -82,11 +82,14 @@ pub(crate) struct Chrome {
     /// The empty title bar given to a window the window manager decorated.
     empty: RefCell<Option<gtk::Widget>>,
     /// The window buttons at the start and the end, while hidden.
-    controls: RefCell<Option<(gtk::WindowControls, gtk::WindowControls)>>,
+    controls: RefCell<Option<(crate::window::ControlsBar, crate::window::ControlsBar)>>,
     /// Follows `gtk-decoration-layout` while the title bar is hidden.
     decoration_watch: RefCell<Option<crate::window::DecorationLayoutWatch>>,
     /// The application menu.
     menu: RefCell<Option<Arc<[MenuItem]>>>,
+    /// The labels of role items without one, in the app's language: context
+    /// menus read them as they open.
+    pub(crate) labels: RefCell<MenuLabels>,
     /// The app's context menu shown, and its items (`nsh test --target
     /// linux` chooses from it).
     #[cfg(feature = "dev")]
@@ -134,7 +137,12 @@ pub(crate) fn attach(surface: &Rc<Surface>, overlay: &gtk::Overlay, slot: &gtk::
 pub(crate) fn window_controls(
     surface: &Surface,
 ) -> Option<(gtk::WindowControls, gtk::WindowControls)> {
-    surface.chrome.controls.borrow().clone()
+    surface
+        .chrome
+        .controls
+        .borrow()
+        .as_ref()
+        .map(|(start, end)| (start.controls(), end.controls()))
 }
 
 pub(crate) fn menu_bar_slot(surface: &Surface) -> Option<gtk::Box> {
@@ -200,7 +208,7 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
             // Completed with the standard Edit menu and Quit item.
             *c.menu.borrow_mut() = menu.as_ref().map(|items| {
                 let mut bar = nsh_core::desktop::menu_bar(items, false);
-                nsh_core::desktop::MenuLabels::default().title_menus(&mut bar);
+                c.labels.borrow().title_menus(&mut bar);
                 bar.into()
             });
             if let Some(window) = window(surface) {
@@ -215,7 +223,7 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
             let shown = c.shown_popup.borrow().clone();
             if let Some(menu) = shown {
                 *c.closed_by_core.borrow_mut() = Some(menu.clone());
-                menu.popdown();
+                crate::popup::close_menu(surface, menu.upcast_ref());
             }
         }
         DesktopCommand::SetQuitMode(_) => {}
@@ -241,8 +249,10 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
         DesktopCommand::SetMenuBar(_) => {}
         // The Dock menu is macOS's.
         DesktopCommand::SetDockMenu(_) => {}
-        // This backend retains its existing GTK and role-label behavior.
-        DesktopCommand::SetMenuLabels(_) => {}
+        DesktopCommand::SetMenuLabels(labels) => {
+            c.labels.replace((**labels).clone());
+            crate::tray::relabel(surface);
+        }
         DesktopCommand::SetTray(tray) => crate::tray::set(surface, tray.as_ref()),
         DesktopCommand::RegisterGlobalShortcut { id, shortcut } => {
             crate::global_shortcut::register(surface, *id, *shortcut)
@@ -315,13 +325,23 @@ fn sync_decoration_layout(surface: &Rc<Surface>) {
         return;
     };
     let layout = hidden_layout(&window);
-    start.set_decoration_layout(Some(&layout));
-    end.set_decoration_layout(Some(&layout));
+    let dark = crate::window::main_dark(surface);
+    for bar in [&start, &end] {
+        let wc = bar.controls();
+        wc.set_decoration_layout(Some(&layout));
+        crate::window::controls_scheme(&wc, dark);
+    }
     update_area(surface);
-    // Measured once styled: the buttons' sizes come from the theme.
+    // Re-check theme artwork and re-measure once styled: the buttons' colors
+    // and sizes come from the theme.
     let weak: Weak<Surface> = Rc::downgrade(surface);
     glib::idle_add_local_once(move || {
         if let Some(surface) = weak.upgrade() {
+            if let Some((start, end)) = window_controls(&surface) {
+                let dark = crate::window::main_dark(&surface);
+                crate::window::controls_scheme(&start, dark);
+                crate::window::controls_scheme(&end, dark);
+            }
             update_area(&surface);
         }
     });
@@ -339,18 +359,19 @@ fn apply_title_bar(surface: &Rc<Surface>, window: &gtk::Window) {
         let layout = hidden_layout(window);
         let existing = c.controls.borrow().clone();
         if let Some((start, end)) = existing {
-            start.set_decoration_layout(Some(&layout));
-            end.set_decoration_layout(Some(&layout));
+            let dark = crate::window::main_dark(surface);
+            for bar in [&start, &end] {
+                let wc = bar.controls();
+                wc.set_decoration_layout(Some(&layout));
+                crate::window::controls_scheme(&wc, dark);
+            }
         } else if let Some(overlay) = &overlay {
             let make = |pack: gtk::PackType, align: gtk::Align| {
-                let controls = gtk::WindowControls::new(pack);
-                controls.set_halign(align);
-                controls.set_valign(gtk::Align::Start);
-                controls.set_margin_start(MARGIN);
-                controls.set_margin_end(MARGIN);
+                let bar = crate::window::ControlsBar::for_hidden_bar(pack, align);
+                let controls = bar.controls();
                 controls.set_decoration_layout(Some(&layout));
                 crate::window::controls_scheme(&controls, crate::window::main_dark(surface));
-                overlay.add_overlay(&controls);
+                overlay.add_overlay(&bar);
                 // The decoration layout changed (or first known).
                 let weak = Rc::downgrade(surface);
                 controls.connect_empty_notify(move |_| {
@@ -358,7 +379,7 @@ fn apply_title_bar(surface: &Rc<Surface>, window: &gtk::Window) {
                         update_area(&surface);
                     }
                 });
-                controls
+                bar
             };
             let start = make(gtk::PackType::Start, gtk::Align::Start);
             let end = make(gtk::PackType::End, gtk::Align::End);
@@ -392,10 +413,16 @@ fn apply_title_bar(surface: &Rc<Surface>, window: &gtk::Window) {
         }
     }
     update_area(surface);
-    // Measured once styled: the buttons' sizes come from the theme.
+    // Re-check theme artwork and re-measure once styled: the buttons' colors
+    // and sizes come from the theme.
     let weak: Weak<Surface> = Rc::downgrade(surface);
     glib::idle_add_local_once(move || {
         if let Some(surface) = weak.upgrade() {
+            if let Some((start, end)) = window_controls(&surface) {
+                let dark = crate::window::main_dark(&surface);
+                crate::window::controls_scheme(&start, dark);
+                crate::window::controls_scheme(&end, dark);
+            }
             update_area(&surface);
         }
     });
@@ -434,6 +461,7 @@ fn hide_header(surface: &Surface, window: &gtk::Window) {
             empty.set_visible(false);
             // Realizes the window again, which applies the chrome again.
             *c.empty.borrow_mut() = Some(empty.clone());
+            crate::window::leaving(surface, nsh_core::ROOT_ID);
             set_titlebar(window, Some(&empty));
         }
     }
@@ -453,18 +481,26 @@ fn hide_header(surface: &Surface, window: &gtk::Window) {
 pub(crate) fn set_titlebar(window: &gtk::Window, titlebar: Option<&gtk::Widget>) {
     let widget = window.upcast_ref::<gtk::Widget>();
     let mapped = widget.is_mapped();
+    // The active window is not minimized: it must not map minimized again.
+    let active = window.is_active();
     let tiled = window
         .surface()
         .and_downcast::<gdk::Toplevel>()
         .is_some_and(|toplevel| sized_by_tiling(toplevel.state()));
-    if mapped && tiled && window.width() > 0 && window.height() > 0 {
-        window.set_default_size(window.width(), window.height());
+    if mapped
+        && tiled
+        && let Some(frame) = crate::window::frame(window)
+    {
+        window.set_default_size(frame.width() as i32, frame.height() as i32);
     }
     if widget.is_realized() {
         widget.unrealize();
     }
     window.set_titlebar(titlebar);
     if mapped {
+        if active {
+            crate::window::forget_minimized(window);
+        }
         widget.map();
     }
 }
@@ -490,6 +526,7 @@ fn show_header(surface: &Surface, window: &gtk::Window) {
     if let Some(empty) = empty
         && window.titlebar().as_ref() == Some(&empty)
     {
+        crate::window::leaving(surface, nsh_core::ROOT_ID);
         set_titlebar(window, None);
     }
 }
@@ -500,31 +537,32 @@ fn update_area(surface: &Surface) {
     let fullscreen = window(surface).is_some_and(|w| w.is_fullscreen());
     let area = match &*surface.chrome.controls.borrow() {
         Some((start, end)) => {
-            for controls in [start, end] {
-                controls.set_visible(!fullscreen && !controls.is_empty());
+            for slot in [start, end] {
+                slot.show(fullscreen);
             }
             if fullscreen {
                 Edges::default()
             } else {
                 // GTK includes placement margins in measure(); exclude them
                 // so centering does not depend on the previous top margin.
-                let height = |w: &gtk::WindowControls| {
+                let height = |w: &crate::window::ControlsBar| {
                     let measured = w.measure(gtk::Orientation::Vertical, -1).1;
                     (measured - w.margin_top() - w.margin_bottom()).max(0)
                 };
-                let width = |w: &gtk::WindowControls| {
-                    if w.is_empty() {
+                let width = |w: &crate::window::ControlsBar| {
+                    if w.controls().is_empty() {
                         0.0
                     } else {
-                        (w.measure(gtk::Orientation::Horizontal, -1).1 + 2 * MARGIN) as f32
+                        // With its margins: the app keeps its own content clear of both.
+                        w.measure(gtk::Orientation::Horizontal, -1).1.max(0) as f32
                     }
                 };
                 let top = surface.chrome.height.get().unwrap_or_else(|| {
                     HEADER_HEIGHT.max((height(start).max(height(end)) + 2 * MARGIN) as f32)
                 });
-                for controls in [start, end] {
-                    let h = height(controls) as f32;
-                    controls.set_margin_top(((top - h) / 2.0).round() as i32);
+                for slot in [start, end] {
+                    let h = height(slot) as f32;
+                    slot.set_margin_top(((top - h) / 2.0).round().max(0.0) as i32);
                 }
                 let (mut left, mut right) = (width(start), width(end));
                 // The start is on the right in right-to-left layouts.
@@ -639,7 +677,7 @@ pub(crate) fn begin_move(surface: &Surface, event: &gdk::Event) {
 /// showing them again are macOS's. Their items are left out, with a warning
 /// so the app knows why. `About` stays (the app hears it, and shows its own
 /// panel) and `Hide` minimizes the window.
-fn unsupported(role: Option<MenuRole>) -> bool {
+pub(crate) fn unsupported(role: Option<MenuRole>) -> bool {
     let skip = matches!(role, Some(MenuRole::HideOthers | MenuRole::ShowAll));
     // Once per role: menus are rebuilt and searched for shortcuts often.
     static WARNED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -782,6 +820,8 @@ struct Builder<'a> {
     surface: Weak<Surface>,
     group: &'a gio::SimpleActionGroup,
     prefix: &'a str,
+    /// The labels of role items without one.
+    roles: &'a MenuLabels,
     next: u32,
     /// The items' shortcuts: (accelerator, action).
     shortcuts: Vec<(String, gio::SimpleAction)>,
@@ -856,10 +896,9 @@ impl Builder<'_> {
                         }
                     });
                     self.group.add_action(&action);
-                    let label = if a.label.is_empty() {
-                        a.role.map_or("", MenuRole::label)
-                    } else {
-                        &a.label
+                    let label = match a.role {
+                        Some(role) if a.label.is_empty() => self.roles.label(role),
+                        _ => &a.label,
                     };
                     let detailed = format!("{}.{name}", self.prefix);
                     let item = gio::MenuItem::new(Some(&label.replace('_', "__")), Some(&detailed));
@@ -906,6 +945,7 @@ fn install_menu(surface: &Rc<Surface>, window: &gtk::Window) {
         surface: Rc::downgrade(surface),
         group: &group,
         prefix: "nsh",
+        roles: &c.labels.borrow(),
         next: 0,
         shortcuts: Vec::new(),
         labels: Vec::new(),
@@ -997,6 +1037,15 @@ fn set_menu_bar(surface: &Rc<Surface>, model: Option<&gio::Menu>) {
     show_menu_bar(surface);
 }
 
+/// Closes the menu bar's open menu, as the app is hidden
+/// ([`crate::popup::close_menus`]).
+pub(crate) fn close_bar_menus(surface: &Surface) {
+    let bar = surface.chrome.bar.borrow().clone();
+    if let Some(bar) = bar {
+        crate::popup::close_menus(bar.upcast_ref());
+    }
+}
+
 /// The menu bar shows unless the title bar is hidden or the window is in
 /// full screen.
 fn show_menu_bar(surface: &Surface) {
@@ -1040,7 +1089,7 @@ pub(crate) fn choose_open_menu(surface: &Rc<Surface>, path: &[String]) -> Result
     let (id, role) = chosen.ok_or("no item chosen")?;
     // What the item's action does.
     choose(surface, id, role);
-    menu.popdown();
+    crate::popup::close_menu(surface, menu.upcast_ref());
     Ok(())
 }
 
@@ -1053,7 +1102,7 @@ pub(crate) fn close_open_menu(surface: &Surface) -> Result<(), String> {
         .borrow()
         .clone()
         .ok_or("no context menu is open")?;
-    menu.popdown();
+    crate::popup::close_menu(surface, menu.upcast_ref());
     Ok(())
 }
 
@@ -1069,6 +1118,7 @@ fn popup(surface: &Rc<Surface>, items: &[MenuItem], at: Option<(f32, f32)>) {
         surface: Rc::downgrade(surface),
         group: &group,
         prefix: "nshpopup",
+        roles: &surface.chrome.labels.borrow(),
         next: 0,
         shortcuts: Vec::new(),
         labels: Vec::new(),
@@ -1132,7 +1182,7 @@ fn popup(surface: &Rc<Surface>, items: &[MenuItem], at: Option<(f32, f32)>) {
             }
         });
     });
-    crate::key_focus::popup_menu(&menu);
+    crate::key_focus::popup_menu(surface, &menu);
 }
 
 /// An item was chosen: the platform carries out its role, the app hears
@@ -1259,6 +1309,7 @@ mod tests {
                     items: vec![item(4, "shift+f5")],
                     icon: None,
                     symbol: None,
+                    subtitle: None,
                     inline: false,
                 },
             ]

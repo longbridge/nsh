@@ -9,7 +9,8 @@ demo: el-tooltip
 
 A tooltip is a short hint next to what it is about: what an icon button does, a command's shortcut. A truncated text needs none: it [shows all of itself](../docs/text.md#truncation).
 On the desktops and in desktop browsers it shows once the pointer has rested on its trigger for `delay` (500 ms), and
-hides when the pointer leaves or presses the trigger. Once one tooltip has shown, the pointer reads on without
+hides when the pointer leaves or presses the trigger. A trigger that a scroll or an update brings under a pointer lying
+still shows nothing until the pointer moves. Once one tooltip has shown, the pointer reads on without
 waiting: moving to another trigger within 300 ms of leaving shows that one's tooltip at once, so each
 tool of a toolbar tells what it is as the pointer passes; a press on a trigger ends it, and the next
 tooltip waits for its `delay` again. On macOS and iOS, the pointer or the app opens the tooltip.

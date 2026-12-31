@@ -22,6 +22,7 @@
 //! looks active (the panel shares its parent's key state,
 //! `_sharesParentKeyState`, as a popover's window does).
 //! [`make_first_responder`] moves the focus within a window and its panels,
+//! [`focus_enters`] does as AppKit focuses a pressed input, and
 //! [`focus_window`] tells which of them holds it. The host hands the
 //! pointer's events to the window's root view, which picks among its
 //! overlays first ([`overlays_of`]) at the same point ([`event_point`]).
@@ -29,7 +30,8 @@
 //! shadow (`ignoresMouseEvents`, as the pointer moves), and a press
 //! elsewhere than the window's root view or its panels (its title bar,
 //! another window, another app) is a press beyond the root view, which
-//! closes the menus that watch presses.
+//! closes the menus that watch presses. So is another window or app that
+//! takes the keyboard without a press (Command-Tab, [`key_resigned`]).
 //!
 //! Ordering a panel out holds the main thread for about a frame, so a
 //! click-through overlay (a tooltip) leaves its panel in place, empty, for
@@ -44,6 +46,7 @@ use std::{
 };
 
 use block2::RcBlock;
+use dispatch2::DispatchQueue;
 use nsh_core::{Bounds, NodeId, PointerEvents, Points, geometry::point};
 use objc2::{
     AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class,
@@ -106,7 +109,16 @@ struct Popup {
     /// Whether its panel holds its window's keyboard focus
     /// ([`make_first_responder`]).
     focused: Cell<bool>,
+    /// When its overlay last heard of a press beyond its root view, and of
+    /// the keyboard going elsewhere, in seconds since the system started
+    /// ([`press_beyond`], [`key_resigned`]).
+    pressed: Cell<f64>,
+    left: Cell<f64>,
 }
+
+/// How long after a press what was pressed may still take the keyboard, in
+/// seconds.
+const PRESS_TAKES_KEY: f64 = 1.0;
 
 /// How long a [`Spare`] waits for the next overlay, in milliseconds: past
 /// the 300 ms in which the core shows the next tooltip at once.
@@ -243,7 +255,7 @@ fn work_area(root: &NshView) -> Option<Bounds<Points>> {
 /// the screen's edge, so a tooltip of a button over the Dock stays next to
 /// the button. Above the menu bar too, they reach the screen's top, less
 /// what the camera housing takes (`safe`, the screen's safe area).
-fn overlay_area(
+pub(crate) fn overlay_area(
     frame: NSRect,
     visible: NSRect,
     safe: NSEdgeInsets,
@@ -341,6 +353,8 @@ fn open(surface: &Surface, root: &NshView, owner: &NSWindow, view: &NshView) {
         panel,
         host,
         focused: Cell::new(false),
+        pressed: Cell::new(0.0),
+        left: Cell::new(0.0),
     });
     // A view of the overlay that has the focus already (focused as it
     // opened) keeps it in the panel, which reports no focus again; a text
@@ -537,7 +551,11 @@ fn place(popup: &Popup) {
         ),
     );
     let in_window = popup.root.ns().convertRect_toView(area, None);
-    let on_screen = popup.owner.convertRectToScreen(in_window);
+    let on_screen = whole_points(popup.owner.convertRectToScreen(in_window));
+    let area = popup
+        .root
+        .ns()
+        .convertRect_fromView(popup.owner.convertRectFromScreen(on_screen), None);
     if popup.panel.frame() != on_screen {
         popup.panel.setFrame_display(on_screen, true);
     }
@@ -550,6 +568,20 @@ fn place(popup: &Popup) {
     if !holds(&popup.host, &popup.view) {
         popup.host.addSubview(popup.view.ns());
     }
+}
+
+/// The smallest rect of whole points around `rect`. The system places windows
+/// at whole points: a panel asked for half a point would draw its overlay a
+/// pixel away from where layout has it on a 2x display.
+fn whole_points(rect: NSRect) -> NSRect {
+    let (left, bottom) = (rect.origin.x.floor(), rect.origin.y.floor());
+    NSRect::new(
+        NSPoint::new(left, bottom),
+        NSSize::new(
+            (rect.origin.x + rect.size.width).ceil() - left,
+            (rect.origin.y + rect.size.height).ceil() - bottom,
+        ),
+    )
 }
 
 /// Whether `view` is in `host`.
@@ -648,6 +680,11 @@ pub(crate) fn any_open() -> bool {
     OPEN.with_borrow(|o| !o.is_empty())
 }
 
+/// Whether `window` currently owns any open overlay panel.
+pub(crate) fn has_open(window: &NSWindow) -> bool {
+    OPEN.with_borrow(|o| o.iter().any(|p| &*p.owner == window))
+}
+
 /// The overlays of `root` shown in panels, bottom to top: picked before
 /// the root's own views, which they are over.
 pub(crate) fn overlays_of(root: &NshView) -> Vec<NshView> {
@@ -738,26 +775,28 @@ pub(crate) fn panel_owns_key(window: &NSWindow) -> bool {
     })
 }
 
-/// The panel `panel` became the key window or stopped being it: its
-/// window's state (`focused`) follows.
-fn key_changed(panel: &NSWindow) {
+/// The panel `panel` became the key window or stopped being it
+/// (`resigned`): its window's state (`focused`) follows.
+fn key_changed(panel: &NSWindow, resigned: bool) {
     let found = OPEN.with_borrow(|o| {
         o.iter()
             .find(|p| is_panel(&p.panel, panel))
-            .map(|p| (p.surface, p.root_id))
+            .map(|p| (p.surface, p.root_id, p.owner.clone()))
     });
-    if let Some((key, root)) = found
+    if let Some((key, root, owner)) = found
         && let Some(surface) = Surface::with_key(key)
     {
         if !panel.isKeyWindow() {
             crate::input::cancel_press_on_blur(&surface, root);
+            // Not as the panel becomes the key window: pressed in an app
+            // that is not active, it is told so before the window server
+            // gives it the keyboard, and is not the key one yet.
+            if resigned {
+                key_resigned(&surface, root);
+            }
         }
-        let target = if root == nsh_core::ROOT_ID {
-            crate::window_state::Target::Main
-        } else {
-            crate::window_state::Target::Own(root)
-        };
-        crate::window_state::report(&surface, target);
+        crate::window::report_owner(&owner, false);
+        window_moved(&surface);
     }
 }
 
@@ -793,19 +832,36 @@ fn move_first_responder(window: &NSWindow, responder: Option<&NSResponder>) -> b
             .collect()
     });
     let has_key = owner.isKeyWindow() || group.iter().any(|w| w.isKeyWindow());
-    let from = focus_window(&owner);
-    if from != into {
-        from.makeFirstResponder(None);
-    }
-    OPEN.with_borrow(|o| {
-        for p in o.iter().filter(|p| p.owner == owner) {
-            p.focused.set(is_panel(&p.panel, &into));
-        }
-    });
+    move_focus(&owner, &into);
     if has_key && !into.isKeyWindow() {
         into.makeKeyWindow();
     }
     into.makeFirstResponder(responder)
+}
+
+/// The keyboard focus of `owner` and its panels moves to `into`, one of
+/// them: the window it leaves gives its first responder up.
+fn move_focus(owner: &NSWindow, into: &NSWindow) {
+    let from = focus_window(owner);
+    if &*from == into {
+        return;
+    }
+    from.makeFirstResponder(None);
+    OPEN.with_borrow(|o| {
+        for p in o.iter().filter(|p| &*p.owner == owner) {
+            p.focused.set(is_panel(&p.panel, into));
+        }
+    });
+}
+
+/// An input in `window` is about to become its first responder. AppKit
+/// makes a pressed one that itself, in its own window only: the focus moves
+/// there from the window or panel of the group that had it, as
+/// [`make_first_responder`] moves it.
+pub(crate) fn focus_enters(window: &NSWindow) {
+    if any_open() && !refocusing() {
+        move_focus(&key_window(window.retain()), window);
+    }
 }
 
 /// The root view whose overlay `window` (a panel) shows.
@@ -818,21 +874,49 @@ pub(crate) fn root_of_window(window: &NSWindow) -> Option<NshView> {
 }
 
 /// `event`'s point in `root`'s coordinates: over `root`'s window, or over
-/// the panel of one of its overlays; `None` over another window.
+/// the panel of one of its overlays (including a panel that closed while
+/// the event was still in flight); `None` over another window.
 pub(crate) fn event_point(root: &NshView, event: &NSEvent) -> Option<NSPoint> {
     let at = event.locationInWindow();
     let window = event.window(MainThreadMarker::from(root.ns()));
     let own = root.ns().window();
     match window {
         Some(w) if own.as_deref() == Some(&*w) => Some(root.ns().convertPoint_fromView(at, None)),
-        Some(w) => OPEN.with_borrow(|o| {
-            o.iter()
-                .find(|p| &p.root == root && is_panel(&p.panel, &w))
-                .map(|p| p.host.convertPoint_fromView(at, None))
-        }),
-        // An event of no window (a monitor's): where the window is.
+        Some(w) => OPEN
+            .with_borrow(|o| {
+                o.iter()
+                    .find(|p| &p.root == root && is_panel(&p.panel, &w))
+                    .map(|p| p.host.convertPoint_fromView(at, None))
+            })
+            .or_else(|| closed_panel_point(root, &w, own.as_deref(), at)),
+        // An event of no window (a monitor's, or a wheel the tests make):
+        // where the window is.
         None => Some(root.ns().convertPoint_fromView(at, None)),
     }
+}
+
+/// Converts a point from a `PopupPanel` belonging to `root` that is no
+/// longer in [`OPEN`] (for example, closed on `mouseDown` before `mouseUp`
+/// arrived, or parked in [`SPARES`]). Never lets callers misinterpret the
+/// panel's local coordinates as points in `root`'s own window.
+fn closed_panel_point(
+    root: &NshView,
+    window: &NSWindow,
+    own: Option<&NSWindow>,
+    at: NSPoint,
+) -> Option<NSPoint> {
+    let host = window.contentView()?.downcast::<PopupHost>().ok()?;
+    if host.root().as_ref() != Some(root) {
+        return None;
+    }
+    Some(match own {
+        Some(own) => {
+            let on_screen = window.convertPointToScreen(at);
+            let in_own = own.convertPointFromScreen(on_screen);
+            root.ns().convertPoint_fromView(in_own, None)
+        }
+        None => host.convertPoint_fromView(at, None),
+    })
 }
 
 /// While panels are open, presses beyond the root views are watched, and
@@ -851,7 +935,7 @@ fn follow_while_open() {
             | NSEventMask::LeftMouseUp
             | NSEventMask::RightMouseUp
             | NSEventMask::OtherMouseUp;
-        watch(m, takes, moves, |_| follow(), follow)
+        watch(m, takes, moves, |_| follow(), |_| follow())
     });
 }
 
@@ -864,7 +948,7 @@ fn watch(
     on: bool,
     mask: NSEventMask,
     local: fn(&NSEvent),
-    global: fn(),
+    global: fn(&NSEvent),
 ) {
     if !on {
         for monitor in monitors.drain(..) {
@@ -887,7 +971,10 @@ fn watch(
     if nsh_platform_apple::headless::is_enabled() {
         return;
     }
-    let global = RcBlock::new(move |_: NonNull<NSEvent>| global());
+    let global = RcBlock::new(move |event: NonNull<NSEvent>| {
+        // SAFETY: as above.
+        global(unsafe { event.as_ref() });
+    });
     monitors.extend(NSEvent::addGlobalMonitorForEventsMatchingMask_handler(
         mask, &global,
     ));
@@ -990,13 +1077,13 @@ fn pressed(window: Option<&NSWindow>, e: &NSEvent) {
             continue;
         }
         told.push((popup.surface, popup.root_id));
-        press_beyond(popup.surface, popup.root_id);
+        press_beyond(popup.surface, popup.root_id, e.timestamp());
     }
 }
 
 /// A press in another app: beyond every root view, but those of an app a
 /// test drives, where only the agent presses.
-fn press_beyond_all() {
+fn press_beyond_all(e: &NSEvent) {
     let mut told: Vec<(u64, NodeId)> =
         OPEN.with_borrow(|o| o.iter().map(|p| (p.surface, p.root_id)).collect());
     told.sort_unstable();
@@ -1005,14 +1092,77 @@ fn press_beyond_all() {
         if Surface::with_key(surface).is_some_and(|s| s.testing()) {
             continue;
         }
-        press_beyond(surface, root);
+        press_beyond(surface, root, e.timestamp());
     }
 }
 
-/// A press beyond root view `root` of surface `surface`: its overlays
-/// watching presses hear `onPressOutside`. Where is not known in its
-/// coordinates: a point past any overlay.
-fn press_beyond(surface: u64, root: NodeId) {
+/// The popups of the overlays in root view `root` of surface `surface`.
+fn popups_of(surface: u64, root: NodeId) -> Vec<Rc<Popup>> {
+    OPEN.with_borrow(|o| {
+        o.iter()
+            .filter(|p| p.surface == surface && p.root_id == root)
+            .cloned()
+            .collect()
+    })
+}
+
+/// `root`'s window or the panel of one of its overlays stopped being the key
+/// window. AppKit resigns one before it makes the other key, so the next
+/// turn tells who has the keyboard: another window or app closes the
+/// overlays as a press there does, whose press they heard already if there was
+/// one. An alert or a color panel over the window, which can never be the
+/// main window, leaves them open until it is pressed. So does the user of an
+/// app a test drives, who may leave it.
+pub(crate) fn key_resigned(surface: &Surface, root: NodeId) {
+    if surface.testing() || !any_open() {
+        return;
+    }
+    let key = surface.key();
+    DispatchQueue::main().exec_async(move || {
+        let popups = popups_of(key, root);
+        let Some(owner) = popups.first().map(|p| &p.owner) else {
+            return;
+        };
+        let over = |window: &NSWindow| {
+            !window.canBecomeMainWindow() && !crate::window::is_nsh_panel(window)
+        };
+        let window = crate::window::app_key_window(MainThreadMarker::from(&**owner));
+        if window.is_some_and(|window| window == *owner || over(&window)) {
+            return;
+        }
+        let now = objc2_quartz_core::CACurrentMediaTime();
+        if popups
+            .iter()
+            .any(|p| now - p.pressed.get() < PRESS_TAKES_KEY)
+        {
+            return;
+        }
+        for popup in &popups {
+            popup.left.set(now);
+        }
+        press_outside(key, root);
+    });
+}
+
+/// A press beyond root view `root` of surface `surface` at `time`, an
+/// event's: its overlays watching presses hear of it, unless they heard of
+/// the keyboard going to what it pressed. Another app's presses may come
+/// after that.
+fn press_beyond(surface: u64, root: NodeId, time: f64) {
+    let popups = popups_of(surface, root);
+    if popups.iter().any(|p| p.left.get() > time) {
+        return;
+    }
+    for popup in &popups {
+        popup.pressed.set(time);
+    }
+    press_outside(surface, root);
+}
+
+/// The overlays of root view `root` of surface `surface` watching presses
+/// hear `onPressOutside`. Where is not known in its coordinates: a point past
+/// any overlay.
+fn press_outside(surface: u64, root: NodeId) {
     if let Some(surface) = Surface::with_key(surface) {
         let far = point(Points(-1.0e6), Points(-1.0e6));
         surface.control(|c| c.press_beyond_root_of(root, far));
@@ -1041,9 +1191,11 @@ define_class!(
             frame
         }
 
+        /// Not in an app run in the background
+        /// ([`crate::window::run_in_background`]).
         #[unsafe(method(canBecomeKeyWindow))]
         fn can_become_key_window(&self) -> bool {
-            true
+            !crate::window::run_in_background()
         }
 
         #[unsafe(method(canBecomeMainWindow))]
@@ -1121,14 +1273,14 @@ define_class!(
         fn become_key_window(&self) {
             // SAFETY: NSWindow's own transition.
             let () = unsafe { msg_send![super(self), becomeKeyWindow] };
-            key_changed(self);
+            key_changed(self, false);
         }
 
         #[unsafe(method(resignKeyWindow))]
         fn resign_key_window(&self) {
             // SAFETY: NSWindow's own transition.
             let () = unsafe { msg_send![super(self), resignKeyWindow] };
-            key_changed(self);
+            key_changed(self, true);
         }
     }
 );
@@ -1424,6 +1576,23 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn a_panel_covers_whole_points() {
+        let rect = |x, y, w, h| NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
+        assert_eq!(
+            whole_points(rect(50.5, 20.0, 100.0, 40.0)),
+            rect(50.0, 20.0, 101.0, 40.0)
+        );
+        assert_eq!(
+            whole_points(rect(-10.5, -3.25, 8.0, 4.0)),
+            rect(-11.0, -4.0, 9.0, 5.0)
+        );
+        assert_eq!(
+            whole_points(rect(3.0, 4.0, 5.0, 6.0)),
+            rect(3.0, 4.0, 5.0, 6.0)
+        );
+    }
 
     /// A card's `0 12px 32px` shadow (blur reaching 1.5 × 32 = 48) leaves
     /// its overlay by 36 above and 60 below: the panel's room above stays

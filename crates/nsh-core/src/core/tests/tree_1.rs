@@ -423,20 +423,508 @@ fn hidden_words_drawn_from_the_text_keep_its_typesetting() {
 
 #[test]
 fn hidden_words_are_typeset_again_where_colors_are_typeset() {
-    let mut c = three_words(
+    let mut c = three_words_with(
         false,
+        true,
         vec![style_op(14, &[("visibility", StyleValue::Str("hidden"))])],
     );
-    let (_, first, _) = mounted_words(&c.commit().unwrap()).expect("mounted");
+    let (_, first, content) = mounted_words(&c.commit().unwrap()).expect("mounted");
     let before = engine_counts(&c);
     apply(
         &mut c,
         vec![style_op(14, &[("visibility", StyleValue::Str("visible"))])],
     );
-    let (text, layout, _) = mounted_words(&c.commit().unwrap()).expect("the new text mounted");
+    let batch = c.commit().unwrap();
+    assert_eq!(batch.items.len(), 1, "only the text: {:?}", batch.items);
+    let (text, layout, moved) = mounted_words(&batch).expect("the new text mounted");
     assert!(!text.has_hidden());
     assert!(!Arc::ptr_eq(&layout.0, &first.0));
-    assert!(engine_counts(&c).0 > before.0, "typeset again");
+    assert_eq!(moved, content);
+    assert_eq!(
+        engine_counts(&c),
+        (before.0 + 1, before.1, before.2 + 1),
+        "typeset again without measuring again"
+    );
+}
+
+#[test]
+fn typewriter_letters_keep_measurements_where_colors_are_typeset() {
+    let mut c = Core::new(
+        FakeEngine {
+            colors_at_draw: false,
+            shapes_across_paint_spans: true,
+            ..FakeEngine::default()
+        },
+        size_pt(320.0, 480.0),
+    );
+    let letters = ["h", "e", "l", "l", "o"];
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::View,
+        },
+        style_op(2, &[("alignItems", StyleValue::Str("flex-start"))]),
+        Op::Create {
+            id: 10,
+            tag: Tag::Text,
+        },
+    ];
+    for (i, ch) in letters.into_iter().enumerate() {
+        let (span, raw) = (12 + i as u32 * 2, 13 + i as u32 * 2);
+        ops.extend([
+            Op::Create {
+                id: span,
+                tag: Tag::Text,
+            },
+            style_op(span, &[("visibility", StyleValue::Str("hidden"))]),
+            Op::CreateText {
+                id: raw,
+                text: ch.into(),
+            },
+            Op::Insert {
+                parent: span,
+                child: raw,
+                before: None,
+            },
+            Op::Insert {
+                parent: 10,
+                child: span,
+                before: None,
+            },
+        ]);
+    }
+    ops.extend([
+        Op::Insert {
+            parent: 2,
+            child: 10,
+            before: None,
+        },
+        Op::Insert {
+            parent: ROOT_ID,
+            child: 2,
+            before: None,
+        },
+    ]);
+    apply(&mut c, ops);
+    let (initial_text, mut prev_layout, content) =
+        mounted_words(&c.commit().unwrap()).expect("mounted");
+    assert_eq!(initial_text.visible_text(), "");
+    assert_eq!(initial_text.spans.len(), 1);
+    let initial = engine_counts(&c);
+
+    for i in 0..letters.len() {
+        let span = 12 + i as u32 * 2;
+        apply(
+            &mut c,
+            vec![style_op(
+                span,
+                &[("visibility", StyleValue::Str("visible"))],
+            )],
+        );
+        let batch = c.commit().unwrap();
+        assert_eq!(batch.items.len(), 1, "only the text: {:?}", batch.items);
+        let (text, layout, moved) = mounted_words(&batch).expect("the new text mounted");
+        assert_eq!(text.visible_text(), &"hello"[..=i]);
+        assert_eq!(text.spans.len(), if i + 1 < letters.len() { 2 } else { 1 });
+        assert!(!Arc::ptr_eq(&layout.0, &prev_layout.0));
+        assert_eq!(moved, content);
+        let step = i as u32 + 1;
+        assert_eq!(
+            engine_counts(&c),
+            (initial.0 + step, initial.1, initial.2 + step),
+            "step {step}: re-typesets without re-measuring"
+        );
+        prev_layout = layout;
+    }
+
+    // Another block with the same characters split across colored/hidden runs
+    // hits `MeasureCache` under the same `layout_hash` without measuring.
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 30,
+                tag: Tag::Text,
+            },
+            Op::Create {
+                id: 32,
+                tag: Tag::Text,
+            },
+            style_op(32, &[("color", StyleValue::Str("#ff0000"))]),
+            Op::CreateText {
+                id: 33,
+                text: "he".into(),
+            },
+            Op::Create {
+                id: 34,
+                tag: Tag::Text,
+            },
+            style_op(34, &[("visibility", StyleValue::Str("hidden"))]),
+            Op::CreateText {
+                id: 35,
+                text: "llo".into(),
+            },
+            Op::Insert {
+                parent: 32,
+                child: 33,
+                before: None,
+            },
+            Op::Insert {
+                parent: 34,
+                child: 35,
+                before: None,
+            },
+            Op::Insert {
+                parent: 30,
+                child: 32,
+                before: None,
+            },
+            Op::Insert {
+                parent: 30,
+                child: 34,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 30,
+                before: None,
+            },
+        ],
+    );
+    c.commit().unwrap();
+    let step = letters.len() as u32 + 1;
+    assert_eq!(
+        engine_counts(&c),
+        (initial.0 + step, initial.1, initial.2 + step),
+        "cached measurements shared across span splits"
+    );
+}
+
+/// Shapes each span independently: each char is 10pt wide, and each adjacent
+/// `('A', 'V')` pair inside the same span kerns `-2pt`. Splitting `'A'` and
+/// `'V'` across spans loses that kerning, matching the web DOM and per-span
+/// metric engines where `shapes_across_paint_spans` must remain `false`.
+#[derive(Default)]
+struct SplitSensitiveEngine {
+    draws_colors_from_text: bool,
+    measures: Cell<u32>,
+}
+
+impl TextEngine for SplitSensitiveEngine {
+    /// Unwrapped span-shaped width.
+    type Prepared = f32;
+
+    fn draws_colors_from_text(&self) -> bool {
+        self.draws_colors_from_text
+    }
+
+    fn prepare(&self, text: &AttributedText) -> f32 {
+        let units: Vec<u16> = text.text.encode_utf16().collect();
+        let mut width = 0.0f32;
+        for span in &text.spans {
+            let slice = &units[span.start as usize..span.end as usize];
+            width += slice.len() as f32 * 10.0;
+            for pair in slice.windows(2) {
+                if pair[0] == u16::from(b'A') && pair[1] == u16::from(b'V') {
+                    width -= 2.0;
+                }
+            }
+        }
+        width
+    }
+
+    fn measure(&self, &width: &f32, max_width: Option<Points>) -> Size<Points> {
+        self.measures.set(self.measures.get() + 1);
+        match max_width.map(|m| m.0) {
+            Some(max) if width > max && max > 0.0 => size_pt(max, (width / max).ceil() * 16.0),
+            _ => size_pt(width, 16.0),
+        }
+    }
+
+    fn layout(&self, &width: &f32, box_size: Size<Points>) -> TextLayout {
+        TextLayout(Arc::new((width, box_size)))
+    }
+}
+
+#[test]
+fn split_sensitive_typewriter_remeasures_on_span_boundary_changes() {
+    let mut c = Core::any(SplitSensitiveEngine::default(), size_pt(320.0, 480.0));
+    let word = "AVAVAVAV";
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::View,
+        },
+        style_op(2, &[("alignItems", StyleValue::Str("flex-start"))]),
+        Op::Create {
+            id: 10,
+            tag: Tag::Text,
+        },
+    ];
+    for (i, ch) in word.bytes().enumerate() {
+        let (span, raw) = (12 + i as u32 * 2, 13 + i as u32 * 2);
+        ops.extend([
+            Op::Create {
+                id: span,
+                tag: Tag::Text,
+            },
+            style_op(span, &[("visibility", StyleValue::Str("hidden"))]),
+            Op::CreateText {
+                id: raw,
+                text: (ch as char).to_string(),
+            },
+            Op::Insert {
+                parent: span,
+                child: raw,
+                before: None,
+            },
+            Op::Insert {
+                parent: 10,
+                child: span,
+                before: None,
+            },
+        ]);
+    }
+    ops.extend([
+        Op::Insert {
+            parent: 2,
+            child: 10,
+            before: None,
+        },
+        Op::Insert {
+            parent: ROOT_ID,
+            child: 2,
+            before: None,
+        },
+    ]);
+    apply(&mut c, ops);
+    let (_, _, initial_box) = mounted_words(&c.commit().unwrap()).expect("mounted");
+    assert_eq!(initial_box.size, size_pt(72.0, 16.0));
+
+    let expected_widths = [74.0, 72.0, 74.0, 72.0, 74.0, 72.0, 74.0, 72.0];
+    for (i, want_w) in expected_widths.into_iter().enumerate() {
+        let span = 12 + i as u32 * 2;
+        apply(
+            &mut c,
+            vec![style_op(
+                span,
+                &[("visibility", StyleValue::Str("visible"))],
+            )],
+        );
+        let (_, _, content) = mounted_words(&c.commit().unwrap()).expect("mounted");
+        assert_eq!(
+            content.size,
+            size_pt(want_w, 16.0),
+            "step {}: split-sensitive engine must keep exact kerning width",
+            i + 1
+        );
+    }
+}
+
+#[test]
+fn split_sensitive_static_texts_do_not_share_measure_cache_across_span_cuts() {
+    let mut c = Core::any(SplitSensitiveEngine::default(), size_pt(320.0, 480.0));
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            style_op(2, &[("alignItems", StyleValue::Str("flex-start"))]),
+            Op::Create {
+                id: 10,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: 11,
+                text: "AVAVAVAV".into(),
+            },
+            Op::Insert {
+                parent: 10,
+                child: 11,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 10,
+                before: None,
+            },
+            Op::Create {
+                id: 20,
+                tag: Tag::Text,
+            },
+            Op::Create {
+                id: 22,
+                tag: Tag::Text,
+            },
+            style_op(22, &[("color", StyleValue::Str("#ff0000"))]),
+            Op::CreateText {
+                id: 23,
+                text: "A".into(),
+            },
+            Op::Insert {
+                parent: 22,
+                child: 23,
+                before: None,
+            },
+            Op::Create {
+                id: 24,
+                tag: Tag::Text,
+            },
+            style_op(24, &[("color", StyleValue::Str("#0000ff"))]),
+            Op::CreateText {
+                id: 25,
+                text: "VAVAVAV".into(),
+            },
+            Op::Insert {
+                parent: 24,
+                child: 25,
+                before: None,
+            },
+            Op::Insert {
+                parent: 20,
+                child: 22,
+                before: None,
+            },
+            Op::Insert {
+                parent: 20,
+                child: 24,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 20,
+                before: None,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    let content_of = |target: NodeId| {
+        batch.items.iter().find_map(|item| match item {
+            MountItem::Text { id, content, .. } if *id == target => Some(*content),
+            _ => None,
+        })
+    };
+    assert_eq!(content_of(10).unwrap().size, size_pt(72.0, 16.0));
+    assert_eq!(content_of(20).unwrap().size, size_pt(74.0, 16.0));
+}
+
+#[test]
+fn draws_colors_from_text_without_shapes_across_paint_spans_keeps_separate_cache_keys() {
+    let mut c = Core::any(
+        SplitSensitiveEngine {
+            draws_colors_from_text: true,
+            ..Default::default()
+        },
+        size_pt(320.0, 480.0),
+    );
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            style_op(2, &[("alignItems", StyleValue::Str("flex-start"))]),
+            Op::Create {
+                id: 10,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: 11,
+                text: "AVAVAVAV".into(),
+            },
+            Op::Insert {
+                parent: 10,
+                child: 11,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 10,
+                before: None,
+            },
+            Op::Create {
+                id: 20,
+                tag: Tag::Text,
+            },
+            Op::Create {
+                id: 22,
+                tag: Tag::Text,
+            },
+            style_op(22, &[("textDecorationLine", StyleValue::Str("underline"))]),
+            Op::CreateText {
+                id: 23,
+                text: "A".into(),
+            },
+            Op::Insert {
+                parent: 22,
+                child: 23,
+                before: None,
+            },
+            Op::Create {
+                id: 24,
+                tag: Tag::Text,
+            },
+            style_op(24, &[("color", StyleValue::Str("#0000ff"))]),
+            Op::CreateText {
+                id: 25,
+                text: "VAVAVAV".into(),
+            },
+            Op::Insert {
+                parent: 24,
+                child: 25,
+                before: None,
+            },
+            Op::Insert {
+                parent: 20,
+                child: 22,
+                before: None,
+            },
+            Op::Insert {
+                parent: 20,
+                child: 24,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 20,
+                before: None,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    let content_of = |target: NodeId| {
+        batch.items.iter().find_map(|item| match item {
+            MountItem::Text { id, content, .. } if *id == target => Some(*content),
+            _ => None,
+        })
+    };
+    assert_eq!(content_of(10).unwrap().size, size_pt(72.0, 16.0));
+    assert_eq!(content_of(20).unwrap().size, size_pt(74.0, 16.0));
+
+    // In-place color changes on one block still take the `same_but_colors` fast path.
+    let measures_before = c.text_engine.get::<SplitSensitiveEngine>().measures.get();
+    apply(
+        &mut c,
+        vec![style_op(10, &[("color", StyleValue::Str("#00ff00"))])],
+    );
+    c.commit().unwrap();
+    assert_eq!(
+        c.text_engine.get::<SplitSensitiveEngine>().measures.get(),
+        measures_before
+    );
 }
 
 /// A GPU view named from JS gets its registered renderer's source with its
@@ -531,6 +1019,12 @@ fn a_gpu_view_of_an_unknown_renderer_draws_nothing() {
                 id: 2,
                 prop: Prop::Component("test/missing".into()),
             },
+            // gpuView sets the renderer name before spreading the view props.
+            Op::Listen {
+                id: 2,
+                event: EventKind::Error,
+                enabled: true,
+            },
             Op::Insert {
                 parent: ROOT_ID,
                 child: 2,
@@ -546,6 +1040,42 @@ fn a_gpu_view_of_an_unknown_renderer_draws_nothing() {
             ..
         }
     )));
+    assert!(matches!(
+        &js_events(&mut c)[..],
+        [(2, EventKind::Error, EventPayload::Error { message })] if message.contains("test/missing")
+    ));
+
+    let named = |name: &str| Op::SetProp {
+        id: 2,
+        prop: Prop::Component(name.into()),
+    };
+    c.apply(named("test/missing")).unwrap();
+    c.apply(Op::SetProp {
+        id: 2,
+        prop: Prop::ComponentProp("exposure".into(), Some(serde_json::json!(2))),
+    })
+    .unwrap();
+    c.commit();
+    assert!(js_events(&mut c).is_empty());
+
+    // Replaced before commit: a working renderer supersedes the failure.
+    c.apply(named("test/other")).unwrap();
+    c.apply(Op::SetProp {
+        id: 2,
+        prop: Prop::GpuRenderer(Some(crate::gpu::GpuSource::new(1_u8))),
+    })
+    .unwrap();
+    c.commit();
+    assert!(js_events(&mut c).is_empty());
+
+    c.apply(named("test/missing")).unwrap();
+    c.apply(Op::Remove {
+        parent: ROOT_ID,
+        child: 2,
+    })
+    .unwrap();
+    c.commit();
+    assert!(js_events(&mut c).is_empty());
 }
 
 /// An inline child view inside a wrapping text is mounted as a real subview
@@ -2895,6 +3425,77 @@ fn overflowing_children_mount_their_area() {
     assert_eq!(overflow(&batch, 2), Some(None));
 }
 
+/// A panel (4) that opens above a box of a fixed size (2), hung from a view
+/// of no height (3) as a composer's suggestions are, in a card (5). Only the
+/// box is laid out again, and Taffy counts no overflow for a view of no
+/// height, so the card's layout stands: its area still follows.
+#[test]
+fn a_view_opened_out_of_a_relayout_boundary_grows_the_areas_around() {
+    let mut c = core();
+    let create = |id| Op::Create { id, tag: Tag::View };
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    let above = |id, height, bottom| {
+        style_op(
+            id,
+            &[
+                ("position", StyleValue::Str("absolute")),
+                ("left", StyleValue::Number(0.0)),
+                ("right", StyleValue::Number(0.0)),
+                ("bottom", StyleValue::Number(bottom)),
+                ("height", StyleValue::Number(height)),
+            ],
+        )
+    };
+    apply(
+        &mut c,
+        vec![
+            create(5),
+            create(2),
+            create(3),
+            style_op(
+                5,
+                &[
+                    ("height", StyleValue::Number(40.0)),
+                    ("marginTop", StyleValue::Number(100.0)),
+                ],
+            ),
+            style_op(
+                2,
+                &[
+                    ("flexGrow", StyleValue::Number(1.0)),
+                    ("flexShrink", StyleValue::Number(1.0)),
+                    ("flexBasis", StyleValue::Number(0.0)),
+                ],
+            ),
+            above(3, 0.0, 40.0),
+            insert(2, 3),
+            insert(5, 2),
+            insert(ROOT_ID, 5),
+        ],
+    );
+    c.commit().unwrap();
+    apply(&mut c, vec![create(4), above(4, 60.0, 0.0), insert(3, 4)]);
+    let batch = c.commit().unwrap();
+    let width = frame_of(&batch, 4).unwrap().size.width.0;
+    assert!(frame_of(&batch, 5).is_none());
+    let area = Some(Some(rect(0.0, -60.0, width, 100.0)));
+    assert_eq!(overflow(&batch, 2), area);
+    assert_eq!(overflow(&batch, 5), area);
+    // Closed, it leaves none behind.
+    c.apply(Op::Remove {
+        parent: 3,
+        child: 4,
+    })
+    .unwrap();
+    let batch = c.commit().unwrap();
+    assert_eq!(overflow(&batch, 2), Some(None));
+    assert_eq!(overflow(&batch, 5), Some(None));
+}
+
 /// A row (2) as tall as its 24pt button (4), whose hit slop of 10 reaches
 /// out of the row, in a card (5) with padding 20: the row's area takes in
 /// the slop, so a touch above the row, in the slop, reaches the button;
@@ -3365,6 +3966,85 @@ fn hovers_passed_on_reach_the_views_under_the_pointer() {
     assert_eq!(opacity(&batch, 8), Some(1.0));
     assert!(mouse_events(&mut c).is_empty());
     assert!(c.passed_hovers.is_empty());
+}
+
+/// A pointer down passed on into an element (`ElementRef::press_down_at`)
+/// presses the views under it that read `active:`, while it is over them,
+/// and the `group-active:` classes in them; none it was not over at first.
+#[test]
+fn pointers_down_passed_on_press_the_views_under_them() {
+    use crate::props::PointerEvents;
+    let mut c = core();
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    let create = |id| Op::Create { id, tag: Tag::View };
+    let size = |id, w: f32, h: f32, row: bool| {
+        let mut style = vec![
+            ("width", StyleValue::Number(w)),
+            ("height", StyleValue::Number(h)),
+        ];
+        if row {
+            style.push(("flexDirection", StyleValue::Str("row")));
+        }
+        style_op(id, &style)
+    };
+    apply(
+        &mut c,
+        vec![
+            create(2),
+            create(4),
+            create(6),
+            create(8),
+            size(2, 200.0, 50.0, true),
+            Op::SetProp {
+                id: 2,
+                prop: Prop::PointerEvents(PointerEvents::None),
+            },
+            size(4, 40.0, 40.0, false),
+            class_op(4, "group active:opacity-50"),
+            size(6, 10.0, 10.0, false),
+            class_op(6, "group-active:opacity-25"),
+            size(8, 40.0, 40.0, false),
+            class_op(8, "active:opacity-75"),
+            insert(4, 6),
+            insert(2, 4),
+            insert(2, 8),
+            insert(ROOT_ID, 2),
+        ],
+    );
+    c.commit().unwrap();
+    let down = |c: &mut Core<FakeEngine>, at: Option<(f32, f32)>| {
+        c.components
+            .presses_down
+            .push((2, at.map(|(x, y)| point(px(x), px(y)))));
+        let batch = c.commit();
+        [4, 6, 8].map(|id| {
+            batch
+                .as_ref()
+                .and_then(|b| view_style_of(b, id))
+                .map(|s| s.opacity)
+        })
+    };
+    assert_eq!(
+        down(&mut c, Some((20.0, 20.0))),
+        [Some(0.5), Some(0.25), None]
+    );
+    assert_eq!(down(&mut c, Some((21.0, 20.0))), [None; 3], "still on it");
+    // Over 8, which it did not go down on.
+    assert_eq!(
+        down(&mut c, Some((60.0, 20.0))),
+        [Some(1.0), Some(1.0), None]
+    );
+    assert_eq!(
+        down(&mut c, Some((20.0, 20.0))),
+        [Some(0.5), Some(0.25), None]
+    );
+    assert_eq!(down(&mut c, None), [Some(1.0), Some(1.0), None]);
+    assert!(c.passed_presses.is_empty());
+    assert_eq!(down(&mut c, Some((60.0, 20.0))), [None, None, Some(0.75)]);
 }
 
 /// `reveal` becomes a `ScrollTo` of the scroll view around, placed

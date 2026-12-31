@@ -66,7 +66,8 @@ const sectionOf = (p: Page) => label(SECTIONS.find((s) => s.id === p.section)!.l
           {ui(locale, page.translated ? 'notice' : 'fallback')} <a href={english?.href} hreflang="en">{ui(locale, 'original')}</a>
         </p>
       )}
-      <article class="doc-content" data-pagefind-body>
+      {/* A page not translated yet holds the English text: indexed, a search found it once per language. */}
+      <article class="doc-content" data-pagefind-body={page.translated ? '' : undefined}>
         <header class="doc-header">
           {kicker && <p class="doc-header__kicker" data-pagefind-ignore>{kicker}</p>}
           <h1 data-pagefind-meta="title">{page.title}</h1>

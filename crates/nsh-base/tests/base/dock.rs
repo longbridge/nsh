@@ -16,6 +16,7 @@ use nsh_base::dock::{
 use nsh_core::{
     Size, ViewKind,
     geometry::{Axis, point},
+    keymap::{OverFocused, When},
     platform::{Idiom, Os},
     prelude::*,
 };
@@ -848,6 +849,52 @@ fn escape_during_a_drag_cancels_it() {
     app.wait_for("Layout h([*b]:400 [c *a])").unwrap();
 }
 
+/// Escape with every combination of modifiers held, alone first.
+fn escapes() -> impl Iterator<Item = String> {
+    (0..16).map(|held| {
+        let modifiers = ["ctrl+", "alt+", "shift+", "cmd+"];
+        let held = (modifiers.iter().enumerate())
+            .filter(|(bit, _)| held & (1 << bit) != 0)
+            .map(|(_, name)| *name);
+        held.chain(["escape"]).collect()
+    })
+}
+
+#[test]
+fn escape_cancels_a_drag_whatever_modifiers_are_held() {
+    let mut app = start(two_groups(), 1000.0);
+    for keys in escapes() {
+        app.drag_and_hold(
+            "id:tab-a",
+            point(px(680.0), px(288.0)),
+            DragOptions::default(),
+        )
+        .unwrap();
+        app.wait_until(
+            "the indicator over c",
+            std::time::Duration::from_secs(5),
+            shows_indicator,
+        )
+        .unwrap();
+        app.press_key(&keys).unwrap();
+        app.wait_until(
+            &format!("the indicator gone after {keys}"),
+            std::time::Duration::from_secs(5),
+            |screen| !shows_indicator(screen),
+        )
+        .unwrap();
+        app.drop_held().unwrap();
+        app.wait_for("Layout h([*a b]:400 [*c])").unwrap();
+    }
+    app.drag(
+        "id:tab-a",
+        point(px(560.0), px(288.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_for("Layout h([*b]:400 [c *a])").unwrap();
+}
+
 /// [`Workspace`] with a files dock at the left, the app counting the
 /// Escapes it hears itself.
 #[component]
@@ -892,6 +939,71 @@ fn a_compact_drawer_on_its_way_out_leaves_escape_to_what_is_under_it() {
     assert!(app.shows("escapes:1"), "the app's Escape");
     app.run_for(Duration::from_millis(600)).unwrap();
     assert!(!app.shows("Panel files"), "gone");
+}
+
+/// [`Workspace`] with a files dock at the left, the app counting the
+/// Shift+Escapes it hears itself, over whatever has the focus.
+#[component]
+fn ShiftEscapeWorkspace() -> impl IntoElement {
+    let escapes = signal(0u32);
+    on_key_with(
+        "shift+escape",
+        KeyOptions {
+            when: When::Always,
+            over_focused: OverFocused::Always,
+            ..Default::default()
+        },
+        move |_| escapes.update(|n| *n += 1),
+    );
+    view()
+        .child(
+            workspace()
+                .layout(with_files())
+                .width(None)
+                .height(None)
+                .compact(None)
+                .panels(Vec::new()),
+        )
+        .child(text(move || format!("escapes:{}", escapes.get())))
+}
+
+/// Shift+Escape is the area's only while a tab is dragged: in the drawer
+/// it cancels the drag of its tab and leaves the drawer open, and without
+/// a drag it is the app's.
+#[test]
+fn shift_escape_is_the_apps_again_once_the_drag_is_over() {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(400.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<ShiftEscapeWorkspace>())
+    };
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("Tab a").unwrap();
+    app.press("id:toggle-left").unwrap();
+    app.wait_for("Panel files").unwrap();
+    app.press_key("shift+escape").unwrap();
+    app.wait_for("text:escapes:1").unwrap();
+    app.drag_and_hold(
+        "id:tab-files",
+        point(px(0.0), px(300.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.press_key("shift+escape").unwrap();
+    app.drop_held().unwrap();
+    app.settle();
+    assert!(app.shows("escapes:1"), "the drag's");
+    assert!(app.shows("Panel files"), "the drawer stays");
+    assert!(
+        app.screen()
+            .texts()
+            .iter()
+            .any(|t| t.contains("left [*files]")),
+        "the drag moved nothing"
+    );
+    app.press_key("shift+escape").unwrap();
+    app.wait_for("text:escapes:2").unwrap();
 }
 
 /// Escape is the area's only while a tab is dragged: at compact width,
@@ -989,7 +1101,7 @@ fn a_locked_area_moves_nothing() {
     assert!(app.shows("Layout h([*a b]:400 [*c])"));
     // Its split's boundary is still a handle the user resizes it by (only
     // `SplitView`'s columns have none).
-    assert_eq!(app.screen().count("role:adjustable").unwrap(), 1);
+    assert_eq!(app.screen().count("role:splitter").unwrap(), 1);
     app.press("id:close-c").unwrap();
     app.wait(std::time::Duration::from_millis(100)).unwrap();
     assert!(app.shows("Removed none"));
@@ -1225,7 +1337,7 @@ fn zooming_during_a_tab_drag_cancels_it_and_suppresses_outside_drop() {
 fn dragging_a_split_s_handle_resizes_it() {
     let mut app = start(two_groups(), 1000.0);
     app.drag(
-        "role:adjustable",
+        "role:splitter",
         point(px(100.0), px(0.0)),
         DragOptions::default(),
     )
@@ -1459,6 +1571,33 @@ fn a_dock_s_last_tab_dragged_out_moves_and_the_dock_gives_back_its_room() {
 }
 
 #[test]
+fn an_emptied_dock_leaves_the_dock_across_from_it_its_room() {
+    let region = |panel: &'static str, size| {
+        let mut region = DockRegion::new(DockLayout::tabs().panel(panel));
+        region.size = Some(px(size));
+        region
+    };
+    let layout = DockAreaLayout::new(DockLayout::tabs().panel("a"))
+        .with_dock(DockPlacement::Left, region("files", 500.0))
+        .with_dock(DockPlacement::Right, region("outline", 700.0));
+    let mut app = start_in(layout, 1000.0, Some((1000.0, 600.0)), Some(false));
+    app.wait_for("Panel outline").unwrap();
+    // The two docks share what the center's minimum leaves.
+    assert!(sizes(&app)["files"].0 < 500.0, "{:?}", sizes(&app));
+    // The right dock's only tab into the center's content.
+    app.drag(
+        "id:tab-outline",
+        point(px(-240.0), px(288.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_for("Layout h([a *outline]) left [*files] open 500")
+        .unwrap();
+    app.wait(std::time::Duration::from_millis(100)).unwrap();
+    assert_eq!(sizes(&app)["files"].0, 500.0, "{:?}", sizes(&app));
+}
+
+#[test]
 fn a_dock_with_two_tabs_still_gives_one_away_and_keeps_its_room() {
     let layout = with_files().with_dock(
         DockPlacement::Bottom,
@@ -1525,7 +1664,7 @@ fn dragging_a_dock_s_handle_resizes_it_and_past_its_minimum_closes_it() {
     let mut app = start(with_files(), 1000.0);
     // The dock's handle comes first, then the split's.
     app.drag(
-        "role:adjustable >> nth=0",
+        "role:splitter >> nth=0",
         point(px(50.0), px(0.0)),
         DragOptions::default(),
     )
@@ -1534,7 +1673,7 @@ fn dragging_a_dock_s_handle_resizes_it_and_past_its_minimum_closes_it() {
         .unwrap();
     // Not below its minimum, 100.
     app.drag(
-        "role:adjustable >> nth=0",
+        "role:splitter >> nth=0",
         point(px(-180.0), px(0.0)),
         DragOptions::default(),
     )
@@ -1543,13 +1682,40 @@ fn dragging_a_dock_s_handle_resizes_it_and_past_its_minimum_closes_it() {
         .unwrap();
     // Nearer closed than its minimum: it closes and keeps its size.
     app.drag(
-        "role:adjustable >> nth=0",
+        "role:splitter >> nth=0",
         point(px(-60.0), px(0.0)),
         DragOptions::default(),
     )
     .unwrap();
     app.wait_for("Layout h([*a b]:400 [*c]) left [*files] closed 100")
         .unwrap();
+}
+
+#[test]
+fn a_dock_resize_the_system_cancels_keeps_the_size_it_had() {
+    let mut app = start(with_files(), 1000.0);
+    // Far enough to close the dock if it were let go there.
+    app.touch(&[TouchPointer::new(
+        1,
+        vec![
+            TouchAction::Down {
+                target: "role:splitter >> nth=0".into(),
+                position: Some(point(px(2.0), px(100.0))),
+            },
+            TouchAction::Move {
+                position: point(px(-100.0), px(100.0)),
+            },
+            TouchAction::Move {
+                position: point(px(-190.0), px(100.0)),
+            },
+            TouchAction::Cancel,
+        ],
+    )])
+    .unwrap();
+    app.idle(std::time::Duration::from_millis(50)).unwrap();
+    // Open at its own size, no size of the user's kept (`0`).
+    assert!(app.shows("Layout h([*a b]:400 [*c]) left [*files] open 0"));
+    assert!(app.shows("Sizes a=400x576 b=0x0 c=199x576 files=200x576"));
 }
 
 #[test]
@@ -2184,7 +2350,7 @@ fn a_split_s_handles_show_what_render_handle_draws() {
     assert_eq!(app.screen().count("text:Grip 0 Horizontal Idle"), Ok(1));
     // The band still resizes the split.
     app.drag(
-        "role:adjustable",
+        "role:splitter",
         point(px(100.0), px(0.0)),
         DragOptions::default(),
     )

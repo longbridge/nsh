@@ -101,7 +101,7 @@ scroll().horizontal().scrollbar(false).child(
 
 在从右到左布局中（见[设备与环境](./device-and-environment.md#从右到左)），横向滚动视图从最右端开始，并保持与右端的距离。
 
-手指拖动滚动视图。在桌面（macOS、Windows、Linux）和浏览器中，鼠标像在桌面应用中一样滚动：用滚轮（Shift + 滚轮横向滚动）、触控板、键盘和滚动指示条（鼠标在视图上移动时显示；在 macOS 上仅当系统使用传统滚动条时如此：覆盖式滚动条由触控板或“显示滚动条：滚动时”设置提供，此时它只在视图滚动时显示，与 AppKit 一致；可以像滚动条一样拖动）；鼠标拖动交给应用的拖拽手势、响应者和文字选择。桌面上的触摸屏像手指一样拖动滚动视图。纵向滚动视图里有横向滚动视图时，触控板斜向滑动会让两者一起滚动；视图滚到尽头后，下一次滚动会移动它外面的视图。`scrollbar={false}` 在两个方向上都隐藏指示条：没有横向滚轮的鼠标用 Shift + 滚轮、在周围没有纵向滚动时用滚轮，以及用键盘来移动横向视图。
+手指拖动滚动视图。在桌面（macOS、Windows、Linux）和浏览器中，鼠标像在桌面应用中一样滚动：用滚轮（Shift + 滚轮横向滚动）、触控板、键盘和滚动指示条（鼠标在视图上移动时显示；在 macOS 上仅当系统使用传统滚动条时如此：覆盖式滚动条由触控板或“显示滚动条：滚动时”设置提供，此时它只在视图滚动时显示，与 AppKit 一致；可以像滚动条一样拖动）；鼠标拖动交给应用的拖拽手势、响应者和文字选择。桌面上的触摸屏像手指一样拖动滚动视图。纵向滚动视图里有横向滚动视图时，触控板斜向滑动会让两者一起滚动；其中一个带吸附或分页时，手指往哪个方向滑，就只滚动那个方向的视图。视图滚到尽头后，下一次滚动会移动它外面的视图。`scrollbar={false}` 在两个方向上都隐藏指示条：没有横向滚轮的鼠标用 Shift + 滚轮、在周围没有纵向滚动时用滚轮，以及用键盘来移动横向视图。
 
 ### 行为属性
 
@@ -110,10 +110,11 @@ scroll().horizontal().scrollbar(false).child(
 | `horizontal` | `.horizontal()` | `boolean` | `false` | 横向滚动。 |
 | `scrollable` | `.scrollable(..)` | `boolean` | `true` | 用户可以滚动。从代码滚动不受影响。 |
 | `bounces` | `.bounces(..)` | `boolean` | `true` | 允许越过边缘回弹。 |
-| `smoothWheel` | `.smooth_wheel(..)` | `boolean` | `false` | 鼠标滚轮每一格平滑滑到目标位置，像 Chrome 那样在 100–200 ms 内先加速后减速，连续拨动是一整段滑动。macOS、Windows、Linux 和 GPUI 生效（系统开启减弱动态效果时不滑）；iOS、Android 和 Web 沿用系统和浏览器自己的滚动。触控板不受影响。 |
+| `smoothWheel` | `.smooth_wheel(..)` | `boolean` | 跟随窗口 | 鼠标滚轮每一格平滑滑到目标位置，像 Chrome 那样在 100–200 ms 内先加速后减速，连续拨动是一整段滑动。macOS、Windows、Linux 和 GPUI 生效（系统开启减弱动态效果时不滑）；iOS、Android 和 Web 沿用系统和浏览器自己的滚动。触控板不受影响。没有设置时跟随所在窗口的 [`smoothWheel`](../modules/nsh-desktop.md#属性)（默认 `false`）；在窗口上设置，`Tree`、`Editor` 等组件内部的滚动视图也会生效。 |
+| `wheelMomentum` | `.wheel_momentum(..)` | `boolean` | `false` | 鼠标滚轮带惯性：每一格立即移动，再缓缓停下；连续快滚时每格走得更远，停手后再滑行一小段，反向拨动立即停住。代替 `smoothWheel` 的滑动，生效平台相同（系统开启减弱动态效果时不生效）。触控板不受影响。 |
 | `wheelLineHeight` | `.wheel_line_height(px(..))` | `number` | `0` | 鼠标滚轮每行滚动多少点；0 保持平台默认（macOS 10，Windows 16，Linux 随视图大小）。Chrome 和 Safari 在 macOS 上每行 40 点。桌面平台生效。 |
 | `scrollbar` | `.scrollbar(..)` | `boolean` | `true` | 显示滚动条。 |
-| `contentInset` | `.content_inset(EdgeInsets { .. })` | `Partial<Edges>` | | 内容四周可以滚动进入的留白。 |
+| `contentInset` | `.content_inset(EdgeInsets { .. })` | `Partial<Edges>` | | 内容四周可以滚动进入的留白。在 macOS、Windows 和 Linux 上，获得键盘焦点的视图会滚动到留白之外。 |
 | `scrollbarInset` | `.scrollbar_inset(EdgeInsets { .. })` | `Partial<Edges>` | | 滚动指示条与视图各边保持的距离。 |
 | `fadingEdgeLength` | `.fading_edge_length(FadingEdge { .. })` | `number \| { start?: number; end?: number }` | | 在还有更多内容的边缘，让内容在这段距离内渐隐（`start`：上或左，`end`：下或右）；滚动指示条不受影响。 |
 | `contentOffset` | `.content_offset(point(..))` | `{ x?, y? }` | | 初始位置。 |
@@ -127,7 +128,7 @@ scroll().horizontal().scrollbar(false).child(
 |---|---|---|---|
 | `pagingEnabled` | `.paging(true)` | `boolean` | 停在视口尺寸的整数倍处。 |
 | `snapToInterval` | `.snap_interval(px(..))` | `number` | 停在该长度的整数倍处（0 为关闭）。 |
-| `snapToOffsets` | `.snap_offsets(vec![..])` | `number[]` | 停在这些偏移处。 |
+| `snapToOffsets` | `.snap_offsets(vec![..])` | `number[]` | 停在这些偏移处。快速滑动越过最后一个或第一个时，会一直滑到内容的那一端（Web 除外）。 |
 | `snapToAlignment` | `.snap_alignment(SnapAlignment::Center)` | `"start" \| "center" \| "end"` | 配合 `snapToInterval`：条目的哪个位置与视口对齐。 |
 | `disableIntervalMomentum` | `.disable_interval_momentum(true)` | `boolean` | 一次快速滑动最多移动一个停靠点。 |
 
@@ -252,6 +253,107 @@ scroll()
 
 列表接受同样的吸附属性，长轮播用它更合适。
 
+### 侧滑露出按钮的行
+
+侧滑露出按钮的行，就是一个有两个停靠点的横向滚动视图：一个是合上，一个是滑开到按钮全部露出。带吸附的滚动视图不和外面的视图分享触控板的斜向滑动，所以滚动列表时行不会动，滑开一行时列表也不会动。
+
+```tsx tabs
+import { computed, effect, List, mount, Scroll, type ScrollRef, signal, Text, View } from "nsh";
+import { Window } from "nsh/desktop";
+
+type Message = { id: number; title: string };
+
+const messages = signal<Message[]>(Array.from({ length: 100 }, (_, i) => ({ id: i, title: `Message ${i + 1}` })));
+const remove = (id: number) => messages.update((all) => all.filter((message) => message.id !== id));
+const width = signal(0);
+
+function Row(props: { message: Message }) {
+  let row!: ScrollRef;
+  const id = computed(() => props.message.id);
+  // 列表会把这一行给另一条消息用，那条消息从合上开始。
+  effect(() => {
+    id();
+    row.scrollTo({ x: 0, animated: false });
+  });
+  return (
+    <Scroll ref={row} horizontal snapToOffsets={[0, 80]} disableIntervalMomentum scrollbar={false}>
+      <View style={{ flexDirection: "row", height: 56 }}>
+        <View style={{ width: width(), justifyContent: "center", paddingHorizontal: 16 }}>
+          <Text>{props.message.title}</Text>
+        </View>
+        <View
+          onPress={() => remove(id())}
+          style={{ width: 80, alignItems: "center", justifyContent: "center", backgroundColor: "#cf222e" }}
+        >
+          <Text style={{ color: "#ffffff" }}>Delete</Text>
+        </View>
+      </View>
+    </Scroll>
+  );
+}
+
+mount(() => (
+  <Window id="main">
+    <List
+      each={messages()}
+      estimatedItemSize={56}
+      style={{ flex: 1, backgroundColor: "#ffffff" }}
+      onLayout={({ bounds }) => width.set(bounds.size.width)}
+    >
+      {(message) => <Row message={message()} />}
+    </List>
+  </Window>
+));
+```
+
+```rust tabs
+#[derive(Clone, PartialEq)]
+struct Message {
+    id: u32,
+    title: String,
+}
+
+fn inbox(messages: Signal<Vec<Message>>) -> impl IntoElement {
+    let width = signal(Points::ZERO);
+    list(move || messages.with(Vec::len), move |at| {
+        let message = computed(move || messages.with(|all| all[at.index()].clone()));
+        let id = computed(move || message.with(|m| m.id));
+        let title = view()
+            .w(move || width.get())
+            .justify_center()
+            .px_4()
+            .child(text(move || message.with(|m| m.title.clone())));
+        let delete = view()
+            .on_press(move || messages.update(|all| all.retain(|m| m.id != id.get_untracked())))
+            .w(px(80.0))
+            .items_center()
+            .justify_center()
+            .bg(rgb(0xcf222e))
+            .child(text("Delete").text_color(white()));
+        let row = element_ref();
+        let swipe = scroll()
+            .element_ref(&row)
+            .horizontal()
+            .snap_offsets(vec![px(0.0), px(80.0)])
+            .disable_interval_momentum(true)
+            .scrollbar(false)
+            .child(view().flex_row().h(px(56.0)).child(title).child(delete));
+        // 列表会把这一行给另一条消息用，那条消息从合上开始。
+        effect(move || {
+            id.get();
+            row.scroll_to(point(px(0.0), px(0.0)), false);
+        });
+        swipe
+    })
+    .estimated_item_size(px(56.0))
+    .flex_1()
+    .bg(white())
+    .on_layout(move |frame: &Bounds<Points>| width.set(frame.size.width))
+}
+```
+
+列表会[复用行](./lists.md#复用是如何工作的)，复用后的行还停在原来的偏移处，所以示例在换成另一条消息时把行合上。示例按从左到右的布局写。偏移从左边算起，所以在[从右到左的布局](./device-and-environment.md#从右到左)里，80 是合上，0 是滑开，effect 要改为滚动到 80。
+
 ## 滚动事件
 
 | 属性 | Rust | 参数 | 触发时机 |
@@ -265,6 +367,8 @@ scroll()
 | `onScrollEnd` | `.on_scroll_end(..)` | `{ offset }` | 滚动停了下来：惯性滑行结束后，或没有惯性的拖动结束时。`scrollTo` 和 `scrollToEnd` 改变了偏移时，无论有没有动画，结束时也会触发（iOS 上只有带动画的会触发）。 |
 
 `ScrollEvent` 包含偏移（`offset`，一个 `Point`；Rust 中同名）、内容尺寸，含缩放（`contentSize`，一个 `Size`；`content_size`）、视口（`size`）以及 `zoomScale`（`zoom_scale`）。其他事件携带偏移：TSX 中为 `{ offset }`，其值是一个 `Point`；Rust 中为 `Point<Points>`。
+
+偏移从内容的起点算起。内容前面有 `contentInset` 时，停在起点的视图偏移是这段留白的负值，用 `scrollTo` 滚到那里也传这个数。
 
 ```tsx tabs
 const atBottom = signal(false);
@@ -425,6 +529,24 @@ scroll().flex_1().refreshing(refreshing).on_refresh(reload).child(content)
 ```
 
 iOS 上的控件是 UIRefreshControl；Android 上是 Material 的下拉刷新指示器：一个带转圈的圆盘从顶边落下、盖在内容上，内容不动；在 Mac Catalyst 的 Mac 界面风格中，NSH 显示自己的加载指示器，行为相同。列表也接受这些属性。由于鼠标滚动时不拖动，在桌面和浏览器中下拉是触摸屏（或 macOS 的触控板，它能拉过顶部）的手势；请在这些地方另外提供刷新方式，比如按钮或键盘快捷键。
+
+在 iOS 和 Android 上，控件显示在视图的 `contentInset` 下方。列表要滚到状态栏或透明页头下面时，把它们的高度写在 `contentInset` 里。只给内容加内边距的话，行会往下移，控件不会，它仍然在状态栏后面。
+
+```tsx tabs
+const insets = safeAreaInsets();
+
+<Scroll style={{ flex: 1 }} contentInset={{ top: insets().top }} refreshing={refreshing()} onRefresh={reload}>…</Scroll>
+```
+
+```rust tabs
+// `cx` 是组件的 `Scope`。
+scroll()
+    .flex_1()
+    .content_inset(move || EdgeInsets { top: cx.insets().top, ..EdgeInsets::default() })
+    .refreshing(refreshing)
+    .on_refresh(reload)
+    .child(content)
+```
 
 ### 自己的指示器
 
@@ -592,7 +714,7 @@ view().on_press(move || scroller.scroll_to(point(px(0.0), px(0.0)), true))
 
 ### 把视图滚到可见处
 
-每个元素的 ref 都有 `reveal`：它按这次更新的布局，从内到外滚动视图外围的滚动视图，让视图显示出来。`vertical` 决定视图在纵向滚动视图里的位置，`horizontal` 决定在横向滚动视图里的位置：`"start"`（`vertical` 的默认值）、`"center"`、`"end"` 或 `"nearest"`（`horizontal` 的默认值）。`"nearest"` 下已经完整可见或铺满视口的视图不动，否则把它越出的那一边对齐到视口的同一边（比视口长的视图则把另一边对齐到视口的另一边）。`"start"` 和 `"end"` 指物理方向：纵向滚动视图里是上和下，横向滚动视图里是左和右，从左到右和从右到左的布局都一样。每个滚动视图从之前发给它的滚动所到的位置出发（无论平台是否已经回报），停在内容两端（含 `contentInset` 留出的部分）。视图的位置按布局计算，与 `measure()` 一样，因此不计入变换（包括动画），也不计入平台尚未应用的 `zoomTo`。默认带动画，`animated: false` 直接跳到位置。`List` 的行用列表自己的 `scrollToIndex` 滚动。
+每个元素的 ref 都有 `reveal`：它按这次更新的布局，从内到外滚动视图外围的滚动视图，让视图显示出来。`vertical` 决定视图在纵向滚动视图里的位置，`horizontal` 决定在横向滚动视图里的位置：`"start"`（`vertical` 的默认值）、`"center"`、`"end"` 或 `"nearest"`（`horizontal` 的默认值）。`"nearest"` 下已经完整可见或铺满视口的视图不动，否则把它越出的那一边对齐到视口的同一边（比视口长的视图则把另一边对齐到视口的另一边）。`"nearest"` 的视口是滚动视图除去 `contentInset` 后剩下的部分，视图不会停在悬浮于那里的栏后面（Web 除外）。`"start"` 和 `"end"` 指物理方向：纵向滚动视图里是上和下，横向滚动视图里是左和右，从左到右和从右到左的布局都一样。每个滚动视图从之前发给它的滚动所到的位置出发（无论平台是否已经回报），停在内容两端（含 `contentInset` 留出的部分）。视图的位置按布局计算，与 `measure()` 一样，因此不计入变换（包括动画），也不计入平台尚未应用的 `zoomTo`。默认带动画，`animated: false` 直接跳到位置。`List` 的行用列表自己的 `scrollToIndex` 滚动。
 
 ```tsx tabs
 let row!: ViewRef;

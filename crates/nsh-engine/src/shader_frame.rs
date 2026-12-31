@@ -6,6 +6,18 @@ use std::borrow::Cow;
 /// The largest side of a frame, in pixels.
 pub const MAX_SIDE: u32 = 4096;
 
+/// How a call to `ShaderView::update_size` changed the view's geometry.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SizeChange {
+    /// Same size and scale as before.
+    Unchanged,
+    /// New non-zero size or scale.
+    Resized,
+    /// Collapsed to zero pixels: frames and active transitions were retired.
+    Collapsed,
+}
+
 /// The pixels a backend shows: 8 bits per channel, premultiplied alpha.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PixelFormat {

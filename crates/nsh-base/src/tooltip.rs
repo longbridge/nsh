@@ -4,10 +4,11 @@
 //! showed one, the next trigger it comes to within 300 ms shows its
 //! tooltip at once (the core's grace period, `gpui-base`'s
 //! `TooltipDefaults` grace period), so moving along a toolbar reads each
-//! tool; one whose `delay` never ends still waits. Except on macOS and
-//! iOS outside a terminal, whose tooltips follow only the pointer
-//! (AppKit's `toolTip`), the
-//! core shows it for the focus the keyboard moves to its trigger too (Tab,
+//! tool; one whose `delay` never ends still waits. A trigger that a scroll
+//! or an update brings under the pointer waits for it to move. Except on
+//! macOS and iOS outside a terminal, whose tooltips follow only the pointer
+//! (AppKit's `toolTip`), the core shows it for the focus the keyboard moves
+//! to its trigger too (Tab,
 //! an arrow, a shortcut, the app's `focus()` after a key) until the focus
 //! leaves (WinUI's `ToolTipService`, WAI-ARIA's tooltip pattern); a focus
 //! before any input (`autoFocus` at launch) shows none. A press, a tap or a click that

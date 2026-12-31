@@ -66,11 +66,12 @@ fn counter() -> impl IntoElement {
 | `disabled` | `.disabled(..)` | `boolean` | `false` | 不响应按压，也没有按压反馈；`disabled:` 样式生效，屏幕阅读器会报告它不可用。 |
 | `selected` | `.selected(..)` | `boolean` | `false` | 选中：当前项（文件夹、筛选条件）或菜单打开期间的触发按钮。开或关的东西用 `Toggle`。屏幕阅读器会报告。值由应用持有，样式也由应用决定。 |
 | `selectedStyle` | `.selected_style(\|s\| ..)` | `StyleProp<ViewStyle>` | 无 | `selected` 且未禁用时的样式，与 `selected:` 类相同。 |
-| `busy` | `.busy(..)` | `boolean` | `false` | 忙碌：它的操作正在进行，比如“保存中…”按钮。屏幕阅读器会报告。按压仍然有效；要拒绝按压，同时设置 `disabled`。 |
+| `busy` | `.busy(..)` | `boolean` | `false` | 忙碌：它的操作正在进行，比如“保存中…”按钮。屏幕阅读器会报告。按钮保留键盘焦点，按压仍然有效：可以在 `onPress` 里忽略按压；同时设置 `disabled` 也会拒绝按压，但按钮会失去焦点。 |
 | `expanded` | `.expanded(..)` | `boolean` | 无 | 展开或收起，用于会打开内容的按钮：打开的内容显示时为 `true`。屏幕阅读器会报告；不设置表示按钮不打开任何内容。 |
 | `hasPopup` | `.has_popup(..)` | `boolean` | `false` | 打开弹出层：应用自己显示的菜单或浮层，是否打开由 `expanded` 表示。不设置时，带 `expanded` 的按钮是就地显示内容的展开按钮。 |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | 无 | 内容不足以说明时（比如只有图标），屏幕阅读器读出的文字。 |
 | `accessibilityHint` | `.accessibility_hint(..)` | `string` | 无 | 向屏幕阅读器说明激活按钮会做什么，与视图的 `accessibilityHint` 相同。 |
+| `accessibilityState` | `.accessibility_state(..)` | `AccessibilityState` | 无 | 提供给屏幕阅读器、本表其他属性没有的状态，同视图的 `accessibilityState`：`pressed`、`checked`、`current`。其中的 `disabled` 不起作用，请用 `disabled` 属性。 |
 | `role` | `.role(..)` | `AccessibilityRole` | `"button"` | 当 `nsh/base` 没有对应的组件时，它对屏幕阅读器而言是什么：`"link"`（打开一个 URL）等。 |
 | `hitSlop` | `.hit_slop(..)` | `number \| Partial<Edges>` | 无 | 按压在边界之外多远仍然算数，单位为点：一个数字表示每一边，或分别指定各边。与视图的 `hitSlop` 相同。 |
 | `children` | `.child(..)` | `JSX.Element` | 无 | 内容：文字、图标或任意布局。 |
@@ -193,6 +194,8 @@ fn save(saving: Signal<bool>) -> impl IntoElement {
 }
 ```
 
+禁用的按钮还会失去键盘焦点。只是暂时不可用、又必须保留焦点的按钮不要禁用：在 `onPress` 里忽略按压，用自己的样式调暗它，并用一行文字说明原因，再用按钮的 [`accessibilityDescribedBy`](../docs/accessibility.md#说明另一个元素的元素) 指出这行文字，屏幕阅读器就会随按钮读出原因。它自己的操作正在进行时，用 `busy` 表示。
+
 <a id="the-current-item-with-selected"></a>
 
 ## 用 selected 标出当前项
@@ -270,7 +273,7 @@ fn close(open: Signal<bool>) -> impl IntoElement {
 
 只有最内层的可按视图会响应（见[触摸与手势](../docs/touch-and-gestures.md)）：按下 `Button` 里的 `Button`，响应的是里面那个，外面的不会触发。屏幕阅读器也把按钮当作一个元素读出，标签是它的文字；在 Web 上，按钮角色会让子元素变成纯展示，里面的控件无法单独到达。改用下面的写法：
 
-- 把链接放在按钮旁边的段落里，不要放进按钮：`Text` 里的 `<Text onPress role="link">` 是段落内的链接。VoiceOver 会在链接转子里列出它，在终端和浏览器里它是键盘焦点的一站（见[Text](./text.md#links)）。按钮只保留一个操作（展开收起），标题文字放在按钮外。
+- 把链接放在按钮旁边的段落里，不要放进按钮：`Text` 里的 `<Text onPress role="link">` 是段落内的链接。VoiceOver 会在链接转子里列出它，在 macOS、Windows、Android、终端和浏览器里它是键盘焦点的一站（见[Text](./text.md#links)）。按钮只保留一个操作（展开收起），标题文字放在按钮外。
 - 并列：把链接和按钮并排放进一个 `View`，各自是独立的元素和独立的 Tab 停留点。
 
 ```tsx tabs

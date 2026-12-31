@@ -1,10 +1,13 @@
 ---
 // The Directory: community libraries, components, templates and tools for
 // Native Shell, from `directory/` in `longbridge/nsh-showcases`. Every entry
-// is rendered here; the script below searches and filters them.
+// is a card rendered here; the script below searches and filters them.
 import Button from './ui/Button.astro';
 import Input from './ui/Input.astro';
-import type { DirectoryEntry } from '../lib/directory';
+import ToggleGroup from './ui/ToggleGroup.astro';
+import ToggleGroupItem from './ui/ToggleGroupItem.astro';
+import { DIRECTORY_CATEGORIES, type DirectoryEntry } from '../lib/directory';
+import { directoryIcon } from '../lib/directory-icons';
 import { SHOWCASES_URL, type Lang } from '../lib/site';
 
 export interface Props {
@@ -17,18 +20,23 @@ const zh = lang === 'zh-CN';
 const SINGULAR: Record<string, [string, string]> = { library: ['Library', '功能库'], component: ['Component', '组件'], template: ['Template', '模板'], tool: ['Tool', '工具'] };
 const categoryLabel = Object.fromEntries(Object.entries(SINGULAR).map(([id, [en, cn]]) => [id, zh ? cn : en]));
 const submitUrl = `${SHOWCASES_URL}#submit-a-directory-entry`;
-// A stable hue per project so the letter marks differ without any image.
-const hue = (name: string) => [...name].reduce((h, c) => (h * 31 + c.charCodeAt(0)) % 360, 7);
+const categories = [
+  { id: 'all', label: zh ? '全部' : 'All', count: entries.length },
+  ...DIRECTORY_CATEGORIES.map(([id, en, cn]) => ({ id, label: zh ? cn : en, count: entries.filter((e) => e.category === id).length })),
+].filter((category) => category.count > 0);
+const compact = new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 });
 
 const t = zh
   ? {
-      kicker: '社区生态',
-      title: '为 Native Shell 打造的库、组件与工具。',
+      title: '社区生态',
       lead: '社区开发的功能库、UI 组件、项目模板和开发工具，帮你更快做出 Native Shell 应用。所有条目都通过 Showcase 仓库的 PR 审核收录。',
-      count: `${entries.length} 个项目`,
       searchLabel: '搜索',
       searchPlaceholder: '名称、作者、描述…',
       filterLabel: '按类别筛选',
+      results: '找到 {count} 个项目',
+      source: '源码',
+      copy: '复制安装命令',
+      copied: '已复制',
       clear: '清除筛选',
       empty: '没有找到匹配的项目。',
       none: '还没有收录项目，欢迎提交第一个。',
@@ -37,13 +45,15 @@ const t = zh
       ctaAction: '提交项目',
     }
   : {
-      kicker: 'Directory',
-      title: 'Libraries, components and tools for Native Shell.',
+      title: 'Directory',
       lead: 'Community libraries, UI components, starter templates and developer tools that help you build Native Shell apps. Every entry is reviewed through a PR in the Showcase repository.',
-      count: `${entries.length} ${entries.length === 1 ? 'project' : 'projects'}`,
       searchLabel: 'Search',
       searchPlaceholder: 'Name, author, description…',
       filterLabel: 'Filter by category',
+      results: 'Projects found: {count}',
+      source: 'Source',
+      copy: 'Copy install command',
+      copied: 'Copied',
       clear: 'Clear filters',
       empty: 'No projects match your search.',
       none: 'No projects are listed yet. Be the first to submit one.',
@@ -55,36 +65,58 @@ const t = zh
 
 <div class="directory-page" data-directory>
   <div class="directory-hero page-head">
-    <h1>{t.kicker}</h1>
+    <h1>{t.title}</h1>
     <p class="directory-lead">{t.lead}</p>
-    <div class="directory-actions">
-      <Button href={submitUrl} size="sm" target="_blank" rel="noopener noreferrer">{t.ctaAction}</Button>
-      <span class="directory-count">{t.count}</span>
-    </div>
+    <Button class="directory-submit" href={submitUrl} size="sm" target="_blank" rel="noopener noreferrer">{t.ctaAction}</Button>
   </div>
 
   {entries.length === 0 ? (
     <p class="directory-pending">{t.none}</p>
   ) : (
-    <section class="directory-section">
-      <Input type="search" id="directory-query" aria-label={t.searchLabel} placeholder={t.searchPlaceholder} autocomplete="off" data-query>
-        <svg slot="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21 21-4.34-4.34"/><circle cx="11" cy="11" r="8"/></svg>
-      </Input>
-      <p class="sr-only" role="status" data-status></p>
-      <ul class="directory-list" data-list>
+    <section>
+      <div class="directory-toolbar">
+        <ToggleGroup type="multiple" variant="outline" size="sm" spacing={1} class="directory-filter" aria-label={t.filterLabel}>
+          {categories.map((category) => (
+            <ToggleGroupItem type="multiple" on={category.id === 'all'} count={category.count} data-category={category.id}>{category.label}</ToggleGroupItem>
+          ))}
+        </ToggleGroup>
+        <div class="directory-search">
+          <Input type="search" id="directory-query" size="sm" aria-label={t.searchLabel} placeholder={t.searchPlaceholder} autocomplete="off" data-query>
+            <svg slot="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21 21-4.34-4.34"/><circle cx="11" cy="11" r="8"/></svg>
+          </Input>
+        </div>
+      </div>
+      <p class="sr-only" role="status" data-status data-results={t.results}></p>
+      <ul class="directory-grid">
         {entries.map((e) => (
-          <li class="directory-item" data-search={[e.name, e.author, e.description, e.category, categoryLabel[e.category], ...e.platforms].join(' ').toLowerCase()}>
-            <span class="directory-item__mark" aria-hidden="true" style={`--mark-hue: ${hue(e.name)}`}>{e.name.trim().charAt(0).toUpperCase()}</span>
-            <div class="directory-item__body">
-              <div class="directory-item__head">
-                <a class="directory-item__name" href={e.website ?? e.source} target="_blank" rel="noopener noreferrer">{e.name}</a>
-                <span class="directory-item__category">{categoryLabel[e.category]}</span>
+          <li class="directory-card" data-kind={e.category} data-search={[e.name, e.author, e.description, e.install && `nshm ${e.install}`, e.category, categoryLabel[e.category], ...e.platforms].join(' ').toLowerCase()}>
+            <div class="directory-card__head">
+              <span class="directory-card__icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" set:html={directoryIcon(e)} /></span>
+              <div class="directory-card__identity">
+                <h2 class="directory-card__name"><a href={e.website ?? e.source} target="_blank" rel="noopener noreferrer">{e.name}</a></h2>
+                <p class="directory-card__meta"><span>{e.author}</span><span>{categoryLabel[e.category]}</span></p>
               </div>
-              <p class="directory-item__desc">{e.description}</p>
             </div>
-            <div class="directory-item__side">
-              {e.stars != null && <span class="directory-item__stars" role="img" aria-label={`${e.stars} GitHub Stars`}>★ {e.stars}</span>}
-              <svg class="directory-item__arrow" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 7h10v10"/><path d="M7 17 17 7"/></svg>
+            <p class="directory-card__desc">{e.description}</p>
+            {e.install && <noscript><code>{e.install}</code></noscript>}
+            <div class="directory-card__foot">
+              {e.stars !== null && (
+                <span class="directory-card__stars" role="img" aria-label={`${e.stars} GitHub Stars`}>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.525 2.295a.53.53 0 0 1 .95 0l2.31 4.679a2.123 2.123 0 0 0 1.595 1.16l5.166.756a.53.53 0 0 1 .294.904l-3.736 3.638a2.123 2.123 0 0 0-.611 1.878l.882 5.14a.53.53 0 0 1-.771.56l-4.618-2.428a2.122 2.122 0 0 0-1.973 0L6.396 21.01a.53.53 0 0 1-.77-.56l.881-5.139a2.122 2.122 0 0 0-.611-1.879L2.16 9.795a.53.53 0 0 1 .294-.906l5.165-.755a2.122 2.122 0 0 0 1.597-1.16z"/></svg>
+                  {compact.format(e.stars)}
+                </span>
+              )}
+              {e.platforms.length > 0 && <span class="directory-card__platforms">{e.platforms.join(' / ')}</span>}
+            </div>
+            <div class="directory-card__actions">
+              {e.install && (
+                <Button variant="ghost" size="icon-sm" aria-label={`${e.name}: ${t.copy}`} title={e.install} data-install={e.install} data-copied={`${e.name}: ${t.copied}`}>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><g class="directory-copy"><rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></g><path class="directory-copied" d="M20 6 9 17l-5-5"/></svg>
+                </Button>
+              )}
+              <Button variant="ghost" size="icon-sm" href={e.source} aria-label={`${e.name}: ${t.source}`} title={t.source} target="_blank" rel="noopener noreferrer">
+                <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5a11.5 11.5 0 0 0-3.64 22.41c.58.1.79-.25.79-.56v-2c-3.2.7-3.88-1.37-3.88-1.37-.53-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.56-.29-5.25-1.28-5.25-5.69 0-1.26.45-2.29 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.78 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.8 1.19 1.83 1.19 3.09 0 4.42-2.7 5.39-5.26 5.68.41.36.78 1.06.78 2.14v3.17c0 .31.21.67.8.56A11.5 11.5 0 0 0 12 .5Z"/></svg>
+              </Button>
             </div>
           </li>
         ))}
@@ -93,67 +125,130 @@ const t = zh
         <p>{t.empty}</p>
         <Button variant="secondary" size="sm" data-reset>{t.clear}</Button>
       </div>
-      <p class="directory-foot">{t.ctaLead}</p>
     </section>
   )}
+
+  <div class="directory-cta">
+    <h2>{t.ctaTitle}</h2>
+    <p>{t.ctaLead}</p>
+    <Button variant="secondary" href={submitUrl} target="_blank" rel="noopener noreferrer">{t.ctaAction}</Button>
+  </div>
 </div>
 
 <script>
+  import { playSelect, playSound } from '../lib/sound';
+
   for (const root of document.querySelectorAll<HTMLElement>('[data-directory]')) {
     const query = root.querySelector<HTMLInputElement>('[data-query]');
     if (!query) continue;
-    const items = [...root.querySelectorAll<HTMLElement>('li[data-search]')];
+    const cards = [...root.querySelectorAll<HTMLElement>('li[data-search]')];
+    const chips = [...root.querySelectorAll<HTMLButtonElement>('[data-category]')];
     const empty = root.querySelector<HTMLElement>('[data-empty]')!;
     const status = root.querySelector<HTMLElement>('[data-status]')!;
+    let category = 'all';
     const render = () => {
       const words = query.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
       let shown = 0;
-      for (const item of items) {
-        const visible = words.every((w) => item.dataset.search!.includes(w));
-        item.hidden = !visible;
+      for (const card of cards) {
+        const visible = (category === 'all' || card.dataset.kind === category) && words.every((w) => card.dataset.search!.includes(w));
+        card.hidden = !visible;
         if (visible) shown++;
       }
+      for (const chip of chips) chip.setAttribute('aria-pressed', String(chip.dataset.category === category));
       empty.hidden = shown > 0;
-      status.textContent = shown === 0 ? (empty.querySelector('p')?.textContent ?? '') : '';
+      return shown;
     };
-    query.addEventListener('input', render);
-    root.querySelector('[data-reset]')?.addEventListener('click', () => { query.value = ''; render(); query.focus(); });
+    const refilter = () => {
+      const shown = render();
+      status.textContent = shown === 0 ? (empty.querySelector('p')?.textContent ?? '') : status.dataset.results!.replace('{count}', String(shown));
+    };
+    query.addEventListener('input', refilter);
+    for (const chip of chips) {
+      chip.addEventListener('click', () => {
+        if (category !== chip.dataset.category) playSelect();
+        category = chip.dataset.category!;
+        refilter();
+      });
+    }
+    root.querySelector('[data-reset]')?.addEventListener('click', () => {
+      query.value = '';
+      category = 'all';
+      refilter();
+      query.focus();
+    });
+    for (const button of root.querySelectorAll<HTMLButtonElement>('[data-install]')) {
+      let timer = 0;
+      button.addEventListener('click', async () => {
+        status.textContent = '';
+        try {
+          await navigator.clipboard.writeText(button.dataset.install!);
+        } catch {
+          // No permission: show the command, selected, to copy by hand.
+          window.prompt(button.getAttribute('aria-label')!, button.dataset.install);
+          return;
+        }
+        playSound('success', 0.3);
+        button.dataset.state = 'copied';
+        status.textContent = button.dataset.copied!;
+        window.clearTimeout(timer);
+        timer = window.setTimeout(() => delete button.dataset.state, 1600);
+      });
+    }
+    // The browser may restore the field's text when the reader comes back.
     render();
   }
 </script>
 
 <style is:global>
-  /* The nav's width, so the page's edge lines up with the logo; a list reads better narrower. */
+  /* The nav's width, so the page's edge lines up with the logo. */
   .directory-page { width: min(100% - 3rem, var(--layout-max-width)); margin: 0 auto; padding: 3rem 0 4rem; color: var(--foreground); }
   .directory-hero { max-width: 46rem; margin-bottom: 2.5rem; }
-  .directory-section { max-width: 60rem; }
-  .directory-lead { margin: 0.75rem 0 0; color: var(--muted-foreground); font-size: 1rem; line-height: 1.65; }
-  .directory-actions { display: flex; align-items: center; gap: 1rem; margin-top: 1.25rem; }
-  .directory-count { color: var(--muted-foreground); font-size: 0.8125rem; font-variant-numeric: tabular-nums; }
+  .directory-lead { margin: 1rem 0 0; color: var(--muted-foreground); font-size: 1rem; line-height: 1.65; }
+  .directory-page .directory-submit { margin-top: 1.25rem; }
   .directory-pending { padding: 3rem 1rem; border: 1px dashed var(--border); border-radius: var(--radius-card); color: var(--muted-foreground); text-align: center; }
-  .directory-list { margin: 1rem 0 0; padding: 0; list-style: none; }
-  .directory-item { position: relative; display: flex; align-items: center; gap: 1rem; margin: 0; padding: 1rem 0.75rem; margin-inline: -0.75rem; border-radius: 0.5rem; transition: background-color 120ms; overflow-wrap: anywhere; }
-  /* The hairline ends with the content; the hover fill reaches past it. */
-  .directory-item + .directory-item::before { content: ""; position: absolute; top: 0; inset-inline: 0.75rem; height: 1px; background: var(--border); }
-  .directory-item[hidden] { display: none; }
-  .directory-item__mark { display: grid; place-items: center; flex-shrink: 0; width: 2.5rem; height: 2.5rem; border-radius: 0.625rem; background: hsl(var(--mark-hue) 70% 94%); color: hsl(var(--mark-hue) 55% 34%); font-size: 1.0625rem; font-weight: 650; }
-  .dark .directory-item__mark { background: hsl(var(--mark-hue) 35% 20%); color: hsl(var(--mark-hue) 70% 78%); }
-  .directory-item__body { flex: 1; min-width: 0; }
-  .directory-item__head { display: flex; align-items: baseline; gap: 0.5rem; }
-  .directory-item__name { color: var(--foreground); font-weight: 600; text-decoration: none; }
-  .directory-item__name::after { content: ''; position: absolute; inset: 0; border-radius: inherit; }
-  .directory-item:hover { background: color-mix(in oklab, var(--foreground) 4%, transparent); }
-  .directory-item:hover + .directory-item::before, .directory-item:hover::before { background: transparent; }
-  .directory-item__arrow { width: 1rem; height: 1rem; color: var(--muted-foreground); transition: color 120ms; }
-  .directory-item:hover .directory-item__arrow { color: var(--foreground); }
-  .directory-item__category { color: var(--muted-foreground); font-size: 0.75rem; }
-  .directory-item__desc { margin: 0.25rem 0 0; color: var(--muted-foreground); font-size: 0.875rem; line-height: 1.5; }
-  .directory-item__side { display: flex; align-items: center; gap: 0.75rem; flex-shrink: 0; }
-  .directory-item__stars { color: var(--muted-foreground); font-size: 0.8125rem; font-variant-numeric: tabular-nums; }
-  .directory-empty { display: flex; flex-direction: column; align-items: center; gap: 0.75rem; margin-top: 1rem; padding: 2.5rem 1rem; border: 1px dashed var(--border); border-radius: var(--radius-card); color: var(--muted-foreground); text-align: center; }
+  .directory-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.75rem; margin-bottom: 1rem; }
+  .directory-page .directory-filter { flex-wrap: wrap; }
+  .directory-search { flex: 0 1 18rem; min-width: 0; }
+
+  /* As many columns as fit at a readable width: three on a desktop, two on a tablet, one on a phone. */
+  .directory-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 19.5rem), 1fr)); gap: 0.75rem; margin: 0; padding: 0; list-style: none; }
+  .directory-card { position: relative; display: flex; flex-direction: column; min-width: 0; margin: 0; padding: 1rem; border: 1px solid var(--border); border-radius: var(--radius-card); background: var(--card); overflow-wrap: anywhere; }
+  .directory-card[hidden] { display: none; }
+  .directory-card:hover { border-color: var(--brand-line); }
+  .directory-card__head { display: flex; align-items: center; gap: 0.75rem; }
+  .directory-card__icon { display: grid; place-items: center; flex-shrink: 0; width: 2.5rem; height: 2.5rem; border: 1px solid var(--border); border-radius: var(--radius-control); background: var(--raised); color: var(--foreground); }
+  .directory-card__icon svg { width: 1.25rem; height: 1.25rem; }
+  /* Room for the buttons in the corner, which come after the text in the tab order. */
+  .directory-card__identity { flex: 1; min-width: 0; padding-inline-end: 2rem; }
+  .directory-card:has([data-install]) .directory-card__identity { padding-inline-end: 4rem; }
+  .directory-card__name { margin: 0; font-size: 1rem; font-weight: 620; letter-spacing: -0.01em; line-height: 1.35; }
+  .directory-card__name a { color: inherit; text-decoration: none; }
+  .directory-card__name a::after { content: ''; position: absolute; inset: 0; border-radius: calc(var(--radius-card) - 1px); }
+  .directory-card__meta { display: flex; flex-wrap: wrap; column-gap: 0.75rem; margin: 0.125rem 0 0; color: var(--muted-foreground); font-size: 0.8125rem; line-height: 1.4; }
+  /* Three lines, so the cards of a row are alike; the project's own page says the rest. */
+  .directory-card__desc { display: -webkit-box; overflow: hidden; margin: 0.875rem 0 0; color: var(--muted-foreground); font-size: 0.875rem; line-height: 1.55; -webkit-box-orient: vertical; -webkit-line-clamp: 3; }
+  .directory-card__foot { display: flex; align-items: start; gap: 0.875rem; margin-top: auto; padding-top: 0.875rem; color: var(--muted-foreground); font-size: 0.8125rem; line-height: 1.4; }
+  .directory-card__stars { display: inline-flex; flex-shrink: 0; align-items: center; gap: 0.25rem; font-variant-numeric: tabular-nums; }
+  .directory-card__stars svg { width: 0.875rem; height: 0.875rem; }
+  /* Above the name's link, which covers the card. */
+  .directory-card__actions { position: absolute; top: 0.75rem; inset-inline-end: 0.75rem; display: flex; }
+  .directory-copied, [data-state="copied"] .directory-copy { display: none; }
+  [data-state="copied"] .directory-copied { display: inline; }
+
+  .directory-empty { display: flex; flex-direction: column; align-items: center; gap: 0.75rem; padding: 3rem 1rem; border: 1px dashed var(--border); border-radius: var(--radius-card); color: var(--muted-foreground); text-align: center; }
   .directory-empty[hidden] { display: none; }
   .directory-empty p { margin: 0; }
-  .directory-foot { margin: 1.5rem 0 0; color: var(--muted-foreground); font-size: 0.875rem; line-height: 1.6; }
-  .directory-page a:not([data-slot]):focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
-  @media (max-width: 640px) { .directory-page { width: calc(100% - 2rem); } .directory-item { align-items: start; } .directory-item__side .directory-item__stars { display: none; } }
+  .directory-cta { display: flex; flex-direction: column; align-items: start; gap: 0.75rem; margin-top: 3rem; padding-top: 2rem; border-top: 1px solid var(--border); }
+  .directory-cta h2 { margin: 0; font-size: 1.375rem; font-weight: 620; letter-spacing: -0.02em; line-height: 1.3; }
+  .directory-cta p { margin: 0; max-width: 46rem; color: var(--muted-foreground); font-size: 0.875rem; line-height: 1.6; }
+  .directory-page a:not([data-slot]):focus-visible { outline: none; }
+  .directory-card__name a:focus-visible::after { outline: 2px solid var(--ring); outline-offset: 2px; }
+  html[lang^="zh"] :is(.directory-card__name, .directory-cta h2) { letter-spacing: normal; }
+  @media (prefers-reduced-motion: no-preference) {
+    .directory-card { transition: border-color 150ms ease; }
+  }
+  @media (max-width: 640px) {
+    .directory-page { width: calc(100% - 2rem); }
+    .directory-search { flex: 1 1 100%; }
+  }
 </style>

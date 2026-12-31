@@ -13,6 +13,7 @@ use nsh_core::{
     desktop::{Backdrop, MainWindowOptions, WindowMode, WindowPlacement, WindowPosition},
     geometry::{Size, px},
     platform::{Appearance, Locale},
+    single_instance::SecondInstance,
 };
 use nsh_engine::{App, Bundle, ColorScheme, EngineConfig, Environment, Idiom, Limits, Os, Root};
 use windows::{
@@ -146,6 +147,19 @@ impl AppSource {
     }
 }
 
+/// Which display [`AppOptions::display`] places the windows on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WindowDisplay {
+    /// Zero-based index into the displays (`0` is the primary one;
+    /// `--display` counts from `1`). Falls back to the primary display when
+    /// fewer are connected.
+    Index(usize),
+    /// A display other than the primary one, or the primary one when it is
+    /// the only display.
+    Secondary,
+}
+
 /// Options of an [`AppView`] and [`run_app`].
 #[derive(Debug, Clone)]
 pub struct AppOptions {
@@ -259,6 +273,16 @@ pub struct AppOptions {
     /// `nsh test --target windows --headless` sets it (the development
     /// host's `--headless`). False by default.
     pub headless: bool,
+    /// Which display the app's windows open on, centered on its work area
+    /// (`--display`, [`WindowDisplay`]): for the host's main window and any
+    /// `<Window>` without an explicit position, display or restored placement.
+    /// `None` leaves placement to the system and each window's own options.
+    pub display: Option<WindowDisplay>,
+    /// Keeps the content size a window asks for even when it exceeds its
+    /// display's work area (`--keep-window-size`): `nsh test --target windows`
+    /// sets it so tests laid out at a fixed viewport do not shrink on smaller
+    /// or scaled displays. False by default.
+    pub keep_size: bool,
 }
 
 impl Default for AppOptions {
@@ -287,6 +311,8 @@ impl Default for AppOptions {
             host: nsh_engine::HostChannel::default(),
             background: false,
             headless: false,
+            display: None,
+            keep_size: false,
         }
     }
 }
@@ -344,6 +370,8 @@ impl AppView {
     ) -> windows::core::Result<Rc<AppView>> {
         let surface = Surface::new(initial_environment());
         surface.appearance.set(options.appearance);
+        surface.display.set(options.display);
+        surface.keep_size.set(options.keep_size);
         if options.notifications {
             crate::notifications::start_app(
                 &options.app_id,
@@ -419,6 +447,13 @@ impl AppView {
         let usable = |s: &Size<nsh_core::Points>| s.width.0 >= 1.0 && s.height.0 >= 1.0;
         let made = content_size(hwnd).filter(usable);
         crate::shell::apply(&self.surface, hwnd, &launch.attributes);
+        let keep_size = self.surface.keep_size.get();
+        let host_display = || {
+            self.surface
+                .display
+                .get()
+                .and_then(crate::window_state::resolve_display)
+        };
         let mode = match kept {
             Some(placement) => {
                 crate::window_state::set_placement(hwnd, placement);
@@ -429,21 +464,46 @@ impl AppView {
                 match (launch.default_position, launch.display) {
                     (Some(WindowPosition::At(at)), display) => {
                         if let Some(content) = content {
-                            crate::window_state::open_at(hwnd, content, Some(at), None, display);
+                            crate::window_state::open_at(
+                                hwnd,
+                                content,
+                                Some(at),
+                                None,
+                                display,
+                                keep_size,
+                            );
                         }
                     }
                     // The main window has no parent: centered on its display.
                     (Some(_), display) | (None, display @ Some(_)) => {
                         if let Some(content) = content {
-                            crate::window_state::open_at(hwnd, content, None, None, display);
+                            crate::window_state::open_at(
+                                hwnd,
+                                content,
+                                None,
+                                None,
+                                display.or_else(host_display),
+                                keep_size,
+                            );
                         }
                     }
                     (None, None) => {
                         if let Some(content) = content {
-                            if content_size(hwnd) != Some(content) {
-                                crate::window_state::size_content(hwnd, content);
+                            if let Some(display) = host_display() {
+                                crate::window_state::open_at(
+                                    hwnd,
+                                    content,
+                                    None,
+                                    None,
+                                    Some(display),
+                                    keep_size,
+                                );
+                            } else {
+                                if content_size(hwnd) != Some(content) {
+                                    crate::window_state::size_content(hwnd, content);
+                                }
+                                crate::window_state::open_in_work_area(hwnd, content, keep_size);
                             }
-                            crate::window_state::open_in_work_area(hwnd, content);
                         }
                     }
                 }
@@ -480,12 +540,7 @@ impl AppView {
 
     /// Runs `app`, replacing what ran.
     pub fn load(&self, app: App) {
-        let access = match &app {
-            App::Js(bundle) => bundle.policy.access(),
-            // Native code reaches what the platform allows.
-            App::Rust(_) => nsh_engine::Policy::default().access(),
-        };
-        self.surface.native.set_access(Arc::new(access));
+        self.surface.native.set_access(Arc::new(app.access()));
         let options = self.options.borrow();
         let config = EngineConfig {
             app,
@@ -666,7 +721,7 @@ fn initial_environment() -> Environment {
         web_input: cfg!(feature = "webview"),
         web_evaluate: cfg!(feature = "webview"),
         // wgpu, in builds with it, until it finds no GPU.
-        shaders: nsh_engine::shader::LINKED,
+        shaders: nsh_engine::shader::linked(),
         // UI Automation reports `accessibilityActiveDescendant` as the
         // focused element while keyboard focus stays on the owning control.
         reads_active_descendants: true,
@@ -689,6 +744,7 @@ fn initial_environment() -> Environment {
 pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::ExitCode {
     if unregistering(std::env::args_os().skip(1)) {
         crate::notifications::unregister(&options.app_id);
+        crate::linking::unregister(&options.app_id, &options.schemes, &options.file_types);
         return std::process::ExitCode::SUCCESS;
     }
     wait_for_replaced_process();
@@ -702,6 +758,9 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
     // counts are never changed from two threads at once.
     unsafe impl Send for Job {}
     let job = Job(source, options);
+    // The app's own arguments, which a development host leaves on this
+    // thread (`nsh_engine::dev_launch`).
+    let launch = nsh_core::element::engine_context::<SecondInstance>();
     let (done, ended) = std::sync::mpsc::channel();
     let ui = std::thread::Builder::new()
         .name("nsh-ui".into())
@@ -709,6 +768,7 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
         .stack_size(8 << 20)
         .spawn(move || {
             let job = job;
+            let _launch = launch.map(|launch| nsh_engine::dev_launch(launch.args.iter().cloned()));
             let code = run_on_this_thread(job.0, job.1);
             let _ = done.send(code);
             // The process ends while this thread waits (below).
@@ -731,7 +791,8 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
 /// Whether the app was started with
 /// [`UNREGISTER_ARG`](nsh_core::notifications::windows_registry::UNREGISTER_ARG),
 /// which an installer passes from its uninstall step: the app then removes
-/// its notification registration and exits without opening a window.
+/// what it registered (notifications, links and file types) and exits without
+/// opening a window.
 fn unregistering(mut args: impl Iterator<Item = std::ffi::OsString>) -> bool {
     args.any(|arg| arg == nsh_core::notifications::windows_registry::UNREGISTER_ARG)
 }
@@ -1122,7 +1183,12 @@ mod tests {
         use nsh_core::platform::ColorScheme;
         let view = AppView::new(None, AppOptions::default()).unwrap();
         let surface = view.surface().clone();
-        let scheme = || surface.environment.get().color_scheme;
+        let scheme = || {
+            let app = surface.appearance.get();
+            app.resolve(surface.environment.get().color_scheme)
+        };
+        // What the engine hears, which resolves the app's own itself.
+        let system = || surface.environment.get().color_scheme;
         view.set_appearance(Appearance::Dark);
         assert_eq!(scheme(), ColorScheme::Dark);
         view.set_appearance(Appearance::Light);
@@ -1130,8 +1196,12 @@ mod tests {
         // The app's own appearance wins over the host's.
         crate::system::set_appearance(&surface, Appearance::Dark);
         assert_eq!(scheme(), ColorScheme::Dark);
+        assert_eq!(system(), ColorScheme::Light);
+        view.set_appearance(Appearance::Dark);
+        assert_eq!(system(), ColorScheme::Dark);
         view.set_appearance(Appearance::Light);
         assert_eq!(scheme(), ColorScheme::Dark);
+        assert_eq!(system(), ColorScheme::Light);
         // Under "system" the host's again.
         crate::system::set_appearance(&surface, Appearance::System);
         assert_eq!(scheme(), ColorScheme::Light);

@@ -429,6 +429,10 @@ struct Module<'a> {
     func_names: Vec<(u32, &'a str)>,
     code_relocs: Vec<RelocationEntry>,
     data_relocs: Vec<DataReloc>,
+    /// The functions each defined function's body names directly, read once
+    /// from its operators: wasm-ld does not always relocate a call, so the
+    /// relocations alone do not say what a body reaches.
+    body_calls: std::cell::OnceCell<Vec<Vec<u32>>>,
 }
 
 /// What [`Module::mark`] found reachable.
@@ -772,6 +776,47 @@ impl<'a> Module<'a> {
         }
     }
 
+    /// The function indices a defined function's body names directly
+    /// (`call`, `return_call` and `ref.func`), with the range of each index
+    /// in the body (its size byte left out).
+    fn body_func_refs(&self, defined: usize) -> anyhow::Result<Vec<(Range<usize>, u32)>> {
+        let range = self.bodies[defined].clone();
+        let reader = wasmparser::BinaryReader::new(&self.wasm[range.clone()], 0);
+        let mut ops = wasmparser::FunctionBody::new(reader).get_operators_reader()?;
+        let mut refs = Vec::new();
+        while !ops.eof() {
+            let start = ops.original_position() as usize;
+            let func = match ops.read()? {
+                Operator::Call { function_index }
+                | Operator::ReturnCall { function_index }
+                | Operator::RefFunc { function_index } => function_index,
+                _ => continue,
+            };
+            // These operators' only immediate is the function index, right
+            // after the opcode.
+            refs.push((start + 1..ops.original_position() as usize, func));
+        }
+        Ok(refs)
+    }
+
+    /// The functions each defined function's body names directly, in the
+    /// order the bodies appear.
+    fn body_calls(&self) -> anyhow::Result<&[Vec<u32>]> {
+        if let Some(calls) = self.body_calls.get() {
+            return Ok(calls);
+        }
+        let mut all = Vec::with_capacity(self.bodies.len());
+        for defined in 0..self.bodies.len() {
+            all.push(
+                self.body_func_refs(defined)?
+                    .into_iter()
+                    .map(|(_, func)| func)
+                    .collect(),
+            );
+        }
+        Ok(self.body_calls.get_or_init(|| all))
+    }
+
     /// The relocations in each defined function's body.
     fn body_relocs(&self) -> anyhow::Result<Vec<Range<usize>>> {
         let offsets = |body: &Range<usize>| {
@@ -826,6 +871,7 @@ impl<'a> Module<'a> {
         loop {
             let entries: &[RelocationEntry];
             let data_entries: &[DataReloc];
+            let mut calls: &[u32] = &[];
             if let Some(func) = funcs.pop() {
                 if std::mem::replace(&mut live.funcs[func as usize], true) {
                     continue;
@@ -835,6 +881,7 @@ impl<'a> Module<'a> {
                 };
                 entries = &self.code_relocs[body_relocs[defined as usize].clone()];
                 data_entries = &[];
+                calls = &self.body_calls()?[defined as usize];
             } else if let Some(range @ (_, start, end, _)) = ranges.pop() {
                 live.data.push(range);
                 let lo = self.data_relocs.partition_point(|r| r.address < start);
@@ -844,6 +891,7 @@ impl<'a> Module<'a> {
             } else {
                 break;
             }
+            funcs.extend_from_slice(calls);
             let all = entries
                 .iter()
                 .chain(data_entries.iter().map(|reloc| &reloc.entry));
@@ -911,6 +959,7 @@ impl<'a> Module<'a> {
                 let Some(defined) = func.checked_sub(self.imported_funcs) else {
                     continue;
                 };
+                funcs.extend_from_slice(&self.body_calls()?[defined as usize]);
                 self.code_relocs[body_relocs[defined as usize].clone()].to_vec()
             } else if let Some((start, end)) = ranges.pop() {
                 let lo = self.data_relocs.partition_point(|r| r.address < start);
@@ -1311,7 +1360,7 @@ pub(super) mod tests {
         // `a` calls the function that was 2, now 1, and loads `d0` where it
         // was: nothing moves.
         assert_eq!(read_uleb5(&main.bodies[0][2..]), 1);
-        assert_eq!(read_sleb5(&main.bodies[0][9..]), 1040);
+        assert_eq!(read_sleb5(&main.bodies[0][5..]), 1040);
         // Function 2 keeps slot 2; slot 1 is `b`'s, filled by its module.
         assert_eq!(read_sleb5(&main.bodies[1][2..]), 2);
         assert_eq!(main.elements, [(2, vec![1])]);
@@ -1646,7 +1695,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn what_calls_js_through_wasm_bindgen_stays_in_the_main_module() {
+    fn a_side_calls_js_through_a_typed_forwarder_in_the_main_module() {
         let wasm = bindgen_module();
         Validator::new().validate_all(&wasm).unwrap();
 
@@ -1660,9 +1709,8 @@ pub(super) mod tests {
         let (_, imports, _) = outline(&side.bytes);
         assert!(imports.contains(&"main.__nsh_f0".to_owned()), "{imports:?}");
 
-        // Split for wasm-bindgen, which rewrites what calls its imports and
-        // the generic imports' shims: they stay in the main module, and the
-        // gate's module calls them there.
+        // With wasm-bindgen, h and k call forwarders to the JS import
+        // and the generic shim g, both in the main module.
         let split = split::split(&wasm, &["a", "memory"], &["b"], true).unwrap();
         let [side] = &split.sides[..] else {
             panic!("one side module")
@@ -1676,19 +1724,19 @@ pub(super) mod tests {
                 "main.memory",
                 "main.__nsh_table",
                 "main.__nsh_g0",
-                "main.__nsh_f3",
-                "main.__nsh_f4",
+                "main.__nsh_f0",
+                "main.__nsh_f5",
             ]
         );
         assert_eq!(exports, ["b"]);
-        // `b` and `p`.
+        // `b`, `h`, `k` and `p`.
         let mut bodies = 0;
         for payload in Parser::new(0).parse_all(&side.bytes) {
             if let Payload::CodeSectionEntry(_) = payload.unwrap() {
                 bodies += 1;
             }
         }
-        assert_eq!(bodies, 2);
+        assert_eq!(bodies, 4);
 
         let (customs, imports, exports) = outline(&split.main);
         // What wasm-bindgen reads: the features, the globals' names.
@@ -1700,8 +1748,13 @@ pub(super) mod tests {
                 "__wbindgen_placeholder__.__wbindgen_describe_generic_import"
             ]
         );
-        assert!(exports.contains(&"__nsh_f3".to_owned()), "{exports:?}");
-        assert!(!exports.contains(&"__nsh_f0".to_owned()), "{exports:?}");
+        assert!(!exports.contains(&"__nsh_f3".to_owned()), "{exports:?}");
+        let main = parts(&super::unlinked(&split.main).unwrap());
+        assert!(main.exports.contains(&("__nsh_f0".to_owned(), 4)));
+        assert!(main.exports.contains(&("__nsh_f5".to_owned(), 5)));
+        assert_eq!(main.bodies[2], [0, 0x10, 0, 0x0b]);
+        // g is now function 2, after the two imports.
+        assert_eq!(main.bodies[3], [0, 0x10, 2, 0x0b]);
         let mut names = None;
         let mut bodies = 0;
         for payload in Parser::new(0).parse_all(&split.main) {
@@ -1713,7 +1766,7 @@ pub(super) mod tests {
                 _ => {}
             }
         }
-        // `h`, `k`, `g` and `a`.
+        // `g`, `a` and the two forwarders.
         assert_eq!(bodies, 4);
         // The functions' names are gone with their indices.
         let mut globals = vec![7, 18, 1, 0];
@@ -1728,7 +1781,7 @@ pub(super) mod tests {
         let error = split::check_processed(&split.main, &plain.main)
             .unwrap_err()
             .to_string();
-        assert!(error.contains("`__nsh_f3`"), "{error}");
+        assert!(error.contains("`__nsh_f5`"), "{error}");
     }
 
     /// A main module as [`split::check_processed`] reads it: a table of

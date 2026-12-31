@@ -11,8 +11,9 @@ function App() {
   const runtime = signal("pending");
   const api = { registerTool: () => {} };
   const first = Extensions.activate(api);
+  const pending = Extensions.activate({}) === first;
   first.then(
-    (results) => activated.set(`${results.length} results, once ${Extensions.activate(api) === first}`),
+    (results) => activated.set(`${results.length} results, once ${pending && Extensions.activate(api) === first}`),
     () => activated.set("rejected"),
   );
   Promise.all([

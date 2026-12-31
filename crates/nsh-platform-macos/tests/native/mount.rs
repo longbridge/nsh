@@ -343,7 +343,7 @@ struct Shown {
 impl Shown {
     fn new(mtm: MainThreadMarker, fps: bool) -> Shown {
         let shown = Self::hidden(mtm);
-        shown.window.orderFrontRegardless();
+        crate::test_window::show_invisible(&shown.window);
         if fps {
             shown.app.set_fps_monitor(true);
         }
@@ -1095,15 +1095,20 @@ fn leaf_steps(mtm: MainThreadMarker, n: usize) -> [[Duration; 3]; 4] {
 }
 
 /// Where the leaves `view`'s accessibility lists (its leaves' list,
-/// [`NshView::leaf_children`]) are, in its order: each leaf's view is at
-/// its layer's place.
+/// [`NshView::leaf_children`]) are from its top left, in its order: each
+/// says it is at its layer's place.
 fn listed_leaf_places(view: &NSView) -> Vec<(f64, f64)> {
+    let top_left = |v: &NSView| {
+        let f = v.accessibilityFrame();
+        (f.origin.x, f.origin.y + f.size.height)
+    };
+    let (left, top) = top_left(view);
     view.accessibilityChildren()
         .map(|children| {
             children
                 .iter()
-                .filter_map(|c| c.downcast_ref::<NSView>().map(|v| v.frame().origin))
-                .map(|o| (o.x, o.y))
+                .filter_map(|c| c.downcast_ref::<NSView>().map(top_left))
+                .map(|(x, y)| (x - left, top - y))
                 .collect()
         })
         .unwrap_or_default()

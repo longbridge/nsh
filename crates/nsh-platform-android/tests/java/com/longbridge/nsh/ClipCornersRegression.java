@@ -4,12 +4,20 @@ import android.app.Activity;
 import android.app.Instrumentation;
 import android.content.Intent;
 import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.graphics.Path;
 import android.graphics.Rect;
 import android.graphics.Region;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.text.Layout;
+import android.text.PrecomputedText;
+import android.text.SpannableStringBuilder;
+import android.text.Spanned;
+import android.text.StaticLayout;
+import android.text.TextPaint;
+import android.text.style.AbsoluteSizeSpan;
 import android.view.PixelCopy;
 import android.view.View;
 import android.view.ViewGroup;
@@ -60,6 +68,8 @@ public final class ClipCornersRegression extends Instrumentation {
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             host = (HostActivity) startActivitySync(intent);
             waitForIdleSync();
+            onMain(this::styledLabel);
+            onMain(this::textInk);
             onMain(() -> styles(0, false));
             Thread.sleep(500);
             StringBuilder failures = new StringBuilder();
@@ -74,6 +84,127 @@ public final class ClipCornersRegression extends Instrumentation {
             if (host != null) onMain(host::finish);
         }
         finish(status, result);
+    }
+
+    /** Updating the tick beside a price should not damage the list just because the price has two colors. */
+    private void styledLabel() {
+        if (android.os.Build.VERSION.SDK_INT < 29) return;
+        Mounter m = host.owner.mounter();
+        Box window = new Box(host, m, 10), list = new Box(host, m, 11), row = new Box(host, m, 12);
+        TextBox price = new TextBox(host, m, 13);
+        Box tick = new Box(host, m, 14);
+        window.layout(0, 0, 480, 800);
+        list.layout(0, 0, 400, 600);
+        row.layout(0, 0, 360, 80);
+        tick.layout(300, 20, 320, 40);
+        row.addView(price);
+        row.addView(tick);
+        list.addView(row);
+        window.addView(list);
+        for (Layout label : new Layout[] {price(0), price(4), price(-4), price(4.2f),
+                label("AV", 42, 4.2f, 2), label("MARKET", 42, -1.05f, 6), label("abc abc ", 42, -4, 4, 8)}) {
+            price.layout(0, 0, 280, 80);
+            price.setLayout(label, 8, 8, 260, 64);
+            tick.setTranslationX(tick.getTranslationX() + 1);
+            require(price.drawsInside() && row.getClipChildren() && list.getClipChildren() && window.getClipChildren(),
+                    "a styled price lost clipping: row=" + row.getClipChildren() + ", list=" + list.getClipChildren()
+                            + ", window=" + window.getClipChildren());
+            // Shift one pixel of actual ink past each edge. A tight advance alone misses overhangs.
+            Bitmap image = Bitmap.createBitmap(280, 80, Bitmap.Config.ARGB_8888);
+            Canvas canvas = new Canvas(image);
+            canvas.translate(8, 8);
+            TextLayouts.drawLayout(label).draw(canvas);
+            int first = image.getWidth(), last = -1;
+            for (int y = 0; y < image.getHeight(); y++) {
+                for (int x = 0; x < image.getWidth(); x++) {
+                    if (image.getPixel(x, y) == 0) continue;
+                    first = Math.min(first, x);
+                    last = Math.max(last, x);
+                }
+            }
+            require(first > 0 && first < last && last < image.getWidth() - 1, "expected ink with a clear margin");
+            if (android.os.Build.VERSION.SDK_INT >= 35) {
+                // Keep the bitmap's margin out of the test box. Negative tracking can put real ink past
+                // the advance; in that case clipping would be wrong even though the label is one line.
+                // The core gives negative tracking its spacing back: a pixel more here.
+                int tight = (int) Math.ceil(label.getLineWidth(0));
+                for (int width = tight; width <= tight + 1; width++) {
+                    boolean fits = first >= 8 && last < 8 + width;
+                    price.layout(0, 0, width, 80);
+                    price.setLayout(label, 0, 8, width, 64);
+                    tick.setTranslationX(tick.getTranslationX() + 1);
+                    require(price.drawsInside() == fits && row.getClipChildren() == fits
+                                    && list.getClipChildren() == fits && window.getClipChildren() == fits,
+                            label.getText() + ": ink " + (first - 8) + ".." + (last - 8) + " in " + width
+                                    + "px, clipping=" + row.getClipChildren());
+                }
+            }
+            for (int shift : new int[] {-first - 1, price.getWidth() - last}) {
+                price.setLayout(label, 8 + shift, 8, price.getWidth(), 64);
+                require(!price.drawsInside() && !row.getClipChildren() && !list.getClipChildren() && !window.getClipChildren(),
+                        "the price would clip at offset " + shift);
+            }
+        }
+        if (android.os.Build.VERSION.SDK_INT < 35) return;
+        // Both edges with the shift of the letter spacing, or both without it: the first line's right edge is in doubt
+        // here, the second line has the left one.
+        Layout lines = label("MARKET\nA", 42, -1.05f, 8);
+        float[] shifted = TextBox.ink(lines, TextLayouts.drawLayout(lines), 2, 260);
+        float[] doubtful = TextBox.ink(lines, TextLayouts.drawLayout(lines), 2, shifted[2] - 0.1f);
+        require(doubtful[2] < shifted[2] && doubtful[0] < shifted[0], "a right edge without the shift, a left one with it: "
+                + java.util.Arrays.toString(shifted) + ", " + java.util.Arrays.toString(doubtful));
+    }
+
+    private static Layout price(float spacing) {
+        String text = "189.84 +1.25%";
+        return spacing == 0 ? label(text, 18, 0, 7, text.length()) : label(text, 18, spacing, 3, 7, text.length());
+    }
+
+    private static Layout label(String text, int size, float spacing, int... ends) {
+        boolean mixed = ends.length == 3;
+        int[] runs = new int[12 * ends.length];
+        float[] metrics = new float[9 * ends.length];
+        for (int i = 0; i < ends.length; i++) {
+            int[] run = {i == 0 ? 0 : ends[i - 1], ends[i], 400, 0, i == 0 ? 0xff222222 : 0xff008844,
+                    0, -1, -1, 0, 0, 0, -1};
+            System.arraycopy(run, 0, runs, i * 12, 12);
+            metrics[i * 9] = mixed && i == 1 ? 24 : size;
+            metrics[i * 9 + 2] = mixed && i > 0 ? 0 : spacing;
+        }
+        Object prepared = TextLayouts.prepare(text, runs, metrics, new String[0], TextLayouts.ALIGN_LEFT,
+                0, 0, 1, 0, 0, 0, 0, 0, new float[0], null, 400, false, size, 0);
+        return (Layout) TextLayouts.layout(prepared, 260, 64);
+    }
+
+    /** A cheap ink check can let a parent clip its children. It must not remeasure a styled line for every run. */
+    @SuppressWarnings("deprecation") // Only the constructor lets a StaticLayout count horizontal queries.
+    private void textInk() {
+        if (android.os.Build.VERSION.SDK_INT < 29) return;
+        Mounter mounter = host.owner.mounter();
+        TextBox text = new TextBox(host, mounter, 9001);
+        text.layout(0, 0, 2048, 100);
+        TextPaint paint = new TextPaint();
+        paint.setTextSize(16);
+        SpannableStringBuilder runs = new SpannableStringBuilder();
+        for (int i = 0; i < 128; i++) {
+            runs.append("w", new AbsoluteSizeSpan(12 + i % 2), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
+        PrecomputedText prepared = PrecomputedText.create(runs, new PrecomputedText.Params.Builder(paint).build());
+        int[] queries = {0};
+        Layout line = new StaticLayout(prepared, paint, 2048, Layout.Alignment.ALIGN_NORMAL, 1, 0, false) {
+            @Override public float getPrimaryHorizontal(int offset) {
+                queries[0]++;
+                return super.getPrimaryHorizontal(offset);
+            }
+        };
+        Layout plain = StaticLayout.Builder.obtain("Text", 0, 4, paint, 2048).build();
+        text.setLayout(plain, 0, 0, 2048, 100);
+        require(text.drawsInside(), "a short label should still allow clipping");
+        text.setLayout(line, 0, 0, 2048, 100);
+        require(queries[0] <= 1, "a single line asked for " + queries[0] + " horizontal positions");
+        require(text.drawsInside(), "a long styled line that fits should allow clipping");
+        text.setLayout(plain, -50, 0, 2048, 100);
+        require(!text.drawsInside(), "a shifted label must not clip its overhang");
     }
 
     /** From square to round corners or back: checked in the delay, twice on the way, and at the end. */

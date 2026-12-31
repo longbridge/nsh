@@ -11,8 +11,8 @@ prop label:Stocks accessibilityLabel Stocks
 frame label:Stocks 1 1 356 60
 # Apps.
 tap text:AI Chat
-expect How can I help?
-expect A simulated assistant: every reply is scripted and streamed locally.
+expect What should we build?
+expect The replies here are scripted. The apps they build are real, and run in the conversation.
 back
 tap text:Photos
 expect Photo stream

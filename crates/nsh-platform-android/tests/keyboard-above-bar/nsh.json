@@ -1,0 +1,5 @@
+{
+  "name": "Keyboard above the bar",
+  "id": "com.longbridge.nsh.keyboardchecks",
+  "capabilities": { "host": ["keyboard"] }
+}

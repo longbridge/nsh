@@ -26,7 +26,7 @@ use nsh_core::{
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
-use unicode_segmentation::UnicodeSegmentation;
+use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
 use super::{
     RichEditorChange, RichEditorEvent, RichEditorFile, RichEditorPastedFiles, RichEditorProps,
@@ -51,7 +51,7 @@ use crate::{
         },
         formats::{DomSerializer, slice_to_text},
         js::{RichClipboardContent, SliceJson, paste_hooks, take_key_answer},
-        model::{Fragment, Mark, Node, SchemaSpec, Slice, utf16_len, utf16_slice},
+        model::{Fragment, Mark, Node, SchemaSpec, Slice, utf16_len, utf16_position, utf16_slice},
         state::{
             Affinity, ClickEvent, Decoration, DecorationSet, EditorState, EditorStateConfig,
             GapCursor, KeyEvent, NodeSelection, Plugin, Selection, TextSelection, Transaction,
@@ -60,6 +60,7 @@ use crate::{
         tables::{CellSelection, cell_around, is_table, table_role},
         transform::{Mapping, drop_point},
     },
+    sink_place::Scrolling,
     sink_text::{
         COMPOSITION_END_WAIT, HeldPress, SinkEdit, backspace_len, common_prefix, composed_beyond,
         deleted_text, exact_deletion, is_replacement, replayed_backspaces, sink_edit,
@@ -189,11 +190,17 @@ pub(crate) struct SelRects {
 /// offset it was noted at.
 pub(super) type PageOffset = (Point<Points>, Points);
 
+/// A drag keeps the whole word or textblock it started on, even in reverse.
+#[derive(Debug, Clone, Copy)]
+enum DragOrigin {
+    Anchor(usize),
+    Unit { clicks: u32, range: (usize, usize) },
+}
+
 /// A press being dragged.
 #[derive(Debug, Clone)]
 struct Drag {
-    /// The selection's anchor.
-    anchor: usize,
+    origin: DragOrigin,
     /// The press in the content less the press in the root.
     shift: Point<Points>,
     /// The scroll offset at the press.
@@ -509,6 +516,9 @@ impl Drop for SlotMeasure {
     }
 }
 
+/// A key the editor binds that fires once while held, and its binding.
+type OnceKey = (Rc<KeyEvent>, KeyBindingHandle);
+
 #[derive(Clone)]
 pub(crate) struct Rv {
     pub(crate) session: EditorSession,
@@ -595,6 +605,8 @@ pub(crate) struct Rv {
     /// content's origin when the core reveals it.
     pub(crate) reveal_rect: Signal<Bounds<Points>>,
     pub(crate) scroll_y: Signal<Points>,
+    /// Whether it scrolls: the sink waits for it to end.
+    pub(crate) scrolling: Scrolling,
     /// `scroll_y` outside the reactive graph, for the page queries JS
     /// asks (`pageCoordsAtPos`, `posAtPageCoords`).
     pub(crate) scrolled: Rc<Cell<Points>>,
@@ -617,8 +629,10 @@ pub(crate) struct Rv {
     pub(super) window_settled: Signal<u64>,
     blink_task: Rc<RefCell<Option<Spawned<()>>>>,
     base_keymap: Rc<Keymap>,
-    /// The plain Escape binding while it is bound, to pass its key on.
-    escape: Rc<RefCell<Option<KeyBindingHandle>>>,
+    /// The bindings of the keys that fire once, while they are bound, to pass
+    /// on those the editor has no use for. A held key's repeats would fire
+    /// the app's binding again.
+    once_keys: Rc<RefCell<Vec<OnceKey>>>,
     /// A press on a table's handle or grip being dragged.
     pub(crate) table_gesture: Rc<RefCell<Option<TableGesture>>>,
     /// What that drag shows: a column's or row's new size, a drop line.
@@ -721,6 +735,7 @@ impl Rv {
             reveal_target: element_ref(),
             reveal_rect: signal(Bounds::default()),
             scroll_y: signal(px(0.0)),
+            scrolling: Scrolling::new(Owner::current()),
             scrolled: Rc::default(),
             viewport: signal(Size::default()),
             content_height: signal(px(0.0)),
@@ -732,7 +747,7 @@ impl Rv {
             window_resize: Rc::default(),
             window_settled: signal(0),
             blink_task: Rc::default(),
-            escape: Rc::default(),
+            once_keys: Rc::default(),
             base_keymap: Rc::new(base_keymap),
             table_gesture: Rc::default(),
             table_preview: signal(None),
@@ -749,6 +764,11 @@ impl Rv {
         rv.sync_tree(&state);
         rv.sync_decorations(&state);
         rv.sync_active_blocks();
+        // An `autoFocus` view opens the keyboard before any move of the caret
+        // sets the sink: empty, it would read as the start of a sentence.
+        let context = rv.sink_context();
+        rv.sink.borrow_mut().text.clone_from(&context);
+        rv.sink_value.set(context);
         rv.connect();
         rv
     }
@@ -826,12 +846,12 @@ impl Rv {
             if !rv.focused.get() || rv.composition.get().is_some() {
                 return;
             }
-            let escape = rv.escape.clone();
-            cleanup(move || drop(escape.borrow_mut().take()));
+            let once_keys = rv.once_keys.clone();
+            cleanup(move || once_keys.borrow_mut().clear());
             for spec in keys::key_table().into_iter().filter(|spec| !spec.copy) {
                 let rv = rv.clone();
-                let event = spec.event.clone();
-                let escape = (spec.keystroke == "escape").then(|| rv.escape.clone());
+                let event = Rc::new(spec.event);
+                let once = (!spec.repeat).then(|| (rv.once_keys.clone(), event.clone()));
                 let handle = nsh_core::element::on_key_with_handle(
                     &spec.keystroke,
                     KeyOptions {
@@ -842,8 +862,8 @@ impl Rv {
                     },
                     move |_| rv.key(&event),
                 );
-                if let Some(escape) = escape {
-                    *escape.borrow_mut() = Some(handle);
+                if let Some((once_keys, event)) = once {
+                    once_keys.borrow_mut().push((event, handle));
                 }
             }
         });
@@ -2187,8 +2207,31 @@ impl Rv {
         self.sync_state();
     }
 
-    fn key_inner(&self, event: &KeyEvent) {
+    /// Join and lift commands need the caret at the textblock's edge.
+    /// Hidden delimiters between it and the edge take no space on screen.
+    fn state_for_key(&self, event: &KeyEvent) -> EditorState {
         let state = self.session.state();
+        let dir = match event.key.as_str() {
+            "Backspace" => -1,
+            "Delete" => 1,
+            _ => return state,
+        };
+        let Some(at) = state.selection().cursor() else {
+            return state;
+        };
+        let edge = if dir < 0 {
+            at.start(at.depth)
+        } else {
+            at.end(at.depth)
+        };
+        if at.pos == edge || self.past_concealed(at.pos, dir) != edge {
+            return state;
+        }
+        state.with_selection(TextSelection::create(state.doc(), edge, None))
+    }
+
+    fn key_inner(&self, event: &KeyEvent) {
+        let state = self.state_for_key(event);
         if let Some(node) = state.selection().as_node()
             && let Some(view) = self.node_view(node.node().ty().name())
             && view.handle_event(&NodeViewEvent::Key(event.clone()))
@@ -2280,10 +2323,10 @@ impl Rv {
 
     /// What the view does with a key no node view or plugin handled: the
     /// base keymap, the clipboard keys, deleting, Escape, then the caret
-    /// movement. A key a JS plugin captured and handed back comes here
+    /// movement; what is left goes on to the app's bindings. A key a JS plugin captured and handed back comes here
     /// ([`Self::hand_back_later`]).
     fn key_default(&self, event: &KeyEvent) {
-        let state = self.session.state();
+        let state = self.state_for_key(event);
         let editable = self.editable();
         let plain = !(event.mod_key || event.ctrl || event.alt || event.meta || event.shift);
         if editable {
@@ -2328,8 +2371,8 @@ impl Rv {
             if sel.empty() {
                 if crate::terminal::is_terminal() {
                     self.blur();
-                } else if let Some(escape) = self.escape.borrow().as_ref() {
-                    escape.pass_on();
+                } else {
+                    self.pass_on(event);
                 }
             } else if let Ok(p) = state.doc().resolve(sel.head()) {
                 self.set_selection(Selection::near(&p, 1), false);
@@ -2345,7 +2388,33 @@ impl Rv {
         }
         if let Some(m) = keys::movement(event) {
             self.move_caret(m);
+        } else {
+            self.pass_on(event);
         }
+    }
+
+    /// A key the editor has no use for goes on to the app's bindings (its
+    /// Command+S): the editor binds every key a plugin may take.
+    fn pass_on(&self, event: &KeyEvent) {
+        let keys = self.once_keys.borrow();
+        if let Some((_, binding)) = keys.iter().find(|(key, _)| **key == *event) {
+            binding.pass_on();
+        }
+    }
+
+    /// Step from the far edge of any hidden text at the caret. For a
+    /// deletion this leaves the hidden text out of the deleted range.
+    fn past_concealed(&self, pos: usize, dir: i32) -> usize {
+        if self.decorations.borrow().is_empty() {
+            return pos;
+        }
+        self.geo.borrow().past_concealed(pos, dir)
+    }
+
+    fn visible_start(&self, sel: &Selection, dir: i32) -> Option<Selection> {
+        sel.as_text()?;
+        let pos = self.past_concealed(sel.head(), dir);
+        (pos != sel.head()).then(|| TextSelection::create(sel.resolved_head().doc(), pos, None))
     }
 
     /// Backspace and Delete in a textblock's text, which the keymaps leave
@@ -2366,6 +2435,8 @@ impl Rv {
         if !sel.empty() || sel.as_node().is_some() {
             return false;
         }
+        let visible = self.visible_start(sel, dir);
+        let sel = visible.as_ref().unwrap_or(sel);
         let doc = state.doc().clone();
         let head = sel.head();
         let Ok(at) = doc.resolve(head) else {
@@ -2466,7 +2537,7 @@ impl Rv {
         if !vertical {
             self.goal_x.set(None);
         }
-        let (sel, m) = match self.visual_move(&doc, &sel, m) {
+        let (mut sel, m) = match self.visual_move(&doc, &sel, m) {
             None => (sel, m),
             Some(VisualMove::Step { from, dir }) => (from, Move { dir, ..m }),
             Some(VisualMove::Select(next)) => return self.set_selection(next, true),
@@ -2482,6 +2553,12 @@ impl Rv {
                 return self.set_selection(next, true);
             }
         };
+        if matches!(m.unit, Unit::Char | Unit::Word)
+            && (sel.empty() || m.extend)
+            && let Some(visible) = self.visible_start(&sel, m.dir)
+        {
+            sel = visible;
+        }
         if !m.extend
             && matches!(m.unit, Unit::Char | Unit::Line)
             && let Some(gap) = self.gap_step(&doc, &sel, m)
@@ -2619,17 +2696,28 @@ impl Rv {
         let visual = if sel.as_node().is_some() && !m.extend {
             VisualStart::Chip(sel.from())
         } else if sel.as_text().is_some() && (m.extend || sel.empty()) {
-            VisualStart::Caret(head.pos, sel.affinity())
+            VisualStart::Caret(self.past_concealed(head.pos, 1), sel.affinity())
         } else {
             // Without Shift a range collapses to its start or end, as in
             // `GtkTextView`.
             return None;
         };
         let start = head.start(head.depth);
-        let stops: Vec<usize> = boundaries(&inline_text(head.parent()))
+        let mut stops: Vec<usize> = boundaries(&inline_text(head.parent()))
             .into_iter()
             .map(|b| start + b)
             .collect();
+        if !self.decorations.borrow().is_empty() {
+            // As in InlineMap::to_doc, keep just the last position at a
+            // concealed run. Equal x coordinates can also be a ligature.
+            let mut hidden = geo.concealed(head.pos).peekable();
+            stops.retain(|pos| {
+                while hidden.peek().is_some_and(|r| r.end <= *pos) {
+                    hidden.next();
+                }
+                !hidden.peek().is_some_and(|r| r.contains(pos))
+            });
+        }
         // What Left and Right select on their way, as `inline_node_beside`
         // does in the stored order.
         let mut chips = Vec::new();
@@ -2748,15 +2836,26 @@ impl Rv {
         let p = doc.resolve(head).ok()?;
         if p.parent().inline_content() {
             let start = p.start(p.depth);
-            let text = inline_text(p.parent());
+            // A grapheme can cross a mark boundary. Borrow a lone text
+            // child, but keep runs and inline atoms in one coordinate space.
+            let block = p.parent();
+            let joined;
+            let text = if block.child_count() == 1
+                && let Some(text) = block.child(0).text()
+            {
+                text
+            } else {
+                joined = inline_text(block);
+                &joined
+            };
             let off = head - start;
             let next = if dir > 0 {
-                next_boundary(&text, off)
+                next_boundary(text, off)
             } else {
-                prev_boundary(&text, off)
+                prev_boundary(text, off)
             };
             if let Some(next) = next {
-                let at = doc.resolve(start + next).ok()?;
+                let at = doc.resolve(self.past_concealed(start + next, -dir)).ok()?;
                 return Some(TextSelection::new(at.clone(), at).into());
             }
             if p.depth == 0 {
@@ -2782,14 +2881,8 @@ impl Rv {
         let start = p.start(p.depth);
         let text = inline_text(p.parent());
         let off = head - start;
-        let words = word_bounds(&text);
-        let found = if dir > 0 {
-            words.iter().map(|w| w.1).find(|end| *end > off)
-        } else {
-            words.iter().rev().map(|w| w.0).find(|s| *s < off)
-        };
-        match found {
-            Some(o) => Some(start + o),
+        match word_edge(&text, off, dir) {
+            Some(o) => Some(self.past_concealed(start + o, -dir)),
             None => self
                 .char_step(doc, &TextSelection::new(p.clone(), p).into(), dir)
                 .map(|s| s.head()),
@@ -3322,7 +3415,7 @@ impl Rv {
                 modifiers.ctrl
             };
             *self.drag.borrow_mut() = Some(Drag {
-                anchor: selection.anchor(),
+                origin: DragOrigin::Anchor(selection.anchor()),
                 shift,
                 scroll,
                 moving: Some(Moving {
@@ -3367,22 +3460,24 @@ impl Rv {
                     TextSelection::with_affinity(head.clone(), head, side).into()
                 }
             }
-            (Hit::Text(p, _), 2) => match word_at(&doc, p) {
-                Some((a, b)) => TextSelection::create(&doc, a, Some(b)),
-                None => return,
-            },
             (Hit::Text(p, _), _) => {
-                let Ok(r) = doc.resolve(p) else { return };
-                if r.depth == 0 {
+                let Some((from, to)) = press_unit(&doc, p, clicks) else {
                     return;
-                }
-                TextSelection::create(&doc, r.start(r.depth), Some(r.end(r.depth)))
+                };
+                TextSelection::create(&doc, from, Some(to))
             }
         };
-        let anchor = selection.anchor();
+        let origin = if clicks > 1 && pressed_node.is_none() {
+            DragOrigin::Unit {
+                clicks,
+                range: (selection.from(), selection.to()),
+            }
+        } else {
+            DragOrigin::Anchor(selection.anchor())
+        };
         self.set_pointer_selection(selection, false);
         *self.drag.borrow_mut() = Some(Drag {
-            anchor,
+            origin,
             shift,
             scroll,
             moving: None,
@@ -3640,7 +3735,7 @@ impl Rv {
         // offset was noted moves the content under it.
         let scrolled = self.scroll_y.get_untracked() - scroll;
         *self.drag.borrow_mut() = Some(Drag {
-            anchor: pos,
+            origin: DragOrigin::Anchor(pos),
             shift: Point::new(shift.x, shift.y - scrolled),
             scroll: self.scroll_y.get_untracked(),
             moving: Some(Moving {
@@ -3781,7 +3876,14 @@ impl Rv {
         };
         let state = self.session.state();
         let doc = state.doc();
-        let (Ok(a), Ok(h)) = (doc.resolve(drag.anchor), doc.resolve(pos)) else {
+        let (anchor, head) = match drag.origin {
+            DragOrigin::Anchor(anchor) => (anchor, pos),
+            DragOrigin::Unit { clicks, range } => {
+                let under = press_unit(doc, pos, clicks).unwrap_or((pos, pos));
+                super::touch::sweep_selection(range, under)
+            }
+        };
+        let (Ok(a), Ok(h)) = (doc.resolve(anchor), doc.resolve(head)) else {
             return;
         };
         let current = state.selection();
@@ -4450,6 +4552,10 @@ impl Rv {
     pub(super) fn scroll_reported(&self, event: &ScrollEvent) {
         let top = event.offset.y;
         self.scrolled.set(top);
+        // A report can come without a move (the content's size changed).
+        if self.scroll_y.get_untracked() != top {
+            self.scrolling.moved();
+        }
         self.scroll_y.set(top);
         if let Some(sent) = self.scroll_wait.get().position_scroll {
             let max = (event.content_size.height - event.size.height).max(Points::ZERO);
@@ -4471,6 +4577,7 @@ impl Rv {
     /// may have landed beside its target: it aligns again from there. A
     /// request whose scroll the user took elsewhere is over.
     pub(super) fn scroll_rested(&self, top: Points) {
+        self.scrolling.ended();
         let mut wait = self.scroll_wait.get();
         let Some(mut sent) = wait.position_scroll else {
             return;
@@ -5802,12 +5909,25 @@ fn boundaries(text: &str) -> Vec<usize> {
     out
 }
 
+// A single step needs just one stop. Give the cursor the entire text
+// for context, including when the caret is already inside a grapheme.
 fn next_boundary(text: &str, off: usize) -> Option<usize> {
-    boundaries(text).into_iter().find(|b| *b > off)
+    let (from, units) = utf16_position(text, off);
+    let mut cursor = GraphemeCursor::new(from, text.len(), true);
+    let next = cursor.next_boundary(text, 0).ok()??;
+    Some(units + utf16_len(&text[from..next]))
 }
 
 fn prev_boundary(text: &str, off: usize) -> Option<usize> {
-    boundaries(text).into_iter().rev().find(|b| *b < off)
+    // Start after the scalar containing the preceding UTF-16 unit. This
+    // also rounds up a position between the halves of a surrogate pair.
+    let (from, units) = utf16_position(text, off.checked_sub(1)?);
+    let Some(ch) = text[from..].chars().next() else {
+        return Some(units);
+    };
+    let mut cursor = GraphemeCursor::new(from + ch.len_utf8(), text.len(), true);
+    let prev = cursor.prev_boundary(text, 0).ok()??;
+    Some(units - utf16_len(&text[prev..from]))
 }
 
 /// The UTF-16 length of what Backspace takes before `off` (UTF-16) in
@@ -5821,18 +5941,29 @@ fn backspace_code_point(text: &str, off: usize) -> Option<usize> {
     (taken.len() < cluster.len()).then(|| utf16_len(taken))
 }
 
-/// The words of `text` (UTF-16 ranges).
-fn word_bounds(text: &str) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
+/// The first word end after `off` or the last word start before it (UTF-16).
+/// Segment in document order in both directions so a word containing the
+/// caret keeps its full context. Only the last start is needed going back.
+fn word_edge(text: &str, off: usize, dir: i32) -> Option<usize> {
     let mut at = 0;
-    for w in text.split_word_bounds() {
-        let len = w.encode_utf16().count();
-        if w.chars().any(|c| c.is_alphanumeric()) {
-            out.push((at, at + len));
+    let mut previous = None;
+    for word in text.split_word_bounds() {
+        let start = at;
+        at += utf16_len(word);
+        if dir > 0 {
+            if at > off && word.chars().any(char::is_alphanumeric) {
+                return Some(at);
+            }
+        } else {
+            if start < off && word.chars().any(char::is_alphanumeric) {
+                previous = Some(start);
+            }
+            if at >= off {
+                break;
+            }
         }
-        at += len;
     }
-    out
+    previous
 }
 
 /// The platform's dictionary word (UTF-16 range) at UTF-16 offset `off` of
@@ -5855,6 +5986,15 @@ fn spaceless_word_at(text: &str, off: usize) -> Option<(usize, usize)> {
     let word = nsh_core::words::spaceless_word_at(text, probe)?;
     let a = utf16_len(&text[..word.start]);
     Some((a, a + utf16_len(&text[word])))
+}
+
+/// The word or textblock under a double or triple press and its drag.
+fn press_unit(doc: &Node, pos: usize, clicks: u32) -> Option<(usize, usize)> {
+    if clicks == 2 {
+        return word_at(doc, pos);
+    }
+    let p = doc.resolve(pos).ok()?;
+    (p.depth > 0 && p.parent().is_textblock()).then(|| (p.start(p.depth), p.end(p.depth)))
 }
 
 /// The word at `pos` (document positions), for a double press.
@@ -6368,6 +6508,32 @@ mod tests {
     }
 
     #[test]
+    fn single_steps_match_all_stops_even_inside_a_cluster() {
+        for text in [
+            "",
+            "ab\r\ncd",
+            "e\u{301}\u{fffc}中👩‍💻👍🏽",
+            "क्ष नमस्ते กิ 한각",
+            "🇦🇧🇨🇩🇪",
+            "中😀a👩‍💻e\u{301}👍🏽z",
+        ] {
+            let stops = boundaries(text);
+            for off in 0..=utf16_len(text) + 1 {
+                assert_eq!(
+                    next_boundary(text, off),
+                    stops.iter().copied().find(|&b| b > off),
+                    "{text:?} at {off}"
+                );
+                assert_eq!(
+                    prev_boundary(text, off),
+                    stops.iter().rev().copied().find(|&b| b < off),
+                    "{text:?} at {off}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn graphemes_step_whole() {
         let text = "ae\u{301}👍🏽b";
         let b = boundaries(text);
@@ -6443,8 +6609,45 @@ mod tests {
     }
 
     #[test]
-    fn words_skip_punctuation() {
-        assert_eq!(word_bounds("hi, you"), [(0, 2), (4, 7)]);
+    fn word_steps_skip_punctuation_and_use_strict_edges() {
+        let text = "hi, you!";
+        assert_eq!(word_edge(text, 2, 1), Some(7));
+        assert_eq!(word_edge(text, 4, -1), Some(0));
+        assert_eq!(word_edge(text, 5, -1), Some(4));
+        assert_eq!(word_edge(text, 7, 1), None);
+        assert_eq!(word_edge(text, 0, -1), None);
+    }
+
+    #[test]
+    fn word_steps_match_the_full_word_list_at_every_utf16_offset() {
+        for text in [
+            "",
+            "...",
+            "a.b don't 3.14",
+            "中日 é 👩‍💻 hello",
+            "אבג\u{fffc}𐐀x",
+            "one\r\ntwo",
+        ] {
+            let mut at = 0;
+            let mut words = Vec::new();
+            for word in text.split_word_bounds() {
+                let start = at;
+                at += word.encode_utf16().count();
+                if word.chars().any(char::is_alphanumeric) {
+                    words.push(start..at);
+                }
+            }
+            for off in 0..=at + 1 {
+                let next = words.iter().map(|w| w.end).find(|&end| end > off);
+                let prev = words
+                    .iter()
+                    .rev()
+                    .map(|w| w.start)
+                    .find(|&start| start < off);
+                assert_eq!(word_edge(text, off, 1), next, "{text:?} at {off}");
+                assert_eq!(word_edge(text, off, -1), prev, "{text:?} at {off}");
+            }
+        }
     }
 
     #[test]

@@ -57,10 +57,12 @@
 //! project in the app's directory would, or in `CARGO_TARGET_DIR`.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     env, fs,
     path::{Path, PathBuf},
     process::Command,
+    sync::mpsc::RecvTimeoutError,
+    time::Instant,
 };
 
 use anyhow::{Context as _, bail};
@@ -69,6 +71,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::{
     apple::{AppleMinimums, ApplePlatform},
+    debounce::Changes,
     runtime::Platform,
     ui,
     web::SetSplit,
@@ -88,7 +91,7 @@ pub(crate) use crates::*;
 pub(crate) use features::*;
 use hack::*;
 pub(crate) use prebuild::*;
-pub(crate) use vendor::{cargo_command, go_offline};
+pub(crate) use vendor::{cargo_command, go_offline, is_offline};
 pub(crate) use workspace::*;
 
 /// The function `#[native_module]` makes at the root of the app's crate
@@ -110,6 +113,11 @@ const COMPONENTS_ENTRY: &str = "__nsh_native_components_";
 /// The app of this command, if it has Rust crates ([`set_current`]).
 static CURRENT: std::sync::Mutex<Option<RustApp>> = std::sync::Mutex::new(None);
 
+/// Additional Link Kit gate symbols (e.g. `nsh_part_extra_speech`) kept when
+/// a TSX app's only native crate is NSH's own `nsh-extra` and `nsh package`
+/// relinks the prebuilt Link Kit instead of compiling from source.
+static EXTRA_LINK_GATES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 /// Set once a development session started again after a change to the
 /// app's Rust code: a failed build then waits for the next change instead
 /// of ending the session ([`RustApp::build_with`]).
@@ -124,9 +132,10 @@ static PREBUILDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 static RUNTIMES: std::sync::Mutex<Vec<(crate::runtime::Platform, bool, Option<String>)>> =
     std::sync::Mutex::new(Vec::new());
 
-/// Set by `nsh run --release`: the development host is an optimized
-/// (`--release`) build too, so what the session shows runs at the speed
-/// the app ships at ([`RustApp::host`]).
+/// Set by `nsh run --release` and `nsh test --release`: the development
+/// hosts and the headless runner are optimized (`--release`) builds too, so
+/// what the session shows or a test measures runs at the speed the app ships
+/// at ([`RustApp::development_build`]).
 static RELEASE_HOSTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The Rust nshm each app described by this command links through Cargo
@@ -186,11 +195,100 @@ impl RustApp {
     pub(crate) fn workspace(&self) -> &Path {
         &self.workspace
     }
+
+    /// Whether this app is a Rust app (`nsh.json` `"root"`).
+    pub(crate) fn is_rust_root(&self) -> bool {
+        self.root.is_some()
+    }
+
+    /// Whether any of the app's crates has an `assets/` directory that
+    /// `Registry::assets` may register files from.
+    pub(crate) fn has_crate_assets(&self) -> bool {
+        self.crates.iter().any(|c| c.dir.join("assets").is_dir())
+    }
+
+    /// If this app has no `"root"` and its sole Rust crate is NSH's own
+    /// `nsh-extra` (`Link::Nsh`), returns the `nsh-extra` features it turns on.
+    pub(crate) fn only_own_nsh_extra(&self) -> Option<Vec<String>> {
+        if self.root.is_some() {
+            return None;
+        }
+        let [krate] = self.crates.as_slice() else {
+            return None;
+        };
+        (krate.package() == "nsh-extra" && krate.is_nsh()).then(|| krate.features.clone())
+    }
+}
+
+/// Temporarily suspends [`current`] and sets extra Link Kit gates while
+/// packaging a TSX + `nsh-extra`-only app via a prebuilt Link Kit, restoring
+/// both on drop.
+pub(crate) struct CurrentSuspend {
+    previous: Option<RustApp>,
+}
+
+impl Drop for CurrentSuspend {
+    fn drop(&mut self) {
+        *EXTRA_LINK_GATES.lock().unwrap_or_else(|e| e.into_inner()) = Vec::new();
+        *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = self.previous.take();
+    }
+}
+
+/// Suspends [`current`] and records `extra_gates` for Link Kit relinking until
+/// the returned guard drops.
+pub(crate) fn suspend_for_extra_link_kit(extra_gates: Vec<String>) -> CurrentSuspend {
+    let previous = CURRENT.lock().unwrap_or_else(|e| e.into_inner()).take();
+    *EXTRA_LINK_GATES.lock().unwrap_or_else(|e| e.into_inner()) = extra_gates;
+    CurrentSuspend { previous }
+}
+
+/// Extra Link Kit gates active for the current packaging run.
+pub(crate) fn extra_link_gates() -> Vec<String> {
+    EXTRA_LINK_GATES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 /// The app of this command, if it has Rust crates of its own.
 pub(crate) fn current() -> Option<RustApp> {
     CURRENT.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// What changed while the command built the app's Rust code
+/// ([`RustApp::before_build`]).
+static BUILD_EDITS: std::sync::LazyLock<std::sync::Mutex<BuildEdits>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// A file that changed during this many builds in a row is written by them
+/// (a `build.rs` that writes into the crate's sources), not edited: without
+/// a limit, one that writes other content each time restarts the app forever.
+const BUILD_WRITES: u32 = 5;
+
+/// The app's Rust code before a build, to tell what was edited while it ran:
+/// no session watches then, and the compiler may have read a file before its
+/// edit. It compares contents, as a `build.rs` may write the same again.
+#[derive(Default)]
+struct BuildEdits {
+    before: Option<HashMap<PathBuf, u64>>,
+    /// The files the last builds changed, and in how many in a row.
+    in_a_row: HashMap<PathBuf, u32>,
+}
+
+impl BuildEdits {
+    /// Whether `after` has edits [`Self::before`] does not, once per build.
+    fn edited(&mut self, after: &HashMap<PathBuf, u64>) -> bool {
+        let Some(before) = self.before.take() else {
+            return false;
+        };
+        self.in_a_row = before
+            .keys()
+            .chain(after.keys().filter(|path| !before.contains_key(*path)))
+            .filter(|path| before.get(*path) != after.get(*path))
+            .map(|path| (path.clone(), self.in_a_row.get(path).map_or(1, |n| n + 1)))
+            .collect();
+        self.in_a_row.values().any(|&n| n < BUILD_WRITES)
+    }
 }
 
 /// Records that the development session starts again after a change
@@ -384,6 +482,16 @@ impl RustApp {
         self.watch_ignored.iter().any(|dir| path.starts_with(dir))
     }
 
+    /// Whether `event` changes the app's Rust code. Reads (inotify reports
+    /// them) change nothing.
+    pub(crate) fn is_change(&self, event: &notify::Event) -> bool {
+        !matches!(event.kind, notify::EventKind::Access(_))
+            && event
+                .paths
+                .iter()
+                .any(|p| self.is_rust(p) && !self.in_watch_ignore(p))
+    }
+
     /// Watches the app's Rust code with `watcher`.
     fn watch_with(&self, watcher: &mut impl notify::Watcher) -> anyhow::Result<()> {
         for dir in &self.watched {
@@ -394,11 +502,69 @@ impl RustApp {
         Ok(())
     }
 
+    /// Notes the app's Rust code before a session builds it, for
+    /// [`Self::edited_in_build`].
+    pub(crate) fn before_build(&self) {
+        let files = self.contents();
+        BUILD_EDITS.lock().unwrap_or_else(|e| e.into_inner()).before = Some(files);
+    }
+
+    /// Whether the app's Rust code was edited since [`Self::before_build`]:
+    /// asked once a watcher runs, so no edit is between the two.
+    pub(crate) fn edited_in_build(&self) -> bool {
+        let files = self.contents();
+        BUILD_EDITS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .edited(&files)
+    }
+
+    /// The files of the app's Rust code, each with a hash of its content.
+    fn contents(&self) -> HashMap<PathBuf, u64> {
+        use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+        let target = self.target_dir().ok();
+        let mut files = HashMap::new();
+        let mut dirs = self.watched.clone();
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                let name = entry.file_name();
+                if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    // Not what builds write, which is large.
+                    let built = name == "target" && self.watched.contains(&dir)
+                        || target.as_ref() == Some(&path);
+                    if !built && name != "node_modules" && !name.to_string_lossy().starts_with('.')
+                    {
+                        dirs.push(path);
+                    }
+                } else if self.is_rust_in(&path, target.as_deref())
+                    && !self.in_watch_ignore(&path)
+                    && let Ok(content) = fs::read(&path)
+                {
+                    let mut hasher = DefaultHasher::new();
+                    content.hash(&mut hasher);
+                    files.insert(path, hasher.finish());
+                }
+            }
+        }
+        files
+    }
+
     /// Reports `error` (a build of the code just saved failed) and waits for
     /// the app's Rust code to change again.
     pub(crate) fn wait_after(&self, error: &anyhow::Error) -> anyhow::Result<()> {
         ui::report(error);
         ui::detail(ui::dim("fix the code and save: nsh builds it again"));
+        self.wait_for_change(|| Ok(false)).map(drop)
+    }
+
+    /// Waits until the app's Rust code changed and the changes paused
+    /// ([`Changes`]): false when `stop` returned true or the user stopped
+    /// the command before.
+    fn wait_for_change(
+        &self,
+        mut stop: impl FnMut() -> anyhow::Result<bool>,
+    ) -> anyhow::Result<bool> {
         let (tx, rx) = std::sync::mpsc::channel();
         let mut watcher =
             notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
@@ -407,28 +573,23 @@ impl RustApp {
                 }
             })?;
         self.watch_with(&mut watcher)?;
+        let mut changes = Changes::default();
+        if self.edited_in_build() {
+            changes.rust(Instant::now());
+        }
         loop {
-            if ui::stop_requested() {
-                return Ok(());
+            if ui::stop_requested() || stop()? {
+                return Ok(false);
             }
-            let event = match rx.recv_timeout(std::time::Duration::from_millis(200)) {
-                Ok(event) => event,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            if changes.take_due(Instant::now()).is_some() {
+                return Ok(true);
+            }
+            match rx.recv_timeout(changes.wait(Instant::now())) {
+                Ok(event) if self.is_change(&event) => changes.rust(Instant::now()),
+                Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
                     bail!("stopped watching the app's Rust code");
                 }
-            };
-            // Reads (inotify reports them) change nothing.
-            if !matches!(event.kind, notify::EventKind::Access(_))
-                && event
-                    .paths
-                    .iter()
-                    .any(|p| self.is_rust(p) && !self.in_watch_ignore(p))
-            {
-                // Editors save in several writes: let them settle.
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                while rx.try_recv().is_ok() {}
-                return Ok(());
             }
         }
     }
@@ -462,17 +623,46 @@ impl RustApp {
         PREBUILDING.store(true, std::sync::atomic::Ordering::Relaxed);
         let _prebuilding = Prebuilding;
         crate::module_meta::clear_cache();
-        self.describe()?;
+        clear_metadata_cache();
         let runtimes = RUNTIMES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        // When rebuilding a desktop dev host that supports `--nsh-describe`,
+        // build that host once and describe from it instead of linking a
+        // separate `describe` binary too.
+        let describe_host = runtimes.iter().find_map(|&(platform, runner, ref triple)| {
+            (!runner && triple.is_none() && self.can_describe_via_host(platform))
+                .then_some(platform)
+        });
+        if !self.is_rust_root() || self.has_crate_assets() {
+            self.describe_with(describe_host)?;
+        }
         for (platform, runner, triple) in runtimes {
             self.runtime(platform, runner, triple.as_deref())?;
         }
         Ok(())
     }
 
+    /// Whether `platform`'s development host supports `--nsh-describe` on this
+    /// machine so `nsh run` / `nsh dev` can build and link one executable
+    /// instead of both `describe` and the host.
+    pub(crate) fn can_describe_via_host(&self, platform: Platform) -> bool {
+        !self.is_rust_root()
+            && ((cfg!(target_os = "macos") && platform == Platform::MacOs)
+                || (cfg!(windows) && platform == Platform::Windows))
+    }
+
     /// Describes the app's sets: what each registers, and how a web
     /// runtime made for a TSX app links it ([`SetSplit`]).
     pub(crate) fn describe(&self) -> anyhow::Result<(Vec<SetDescription>, Vec<SetSplit>)> {
+        self.describe_with(None)
+    }
+
+    /// Like [`Self::describe`], optionally reusing `host_platform`'s
+    /// development host (`--nsh-describe`) when [`Self::can_describe_via_host`]
+    /// holds, avoiding a separate `describe` binary build and link.
+    pub(crate) fn describe_with(
+        &self,
+        host_platform: Option<Platform>,
+    ) -> anyhow::Result<(Vec<SetDescription>, Vec<SetSplit>)> {
         let what = self.crates_what();
         // Another `nsh` describing the same app (parallel `nsh test`) builds
         // the same program in the same target directory: Cargo relinks it
@@ -480,47 +670,74 @@ impl RustApp {
         // the run below the program may be missing (#5950). Building,
         // stamping and running it hold the workspace's describe lock.
         let _lock = lock_file(&self.workspace.join(DESCRIBE_LOCK))?;
-        let program = self.build_profiled(
-            &self.workspace,
-            &self.bin("describe"),
-            None,
-            false,
-            self.describe_profile(),
-            &[],
-            &what,
-        )?;
-        let cache = self.workspace.join("description.json");
-        let stamp = stamp(&program)?;
-        let cached = fs::read_to_string(&cache).ok().and_then(|text| {
-            let cached: serde_json::Value = serde_json::from_str(&text).ok()?;
-            (cached["stamp"].as_str()? == stamp)
-                .then(|| cached["description"].as_str().map(str::to_owned))?
-        });
-        let text = match cached {
-            Some(text) => text,
-            None => {
-                let output = Command::new(&program)
-                    .output()
-                    .with_context(|| format!("run {}", program.display()))?;
-                if !output.status.success() {
-                    return Err(ui::failure(
-                        format!("describing {what} failed ({})", output.status),
-                        String::from_utf8_lossy(&output.stderr),
-                    ));
+        let cross_cache = DescribeCache::of(self);
+        let text = if let Some(cached) = cross_cache.as_ref().and_then(DescribeCache::load) {
+            ui::debug(format!("description of {what}: cached"));
+            cached
+        } else {
+            let via_host = host_platform.filter(|&p| self.can_describe_via_host(p));
+            let program = match via_host {
+                Some(platform) => self.runtime(platform, false, None)?,
+                None => self.build_profiled(
+                    &self.workspace,
+                    &self.bin("describe"),
+                    None,
+                    false,
+                    self.describe_profile(),
+                    &[],
+                    &what,
+                )?,
+            };
+            let cache = self.workspace.join("description.json");
+            let stamp = stamp(&program)?;
+            let cached = fs::read_to_string(&cache).ok().and_then(|text| {
+                let cached: serde_json::Value = serde_json::from_str(&text).ok()?;
+                (cached["stamp"].as_str()? == stamp)
+                    .then(|| cached["description"].as_str().map(str::to_owned))?
+            });
+            let text = match cached {
+                Some(text) => text,
+                None => {
+                    let mut cmd = Command::new(&program);
+                    if via_host.is_some() {
+                        cmd.arg("--nsh-describe");
+                    }
+                    let output = cmd
+                        .output()
+                        .with_context(|| format!("run {}", program.display()))?;
+                    if !output.status.success() {
+                        return Err(ui::failure(
+                            format!("describing {what} failed ({})", output.status),
+                            String::from_utf8_lossy(&output.stderr),
+                        ));
+                    }
+                    // What failed making a set of its parts (a panic): `-v`
+                    // shows it.
+                    for line in String::from_utf8_lossy(&output.stderr).lines() {
+                        ui::debug(line);
+                    }
+                    let text = String::from_utf8(output.stdout)
+                        .with_context(|| format!("the description of {what} is not UTF-8"))?;
+                    write(
+                        &cache,
+                        &serde_json::json!({ "stamp": stamp, "description": text }).to_string(),
+                    )?;
+                    text
                 }
-                // What failed making a set of its parts (a panic): `-v`
-                // shows it.
-                for line in String::from_utf8_lossy(&output.stderr).lines() {
-                    ui::debug(line);
-                }
-                let text = String::from_utf8(output.stdout)
-                    .with_context(|| format!("the description of {what} is not UTF-8"))?;
-                write(
-                    &cache,
-                    &serde_json::json!({ "stamp": stamp, "description": text }).to_string(),
-                )?;
-                text
+            };
+            if let Some(cross_cache) = cross_cache {
+                let profile = if via_host.is_some() {
+                    if release_hosts() && !self.shared {
+                        "release"
+                    } else {
+                        "debug"
+                    }
+                } else {
+                    self.describe_profile().unwrap_or("debug")
+                };
+                cross_cache.record(self, profile, &text);
             }
+            text
         };
         let (sets, mut splits) = read_description(&text, &self.crates, &what)?;
         let defined = nsh_core::element::description::crates_from_json(&text)
@@ -555,13 +772,15 @@ impl RustApp {
 
     /// The app's headless runner (`nsh test`), built for this machine.
     pub(crate) fn test_runner(&self) -> anyhow::Result<PathBuf> {
+        let what = format!("the headless runner of {}", self.packages());
+        let (release, what) = self.development_build(release_hosts(), what);
         self.build(
             &self.workspace,
             &self.bin("test"),
             None,
-            false,
+            release,
             &[],
-            &format!("the headless runner of {}", self.packages()),
+            &what,
         )
     }
 

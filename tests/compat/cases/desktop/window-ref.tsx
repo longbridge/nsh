@@ -20,7 +20,7 @@ function App() {
           for (const w of [win, main]) {
             w.set({ title: "Doc", titleBar: { style: "hidden", height: 44, controlsOffset: { x: 12, y: 14 } }, frame: "default" });
             w.set({ minSize: { width: 300, height: 200 }, maxSize: null, sizeToContent: "width" });
-            w.set({ resizable: true, movable: true, minimizable: true, maximizable: true, closable: true, focusable: true, activate: true });
+            w.set({ resizable: true, movable: true, minimizable: true, maximizable: true, closable: true, focusable: true, activate: true, smoothWheel: true });
             w.set({ closeOnPress: false, closeOnEscape: true, closeOnBlur: false });
             w.set({ level: "aboveDock", taskbar: false, workspaces: "all", pointerEvents: "auto" });
             w.set({ transparent: false, backdrop: "window", shadow: true });

@@ -267,15 +267,32 @@ impl CanvasGradient {
         let (w, h) = (size.width.0, size.height.0);
         let (left, top) = (area.origin.x.0, area.origin.y.0);
         let at = |x: f32, y: f32| point(px(x), px(y));
+        let mut reach = Percentage(1.0);
         let shape = match gradient.kind {
             GradientKind::Radial { circle: false, .. } => return None,
-            GradientKind::Radial { x, y, .. } => {
-                let center = at(left + x.0 * w, top + y.0 * h);
+            GradientKind::Radial {
+                x, y, size: extent, ..
+            } => {
+                let (cx, cy) = (x.0 * w, y.0 * h);
+                let center = at(left + cx, top + cy);
+                let mut end_radius = gradient.line_length(size);
+                // A canvas clamps at the last circle. Repeat an explicit
+                // radius out to the farthest corner of the box.
+                if gradient.repeating
+                    && matches!(extent, crate::GradientSize::Radii { .. })
+                    && end_radius > Points::ZERO
+                {
+                    let corner = px(cx.max(w - cx).hypot(cy.max(h - cy)));
+                    if corner > end_radius {
+                        reach = Percentage(corner / end_radius);
+                        end_radius = corner;
+                    }
+                }
                 GradientShape::Radial {
                     start: center,
                     start_radius: Points::ZERO,
                     end: center,
-                    end_radius: gradient.line_length(size),
+                    end_radius,
                 }
             }
             // CSS turns from the top, a canvas from the x axis; both
@@ -313,7 +330,7 @@ impl CanvasGradient {
                 }
             }
         };
-        let mut stops = gradient.unrolled_stops(size, Percentage(1.0));
+        let mut stops = gradient.unrolled_stops(size, reach);
         // A canvas gradient clamps offsets, which would squeeze stops past
         // either end: they are cut there, at the color between.
         if !stops.iter().all(|s| (0.0..=1.0).contains(&s.1.0)) {
@@ -551,13 +568,23 @@ const MARK: &str = "x";
 /// CSS), so a run of spaces measures 0 and `"a "` as `"a"`: such a text is
 /// measured with a mark after it, less the mark.
 fn advance(engine: &impl crate::text::TextEngine, font: &CanvasFont, text: &str) -> Points {
+    styled_advance(engine, font.text_style(), text)
+}
+
+/// [`advance`] in a text style, which can say more than a canvas font (a
+/// letter spacing, font features).
+pub(crate) fn styled_advance(
+    engine: &impl crate::text::TextEngine,
+    style: crate::text::ResolvedTextStyle,
+    text: &str,
+) -> Points {
     let width = |text: &str| {
         let mut attributed = crate::text::AttributedText {
             no_wrap: true,
             max_lines: 1,
             ..Default::default()
         };
-        attributed.push(text, font.text_style());
+        attributed.push(text, style);
         let prepared = engine.prepare(&attributed);
         engine.measure_advance(&prepared)
     };
@@ -1293,26 +1320,43 @@ impl<Cx> OpArg<Cx> for Point<Points> {
     }
 }
 
-/// The signed sweep of `arc` / `ellipse` from `start` to `end`, as the
-/// Canvas spec defines it: a full turn when the angles are a turn or more
-/// apart in the drawing direction, else the angle between them going that
-/// way.
+/// The signed sweep of `arc` / `ellipse` from `start` to `end`, as
+/// browsers draw it: a full turn when the angles are a turn or more apart
+/// in the drawing direction, or whole turns apart against it (`0` to `2π`
+/// counterclockwise); else the angle between them going that way. Equal
+/// angles draw nothing.
 pub fn arc_sweep(start: Radians, end: Radians, ccw: bool) -> Radians {
     Radians(sweep(start.0, end.0, ccw))
 }
 
 pub(crate) fn sweep(start: f32, end: f32, ccw: bool) -> f32 {
     use std::f32::consts::TAU;
-    if !ccw {
-        if end - start >= TAU {
+    // `delta`: from `start` to `end`, positive in the drawing direction.
+    let turn = |delta: f32| {
+        if delta >= TAU {
+            return TAU;
+        }
+        if delta >= 0.0 {
+            return delta;
+        }
+        // Most angles are less than a turn apart and need no division.
+        let rest = if delta >= -TAU {
+            delta + TAU
+        } else {
+            delta % TAU + TAU
+        };
+        // Nothing left over after turning back: whole turns, give or take
+        // the rounding of angles such as `-π/2` and `3π/2`.
+        if rest <= 4.0 * f32::EPSILON * TAU {
             TAU
         } else {
-            (end - start).rem_euclid(TAU)
+            rest
         }
-    } else if start - end >= TAU {
-        -TAU
+    };
+    if !ccw {
+        turn(end - start)
     } else {
-        -(start - end).rem_euclid(TAU)
+        -turn(start - end)
     }
 }
 
@@ -1716,6 +1760,12 @@ mod tests {
         assert!(gradient("radial-gradient(#ff0000, #0000ff)").is_none());
         let circle = gradient("radial-gradient(circle, #ff0000, #0000ff)").unwrap();
         assert!(matches!(circle.shape, GradientShape::Radial { .. }));
+        let rings = gradient("repeating-radial-gradient(10px, red, blue)").unwrap();
+        let GradientShape::Radial { end_radius, .. } = rings.shape else {
+            panic!();
+        };
+        assert_eq!(end_radius, px(50.0_f32.hypot(25.0)));
+        assert!(rings.stops.len() > 2);
     }
 
     /// A drawing filling with its view's background: the color, then each
@@ -1820,7 +1870,7 @@ mod tests {
     }
 
     #[test]
-    fn canvas_keeps_fractional_advances_through_rc() {
+    fn canvas_keeps_fractional_advances_through_rc_and_ui_scale() {
         struct Rounded;
         impl TextEngine for Rounded {
             type Prepared = Points;
@@ -1850,6 +1900,13 @@ mod tests {
         assert_eq!(measure_line(&Rounded, &font, "a"), Points(7.25));
         assert_eq!(measure_line(&rc, &font, "a"), Points(7.25));
         assert_eq!(measure_line(&rc, &font, "a "), Points(14.5));
+
+        // Rounded always advances by 7.25 platform points per character.
+        let scaled = crate::text::UiScaled::new(rc);
+        for scale in [1.25, 1.0, 0.8] {
+            scaled.set_scale(scale);
+            assert_eq!(measure_line(&scaled, &font, "a"), Points(7.25) / scale);
+        }
     }
 
     fn consts(op: &PathOp) -> Vec<f32> {
@@ -1920,6 +1977,17 @@ mod tests {
         assert_eq!(sweep(0.0, 3.0 * TAU, false), TAU);
         assert!((sweep(0.0, PI / 2.0, true) + 1.5 * PI).abs() < 1e-5);
         assert_eq!(sweep(TAU, 0.0, true), -TAU);
+        // Whole turns against the drawing direction are the whole circle
+        // too, as browsers draw them; only equal angles are empty.
+        assert_eq!(sweep(0.0, TAU, true), -TAU);
+        assert_eq!(sweep(TAU, 0.0, false), TAU);
+        assert_eq!(sweep(0.0, 3.0 * TAU, true), -TAU);
+        assert_eq!(sweep(-PI / 2.0, 1.5 * PI, true), -TAU);
+        assert_eq!(sweep(1.0, 1.0, false), 0.0);
+        assert_eq!(sweep(1.0, 1.0, true), 0.0);
+        // Only rounding is forgiven: these are still short arcs.
+        assert_eq!(sweep(1.0, 1.001, false), 1.001 - 1.0);
+        assert!(sweep(0.0, TAU - 0.001, true) > -0.002);
         let corners = |[top_left, top_right, bottom_right, bottom_left]: [f32; 4]| Corners {
             top_left: px(top_left),
             top_right: px(top_right),

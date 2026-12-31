@@ -63,8 +63,8 @@ runOnUiThread(() -> nsh.runPackage(pkg));
 `loadBundleFile` only takes JS source (`bundle.js`): bytecode loads from the APK's assets or a
 signed package.
 
-With `nsh-dev.aar`, `connectDevServer("ws://<mac ip>:8790/ws")` loads from
-`nsh dev` instead and reloads on every change (for an emulator, run
+With `nsh-dev.aar`, `connectDevServer("ws://<mac ip>:8790/ws?token=…")` (the
+address `nsh dev --server-only` prints) loads from `nsh dev` instead and reloads on every change (for an emulator, run
 `adb reverse tcp:8790 tcp:8790` and use `ws://127.0.0.1:8790/ws`). Assets then
 come from the dev server over plain HTTP, so `nsh-dev.aar` declares
 `android:usesCleartextTraffic="true"`, which the manifest merger applies to

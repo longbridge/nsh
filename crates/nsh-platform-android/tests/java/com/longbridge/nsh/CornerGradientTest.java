@@ -1,8 +1,7 @@
 package com.longbridge.nsh;
 
 /**
- * Which way a gradient toward a corner points ({@link Decor.Gradient#cornerAngle}), as {@code nsh_core}'s
- * {@code GradientKind::linear_angle} on every other backend. Plain JDK, as the other tests here.
+ * Gradient geometry: corner angles and explicit radii. Plain JDK, as the other tests here.
  */
 public final class CornerGradientTest {
     public static void main(String[] args) {
@@ -22,7 +21,27 @@ public final class CornerGradientTest {
                 }
             }
         }
+        radialSizes();
         System.out.println("CornerGradientTest: ok");
+    }
+
+    private static void radialSizes() {
+        Decor.Gradient g = new Decor.Gradient();
+        java.nio.ByteBuffer b = java.nio.ByteBuffer.allocate(32).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        // Legacy keywords end at the center. The next word is the repeating flag.
+        b.putInt(1).putInt(3).putFloat(0.5f).putFloat(0.25f).putInt(1).flip();
+        g.readRadial(b, 3);
+        check("keyword size", g.circle && g.size == 3 && g.y == 0.25f && b.getInt() == 1);
+        // 25% 10px: resizing affects only the fraction; density affects only the length.
+        b.clear().putInt(0).putInt(4).putFloat(0.5f).putFloat(0.5f);
+        b.putInt(1).putFloat(0.25f).putInt(0).putFloat(10).flip();
+        g.readRadial(b, 3);
+        check("explicit radii", !g.circle && !b.hasRemaining() && g.radiusX(200) == 50 && g.radiusY(100) == 30);
+        check("resized", g.radiusX(400) == 100 && g.radiusY(200) == 30);
+        b.clear().putInt(0).putInt(4).putFloat(0.5f).putFloat(0.5f);
+        b.putInt(0).putFloat(0).putInt(1).putFloat(0.75f).flip();
+        g.readRadial(b, 3);
+        check("zero and percentage", g.radiusX(200) > 0 && g.radiusY(100) == 75);
     }
 
     private static void check(String what, boolean ok) {

@@ -3,17 +3,28 @@ package com.longbridge.nsh;
 import android.app.Activity;
 import android.app.Instrumentation;
 import android.content.Intent;
+import android.graphics.RectF;
+import android.os.Build;
 import android.os.Bundle;
+import android.text.GraphemeClusterSegmentFinder;
 import android.text.InputType;
+import android.text.Layout;
+import android.view.KeyEvent;
+import android.view.View;
 import android.view.inputmethod.BaseInputConnection;
+import android.view.inputmethod.DeleteGesture;
 import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.HandwritingGesture;
 import android.view.inputmethod.InputConnection;
 import android.widget.FrameLayout;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Native instrumentation: an input whose look changes while an input method composes in it (a field that turns red as
- * its text changes) keeps the composition, and still takes the changes its keyboard depends on.
+ * its text changes) keeps the composition, and still takes the changes its keyboard depends on. An editor's hidden
+ * input takes the text before the caret after each step of a held Delete without a restart of its keyboard. A multiline
+ * input that submits takes the line breaks a keyboard commits, and submits on the keyboard's action key. A stylus
+ * gesture whose text Android cannot find fails rather than ending the app.
  */
 public final class InputCompositionRegression extends Instrumentation {
     /** Starts the native regression on the instrumentation thread. */
@@ -35,8 +46,16 @@ public final class InputCompositionRegression extends Instrumentation {
             onMain(() -> {
                 for (boolean multiline : new boolean[] {false, true}) composes(host, multiline);
                 changesType(host);
+                refills(host);
+                breaksLines(host);
             });
-            result.putString("stream", "InputCompositionRegression: PASS\n");
+            String gestures = "";
+            if (Build.VERSION.SDK_INT >= 34) {
+                AtomicReference<Boolean> broken = new AtomicReference<>();
+                onMain(() -> broken.set(failsGestures(host)));
+                gestures = broken.get() ? " (handwriting gestures)" : " (this Android finds the text of every gesture)";
+            }
+            result.putString("stream", "InputCompositionRegression: PASS" + gestures + "\n");
         } catch (Throwable error) {
             result.putString("stream", "InputCompositionRegression: FAIL " + android.util.Log.getStackTraceString(error));
             status = Activity.RESULT_CANCELED;
@@ -51,10 +70,10 @@ public final class InputCompositionRegression extends Instrumentation {
 
     private static void composes(HostActivity host, boolean multiline) {
         InputBox input = input(host);
-        configure(input, 0xff000000, false, multiline, true);
+        configure(input, 0xff000000, false, multiline, true, multiline ? 2 : 1, multiline ? 24 : 0);
         InputConnection method = input.edit.onCreateInputConnection(new EditorInfo());
         method.setComposingText("ni", 1);
-        configure(input, 0xffff0000, false, multiline, true);
+        configure(input, 0xffff0000, false, multiline, true, multiline ? 2 : 1, multiline ? 28 : 0);
         String was = multiline ? "a multiline input" : "an input";
         check(BaseInputConnection.getComposingSpanStart(input.edit.getText()) == 0, was + " lost its composition");
         method.setComposingText("nih", 1);
@@ -84,6 +103,143 @@ public final class InputCompositionRegression extends Instrumentation {
         }
     }
 
+    /**
+     * `setText` makes a new `Editable` and restarts the keyboard's input, which ends a held Delete: an editor's
+     * hidden input keeps its own as the text before its caret comes back, and any other value replaces it.
+     */
+    private static void refills(HostActivity host) {
+        InputBox sink = input(host);
+        configure(sink, 0, false, true, true);
+        sink.edit.setCursorVisible(false);
+        sink.setValue("ab", 0);
+        InputConnection method = sink.edit.onCreateInputConnection(new EditorInfo());
+        android.text.Editable held = sink.edit.getText();
+        method.deleteSurroundingText(1, 0);
+        method.deleteSurroundingText(1, 0);
+        sink.setValue("one two", 2);
+        check(sink.edit.getText() == held, "refilling an editor's emptied input restarts its keyboard");
+        check(held.toString().equals("one two") && sink.edit.getSelectionStart() == 7 && sink.edit.getSelectionEnd() == 7,
+                "a refilled input holds " + held + " with its caret at " + sink.edit.getSelectionStart());
+        sink.edit.onTextContextMenuItem(android.R.id.undo);
+        check(held.toString().equals("one two"), "an undo changed a refilled input to " + held);
+        method.deleteSurroundingText(1, 0);
+        check(held.toString().equals("one tw"), "a Delete after a refill leaves " + held);
+        // A keyboard that sends the Delete as a key: the editor takes it, and the input still holds the text deleted.
+        method.sendKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL));
+        method.sendKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DEL));
+        // The line's start, a line longer than what the input holds, its last character gone, and the line before it.
+        for (String next : new String[] {"one t", " one ", "", "before"}) {
+            sink.setValue(next, 3);
+            check(sink.edit.getText() == held, "a Delete key's text restarts the keyboard at \"" + next + "\"");
+            check(held.toString().equals(next) && sink.edit.getSelectionStart() == next.length()
+                    && sink.edit.getSelectionEnd() == next.length(), "after a Delete key the input holds \"" + held + "\"");
+        }
+        method.commitText("!", 1);
+        sink.setValue("else", 4);
+        check(sink.edit.getText() != held && sink.edit.getText().toString().equals("else"), "another value holds " + sink.edit.getText());
+
+        InputBox field = input(host);
+        configure(field, 0xff000000, false, true, true);
+        android.text.Editable was = field.edit.getText();
+        field.setValue("one", 0);
+        check(field.edit.getText() != was && field.edit.getText().toString().equals("one"), "an input with a caret kept its undo history");
+    }
+
+    /**
+     * A keyboard sends the action key as an editor action, and commits a line break for a return with Shift: the
+     * first submits (here it also unfocuses, `"blurAndSubmit"`), the second is text.
+     */
+    private static void breaksLines(HostActivity host) {
+        InputBox input = input(host);
+        configure(input, 0xff000000, false, true, true, 1, 0);
+        input.edit.requestFocus();
+        EditorInfo info = new EditorInfo();
+        InputConnection method = input.edit.onCreateInputConnection(info);
+        check((info.imeOptions & EditorInfo.IME_FLAG_NO_ENTER_ACTION) == 0, "an input that submits shows no action key");
+        method.setComposingText("one", 1);
+        method.finishComposingText();
+        method.commitText("\n", 1);
+        method.commitText("two", 1);
+        check(input.edit.getText().toString().equals("one\ntwo"), "after a line break the input holds " + input.edit.getText());
+        check(input.edit.isFocused(), "a line break submitted the input");
+        method.performEditorAction(EditorInfo.IME_ACTION_SEND);
+        check(!input.edit.isFocused(), "the action key did not submit the input");
+        check(input.edit.getText().toString().equals("one\ntwo"), "after the action key the input holds " + input.edit.getText());
+    }
+
+    /**
+     * Android's {@code Layout.getRangeForRect} throws for an area by the space that ends a right-to-left line after a
+     * left-to-right word. A gesture there fails as one over no text does: the text stays, or takes the gesture's
+     * fallback; one beside it still deletes. False on an Android that has no such area.
+     */
+    private static boolean failsGestures(HostActivity host) {
+        String arabic = "\u0645\u0631\u062d\u0628\u0627 \u0643\u064a\u0641 \u062d\u0627\u0644\u0643 ";
+        String text = arabic + "please summarise the news of today and list what moved the most ".repeat(4) + arabic;
+        InputBox input = laidOut(host, text);
+        Layout layout = input.edit.getLayout();
+        GraphemeClusterSegmentFinder characters = new GraphemeClusterSegmentFinder(text, input.edit.getPaint());
+        RectF broken = null, sound = null;
+        for (int line = 0; line < layout.getLineCount() && (broken == null || sound == null); line++) {
+            float middle = (layout.getLineTop(line) + layout.getLineBottom(line)) / 2f;
+            for (float x = -20; x < layout.getWidth() + 20; x += 2) {
+                RectF area = new RectF(x, middle - 1, x + 8, middle + 1);
+                try {
+                    int[] range = layout.getRangeForRect(area, characters, Layout.INCLUSION_STRATEGY_CONTAINS_CENTER);
+                    if (range != null && sound == null) sound = area;
+                } catch (IndexOutOfBoundsException e) {
+                    broken = area;
+                }
+            }
+        }
+        check(sound != null, "no area of the input holds a character");
+        if (broken == null) return false;
+
+        InputConnection method = input.edit.onCreateInputConnection(new EditorInfo());
+        check(!method.previewHandwritingGesture(delete(input, broken, null), null), "a gesture over no text has a preview");
+        check(perform(method, delete(input, broken, null)) == InputConnection.HANDWRITING_GESTURE_RESULT_FAILED,
+                "a gesture over no text did not fail");
+        check(input.edit.getText().toString().equals(text), "a failed gesture changed the text to " + input.edit.getText());
+        check(perform(method, delete(input, sound, null)) == InputConnection.HANDWRITING_GESTURE_RESULT_SUCCESS,
+                "a gesture over text failed");
+        check(input.edit.length() < text.length(), "a delete gesture deleted nothing");
+
+        InputBox other = laidOut(host, text);
+        method = other.edit.onCreateInputConnection(new EditorInfo());
+        check(perform(method, delete(other, broken, "x")) == InputConnection.HANDWRITING_GESTURE_RESULT_FALLBACK,
+                "a gesture over no text did not fall back");
+        check(other.edit.getText().toString().equals("x" + text), "after a fallback the input holds " + other.edit.getText());
+        return true;
+    }
+
+    /** A multiline input 700 px wide that holds {@code text}, its caret at the start. */
+    private static InputBox laidOut(HostActivity host, String text) {
+        InputBox input = input(host);
+        configure(input, 0xff000000, false, true, true);
+        input.setValue(text, 0);
+        input.measure(View.MeasureSpec.makeMeasureSpec(700, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(1200, View.MeasureSpec.EXACTLY));
+        input.layout(0, 0, 700, 1200);
+        input.edit.setSelection(0);
+        return input;
+    }
+
+    /** A strike-out over {@code area} of {@code input}'s text layout. */
+    private static DeleteGesture delete(InputBox input, RectF area, String fallback) {
+        int[] at = new int[2];
+        input.edit.getLocationOnScreen(at);
+        RectF onScreen = new RectF(area);
+        onScreen.offset(at[0] + input.edit.getTotalPaddingLeft() - input.edit.getScrollX(),
+                at[1] + input.edit.getTotalPaddingTop() - input.edit.getScrollY());
+        return new DeleteGesture.Builder().setGranularity(HandwritingGesture.GRANULARITY_CHARACTER)
+                .setDeletionArea(onScreen).setFallbackText(fallback).build();
+    }
+
+    private static int perform(InputConnection method, HandwritingGesture gesture) {
+        int[] result = {-1};
+        method.performHandwritingGesture(gesture, Runnable::run, code -> result[0] = code);
+        return result[0];
+    }
+
     private static InputBox input(HostActivity host) {
         InputBox input = new InputBox(host, host.surface.mounter(), 1000);
         host.root.addView(input, new FrameLayout.LayoutParams(-1, 200));
@@ -91,8 +247,13 @@ public final class InputCompositionRegression extends Instrumentation {
     }
 
     private static void configure(InputBox input, int color, boolean secure, boolean multiline, boolean editable) {
-        input.configure(16, 400, false, color, null, 0, 0, "", false, 0, secure, 0, 0, 0, true, multiline, -1, editable,
-                false, false, false, 0, false, 0, multiline ? 2 : 1, false, null, null);
+        configure(input, color, secure, multiline, editable, multiline ? 2 : 1, 0);
+    }
+
+    private static void configure(InputBox input, int color, boolean secure, boolean multiline, boolean editable, int submit,
+                                  float lineHeightDp) {
+        input.configure(16, 400, false, color, null, 0, 0, "", false, 0, secure, 0, 0, 0, true, true, multiline, -1,
+                editable, false, false, false, 0, false, 0, submit, false, null, null, lineHeightDp);
     }
 
     private static void check(boolean holds, String message) {

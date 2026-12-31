@@ -34,6 +34,7 @@ final class A11y extends View.AccessibilityDelegate {
         "android.widget.ListView", "android.view.View", "android.view.View", "android.view.View",
         "android.view.View", "android.view.View", "android.view.View", "android.view.View", "android.view.View",
         "android.view.View", "android.view.View", "android.widget.EditText", "android.view.View", "android.view.View",
+        "android.widget.SeekBar",
     };
     /** Spoken role descriptions for roles without a widget class. */
     private static final String[] ROLE_DESCRIPTIONS = {
@@ -41,14 +42,31 @@ final class A11y extends View.AccessibilityDelegate {
         "menu bar", "menu item", null, null, null, "scroll bar", null, null, "tab", "tab list", "timer", null,
         null, null, null, "row", "cell", "column header", "row group", null, "option", null, "region",
         "navigation", "tree", "tree item", "menu item", "menu item", "dialog", "alert dialog", null,
-        "tab panel", "status",
+        "tab panel", "status", null,
     };
+    private static final int ROLE_IMAGE = 4;
     private static final int ROLE_ADJUSTABLE = 8;
     private static final int ROLE_HEADER = 9;
     private static final int ROLE_SWITCH = 22;
     static final int ROLE_ROW_GROUP = 33;
+    private static final int ROLE_SPLITTER = 48;
     /** Ids of custom actions (outside the framework's action ids). */
     private static final int CUSTOM_ACTION_BASE = 0x3f000000;
+    /**
+     * API 36's {@code AccessibilityNodeInfo.setFieldRequired(boolean)}, looked up once so the
+     * runtime compiles against {@code android-35/android.jar} while using the native property on
+     * API 36+.
+     */
+    private static final java.lang.reflect.Method SET_FIELD_REQUIRED = lookupSetFieldRequired();
+
+    private static java.lang.reflect.Method lookupSetFieldRequired() {
+        if (Build.VERSION.SDK_INT < 36) return null;
+        try {
+            return AccessibilityNodeInfo.class.getMethod("setFieldRequired", boolean.class);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
 
     final Mounter mounter;
     final int id;
@@ -102,6 +120,11 @@ final class A11y extends View.AccessibilityDelegate {
             v.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
         } else {
             v.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+        }
+        if (view instanceof Box) {
+            boolean says = saysSteps();
+            ((Box) view).saysSteps = says;
+            if (says) mounter.steppers = true;
         }
         if (Build.VERSION.SDK_INT >= 28) v.setScreenReaderFocusable(accessible == 1);
         v.setContentDescription(field != null ? null : label);
@@ -282,6 +305,13 @@ final class A11y extends View.AccessibilityDelegate {
         if ((state & 2) != 0) info.setSelected(true);
         // ARIA's `aria-invalid`: the content does not pass the app's checks.
         if ((state & (1 << 14)) != 0) info.setContentInvalid(true);
+        // ARIA's `aria-required`: native `setFieldRequired` on API 36+, localized state word below.
+        if ((state & (1 << 15)) != 0 && SET_FIELD_REQUIRED != null) {
+            try {
+                SET_FIELD_REQUIRED.invoke(info, Boolean.TRUE);
+            } catch (Throwable ignored) {
+            }
+        }
         if ((state & 8) != 0) {
             info.setCheckable(true);
             info.setChecked((state & 16) != 0);
@@ -304,8 +334,9 @@ final class A11y extends View.AccessibilityDelegate {
             if (Build.VERSION.SDK_INT >= 30) info.setStateDescription(stateText);
             else info.getExtras().putCharSequence(A11yChanges.STATE_DESCRIPTION_KEY, stateText);
         }
-        if (role == ROLE_ADJUSTABLE || has("increment")) info.addAction(AccessibilityAction.ACTION_SCROLL_FORWARD);
-        if (role == ROLE_ADJUSTABLE || has("decrement")) info.addAction(AccessibilityAction.ACTION_SCROLL_BACKWARD);
+        // TalkBack takes a view with these for a scroll view, and what is in it for its items (`Mounter.saidAround`).
+        if (role == ROLE_ADJUSTABLE || role == ROLE_SPLITTER || has("increment")) info.addAction(AccessibilityAction.ACTION_SCROLL_FORWARD);
+        if (role == ROLE_ADJUSTABLE || role == ROLE_SPLITTER || has("decrement")) info.addAction(AccessibilityAction.ACTION_SCROLL_BACKWARD);
         if (has("activate") || pressListener(host, Native.PRESS)) {
             info.addAction(AccessibilityAction.ACTION_CLICK);
             info.setClickable(true);
@@ -364,7 +395,7 @@ final class A11y extends View.AccessibilityDelegate {
                 return true;
             }
             if (pressListener(host, Native.LONG_PRESS)) {
-                mounter.event(id, Native.LONG_PRESS);
+                mounter.accessibilityLongPress(id, host);
                 return true;
             }
         }
@@ -447,8 +478,9 @@ final class A11y extends View.AccessibilityDelegate {
 
     private String stateDescription(String value) {
         // In the language the app's text shows in, as the rest the service reads.
+        int sdk = SET_FIELD_REQUIRED != null ? 36 : Math.min(Build.VERSION.SDK_INT, 35);
         return A11yChanges.stateDescription(state, value, (state & 256) != 0 || role == ROLE_SWITCH,
-                mounter.textLocale);
+                mounter.textLocale, sdk);
     }
 
     /**
@@ -476,7 +508,16 @@ final class A11y extends View.AccessibilityDelegate {
         }
     }
 
-    private boolean has(String name) {
+    /**
+     * Whether the view is one element that steps and says what is in it: by its name and value, or as an image, whose
+     * content is its picture (ARIA's {@code img}), by its name alone.
+     */
+    boolean saysSteps() {
+        return accessible == 1 && label != null && (hasValue || role == ROLE_IMAGE)
+                && (role == ROLE_ADJUSTABLE || role == ROLE_SPLITTER || has("increment") || has("decrement"));
+    }
+
+    boolean has(String name) {
         for (String n : actionNames) {
             if (n.equals(name)) return true;
         }

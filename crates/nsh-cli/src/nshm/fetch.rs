@@ -4,12 +4,15 @@
 //! ```text
 //! ~/.nsh/nshms/
 //!   nsh-omarchy/0.3.2/            crates.io: the .crate, its sha256 checked, unpacked
-//!   github.com/acme/ui/1.4.0/     a Git tag that is a version
-//!   github.com/acme/ui/4f2a1c0e9b3d/  a commit (a branch, a rev or another tag)
-//!   github.com/longbridge/nsh/4f2a1c0e9b3d/crates/nsh-extra/
+//!   github.com/acme/ui/<commit>/  Git: a commit, whatever named it (a tag, a branch, a rev)
+//!   github.com/longbridge/nsh/<commit>/crates/nsh-extra/
 //!                                 one of nsh's own nshm in nsh's repository
+//!   ui+4f2a1c0e9b3d5e6f/<commit>/ a repository of another address, by its hash ([`repo_dir`])
 //!   .git/github.com/acme/ui/      one bare clone per repository
 //! ```
+//!
+//! A Git nshm is installed by its whole commit, so what `nsh.lock` pins is
+//! what a build takes, also when a tag moved after another app installed it.
 //!
 //! Each directory is one version, written whole (unpacked beside it, then
 //! renamed) and never changed: every app on the machine shares it. The
@@ -18,7 +21,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    io::Read as _,
+    io::{self, Read as _},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -136,9 +139,11 @@ impl Net {
             return Ok(repo);
         }
         status("Updating", format!("git repository `{url}`"));
-        if repo.join("HEAD").is_file() {
-            git(
-                Some(&repo),
+        if is_clone_of(&repo, url) {
+            // The same repository, asked for by another user or token.
+            git_in_clone(&repo, &["config", "remote.origin.url", url])?;
+            git_in_clone(
+                &repo,
                 &[
                     "fetch",
                     "--quiet",
@@ -149,15 +154,27 @@ impl Net {
                     "+refs/heads/*:refs/heads/*",
                 ],
             )?;
-            git(Some(&repo), &["remote", "set-head", "origin", "--auto"]).ok();
+            git_in_clone(&repo, &["remote", "set-head", "origin", "--auto"]).ok();
         } else {
             let _ = fs::remove_dir_all(&repo);
             fs::create_dir_all(repo.parent().expect("a repository has a parent"))?;
             git(
                 None,
-                &["clone", "--bare", "--quiet", url, &repo.to_string_lossy()],
+                &[
+                    "clone",
+                    "--bare",
+                    "--quiet",
+                    "--origin",
+                    "origin",
+                    "--",
+                    url,
+                    &repo.to_string_lossy(),
+                ],
             )
             .with_context(|| format!("cloning {url}"))?;
+            // As written: Git makes a relative path absolute, and
+            // `is_clone_of` compares it.
+            git_in_clone(&repo, &["config", "remote.origin.url", url])?;
         }
         self.fetched.insert(url.to_owned());
         Ok(repo)
@@ -167,13 +184,9 @@ impl Net {
     fn repository_with(&mut self, url: &str, commit: &str) -> anyhow::Result<PathBuf> {
         let repo = self.root.join(".git").join(repo_dir(url));
         let has = |repo: &Path| {
-            git(
-                Some(repo),
-                &["cat-file", "-e", &format!("{commit}^{{commit}}")],
-            )
-            .is_ok()
+            git_in_clone(repo, &["cat-file", "-e", &format!("{commit}^{{commit}}")]).is_ok()
         };
-        if repo.join("HEAD").is_file() && has(&repo) {
+        if is_clone_of(&repo, url) && has(&repo) {
             return Ok(repo);
         }
         let repo = self.repository(url)?;
@@ -226,8 +239,9 @@ impl Fetch for Net {
             }
             Origin::Git { url, reference } => {
                 if let Ref::Rev(rev) = reference
-                    && let Some(commit) =
-                        cached_commit(&self.root.join(".git").join(repo_dir(url)), rev)
+                    && let repo = self.root.join(".git").join(repo_dir(url))
+                    && is_clone_of(&repo, url)
+                    && let Some(commit) = cached_commit(&repo, rev)
                 {
                     return Ok(vec![Candidate {
                         version: None,
@@ -239,8 +253,8 @@ impl Fetch for Net {
                 let repo = self.repository(url)?;
                 match reference {
                     Ref::Default => {
-                        let tags = git(
-                            Some(&repo),
+                        let tags = git_in_clone(
+                            &repo,
                             &[
                                 "for-each-ref",
                                 "--format=%(refname:strip=2) %(objectname) %(*objectname)",
@@ -252,7 +266,7 @@ impl Fetch for Net {
                             return Ok(versions);
                         }
                         // No versions: its default branch.
-                        let commit = git(Some(&repo), &["rev-parse", "HEAD^{commit}"])
+                        let commit = git_in_clone(&repo, &["rev-parse", "HEAD^{commit}"])
                             .with_context(|| format!("{url}: no default branch"))?;
                         Ok(vec![Candidate {
                             version: None,
@@ -262,8 +276,8 @@ impl Fetch for Net {
                         }])
                     }
                     Ref::Tag(tag) => {
-                        let commit = git(
-                            Some(&repo),
+                        let commit = git_in_clone(
+                            &repo,
                             &[
                                 "rev-parse",
                                 "--verify",
@@ -320,7 +334,7 @@ impl Fetch for Net {
             let commit = candidate.commit.as_deref().context("a commit")?;
             let repo = self.repository_with(url, commit)?;
             let manifest = format!("{commit}:{s}/Cargo.toml");
-            if git(Some(&repo), &["cat-file", "-e", &manifest]).is_ok() {
+            if git_in_clone(&repo, &["cat-file", "-e", &manifest]).is_ok() {
                 paths = vec!["Cargo.toml".to_owned(), s.clone()];
             } else {
                 sub = None;
@@ -355,14 +369,14 @@ impl Fetch for Net {
                         body
                     }
                 };
-                if let Some(expected) = &candidate.checksum {
-                    let actual = checksum(&body);
-                    if &actual != expected {
-                        let _ = fs::remove_dir_all(&tmp);
-                        bail!(
-                            "{name} v{version}: the download's checksum is {actual}, not {expected}"
-                        );
-                    }
+                let expected = candidate
+                    .checksum
+                    .as_deref()
+                    .with_context(|| format!("{name} v{version} has no checksum to check"))?;
+                let actual = checksum(&body);
+                if actual != expected {
+                    let _ = fs::remove_dir_all(&tmp);
+                    bail!("{name} v{version}: the download's checksum is {actual}, not {expected}");
                 }
                 tar::Archive::new(flate2::read::GzDecoder::new(&body[..]))
                     .unpack(&tmp)
@@ -373,31 +387,25 @@ impl Fetch for Net {
             Origin::Git { url, .. } => {
                 let commit = candidate.commit.as_deref().context("a commit")?;
                 let repo = self.repository_with(url, commit)?;
-                let mut child = Command::new("git")
-                    .arg("-C")
-                    .arg(&repo)
+                let mut archive = clone_command(&repo);
+                archive
                     .args(["archive", "--format=tar", commit])
                     .args(&paths)
-                    .env("GIT_TERMINAL_PROMPT", "0")
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .spawn()
-                    .context("running git")?;
-                let stdout = child.stdout.take().expect("piped");
-                let unpacked = tar::Archive::new(stdout).unpack(&tmp);
-                let output = child.wait_with_output()?;
-                if !output.status.success() {
+                    .env("GIT_TERMINAL_PROMPT", "0");
+                if let Err(error) = unpack_output(&mut archive, &tmp) {
                     let _ = fs::remove_dir_all(&tmp);
-                    bail!(
-                        "git archive {commit}: {}",
-                        String::from_utf8_lossy(&output.stderr).trim()
-                    );
+                    return Err(error.context(format!("git archive {commit} of {url}")));
                 }
-                unpacked.with_context(|| format!("unpacking {url} at {commit}"))?;
                 tmp.clone()
             }
             Origin::Path(_) => bail!("a directory is not installed"),
         };
+        // From the directory that is moved: a link out of it leads elsewhere
+        // once it is in its place.
+        if let Err(e) = settle_links(&unpacked) {
+            let _ = fs::remove_dir_all(&tmp);
+            return Err(e);
+        }
         // Another of nsh's own nshm at this commit is installed: this one
         // joins it.
         let (from, to) = match &sub {
@@ -423,11 +431,11 @@ impl Fetch for Net {
         };
         let shown = if name.is_empty() {
             match origin {
-                Origin::Git { url, .. } => repo_dir(url)
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or_default()
-                    .to_owned(),
+                Origin::Git { url, .. } => {
+                    let dir = repo_dir(url);
+                    let last = dir.rsplit('/').next().unwrap_or_default();
+                    last.split('+').next().unwrap_or_default().to_owned()
+                }
                 _ => String::new(),
             }
         } else {
@@ -488,8 +496,8 @@ fn get(agent: &ureq::Agent, url: &str) -> anyhow::Result<Option<Vec<u8>>> {
 
 /// The commit `rev` names in `repo`.
 fn rev_commit(repo: &Path, rev: &str) -> anyhow::Result<String> {
-    git(
-        Some(repo),
+    git_in_clone(
+        repo,
         &[
             "rev-parse",
             "--verify",
@@ -499,18 +507,24 @@ fn rev_commit(repo: &Path, rev: &str) -> anyhow::Result<String> {
     )
 }
 
+/// Whether `repo` is a bare clone of the repository `url`: an earlier nsh
+/// gave some other addresses the same directory, and a file system may take
+/// two that differ in case for one.
+pub(crate) fn is_clone_of(repo: &Path, url: &str) -> bool {
+    repo.join("HEAD").is_file()
+        && git_in_clone(repo, &["config", "--get", "remote.origin.url"])
+            .is_ok_and(|origin| repo_dir(&origin) == repo_dir(url))
+}
+
 /// `rev` as an immutable commit already in the bare clone `repo`, when it is
 /// one: a hexadecimal branch or tag of the same name can move, so it fetches.
 fn cached_commit(repo: &Path, rev: &str) -> Option<String> {
-    if !(7..=40).contains(&rev.len())
-        || !rev.bytes().all(|b| b.is_ascii_hexdigit())
-        || !repo.join("HEAD").is_file()
-    {
+    if !(7..=40).contains(&rev.len()) || !rev.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let is_ref = |kind: &str| {
         let reference = format!("refs/{kind}/{rev}");
-        git(Some(repo), &["show-ref", "--verify", "--quiet", &reference]).is_ok()
+        git_in_clone(repo, &["show-ref", "--verify", "--quiet", &reference]).is_ok()
     };
     if is_ref("heads") || is_ref("tags") {
         return None;
@@ -521,7 +535,7 @@ fn cached_commit(repo: &Path, rev: &str) -> Option<String> {
 
 /// The directory of nsh's own nshm `name` ([`rust_app::OWN_NSHM`]) in a
 /// repository of nsh that `origin` is: `crates/<name>`.
-fn own_crate(name: &str, origin: &Origin) -> Option<String> {
+pub(super) fn own_crate(name: &str, origin: &Origin) -> Option<String> {
     (matches!(origin, Origin::Git { .. }) && rust_app::OWN_NSHM.contains(&name))
         .then(|| format!("crates/{name}"))
 }
@@ -539,12 +553,12 @@ pub(crate) fn installed_dir(
             candidate.version.as_ref().context("a crate's version")?
         ),
         Origin::Git { url, .. } => {
-            let at = match (&candidate.version, &candidate.commit) {
-                (Some(v), _) => v.to_string(),
-                (None, Some(c)) => c[..c.len().min(12)].to_owned(),
-                (None, None) => bail!("{url}: nothing to install"),
-            };
-            format!("{}/{at}", repo_dir(url))
+            let commit = candidate
+                .commit
+                .as_deref()
+                .filter(|c| c.len() >= 40 && c.bytes().all(|b| b.is_ascii_hexdigit()))
+                .with_context(|| format!("{url}: no commit to install"))?;
+            format!("{}/{commit}", repo_dir(url))
         }
         Origin::Path(_) => bail!("a directory is not installed"),
     })
@@ -559,38 +573,60 @@ pub(crate) fn installs_at(name: &str, origin: &Origin, candidate: &Candidate, re
     })
 }
 
-/// Where the repository `url` goes below the root: `github.com/acme/ui`
-/// for `https://github.com/acme/ui(.git)` and `git@github.com:acme/ui.git`.
+/// Where the repository `url` goes below the root, each its own place:
+/// `github.com/acme/ui` for `https://github.com/acme/ui(.git)`, whose
+/// address is all in that path, and `ui+<hash of the address>` for any other
+/// (SSH, whose paths may start elsewhere, another scheme, a port, a
+/// character that a path leaves out). No path of the first kind has a `+`,
+/// and no crate's name has one or a `.`.
 pub(crate) fn repo_dir(url: &str) -> String {
-    let rest = url
-        .split_once("://")
-        .map_or(url, |(_, rest)| rest)
-        .trim_end_matches('/');
+    if let Some(plain) = plain_repo_dir(url) {
+        return plain.to_owned();
+    }
+    let path = url.trim_end_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let name: String = path
+        .rsplit(['/', '\\', ':'])
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take(40)
+        .collect();
+    let hash = checksum(url.as_bytes());
+    let hash = &hash["sha256-".len()..][..16];
+    format!(
+        "{}+{hash}",
+        if name.is_empty() { "repository" } else { &name }
+    )
+}
+
+/// `<host>/<path>` of an `https` address that has nothing else to it but who
+/// asks for it, which does not change what it serves.
+fn plain_repo_dir(url: &str) -> Option<&str> {
+    let rest = url.strip_prefix("https://")?.trim_end_matches('/');
     let rest = rest.strip_suffix(".git").unwrap_or(rest);
-    // `user@host:path`, scp-like.
     let rest = match rest.split_once('@') {
-        Some((user, after)) if !user.contains('/') => after,
+        // A `?` or `#` ends the host: what follows one is no user.
+        Some((user, rest))
+            if user
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_.:~%".contains(c)) =>
+        {
+            rest
+        }
         _ => rest,
     };
-    let rest = if url.contains("://") {
-        rest.to_owned()
-    } else {
-        rest.replacen(':', "/", 1)
+    let is_plain = |part: &str| {
+        !part.starts_with('.')
+            && !part.ends_with('.')
+            && !part.is_empty()
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
     };
-    let parts: Vec<String> = rest
-        .split(['/', '\\', ':'])
-        .map(|p| {
-            p.chars()
-                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-                .collect::<String>()
-        })
-        .filter(|p| !p.is_empty() && p != "." && p != "..")
-        .collect();
-    if parts.is_empty() {
-        "repository".to_owned()
-    } else {
-        parts.join("/")
-    }
+    let (host, path) = rest.split_once('/')?;
+    (host.contains('.') && is_plain(host) && path.split('/').all(is_plain)).then_some(rest)
 }
 
 /// The path of `name` in crates.io's index.
@@ -651,6 +687,40 @@ pub(crate) fn tag_version(tag: &str) -> Option<semver::Version> {
     semver::Version::parse(tag.strip_prefix('v').unwrap_or(tag)).ok()
 }
 
+/// Unpacks the tar `command` writes into `dir` as it comes.
+fn unpack_output(command: &mut Command, dir: &Path) -> anyhow::Result<()> {
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("running git")?;
+    let stdout = child.stdout.take().expect("piped");
+    let mut stderr = child.stderr.take().expect("piped");
+    let mut said = Vec::new();
+    // Both at once: it waits where either pipe is full.
+    let unpacked = std::thread::scope(|scope| {
+        scope.spawn(|| stderr.read_to_end(&mut said));
+        unpack_to_end(stdout, dir)
+    });
+    let status = child.wait()?;
+    let said = String::from_utf8_lossy(&said);
+    match unpacked {
+        Ok(()) if status.success() => Ok(()),
+        Ok(()) => bail!("{status}: {}", said.trim()),
+        // Not reading on ends the command too, with nothing to say.
+        Err(error) if said.trim().is_empty() => Err(error).context("unpacking it"),
+        Err(error) => bail!("{} (unpacking it: {error})", said.trim()),
+    }
+}
+
+/// Unpacks the tar `from` into `dir` and reads on to the end of `from`: `tar`
+/// stops at the archive's end marker, and `git archive` may still be writing
+/// the padding after it. Closing its pipe there would kill it.
+fn unpack_to_end(mut from: impl io::Read, dir: &Path) -> io::Result<()> {
+    tar::Archive::new(&mut from).unpack(dir)?;
+    io::copy(&mut from, &mut io::sink()).map(drop)
+}
+
 /// `sha256-<hex>` of `bytes`.
 fn checksum(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
@@ -662,10 +732,28 @@ fn checksum(bytes: &[u8]) -> String {
 /// kept unsigned, so fixtures and nshm plumbing don't pick up the user's
 /// signing configuration (a locked signing helper fails headless runs).
 pub(crate) fn git(dir: Option<&Path>, args: &[&str]) -> anyhow::Result<String> {
-    let mut cmd = Command::new("git");
+    let mut cmd = crate::git::command();
     if let Some(dir) = dir {
         cmd.arg("-C").arg(dir);
     }
+    output_of(cmd, args)
+}
+
+/// [`git`] in the bare clone `repo`.
+pub(crate) fn git_in_clone(repo: &Path, args: &[&str]) -> anyhow::Result<String> {
+    output_of(clone_command(repo), args)
+}
+
+/// `git` in the bare clone `repo`, named as the repository: where the user
+/// sets `safe.bareRepository` to `explicit`, Git refuses a bare repository it
+/// finds from the directory it runs in.
+fn clone_command(repo: &Path) -> Command {
+    let mut cmd = crate::git::command();
+    cmd.arg("-C").arg(repo).args(["--git-dir", "."]);
+    cmd
+}
+
+fn output_of(mut cmd: Command, args: &[&str]) -> anyhow::Result<String> {
     let out = cmd
         .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
         .args(args)
@@ -682,6 +770,37 @@ pub(crate) fn git(dir: Option<&Path>, args: &[&str]) -> anyhow::Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
+/// Checks the symbolic links of an nshm unpacked in `root`: its files are
+/// compiled into apps, so one that leads out of it, to a file of this
+/// machine, is an error. One that leads nowhere yet is removed, as what it
+/// names may be there when an app is built.
+fn settle_links(root: &Path) -> anyhow::Result<()> {
+    let base = fs::canonicalize(root).with_context(|| format!("{}", root.display()))?;
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                dirs.push(path);
+            } else if kind.is_symlink() {
+                match fs::canonicalize(&path) {
+                    Ok(target) if target.starts_with(&base) => {}
+                    Ok(_) => bail!(
+                        "{} is a link to {}, outside the nshm: an nshm holds its own files",
+                        path.strip_prefix(root).unwrap_or(&path).display(),
+                        fs::read_link(&path)?.display()
+                    ),
+                    Err(_) => fs::remove_file(&path)
+                        .with_context(|| format!("remove {}", path.display()))?,
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -693,12 +812,93 @@ mod tests {
             repo_dir("https://github.com/acme/ui.git/"),
             "github.com/acme/ui"
         );
-        assert_eq!(repo_dir("git@github.com:acme/ui.git"), "github.com/acme/ui");
+        let ssh = repo_dir("ssh://git@git.example.com:2222/a/b.git");
+        assert!(ssh.starts_with("b+") && ssh.len() == "b+".len() + 16);
         assert_eq!(
-            repo_dir("ssh://git@git.example.com:2222/a/b.git"),
-            "git.example.com/2222/a/b"
+            repo_dir("https://user:token@github.com/acme/ui"),
+            "github.com/acme/ui"
         );
-        assert_eq!(repo_dir("file:///tmp/x/../repo"), "tmp/x/repo");
+        let local = repo_dir("file:///tmp/x/../my repo.git");
+        assert!(local.starts_with("myrepo+") && local.len() == "myrepo+".len() + 16);
+    }
+
+    /// Two repositories never share a directory, however alike their
+    /// addresses are.
+    #[test]
+    fn different_repositories_have_different_places() {
+        let urls = [
+            "https://github.com/acme/ui",
+            "https://gith\u{e9}ub.com/acme/ui",
+            "https://github.com./acme/ui",
+            "https://github.com:8443/acme/ui",
+            "https://github.com/8443/acme/ui",
+            "https://github.com/acme/ui?x",
+            "https://github.com/acme/uix",
+            "https://github.com/acme/%75i",
+            "https://github.com/other/../acme/ui",
+            "https://example.com?@github.com/acme/ui",
+            "https://example.org#@github.com/acme/ui",
+            "http://github.com/acme/ui",
+            "git://github.com/acme/ui",
+            "file:///github.com/acme/ui",
+            "file:///github.com/acme/ui.git",
+            "git@github.com:acme/ui",
+            "git@github.com/acme/ui",
+            "ssh://git@github.com/acme/ui",
+            "github.com:acme/ui",
+            "https://github.com/acme//ui",
+            "/github.com/acme/ui",
+            "github.com/acme/ui",
+            "alice@github.com:acme/ui",
+            "bob@github.com:acme/ui",
+            // Not in a crate's directory (`<name>/<version>`).
+            "https://acme/1.0.0",
+            "file:///acme/1.0.0/ui",
+            // Nor among the clones.
+            "https://.git/acme/ui",
+        ];
+        let places: Vec<String> = urls.iter().map(|url| repo_dir(url)).collect();
+        for (i, place) in places.iter().enumerate() {
+            assert_eq!(
+                places.iter().position(|p| p == place),
+                Some(i),
+                "{} shares {place}",
+                urls[i]
+            );
+        }
+        assert_eq!(places[0], "github.com/acme/ui");
+        assert_eq!(places.iter().filter(|p| !p.contains('+')).count(), 3);
+        for place in places.iter().filter(|p| p.contains('+')) {
+            assert!(!place.contains('/'), "{place}");
+        }
+    }
+
+    /// A clone an earlier nsh made of another repository in this place is
+    /// not read: the repository is cloned again.
+    #[test]
+    fn a_clone_of_another_repository_is_replaced() {
+        let Some(f) = git_fixture("other-clone") else {
+            return;
+        };
+        let wanted = commit_file(&f.upstream, "wanted", "wanted");
+        let other = f.base.join("other");
+        fs::create_dir_all(&other).unwrap();
+        git(Some(&other), &["init", "-q", "-b", "main"]).unwrap();
+        let foreign = commit_file(&other, "other", "other");
+        let clone = f.cache.join(".git").join(repo_dir(&f.url));
+        fs::create_dir_all(clone.parent().unwrap()).unwrap();
+        let other = format!("file://{}", other.display());
+        git(
+            None,
+            &["clone", "--bare", "-q", &other, &clone.to_string_lossy()],
+        )
+        .unwrap();
+
+        let mut net = Net::new(f.cache.clone());
+        assert!(resolve_git_rev(&mut net, &f.url, &foreign).is_err());
+        let mut net = Net::new(f.cache.clone());
+        assert_eq!(resolve_git_rev(&mut net, &f.url, "main").unwrap(), wanted);
+        fs::remove_dir_all(&f.base).unwrap();
     }
 
     #[test]
@@ -717,6 +917,58 @@ mod tests {
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].checksum.as_deref(), Some("sha256-aa"));
         assert!(list[1].yanked);
+    }
+
+    /// A tar of one file, `nsh.json`, padded to 10 KiB as `git archive` does.
+    fn padded_tar() -> Vec<u8> {
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(3);
+        header.set_mode(0o644);
+        tar.append_data(&mut header, "nsh.json", &b"{}\n"[..])
+            .unwrap();
+        let mut tar = tar.into_inner().unwrap();
+        tar.resize(10 * 1024, 0);
+        tar
+    }
+
+    #[test]
+    fn a_tar_is_read_to_its_end() {
+        let dir = std::env::temp_dir().join(format!("nsh-fetch-tar-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let tar = padded_tar();
+        let mut from = &tar[..];
+        unpack_to_end(&mut from, &dir).unwrap();
+        assert_eq!(from.len(), 0, "left unread");
+        assert_eq!(fs::read(dir.join("nsh.json")).unwrap(), b"{}\n");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_a_command_says_is_read_as_its_tar_is_unpacked() {
+        let dir = std::env::temp_dir().join(format!("nsh-fetch-said-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.tar"), padded_tar()).unwrap();
+        let run = |script: &str| {
+            let mut command = Command::new("sh");
+            command.args(["-c", script]).current_dir(&dir);
+            unpack_output(&mut command, &dir.join("out")).map_err(|e| format!("{e:#}"))
+        };
+        // More than a pipe holds, before the tar and after it.
+        let much = "head -c 2097152 /dev/zero >&2";
+        run(&format!("{much}; cat a.tar; {much}")).unwrap();
+        assert_eq!(fs::read(dir.join("out/nsh.json")).unwrap(), b"{}\n");
+        // A failure says why, or how it ended.
+        assert_eq!(
+            run("echo no such commit >&2; exit 3").unwrap_err(),
+            "exit status: 3: no such commit"
+        );
+        assert_eq!(run("exit 3").unwrap_err(), "exit status: 3: ");
+        let error = run("head -c 1024 /dev/urandom").unwrap_err();
+        assert!(error.starts_with("unpacking it: "), "{error}");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -789,6 +1041,87 @@ mod tests {
             .context("a commit")
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn an_nshm_links_only_to_its_own_files() {
+        use std::os::unix::fs::symlink;
+
+        let base = crate::temp::dir("fetch-links").unwrap();
+        let root = base.join("acme");
+        fs::create_dir_all(root.join("src/deep")).unwrap();
+        fs::write(root.join("src/index.tsx"), "export const x = 1;").unwrap();
+        fs::write(base.join("secret.txt"), "secret").unwrap();
+        // Links between its own files stay, also through a linked directory.
+        symlink("../index.tsx", root.join("src/deep/same.tsx")).unwrap();
+        symlink("src/deep", root.join("linked")).unwrap();
+        symlink("..", root.join("src/up")).unwrap();
+        // One that leads nowhere goes.
+        symlink("/nsh/no/such/file", root.join("src/later.txt")).unwrap();
+        settle_links(&root).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("linked/same.tsx")).unwrap(),
+            "export const x = 1;"
+        );
+        assert!(root.join("src/up/src/index.tsx").is_file());
+        assert!(fs::symlink_metadata(root.join("src/later.txt")).is_err());
+
+        let secret = base.join("secret.txt");
+        for (target, to) in [
+            (secret.to_str().unwrap(), "src/notes.txt"),
+            ("../../secret.txt", "src/notes.txt"),
+            // By its text this one names `src/secret.txt`.
+            ("src/up/../secret.txt", "notes.txt"),
+            // A directory, with all in it.
+            ("..", "outside"),
+        ] {
+            symlink(target, root.join(to)).unwrap();
+            let error = settle_links(&root).unwrap_err().to_string();
+            assert_eq!(
+                error,
+                format!(
+                    "{to} is a link to {target}, outside the nshm: an nshm holds its own files"
+                )
+            );
+            fs::remove_file(root.join(to)).unwrap();
+        }
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// What a repository's commit links to outside itself is not installed.
+    #[cfg(unix)]
+    #[test]
+    fn a_commit_that_links_out_of_the_repository_is_not_installed() {
+        let Some(f) = git_fixture("links") else {
+            return;
+        };
+        let secret = f.base.join("secret.txt");
+        fs::write(&secret, "secret").unwrap();
+        std::os::unix::fs::symlink(&secret, f.upstream.join("notes.txt")).unwrap();
+        git(Some(&f.upstream), &["add", "notes.txt"]).unwrap();
+        let commit = commit_file(&f.upstream, "one", "one");
+        let origin = Origin::Git {
+            url: f.url.clone(),
+            reference: Ref::Rev(commit.clone()),
+        };
+        let candidate = Candidate {
+            version: None,
+            commit: Some(commit),
+            checksum: None,
+            yanked: false,
+        };
+        let error = Net::new(f.cache.clone())
+            .install("acme", &origin, &candidate)
+            .unwrap_err()
+            .to_string();
+        assert!(error.starts_with("notes.txt is a link to "), "{error}");
+        let dir = f
+            .cache
+            .join(installed_dir("acme", &origin, &candidate).unwrap());
+        assert!(!dir.exists());
+        assert_eq!(fs::read_dir(dir.parent().unwrap()).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&f.base);
+    }
+
     /// A full or abbreviated commit already in the bare clone resolves
     /// without fetching: the upstream can be gone.
     #[test]
@@ -812,6 +1145,19 @@ mod tests {
             let mut offline = Net::new(f.cache.clone());
             assert_eq!(resolve_git_rev(&mut offline, &f.url, &rev).unwrap(), commit);
         }
+        fs::remove_dir_all(&f.base).unwrap();
+    }
+
+    /// A repository's address is one, however it starts.
+    #[test]
+    fn an_address_starting_with_a_dash_is_the_repository() {
+        let Some(f) = git_fixture("dash") else {
+            return;
+        };
+        let err = Net::new(f.cache.clone())
+            .repository("--no-tags")
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("'--no-tags'"), "{err:#}");
         fs::remove_dir_all(&f.base).unwrap();
     }
 
@@ -926,10 +1272,7 @@ mod tests {
         let candidates = net.candidates("nsh-extra", &origin).unwrap();
         assert_eq!(candidates[0].commit.as_deref(), Some(commit.as_str()));
         let rel = net.install("nsh-extra", &origin, &candidates[0]).unwrap();
-        assert_eq!(
-            rel,
-            format!("{}/{}/crates/nsh-extra", repo_dir(&url), &commit[..12])
-        );
+        assert_eq!(rel, format!("{}/{commit}/crates/nsh-extra", repo_dir(&url)));
         let installed = base.join("nshms").join(&rel);
         assert!(installed.join("src/lib.rs").is_file());
         let root = installed.parent().unwrap().parent().unwrap();
@@ -1074,13 +1417,13 @@ mod tests {
         };
         let tag = Candidate {
             version: Some(semver::Version::new(1, 4, 0)),
-            commit: Some("4f2a1c0e9b3d77".into()),
+            commit: Some("4f2a1c0e9b3d5e6f708192a3b4c5d6e7f8091a2b".into()),
             checksum: None,
             yanked: false,
         };
         assert_eq!(
             installed_dir("acme-ui", &gh, &tag).unwrap(),
-            "github.com/acme/ui/1.4.0"
+            "github.com/acme/ui/4f2a1c0e9b3d5e6f708192a3b4c5d6e7f8091a2b"
         );
         let head = Candidate {
             version: None,
@@ -1088,8 +1431,14 @@ mod tests {
         };
         assert_eq!(
             installed_dir("acme-ui", &gh, &head).unwrap(),
-            "github.com/acme/ui/4f2a1c0e9b3d"
+            installed_dir("acme-ui", &gh, &tag).unwrap()
         );
+        // Not a part of a commit, which others may start with.
+        let part = Candidate {
+            commit: Some("4f2a1c0e9b3d".into()),
+            ..tag.clone()
+        };
+        assert!(installed_dir("acme-ui", &gh, &part).is_err());
         assert_eq!(
             installed_dir("nsh-omarchy", &Origin::Registry, &tag).unwrap(),
             "nsh-omarchy/1.4.0"

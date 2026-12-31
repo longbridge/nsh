@@ -42,7 +42,10 @@ fn app_theme() -> (ScrollbarSource, crate::element::AnyValue) {
 
 /// A core whose sets make bars: a scroll view 2 of 300 by 200 with a
 /// child 4 of 1000 points, its `scrollbar` `setting`.
-fn scroll_view(builtin: bool, setting: Option<ScrollbarSetting>) -> (Core<FakeEngine>, MountBatch) {
+pub(super) fn scroll_view(
+    builtin: bool,
+    setting: Option<ScrollbarSetting>,
+) -> (Core<FakeEngine>, MountBatch) {
     let mut c = core();
     let mut registry = Registry::new();
     registry.scrollbars_from(bars);
@@ -800,6 +803,37 @@ fn a_watched_input_reports_its_scrolling_without_a_bar_of_its_own() {
     }
     let config = any_input_config(&batch).expect("the input's config again");
     assert!(!config.report_scroll);
+}
+
+#[test]
+fn an_input_in_a_long_view_takes_another_bar_in_its_place() {
+    let (mut c, _) = input_view(true);
+    // Enough children for a released one to be let go of later.
+    for i in 0..40 {
+        add(&mut c, 100 + i * 2, Tag::View, 2, &[]);
+    }
+    c.commit();
+    let theme = ScrollbarSetting::Themed(std::sync::Arc::new(json!({ "mode": "always" })));
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: 6,
+            prop: Prop::Scrollbar(theme),
+        }],
+    );
+    let batch = c.commit().unwrap();
+    let [(bar, before)] = bars_beside(&batch)[..] else {
+        panic!("the bar made again: {:?}", batch.items)
+    };
+    assert_eq!(before, Some(8), "just above the input");
+    let key = c.key(2).unwrap();
+    let ids: Vec<NodeId> = c.nodes[key as usize]
+        .children
+        .iter()
+        .map(|&k| c.nodes[k as usize].id)
+        .collect();
+    assert_eq!(ids[..3], [6, bar, 8]);
+    assert_eq!(ids.len(), 43);
 }
 
 #[test]

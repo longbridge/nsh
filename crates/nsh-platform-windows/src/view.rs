@@ -28,11 +28,14 @@ pub(crate) use nsh_core::scroll::ScrollState;
 use nsh_core::{
     Bounds, EventMask, NodeId, Points, TransformKind, ViewKind, ViewProps, ViewStyle,
     animation::AnimValues,
-    geometry::{AbsoluteLength, DefiniteLength, REM_SIZE},
+    geometry::{AbsoluteLength, DefiniteLength, REM_SIZE, point},
 };
 use rustc_hash::FxHashSet;
 
-use crate::{geom::Mat4, render::DrawCx};
+use crate::{
+    geom::{Mat4, Upright},
+    render::DrawCx,
+};
 
 /// A pointer event a hosted item gets, in its own coordinates.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -236,6 +239,9 @@ pub(crate) struct ViewState {
     pub(crate) style: Box<ViewStyle>,
     /// Native animation values.
     pub(crate) anim: AnimValues,
+    /// A running driver changed `anim`'s scales in the last frame
+    /// ([`crate::animation::UiAnimation::write`]).
+    pub(crate) anim_scaling: bool,
     /// Events JS listens to.
     pub(crate) events: EventMask,
     /// Touch, accessibility and test properties.
@@ -277,6 +283,9 @@ pub(crate) struct ViewState {
     pub(crate) overflow: Option<Bounds<Points>>,
     /// Running layout / style transitions and keyframes.
     pub(crate) live: Option<Box<crate::transition::Live>>,
+    /// The number of what it leaves the tree with, or of when it was found
+    /// not to leave ([`crate::transition::Removals`]).
+    pub(crate) leaves_with: std::cell::Cell<u32>,
     /// What accessibility last exposed.
     pub(crate) access: crate::access::Applied,
 }
@@ -289,6 +298,7 @@ impl ViewState {
             frame: Bounds::default(),
             style: Box::default(),
             anim: AnimValues::default(),
+            anim_scaling: false,
             events: EventMask::default(),
             props: Box::default(),
             tracked: 0,
@@ -313,6 +323,7 @@ impl ViewState {
             natives: Vec::new(),
             overflow: None,
             live: None,
+            leaves_with: Default::default(),
             access: Default::default(),
         }
     }
@@ -385,8 +396,8 @@ impl ViewState {
         };
         let (ox, oy, oz) = (at(o.x, w), at(o.y, h), o.z.0);
         let mut m = Mat4::new().translate_3d(ox, oy, oz);
-        for (i, op) in t.ops().iter().enumerate() {
-            let v = self.anim.transform[i].unwrap_or(op.value);
+        for op in t.animated_ops(&self.anim.transform) {
+            let v = op.value;
             m = match op.kind {
                 TransformKind::TranslateX => m.translate(v, 0.0),
                 TransformKind::TranslateY => m.translate(0.0, v),
@@ -407,6 +418,92 @@ impl ViewState {
             m = crate::transition::apply_extra(extra, m, h);
         }
         Some(m.translate_3d(-ox, -oy, -oz))
+    }
+
+    /// While its scale moves, its transform with the scale to come to rest
+    /// at instead.
+    /// An animated value is taken to come to rest at the style's own scale,
+    /// a transition at its target's, an entrance, exit or keyframe animation
+    /// at no scale of its own.
+    ///
+    /// `None` for a scale that stands still, whatever else of the view
+    /// animates, and under a turn, a skew, a perspective or a mirroring.
+    pub(crate) fn resting_scale(&self) -> Option<Upright> {
+        let live = self.live.as_ref();
+        if !self.anim_scaling && live.is_none() {
+            return None;
+        }
+        let own = &self.style.transform;
+        let extra = live.and_then(|l| l.extra()).unwrap_or_default();
+        if extra.scale < 0.0 || extra.rotate.0 != 0.0 {
+            return None;
+        }
+        let target = live.and_then(|l| l.style_target()).map(|to| &to.transform);
+        let mut moves = extra.scale != 1.0;
+        let (w, h) = (self.frame.size.width.0, self.frame.size.height.0);
+        let (mut sx, mut sy, mut x, mut y) = (1.0, 1.0, 0.0, 0.0);
+        for (i, (now, op)) in own
+            .animated_ops(&self.anim.transform)
+            .zip(own.ops())
+            .enumerate()
+        {
+            let v = now.value;
+            match op.kind {
+                TransformKind::TranslateX => x += sx * v,
+                TransformKind::TranslateY => y += sy * v,
+                TransformKind::TranslateXFraction => x += sx * v * w,
+                TransformKind::TranslateYFraction => y += sy * v * h,
+                TransformKind::Scale | TransformKind::ScaleX | TransformKind::ScaleY => {
+                    let rest = match target {
+                        _ if v != op.value => {
+                            if self.anim_scaling {
+                                op.value
+                            } else {
+                                v
+                            }
+                        }
+                        Some(to) => to
+                            .ops()
+                            .get(i)
+                            .filter(|to| to.kind == op.kind)
+                            .map_or(1.0, |to| to.value),
+                        None => v,
+                    };
+                    if v < 0.0 {
+                        return None;
+                    }
+                    moves |= rest != v;
+                    // On its way to nothing there is no pixel to align to.
+                    let rest = if rest > 0.0 { rest } else { 1.0 };
+                    if op.kind != TransformKind::ScaleY {
+                        sx *= rest;
+                    }
+                    if op.kind != TransformKind::ScaleX {
+                        sy *= rest;
+                    }
+                }
+                _ if v == 0.0 => {}
+                _ => return None,
+            }
+        }
+        y += sy * extra.shift_y.0 * h;
+        if !moves {
+            return None;
+        }
+        // The point the scale leaves in place: any, for a scale of 1.
+        if (sx, sy) != (1.0, 1.0) {
+            let o = self.style.transform_origin;
+            let at = |l: DefiniteLength, side: f32| {
+                l.to_points(AbsoluteLength::Points(Points(side)), REM_SIZE)
+                    .0
+            };
+            x += (1.0 - sx) * at(o.x, w);
+            y += (1.0 - sy) * at(o.y, h);
+        }
+        Some(Upright {
+            scale: (sx, sy),
+            origin: (x, y),
+        })
     }
 
     /// Where a child at `frame` (with its `shift`) goes in this view's
@@ -1060,7 +1157,8 @@ impl NshView {
     /// through them: a scroll view's, and a list's in its parent's viewport
     /// (`ViewProps::screen_order`), as they are on screen (a list's
     /// recycled cells are not in their rows' order in the tree:
-    /// [`nsh_core::scroll::reading_order`]), any other view's in tree order
+    /// [`nsh_core::scroll::reading_order`]; from the right where it is laid
+    /// out so, `ViewProps::right_to_left`), any other view's in tree order
     /// (`ViewState::tree_order`), whatever their `zIndex`.
     pub(crate) fn with_children_in_reading_order<R>(&self, f: impl FnOnce(&[NshView]) -> R) -> R {
         let sorted = self.try_state().and_then(|s| {
@@ -1069,6 +1167,20 @@ impl NshView {
                 Some(_) => nsh_core::geometry::Axis::Vertical,
                 None => s.props.screen_order?,
             };
+            if s.props.right_to_left {
+                let mut placed: Vec<_> = self.with_children(|kids| {
+                    let from_right = |v: &NshView| {
+                        v.try_state().map_or_else(Default::default, |s| {
+                            // The sum is rounded: `reading_order`.
+                            let right = s.frame.right().0 + 196_608.0;
+                            point(Points(-right), s.frame.origin.y)
+                        })
+                    };
+                    kids.iter().map(|v| (from_right(v), v.clone())).collect()
+                });
+                nsh_core::scroll::reading_order(axis, &mut placed, |(at, _)| *at);
+                return Some(placed.into_iter().map(|(_, v)| v).collect());
+            }
             let mut kids = self.child_views();
             nsh_core::scroll::reading_order(axis, &mut kids, |v| {
                 v.try_state()
@@ -1111,6 +1223,8 @@ impl NshView {
     /// or not a child of `parent`). Detaches it from its old parent first.
     pub(crate) fn insert_before(&self, parent: &NshView, before: Option<&NshView>) {
         bump_state_stamp();
+        // Put again where it is, as when a list is sorted, it does not move.
+        let moves = !std::ptr::eq(self.0.parent.borrow().as_ptr(), Rc::as_ptr(&parent.0));
         let old_root = self.attached_root_node();
         let new_root = parent.attached_root_node();
         let new_root_id = new_root.as_ref().map(|n| n.state.borrow().id);
@@ -1163,6 +1277,9 @@ impl NshView {
         }
         self.0.detached_from.set(None);
         *self.0.parent.borrow_mut() = Rc::downgrade(&parent.0);
+        if moves && self.state().leaves_with.get() != 0 {
+            crate::transition::moved_elsewhere();
+        }
         let mut children = parent.0.children.borrow_mut();
         let at = before
             .and_then(|b| children.iter().position(|c| c == b))

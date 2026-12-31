@@ -16,7 +16,8 @@
 //!   log shows it as it is. The log stores about 1 KB of an entry, so a
 //!   longer message takes several entries, split between its lines where it
 //!   can be; a NUL in it is written `\0`.
-//! - What is logged is the runners' rule: warnings, errors and the app's `js`
+//! - What is logged is the runners' rule: warnings (but not
+//!   `nsh_engine::logging::html_parser_noise`), errors and the app's `js`
 //!   lines, everything from info up in development; under another logger
 //!   that filters ([`logger`], the macOS runner's `nsh_engine::logging`),
 //!   every line it passes on.
@@ -44,6 +45,7 @@ use std::{
 };
 
 use log::{Level, LevelFilter, Log, Metadata, Record};
+use nsh_engine::logging::html_parser_noise;
 use objc2_foundation::NSBundle;
 
 unsafe extern "C" {
@@ -126,9 +128,9 @@ impl Logger {
 impl Log for Logger {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
         self.filtered
-            || metadata.level() <= Level::Warn
-            || metadata.target() == "js"
             || self.everything
+            || (metadata.level() <= Level::Warn && !html_parser_noise(metadata))
+            || metadata.target() == "js"
     }
 
     fn log(&self, record: &Record<'_>) {
@@ -399,7 +401,13 @@ mod tests {
         assert!(release.enabled(&line(Level::Warn, "nsh_core::core")));
         assert!(release.enabled(&line(Level::Info, "js")));
         assert!(!release.enabled(&line(Level::Info, "nsh_engine::updates")));
-        assert!(logger(true).enabled(&line(Level::Info, "nsh_engine::updates")));
+        assert!(!release.enabled(&line(Level::Warn, "html5ever::tree_builder")));
+        // What an app that raised `log::max_level` asked for.
+        assert!(release.enabled(&line(Level::Debug, "js")));
+        let development = logger(true);
+        assert!(development.enabled(&line(Level::Info, "nsh_engine::updates")));
+        assert!(development.enabled(&line(Level::Debug, "my_app")));
+        assert!(development.enabled(&line(Level::Warn, "html5ever::tree_builder")));
         // Under another logger, which already chose its lines.
         let filtered = Logger {
             filtered: true,

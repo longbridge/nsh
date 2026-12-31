@@ -26,6 +26,10 @@ prop id:keys autoCapitalize none
 prop id:plain autoCapitalize sentences
 prop id:keys autoCorrect false
 prop id:plain autoCorrect true
+prop id:spell spellCheck true
+prop id:spell autoCorrect false
+prop id:spell-off spellCheck false
+noprop id:plain spellCheck
 prop id:complete autoComplete one-time-code
 prop id:content-type ios.textContentType email
 prop id:plain autoComplete default
@@ -55,6 +59,7 @@ covers [props] keyboardType
 covers [props] returnKeyType
 covers [props] autoCapitalize
 covers [props] autoCorrect
+covers [props] spellCheck
 covers [props] autoComplete
 covers [props] ios.textContentType
 covers [props] maxLength
@@ -284,8 +289,10 @@ prop id:throttled contentOffset y=200
 # Its mouse wheel glides, 40 points a line; the others keep the platform's.
 prop id:throttled smoothWheel true
 prop id:throttled wheelLineHeight 40
+prop id:throttled wheelMomentum true
 prop id:paged smoothWheel false
 prop id:paged wheelLineHeight 0
+prop id:paged wheelMomentum false
 covers [props] pagingEnabled
 covers [props] snapToInterval
 covers [props] snapToOffsets
@@ -301,6 +308,7 @@ covers [props] disableIntervalMomentum
 covers [props] scrollbar
 covers [props] smoothWheel
 covers [props] wheelLineHeight
+covers [props] wheelMomentum
 covers [props] keyboardDismissMode
 covers [props] horizontal
 covers [props] scrollable
@@ -431,6 +439,7 @@ prop id:role-alertdialog role alertdialog
 prop id:role-textbox role textbox
 prop id:role-tabpanel role tabpanel
 prop id:role-status role status
+prop id:role-splitter role splitter
 covers [props] accessible
 covers [props] accessibilityHint
 covers [props] accessibilityDescription

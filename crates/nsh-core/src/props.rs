@@ -151,6 +151,9 @@ pub enum AccessibilityRole {
     /// `accessibilityControls`.
     #[prop(rename = "tabpanel")]
     TabPanel,
+    /// A movable divider between two resizable panes (ARIA's focusable
+    /// `separator`, AppKit's `AXSplitter`, AccessKit's `Splitter`).
+    Splitter,
 }
 
 impl AccessibilityRole {
@@ -178,6 +181,7 @@ impl AccessibilityRole {
                 | Self::Adjustable
                 | Self::Spinbutton
                 | Self::Scrollbar
+                | Self::Splitter
         )
     }
 }
@@ -240,6 +244,9 @@ pub struct AccessibilityState {
     /// `aria-invalid`): a field whose text was rejected, a select left
     /// empty that must not be.
     pub invalid: bool,
+    /// User input or selection is required before submission (ARIA's
+    /// `aria-required`).
+    pub required: bool,
 }
 
 /// The value of a range or textual element (`accessibilityValue`).
@@ -480,6 +487,19 @@ pub struct Ripple {
     pub foreground: bool,
 }
 
+/// The view a shown overlay follows in the Tab order
+/// ([`ViewProps::tab_after`]). Only the core makes one, for the backends.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TabAfter {
+    /// Right after this view and before its children.
+    View(crate::NodeId),
+    /// After this list and all in it. The core names no row: a list
+    /// recycles its cells, so another shows its last row with each one a
+    /// scroll brings, and some show none.
+    List(crate::NodeId),
+}
+
 /// Non-style properties of a view that only the platform needs.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ViewProps {
@@ -493,18 +513,22 @@ pub struct ViewProps {
     /// tree for focus, keys, hit testing and accessibility.
     #[doc(hidden)]
     pub beyond_root: bool,
-    /// A shown overlay's place in the Tab order: right after this view
-    /// and before its children, where the app put the overlay (a popover's
-    /// content follows its trigger), not at the end of the root view its
-    /// native view is in. Set by the core; platforms that order Tab
-    /// themselves walk with [`crate::input::tab_order`].
-    pub tab_after: Option<crate::NodeId>,
+    /// A shown overlay's place in the Tab order: where the app put the
+    /// overlay (a popover's content follows its trigger), not at the end of
+    /// the root view its native view is in. Set by the core; platforms that
+    /// order Tab themselves walk with [`crate::input::tab_order`].
+    pub tab_after: Option<TabAfter>,
     /// Tab and screen readers go through the view's children as they are
     /// on screen, along this axis and then across it, instead of in tree
     /// order. The core sets it on a list in its parent's viewport: a list
     /// recycles its cells, so in the tree they are not in their rows'
     /// order. Scroll views read their content so without it.
     pub screen_order: Option<crate::geometry::Axis>,
+    /// A horizontal scroll view laid out right to left: its content is read
+    /// from the right. Its children's frames count from the left either way
+    /// (a list's from its start). Set by the core.
+    #[doc(hidden)]
+    pub right_to_left: bool,
     /// The `disabled` prop. `accessibility.state.disabled` says it too, but
     /// also what the app only tells assistive technologies
     /// (`accessibilityState`). Set by the core.
@@ -599,6 +623,12 @@ pub struct ViewProps {
     /// and a double or triple click selects across them
     /// ([`crate::selection::SelectionTexts::continues`]).
     pub continues_text: bool,
+    /// Horizontal auto margins `(left, right)` placing a text box inside its
+    /// container, in the view's points: expands the text's hit box for
+    /// selection without stretching its drawn frame
+    /// ([`crate::selection::SelectionTexts::hit_frame`]).
+    #[doc(hidden)]
+    pub selection_margins: (Points, Points),
     /// Every line of the code a selectable view shows, when it mounts only
     /// those in view (`Element::__selection_document`): what a selection
     /// and its copy cover. Hidden: only components set it.
@@ -1013,7 +1043,8 @@ pub struct LayoutTransition {
 }
 
 /// Animates the layout changes of the next commit
-/// (`LayoutAnimation.configureNext`).
+/// (`LayoutAnimation.configureNext`). With reduced motion they happen at
+/// once, unless they follow the software keyboard ([`LayoutCurve::Keyboard`]).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct LayoutAnimation {
     /// Views inserted by the commit.

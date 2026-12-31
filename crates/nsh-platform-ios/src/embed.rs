@@ -144,7 +144,8 @@ pub unsafe extern "C" fn nsh_app_load_bundle(app: *mut NshApp, path: *const c_ch
     let (app, path) = unsafe { (&*app, utf8(path, "the bundle path")) };
     status(path.and_then(|path| {
         let path = Path::new(path);
-        let read = if crate::in_app_bundle(path) {
+        let trusted = crate::in_app_bundle(path);
+        let read = if trusted {
             // SAFETY: a resource of the (system-verified, read-only) app bundle.
             unsafe { Bundle::read_trusted(path) }
         } else {
@@ -152,7 +153,11 @@ pub unsafe extern "C" fn nsh_app_load_bundle(app: *mut NshApp, path: *const c_ch
         };
         let bundle = read.map_err(|err| format!("cannot read bundle {}: {err}", path.display()))?;
         let dir = path.parent().unwrap_or(Path::new(""));
-        let (bundle, assets) = launch(bundle, dir, app.view.support_dir().as_deref());
+        // What lies next to a link into the app's bundle is not the app's.
+        let shipped = trusted && crate::in_app_bundle(dir);
+        let support_dir = app.view.support_dir();
+        let stop = || app.view.stop();
+        let (bundle, assets) = launch(bundle, dir, shipped, support_dir.as_deref(), stop);
         app.view.set_asset_base(Some(AssetBase::Directory(assets)));
         app.view.load(bundle);
         Ok(())
@@ -163,12 +168,26 @@ pub unsafe extern "C" fn nsh_app_load_bundle(app: *mut NshApp, path: *const c_ch
 /// updater configuration (`assets/nsh-updater.json`), the packaged apps'
 /// launcher picks a newer signed package it downloaded
 /// (`nsh_engine::updates::launch`: next, trying, current, on trial until it
-/// proves healthy); otherwise the bundle and `dir/assets`, as before.
-fn launch(bundle: Bundle, dir: &Path, support_dir: Option<&Path>) -> (Bundle, std::path::PathBuf) {
+/// proves healthy); otherwise the bundle and `dir/assets`, as before. Only a
+/// `shipped` bundle (inside the app's own) has such a configuration.
+/// The running app stops before the launcher picks (`stop`,
+/// [`AppView::stop`]).
+fn launch(
+    mut bundle: Bundle,
+    dir: &Path,
+    shipped: bool,
+    support_dir: Option<&Path>,
+    stop: impl FnOnce(),
+) -> (Bundle, std::path::PathBuf) {
     let assets = dir.join("assets");
+    if !shipped {
+        bundle.updater_config = Some(Default::default());
+        return (bundle, assets);
+    }
     if !assets.join("nsh-updater.json").is_file() {
         return (bundle, assets);
     }
+    stop();
     let launch = nsh_engine::updates::launch(bundle, dir, support_dir, &crate::host_profile());
     (launch.bundle, launch.assets)
 }
@@ -725,6 +744,14 @@ pub extern "C" fn nsh_status_bar_hidden() -> bool {
     crate::prefers_status_bar_hidden()
 }
 
+/// Whether the app hid the system's bars, for
+/// `prefersHomeIndicatorAutoHidden`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsh_home_indicator_auto_hidden() -> bool {
+    main_thread();
+    crate::prefers_home_indicator_auto_hidden()
+}
+
 /// How status bar changes animate, for `preferredStatusBarUpdateAnimation`.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsh_status_bar_animation() -> objc2_ui_kit::UIStatusBarAnimation {
@@ -734,7 +761,8 @@ pub extern "C" fn nsh_status_bar_animation() -> objc2_ui_kit::UIStatusBarAnimati
 
 /// Internal: the bridge behind `NshAppView.supportedInterfaceOrientations`
 /// (`NativeShell.swift`), which host apps use: the orientations the page
-/// shown asked for (`supportedOrientations`), empty when no page asks.
+/// shown asked for (`supportedOrientations`), else the app
+/// (`setSupportedOrientations`), empty when neither asks.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsh_supported_orientations() -> objc2_ui_kit::UIInterfaceOrientationMask {
     main_thread();
@@ -2051,7 +2079,9 @@ mod tests {
         let (bundle, assets) = super::launch(
             nsh_engine::Bundle::source("1".into()),
             &dir,
+            true,
             Some(&dir.join("support")),
+            || panic!("load replaces the running app"),
         );
         assert_eq!(assets, dir.join("assets"));
         assert!(bundle.updater_config.is_none());
@@ -2067,13 +2097,29 @@ mod tests {
         std::fs::create_dir_all(dir.join("assets")).unwrap();
         let config = br#"{"id":"com.example.embedded","version":"1.0.0","build":1}"#;
         std::fs::write(dir.join("assets/nsh-updater.json"), config).unwrap();
+        let stopped = std::cell::Cell::new(false);
         let (bundle, assets) = super::launch(
             nsh_engine::Bundle::source("1".into()),
             &dir,
+            true,
             Some(&dir.join("support")),
+            || stopped.set(true),
         );
         assert_eq!(assets, dir.join("assets"));
         assert_eq!(bundle.updater_config.as_deref(), Some(&config[..]));
+        // The app running until then stops before the launcher picks.
+        assert!(stopped.get());
+        // From outside the app's own bundle: as it is, with no configuration.
+        let (bundle, assets) = super::launch(
+            nsh_engine::Bundle::source("1".into()),
+            &dir,
+            false,
+            Some(&dir.join("support")),
+            || panic!("no launcher picks"),
+        );
+        assert_eq!(assets, dir.join("assets"));
+        assert_eq!(bundle.updater_config.as_deref(), Some(&b""[..]));
+        assert!(!dir.join("support").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

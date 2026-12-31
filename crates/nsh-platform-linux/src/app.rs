@@ -379,12 +379,7 @@ impl AppView {
 
     /// Runs `app`, replacing what ran.
     pub fn load(&self, app: App) {
-        let access = match &app {
-            App::Js(bundle) => bundle.policy.access(),
-            // Native code reaches what the platform allows.
-            App::Rust(_) => nsh_engine::Policy::default().access(),
-        };
-        self.surface.native.set_access(Arc::new(access));
+        self.surface.native.set_access(Arc::new(app.access()));
         let options = self.options.borrow();
         let config = EngineConfig {
             app,
@@ -573,7 +568,7 @@ fn initial_environment() -> Environment {
         webview_requests: cfg!(feature = "webview"),
         web_evaluate: cfg!(feature = "webview"),
         // wgpu, in builds with it, until it finds no GPU.
-        shaders: nsh_engine::shader::LINKED,
+        shaders: nsh_engine::shader::linked(),
         ..Environment::default()
     }
 }
@@ -646,6 +641,21 @@ fn quit_application(app: &gtk::Application) {
 }
 
 /// Runs `source` in a window until it is closed.
+///
+/// Returns GTK's `glib::ExitCode`. To return [`std::process::ExitCode`]
+/// uniformly across Linux, macOS, and Windows (where `run_app` returns
+/// [`std::process::ExitCode`]) without `#[cfg]` branches or redundant
+/// `.into()` conversions, call [`std::process::Termination::report`]:
+///
+/// ```no_run
+/// use nsh_platform_linux as platform;
+///
+/// fn main() -> std::process::ExitCode {
+///     let source = platform::AppSource::Bundle(platform::Bundle::source(String::new()));
+///     let options = platform::AppOptions::default();
+///     std::process::Termination::report(platform::run_app(source, options))
+/// }
+/// ```
 pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
     let dev_host = source.is_dev_server();
     options.notifications = true;
@@ -743,6 +753,7 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
             return;
         }
         if let Some((_, view)) = &*shown_open.borrow() {
+            crate::window::drop_activation_token();
             for file in files {
                 view.open_url(&file.uri());
             }
@@ -781,6 +792,7 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
             return gtk::glib::ExitCode::SUCCESS;
         }
         if let Some((_, view)) = &*shown_line.borrow() {
+            crate::window::drop_activation_token();
             let cwd = cwd
                 .map(|cwd| cwd.to_string_lossy().into_owned())
                 .unwrap_or_default();
@@ -800,6 +812,7 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
     app.connect_activate(move |app| {
         let Some(source) = source.borrow_mut().take() else {
             if let Some((_, view)) = &*shown.borrow() {
+                crate::window::drop_activation_token();
                 crate::window::reopen(&view.surface);
             }
             return;
@@ -863,12 +876,7 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
             view.surface.environment.set(env);
         }
         window.set_child(Some(&view.widget()));
-        crate::window::launch_main(
-            &view.surface,
-            window.upcast_ref(),
-            &launch,
-            kept.map(|p| p.mode),
-        );
+        crate::window::launch_main(&view.surface, window.upcast_ref(), &launch, kept);
         // The user closes it as the app's `closeOnPress` says.
         let weak = Rc::downgrade(&view.surface);
         window.connect_close_request(move |_| match weak.upgrade() {
@@ -1179,7 +1187,12 @@ mod tests {
         crate::gtk_test::run(|| {
             let view = AppView::new(AppOptions::default());
             let surface = view.surface.clone();
-            let scheme = || surface.environment.get().color_scheme;
+            let scheme = || {
+                let app = surface.appearance.get();
+                app.resolve(surface.environment.get().color_scheme)
+            };
+            // What the engine hears, which resolves the app's own itself.
+            let system = || surface.environment.get().color_scheme;
             view.set_appearance(Appearance::Dark);
             assert_eq!(scheme(), ColorScheme::Dark);
             view.set_appearance(Appearance::Light);
@@ -1187,8 +1200,12 @@ mod tests {
             // The app's own appearance wins over the host's.
             crate::system::set_appearance(&surface, Appearance::Dark);
             assert_eq!(scheme(), ColorScheme::Dark);
+            assert_eq!(system(), ColorScheme::Light);
+            view.set_appearance(Appearance::Dark);
+            assert_eq!(system(), ColorScheme::Dark);
             view.set_appearance(Appearance::Light);
             assert_eq!(scheme(), ColorScheme::Dark);
+            assert_eq!(system(), ColorScheme::Light);
             // Under "system" the host's again.
             crate::system::set_appearance(&surface, Appearance::System);
             assert_eq!(scheme(), ColorScheme::Light);

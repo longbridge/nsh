@@ -25,7 +25,8 @@ import java.util.function.LongSupplier;
  * cached in memory, with concurrent requests for the same image coalesced
  * (one download per URI, reporting progress) and downloads nobody waits
  * for cancelled. `Image.prefetch` / `getSize` keep the bytes they fetched
- * for the views that show them next. SVG images are drawn by the shared
+ * for the views that show them next, but not a file's, which may be written
+ * again ({@link #check}). SVG images are drawn by the shared
  * rasterizer ({@link Native#svg}) at the requested size; their size is their
  * intrinsic size in points. A decode that runs out of memory fails like one
  * of bytes that are no image. A pixel buffer ({@code ImageSrc::rgba}) is no
@@ -39,6 +40,9 @@ final class Images {
 
         /** Bytes downloaded so far, of {@code total} (0: unknown). */
         default void progress(long loaded, long total) {}
+
+        /** The file of the image it got has other contents since: {@link #request} has them now. */
+        default void changed(String uri) {}
     }
 
     /** The size of an image in pixels (an SVG's: in points), or an error. */
@@ -60,6 +64,8 @@ final class Images {
         private String cacheKey;
         /** The URI of the pixel buffer it shows (null: none): its cache entries go when the buffer does. */
         private String pixelSource;
+        /** The version of the file it was read from ({@link #stamp}); null for other images. */
+        private String stamp;
         private int owners;
         private long lease;
 
@@ -182,9 +188,15 @@ final class Images {
     /** The only {@code content:} URIs an image source reads: MediaStore items, as the core grants them. */
     private static final String MEDIA_STORE = "content://media/";
 
+    /**
+     * The stack of a {@link #POOL} thread. Reading and drawing an SVG recurses once per level, and one 1024 levels deep
+     * is still read ({@code MAX_DEPTH} in {@code nsh_core::svg}): a chain of patterns that long takes 4 to 6 MB in a
+     * release build, and a thread has 1 MB by default. Only the pages a decode touches take memory.
+     */
+    private static final long DECODE_STACK = 8 << 20;
     /** Decodes, and reads of bytes the engine holds ({@code data:} URIs, blobs): work that never waits on I/O. */
     private static final ExecutorService POOL = Executors.newFixedThreadPool(4, r -> {
-        Thread t = new Thread(r, "nsh-images");
+        Thread t = new Thread(null, r, "nsh-images", DECODE_STACK);
         t.setDaemon(true);
         return t;
     });
@@ -206,6 +218,12 @@ final class Images {
             return bytes.length;
         }
     };
+    /**
+     * The version last seen of each file read ({@link #stamp}), by URI: its bitmaps are kept under it, so a file
+     * written again is not shown from the ones of before. One dropped here costs a decode. UI thread.
+     */
+    private static final LruCache<String, String> STAMPS = new LruCache<>(4096);
+
     /** Drops prefetched encoded bytes. Decoded bitmaps are trimmed by the shared Rust budget. */
     static void clearCaches() {
         DATA.evictAll();
@@ -215,6 +233,19 @@ final class Images {
     private static final long PROGRESS_INTERVAL = 100;
 
     private final Handler main = new Handler(Looper.getMainLooper());
+
+    /**
+     * Runs {@code r} on the UI thread, as an asynchronous message, as {@link NshView}'s batches run: after a view
+     * invalidates, ViewRootImpl holds ordinary messages behind a sync barrier until its next traversal, and an image
+     * loading while a page mounts waited out a frame for its bytes and another for its bitmap. All of them go this
+     * way, so they run in the order they were sent.
+     */
+    private void toUi(Runnable r) {
+        android.os.Message m = android.os.Message.obtain(main, r);
+        m.setAsynchronous(true);
+        main.sendMessage(m);
+    }
+
     private final AssetReader assets;
     /** Opens MediaStore items ({@code content://media/…}); null where there is none (a test). */
     private final android.content.ContentResolver resolver;
@@ -228,6 +259,8 @@ final class Images {
         final String uri;
         final int maxPx, coverWidth, coverHeight, blurPx;
         final List<Callback> waiters = new ArrayList<>();
+        /** The version of the file its bytes are of, once read; null for other images. */
+        String stamp;
         /** A pixel buffer's copy into a bitmap ({@link #copyPixels}); null for other images, which download. */
         Future<?> task;
         /** The copy's own native handle, released once: by the copy, or by a cancel that comes first. */
@@ -253,6 +286,8 @@ final class Images {
          * 0).
          */
         final AtomicLong handle = new AtomicLong();
+        /** The version of the file it reads, taken before its bytes; null for other images. */
+        volatile String stamp;
         /** The connection it is on, while it has one. */
         private HttpURLConnection connection;
         private boolean cancelled;
@@ -312,7 +347,7 @@ final class Images {
             } catch (OutOfMemoryError e) {
                 // An icon that cannot be decoded falls back to the platform drawable.
             }
-            main.post(() -> done.accept(icons));
+            toUi(() -> done.accept(icons));
         });
     }
 
@@ -355,8 +390,13 @@ final class Images {
      */
     Image request(String uri, int maxPx, int coverWidth, int coverHeight, int blurPx, boolean pixels, Callback callback) {
         String key = key(uri, maxPx, coverWidth, coverHeight, blurPx, pixels);
-        Image cached = Native.cachedImage(key);
-        if (cached != null) return cached;
+        boolean file = !pixels && isFile(uri);
+        Image cached = Native.cachedImage(file ? stamped(key, STAMPS.get(uri)) : key);
+        if (cached != null) {
+            // Shown at once, whatever the file has now: the UI thread reads no disk.
+            if (file) check(uri, cached.stamp, java.util.Collections.singletonList(callback));
+            return cached;
+        }
         Inflight existing = inflight.get(key);
         if (existing != null) {
             existing.waiters.add(callback);
@@ -368,6 +408,43 @@ final class Images {
         if (pixels) copyPixels(request);
         else fetch(uri, request, null);
         return null;
+    }
+
+    /** Whether {@code uri} names a file of the device ({@link #read}'s last case), which may be written again. */
+    private static boolean isFile(String uri) {
+        return uri.startsWith("/") || uri.startsWith("file:");
+    }
+
+    /** The cache key of a file's image: a file written again has others. */
+    private static String stamped(String key, String stamp) {
+        return stamp == null ? key : key + "#" + stamp;
+    }
+
+    /** What tells the contents of file {@code uri} from those it had before; null when it cannot be read. */
+    private static String stamp(String uri) {
+        try {
+            android.system.StructStat stat = android.system.Os.stat(filePath(uri));
+            long nanos = android.os.Build.VERSION.SDK_INT >= 27 ? stat.st_mtim.tv_nsec : 0;
+            // The inode: a file moved over this one may be as long and as old.
+            return stat.st_size + ":" + stat.st_ino + ":" + stat.st_mtime + "." + nanos;
+        } catch (java.io.IOException | android.system.ErrnoException e) {
+            return null;
+        }
+    }
+
+    /**
+     * Tells {@code shown}, which got the image of version {@code old} of file {@code uri}, when the file has another
+     * one. Not on {@link #READS}, where it would wait behind downloads. One that is gone leaves its image.
+     */
+    private void check(String uri, String old, List<Callback> shown) {
+        POOL.execute(() -> {
+            String now = stamp(uri);
+            if (now == null || now.equals(old)) return;
+            toUi(() -> {
+                STAMPS.put(uri, now);
+                for (Callback callback : shown) callback.changed(uri);
+            });
+        });
     }
 
     /** Copies the pixel buffer of {@code request} into a bitmap on the image threads, then finishes it. */
@@ -388,7 +465,7 @@ final class Images {
             uploadSoon(image);
             Image result = image;
             String message = error;
-            main.post(() -> finish(request, result, message));
+            toUi(() -> finish(request, result, message));
         });
     }
 
@@ -452,15 +529,18 @@ final class Images {
                 byte[] bytes = null;
                 String error = null;
                 try {
+                    // First: bytes written in between are then found to be newer.
+                    if (isFile(uri)) started.stamp = stamp(uri);
                     bytes = read(uri, started, handle);
-                } catch (Exception e) {
+                } catch (Exception | OutOfMemoryError e) {
+                    // Out of memory as well: a download left in `downloads` keeps its waiters and all later ones waiting.
                     error = String.valueOf(e);
                 } finally {
                     if (handle != 0) Native.release(handle);
                 }
                 byte[] result = bytes;
                 String message = error;
-                main.post(() -> bytesReady(uri, started, result, message));
+                toUi(() -> bytesReady(uri, started, result, message));
             });
         }
         if (request != null) download.requests.add(request);
@@ -475,8 +555,11 @@ final class Images {
     private void bytesReady(String uri, Download download, byte[] bytes, String error) {
         if (downloads.get(uri) != download) return;
         downloads.remove(uri);
-        if (bytes != null && !download.infos.isEmpty()) DATA.put(uri, bytes);
+        // A file is read again: that is no download, and it may have been written since.
+        if (bytes != null && !download.infos.isEmpty() && !isFile(uri)) DATA.put(uri, bytes);
+        if (download.stamp != null) STAMPS.put(uri, download.stamp);
         for (Inflight request : download.requests) {
+            request.stamp = download.stamp;
             if (bytes != null) serve(uri, bytes, request, null);
             else finish(request, null, error);
         }
@@ -494,19 +577,18 @@ final class Images {
                 int[] size = new int[4];
                 try {
                     if (maybeSvg(bytes) && Native.svg(bytes, -1, 0, size, new float[2]) != null) {
-                        main.post(() -> info.done(size[2], size[3], null));
+                        toUi(() -> info.done(size[2], size[3], null));
                         return;
                     }
+                    int[] pixels = bitmapSize(bytes);
+                    toUi(() -> {
+                        if (pixels != null) info.done(pixels[0], pixels[1], null);
+                        else info.done(0, 0, "cannot read the size of " + uri);
+                    });
                 } catch (Throwable e) {
                     String error = String.valueOf(e);
-                    main.post(() -> info.done(0, 0, error));
-                    return;
+                    toUi(() -> info.done(0, 0, error));
                 }
-                int[] pixels = bitmapSize(bytes);
-                main.post(() -> {
-                    if (pixels != null) info.done(pixels[0], pixels[1], null);
-                    else info.done(0, 0, "cannot read the size of " + uri);
-                });
             });
             return;
         }
@@ -520,7 +602,7 @@ final class Images {
             String error = null;
             try {
                 image = maybeSvg(bytes) ? decodeSvg(bytes, svgPx, blurPx) : null;
-                if (image == null && animated(bytes)) image = decodeAnimated(bytes, maxPx, coverWidth, coverHeight);
+                if (image == null && ImageBytes.animated(bytes)) image = decodeAnimated(bytes, maxPx, coverWidth, coverHeight);
                 if (image == null) image = decode(bytes, maxPx, coverWidth, coverHeight, blurPx);
                 if (image == null) error = "cannot decode " + uri;
             } catch (Exception | OutOfMemoryError e) {
@@ -529,7 +611,7 @@ final class Images {
             uploadSoon(image);
             Image result = image;
             String message = error;
-            main.post(() -> finish(request, result, message));
+            toUi(() -> finish(request, result, message));
         });
     }
 
@@ -589,27 +671,6 @@ final class Images {
         Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
         bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(pixels));
         return bitmap;
-    }
-
-    /** GIF, animated WebP (VP8X with the animation flag) or APNG (acTL). */
-    private static boolean animated(byte[] b) {
-        if (b.length > 6 && b[0] == 'G' && b[1] == 'I' && b[2] == 'F') return true;
-        if (b.length > 21 && b[0] == 'R' && b[1] == 'I' && b[2] == 'F' && b[3] == 'F'
-                && b[8] == 'W' && b[9] == 'E' && b[10] == 'B' && b[11] == 'P'
-                && b[12] == 'V' && b[13] == 'P' && b[14] == '8' && b[15] == 'X') {
-            return (b[20] & 0x02) != 0;
-        }
-        if (b.length > 8 && (b[0] & 0xff) == 0x89 && b[1] == 'P' && b[2] == 'N' && b[3] == 'G') {
-            // acTL comes before the first IDAT.
-            for (int i = 8; i + 8 < b.length; ) {
-                int length = ((b[i] & 0xff) << 24) | ((b[i + 1] & 0xff) << 16) | ((b[i + 2] & 0xff) << 8) | (b[i + 3] & 0xff);
-                String type = new String(b, i + 4, 4, java.nio.charset.StandardCharsets.US_ASCII);
-                if (type.equals("acTL")) return true;
-                if (type.equals("IDAT") || length < 0) return false;
-                i += 12 + length;
-            }
-        }
-        return false;
     }
 
     /**
@@ -797,9 +858,11 @@ final class Images {
         inflight.remove(request.key);
         if (image != null && image.content instanceof Bitmap) {
             // Another surface may have finished the same variant while this one decoded.
-            Image cached = Native.cachedImage(request.key);
+            String key = stamped(request.key, request.stamp);
+            Image cached = Native.cachedImage(key);
             if (cached != null) image = cached;
-            image.cacheKey = request.key;
+            image.cacheKey = key;
+            image.stamp = request.stamp;
             image.retain();
         }
         // Shown now: the encoded bytes are not needed any more.
@@ -817,6 +880,10 @@ final class Images {
             }
         } finally {
             if (image != null) image.release();
+        }
+        // The file may have been written since it was looked at: while it was read, or before a view joined the load.
+        if (image != null && request.stamp != null) {
+            check(request.uri, request.stamp, request.waiters);
         }
     }
 
@@ -895,20 +962,14 @@ final class Images {
                     throw new java.io.IOException("HTTP " + status);
                 }
                 long total = Math.max(0, c.getContentLengthLong());
-                InputStream in = c.getInputStream();
-                java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream(total > 0 ? (int) Math.min(total, 1 << 26) : 1 << 16);
-                byte[] buffer = new byte[1 << 15];
-                long last = 0;
-                for (int n; (n = in.read(buffer)) > 0; ) {
-                    out.write(buffer, 0, n);
+                long[] last = {0};
+                byte[] bytes = ImageBytes.read(c.getInputStream(), ImageBytes.MAX_BYTES, total, loaded -> {
                     long now = android.os.SystemClock.uptimeMillis();
-                    long loaded = out.size();
-                    if (now - last >= PROGRESS_INTERVAL || loaded == total) {
-                        last = now;
-                        main.post(() -> progress(download, loaded, total));
+                    if (now - last[0] >= PROGRESS_INTERVAL || loaded == total) {
+                        last[0] = now;
+                        toUi(() -> progress(download, loaded, total));
                     }
-                }
-                byte[] bytes = out.toByteArray();
+                });
                 if (disk != null) disk.complete(handle, uri, status, cacheHeaders(c), bytes, hops);
                 return bytes;
             } finally {
@@ -928,28 +989,33 @@ final class Images {
             android.net.Uri item = android.net.Uri.parse(uri).buildUpon().scheme("content").authority("media").build();
             try (InputStream in = resolver.openInputStream(item)) {
                 if (in == null) throw new java.io.FileNotFoundException(uri);
-                return Net.readAll(in);
+                return ImageBytes.read(in, ImageBytes.MAX_BYTES, 0, read -> {});
             }
         }
-        String path = uri;
-        if (path.startsWith("file:")) {
-            // A `file:` source reads the URL's decoded path, as the core
-            // checked it — never the raw string minus its scheme.
-            try {
-                java.net.URI parsed = new java.net.URI(path);
-                String host = parsed.getHost();
-                if (host != null && !host.isEmpty() && !host.equals("localhost")) {
-                    throw new java.io.FileNotFoundException(uri);
-                }
-                path = parsed.getPath();
-            } catch (java.net.URISyntaxException e) {
-                throw new java.io.IOException("malformed file URI: " + uri, e);
+        java.io.File file = new java.io.File(filePath(uri));
+        try (InputStream in = new FileInputStream(file)) {
+            return ImageBytes.read(in, ImageBytes.MAX_BYTES, file.length(), read -> {});
+        }
+    }
+
+    /** The path of file {@code uri}, a path or a {@code file:} URL. */
+    private static String filePath(String uri) throws java.io.IOException {
+        if (!uri.startsWith("file:")) return uri;
+        // A `file:` source reads the URL's decoded path, as the core
+        // checked it — never the raw string minus its scheme.
+        String path;
+        try {
+            java.net.URI parsed = new java.net.URI(uri);
+            String host = parsed.getHost();
+            if (host != null && !host.isEmpty() && !host.equals("localhost")) {
+                throw new java.io.FileNotFoundException(uri);
             }
-            if (path == null) throw new java.io.FileNotFoundException(uri);
+            path = parsed.getPath();
+        } catch (java.net.URISyntaxException e) {
+            throw new java.io.IOException("malformed file URI: " + uri, e);
         }
-        try (InputStream in = new FileInputStream(path)) {
-            return Net.readAll(in);
-        }
+        if (path == null) throw new java.io.FileNotFoundException(uri);
+        return path;
     }
 
     /** The headers of {@code c}'s response the disk cache reads, as names and values. */

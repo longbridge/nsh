@@ -5,7 +5,10 @@
 //! file is rewritten (to a temporary file, then renamed over it) only once
 //! the log has grown past it, and when the storage is dropped, so one
 //! change never costs a rewrite of every entry, and a crash leaves the old
-//! file or the new one, with the log's whole changes. One instance per
+//! file or the new one, with the log's whole changes. What the app removes
+//! is still in them then: the file is also rewritten soon after a removal,
+//! once the change is kept and answered ([`Journal::due`]), in steps
+//! with other changes between them ([`Rewrite`]). One instance per
 //! file in the process ([`FileStorage::open`]), which keeps the entries in
 //! memory: an app reloaded before its writes reached the disk reads them
 //! all the same.
@@ -13,13 +16,15 @@
 use std::{
     collections::BTreeMap,
     io::{Error, Seek, Write},
+    ops::Bound,
     path::{Path, PathBuf},
     pin::Pin,
     sync::{Arc, Mutex, OnceLock, Weak},
     thread::JoinHandle,
+    time::{Duration, Instant},
 };
 
-use crossbeam_channel::{Receiver, Sender};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use nsh_core::storage::{StorageBackend, StorageChange};
 use tokio::sync::oneshot;
 
@@ -107,6 +112,35 @@ fn support_dir_in(os: &str, env: impl Fn(&str) -> Option<PathBuf>) -> Option<Pat
         "windows" => env("APPDATA"),
         _ => env("XDG_DATA_HOME").or_else(|| env("HOME").map(|home| home.join(".local/share"))),
     }
+}
+
+/// The system's directory for what apps keep between runs that is not the
+/// user's data, such as their logs: `$XDG_STATE_HOME` (`~/.local/state`) on
+/// Linux, [`support_dir`] on the systems without one of its own and in a
+/// Flatpak older than 1.13, which sets no `$XDG_STATE_HOME` and drops what
+/// is written to the default. `None` without a home directory.
+pub(crate) fn state_dir() -> Option<PathBuf> {
+    state_dir_in(std::env::consts::OS, |name| {
+        std::env::var_os(name).map(PathBuf::from)
+    })
+}
+
+/// [`state_dir`] on `os` (`std::env::consts::OS`) with the environment
+/// `env`.
+fn state_dir_in(os: &str, env: impl Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
+    if os != "linux" {
+        return support_dir_in(os, env);
+    }
+    // The XDG specification has relative paths ignored, as empty ones are.
+    if let Some(dir) = env("XDG_STATE_HOME").filter(|dir| dir.is_absolute()) {
+        return Some(dir);
+    }
+    if env("FLATPAK_ID").is_some() {
+        return support_dir_in(os, env);
+    }
+    env("HOME")
+        .filter(|home| !home.as_os_str().is_empty())
+        .map(|home| home.join(".local/state"))
 }
 
 /// The data directory `nsh.json` `"dataDir"` names (`template`), which the
@@ -208,6 +242,8 @@ struct Loaded {
     /// The bytes of the log's whole changes: what a crash left of a change
     /// being appended follows them, and is cut off before the next one.
     log_len: u64,
+    /// Whether the files still hold a value the log removes.
+    stale: bool,
 }
 
 /// `error` once more, for each one waiting to be told: an I/O error cannot
@@ -228,14 +264,14 @@ fn read(path: &Path) -> Result<Loaded, ReadError> {
             entries: serde_json::from_slice(&bytes)
                 .map_err(|e| ReadError::Parse(format!("{}: {e}", path.display())))?,
             file_len: bytes.len() as u64,
-            log_len: 0,
+            ..Loaded::default()
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Loaded::default(),
         Err(e) => return Err(ReadError::Io(path.to_owned(), e)),
     };
     let log = log_path(path);
     match std::fs::read(&log) {
-        Ok(bytes) => loaded.log_len = replay(&mut loaded.entries, &bytes),
+        Ok(bytes) => (loaded.log_len, loaded.stale) = replay(&mut loaded.entries, &bytes),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(ReadError::Io(log, e)),
     }
@@ -280,13 +316,18 @@ fn read_or_set_aside(path: &Path) -> Result<Loaded, (String, Option<Error>)> {
     }
 }
 
+/// What is written to replace `path` or its log, beside them.
+fn temporary(path: &Path) -> PathBuf {
+    path.with_extension("json.tmp")
+}
+
 /// Writes `entries` to `path` (to a temporary file, then renamed over it),
 /// returning its bytes.
 fn write(path: &Path, entries: &BTreeMap<String, String>) -> std::io::Result<u64> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let temporary = path.with_extension("json.tmp");
+    let temporary = temporary(path);
     let bytes = serde_json::to_vec(entries)?;
     let mut file = std::fs::File::create(&temporary)?;
     file.write_all(&bytes)?;
@@ -314,15 +355,15 @@ fn sync_dir(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn apply(entries: &mut BTreeMap<String, String>, change: StorageChange) {
+/// Applies `change` to `entries`, returning whether it removed a value.
+fn apply(entries: &mut BTreeMap<String, String>, change: StorageChange) -> bool {
     match change {
         StorageChange::Set(key, value) => {
             entries.insert(key, value);
+            false
         }
-        StorageChange::Remove(key) => {
-            entries.remove(&key);
-        }
-        StorageChange::Clear => entries.clear(),
+        StorageChange::Remove(key) => entries.remove(&key).is_some(),
+        StorageChange::Clear => !std::mem::take(entries).is_empty(),
     }
 }
 
@@ -354,21 +395,39 @@ fn decode(line: &[u8]) -> Option<StorageChange> {
 
 /// Applies the changes `log` holds to `entries`, up to the first line that
 /// is not a whole change (one a crash cut short), returning the bytes of
-/// those applied.
-fn replay(entries: &mut BTreeMap<String, String>, log: &[u8]) -> u64 {
+/// those applied and whether they removed a value.
+fn replay(entries: &mut BTreeMap<String, String>, log: &[u8]) -> (u64, bool) {
     let mut applied = 0;
+    let mut removed = false;
     while let Some(end) = log[applied..].iter().position(|&b| b == b'\n') {
         let Some(change) = decode(&log[applied..applied + end]) else {
             break;
         };
-        apply(entries, change);
+        removed |= apply(entries, change);
         applied += end + 1;
     }
-    applied as u64
+    (applied as u64, removed)
 }
 
 /// Changes logged before the file is rewritten however small it is.
 const LOG_MIN: u64 = 64 * 1024;
+
+/// How long after a removal the file is rewritten without the value: keys
+/// removed one by one cost one rewrite.
+const REMOVED_AFTER: Duration = Duration::from_secs(1);
+
+/// The least time between two such rewrites of a file past [`LOG_MIN`]: an
+/// app that keeps removing keys beside large values does not rewrite those
+/// all the time.
+const REMOVED_EVERY: Duration = Duration::from_secs(60);
+
+/// About how much of the file such a rewrite writes at a time ([`Rewrite`]).
+const REWRITE_STEP: usize = if cfg!(test) { 4 } else { 256 } * 1024;
+
+/// How many times as long as a step took nothing follows it (at most
+/// [`REMOVED_AFTER`]): changes in a row wait for few of the steps, however
+/// slow the disk is.
+const REWRITE_PAUSE: u32 = 9;
 
 /// The entries on disk, which the writer thread keeps: `storage.json`
 /// holds them as of its last write, and its log the changes since, one
@@ -389,6 +448,131 @@ struct Journal {
     /// A write failed: the disk may hold less than the entries, or a part
     /// of a change after the log's, so the file is rewritten next.
     behind: bool,
+    /// When to rewrite the file because it or the log holds a value since
+    /// removed: after [`REMOVED_AFTER`], a large one [`REMOVED_EVERY`] apart.
+    due: Option<Instant>,
+    /// When the file was last rewritten for `due`.
+    rewritten: Option<Instant>,
+    /// That rewrite, while it is under way.
+    rewrite: Option<Rewrite>,
+}
+
+/// A rewrite of the file in steps, with the changes made between them
+/// appended to the log as ever. The file gets each entry as it is when its
+/// turn comes, so with `since` applied it holds the entries, and so it does
+/// with the whole log, which a crash before the last step leaves.
+struct Rewrite {
+    file: std::fs::File,
+    len: u64,
+    /// Goes into the file before the next entry.
+    pending: Vec<u8>,
+    /// The key of the last entry written, or begun.
+    last: Option<String>,
+    /// The bytes written of that entry's value, when that is not all.
+    within: Option<usize>,
+    /// The changes since it began, as lines of the log.
+    since: Vec<u8>,
+    stage: Stage,
+    /// When to take the next step ([`REWRITE_PAUSE`]).
+    next: Instant,
+}
+
+enum Stage {
+    /// Writing the entries to the temporary file.
+    Entries,
+    /// Renaming that over the file.
+    Rename,
+    /// Leaving only `since` in the log.
+    Log,
+}
+
+impl Rewrite {
+    fn new(path: &Path, now: Instant) -> std::io::Result<Self> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        Ok(Self {
+            file: std::fs::File::create(temporary(path))?,
+            len: 0,
+            pending: vec![b'{'],
+            last: None,
+            within: None,
+            since: Vec::new(),
+            stage: Stage::Entries,
+            next: now,
+        })
+    }
+
+    /// Before `change` is applied: a value that is written in part ends
+    /// there when it changes. `since` has the new one.
+    fn meet(&mut self, change: &StorageChange) {
+        let same = match change {
+            StorageChange::Set(key, _) | StorageChange::Remove(key) => {
+                self.last.as_ref() == Some(key)
+            }
+            StorageChange::Clear => true,
+        };
+        if same && self.within.take().is_some() {
+            self.pending.push(b'"');
+        }
+    }
+
+    /// The next [`REWRITE_STEP`] of the file, and whether it is the last.
+    fn part(&mut self, entries: &BTreeMap<String, String>) -> (Vec<u8>, bool) {
+        let mut out = std::mem::take(&mut self.pending);
+        if let (Some(at), Some(key)) = (self.within.take(), &self.last) {
+            self.within = push_value(&mut out, &entries[key], at);
+        }
+        let after = match &self.last {
+            Some(key) => Bound::Excluded(key.as_str()),
+            None => Bound::Unbounded,
+        };
+        let mut first = self.last.is_none();
+        let mut last = None;
+        let mut rest = entries.range::<str, _>((after, Bound::Unbounded));
+        let done = loop {
+            if self.within.is_some() || out.len() >= REWRITE_STEP {
+                break false;
+            }
+            let Some((key, value)) = rest.next() else {
+                break true;
+            };
+            if !std::mem::take(&mut first) {
+                out.push(b',');
+            }
+            serde_json::to_writer(&mut out, key).expect("strings serialize");
+            out.extend(b":\"");
+            self.within = push_value(&mut out, value, 0);
+            last = Some(key);
+        };
+        if let Some(key) = last {
+            self.last = Some(key.clone());
+        }
+        if done {
+            out.push(b'}');
+        }
+        (out, done)
+    }
+}
+
+/// Appends `value` from `at` on to `out` as the rest of a JSON string, as
+/// far as `out` has room in [`REWRITE_STEP`], returning where it stopped
+/// when that is before the end.
+fn push_value(out: &mut Vec<u8>, value: &str, at: usize) -> Option<usize> {
+    let mut end = value.len().min(at + REWRITE_STEP.saturating_sub(out.len()));
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    let from = out.len();
+    serde_json::to_writer(&mut *out, &value[at..end]).expect("strings serialize");
+    // Without the quotes around the part.
+    out.copy_within(from + 1.., from);
+    out.truncate(out.len() - 2);
+    if end < value.len() {
+        return Some(end);
+    }
+    out.push(b'"');
+    None
 }
 
 impl Journal {
@@ -400,6 +584,104 @@ impl Journal {
             log_len: loaded.log_len,
             log: None,
             behind: false,
+            due: loaded.stale.then(|| Instant::now() + REMOVED_AFTER),
+            rewritten: None,
+            rewrite: None,
+        }
+    }
+
+    /// When [`Self::rewrite_due`] has something to do.
+    fn next_step(&self) -> Option<Instant> {
+        self.rewrite
+            .as_ref()
+            .map(|rewrite| rewrite.next)
+            .or(self.due)
+    }
+
+    /// Takes the next step of rewriting the file, when it is time at `now`.
+    fn rewrite_due(&mut self, now: Instant) -> std::io::Result<()> {
+        if self.next_step().is_none_or(|next| now < next) {
+            return Ok(());
+        }
+        if self.rewrite.is_none() {
+            self.rewritten = Some(now);
+            self.due = None;
+        }
+        let began = Instant::now();
+        let stepped = self.step(now);
+        if stepped.is_err() {
+            // The log still holds every change, so they go on being
+            // appended, even where the disk has no room for the whole file.
+            self.abandon_rewrite(now);
+            let log = std::fs::metadata(log_path(&self.path));
+            self.behind |= !log.is_ok_and(|log| log.len() >= self.log_len);
+        } else if let Some(rewrite) = &mut self.rewrite {
+            let took = began.elapsed();
+            rewrite.next = now + took + (took * REWRITE_PAUSE).min(REMOVED_AFTER);
+        }
+        stepped
+    }
+
+    /// Leaves the file as it is, to try again later.
+    fn abandon_rewrite(&mut self, now: Instant) {
+        self.due = Some(now + REMOVED_EVERY);
+        if self.rewrite.take().is_some() {
+            // What was written of it takes room the log may need.
+            let _ = std::fs::remove_file(temporary(&self.path));
+        }
+    }
+
+    fn step(&mut self, now: Instant) -> std::io::Result<()> {
+        if self.behind {
+            // The log does not hold every change.
+            return self.compact();
+        }
+        let rewrite = match &mut self.rewrite {
+            Some(rewrite) => rewrite,
+            None => self.rewrite.insert(Rewrite::new(&self.path, now)?),
+        };
+        match rewrite.stage {
+            Stage::Entries => {
+                let (bytes, done) = rewrite.part(&self.entries);
+                rewrite.file.write_all(&bytes)?;
+                // Each step waits for its own bytes, not the last for all.
+                rewrite.file.sync_data()?;
+                rewrite.len += bytes.len() as u64;
+                if done {
+                    rewrite.stage = Stage::Rename;
+                }
+                Ok(())
+            }
+            Stage::Rename => {
+                std::fs::rename(temporary(&self.path), &self.path)?;
+                rewrite.stage = Stage::Log;
+                sync_dir(&self.path)
+            }
+            Stage::Log => {
+                // Closed: Windows replaces no open file.
+                self.log = None;
+                let log = log_path(&self.path);
+                if rewrite.since.is_empty() {
+                    match std::fs::remove_file(&log) {
+                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                        _ => {}
+                    }
+                } else {
+                    let temporary = temporary(&self.path);
+                    let mut file = std::fs::File::create(&temporary)?;
+                    file.write_all(&rewrite.since)?;
+                    file.sync_all()?;
+                    std::fs::rename(&temporary, &log)?;
+                }
+                self.file_len = rewrite.len;
+                self.log_len = rewrite.since.len() as u64;
+                self.rewrite = None;
+                // A power loss may bring back the log just replaced, without
+                // the changes appended from now on.
+                let synced = sync_dir(&self.path);
+                self.behind = synced.is_err();
+                synced
+            }
         }
     }
 
@@ -407,9 +689,22 @@ impl Journal {
     /// succeeds, every change since the storage was opened is on disk.
     fn commit(&mut self, changes: impl IntoIterator<Item = StorageChange>) -> std::io::Result<()> {
         let mut lines = Vec::new();
+        let mut removed = false;
         for change in changes {
             encode(&change, &mut lines);
-            apply(&mut self.entries, change);
+            if let Some(rewrite) = &mut self.rewrite {
+                rewrite.meet(&change);
+            }
+            removed |= apply(&mut self.entries, change);
+        }
+        if removed {
+            let soon = Instant::now() + REMOVED_AFTER;
+            let large = !self.entries.is_empty() && self.file_len > LOG_MIN;
+            let due = match self.rewritten.filter(|_| large) {
+                Some(last) => soon.max(last + REMOVED_EVERY),
+                None => soon,
+            };
+            self.due = Some(self.due.map_or(due, |earlier| earlier.min(due)));
         }
         // Without a change, what failed before is tried again: a flush
         // asks whether it is on disk now.
@@ -419,10 +714,18 @@ impl Journal {
         if self.behind || self.log_len + lines.len() as u64 > self.file_len.max(LOG_MIN) {
             return self.compact();
         }
-        let appended = self.append(&lines);
+        let mut appended = self.append(&lines);
+        if appended.is_err() && self.rewrite.is_some() {
+            // It may have taken the last room on the disk.
+            self.abandon_rewrite(Instant::now());
+            self.log = None;
+            appended = self.append(&lines);
+        }
         if appended.is_err() {
             self.log = None;
             self.behind = true;
+        } else if let Some(rewrite) = &mut self.rewrite {
+            rewrite.since.extend(&lines);
         }
         appended
     }
@@ -453,12 +756,16 @@ impl Journal {
         Ok(())
     }
 
-    /// Rewrites the file with the entries, and removes the log.
+    /// Rewrites the file with the entries at once, and removes the log.
     fn compact(&mut self) -> std::io::Result<()> {
         self.log = None;
+        // In place of one in steps, which has the same temporary file.
+        self.rewrite = None;
         match write(&self.path, &self.entries) {
             Ok(len) => self.file_len = len,
             Err(e) => {
+                // What was written of it takes room the log may need.
+                let _ = std::fs::remove_file(temporary(&self.path));
                 self.behind = true;
                 return Err(e);
             }
@@ -474,6 +781,7 @@ impl Journal {
         self.behind = removed.is_err();
         if removed.is_ok() {
             self.log_len = 0;
+            self.due = None;
         }
         removed
     }
@@ -482,6 +790,7 @@ impl Journal {
 /// Keeps the changes as they come, starting from `journal`'s entries, the
 /// entries [`FileStorage`] had before the first of them, once per burst,
 /// and answers the flushes in it with how that went; rewrites the file when
+/// that is [`Journal::due`], after the answers, and when
 /// the storage is dropped, leaving it alone on disk. It never reads the
 /// file itself: a read failing here would turn into an empty storage
 /// written over the app's entries.
@@ -489,7 +798,20 @@ fn run_writer(mut journal: Journal, messages: Receiver<Message>) {
     let failed = |e: &Error, path: &Path| {
         log::error!(target: "js", "the app's storage could not be written to {}: {e}", path.display());
     };
-    while let Ok(first) = messages.recv() {
+    loop {
+        if let Err(e) = journal.rewrite_due(Instant::now()) {
+            failed(&e, &journal.path);
+        }
+        let first = match journal.next_step() {
+            Some(next) => match messages.recv_deadline(next) {
+                Err(RecvTimeoutError::Timeout) => continue,
+                message => message.ok(),
+            },
+            None => messages.recv().ok(),
+        };
+        let Some(first) = first else {
+            break;
+        };
         let mut flushes = Vec::new();
         let burst = std::iter::once(first)
             .chain(messages.try_iter())
@@ -737,6 +1059,59 @@ mod tests {
         // Android's files directory is the platform's to give.
         assert_eq!(support_dir_in("android", home), None);
         assert_eq!(support_dir_in("linux", env(&[])), None);
+    }
+
+    // Unix only: `/state` is no absolute path on Windows.
+    #[cfg(unix)]
+    #[test]
+    fn state_directories_are_their_own_on_linux_only() {
+        let vars = |state: Option<&'static str>, home: Option<&'static str>| {
+            move |name: &str| {
+                match name {
+                    "XDG_STATE_HOME" => state,
+                    "XDG_DATA_HOME" => Some("/data"),
+                    "HOME" => home,
+                    "APPDATA" => Some("/appdata"),
+                    _ => None,
+                }
+                .map(PathBuf::from)
+            }
+        };
+        let home = Some("/home/a");
+        let default = Some(PathBuf::from("/home/a/.local/state"));
+        assert_eq!(
+            state_dir_in("linux", vars(Some("/state"), home)),
+            Some(PathBuf::from("/state"))
+        );
+        assert_eq!(state_dir_in("linux", vars(None, home)), default);
+        // Empty and relative values count as unset.
+        assert_eq!(state_dir_in("linux", vars(Some(""), home)), default);
+        assert_eq!(state_dir_in("linux", vars(Some("state"), home)), default);
+        assert_eq!(state_dir_in("linux", vars(None, None)), None);
+        assert_eq!(state_dir_in("linux", vars(None, Some(""))), None);
+        // A Flatpak names its own, or (before 1.13) keeps only its data.
+        let flatpak = |state| {
+            move |name: &str| match name {
+                "FLATPAK_ID" => Some(PathBuf::from("com.example.notes")),
+                _ => vars(state, home)(name),
+            }
+        };
+        assert_eq!(
+            state_dir_in("linux", flatpak(Some("/state"))),
+            Some(PathBuf::from("/state"))
+        );
+        assert_eq!(
+            state_dir_in("linux", flatpak(None)),
+            Some(PathBuf::from("/data"))
+        );
+        // The others keep what they had, whatever the variable says.
+        for os in ["macos", "ios", "windows", "android"] {
+            assert_eq!(
+                state_dir_in(os, vars(Some("/state"), home)),
+                support_dir_in(os, vars(None, home)),
+                "{os}"
+            );
+        }
     }
 
     #[test]
@@ -1049,6 +1424,210 @@ mod tests {
         std::fs::write(&file, serde_json::to_vec(&entries).unwrap()).unwrap();
         std::fs::write(dir.join("storage.log"), log).unwrap();
         assert_eq!(read(&file).unwrap().entries, entries);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What the files of the storage in `dir` hold.
+    fn on_disk(dir: &Path) -> String {
+        let read = |name| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
+        read("storage.json") + &read("storage.log")
+    }
+
+    fn set(key: &str, value: &str) -> StorageChange {
+        StorageChange::Set(key.into(), value.into())
+    }
+
+    /// Waits until the files in `dir` no longer hold `value`.
+    fn leaves_the_disk(dir: &Path, value: &str) {
+        let until = Instant::now() + REMOVED_AFTER * 90;
+        while on_disk(dir).contains(value) {
+            assert!(Instant::now() < until, "still there: {}", on_disk(dir));
+            std::thread::sleep(REMOVED_AFTER / 20);
+        }
+    }
+
+    #[test]
+    fn a_removed_value_leaves_the_disk_while_the_app_runs() {
+        let dir = scratch("removed");
+        let storage = FileStorage::open(&dir);
+        storage.write(set("kept", "here")).unwrap();
+        storage.write(set("token", "first")).unwrap();
+        flushed(&storage).unwrap();
+        assert!(on_disk(&dir).contains("first"));
+        storage
+            .write(StorageChange::Remove("token".into()))
+            .unwrap();
+        leaves_the_disk(&dir, "first");
+        storage.write(StorageChange::Clear).unwrap();
+        leaves_the_disk(&dir, "here");
+        drop(storage);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An app killed right after a removal: the next run takes the value off
+    /// the disk, once it changes something.
+    #[test]
+    fn a_value_removed_before_a_crash_leaves_the_disk_in_the_next_run() {
+        let dir = scratch("removed-crash");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("storage.json"), r#"{"kept":"1","token":"first"}"#).unwrap();
+        std::fs::write(dir.join("storage.log"), "[\"remove\",\"token\"]\n").unwrap();
+        let storage = FileStorage::open(&dir);
+        assert_eq!(storage.load().unwrap().len(), 1);
+        storage.write(set("kept", "2")).unwrap();
+        leaves_the_disk(&dir, "first");
+        drop(storage);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Rewrites the file, which is due at `now`.
+    fn rewrite(kept: &mut Journal, now: Instant) {
+        kept.rewrite_due(now).unwrap();
+        while let Some(rewrite) = &kept.rewrite {
+            let next = rewrite.next;
+            kept.rewrite_due(next).unwrap();
+        }
+    }
+
+    /// Whenever the app ends during a rewrite, and whatever changes meanwhile,
+    /// the files hold the entries.
+    #[test]
+    fn changes_during_a_rewrite_are_kept() {
+        let dir = scratch("removed-meanwhile");
+        let file = dir.join("storage.json");
+        // A value of several steps, with characters of more than a byte and
+        // ones JSON escapes.
+        let large = "\u{1f600}\n\"é".repeat(REWRITE_STEP / 3);
+        let during: [&dyn Fn(&str) -> StorageChange; 5] = [
+            &|_| set("b", "changed"),
+            &|_| StorageChange::Remove("b".into()),
+            &|_| StorageChange::Clear,
+            &|step| set(step, "new"),
+            &|step| set("d", &step.repeat(REWRITE_STEP / 2)),
+        ];
+        for (number, change) in during.into_iter().enumerate() {
+            for at in 0.. {
+                let _ = std::fs::remove_dir_all(&dir);
+                let mut kept = Journal::new(file.clone(), &Loaded::default());
+                for (key, value) in [("a", "1"), ("b", &*large), ("c", ""), ("d", "4")] {
+                    kept.commit([set(key, value)]).unwrap();
+                }
+                kept.commit([set("token", "gone"), StorageChange::Remove("token".into())])
+                    .unwrap();
+                let due = kept.due.unwrap();
+                let mut steps = 0;
+                loop {
+                    if steps == at {
+                        kept.commit([change(&format!("b{at}"))]).unwrap();
+                        assert_eq!(read(&file).unwrap().entries, kept.entries);
+                    }
+                    let next = kept.rewrite.as_ref().map_or(due, |rewrite| rewrite.next);
+                    kept.rewrite_due(next).unwrap();
+                    steps += 1;
+                    let read = read(&file).unwrap();
+                    assert!(read.entries == kept.entries, "{number}, {at}, {steps}");
+                    assert_eq!(read.log_len, kept.log_len);
+                    if kept.rewrite.is_none() {
+                        break;
+                    }
+                }
+                assert!(!on_disk(&dir).contains("gone"));
+                assert!(!temporary(&file).exists());
+                // Changes go on being appended.
+                kept.commit([set("e", "after")]).unwrap();
+                assert!(read(&file).unwrap().entries == kept.entries);
+                if at > steps {
+                    assert!(steps >= 5, "{steps}");
+                    break;
+                }
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A change that cannot be appended during a rewrite is once that has
+    /// given its room back.
+    #[test]
+    fn a_change_that_fails_during_a_rewrite_ends_it() {
+        let dir = scratch("removed-full");
+        let file = dir.join("storage.json");
+        let mut kept = Journal::new(file.clone(), &Loaded::default());
+        kept.commit([
+            set("a", "1"),
+            set("b", "2"),
+            StorageChange::Remove("a".into()),
+        ])
+        .unwrap();
+        kept.rewrite_due(kept.due.unwrap()).unwrap();
+        assert!(kept.rewrite.is_some() && temporary(&file).exists());
+        // Appending to a log open to read fails, as on a full disk.
+        kept.log = Some(std::fs::File::open(log_path(&file)).unwrap());
+        kept.commit([set("b", "3")]).unwrap();
+        assert!(kept.rewrite.is_none() && !temporary(&file).exists());
+        assert!(!kept.behind && !file.exists());
+        assert_eq!(read(&file).unwrap().entries, kept.entries);
+        let due = kept.due.unwrap();
+        rewrite(&mut kept, due);
+        assert_eq!(on_disk(&dir), r#"{"b":"3"}"#);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn removals_share_a_rewrite() {
+        let dir = scratch("removed-often");
+        let file = dir.join("storage.json");
+        let mut kept = Journal::new(file.clone(), &read(&file).unwrap());
+        // A change that removes nothing rewrites nothing.
+        kept.commit([set("a", "1"), StorageChange::Remove("b".into())])
+            .unwrap();
+        assert!(kept.due.is_none());
+        kept.commit([set("b", "2"), StorageChange::Remove("a".into())])
+            .unwrap();
+        let first = kept.due.unwrap();
+        // A later one does not put it off.
+        kept.commit([set("a", "3"), StorageChange::Remove("a".into())])
+            .unwrap();
+        assert_eq!(kept.due, Some(first));
+        kept.rewrite_due(first - REMOVED_AFTER / 2).unwrap();
+        assert!(kept.rewrite.is_none() && !file.exists());
+        rewrite(&mut kept, first);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), r#"{"b":"2"}"#);
+        assert!(kept.due.is_none() && !log_path(&file).exists());
+        // Beside large values the next waits longer, unless nothing is left.
+        kept.commit([set("large", &"x".repeat(LOG_MIN as usize))])
+            .unwrap();
+        kept.commit([set("a", "4"), StorageChange::Remove("a".into())])
+            .unwrap();
+        assert_eq!(kept.due, Some(first + REMOVED_EVERY));
+        kept.commit([StorageChange::Clear]).unwrap();
+        let last = kept.due.unwrap();
+        assert!(last < first + REMOVED_EVERY);
+        rewrite(&mut kept, last);
+        assert_eq!(on_disk(&dir), "{}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The file cannot be rewritten, but the log can be appended to: changes
+    /// are kept as before, and the rewrite is tried again.
+    #[test]
+    fn a_rewrite_that_fails_after_a_removal_leaves_the_log_in_use() {
+        let dir = scratch("removed-failed");
+        let file = dir.join("storage.json");
+        let mut kept = Journal::new(file.clone(), &read(&file).unwrap());
+        kept.commit([set("a", "1"), StorageChange::Remove("a".into())])
+            .unwrap();
+        // A directory where the temporary file goes.
+        let blocked = dir.join("storage.json.tmp");
+        std::fs::create_dir(&blocked).unwrap();
+        let due = kept.due.unwrap();
+        kept.rewrite_due(due).unwrap_err();
+        assert_eq!(kept.due, Some(due + REMOVED_EVERY));
+        kept.commit([set("b", "2")]).unwrap();
+        assert_eq!(read(&file).unwrap().entries, kept.entries);
+        std::fs::remove_dir(&blocked).unwrap();
+        rewrite(&mut kept, due + REMOVED_EVERY);
+        assert!(kept.due.is_none());
+        assert_eq!(on_disk(&dir), r#"{"b":"2"}"#);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

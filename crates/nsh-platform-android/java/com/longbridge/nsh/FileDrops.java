@@ -34,11 +34,12 @@ import java.util.List;
  * iOS. It has no enter or leave.
  *
  * <p>Android sends a drag's events to the views under it that took interest
- * when it started; the surface's view takes drags that offer content rather
+ * when it started; the root of each window (the surface's view, and a modal's
+ * content in its dialog) takes drags that offer content rather
  * than text, and its inputs leave them to it ({@link #offersFiles}). The
  * destination is the closest view under the drag, by the touch hit testing
- * ({@link TouchTracker#deepest}), that listens to `onFileDrop` and is enabled;
- * modals are windows of their own, outside this view. Moving between
+ * ({@link TouchTracker#deepest}), that listens to `onFileDrop` and is enabled.
+ * Moving between
  * destinations leaves one and enters the other; leaving the view, ending the
  * drag and dropping clear it.
  *
@@ -48,6 +49,13 @@ import java.util.List;
  * (as the picker's paths are), as {@code file:} URLs with the provider's
  * names, so the names' MIME types hold. The destination hears its leave after
  * its drop, as on the other platforms.
+ *
+ * <p>What another app drags is only its own content: the app may read a
+ * dropped file from then on, so a URI of the app's own provider and a {@code
+ * file:} path, which may name the app's private files, are left out, as from a
+ * share ({@link ShareReceiver#foreign}). A drag that started in this window
+ * with a local state ({@link DragEvent#getLocalState}) keeps both; without one,
+ * or in another window of the app, it cannot be told from another app's.
  */
 final class FileDrops implements View.OnDragListener {
     private static final String TAG = "nsh";
@@ -56,6 +64,8 @@ final class FileDrops implements View.OnDragListener {
     private final View root;
     /** The destination under the drag, 0 when none. */
     private int target;
+    /** Where {@code target} last heard the drag is, in the root's pixels; NaN before it heard any. */
+    private float overX = Float.NaN, overY = Float.NaN;
     /** The drag in progress offers files. */
     private boolean files;
     /** The drag in progress offers text only. */
@@ -85,6 +95,8 @@ final class FileDrops implements View.OnDragListener {
     public boolean onDrag(View v, DragEvent e) {
         switch (e.getAction()) {
             case DragEvent.ACTION_DRAG_STARTED:
+                // A dialog closed under the last drag heard no end of it.
+                target = 0;
                 files = offersFiles(e.getClipDescription());
                 text = !files && offersText(e.getClipDescription());
                 return files || text;
@@ -92,6 +104,7 @@ final class FileDrops implements View.OnDragListener {
                 return true;
             case DragEvent.ACTION_DRAG_LOCATION:
                 setTarget(files ? targetAt(e.getX(), e.getY()) : 0, true);
+                over(e.getX(), e.getY());
                 return true;
             case DragEvent.ACTION_DRAG_EXITED:
                 setTarget(0, true);
@@ -115,7 +128,7 @@ final class FileDrops implements View.OnDragListener {
 
     /** The destination at ({@code x}, {@code y}) of {@code root}, 0 when none. */
     static int targetAt(Mounter mounter, View root, float x, float y) {
-        for (View v = TouchTracker.deepest(root, x, y); v != null; ) {
+        for (View v = TouchTracker.target(root, x, y); v != null; ) {
             if (v instanceof Node) {
                 int id = ((Node) v).nodeId();
                 if (mounter.takesFileDrops(id)) return id;
@@ -129,7 +142,7 @@ final class FileDrops implements View.OnDragListener {
 
     /** The view at ({@code x}, {@code y}) of {@code root} that takes a drop of text, 0 when none. */
     static int textTargetAt(Mounter mounter, View root, float x, float y) {
-        for (View v = TouchTracker.deepest(root, x, y); v != null; ) {
+        for (View v = TouchTracker.target(root, x, y); v != null; ) {
             if (v instanceof Node) {
                 int id = ((Node) v).nodeId();
                 if (mounter.takesTextDrops(id)) return id;
@@ -175,12 +188,35 @@ final class FileDrops implements View.OnDragListener {
         if (id == target) return;
         int previous = target;
         target = id;
+        overX = overY = Float.NaN;
         if (leave && previous != 0 && mounter.wants(previous, Native.FILE_DRAG_LEAVE)) {
             mounter.event(previous, Native.FILE_DRAG_LEAVE);
         }
         if (id != 0 && mounter.wants(id, Native.FILE_DRAG_ENTER)) {
             mounter.fileDrop(id, Native.FILE_DRAG_ENTER, new String[0], 0, 0);
         }
+    }
+
+    /** The drag is at ({@code x}, {@code y}) of the root: its destination hears a move once, not a rest. */
+    private void over(float x, float y) {
+        if (target == 0 || (x == overX && y == overY)) return;
+        overX = x;
+        overY = y;
+        over(mounter, root, target, x, y);
+    }
+
+    /**
+     * {@code onFileDragOver} of {@code id}, if it listens: a drag of files is at ({@code x}, {@code y}) of
+     * {@code root}. A {@link DragEvent} says neither the keys held nor what drags: no keys and a finger.
+     */
+    static void over(Mounter mounter, View root, int id, float x, float y) {
+        View v = mounter.views.get(id);
+        long handle = mounter.handle();
+        if (v == null || handle == 0 || !mounter.wants(id, Native.FILE_DRAG_OVER)) return;
+        float[] at = {x, y};
+        TouchTracker.toLocal(root, v, at);
+        float d = mounter.density;
+        Native.mouse(handle, id, Native.FILE_DRAG_OVER, at[0] / d, at[1] / d, x / d, y / d, 0, 0);
     }
 
     /**
@@ -208,15 +244,29 @@ final class FileDrops implements View.OnDragListener {
         target = 0;
         Context context = root.getContext();
         Activity activity = activity(context);
-        DragAndDropPermissions permissions = activity != null ? activity.requestDragAndDropPermissions(e) : null;
+        DragAndDropPermissions permissions = null;
+        try {
+            if (activity != null) permissions = activity.requestDragAndDropPermissions(e);
+        } catch (RuntimeException refused) {
+            // The app that drags may not grant what it named: what can be read without it is.
+            Log.w(TAG, "no permission for the dropped files", refused);
+        }
+        DragAndDropPermissions held = permissions;
+        boolean local = e.getLocalState() != null;
         ContentResolver resolver = context.getContentResolver();
         File cache = context.getCacheDir();
         new Thread(() -> {
             String[] copied;
             try {
-                copied = copy(resolver, uris, cache);
+                if (!local) {
+                    java.util.Set<String> own = ShareReceiver.ownAuthorities(context);
+                    if (uris.removeIf(uri -> !ShareReceiver.foreign(uri, own))) {
+                        Log.w(TAG, "left out dropped files that are not the other app's content");
+                    }
+                }
+                copied = uris.isEmpty() ? new String[0] : copy(resolver, uris, cache);
             } finally {
-                if (permissions != null) permissions.release();
+                if (held != null) held.release();
             }
             root.post(() -> deliver(id, copied, x, y));
         }, "nsh-file-drop").start();
@@ -276,7 +326,12 @@ final class FileDrops implements View.OnDragListener {
             name = "file";
         }
         if (name.lastIndexOf('.') <= 0) {
-            String type = resolver.getType(uri);
+            String type = null;
+            try {
+                type = resolver.getType(uri);
+            } catch (RuntimeException e) {
+                // Refused, or the provider failed: the copy says which.
+            }
             String extension = type != null ? MimeTypeMap.getSingleton().getExtensionFromMimeType(type) : null;
             if (extension != null) name = name + "." + extension;
         }

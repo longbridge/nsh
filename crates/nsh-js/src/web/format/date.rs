@@ -117,6 +117,13 @@ impl Format {
             HourCycle::H23
         })
     }
+
+    /// Whether the minute has two digits whatever style was asked for:
+    /// next to the hour, and before seconds where the language pads it
+    /// there (`04:05`).
+    pub(crate) fn pads_minute(&self, dates: &Dates) -> bool {
+        self.hour.is_some() || (self.second.is_some() && !dates.short_minute)
+    }
 }
 
 /// A day of the proleptic Gregorian calendar and a time of day.
@@ -189,7 +196,8 @@ fn gmt_name(offset: i32, long: bool) -> String {
 
 /// The name `style` writes a zone by: the abbreviation (`EST`) or long name
 /// (`Eastern Standard Time`) the locale writes where it has one, else the
-/// offset (`GMT+5:30`, `GMT+05:30`).
+/// offset (`GMT+5:30`, `GMT+05:30`). UTC is `UTC` but where its offset is
+/// asked for.
 fn zone_name(
     zone: Zone,
     offset: i32,
@@ -197,18 +205,16 @@ fn zone_name(
     long: Option<&str>,
     style: ZoneName,
 ) -> String {
-    if zone == Zone::Utc {
-        return "UTC".to_owned();
-    }
     match style {
+        ZoneName::ShortOffset => gmt_name(offset, false),
+        ZoneName::LongOffset => gmt_name(offset, true),
+        _ if zone == Zone::Utc => "UTC".to_owned(),
         ZoneName::Short | ZoneName::ShortGeneric | ZoneName::LongGeneric => abbr
             .filter(|a| !a.is_empty())
             .map_or_else(|| gmt_name(offset, false), str::to_owned),
         ZoneName::Long => long
             .filter(|name| !name.is_empty())
             .map_or_else(|| gmt_name(offset, true), str::to_owned),
-        ZoneName::ShortOffset => gmt_name(offset, false),
-        ZoneName::LongOffset => gmt_name(offset, true),
     }
 }
 
@@ -451,7 +457,7 @@ fn time_parts(
         if !clock.is_empty() {
             literal(&mut clock, ":");
         }
-        let value = if f.hour.is_some() {
+        let value = if f.pads_minute(dates) {
             pad2(c.minute)
         } else {
             num(c.minute, style)
@@ -1117,6 +1123,22 @@ mod tests {
         assert_eq!(fmt("en-US", both), "10/16/2026, 3:04:05 PM");
         assert_eq!(fmt("ja-JP", both), "2026/10/16 15:04:05");
         assert_eq!(fmt("ko-KR", both), "2026. 10. 16. 오후 3:04:05");
+    }
+
+    #[test]
+    fn minutes_before_seconds_have_two_digits() {
+        let time = Format { hour: None, ..TIME };
+        assert_eq!(fmt("en-US", time), "04:05");
+        assert_eq!(fmt("de-DE", time), "04:05");
+        assert_eq!(fmt("ja-JP", time), "04:05");
+        // Persian writes the minute as it is.
+        assert_eq!(fmt("fa-IR", time), "۴:۰۵");
+        // A minute without seconds is not a clock reading.
+        let minute = Format {
+            second: None,
+            ..time
+        };
+        assert_eq!(fmt("en-US", minute), "4");
     }
 
     #[test]

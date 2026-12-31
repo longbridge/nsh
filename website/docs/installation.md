@@ -112,6 +112,7 @@ nsh component remove gpui
 | Component | Provides | Platforms |
 |---|---|---|
 | `android`, `android-symbols` | Android runtime (`--target android`) and crash symbols | All |
+| `android-link-kit` | Tree-shaking of packaged TSX apps for Android | All |
 | `ios` | iOS and Mac Catalyst runtimes (Intel Macs: simulator and Catalyst only via Xcode 16.4 / iOS 18 SDK; `nsh package --target ios` requires Apple silicon) | macOS |
 | `web` | Web runtime (`--target web`) | All |
 | `gpui`, `tui` | [GPUI](./gpui.md) and terminal (`--target tui`) dev hosts | All |
@@ -139,13 +140,22 @@ irm https://huacnlee.github.io/cargo/install.ps1 | iex
 
 ## Updating
 
-Update `nsh` and its installed components with:
+Upgrade `nsh` and its installed components with:
 
 ```sh
 nsh upgrade
 ```
 
-Switch channels with `nsh upgrade nightly` or `nsh upgrade stable`. Homebrew, Scoop and mise update through their own package managers (`brew upgrade nsh`, `scoop update nsh`, `mise upgrade`). Check the [upgrade guide](https://nsh.dev/releases/upgrade) for breaking changes across stable releases.
+Switch channels with:
+
+```sh
+nsh upgrade --nightly   # the latest nightly build
+nsh upgrade --stable    # the latest release
+```
+
+The channel you leave stays installed in `~/.nsh/channels` (`%LOCALAPPDATA%\nsh\channels` on Windows) with its components, so switching back downloads only what is newer. Delete that directory to free its space.
+
+Homebrew, Scoop and mise update through their own package managers (`brew upgrade nsh`, `scoop update nsh`, `mise upgrade`). Check the [upgrade guide](https://nsh.dev/releases/upgrade) for breaking changes across stable releases.
 
 <details>
 <summary>Updating from 0.7.1 or 0.7.2 on macOS (#4002)</summary>

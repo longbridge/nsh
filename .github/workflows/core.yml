@@ -37,6 +37,7 @@ on:
       - "tests/compat/rust/generic-maps/native/**"
       - "tests/compat/rust/tagged-enum/native/**"
       - "crates/nsh-platform-android/java/com/longbridge/nsh/Native.java"
+      - "crates/nsh-platform-web/tests/native-exports.txt"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".cargo/**"
@@ -62,9 +63,6 @@ env:
   CARGO_PROFILE_DEV_DEBUG: "0"
   # The toolchain file's iOS and Android targets are only the release's.
   RUSTUP_TOOLCHAIN: stable
-  # The tests run longer than they compile (docs/dev/workflow.md "CI").
-  # Overflow checks and debug assertions stay on.
-  CARGO_PROFILE_DEV_OPT_LEVEL: "1"
   # The bundler as the command line builds it (`bundle`: rolldown and the
   # whole pipeline), so its tests all run.
   PACKAGES: >-
@@ -104,8 +102,9 @@ jobs:
 
       - name: Setup Rust
         if: runner.environment == 'github-hosted'
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: clippy
           # The web runtime builds the core for WebAssembly (step below).
           targets: wasm32-unknown-unknown
@@ -136,6 +135,11 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets $PACKAGES -- -D warnings
 
+      # A crate built together with NSH can turn this feature on, and what
+      # NSH hands to QuickJS must then be `Send`.
+      - name: Check with quickjs-jit's `parallel`
+        run: cargo check -p nsh-js --features rquickjs/parallel
+
       - name: Test
         run: cargo test $PACKAGES
 
@@ -144,5 +148,11 @@ jobs:
       # crc32fast, httpdate). A misplaced `cfg` broke every web build once
       # (#2684) and only the website's main-only workflow could notice; a
       # check here catches it on the pull request, on Linux only.
+      #
+      # With the taffy features an app's other dependencies may turn on: Cargo
+      # builds one taffy with all of them, and they add variants to the enums
+      # nsh-core matches (#966, #8052). The steps above check without them.
       - name: Check WebAssembly
-        run: cargo check -p nsh-core -p nsh-base --all-features --target wasm32-unknown-unknown
+        run: >-
+          cargo check -p nsh-core -p nsh-base --all-features --target wasm32-unknown-unknown
+          --features taffy/calc,taffy/flexbox_balance,taffy/float_layout,taffy/grid_lanes

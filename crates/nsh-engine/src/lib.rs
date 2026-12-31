@@ -16,11 +16,20 @@ mod access;
 mod app_directory;
 mod cache;
 mod error;
+#[cfg(not(all(feature = "shader", feature = "link-gates")))]
 #[cfg_attr(not(feature = "shader"), path = "gpu_off.rs")]
 pub mod gpu;
 // Where shader frames go: read back, or on surfaces the backend shows.
 #[cfg(feature = "shader")]
 mod frames;
+#[cfg(all(feature = "shader", feature = "link-gates"))]
+#[allow(unreachable_pub, dead_code, unused_imports)]
+#[path = "gpu_off.rs"]
+mod gpu_off;
+#[cfg(all(feature = "shader", feature = "link-gates"))]
+#[allow(unreachable_pub, dead_code, unused_imports)]
+#[path = "gpu.rs"]
+mod gpu_real;
 mod host_channel;
 mod host_profile;
 mod local_storage;
@@ -30,9 +39,23 @@ pub mod logging;
 pub mod net;
 pub mod perf;
 mod script;
+#[cfg(not(all(feature = "shader", feature = "link-gates")))]
 #[cfg_attr(not(feature = "shader"), path = "shader_off.rs")]
 pub mod shader;
 mod shader_frame;
+#[cfg(all(feature = "shader", feature = "link-gates"))]
+#[doc(hidden)]
+pub mod shader_gates;
+#[cfg(all(feature = "shader", feature = "link-gates"))]
+pub use shader_gates::{gpu, shader};
+#[cfg(all(feature = "shader", feature = "link-gates"))]
+#[allow(unreachable_pub, dead_code, unused_imports)]
+#[path = "shader_off.rs"]
+mod shader_off;
+#[cfg(all(feature = "shader", feature = "link-gates"))]
+#[allow(unreachable_pub, dead_code, unused_imports)]
+#[path = "shader.rs"]
+mod shader_real;
 #[cfg(all(feature = "shader", any(target_vendor = "apple", windows)))]
 #[cfg_attr(windows, path = "shader_surfaces_windows.rs")]
 mod shader_surfaces;
@@ -76,6 +99,7 @@ use nsh_core::{
     PayloadValue, TextEngine,
     element::{JsEvent, header::MenuLifetime},
     platform::content_type,
+    selection::{AreaTexts, Reach},
     time::Instant,
 };
 pub use nsh_core::{
@@ -270,6 +294,22 @@ impl App {
         }
     }
 
+    /// What the app may reach: a JS app its policy's grant, a Rust app what
+    /// its root declares (`nsh.json` `capabilities`); either without a
+    /// declaration what an app without one reaches. The engine and the
+    /// platforms' web views and image loads all check this one.
+    #[doc(hidden)]
+    pub fn access(&self) -> Access {
+        match self {
+            App::Rust(root) => Policy {
+                declared: root.capabilities_ref().cloned(),
+                ..Policy::default()
+            }
+            .access(),
+            App::Js(bundle) => bundle.policy.access(),
+        }
+    }
+
     /// The main window's launch options (`nsh.json` `"window"`): a JS app's
     /// bundle's ([`Bundle::main_window`]), a Rust app's root's
     /// ([`nsh_core::element::Root::main_window`]). Runners open the main
@@ -334,6 +374,10 @@ pub struct Bundle {
     /// Path to a sibling `bundle.js.map` recorded by [`Bundle::read_trusted`]
     /// and read lazily only if stack trace symbolication needs it.
     pub(crate) source_map_path: Option<std::path::PathBuf>,
+    /// The file [`Bundle::read_trusted`] read the code from, which
+    /// [`updates::Launcher`] reads again.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    pub(crate) path: Option<std::path::PathBuf>,
     /// What the code may do.
     pub policy: Policy,
     /// What relative request URLs resolve against (the page's URL on the
@@ -361,9 +405,11 @@ pub struct Bundle {
     pub package: Option<Arc<PackageInfo>>,
     /// The update configuration `nsh/updater` reads (`nsh-updater.json`,
     /// as `nsh package` wrote it), from the installed app's own resources;
-    /// `None`: the file among the app's assets, if any. A packaged app
-    /// running a newer package of its code sets the shipped one
-    /// (`updates::launch`).
+    /// `None`: the file among the app's assets, if any, except for a signed
+    /// package ([`Bundle::package`]), whose assets are not the installed
+    /// app's; empty: none, whatever the assets hold (code a host loads from
+    /// outside its own resources). A packaged app running a newer package
+    /// of its code sets the shipped one (`updates::launch`).
     pub updater_config: Option<Arc<[u8]>>,
     /// Told how the app fares, while it has not proved it runs: a package
     /// of a packaged app's code running for the first time
@@ -393,6 +439,15 @@ pub struct Bundle {
     /// ([`host_profile()`]) runs none of its code and reports why.
     #[cfg(feature = "js-core")]
     pub(crate) requirements: Option<Arc<nsh_package::Requirements>>,
+    /// What launches the app again ([`Bundle::launcher`]).
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    pub(crate) launcher: Option<Arc<updates::Launcher>>,
+    /// Counts the app a launch picked until its engine starts.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    pub(crate) picked: updates::Picked,
+    /// What runs the app's launcher in this bundle's place
+    /// ([`Bundle::with_relaunch`]).
+    relaunch: Option<Relaunch>,
     #[cfg(feature = "js-core")]
     coverage: Option<CoverageSink>,
 }
@@ -487,7 +542,7 @@ pub const TRIAL_PERIOD: Duration = Duration::from_secs(10);
 /// A run on trial ([`Bundle::trial`]): the engine tells it once whether
 /// the app is healthy or failed (later calls are its to ignore). A crash
 /// of the process tells it nothing, nor does an engine or a main thread
-/// that hangs.
+/// that hangs, nor an engine that stops by cutting a script off.
 pub trait Trial: Send + Sync + std::fmt::Debug + 'static {
     /// The app ran [`TRIAL_PERIOD`] past its first frame, or its engine
     /// stopped after the first frame, without a fatal error. Past the
@@ -586,6 +641,16 @@ impl Policy {
     }
 }
 
+/// [`Bundle::with_relaunch`].
+#[derive(Clone)]
+struct Relaunch(Arc<dyn Fn() -> bool + Send + Sync>);
+
+impl std::fmt::Debug for Relaunch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Relaunch")
+    }
+}
+
 /// The code of a bundle.
 #[derive(Debug, Clone)]
 pub enum BundleCode {
@@ -616,6 +681,8 @@ impl Bundle {
             code: BundleCode::Bytecode(bytes),
             source_map: None,
             source_map_path: None,
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            path: None,
             #[cfg(feature = "js-core")]
             coverage: None,
             policy: Policy::default(),
@@ -635,6 +702,11 @@ impl Bundle {
             unloaded_extensions: Vec::new(),
             #[cfg(feature = "js-core")]
             requirements: None,
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            launcher: None,
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            picked: updates::Picked::default(),
+            relaunch: None,
         }
     }
 
@@ -644,6 +716,8 @@ impl Bundle {
             code: BundleCode::Source(code),
             source_map: None,
             source_map_path: None,
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            path: None,
             #[cfg(feature = "js-core")]
             coverage: None,
             policy: Policy::default(),
@@ -663,6 +737,11 @@ impl Bundle {
             unloaded_extensions: Vec::new(),
             #[cfg(feature = "js-core")]
             requirements: None,
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            launcher: None,
+            #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+            picked: updates::Picked::default(),
+            relaunch: None,
         }
     }
 
@@ -750,6 +829,32 @@ impl Bundle {
     pub fn with_base_url(mut self, url: impl Into<Arc<str>>) -> Self {
         self.base_url = Some(url.into());
         self
+    }
+
+    /// How the platform's view runs its launcher again in this app's place,
+    /// for a platform whose apps cannot start themselves again (iOS,
+    /// Android): called on the main thread for `restartToPackage`, it stops
+    /// this app's engine first and then picks what runs, as the updates of a
+    /// running app are its engine's. Not called while another app of this
+    /// process runs from the same updates, or is about to. Without it a
+    /// downloaded package runs from the app's next start.
+    #[doc(hidden)]
+    pub fn with_relaunch(mut self, relaunch: impl Fn() + Send + Sync + 'static) -> Self {
+        self.relaunch = Some(Relaunch(Arc::new(move || {
+            relaunch();
+            true
+        })));
+        self
+    }
+
+    /// What picked this bundle ([`updates::launch`]), to pick again in the
+    /// same process, its paths resolved now: for the platform's view as it
+    /// loads the bundle. `None` when the app takes no updates or its shipped
+    /// bundle came from no file.
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    #[doc(hidden)]
+    pub fn launcher(&self) -> Option<updates::Launcher> {
+        self.launcher.as_ref()?.resolved()
     }
 
     /// Replaces the policy.
@@ -850,6 +955,10 @@ impl Bundle {
         bundle.system_paths.plugin_dir = nsh_core::access::canonicalize(path)?
             .parent()
             .map(std::path::Path::to_path_buf);
+        #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+        {
+            bundle.path = Some(path.to_owned());
+        }
         Ok(bundle)
     }
 }
@@ -1134,6 +1243,21 @@ pub trait MountSink: Send + 'static {
         false
     }
 
+    /// [`Self::decode_icons`] is to be called.
+    #[doc(hidden)]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn needs_icons(&self) -> bool {
+        false
+    }
+
+    /// Called on the engine's thread before the batch that shows `icons`
+    /// ([`Core::mounted_icons`]) is submitted, when it shows any: a platform
+    /// that has them decoded now shows them in the batch's frame, and not
+    /// one or more after the text beside them.
+    #[doc(hidden)]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn decode_icons(&self, _icons: Vec<nsh_core::image::Request>) {}
+
     /// Include the states views show as parts of a control
     /// ([`nsh_core::MountItem::ProjectStates`]): for a platform that marks
     /// a list's highlighted option itself, as a terminal does.
@@ -1253,6 +1377,8 @@ struct UpdaterOverNetwork {
     config: Option<Arc<[u8]>>,
     /// [`Bundle::package`].
     running: Option<Arc<PackageInfo>>,
+    /// [`Bundle::with_relaunch`].
+    relaunch: Option<Relaunch>,
     /// The run's extensions ([`ExtensionStates`]).
     extensions: ExtensionStates,
     /// [`Bundle::policy`]: what an extension may declare at most.
@@ -1327,6 +1453,7 @@ impl UpdaterOverNetwork {
             assets,
             config: bundle.updater_config.clone(),
             running: bundle.package.clone(),
+            relaunch: bundle.relaunch.clone(),
             extensions,
             policy: Some(bundle.policy.clone()),
             #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
@@ -1346,6 +1473,7 @@ impl UpdaterOverNetwork {
             assets: Some(assets?),
             config: None,
             running: None,
+            relaunch: None,
             extensions: ExtensionStates::default(),
             policy: None,
             // A Rust app takes no packages of its code.
@@ -1372,9 +1500,14 @@ const _: () = assert!(
 impl nsh_core::runtime::UpdaterHost for UpdaterOverNetwork {
     fn config(&self) -> Option<Vec<u8>> {
         if let Some(config) = &self.config {
-            return Some(config.to_vec());
+            return (!config.is_empty()).then(|| config.to_vec());
         }
-        // Only a package has it; a dev server answers nothing for it.
+        // A package the host opened itself is not the installed app: it has
+        // nothing to update, whatever its assets hold.
+        if self.running.is_some() {
+            return None;
+        }
+        // Only a packaged app has it; a dev server answers nothing for it.
         self.assets.as_ref()?.read("asset:/nsh-updater.json").ok()
     }
 
@@ -1388,6 +1521,10 @@ impl nsh_core::runtime::UpdaterHost for UpdaterOverNetwork {
 
     fn runs_packages(&self) -> bool {
         cfg!(all(feature = "js-core", not(target_arch = "wasm32")))
+    }
+
+    fn relaunch(&self) -> Option<Arc<dyn Fn() -> bool + Send + Sync>> {
+        self.relaunch.as_ref().map(|relaunch| relaunch.0.clone())
     }
 
     #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
@@ -1662,6 +1799,27 @@ pub trait Network: Send + Sync + 'static {
     /// Starts `request`: its response head, then its body in chunks as they
     /// arrive, are reported to `events`.
     fn fetch(&self, request: HttpRequest, events: FetchEvents) -> Box<dyn FetchTask>;
+
+    /// [`Network::fetch`] for a request made with `credentials: "omit"`: it
+    /// goes without the cookies the stack keeps, and the stack keeps none of
+    /// its answer. As `fetch` unless a stack that keeps cookies says
+    /// otherwise.
+    #[doc(hidden)]
+    fn fetch_without_cookies(
+        &self,
+        request: HttpRequest,
+        events: FetchEvents,
+    ) -> Box<dyn FetchTask> {
+        self.fetch(request, events)
+    }
+
+    /// How the images of an app on this stack download, when not as the
+    /// process's do: with the cookies of its `fetch`.
+    #[doc(hidden)]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn image_transport(&self) -> Option<Arc<dyn nsh_core::image::loader::Transport>> {
+        None
+    }
 }
 
 /// Reads the app's bundled files (`asset:/…` URIs): from the app's
@@ -1981,6 +2139,7 @@ impl EnvironmentPins {
         }
         if let Some(scale) = self.font_scale.filter(|s| s.is_finite() && *s > 0.0) {
             environment.font_scale = scale;
+            environment.font_curve = None;
         }
         if let Some(safe_area) = self.safe_area {
             environment.safe_area = safe_area;
@@ -2137,6 +2296,25 @@ fn data_dir(config: &EngineConfig) -> Option<std::path::PathBuf> {
     })
 }
 
+/// Counts the engine of `config` among the apps that run from the same
+/// updates (from its launch on, when one picked it), and has the app
+/// launched again in its place only while it is the one
+/// ([`Bundle::with_relaunch`]).
+#[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+fn runs_from_updates(config: &mut EngineConfig) -> Option<updates::Running> {
+    let updates = data_dir(config)?.join(updates::DIR);
+    let App::Js(bundle) = &mut config.app else {
+        return None;
+    };
+    if let Some(Relaunch(relaunch)) = bundle.relaunch.take() {
+        let updates = updates.clone();
+        bundle.relaunch = Some(Relaunch(Arc::new(move || {
+            !updates::shared(&updates) && relaunch()
+        })));
+    }
+    Some(bundle.picked.start(updates))
+}
+
 /// The context for Rust code, with the app's native directories resolved
 /// before the first synchronous module call or component runs.
 fn app_context(config: &EngineConfig) -> EngineContext {
@@ -2219,12 +2397,47 @@ const MAX_ADVANCE_ROUNDS: usize = 100_000;
 /// once): a task that keeps waking itself leaves the engine busy.
 const MAX_FLUSH_ROUNDS: usize = 64;
 
+/// How long a copy waits for the engine ([`EngineControl::selection_copy`]).
+#[cfg(not(target_arch = "wasm32"))]
+const AREA_TEXTS_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// How many turns wait for the rows of a selection to be rendered: one that
+/// fails to render waits for good.
+const AREA_ROW_ROUNDS: u32 = 8;
+
+/// Takes the answer of a [`Message::AreaTexts`], on the engine's thread.
+type AreaReply = Box<dyn FnOnce(Option<AreaTexts>) + Send>;
+
+/// What waits for the rows of a selectable view that are selected to be
+/// rendered ([`nsh_core::Core::ask_area_rows`]).
+#[derive(Default)]
+struct AreaWaits {
+    /// Copies ([`Message::AreaTexts`]).
+    copies: Vec<(NodeId, Reach, AreaReply)>,
+    /// Views' `onSelectionChange`s, whose text would lack the rows: the
+    /// last one of each.
+    selections: Vec<(NodeId, EventPayload)>,
+    /// The turns waited so far.
+    rounds: u32,
+}
+
+impl AreaWaits {
+    fn is_empty(&self) -> bool {
+        self.copies.is_empty() && self.selections.is_empty()
+    }
+}
+
 enum Message {
     TrayMenu(u32, Box<dyn FnOnce() + Send>),
     Event(NodeId, EventKind, EventPayload, Option<Arc<MenuLifetime>>),
     Scroll(NodeId, Point<Points>, u32),
     KeyScrolled(NodeId, nsh_core::scroll::KeyMove),
     Kept(Vec<NodeId>),
+    /// All the texts of a selectable view, for a copy, once the rows the
+    /// selection takes are rendered.
+    AreaTexts(NodeId, Reach, AreaReply),
+    /// Rows asked for a selection may be rendered now ([`AreaWaits`]).
+    AreaRows,
     ContentCulling(bool),
     InputScroll(NodeId, Point<Points>, Size<Points>, Size<Points>),
     InputComposing(NodeId, Option<String>),
@@ -2343,6 +2556,8 @@ enum Message {
     CallerEvent(String, nsh_core::JsonValue),
     /// The embedding app's answer to call `.0` (`host.call`).
     HostReply(u64, Result<nsh_core::JsonValue, String>),
+    /// What the test's function for call `.0` of a stand-in threw.
+    ModuleFakeThrew(u64, Box<nsh_core::element::Exception>),
     /// The embedding app's answer to call `.0` the core made
     /// ([`nsh_core::element::host_call`], and JS's calls without a
     /// channel of their own).
@@ -2376,7 +2591,7 @@ impl Message {
     /// Whether the platform sends this once a display frame while something
     /// moves, for the engine to answer within that frame: a frame it asked
     /// for, a scroll, a zoom, a window being resized, a gesture or a mouse
-    /// moving over a view that listens. A collection between two of them
+    /// (or a file drag) moving over a view that listens. A collection between two of them
     /// drops frames ([`IDLE_GC_LONGEST_ANIMATING`]).
     fn paces_frames(&self) -> bool {
         matches!(
@@ -2391,6 +2606,7 @@ impl Message {
                     _,
                     EventKind::Touch
                         | EventKind::MouseMove
+                        | EventKind::FileDragOver
                         | EventKind::Wheel
                         | EventKind::Pinch
                         | EventKind::BackProgress
@@ -2505,6 +2721,9 @@ pub struct EngineControl {
     /// The input modality last sent ([`Self::set_input_modality`]), shared
     /// by every clone: 0 none, else 1 + the modality.
     modality: Arc<std::sync::atomic::AtomicU8>,
+    /// Some content has no native view ([`nsh_core::Core::culls_now`]), as
+    /// of the last turn.
+    culls: Arc<std::sync::atomic::AtomicBool>,
     /// What cleans a download's staging directory when the engine is gone
     /// and an event cannot be delivered: the platform's last stop
     /// acknowledgement goes here.
@@ -2572,6 +2791,63 @@ impl EngineControl {
     /// the last call's; none releases them.
     pub fn keep_rendered(&self, nodes: Vec<NodeId>) {
         let _ = self.tx.send(Message::Kept(nodes));
+    }
+
+    /// The copy, as text and HTML, of selection `model` of selectable view
+    /// `area`: the platform's own of its views, `mounted`, or one of the
+    /// core's texts where the selection takes some with no view, as scroll
+    /// views make those near their viewport only ([`Core::area_texts`]).
+    /// `mounted` runs while the engine looks; the platform's thread then
+    /// waits for the answer, [`AREA_TEXTS_TIMEOUT`] at most.
+    ///
+    /// [`Core::area_texts`]: nsh_core::Core::area_texts
+    #[doc(hidden)]
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn selection_copy(
+        &self,
+        area: NodeId,
+        model: &nsh_core::selection::SelectionModel,
+        mounted: impl FnOnce() -> (String, Option<String>),
+    ) -> (String, Option<String>) {
+        let (reply, answer) = std::sync::mpsc::channel();
+        let asked = self.selection_texts(area, model, move |texts| {
+            let _ = reply.send(texts);
+        });
+        let copy = mounted();
+        if !asked {
+            return copy;
+        }
+        match answer.recv_timeout(AREA_TEXTS_TIMEOUT) {
+            Ok(texts) => texts
+                .and_then(|texts| model.copy_in(&texts))
+                .unwrap_or(copy),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                log::warn!(
+                    "the app was busy: only the part of the selection near the viewport is copied"
+                );
+                copy
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => copy,
+        }
+    }
+
+    /// Hands `done`, on the engine's thread, all the texts of selectable
+    /// view `area` if selection `model` takes some with no view, else
+    /// `None`: [`Self::selection_copy`] for who does not wait. False, `done`
+    /// never called, when every text has a view.
+    #[doc(hidden)]
+    pub fn selection_texts(
+        &self,
+        area: NodeId,
+        model: &nsh_core::selection::SelectionModel,
+        done: impl FnOnce(Option<AreaTexts>) + Send + 'static,
+    ) -> bool {
+        self.culls.load(std::sync::atomic::Ordering::Relaxed)
+            && model.reach().is_some_and(|reach| {
+                self.tx
+                    .send(Message::AreaTexts(area, reach, Box::new(done)))
+                    .is_ok()
+            })
     }
 
     /// Whether scroll views make the native views of their content as it
@@ -2961,10 +3237,12 @@ pub struct Engine {
     panicked: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Serializes shutdown with the embedding app's sends.
     host: HostChannel,
-    /// Interrupts running JS when the engine stops.
+    /// Interrupts running JS and cuts the turn under way short when the
+    /// engine stops.
     stop: Arc<std::sync::atomic::AtomicBool>,
     /// The app has quit listeners (`on_app_quit`, `Application.on("quit")`):
-    /// a drop gives them [`QUIT_TIMEOUT`] before interrupting JS.
+    /// a drop gives them [`QUIT_TIMEOUT`] before interrupting JS. So it does
+    /// for a run on trial, which does not pass with a script cut off.
     quit_listeners: Arc<std::sync::atomic::AtomicBool>,
     /// The app's disk cache of downloaded images.
     image_cache: Option<nsh_core::image::DiskCache>,
@@ -2988,7 +3266,7 @@ impl Engine {
     /// starts: what it sends (a theme, the environment) is applied before
     /// the first frame.
     pub fn start_with<M, F, S>(
-        config: EngineConfig,
+        #[cfg_attr(not(feature = "js-core"), allow(unused_mut))] mut config: EngineConfig,
         make_text_engine: F,
         sink: S,
         setup: impl FnOnce(&EngineControl),
@@ -3004,28 +3282,37 @@ impl Engine {
         let (tx, rx) = crossbeam_channel::unbounded();
         let modality = Arc::default();
         let downloads = nsh_core::webview::downloads::DownloadCleanup::new();
+        let culls = Arc::<std::sync::atomic::AtomicBool>::default();
         setup(&EngineControl {
             tx: tx.clone(),
             modality: Arc::clone(&modality),
+            culls: culls.clone(),
             downloads: downloads.clone(),
         });
         let engine_tx = tx.clone();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let engine_stop = stop.clone();
-        let quit_listeners = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let on_trial = matches!(&config.app, App::Js(bundle) if bundle.trial.is_some());
+        let quit_listeners = Arc::new(std::sync::atomic::AtomicBool::new(on_trial));
         let engine_quit_listeners = quit_listeners.clone();
+        let engine_culls = culls.clone();
         let host = config.host.clone();
         let engine_downloads = downloads.clone();
         // Taken before `config` moves onto the thread. The hook runs after a
         // panic is caught, so it must not be read from the thread-local
         // context `run` drops while unwinding.
         let on_lost = config.context.get::<OnEnginePanic>();
+        #[cfg(feature = "js-core")]
+        let running = runs_from_updates(&mut config);
         let panicked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let thread_panicked = panicked.clone();
         let thread = std::thread::Builder::new()
             .name("nsh-engine".into())
             .stack_size(ENGINE_STACK_SIZE)
             .spawn(move || {
+                // Until the thread ends.
+                #[cfg(feature = "js-core")]
+                let _running = running;
                 let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     run(
                         config,
@@ -3034,6 +3321,7 @@ impl Engine {
                         (engine_tx, rx),
                         engine_stop,
                         engine_quit_listeners,
+                        engine_culls,
                         engine_downloads,
                         resources,
                     )
@@ -3054,6 +3342,7 @@ impl Engine {
             control: EngineControl {
                 tx,
                 modality,
+                culls,
                 downloads,
             },
             thread: Some(thread),
@@ -3096,6 +3385,30 @@ impl Engine {
                 .as_ref()
                 .is_some_and(|thread| !thread.is_finished())
     }
+
+    /// Stops the app while the headless host keeps its final state for
+    /// inspection. Test harness plumbing, not app API.
+    #[doc(hidden)]
+    pub fn __quit(&mut self) {
+        // A batch can ask to quit in the turn that registered a listener,
+        // before the engine thread has published its listener flag.
+        self.shutdown(true);
+    }
+
+    fn shutdown(&mut self, wait_for_listeners: bool) {
+        let Some(thread) = self.thread.take() else {
+            return;
+        };
+        if wait_for_listeners {
+            self.host.request_shutdown(&self.control.tx);
+            let deadline = Instant::now() + QUIT_TIMEOUT + QUIT_GRACE;
+            while !thread.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        self.host.shutdown(&self.control.tx, &self.stop);
+        let _ = thread.join();
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -3104,22 +3417,10 @@ impl Drop for Engine {
         // Dropped on the platform's main thread: a script still running is
         // aborted rather than waited for, after the app's quit listeners
         // had their time (GPUI's shutdown waits for its quit observers so).
-        if self
-            .quit_listeners
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            self.host.request_shutdown(&self.control.tx);
-            let deadline = Instant::now() + QUIT_TIMEOUT + QUIT_GRACE;
-            while self.thread.as_ref().is_some_and(|t| !t.is_finished())
-                && Instant::now() < deadline
-            {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        }
-        self.host.shutdown(&self.control.tx, &self.stop);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        self.shutdown(
+            self.quit_listeners
+                .load(std::sync::atomic::Ordering::Relaxed),
+        );
     }
 }
 
@@ -3175,6 +3476,7 @@ fn run<M: TextEngine + 'static, F: FnOnce() -> M, S: MountSink>(
     messages: (Sender<Message>, Receiver<Message>),
     stop: Arc<std::sync::atomic::AtomicBool>,
     quit_listeners: Arc<std::sync::atomic::AtomicBool>,
+    culls: Arc<std::sync::atomic::AtomicBool>,
     downloads: nsh_core::webview::downloads::DownloadCleanup,
     resources: LaunchResources,
 ) {
@@ -3199,16 +3501,22 @@ fn run<M: TextEngine + 'static, F: FnOnce() -> M, S: MountSink>(
     };
     driver.state.core.set_download_cleanup(downloads);
     driver.quit_listeners = quit_listeners;
+    driver.culls = culls;
+    driver.sync_culls();
     driver.sync_quit_listeners();
     drive(&mut driver, &rx);
     driver.quit(&rx);
-    // Stopped on purpose (a crash never gets here): a trial is over.
-    if let Some(trial) = &driver.trial {
-        trial.healthy();
-    }
-    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
-    for trial in driver.active_extension_trials.values() {
-        trial.healthy();
+    // Stopped on purpose (a crash never gets here): a trial is over. Not
+    // when the stop had to cut a script off, which may hang: the package
+    // stays on trial and the next launch goes back, as after a crash.
+    if !driver.script.as_ref().is_some_and(Script::cut_off) {
+        if let Some(trial) = &driver.trial {
+            trial.healthy();
+        }
+        #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+        for trial in driver.active_extension_trials.values() {
+            trial.healthy();
+        }
     }
     with_autorelease_pool(|| drop(driver));
 }
@@ -3302,6 +3610,7 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
         let control = EngineControl {
             tx: tx.clone(),
             modality: Arc::default(),
+            culls: Arc::default(),
             downloads: downloads.clone(),
         };
         setup(&control);
@@ -3390,7 +3699,7 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
     /// `stroke` is the adapter's own canonical shortcut stroke for this
     /// transition (what its existing shortcut matcher uses); capture
     /// matching uses it as is, never the event's `key` or `code`. `None`: a
-    /// key no shortcut names, which only `KeyCapture::All` captures.
+    /// key no shortcut names, which only a rule for every key captures.
     /// `payload` should be [`EventPayload::Key`]; any other payload is
     /// routed unchanged and the answer is false.
     #[doc(hidden)]
@@ -3596,8 +3905,11 @@ struct Driver<M: TextEngine + 'static> {
     /// and that should be accepted on clean shutdown if not yet promoted.
     #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
     active_extension_trials: std::collections::HashMap<String, Arc<updates::ExtensionTrial>>,
-    /// Tells the dropping [`Engine`] whether the app has quit listeners.
+    /// Tells the dropping [`Engine`] whether the app has quit listeners, or
+    /// is on a trial.
     quit_listeners: Arc<std::sync::atomic::AtomicBool>,
+    /// [`EngineControl::culls`].
+    culls: Arc<std::sync::atomic::AtomicBool>,
     /// The quit listeners run ([`Driver::quit`]): frames are not submitted
     /// any more.
     quitting: bool,
@@ -3628,7 +3940,7 @@ struct LaunchResources {
 
 impl LaunchResources {
     fn open(config: &EngineConfig) -> Self {
-        let access = Arc::new(app_access(&config.app));
+        let access = Arc::new(config.app.access());
         let bundle_paths = match &config.app {
             App::Js(bundle) => Some(bundle_system_paths(config, bundle)),
             App::Rust(_) => None,
@@ -3681,6 +3993,7 @@ impl<M: TextEngine + 'static> Driver<M> {
         // the UI scale (`Core::set_ui_scale`).
         let app_env = config.environment.at_ui_scale();
         let mut core = Core::new(text_engine.clone(), config.viewport / app_env.ui_scale);
+        core.set_stop_flag(stop.clone());
         core.set_ui_scale(app_env.ui_scale);
         // Explicit `<Window>` scenes default to `"platform"` (Windows and
         // Linux quit when the last window closes; macOS stays in the Dock),
@@ -3762,8 +4075,9 @@ impl<M: TextEngine + 'static> Driver<M> {
             media_files,
             // The same cache as the platform's ([`Engine::image_cache`]).
             disk: resources.image_cache,
-            // The platform's, if it set one ([`nsh_core::image::loader::set_transport`]).
-            transport: None,
+            // `None`: the platform's, if it set one
+            // ([`nsh_core::image::loader::set_transport`]).
+            transport: (config.network.as_ref()).and_then(|network| network.image_transport()),
         };
         #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
         core.set_image_context(image_context.clone());
@@ -3795,7 +4109,7 @@ impl<M: TextEngine + 'static> Driver<M> {
         core.set_audio(config.audio.clone());
         core.set_window_backend(config.windows.clone());
         core.set_login_item(config.login_item.clone());
-        core.set_font_scale(app_env.font_scale);
+        core.set_font_scaling(font_scaling(&app_env));
         core.set_class_environment(class_environment(&app_env));
         core.set_header_heights(config.header_heights.0, config.header_heights.1);
         if let Some(source) = sink.header_heights_source() {
@@ -3921,11 +4235,13 @@ impl<M: TextEngine + 'static> Driver<M> {
         let js_appearance = core.appearance();
         let state = State {
             core,
+            stop: stop.clone(),
             late_fonts,
             published_content_height: None,
             js_tokens,
             js_appearance,
             frame_requested: false,
+            area_waits: AreaWaits::default(),
             leftover_turns: 0,
             frame_turn: false,
             frames_seen: false,
@@ -3945,7 +4261,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             mouse_moves: Vec::new(),
             mouse_moved: None,
             key_path: Vec::new(),
-            sets_seen: FxHashMap::default(),
+            sets_seen: SetsSeen::default(),
             resized: None,
             roots_resized: Vec::new(),
             screen: ScreenLengths {
@@ -4022,6 +4338,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
             active_extension_trials: std::collections::HashMap::new(),
             quit_listeners: Arc::default(),
+            culls: Arc::default(),
             quitting: false,
         };
         let eval_us = match &config.app {
@@ -4861,6 +5178,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             apply_environment(script, state, env);
         }
         let turn_start = state.trace.then(Instant::now);
+        settle_area_waits(script, state);
         state.dispatch_touch_move(script);
         if state
             .next_mouse_move()
@@ -4882,7 +5200,12 @@ impl<M: TextEngine + 'static> Driver<M> {
         // renders in the commit.
         let tasks = turn_start.map(|s| s.elapsed());
         state.load_fonts(script, assets.as_deref(), &**sink);
+        // Only here: the pages this leaves are released below, before
+        // another message can reach what is in them (while quitting, by the
+        // next commit or with the core).
+        state.core.set_page_parting(true);
         let batch = state.commit(script);
+        state.core.set_page_parting(false);
         if !self.quitting
             && state.submit_mount(&**sink, batch)
             && let (Some(start), Some(tasks)) = (turn_start, tasks)
@@ -4893,6 +5216,12 @@ impl<M: TextEngine + 'static> Driver<M> {
                 start.elapsed().as_micros(),
                 tasks.as_micros(),
             );
+        }
+        // The page this turn's batch replaced is freed now that the batch is
+        // on its way (`Core::set_page_parting`).
+        if !self.quitting && state.core.has_parted_pages() {
+            let batch = state.commit(script);
+            state.submit_mount(&**sink, batch);
         }
         // The trial's period is over: the main thread answers after this
         // turn's batch, and the answer tells the trial the app is healthy
@@ -4931,6 +5260,7 @@ impl<M: TextEngine + 'static> Driver<M> {
         state.run_on_main_thread(&**sink);
         self.after_submit();
         self.sync_quit_listeners();
+        self.sync_culls();
     }
 
     /// What follows a frame's submission, at the start as after each turn:
@@ -4955,13 +5285,33 @@ impl<M: TextEngine + 'static> Driver<M> {
         state.net.pump(script, &mut state.core);
         state.load_chunks(script, &**sink);
         state.request_frame(script, &**sink);
+        // Once the rows this turn rendered are laid out.
+        #[cfg(not(target_arch = "wasm32"))]
+        if !state.area_waits.is_empty() {
+            let _ = self.trial_tx.send(Message::AreaRows);
+        }
         self.check_stopped();
     }
 
-    /// Tells the [`Engine`] whether the app has quit listeners now.
+    /// Tells the [`Engine`] whether the app has quit listeners now, or is
+    /// on a trial.
     fn sync_quit_listeners(&self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let on_trial = self.trial.is_some();
+        #[cfg(target_arch = "wasm32")]
+        let on_trial = false;
+        #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+        let on_trial = on_trial || !self.active_extension_trials.is_empty();
         self.quit_listeners.store(
-            self.state.core.has_quit_listeners(),
+            on_trial || self.state.core.has_quit_listeners(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    /// Tells the platform whether some content has no native view now.
+    fn sync_culls(&self) {
+        self.culls.store(
+            self.state.core.culls_now(),
             std::sync::atomic::Ordering::Relaxed,
         );
     }
@@ -5260,6 +5610,10 @@ fn register_asset_font<M: TextEngine>(
 
 struct State<M: TextEngine> {
     core: Core<M>,
+    /// Set by the dropping [`Engine`], whose thread waits for this one: the
+    /// texts left are not typeset and nothing more is shown. The app's
+    /// handlers and calls into Rust still run.
+    stop: Arc<std::sync::atomic::AtomicBool>,
     /// Fonts registered for the app that waited for the WOFF decoder and
     /// then failed, to report ([`State::report_late_fonts`]).
     late_fonts: LateFontErrors,
@@ -5285,6 +5639,8 @@ struct State<M: TextEngine> {
     app_environment: HostEnvironment,
     /// A display frame was requested and has not begun yet.
     frame_requested: bool,
+    /// What waits for the rows of a selection.
+    area_waits: AreaWaits,
     /// Commits in a row that ended with work left over
     /// ([`State::work_left_over`]); 0 once one ends with none.
     leftover_turns: u32,
@@ -5334,17 +5690,17 @@ struct State<M: TextEngine> {
     scroll_events: FxHashMap<NodeId, ScrollEvent>,
     /// Touch moves not delivered yet: those queued in one frame become one.
     touch_move: Option<(NodeId, Box<nsh_core::TouchEvent>)>,
-    /// Mouse moves not delivered yet: the latest per view, in the order they
-    /// came; sent once per [`MOUSE_MOVE_INTERVAL`] at most, and before
+    /// Mouse moves (`onMouseMove`, `onFileDragOver`) not delivered yet: the
+    /// latest per view, in the order they came; sent once per [`MOUSE_MOVE_INTERVAL`] at most, and before
     /// any other event.
-    mouse_moves: Vec<(NodeId, EventPayload)>,
+    mouse_moves: Vec<(NodeId, EventKind, EventPayload)>,
     /// When `mouse_moves` were last delivered.
     mouse_moved: Option<Instant>,
     /// The views a key transition reaches: the core fills it, and the
     /// engine notifies each (a buffer reused between events).
     key_path: Vec<NodeId>,
-    /// [`keep_last_sets`]'s buffer, reused.
-    sets_seen: FxHashMap<(u8, NodeId, u32), usize>,
+    /// [`keep_last_sets`]'s buffers, reused.
+    sets_seen: SetsSeen,
     /// The viewport size a resize set this turn ([`MountSink::resized`]).
     resized: Option<Size<Points>>,
     /// The roots [`EngineControl::set_root_size`] sized this turn, each
@@ -5479,6 +5835,9 @@ struct Inflight {
     hop: u64,
     /// Requests whose redirects the engine follows (to check each hop).
     followed: Option<access::Followed>,
+    /// Whether its hops go with the network stack's cookies
+    /// ([`Network::fetch_without_cookies`]).
+    cookies: bool,
     /// The `asset:/` URL a download of a bundled file answers at
     /// ([`asset_response_url`]): a status other than a success fails it, as
     /// a file the host does not have does. The download is a request to
@@ -5522,7 +5881,7 @@ impl Net {
         self.abandoned = abandoned;
         let mut tasks = std::mem::take(&mut self.tasks);
         for (id, request) in tasks.drain(..) {
-            if let Err(refused) = self.request(Requester::Task(id), request) {
+            if let Err(refused) = self.request(Requester::Task(id), request, true) {
                 core.fetch_refused(id, refused.message, refused.url);
             }
         }
@@ -5534,7 +5893,12 @@ impl Net {
             let who = Requester::Js(id);
             match op {
                 FetchOp::Start(request) => {
-                    if let Err(refused) = self.request(who, request) {
+                    if let Err(refused) = self.request(who, request, true) {
+                        script.fetch_refused(id, &refused.message, &refused.url);
+                    }
+                }
+                FetchOp::StartWithoutCookies(request) => {
+                    if let Err(refused) = self.request(who, request, false) {
                         script.fetch_refused(id, &refused.message, &refused.url);
                     }
                 }
@@ -5574,8 +5938,14 @@ impl Net {
     }
 
     /// Makes `who`'s request, if the app may (else why not). Bundled files
-    /// are the app's own: their requests need no capability.
-    fn request(&mut self, who: Requester, mut request: HttpRequest) -> Result<(), access::Refused> {
+    /// are the app's own: their requests need no capability. `cookies`: with
+    /// those the network stack keeps ([`Network::fetch_without_cookies`]).
+    fn request(
+        &mut self,
+        who: Requester,
+        mut request: HttpRequest,
+        cookies: bool,
+    ) -> Result<(), access::Refused> {
         if is_asset(&request.url) {
             self.asset(who, request);
             return Ok(());
@@ -5597,15 +5967,21 @@ impl Net {
         if request.follow_redirects && !browser_follows {
             let hop = access::hop(&request);
             let followed = access::Followed { request, hops: 0 };
-            self.start(who, hop, Some(followed));
+            self.start(who, hop, Some(followed), cookies);
         } else {
-            self.start(who, request, None);
+            self.start(who, request, None, cookies);
         }
         Ok(())
     }
 
     /// Hands one request (or redirect hop) to the network.
-    fn start(&mut self, id: Requester, request: HttpRequest, followed: Option<access::Followed>) {
+    fn start(
+        &mut self,
+        id: Requester,
+        request: HttpRequest,
+        followed: Option<access::Followed>,
+        cookies: bool,
+    ) {
         self.hops += 1;
         let hop = self.hops;
         let Some(network) = &self.network else {
@@ -5619,13 +5995,17 @@ impl Net {
             let _ = tx.send(Message::Fetch(id, hop, Box::new(event)));
             notify.wake();
         });
-        let task = network.fetch(request, events);
+        let task = match cookies {
+            true => network.fetch(request, events),
+            false => network.fetch_without_cookies(request, events),
+        };
         self.track(
             id,
             Inflight {
                 task,
                 hop,
                 followed,
+                cookies,
                 asset: None,
                 reading: false,
             },
@@ -5647,6 +6027,7 @@ impl Net {
                 task: Box::new(AssetTask),
                 hop,
                 followed: None,
+                cookies: true,
                 asset: None,
                 reading: true,
             },
@@ -5746,7 +6127,7 @@ impl Net {
                     Some(url) => {
                         self.inflight.remove(&who);
                         let uri = request.url.clone();
-                        self.start(who, HttpRequest { url, ..request }, None);
+                        self.start(who, HttpRequest { url, ..request }, None, true);
                         if let Some(download) = self.inflight.get_mut(&who) {
                             download.asset = Some(uri);
                         }
@@ -5826,9 +6207,9 @@ impl Net {
                     }
                     access::Next::Hop(request) => {
                         let i = self.inflight.remove(&id)?;
-                        let followed = i.followed;
+                        let (followed, cookies) = (i.followed, i.cookies);
                         i.task.cancel();
-                        self.start(id, request, followed);
+                        self.start(id, request, followed, cookies);
                         None
                     }
                 }
@@ -5942,7 +6323,7 @@ impl<M: TextEngine> State<M> {
         }
     }
 
-    /// When the pending `onMouseMove`s are due.
+    /// When the pending `onMouseMove`s and `onFileDragOver`s are due.
     fn next_mouse_move(&self) -> Option<Instant> {
         if self.mouse_moves.is_empty() {
             return None;
@@ -5953,7 +6334,7 @@ impl<M: TextEngine> State<M> {
         )
     }
 
-    /// Delivers the pending `onMouseMove`s: to the Rust components whose
+    /// Delivers the pending `onMouseMove`s and `onFileDragOver`s: to the Rust components whose
     /// parts they are on, the others to JS.
     fn dispatch_mouse_moves(&mut self, script: Option<&Script>) {
         if self.mouse_moves.is_empty() {
@@ -5963,15 +6344,12 @@ impl<M: TextEngine> State<M> {
         // Drained in place, its capacity kept for the next frame's moves:
         // only input (`handle`) queues one, never their listeners.
         let mut moves = std::mem::take(&mut self.mouse_moves);
-        for (id, payload) in moves.drain(..) {
-            if self
-                .core
-                .component_event(id, EventKind::MouseMove, &payload)
-            {
+        for (id, event, payload) in moves.drain(..) {
+            if self.core.component_event(id, event, &payload) {
                 continue;
             }
             if let Some(script) = script {
-                script.dispatch_event(id, EventKind::MouseMove, &payload);
+                script.dispatch_event(id, event, &payload);
             }
         }
         self.mouse_moves = moves;
@@ -6051,8 +6429,8 @@ impl<M: TextEngine> State<M> {
                 || self.core.wants_frame()
                 || self.core.has_paced_mounts()
                 || self.work_left_over(script)
-                || (script.is_some()
-                    && (self.core.has_paced_list_binds() || !self.binds.is_empty())))
+                || !self.binds.is_empty()
+                || (script.is_some() && self.core.has_paced_list_binds()))
         {
             self.frame_requested = true;
             sink.request_frame();
@@ -6157,6 +6535,10 @@ impl<M: TextEngine> State<M> {
         more
     }
 
+    fn stopping(&self) -> bool {
+        self.stop.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn commit(&mut self, script: Option<&Script>) -> Option<MountBatch> {
         // Timed for the performance monitor and the trace only. The paced
         // binds below keep their own clock: it bounds them.
@@ -6178,7 +6560,7 @@ impl<M: TextEngine> State<M> {
         // and what waits from earlier turns comes once a display frame: the
         // turns between two frames (timers, the main thread's messages)
         // commit only what they change.
-        let frame = std::mem::take(&mut self.frame_turn) || startup;
+        let mut frame = (std::mem::take(&mut self.frame_turn) || startup) && !self.stopping();
         if startup {
             self.core.begin_startup_mount_turn();
         } else {
@@ -6190,8 +6572,8 @@ impl<M: TextEngine> State<M> {
         for _ in 0..MAX_LIST_ROUNDS {
             // Requests from the previous round (or frame) first.
             let js_start = start.is_some().then(Instant::now);
-            // Without JS, lists bind nowhere (Rust components' lists bind in
-            // the core).
+            // Rust components' lists bind in the core: theirs come without
+            // cells, for the commit below to go on with them.
             let binds = self.binds.drain(..);
             if let Some(script) = script {
                 // What JS queued before this round (a timer, a handler) may
@@ -6201,7 +6583,7 @@ impl<M: TextEngine> State<M> {
                 // cell would be bound to an item that is gone.
                 script.take_ops(&mut self.ops, &mut self.op_runs);
                 let unapplied = !self.ops.is_empty();
-                for bind in binds {
+                for bind in binds.filter(|bind| !bind.binds.is_empty()) {
                     script.bind_list(bind.list, &bind.binds);
                 }
                 script.take_ops(&mut self.ops, &mut self.op_runs);
@@ -6331,14 +6713,40 @@ impl<M: TextEngine> State<M> {
             if reapplied {
                 apply_environment(script, self, self.environment);
             }
-            // Only a display frame binds overscan (the loop above), so a
-            // turn between frames does not go round for it.
-            let more_paced =
-                frame && script.is_some() && paced.left() && self.core.has_paced_list_binds();
             // What waited for the app's answer to the events just taken runs
             // in the next round, once JS has handled them, and shows in this
             // batch.
             let answers = self.core.has_due_answers();
+            if self.stopping() {
+                // The rounds go on for the app, which may be saving: a
+                // call's reply leads to its next one. It makes no more rows,
+                // and does not hear what follows from texts without their
+                // sizes.
+                self.binds.clear();
+                frame = false;
+                self.events.retain(|event| {
+                    !matches!(
+                        event,
+                        JsEvent::Rows(_)
+                            | JsEvent::LayoutListener { .. }
+                            | JsEvent::Event(
+                                _,
+                                EventKind::Layout
+                                    | EventKind::TextLayout
+                                    | EventKind::ContentSizeChange
+                                    | EventKind::LoadMore
+                                    | EventKind::LoadMoreAtStart
+                                    | EventKind::ViewableItemsChange
+                                    | EventKind::Prefetch,
+                                _,
+                            )
+                    )
+                });
+            }
+            // Only a display frame binds overscan (the loop above), so a
+            // turn between frames does not go round for it.
+            let more_paced =
+                frame && script.is_some() && paced.left() && self.core.has_paced_list_binds();
             if self.binds.is_empty()
                 && self.events.is_empty()
                 && !posted
@@ -6409,6 +6817,19 @@ impl<M: TextEngine> State<M> {
 
     /// Publishes the settled turn, even when only its content height changed.
     fn submit_mount(&mut self, sink: &dyn MountSink, batch: Option<MountBatch>) -> bool {
+        // Laid out without its texts: the last frame stays.
+        if self.stopping() {
+            return false;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(batch) = &batch
+            && sink.needs_icons()
+        {
+            let icons = self.core.mounted_icons(batch);
+            if !icons.is_empty() {
+                sink.decode_icons(icons);
+            }
+        }
         if sink.needs_content_height() {
             // In the platform's points, as the batch's frames.
             let scale = self.core.ui_scale();
@@ -6449,6 +6870,7 @@ fn ui_environment(env: &Environment, window: Size<Points>) -> nsh_core::element:
         dark: env.color_scheme == ColorScheme::Dark,
         accent_color: env.accent_color,
         font_scale: env.font_scale,
+        font_curve: env.font_curve,
         reduce_motion: env.reduce_motion,
         screen_reader: env.screen_reader,
         reads_active_descendants: env.reads_active_descendants,
@@ -6491,6 +6913,11 @@ fn ui_environment(env: &Environment, window: Size<Points>) -> nsh_core::element:
 /// found no GPU (`unavailable`: [`EngineControl::shaders_unavailable`]).
 fn drawn_shaders(env: &mut Environment, unavailable: bool) {
     env.shaders &= env.cell.is_none() && !unavailable && !shader::no_gpu();
+}
+
+/// How the environment's text size grows text of each size.
+fn font_scaling(env: &Environment) -> nsh_core::platform::FontScaling {
+    nsh_core::platform::FontScaling::new(env.font_scale, env.font_curve)
 }
 
 /// What class variants read from the environment.
@@ -6603,16 +7030,17 @@ fn apply_environment<M: TextEngine>(
     // The app's language and text size (`set_locale`, `set_font_scale`)
     // over the platform's, an embedding app's included.
     state.app_environment.apply(&mut env);
-    // The language the app picked lays it out in its direction, as the
-    // user's own would. An embedding app's language does not: the direction
-    // stays the system's there.
-    if let Some(locale) = state.app_environment.locale {
-        env.rtl = locale.right_to_left();
-    }
+    // The language the app picked lays it out in its direction, else the
+    // one of the user's its text shows in. An embedding app's language does
+    // not: the direction stays the system's there.
+    env.rtl = match state.app_environment.locale {
+        Some(locale) => locale.right_to_left(),
+        None => state.core.lays_out_rtl(&env),
+    };
     // The app's points: the platform's divided by the UI scale.
     let env = env.at_ui_scale();
     let scaled = set_ui_scale(state, env.ui_scale);
-    state.core.set_font_scale(env.font_scale);
+    state.core.set_font_scaling(font_scaling(&env));
     state.core.set_class_environment(class_environment(&env));
     state.core.set_safe_area(insets(&env));
     let window = env.window;
@@ -6622,6 +7050,7 @@ fn apply_environment<M: TextEngine>(
     }
     if scaled {
         reapply_insets(script, state, env.ui_scale);
+        reapply_title_bars(script, state, env.ui_scale);
     }
 }
 
@@ -6636,6 +7065,9 @@ struct ScreenLengths {
     roots: Vec<(NodeId, Size<Points>, EdgeInsets)>,
     /// The insets screens and modals last reported (`EventKind::Insets`).
     insets: Vec<(NodeId, EdgeInsets)>,
+    /// The title bar areas of the windows of the app's own
+    /// (`WindowEvent::TitleBar`); the main window's is the environment's.
+    title_bars: Vec<(NodeId, nsh_core::Edges<Points>)>,
     /// The area overlays are placed in ([`EngineControl::set_overlay_area`]).
     overlay_area: Option<Option<nsh_core::Bounds<Points>>>,
     /// The other roots' overlay areas and rooms.
@@ -6682,6 +7114,28 @@ fn reapply_insets<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, 
             && state.core.listens(id, EventKind::Insets)
         {
             script.dispatch_event(id, EventKind::Insets, &payload);
+        }
+    }
+}
+
+/// Re-delivers the title bar area each window of the app's own last
+/// reported, converted to the new UI scale `scale`.
+fn reapply_title_bars<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, scale: f32) {
+    // The windows closed since go here, not with each commit's deletions: a
+    // scale change is rare.
+    let core = &state.core;
+    state
+        .screen
+        .title_bars
+        .retain(|&(id, _)| core.window_open(id));
+    for &(id, raw) in &state.screen.title_bars {
+        let area = raw.map(|e| *e / scale);
+        let event = nsh_core::desktop::WindowEvent::TitleBar(area);
+        let payload = EventPayload::Window(Box::new(event));
+        if !state.core.component_event(id, EventKind::Window, &payload)
+            && let Some(script) = script
+        {
+            script.dispatch_event(id, EventKind::Window, &payload);
         }
     }
 }
@@ -6735,6 +7189,14 @@ fn to_app_points(message: &mut Message, s: f32, screen: &mut ScreenLengths) {
                 }
             }
         }
+        Message::Event(id, EventKind::Window, EventPayload::Window(event), _) => {
+            if let nsh_core::desktop::WindowEvent::TitleBar(area) = &**event {
+                match screen.title_bars.iter_mut().find(|r| r.0 == *id) {
+                    Some(entry) => entry.1 = *area,
+                    None => screen.title_bars.push((*id, *area)),
+                }
+            }
+        }
         Message::OverlayArea(area) => screen.overlay_area = Some(*area),
         Message::RootOverlayArea(id, area) => {
             match screen.root_overlays.iter_mut().find(|r| r.0 == *id) {
@@ -6781,12 +7243,47 @@ fn to_app_points(message: &mut Message, s: f32, screen: &mut ScreenLengths) {
         Message::PressBeyondRoot(page)
         | Message::PressBeyondRootOf(_, page)
         | Message::PressOnNative(_, page) => point(page),
-        Message::ScreenHeader(_, height) => *height = height.map(|h| h / s),
         // The environment is converted as a whole ([`apply_environment`]);
-        // displays and windows are in the screen's points; animation
-        // values are the app's.
+        // displays are in the screen's points; the core converts a screen's
+        // header itself (`Core::set_screen_header`); animation values are
+        // the app's.
         _ => {}
     }
+}
+
+/// Answers what waits for the rows of a selection, once they are rendered.
+fn settle_area_waits<M: TextEngine>(script: Option<&Script>, state: &mut State<M>) {
+    if state.area_waits.is_empty() {
+        state.area_waits.rounds = 0;
+        return;
+    }
+    let areas = state
+        .area_waits
+        .copies
+        .iter()
+        .map(|&(area, reach, _)| (area, reach));
+    let selections = state.area_waits.selections.iter();
+    let selections =
+        selections.filter_map(|(area, p)| Some((*area, nsh_core::selection::reported_reach(p)?)));
+    let areas: Vec<_> = areas.chain(selections).collect();
+    let mut waits = false;
+    for (area, reach) in areas {
+        waits |= state.core.ask_area_rows(area, reach);
+    }
+    if waits && state.area_waits.rounds < AREA_ROW_ROUNDS {
+        state.area_waits.rounds += 1;
+        return;
+    }
+    for (area, reach, reply) in std::mem::take(&mut state.area_waits.copies) {
+        reply(state.core.area_texts(area, reach));
+    }
+    for (area, payload) in std::mem::take(&mut state.area_waits.selections) {
+        let message = Message::Event(area, EventKind::SelectionChange, payload, None);
+        // It was counted as it came.
+        state.events_handled -= 1;
+        handle_in_app_points(script, state, message, true);
+    }
+    state.area_waits.rounds = 0;
 }
 
 /// Notifies every view a key transition reaches, from one platform event:
@@ -6872,6 +7369,18 @@ fn handle<M: TextEngine>(
 ) -> bool {
     let ui_scale = state.core.ui_scale();
     to_app_points(&mut message, ui_scale, &mut state.screen);
+    handle_in_app_points(script, state, message, false)
+}
+
+/// [`handle`] for a message in the app's points; `replayed`: an event that
+/// waited in [`AreaWaits`].
+fn handle_in_app_points<M: TextEngine>(
+    script: Option<&Script>,
+    state: &mut State<M>,
+    message: Message,
+    replayed: bool,
+) -> bool {
+    let ui_scale = state.core.ui_scale();
     match message {
         Message::TrayMenu(id, ready) => {
             let payload = EventPayload::Map(vec![("id", PayloadValue::Number(f64::from(id)))]);
@@ -6892,15 +7401,26 @@ fn handle<M: TextEngine>(
             if state.trace {
                 log::info!(target: "nsh::perf", "event {event:?} on view {id}");
             }
-            // Mouse moves wait for the frame, the latest per view; any other
+            // Mouse moves (a file drag's too) wait for the frame, the latest per view; any other
             // event comes after the moves before it (a view hears where the
             // mouse went before it hears it leave). A drag on the desktops
             // also sends a touch move with each mouse move: that is the same
             // motion, not an event after it.
-            if event == EventKind::MouseMove {
-                match state.mouse_moves.iter_mut().find(|(v, _)| *v == id) {
-                    Some((_, pending)) => *pending = payload,
-                    None => state.mouse_moves.push((id, payload)),
+            if matches!(event, EventKind::MouseMove | EventKind::FileDragOver) {
+                let same = |(view, kind, _): &&mut (NodeId, EventKind, EventPayload)| {
+                    *view == id && *kind == event
+                };
+                match state.mouse_moves.iter_mut().find(same) {
+                    Some((_, _, pending)) => {
+                        // The mouse moved, if it did in one of the two.
+                        if let EventPayload::Mouse(before) = pending
+                            && let EventPayload::Mouse(mouse) = &mut payload
+                        {
+                            mouse.at_rest &= before.at_rest;
+                        }
+                        *pending = payload;
+                    }
+                    None => state.mouse_moves.push((id, event, payload)),
                 }
                 return true;
             }
@@ -6941,12 +7461,27 @@ fn handle<M: TextEngine>(
             // lists go by their index.
             if event == EventKind::SelectionChange {
                 state.core.input_selected(id, &payload);
+                let waits = &mut state.area_waits;
+                waits.selections.retain(|&(of, _)| of != id);
+                // The text of rows not rendered yet is selected too.
+                if !replayed
+                    && waits.rounds < AREA_ROW_ROUNDS
+                    && nsh_core::selection::reported_reach(&payload)
+                        .is_some_and(|reach| state.core.ask_area_rows(id, reach))
+                {
+                    state.area_waits.selections.push((id, payload));
+                    return true;
+                }
+                state.core.complete_selection(id, &mut payload);
                 state.core.locate_selection(id, &mut payload);
                 state.core.name_selection_ends(&mut payload, |list, index| {
                     script.map_or(nsh_core::selection::ListItemKey::NotMine, |s| {
                         s.list_item_key(list, index)
                     })
                 });
+                if state.core.told_selection(id, &payload) {
+                    return true;
+                }
             }
             if event == EventKind::Paste {
                 payload = payload.into_paste();
@@ -7036,6 +7571,10 @@ fn handle<M: TextEngine>(
         }
         Message::KeyScrolled(id, key_move) => state.core.key_scrolled(id, key_move),
         Message::Kept(nodes) => state.core.set_kept(&nodes),
+        Message::AreaTexts(area, reach, reply) => {
+            state.area_waits.copies.push((area, reach, reply));
+        }
+        Message::AreaRows => {}
         Message::ContentCulling(enabled) => {
             state.core.set_content_culling(enabled);
             if let Some(script) = script {
@@ -7211,6 +7750,11 @@ fn handle<M: TextEngine>(
                 script.host_reply(id, result);
             }
         }
+        Message::ModuleFakeThrew(id, exception) => {
+            if let Some(script) = script {
+                script.throw_module_fake(id, &exception);
+            }
+        }
         Message::CoreHostReply(id, result) => state.core.answer_host(
             id,
             result.map_err(nsh_core::host_channel::HostError::Failed),
@@ -7297,11 +7841,12 @@ fn trace_phases(phases: &nsh_core::CommitPhases) -> String {
 fn trace_work(work: &nsh_core::WorkCounts) -> String {
     format!(
         "work: layouts {} computed / {} cached, texts {} measured / {} cached, \
-         class styles {} resolved / {} cached, {} list cells bound",
+         {} typeset, class styles {} resolved / {} cached, {} list cells bound",
         work.layouts,
         work.layout_cache_hits,
         work.text_measures,
         work.text_cache_hits,
+        work.text_prepares,
         work.style_cache_misses,
         work.style_cache_hits,
         work.list_binds,
@@ -7346,44 +7891,67 @@ fn extend_frame(frame: &mut Vec<nsh_core::MountItem>, items: Vec<nsh_core::Mount
 /// the paced ones) relay and restyle the same cells. Frames apart from
 /// each other by a layout animation are all kept: the platform animates
 /// each with the one before it (a list's rows set where they showed, then
-/// slide: `nsh_core`'s `list_motion.rs`). A view focused in between keeps
-/// what was last set before its focus too: a platform may refuse a focus to
-/// a view without an area, or one that takes no focus yet, and nothing asks
-/// again once the later item places it. Once per turn, with `last` the
-/// reused buffer.
-fn keep_last_sets(
-    frame: &mut Vec<nsh_core::MountItem>,
-    last: &mut FxHashMap<(u8, NodeId, u32), usize>,
-) {
-    use nsh_core::{Command, MountItem};
+/// slide: `nsh_core`'s `list_motion.rs`). But an animation that goes on
+/// after something was applied at once is still the one before. A view
+/// focused in between keeps what was last set before its focus too: a
+/// platform may refuse a focus to a view without an area, or one that takes
+/// no focus yet, and nothing asks again once the later item places it. Once
+/// per turn, with `seen` the reused buffers.
+fn keep_last_sets(frame: &mut Vec<nsh_core::MountItem>, seen: &mut SetsSeen) {
+    use nsh_core::{Command, LayoutAnimation, MountItem};
+    let SetsSeen { last, replaced } = seen;
     last.clear();
-    let mut before_focus = Vec::new();
-    let mut repeated = false;
-    let mut run = 0;
+    replaced.clear();
+    // The run of items under one layout animation, by number, and the one
+    // it interrupts to apply something at once.
+    let mut run = (0, None);
+    let mut interrupted = None;
+    let mut runs = 0;
     for (k, item) in frame.iter().enumerate() {
-        run += matches!(item, MountItem::LayoutAnimation(_)) as u32;
-        if let Some(key) = sets_whole(item, run) {
-            repeated |= last.insert(key, k).is_some();
+        if let MountItem::LayoutAnimation(animation) = item {
+            let animation = Some(*animation);
+            let goes_on = interrupted.take().filter(|&(_, a)| a == animation);
+            let next = goes_on.unwrap_or_else(|| {
+                runs += 1;
+                (runs, animation)
+            });
+            if animation == Some(LayoutAnimation::default()) {
+                interrupted = Some(run);
+            }
+            run = next;
+        } else if let Some(key) = sets_whole(item, run.0) {
+            replaced.extend(last.insert(key, k));
         } else if let MountItem::Command {
             id,
             command: Command::Focus | Command::FocusInPlace,
         } = *item
         {
             // Its frame, style and events: what a focus depends on.
-            let sets = [(0, id, run), (2, id, 0), (4, id, 0)];
-            before_focus.extend(sets.iter().filter_map(|key| last.remove(key)));
+            let around = interrupted.unwrap_or(run);
+            for key in [(0, id, run.0), (0, id, around.0), (2, id, 0), (4, id, 0)] {
+                last.remove(&key);
+            }
         }
     }
-    if !repeated {
+    if replaced.is_empty() {
         return;
     }
-    let (mut k, mut run) = (0, 0);
-    frame.retain(|item| {
+    replaced.sort_unstable();
+    let mut replaced = replaced.drain(..).peekable();
+    let mut k = 0;
+    frame.retain(|_| {
         k += 1;
-        run += matches!(item, MountItem::LayoutAnimation(_)) as u32;
-        sets_whole(item, run)
-            .is_none_or(|key| last.get(&key) == Some(&(k - 1)) || before_focus.contains(&(k - 1)))
+        replaced.next_if_eq(&(k - 1)).is_none()
     });
+}
+
+/// What [`keep_last_sets`] works with.
+#[derive(Default)]
+struct SetsSeen {
+    /// The last item that sets each part ([`sets_whole`]), by its place.
+    last: FxHashMap<(u8, NodeId, u32), usize>,
+    /// The items a later one replaces.
+    replaced: Vec<usize>,
 }
 
 /// The part of a view an item sets whole, and the view: of two such items
@@ -7428,20 +7996,6 @@ fn release_spare_ops(ops: &mut Vec<Op>) {
     }
 }
 
-/// What `app` may reach: a JS app its policy's grant, a Rust app what its
-/// root declares (`nsh.json` `capabilities`); either without a declaration
-/// what an app without one reaches.
-fn app_access(app: &App) -> Access {
-    match app {
-        App::Js(bundle) => bundle.policy.access(),
-        App::Rust(root) => Policy {
-            declared: root.capabilities_ref().cloned(),
-            ..Policy::default()
-        }
-        .access(),
-    }
-}
-
 /// The roots local media files are read under, as `fs/promises` reads
 /// files (where the platform has a file system for apps: the native OSes).
 fn media_files_with(
@@ -7482,6 +8036,34 @@ fn media_files_with(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_rust_app_reaches_what_its_root_declares() {
+        use nsh_core::{
+            access::{Access, Capabilities, WebMedia},
+            element::{IntoElement, Root, component, view},
+        };
+
+        #[component]
+        fn Empty() -> impl IntoElement {
+            view()
+        }
+        let app = |root| super::App::Rust(root);
+        // Without a declaration, what any app without one reaches.
+        assert_eq!(app(Root::of::<Empty>()).access(), Access::all());
+        let declared = Capabilities::from_json(&serde_json::json!({
+            "webview": { "hosts": ["example.com"], "media": ["camera"] }
+        }))
+        .unwrap();
+        let access = app(Root::of::<Empty>().capabilities(declared)).access();
+        assert!(access.allows_webview("https://example.com/"));
+        assert!(!access.allows_webview("https://example.org/"));
+        assert!(access.allows_web_media(WebMedia::Camera));
+        assert!(!access.allows_web_media(WebMedia::Microphone));
+        // One without `webview` shows none.
+        let access = app(Root::of::<Empty>().capabilities(Capabilities::default())).access();
+        assert!(!access.allows_webviews());
+    }
+
     #[test]
     fn desktop_launch_belongs_only_to_the_standalone_engine() {
         use nsh_core::element::desktop::launch;
@@ -7948,6 +8530,33 @@ mod tests {
             })
             .collect();
         assert_eq!(frames, [50.0, 20.0]);
+
+        // Frames of two rounds under one animation are of one move, with
+        // what applied at once between them.
+        let moved = |update, between: Vec<MountItem>| -> Vec<(u32, f32)> {
+            let mut frame = vec![animation(update), at(4, 50.0)];
+            super::extend_frame(&mut frame, between);
+            super::extend_frame(&mut frame, vec![animation(update), at(4, 20.0)]);
+            super::keep_last_sets(&mut frame, &mut Default::default());
+            frame
+                .iter()
+                .filter_map(|m| match m {
+                    MountItem::Frame { id, frame } => Some((*id, frame.origin.y.0)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let applied = || vec![animation(None), at(6, 9.0), at(6, 0.0)];
+        assert_eq!(moved(eased, applied()), [(6, 0.0), (4, 20.0)]);
+        // An animation set again is another move, and so is one that equals
+        // nothing (an app's `NaN`).
+        assert_eq!(moved(eased, Vec::new()), [(4, 50.0), (4, 20.0)]);
+        let not_a_number = eased.map(|t| nsh_core::LayoutTransition {
+            duration_ms: f32::NAN,
+            ..t
+        });
+        let frames = moved(not_a_number, applied());
+        assert_eq!(frames, [(4, 50.0), (6, 0.0), (4, 20.0)]);
     }
 
     #[test]
@@ -7973,7 +8582,7 @@ mod tests {
             command: Command::Focus,
         };
         // Each item as its view, and where its frame is (`None`: events,
-        // or the focus).
+        // the focus, or a layout animation).
         let kept = |mut frame: Vec<MountItem>| -> Vec<(char, u32, f32)> {
             super::keep_last_sets(&mut frame, &mut Default::default());
             frame
@@ -7982,6 +8591,7 @@ mod tests {
                     MountItem::Frame { id, frame } => ('f', *id, frame.origin.y.0),
                     MountItem::Events { id, .. } => ('e', *id, 0.0),
                     MountItem::Command { id, .. } => ('c', *id, 0.0),
+                    MountItem::LayoutAnimation(_) => ('a', 0, 0.0),
                     _ => unreachable!(),
                 })
                 .collect()
@@ -8019,6 +8629,15 @@ mod tests {
             kept(frame),
             [('f', 4, 2.0), ('e', 4, 0.0), ('c', 4, 0.0), ('c', 4, 0.0)]
         );
+        // Also what an animation set that goes on after the focus.
+        let [at_once, eased] = [Default::default(), nsh_core::LayoutAnimation::LINEAR];
+        let mut frame = vec![MountItem::LayoutAnimation(eased)];
+        frame.extend(set(4, 1.0));
+        frame.extend([MountItem::LayoutAnimation(at_once), focus(4)]);
+        frame.push(MountItem::LayoutAnimation(eased));
+        frame.extend(set(4, 2.0));
+        let frames: Vec<_> = kept(frame).into_iter().filter(|m| m.0 == 'f').collect();
+        assert_eq!(frames, [('f', 4, 1.0), ('f', 4, 2.0)]);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -8153,6 +8772,7 @@ mod download_cleanup_tests {
         let control = EngineControl {
             tx,
             modality: Arc::default(),
+            culls: Arc::default(),
             downloads: cleanup.clone(),
         };
         drop(rx);
@@ -8352,6 +8972,7 @@ mod updater_range_tests {
             assets: None,
             config: None,
             running: None,
+            relaunch: None,
             extensions: ExtensionStates::default(),
             policy: None,
             #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
@@ -8387,6 +9008,37 @@ mod updater_range_tests {
     }
 
     #[test]
+    fn only_the_installed_app_names_its_updater_configuration() {
+        use nsh_core::runtime::UpdaterHost;
+        struct Own;
+        impl Assets for Own {
+            fn read(&self, uri: &str) -> Result<Vec<u8>, String> {
+                assert_eq!(uri, "asset:/nsh-updater.json");
+                Ok(b"assets".to_vec())
+            }
+        }
+        let (_, mut host) = host_with(|_| Vec::new());
+        host.assets = Some(Arc::new(Own));
+        assert_eq!(host.config().as_deref(), Some(&b"assets"[..]));
+        // Loaded from outside the host's resources: none.
+        host.config = Some(Arc::from(&b""[..]));
+        assert_eq!(host.config(), None);
+        // A package the host opened: none.
+        host.config = None;
+        host.running = Some(Arc::new(PackageInfo {
+            id: "com.example.mini".into(),
+            name: "Mini".into(),
+            version: "1.0.0".into(),
+            build: 1,
+            sha256: String::new(),
+        }));
+        assert_eq!(host.config(), None);
+        // A package of the installed app's code: the shipped one.
+        host.config = Some(Arc::from(&b"shipped"[..]));
+        assert_eq!(host.config().as_deref(), Some(&b"shipped"[..]));
+    }
+
+    #[test]
     fn updater_over_network_fails_a_stalled_body() {
         /// Sends headers and a first piece, then keeps the stream open silently.
         struct Silent(Mutex<Vec<FetchEvents>>);
@@ -8407,6 +9059,7 @@ mod updater_range_tests {
             assets: None,
             config: None,
             running: None,
+            relaunch: None,
             extensions: ExtensionStates::default(),
             policy: None,
             #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
@@ -8681,6 +9334,7 @@ mod updater_range_tests {
             assets: None,
             config: None,
             running: None,
+            relaunch: None,
             extensions: ExtensionStates::default(),
             policy: None,
             #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
@@ -9914,7 +10568,7 @@ mod engine_thread_lost_tests {
     use std::{
         sync::{
             Arc,
-            atomic::{AtomicBool, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
         },
         time::{Duration, Instant},
     };
@@ -9959,6 +10613,77 @@ mod engine_thread_lost_tests {
     #[component]
     fn Label() -> impl IntoElement {
         view().child(text("hi"))
+    }
+
+    /// Takes a while over each text, as a platform's engine does over a long
+    /// one, and counts them.
+    struct SlowText {
+        inner: ApproxTextEngine,
+        typeset: Arc<AtomicUsize>,
+    }
+
+    impl TextEngine for SlowText {
+        type Prepared = <ApproxTextEngine as TextEngine>::Prepared;
+
+        fn prepare(&self, text: &AttributedText) -> Self::Prepared {
+            if !text.text.is_empty() {
+                self.typeset.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            self.inner.prepare(text)
+        }
+
+        fn measure(&self, prepared: &Self::Prepared, max_width: Option<Points>) -> Size<Points> {
+            self.inner.measure(prepared, max_width)
+        }
+
+        fn layout(&self, prepared: &Self::Prepared, size: Size<Points>) -> TextLayout {
+            self.inner.layout(prepared, size)
+        }
+    }
+
+    struct CountingSink(Arc<AtomicUsize>);
+
+    impl MountSink for CountingSink {
+        fn submit(&self, _: MountBatch) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    const TEXTS: usize = 1000;
+
+    #[component]
+    fn ManyTexts() -> impl IntoElement {
+        view().children((0..TEXTS).map(|i| text(format!("text {i}"))))
+    }
+
+    /// The main thread waits for the engine as it drops it: the texts the
+    /// turn under way has left are not typeset, and the frame without them
+    /// is not shown.
+    #[test]
+    fn dropping_the_engine_does_not_wait_for_the_texts_left_to_typeset() {
+        let typeset = Arc::new(AtomicUsize::new(0));
+        let submitted = Arc::new(AtomicUsize::new(0));
+        let count = typeset.clone();
+        let engine = Engine::start(
+            EngineConfig::new(App::Rust(Root::of::<ManyTexts>())),
+            || SlowText {
+                inner: ApproxTextEngine,
+                typeset: count,
+            },
+            CountingSink(submitted.clone()),
+        )
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while typeset.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(typeset.load(Ordering::SeqCst) > 0, "no text was typeset");
+        drop(engine);
+        let typeset = typeset.load(Ordering::SeqCst);
+        assert!(typeset < TEXTS / 2, "typeset {typeset} of {TEXTS} texts");
+        assert_eq!(submitted.load(Ordering::SeqCst), 0, "showed the frame");
     }
 
     /// A panic ends the engine thread instead of leaving it dead under a

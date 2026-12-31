@@ -111,6 +111,11 @@ rustc-hash.workspace = true
 skrifa.workspace = true
 unicode-bidi.workspace = true
 
+# The page's entropy for the app's crates (`src/random.rs`). The unit tests
+# run on WASI, which getrandom supports itself.
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+getrandom-04.workspace = true
+
 # The text rules (`src/text/css.rs`, `src/text/wrap.rs`), the event
 # payloads (`src/event.rs`), the bound animated values
 # (`src/animation.rs`) and the browser bridge's handle tables

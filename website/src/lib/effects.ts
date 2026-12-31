@@ -79,15 +79,21 @@ export interface Effect {
   media: { poster?: string; loop?: string; stage?: string } & Partial<Record<Exclude<Shape, 'wide'>, string>>;
   /** Whose photographs its source shows. */
   photos: Photo[];
+  /** The pictures it shows, by the names the site serves them under (`/effects/photos/<name>.webp`). */
+  pictures: string[];
+  /** `prompt.md`: a brief from which a coding agent builds the effect; an effect without one has no "Copy prompt". */
+  prompt?: string;
   /** It draws with shaders, which the web player does with WebGL 2. */
   shaders: boolean;
 }
 
 const json = (...path: string[]) => JSON.parse(readFileSync(join(...path), 'utf8'));
 
-/** The photographs whose addresses `source` holds, a thumbnail's being its picture's. */
-function photosIn(source: string, photos: Record<string, { of: Photo[] }>): Photo[] {
-  const names = [...source.matchAll(/\/effects\/photos\/([\w-]+)\.webp/g)].map(([, name]) => name.replace(/-small$/, ''));
+/** The pictures whose addresses `source` holds, a thumbnail being its picture. */
+const picturesIn = (source: string) => [...new Set([...source.matchAll(/\/effects\/photos\/([\w-]+)\.webp/g)].map(([, name]) => name.replace(/-small$/, '')))];
+
+/** The photographs of these pictures. */
+function photosOf(names: string[], photos: Record<string, { of: Photo[] }>): Photo[] {
   const all = names.flatMap((name) => photos[name]?.of ?? []);
   return [...new Map(all.map((photo) => [photo.page, photo])).values()];
 }
@@ -143,9 +149,11 @@ export function loadEffects(root: string): Effect[] {
       const about = json(dir, 'effect.json');
       const wrong = Object.keys(NEEDED).filter((field) => !NEEDED[field](about[field]));
       if (wrong.length > 0) throw new Error(`effect.json has no valid ${wrong.join(', ')}`);
-      const shown = photosIn(source, photos);
+      const pictures = picturesIn(source);
+      const shown = photosOf(pictures, photos);
       if (!shown.every((photo) => link(photo?.page) && (photo.set === undefined || (text(photo.set?.name) && link(photo.set.page))))) throw new Error('photos.json has no valid page for one of its photographs');
-      return [{ ...about, id, demo: `fx-${id}`, media, photos: shown, shaders: /\bShader/.test(source) }];
+      const prompt = existsSync(join(dir, 'prompt.md')) ? readFileSync(join(dir, 'prompt.md'), 'utf8').trim() : '';
+      return [{ ...about, id, demo: `fx-${id}`, prompt: prompt || undefined, media, photos: shown, pictures, shaders: /\bShader/.test(source) }];
     } catch (error) {
       console.warn(`[effects] left out ${id}: ${(error as Error).message}`);
       return [];

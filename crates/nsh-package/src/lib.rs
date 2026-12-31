@@ -30,7 +30,8 @@
 //! number; a trust store only accepts a list newer than the one it has, so an
 //! old list cannot be replayed to un-revoke something. A trust store also
 //! remembers the highest build it accepted per app id and refuses older
-//! builds (an attacker cannot serve an older, vulnerable signed package).
+//! builds (an attacker cannot serve an older, vulnerable signed package). Only
+//! builds certified by a root it still trusts count.
 //! With a state directory ([`TrustStore::open`]) both survive restarts.
 //!
 //! # A package's requirements of its host

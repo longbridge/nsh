@@ -167,6 +167,8 @@ runtime does not know: they are not granted there.
 
 Covers `fetch` (including every redirect), WebSockets, remote images (`<Image>`, `placeholder`, canvas images,
 `Image.getSize` / `Image.prefetch`), video and sound sources and raw TCP sockets (`net.connect`).
+Of the native platforms, only Android checks
+[redirects of videos and sounds](#redirects-of-videos-and-sounds).
 
 | Key | Type | Description |
 |---|---|---|
@@ -229,16 +231,36 @@ own path. An app without `capabilities` loads local files as before.
 
 Top-level navigations inside the web view are checked too, by the platform's navigation delegate, before they load.
 The page's own subresources (its scripts, images, XHRs) are the web content's business and are not checked.
+On Windows a refused page is never shown and `onError` reports it, but the other server may still get its request:
+WebView2 sends a navigation's `GET` while it asks the app. A form's `POST` is not sent.
+So `hosts` limits what a web view shows; it does not stop a page from sending data out.
 `about:blank` and inline HTML (`html`) need only web views to be granted at all: `"webview": { "hosts": [] }`
 allows them without allowing any remote page. A `baseUrl` gives inline HTML that URL's origin in the native
 web views, so the base URL needs the grant a page there would: its host in `hosts`.
+A `javascript:` address is never loaded, also in an app without `"capabilities"`.
 Pages of a URL scheme the app serves itself need no host either: a web view may show those of the scheme your app
 [opened in it](./web-view-and-video.md#pages-the-app-ships).
 
+[On the web](./web.md) a web view is an `<iframe>` and the browser makes this check: the page `nsh package` writes
+lists `hosts` in its Content-Security-Policy (`frame-src`). A link, a redirect or a script then opens no page of
+another host in the web view. The browser differs from the native web views in these ways:
+
+- The browser shows its own notice in place of the page it refused, and `onError` is not called.
+- Frames inside inline HTML (`html`) are checked too: list the host of a video or a map you embed there. Frames inside
+  a page of a listed host are not checked.
+- With `"runtimeOrigin": true` only the URL your app gives is checked, not where its page goes next: the published page
+  cannot name an origin that only the running app knows. The same holds under `nsh run` and `nsh test`, and for an app
+  that another page runs with [`createPlayer`](./web.md#embed-it-in-a-page).
+- Links to mail, phone and message apps (`mailto:`, `tel:`, `sms:`) open them. A link to another app's scheme is
+  refused as a page is.
+- A page the browser opens in a new tab (`target="_blank"`, `window.open`) is not checked.
+- `allowNavigation` has no effect.
+- The page of an IPv6 address (`[::1]`) is not shown, as a browser's policy cannot name one.
+
 A page may show and download a `blob:` URL it made (`URL.createObjectURL`, a `<a download>` link): a blob URL
 embeds the origin of the document that made it, so it is allowed when that origin is a host in `hosts`, and a
-blob of a host the page may not show — or an opaque one (`blob:null/…`) — is not. Every platform checks this
-the same way.
+blob of a host the page may not show — or an opaque one (`blob:null/…`) — is not. The native platforms check
+this the same way; on the web a page may show any `blob:` URL it made.
 
 A download from a host follows the same rule: a download whose response comes from a host not in `hosts` is not
 saved, and `onDownload` reports it `failed` with `code` `"ERR_ACCESS_DENIED"`. On iOS, macOS and Linux this holds
@@ -254,7 +276,13 @@ Android, Windows and Linux, and the rest are denied. The system still asks the u
 declare what it needs: `nsh package` writes `NSMicrophoneUsageDescription` / `NSCameraUsageDescription` (word them your
 own way with `ios.infoPlist` / `macos.infoPlist`), the macOS `com.apple.security.device.audio-input` /
 `com.apple.security.device.camera` entitlements, and Android's `RECORD_AUDIO` / `CAMERA` permissions, which the app asks
-for when a page first needs them. The development hosts (`nsh run`) carry the usage descriptions for any app. Pages need a secure context (`https:` or `localhost`) for `getUserMedia`.
+for when a page first needs them. On Android the microphone also needs `MODIFY_AUDIO_SETTINGS`, which the system grants
+without asking; `nsh package` writes it too, and an app that embeds NSH declares it in its own manifest beside
+`RECORD_AUDIO`. The development hosts (`nsh run`) carry the usage descriptions for any app. Pages need a secure context (`https:` or `localhost`) for `getUserMedia`.
+
+A frame inside the page (an `iframe` with `allow="camera; microphone"`) captures only when it is of the page's own origin or
+of one the web view may show: list a meeting service's host under `hosts` to embed its call. `allowOrigin` and
+`allowNavigation` count here as they do for pages.
 
 ```json
 { "capabilities": { "webview": { "hosts": ["phone.example.com"], "media": ["microphone"] } } }
@@ -263,7 +291,9 @@ for when a page first needs them. The development hosts (`nsh run`) carry the us
 ### `statusBar`
 
 `"statusBar": true` lets the app change the status bar (the `statusBar` of pages and dialogs in
-[`nsh/base`](../modules/nsh-base.md#status-bar), and `nsh.json`'s `"statusBar"` default).
+[`nsh/base`](../modules/nsh-base.md#status-bar), and `nsh.json`'s `"statusBar"` default), and hide the system's bars
+while a page or dialog fills the screen (`systemBarsHidden`): the status bar, Android's navigation bar and iOS's home
+indicator ([System bars](../modules/nsh-base.md#system-bars)).
 
 ### `clipboard`
 
@@ -275,7 +305,7 @@ for when a page first needs them. The development hosts (`nsh run`) carry the us
 picks what reaches the app.
 
 It also grants the photo library to an app that turns on `nsh-extra`'s [`Photos`](./nshm.md#photos): reading the
-recent photos, their thumbnails and the photos themselves. What the user allows holds for the whole app, so this
+recent photos, their thumbnails and the photos themselves, and picking a video. What the user allows holds for the whole app, so this
 capability is what decides which code reaches them.
 
 ### `share`
@@ -341,7 +371,8 @@ Lets the app open URLs outside it ([`openUrl`](../modules/nsh.md#openurl), a `Te
 `links="open"`): `"openUrl": true` for every scheme, `"openUrl": { "schemes": ["https", "mailto"] }` for the schemes
 listed. A URL whose scheme is not granted rejects with `ERR_ACCESS_DENIED` (`permission` `"openUrl"`, `resource` the
 URL). URLs that would run code or reach the app's own data
-(`javascript:`, `data:`, `file:`, ...) are never opened, whatever the capability.
+(`javascript:`, `data:`, `file:`, ...) are never opened, whatever the capability. On Windows neither are the system's
+own schemes for folders, searches and help (`shell:`, `search-ms:`, ...).
 
 ### `windows`
 
@@ -408,7 +439,7 @@ if (host.available()) {
 | Files (`fs/promises`) | The promise rejects with `ERR_ACCESS_DENIED`, `permission` `"fs"` and `resource` the path; the disk is never touched. |
 | Processes (`process`) | `run` rejects, and `spawn` and `exit` throw, with `ERR_ACCESS_DENIED`, `permission` `"process"` and `resource` the command (`"exit"` for `exit`); no child starts. |
 | TCP socket (`net.connect`) | The promise rejects with `ERR_ACCESS_DENIED`, `permission` `"network"` and `resource` the `"host:port"`, before any DNS lookup. |
-| Window (`Window.open`, `<Window>`) | Throws `ERR_ACCESS_DENIED`, `permission` `"windows"` and `resource` the window's id; nothing opens. An attribute of `set()` not granted is left as it is, with a warning. |
+| Window (`Window.open`, `<Window>`) | Throws `ERR_ACCESS_DENIED`, `permission` `"windows"` and `resource` the window's id; nothing opens. An attribute of `set()` not granted is left as it is, with a warning. The main window of an app that declares no `<Window>` always opens, without the attributes it needs a grant for (click-through, `"screenSaver"`, a level `levels` leaves out), with a warning. |
 | WebSocket | The `websocket` module's `connect` rejects with `ERR_ACCESS_DENIED`, `permission` `"network"` and `resource` the URL; the global `WebSocket` fires `error` and then `close` (code 1006), as a connection that fails does. |
 
 The errors of the [standard modules](../modules/standard-modules.md#failures) carry `code` `"ERR_ACCESS_DENIED"`, so an
@@ -438,6 +469,24 @@ fetch GET https://evil.example.org/x is not granted: add `evil.example.org` to c
 
 Redirects are followed by NSH, not by the platform's HTTP stack, so every hop is checked against the capabilities. (A
 streamed request body is not sent twice, so a `307` / `308` redirect of a streamed upload fails.)
+
+#### Redirects of videos and sounds
+
+NSH checks the URL you give a `<Video>` or an `AudioPlayer` on every platform. The system's player then loads it, and
+what happens to a redirect depends on the platform:
+
+| Platform | A redirect to a host `network` does not grant |
+|---|---|
+| Android | Fails with `onError` (the player's `error` event); the other host is not asked. |
+| iOS, macOS, Windows, Linux | **Not checked**: the system's player follows it. |
+
+- On iOS, macOS, Windows and Linux, grant only media hosts whose redirects you trust.
+- On Android, a redirect to a granted host is followed before the media plays, and it takes a little longer to start.
+  While the media plays, a redirect to any other host fails, a granted one too.
+- An HLS stream's playlist may name segments on any host, and segments may redirect to any host. No native platform
+  checks those: Android checks the redirects of the playlist's own URL only.
+- On the web the browser loads media, under the published page's Content-Security-Policy ([Web](./web.md#deploy-it)).
+- An app that does not restrict `network` plays as the platform does, with no extra request.
 
 ### Where capabilities travel
 

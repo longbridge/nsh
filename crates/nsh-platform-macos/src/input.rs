@@ -66,8 +66,8 @@ use nsh_core::{
     geometry::{Point, Points, point},
     input::{
         self, AuxClickTracker, Candidate, ContextMenuTarget, CrossScroll, Gate, HitArea, PAN_SLOP,
-        PRESS_SLOP, TOUCHPAD_IDLE, VelocityTracker, WheelLatch, WheelStep, ZOOM_IDLE, has_press,
-        laid_out, latch_holds, transforms,
+        PRESS_SLOP, ScrollShare, TOUCHPAD_IDLE, VelocityTracker, WheelLatch, WheelStep, ZOOM_IDLE,
+        has_press, laid_out, latch_holds, transforms,
     },
     platform::InputModality,
     tailwind::state::{FOCUSED, HOVERED, PRESSED},
@@ -78,6 +78,7 @@ use objc2_app_kit::{
     NSEventModifierFlags, NSEventPhase, NSEventTrackingRunLoopMode, NSEventType, NSImage, NSView,
     NSWindow,
 };
+use objc2_core_graphics::{CGEventSource, CGEventSourceStateID, CGEventType};
 use objc2_foundation::{NSDate, NSSize};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -91,7 +92,7 @@ use crate::{
 /// view's `wheelLineHeight` takes its place ([`crate::scroll::wheel`]).
 pub(crate) const WHEEL_LINE: f32 = 10.0;
 /// Movement in points before a window press becomes a native drag.
-const WINDOW_DRAG_SLOP: f64 = 3.0;
+pub(crate) const WINDOW_DRAG_SLOP: f64 = 3.0;
 /// The mouse's middle button (`buttonNumber`).
 const MIDDLE_BUTTON: isize = 2;
 /// The mouse's back button (`buttonNumber`), as Linux's button 8.
@@ -125,6 +126,7 @@ pub(crate) struct WindowPress {
     y: f32,
     time: f64,
     modifiers: NSEventModifierFlags,
+    on_screen: ScreenPress,
 }
 
 /// Pointer state of one surface.
@@ -132,9 +134,8 @@ pub(crate) struct WindowPress {
 pub(crate) struct Input {
     /// A press on a draggable background, waiting to be a click or a drag.
     window_press: RefCell<Option<WindowPress>>,
-    /// A non-activating panel following the pointer
-    /// ([`crate::chrome::drag_window`]), until the release.
-    pub(crate) panel_drag: RefCell<Option<crate::chrome::PanelDrag>>,
+    /// Until its release: the drag of a window that was behind the pointer as it began.
+    pub(crate) late_drag: Cell<Option<crate::chrome::LateDrag>>,
     /// The root view of the window the event being handled happened in: a
     /// window of the app's own (`Window.open`, [`crate::window`]), or
     /// `None` for the surface's root ([`enter`]).
@@ -202,6 +203,8 @@ pub(crate) struct Input {
     /// A Control-click (the secondary click) is down: its left-button
     /// release is the secondary button's (`onMouseUp` reports `right`).
     control_click: Cell<bool>,
+    /// Whether the content moved since the mouse did ([`content_moved`]).
+    rest: input::MouseRest,
     /// Hovered views and the cursor are picked again on the main queue
     /// (what is under the mouse moved).
     repick: Cell<bool>,
@@ -226,7 +229,7 @@ pub(crate) struct Input {
     hosted_last: Cell<Option<MouseMark>>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct PointerPosition {
     root: NodeId,
     x: f32,
@@ -334,7 +337,6 @@ pub(crate) fn reset(surface: &Surface) {
     crate::file_drop::reset(surface);
     let input = &surface.input;
     input.window_press.borrow_mut().take();
-    input.panel_drag.borrow_mut().take();
     input.window_root.borrow_mut().take();
     input.window_control.borrow_mut().take();
     input.pointer.borrow_mut().take();
@@ -400,15 +402,16 @@ fn update_hover_tracking(surface: &Surface, view: &NshView) {
 /// leave the hover and the keyboard focus, their states cleared and
 /// reported, without a leave or blur, as a removed DOM element. A removed
 /// view can outlive its component (a JS cycle through its ref), whose
-/// handlers must not run. Returns the view that had the focus
-/// ([`end_focus`]).
-pub(crate) fn removed(surface: &Surface, view: &NshView) -> Option<NshView> {
+/// handlers must not run. Returns what had the focus ([`end_focus`]).
+pub(crate) fn removed(surface: &Surface, view: &NshView) -> Option<(NshView, NodeId)> {
     let input = &surface.input;
     if view.state().style().cursor == Cursor::Grabbing {
         input.cursor_dirty.set(true);
     }
     let inside = |v: &NshView| v.is_within(view.ns());
     input.aux_clicks.borrow_mut().cancel_removed(inside);
+    input.wheel_listener.borrow_mut().removed(inside);
+    input.pinch_listener.borrow_mut().removed(inside);
     if !input.hovered.borrow().is_empty() {
         let left: Vec<NshView> = input
             .hovered
@@ -435,14 +438,18 @@ pub(crate) fn removed(surface: &Surface, view: &NshView) -> Option<NshView> {
 
 /// `view` leaves its window: the keyboard focus on it or in it goes to the
 /// root, its state cleared and reported, without a blur. Returns the view of
-/// ours that had it, which hears the blur only if the batch puts it back
+/// ours that had it and the node that hears the blur, its own or its link's
+/// ([`crate::links`]), only if the batch puts the view back
 /// (`Mounter::report_moved_blurs`).
-pub(crate) fn end_focus(surface: &Surface, view: &NshView) -> Option<NshView> {
+pub(crate) fn end_focus(surface: &Surface, view: &NshView) -> Option<(NshView, NodeId)> {
     let window = view.key_window()?;
     let responder = crate::popup::focus_window(&window).firstResponder()?;
     if !responder
         .downcast_ref::<NSView>()
         .is_some_and(|r| crate::view::is_descendant(r, view.ns()))
+        // The view of a text that is only a layer can still be in a view
+        // around `view` ([`crate::links::host`]).
+        && !(crate::links::any_focused() && crate::links::focus_in(view))
     {
         return None;
     }
@@ -455,10 +462,26 @@ pub(crate) fn end_focus(surface: &Surface, view: &NshView) -> Option<NshView> {
     {
         Some(focused) => {
             crate::text_input::custom_cancel_view(surface, &focused);
-            set_state(surface, &focused, FOCUSED, false);
-            Some(focused)
+            let link = focused.focus_link(None);
+            match link {
+                Some(link) => surface.control(|c| c.set_states(link, 0)),
+                None => set_state(surface, &focused, FOCUSED, false),
+            }
+            let node = link.unwrap_or(focused.id());
+            Some((focused, node))
         }
-        None => crate::text_input::taken_out(&window),
+        None => match crate::native::page_host(&responder) {
+            // A web view's page: its node's view has the focus.
+            Some((_, host)) => {
+                set_state(surface, &host, FOCUSED, false);
+                Some(host)
+            }
+            None => crate::text_input::taken_out(&window),
+        }
+        .map(|view| {
+            let node = view.id();
+            (view, node)
+        }),
     };
     crate::popup::make_first_responder(&window, None);
     // Then the root, as when the view hides or is blurred (the page's body
@@ -542,8 +565,8 @@ pub(crate) fn props_changed(surface: &Rc<Surface>, view: &NshView, old: &nsh_cor
     }
 }
 
-/// A batch is applied: the keyboard focus leaves a stop that is no longer a
-/// key stop ([`is_key_stop`]), or a field (an input's, a hosted view) in a
+/// A batch is applied: the keyboard focus leaves a stop that is no longer
+/// one ([`crate::links::takes`]), or a field (an input's, a hosted view) in a
 /// view of ours that it hid ([`NshView::seen_by_keys`]: `display: none` or
 /// `visibility: hidden` around it) or disabled a view around, for the root
 /// of its window. Checking the window group's active focus window once per
@@ -578,7 +601,7 @@ pub(crate) fn release_hidden_focus(surface: &Surface) {
         if let Some(view) = view
             && view != root
             && if is_stop_self {
-                !is_key_stop(&view)
+                !crate::links::takes(&view, crate::links::focused_stop(&view))
             } else {
                 !view.seen_by_keys()
             }
@@ -671,6 +694,7 @@ fn ns_cursor(cursor: Cursor) -> Retained<NSCursor> {
     match cursor {
         Cursor::Pointer => NSCursor::pointingHandCursor(),
         Cursor::Text => NSCursor::IBeamCursor(),
+        Cursor::VerticalText => NSCursor::IBeamCursorForVerticalLayout(),
         Cursor::Crosshair => NSCursor::crosshairCursor(),
         Cursor::Move | Cursor::Grab => NSCursor::openHandCursor(),
         Cursor::Grabbing => NSCursor::closedHandCursor(),
@@ -854,13 +878,71 @@ fn set_cursor_at(surface: &Surface, root: &NshView, x: f32, y: f32, always: bool
     }
 }
 
+/// Whether a compact pressable control inside `scroll_view` sits under
+/// `(x, y)` (root coordinates): strictly a descendant of the scroll view
+/// (never an ancestor wrapping it) and narrower than half the scroll view's
+/// cross-axis size, so full-width list rows do not shrink the scrollbar's
+/// grab band while small edge buttons do not lose clicks to invisible slop.
+fn compact_inner_press(
+    surface: &Surface,
+    hit_view: &NshView,
+    inner_views: &[NshView],
+    x: f32,
+    y: f32,
+    horizontal: bool,
+    cross_size: f32,
+) -> bool {
+    let Some(press) = find_press(surface, hit_view, inner_views, x, y) else {
+        return false;
+    };
+    let frame = press.view.state().frame.size;
+    let press_cross = if horizontal {
+        frame.height.0
+    } else {
+        frame.width.0
+    };
+    press_cross * 2.0 < cross_size
+}
+
+/// Whether `scroll_view` (at `idx` in `views`) grabs a pointer at `(x, y)`
+/// as a scrollbar thumb. Checks the thumb band first so ordinary moves and
+/// presses outside a scrollbar never inspect pressable controls.
+fn grabs_thumb_in_chain(
+    surface: &Surface,
+    hit_view: &NshView,
+    views: &[NshView],
+    idx: usize,
+    scroll_view: &NshView,
+    x: f32,
+    y: f32,
+) -> bool {
+    let (lx, ly) = local(surface, scroll_view, x, y);
+    match crate::scroll::thumb_hit(scroll_view, lx, ly) {
+        crate::scroll::ThumbHit::None => false,
+        crate::scroll::ThumbHit::Drawn => true,
+        crate::scroll::ThumbHit::Slop {
+            horizontal,
+            cross_size,
+        } => !compact_inner_press(
+            surface,
+            hit_view,
+            &views[..idx],
+            x,
+            y,
+            horizontal,
+            cross_size,
+        ),
+    }
+}
+
 /// Whether a mouse press at `(x, y)` (root coordinates) on `view` would
 /// grab the thumb of a scroll view around it.
 fn on_thumb(surface: &Surface, view: &NshView, x: f32, y: f32) -> bool {
-    chain(view).iter().any(|v| {
-        let (lx, ly) = local(surface, v, x, y);
-        crate::scroll::grabs_thumb(v, lx, ly)
-    })
+    let views = chain(view);
+    views
+        .iter()
+        .enumerate()
+        .any(|(idx, v)| grabs_thumb_in_chain(surface, view, &views, idx, v, x, y))
 }
 
 /// The cursor to set where the app's is `cursor`, after this surface last
@@ -914,12 +996,13 @@ fn hover_link(surface: &Surface, view: Option<&NshView>, x: f32, y: f32) {
             && listens(&l)
         {
             let (lx, ly) = local(surface, &v, x, y);
-            let event = MouseEvent::new(
+            let mut event = MouseEvent::new(
                 point(Points(lx), Points(ly)),
                 point(Points(x), Points(y)),
                 mouse.modifiers,
                 mouse.pressed,
             );
+            event.at_rest = input.rest.is_at_rest();
             surface.event(l.node, kind, EventPayload::Mouse(event));
         }
     }
@@ -938,6 +1021,14 @@ fn remember_pointer(surface: &Surface, position: PointerPosition, event: &NSEven
         && previous.root != position.root
     {
         leave_pointer_root(surface, previous.root, Mouse::of(event), false);
+    }
+    // AppKit tells of a mouse at rest as well: that it entered a window it
+    // is in, or which cursor to show.
+    let rest = &surface.input.rest;
+    if rest.is_at_rest()
+        && (surface.input.last.get() != Some(position) || event.r#type() == NSEventType::MouseMoved)
+    {
+        rest.moved();
     }
     surface.input.last.set(Some(position));
 }
@@ -1009,11 +1100,13 @@ pub(crate) fn window_deactivated(surface: &Surface, root: NodeId) {
 }
 
 /// A window resigned key status (`windowDidResignKey`): cancels tracked
-/// non-primary presses and clears retained pointer/hover state unless key
-/// focus stayed inside one of the window's own overlay panels.
+/// non-primary presses, closes the menus open in it and clears retained
+/// pointer/hover state unless key focus stayed inside one of the window's
+/// own overlay panels.
 pub(crate) fn window_resigned_key(surface: &Surface, root: NodeId) {
     window_deactivated(surface, root);
     cancel_press_on_blur(surface, root);
+    crate::popup::key_resigned(surface, root);
     let Some(view) = crate::window::root_view(surface, root) else {
         return;
     };
@@ -1131,6 +1224,7 @@ const REPICK_MS: f64 = 120.0;
 /// wait a frame.
 pub(crate) fn content_moved(surface: &Surface, scrolled: Option<&NshView>) {
     let input = &surface.input;
+    input.rest.rest();
     let Some((position, root)) = pointer_root(surface) else {
         input.cursor_dirty.set(false);
         return;
@@ -1325,10 +1419,23 @@ fn dispatch_event(surface: &Rc<Surface>, event: &NSEvent) {
     let ty = event.r#type();
     pen_sample(event, ty);
     let root = event_root(surface);
-    let p = crate::popup::event_point(&root, event).unwrap_or_else(|| {
-        root.ns()
-            .convertPoint_fromView(event.locationInWindow(), None)
-    });
+    let p = match crate::popup::event_point(&root, event) {
+        Some(p) => p,
+        // Over another window. What ends a press or a hover still does, or
+        // the view would stay pressed until the next press.
+        None if matches!(
+            ty,
+            NSEventType::LeftMouseUp
+                | NSEventType::RightMouseUp
+                | NSEventType::OtherMouseUp
+                | NSEventType::MouseExited
+        ) =>
+        {
+            root.ns()
+                .convertPoint_fromView(event.locationInWindow(), None)
+        }
+        None => return,
+    };
     let (x, y) = (p.x as f32, p.y as f32);
     let position = PointerPosition {
         root: root.id(),
@@ -1404,7 +1511,7 @@ fn dispatch_event(surface: &Rc<Surface>, event: &NSEvent) {
             // A press on a drag region left waiting (its release went elsewhere: the
             // window closed under it) must not take this press's drags.
             input.window_press.borrow_mut().take();
-            input.panel_drag.borrow_mut().take();
+            input.late_drag.take();
             if window_part_press(surface, event, x, y) {
                 return;
             }
@@ -1423,17 +1530,6 @@ fn dispatch_event(surface: &Rc<Surface>, event: &NSEvent) {
                 event.clickCount().max(1) as usize,
                 event.modifierFlags(),
             );
-        }
-        NSEventType::LeftMouseDragged if input.panel_drag.borrow().is_some() => {
-            // Taken out while the window moves: its move observers run
-            // inside `setFrameOrigin`.
-            let drag = input.panel_drag.borrow_mut().take();
-            if let Some(drag) = drag.filter(|drag| drag.moved(surface.mtm)) {
-                *input.panel_drag.borrow_mut() = Some(drag);
-            }
-        }
-        NSEventType::LeftMouseUp if input.panel_drag.borrow().is_some() => {
-            input.panel_drag.borrow_mut().take();
         }
         NSEventType::LeftMouseDragged if input.window_press.borrow().is_some() => {
             window_press_drag(surface, event, x, y);
@@ -1457,6 +1553,11 @@ fn dispatch_event(surface: &Rc<Surface>, event: &NSEvent) {
             motion(surface, x, y, time);
         }
         NSEventType::LeftMouseUp => {
+            if let Some(drag) = input.late_drag.take()
+                && let Some(window) = root.ns().window()
+            {
+                drag.released(&window);
+            }
             remember_pointer(surface, position, event);
             let mouse = Mouse::of(event);
             let button = if input.control_click.replace(false) {
@@ -1649,9 +1750,9 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &NSEvent, down: bool) -> bool {
     if down && !modifiers(event.modifierFlags()).holds_shortcut() {
         surface.control(|c| c.set_input_modality(InputModality::Keyboard));
     }
-    if let Some(view) = control_activation_target(surface, event) {
+    if let Some((node, events)) = control_activation_target(surface, event) {
         if down && !event.isARepeat() {
-            activate(surface, view.id(), view.state().events, "keyboard");
+            activate(surface, node, events, "keyboard");
         }
         return true;
     }
@@ -1751,6 +1852,12 @@ pub(crate) fn is_key_stop(view: &NshView) -> bool {
             return false;
         }
     }
+    reachable_by_keys(view)
+}
+
+/// Whether the keyboard focus may go to `view`: it is shown
+/// ([`NshView::seen_by_keys`]) and the pointer could reach it.
+fn reachable_by_keys(view: &NshView) -> bool {
     view.can_target() && !view.ns().isHiddenOrHasHiddenAncestor() && view.seen_by_keys()
 }
 
@@ -1786,28 +1893,73 @@ pub(crate) fn focusing_in_place() -> bool {
 }
 
 fn focus_control_with(surface: &Surface, view: &NshView, reveal: bool) {
-    if !is_key_stop(view) || has_key_focus(view) || crate::native::holds_focus(view) {
+    if !is_key_stop(view) || is_focused(view) || crate::native::holds_focus(surface, view) {
         return;
     }
     let Some(window) = view.key_window() else {
         return;
     };
-    // A field that edits keeps the focus while a click is handled (the
-    // view refuses it then): the window takes it first, as `blur()` does.
-    if crate::text_input::editing_in(&root_in(surface, &window)) {
-        crate::popup::make_first_responder(&window, None);
-    }
     let before = IN_PLACE.replace(!reveal);
-    crate::popup::make_first_responder(&window, Some(view.ns()));
+    hand_focus(surface, &window, view.ns());
     IN_PLACE.set(before);
 }
 
+/// Makes `to` the first responder of `window`, for itself and not for a link
+/// of its text ([`crate::links`]). A field that edits keeps the focus while a
+/// click is handled (the view refuses it then): the window takes it first, as
+/// `blur()` does.
+fn hand_focus(surface: &Surface, window: &objc2_app_kit::NSWindow, to: &objc2_app_kit::NSView) {
+    if crate::text_input::editing_in(&root_in(surface, window)) {
+        crate::popup::make_first_responder(window, None);
+    }
+    crate::links::move_to(window, to, crate::links::Stop::View);
+}
+
+/// `focus()` on a web view: its page (`page`, the `WKWebView` in `view`)
+/// gets the keyboard, as a click into it gives it, and WebKit puts the
+/// caret back where the page had it. A web view needs no `focusable` for
+/// that; `focusable={false}` and `disabled` keep the focus out, as on
+/// Windows. A window under a modal dialog keeps the focus it has.
+pub(crate) fn focus_page(
+    surface: &Rc<Surface>,
+    view: &NshView,
+    page: &objc2_app_kit::NSView,
+    reveal: bool,
+) {
+    if !view.state().props().focus_stop(true) || !reachable_by_keys(view) {
+        return;
+    }
+    let Some(window) = view.key_window() else {
+        return;
+    };
+    if crate::window::is_blocked(surface, Some(&root_in(surface, &window))) {
+        return;
+    }
+    if crate::native::holds_focus(surface, view) {
+        return;
+    }
+    if is_key_stop(view) {
+        // A `focusable` web view is a stop of its own: it has NSH's focus
+        // (`focus:`, `onFocus`) while its page has the keyboard.
+        focus_control_with(surface, view, reveal);
+        if has_key_focus(view) {
+            crate::native::hand_to_page(view, &window, page);
+        }
+        return;
+    }
+    hand_focus(surface, &window, page);
+    if reveal {
+        crate::scroll::reveal(surface, view);
+    }
+}
+
 /// `blur()` on a view that is not an input and has the keyboard focus
-/// (a native component's: or one of its component's views has it): it
-/// goes where an input's goes as it is blurred ([`release_focus`]).
+/// (a native component's: or one of its component's views has it; a web
+/// view's: its page has it): it goes where an input's goes as it is blurred
+/// ([`release_focus`]).
 pub(crate) fn blur_control(surface: &Surface, view: &NshView) {
     if let Some(window) = view.key_window()
-        && (has_key_focus(view) || crate::native::holds_focus(view))
+        && (is_focused(view) || crate::native::holds_focus(surface, view))
     {
         release_focus(surface, &window);
     }
@@ -1830,8 +1982,14 @@ pub(crate) fn release_focus(surface: &Surface, window: &objc2_app_kit::NSWindow)
     }
 }
 
-/// Whether `view` itself is its window's first responder.
-fn has_key_focus(view: &NshView) -> bool {
+/// Whether `view` has the keyboard focus, and not a link of its text.
+fn is_focused(view: &NshView) -> bool {
+    has_key_focus(view) && view.focused_link().is_none()
+}
+
+/// Whether `view` itself is its window's first responder: for itself, or
+/// for a link of its text ([`crate::links`]).
+pub(crate) fn has_key_focus(view: &NshView) -> bool {
     view.key_window()
         .and_then(|window| crate::popup::focus_window(&window).firstResponder())
         .is_some_and(|responder| {
@@ -1841,11 +1999,16 @@ fn has_key_focus(view: &NshView) -> bool {
         })
 }
 
-/// Enter or Space addressed to a focused control inside the current modal.
+/// Enter or Space addressed to a focused control inside the current modal:
+/// its node, a view's or a link's in a text ([`crate::links`]), and what it
+/// listens to.
 /// The keymap leaves these keys to the responder, but for the bindings of
 /// the focus itself (`Keymap::find_at`), so a global Enter binding cannot
 /// activate an unrelated control underneath keyboard focus.
-pub(crate) fn control_activation_target(surface: &Surface, event: &NSEvent) -> Option<NshView> {
+pub(crate) fn control_activation_target(
+    surface: &Surface,
+    event: &NSEvent,
+) -> Option<(NodeId, nsh_core::EventMask)> {
     if !matches!(event.keyCode(), 36 | 49 | 76)
         || event.modifierFlags().intersects(
             NSEventModifierFlags::Command
@@ -1861,7 +2024,11 @@ pub(crate) fn control_activation_target(surface: &Surface, event: &NSEvent) -> O
     if !crate::view::is_descendant(native, &crate::navigation::focus_scope(surface)) {
         return None;
     }
-    NshView::from_ns(native).filter(is_key_control)
+    let view = NshView::from_ns(native)?;
+    if let Some(link) = view.focused_link() {
+        return span_events(surface, &view, link).map(|events| (link, events));
+    }
+    is_key_control(&view).then(|| (view.id(), view.state().events))
 }
 
 /// Whether the keyboard focus is on a view of the window the newest modal
@@ -1948,9 +2115,9 @@ pub(crate) fn accessibility_press(surface: &Surface, view: &NshView) -> bool {
     true
 }
 
-/// An accessible inline link uses the same node and events as a pointer
-/// press, while retaining the input's keyboard focus.
-pub(crate) fn accessibility_span_events(
+/// What link `node` of `view`'s text listens to, while something other than
+/// the pointer (the keyboard, an accessibility client) can press it.
+pub(crate) fn span_events(
     surface: &Surface,
     view: &NshView,
     node: nsh_core::NodeId,
@@ -1972,12 +2139,14 @@ pub(crate) fn accessibility_span_events(
         .map(|link| link.events)
 }
 
+/// An accessible inline link uses the same node and events as a pointer
+/// press, while retaining the input's keyboard focus.
 pub(crate) fn accessibility_span_press(
     surface: &Surface,
     view: &NshView,
     node: nsh_core::NodeId,
 ) -> bool {
-    let Some(events) = accessibility_span_events(surface, view, node) else {
+    let Some(events) = span_events(surface, view, node) else {
         return false;
     };
     activate(surface, node, events, "accessibility");
@@ -2048,7 +2217,10 @@ fn tab(surface: &Surface, event: &NSEvent) -> bool {
     let from = responder
         .as_ref()
         .and_then(|responder| responder.downcast_ref::<objc2_app_kit::NSView>())
-        .filter(|view| NshView::from_ns(view).is_some_and(|view| is_key_stop(&view)))
+        .filter(|view| {
+            NshView::from_ns(view)
+                .is_some_and(|view| view.focused_link().is_some() || is_key_stop(&view))
+        })
         .unwrap_or(root.ns());
     crate::text_input::tab(surface, from, flags.contains(NSEventModifierFlags::Shift));
     true
@@ -2472,7 +2644,9 @@ pub(crate) fn unproject(m: &nsh_core::Matrix, p: (f32, f32)) -> Option<(f32, f32
 
 /// `view` and its ancestors, innermost first.
 fn chain(view: &NshView) -> Vec<NshView> {
-    let mut out = vec![view.clone()];
+    // Every move of the mouse asks: no growing for the first few.
+    let mut out = Vec::with_capacity(8);
+    out.push(view.clone());
     let mut current = view.parent_view();
     while let Some(v) = current {
         current = v.parent_view();
@@ -2509,7 +2683,7 @@ pub(crate) fn to_top(view: &NshView, p: (f32, f32), transforms: bool) -> Option<
         if transforms && let Some(m) = child.state().transform() {
             p = project(&m, p)?;
         }
-        let origin = child.ns().frame().origin;
+        let origin = child.view_frame().origin;
         let (o, z) = container_offset(parent);
         p = (
             (p.0 + origin.x as f32 - o.0) * z,
@@ -2572,6 +2746,9 @@ fn down(
     if let Some(stale) = take(surface) {
         finish(surface, stale, true);
     }
+    // A press stops the momentum a trackpad flick left running, wherever
+    // it lands, before picking so hit-testing sees the settled scroll offset.
+    end_momentum(surface);
     let root = event_root(surface);
     let hit = pick(&root, x, y);
     // A selectable view around the view selects across its texts; else a
@@ -2617,26 +2794,27 @@ fn down(
             crate::popup::make_first_responder(&window, None);
         }
         if let Some(target) = target {
-            crate::popup::make_first_responder(&window, Some(target.ns()));
+            crate::links::move_to(&window, target.ns(), crate::links::Stop::View);
         } else if leaves_field {
             crate::popup::make_first_responder(&window, Some(root_in(surface, &window).ns()));
         }
     }
     let input = &surface.input;
     input.js_block.set(false);
-    // A press stops the momentum a trackpad flick left running, wherever
-    // it lands; the press still registers (`catch` below is for the app's
-    // own glides on views under the pointer, and swallows it).
-    end_momentum(surface);
     let native = hit.native.is_some();
     let views = chain(&hit.view);
+    // Stop momentum snaps, smooth wheel glides, or remaining coasting in
+    // ancestor scroll views so the target does not slide away before release
+    // (programmatic and keyboard scroll animations keep running).
+    for v in views.iter().filter(|v| v.kind() == ViewKind::Scroll) {
+        crate::scroll::stop_for_press(surface, v);
+    }
     // The mouse drags an indicator as a scroll bar: its thumb follows the
     // pointer, where a drag on the content moves the content with it.
     let thumb = (!native)
         .then(|| {
-            views.iter().find(|v| {
-                let (lx, ly) = local(surface, v, x, y);
-                crate::scroll::grabs_thumb(v, lx, ly)
+            views.iter().enumerate().find_map(|(idx, v)| {
+                grabs_thumb_in_chain(surface, &hit.view, &views, idx, v, x, y).then_some(v)
             })
         })
         .flatten();
@@ -2701,18 +2879,12 @@ fn down(
             gate = Some(Gate::new(s.id, activation, candidates.len()));
         }
     }
-    // A click that stops a glide is no press, as a finger catching one on
-    // iOS.
-    let mut caught = false;
-    for v in views.iter().filter(|v| v.kind() == ViewKind::Scroll) {
-        caught |= crate::scroll::catch(surface, v);
-    }
     // A text field takes its own clicks (the caret, a selection, the focus)
     // and AppKit still gets them; its `Input` hears them as a press, after
     // the focus AppKit gives it (a combobox opens its list), but no view
     // around it does. The input's pad holds the field, its padding too.
     let input_view = native && hit.view.kind() == ViewKind::Input;
-    let press = if (native && !input_view) || caught {
+    let press = if native && !input_view {
         None
     } else {
         let pressable = if input_view {
@@ -2876,7 +3048,8 @@ fn window_press(surface: &Rc<Surface>, event: &NSEvent, x: f32, y: f32, time: f6
     if event.clickCount() != 1 || !window_drag(surface, x, y) {
         return false;
     }
-    let Some(hit) = pick(&event_root(surface), x, y) else {
+    let root = event_root(surface);
+    let (Some(hit), Some(window)) = (pick(&root, x, y), root.ns().window()) else {
         return false;
     };
     cancel_pointer(surface);
@@ -2886,6 +3059,7 @@ fn window_press(surface: &Rc<Surface>, event: &NSEvent, x: f32, y: f32, time: f6
         y,
         time,
         modifiers: event.modifierFlags(),
+        on_screen: ScreenPress::new(surface, &window, event, x, y),
     });
     true
 }
@@ -2896,18 +3070,16 @@ fn window_press(surface: &Rc<Surface>, event: &NSEvent, x: f32, y: f32, time: f6
 /// `start_window_move` takes the current event: a press whose drags were already taken off
 /// the queue (a tracking loop) no longer moves it (#2274).
 fn window_press_drag(surface: &Rc<Surface>, event: &NSEvent, x: f32, y: f32) {
-    let far = surface
+    let pressed = surface
         .input
         .window_press
-        .borrow()
-        .as_ref()
-        .is_some_and(|p| (x - p.x).hypot(y - p.y) as f64 >= WINDOW_DRAG_SLOP);
-    if !far {
+        .borrow_mut()
+        .take_if(|p| (x - p.x).hypot(y - p.y) as f64 >= WINDOW_DRAG_SLOP);
+    let Some(pressed) = pressed else {
         return;
-    }
-    surface.input.window_press.borrow_mut().take();
+    };
     if let Some(window) = event_root(surface).ns().window() {
-        crate::chrome::drag_window(surface, &window, event);
+        crate::chrome::drag_window(surface, &window, event, pressed.on_screen);
     }
 }
 
@@ -2986,19 +3158,72 @@ fn window_part_press(surface: &Rc<Surface>, event: &NSEvent, x: f32, y: f32) -> 
                 return false;
             };
             cancel_pointer(surface);
-            let _ = event;
-            resize_window(&window, edge);
+            let pressed = ScreenPress::new(surface, &window, event, x, y);
+            resize_window(&window, edge, pressed.pointer_since());
             true
         }
         None => false,
     }
 }
 
-/// Resizes `window` by `edge` with the mouse until its button goes up,
-/// within the window's content size limits.
-fn resize_window(window: &NSWindow, edge: ResizeEdge) {
+/// Where on the screen (`y` up) the left button went down, and when (`NSEvent.timestamp`).
+/// Kept from the press: the app may move the window before the drag begins.
+#[derive(Clone, Copy)]
+pub(crate) struct ScreenPress {
+    at: objc2_foundation::NSPoint,
+    time: f64,
+}
+
+impl ScreenPress {
+    /// The press `event` at `(x, y)` in root coordinates, on `window`. The event's
+    /// `locationInWindow` does not do: an overlay's is in its own panel.
+    pub(crate) fn new(
+        surface: &Surface,
+        window: &NSWindow,
+        event: &NSEvent,
+        x: f32,
+        y: f32,
+    ) -> Self {
+        let at = objc2_foundation::NSPoint::new(f64::from(x), f64::from(y));
+        let at = event_root(surface).ns().convertPoint_toView(at, None);
+        Self {
+            at: window.convertPointToScreen(at),
+            time: event.timestamp(),
+        }
+    }
+
+    /// How far the pointer has gone since, in whole points: nothing for a press handled on
+    /// time, what a busy main thread missed for one handled late (#8527). Nothing either
+    /// once the button went up, also when it is down again (a second press while the main
+    /// thread was busy), nor for the test agent's press, which holds no button and leaves
+    /// the cursor elsewhere.
+    pub(crate) fn pointer_since(self) -> (f64, f64) {
+        if NSEvent::pressedMouseButtons() & 1 == 0 || self.released() {
+            return (0.0, 0.0);
+        }
+        let at = NSEvent::mouseLocation();
+        ((at.x - self.at.x).round(), (at.y - self.at.y).round())
+    }
+
+    /// Whether the left button went up after this press.
+    fn released(self) -> bool {
+        let now = objc2_foundation::NSProcessInfo::processInfo().systemUptime();
+        let since = CGEventSource::seconds_since_last_event_type(
+            CGEventSourceStateID::CombinedSessionState,
+            CGEventType::LeftMouseUp,
+        );
+        now - since > self.time
+    }
+}
+
+/// Resizes `window` by `edge` with the mouse until its button goes up, within the
+/// window's content size limits. `missed` is how far the pointer has gone since the
+/// press ([`ScreenPress::pointer_since`]).
+fn resize_window(window: &NSWindow, edge: ResizeEdge, missed: (f64, f64)) {
     let start = window.frame();
-    let from = NSEvent::mouseLocation();
+    let mut from = NSEvent::mouseLocation();
+    from.x -= missed.0;
+    from.y -= missed.1;
     let limits = |size: objc2_foundation::NSSize| {
         window
             .frameRectForContentRect(objc2_foundation::NSRect::new(
@@ -3117,6 +3342,22 @@ pub(crate) fn cancel_pointer(surface: &Rc<Surface>) {
     }
 }
 
+/// Cancels an active pointer session owned by `root` when its window closed
+/// before a held drag could post a release event.
+#[cfg(feature = "dev")]
+pub(crate) fn cancel_pointer_in(surface: &Rc<Surface>, root: NodeId) {
+    let press = surface
+        .input
+        .pointer
+        .borrow_mut()
+        .take_if(|p| p.root == root);
+    if let Some(press) = press {
+        surface.input.hosted_left_down.set(false);
+        finish(surface, press, true);
+        surface.revisit_if_moved();
+    }
+}
+
 /// The button lifted (or the press was cancelled): ends what it did.
 fn finish(surface: &Rc<Surface>, mut p: Pointer, cancelled: bool) {
     if p.reporting {
@@ -3137,7 +3378,9 @@ fn finish(surface: &Rc<Surface>, mut p: Pointer, cancelled: bool) {
             pan_move(surface, &view, p.x - p.start.0, p.y - p.start.1);
             pan_end(surface, &view, &p, true, cancelled);
         }
-        Mode::Thumb(view, _) => crate::scroll::thumb_end(surface, &view),
+        Mode::Thumb(view, _) => {
+            crate::scroll::thumb_end(surface, &view);
+        }
         Mode::Idle | Mode::Free | Mode::Select(_) => {
             if selected {
                 // A selecting drag ended: no press.
@@ -3870,8 +4113,8 @@ fn wheel_zoom(surface: &Rc<Surface>, x: f32, y: f32, dy: f32) -> bool {
 
 /// What the mouse's events say besides where it is.
 #[derive(Clone, Copy)]
-struct Mouse {
-    modifiers: nsh_core::keymap::Modifiers,
+pub(crate) struct Mouse {
+    pub(crate) modifiers: nsh_core::keymap::Modifiers,
     pressed: Option<MouseButton>,
 }
 
@@ -3893,8 +4136,9 @@ impl Mouse {
         }
     }
 
-    /// As it is now, with no event to ask (content moved under it).
-    fn now() -> Self {
+    /// As it is now, with no event to ask (content moved under it, a drag
+    /// from another app).
+    pub(crate) fn now() -> Self {
         Self {
             modifiers: modifiers(NSEvent::modifierFlags_class()),
             pressed: held_button(),
@@ -3979,8 +4223,13 @@ fn set_hovered(surface: &Surface, views: Vec<NshView>, x: f32, y: f32, mouse: Mo
     if views.is_empty() {
         surface.input.hover_target.borrow_mut().take();
     }
-    let old = std::mem::replace(&mut *surface.input.hovered.borrow_mut(), views.clone());
-    let (left, entered) = input::hover_changes(&old, &views);
+    let mut hovered = surface.input.hovered.borrow_mut();
+    if *hovered == views {
+        return;
+    }
+    let old = std::mem::replace(&mut *hovered, views.clone());
+    drop(hovered);
+    let (left, entered) = surface.input.rest.hover_changes(&old, &views);
     for v in left {
         set_state(surface, v, HOVERED, false);
         mouse_event(surface, v, EventKind::MouseLeave, x, y, mouse);
@@ -3996,6 +4245,15 @@ fn set_hovered(surface: &Surface, views: Vec<NshView>, x: f32, y: f32, mouse: Mo
 /// `(x, y)` (root coordinates) in each. Only for the mouse's own moves and
 /// modifier changes: content moving under it (a repick) moves nothing.
 fn mouse_moved(surface: &Surface, x: f32, y: f32, mouse: Mouse) {
+    let input = &surface.input;
+    if input.rest.is_first_move() {
+        let brought = input
+            .rest
+            .first_move(&input.hovered.borrow(), |v| v.state().events);
+        for v in &brought {
+            tell_mouse(surface, v, EventKind::MouseMove, x, y, mouse);
+        }
+    }
     // Collected so no borrow is held while the events go out; empty (no
     // allocation) when none listens, as on most moves.
     let listeners: Vec<NshView> = surface
@@ -4011,7 +4269,7 @@ fn mouse_moved(surface: &Surface, x: f32, y: f32, mouse: Mouse) {
     }
     watch_flags(surface);
     for v in &listeners {
-        mouse_event(surface, v, EventKind::MouseMove, x, y, mouse);
+        tell_mouse(surface, v, EventKind::MouseMove, x, y, mouse);
     }
 }
 
@@ -4210,8 +4468,10 @@ fn hosted_mouse(surface: &Rc<Surface>, raw: &NSEvent) {
                 return;
             }
             let root = window_root.clone().unwrap_or_else(|| surface.root.clone());
-            let p = crate::popup::event_point(&root, e)
-                .unwrap_or_else(|| root.ns().convertPoint_fromView(e.locationInWindow(), None));
+            let Some(p) = crate::popup::event_point(&root, e) else {
+                surface.input.hosted_left_down.set(false);
+                return;
+            };
             if native_at(&root, p.x as f32, p.y as f32).is_none() {
                 surface.input.hosted_left_down.set(false);
                 return;
@@ -4338,24 +4598,37 @@ fn modifiers_changed(surface: &Surface, event: &NSEvent) {
     mouse_moved(surface, position.x, position.y, mouse);
 }
 
-/// `onMouseEnter`, `onMouseMove` or `onMouseLeave` of `view`, if it
-/// listens, with the mouse at `(x, y)` (root coordinates) in it.
+/// `onMouseEnter` or `onMouseLeave` of `view`, if it listens, with the mouse
+/// at `(x, y)` (root coordinates) in it.
 fn mouse_event(surface: &Surface, view: &NshView, kind: EventKind, x: f32, y: f32, mouse: Mouse) {
-    let (id, listens) = {
-        let s = view.state();
-        (s.id, s.events.contains(kind))
-    };
-    if !listens {
-        return;
+    let listens = view.state().events.contains(kind);
+    if listens {
+        tell_mouse(surface, view, kind, x, y, mouse);
     }
+}
+
+fn tell_mouse(surface: &Surface, view: &NshView, kind: EventKind, x: f32, y: f32, mouse: Mouse) {
+    let mut event = mouse_at(surface, view, x, y, mouse);
+    event.at_rest = surface.input.rest.is_at_rest();
+    let id = view.state().id;
+    surface.event(id, kind, EventPayload::Mouse(with_pen(event)));
+}
+
+/// The mouse at `(x, y)` (root coordinates) over `view`.
+pub(crate) fn mouse_at(
+    surface: &Surface,
+    view: &NshView,
+    x: f32,
+    y: f32,
+    mouse: Mouse,
+) -> MouseEvent {
     let (local_x, local_y) = local(surface, view, x, y);
-    let event = MouseEvent::new(
+    MouseEvent::new(
         point(Points(local_x), Points(local_y)),
         point(Points(x), Points(y)),
         mouse.modifiers,
         mouse.pressed,
-    );
-    surface.event(id, kind, EventPayload::Mouse(with_pen(event)));
+    )
 }
 
 // --- Wheel and trackpad scrolling ---------------------------------------------------
@@ -4401,13 +4674,7 @@ fn touchpad_target(
         point(Points(dx), Points(dy)),
         |v| v.state().scroll.as_ref().map(|s| s.horizontal),
         takes_delta,
-        |v| {
-            v.kind() == ViewKind::Scroll
-                && v.state()
-                    .scroll
-                    .as_ref()
-                    .is_some_and(|s| s.behavior.pans_freely())
-        },
+        |v| (v.state().scroll.as_ref()).map_or(ScrollShare::Alone, |s| s.behavior.scroll_share()),
     )
 }
 
@@ -4473,6 +4740,14 @@ fn wheel_event(
         WheelStep::Continue
     };
     let moved = dx != 0.0 || dy != 0.0;
+    if moved
+        && input
+            .wheel_listener
+            .borrow_mut()
+            .retarget(step, point(Points(x), Points(y)))
+    {
+        input.latch.borrow_mut().take();
+    }
     // A momentum view counts while its glide can still be going on: one
     // left behind by fingers that stopped before lifting must not keep
     // later mouse notches from reaching a listener.
@@ -4611,16 +4886,15 @@ pub(crate) fn scrolling(surface: &Surface, root: &NshView, event: &NSEvent) -> b
         || active_latch(input, root, horizontal, time).is_some()
 }
 
-fn wheel_point(root: &NshView, event: &NSEvent) -> (f32, f32) {
-    let p = crate::popup::event_point(root, event).unwrap_or_else(|| {
-        root.ns()
-            .convertPoint_fromView(event.locationInWindow(), None)
-    });
-    (p.x as f32, p.y as f32)
+fn wheel_point(root: &NshView, event: &NSEvent) -> Option<(f32, f32)> {
+    let p = crate::popup::event_point(root, event)?;
+    Some((p.x as f32, p.y as f32))
 }
 
 fn host_scrolls(root: &NshView, event: &NSEvent) -> bool {
-    let (x, y) = wheel_point(root, event);
+    let Some((x, y)) = wheel_point(root, event) else {
+        return false;
+    };
     !pick(root, x, y).is_some_and(|hit| {
         chain(&hit.view)
             .into_iter()
@@ -4644,7 +4918,9 @@ pub(crate) fn text_wheel_target(
     if embedded(root.ns()) && host_scrolls(&root, event) {
         return WheelTarget::Host;
     }
-    let (x, y) = wheel_point(&root, event);
+    let Some((x, y)) = wheel_point(&root, event) else {
+        return WheelTarget::Text;
+    };
     let scale = if event.phase().is_empty() && !event.hasPreciseScrollingDeltas() {
         WHEEL_LINE
     } else {
@@ -4691,7 +4967,9 @@ pub(crate) fn forward_scroll(surface: &Rc<Surface>, ns_event: &NSEvent) {
 /// the surface sees a begin before the changes, as for its own gestures.
 pub(crate) fn begin_gesture(surface: &Rc<Surface>, ns_event: &NSEvent) {
     let root = event_root(surface);
-    let (x, y) = wheel_point(&root, ns_event);
+    let Some((x, y)) = wheel_point(&root, ns_event) else {
+        return;
+    };
     let time = event_time(surface, ns_event);
     gesture_event(surface, NSEventPhase::Began, x, y, 0.0, 0.0, time);
 }
@@ -4785,16 +5063,15 @@ fn gesture_event(
     let input = &surface.input;
     if phase.contains(NSEventPhase::MayBegin) {
         // Fingers resting on the trackpad stop what moves; lifting them
-        // without scrolling ends that (`Cancelled`).
+        // without scrolling ends that (`Cancelled`). They hold no view whose
+        // scrolling is off: it takes no gesture, and one switched on before
+        // they move would miss the beginning of it.
         end_momentum(surface);
         if let Some(w) = input.wheel.borrow_mut().take() {
             stop_wheel(surface, &w, time);
         }
-        let scroll = pick(&event_root(surface), x, y).and_then(|hit| {
-            chain(&hit.view)
-                .into_iter()
-                .find(|v| v.kind() == ViewKind::Scroll)
-        });
+        let scroll = pick(&event_root(surface), x, y)
+            .and_then(|hit| chain(&hit.view).into_iter().find(crate::scroll::enabled));
         if let Some(view) = scroll {
             crate::scroll::wheel_begin(surface, &view);
             let mut wheel = new_wheel(Some(view), time);
@@ -4891,6 +5168,15 @@ fn gesture_event(
             })
         };
         if let Some((view, step)) = moved {
+            if let Some(next) = &step.turned {
+                let still = crate::scroll::Offset::default();
+                crate::scroll::wheel_end(surface, &view, still, time);
+                crate::scroll::wheel_begin(surface, next);
+                if let Some(w) = input.wheel.borrow_mut().as_mut() {
+                    w.view = Some(next.clone());
+                }
+            }
+            let view = step.turned.unwrap_or(view);
             if step.own != Point::default() {
                 let (dx, dy) = (step.own.x.0, step.own.y.0);
                 crate::scroll::wheel(surface, &view, dx, dy, false, time);
@@ -5009,6 +5295,43 @@ pub(crate) fn window_drag(surface: &Surface, x: f32, y: f32) -> bool {
     in_hidden_title_bar(surface, &root, y)
 }
 
+/// Whether the press AppKit is about to hand `root` leaves the keyboard
+/// focus on the control that has it: one on a control, which takes no focus
+/// from a pointer ([`down`]), or in the focused view. AppKit offers the root
+/// the focus before the press reaches it; one elsewhere (a text to select,
+/// the page) still gives it to the root.
+pub(crate) fn press_keeps_focus(surface: &Surface, root: &NshView, event: &NSEvent) -> bool {
+    let Some(focused) = root
+        .ns()
+        .window()
+        .and_then(|window| window.firstResponder())
+        .and_then(|r| {
+            r.downcast_ref::<ViewObj>()
+                .and_then(|v| NshView::from_ns(v))
+        })
+        .filter(|view| {
+            view.ns() != root.ns() && crate::links::takes(view, crate::links::focused_stop(view))
+        })
+    else {
+        return false;
+    };
+    let Some(p) = crate::popup::event_point(root, event) else {
+        return false;
+    };
+    let (x, y) = (p.x as f32, p.y as f32);
+    // AppKit hands a press in that strip only to a view that takes the focus.
+    if in_hidden_title_bar(surface, root, y) {
+        return false;
+    }
+    pick(root, x, y).is_some_and(|hit| {
+        hit.native.is_none()
+            && chain(&hit.view).iter().any(|view| {
+                let events = view.state().events;
+                view.ns() == focused.ns() || has_press(events) || events.contains(EventKind::Touch)
+            })
+    })
+}
+
 /// Whether `y` (root coordinates) is in `root`'s window's hidden title bar.
 fn in_hidden_title_bar(surface: &Surface, root: &NshView, y: f32) -> bool {
     let top = crate::window::hidden_title_bar_top(surface, root.id());
@@ -5053,6 +5376,8 @@ pub(crate) fn file_drop_target(surface: &Surface, x: f32, y: f32) -> Option<NshV
 
 #[cfg(test)]
 mod tests {
+    use crate::test_appkit::lock as detached_views_lock;
+
     #[test]
     fn a_cancelled_pan_reports_cancellation_with_its_final_values() {
         let payload = pan_event(
@@ -5309,8 +5634,8 @@ mod tests {
         };
         use nsh_engine::Environment;
 
-        // SAFETY: detached hierarchy with no windows or event monitors, on this thread.
-        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let _appkit = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
         let surface = crate::surface::Surface::detached_for_tests(mtm, Environment::default());
         let apply = |items: &[MountItem]| {
             let mut m = surface.mounter.borrow_mut();
@@ -5468,8 +5793,8 @@ mod tests {
         };
         use nsh_engine::Environment;
 
-        // SAFETY: detached hierarchy with no windows or event monitors, on this thread.
-        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let _appkit = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
         let env = Environment {
             title_bar: Edges {
                 top: Points(48.0),
@@ -5580,11 +5905,60 @@ mod tests {
         assert_eq!(aux_other_button(12), Some(AuxClickButton::Other(12)));
     }
 
-    fn detached_views_lock() -> std::sync::MutexGuard<'static, ()> {
-        static DETACHED_VIEWS: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        DETACHED_VIEWS
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    /// Two lists side by side, the wheel turning without a pause: over the
+    /// right one, a shake of the hand, then over the left one.
+    #[test]
+    fn a_notch_goes_where_the_pointer_moved() {
+        use nsh_core::{Bounds, MountItem, Points, Size, ViewKind};
+        use nsh_engine::Environment;
+        use objc2_core_graphics::{CGEvent, CGScrollEventUnit};
+
+        let _guard = detached_views_lock();
+        let mtm = crate::test_appkit::marker();
+        let surface = crate::surface::Surface::detached_for_tests(mtm, Environment::default());
+        let rect = |x, w| {
+            Bounds::new(
+                point(Points(x), Points(0.0)),
+                Size::new(Points(w), Points(200.0)),
+            )
+        };
+        surface.root.state_mut().frame = rect(0.0, 600.0);
+        surface.root.place();
+        for (id, x) in [(10, 0.0), (20, 300.0)] {
+            for item in [
+                MountItem::Create {
+                    id,
+                    kind: ViewKind::Scroll,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: id,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id,
+                    frame: rect(x, 300.0),
+                },
+                MountItem::ScrollContent {
+                    id,
+                    size: Size::new(Points(300.0), Points(2000.0)),
+                },
+            ] {
+                surface.mounter.borrow_mut().apply(&surface, &item);
+            }
+        }
+        let cg = CGEvent::new_scroll_wheel_event2(None, CGScrollEventUnit::Line, 1, -1, 0, 0)
+            .expect("wheel CGEvent");
+        let notch = NSEvent::eventWithCGEvent(&cg).expect("wheel NSEvent");
+        let turned = |x: f32, time: f64| {
+            scroll_event(&surface, &notch, x, 100.0, time);
+            let latch = surface.input.latch.borrow();
+            latch.as_ref().map(|(view, ..)| view.id())
+        };
+        assert_eq!(turned(450.0, 1000.0), Some(20));
+        assert_eq!(turned(445.0, 1050.0), Some(20));
+        assert_eq!(turned(150.0, 1100.0), Some(10));
+        assert_eq!(turned(150.0, 1150.0), Some(10));
     }
 
     fn momentum_revisit_fixture() -> (Rc<Surface>, NshView, NshView) {
@@ -5602,8 +5976,7 @@ mod tests {
         const VISIBLE_ID: u32 = 20;
         const OFFSCREEN_ID: u32 = 30;
 
-        // SAFETY: detached hierarchy with no windows or event monitors, on this thread.
-        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let mtm = crate::test_appkit::marker();
         let surface = crate::surface::Surface::detached_for_tests(mtm, Environment::default());
         surface.root.set_test_top_shown(true);
         surface.root.ns().setFrame(CGRect::new(
@@ -5778,5 +6151,360 @@ mod tests {
         let wheel = NSEvent::eventWithCGEvent(&cg).expect("wheel NSEvent");
         forward_to_host(&surface, &wheel, true);
         assert_momentum_stop_revisited(&scroll, &offscreen);
+    }
+
+    /// Fingers rest on a row whose scrolling is off, in a list: they hold
+    /// the list. The app switches it on before they move, and the row takes
+    /// all of the gesture, up to the system's momentum that glides it.
+    #[test]
+    fn resting_fingers_hold_no_view_whose_scrolling_is_off() {
+        use nsh_core::{Bounds, MountItem, Point, Points, Size, ViewKind};
+        use nsh_engine::Environment;
+
+        const LIST_ID: u32 = 10;
+        const ROW_ID: u32 = 20;
+
+        let _guard = detached_views_lock();
+        let mtm = crate::test_appkit::marker();
+        let surface = crate::surface::Surface::detached_for_tests(mtm, Environment::default());
+        let frame = Bounds::new(Point::default(), Size::new(Points(300.0), Points(200.0)));
+        surface.root.state_mut().frame = frame;
+        surface.root.place();
+        for (id, parent, content) in [
+            (LIST_ID, ROOT_ID, Size::new(Points(300.0), Points(2000.0))),
+            (ROW_ID, LIST_ID, Size::new(Points(900.0), Points(200.0))),
+        ] {
+            for item in [
+                MountItem::Create {
+                    id,
+                    kind: ViewKind::Scroll,
+                },
+                MountItem::Insert {
+                    parent,
+                    child: id,
+                    before: None,
+                },
+                MountItem::Frame { id, frame },
+                MountItem::ScrollContent { id, size: content },
+            ] {
+                surface.mounter.borrow_mut().apply(&surface, &item);
+            }
+        }
+        let view = |id| surface.mounter.borrow().views.get(&id).cloned().unwrap();
+        let (list, row) = (view(LIST_ID), view(ROW_ID));
+        let switch = |on: bool| {
+            let mut state = row.state_mut();
+            let s = state.scroll.as_mut().unwrap();
+            s.horizontal = true;
+            s.behavior.enabled = on;
+        };
+        let gesture = |phase, dx, time| {
+            gesture_event(&surface, phase, 100.0, 100.0, dx, 0.0, time);
+        };
+
+        switch(false);
+        gesture(NSEventPhase::MayBegin, 0.0, 1000.0);
+        let held = surface
+            .input
+            .wheel
+            .borrow()
+            .as_ref()
+            .and_then(|w| w.view.clone());
+        assert!(held == Some(list));
+
+        switch(true);
+        gesture(NSEventPhase::Began, 10.0, 1200.0);
+        for i in 1..5 {
+            gesture(NSEventPhase::Changed, 10.0, 1200.0 + 16.0 * f64::from(i));
+        }
+        gesture(NSEventPhase::Ended, 0.0, 1280.0);
+        assert!(crate::scroll::momentum_begin(&surface, &row));
+    }
+
+    fn press_in_scroll_fixture() -> (Rc<Surface>, NshView, NshView, NshView) {
+        use nsh_core::{Bounds, EventMask, MountBatch, MountItem, Point, Points, Size, ViewKind};
+        use nsh_engine::Environment;
+        use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+
+        const SCROLL_ID: u32 = 10;
+        const CONTENT_ID: u32 = 15;
+        const BUTTON_ID: u32 = 20;
+        const ROW_ID: u32 = 21;
+
+        let mtm = crate::test_appkit::marker();
+        let surface = crate::surface::Surface::detached_for_tests(mtm, Environment::default());
+        surface.root.set_test_top_shown(true);
+        surface.root.ns().setFrame(CGRect::new(
+            CGPoint::new(0.0, 0.0),
+            CGSize::new(300.0, 200.0),
+        ));
+        surface.root.state_mut().frame =
+            Bounds::new(Point::default(), Size::new(Points(300.0), Points(200.0)));
+        surface.root.place();
+
+        let rect = |x, y, w, h| {
+            Bounds::new(
+                Point::new(Points(x), Points(y)),
+                Size::new(Points(w), Points(h)),
+            )
+        };
+        let mut press_events = EventMask::default();
+        press_events.set(EventKind::Press, true);
+        let batch = MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id: SCROLL_ID,
+                    kind: ViewKind::Scroll,
+                },
+                MountItem::Frame {
+                    id: SCROLL_ID,
+                    frame: rect(0.0, 0.0, 300.0, 200.0),
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: SCROLL_ID,
+                    before: None,
+                },
+                MountItem::ScrollContent {
+                    id: SCROLL_ID,
+                    size: Size::new(Points(300.0), Points(2000.0)),
+                },
+                MountItem::Create {
+                    id: CONTENT_ID,
+                    kind: ViewKind::View,
+                },
+                MountItem::Frame {
+                    id: CONTENT_ID,
+                    frame: rect(0.0, 0.0, 300.0, 2000.0),
+                },
+                MountItem::Insert {
+                    parent: SCROLL_ID,
+                    child: CONTENT_ID,
+                    before: None,
+                },
+                MountItem::Create {
+                    id: BUTTON_ID,
+                    kind: ViewKind::View,
+                },
+                MountItem::Frame {
+                    id: BUTTON_ID,
+                    frame: rect(260.0, 0.0, 40.0, 20.0),
+                },
+                MountItem::Events {
+                    id: BUTTON_ID,
+                    events: press_events,
+                },
+                MountItem::Insert {
+                    parent: CONTENT_ID,
+                    child: BUTTON_ID,
+                    before: None,
+                },
+                MountItem::Create {
+                    id: ROW_ID,
+                    kind: ViewKind::View,
+                },
+                MountItem::Frame {
+                    id: ROW_ID,
+                    frame: rect(0.0, 20.0, 300.0, 24.0),
+                },
+                MountItem::Events {
+                    id: ROW_ID,
+                    events: press_events,
+                },
+                MountItem::Insert {
+                    parent: CONTENT_ID,
+                    child: ROW_ID,
+                    before: None,
+                },
+            ],
+        };
+        {
+            let mut mounter = surface.mounter.borrow_mut();
+            mounter.begin_batch(&batch.items);
+            for item in &batch.items {
+                mounter.apply(&surface, item);
+            }
+            mounter.end_batch(&surface);
+        }
+        let (scroll, button, row) = {
+            let views = surface.mounter.borrow();
+            (
+                views.views.get(&SCROLL_ID).cloned().expect("scroll view"),
+                views.views.get(&BUTTON_ID).cloned().expect("button view"),
+                views.views.get(&ROW_ID).cloned().expect("row view"),
+            )
+        };
+        (surface, scroll, button, row)
+    }
+
+    #[test]
+    fn mouse_down_stops_momentum_and_wheel_glides_but_keeps_programmatic_scrolls() {
+        let _guard = detached_views_lock();
+        let (surface, scroll, button, _) = press_in_scroll_fixture();
+
+        // A momentum snap after a flick stops in place without swallowing the click.
+        crate::scroll::test_start_animate(&surface, &scroll, 500.0, 250.0, true);
+        down(
+            &surface,
+            275.0,
+            10.0,
+            10.0,
+            1,
+            NSEventModifierFlags::empty(),
+        );
+        assert!(
+            crate::scroll::test_is_idle(&scroll),
+            "momentum snap animation must stop on mouseDown"
+        );
+        {
+            let pointer = surface.input.pointer.borrow();
+            let p = pointer.as_ref().expect("active pointer");
+            assert_eq!(
+                p.press.as_ref().map(|press| press.view.id()),
+                Some(button.id()),
+                "press on button must survive stopping momentum snap"
+            );
+        }
+        up(&surface, 275.0, 10.0, 60.0);
+
+        // A programmatic/keyboard/reveal scroll animation (momentum=false) must
+        // keep running on mouseDown while still delivering the press.
+        crate::scroll::test_start_animate(&surface, &scroll, 500.0, 250.0, false);
+        down(
+            &surface,
+            275.0,
+            10.0,
+            70.0,
+            1,
+            NSEventModifierFlags::empty(),
+        );
+        assert!(
+            !crate::scroll::test_is_idle(&scroll),
+            "programmatic scroll animation must keep running on mouseDown"
+        );
+        {
+            let pointer = surface.input.pointer.borrow();
+            let p = pointer.as_ref().expect("active pointer");
+            assert_eq!(
+                p.press.as_ref().map(|press| press.view.id()),
+                Some(button.id()),
+                "press on button must still register during programmatic scroll"
+            );
+        }
+        up(&surface, 275.0, 10.0, 90.0);
+
+        // Smooth mouse-wheel glides must also stop on mouseDown so the button
+        // cannot slide out from under the cursor before mouseUp.
+        crate::scroll::test_start_wheel_glide(&surface, &scroll, 500.0);
+        down(
+            &surface,
+            275.0,
+            10.0,
+            100.0,
+            1,
+            NSEventModifierFlags::empty(),
+        );
+        assert!(
+            crate::scroll::test_is_idle(&scroll),
+            "smooth wheel glide must stop on mouseDown"
+        );
+        {
+            let pointer = surface.input.pointer.borrow();
+            let p = pointer.as_ref().expect("active pointer");
+            assert_eq!(
+                p.press.as_ref().map(|press| press.view.id()),
+                Some(button.id()),
+                "press on button must survive stopping wheel glide"
+            );
+        }
+        up(&surface, 275.0, 10.0, 150.0);
+    }
+
+    #[test]
+    fn overlay_scrollbar_slop_yields_only_to_compact_inner_controls() {
+        let _guard = detached_views_lock();
+
+        for overlay in [true, false] {
+            let (surface, scroll, button, _row) = press_in_scroll_fixture();
+            crate::scroll::test_set_indicator_alpha(&scroll, 1.0);
+            crate::scroll::test_set_overlay_scroller(Some(overlay));
+
+            // x=290, y=10 is 10pt from the 300pt right edge: inside the 12pt
+            // THUMB_GRAB band, outside the drawn 8pt indicator, over a compact
+            // 40pt button. Overlay scrollers yield the invisible slop to the
+            // button; legacy scrollers keep the full 12pt grab band.
+            down(
+                &surface,
+                290.0,
+                10.0,
+                10.0,
+                1,
+                NSEventModifierFlags::empty(),
+            );
+            {
+                let pointer = surface.input.pointer.borrow();
+                let p = pointer.as_ref().expect("active pointer");
+                if overlay {
+                    assert!(
+                        !matches!(p.mode, Mode::Thumb(..)),
+                        "overlay slop outside drawn bar must yield to compact button"
+                    );
+                    assert_eq!(
+                        p.press.as_ref().map(|press| press.view.id()),
+                        Some(button.id())
+                    );
+                } else {
+                    assert!(
+                        matches!(p.mode, Mode::Thumb(..)),
+                        "legacy scrollbar must keep full 12pt grab band"
+                    );
+                    assert!(p.press.is_none());
+                }
+            }
+            up(&surface, 290.0, 10.0, 40.0);
+
+            // At x=290, y=28 (over the full-width 300pt pressable row):
+            // both overlay and legacy scrollbars keep the full 12pt grab band.
+            down(
+                &surface,
+                290.0,
+                28.0,
+                50.0,
+                1,
+                NSEventModifierFlags::empty(),
+            );
+            {
+                let pointer = surface.input.pointer.borrow();
+                let p = pointer.as_ref().expect("active pointer");
+                assert!(
+                    matches!(p.mode, Mode::Thumb(..)),
+                    "full-width row must not shrink scrollbar grab band (overlay={overlay})"
+                );
+                assert!(p.press.is_none());
+            }
+            up(&surface, 290.0, 28.0, 80.0);
+
+            // Directly on the drawn 8pt indicator over the compact button (x=296, y=10):
+            // always grabs the scrollbar immediately with no deferred press.
+            down(
+                &surface,
+                296.0,
+                10.0,
+                100.0,
+                1,
+                NSEventModifierFlags::empty(),
+            );
+            {
+                let pointer = surface.input.pointer.borrow();
+                let p = pointer.as_ref().expect("active pointer");
+                assert!(matches!(p.mode, Mode::Thumb(..)));
+                assert!(
+                    p.press.is_none(),
+                    "drawn visible scrollbar thumb must take the click without deferred press"
+                );
+            }
+            up(&surface, 296.0, 10.0, 150.0);
+        }
+        crate::scroll::test_set_overlay_scroller(None);
     }
 }

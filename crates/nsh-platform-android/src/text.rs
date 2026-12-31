@@ -1,15 +1,16 @@
 //! `StaticLayout` text engine, driven through JNI on the engine thread:
 //! `TextLayouts.prepare` builds the styled text once per content,
 //! `measure` lays it out at any width, `layout` makes the final
-//! `StaticLayout` that the UI thread only draws. Hit testing (`hitTest`,
-//! `caretRect`, `rangeRects`) asks that `StaticLayout` too, with the code
-//! the UI thread's selection, links and test agent call directly.
+//! `StaticLayout` that the UI thread only draws (a `PlainLine` for a short
+//! text in one style, limited to one line with an ellipsis at its end). Hit
+//! testing (`hitTest`, `caretRect`, `rangeRects`) asks that layout too, with
+//! the code the UI thread's selection, links and test agent call directly.
 
 use std::{
     ops::Range,
     sync::{
         Arc,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicU32, AtomicUsize, Ordering},
         mpsc,
     },
 };
@@ -61,11 +62,12 @@ pub(crate) fn encode_align(align: TextAlign) -> i32 {
     }
 }
 
-/// A `TextLayouts.Prepared` object.
+/// A `TextLayouts.Prepared` or `TextLayouts.Plain` object.
 #[derive(Default)]
 pub(crate) struct Prepared(Option<GlobalRef>);
 
-/// A finished `StaticLayout`, drawn by `NshText.java`.
+/// A finished `StaticLayout` or `TextLayouts.PlainLine`, drawn by
+/// `TextBox.java`.
 pub(crate) struct AndroidLayout(pub(crate) GlobalRef);
 
 /// The display density (pixels per dp), shared by the host and its text
@@ -365,7 +367,7 @@ fn prepare_options(
 /// How many threads prepare a batch of texts ([`TextEngine::prepare_batch`]).
 const BATCH_THREADS: usize = 4;
 /// Below this many texts a batch is prepared on the engine thread alone:
-/// handing chunks to the workers would cost more than it saves.
+/// handing texts to the workers would cost more than it saves.
 const MIN_PARALLEL_BATCH: usize = 24;
 
 impl TextEngine for AndroidTextEngine {
@@ -397,7 +399,12 @@ impl TextEngine for AndroidTextEngine {
     /// shaping) is most of a text's cost on Android, and texts do not
     /// depend on each other. Each is measured at its natural width there
     /// too, which builds the `StaticLayout` a text that fits keeps, so the
-    /// layout's own measurements of it find it built.
+    /// layout's own measurements of it find it built. (A `PlainLine` needs
+    /// no such layout.)
+    ///
+    /// Each thread takes the next text when it is done with one. A phone's
+    /// cores differ several times in speed: with a part of equal size for
+    /// each, the engine thread waited for the one on the slowest core.
     fn prepare_batch(&self, texts: &[nsh_core::PrepareRequest<'_>]) -> Vec<Prepared> {
         fn warm(
             engine: &AndroidTextEngine,
@@ -414,47 +421,55 @@ impl TextEngine for AndroidTextEngine {
         if self.workers.is_empty() || texts.len() < MIN_PARALLEL_BATCH {
             return texts.iter().map(here).collect();
         }
-        let chunk = texts.len().div_ceil(self.workers.len() + 1);
-        let mut chunks = texts.chunks(chunk);
-        let first = chunks.next().unwrap_or_default();
-        let (done, results) = mpsc::channel::<(usize, Vec<Prepared>)>();
-        // The workers' chunks, copied: a job outlives this borrow as far as
-        // the compiler can tell.
-        let others: Vec<_> = chunks
-            .zip(&self.workers)
-            .enumerate()
-            .map(|(i, (c, worker))| {
-                let owned: Vec<_> = c
-                    .iter()
-                    .map(|t| (t.text.clone(), t.alignments.clone(), t.options.indent))
-                    .collect();
-                let done = done.clone();
-                let _ = worker.send(Box::new(move |engine: &AndroidTextEngine| {
-                    let prepared = owned
-                        .iter()
-                        .map(|(text, alignments, indent)| warm(engine, text, alignments, *indent))
-                        .collect();
-                    let _ = done.send((i, prepared));
-                }));
-                c
-            })
-            .collect();
+        // The texts, copied: a job outlives this borrow as far as the
+        // compiler can tell.
+        let owned: Arc<Vec<_>> = Arc::new(
+            texts
+                .iter()
+                .map(|t| (t.text.clone(), t.alignments.clone(), t.options.indent))
+                .collect(),
+        );
+        // The first text no thread has taken.
+        let next = Arc::new(AtomicUsize::new(0));
+        let (done, results) = mpsc::channel::<Vec<(usize, Prepared)>>();
+        for worker in &self.workers {
+            let (owned, next, done) = (owned.clone(), next.clone(), done.clone());
+            let _ = worker.send(Box::new(move |engine: &AndroidTextEngine| {
+                let mut prepared = Vec::new();
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some((text, alignments, indent)) = owned.get(i) else {
+                        break;
+                    };
+                    prepared.push((i, warm(engine, text, alignments, *indent)));
+                }
+                let _ = done.send(prepared);
+            }));
+        }
         drop(done);
-        let mut out: Vec<Prepared> = first.iter().map(here).collect();
-        let mut parts: Vec<Option<Vec<Prepared>>> = others.iter().map(|_| None).collect();
+        let mut out: Vec<Option<Prepared>> = texts.iter().map(|_| None).collect();
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some(text) = texts.get(i) else { break };
+            out[i] = Some(here(text));
+        }
         // Ends once every job has answered or was dropped unrun.
-        for (i, prepared) in results {
-            parts[i] = Some(prepared);
+        for (i, prepared) in results.into_iter().flatten() {
+            out[i] = Some(prepared);
         }
-        for (c, part) in others.into_iter().zip(parts) {
-            // A worker that is gone: its chunk on this thread.
-            out.extend(part.unwrap_or_else(|| c.iter().map(here).collect()));
-        }
-        out
+        out.into_iter()
+            .zip(texts)
+            // One a worker that is gone had taken: on this thread.
+            .map(|(prepared, text)| prepared.unwrap_or_else(|| here(text)))
+            .collect()
     }
 
     fn prepares_in_batches(&self) -> bool {
         true
+    }
+
+    fn round_input_line_height(&self, line_height: Points) -> Points {
+        round_to_whole_pixel(line_height, self.density.get())
     }
 
     fn measure(&self, prepared: &Prepared, max_width: Option<Points>) -> Size<Points> {
@@ -807,4 +822,39 @@ fn font_is_italic(font: &skrifa::FontRef<'_>) -> bool {
         || font
             .post()
             .is_ok_and(|post| post.italic_angle() != skrifa::raw::types::Fixed::ZERO)
+}
+
+/// Rounds an explicit multiline input `lineHeight` to the nearest whole device
+/// pixel (at least 1 px) so `TextLayouts` and `EditText`'s native whole-pixel
+/// line-spacing / minimum-font-metrics paths match 1:1 without per-line spans.
+pub(crate) fn round_to_whole_pixel(line_height: Points, density: f32) -> Points {
+    if !line_height.0.is_finite() || line_height.0 <= 0.0 || !density.is_finite() || density <= 0.0
+    {
+        return line_height;
+    }
+    Points((line_height.0 * density).round().max(1.0) / density)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::round_to_whole_pixel;
+    use nsh_core::Points;
+
+    #[test]
+    fn round_to_whole_pixel_snaps_positive_heights_to_device_pixels() {
+        // Already whole pixel at 1.875x (45 px) and 2.625x (63 px).
+        assert_eq!(round_to_whole_pixel(Points(24.0), 1.875), Points(24.0));
+        assert_eq!(round_to_whole_pixel(Points(24.0), 2.625), Points(24.0));
+        // Fractional heights snap to nearest whole pixel (61.2 -> 61, 59.71875 -> 60).
+        let at_255 = round_to_whole_pixel(Points(24.0), 2.55);
+        assert!((at_255.0 * 2.55 - 61.0).abs() < 1e-4, "{at_255:?}");
+        let at_2625 = round_to_whole_pixel(Points(22.75), 2.625);
+        assert!((at_2625.0 * 2.625 - 60.0).abs() < 1e-4, "{at_2625:?}");
+        // Very small positive heights never collapse to 0.
+        assert_eq!(round_to_whole_pixel(Points(0.1), 2.0), Points(0.5));
+        // Non-positive or non-finite values pass through untouched.
+        assert_eq!(round_to_whole_pixel(Points(0.0), 2.625), Points(0.0));
+        assert_eq!(round_to_whole_pixel(Points(-4.0), 2.625), Points(-4.0));
+        assert!(round_to_whole_pixel(Points(f32::NAN), 2.625).0.is_nan());
+    }
 }

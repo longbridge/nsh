@@ -38,6 +38,7 @@ use nsh_engine::{
 
 use crate::{
     MemoryStorage,
+    data_dir::DataDir,
     driver::{Driver, Host, Remote},
     headless::{
         DirectoryAssets, Headless, RecordingNetwork, StubNetwork, UreqNetwork, WAIT, print_batch,
@@ -182,8 +183,9 @@ pub struct TestRun {
     pub target: Option<HostTarget>,
     /// The web page's host module (`nsh.json` `web.host`, exporting
     /// `createHost(player)`): each app opened headless gets one of its own,
-    /// which answers its `nsh/host` calls and sends its events, and
-    /// `host.available()` is true. `None`: the apps have no host.
+    /// which answers its `nsh/host` calls, may take the URLs it opens and
+    /// sends its events, and `host.available()` is true. `None`: the apps
+    /// have no host.
     pub page_host: Option<PathBuf>,
 }
 
@@ -1134,6 +1136,12 @@ impl Session {
             ),
             None => None,
         };
+        // The app's files, as on a platform's host. Its `Storage` stays the
+        // test's, in memory. A page has no such directory.
+        let data_dir = match platform {
+            Platform::Web => None,
+            _ => Some(DataDir::new().map_err(|e| format!("open({entry:?}): {e}"))?),
+        };
         let default = EngineConfig::new(app);
         let mut config = EngineConfig {
             viewport: nsh_core::Size::new(
@@ -1145,6 +1153,7 @@ impl Session {
             refuse_connections: (!live).then(crate::failure::refuse_connections),
             assets: Some(Arc::new(DirectoryAssets::new(dir, files))),
             storage: Some(storage.clone()),
+            data_dir: data_dir.as_ref().map(|dir| dir.path().to_path_buf()),
             environment: Environment {
                 safe_area: Edges {
                     top: safe_area.top,
@@ -1198,6 +1207,9 @@ impl Session {
         };
         let mut app =
             started.map_err(|e| format!("open({entry:?}): the engine did not start: {e}"))?;
+        if let Some(dir) = data_dir {
+            app.keep_data_dir(dir);
+        }
         if let Some(stub) = &stub {
             app.watch_stub(stub);
         }
@@ -1205,6 +1217,8 @@ impl Session {
             host.attach(app.engine().control());
             let poster = host.clone();
             app.on_host_post(move |name, args| poster.post(name, args));
+            let opener = host.clone();
+            app.on_open_url(move |id, url, opens| opener.open_url(id, url, opens));
             app.on_host_call(move |id, name, args| host.call(id, name, args));
         }
         if let Some(out) = &self.run.trace {
@@ -1938,7 +1952,7 @@ async fn run(
                 .or_else(|| crate::failure::code_of(&thrown.message).map(str::to_owned));
             let assertion = take_assertion().filter(|a| a.message == thrown.message);
             let mut failure = Failure::new(thrown.message);
-            failure.stack = thrown.stack;
+            failure.stack = thrown.stack.filter(|s| !s.is_empty());
             failure.code = code;
             if let Some(detail) = assertion {
                 failure.matcher = Some(detail.matcher);

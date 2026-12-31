@@ -44,6 +44,7 @@ impl<M: TextEngine> Core<M> {
             l.size.width,
             l.size.height,
         );
+        let mut mirrored = false;
         if mirror_rtl
             && let Some(parent) = self.nodes.get(self.nodes[key as usize].parent as usize)
             && parent.rtl
@@ -63,12 +64,34 @@ impl<M: TextEngine> Core<M> {
                 content.width.max(parent.frame.size.width)
             };
             frame.origin.x = width - frame.origin.x - frame.size.width;
+            mirrored = true;
         }
+        let selection_margins = if self.nodes[key as usize].kind == Kind::Text {
+            let style_margin = self.layout.style(layout).margin;
+            let left = if style_margin.left.is_auto() {
+                Points(round(unrounded.margin.left, ratio.width).max(0.0))
+            } else {
+                Points::ZERO
+            };
+            let right = if style_margin.right.is_auto() {
+                Points(round(unrounded.margin.right, ratio.width).max(0.0))
+            } else {
+                Points::ZERO
+            };
+            if mirrored {
+                (right, left)
+            } else {
+                (left, right)
+            }
+        } else {
+            (Points::ZERO, Points::ZERO)
+        };
         FrameGeometry {
             escaping,
             containing,
             rounded: l,
             frame,
+            selection_margins,
         }
     }
 
@@ -141,6 +164,9 @@ impl<M: TextEngine> Core<M> {
                 }
                 self.nodes[key as usize].children = children;
             }
+            if self.nodes[key as usize].kind == Kind::Text {
+                self.emit_attached_frames(key, true);
+            }
             return;
         }
         let node = &self.nodes[key as usize];
@@ -160,6 +186,7 @@ impl<M: TextEngine> Core<M> {
             containing,
             rounded: l,
             mut frame,
+            selection_margins,
         } = self.frame_geometry(key, layout, &unrounded, origin, ratio, !node.decoration);
         let inner = Origin::of(
             taffy::Point {
@@ -170,7 +197,8 @@ impl<M: TextEngine> Core<M> {
             ratio,
         );
         if node.is_overlay() {
-            frame.origin = self.overlay_origin(key, frame);
+            let anchor = self.resolved_anchor(key);
+            frame.origin = self.overlay_origin(key, frame, anchor, true);
         }
         // A multiline input's bar: over it, laid out on its own.
         let beside = self.nodes[key as usize].rare().beside;
@@ -231,11 +259,26 @@ impl<M: TextEngine> Core<M> {
         }
         if kind == Kind::Text {
             // Its padding or border can change where its lines go in a frame
-            // that stays (a box of a fixed width), which `set_frame` leaves.
+            // that stays (a box of a fixed width), which `set_frame` leaves,
+            // and a box that rounds to the same frame can have room for all
+            // of it now.
             if let Some(LeafContext::Text(cx)) = self.layout.get_node_context(layout)
-                && cx.content_box != content_box(&l)
+                && (cx.content_box != content_box(&l)
+                    || cx.whole_again(|| content_box(&unrounded).size.width.0))
             {
                 self.queue_text(key);
+            }
+            let rare = self.nodes[key as usize].rare();
+            let attached = !rare.attached.is_empty();
+            if rare.selection_margins != selection_margins {
+                let node = &mut self.nodes[key as usize];
+                node.rare_mut().selection_margins = selection_margins;
+                let id = node.id;
+                let props = node.mounted_props();
+                self.mount.push(MountItem::ViewProps { id, props });
+            }
+            if attached {
+                self.emit_attached_frames(key, false);
             }
         }
         if kind == Kind::Scroll {
@@ -264,6 +307,103 @@ impl<M: TextEngine> Core<M> {
         let node = &mut self.nodes[key as usize];
         node.escapes = escapes;
         node.emitted = Some((origin, ratio));
+    }
+
+    /// Emits the frames of text block `key`'s inline attachments.
+    pub(super) fn emit_attached_frames(&mut self, key: Key, hidden: bool) {
+        if self.nodes[key as usize].rare().attached.is_empty() {
+            return;
+        }
+        let attached = self.nodes[key as usize]
+            .rare
+            .as_deref_mut()
+            .map(|r| std::mem::take(&mut r.attached))
+            .unwrap_or_default();
+        for &id in &attached {
+            if let Ok(a) = self.key(id) {
+                self.emit_attachment_frames(a, hidden);
+            }
+        }
+        self.nodes[key as usize].set_rare(attached, |r| &mut r.attached);
+    }
+
+    /// Emits the frames inside inline attachment `key` (and its own content
+    /// box when it is an input); [`Core::place_attachments`] places `key`'s
+    /// own frame on its glyph placeholder once its text block makes its
+    /// final layout, while a `hidden` block zeroes `key` too.
+    pub(super) fn emit_attachment_frames(&mut self, key: Key, hidden: bool) {
+        if hidden {
+            self.emit_frames_in(key, true, Origin::default());
+            return;
+        }
+        let node = &self.nodes[key as usize];
+        let Some(layout) = node.layout else { return };
+        if !node.created {
+            return;
+        }
+        if self.layout.displays_none(layout) {
+            self.layout.emitted(layout);
+            self.nodes[key as usize].emitted = None;
+            let node = &mut self.nodes[key as usize];
+            if let Some(input) = node.input.as_mut()
+                && input.content.is_some_and(|c| c != Bounds::default())
+            {
+                input.content = Some(Bounds::default());
+                self.mount.push(MountItem::InputContent {
+                    id: node.id,
+                    content: Bounds::default(),
+                });
+            }
+            if self.nodes[key as usize].kind.is_container() {
+                let children = std::mem::take(&mut self.nodes[key as usize].children);
+                for &child in &children {
+                    if !self.nodes[child as usize].is_layout_root() {
+                        self.emit_frames_in(child, true, Origin::default());
+                    }
+                }
+                self.nodes[key as usize].children = children;
+            }
+            return;
+        }
+        let unrounded = *self.layout.unrounded_layout(layout);
+        let ratio = self.frame_ratio();
+        if self.frames_stand(key, layout, Origin::default(), ratio) {
+            self.nodes[key as usize].emitted = Some((Origin::default(), ratio));
+            return;
+        }
+        self.layout.emitted(layout);
+        let l = rounded(&unrounded, Origin::default(), ratio);
+        let inner = Origin::of(unrounded.location, unrounded.size, ratio);
+        let kind = self.nodes[key as usize].kind;
+        if kind == Kind::Input {
+            let content = content_box(&l);
+            let node = &mut self.nodes[key as usize];
+            let input = node.input.as_mut().expect("input state");
+            if input.content != Some(content) {
+                input.content = Some(content);
+                self.mount.push(MountItem::InputContent {
+                    id: node.id,
+                    content,
+                });
+            }
+            if node.events.contains(EventKind::ContentSizeChange) {
+                self.report_content_size(key, content.size.width.0);
+            }
+        }
+        let mut escapes = false;
+        if kind.is_container() && kind != Kind::List {
+            let children = std::mem::take(&mut self.nodes[key as usize].children);
+            for &child in &children {
+                if !self.nodes[child as usize].is_layout_root() {
+                    self.emit_frames_in(child, false, inner);
+                    escapes |= self.nodes[child as usize].escapes;
+                }
+            }
+            self.nodes[key as usize].children = children;
+        }
+        let node = &mut self.nodes[key as usize];
+        node.escapes = escapes;
+        node.emitted = Some((Origin::default(), ratio));
     }
 
     /// Whether the frames of `key`'s subtree, last emitted from where its
@@ -341,69 +481,83 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// Sets the frame of `key`. Most frames a layout or a list gives are the
+    /// ones there already.
+    #[inline]
     pub(super) fn set_frame(&mut self, key: Key, frame: Bounds<Points>) {
-        let node = &mut self.nodes[key as usize];
-        if node.frame != frame {
-            let resized = node.frame.size != frame.size;
-            let has_fractions = node.view_style.transform.has_fractions();
-            node.frame = frame;
-            if has_fractions && resized {
-                self.sync_reclaim_self(key);
+        if self.nodes[key as usize].frame != frame {
+            self.change_frame(key, frame);
+        }
+    }
+
+    #[inline(never)]
+    fn change_frame(&mut self, key: Key, frame: Bounds<Points>) {
+        let old = self.nodes.replace_frame(key, frame);
+        let resized = old.size != frame.size;
+        let moved = (old.top(), old.bottom()) != (frame.top(), frame.bottom());
+        if moved {
+            self.selected_texts_changed(key);
+        }
+        if resized
+            && self.nodes[key as usize]
+                .view_style
+                .transform
+                .has_fractions()
+        {
+            self.sync_reclaim_self(key);
+        }
+        self.cull_epoch += 1;
+        self.invalidate_parent_column(key);
+        self.note_resized(key, resized);
+        // What views follow may have moved.
+        self.follow_changed |= !self.followers.is_empty();
+        let node = &self.nodes[key as usize];
+        let (id, kind) = (node.id, node.kind);
+        if node.events.contains(EventKind::Layout) {
+            self.events.push(crate::element::JsEvent::Event(
+                id,
+                EventKind::Layout,
+                EventPayload::Layout(frame),
+            ));
+        }
+        if node.created {
+            self.mount.push(MountItem::Frame { id, frame });
+        }
+        // A list's cell moved: the logical order goes by where cells are.
+        if self.track_tree_order
+            && node.parent != NO_KEY
+            && self.nodes[node.parent as usize].list.is_some()
+        {
+            self.tree_order_changed = true;
+        }
+        // Translations by a fraction of the size follow it, and so does
+        // the perspective of its parent, seen from the parent's center.
+        if node.created
+            && !node.view_style.transform.ops().is_empty()
+            && (node.view_style.transform.has_fractions() || self.perspective_steps(key) > 0)
+        {
+            let style = self.mounted_view_style(key);
+            self.mount.push(MountItem::ViewStyle { id, style });
+        }
+        if node.rare().child_perspective.is_some() {
+            // Its center moved for its children.
+            let children = node.children.clone();
+            for c in children {
+                self.mark(c, dirty::VIEW);
             }
-            self.cull_epoch += 1;
-            self.invalidate_parent_column(key);
-            self.note_resized(key, resized);
-            // What views follow may have moved.
-            self.follow_changed |= !self.followers.is_empty();
-            let node = &self.nodes[key as usize];
-            let (id, is_text) = (node.id, node.kind == Kind::Text);
-            if node.events.contains(EventKind::Layout) {
-                self.events.push(crate::element::JsEvent::Event(
-                    id,
-                    EventKind::Layout,
-                    EventPayload::Layout(frame),
-                ));
-            }
-            if node.created {
-                self.mount.push(MountItem::Frame { id, frame });
-            }
-            let node = &self.nodes[key as usize];
-            // A list's cell moved: the logical order goes by where cells are.
-            if self.track_tree_order
-                && node.parent != NO_KEY
-                && self.nodes[node.parent as usize].list.is_some()
-            {
-                self.tree_order_changed = true;
-            }
-            let node = &self.nodes[key as usize];
-            // Translations by a fraction of the size follow it, and so does
-            // the perspective of its parent, seen from the parent's center.
-            let parent_perspective = self.perspective_steps(key) > 0;
-            if node.created && (node.view_style.transform.has_fractions() || parent_perspective) {
-                let style = self.mounted_view_style(key);
-                self.mount.push(MountItem::ViewStyle { id, style });
-            }
-            if node.rare().child_perspective.is_some() {
-                // Its center moved for its children.
-                let children = node.children.clone();
-                for c in children {
-                    self.mark(c, dirty::VIEW);
-                }
-            }
-            if is_text {
-                self.queue_text(key);
-            }
-            // A view box fits into the new size.
-            let node = &self.nodes[key as usize];
-            if node.kind == Kind::Canvas
-                && node
-                    .rare()
-                    .drawing
-                    .as_ref()
-                    .is_some_and(|d| d.fit().is_some())
-            {
-                self.fitted_pending.push(key);
-            }
+        }
+        if kind == Kind::Text {
+            self.queue_text(key);
+        }
+        // A view box fits into the new size.
+        if kind == Kind::Canvas
+            && self.nodes[key as usize]
+                .rare()
+                .drawing
+                .as_ref()
+                .is_some_and(|d| d.fit().is_some())
+        {
+            self.fitted_pending.push(key);
         }
     }
 }

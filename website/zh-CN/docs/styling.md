@@ -191,6 +191,7 @@ view()
 - **`borderCurve: "continuous"`**（`.border_curve(BorderCurve::Continuous)`，类名 `corner-squircle`）绘制超椭圆圆角，曲率平滑过渡到边，就像 iOS 应用图标：iOS、Android、macOS、Linux、Windows 支持，Web 上在浏览器支持 CSS `corner-shape` 时生效（Chromium）；其他情况下是相同半径的圆角。胶囊形状（`borderRadius` 为高度一半）仍是胶囊。
 - **`cornerShape`** 指定四个角的 CSS 形状。`"squircle"` 等于 `"superellipse(2)"`，与 `borderCurve: "continuous"` 不同。两者同时设置时，后设置的生效。
 - **`overflow: "hidden"`**（`.overflow_hidden()`）把子视图裁剪到圆角形状内。裁掉的部分在布局上同样被裁掉：它不会进入外层滚动视图的内容尺寸，所以一个盒子把子视图按更大的尺寸排版、再用 `transform` 缩小（transform 不影响布局）时，不会让滚动视图多出可滚动的范围。
+- **Android [原生组件](./native-components.md)** 会把视图裁剪到元素边界内，和普通 Android 子视图一样。设置 `overflow: "visible"`（`.overflow_visible()`）后，视图可以绘制到边界之外。设置 `overflow: "hidden"` 后按圆角裁剪。
 
 超过边长一半的半径会被截断，所以 `borderRadius: 9999`（`.rounded_full()`）会得到圆形或胶囊。
 
@@ -282,6 +283,8 @@ view()
     .gradient_to_position(percentage(0.3))
 ```
 
+径向渐变指定一个长度时绘制圆形（`radial-gradient(40px, white, transparent)`），指定两个半径时绘制椭圆（`radial-gradient(66% 76% at 50% 40%, white, transparent)`）。也可以写明形状，如 `circle 40px` 或 `ellipse 60% 24px`。半径不能为负数。水平和垂直半径的百分比分别相对于视图的宽和高，椭圆会随视图尺寸变化。
+
 线性和径向渐变的色标位置可以是百分比或长度（`px`、`pt`、`rem`；纯数字表示点），锥形渐变的色标位置可以是百分比或角度（`deg`、`turn`、`rad`、`grad`）。带两个位置的色标（`#8250df 0 12px`）是一段纯色，位置相同的两个色标也是。长度沿视图当前尺寸下的渐变线计算，因此视图尺寸变化时，12px 的色带始终是 12px 宽。
 
 色标之间的颜色与 CSS 一样混合：在渐变指定的色彩空间中（`linear-gradient(in oklab, …)`；还有 `srgb`、`srgb-linear`、`xyz`、可带色相方法（如 `longer hue`）的 `oklch` 以及 `hsl`）；未指定时，若所有颜色都是十六进制、`rgb()`、`hsl()` 或具名颜色，则在 sRGB 中混合，若有颜色是 `oklch()`、`oklab()`、`lab()`、`lch()` 或 `color()`，则在 Oklab 中混合。
@@ -308,7 +311,7 @@ view()
 <Text class="bg-clip-text text-transparent bg-linear-to-r from-sky-500 to-purple-600">Gradient</Text>
 ```
 
-GPUI 无法用渐变填充字形：文字以渐变的第一个可见颜色绘制，背后不画渐变框。Windows 只用最上层的渐变填充字形。终端里每个字符取渐变在其位置的颜色。
+GPUI 无法用渐变填充字形：文字以渐变的第一个可见颜色绘制，背后不画渐变框。终端里每个字符取渐变在其位置的颜色。
 
 ## 滤镜与混合
 
@@ -540,10 +543,12 @@ view()
 
 | 属性 | 取值 | Rust |
 |---|---|---|
-| `transitionProperty` | 要动画的属性：`"all"`，或用逗号分隔的名称：颜色（`"colors"`、`"backgroundColor"`、`"borderColor"` 等）、`"opacity"`、`"transform"`（所有变换属性）、`"boxShadow"`、`"borderRadius"` / `"borderWidth"`、`"filter"`（单独的 `blur()` 半径）、`"clip-path"`、`"mask-image"` | `.transition()`、`.transition_all()`、`.transition_colors()`、`.transition_opacity()`、`.transition_transform()`、`.transition_shadow()`、`.transition_filter()`、`.transition_clip_path()`、`.transition_mask()` |
+| `transitionProperty` | 要动画的属性：`"all"`，或用逗号分隔的名称：颜色（`"colors"`、`"backgroundColor"`、`"borderColor"` 等）、`"opacity"`、`"transform"`（所有变换属性）、`"boxShadow"`、`"borderRadius"` / `"borderWidth"`、`"filter"`、`"clip-path"`、`"mask-image"` | `.transition()`、`.transition_all()`、`.transition_colors()`、`.transition_opacity()`、`.transition_transform()`、`.transition_shadow()`、`.transition_filter()`、`.transition_clip_path()`、`.transition_mask()` |
 | `transitionDuration` | `300`、`"300ms"`、`"0.3s"` | `.duration(300.0)` |
 | `transitionDelay` | 同时长 | `.delay(100.0)` |
 | `transitionTimingFunction` | `"linear"`、`"ease"`、`"ease-in"`、`"ease-out"`、`"ease-in-out"`、`"cubic-bezier(x1, y1, x2, y2)"`、`"spring(stiffness, damping)"`、`"spring(stiffness, damping, mass)"` | `.ease_linear()`、`.ease_in()`、`.ease_out()`、`.ease_in_out()`、`.ease_bezier(x1, y1, x2, y2)`、`.ease_spring(Spring { .. })` |
+
+在 Windows 和 Linux 上，`filter` 过渡会按顺序对每个滤镜函数插值。例如，从 `"none"` 线性过渡到 `"brightness(0.5) blur(6px)"`，过半时为 `"brightness(0.75) blur(3px)"`。如果两端都不是 `"none"`，滤镜函数和顺序必须相同，否则整组立即切换。Web 端由浏览器执行 CSS 过渡。
 
 `y` 超出 0..1 的 `cubic-bezier()` 会越过目标再回来，与 CSS 一致（`"cubic-bezier(0.3, 1.25, 0.6, 1)"`）。`spring()` 则让过渡按弹簧的物理运动：刚度、阻尼（系数，不是阻尼比）和质量（省略时为 1），从静止开始。弹簧自己决定时长，持续到它稳定为止，因此不使用 `transitionDuration`；`"spring(620, 36)"` 越过目标约 4%，约 380 ms 稳定。对应的类是 `ease-spring-[620,36]`（带质量时为 `ease-spring-[620,36,1]`），弹出层的离开同样会等它的弹簧播放完毕。打断另一个弹簧的弹簧会保留当时的速度：半途被送回的面板先减速，再转向。
 

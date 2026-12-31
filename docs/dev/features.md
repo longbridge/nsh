@@ -27,14 +27,29 @@ An app turns them off with `default-features = false` on the platform crate and 
 on `nsh-base` must also say `default-features = false`, or Cargo turns its defaults back on.
 
 A project building its own executable with Cargo (an embedder, or its own `main` on `nsh_*_app`) chooses them itself.
-The prebuilt runners have everything. `nsh package` (Linux, macOS, Windows, Android, iOS) builds
-the release runner with only the features its bundle can reach (`crates/nsh-cli/src/native_features.rs`, on the gates
-of `linked_gates`), and prints why each is kept or left out. A TSX app gets this too when it packages for this machine's
-OS (iOS from macOS), or for Android, with `cargo` installed (Android's `libnsh.so` cross-compiles with the NDK): its runner builds in `.nsh/rust` from nsh's crates (the CLI's checkout, else crates.io at
-the CLI's version), so the first package compiles nsh's crates once (`package.rs` `trimmed_runner`). It ships the
-prebuilt runner instead, as before, when there is no `cargo`, `NSH_RUNTIME` is set, the package is for another OS (no
-cross toolchain needed), or the runner does not build (missing system libraries or Rust target, crates.io out of
-reach): the build is tried before packaging, and a failure only warns.
+The prebuilt runners have everything, and on macOS (arm64), iOS (arm64 device & simulator), Linux (x86_64) and Windows
+(x86_64) `xtask dist` builds a link kit (`runner_link.rs`, `link-gates`) that relinks the prebuilt runner with only the
+`nsh/base` parts, `nsh-extra` modules (`nsh_part_extra_*`), standard JS modules (`zlib`, `crypto` via `nsh_std_zlib` /
+`nsh_std_crypto`), and optional engine features (`shader` via `nsh_feature_shader`, `websocket` via
+`nsh_feature_websocket`) the app imports (or explicitly keeps in `nsh.json` `"features"`) in under a second (passing
+`-dead_strip_dylibs` on Apple targets to drop unused system frameworks). TSX apps whose only Rust crate is NSH's own
+`nsh-extra` also package through this sub-second Link Kit when the installed runner's kit contains the requested
+`nsh_part_extra_*` gates. `nsh-ios-app` gates them via Mach-O aliases in
+`crates/nsh-ios-app/build.rs`, and `nsh package --target ios` / `ios-simulator` relinks via `runner_link::Os::Ios`
+(reusing `macos-linker`) whenever an iOS link kit (`nsh-ios-app.link/`) sits beside the prebuilt runner. Android's release `libnsh.so` has a kit per ABI
+(`runtime/android/release/link/<abi>/`, the component `android-link-kit`): its gates are `src/gates.rs` and `build.rs`
+of `nsh-platform-android` (`link-gates`), without `nsh-extra`'s modules, and `package.rs` `link_android_libraries`
+links each ABI the package takes with this machine's `rust-lld`, once stripped for the package and once whole for
+`.nsh/android/symbols/<abi>/`, both with one build ID. rustc exports every `#[no_mangle]` function of a `cdylib`, and
+the linker keeps what is exported, so `script/link-kit.js` takes the gates' parts out of the kit's version script.
+`nsh package`
+(Linux, macOS, Windows, Android, iOS) builds a release runner with only the Cargo
+features the app can reach (`crates/nsh-cli/src/native_features.rs`, on the gates of `linked_gates`) for apps with Rust
+crates and for cross-architecture macOS builds (`--arch`, `package.rs` `trimmed_runner`), linking with fat LTO over one
+codegen unit (`RUNNER_PROFILE`) for minimum binary size. Pure-TSX apps package directly from the prebuilt fat-LTO runner
+(and its link kit when present) without invoking Cargo, keeping packaging sub-second; a cross-arch source build builds
+in `.nsh/rust` from nsh's crates (the CLI's checkout, else crates.io at the CLI's version) and warns and falls back to
+the prebuilt runner on failure.
 
 What is kept:
 
@@ -108,6 +123,11 @@ Rust API compiles as before; an app that writes `nsh-base = { …, default-featu
 
 A Windows package ships `dxcompiler.dll` when its runner has `shader`. A Rust app has no bundle to tell, so `nsh package`
 asks Cargo what its runner was built with (`windows_runner_links_shaders`), whichever of the above kept the feature.
+
+It ships `WebView2Loader.dll` when the runner loads it, which `nsh package` tells by the entry point's name in the
+executable (`loads_webview2_loader`): a runner built without MSVC, such as the prebuilt x86_64 one (gnullvm), cannot link
+the loader's MSVC library. With the prebuilt runner the app must also be one that may show a web view (its bundle,
+`"features"` or its capabilities say so); an app's own runner has web views only then.
 
 A Rust app's runners register `nsh/base`'s core part alone (`rust_app.rs` `rust_sets`), since the app makes each
 component by type, in development as in a package. The Linux, macOS and Windows runners add `text_view` when the app's

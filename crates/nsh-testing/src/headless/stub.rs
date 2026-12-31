@@ -580,6 +580,18 @@ impl Network for RecordingNetwork {
             .push(request.clone());
         self.inner.fetch(request, events)
     }
+
+    fn fetch_without_cookies(
+        &self,
+        request: HttpRequest,
+        events: FetchEvents,
+    ) -> Box<dyn FetchTask> {
+        self.requests
+            .lock()
+            .expect("requests")
+            .push(request.clone());
+        self.inner.fetch_without_cookies(request, events)
+    }
 }
 
 #[cfg(test)]

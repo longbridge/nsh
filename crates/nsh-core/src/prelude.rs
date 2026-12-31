@@ -83,6 +83,7 @@ pub use crate::element::{
     FpsMode,
     GestureEvent,
     GpuView,
+    GpuViewErrorEvent,
     Haptic,
     HapticImpact,
     HapticNotification,
@@ -290,7 +291,7 @@ pub use crate::file_dialog::{FileDialog, FileFilter};
 /// System media controls ([`crate::media_session`]; TS: `nsh`'s `MediaSession`).
 pub use crate::media_session::{MediaMetadata, MediaSessionAction, MediaSessionPlaybackState};
 /// The app's page in the system's settings ([`crate::mobile`]).
-pub use crate::mobile::{app_settings_available, open_app_settings};
+pub use crate::mobile::{app_settings_available, open_app_settings, set_supported_orientations};
 pub use crate::{
     element::{
         Delay, Each, If, IntoElements, IntoReactive, KeyOptions, KeyScope, Memo, Owner, Prop,

@@ -12,6 +12,10 @@ mod css;
 #[allow(dead_code, reason = "the wasm-only layout uses the rest")]
 mod hit;
 
+#[path = "../../src/text/joining.rs"]
+#[allow(dead_code)]
+mod joining;
+
 #[path = "../../src/text/wrap.rs"]
 #[allow(dead_code)]
 mod wrap;
@@ -32,10 +36,15 @@ mod animation;
 #[path = "../../src/browser/handles.rs"]
 mod handles;
 
+#[path = "../../src/encode/transform.rs"]
+mod transform;
+
 /// What `animation.rs` writes through (`src/encode.rs` needs the browser):
 /// the `["a", view, prop, value]` items it makes, in order.
 mod encode {
-    use nsh_core::{Color, Transform};
+    use nsh_core::Color;
+
+    pub(crate) use crate::transform::{css_transform, inline_transform};
 
     /// The `["a", ...]` items, then the `["w", ...]` hand-offs as the
     /// browser batch would write them.
@@ -89,10 +98,6 @@ mod encode {
     pub(crate) fn css_color(c: Color) -> String {
         format!("#{:08x}", c.0)
     }
-
-    pub(crate) fn css_transform(_: &Transform, value: impl Fn(usize) -> Option<f32>) -> String {
-        format!("{:?}", value(0))
-    }
 }
 
 /// Where `animation.rs` sends a GPU view's animated props (`src/gpu.rs`
@@ -103,6 +108,7 @@ mod gpu {
 
 mod animated;
 mod bridge_handles;
+mod cursive;
 mod events;
 mod fonts;
 mod gated_sets;

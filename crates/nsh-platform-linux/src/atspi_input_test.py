@@ -1,4 +1,4 @@
-"""Check how the test process's labelled input reads through AT-SPI."""
+"""Check how the test process's labelled inputs read through AT-SPI."""
 
 import ctypes
 import os
@@ -28,6 +28,9 @@ get_description = bind(atspi, "atspi_accessible_get_description", pointer, [poin
 get_role_name = bind(atspi, "atspi_accessible_get_role_name", pointer, [pointer, pointer])
 get_states = bind(atspi, "atspi_accessible_get_state_set", pointer, [pointer])
 contains = bind(atspi, "atspi_state_set_contains", integer, [pointer, integer])
+get_text_interface = bind(atspi, "atspi_accessible_get_text_iface", pointer, [pointer])
+get_length = bind(atspi, "atspi_text_get_character_count", integer, [pointer, pointer])
+get_text = bind(atspi, "atspi_text_get_text", pointer, [pointer, integer, integer, pointer])
 unref = bind(gobject, "g_object_unref", None, [pointer])
 free = bind(glib, "g_free", None, [pointer])
 
@@ -63,7 +66,7 @@ while time.monotonic() < deadline:
         application = child_at(root, index, None)
         if application and process_id(application, None) == os.getppid():
             walk(application, nodes)
-    if any(name == "Email" for _, name, _ in nodes):
+    if {"Email", "Password"} <= {name for _, name, _ in nodes}:
         break
     time.sleep(0.02)
 
@@ -78,4 +81,12 @@ states = get_states(node)
 for state, what in [(EDITABLE, "editable"), (FOCUSED, "focused"), (INVALID_ENTRY, "invalid entry")]:
     assert contains(states, state), f"the input is not {what}"
 unref(states)
+# A screen reader speaks each key typed into anything else, and the text itself.
+passwords = [(role, node) for role, name, node in nodes if name == "Password"]
+roles = [role for role, _ in passwords]
+assert roles == ["password text"], f"the masked input takes a password, got {roles}"
+text = get_text_interface(passwords[0][1])
+length = get_length(text, None)
+read = string(lambda text, error: get_text(text, 0, length, error), text)
+assert read == "•" * len("secret"), f"the masked input reads as {read!r}"
 print("AT-SPI input ok", flush=True)

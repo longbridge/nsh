@@ -16,6 +16,7 @@ use nsh_core::{
     ReturnKeyType, SubmitBehavior, TextAlign,
     element::PropEnum,
     geometry::{point, px, size},
+    platform::Os,
     text_edit::clip_chars,
 };
 use nsh_engine::EngineControl;
@@ -224,7 +225,7 @@ define_class!(
         #[unsafe(method(caretRectForPosition:))]
         fn caret_rect(&self, position: Option<&objc2::runtime::AnyObject>) -> CGRect {
             if self.ivars().caret_hidden.get() {
-                return CGRect::ZERO;
+                return hidden_caret_rect(self.as_ref(), self.ivars());
             }
             // SAFETY: calling the superclass implementation.
             unsafe { msg_send![super(self), caretRectForPosition: position] }
@@ -914,7 +915,7 @@ define_class!(
         #[unsafe(method(caretRectForPosition:))]
         fn caret_rect(&self, position: Option<&objc2::runtime::AnyObject>) -> CGRect {
             if self.ivars().caret_hidden.get() {
-                return CGRect::ZERO;
+                return hidden_caret_rect(self.as_ref(), self.ivars());
             }
             // SAFETY: calling the superclass implementation.
             unsafe { msg_send![super(self), caretRectForPosition: position] }
@@ -1552,9 +1553,10 @@ fn clipped_paste(view: &UIView, range: NSRange, text: Retained<NSString>) -> Ret
     }
 }
 
-/// What VoiceOver reads after an input's name and value: that it is invalid,
-/// its description and its hint. The value stays what the user typed, so the
-/// state is said here, in the language the app's text shows in by then.
+/// What VoiceOver reads after an input's name and value: that it is invalid
+/// or required, its description and its hint. The value stays what the user
+/// typed, so the states are said here, in the language the app's text shows
+/// in by then.
 fn hint(ivars: &InputIvars) -> Option<Retained<NSString>> {
     let help = ivars.help.borrow();
     let words = ivars
@@ -1562,7 +1564,13 @@ fn hint(ivars: &InputIvars) -> Option<Retained<NSString>> {
         .borrow()
         .load()
         .map_or(crate::state_words::DEFAULT, |target| target.state_words());
-    help.help_text(help.state.invalid.then_some(words.invalid))
+    let state = match (help.state.invalid, help.state.required) {
+        (true, true) => Some(format!("{}, {}", words.invalid, words.required)),
+        (true, false) => Some(words.invalid.to_owned()),
+        (false, true) => Some(words.required.to_owned()),
+        (false, false) => None,
+    };
+    help.help_text(state.as_deref())
         .as_deref()
         .map(NSString::from_str)
 }
@@ -1609,13 +1617,13 @@ pub(crate) fn take_asked_focus(view: &UIView) {
     ivars.focus_asked.set(false);
 }
 
-/// Takes the focus `autoFocus` asks for. UIKit answers `false` to
-/// `becomeFirstResponder` for a view that has no window yet, and that answer
-/// used to be dropped: an input mounted together with the container it arrives
-/// in (a field made with the panel it sits in) got no keyboard at all, and
-/// nothing tried again, since configuration runs once. What UIKit refuses is
-/// kept on the input and taken in `didMoveToWindow`.
-fn auto_focus_now(view: &UIView) {
+/// Takes the focus `autoFocus` asks for, once the batch that made the input
+/// is applied: UIKit scrolls to a field as it takes the focus, so it has to
+/// lie where it will stay. UIKit answers `false` to `becomeFirstResponder`
+/// for a view that has no window yet, and that answer used to be dropped (an
+/// input in a page or dialog still to be presented got no keyboard at all):
+/// what UIKit refuses is kept on the input and taken in `didMoveToWindow`.
+pub(crate) fn auto_focus_now(view: &UIView) {
     let Some(ivars) = ivars_of(view) else { return };
     if view.window().is_some() {
         ivars.focus_when_shown.set(false);
@@ -2228,6 +2236,11 @@ pub(crate) fn selection(view: &UIView) -> Option<(u32, u32)> {
     }
 }
 
+/// Whether text of an input view is selected, rather than a caret in it.
+pub(crate) fn selects_text(view: &UIView) -> bool {
+    selection(view).is_none_or(|(start, end)| start != end)
+}
+
 /// Whether an input view's text is selected, all of it.
 fn selects_all(view: &UIView) -> bool {
     // SAFETY: UITextField and UITextView adopt UITextInput.
@@ -2239,16 +2252,22 @@ fn selects_all(view: &UIView) -> bool {
     length > 0 && selection(view) == Some((0, length as u32))
 }
 
+/// The caret at the end of the selection of an input view, in the view's own
+/// coordinates: where it is in the text, however far that is scrolled.
+pub(crate) fn caret_in_text(view: &UIView) -> Option<CGRect> {
+    // SAFETY: UITextField and UITextView adopt UITextInput; both input
+    // classes answer `nshCaretRectForPosition:`.
+    unsafe {
+        let range: Option<Retained<AnyObject>> = msg_send![view, selectedTextRange];
+        let end: Retained<AnyObject> = msg_send![&range?, end];
+        Some(msg_send![view, nshCaretRectForPosition: &*end])
+    }
+}
+
 /// The caret at the end of the selection of an input view, in the input's
 /// coordinates (its container), drawn or not.
 pub(crate) fn caret(view: &UIView) -> Option<Bounds<Points>> {
-    // SAFETY: UITextField and UITextView adopt UITextInput; both input
-    // classes answer `nshCaretRectForPosition:`.
-    let rect: CGRect = unsafe {
-        let range: Option<Retained<AnyObject>> = msg_send![view, selectedTextRange];
-        let end: Retained<AnyObject> = msg_send![&range?, end];
-        msg_send![view, nshCaretRectForPosition: &*end]
-    };
+    let rect = caret_in_text(view)?;
     let rect = match view.superview() {
         Some(container) => view.convertRect_toView(rect, Some(&container)),
         None => rect,
@@ -2722,12 +2741,14 @@ impl Input {
     }
 
     /// Applies a configuration; switching `multiline` swaps the editor.
+    /// Returns whether the input is new and asks for the focus (`autoFocus`),
+    /// which it takes once its batch is applied ([`auto_focus_now`]).
     pub(crate) fn configure(
         &mut self,
         config: InputConfig,
         target: &EventTarget,
         mtm: MainThreadMarker,
-    ) {
+    ) -> bool {
         let reload = self
             .config
             .as_ref()
@@ -2914,9 +2935,7 @@ impl Input {
         if reports {
             target.input_scrolled(self.editor_view());
         }
-        if first && auto_focus {
-            auto_focus_now(self.editor_view());
-        }
+        first && auto_focus
     }
 
     /// Scrolls a text area's text to `y` (`Command::ScrollTo`, a built-in
@@ -3184,6 +3203,11 @@ impl Input {
         }
     }
 
+    /// Whether the input is another view's sink ([`is_sink`]).
+    pub(crate) fn is_sink(&self) -> bool {
+        self.config.as_ref().is_some_and(is_sink)
+    }
+
     /// What return does (`submitBehavior`, resolved by the core).
     pub(crate) fn submit(&self) -> SubmitBehavior {
         self.config
@@ -3217,6 +3241,7 @@ fn traits(view: &AnyObject, config: &InputConfig) {
         // React Native's `numeric`: digits and a decimal separator.
         KeyboardType::Decimal | KeyboardType::Numeric => UIKeyboardType::DecimalPad,
         KeyboardType::NumbersAndPunctuation => UIKeyboardType::NumbersAndPunctuation,
+        KeyboardType::AsciiCapable => UIKeyboardType::ASCIICapable,
         KeyboardType::Email => UIKeyboardType::EmailAddress,
         KeyboardType::Phone => UIKeyboardType::PhonePad,
         KeyboardType::Url => UIKeyboardType::URL,
@@ -3261,14 +3286,14 @@ fn traits(view: &AnyObject, config: &InputConfig) {
     // underlines and inline predictions (iOS 17) would show at the sink
     // instead, on top of the editor's text.
     let sink = is_sink(config);
-    let (spelling, predictions) = if sink {
-        (UITextSpellCheckingType::No, UITextInlinePredictionType::No)
-    } else {
-        (
-            UITextSpellCheckingType::Default,
-            UITextInlinePredictionType::Default,
-        )
-    };
+    let (spelling, predictions) = (
+        spell_checking_type(config, sink),
+        if sink {
+            UITextInlinePredictionType::No
+        } else {
+            UITextInlinePredictionType::Default
+        },
+    );
     // SAFETY: UITextField and UITextView adopt UITextInputTraits; each
     // setter takes the NSInteger-backed enum (BOOL, or string) passed here;
     // `inlinePredictionType`, new in iOS 17, only where the view has it.
@@ -3289,6 +3314,18 @@ fn traits(view: &AnyObject, config: &InputConfig) {
         let content_type =
             content_type(config.auto_fill).map_or(std::ptr::null(), |t| t as *const NSString);
         send(view, sel!(setTextContentType:), content_type);
+    }
+}
+
+/// Unset leaves the choice to UIKit, which underlines nothing while
+/// autocorrection is off (seen on iOS 26.5).
+fn spell_checking_type(config: &InputConfig, sink: bool) -> UITextSpellCheckingType {
+    if sink || !config.checks_spelling(Os::Ios) {
+        UITextSpellCheckingType::No
+    } else if config.spell_check.is_some() {
+        UITextSpellCheckingType::Yes
+    } else {
+        UITextSpellCheckingType::Default
     }
 }
 
@@ -3487,12 +3524,11 @@ fn apply_field_attributes(field: &UITextField, config: &InputConfig, kern: Optio
 ///
 /// Each line is as tall as the core's first: a fragment of the paragraph's
 /// minimum and maximum line height, and the font's leading that TextKit
-/// adds below it, taken off rounded up so that the line is never taller
-/// than the core's (the text view rounds its content size up). At a
-/// `lineHeight`, the core steps the lines after the first of a font with a
-/// leading (Times New Roman) that much further apart; TextKit's lines stay
-/// that much closer, as spacing between them would also go under an empty
-/// text view's line and make it outgrow its box.
+/// adds below it, `font`'s also under text drawn in a fallback font. Without
+/// a `lineHeight`, the core steps the lines after the first of a font with a
+/// leading (Hiragino Sans) that much further apart; TextKit's lines stay that
+/// much closer, as spacing between them would also go under an empty text
+/// view's line and make it outgrow its box.
 ///
 /// TextKit sets the glyphs on the bottom of their fragment, where the core
 /// centers them in their line: the text container's `top` (negative) lifts
@@ -3538,7 +3574,7 @@ impl AreaLines {
         let line = first.min(pitch);
         let lift = ((line - natural) / 2.0).max(0.0);
         // SAFETY: a plain getter of a valid font.
-        let leading = unsafe { font.leading() }.ceil();
+        let leading = unsafe { font.leading() };
         AreaLines {
             fragment: line - leading,
             top: -lift,
@@ -3825,6 +3861,7 @@ impl Input {
                 ..Default::default()
             };
             help.state.invalid = from.state.invalid;
+            help.state.required = from.state.required;
             ivars.help.replace(help);
         }
     }
@@ -3909,10 +3946,34 @@ const NULL_RECT: CGRect = CGRect::new(
 /// a point wide. UIKit anchors the keyboard's autocorrection prompt to it
 /// (on iOS 26 a highlight over the word it will correct), which would show
 /// lines above the editor's caret; the keyboard's bar still offers the
-/// correction. An input method's marked text keeps its rect, by which its
-/// candidates are placed.
+/// correction. While an input method composes it is the sink itself
+/// ([`composing_sink_rect`]).
 fn sink_text_rect(view: &UIView, ivars: &InputIvars) -> Option<CGRect> {
-    hides_text_rect(ivars.sink.get(), marked_text(view).is_some()).then_some(NULL_RECT)
+    if hides_text_rect(ivars.sink.get(), marked_text(view).is_some()) {
+        return Some(NULL_RECT);
+    }
+    composing_sink_rect(view, ivars)
+}
+
+/// Where a sink's marked text and caret are to an input method, which puts
+/// its candidates by them (above them, with a hardware keyboard on an
+/// iPad): the whole sink, which the editor keeps at its own caret. In the
+/// sink's own layout every letter is a line, and the text scrolls up by one
+/// with each: the candidates would climb the screen as the word grows.
+fn composing_sink_rect(view: &UIView, ivars: &InputIvars) -> Option<CGRect> {
+    (ivars.sink.get() && marked_text(view).is_some()).then(|| view.bounds())
+}
+
+/// The caret of an input that hides it: without a size, so nothing draws, at
+/// the corner of what the input shows. UIKit puts things by it (the badge of
+/// the input language on an iPad), and the rect is in the scrolled content:
+/// at zero it would lie above the input by as much as the text has scrolled.
+/// Not where the caret would be: UIKit asks at every key, and finding that
+/// place lays the text out. A composing sink's is the sink itself
+/// ([`composing_sink_rect`]).
+fn hidden_caret_rect(view: &UIView, ivars: &InputIvars) -> CGRect {
+    composing_sink_rect(view, ivars)
+        .unwrap_or_else(|| CGRect::new(view.bounds().origin, CGSize::ZERO))
 }
 
 /// Whether an input gives no rect for its text: a sink, unless an input
@@ -3932,6 +3993,7 @@ fn keyboard_traits_changed(old: &InputConfig, new: &InputConfig) -> bool {
         || old.return_key != new.return_key
         || old.auto_capitalize != new.auto_capitalize
         || old.auto_correct != new.auto_correct
+        || old.spell_check != new.spell_check
         || old.auto_fill != new.auto_fill
         || is_sink(old) != is_sink(new)
 }
@@ -3986,6 +4048,34 @@ mod tests {
         assert!(!hides_text_rect(false, false));
     }
 
+    /// UIKit puts the badge of the input language by the caret: a hidden one
+    /// has no size, and lies in the part of the text that shows, not at the
+    /// start of what scrolled (#9188).
+    #[test]
+    fn a_hidden_caret_lies_within_a_scrolled_input() {
+        // SAFETY: the view is made, used and dropped on this thread alone,
+        // outside any window, as in the tests above.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let area = Area::new(mtm);
+        area.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(120.0, 44.0)));
+        area.setText(Some(&NSString::from_str(&"line\n".repeat(20))));
+        area.setContentOffset(CGPoint::new(0.0, 100.0));
+        // SAFETY: UITextView adopts UITextInput: its last position, and the
+        // rect of the caret there as UIKit asks for it and as it is drawn.
+        let end: Retained<AnyObject> = unsafe { msg_send![&area, endOfDocument] };
+        let asked = || -> CGRect { unsafe { msg_send![&area, caretRectForPosition: &*end] } };
+        let drawn: CGRect = unsafe { msg_send![&area, nshCaretRectForPosition: &*end] };
+        assert_eq!(asked(), drawn);
+        assert!(drawn.origin.y > 100.0);
+
+        area.ivars().caret_hidden.set(true);
+        let corner = CGRect::new(area.bounds().origin, CGSize::ZERO);
+        assert_eq!(corner.origin.y, 100.0);
+        assert_eq!(asked(), corner);
+        area.ivars().sink.set(true);
+        assert_eq!(asked(), corner);
+    }
+
     /// Only an input without a caret and with transparent text is a sink:
     /// an app's `caret={false}` input keeps its selection's tint.
     #[test]
@@ -4003,18 +4093,61 @@ mod tests {
         assert!(!is_sink(&c));
     }
 
+    #[test]
+    fn spell_checking_type_follows_config_and_sink() {
+        let mut config = InputConfig::default();
+        assert_eq!(
+            spell_checking_type(&config, false),
+            UITextSpellCheckingType::Default
+        );
+        assert_eq!(
+            spell_checking_type(&config, true),
+            UITextSpellCheckingType::No,
+            "a sink's spelling belongs to its editor"
+        );
+        config.auto_correct = false;
+        assert_eq!(
+            spell_checking_type(&config, false),
+            UITextSpellCheckingType::Default,
+            "unset keeps iOS's default spelling even with autoCorrect off"
+        );
+        config.spell_check = Some(true);
+        assert_eq!(
+            spell_checking_type(&config, false),
+            UITextSpellCheckingType::Yes
+        );
+        config.spell_check = Some(false);
+        assert_eq!(
+            spell_checking_type(&config, false),
+            UITextSpellCheckingType::No
+        );
+        config.spell_check = Some(true);
+        config.secure = true;
+        assert_eq!(
+            spell_checking_type(&config, false),
+            UITextSpellCheckingType::No
+        );
+        config.secure = false;
+        config.auto_fill = AutoFill::Password;
+        assert_eq!(
+            spell_checking_type(&config, false),
+            UITextSpellCheckingType::No
+        );
+    }
+
     /// A focused input's keyboard is reloaded for what it shows (a
     /// RichEditor's sink entering a code block turns its corrections and
     /// capitals off), not for every new configuration.
     #[test]
     fn only_a_change_the_keyboard_shows_reloads_it() {
         let old = InputConfig::default();
-        let changes: [fn(&mut InputConfig); 7] = [
+        let changes: [fn(&mut InputConfig); 8] = [
             |c| c.keyboard = KeyboardType::Email,
             |c| c.keyboard_appearance = KeyboardAppearance::Dark,
             |c| c.return_key = ReturnKeyType::Send,
             |c| c.auto_capitalize = AutoCapitalize::None,
             |c| c.auto_correct = !c.auto_correct,
+            |c| c.spell_check = Some(false),
             |c| c.auto_fill = AutoFill::Email,
             |c| {
                 c.caret_hidden = true;
@@ -4414,9 +4547,6 @@ mod tests {
     /// unrounded pitch made one line a point taller, so it scrolled and
     /// bounced under a swipe), by more (Helvetica) and with a leading (Times
     /// New Roman), empty, and at a `lineHeight`, which TextKit did not take.
-    /// Never taller: where the core steps the lines after the first further
-    /// apart (Times New Roman at a `lineHeight`), they stay as tall as the
-    /// first.
     #[test]
     #[allow(clippy::field_reassign_with_default)]
     fn a_text_area_lays_its_lines_out_as_the_core_measures_them() {
@@ -4462,7 +4592,11 @@ mod tests {
         let mut laid = Vec::new();
         for family in [None, Some("Helvetica"), Some("Times New Roman")] {
             for line_height in [0.0, 28.0] {
-                for value in ["", "Ask anything", "One\nTwo\nThree"] {
+                // Thai is drawn in a font with a leading, which the core
+                // counts without a `lineHeight` and TextKit never does.
+                let thai = (line_height > 0.0).then_some("หนึ่ง\nสอง\nสาม\nสี่\nห้า\nหก");
+                let latin = ["", "Ask anything", "One\nTwo\nThree\nFour\nFive\nSix"];
+                for value in latin.into_iter().chain(thai) {
                     let style = ResolvedTextStyle {
                         font_size: Points(16.0),
                         line_height: Points(line_height),
@@ -4479,19 +4613,10 @@ mod tests {
                 let mut text = AttributedText::default();
                 // An empty input measures as a line (`mount.rs`).
                 text.push(if value.is_empty() { " " } else { value }, style);
-                let measure = |text: &AttributedText| {
-                    text_engine
-                        .measure(&text_engine.prepare(text), Some(Points(width)))
-                        .height
-                        .0 as CGFloat
-                };
-                let measured = measure(&text);
-                let mut line = AttributedText::default();
-                line.push(" ", style);
-                // Lines as tall as the core's first, never further apart
-                // than the core's.
-                let lines = value.split('\n').count() as CGFloat;
-                let expected = measured.min(lines * measure(&line));
+                let measured = text_engine
+                    .measure(&text_engine.prepare(&text), Some(Points(width)))
+                    .height
+                    .0 as CGFloat;
 
                 let mut config = InputConfig::default();
                 config.multiline = true;
@@ -4517,7 +4642,7 @@ mod tests {
                 view.layoutIfNeeded();
                 let content = view.contentSize().height;
                 drop(input);
-                (family, line_height, value, measured, expected, content)
+                (family, line_height, value, measured, content)
             })
             .collect();
 
@@ -4531,15 +4656,13 @@ mod tests {
 
         let off: Vec<_> = laid
             .iter()
-            .filter(|(.., expected, content)| (content - expected).abs() >= 0.5)
-            .map(
-                |(family, line_height, value, measured, expected, content)| {
-                    format!(
-                        "{value:?} in {family:?} at lineHeight {line_height}: the text view's \
-                     text is {content} tall, not {expected} (the core measured {measured})"
-                    )
-                },
-            )
+            .filter(|(.., measured, content)| (content - measured).abs() >= 0.5)
+            .map(|(family, line_height, value, measured, content)| {
+                format!(
+                    "{value:?} in {family:?} at lineHeight {line_height}: the text view's \
+                     text is {content} tall, the core measured {measured}"
+                )
+            })
             .collect();
         assert!(off.is_empty(), "{off:#?}");
     }

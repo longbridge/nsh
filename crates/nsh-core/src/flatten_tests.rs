@@ -3,6 +3,7 @@ use crate::{
     geometry::{Size, bounds},
     ops::{EventMask, ROOT_ID},
     platform::MENU_BUTTON_COMPONENT,
+    props::{LayoutAnimation, LayoutCurve, LayoutTransition},
 };
 
 fn frame(x: f32, y: f32, w: f32, h: f32) -> Bounds<Points> {
@@ -265,6 +266,27 @@ fn a_menu_button_mounted_later_promotes_the_flat_box_around_it() {
 }
 
 #[test]
+fn a_flat_node_several_items_are_about_is_promoted_once() {
+    let mut f = Flattener::new();
+    mount_row(&mut f);
+    let events = || MountItem::Events {
+        id: 3,
+        events: EventMask::default(),
+    };
+    let mut items = vec![events(), events()];
+    items.extend([
+        create(6, ViewKind::Native),
+        component(6, MENU_BUTTON_COMPONENT),
+        insert(3, 6, None),
+    ]);
+    let out = show(&run(&mut f, items));
+    assert_eq!(out.iter().filter(|item| *item == "create 3").count(), 1);
+    // Nor does the next batch.
+    let out = show(&run(&mut f, vec![events()]));
+    assert_eq!(out, ["events 3"]);
+}
+
+#[test]
 fn direct_children_of_unknown_or_non_view_parents_stay_real() {
     let mut f = Flattener::new();
     run(
@@ -445,6 +467,156 @@ fn a_promotion_comes_before_the_frames_a_layout_animation_moves() {
     assert!(!f.is_flat(3));
 }
 
+/// `frame {id} {x} {y} {h}` of each frame, with the animation it takes.
+fn moves(items: &[MountItem]) -> Vec<String> {
+    let mut animated = false;
+    let mut out = Vec::new();
+    for item in items {
+        match item {
+            MountItem::LayoutAnimation(a) => animated = a.update.is_some(),
+            MountItem::Frame { id, frame } => out.push(format!(
+                "frame {id} {} {} {}{}",
+                frame.origin.x.0,
+                frame.origin.y.0,
+                frame.size.height.0,
+                if animated { " animated" } else { "" }
+            )),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn animation(update: bool) -> MountItem {
+    MountItem::LayoutAnimation(LayoutAnimation {
+        update: update.then(|| LayoutTransition::new(LayoutCurve::EaseOut, 300.0)),
+        ..Default::default()
+    })
+}
+
+fn place_high(id: NodeId, x: f32, y: f32, h: f32) -> MountItem {
+    MountItem::Frame {
+        id,
+        frame: frame(x, y, 10.0, h),
+    }
+}
+
+#[test]
+fn a_view_rounded_anew_goes_on_moving_with_its_flat_node() {
+    let mut f = Flattener::new();
+    mount_row(&mut f);
+    // The row (3) moves by a fraction of a pixel more: its views round to
+    // other heights and places, which the core does not animate (#8628).
+    let out = run(
+        &mut f,
+        vec![
+            animation(true),
+            place(3, 20.0, 100.0),
+            animation(false),
+            place_high(4, 1.0, 2.0, 10.5),
+            place_high(5, 3.0, 4.5, 10.0),
+            // What follows still applies at once.
+            place(2, 0.0, 1.0),
+        ],
+    );
+    assert_eq!(
+        moves(&out),
+        [
+            "frame 4 21 102 10.5 animated",
+            "frame 5 23 104.5 10 animated",
+            "frame 2 0 1 10",
+        ]
+    );
+    // Only in the batch that moves it.
+    let out = run(&mut f, vec![place_high(4, 1.0, 2.0, 10.0)]);
+    assert_eq!(moves(&out), ["frame 4 21 102 10"]);
+}
+
+#[test]
+fn a_flat_node_rounded_anew_in_a_moving_one_moves_its_views_with_it() {
+    let mut f = Flattener::new();
+    // 2 (real) ← 3 (flat) ← 6 (flat) ← 4.
+    run(
+        &mut f,
+        vec![
+            create(2, ViewKind::View),
+            create(3, ViewKind::View),
+            create(6, ViewKind::View),
+            create(4, ViewKind::Text),
+            insert(6, 4, None),
+            insert(3, 6, None),
+            insert(2, 3, None),
+            insert(ROOT_ID, 2, None),
+            place(2, 0.0, 0.0),
+            place(3, 0.0, 30.0),
+            place(6, 0.0, 5.0),
+            place(4, 0.0, 1.0),
+        ],
+    );
+    let out = run(
+        &mut f,
+        vec![
+            animation(true),
+            place(3, 0.0, 100.0),
+            animation(false),
+            place(6, 0.0, 5.5),
+        ],
+    );
+    assert_eq!(moves(&out), ["frame 4 0 106.5 10 animated"]);
+}
+
+#[test]
+fn a_shared_element_in_a_moving_flat_node_keeps_its_own_move() {
+    let mut f = Flattener::new();
+    mount_row(&mut f);
+    // It is placed at its pair's frame, which can be as near as rounding,
+    // and moves from there (`core/shared.rs`).
+    let out = run(
+        &mut f,
+        vec![
+            animation(true),
+            place(3, 20.0, 100.0),
+            animation(false),
+            place(4, 1.0, 2.5),
+            animation(true),
+            place(4, 1.0, 2.0),
+        ],
+    );
+    assert_eq!(
+        moves(&out),
+        [
+            "frame 4 21 102 10 animated",
+            "frame 5 23 104 10 animated",
+            "frame 4 21 102.5 10",
+            "frame 4 21 102 10 animated",
+        ]
+    );
+}
+
+#[test]
+fn a_view_that_changes_in_a_moving_flat_node_changes_at_once() {
+    let mut f = Flattener::new();
+    mount_row(&mut f);
+    // Not by rounding: a row that gained one above it (#1952).
+    let out = run(
+        &mut f,
+        vec![
+            animation(true),
+            place(3, 20.0, 100.0),
+            animation(false),
+            place(4, 1.0, 22.0),
+        ],
+    );
+    assert_eq!(
+        moves(&out),
+        [
+            "frame 4 21 102 10 animated",
+            "frame 5 23 104 10 animated",
+            "frame 4 21 122 10",
+        ]
+    );
+}
+
 #[test]
 fn inserts_keep_tree_order_among_the_hosts_views() {
     // 2 (real) ← [6 (Text), 3 (flat) ← [4, 5], 7 (Text)].
@@ -611,6 +783,105 @@ fn a_released_subtree_deletes_children_before_the_parent() {
         ["delete 4", "delete 5", "delete 2"]
     );
     assert!(f.nodes.is_empty());
+}
+
+/// Root ← 2 (Stack) ← 3, 4 (pages); on 4 a box, 5, with a text, 6.
+fn mount_pages(f: &mut Flattener) {
+    run(
+        f,
+        vec![
+            create(2, ViewKind::Stack),
+            create(3, ViewKind::Screen),
+            create(4, ViewKind::Screen),
+            create(5, ViewKind::View),
+            create(6, ViewKind::Text),
+            insert(5, 6, None),
+            insert(4, 5, None),
+            insert(2, 3, None),
+            insert(2, 4, None),
+            insert(ROOT_ID, 2, None),
+        ],
+    );
+}
+
+#[test]
+fn a_page_leaves_its_stack_before_what_is_in_it_is_deleted() {
+    let released = [6, 5, 4].map(|id| MountItem::Delete { id });
+    let taken_out = [MountItem::Remove { id: 4 }];
+    for items in [released.to_vec(), [&taken_out[..], &released].concat()] {
+        let mut f = Flattener::new();
+        mount_pages(&mut f);
+        assert_eq!(
+            show(&run(&mut f, items)),
+            ["remove 4", "delete 6", "delete 5", "delete 4"]
+        );
+    }
+}
+
+#[test]
+fn a_page_put_below_one_that_goes_is_below_the_page_over_that() {
+    let mut f = Flattener::new();
+    mount_pages(&mut f);
+    run(
+        &mut f,
+        vec![create(7, ViewKind::Screen), insert(2, 7, None)],
+    );
+    let mut items = vec![create(8, ViewKind::Screen), insert(2, 8, Some(4))];
+    items.extend([6, 5, 4].map(|id| MountItem::Delete { id }));
+    assert_eq!(
+        show(&run(&mut f, items)),
+        [
+            "remove 4",
+            "create 8",
+            "insert 8 in 2 below 7",
+            "delete 6",
+            "delete 5",
+            "delete 4"
+        ]
+    );
+    assert_eq!(f.nodes[&2].children, [3, 8, 7]);
+}
+
+#[test]
+fn a_stack_deleted_with_its_pages_takes_none_out_first() {
+    let mut f = Flattener::new();
+    mount_pages(&mut f);
+    let released = [3, 6, 5, 4, 2].map(|id| MountItem::Delete { id });
+    assert_eq!(
+        show(&run(&mut f, released.into())),
+        ["delete 3", "delete 6", "delete 5", "delete 4", "delete 2"]
+    );
+}
+
+#[test]
+fn a_deleted_flat_node_takes_what_is_kept_of_it_out_of_the_host() {
+    let mut f = Flattener::new();
+    mount_row(&mut f);
+    // 5 is inserted elsewhere later.
+    let deleted = [4, 3].map(|id| MountItem::Delete { id });
+    assert_eq!(show(&run(&mut f, deleted.into())), ["delete 4", "remove 5"]);
+    assert_eq!(
+        show(&run(&mut f, vec![insert(2, 5, None)])),
+        ["insert 5 in 2", "frame 5 3 4"]
+    );
+}
+
+#[test]
+fn a_flat_node_deleted_in_the_batch_that_creates_it_keeps_nothing() {
+    let mut f = Flattener::new();
+    mount_row(&mut f);
+    let items = vec![
+        create(6, ViewKind::View),
+        create(7, ViewKind::Text),
+        insert(6, 7, None),
+        insert(2, 6, None),
+        MountItem::Delete { id: 6 },
+        MountItem::Delete { id: 7 },
+    ];
+    assert_eq!(
+        show(&run(&mut f, items)),
+        ["create 7", "insert 7 in 2", "delete 7"]
+    );
 }
 
 #[test]

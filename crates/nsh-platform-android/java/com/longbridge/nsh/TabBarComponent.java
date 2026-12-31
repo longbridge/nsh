@@ -289,10 +289,14 @@ final class TabBarComponent implements NshComponent {
         return (int) ((rgba >>> 8) | ((rgba & 0xff) << 24));
     }
 
+    /**
+     * Shows {@code tabs}. A tab keeps its view, taken over by the one now at its place: a badge that counts up while a
+     * finger is on a tab, or a screen reader's or the keyboard's focus, does not take the press or the focus away.
+     */
     private void setItems(List<?> tabs) {
         cancelIconLoad();
-        bar.removeAllViews();
-        items.clear();
+        int count = tabs != null ? tabs.size() : 0;
+        while (items.size() > count) bar.removeView(items.remove(items.size() - 1));
         Map<String, Bitmap> drawn = new HashMap<>();
         // Each SVG not drawn yet, the icon of a tab it fills in once drawn, and that tab.
         List<String> documents = new ArrayList<>();
@@ -304,7 +308,15 @@ final class TabBarComponent implements NshComponent {
                 Map<?, ?> fields = tab instanceof Map ? (Map<?, ?>) tab : java.util.Collections.emptyMap();
                 String selectedSvg = string(fields.get("selectedSvg"));
                 String selectedIcon = string(fields.get("selectedIcon"));
-                Item item = new Item(context, i, string(fields.get("title")), string(fields.get("icon")),
+                Item item;
+                if (i < items.size()) {
+                    item = items.get(i);
+                } else {
+                    item = new Item(context, i);
+                    items.add(item);
+                    bar.addView(item, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1));
+                }
+                item.fill(string(fields.get("title")), string(fields.get("icon")),
                         selectedSvg.isEmpty() && selectedIcon.isEmpty() ? null : selectedIcon,
                         fields.get("badge") instanceof String ? (String) fields.get("badge") : null);
                 String svg = string(fields.get("svg"));
@@ -331,8 +343,6 @@ final class TabBarComponent implements NshComponent {
                     }
                 }
                 item.showIcon();
-                items.add(item);
-                bar.addView(item, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1));
             }
         }
         // Only the current tabs' icons are kept.
@@ -372,6 +382,8 @@ final class TabBarComponent implements NshComponent {
         fontScale = nextScale;
         if (made) {
             svgIcons.clear();
+            bar.removeAllViews();
+            items.clear();
             setItems(tabs);
             events.setSize(0, (content + inset) / density);
         } else {
@@ -637,33 +649,29 @@ final class TabBarComponent implements NshComponent {
         final ImageView icon;
         final TextView label;
         /** Its badge, null when it has none. */
-        final TextView badge;
+        TextView badge;
         final GradientDrawable pill = new GradientDrawable();
         final GradientDrawable badgePill = new GradientDrawable();
-        final String iconName;
+        String iconName = "";
         /**
          * The selected state's drawable name ("" for none), or null when the tab has no selected icon and keeps
          * {@link #iconName} for both states.
          */
-        final String selectedIconName;
+        String selectedIconName;
         /** The drawn SVGs of either state, null while there is none (the named one shows). */
         Bitmap svgIcon;
         Bitmap selectedSvgIcon;
+        /** The color of the press ripple shown, null before the first. */
+        private Integer rippleColor;
 
-        Item(Context context, int index, String title, String iconName, String selectedIconName, String badgeText) {
+        Item(Context context, int index) {
             super(context);
             this.index = index;
-            this.iconName = iconName;
-            this.selectedIconName = selectedIconName;
             setOrientation(VERTICAL);
             setGravity(Gravity.CENTER_HORIZONTAL);
             setPadding(0, px(TOP_DP), 0, px(BOTTOM_DP));
             setClickable(true);
             setFocusable(true);
-            // TalkBack says the badge with the title, as VoiceOver reads iOS's
-            // badge with the tab.
-            String spoken = spokenBadge(badgeText);
-            setContentDescription(spoken != null ? title + ", " + spoken : title);
             setOnClickListener(v -> {
                 // The bar shows the choice at once, as the system's does;
                 // the app follows it with `selectedIndex`.
@@ -679,12 +687,39 @@ final class TabBarComponent implements NshComponent {
             indicator.addView(icon, new FrameLayout.LayoutParams(px(ICON_DP), px(ICON_DP), Gravity.CENTER));
             addView(indicator, new LayoutParams(px(INDICATOR_W_DP), px(INDICATOR_H_DP)));
 
+            label = new TextView(context);
+            label.setSingleLine(true);
+            label.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            label.setGravity(Gravity.CENTER);
+            label.setTextSize(TypedValue.COMPLEX_UNIT_SP, LABEL_SP);
+            label.setTypeface(TextLayouts.weighted(Typeface.DEFAULT, 400, false, 500, false));
+            LayoutParams lp = new LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.topMargin = px(LABEL_GAP_DP);
+            addView(label, lp);
+            showLabel();
+        }
+
+        /** Takes the tab the app has at its place; the drawn icons of the one before go. */
+        void fill(String title, String iconName, String selectedIconName, String badgeText) {
+            this.iconName = iconName;
+            this.selectedIconName = selectedIconName;
+            svgIcon = selectedSvgIcon = null;
+            // TalkBack says the badge with the title, as VoiceOver reads iOS's
+            // badge with the tab.
+            String spoken = spokenBadge(badgeText);
+            setContentDescription(spoken != null ? title + ", " + spoken : title);
+            label.setText(title);
+            showBadge(badgeText);
+        }
+
+        private void showBadge(String badgeText) {
+            if (badge != null) indicator.removeView(badge);
             // Material 3's badges over the icon's top end: an empty text is
             // the small badge (a dot at the icon's corner), any other the
             // large one (a pill with the text from the icon's middle, cut
             // with an ellipsis where the indicator ends).
             if (badgeText != null) {
-                badge = new TextView(context);
+                badge = new TextView(getContext());
                 badge.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
                 badge.setBackground(badgePill);
                 FrameLayout.LayoutParams at;
@@ -717,18 +752,6 @@ final class TabBarComponent implements NshComponent {
             } else {
                 badge = null;
             }
-
-            label = new TextView(context);
-            label.setText(title);
-            label.setSingleLine(true);
-            label.setEllipsize(android.text.TextUtils.TruncateAt.END);
-            label.setGravity(Gravity.CENTER);
-            label.setTextSize(TypedValue.COMPLEX_UNIT_SP, LABEL_SP);
-            label.setTypeface(TextLayouts.weighted(Typeface.DEFAULT, 400, false, 500, false));
-            LayoutParams lp = new LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            lp.topMargin = px(LABEL_GAP_DP);
-            addView(label, lp);
-            showLabel();
         }
 
         /**
@@ -809,6 +832,9 @@ final class TabBarComponent implements NshComponent {
             }
             // The press ripple, bounded by the indicator's pill.
             int ripple = (iconColor & 0x00ffffff) | 0x1f000000;
+            // The same one stays: another would cut off the one under a finger.
+            if (rippleColor != null && rippleColor == ripple) return;
+            rippleColor = ripple;
             indicator.setForeground(new Ripple(ColorStateList.valueOf(ripple), null, pill.getConstantState().newDrawable()));
         }
 

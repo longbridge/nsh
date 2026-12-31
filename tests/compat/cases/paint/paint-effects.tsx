@@ -37,6 +37,8 @@ function App() {
       <View testID="radial" style={{ height: 4, backgroundImage: "radial-gradient(red, blue)" }} />
       <View testID="radial-circle" style={{ height: 4, backgroundImage: "radial-gradient(circle at top left, red, blue)" }} />
       <View testID="radial-size" style={{ height: 4, backgroundImage: "radial-gradient(closest-side, red 20%, blue)" }} />
+      <View testID="radial-length" style={{ height: 4, backgroundImage: "radial-gradient(20px, red, blue)" }} />
+      <View testID="radial-radii" style={{ height: 4, backgroundImage: "radial-gradient(25% 12px at left, red, blue)" }} />
       <View testID="conic" style={{ height: 4, backgroundImage: "conic-gradient(red, blue)" }} />
       <View testID="conic-from" style={{ height: 4, backgroundImage: "conic-gradient(from 90deg at 25% 75%, red, blue)" }} />
       <View testID="repeating" style={{ height: 4, backgroundImage: "repeating-linear-gradient(90deg, red 0%, blue 10%)" }} />

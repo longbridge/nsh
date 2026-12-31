@@ -18,7 +18,7 @@ use std::{rc::Rc, sync::Arc};
 
 use rustc_hash::FxHashMap;
 
-use super::{Core, Key, NO_KEY};
+use super::{Core, Key, NO_KEY, Positional};
 use crate::{
     NodeId, Op, TextEngine,
     element::{
@@ -46,11 +46,6 @@ impl Renders {
     /// Whether no placeholder is placed.
     pub(super) fn is_empty(&self) -> bool {
         self.places.is_empty()
-    }
-
-    /// Whether view `id` is a placeholder.
-    pub(super) fn is_place(&self, id: NodeId) -> bool {
-        !self.places.is_empty() && self.places.contains_key(&id)
     }
 }
 
@@ -103,7 +98,7 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         if old.is_some() {
-            self.forget_render_place(id);
+            self.forget_render_place(id, false);
         }
         let Some(new) = new else { return };
         let slot = new.0.slot();
@@ -124,11 +119,22 @@ impl<M: TextEngine> Core<M> {
         entry.places.retain(|&p| p != id);
         entry.places.push(id);
         renders.dirty.push(key);
+        self.mark_render_place(id, true);
     }
 
-    /// Placeholder `id` no longer places its render (it changed or went):
-    /// the holder leaves it.
-    pub(super) fn forget_render_place(&mut self, id: NodeId) {
+    /// Whether view `id` is a placeholder, for what lays it out in a text
+    /// (`Core::attachment_content`).
+    fn mark_render_place(&mut self, id: NodeId, place: bool) {
+        if let Ok(key) = self.key(id) {
+            self.nodes[key as usize]
+                .positional
+                .set(Positional::RENDER_PLACE, place);
+        }
+    }
+
+    /// Placeholder `id` no longer places its render (it changed, or it is
+    /// `deleted` next): the holder leaves it.
+    pub(super) fn forget_render_place(&mut self, id: NodeId, deleted: bool) {
         let Some(place) = self.components.renders.places.remove(&id) else {
             return;
         };
@@ -144,8 +150,9 @@ impl<M: TextEngine> Core<M> {
             slot.places.retain(|&p| p != id);
         }
         renders.dirty.push(key);
+        self.mark_render_place(id, false);
         if let Some(holder) = leaves {
-            self.detach_id(holder);
+            self.leave_released(holder, deleted);
         }
     }
 

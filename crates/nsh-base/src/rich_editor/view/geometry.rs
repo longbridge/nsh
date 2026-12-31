@@ -596,6 +596,42 @@ impl Geometry {
         (pos >= self.start(g) && pos <= self.start(g) + g.map.size).then_some(id)
     }
 
+    /// Text omitted from the block at `pos`. Use the rendered runs so
+    /// clipping, overlapping ranges and invalid UTF-16 ends agree with paint.
+    pub(crate) fn concealed(
+        &self,
+        pos: usize,
+    ) -> impl DoubleEndedIterator<Item = std::ops::Range<usize>> + '_ {
+        self.text_at(pos)
+            .and_then(|id| self.texts.get(&id))
+            .into_iter()
+            .flat_map(|geo| {
+                let start = self.start(geo);
+                geo.map
+                    .runs
+                    .iter()
+                    .filter(|r| r.doc_len > 0 && r.text_len == 0)
+                    .map(move |r| start + r.doc..start + r.doc + r.doc_len)
+            })
+    }
+
+    /// The same place on screen, on the side the key is going to.
+    /// A mark or token can split one hidden range across several runs.
+    pub(crate) fn past_concealed(&self, pos: usize, dir: i32) -> usize {
+        let runs = self.concealed(pos);
+        if dir > 0 {
+            runs.fold(pos, |at, run| if run.contains(&at) { run.end } else { at })
+        } else {
+            runs.rfold(pos, |at, run| {
+                if run.start < at && at <= run.end {
+                    run.start
+                } else {
+                    at
+                }
+            })
+        }
+    }
+
     /// The textblock ids whose content overlaps `from..=to`, in document order.
     pub(crate) fn text_ids_in(&self, from: usize, to: usize) -> Vec<u64> {
         if self.text_order.len() != self.texts.len() {

@@ -420,8 +420,9 @@ mod tests {
 /// `--nsh-unregister`) removes them. Not public API.
 #[doc(hidden)]
 pub mod windows_registry {
-    /// The argument a Windows app built with `run_app` takes to remove its
-    /// notification registration and exit, for installers' uninstall steps.
+    /// The argument a Windows app built with `run_app` takes to remove what
+    /// it registered (notifications, and the links and file types this
+    /// executable opens) and exit, for installers' uninstall steps.
     pub const UNREGISTER_ARG: &str = "--nsh-unregister";
 
     /// The key of the app's AppUserModelID registration.

@@ -16,11 +16,17 @@ use nsh_core::{
 
 #[cfg(windows)]
 pub use crate::shader_frame::SharedTexture;
-pub use crate::shader_frame::{Frame, MAX_SIDE, PixelFormat};
+pub use crate::shader_frame::{Frame, MAX_SIDE, PixelFormat, SizeChange};
 
 /// This build has no renderer: a platform reports `Environment::shaders`
 /// `false` from the start.
 pub const LINKED: bool = false;
+
+/// Whether this runtime links the shader renderer.
+#[doc(hidden)]
+pub fn linked() -> bool {
+    LINKED
+}
 
 /// No renderer ever looks for a GPU here.
 pub(crate) fn no_gpu() -> bool {
@@ -78,18 +84,6 @@ impl Renderer {
     /// No frame is rendered.
     #[cfg(target_os = "android")]
     pub fn present_frames(&self) {}
-}
-
-/// How a call to [`ShaderView::update_size`] changed the view's geometry.
-#[doc(hidden)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SizeChange {
-    /// Same size and scale as before.
-    Unchanged,
-    /// New non-zero size or scale.
-    Resized,
-    /// Collapsed to zero pixels.
-    Collapsed,
 }
 
 /// One view's state, which never renders.

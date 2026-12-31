@@ -15,6 +15,20 @@ fn held_drags_keep_the_same_touch_and_validate_the_initial_hold() {
 }
 
 #[test]
+fn held_drags_propagate_pressed_state_and_clean_up() {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/drag/Pressed.test.tsx");
+    let results = nsh_testing::run_file(&super::test_run(None), &file, &mut |_| {}).unwrap();
+    assert_eq!(results.len(), 5);
+    for result in results {
+        assert_eq!(
+            result.failure, None,
+            "{}: {:?}",
+            result.name, result.failure
+        );
+    }
+}
+
+#[test]
 fn manual_time_keeps_the_held_long_press_deadline() {
     let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/drag/Clock.test.tsx");
     let results = nsh_testing::run_file(&super::test_run(None), &file, &mut |_| {}).unwrap();
@@ -87,5 +101,22 @@ fn drag_and_drop_props_drop_refuse_cancel_and_scroll_a_list() {
             "{}: {:?}",
             result.name, result.failure
         );
+    }
+}
+
+#[test]
+fn drops_reach_clipped_destinations_only_where_they_show() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/drag-and-drop");
+    for (file, count) in [("Clipped.test.tsx", 3), ("Moved.test.tsx", 4)] {
+        let results =
+            nsh_testing::run_file(&super::test_run(None), &dir.join(file), &mut |_| {}).unwrap();
+        assert_eq!(results.len(), count);
+        for result in results {
+            assert_eq!(
+                result.failure, None,
+                "{}: {:?}",
+                result.name, result.failure
+            );
+        }
     }
 }

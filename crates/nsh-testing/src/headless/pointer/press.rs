@@ -70,10 +70,13 @@ impl Headless {
 
     /// The finger moved away from its press: it ends without a press.
     pub(super) fn cancel_press(&mut self, finger: &mut Finger) {
+        finger.long_at = None;
+        self.screen.clear_press_watch();
         if let Some(mut press) = finger.press.take() {
             for kind in press.press_out(false) {
                 self.send(press.target(kind), kind, EventPayload::None);
             }
         }
+        self.release_pressed();
     }
 }

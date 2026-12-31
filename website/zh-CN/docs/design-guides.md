@@ -402,6 +402,7 @@ Elevation 用于解释叠放关系，而不是表达重要程度。基础表面�
 
 - 标题栏使用应用的 surface token，随应用的浅色、深色和自定义主题变化；侧边栏布局中，侧边栏和内容区各自的颜色一直延伸到窗口顶边，上方不再有整宽的横条；
 - 用 `titleBar()` / `title_bar()` 为原生窗口按钮留位（`left` 是 macOS 红绿灯，`right` 是 Windows 与 Linux 的按钮），不要写死 padding，高度也取自这个 API；
+- 盖在窗口上的面板也要避开这些按钮：侧边 sheet 在有窗口按钮的一侧从标题栏下方开始（[Sheet](../elements/sheet.md#the-window-buttons)），关闭按钮才不会被窗口按钮压住；
 - 标题栏里放真实内容：侧边栏的品牌或折叠按钮、页面标题、搜索、主要操作，而不是在标题栏下面再叠一个空 header；
 - 标题栏背景标记 `.window_drag(true)`，可交互的子元素用 `.window_drag(false)`；保留平台的双击行为。
 
@@ -1111,7 +1112,7 @@ NSH 应用运行在手机、平板、桌面和 Web 上，也经常运行在宿�
 - **宿主的主题。** 嵌入的应用可以拿到宿主的主题；读取 token 的类名和 Rust 绑定会以原生方式跟随它（[主题 token](./tailwind.md#主题-token)）。
 - **安全区域与键盘。** 内容留在安全区域内（`env(safe-area-inset-*)`、`safeAreaInsets()`），输入框留在软键盘上方（`env(keyboard-inset-height)`）（[设备与环境](./device-and-environment.md)）。
 - **外观、文字大小与动效。** 每个界面都在浅色和深色（`dark:`、`colorScheme()`）、用户的文字大小和减少动态效果（`motion-reduce:`、`reduceMotion()`）下可用。
-- **从右到左。** 布局方向跟随语言区域，`direction` 样式可以为一个视图及其子树单独设置；start 与 end 属性随之镜像（[从右到左](./layout.md#从右到左)）。
+- **从右到左。** 布局方向跟随应用显示的语言，`direction` 样式可以为一个视图及其子树单独设置；start 与 end 属性随之镜像（[从右到左](./layout.md#从右到左)）。
 - **触摸与指针。** 触摸目标至少 44 × 44 点；悬停和工具提示只在有指针时出现。
 
 ```tsx tabs
@@ -1255,7 +1256,7 @@ fn interactive_glass_pill<E: StyleBuilder>(el: E, is_mac_glass: bool) -> E {
 
 macOS 原生质感同样取决于几何比例与窗口行为：
 
-- **用 `controlsOffset` 做视觉对齐的窗口按钮位置。** AppKit 默认把 14 × 14 pt 的红绿灯放在距左边缘 9 pt 处，这是为 32 pt 系统标题栏准备的。在更高的自定义隐藏标题栏（40–52 pt）里，垂直居中后顶部留白达到 13–19 pt，而左侧仍停在 9 pt，视觉上会明显偏左。设置 `titleBar: { style: "hidden", height, controlsOffset: { x, y } }`（Rust 为 `TitleBarOptions.controls_offset`），让 `x` 等于顶部间距 `(height - 14) / 2`，或与侧边栏行的图标中轴对齐。在 Windows 上，当内缩浮动卡片位于窗口右上角时，传入 `controlsOffset: { x: inset, y: inset }` 让系统窗口按钮的 hover 填充留在卡片内。当红绿灯落在左上角内容面板标题栏上方（如侧边栏隐藏或在右侧时），在缩放按钮右侧留出清晰的起始缩进，并把标题栏空白处设为拖动区（`desktop={{ windowDrag: true }}` / `.window_drag(true)`），交互标题和按钮设为 `windowDrag: false`。
+- **用 `controlsOffset` 做视觉对齐的窗口按钮位置。** AppKit 默认把 14 × 14 pt 的红绿灯放在距左边缘 9 pt 处，这是为 32 pt 系统标题栏准备的。在更高的自定义隐藏标题栏（40–52 pt）里，垂直居中后顶部留白达到 13–19 pt，而左侧仍停在 9 pt，视觉上会明显偏左。设置 `titleBar: { style: "hidden", height, controlsOffset: { x, y } }`（Rust 为 `TitleBarOptions.controls_offset`），让 `x` 等于顶部间距 `(height - 14) / 2`，或与侧边栏行的图标中轴对齐。在 Windows 上，当内缩浮动卡片位于窗口右上角时，传入 `controlsOffset: { x: inset, y: inset }` 让系统窗口按钮的 hover 填充留在卡片内。按 `platform.os` 分别取值：Windows 上 `y` 还会减小按钮高度（最低 24 pt），红绿灯的取值不适合它。当红绿灯落在左上角内容面板标题栏上方（如侧边栏隐藏或在右侧时），在缩放按钮右侧留出清晰的起始缩进，并把标题栏空白处设为拖动区（`desktop={{ windowDrag: true }}` / `.window_drag(true)`），交互标题和按钮设为 `windowDrag: false`。
 - **接好 Dock 重开与次级窗口聚焦。** 在 macOS 上关闭最后一个窗口后应用仍驻留在 Dock。务必注册 `Application.on("reopen", ...)`（Rust 为 `on_reopen`），点击 Dock 图标时聚焦已有窗口（包括从最小化恢复）或重新打开主窗口。再次打开已经开启的次级窗口（设置、诊断）时，应调用 `Window.get(id)?.focus()` 唤起并保持当前页面（除非显式指定了目标页），不要重复创建或无响应；次级窗口打开时将其范围限制在 `window.state()?.display?.visibleBounds` 内，避免在小屏上超出屏幕边缘。
 - **采用 macOS 内嵌分组式设置窗口。** 设置页使用独立次级窗口（`parent="main"`、`defaultPosition="parentCenter"`、`closeOnEscape`）：左侧较窄的导航侧边栏（约 214 pt，含凹陷胶囊搜索框和带圆角方形分类图标的分组行），右侧详情区顶部放前进/后退导航胶囊（`NavPill`），正文居中放置内嵌分组表单（最大宽约 560–600 pt，分组卡片内用 1 px 内缩细线分隔行，卡片下方附弱化脚注）。当多个设置页共用同一个 `Scroll` 时，切换页面时立即调用 `scroll.scrollTo({ y: 0, animated: false })`，避免从已滚动的页面切过去时停在半路。
 - **打磨桌面弹出选择、窄侧边栏与快捷键录制。** 表单行右侧的弹出 `Select` 在桌面上应使用 `cover={false}`、`placement="bottom"`、`align="end"` 并让菜单行垂直居中，这样比触发器更宽的菜单会落在卡片内部，不会溢出右侧边缘。可拖动宽度的侧边栏变窄时，优先隐藏次要标题栏图标而不是裁切主要操作（`+`）；收起时让内部内容保持原宽向外侧滑出，避免行内文字被挤扁。设置页正在录制自定义快捷键时，临时从 `Menu.setApplicationMenu` 中移除快捷键声明，让按键进入录制器而不触发菜单栏；并按平台按键身份去重（如 `Super+W` 与 `⌘W`），保证菜单栏与 `keymap` 始终一致。

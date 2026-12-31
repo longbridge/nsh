@@ -1,4 +1,4 @@
-//! Edge scrolling for tab drags and editor selections.
+//! Edge scrolling for tab and column drags and editor selections.
 
 use nsh_core::geometry::{Points, px};
 #[cfg(any(feature = "editor", feature = "rich-editor"))]

@@ -16,7 +16,7 @@ use crate::rich_editor::{
         split_fragment,
     },
     model::{Attrs, Fragment, Node, Schema, Slice},
-    state::{EditorState, NodeSelection, TextSelection},
+    state::{EditorState, NodeSelection},
     transform::MarkMatch,
 };
 
@@ -453,19 +453,7 @@ pub(crate) fn resolve_with(
         }
         N::SetTextSelection => {
             let anchor = command.pos.ok_or("setTextSelection needs a `pos`")?;
-            let head = command.head;
-            command_fn(move |state, dispatch| {
-                let size = state.doc().content().size();
-                if anchor > size || head.is_some_and(|head| head > size) {
-                    return false;
-                }
-                if let Some(dispatch) = dispatch {
-                    let mut tr = state.tr();
-                    tr.set_selection(TextSelection::create(state.doc(), anchor, head));
-                    dispatch(tr);
-                }
-                true
-            })
+            cmd::tiptap::set_text_selection(anchor, command.head.unwrap_or(anchor))
         }
         N::SetNodeSelection => {
             let pos = command.pos.ok_or("setNodeSelection needs a `pos`")?;
@@ -570,6 +558,27 @@ mod tests {
         );
         assert_eq!(json.child_count(), 1);
         assert_eq!(json.child(0).text_content(), "aXbc");
+    }
+
+    #[test]
+    fn set_text_selection_keeps_both_ends_inside_the_text() {
+        let s = schema();
+        let state = state(n(&s, "doc", vec![p(&s, "abc")]), 1, 1);
+        for (anchor, head, expected) in [
+            (99, None, (4, 4)),
+            (0, Some(99), (1, 4)),
+            (99, Some(2), (4, 2)),
+        ] {
+            let command = RichCommand {
+                pos: Some(anchor),
+                head,
+                ..RichCommand::plain(RichCommandName::SetTextSelection)
+            };
+            let command = resolve(&command, &s).unwrap();
+            let selected = apply(&state, command.as_ref()).unwrap();
+            let selection = selected.selection();
+            assert_eq!((selection.anchor(), selection.head()), expected);
+        }
     }
 
     #[test]

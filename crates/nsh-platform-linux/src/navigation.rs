@@ -182,7 +182,7 @@ struct ModalNav {
     paintable: Option<gtk::WidgetPaintable>,
     /// What had the keyboard focus when it was presented: it gets it back
     /// when the modal closes, as a desktop dialog gives it back.
-    restore: Option<glib::WeakRef<NshView>>,
+    restore: Option<Restore>,
 }
 
 /// What leaves the screen during a pop.
@@ -1105,7 +1105,7 @@ impl Nav {
             return;
         };
         let Some(view) = m.view.take() else { return };
-        let restore = m.restore.take().and_then(|w| w.upgrade());
+        let restore = m.restore.take();
         let host = view
             .parent()
             .and_downcast::<NshView>()
@@ -1192,29 +1192,26 @@ impl Nav {
         }
     }
 
-    /// Going back: a stack inside the newest modal pops, else the modal
-    /// asks to close; without a modal the app's `onBackPress` hears it
-    /// first when it listens (it sends `Command::Back` when no listener
-    /// takes it), else the innermost stack pops. Whether something took it.
+    /// Going back: the root view in front hears it first when it listens
+    /// (the newest modal's for the overlays in it, the app's for its own
+    /// and `onBackPress`; `Command::Back` comes when none takes it). Else
+    /// a stack inside the newest modal pops, else the modal asks to close;
+    /// without a modal the innermost stack pops. Whether something took it.
     fn go_back(&mut self, surface: &Rc<Surface>) -> bool {
-        if self.newest_in(surface, ROOT_ID).is_none()
-            && surface.root.state().events.contains(EventKind::BackPress)
-        {
-            surface.event(ROOT_ID, EventKind::BackPress, EventPayload::None);
+        let modal = self.newest_in(surface, ROOT_ID);
+        let front = modal.and_then(|id| self.modals.get(&id)?.view.as_ref());
+        let front = front.unwrap_or(&surface.root);
+        if front.state().events.contains(EventKind::BackPress) {
+            surface.event(front.id(), EventKind::BackPress, EventPayload::None);
             return true;
         }
-        self.default_back(surface)
-    }
-
-    /// Going back as without the app's listeners (`Command::Back`): a
-    /// stack inside the newest modal pops, else the modal asks to close,
-    /// else the innermost stack pops. Whether something took it.
-    fn default_back(&mut self, surface: &Rc<Surface>) -> bool {
         self.back_in(surface, ROOT_ID)
     }
 
     /// Going back in window `window` (the main one or one of the app's
-    /// own): its newest modal and its stacks only.
+    /// own) as without the app's listeners (`Command::Back`): a stack
+    /// inside its newest modal pops, else the modal asks to close, else its
+    /// innermost stack pops. Whether something took it.
     fn back_in(&mut self, surface: &Rc<Surface>, window: NodeId) -> bool {
         let newest = self.newest_in(surface, window);
         // A window of the app's own: only the stacks inside it.
@@ -1270,9 +1267,12 @@ impl Nav {
         surface: &Surface,
         host: &NshView,
         window: NodeId,
-        restore: Option<NshView>,
+        restore: Option<Restore>,
     ) {
-        let Some(view) = restore else {
+        let Some(restore) = restore else {
+            return;
+        };
+        let Some(view) = restore.view.upgrade() else {
             return;
         };
         let Some(root) = host.root() else {
@@ -1290,6 +1290,12 @@ impl Nav {
         }
         if view.kind() == ViewKind::Input {
             crate::text_input::focus(&view);
+        } else if let Some(page) = restore.page.and_then(|page| page.upgrade()) {
+            // Not `key_focus::focus`: a web view is no stop unless the app
+            // makes it one, and its view would keep the keys from the page.
+            if view.state().props.focus_stop(true) {
+                page.grab_focus();
+            }
         } else if crate::key_focus::is_stop(&view) {
             crate::key_focus::focus(&view);
         } else if view.is_focusable() {
@@ -1442,15 +1448,17 @@ pub(crate) fn go_back(surface: &Rc<Surface>) -> bool {
     }
 }
 
-/// `Command::Back`: goes back as without the app's listeners, once the
-/// batch being applied is in.
-pub(crate) fn default_back(surface: &Rc<Surface>) {
+/// `Command::Back`: goes back as without the app's listeners in window
+/// `window` (its root), if it is still open, once the batch being applied
+/// is in.
+pub(crate) fn default_back(surface: &Rc<Surface>, window: NodeId) {
     let surface = Rc::downgrade(surface);
     glib::idle_add_local_once(move || {
         if let Some(surface) = surface.upgrade()
+            && crate::window::root_view(&surface, window).is_some()
             && let Ok(mut nav) = surface.nav.try_borrow_mut()
         {
-            nav.default_back(&surface);
+            nav.back_in(&surface, window);
         }
     });
 }
@@ -1651,9 +1659,7 @@ pub(crate) fn present(surface: &Rc<Surface>, view: &NshView) {
     if let (Some(window), Some(_)) = (&window, &focus) {
         window.set_focus(None::<&gtk::Widget>);
     }
-    m.restore = focus
-        .and_then(|f| enclosing_view(&f, &host))
-        .map(|v| v.downgrade());
+    m.restore = focus.and_then(|f| Restore::of(&f, &host));
     m.view = Some(view.clone());
     m.paintable = Some(gtk::WidgetPaintable::new(Some(view)));
     m.closed = false;
@@ -1679,13 +1685,70 @@ pub(crate) fn release(surface: &Rc<Surface>, id: NodeId) {
     let host = nav.host(surface, id);
     nav.order.retain(|&m| m != id);
     nav.presenting.retain(|&m| m != id);
-    let restore = nav
-        .modals
-        .remove(&id)
-        .and_then(|m| m.restore)
-        .and_then(|w| w.upgrade());
+    let restore = nav.modals.remove(&id).and_then(|m| m.restore);
     nav.scope_focus(surface);
     nav.restore_focus(surface, &host, window, restore);
+}
+
+/// Root `root` opened in a window of its own: the modals presented for it
+/// earlier in the batch (a dialog open from the first render is inserted
+/// before the command that opens the window holding it) went to the
+/// surface's root, which may never show; they move into the window's,
+/// where they are sized next and shown at the end of the batch. The focus
+/// they took over there goes back.
+pub(crate) fn window_opened(surface: &Rc<Surface>, root: &NshView) {
+    let mut nav = surface.nav.borrow_mut();
+    let window = root.id();
+    let waiting: Vec<NodeId> = nav
+        .order
+        .iter()
+        .copied()
+        .filter(|id| {
+            nav.modals
+                .get(id)
+                .is_some_and(|m| m.config.window == window)
+        })
+        .collect();
+    if waiting.is_empty() {
+        return;
+    }
+    let mut restores = Vec::new();
+    for id in waiting {
+        let Some(m) = nav.modals.get_mut(&id) else {
+            continue;
+        };
+        let Some(view) = &m.view else { continue };
+        if view.parent().is_some() {
+            drop_focus(view);
+            view.unparent();
+        }
+        view.insert_before(root, None::<&gtk::Widget>);
+        restores.extend(m.restore.take());
+    }
+    nav.scope_focus(surface);
+    for restore in restores {
+        nav.restore_focus(surface, &surface.root, ROOT_ID, Some(restore));
+    }
+}
+
+/// What had the keyboard focus as a modal was presented.
+struct Restore {
+    view: glib::WeakRef<NshView>,
+    /// The page in `view`, a web view, when the page had it rather than the
+    /// view (a `focusable` web view is a stop itself).
+    page: Option<glib::WeakRef<gtk::Widget>>,
+}
+
+impl Restore {
+    /// Of `focus`, the focus widget of the window of `host`.
+    fn of(focus: &gtk::Widget, host: &NshView) -> Option<Self> {
+        let view = enclosing_view(focus, host)?;
+        let page = view.kind() == ViewKind::WebView && focus != view.upcast_ref::<gtk::Widget>();
+        Some(Self {
+            view: view.downgrade(),
+            page: page.then(|| focus.downgrade()),
+        })
+    }
 }
 
 /// The enclosing [`NshView`] of `widget` inside `host` (`None` if detached or
@@ -2095,6 +2158,70 @@ mod tests {
                         assert!(line.text().ends_with('!'));
                     }
                     _ => assert!(matches!(kind, TargetKind::Stop)),
+                }
+                window.destroy();
+            }
+        });
+    }
+
+    /// A web view's page that had the keyboard under a modal has it again,
+    /// though the web view is no stop, and not its view when it is one;
+    /// `focusable={false}` keeps it out. The page is an entry here, which
+    /// takes the focus as WebKit's does.
+    #[test]
+    fn modal_close_gives_the_keyboard_back_to_a_page() {
+        gtk_test::run(|| {
+            for focusable in [None, Some(true), Some(false)] {
+                let surface = gtk_test::surface();
+                apply(
+                    &surface,
+                    &[
+                        MountItem::Create {
+                            id: 10,
+                            kind: ViewKind::WebView,
+                        },
+                        MountItem::Insert {
+                            parent: ROOT_ID,
+                            child: 10,
+                            before: None,
+                        },
+                        MountItem::Frame {
+                            id: 10,
+                            frame: frame(10.0, 10.0, 160.0, 48.0),
+                        },
+                        MountItem::ViewProps {
+                            id: 10,
+                            props: Box::new(ViewProps {
+                                focusable,
+                                ..Default::default()
+                            }),
+                        },
+                    ],
+                );
+                let web = view(&surface, 10);
+                let page = gtk::Entry::new();
+                web.set_native(&page, frame(0.0, 0.0, 160.0, 48.0));
+                let window = show(&surface);
+                assert!(wait_until(|| page.is_mapped()));
+                let in_page =
+                    || GtkWindowExt::focus(&window).is_some_and(|focus| focus.is_ancestor(&page));
+                page.grab_focus();
+                assert!(wait_until(in_page));
+                mount_modal(&surface, 20, ModalConfig::default());
+                assert_eq!(GtkWindowExt::focus(&window), None);
+                close_modal_by_remove(&surface, 20);
+                if focusable == Some(false) {
+                    assert_eq!(GtkWindowExt::focus(&window), None);
+                } else {
+                    assert!(in_page(), "focusable: {focusable:?}");
+                }
+                // The view itself, which Tab reached, gets it back itself.
+                if focusable == Some(true) {
+                    crate::key_focus::focus(&web);
+                    assert!(web.is_focus());
+                    mount_modal(&surface, 20, ModalConfig::default());
+                    close_modal_by_remove(&surface, 20);
+                    assert!(web.is_focus(), "the view, not its page");
                 }
                 window.destroy();
             }

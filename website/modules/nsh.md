@@ -460,7 +460,8 @@ renders (`cx.insets()` in Rust), the values of the `safe-area-inset-*` variables
 `reservedRegions()` lists the parts of the surface the device reserves inside the safe area
 (`reserved_regions()` in Rust), as a reactive `readonly ReservedRegion[]`. Each region has a `kind`,
 `"division"` where the display divides (a fold) or `"occlusion"` where something covers it (a camera), and
-`bounds` in the surface's points, including the margin interactive content keeps from it. The list is empty
+`bounds` in the surface's points: on iOS with the margin interactive content keeps from it, on Android the fold as
+the host gives it, without a margin. The list is empty
 where the platform reports none. See
 [Reserved regions](../docs/device-and-environment.md#reserved-regions).
 
@@ -1141,7 +1142,7 @@ view().border_2().border_color(move || accent_color().unwrap_or(AdaptiveColor::r
 const fontScale: Accessor<number>;
 ```
 
-The user's preferred text size relative to the default (`1` is the default size; Dynamic Type on iOS, font size on Android), or the text size the embedding app sets in its place, or the app's own while it sets one ([`setFontScale`](#setfontscale)). Reactive. Rust: `font_scale() -> f32`. Text already scales with it unless `allowFontScaling={false}`; read it when other sizes should follow, such as icons next to text.
+The user's preferred text size relative to the default (`1` is the default size; Dynamic Type on iOS, font size on Android), or the text size the embedding app sets in its place, or the app's own while it sets one ([`setFontScale`](#setfontscale)). Reactive. Rust: `font_scale() -> f32`. Text already scales with it unless `allowFontScaling={false}`; read it when other sizes should follow, such as icons next to text. On Android 14 and later large text grows less than this number says: at 2, a title of 24 points is drawn at 36, and an icon beside it sized by `fontScale()` grows to 48 ([Text size](../docs/device-and-environment.md#text-size)).
 
 ### locale
 
@@ -1510,9 +1511,9 @@ button()
     })
 ```
 
-- The URL is absolute (it has a scheme). URLs that would run code or reach the app's own data, `javascript:`, `data:`, `blob:`, `file:`, `about:` and `asset:`, reject the promise with a `TypeError`, as do relative addresses and file paths (`C:/…` on Windows). `openUrl` never throws: every failure rejects.
+- The URL is absolute (it has a scheme). URLs that would run code or reach the app's own data, `javascript:`, `data:`, `blob:`, `file:`, `about:` and `asset:`, reject the promise with a `TypeError`, as do relative addresses and file paths (`C:/…` on Windows) and, on Windows, the system's own schemes for folders, searches and help (`shell:`, `search-ms:`). `openUrl` never throws: every failure rejects.
 - An app that declares capabilities needs `openUrl`: `"openUrl": true` for every scheme, or `"openUrl": { "schemes": ["https", "mailto"] }` for those listed; other URLs reject with an `Error` whose `code` is `"ERR_ACCESS_DENIED"`, `permission` `"openUrl"` and `resource` the URL (see [Sandbox and capabilities](../docs/sandbox-and-capabilities.md)). In Rust, `open_url` answers `false` for them and logs why.
-- The embedding app sees the URL first and can route it through its own router instead (Swift `NshAppView.onOpenURL`, Java `NshView.setOpenUrlHandler`, Rust `AppView::host().handle_open_url`; see [iOS](../docs/ios.md#links-the-app-opens) and [Android](../docs/android.md#links-the-app-opens)). `opened` is then `true`.
+- The embedding app sees the URL first and can route it through its own router instead (Swift `NshAppView.onOpenURL`, Java `NshView.setOpenUrlHandler`, Rust `AppView::host().handle_open_url`, on the web the `openUrl` of `createPlayer`'s `host`; see [iOS](../docs/ios.md#links-the-app-opens), [Android](../docs/android.md#links-the-app-opens) and [Web](../docs/web.md#links-the-app-opens)). `opened` is then `true`.
 - Each platform opens it with its own opener: `UIApplication.open` on iOS (the host app's application when embedded), an `ACTION_VIEW` intent on Android, `NSWorkspace` on macOS, `ShellExecuteW` on Windows, `GtkUriLauncher` on Linux, GPUI's `open_url`, a new tab on the web. `nsh test` records the URLs instead of opening them.
 - A [`TextView`](../elements/text-view.md) opens its links this way with `links="open"`.
 
@@ -2044,8 +2045,10 @@ readFiles(): Promise<string[]>;
 
 Resolves with the `file:` URLs of the files and folders copied in a file manager (Finder, Explorer, Files), in their
 order, or `[]`: the same URLs a [file drop](../elements/view.md#desktop-file-drops) gives. Rust: `clipboard_files()`.
-Parse a URL to get its path. On Android they are the files an app put on the clipboard as `content:` URIs (the image
-`writeImage` put there among them), copied into the app's cache.
+Parse a URL to get its path. On iOS and Android, which put a file's contents on the clipboard rather than its path (on
+Android as `content:` URIs, the image `writeImage` put there among them), the URLs are of copies in the app's temporary
+or cache directory. On iOS a picture, such as a photo copied in Photos, is an image rather than a file: read it with
+[`Clipboard.readImage`](#clipboardreadimage).
 
 ```tsx tabs
 const files = await Clipboard.readFiles();
@@ -2351,8 +2354,8 @@ await Notifications.show({ id: "sync", title: "Synced", body: "12 new photos", s
 ```
 
 `sound` plays a sound the app ships instead of the system's default, so the user tells the app's notifications apart
-(a new customer message, say); `silent: true` wins over it. Name a bundled asset, by its path or an imported sound.
-`nsh package` copies the app's sounds where the system plays them from: Apple platforms play `.caf`, `.aiff` and `.wav`
+(a new customer message, say); `silent: true` wins over it. Name a bundled asset, by its path or an imported sound;
+a path that leaves the app's assets rejects with a `RangeError`. `nsh package` copies the app's sounds where the system plays them from: Apple platforms play `.caf`, `.aiff` and `.wav`
 files of at most 30 s from `Library/Sounds`, found by file name, so give each sound its own file name; Android plays
 `.ogg`, `.mp3` and `.wav` raw resources, one notification channel per sound, whose sound the user can change in the
 system's settings; Linux passes the file to the daemon (`sound-file`). Windows (an unpackaged app), the web, and a
@@ -2600,7 +2603,8 @@ lets through links of the app's own schemes, at most 16 KB long, and never navig
 the app's.
 
 A scheme is a letter followed by letters, digits, `+`, `-` or `.`, compared in lower case. The schemes of the web,
-files and the system's apps (`http`, `https`, `file`, `mailto`, `tel`, `sms`, ...) are refused when the app is built.
+files and the system's apps (`http`, `https`, `file`, `tel`, `sms`, ...) are refused when the app is built. A mail app
+can claim `mailto` ([Email links](#email-links)).
 
 | Platform | How the app claims its schemes |
 | --- | --- |
@@ -2608,7 +2612,30 @@ files and the system's apps (`http`, `https`, `file`, `mailto`, `tel`, `sms`, ..
 | iOS, Mac Catalyst | `CFBundleURLTypes` in the app's `Info.plist`; the link that launched the app and those that come while it runs |
 | Android | An `ACTION_VIEW` intent filter in the manifest `nsh package` writes; the activity runs as `singleTask`, so a link reaches the running app |
 | Windows | The app, under `HKEY_CURRENT_USER\\Software\\Classes`, each time it starts; an [MSIX](../docs/packaging.md#msix) package's manifest (`windows.protocol`). A second launch hands its URL to the running app |
-| Linux | The app: its desktop entry in `~/.local/share/applications` (`<app id>.desktop`) with `x-scheme-handler/<scheme>`, written when it starts. An entry an installer put there for this executable is kept, with the schemes it lacks added; one for another copy of the app is left alone. The app becomes a scheme's default handler only where no application handles it yet. `nsh run` registers the development host the same way. A second launch hands its URL to the running app |
+| Linux | The app: its desktop entry (`<app id>.desktop`) with `x-scheme-handler/<scheme>`, checked when it starts. A system entry in `XDG_DATA_DIRS` (such as `/usr/share/applications`) that already starts this executable with its schemes is left unshadowed (and any stale NSH-generated copy in `~/.local/share/applications` is removed); otherwise NSH writes or updates `~/.local/share/applications/<app id>.desktop`. An entry an installer or the user put there for this executable is kept, with the schemes it lacks added; one for another copy of the app is left alone. The app becomes a scheme's default handler only where no application handles it yet. `nsh run` registers the development host the same way. A second launch hands its URL to the running app |
+
+### Email links
+
+A mail app claims `mailto`, the scheme of the email addresses on web pages and in other apps:
+
+```json
+{ "schemes": ["myapp", "mailto"] }
+```
+
+Links such as `mailto:ada@example.com?subject=Hello` reach the same `open` listener. Any page can write such a link, with
+its own recipients, subject and text. Show the message for the user to review first, and let the user attach files and
+send it.
+
+The user chooses which app opens these links. Your app joins the apps to choose from, and the current one stays the
+default:
+
+| Platform | Where the user chooses the app |
+| --- | --- |
+| macOS | Mail's settings: General › Default email reader |
+| Windows | Settings › Apps › Default apps, which lists the app from its first start. On Windows 11 the app can open its own page there: `openUrl("ms-settings:defaultapps?registeredAppUser=com.example.mail")`, with the app's id. That is its name in `HKEY_CURRENT_USER\\Software\\RegisteredApplications`. An [MSIX](../docs/packaging.md#msix) package uses `registeredAUMID=` and its Application User Model ID |
+| Linux | The desktop's settings, such as Settings › Apps › Default Apps in GNOME. Where no application opens the links yet, the app becomes the default |
+| iOS | Settings › Apps › Default Apps › Email. Apple has to approve the app first: ask Apple for the `com.apple.developer.mail-client` entitlement and add it to [`ios.entitlements`](../docs/packaging.md#infoplist-keys-and-entitlements) |
+| Android | The system's app chooser, for links opened with `ACTION_VIEW`, as browsers do. It does not list the app for `ACTION_SENDTO`, which other apps use to write an email |
 
 ### Web links
 
@@ -2864,16 +2891,18 @@ the app's `network` capability grants or, on Android, a MediaStore item (`conten
 `mediaLibrary`), or from a sound file's bytes (a `Uint8Array` the app made or downloaded; in
 Rust also bytes it embeds, `load_sound(include_bytes!("tick.wav"))`), and decodes it into memory. The bytes' format
 (WAV, AAC, MP3, ...) is read from the bytes themselves. A source the engine loaded already is shared, and so are equal
-bytes: two components loading the same click cost one decode. The sound is freed by `dispose()`, or when what loaded it goes (a
-component unmounts). A sound is at most 8 MB encoded and 5 seconds long, and an app holds at most 64 sounds and 16 MB
-of decoded audio at once; past them `load` rejects with `code` `"ERR_NSH_QUOTA_EXCEEDED"`. Longer audio is an
-`AudioPlayer`'s.
+bytes: two components loading the same click cost one decode. `dispose()` stops the sound's plays and frees it,
+unless another `Sound` holds the same source. It is also freed when nothing refers to it any more or what loaded it
+goes (a component unmounts), after the plays under way end: `Sound.load(src).then((s) => s.play())` is heard whole.
+A sound is at most 8 MB encoded and 5 seconds long, and an app holds at most 64 sounds and 16 MB of decoded audio at
+once; past them `load` rejects with `code` `"ERR_NSH_QUOTA_EXCEEDED"`. Longer audio is an `AudioPlayer`'s.
 
 ### Sound.play
 
 Starts a play over the ones playing (up to 32 at once; past them the oldest stops) at `volume` (0 to 1) and `rate`
 (0.5 to 2; the pitch goes with it). It returns nothing and never fails for a device that is muted or has no output:
-that is silence. A value out of range throws a `RangeError`. `stop()` stops every play of the sound.
+that is silence. A value out of range throws a `RangeError`. `stop()` stops every play of the sound. In Rust, dropping
+the last `Sound` over a source lets its plays end; call `stop()` first to cut them.
 
 ```tsx
 import { Sound, View } from "nsh";
@@ -2989,7 +3018,7 @@ In TSX, the promise of `setItem`, `removeItem` and `clear` resolves once the cha
 | Linux | `$XDG_DATA_HOME/<app id>/storage.json` (`~/.local/share/…`) |
 | Web | The browser's `localStorage`, under keys named after the app id (`nsh:com.example.todo:…`) |
 
-Next to `storage.json`, a `storage.log` holds the changes made since the file was last written: a change is appended there, so changing one key never rewrites the others, and the file is rewritten when the log grows past it and when the app quits. Back up or move both together.
+Next to `storage.json`, a `storage.log` holds the changes made since the file was last written: a change is appended there, so changing one key never rewrites the others, and the file is rewritten when the log grows past it, soon after a key is removed, and when the app quits. A removed value leaves both files about a second later (within a minute when a large storage has keys removed again and again; in the next run, once it changes its storage, when the app ended before); one that `setItem` replaced stays until the file is next rewritten. Back up or move both together.
 
 A `storage.json` that is damaged is kept as `storage.json.corrupt` next to it (its log as `storage.log.corrupt`), and the app starts with an empty storage; one that cannot be read leaves the app's changes in memory, so the file is never replaced, and their promises reject.
 
@@ -3273,6 +3302,31 @@ A published app names its host in `nsh.json`: `web.host` is a JS module in the a
 { "web": { "host": "./host.js", "connect": ["api.example.com"] } }
 ```
 
+To catch the first click on the page, listen on the page's `document` in `host.js`. The app's TSX can run in a different document.
+If a browser API needs a user gesture, call it in the click handler itself. For example, resume the page's `AudioContext` there.
+Send the app only the data it needs:
+
+```js
+// host.js
+export function createHost(player) {
+  globalThis.document?.addEventListener("click", ({ clientX, clientY }) => {
+    player.hostEvent("firstClick", { x: clientX, y: clientY });
+  }, { capture: true, once: true });
+  return {
+    call(name) { throw new Error(`no host function ${name}`); },
+  };
+}
+```
+
+The `?.` skips the listener in [headless tests](../docs/testing-and-trace.md#the-pages-host), where there is no `document`.
+Register the app's listener at the top level to catch clicks during startup:
+
+```ts
+import { host } from "nsh";
+
+host.on("firstClick", (point) => console.log(point));
+```
+
 ### host.params
 
 The parameters the embedding app set before it started your app, read synchronously from the first line of your code; `{}` when it set none. They stay the same while your app runs: later requests come as events.
@@ -3382,7 +3436,7 @@ interface KeyBindingOptions {
 | `keymap.bind({ … })` | one `on_key` per keystroke |
 | `keymap.label(keystroke)` | `key_label(keystroke)` |
 
-A binding made inside a `<Window>` is window-scoped: it fires only while that window has the focus. A binding made in the app root is app-wide; `scope: "app"` makes that explicit, and `scope: "window"` in the app root is an error (there is no window to scope to). A Rust binding lives as long as the component (the owner) that made it; the handler gets the keystroke as written.
+A binding made inside a `<Window>` is window-scoped: it fires only while that window has the focus. A binding made in the app root is app-wide; `scope: "app"` makes that explicit, and `scope: "window"` in the app root is an error (there is no window to scope to). On the desktops a `forFocus` binding made in the event handler of a view (its `onFocus`), or by a component or an effect in a window, fires in that window only, the app's first window included, unless it says `scope: "app"`: a window keeps its focus while another one has the keyboard. One made elsewhere (after an `await`, beside the `<Window>`s of the app root) is app-wide. A Rust binding lives as long as the component (the owner) that made it; the handler gets the keystroke as written.
 
 Shortcuts work on macOS, Windows, Linux and in browsers (the browser's own keys, such as Ctrl+T or Cmd+W, never reach the page), and on iOS and Android with a hardware keyboard: an iPad's, a Mac's running an iPad app, a tablet's or a Chromebook's, the simulator's and the emulator's. The same code runs everywhere; without a keyboard, no key fires the bindings.
 
@@ -3416,7 +3470,7 @@ keymap.label(keymap.keystrokesFor("workspace::Search")[0]); // show an action's 
 - **Built-in contexts.** The default tables cover every built-in component: `Editor` (and `Editor && completing`), `TextField`, `RichEditor`, `Slider`, `NumberInput`, `TimeField`, `Tabs`, `Select`, `Combobox`, `Listbox`, `Tree`, `DataTable`, `Calendar`, `EmojiPicker`, `Menu`, `MenuBar`, `CommandPalette`, and `Dialog`, `Popover`, `Sheet`, `Tooltip` (Escape is `overlay::Dismiss`, so it can be unbound per context). Each platform keeps its own conventions: macOS uses Command and arrow combinations (`cmd+left` for line start, `ctrl+cmd+e` for rename) and no function keys; Windows and Linux use `home`, `ctrl+home`, `f2` and `f12`.
 - **Overrides.** Tables load in order. The same keystroke in the same context, loaded later, rebinds it; `null` unbinds it.
 - **Contexts.** A section's `context` is a predicate tested against the key contexts of the focused element and its ancestors, innermost first: a name (`Editor`), `!`, `&&`, `||`, `key == value`, `key != value` and parentheses. The innermost context with a binding of the keystroke decides, even when it unbinds it; bindings without a context belong to the root and come last.
-- **Reading keys.** `keymap.keystrokesFor(name)` returns the keystrokes that run the action at the root, in the order they were bound (the defaults, the tables loaded and `bind` calls), written as `ActionEvent.keystroke` writes them (`"cmd+shift+k"`), or an empty array; pass one to `keymap.label` to show it in a menu or hint.
+- **Reading keys.** `keymap.keystrokesFor(name)` returns the keystrokes that run the action at the root, in the order they were bound (the defaults, the tables loaded and `bind` calls), written as `ActionEvent.keystroke` writes them (`"shift+cmd+k"`), or an empty array; pass one to `keymap.label` to show it in a menu or hint.
 - **Arguments.** An action is its name or `[name, args]`; the handler gets `{ action, args, keystroke }`.
 
 > [!NOTE]
@@ -3563,7 +3617,7 @@ on_key_with("mod+enter", KeyOptions { when: When::Always, ..KeyOptions::default(
 on_key_with("mod+e", KeyOptions { when: When::NotEditing, ..KeyOptions::default() }, move |_| archive());
 ```
 
-On iOS and Android, a key an input method is composing with (choosing a candidate, committing) stays the input method's. On the GPUI backend, a native component with the keyboard focus counts as a text input, since it may be a text editor. It sees each key first: a key it handles itself never reaches the bindings, and the bindings that fire while text is edited get the keys it lets through.
+On iOS, Android and Linux, a key an input method is composing with (choosing a candidate, committing) stays the input method's. On the GPUI backend, a native component with the keyboard focus counts as a text input, since it may be a text editor. It sees each key first: a key it handles itself never reaches the bindings, and the bindings that fire while text is edited get the keys it lets through.
 
 ### Which binding runs
 
@@ -3841,13 +3895,18 @@ nsh_platform_gpui::set_ui_sets(vec![nsh_base::registry(), trading]);
 
 `gpuView` gives you a component whose box your own Rust code draws with [wgpu](https://wgpu.rs), on every frame it needs one: a drawing of hundreds of thousands of lines, a 3D model, a simulation, at the display's rate. The renderer runs on a render thread, never in JS and never on the main thread, and its frames are shown under the view's children like a background, clipped to its rounded corners, scrolled and overlapped like any view.
 
+Use `onError={({ message }) => …}` to show a fallback if the renderer name is not registered or the GPU cannot start. On native platforms it also reports a renderer panic. In Rust, use `.on_error(|event: &GpuViewErrorEvent| …)`. If `spec.props` lists `onError` or `spec.events` lists `error` or `Error`, `onError` belongs to the renderer and receives no framework errors.
+
+On Android, if a window cannot accept frames, the view waits for a replacement and resumes drawing without calling `onError`. Losing the GPU device after startup does not trigger `onError` either. GPUI does not draw GPU views or report rendering errors.
+
 ```ts
 function gpuView<P extends object = {}, E extends object = {}>(
   name: string,
   spec: NativeComponentSpec<P, E>,
 ): (props: GpuViewProps<P, E>) => JSX.Element;
 
-type GpuViewProps<P, E> = ViewProps & P & NativeEventHandlers<E>;
+type GpuViewProps<P, E> = ViewProps & P & NativeEventHandlers<E> &
+  Omit<{ onError?: (e: { message: string }) => void }, keyof P | keyof NativeEventHandlers<E>>;
 ```
 
 `name` is a renderer your app's Rust crate registers; `spec` lists its props and events as [`nativeComponent`](#nativecomponent)'s does. Each prop is sent to the renderer when it changes, and a prop bound to an animated value moves it on every frame without JS. Children are drawn over the renderer's frame.

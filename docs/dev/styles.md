@@ -48,7 +48,7 @@
   `alignContent: flex-start` outside grids, minimum sizes of 0: Yoga's, which spare measuring every item's
   min-content size; `min-width: auto` written out is CSS's automatic minimum). Colors (`crates/nsh-core/src/css.rs`) are hex, `rgb()`, `hsl()`, `oklch()`, `oklab()`, names and
   `color-mix()` of any of them (CSS Color 5: `in srgb`, `srgb-linear`, `xyz`, `oklab`, `oklch` or `hsl`, hue methods
-  for the polar spaces, premultiplied alpha), packed to sRGB with clamped channels.
+  for the polar spaces, premultiplied alpha; functions nested at most `MAX_EXPR_DEPTH` deep), packed to sRGB with clamped channels.
 - **Tailwind** (`class` / `classList` on every element): JS only passes the strings; the core resolves them (how, and
   what is cached: `crates/nsh-core/src/tailwind/mod.rs`, `core/classes.rs`). The inline `style` always wins over classes; a key set to `undefined` sets nothing, so the class value (or the default) stays, while `null` sets the default.
   Later utilities win over earlier ones (components append a `class` prop, no `tailwind-merge`); variant rules apply
@@ -199,8 +199,10 @@
   context isolates it); `block` boxes never collapse margins with their children (an unset `align-content` resolves to
   `flex-start`, which makes taffy's block a formatting context); strings keep their whitespace (`whitespace-*` sets
   wrapping only; the JSX compiler collapses literal JSX text); `transition` / `transition-all` animate their groups
-  (`TransitionProps`: colors, opacity, transform, shadows, shape; `transition-all` adds the clip path and the mask), and filters, backdrop filters, gradients and layout
-  take their new values at once; `focus-visible:` (`state::FOCUS_VISIBLE`) is the focus that shows, after the
+  (`TransitionProps`: colors, opacity, transform, shadows and filters; `transition-all` adds shape, clip path and mask).
+  Windows and Linux interpolate matching filter functions in order, using each function's identity for `none`;
+  the web delegates to CSS. Backdrop filters, gradients and layout take their new values at once;
+  `focus-visible:` (`state::FOCUS_VISIBLE`) is the focus that shows, after the
   browsers' `:focus-visible`: the platforms report only how the user last gave input (`InputModality`: a key, or a
   pointer, pen or finger going down; `EngineControl::set_input_modality`), and the core decides (`classes.rs`
   `focus_shows`): an input that edits always shows its focus, any other view unless the last input was a pointer, so
@@ -244,14 +246,23 @@
   the barred, single-arrow or open-hand cursors it has); GPUI its column, row, single-arrow and double-arrow
   styles (its diagonals are double arrows); Windows and Android, which have only double arrows, their axis's.
   iPad and Mac Catalyst use UIKit's pointer effects. The terminal treats every horizontal or vertical resize
-  cursor as a divider.
+  cursor as a divider. `vertical-text` is `text`'s I-beam on its side (#8022): AppKit, GTK, Android, GPUI (except on
+  Windows, where its style shows the upright one) and the web have one, UIKit's beam takes the horizontal axis, and
+  Windows, whose system cursors lack it, turns the user's own I-beam a quarter turn, from the image and at the size
+  Windows shows it for the window's DPI and the user's pointer settings (`cursor.rs`), again when any changes.
+  `zoom-in` / `zoom-out` are a magnifier: GTK, Android, the web and AppKit (macOS 15 and later) have one, and Windows,
+  whose schemes have nothing like it, draws one at the same size (`cursor.rs`, black with a white edge). GPUI and
+  macOS 14 show the arrow.
 - **`pointerEvents`** (the style key and the `pointer-events-*` classes) inherits `none` as CSS's `pointer-events`;
   `box-none` and `box-only`, React Native's, apply to the view alone (the views in it inherit `auto`): a view that is
   `none` by its own value or the nearest one above mounts `box-none` when a view inside it that sets another value is a
-  target, `none` at the top of what it blocks, and nothing below that (`classes.rs` `update_pointer_events`, run over
-  a region when a style or a class, an insert or a removal changes it; the node
-  keeps what it mounts, `class_pointer`, so only changes are sent; `pointer_none_classes` counts the views with
-  `none`, so apps without one skip it).
+  target, `none` at the top of what it blocks, and nothing below that. A popup or dialog inherits none of it from the
+  view that opens it, which its native view is not in. The native view of a popup in a dialog is in the dialog's, so a
+  dialog that is `none` itself mounts `box-none` while a popup is in it; one that is `box-only` blocks it.
+  `classes.rs` `update_pointer_events` runs over a region when a style or a class, an insert or a removal changes it;
+  the node keeps what it mounts, `class_pointer`, so only changes are sent, and what its own classes say in
+  `pointer_bits`, which the walks and hit tests read of every view they pass. `pointer_none_classes` counts the views
+  with `none`, so apps without one skip it.
 - **`currentColor`**: a border, an outline or a ring whose classes set a width and no color (`border`, `outline-2`,
   `ring`; preflight's `border: 0 solid`) is drawn in the node's text color: its inline style's, its classes', else the one
   it inherits, else black (`CurrentColor`, `Decl::CurrentColor`; such classes depend on `deps::CURRENT_COLOR`). Each node
@@ -307,13 +318,26 @@
   styles keep their own.
 - **Effects** (styles and classes; `effects.rs`): `boxShadow` (CSS syntax, several, `inset`; also `shadow-*` / `ring-*`; a style also takes its layers, `[{ x, y, blur, spread, color, inset }]`, which `nsh-js`'s `shadow_list` writes as the same CSS, so both forms mean one thing),
   `backgroundClip: "text"` (`Effects::background_clip_text`; the web emits CSS `background-clip: text`, GPUI skips the
-  background box and colors the glyphs with the first visible gradient stop, Windows uses only the top layer, a terminal colors each glyph with the background sampled at its Cells; Apple, Android and Linux clip every layer to the glyphs),
+  background box and colors the glyphs with the first visible gradient stop, a terminal colors each glyph with the background sampled at its Cells; Apple, Android, Linux and Windows clip every layer to the glyphs),
   `backgroundImage` (linear / radial / conic gradients and their `repeating-` forms,
-  drawn over `backgroundColor` as in CSS; a repeating gradient's stops repeat with period last − first both ways
+  drawn over `backgroundColor` as in CSS; `GradientSize::radii` resolves a radial gradient's size keyword or explicit
+  radii against the box, for both painting and the line length. A circle takes one length for both axes; an ellipse
+  takes two `DefiniteLength`s, fractions of the width and height or lengths. Android receives both axes after the
+  center for size 4 only, the web emits CSS. A repeating gradient's stops repeat with period last − first both ways
   over the whole box, a radial one's rings out to its farthest corner: Core Animation's gradient layers and Android's
   shaders repeat nothing, so macOS and iOS take `Gradient::unrolled_stops` (the stops repeated over the line, cut at
   its ends with the colors there, at most 16384; a period of at most 1e-4 of the line is drawn once) and Android's
-  `Decor.Gradient.place` does the same; stops at percentages, at lengths along linear and radial gradients
+  `Decor.Gradient.place` does the same; Core Animation draws a gradient layer from 256 colors, however long the
+  gradient's line is, so on macOS and iOS a linear one that changes only at one hard edge has them all around it, and
+  one with more edges or a band too narrow for them is a picture of its line, stretched over the box
+  (`nsh_platform_apple::gradient_layer`; the gradient layer's own contents where the line goes straight across, else a
+  turned layer in it, which costs a layer more; it has more pixels than the layer has colors, so that a box that zooms
+  in or shrinks looks no worse, and a line of up to 128 pixels keeps the colors; gradients with the same stops and as
+  many pixels share one, because Core Animation copies each new picture at its commit, so the pixels are rounded up to a
+  multiple of 500, unless a band is under 8 pixels wide or a stop is in points, whose place on the line changes with the
+  box, and a resize mostly keeps the picture; it is made in the color space of the screen, on iOS in sRGB, so that the
+  commit need not convert it), while radial and conic ones have the 256; stops at percentages, at lengths along linear
+  and radial gradients
   (a `DefiniteLength::Absolute` position: `Gradient::resolve_stops` places them against `Gradient::line_length` of the box when it is
   drawn, so every native backend passes the view's size; Android's `Decor.Gradient.place` does the same for the
   gradients `encode.rs` sends as written, with their stop count negated; the web hands them to the browser as `px`), or
@@ -372,13 +396,13 @@
   backdrop blur (API 31+) a `RenderNode` recorded (through a `Picture`, again only after something behind changed) with what lies behind the view (`Backdrop.java`: each
   ancestor's background and the siblings drawn before the next ancestor, never the view itself; in a modal's dialog
   window, first the app and the dialogs under it, drawn into a picture; at the size where the
-  blur's deviation is 4 px, nothing off screen) and blurred by a `RenderEffect`, drawn stretched and clipped under the
+  blur's deviation is 4 px, nothing off screen), blurred and its colors filtered by a `RenderEffect`, drawn stretched and clipped under the
   view's background; box shadows are drawn once into small bitmaps and stretched in slices (`Decor.drawCachedShadow`).
   WebViews sampled by a backdrop share a hardware layer so their functor renders at the page's size, not the smaller
   filter layer's viewport. The layer is released when no backdrop samples the page; ordinary WebViews keep no extra layer.
   Known limits: iOS has no CSS filters on views (only `opacity`, `brightness` ≤ 1 and `drop-shadow`; images take every color filter
   and `blur`, applied while decoding); iOS texts draw no gradients or inset shadows; Android has no backdrop blur, `blur` or
-  `drop-shadow` before API 31; Linux and GPUI draw no backdrop filter, GPUI no `blur()` or `mixBlendMode`; iOS, macOS and Android draw one `drop-shadow()`,
+  `drop-shadow` before API 31; iOS and macOS take only the blur of a `backdropFilter`, Linux and GPUI draw no backdrop filter, GPUI no `blur()` or `mixBlendMode`; iOS, macOS and Android draw one `drop-shadow()`,
   the widest of the chain's (the last of equals; the web, Linux, Windows and GPUI draw every layer a class or
   style gives); a text shadow is one layer everywhere (`text-shadow-*` keep the theme's widest); a text's `color`
   transitions (`transition-colors`) on every backend when the whole text is one color before and after (a text of
@@ -658,7 +682,7 @@ gpui-kit's `Colorize` methods are inherent methods of `Hsla` (no trait to import
 ## Android differences
 
 - **Android differences**: shadows need a background (no content shadows, e.g. text with a transparent background); odd corner
-  radii clip by path before API 33, and continuous corners clip their children through a layer (pitfalls); pull to refresh is our own (stretch overscroll stays native); `contentInset` is padding and
+  radii clip by path before API 33, and continuous corners clip their children through a layer (pitfalls); a native component's view is clipped to its box like any Android child unless the element sets `overflow: "visible"` (`.overflow_visible()`); pull to refresh is our own (stretch overscroll stays native); `contentInset` is padding and
   `decelerationRate` only shapes snapping glides.
 
 ### Android glass
@@ -667,14 +691,19 @@ Android has no system glass material, so `glassEffect` is drawn by NSH (`Glass.j
 `RuntimeShader` exists. It builds on the backdrop blur: the view gets a `Backdrop` blurred by the material's own
 deviation (regular 10 pt, clear 3 pt) in place of `backdropFilter`'s, still recorded small and stretched by its node.
 `Glass` draws that node at the view's full size into a second `RenderNode` whose render effect is an AGSL
-`RuntimeShaderEffect` (`Glass.SOURCE`), with the stretched blur as its `backdrop` input, so the shader runs at full
-resolution: the edge band refracts and gathers what is behind towards the center, the body takes the style's tint
-(regular whitens and resaturates, clear brightens) and `glassTintColor`, and a rim and an inner highlight follow the
-shape's signed distance. `Decor.draw` draws the glass node where it would draw the plain backdrop, clipped to the
-view's shape. The glass node only refers to the backdrop node, so it is recorded again only when its size changes;
-an effect copies the shader's uniforms when it is made, so it is made again when they change (size, corner radii,
-style, tint, density). The outline is the view's box, since nothing is drawn outside it. Below API 33 the view draws
-`backdropFilter`'s blur as before.
+`RuntimeShaderEffect`, with the stretched blur as its `backdrop` input, so the shader runs at full resolution: the edge
+band refracts and gathers what is behind towards the center, the body takes the style's tint (regular whitens and
+resaturates, clear lifts it) and `glassTintColor`, and a rim and an inner highlight follow the shape's signed distance.
+`Decor.draw` draws the glass node where it would draw the plain backdrop, clipped to the view's shape. The glass node
+only refers to the backdrop node, so it is recorded again only when its size changes; an effect copies the shader's
+uniforms when it is made, so it is made again when they change (size, corner radii, style, tint, density). Regular in the
+light appearance, regular in the dark one and clear each have a body in a shader of their own (`Glass.LIGHT`, `DARK`,
+`CLEAR`), so none is slower for another. Dark regular lifts dark content a little and holds light content back instead of
+whitening, a tint keeps its own lightness over it, and it brightens while held. Clear is the same in both appearances,
+its tint too: a color darkens with the glass, an exact gray mostly does not. `GlassTint` works that tint out when the
+material is set, not per frame; the shader only lays it over the body.
+`Mounter.glassAppearance` swaps regular's shader when the appearance shown changes (`setColorScheme`, or the system's). The
+outline is the view's box, since nothing is drawn outside it. Below API 33 the view draws `backdropFilter`'s blur as before.
 
 `interactive` never changes which view takes a touch. A touch the box or a view inside it took goes to `Glass.touch`
 (`Box.dispatchTouchEvent`), which holds the glass until its UP or CANCEL. One that none of them takes is left to the
@@ -688,5 +717,5 @@ the shader's `press` (0 to 1) and `glow` (the finger, pt). The swell is the view
 as its transform places it, so the style's transform properties stay its own; the backdrop is not recorded again for
 it, so what shows through grows with the view. `press` mixes regular's body towards the held curve (nearly white over
 light content), drops the resaturation and the thickness shade, moves the rim in and adds a warm band inside the top
-edge; clear only swells and moves its rim. The springs and the curve come from recordings of iOS's interactive glass.
-Content on the glass is not softened while held, as it is on iOS.
+edge; clear brightens in both appearances, its tint with it (`CLEAR_HELD`), swells and moves its rim. The springs and the
+curve come from recordings of iOS's interactive glass. Content on the glass is not softened while held, as it is on iOS.

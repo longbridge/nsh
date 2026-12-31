@@ -288,14 +288,18 @@ fn start_on_device(
     fps: bool,
     release: bool,
 ) -> Result<DeviceHost, String> {
+    // The device is told it now: no later session needs it.
+    let token = crate::dev_port::fresh_host_token().map_err(|e| format!("{e:#}"))?;
     let server = crate::test_host::serve_on(
         "0.0.0.0:0".parse().expect("an address"),
+        Some(&token),
         entry,
         options,
         release,
         crate::run::Target::Ios,
     )?;
-    let url = crate::ios_device::dev_server_url(device, &server).map_err(|e| format!("{e:#}"))?;
+    let url = crate::ios_device::dev_server_url(device, &server, Some(&token))
+        .map_err(|e| format!("{e:#}"))?;
     let data = format!(
         "nsh-test-{}-{}",
         std::process::id(),

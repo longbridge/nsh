@@ -25,7 +25,7 @@ use nsh_core::{
     host_channel::ModuleFake,
     prelude::*,
 };
-use nsh_engine::{HostCall, HostChannel, HttpBody, HttpRequest};
+use nsh_engine::{HostCall, HostChannel, HttpRequest};
 
 use crate::{
     MemoryStorage,
@@ -333,6 +333,7 @@ impl Testing {
                 server: server.map(Rc::new),
                 dialog: Rc::default(),
                 pick: Rc::default(),
+                answering: Rc::default(),
             },
             storage,
             requests,
@@ -1757,7 +1758,7 @@ impl From<nsh_dev::protocol::ViewLayout> for ViewLayout {
     }
 }
 
-/// A view's frame in the window's points (`app.layoutTree`).
+/// A view's frame in the root's points (`app.layoutTree`).
 #[derive(Debug, Clone, PartialEq, JsObject)]
 #[non_exhaustive]
 pub struct LayoutFrame {
@@ -1807,9 +1808,9 @@ fn layout_tree(nodes: &[crate::screen::LayoutNode]) -> Vec<LayoutTreeNode> {
             _ => roots.push(i),
         }
     }
-    // The area every clipping view around a node leaves it: (left, top,
-    // right, bottom), `None` when none clips.
-    type Clip = Option<(f32, f32, f32, f32)>;
+    // The area every clipping view around a node leaves it, `None` when none
+    // clips.
+    type Clip = Option<nsh_core::Bounds<nsh_core::Points>>;
     fn build(
         i: usize,
         clip: Clip,
@@ -1819,12 +1820,9 @@ fn layout_tree(nodes: &[crate::screen::LayoutNode]) -> Vec<LayoutTreeNode> {
         let node = &nodes[i];
         let (x, y) = (node.bounds.origin.x.0, node.bounds.origin.y.0);
         let (w, h) = (node.bounds.size.width.0, node.bounds.size.height.0);
-        let clipped = clip.is_some_and(|(l, t, r, b)| x < l || y < t || x + w > r || y + h > b);
+        let clipped = clip.is_some_and(|clip| crate::screen::cuts(&clip, &node.bounds));
         let inner = if node.clips || node.scroll.is_some() {
-            let own = (x, y, x + w, y + h);
-            Some(clip.map_or(own, |(l, t, r, b)| {
-                (l.max(own.0), t.max(own.1), r.min(own.2), b.min(own.3))
-            }))
+            Some(clip.map_or(node.bounds, |clip| clip.intersect(&node.bounds)))
         } else {
             clip
         };
@@ -2146,10 +2144,8 @@ impl From<&HttpRequest> for StubRequest {
             method: request.method.clone(),
             url: request.url.clone(),
             headers: Entries(request.headers.iter().cloned().collect()),
-            body: match &request.body {
-                HttpBody::Bytes(bytes) => Some(String::from_utf8_lossy(bytes).into_owned()),
-                _ => None,
-            },
+            body: (request.body.as_bytes())
+                .map(|bytes| String::from_utf8_lossy(bytes).into_owned()),
         }
     }
 }
@@ -2307,27 +2303,29 @@ impl RouteServer {
 
     /// Answers the app's call (or post) with its handler's function: what
     /// it returns resolves the call, what it throws rejects it (the app's
-    /// to handle, not the test's failure).
+    /// to handle, not the test's failure). An embedding app's error is a
+    /// message; a module's has properties, so a stand-in's crosses whole.
     fn answer_host(
         &self,
         index: usize,
         mut call: HostCall,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>>>> {
         let data = call.take_data();
-        let answer = match &self.host_handlers[index].1 {
-            HostFunction::Host(function) => function.call_async(data),
+        let (answer, stand_in) = match &self.host_handlers[index].1 {
+            HostFunction::Host(function) => (function.call_async_traced(data), false),
             HostFunction::Module(function) => {
                 let args = match data {
                     JsonValue::Array(args) => args,
                     other => vec![other],
                 };
-                function.call_async(FakeArgs(args))
+                (function.call_async_traced(FakeArgs(args)), true)
             }
         };
         Box::pin(async move {
             match answer.await {
                 Ok(value) => call.resolve(value),
-                Err(error) => call.reject(error.to_string()),
+                Err(error) if stand_in => call.throw(error),
+                Err(error) => call.reject(error.message),
             }
             Ok(())
         })
@@ -2630,6 +2628,8 @@ struct Steps {
     dialog: Rc<RefCell<Option<DialogCallback>>>,
     /// Answers the picks the app asks for ([`App::on_pick`]).
     pick: Rc<RefCell<Option<PickCallback>>>,
+    /// Held by the step that answers them ([`Steps::answer_shown`]).
+    answering: Rc<tokio::sync::Mutex<()>>,
 }
 
 /// A test's answer to the picks (`app.onPick`).
@@ -2788,8 +2788,9 @@ impl Keyboard {
 
     /// Holds modifier keys down (`"mod"`, `"shift"`, `"alt"`, `"ctrl"`,
     /// `"meta"`, joined by `+`) until `up`: the presses, drags and hovers
-    /// meanwhile carry them (a Mod-click, a Shift-drag). Headless and on Linux;
-    /// elsewhere it rejects (`ERR_NSH_TEST_UNSUPPORTED`).
+    /// meanwhile carry them (a Mod-click, a Shift-drag). In a headless
+    /// run a focused view also hears each modifier's press and release.
+    /// Headless, Linux and Windows; elsewhere it rejects (`ERR_NSH_TEST_UNSUPPORTED`).
     pub async fn down(this: Instance<Self>, keys: String) -> Result<(), JsError> {
         let steps = this.with(|k| k.steps.clone());
         steps.run(move |app| app.hold_keys(&keys, true)).await
@@ -2904,8 +2905,10 @@ impl App {
     }
 
     /// Drags as `drag` does but keeps the finger down, so the test can look
-    /// at the screen mid-drag (a drag preview, a drop line); `drop()` lifts
-    /// it. Headless, Linux and iOS; other native agents reject this step.
+    /// at the screen mid-drag (a drag preview, a drop line, or `:active`
+    /// pressed styling); `drop()` lifts it. Headless, Linux, macOS, Windows,
+    /// iOS and Android; other native agents reject with
+    /// `ERR_NSH_TEST_UNSUPPORTED`.
     pub async fn drag_and_hold(
         this: Instance<Self>,
         selector: String,
@@ -3030,10 +3033,13 @@ impl App {
     }
 
     /// Resolves once a view on screen matches `selector`; rejects
-    /// (`ETIMEDOUT`) after `timeout` milliseconds (5000). On a manual clock
-    /// the wait moves it, a display frame at a time, looking after each
-    /// frame (the timers due run on the way, as with `clock.runFor`), by
-    /// `timeout` at most: it rejects once the clock moved that far and as
+    /// (`ETIMEDOUT`) after `timeout` milliseconds (5000). The other steps
+    /// and reads on the app take their turn while it waits, so one of them
+    /// can bring what it waits for:
+    /// `Promise.all([app.waitFor("Saved"), app.press("Save")])`. On a manual
+    /// clock the wait moves it, a display frame at a time, looking after
+    /// each frame (the timers due run on the way, as with `clock.runFor`),
+    /// by `timeout` at most: it rejects once the clock moved that far and as
     /// much real time passed, which what comes from outside the app (a
     /// route's function, the network) has.
     pub async fn wait_for(
@@ -3043,12 +3049,36 @@ impl App {
     ) -> Result<(), JsError> {
         let options = options.unwrap_or_default();
         let timeout = options.timeout()?;
-        match options.state.unwrap_or_default() {
-            WaitState::Shown => {
-                step(&this, move |app| app.wait_for_within(&selector, timeout)).await
-            }
-            WaitState::Gone => step(&this, move |app| app.wait_for_gone(&selector, timeout)).await,
+        let gone = options.state.unwrap_or_default() == WaitState::Gone;
+        let (steps, manual_clock) = this.with(|a| (a.steps.clone(), a.manual_clock));
+        let name = if gone {
+            format!("waitFor({selector}, gone)")
+        } else {
+            format!("waitFor({selector})")
+        };
+        let look = async || {
+            let selector = selector.clone();
+            on_app(&steps.app, move |a| a.look_for(&selector, gone))
+                .await
+                .map_err(step_error)
+        };
+        // It looks after each step of the clock: what a native animation
+        // brings on screen comes with no change of the app's.
+        let clock_step = manual_clock.then_some(headless::WAIT_STEP);
+        // Served as one step, not a change at a time: it looks on while a
+        // route's function holds its answer.
+        let server = steps.server.as_deref();
+        let found = serve(server, steps.wait(name, timeout, clock_step, None, look))
+            .await
+            .map_err(step_error)??;
+        if !found {
+            on_app(&steps.app, move |a| {
+                a.last_look_for(&selector, gone, timeout)
+            })
+            .await
+            .map_err(step_error)?;
         }
+        steps.answer_shown().await.map_err(step_error)
     }
 
     /// Resolves once `condition` returns true, looking again after each
@@ -3065,60 +3095,26 @@ impl App {
         options: Option<WaitOptions>,
     ) -> Result<(), JsError> {
         let timeout = options.unwrap_or_default().timeout()?;
-        let started = std::time::Instant::now();
-        let app = this.with(|a| a.steps.app.clone());
-        let server = this.with(|a| a.steps.server.clone());
-        // On a manual clock: how far the wait moved it, which the timeout
-        // measures.
-        let mut moved = this.with(|a| a.manual_clock).then_some(Duration::ZERO);
-        on_app(&app, |a| {
-            a.step("waitUntil");
-            Ok(())
-        })
-        .await
-        .map_err(step_error)?;
-        loop {
-            if condition.call_async(()).await.map_err(JsError::Error)? {
-                return Ok(());
-            }
-            // The clock moves by the timeout at most; then the wait goes on
-            // for what comes from outside the app, until as much real time
-            // passed.
-            let clock_left = moved.map(|moved| timeout.saturating_sub(moved));
-            let left = timeout.saturating_sub(started.elapsed());
-            if left.is_zero() && clock_left.is_none_or(|l| l.is_zero()) {
-                let texts = on_app(&app, |a| a.texts(None)).await.map_err(step_error)?;
-                let screen = failure::screen_texts(&texts, Some(failure::SCREEN_TEXT_LIMIT));
-                return Err(JsError::Error(format!(
-                    "the condition never held in {} ms; on screen: [{screen}]",
-                    timeout.as_millis()
-                ))
-                .with_code(failure::TIMED_OUT));
-            }
-            if let Some(clock_left) = clock_left
-                && !clock_left.is_zero()
-            {
-                let by = serve(
-                    server.as_deref(),
-                    on_app(&app, move |a| a.next_frame(clock_left)),
-                )
-                .await
-                .and_then(|framed| framed)
-                .map_err(step_error)?;
-                // A paused clock (`clock.pause()`) does not move: the wait
-                // goes on in real time only.
-                moved = (!by.is_zero()).then(|| moved.unwrap_or_default() + by);
-                continue;
-            }
-            let wait = left.min(Duration::from_millis(50));
-            serve(
-                server.as_deref(),
-                on_app(&app, move |a| a.next_change(wait)),
-            )
-            .await
-            .and_then(|changed| changed)
-            .map_err(step_error)?;
+        let (steps, manual_clock) = this.with(|a| (a.steps.clone(), a.manual_clock));
+        let server = steps.server.as_deref();
+        let look = async || condition.call_async(()).await.map_err(JsError::Error);
+        // It looks again once something came, however far the clock moves.
+        let clock_step = manual_clock.then_some(timeout);
+        let held = steps
+            .wait("waitUntil".to_owned(), timeout, clock_step, server, look)
+            .await?;
+        if held {
+            return Ok(());
         }
+        let texts = on_app(&steps.app, |a| a.texts(None))
+            .await
+            .map_err(step_error)?;
+        let screen = failure::screen_texts(&texts, Some(failure::SCREEN_TEXT_LIMIT));
+        Err(JsError::Error(format!(
+            "the condition never held in {} ms; on screen: [{screen}]",
+            timeout.as_millis()
+        ))
+        .with_code(failure::TIMED_OUT))
     }
 
     /// Holds a finger on what `selector` names (or the nearest view around
@@ -3222,7 +3218,7 @@ impl App {
     }
 
     /// The views on screen as a tree, for layout checks: each node has its
-    /// `type`, `testID` (absent without one), `frame` in the window's
+    /// `type`, `testID` (absent without one), `frame` in the root's
     /// points, `hidden`, `clipped` and the nodes inside it (`children`).
     /// Styles are not here: read them with `viewStyle` and `spanStyle`.
     pub fn layout_tree(&self) -> Result<Vec<LayoutTreeNode>, JsError> {
@@ -3257,11 +3253,12 @@ impl App {
     }
 
     /// Goes back as the user does (a header's back button, swiping a sheet
-    /// down; in a sheet showing a pushed page, its header's back button):
-    /// the innermost stack of the newest modal (else of the screen)
-    /// pops its top screen, or asks it when it prevents going back; without
-    /// one, the newest modal asks to close. Rejects (`ERR_NSH_TEST_NO_BACK`)
-    /// when there is nothing to go back from.
+    /// down; in a sheet showing a pushed page, its header's back button).
+    /// A menu, popover or other overlay open in front that listens to
+    /// `onCancel` takes it first. Otherwise the innermost stack of the newest
+    /// modal (else of the screen) pops its top screen, or asks it when it
+    /// prevents going back; without one, the newest modal asks to close.
+    /// Rejects (`ERR_NSH_TEST_NO_BACK`) when there is nothing to go back from.
     pub async fn back(this: Instance<Self>) -> Result<(), JsError> {
         step(&this, |app| app.back()).await
     }
@@ -3670,13 +3667,85 @@ impl Steps {
         &self,
         f: impl FnOnce(&mut dyn Driver) -> Result<(), String> + Send + 'static,
     ) -> Result<(), String> {
+        serve(self.server.as_deref(), on_app(&self.app, f)).await??;
+        self.answer_shown().await
+    }
+
+    /// Waits as `waitFor` and `waitUntil` do, in the step `name`: until
+    /// `look` finds what the test waits for (`true`), `timeout` at most
+    /// (`false`). It holds the app for one look or one change of the app at
+    /// a time, so the test's other steps and reads take their turn between
+    /// two. On a manual clock, `clock_step` is how far it moves at most
+    /// before the next look. `server` answers what the app asks during each
+    /// change; `None` when the caller serves the whole wait.
+    async fn wait(
+        &self,
+        name: String,
+        timeout: Duration,
+        clock_step: Option<Duration>,
+        server: Option<&RouteServer>,
+        mut look: impl AsyncFnMut() -> Result<bool, JsError>,
+    ) -> Result<bool, JsError> {
+        let app = &self.app;
+        on_app(app, move |a| {
+            a.step(&name);
+            Ok(())
+        })
+        .await
+        .map_err(step_error)?;
+        // The time counts from here, where the wait has the app: a step
+        // before it that still ran does not use it up.
+        let started = Instant::now();
+        // On a manual clock: how far the wait moved it, which the timeout
+        // measures.
+        let mut moved = clock_step.map(|_| Duration::ZERO);
+        loop {
+            if look().await? {
+                return Ok(true);
+            }
+            // The clock moves by the timeout at most; then the wait goes on
+            // for what comes from outside the app, until as much real time
+            // passed.
+            let clock_left = moved.map(|moved| timeout.saturating_sub(moved));
+            let left = timeout.saturating_sub(started.elapsed());
+            if left.is_zero() && clock_left.is_none_or(|l| l.is_zero()) {
+                return Ok(false);
+            }
+            if let (Some(step), Some(clock_left)) = (clock_step, clock_left)
+                && !clock_left.is_zero()
+            {
+                let step = step.min(clock_left);
+                let by = serve(server, on_app(app, move |a| a.next_frame(step)))
+                    .await
+                    .and_then(|framed| framed)
+                    .map_err(step_error)?;
+                // A paused clock (`clock.pause()`) does not move: the wait
+                // goes on in real time only.
+                moved = (!by.is_zero()).then(|| moved.unwrap_or_default() + by);
+                continue;
+            }
+            let wait = left.min(Duration::from_millis(50));
+            serve(server, on_app(app, move |a| a.next_change(wait)))
+                .await
+                .and_then(|changed| changed)
+                .map_err(step_error)?;
+        }
+    }
+
+    /// Answers the dialogs and the picks the app shows, until none is left.
+    /// One step at a time: those that end meanwhile wait for it, so each is
+    /// answered once, before any of the steps resolves.
+    async fn answer_shown(&self) -> Result<(), String> {
         let Steps {
             app,
             server,
             dialog,
             pick,
+            answering,
         } = self;
-        serve(server.as_deref(), on_app(app, f)).await??;
+        // A handler cannot await a step of its own, lock or not: what it was
+        // asked about still shows when that step ends, for it to answer.
+        let _answering = answering.lock().await;
         loop {
             let pending = on_app(app, |a| Ok(a.pending_dialog())).await?;
             let Some(shown) = pending else {

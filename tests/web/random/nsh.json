@@ -1,0 +1,5 @@
+{
+  "name": "Random Web",
+  "id": "com.example.nsh.random-web",
+  "rust": "native"
+}

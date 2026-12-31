@@ -174,8 +174,8 @@ view()
 |---|---|---|---|
 | `width` | `DimensionValue` | `.w(…)`、`.w_full()`、`.size(…)` | 宽度。 |
 | `height` | `DimensionValue` | `.h(…)`、`.h_full()` | 高度。 |
-| `minWidth` | `LengthValue` | `.min_w(…)` | 最小宽度。 |
-| `minHeight` | `LengthValue` | `.min_h(…)` | 最小高度。 |
+| `minWidth` | `DimensionValue` | `.min_w(…)` | 最小宽度，默认为 0。`"auto"` 是 CSS 的自动最小尺寸：flex 子元素不会收缩到比内容的最小宽度更窄。 |
+| `minHeight` | `DimensionValue` | `.min_h(…)` | 最小高度，默认为 0。`"auto"` 的含义与 `minWidth` 相同。 |
 | `maxWidth` | `LengthValue` | `.max_w(…)`、`.max_w_full()` | 最大宽度。 |
 | `maxHeight` | `LengthValue` | `.max_h(…)`、`.max_h_full()` | 最大高度。 |
 | `aspectRatio` | `number \| "auto" \| "16 / 9"` | `.aspect_ratio(r)`、`.aspect_square()` | 宽高比（宽 ÷ 高），可以是数字（`1.5`）或 CSS 的比例（`"16 / 9"`），缺少的一边由另一边算出。`"auto"` 表示不设置。 |
@@ -309,7 +309,7 @@ view().p_4().rounded(px(12.0)).bg(white()).shadow([
 |---|---|---|---|
 | `opacity` | `number \| AnimatedNode` | `.opacity(o)`、`.bind_opacity(&value)` | 0（不可见）到 1。接受原生动画值。 |
 | `visibility` | `"visible" \| "hidden" \| "collapse"` | | 隐藏的视图仍占据布局空间（与 `display: "none"` 不同）。用在 span 上时，它的字符原地占位，复制和屏幕阅读器都会略过。 |
-| `overflow` | `"visible" \| "hidden"` | `.overflow_hidden()` | `"hidden"` 将子元素裁剪到视图边界（含圆角）。 |
+| `overflow` | `"visible" \| "hidden"` | `.overflow_hidden()`、`.overflow_visible()` | `"hidden"` 将子元素裁剪到视图边界（含圆角）。在 Android 上，容器默认把原生组件的视图裁剪到元素边界内。在元素上显式设置 `"visible"` 后，视图可以画出边界。 |
 | `clipPath` | `string` | `.clip_path("polygon(…)")`、`.clip_path(ClipInset::new()…)`、`.clip_path_none()` | 即 CSS 的 `clip-path`：视图和它的子元素只在一个形状内绘制，形状外的按压会落到后面的视图上。`inset(<top> <right> <bottom> <left> round <radius>)` 是圆角矩形：先写一到四个边距，`round` 后写一到四个圆角长度。`polygon(0 0, calc(100% - 16px) 0, 100% 16px, 100% 100%, 0 100%)` 依次连接各个点，每个点写水平和垂直位置；点前面可以写填充规则 `nonzero,`（默认）或 `evenodd,`，使用 `evenodd` 时，轮廓绕了两圈的区域会镂空。边距和点可以写长度、百分比（左右边距和水平位置相对视图宽度，其余相对高度），或两者组成的 `calc()`。`"none"`（默认）绘制整个视图。Rust 使用同样的写法，也可以用 `ClipInset` 以数值构造 `inset()`。过渡可以为它播放动画（`transitionProperty: "clip-path"`、`.transition_clip_path()`），在两个 inset 之间，或填充规则和点数都相同的两个多边形之间变化；其他变化立即生效，与 CSS 一致。GPUI 后端按多边形的外接矩形绘制；终端对两种形状都按外接矩形绘制和接收按压，圆角是直角。 |
 | `backfaceVisibility` | `"visible" \| "hidden"` | `.backface_hidden()`、`.backface_visible()` | `"hidden"`：3D 旋转转到背面时不可见。 |
 | `verticalAlign` | `"baseline" \| "text-top" \| "text-bottom" \| "middle" \| "sub" \| "super" \| number \| string` | `.align_baseline()`、`.align_text_top()`、`.align_text_bottom()`、`.align_middle()`、`.align_sub()`、`.align_super()` | `<Text>` 中的视图或图片在所在行中的位置，与 CSS 的 `vertical-align` 一致：底边落在基线上（默认）、顶边或底边对齐文本字体的顶部或底部，或中心位于基线上方半个 x 高度处。`"sub"`、`"super"` 和长度（点数、`"0.25rem"`；百分比相对于行高）把基线向下或向上移动：用在嵌套的 `<Text>` 上时移动其中的字符（`<sub>`、`<sup>`）。所在行会撑高以容纳它。 |
@@ -361,7 +361,7 @@ const angle = createAnimatedValue(0);
 
 | 键 | 类型 | Rust | 说明 |
 |---|---|---|---|
-| `filter` | `string` | `.blur(r)`、`.brightness(…)`、`.contrast(…)`、`.grayscale(…)`、`.hue_rotate(…)`、`.invert(…)`、`.saturate(…)`、`.sepia(…)` | 作用于视图及其内容的 CSS 滤镜：`brightness()`、`contrast()`、`grayscale()`、`hue-rotate()`、`invert()`、`saturate()`、`sepia()`、`opacity()`、`blur()`、`drop-shadow()`。启用 `transitionProperty: "filter"`（`.transition_filter()`、`.transition()` 或 `"all"`）时，原生过渡引擎会在绘制阶段支持前景模糊的后端（Linux 和 Windows）上为单独的 `blur()` 半径播放动画（含往返 `"none"`），其余滤镜列表立即生效；Web 端透传 CSS `transition-property: filter` 交由浏览器插值。 |
+| `filter` | `string` | `.blur(r)`、`.brightness(…)`、`.contrast(…)`、`.grayscale(…)`、`.hue_rotate(…)`、`.invert(…)`、`.saturate(…)`、`.sepia(…)` | 作用于视图及其内容的 CSS 滤镜：`brightness()`、`contrast()`、`grayscale()`、`hue-rotate()`、`invert()`、`saturate()`、`sepia()`、`opacity()`、`blur()`、`drop-shadow()`。启用 `transitionProperty: "filter"`（`.transition_filter()`、`.transition()` 或 `"all"`）时，在 Windows 和 Linux 上，如果两组滤镜的函数和顺序相同，或一端为 `"none"`，各项就会逐一插值；否则整组立即切换。Web 端由浏览器执行 CSS 过渡。 |
 | `backdropFilter` | `string` | `.backdrop_blur(r)`、`.backdrop_brightness(…)` 等 | 作用于视图背后内容的 CSS 滤镜，例如毛玻璃效果 `"blur(10px)"`。 |
 | `maskImage` | `string` | `.mask_linear(angle, stops)`、`.mask_radial(stops)`、`.mask_none()` | 一个 CSS 渐变，它的 alpha 决定视图绘制多少：不透明处完全绘制，透明处完全不绘制：`linear-gradient(...)`、`radial-gradient(...)`、`conic-gradient(...)`。遮罩视图绘制的一切，包括它的背景滤镜。 此时模糊不带系统材质的色调。过渡可以为它播放动画（`transitionProperty: "mask-image"`、`.transition_mask()`），在种类和色标数量都相同的渐变之间逐个色标变化；其他变化，以及变成 `"none"` 或从 `"none"` 变过来，都立即生效，与 CSS 一致。GPUI 上不绘制。 |
 | `glassEffect` | `"none" \| "regular" \| "clear" \| "regular interactive" \| "clear interactive"` | `.glass_effect(GlassEffect::Regular)` | 在 iOS 26、macOS 26 及更高版本中，于视图内容背后绘制 Liquid Glass，在 Android 13 及更高版本绘制外观一致的玻璃材质。`"regular"` 使用标准材质，`"clear"` 从背景获取的颜色更少，默认值为 `"none"`。加上 `interactive`（Rust 为 `GlassEffect::Regular.interactive()`）时，玻璃在 iOS 26、macOS 27、Android 13 及更高版本上响应按压，并按玻璃形状裁剪内容；其他系统上与普通材质相同。配合 `backdropFilter`，可在更早的系统及其他平台上显示模糊效果。 |
@@ -371,6 +371,7 @@ const angle = createAnimatedValue(0);
 > 平台限制：
 > - iOS 上视图只支持 `opacity()`、不超过 1 的 `brightness()` 和 `drop-shadow()`。`<Image>` 支持所有颜色滤镜和 `blur()`，在解码图片时应用。
 > - iOS 的 `backdropFilter` 模糊使用按比例调整的系统材质，是对精确半径的近似。
+> - `backdropFilter` 的颜色滤镜（如 `saturate()`、`grayscale()`）在 Android、Windows 和 Web 上生效；iOS 和 macOS 应用其中的 `blur()`。
 > - Android 上 `blur()`、`drop-shadow()` 和 `backdropFilter` 需要 API 31；更低版本只应用颜色滤镜。混合模式需要 API 29。
 
 ### 过渡
@@ -420,7 +421,7 @@ view()
 
 | 键 | 类型 | Rust | 说明 |
 |---|---|---|---|
-| `cursor` | `"auto" \| "default" \| "pointer" \| "text" \| "grab" \| "grabbing" \| "not-allowed" \| ...`（所有 CSS 光标关键字及 `"none"`） | `.cursor(Cursor)`、`.cursor_pointer()` | 指针悬停在视图上时的形状，适用于指针设备（iPad 触控板、Mac Catalyst、桌面）。每个 resize 关键字都保留 CSS 中的形状（`col-resize` 对应 `Cursor::ColResize`，`ew-resize` 对应 `Cursor::EwResize`，`n-resize` 对应 `Cursor::NResize`，以此类推）：`col-resize` / `row-resize` 是分隔条两侧带竖线的箭头，`ew-resize` / `ns-resize` / `nwse-resize` / `nesw-resize` 是双向箭头，`n-resize` … `sw-resize` 是单向箭头。web、Linux 和 macOS 15+ 的 AppKit 显示各自形状（macOS 14 退回带竖线、单向或张开手形的光标）；GPUI 的斜向显示为双向箭头；Windows 和 Android 显示对应轴的双向箭头。iPad 和 Mac Catalyst 使用 UIKit 指针效果。 |
+| `cursor` | `"auto" \| "default" \| "pointer" \| "text" \| "grab" \| "grabbing" \| "not-allowed" \| ...`（所有 CSS 光标关键字及 `"none"`） | `.cursor(Cursor)`、`.cursor_pointer()` | 指针悬停在视图上时的形状，适用于指针设备（iPad 触控板、Mac Catalyst、桌面）。每个 resize 关键字都保留 CSS 中的形状（`col-resize` 对应 `Cursor::ColResize`，`ew-resize` 对应 `Cursor::EwResize`，`n-resize` 对应 `Cursor::NResize`，以此类推）：`col-resize` / `row-resize` 是分隔条两侧带竖线的箭头，`ew-resize` / `ns-resize` / `nwse-resize` / `nesw-resize` 是双向箭头，`n-resize` … `sw-resize` 是单向箭头。web、Linux 和 macOS 15+ 的 AppKit 显示各自形状（macOS 14 退回带竖线、单向或张开手形的光标）；GPUI 的斜向显示为双向箭头；Windows 和 Android 显示对应轴的双向箭头。iPad 和 Mac Catalyst 使用 UIKit 指针效果。`text` 是竖直的 I 形光标，`vertical-text`（`Cursor::VerticalText`）是横过来的 I 形光标，用于竖排文字。 |
 | `pointerEvents` | `"auto" \| "none" \| "box-none" \| "box-only"` | `.pointer_events(PointerEvents::BoxNone)` | 视图及其中的视图接收哪些触摸（`pointer-events-none`、`pointer-events-auto`、`pointer-events-box-none`）。`"none"`：都不接收，其中的视图也不接收，除非某个视图设置了 `"auto"`，与 CSS 一样会继承。`"box-none"`：视图本身不接收，其中的视图照常接收；`"box-only"`：视图本身接收，其中的视图都不接收（两者都来自 React Native，只作用于该视图）。默认为 `"auto"`。见 [触摸与手势](../docs/touch-and-gestures.md#pointerevents)。 |
 | `userSelect` | `"auto" \| "none" \| "text"` | `.select_text()`、`.select_none()` | `<Text>` 能否被选择和复制：`"text"`（`select-text`）可以，`"none"`（`select-none`）不可以；设在视图上时，作用于其中未自行设置的文本。`"auto"`（`select-auto`）为默认值，交给外层视图决定，没有则由平台决定。见 [text](../elements/text.md)。 |
 

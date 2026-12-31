@@ -4,13 +4,20 @@ import android.annotation.SuppressLint;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.text.Layout;
+import android.text.PrecomputedText;
+import android.text.SpannableString;
+import android.text.Spanned;
+import android.text.style.ClickableSpan;
 import android.view.View;
+import android.view.ViewGroup;
+import android.view.ViewParent;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityManager;
 import android.view.accessibility.AccessibilityNodeInfo;
+import java.util.ArrayList;
 
 /**
- * Draws a StaticLayout made on the engine thread: no text layout here. A
+ * Draws a layout made on the engine thread: no text layout here. A
  * group: the views of its attachments (views and images inside the text)
  * are its children, placed on their placeholders by the core.
  */
@@ -62,6 +69,7 @@ final class TextBox extends android.view.ViewGroup implements Node {
                 || decor.hasAnyDecoration()
                 || getChildCount() > 0
                 || areaStart >= 0
+                || focusedLink != 0
                 || colored
                 || transitioning
                 || getForeground() != null
@@ -162,6 +170,9 @@ final class TextBox extends android.view.ViewGroup implements Node {
     boolean excluded;
     /** It continues the text before it (`ViewProps.continues_text`: a wrapped line's later part). */
     boolean continuesText;
+    /** Horizontal auto margins in dp expanding the text's selection hit box (`ViewProps.selection_margins`). */
+    float selectionMarginLeft;
+    float selectionMarginRight;
     /** The line of its selectable view's document it shows ({@code ViewProps::document_line}), -1 none. */
     int documentLine = -1;
     /** The selectable view whose gesture this touch is ({@link SelectableView}), if any. */
@@ -204,8 +215,18 @@ final class TextBox extends android.view.ViewGroup implements Node {
         if (drawnFor != layout) {
             drawnFor = layout;
             drawn = TextLayouts.drawLayout(layout);
+            lineXs = null;
         }
         return drawn;
+    }
+
+    /** Where {@link #drawn} has the ends of its backgrounds and underlines. */
+    private LineXs lineXs;
+
+    private LineXs lineXs() {
+        Layout drawn = drawn();
+        if (lineXs == null) lineXs = new LineXs(drawn);
+        return lineXs;
     }
 
     Layout layout() {
@@ -270,7 +291,7 @@ final class TextBox extends android.view.ViewGroup implements Node {
     /** Hovers follow pointerEvents as touches do: none passes them to the views below (`Box`'s hover routing). */
     @Override
     protected boolean dispatchHoverEvent(android.view.MotionEvent e) {
-        return pointerEvents != 1 && super.dispatchHoverEvent(e);
+        return (pointerEvents != 1 || Box.exploresRows(this, e)) && super.dispatchHoverEvent(e);
     }
 
     @Override
@@ -319,8 +340,22 @@ final class TextBox extends android.view.ViewGroup implements Node {
     @Override
     public boolean performClick() {
         super.performClick();
-        if (press != null) press.click();
+        if (keyClick && focusedLink != 0) {
+            for (int kind : new int[] {Native.PRESS_IN, Native.PRESS_OUT, Native.PRESS}) {
+                if (linkWants(focusedLink, kind)) mounter.event(focusedLink, kind);
+            }
+            return true;
+        }
+        int link = mounter.wants(id, Native.PRESS) ? -1 : onlyLink();
+        if (link >= 0) pressLink(link);
+        else if (press != null) press.click();
         return true;
+    }
+
+    /** Not where an element around it says it ({@link Mounter#saidAround}). */
+    @Override
+    public boolean isImportantForAccessibility() {
+        return super.isImportantForAccessibility() && !mounter.saidAround(this);
     }
 
     /** Screen readers read the text (unless a label replaces it). */
@@ -328,13 +363,128 @@ final class TextBox extends android.view.ViewGroup implements Node {
     public void onInitializeAccessibilityNodeInfo(AccessibilityNodeInfo info) {
         super.onInitializeAccessibilityNodeInfo(info);
         if (layout != null && getContentDescription() == null) {
-            // Hidden runs are not read.
-            CharSequence text = layout.getText();
-            info.setText(TextLayouts.shown(text, 0, text.length()));
+            info.setText(spoken());
+        }
+        // Several links are opened from the text's spans, not by a click on the whole of it, unless the app takes one.
+        if (isClickable() && hasLinks() && !mounter.wants(id, Native.PRESS) && onlyLink() < 0
+                && (a11y == null || !a11y.has("activate"))) {
+            info.setClickable(false);
+            info.removeAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK);
         }
         if (info.getClassName() == null || info.getClassName().equals(View.class.getName())) {
             info.setClassName("android.widget.TextView");
         }
+    }
+
+    /**
+     * The text as a screen reader takes it: without its hidden runs, with the words of its inline views in their places
+     * (they are elements of their own beside it), and with its links as {@link ClickableSpan}s, which
+     * TalkBack goes through one by one (its Links reading control) and opens.
+     */
+    private CharSequence spoken() {
+        CharSequence text = layout.getText();
+        int[] at = inlineAt(text);
+        String[] words = new String[at.length];
+        for (int i = 0; i < at.length; i++) words[i] = words(getChildAt(i));
+        String shown = TextLayouts.copied(text, 0, text.length(), at, words);
+        if (!hasLinks()) return shown;
+        SpannableString spoken = new SpannableString(shown);
+        for (int i = 0; i < linkEvents.length; i++) {
+            if (!pressable(i)) continue;
+            int start = TextLayouts.copied(text, 0, links[i * 3], at, words).length();
+            int end = TextLayouts.copied(text, 0, links[i * 3 + 1], at, words).length();
+            if (start < end) spoken.setSpan(spokenLink(linkNode(i)), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
+        return spoken;
+    }
+
+    /** Where the inline views are in {@code text}, in their order: none when they are not all there. */
+    private int[] inlineAt(CharSequence text) {
+        int views = getChildCount();
+        if (views == 0 || !(text instanceof Spanned)) return TextLayouts.NO_COPIES;
+        Spanned spanned = (Spanned) text;
+        int[] at = new int[views];
+        int found = 0;
+        for (int i = 0; i < text.length(); i++) {
+            if (text.charAt(i) != '\uFFFC') continue;
+            TextLayouts.Attachment[] here = spanned.getSpans(i, i + 1, TextLayouts.Attachment.class);
+            // One without a height is a span's padding.
+            if (here.length == 0 || here[0].height <= 0) continue;
+            if (found == views) return TextLayouts.NO_COPIES;
+            at[found++] = i;
+        }
+        return found == views ? at : TextLayouts.NO_COPIES;
+    }
+
+    /** What a screen reader says of {@code v} and the views in it. */
+    private static String words(View v) {
+        int important = v.getImportantForAccessibility();
+        if (v.getVisibility() != VISIBLE || important == IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS) return "";
+        if (v.getContentDescription() != null) return v.getContentDescription().toString();
+        if (v instanceof TextBox) return ((TextBox) v).layout == null ? "" : ((TextBox) v).spoken().toString();
+        if (!(v instanceof ViewGroup)) return "";
+        StringBuilder all = new StringBuilder();
+        for (int i = 0; i < ((ViewGroup) v).getChildCount(); i++) {
+            String words = words(((ViewGroup) v).getChildAt(i));
+            if (words.isEmpty()) continue;
+            if (all.length() > 0) all.append(' ');
+            all.append(words);
+        }
+        return all.toString();
+    }
+
+    /** The {@link Link}s a screen reader got, for as long as the text has them. */
+    private ArrayList<Link> spokenLinks;
+
+    private Link spokenLink(int node) {
+        if (spokenLinks == null) spokenLinks = new ArrayList<>();
+        for (Link link : spokenLinks) if (link.node == node) return link;
+        Link link = new Link(node);
+        spokenLinks.add(link);
+        return link;
+    }
+
+    /**
+     * A link of the text for a screen reader. The system finds the one to open in a new node of the text by the id each
+     * {@link ClickableSpan} object is made with, so a link keeps its object. It goes by its node, as the text may have
+     * others by the time it is opened.
+     */
+    private final class Link extends ClickableSpan {
+        private final int node;
+
+        Link(int node) {
+            this.node = node;
+        }
+
+        @Override
+        public void onClick(View view) {
+            for (int i = 0; i < linkEvents.length; i++) {
+                if (linkNode(i) == node && pressable(i)) {
+                    pressLink(i);
+                    return;
+                }
+            }
+        }
+    }
+
+    /** Whether link {@code link} listens to presses (one may only listen to long presses, or show a hint). */
+    private boolean pressable(int link) {
+        return (linkEvents[link] & (1L << Native.PRESS)) != 0;
+    }
+
+    private void pressLink(int link) {
+        mounter.event(linkNode(link), Native.PRESS);
+    }
+
+    /** The text's link when it has one alone, which a click on the text opens; else -1. */
+    private int onlyLink() {
+        int only = -1;
+        for (int i = 0; i < linkEvents.length; i++) {
+            if (!pressable(i)) continue;
+            if (only >= 0) return -1;
+            only = i;
+        }
+        return only;
     }
 
     /** What attachments copy as: their offsets (ascending) and texts. */
@@ -349,10 +499,113 @@ final class TextBox extends android.view.ViewGroup implements Node {
     /** Pressable spans: (start, end, node) triples in UTF-16 offsets, and their events. */
     private int[] links = new int[0];
     private long[] linkEvents = new long[0];
+    /** Which of them Tab stops at ({@code TextLink::focus_stop}). */
+    private boolean[] linkStops = new boolean[0];
+    /**
+     * The link (its node) that has the keyboard focus while this text has Android's, 0 for the text itself: a link has
+     * no view to take it ({@link Mounter#moveFocus}).
+     */
+    int focusedLink;
 
-    void setLinks(int[] links, long[] events) {
+    void setLinks(int[] links, long[] events, boolean[] stops) {
         this.links = links;
         this.linkEvents = events;
+        this.linkStops = stops;
+        if (spokenLinks != null) spokenLinks.removeIf(link -> linkIndex(link.node) < 0);
+    }
+
+    /** The link with the focus is {@code link}: drawn highlighted, as Android's own texts draw a link with the focus. */
+    void focusLink(int link) {
+        if (focusedLink == link) return;
+        focusedLink = link;
+        invalidate();
+    }
+
+    private int linkIndex(int node) {
+        for (int i = 0; i < linkEvents.length; i++) {
+            if (linkNode(i) == node) return i;
+        }
+        return -1;
+    }
+
+    boolean linkWants(int node, int kind) {
+        int i = linkIndex(node);
+        return i >= 0 && (linkEvents[i] & (1L << kind)) != 0;
+    }
+
+    /** Whether Tab stops at the link: some of its characters show, which {@code numberOfLines} can cut away. */
+    boolean linkStop(int node) {
+        int i = linkIndex(node);
+        return i >= 0 && linkStops[i] && linkShows(i);
+    }
+
+    /**
+     * Whether some of link {@code i}'s characters show. Tab asks this of every link in the window, so where nothing
+     * cuts the link's lines, the lines say so: its boxes take far longer.
+     */
+    private boolean linkShows(int i) {
+        int start = links[i * 3], end = links[i * 3 + 1];
+        if (layout == null || start >= end) return false;
+        int last = layout.getLineForOffset(end - 1);
+        boolean whole = layout.getLineBottom(last) <= shownHeight;
+        for (int line = last; whole && line >= 0; line--) {
+            whole = layout.getEllipsisCount(line) == 0;
+            if (layout.getLineStart(line) <= start) break;
+        }
+        return whole || linkBounds(linkNode(i)) != null;
+    }
+
+    /** The links Tab stops at (their nodes) in text order, one inside another after the one around it. */
+    int[] linkStops() {
+        int count = 0;
+        int[] stops = new int[linkStops.length];
+        for (int i = 0; i < linkStops.length; i++) {
+            if (!linkStops[i] || !linkShows(i)) continue;
+            int at = count++;
+            // The core lists a link after those inside it.
+            for (; at > 0; at--) {
+                int before = stops[at - 1];
+                int order = Integer.compare(links[before * 3], links[i * 3]);
+                if (order == 0) order = Integer.compare(links[i * 3 + 1], links[before * 3 + 1]);
+                if (order <= 0) break;
+                stops[at] = before;
+            }
+            stops[at] = i;
+        }
+        int[] nodes = new int[count];
+        for (int i = 0; i < count; i++) nodes[i] = linkNode(stops[i]);
+        return nodes;
+    }
+
+    /** The bounds (view pixels) of the link's characters that show, or null when none does. */
+    android.graphics.Rect linkBounds(int node) {
+        int i = linkIndex(node);
+        if (i < 0 || layout == null) return null;
+        float[] boxes = TextLayouts.rangeRects(layout, links[i * 3], links[i * 3 + 1], 1f);
+        android.graphics.RectF all = new android.graphics.RectF();
+        for (int b = 0; b + 3 < boxes.length; b += 4) {
+            if (boxes[b + 1] < shownHeight) {
+                all.union(boxes[b], boxes[b + 1], boxes[b] + boxes[b + 2], Math.min(boxes[b + 1] + boxes[b + 3], shownHeight));
+            }
+        }
+        if (all.isEmpty()) return null;
+        all.offset(contentX, contentY);
+        android.graphics.Rect bounds = new android.graphics.Rect();
+        all.roundOut(bounds);
+        return bounds;
+    }
+
+    /** Whether a key's release presses now: Return and Space press the link with the focus, a screen reader the text. */
+    private boolean keyClick;
+
+    @Override
+    public boolean onKeyUp(int code, android.view.KeyEvent e) {
+        keyClick = true;
+        try {
+            return super.onKeyUp(code, e);
+        } finally {
+            keyClick = false;
+        }
     }
 
     boolean hasLinks() {
@@ -430,17 +683,25 @@ final class TextBox extends android.view.ViewGroup implements Node {
      * Tells accessibility services that the text is another, as `TextView.setText` does: they hold the node they read,
      * and TalkBack speaks a live region's change from this event alone. A label is read in the text's place, and
      * reports its own changes. In a list's cell that now shows another row no text changed, which a live region would
-     * speak: the cell has them read again ({@link Mounter#inCellShown}).
+     * speak: the cell has them read again ({@link Mounter#inCellShown}). One an element around it says ({@link
+     * Mounter#saidAround}) still reports: a live region may be around both.
      */
     private void reportText() {
         AccessibilityManager manager = mounter.host.accessibility();
         if (manager == null || !manager.isEnabled() || getContentDescription() != null || !isShown()
-                || !isImportantForAccessibility() || mounter.inCellShown(this)) return;
+                || !super.isImportantForAccessibility() || mounter.inCellShown(this)) return;
         if (getAccessibilityLiveRegion() != ACCESSIBILITY_LIVE_REGION_NONE) {
             A11y.sendContentChange(this, AccessibilityEvent.CONTENT_CHANGE_TYPE_TEXT);
         } else if (getParent() != null) {
             // The framework merges these, at most one every 100 ms.
             getParent().notifySubtreeAccessibilityStateChanged(this, this, AccessibilityEvent.CONTENT_CHANGE_TYPE_TEXT);
+        }
+        // A text around it is read with these words in it.
+        for (ViewParent at = getParent(); at instanceof View; at = at.getParent()) {
+            if (at instanceof TextBox) {
+                ((TextBox) at).reportText();
+                return;
+            }
         }
     }
 
@@ -453,26 +714,51 @@ final class TextBox extends android.view.ViewGroup implements Node {
     private static final android.graphics.Rect INK = new android.graphics.Rect();
     private static final android.text.TextPaint RUN = new android.text.TextPaint();
 
-    /**
-     * The glyphs' reach over the first {@code shown} lines: each run of one paint (its metric spans applied) measured
-     * by {@code Paint.getTextBounds}, which shapes as the layout did (Minikin's cache keeps what it shaped), at its
-     * position on its line.
-     */
     private float[] measureInk(int shown) {
+        if (decorated) return null;
+        float[] k = ink(layout, drawn(), shown, contentWidth);
+        if (k == null || k[0] == k[2]) return k;
+        k[0] += contentX;
+        k[1] += contentY;
+        k[2] += contentX;
+        k[3] += contentY;
+        return k;
+    }
+
+    /**
+     * The glyphs' reach over the first {@code shown} lines of {@code layout}, drawn with {@code drawn}: each run of one
+     * paint (its metric spans applied) measured by {@code Paint.getTextBounds}, which shapes as the layout did
+     * (Minikin's cache keeps what it shaped), at its position on its line. Each line's origin is asked for only once:
+     * Android walks the line's spans again for every {@code getPrimaryHorizontal}, enough to stall input on a long
+     * styled line. {@code width}: the box's, where half a letter spacing decides whether the glyphs reach past it. On
+     * the UI thread only: it measures with {@link #INK} and {@link #RUN}. Decorations are the caller's to look for.
+     */
+    static float[] ink(Layout layout, Layout drawn, int shown, float width) {
         if (android.os.Build.VERSION.SDK_INT < 29) return null;
         android.text.TextPaint base = layout.getPaint();
         if (base.getShadowLayerRadius() > 0) return null;
         CharSequence text = layout.getText();
         android.text.Spanned spanned = text instanceof android.text.Spanned ? (android.text.Spanned) text : null;
         int length = text.length();
-        if (spanned != null && (spanned.getSpans(0, length, TextLayouts.Decoration.class).length > 0
-                || spanned.getSpans(0, length, TextLayouts.Background.class).length > 0
+        if (spanned != null && (spanned.getSpans(0, length, TextLayouts.Background.class).length > 0
                 || spanned.getSpans(0, length, android.text.style.ReplacementSpan.class).length > 0)) {
             return null;
         }
         // Its lines spread past their runs' advances, to positions not measured here.
         if (TextLayouts.justified(layout)) return null;
         android.text.TextPaint tp = RUN;
+        // Letter spacing is in spans.
+        CharSequence chars = spanned == null ? text : drawn.getText();
+        boolean trims = spanned != null && android.os.Build.VERSION.SDK_INT >= 35
+                && !(chars instanceof PrecomputedText);
+        // The run `tp` is set for goes on to here, over the lines it wraps to; and half its letter spacing, which
+        // `SameLines` leaves out at a line's ends.
+        int until = 0;
+        float half = 0;
+        // Whether a right edge was taken where `getPrimaryHorizontal` puts its run, which leaves that shift out and puts
+        // a later run half the spacing of the one before it too early; and both edges with every run there.
+        boolean doubt = false;
+        float askedLeft = Float.MAX_VALUE, askedRight = -Float.MAX_VALUE;
         float left = Float.MAX_VALUE, top = Float.MAX_VALUE, right = -Float.MAX_VALUE, bottom = -Float.MAX_VALUE;
         for (int line = 0; line < shown; line++) {
             if (layout.getParagraphDirection(line) != Layout.DIR_LEFT_TO_RIGHT || layout.getLineContainsTab(line)
@@ -480,32 +766,72 @@ final class TextBox extends android.view.ViewGroup implements Node {
                 return null;
             }
             int start = layout.getLineStart(line), end = layout.getLineVisibleEnd(line);
-            if (rightToLeft(text, start, end)) return null;
+            if (start == end) continue;
+            // A text without spans is a `PlainLine`, never right to left.
+            if (spanned != null && rightToLeft(text, start, end)) return null;
             int baseline = layout.getLineBaseline(line);
+            float x = drawn.getPrimaryHorizontal(start), trimmed = 0;
             for (int at = start; at < end; ) {
-                int next = spanned == null ? end
-                        : spanned.nextSpanTransition(at, end, android.text.style.MetricAffectingSpan.class);
-                tp.set(base);
-                if (spanned != null) {
-                    for (android.text.style.MetricAffectingSpan span
-                            : spanned.getSpans(at, next, android.text.style.MetricAffectingSpan.class)) {
-                        span.updateMeasureState(tp);
+                if (at >= until) {
+                    until = spanned == null ? length
+                            : spanned.nextSpanTransition(at, length, android.text.style.MetricAffectingSpan.class);
+                    tp.set(base);
+                    if (spanned != null) {
+                        for (android.text.style.MetricAffectingSpan span
+                                : spanned.getSpans(at, until, android.text.style.MetricAffectingSpan.class)) {
+                            span.updateMeasureState(tp);
+                        }
                     }
+                    half = trims ? tp.getLetterSpacing() * tp.getTextSize() / 2 : 0;
                 }
+                int next = Math.min(until, end);
                 tp.getTextBounds(text, at, next, INK);
                 if (!INK.isEmpty()) {
-                    float x = drawn().getPrimaryHorizontal(at);
                     float y = baseline + tp.baselineShift;
-                    left = Math.min(left, x + INK.left);
-                    right = Math.max(right, x + INK.right);
+                    float l = x + INK.left, r = x + INK.right;
+                    askedLeft = Math.min(askedLeft, l - trimmed);
+                    askedRight = Math.max(askedRight, r - trimmed);
+                    // The bounds were rounded out before the shift by half a spacing. Where it alone takes them past
+                    // the box they may still fit, and only the outlines would tell, at more than the cost of all the
+                    // rest: take the edge as asked for, and then the whole text has to fit as asked for too.
+                    if (at == start && half != 0) {
+                        if (r - half <= width || r > width) {
+                            // A glyph's own bounds are whole pixels, and the line's first glyph is at x.
+                            l = x + (float) Math.ceil(INK.left - half);
+                            r -= half;
+                        } else {
+                            doubt = true;
+                        }
+                    } else if (r > width && r - trimmed <= width) {
+                        r -= trimmed;
+                        doubt = true;
+                    }
+                    left = Math.min(left, l);
+                    right = Math.max(right, r);
                     top = Math.min(top, y + INK.top);
                     bottom = Math.max(bottom, y + INK.bottom);
+                }
+                // Across whitespace too, as TextLine advances: by the measured widths, or by the run on its own.
+                if (next < end) {
+                    if (chars instanceof PrecomputedText) {
+                        x += ((PrecomputedText) chars).getWidth(at, next);
+                    } else {
+                        if (trims && at == start) {
+                            tp.setFlags(tp.getFlags() | android.graphics.Paint.TEXT_RUN_FLAG_LEFT_EDGE);
+                        }
+                        x += tp.getRunAdvance(chars, at, next, at, next, false, next);
+                    }
+                    trimmed = half;
                 }
                 at = next;
             }
         }
         if (left > right) return new float[] {0, 0, 0, 0};
-        return new float[] {contentX + left, contentY + top, contentX + right, contentY + bottom};
+        if (doubt) {
+            left = Math.min(left, askedLeft);
+            right = Math.max(right, askedRight);
+        }
+        return new float[] {left, top, right, bottom};
     }
 
     /** Whether {@code chars} has a right-to-left character in [{@code start}, {@code end}): its runs reorder. */
@@ -527,11 +853,11 @@ final class TextBox extends android.view.ViewGroup implements Node {
 
     /**
      * Whether all it draws stays inside its bounds ({@code Box.drawsInside}): its glyphs as measured
-     * ({@link #ink}), its decor, no attachment, selection or highlighted area.
+     * ({@link #ink}), its decor, no attachment, selection, highlighted area or link with the focus.
      */
     boolean drawsInside() {
         float[] k = ink;
-        if (k == null || getChildCount() > 0 || areaStart >= 0 || !decor.drawsInside()) return false;
+        if (k == null || getChildCount() > 0 || areaStart >= 0 || focusedLink != 0 || !decor.drawsInside()) return false;
         return k[0] >= 0 && k[1] >= 0 && k[2] <= getWidth() && k[3] <= getHeight();
     }
 
@@ -566,6 +892,8 @@ final class TextBox extends android.view.ViewGroup implements Node {
         drawBackgrounds(canvas);
         if (areaStart >= 0) highlight(canvas, Math.min(areaStart, layout.getText().length()),
                 Math.min(areaEnd, layout.getText().length()));
+        int focused = focusedLink != 0 ? linkIndex(focusedLink) : -1;
+        if (focused >= 0) highlight(canvas, links[focused * 3], Math.min(links[focused * 3 + 1], layout.getText().length()));
         canvas.restoreToCount(clipped);
         if (decor.clipsBackgroundToText()) {
             // `backgroundClip: "text"`: the glyphs drawn into a layer, then the
@@ -748,8 +1076,8 @@ final class TextBox extends android.view.ViewGroup implements Node {
                 if (lineStart >= end) break;
                 int a = Math.max(start, lineStart), b = Math.min(end, lineEnd);
                 if (a >= b) continue;
-                float x1 = drawn().getPrimaryHorizontal(a);
-                float x2 = b < layout.getLineEnd(line) ? drawn().getPrimaryHorizontal(b) : drawn().getLineRight(line);
+                float x1 = lineXs().x(line, a);
+                float x2 = b < layout.getLineEnd(line) ? lineXs().x(line, b) : drawn().getLineRight(line);
                 if (layout.getParagraphDirection(line) < 0 && b >= lineEnd) x2 = drawn().getLineLeft(line);
                 float baseline = layout.getLineBaseline(line);
                 backgroundRect.set(Math.min(x1, x2), baseline - bg.ascentPx - bg.topPx, Math.max(x1, x2), baseline + bg.descentPx + bg.bottomPx);
@@ -814,8 +1142,8 @@ final class TextBox extends android.view.ViewGroup implements Node {
                 if (cut && layout.getLineTop(line) >= shownHeight) break;
                 int a = Math.max(start, lineStart), b = Math.min(end, lineEnd);
                 if (a >= b) continue;
-                float x1 = drawn().getPrimaryHorizontal(a);
-                float x2 = b < layout.getLineEnd(line) ? drawn().getPrimaryHorizontal(b) : drawn().getLineRight(line);
+                float x1 = lineXs().x(line, a);
+                float x2 = b < layout.getLineEnd(line) ? lineXs().x(line, b) : drawn().getLineRight(line);
                 if (layout.getParagraphDirection(line) < 0 && b >= lineEnd) x2 = drawn().getLineLeft(line);
                 // A shifted run's lines go with its glyphs.
                 float baseline = layout.getLineBaseline(line) - d.shiftPx;
@@ -934,7 +1262,7 @@ final class TextBox extends android.view.ViewGroup implements Node {
                     int e = s + 1;
                     while (e < next && layout.isRtlCharAt(e) == rtl) e++;
                     // The segment's leading edge: where its direction's caret goes at its start.
-                    float origin = rtl == paragraphRtl ? drawn().getPrimaryHorizontal(s) : drawn().getSecondaryHorizontal(s);
+                    float origin = rtl == paragraphRtl ? lineXs().x(line, s) : drawn().getSecondaryHorizontal(s);
                     float[] ink = segmentInk(tp, spanned.subSequence(s, e).toString(), top, bottom, rtl);
                     for (int i = 0; i < ink.length; i += 2) {
                         if (rtl) addInk(origin - ink[i + 1], origin - ink[i]);

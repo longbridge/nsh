@@ -530,6 +530,18 @@ impl Paced {
         self.seen.errors.lock().unwrap().clone()
     }
 
+    /// The core's work counts as of now, with any batches queued meanwhile
+    /// collected so the test's view of the app stays current.
+    fn work_counts(&mut self) -> nsh_core::WorkCounts {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        self.engine.control().work_counts(move |counts| {
+            let _ = tx.send(counts);
+        });
+        let _ = self.turn();
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("the core's work counts")
+    }
+
     /// Rows `first..=last` are what text views show.
     fn shows(&self, first: u32, last: u32) -> bool {
         (first..=last).all(|i| self.texts.values().any(|t| *t == format!("row {i}")))
@@ -1063,6 +1075,76 @@ mount(App);
     assert_eq!(paced.errors(), Vec::<String>::new());
 }
 
+/// A row that comes in under a layout animation takes a spare cell, which is
+/// at its place at once: what the cell showed before goes at once too,
+/// instead of fading out there. What a row that stays lets go fades out.
+#[test]
+fn what_a_recycled_cell_showed_does_not_fade_at_its_new_place() {
+    let app = r#"
+import { LayoutAnimation, List, mount, signal, Text, View } from "nsh";
+const rows = signal(Array.from({ length: 100 }, (_, i) => ({ label: `row ${i}`, note: i < 30 })));
+const badge = signal(true);
+function App() {
+  const change = () => {
+    LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
+    rows.update((r) => [...r.slice(0, 57), { label: "new", note: false }, ...r.slice(57)]);
+    badge.set(false);
+  };
+  return (
+    <View style={{ flex: 1 }}>
+      <View onPress={change} style={{ height: 0 }} />
+      <List each={rows()} estimatedItemSize={100} style={{ flex: 1 }}>
+        {(row) => (
+          <View style={{ height: row().note ? 20 : 100 }}>
+            {row().note ? <Text>{`note ${row().label}`}</Text> : <Text>{row().label}</Text>}
+            {badge() && row().label === "row 56" ? <Text>badge</Text> : null}
+          </View>
+        )}
+      </List>
+    </View>
+  );
+}
+mount(App);
+"#;
+    let mut paced = Paced::start(app);
+    paced.settle(|_, _| {});
+    // Past the short rows: fewer cells show, the rest are spare. The rows
+    // here are as tall as the list takes them for, so which of them show does
+    // not depend on how many a turn has the time to measure.
+    paced.scroll_to(3000.0);
+    paced.settle(|_, _| {});
+    paced.items.clear();
+    let shown = paced.texts.clone();
+    paced.engine.control().dispatch_event(
+        paced.pressable.expect("the pressable view"),
+        nsh_core::EventKind::Press,
+        nsh_core::EventPayload::None,
+    );
+    paced.turn();
+    let (mut fades, mut badge, mut others) = (false, None, Vec::new());
+    for item in &paced.items {
+        match item {
+            MountItem::LayoutAnimation(animation) => fades = animation.delete.is_some(),
+            MountItem::Remove { id } => match shown.get(id).map(String::as_str) {
+                Some("badge") => badge = Some(fades),
+                Some(text) => others.push((text, fades)),
+                None => {}
+            },
+            _ => {}
+        }
+    }
+    assert!(paced.texts.values().any(|t| t == "new"));
+    assert_eq!(badge, Some(true), "the badge of a row that stays fades out");
+    assert!(
+        !others.is_empty(),
+        "the new row took no cell of another row"
+    );
+    for (text, faded) in others {
+        assert!(!faded, "`{text}` fades out where the new row shows");
+    }
+    assert_eq!(paced.errors(), Vec::<String>::new());
+}
+
 /// A fling that moves the window faster than cells bind: once it stops,
 /// only rows of the window it stopped at are bound (requests for windows
 /// already left are dropped, not bound late).
@@ -1183,6 +1265,66 @@ mount(App);
     assert!(kept, "the visible rows did not keep their place");
     // 5000 pt from the start now: nothing more.
     assert!(!fired(&drain(300), "starts 2"), "fired again");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A list that holds only so many rows drops as many at its end as a page
+/// brings to its start: it asks again while it is still near the start.
+#[test]
+fn list_loads_more_at_its_start_while_its_row_count_stays() {
+    let app = r#"
+import { List, mount, signal, Text, View } from "nsh";
+const rows = signal(Array.from({ length: 100 }, (_, i) => 100 + i));
+const starts = signal(0);
+function App() {
+  return (
+    <View style={{ flex: 1 }}>
+      <Text>{`starts ${starts()}`}</Text>
+      <List each={rows()} estimatedItemSize={50} style={{ flex: 1 }}
+            onLoadMoreAtStart={() => {
+              starts.set(starts() + 1);
+              rows.update((r) => [r[0] - 2, r[0] - 1, ...r.slice(0, -2)]);
+            }}>
+        {(row) => <View style={{ height: 50 }}><Text>{`row ${row()}`}</Text></View>}
+      </List>
+    </View>
+  );
+}
+mount(App);
+"#;
+    let (engine, rx, dir) = start(app);
+    let first = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let list = first
+        .items
+        .iter()
+        .find_map(|i| match i {
+            MountItem::Create {
+                id,
+                kind: ViewKind::Scroll,
+            } => Some(*id),
+            _ => None,
+        })
+        .unwrap();
+    let scroll = |y: f32| {
+        engine
+            .control()
+            .scroll(list, nsh_core::geometry::point(px(0.0), px(y)), u32::MAX)
+    };
+    let drain = || {
+        std::iter::from_fn(|| rx.recv_timeout(Duration::from_millis(500)).ok())
+            .flat_map(|b| texts(&b))
+            .collect::<Vec<_>>()
+    };
+    scroll(2000.0);
+    drain();
+    // A page of 100 pt leaves the list within a viewport of its start.
+    scroll(0.0);
+    let shown = drain();
+    let starts = shown
+        .iter()
+        .filter_map(|t| t.strip_prefix("starts ")?.parse::<u32>().ok())
+        .max();
+    assert!(starts > Some(1), "{shown:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1667,4 +1809,395 @@ mount(App);
     assert_eq!(last_text(&after_noop, "bumps:").as_deref(), Some("bumps:1"));
     assert_eq!(last_text(&after_noop, "sizes:"), None);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A reactive JS `<List>` opened at its end by `initialScrollAtEnd`, with
+/// variable 240–600 pt multi-view rows and the default 50 pt estimate:
+/// coalesced scroll reports on non-frame turns scroll into unmeasured tall
+/// rows without binding a burst or making many cells, and the children of
+/// cells in the urgent span ahead materialize in the scroll turn instead of
+/// waiting for the viewport or a display frame.
+#[test]
+fn reactive_list_fling_materializes_urgent_children_and_bounds_unmeasured_binds() {
+    const APP: &str = r#"
+import { mount } from "nsh";
+import { list, element, prop, append, insert } from "nsh:rt";
+
+function rowHeight(i) {
+  const m = i % 3;
+  return m === 0 ? 240 : m === 1 ? 480 : 600;
+}
+function makeRow(i) {
+  const h = rowHeight(i);
+  const row = element("view");
+  prop(row, "style", { width: "100%", height: h, flexDirection: "column", flexShrink: 0 });
+  for (let k = 0; k < 24; k++) {
+    const t = element("text");
+    prop(t, "style", { width: "100%", height: h / 24, fontSize: 10 });
+    insert(t, "row " + i + "." + k);
+    append(row, t);
+  }
+  return row;
+}
+const items = Array.from({ length: 100 }, (_, i) => i);
+mount(() => {
+  const root = element("view");
+  prop(root, "style", { width: "100%", height: "100%", flexDirection: "column" });
+  const l = list({
+    each: items,
+    initialScrollAtEnd: true,
+    testID: "list",
+    style: { flex: 1, width: "100%" },
+    children: (item, index) => {
+      const slot = element("view");
+      prop(slot, "style", { width: "100%", flexDirection: "column" });
+      insert(slot, () => makeRow(index()));
+      return slot;
+    },
+  });
+  append(root, l);
+  return root;
+});
+"#;
+    let (mut cfg, dir) = config(APP);
+    cfg.viewport = Size::new(px(800.0), px(800.0));
+    cfg.content_culling = true;
+    let mut paced = Paced::start_with(cfg, dir);
+    paced.settle(|_, _| {});
+    let list = paced.list.expect("the list's scroll view");
+
+    let scroll_y = |start: f32, items: &[MountItem]| {
+        let mut y = start;
+        for item in items {
+            match item {
+                MountItem::ScrollBy { id, dy, .. } if *id == list => y += dy.0,
+                MountItem::Command {
+                    id,
+                    command: nsh_core::Command::ScrollTo { y: to, .. },
+                } if *id == list => y = to.0,
+                _ => {}
+            }
+        }
+        y
+    };
+    // Phase 1: fling upward from the end through unmeasured tall rows in
+    // coalesced non-frame turns, checking the bind burst and cell count stay
+    // bounded.
+    let mut y = scroll_y(0.0, &paced.items);
+    assert!(y > 1.0, "initialScrollAtEnd opened at the end: {y}");
+    let mut turns = 0usize;
+    let mut max_bound = 0usize;
+    while y > 1.0 {
+        turns += 1;
+        assert!(turns < 120, "the fling never reached the start: y={y}");
+        let before = paced.work_counts();
+        let step = 600.0f32.min(y);
+        for k in 1..=4 {
+            paced.scroll_to(y - step * k as f32 / 4.0);
+        }
+        let items_before = paced.items.len();
+        paced.turn();
+        let after = paced.work_counts();
+        let bound = after.list_binds.saturating_sub(before.list_binds) as usize;
+        max_bound = max_bound.max(bound);
+        assert!(
+            bound <= 12,
+            "turn {turns} at y={y}: bound {bound} cells in one coalesced non-frame turn (max {max_bound})"
+        );
+        y = scroll_y(y - step, &paced.items[items_before..]).max(0.0);
+    }
+    assert!(max_bound > 0, "the fling bound rows as it scrolled up");
+    let cells_created = paced
+        .items
+        .iter()
+        .filter(|item| matches!(item, MountItem::Insert { parent, .. } if *parent == list))
+        .count();
+    assert!(
+        cells_created <= 32,
+        "{cells_created} cells created over the fling"
+    );
+    assert_eq!(paced.errors(), Vec::<String>::new());
+
+    // Phase 2: fresh list with known 400 pt 120-view rows settled away from
+    // the ends at offset 1550 (viewport [1550, 2350], symmetric overscan
+    // [750, 3150] = rows 1..=7, so rows 8 and 9 have never been bound). Turn 1
+    // scrolls to 1800 (+250), binding row 8 ([3200, 3600]) whose 120 views
+    // leave off-screen views waiting in `pace.waiting` while row 9 stays
+    // unbound. Turn 2 then delivers five coalesced +120 reports on a non-frame
+    // turn (1800 -> 2400, +600 pt lead): the urgent span [2400, 4000] binds
+    // row 9 ([3600, 4000]), while one-step sight [2400, 3800] materializes row
+    // 9's top half (texts 0..60, strictly below the viewport [2400, 3200])
+    // immediately and leaves the tail past `PACE_AFTER + PACE_VIEWS`
+    // (text 119 at [3996.7, 4000]) paced.
+    const URGENT_APP: &str = r#"
+import { mount } from "nsh";
+import { list, element, prop, append, insert } from "nsh:rt";
+
+function makeRow(i) {
+  const row = element("view");
+  prop(row, "style", { width: "100%", height: 400, flexDirection: "column", flexShrink: 0 });
+  for (let k = 0; k < 120; k++) {
+    const t = element("text");
+    prop(t, "style", { width: "100%", height: 400 / 120, fontSize: 5 });
+    insert(t, "row " + i + "." + k);
+    append(row, t);
+  }
+  return row;
+}
+const items = Array.from({ length: 40 }, (_, i) => i);
+mount(() => {
+  const root = element("view");
+  prop(root, "style", { width: "100%", height: "100%", flexDirection: "column" });
+  const l = list({
+    each: items,
+    estimatedItemSize: 400,
+    testID: "list",
+    style: { flex: 1, width: "100%" },
+    children: (item, index) => {
+      const slot = element("view");
+      prop(slot, "style", { width: "100%", flexDirection: "column" });
+      insert(slot, () => makeRow(index()));
+      return slot;
+    },
+  });
+  append(root, l);
+  return root;
+});
+"#;
+    let (mut cfg2, dir2) = config(URGENT_APP);
+    cfg2.viewport = Size::new(px(800.0), px(800.0));
+    cfg2.content_culling = true;
+    let mut urgent = Paced::start_with(cfg2, dir2);
+    urgent.settle(|_, _| {});
+    urgent.scroll_to(1550.0);
+    urgent.turn();
+    urgent.settle(|_, _| {});
+    // Start the fling to 1800 so row 8's off-screen views wait in `pace.waiting`.
+    urgent.scroll_to(1800.0);
+    urgent.turn();
+    assert!(
+        urgent.texts.values().all(|t| !t.starts_with("row 9.")),
+        "row 9 should not be bound before the coalesced fling turn"
+    );
+    // Five coalesced +120 reports on a non-frame turn (1800 -> 2400): urgent
+    // span reaches 2400 + 800 + 800 = 4000, binding row 9 ([3600, 4000]);
+    // one-step sight reaches 2400 + 800 + 600 = 3800, materializing its top
+    // half (0..60) at once while leaving its tail past one-step sight paced.
+    for k in 1..=5 {
+        urgent.scroll_to(1800.0 + 120.0 * k as f32);
+    }
+    urgent.turn();
+    for k in 0..60 {
+        let label = format!("row 9.{k}");
+        assert!(
+            urgent.texts.values().any(|t| *t == label),
+            "{label} was not materialized in the non-frame scroll turn though it overlaps one-step sight [2400, 3800]"
+        );
+    }
+    assert!(
+        urgent.texts.values().all(|t| t != "row 9.119"),
+        "row 9.119 (y ~3997..4000) is past one-step sight [2400, 3800] and should remain paced"
+    );
+    assert_eq!(urgent.errors(), Vec::<String>::new());
+}
+
+/// UIKit, Android and browsers tell only of offsets that change. An animated
+/// scroll to where the list rests keeps no target it would wait for: the list
+/// follows its end as its viewport shrinks.
+#[test]
+fn a_list_follows_its_end_after_an_animated_scroll_that_moved_nothing() {
+    assert_eq!(end_after_scroll_in_place(&["show"]), (1600.0, 1668.0));
+}
+
+/// The same for a row added in the same update: the list goes to its new end
+/// by itself too, and the animation has nothing left to move.
+#[test]
+fn a_list_follows_its_end_after_an_animated_scroll_to_a_row_just_added() {
+    assert_eq!(end_after_scroll_in_place(&["add"]), (1650.0, 1718.0));
+    // The second time the platform has an anchoring scroll behind it that
+    // was past its end, and did not report it either.
+    let twice = end_after_scroll_in_place(&["add", "add"]);
+    assert_eq!(twice, (1700.0, 1768.0));
+}
+
+/// Where a list at its end is after `buttons` scroll it to where it is, and
+/// after its viewport shrinks by 68.
+fn end_after_scroll_in_place(buttons: &[&str]) -> (f32, f32) {
+    use nsh_core::{Command, EventKind, EventPayload, geometry::point};
+
+    let mut app = Paced::start(
+        r#"
+import { List, Text, View, mount, signal } from "nsh";
+const rows = signal(Array.from({ length: 40 }, (_, i) => i));
+const log = signal("");
+const bar = signal(false);
+let list;
+function App() {
+  return <View style={{ flex: 1 }}>
+    <Text>{log()}</Text>
+    <View testID="show" onPress={() => list.scrollToIndex({ index: 39, viewOffset: 350, animated: true })} />
+    <View testID="bar" onPress={() => bar.set(true)} />
+    <View testID="add" onPress={() => {
+      const index = rows().length;
+      rows.update(r => [...r, index]);
+      list.scrollToIndex({ index, viewOffset: 350, animated: true });
+    }} />
+    <List ref={r => (list = r)} testID="list" each={rows()} estimatedItemSize={50} alignment="bottom"
+          style={{ height: bar() ? 332 : 400 }} onScroll={e => log.update(s => s + e.offset.y + " ")}
+          maintainVisibleContentPosition={{ autoscrollToBottomThreshold: 40 }}>
+      {() => <View style={{ height: 50 }} />}
+    </List>
+  </View>;
+}
+mount(App);
+"#,
+    );
+    let control = app.engine.control();
+    let id = |app: &Paced, name: &str| {
+        app.items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some(name) => {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    // The platform: it applies the scrolls it is sent and reports as UIKit,
+    // Android and browsers do.
+    let (mut read, mut offset, mut applied) = (0, 0.0_f32, 0);
+    let mut platform = |app: &mut Paced, content: f32, height: f32| {
+        for _ in 0..20 {
+            app.settle(|_, _| {});
+            let list = id(app, "list");
+            let sent = read;
+            read = app.items.len();
+            for item in &app.items[sent..] {
+                let to = match item {
+                    MountItem::ScrollBy { id, dy, .. } if *id == list => offset + dy.0,
+                    MountItem::Command {
+                        id,
+                        command: Command::ScrollTo { y, .. },
+                    } if *id == list => y.0,
+                    _ => continue,
+                };
+                applied += 1;
+                let to = to.clamp(0.0, content - height);
+                let at = point(px(0.0), px(to));
+                if to != offset {
+                    offset = to;
+                    control.scroll(list, at, applied);
+                }
+            }
+            if read == app.items.len() && sent == read {
+                break;
+            }
+        }
+        offset
+    };
+    let press = |app: &Paced, name: &str| {
+        app.engine
+            .control()
+            .dispatch_event(id(app, name), EventKind::Press, EventPayload::None);
+    };
+    assert_eq!(platform(&mut app, 2000.0, 400.0), 1600.0);
+    let heard = app.texts.values().cloned().collect::<Vec<_>>();
+    let (mut content, mut there) = (2000.0, 0.0);
+    for button in buttons {
+        press(&app, button);
+        content += if *button == "add" { 50.0 } else { 0.0 };
+        there = platform(&mut app, content, 400.0);
+    }
+    if content == 2000.0 {
+        assert_eq!(app.texts.values().cloned().collect::<Vec<_>>(), heard);
+    }
+    press(&app, "bar");
+    (there, platform(&mut app, content, 332.0))
+}
+
+/// An instant scroll away and an animated one back to the end, in one update:
+/// the list is not at its end yet, so the animation keeps its target, and
+/// goes on to the new end when the viewport shrinks meanwhile.
+#[test]
+fn an_animated_scroll_to_the_end_after_a_jump_follows_the_end() {
+    use nsh_core::{Command, EventKind, EventPayload, geometry::point};
+
+    let mut app = Paced::start(
+        r#"
+import { List, View, mount, signal } from "nsh";
+const rows = Array.from({ length: 40 }, (_, i) => i);
+const bar = signal(false);
+let list;
+function App() {
+  return <View style={{ flex: 1 }}>
+    <View testID="end" onPress={() => list.scrollToEnd({ animated: false })} />
+    <View testID="jump" onPress={() => {
+      list.scrollToOffset({ offset: 1500, animated: false });
+      list.scrollToEnd({ animated: true });
+    }} />
+    <View testID="bar" onPress={() => bar.set(true)} />
+    <List ref={r => (list = r)} testID="list" each={rows} estimatedItemSize={50}
+          style={{ height: bar() ? 332 : 400 }}>
+      {() => <View style={{ height: 50 }} />}
+    </List>
+  </View>;
+}
+mount(App);
+"#,
+    );
+    let id = |app: &Paced, name: &str| {
+        app.items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some(name) => {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    // Every scroll the list was sent: where to, and whether animated.
+    let sent = |app: &Paced| {
+        let list = id(app, "list");
+        app.items
+            .iter()
+            .filter_map(|item| match item {
+                MountItem::Command {
+                    id,
+                    command: Command::ScrollTo { y, animated, .. },
+                } if *id == list => Some((y.0, *animated)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let press = |app: &mut Paced, name: &str| {
+        app.engine
+            .control()
+            .dispatch_event(id(app, name), EventKind::Press, EventPayload::None);
+        app.settle(|_, _| {});
+    };
+    let report = |app: &mut Paced, y: f32, applied: u32| {
+        app.engine
+            .control()
+            .scroll(id(app, "list"), point(px(0.0), px(y)), applied);
+        app.settle(|_, _| {});
+    };
+    app.settle(|_, _| {});
+    press(&mut app, "end");
+    report(&mut app, 1600.0, 1);
+    press(&mut app, "jump");
+    report(&mut app, 1500.0, 2);
+    // On its way to 1600.
+    report(&mut app, 1550.0, 3);
+    press(&mut app, "bar");
+    assert_eq!(
+        sent(&app),
+        [
+            (1600.0, false),
+            (1500.0, false),
+            (1600.0, true),
+            (1668.0, true)
+        ]
+    );
 }

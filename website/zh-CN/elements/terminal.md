@@ -11,6 +11,8 @@ demo: el-terminal
 
 组字期间终端光标隐藏，组字结束后恢复。`onData` 在组字结束时一次收到已确认的文字，包括组字过程中分段确认的部分；取消组字不会发送未确认的文字。
 
+程序跟踪鼠标时（例如 tmux、Vim、htop），点击、拖动和滚轮通过 `onData` 发给程序。按住 Shift 可以改为选择文字或向上翻看（浏览器中 Shift 加滚轮不会向上翻看）；翻看历史输出时，鼠标仍由终端处理。右键打开应用自己的菜单时，这次点击不会发给程序。鼠标数据使用 SGR 格式（模式 1006），现在的程序都请求这种格式。手指操作仍然滚动终端，iOS 不发送鼠标数据。
+
 程序由应用负责。`Terminal` 不启动任何东西：应用通过 ref 的 `write` 和 `onData` 事件把它接到字节来源上（桌面上的伪终端、WebSocket、SSH 通道），并把 `onResize` 报告的行列数告诉程序。
 
 ```tsx tabs
@@ -76,7 +78,7 @@ fn shell() -> impl IntoElement {
 
 | 事件 | 参数 | 触发时机 |
 |---|---|---|
-| `onData` | `{ data }` | 发给程序的文本：用户输入或粘贴的内容（程序要求时使用括号粘贴）、没有文字的按键按程序期望的编码，以及对程序查询的应答。 |
+| `onData` | `{ data }` | 发给程序的文本：用户输入或粘贴的内容（程序要求时使用括号粘贴）、没有文字的按键按程序期望的编码、程序跟踪鼠标时的鼠标操作，以及对程序查询的应答。 |
 | `onResize` | `{ cols, rows }` | 行列数变化时，首次布局后也会触发。 |
 | `onTitleChange` | `{ title }` | 程序设置了标题。 |
 | `onBell` | | 程序响铃。 |
@@ -104,6 +106,27 @@ fn shell() -> impl IntoElement {
 provide_context(TerminalEmulatorFactory::new(|size, scrollback| {
     Box::new(MyEmulator::new(size, scrollback))
 }));
+```
+
+模拟器的 `modes()` 说明程序对按键、粘贴和鼠标的要求。在这里设置 `mouse_tracking`，终端就会发送鼠标数据：
+
+```rust
+fn modes(&self) -> TerminalModes {
+    let mode = self.term.mode();
+    let mut modes = TerminalModes::default();
+    modes.mouse_tracking = if !mode.contains(TermMode::SGR_MOUSE) {
+        None
+    } else if mode.contains(TermMode::MOUSE_MOTION) {
+        Some(TerminalMouseTracking::Move)
+    } else if mode.contains(TermMode::MOUSE_DRAG) {
+        Some(TerminalMouseTracking::Drag)
+    } else if mode.contains(TermMode::MOUSE_REPORT_CLICK) {
+        Some(TerminalMouseTracking::Press)
+    } else {
+        None
+    };
+    modes
+}
 ```
 
 如果应用想使用另一个终端的完整视图（包括它自己的渲染器），把它注册为[原生组件](../docs/native-components.md)。

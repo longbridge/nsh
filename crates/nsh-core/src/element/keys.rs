@@ -87,6 +87,16 @@ impl ViewKeys {
         id
     }
 
+    /// Removes the bindings with ids from `first` up to `end`, in one pass
+    /// over the list; returns them so they are dropped outside the borrow.
+    pub(crate) fn remove_range(&mut self, first: u32, end: u32) -> Vec<ViewKey> {
+        // Ids only grow, so the list is in their order.
+        let from = self.list.partition_point(|k| k.binding.id < first);
+        let to = self.list.partition_point(|k| k.binding.id < end);
+        self.changed |= from < to;
+        self.list.drain(from..to).collect()
+    }
+
     /// Updates `pass_through` on binding `id` in place without changing its id.
     pub(crate) fn set_pass_through(&mut self, id: u32, pass_through: bool) {
         if let Some(key) = self.list.iter_mut().find(|k| k.binding.id == id)
@@ -115,8 +125,12 @@ impl ViewKeys {
     /// is; one whose owner resolves to `None` belongs to a detached host and is
     /// omitted until re-attached. Those of typed characters
     /// ([`ViewKey::typed`]) come second.
+    /// On a `desktop` OS the keys of the main window's focus
+    /// ([`KeyBinding::for_focus`]) stay in that window. Elsewhere there is
+    /// one window, and an Android dialog matches its keys by its own id.
     pub(crate) fn bindings(
         &mut self,
+        desktop: bool,
         mut owner_host_window: impl FnMut(
             super::Owner,
         ) -> (Option<crate::NodeId>, Option<crate::NodeId>),
@@ -160,7 +174,9 @@ impl ViewKeys {
                         }
                     },
                 };
-                if window == crate::ROOT_ID {
+                // The focus in the main window stays while another window has
+                // the keyboard, whose keys are not that focus' own.
+                if window == crate::ROOT_ID && !(desktop && k.binding.for_focus) {
                     return Some((typed, k.binding));
                 }
                 Some((typed, k.binding.in_window(window)))
@@ -244,7 +260,7 @@ mod tests {
         keys.set_pass_through(id, false);
         assert!(keys.changed);
         assert!(keys.handler(id).is_some());
-        let (published, _) = keys.bindings(|_| (Some(1), Some(crate::ROOT_ID)));
+        let (published, _) = keys.bindings(false, |_| (Some(1), Some(crate::ROOT_ID)));
         assert_eq!(published.len(), 1);
         assert_eq!(published[0].id, id);
         assert!(!published[0].pass_through);
@@ -261,6 +277,73 @@ mod tests {
             false,
         );
         assert_ne!(id2, id);
+        owner.dispose();
+    }
+
+    #[test]
+    fn a_range_of_ids_is_removed_and_no_other() {
+        let runtime = crate::element::Runtime::default();
+        let _entered = runtime.enter();
+        let (owner, ()) = crate::element::create_root(|| ());
+        let key = Keystroke::parse_with("f1", false).unwrap();
+        let mut keys = ViewKeys::default();
+        let ids: Vec<u32> = (0..5)
+            .map(|_| {
+                keys.add(
+                    |id| KeyBinding::new(id, key, When::Always, false),
+                    Rc::from("f1"),
+                    Rc::new(|_| {}),
+                    None,
+                    false,
+                    owner,
+                    false,
+                )
+            })
+            .collect();
+        // One of them is gone already.
+        assert!(keys.remove(ids[2]).is_some());
+        keys.changed = false;
+        let removed = keys.remove_range(ids[1], ids[3] + 1);
+        assert_eq!(removed.len(), 2);
+        assert!(keys.changed);
+        let left: Vec<u32> = keys.list.iter().map(|k| k.binding.id).collect();
+        assert_eq!(left, [ids[0], ids[4]]);
+        // Nothing left of it: nothing changes.
+        keys.changed = false;
+        assert!(keys.remove_range(ids[1], ids[3] + 1).is_empty());
+        assert!(!keys.changed);
+        owner.dispose();
+    }
+
+    #[test]
+    fn the_keys_of_the_main_windows_focus_stay_in_it_on_a_desktop() {
+        use crate::keymap::{KeyFocus, KeyMatch, Keymap};
+        let runtime = crate::element::Runtime::default();
+        let _entered = runtime.enter();
+        let (owner, ()) = crate::element::create_root(|| ());
+        let key = Keystroke::parse_with("backspace", false).unwrap();
+        let fires = |for_focus: bool, desktop: bool, window: crate::NodeId| {
+            let mut keys = ViewKeys::default();
+            keys.add(
+                |id| KeyBinding::new(id, key, When::Always, false).focus_keys(for_focus),
+                Rc::from("backspace"),
+                Rc::new(|_| {}),
+                None,
+                false,
+                owner,
+                false,
+            );
+            let (published, _) = keys.bindings(desktop, |_| (Some(1), Some(crate::ROOT_ID)));
+            let found = Keymap::new(published).find_with(window, key, KeyFocus::default(), false);
+            matches!(found, KeyMatch::Fire(_))
+        };
+        let other = crate::ROOT_ID + 7;
+        assert!(fires(true, true, crate::ROOT_ID));
+        assert!(!fires(true, true, other));
+        // Any other binding of the main window is the app's.
+        assert!(fires(false, true, other));
+        // An Android dialog's keys come with the dialog's id.
+        assert!(fires(true, false, other));
         owner.dispose();
     }
 }

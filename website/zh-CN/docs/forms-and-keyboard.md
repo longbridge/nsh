@@ -220,7 +220,8 @@ input()
 | `keyboardType` | `KeyboardType` | `"default"` | 键盘布局。 |
 | `returnKeyType` | `ReturnKeyType` | `"default"` | 回车键上的文字。 |
 | `autoCapitalize` | `"none" \| "sentences" \| "words" \| "characters"` | `"sentences"` | 自动大写。 |
-| `autoCorrect` | `boolean` | `true` | 系统的自动更正：拼写，以及 iOS、macOS 上的智能引号、破折号和文本替换。输入代码或标识符时关掉它。 |
+| `autoCorrect` | `boolean` | `true` | 系统的自动更正，以及 iOS、macOS 上的智能引号、破折号和文本替换。输入代码或标识符时关掉它。拼写由 `spellCheck` 控制。 |
+| `spellCheck` | `boolean` | 平台默认 | 是否用下划线标出拼写错误的单词，并提供系统建议。未设置时，Android、Windows、Web 和 macOS 多行输入框跟随 `autoCorrect`。iOS 由系统决定，`autoCorrect` 关闭时不绘制下划线。macOS 单行输入框保留 AppKit 自身状态。Linux 忽略该项，不绘制下划线。密码和 Windows 只读字段从不检查。 |
 | `autoComplete` | `AutoComplete` | | 输入框内容的类型，用于自动填充。 |
 | `multiline` | `boolean` | `false` | 多行；回车插入换行（`submitBehavior` 另有设置时除外）。 |
 | `maxLength` | `number` | | 用户最多能输入的字符数，各平台都按 Unicode 码点计数：像 😀 这样的表情或一个生僻汉字都算一个。超出的粘贴只插入放得下的部分，与浏览器一致，不会把带肤色的表情这类字符从中间截开。 |
@@ -290,14 +291,17 @@ input()
 | `KeyboardType::Numeric` | `"numeric"` | 与 React Native 相同：iOS 上是小数键盘；Android 上是带正负号和小数点的数字键盘。 |
 | `KeyboardType::NumbersAndPunctuation` | `"numbers-and-punctuation"` | 数字、负号和标点（iOS 的数字与标点键盘；Android 上是带正负号和小数点的数字键盘）。在 iOS 上输入负数时使用它。 |
 | `KeyboardType::Phone` | `"phone-pad"` | 电话拨号盘。 |
+| `KeyboardType::AsciiCapable` | `"ascii-capable"` | 拉丁字母和数字，用于验证码和命令：需要组字的键盘（拼音、假名）显示英文布局。在浏览器中是文本键盘。 |
 
 在 iOS 上，`.keyboard_appearance(KeyboardAppearance::Dark)`（TSX 的 `ios={{ keyboardAppearance: "dark" }}`；或浅色、默认）让键盘使用浅色或深色外观而不随系统外观变化，适合在浅色模式下运行的深色应用。Android 的键盘始终跟随系统主题。
 
+在 Android 上，这两项都只是对键盘的请求：关闭 `spellCheck` 会请求键盘不提供建议，关闭 `autoCorrect` 则不请求自动更正。是否照做由键盘决定，Gboard 在这两种情况下都可能更正单词。在 Windows 上，关闭 `spellCheck` 也会关闭自动更正；开启 `spellCheck` 而关闭 `autoCorrect` 时只保留下划线，不会自动更正。
+
 自动填充（`.auto_fill(AutoFill::Email)`，TSX 的 `autoComplete`）告诉系统字段里装的是什么，系统就能提供已保存的姓名、地址、密码以及短信中的验证码。Rust 的 `AutoFill` 每种内容一个变体（`Name`、`GivenName`、`FamilyName`、`Email`、`Tel`、`Username`、`Password`、`NewPassword`、`OneTimeCode`、`StreetAddress`、`PostalCode`、`Country`、`CreditCardNumber`、`Url`、`Birthdate` 等，以及 `Off`）。TSX 接受以下取值：`"name"`、`"given-name"`、`"family-name"`、`"email"`、`"tel"`、`"username"`、`"current-password"`、`"new-password"`、`"one-time-code"`、`"street-address"`、`"postal-code"`、`"country"`、`"cc-number"`、`"cc-exp"`、`"cc-csc"`、`"url"`、`"birthdate-full"` 等，或 `"off"`。iOS 自己的名字（`"emailAddress"`、`"oneTimeCode"` 等）也可以用在 `autoComplete` 或 `ios={{ textContentType }}` 中。
 
-未开启 `masked` 的密码框（例如点了“显示密码”之后）就是以明文显示的密码：`autoComplete` 为 `"current-password"` 或 `"new-password"`（`AutoFill::Password`、`AutoFill::NewPassword`）且 `masked` 关闭时，Android 使用可见密码键盘，iOS 使用 ASCII 键盘，各平台都不会自动大写、提供建议或自动更正，无论 `autoCapitalize` 和 `autoCorrect` 如何设置。显示/隐藏按钮只需切换 `masked`。
+`masked` 关闭且 `autoComplete` 为 `"current-password"` 或 `"new-password"`（`AutoFill::Password`、`AutoFill::NewPassword`）的密码框会以明文显示。Android 为它使用可见密码键盘，iOS 使用 ASCII 键盘。各平台都不会自动大写、提供建议、自动更正或检查拼写，无论 `autoCapitalize`、`autoCorrect` 和 `spellCheck` 如何设置。显示/隐藏按钮只需切换 `masked`。
 
-在 iOS 上，修改 `keyboardType`、`returnKeyType`、`autoCapitalize`、`autoCorrect`、`autoComplete` 或 `keyboardAppearance` 会立即反映到键盘上，输入框有焦点时也是如此。
+在 iOS 上，修改 `keyboardType`、`returnKeyType`、`autoCapitalize`、`autoCorrect`、`spellCheck`、`autoComplete` 或 `keyboardAppearance` 会立即反映到键盘上，输入框有焦点时也是如此。但打开 `spellCheck` 时，下划线要等输入框下次获得焦点后，才会出现在新输入的单词上。
 
 ```tsx tabs
 <Input keyboardType="email-address" autoCapitalize="none" autoCorrect={false} autoComplete="email" placeholder="E-mail" />
@@ -332,7 +336,7 @@ input()
 | `SubmitBehavior::Submit` | `"submit"` | 触发提交事件，输入框保持焦点 | |
 | `SubmitBehavior::Newline` | `"newline"` | 插入换行（仅多行输入框） | 多行输入框 |
 
-设置了 `"submit"` 或 `"blurAndSubmit"` 的多行输入框像聊天输入框一样按回车发送，文本仍会自动换行；使用硬件键盘时（桌面、Mac、平板的外接键盘），Shift+Return 或 Option / Alt+Return 插入换行。用回车确认输入法的候选词（例如中文或日文输入）只会上屏，不会提交。
+设置了 `"submit"` 或 `"blurAndSubmit"` 的多行输入框像聊天输入框一样按回车发送，文本仍会自动换行；使用硬件键盘时（桌面、Mac、平板的外接键盘），Shift+Return 或 Option / Alt+Return 插入换行。在 Android 上，屏幕键盘的操作键负责发送，键盘自己输入的换行（支持 Shift 加回车的键盘）会插入文本。用回车确认输入法的候选词（例如中文或日文输入）只会上屏，不会提交。
 
 要切换到下一个字段，保存输入框的 ref（Rust 中是 `element_ref()` 和 `.element_ref(&r)`，TSX 中是 `ref`）并调用 `focus()`：
 
@@ -416,10 +420,12 @@ pub fn sign_in() -> impl IntoElement {
 | `focus()` | `focus()` | 让输入框获得焦点并弹出键盘。 |
 | `blur()` | `blur()` | 让它失去焦点。 |
 | `set_selection(start, end)` | `setSelection(start, end?)` | 选中 `start..end`（UTF-16 码元）；两者相等时为光标（TSX：不传 `end`）。 |
-| `insert_text(text)` | `insertText(text)` | 以用户编辑的方式用 `text` 替换选区：是输入框撤销历史中的一步，由 `onChange` 报告；目前只在 iOS、macOS、Linux、Windows、Web 和无头测试中生效（[粘贴](#粘贴图片和文件)）。 |
+| `insert_text(text)` | `insertText(text)` | 以用户编辑的方式用 `text` 替换选区：是输入框撤销历史中的一步，由 `onChange` 报告；目前只在 iOS、macOS、Linux、Windows、Android、Web 和无头测试中生效（[粘贴](#粘贴图片和文件)）。 |
 | `commit_composition()` | `commitComposition()` | 像用户确认上屏那样结束输入法的组字，并让组字期间设置的值立即生效（[输入法](#输入法)）。 |
 
 在 macOS、Web 和 Android 上，可按压视图的 ref 的 `focus()` 和 `blur()` 也会像 Tab 一样移动键盘焦点（[键盘焦点](../elements/index.md#键盘焦点)）；在 Android 上，该视图在这次焦点期间可在触摸模式下获得焦点，默认按钮失去焦点后又恢复为触摸中性。
+
+在 macOS 和 Windows 上，对 [`WebView`](./web-view-and-video.md) 的 ref 调用 `focus()` 会把键盘交给其中的页面，用户可以接着页面光标处继续输入（例如页面上方的应用对话框关闭之后）；`blur()` 再把键盘收回。
 
 Rust 中的 `dismiss_keyboard()` 和 TSX 中 `nsh` 的 `Keyboard.dismiss()` 让当前拥有焦点的输入框失去焦点：
 
@@ -558,11 +564,11 @@ view()
 
 ## 粘贴图片和文件
 
-粘贴事件（`.on_paste(..)`，TSX 的 `onPaste`）报告用户粘贴了什么，无论来自快捷键、菜单中的“粘贴”，还是键盘插入的图片：`text`、`html`、`files` 和 `uris`。`html` 是带格式的同一内容，即浏览器、办公软件或富文本编辑器复制的 HTML（Linux 和 Web）。`files` 是剪贴板中以数据形式存在的内容，例如截图、从网页或其他应用复制的图片：应用可以上传或显示的 `File`，名为 `image.png`（或其实际类型）。`uris` 是在文件管理器中复制的文件的 `file:` URL，与拖放文件时一样。平台在用户粘贴时读取剪贴板，且只在那时读取。
+粘贴事件（`.on_paste(..)`，TSX 的 `onPaste`）报告用户粘贴了什么，无论来自快捷键、菜单中的“粘贴”，还是键盘插入的图片：`text`、`html`、`files` 和 `uris`。`html` 是带格式的同一内容，即浏览器、办公软件或富文本编辑器复制的 HTML（Linux 和 Web）。`files` 是剪贴板中以数据形式存在的内容，例如截图、从网页或其他应用复制的图片：应用可以上传或显示的 `File`，名为 `image.png`（或其实际类型）。`uris` 是在文件管理器中复制的文件的 `file:` URL，与拖放文件时一样；Android 上复制的文件在 `files` 中，没有 `uris`。平台在用户粘贴时读取剪贴板，且只在那时读取。
 
 输入框照常自己插入粘贴的文本：事件在该文本的 `onChange` 之前到达。图片和文件从不插入，因为输入框只容纳文本。`pasteBehavior` 为 `"report"` 时输入框什么都不插入，由应用决定粘贴的效果：把长文本作为附件发送，或插入整理后的版本。由于系统要求当场作答，输入框根据这个属性立即决定。
 
-这时事件在插入任何内容之前到达，应用可以放行、取消或改写这次粘贴。ref 的 `insertText`（Rust 的 `insert_text`）以用户编辑的方式用放行的文本替换选区：遵守 `maxLength` 与单行规则，由 `onChange` 报告，在 Linux、Windows 和 Web 上是输入框撤销历史中的一步，Ctrl+Z 一次即可撤回。设置新的 `value` 则是替换整段文本。
+这时事件在插入任何内容之前到达，应用可以放行、取消或改写这次粘贴。ref 的 `insertText`（Rust 的 `insert_text`）以用户编辑的方式用放行的文本替换选区：遵守 `maxLength` 与单行规则，由 `onChange` 报告，在 macOS、Linux、Windows、Android 和 Web 上是输入框撤销历史中的一步，撤销一次即可撤回。设置新的 `value` 则是替换整段文本。
 
 在 macOS 上，失去焦点的输入框同样可以插入：文本替换它失焦前的选区，输入框保持失焦。菜单或按钮因此可以向用户刚才编辑的输入框插入内容。单行输入框只在有焦点时保留撤销历史，所以失焦时插入的内容无法在其中撤销。
 
@@ -680,7 +686,7 @@ input()
 
 ### 滚动视图内：自动处理
 
-当键盘弹出、而获得焦点的输入框位于滚动视图或列表中时，NSH 会给滚动视图加上底部 inset，高度等于应用按键盘排版之后键盘仍盖住的那一段，并把输入框滚动到可见位置。应用已经把滚动视图让到键盘上方时（例如下文用 `env(keyboard-inset-height)` 加了底部内边距的页面），不再加 inset。这是原生完成的，不需要任何代码。长表单就是一个装满输入框的滚动视图：
+当键盘弹出、而获得焦点的输入框位于滚动视图或列表中时，NSH 会给滚动视图加上底部 inset，高度等于应用按键盘排版之后键盘仍盖住的那一段，并把输入框滚动到可见位置。应用已经把滚动视图让到键盘上方时（例如下文用 `env(keyboard-inset-height)` 加了底部内边距的页面），不再加 inset。在 iOS 和 Android 上，之后用户打字或移动光标时，滚动视图会跟着光标走：[随内容增高](#自动增高的多行输入框)的输入框，正在写的那一行始终在键盘上方；比键盘上方空间还高的输入框，显示的是光标所在的那一段。这是原生完成的，不需要任何代码。长表单就是一个装满输入框的滚动视图：
 
 ```tsx tabs
 <Scroll style={{ flex: 1 }} keyboardDismissMode="on-drag" keyboardShouldPersistTaps="handled">

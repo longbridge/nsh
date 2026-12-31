@@ -13,6 +13,11 @@ pub struct Limits {
     /// Interpreter stack, in bytes: deep recursion becomes a `RangeError`
     /// rather than a native stack overflow. Must stay below the engine
     /// thread's stack.
+    ///
+    /// When another crate of the same build turns on `quickjs-jit`'s
+    /// `parallel` feature, recursion through native functions that call back
+    /// into JS functions (`Buffer.from`) can pass this limit and end the
+    /// process.
     pub stack_bytes: usize,
     /// Evaluating the bundle (`Duration::MAX`: no limit).
     pub load_budget: Duration,

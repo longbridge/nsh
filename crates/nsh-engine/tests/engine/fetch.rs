@@ -200,10 +200,7 @@ struct StatusNetwork(Mutex<Vec<String>>);
 
 impl Network for StatusNetwork {
     fn fetch(&self, request: HttpRequest, events: FetchEvents) -> Box<dyn FetchTask> {
-        let body = match &request.body {
-            HttpBody::Bytes(b) => b.as_slice(),
-            _ => &[],
-        };
+        let body = request.body.as_bytes().unwrap_or_default();
         let credentials = (request.headers.iter())
             .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
             .map_or("none", |(_, value)| value);
@@ -236,11 +233,13 @@ fn an_app_without_capabilities_follows_redirects_as_fetch_says() {
     let app = r#"
         const end = "https://a.example/end";
         const send = (method, status, to) => fetch(`https://a.example/${status}/to/${to}`, {
-          method, body: method === "DELETE" ? undefined : "hi", headers: { Authorization: "T" },
+          method, headers: { Authorization: "T" },
+          body: method === "DELETE" ? undefined : method === "PATCH" ? new Blob(["blob"]) : "hi",
         });
         (async () => {
           for (const [method, status, to] of [
             ["POST", 302, end], ["POST", 307, end], ["PUT", 302, end], ["DELETE", 308, end],
+            ["PATCH", 307, end],
             ["POST", 307, "https://b.example/end"],
           ]) {
             const r = await send(method, status, to);
@@ -275,9 +274,63 @@ fn an_app_without_capabilities_follows_redirects_as_fetch_says() {
             "POST https://a.example/end T hi",
             "PUT https://a.example/end T hi",
             "DELETE https://a.example/end T ",
+            "PATCH https://a.example/end T blob",
             "POST https://b.example/end none hi",
         ],
         "{sent:?}"
+    );
+}
+
+/// `credentials: "omit"` reaches the platform's stack with every hop, and
+/// only the requests made with it do.
+#[test]
+fn a_request_that_omits_credentials_goes_without_the_stacks_cookies() {
+    #[derive(Default)]
+    struct Jar {
+        inner: StatusNetwork,
+        without: Mutex<Vec<String>>,
+    }
+    impl Network for Jar {
+        fn fetch(&self, request: HttpRequest, events: FetchEvents) -> Box<dyn FetchTask> {
+            self.inner.fetch(request, events)
+        }
+        fn fetch_without_cookies(
+            &self,
+            request: HttpRequest,
+            events: FetchEvents,
+        ) -> Box<dyn FetchTask> {
+            self.without.lock().unwrap().push(request.url.clone());
+            self.inner.fetch(request, events)
+        }
+    }
+    let network = Arc::new(Jar::default());
+    let app = r#"
+        (async () => {
+          await fetch("https://a.example/302/to/https://a.example/kept");
+          const omit = new Request("https://a.example/302/to/https://a.example/end", { credentials: "omit" });
+          await fetch(omit);
+          await fetch("https://a.example/same", { credentials: "same-origin" });
+          await fetch("https://a.example/done", { credentials: "include" });
+        })();
+    "#;
+    let config = EngineConfig {
+        network: Some(network.clone()),
+        ..EngineConfig::new(Bundle::source(app.into()))
+    };
+    let (tx, _rx) = mpsc::channel();
+    let _engine = Engine::start(config, || ApproxTextEngine, Sink(tx)).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let done = || (network.inner.0.lock().unwrap().iter()).any(|s| s.contains("/done"));
+    while !done() {
+        assert!(std::time::Instant::now() < deadline, "not all were sent");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        *network.without.lock().unwrap(),
+        [
+            "https://a.example/302/to/https://a.example/end",
+            "https://a.example/end"
+        ]
     );
 }
 

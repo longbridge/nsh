@@ -21,6 +21,27 @@ pub const STANDARD_PARTS: &[&str] = &[
     "crypto",
 ];
 
+/// The optional standard modules currently linked into this runtime.
+///
+/// Matches [`STANDARD_PARTS`] on normal builds; under `link-gates`, reflects
+/// only the standard modules whose Link Kit gates were kept at link time.
+#[doc(hidden)]
+pub fn standard_parts() -> Vec<&'static str> {
+    #[cfg(feature = "link-gates")]
+    {
+        standard::gates::linked_parts()
+    }
+    #[cfg(not(feature = "link-gates"))]
+    {
+        STANDARD_PARTS.to_vec()
+    }
+}
+
+/// Link-time standard-module registration for Link Kit release runners.
+#[doc(hidden)]
+#[cfg(feature = "link-gates")]
+pub use standard::gates as standard_gates;
+
 mod animated;
 mod bytecode;
 mod canvas;

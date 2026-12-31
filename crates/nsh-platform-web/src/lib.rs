@@ -41,6 +41,8 @@ mod ffi;
 mod filesystem;
 mod gpu;
 mod net;
+#[cfg(target_os = "unknown")]
+mod random;
 mod shader;
 mod storage;
 #[cfg(test)]
@@ -57,7 +59,7 @@ use nsh_core::{
     Command, EventKind, EventPayload, MountBatch, MountItem, PayloadValue, Points, ROOT_ID, Size,
     canvas::render::RenderFailure,
     geometry::{DevicePixels, point, px, size},
-    keymap::{Key, KeyMatch, Keymap, Keystroke, Modifiers},
+    keymap::{Key, KeyMatch, Keymap, Keystroke, Modifiers, OVERLAY_ESCAPE},
     notifications::NotificationCommand,
 };
 use nsh_engine::{
@@ -732,6 +734,17 @@ pub extern "C" fn nsh_feature_media_session() {
     });
 }
 
+/// Links the action keymap (`keymap.load`, `keymap.onAction`,
+/// `keymap.keystrokesFor` and `keymap.bind` to an action) with its default
+/// tables. Kept in the main module when the entry uses one of the first
+/// three, or imports `keymap` in an app where any chunk does; in a side
+/// module when only lazy chunks import it; omitted when nothing uses actions.
+#[cfg(feature = "browser-core")]
+#[unsafe(no_mangle)]
+pub extern "C" fn nsh_feature_keymap() {
+    browser::keymap::link_actions();
+}
+
 /// The gated `MediaSession` registry when [`nsh_feature_media_session`] has run.
 #[cfg(feature = "browser-core")]
 pub(crate) fn media_session_registry() -> Option<Registry> {
@@ -1080,6 +1093,7 @@ fn page() -> Environment {
 
 /// What the page knows about the user and the device, as JSON: `idiom`
 /// (`"phone"`, `"pad"`, `"desktop"`), `locale` (a BCP 47 tag), `rtl`,
+/// `explicitDirection` (`rtl` is the page's own, not the locale's),
 /// `reduceMotion`, `accentColor` (`{ light, dark }` hex colors, `null`
 /// without one), `fontScale`, `uiScale` (the page's interface zoom over
 /// the app: `Core::set_ui_scale`), `pixelRatio`, `safeArea` (`[top, right,
@@ -1166,6 +1180,7 @@ pub unsafe extern "C" fn nsh_environment(ptr: *const u8, len: usize) -> f64 {
         env.locale_settings.time_zone = zone;
     }
     env.rtl = flag("rtl").unwrap_or(env.rtl);
+    env.explicit_direction = flag("explicitDirection").unwrap_or(env.explicit_direction);
     env.apple_keyboard = flag("appleKeyboard").unwrap_or(env.apple_keyboard);
     env.reduce_motion = flag("reduceMotion").unwrap_or(env.reduce_motion);
     if let Some(accent) = value.get("accentColor") {
@@ -1225,6 +1240,7 @@ pub unsafe extern "C" fn nsh_environment(ptr: *const u8, len: usize) -> f64 {
         e.locale = env.locale;
         e.locale_settings = env.locale_settings;
         e.rtl = env.rtl;
+        e.explicit_direction = env.explicit_direction;
         e.apple_keyboard = env.apple_keyboard;
         e.reduce_motion = env.reduce_motion;
         e.accent_color = env.accent_color;
@@ -1588,11 +1604,12 @@ pub extern "C" fn nsh_test_start() {
 /// Answers a test step (JSON `nsh_dev::protocol::TestStep`, `len` bytes at
 /// `ptr`) from the app's model: the answer's length in bytes, its JSON at
 /// [`nsh_test_answer_ptr`]: `{"done": value}`, `{"failed": message}`, or
-/// `{"page": true}` when the page's views answer it (where a view is, the
-/// viewport, an input's text, a dialog's buttons). A clock step runs the
-/// engine first (a wait's, on a manual clock), so the page calls this
-/// under its guard against re-entering the engine (`call` in `nsh.js`):
-/// the batch it applies asks the engine for more (a screen's size, a focus).
+/// `{"page": true}` when the page's views answer it (where a view is, how
+/// far a scroll view can still scroll, the viewport, an input's text, a
+/// dialog's buttons). A clock step runs the engine first (a wait's, on a
+/// manual clock), so the page calls this under its guard against re-entering
+/// the engine (`call` in `nsh.js`): the batch it applies asks the engine for
+/// more (a screen's size, a focus).
 ///
 /// # Safety
 ///
@@ -1628,6 +1645,16 @@ pub unsafe extern "C" fn nsh_test_answer(ptr: *const u8, len: usize) -> usize {
                 } | nsh_dev::protocol::TestStep::AnswerPick { .. }
             ) {
                 pump();
+                ffi::request_pump();
+            }
+            // A host's message only joins the engine's queue: an idle page
+            // has no other call into the engine coming.
+            if matches!(
+                step,
+                nsh_dev::protocol::TestStep::Scene {
+                    query: nsh_dev::protocol::SceneQuery::HostSend { .. },
+                }
+            ) {
                 ffi::request_pump();
             }
             answer
@@ -1753,7 +1780,12 @@ fn flush() {
                     // is matched too.
                     let used = !keymap.is_empty() || keymap.takes_typed();
                     let keymap = used.then(|| keymap.clone());
+                    let was = nsh_overlay_escape();
                     KEYMAP.with(|k| *k.borrow_mut() = keymap);
+                    let now = nsh_overlay_escape();
+                    if was != now {
+                        out.overlay_escape(now >= 0.0);
+                    }
                     continue;
                 }
                 match item {
@@ -2032,7 +2064,7 @@ pub unsafe extern "C" fn nsh_paste(
 }
 
 /// A file or web-link drag over view `id` (`kind` 0: `onFileDragEnter`, 1:
-/// `onFileDrop`): JSON `{ mimeTypes, x, y, files: [{ name, type, size,
+/// `onFileDrop`): JSON `{ mimeTypes, x, y, modifiers, files: [{ name, type, size,
 /// read, lastModified }], links?, entered? }`, and the read files' bytes, in
 /// order, each in memory of its own taken over ([`owned_files`]).
 /// The Web hands over contents and web links, never local paths: `uris` stays
@@ -2366,7 +2398,7 @@ fn key_of(code: u32) -> Option<Key> {
 /// key goes on). JS reports a firing binding with [`nsh_key_command`].
 ///
 /// `f64` keeps every `u32` binding ID positive in JS, including Rust
-/// shortcuts (`1 << 31` and up) and overlay Escape (`u32::MAX`), while
+/// shortcuts (`1 << 31` and up) and the core's Escape (up to `u32::MAX`), while
 /// leaving the negative sentinels distinct.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsh_key(key: u32, modifiers: u32, focus: u32, repeat: u32) -> f64 {
@@ -2798,6 +2830,36 @@ pub extern "C" fn nsh_press_outside(x: f32, y: f32) -> f64 {
         app.control
             .press_beyond_root(nsh_core::geometry::point(Points(x), Points(y)))
     })
+}
+
+/// A press at `x`, `y` in the root view's coordinates that the page of web
+/// view `id` took: no event of the player's page tells the overlays.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsh_press_on_native(id: u32, x: f32, y: f32) -> f64 {
+    send(|app| {
+        app.control
+            .press_on_native(id, nsh_core::geometry::point(Points(x), Points(y)))
+    })
+}
+
+/// The binding a plain Escape fires when it cancels an open overlay or a
+/// drag and drop, else -1. An app's own `escape` binding does not count: a web view's page keeps
+/// the key unless something open closes on it.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsh_overlay_escape() -> f64 {
+    let escape = Keystroke {
+        modifiers: Modifiers::default(),
+        key: Key::Escape,
+    };
+    let found = KEYMAP.with(|k| {
+        k.borrow().as_ref().map_or(KeyMatch::None, |k| {
+            k.find_at(nsh_core::ROOT_ID, escape, true, false, false)
+        })
+    });
+    match found {
+        KeyMatch::Fire(id @ OVERLAY_ESCAPE..) => id as f64,
+        _ => -1.0,
+    }
 }
 
 /// The platform presents root `id` (a screen or modal) at `width` ×

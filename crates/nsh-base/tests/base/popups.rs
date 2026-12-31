@@ -2323,3 +2323,65 @@ fn popover_default_open_with_static_none_anchor_places_against_trigger() {
         panel.bounds.origin.y.0
     );
 }
+
+#[test]
+fn enabling_reduce_motion_during_exit_unmounts_popover_immediately() {
+    let mut app = popover_app(true, false);
+    app.app.press("id:trigger").unwrap();
+    app.app.run_for(Duration::from_millis(50)).unwrap();
+    app.app.wait_for("Life: open").unwrap();
+
+    // Start the 200 ms exit transition.
+    app.app.press("id:trigger").unwrap();
+    app.app.run_for(Duration::from_millis(20)).unwrap();
+    assert!(app.app.shows("Body"), "still mounted mid-exit");
+    assert_eq!(app.popup_opacity("body"), 0.0, "in its ending look");
+    assert!(app.app.shows("Life: open"), "not closed yet");
+
+    // Turning Reduce Motion on mid-exit unmounts immediately instead of
+    // waiting out the remaining transition duration.
+    app.app
+        .set_environment("reduce motion", |env| env.reduce_motion = true)
+        .unwrap();
+    assert!(
+        !app.app.shows("Body"),
+        "must unmount immediately when Reduce Motion turns on mid-exit"
+    );
+    app.app.wait_for("Life: open close").unwrap();
+
+    // Re-opening before the old exit timer would have elapsed stays mounted.
+    app.app.press("id:trigger").unwrap();
+    app.app.wait_for("Body").unwrap();
+    app.app.run_for(Duration::from_millis(250)).unwrap();
+    assert!(
+        app.app.shows("Body"),
+        "cancelled exit timer must not unmount a reopened popover"
+    );
+}
+
+#[test]
+fn unrelated_environment_change_does_not_cut_popover_exit_short() {
+    use nsh_core::platform::ColorScheme;
+
+    let mut app = popover_app(true, false);
+    app.app.press("id:trigger").unwrap();
+    app.app.run_for(Duration::from_millis(50)).unwrap();
+    app.app.wait_for("Life: open").unwrap();
+
+    // Start the 200 ms exit transition.
+    app.app.press("id:trigger").unwrap();
+    app.app.run_for(Duration::from_millis(20)).unwrap();
+    assert!(app.app.shows("Body"), "still mounted mid-exit");
+
+    // An unrelated environment change (color scheme) while reduce_motion stays
+    // false must not cut the exit short or disturb the running exit timer.
+    app.app
+        .set_environment("dark mode", |env| env.color_scheme = ColorScheme::Dark)
+        .unwrap();
+    assert!(app.app.shows("Body"), "still mounted during exit");
+    assert!(app.app.shows("Life: open"), "not closed yet");
+
+    app.app.run_for(Duration::from_millis(200)).unwrap();
+    assert!(!app.app.shows("Body"), "gone once the 200 ms exit finishes");
+    app.app.wait_for("Life: open close").unwrap();
+}

@@ -23,7 +23,7 @@
 const app = JSON.parse(document.getElementById("nsh-app").textContent);
 const url = (path) => new URL(path, document.baseURI).href;
 for (const key of ["wasm", "glue", "code", "host"]) if (app[key]) app[key] = url(app[key]);
-for (const urls of [app.assets, app.data, app.chunks]) for (const key in urls) urls[key] = url(urls[key]);
+for (const urls of [app.assets, app.data, app.chunks, app.imports]) for (const key in urls) urls[key] = url(urls[key]);
 for (const name in app.sides) app.sides[name].url = url(app.sides[name].url);
 const status = document.getElementById("status");
 const fonts = new Map();
@@ -84,7 +84,7 @@ try {
     createPlayer(document.getElementById("app"), {
       wasm: take(app.wasm),
       glue: app.glue,
-      host: app.host ? { call: (name, args) => host.call(name, args), post: (name, args) => (host.post ?? host.call).call(host, name, args) } : undefined,
+      host: app.host ? { call: (name, args) => host.call(name, args), post: (name, args) => (host.post ?? host.call).call(host, name, args), openUrl: (url) => host.openUrl?.(url) } : undefined,
       assets: app.assets,
       data: app.data,
       sides: app.sides,
@@ -133,7 +133,7 @@ try {
   const params = served ? JSON.parse(served.textContent) : undefined;
   await entrySides;
   if (app.rust) player.runRust();
-  else await player.runModule(app.code, { capabilities: app.capabilities ?? "", appId: app.id ?? "", chunks: app.chunks, nativeExports: app.nativeExports, linked: app.linked, params });
+  else await player.runModule(app.code, { ...app, capabilities: app.capabilities ?? "", appId: app.id, params });
   if (status.className !== "failed") status.hidden = true;
   player.preloadSides(app.sides);
 } catch (err) {

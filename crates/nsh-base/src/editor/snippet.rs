@@ -5,9 +5,12 @@
 //! The subset is the one language servers send in practice: `$n`, `${n}`,
 //! `${n:default}`, choices (`${n|one,two|}`), variables (`$VAR`, `${VAR}`
 //! and `${VAR:default}`), `$0` and the escapes `\$`, `\}` and `\\`. A choice
-//! inserts its first text, a variable its default or nothing, and a nested
-//! placeholder its default: the editor asks neither the app nor the
-//! environment for values. A malformed construct stays as it is.
+//! also recognizes `\,` and `\|`, inserts its first text, and keeps all
+//! options for the editor's choice picker. A variable inserts its default or
+//! nothing. A nested placeholder inserts its default. The editor asks neither
+//! the app nor the environment for values. An unfinished choice stays literal.
+//! An unfinished default keeps its opening as text and still expands the
+//! complete placeholders inside.
 
 use std::{borrow::Cow, ops::Range};
 
@@ -20,14 +23,16 @@ pub(crate) struct Parsed {
     pub(crate) placeholders: Vec<Placeholder>,
 }
 
-/// One placeholder in a snippet: its number and the bytes of its default
-/// text in [`Parsed::text`].
+/// One placeholder in a snippet: its number, the bytes of its default text
+/// in [`Parsed::text`], and any choice options parsed from `${n|...|}`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Placeholder {
     /// The tab stop it belongs to.
     pub(crate) number: u32,
     /// Its default text (empty for a bare `$n`).
     pub(crate) range: Range<usize>,
+    /// The options of a choice placeholder (empty for non-choice stops).
+    pub(crate) choices: Vec<String>,
 }
 
 impl Parsed {
@@ -40,6 +45,7 @@ impl Parsed {
         let mut parser = Parser {
             source: &source,
             at: 0,
+            depth: 0,
             text: String::new(),
             placeholders: Vec::new(),
         };
@@ -63,33 +69,62 @@ impl Parsed {
     /// (`$0`, the final one, last), each stop every placeholder of that
     /// number; when there is no `$0`, an empty final stop at the text's end.
     /// Empty when there are no placeholders.
+    #[cfg(test)]
     pub(crate) fn stops(&self) -> Vec<Vec<Range<usize>>> {
-        let mut groups: Vec<(u32, Vec<Range<usize>>)> = Vec::new();
+        self.stops_with_choices()
+            .into_iter()
+            .map(|(ranges, _)| ranges)
+            .collect()
+    }
+
+    /// Like [`Parsed::stops`], pairing each tab stop with the first non-empty
+    /// choice list among placeholders sharing that stop number (empty for
+    /// non-choice stops and an implicit final stop).
+    pub(crate) fn stops_with_choices(&self) -> Vec<(Vec<Range<usize>>, Vec<String>)> {
+        let mut groups: Vec<(u32, Vec<Range<usize>>, Vec<String>)> = Vec::new();
         for placeholder in &self.placeholders {
             match groups
                 .iter_mut()
-                .find(|(number, _)| *number == placeholder.number)
+                .find(|(number, _, _)| *number == placeholder.number)
             {
-                Some((_, ranges)) => ranges.push(placeholder.range.clone()),
-                None => groups.push((placeholder.number, vec![placeholder.range.clone()])),
+                Some((_, ranges, choices)) => {
+                    ranges.push(placeholder.range.clone());
+                    if choices.is_empty() && !placeholder.choices.is_empty() {
+                        *choices = placeholder.choices.clone();
+                    }
+                }
+                None => groups.push((
+                    placeholder.number,
+                    vec![placeholder.range.clone()],
+                    placeholder.choices.clone(),
+                )),
             }
         }
         if groups.is_empty() {
             return Vec::new();
         }
-        let has_final = groups.iter().any(|(number, _)| *number == 0);
-        groups.sort_by_key(|(number, _)| (*number == 0, *number));
+        let has_final = groups.iter().any(|(number, _, _)| *number == 0);
+        groups.sort_by_key(|(number, _, _)| (*number == 0, *number));
         if !has_final {
             let at = self.text.len();
-            groups.push((0, std::iter::once(at..at).collect()));
+            groups.push((0, std::iter::once(at..at).collect(), Vec::new()));
         }
-        groups.into_iter().map(|(_, ranges)| ranges).collect()
+        groups
+            .into_iter()
+            .map(|(_, ranges, choices)| (ranges, choices))
+            .collect()
     }
 }
+
+/// How deep placeholders nest in the defaults of others: reading one
+/// recurses. Deeper ones go in as they were written.
+const MAX_DEPTH: usize = 64;
 
 struct Parser<'a> {
     source: &'a str,
     at: usize,
+    /// How many defaults are being read.
+    depth: usize,
     text: String,
     placeholders: Vec<Placeholder>,
 }
@@ -101,7 +136,7 @@ impl Parser<'_> {
         while let Some(c) = self.source[self.at..].chars().next() {
             match c {
                 '}' if stop_at_brace => return,
-                '\\' => self.escape(),
+                '\\' => Self::escape(self.source, &mut self.at, &mut self.text, false),
                 '$' => self.dollar(),
                 c => {
                     self.text.push(c);
@@ -111,14 +146,14 @@ impl Parser<'_> {
         }
     }
 
-    fn escape(&mut self) {
-        self.at += 1;
-        match self.source[self.at..].chars().next() {
-            Some(c @ ('$' | '}' | '\\')) => {
-                self.text.push(c);
-                self.at += c.len_utf8();
+    fn escape(source: &str, at: &mut usize, out: &mut String, in_choice: bool) {
+        *at += 1;
+        match source[*at..].chars().next() {
+            Some(c) if matches!(c, '$' | '}' | '\\') || in_choice && matches!(c, ',' | '|') => {
+                out.push(c);
+                *at += c.len_utf8();
             }
-            _ => self.text.push('\\'),
+            _ => out.push('\\'),
         }
     }
 
@@ -133,8 +168,10 @@ impl Parser<'_> {
             self.at = after;
             let number = self.number();
             self.placeholder(number, self.text.len());
-        } else if next == b'{' {
+        } else if next == b'{' && self.depth < MAX_DEPTH {
+            self.depth += 1;
             self.braced();
+            self.depth -= 1;
         } else if next.is_ascii_alphabetic() || next == b'_' {
             self.at = after;
             self.variable();
@@ -148,55 +185,58 @@ impl Parser<'_> {
     fn braced(&mut self) {
         let open = self.at;
         self.at += 2;
-        match self.source.as_bytes().get(self.at).copied() {
-            Some(b) if b.is_ascii_digit() => {
-                let number = self.number();
-                match self.source.as_bytes().get(self.at).copied() {
-                    Some(b'}') => {
-                        self.at += 1;
-                        self.placeholder(number, self.text.len());
-                    }
-                    Some(b':') => {
-                        self.at += 1;
-                        let start = self.text.len();
-                        self.any(true);
-                        self.close_brace();
-                        self.placeholder(number, start);
-                    }
-                    Some(b'|') => {
-                        self.at += 1;
-                        let start = self.text.len();
-                        self.choice();
-                        self.placeholder(number, start);
-                    }
-                    _ => self.literal(open),
-                }
-            }
+        let number = match self.source.as_bytes().get(self.at).copied() {
+            Some(b) if b.is_ascii_digit() => Some(self.number()),
             Some(b) if b.is_ascii_alphabetic() || b == b'_' => {
-                while self
-                    .source
-                    .as_bytes()
-                    .get(self.at)
-                    .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
-                {
-                    self.at += 1;
-                }
-                match self.source.as_bytes().get(self.at).copied() {
-                    // A variable has no value here: nothing goes in.
-                    Some(b'}') => self.at += 1,
-                    Some(b':') => {
-                        self.at += 1;
-                        self.any(true);
-                        self.close_brace();
+                self.variable();
+                None
+            }
+            _ => return self.literal(open),
+        };
+        let start = self.text.len();
+        match self.source.as_bytes().get(self.at) {
+            Some(b'}') => {}
+            Some(b':') => {
+                self.at += 1;
+                let prefix = &self.source[open..self.at];
+                let stops = self.placeholders.len();
+                self.any(true);
+                if self.at == self.source.len() {
+                    // Like Monaco, keep the opening as text but retain the
+                    // completed placeholders inside the unfinished default.
+                    self.text.insert_str(start, prefix);
+                    for stop in &mut self.placeholders[stops..] {
+                        stop.range.start += prefix.len();
+                        stop.range.end += prefix.len();
                     }
-                    Some(b'|') => {
-                        self.at += 1;
-                        self.choice();
-                    }
-                    _ => self.literal(open),
+                    return;
                 }
             }
-            _ => self.literal(open),
+            Some(b'|') => {
+                self.at += 1;
+                let choices = self.choice();
+                if self.source.as_bytes().get(self.at) != Some(&b'}') {
+                    self.text.push_str(&self.source[open..self.at]);
+                    return;
+                }
+                if let Some(first) = choices.first() {
+                    self.text.push_str(first);
+                }
+                self.at += 1;
+                if let Some(number) = number {
+                    self.placeholders.push(Placeholder {
+                        number,
+                        range: start..self.text.len(),
+                        choices,
+                    });
+                }
+                return;
+            }
+            _ => return self.literal(open),
+        }
+        self.at += 1;
+        if let Some(number) = number {
+            self.placeholder(number, start);
         }
     }
 
@@ -211,53 +251,30 @@ impl Parser<'_> {
         }
     }
 
-    /// A choice at its first text: it goes in, the others are left out.
-    fn choice(&mut self) {
+    /// A choice's comma-separated options up to the closing `|`, unescaped
+    /// with choice rules (`\$`, `\}`, `\\`, `\,`, `\|`).
+    fn choice(&mut self) -> Vec<String> {
+        let mut choices = Vec::new();
+        let mut current = String::new();
         while let Some(c) = self.source[self.at..].chars().next() {
             match c {
                 '|' => {
                     self.at += 1;
-                    self.close_brace();
-                    return;
+                    choices.push(current);
+                    return choices;
                 }
                 ',' => {
                     self.at += 1;
-                    self.skip_choices();
-                    return;
+                    choices.push(std::mem::take(&mut current));
                 }
-                '\\' => self.escape(),
+                '\\' => Self::escape(self.source, &mut self.at, &mut current, true),
                 c => {
-                    self.text.push(c);
+                    current.push(c);
                     self.at += c.len_utf8();
                 }
             }
         }
-    }
-
-    /// The choices after the first, up to the closing `|}`.
-    fn skip_choices(&mut self) {
-        while let Some(c) = self.source[self.at..].chars().next() {
-            match c {
-                '\\' => {
-                    self.at += 1;
-                    if let Some(c) = self.source[self.at..].chars().next() {
-                        self.at += c.len_utf8();
-                    }
-                }
-                '|' => {
-                    self.at += 1;
-                    self.close_brace();
-                    return;
-                }
-                c => self.at += c.len_utf8(),
-            }
-        }
-    }
-
-    fn close_brace(&mut self) {
-        if self.source.as_bytes().get(self.at) == Some(&b'}') {
-            self.at += 1;
-        }
+        choices
     }
 
     fn number(&mut self) -> u32 {
@@ -278,6 +295,7 @@ impl Parser<'_> {
         self.placeholders.push(Placeholder {
             number,
             range: start..self.text.len(),
+            choices: Vec::new(),
         });
     }
 
@@ -310,21 +328,175 @@ mod tests {
                 Placeholder {
                     number: 2,
                     range: 2..5,
+                    choices: Vec::new(),
                 },
                 Placeholder {
                     number: 1,
                     range: 6..6,
+                    choices: Vec::new(),
                 },
             ]
         );
     }
 
+    /// Defaults nested past the depth read stay as written, on the stack of
+    /// a small thread too.
+    #[test]
+    fn deeply_nested_placeholders_stay_as_written() {
+        std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(|| {
+                let nested = |n: usize| format!("{}x{}", "${1:".repeat(n), "}".repeat(n));
+                assert_eq!(text(&nested(MAX_DEPTH)), "x");
+                assert!(text(&nested(MAX_DEPTH + 1)).starts_with("${1:x"));
+                assert!(text(&"${1:".repeat(50_000)).starts_with("${1:"));
+                assert!(text(&"${VAR:".repeat(50_000)).starts_with("${VAR:"));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
     #[test]
     fn choices_variables_and_nested_placeholders_use_their_text() {
+        let parsed = Parsed::parse(r"${1|one,two|} ${VAR:seen} $VAR ${2:outer ${3:inner}}");
+        assert_eq!(parsed.text, "one seen  outer inner");
         assert_eq!(
-            text(r"${1|one,two|} ${VAR:seen} $VAR ${2:outer ${3:inner}}"),
-            "one seen  outer inner"
+            parsed.placeholders[0],
+            Placeholder {
+                number: 1,
+                range: 0..3,
+                choices: vec!["one".into(), "two".into()],
+            }
         );
+        assert_eq!(
+            parsed.stops_with_choices(),
+            vec![
+                (
+                    std::iter::once(0..3).collect(),
+                    vec!["one".into(), "two".into()],
+                ),
+                (std::iter::once(10..21).collect(), Vec::new()),
+                (std::iter::once(16..21).collect(), Vec::new()),
+                (std::iter::once(21..21).collect(), Vec::new()),
+            ]
+        );
+    }
+
+    #[test]
+    fn commas_and_pipes_are_escapable_only_in_choices() {
+        let parsed = Parsed::parse(r"${1|甲\|乙\,丙,丁|}");
+        assert_eq!(parsed.text, "甲|乙,丙");
+        assert_eq!(
+            parsed.placeholders,
+            [Placeholder {
+                number: 1,
+                range: 0.."甲|乙,丙".len(),
+                choices: vec!["甲|乙,丙".into(), "丁".into()],
+            }]
+        );
+        let parsed = Parsed::parse(r"${1|a\\,b\|c|} end");
+        assert_eq!(parsed.text, "a\\ end");
+        assert_eq!(
+            parsed.placeholders,
+            [Placeholder {
+                number: 1,
+                range: 0..2,
+                choices: vec!["a\\".into(), "b|c".into()],
+            }]
+        );
+        assert_eq!(text(r"\,\| ${1:\,\|}"), r"\,\| \,\|");
+    }
+
+    #[test]
+    fn single_and_empty_choices_parse_without_losing_options() {
+        let single = Parsed::parse("${1|only|}");
+        assert_eq!(single.text, "only");
+        assert_eq!(single.placeholders[0].choices, vec!["only"]);
+
+        let empty = Parsed::parse("${1||}");
+        assert_eq!(empty.text, "");
+        assert_eq!(empty.placeholders[0].choices, vec![""]);
+
+        let mixed = Parsed::parse("${1|a,|} ${1|b,c|} $1");
+        assert_eq!(
+            mixed.stops_with_choices(),
+            vec![
+                (vec![0..1, 2..3, 4..4], vec!["a".into(), "".into()],),
+                (std::iter::once(4..4).collect(), Vec::new()),
+            ]
+        );
+
+        let later = Parsed::parse("${1:a} ${1|b,c|}");
+        assert_eq!(
+            later.stops_with_choices(),
+            vec![
+                (vec![0..1, 2..3], vec!["b".into(), "c".into()]),
+                (std::iter::once(3..3).collect(), Vec::new()),
+            ]
+        );
+    }
+
+    #[test]
+    fn unfinished_defaults_and_choices_stay_literal() {
+        for source in [
+            "${1:unfinished",
+            "${VAR:unfinished",
+            "${1|one,two",
+            "${1|one|",
+            "${1|one,two| tail",
+        ] {
+            let parsed = Parsed::parse(source);
+            assert_eq!(parsed.text, source);
+            assert!(parsed.placeholders.is_empty());
+        }
+    }
+
+    #[test]
+    fn unfinished_defaults_keep_completed_inner_stops() {
+        let parsed = Parsed::parse("${1:bar${2:foobar}");
+        assert_eq!(parsed.text, "${1:barfoobar");
+        assert_eq!(
+            parsed.placeholders,
+            [Placeholder {
+                number: 2,
+                range: 7..13,
+                choices: Vec::new(),
+            }]
+        );
+
+        let parsed = Parsed::parse("${1:bar${2|a,b|}");
+        assert_eq!(parsed.text, "${1:bara");
+        assert_eq!(
+            parsed.placeholders,
+            [Placeholder {
+                number: 2,
+                range: 7..8,
+                choices: vec!["a".into(), "b".into()],
+            }]
+        );
+
+        let parsed = Parsed::parse("${1:ok} ${2:甲 ${3:乙}");
+        assert_eq!(parsed.text, "ok ${2:甲 乙");
+        assert_eq!(
+            parsed.placeholders,
+            [
+                Placeholder {
+                    number: 1,
+                    range: 0..2,
+                    choices: Vec::new(),
+                },
+                Placeholder {
+                    number: 3,
+                    range: 11..14,
+                    choices: Vec::new(),
+                },
+            ]
+        );
+
+        let parsed = Parsed::parse("${VAR:a ${1:b}$0");
+        assert_eq!(parsed.text, "${VAR:a b");
+        assert_eq!(parsed.stops(), vec![vec![8..9], vec![9..9]]);
     }
 
     #[test]

@@ -37,6 +37,7 @@ on:
       - "crates/nsh-platform-apple/**"
       - "crates/nsh-platform-ios/**"
       - "crates/nsh-platform-macos/**"
+      - "crates/nsh-platform-windows/**"
       - "crates/xtask/**"
       - "examples/counter/**"
       - "examples/gallery/**"
@@ -114,10 +115,13 @@ jobs:
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
             xvfb xauth at-spi2-core python3 libxtst6 fonts-noto-color-emoji
+          # A headless Wayland compositor, for the tests that need Wayland.
+          sudo apt-get install -y --no-install-recommends sway
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: clippy
 
       # huacnlee/cargo, and the dependencies' builds: main's runs save
@@ -191,6 +195,19 @@ jobs:
           # Two global Alt+Right shortcuts run in order, not round robin as
           # mnemonics (#7329).
           dbus-run-session -- xvfb-run -a cargo test -p nsh-platform-linux --no-default-features --features dev --lib keymap::tests::alt_shortcuts -- --nocapture
+          # A window shown with a panel's token asks the compositor for no
+          # other (#8015; starts a headless sway of its own), and a newer
+          # press drops the token.
+          dbus-run-session -- xvfb-run -a cargo test -p nsh-platform-linux --no-default-features --features dev --lib -- --include-ignored --nocapture window::tests::a_token_is_the_only_activation_on_wayland window::tests::a_newer_press_drops_the_activation_token
+          # A window hidden after it was minimized once shows restored (#8647).
+          dbus-run-session -- xvfb-run -a cargo test -p nsh-platform-linux --no-default-features --features dev --lib window::tests::a_window_hidden_after_minimizing -- --ignored --nocapture
+          # An open overlay's popup the compositor took down shows again with
+          # the window's focus.
+          dbus-run-session -- xvfb-run -a cargo test -p nsh-platform-linux --no-default-features --features dev --lib popup::tests::a_popup_the_compositor -- --nocapture
+          # An overlay or menu opened while its window is in sway's
+          # scratchpad blocks nothing and shows with the window. Ubuntu
+          # 24.04's sway 1.9 places these popups; 1.10 and later do not.
+          dbus-run-session -- xvfb-run -a cargo test -p nsh-platform-linux --no-default-features --features dev --lib popup::tests::a_popup_opened -- --ignored --nocapture
 
       # The tests above linked it already, for the ones that run it
       # (`crates/nsh-cli/tests`): with other packages or none of the tests'
@@ -225,6 +242,8 @@ jobs:
           run examples/gallery/tests/environment.test.tsx --filter appearance
           # On the virtual display `nsh` starts itself.
           env -u DISPLAY -u WAYLAND_DISPLAY dbus-run-session -- ./target/debug/nsh test examples/counter --target linux --headless
+          env -u DISPLAY -u WAYLAND_DISPLAY dbus-run-session -- ./target/debug/nsh test examples/gallery/tests/popover-tab-order.test.tsx --target linux --headless
+          env -u DISPLAY -u WAYLAND_DISPLAY dbus-run-session -- ./target/debug/nsh test examples/gallery/tests/right-to-left-tab-order.test.tsx --target linux --headless
 
       # Match the GTK coverage above, but for the tests that ask a
       # window's native alert: `navigation`, and storage's clearing, read a

@@ -1024,7 +1024,10 @@ pub(crate) mod tests {
     use std::cell::Cell;
 
     use super::*;
+    #[cfg(not(feature = "link-gates"))]
     use crate::shader::Renderer;
+    #[cfg(feature = "link-gates")]
+    use crate::shader_real::Renderer;
 
     pub(crate) fn clear(
         device: &wgpu::Device,

@@ -16,7 +16,7 @@ use ropey::Rope;
 
 use super::{
     data::EditorPosition,
-    types::{Point, Selections},
+    types::{Point, Selection, Selections},
 };
 
 /// The undo steps kept; older ones are dropped.
@@ -384,13 +384,10 @@ impl Buffer {
     }
 
     /// Replaces the whole text as one undoable edit, changing only what
-    /// differs (the common prefix and suffix stay).
-    pub(crate) fn set_text(
-        &mut self,
-        text: &str,
-        before: &Selections,
-        after: &Selections,
-    ) -> Vec<Change> {
+    /// differs (the common prefix and suffix stay). `selections` stay with
+    /// their text; an end inside what was replaced keeps its distance from
+    /// where that starts, as far as the new text goes.
+    pub(crate) fn set_text(&mut self, text: &str, selections: &mut Selections) -> Vec<Change> {
         let text = normalize(text);
         let new = text.as_bytes();
         let old_len = self.len();
@@ -436,11 +433,41 @@ impl Buffer {
         while !text.is_char_boundary(new.len() - suffix) {
             suffix -= 1;
         }
-        let replacement = text[prefix..new.len() - suffix].to_string();
+        let new_end = new.len() - suffix;
+        let old_end = old_len - suffix;
+        if prefix == old_end && prefix == new_end {
+            self.last_span = None;
+            return Vec::new();
+        }
+        let before = selections.clone();
+        // With `with_next`, an offset where text was inserted goes after it.
+        let place = |offset: usize, with_next: bool| {
+            // At the end of the text, only what was replaced has an end to
+            // follow: a caret where text is appended stays.
+            let follows = offset >= old_end && (suffix > 0 || prefix < old_end);
+            if follows && (with_next || offset > prefix) {
+                offset - old_end + new_end
+            } else if offset <= prefix {
+                offset
+            } else {
+                let mut offset = offset.min(new_end);
+                while !text.is_char_boundary(offset) {
+                    offset -= 1;
+                }
+                offset
+            }
+        };
+        // What is inserted right before a selection is not selected.
+        selections.map(|s| Selection {
+            anchor: place(s.anchor, s.anchor < s.head),
+            head: place(s.head, s.head < s.anchor),
+            goal: None,
+        });
+        let replacement = text[prefix..new_end].to_string();
         self.edit(
-            vec![(prefix..old_len - suffix, replacement)],
-            before,
-            after,
+            vec![(prefix..old_end, replacement)],
+            &before,
+            selections,
             EditKind::Other,
         )
     }
@@ -765,7 +792,7 @@ fn saturate(value: usize) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{super::types::Selection, *};
+    use super::*;
 
     fn caret(at: usize) -> Selections {
         Selections::single(Selection::caret(at))
@@ -1218,9 +1245,55 @@ mod tests {
     }
 
     #[test]
+    fn set_text_keeps_selections_with_their_text() {
+        let after = |old: &str, new: &str, anchor, head| {
+            let mut selections = Selections::single(Selection::new(anchor, head));
+            Buffer::new(old).set_text(new, &mut selections);
+            let s = selections.primary();
+            (s.anchor, s.head)
+        };
+        // Before the change, and after it.
+        assert_eq!(after("abcd", "abcdef", 1, 4), (1, 4));
+        assert_eq!(after("abcd", "new\nabcd", 1, 3), (5, 7));
+        assert_eq!(after("new\nabcd", "abcd", 7, 5), (3, 1));
+        // Where text was inserted: a caret before it, a selection after it.
+        assert_eq!(after("abcd", "new\nabcd", 0, 0), (0, 0));
+        assert_eq!(after("abcd", "new\nabcd", 0, 2), (4, 6));
+        assert_eq!(after("abcd", "new\nabcd", 2, 0), (6, 4));
+        assert_eq!(after("abcd", "abXcd", 0, 2), (0, 2));
+        assert_eq!(after("abcd", "abcdef", 4, 4), (4, 4));
+        // Right after what was replaced, with text after it and without.
+        assert_eq!(after("abcd", "a---cd", 2, 2), (4, 4));
+        assert_eq!(after("ab", "other", 2, 2), (5, 5));
+        assert_eq!(after("ab", "other", 0, 2), (0, 5));
+        assert_eq!(after("a->", "a→", 3, 3), (4, 4));
+        // In what was replaced: the same distance in, on a char boundary.
+        assert_eq!(after("hello", "HELLO", 1, 3), (1, 3));
+        assert_eq!(after("hello", "HE", 1, 4), (1, 2));
+        assert_eq!(after("abcd", "a中d", 0, 2), (0, 1));
+        // Several: each with its text, and those that meet merge.
+        let mut selections = carets(&[1, 3, 5]);
+        let mut buffer = Buffer::new("ab\ncd");
+        buffer.set_text("ab\nnew\ncd", &mut selections);
+        assert_eq!(selections, carets(&[1, 3, 9]));
+        buffer.set_text("", &mut selections);
+        assert_eq!(selections, caret(0));
+    }
+
+    #[test]
+    fn undo_and_redo_of_set_text_restore_the_selections() {
+        let mut buffer = Buffer::new("abcd");
+        let mut selections = caret(2);
+        buffer.set_text("new\nabcd", &mut selections);
+        assert_eq!(selections, caret(6));
+        assert_eq!(buffer.undo().unwrap().1, caret(2));
+        assert_eq!(buffer.redo().unwrap().1, caret(6));
+    }
+
+    #[test]
     fn set_text_changes_only_the_difference() {
         let mut buffer = Buffer::new("let a = 1;\nlet b = 2;\n");
-        let changes = buffer.set_text("let a = 1;\nlet c = 3;\n", &caret(0), &caret(0));
+        let changes = buffer.set_text("let a = 1;\nlet c = 3;\n", &mut caret(0));
         assert_eq!(
             changes,
             vec![Change {
@@ -1241,7 +1314,7 @@ mod tests {
 
         // é and è share their first byte: the change starts at the char.
         let mut buffer = Buffer::new("aé");
-        let changes = buffer.set_text("aè", &caret(0), &caret(0));
+        let changes = buffer.set_text("aè", &mut caret(0));
         assert_eq!(
             changes,
             vec![Change {
@@ -1253,21 +1326,21 @@ mod tests {
 
         // 😀 (F0 9F 98 80) and 🙀 (F0 9F 99 80) share their last byte too.
         let mut buffer = Buffer::new("x😀y");
-        buffer.set_text("x🙀y", &caret(0), &caret(0));
+        buffer.set_text("x🙀y", &mut caret(0));
         assert_eq!(buffer.text(), "x🙀y");
 
         let mut buffer = Buffer::new("abab");
         assert_eq!(
-            buffer.set_text("ab", &caret(0), &caret(0)),
+            buffer.set_text("ab", &mut caret(0)),
             vec![Change {
                 range: 2..4,
                 new_len: 0
             }]
         );
-        assert!(buffer.set_text("ab", &caret(0), &caret(0)).is_empty());
-        buffer.set_text("x\r\nab", &caret(0), &caret(0));
+        assert!(buffer.set_text("ab", &mut caret(0)).is_empty());
+        buffer.set_text("x\r\nab", &mut caret(0));
         assert_eq!(buffer.text(), "x\nab");
-        buffer.set_text("", &caret(0), &caret(0));
+        buffer.set_text("", &mut caret(0));
         assert!(buffer.is_empty());
     }
 
@@ -1276,7 +1349,7 @@ mod tests {
         let text: String = (0..20_000).map(|i| format!("line {i}\n")).collect();
         let mut buffer = Buffer::new(&text);
         let changed = text.replacen("line 10000\n", "line ten thousand\n", 1);
-        let changes = buffer.set_text(&changed, &caret(0), &caret(0));
+        let changes = buffer.set_text(&changed, &mut caret(0));
         assert_eq!(changes.len(), 1);
         assert_eq!(buffer.text(), changed);
         let span = buffer.last_line_span().unwrap();
@@ -1291,7 +1364,7 @@ mod tests {
             let old = format!("{left}{before}{right}");
             let new = format!("{left}{after}{right}");
             let mut buffer = Buffer::new(&old);
-            let changes = buffer.set_text(&new, &caret(0), &caret(0));
+            let changes = buffer.set_text(&new, &mut caret(0));
             assert_eq!(
                 changes,
                 [Change {
@@ -1316,7 +1389,7 @@ mod tests {
             changed.replace_range(at..at + 1, "X");
             let mut buffer = Buffer::new(&text);
             let start = std::time::Instant::now();
-            let changes = buffer.set_text(&changed, &caret(0), &caret(0));
+            let changes = buffer.set_text(&changed, &mut caret(0));
             eprintln!(
                 "set_text at {at} of {} bytes: {:?}",
                 text.len(),

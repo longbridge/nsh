@@ -35,13 +35,29 @@ const LEVEL: i32 = 19;
 /// The largest window a patch may need, 2 GiB (`--long=31`).
 const WINDOW_LOG_MAX: u32 = 31;
 
-/// Writes into `out` the patch that makes `result` from `base`.
+/// The largest app, as a `.tar`, a desktop installs from a patch: as large
+/// as the largest window. [`make`] writes no patch over it.
+const APP_PATCH_LIMIT: u64 = 1 << WINDOW_LOG_MAX;
+
+/// The window that reaches from the end of a result of `result` bytes to
+/// the start of its base of `base` bytes, as far as one may reach.
+fn window_log(base: u64, result: u64) -> u32 {
+    let span = base.saturating_add(result).max(1);
+    (64 - (span - 1).leading_zeros()).clamp(20, WINDOW_LOG_MAX)
+}
+
+/// Writes into `out` the patch that makes `result` from `base`; fails for a
+/// result over 2 GiB, which no device patches to.
 pub fn make(base: &[u8], result: &[u8], out: impl Write) -> Result<(), Error> {
-    let span = (base.len() + result.len()).max(1) as u64;
-    let window_log = (64 - (span - 1).leading_zeros()).clamp(20, WINDOW_LOG_MAX);
+    let size = result.len() as u64;
+    if size > APP_PATCH_LIMIT {
+        return Err(Error::Download(format!(
+            "devices patch apps of at most {APP_PATCH_LIMIT} bytes unpacked, this is {size}"
+        )));
+    }
     let mut encoder = zstd::stream::write::Encoder::with_ref_prefix(out, LEVEL, base)?;
     encoder.long_distance_matching(true)?;
-    encoder.window_log(window_log)?;
+    encoder.window_log(window_log(base.len() as u64, result.len() as u64))?;
     encoder.set_pledged_src_size(Some(result.len() as u64))?;
     encoder.write_all(result)?;
     encoder.finish()?;
@@ -49,14 +65,44 @@ pub fn make(base: &[u8], result: &[u8], out: impl Write) -> Result<(), Error> {
 }
 
 /// Applies `patch` to `base` into `out`; fails unless what it wrote has the
-/// SHA-256 `result`.
+/// SHA-256 `result`. A package ([`package_base`]) is patched to at most
+/// [`PACKAGE_PATCH_LIMIT`] bytes, an app to at most 2 GiB: a patch that makes
+/// more is refused there.
 pub fn apply(base: &[u8], patch: impl Read, out: impl Write, result: &str) -> Result<(), Error> {
+    // A package's raw encoding starts with its magic, an app's `.tar` with
+    // the name `app/`.
+    let limit = if base.starts_with(b"NSHP") {
+        PACKAGE_PATCH_LIMIT
+    } else {
+        APP_PATCH_LIMIT
+    };
+    apply_within(base, patch, out, result, limit)
+}
+
+/// [`apply`], for a patch that may make at most `limit` bytes. One that asks
+/// for a larger window than [`make`] gives a result of `limit` bytes is
+/// refused before anything is decompressed: a few bytes can ask for 2 GiB of
+/// memory.
+fn apply_within(
+    base: &[u8],
+    patch: impl Read,
+    out: impl Write,
+    result: &str,
+    limit: u64,
+) -> Result<(), Error> {
     let bad = |e: io::Error| Error::Download(format!("the patch does not apply: {e}"));
     let mut decoder = zstd::stream::read::Decoder::with_ref_prefix(io::BufReader::new(patch), base)
         .map_err(bad)?;
-    decoder.window_log_max(WINDOW_LOG_MAX).map_err(bad)?;
+    decoder
+        .window_log_max(window_log(base.len() as u64, limit))
+        .map_err(bad)?;
     let mut out = Hashing::new(out);
-    io::copy(&mut decoder, &mut out).map_err(bad)?;
+    io::copy(&mut decoder.by_ref().take(limit), &mut out).map_err(bad)?;
+    if decoder.read(&mut [0]).map_err(bad)? != 0 {
+        return Err(Error::Download(format!(
+            "the patch makes more than {limit} bytes"
+        )));
+    }
     let actual = out.finish()?;
     if actual != result.to_ascii_lowercase() {
         return Err(Error::Download(format!(
@@ -122,15 +168,19 @@ mod app {
     };
 
     use super::Hashing;
-    use crate::Error;
+    use crate::{
+        Error,
+        install::{STAGING, installer_owned},
+    };
 
     /// Writes `app` (a directory or `.app`) into `out` as a patch's reference
     /// and returns its SHA-256: entries in byte order under `app/`, every mode,
-    /// owner and time the same. Skips AppleDouble files (`._<name>`) and what
-    /// the updater leaves in an app (`.nsh-updater-…`).
+    /// owner and time the same. Skips AppleDouble files (`._<name>`), what
+    /// the updater leaves in an app (`.nsh-updater-…`) and the uninstaller
+    /// that a Windows installer writes beside the app's files.
     pub fn base(app: &Path, out: impl Write) -> Result<String, Error> {
         let mut out = Hashing::new(out);
-        write_tree(app, "app", false, &mut out)?;
+        write_tree(app, "app", true, &mut out)?;
         Ok(out.finish()?)
     }
 
@@ -143,14 +193,14 @@ mod app {
             .and_then(|name| name.to_str())
             .ok_or_else(|| Error::Install(format!("{}: no file name", app.display())))?;
         let mut out = Hashing::new(out);
-        write_tree(app, name, true, &mut out)?;
+        write_tree(app, name, false, &mut out)?;
         Ok(out.finish()?)
     }
 
-    fn write_tree(root: &Path, name: &str, modes: bool, out: impl Write) -> Result<(), Error> {
+    fn write_tree(root: &Path, name: &str, base: bool, out: impl Write) -> Result<(), Error> {
         let mut tar = tar::Builder::new(out);
         tar.follow_symlinks(false);
-        append(&mut tar, root, name, modes)?;
+        append(&mut tar, root, name, base)?;
         tar.into_inner()?.flush()?;
         Ok(())
     }
@@ -166,11 +216,13 @@ mod app {
         header
     }
 
+    /// Appends `path` as `name`; for a `base`, without what an installed app
+    /// has and the publisher's copy of it has not.
     fn append<W: Write>(
         tar: &mut tar::Builder<W>,
         path: &Path,
         name: &str,
-        modes: bool,
+        base: bool,
     ) -> Result<(), Error> {
         let meta = fs::symlink_metadata(path)?;
         if meta.file_type().is_symlink() {
@@ -191,13 +243,17 @@ mod app {
                         path.display()
                     )));
                 };
-                if child.starts_with("._") || child.starts_with(crate::install::STAGING) {
+                let top = !name.contains('/');
+                if child.starts_with("._")
+                    || child.starts_with(STAGING)
+                    || (base && top && installer_owned(&entry))
+                {
                     continue;
                 }
-                append(tar, &path.join(child), &format!("{name}/{child}"), modes)?;
+                append(tar, &path.join(child), &format!("{name}/{child}"), base)?;
             }
         } else {
-            let mode = if modes && executable(&meta) {
+            let mode = if !base && executable(&meta) {
                 0o755
             } else {
                 0o644
@@ -397,6 +453,49 @@ mod tests {
         assert!(package_identity(b"NSHP not a package").is_err());
     }
 
+    #[test]
+    fn a_patch_makes_no_more_than_its_limit() {
+        let base = b"base".repeat(1000);
+        // Compresses to a few kilobytes at most.
+        let result = vec![0u8; 8 << 20];
+        let sha = crate::sha256(&result);
+        let mut patch = Vec::new();
+        make(&base, &result, &mut patch).unwrap();
+        assert!(patch.len() < 10_000, "{} bytes", patch.len());
+
+        let size = result.len() as u64;
+        let mut out = Vec::new();
+        apply_within(&base, &patch[..], &mut out, &sha, size).unwrap();
+        assert_eq!(out, result);
+
+        let mut out = Vec::new();
+        let refused = apply_within(&base, &patch[..], &mut out, &sha, size - 1).unwrap_err();
+        assert!(refused.to_string().contains("makes more than"), "{refused}");
+        assert_eq!(out.len() as u64, size - 1);
+    }
+
+    /// A frame of a few bytes that asks for a window of 2 GiB: within
+    /// [`PACKAGE_PATCH_LIMIT`] it is refused before anything is allocated.
+    #[test]
+    fn a_patch_asks_for_no_larger_window_than_its_result_needs() {
+        // Magic, no content size, `window_log` 31, and one last raw block
+        // of a byte.
+        let frame = [0x28, 0xB5, 0x2F, 0xFD, 0x00, 0xA8, 0x09, 0x00, 0x00, b'A'];
+        let sha = crate::sha256(b"A");
+        let mut out = Vec::new();
+        assert!(apply_within(b"base", &frame[..], &mut out, &sha, PACKAGE_PATCH_LIMIT).is_err());
+        assert!(out.is_empty());
+        // `apply` knows a package by its base.
+        assert!(apply(b"NSHP base", &frame[..], &mut out, &sha).is_err());
+        assert!(out.is_empty());
+
+        // 64 MiB is what the largest base and result need.
+        let largest = PACKAGE_PATCH_LIMIT;
+        assert_eq!(window_log(largest, largest), 26);
+        assert_eq!(window_log(0, 0), 20);
+        assert_eq!(window_log(u64::MAX, u64::MAX), WINDOW_LOG_MAX);
+    }
+
     /// A package a newer `nsh` wrote, with a file kind this runtime does not
     /// know, is a base as any other: its size is read, not its files.
     #[test]
@@ -428,12 +527,25 @@ mod tests {
         let two = app(&dir.join("two"), b"main v1", None);
         fs::rename(&two, dir.join("two/Renamed")).unwrap();
         let two = dir.join("two/Renamed");
-        // What the updater and macOS leave in an app does not count.
+        // What the updater, macOS and an installer leave in an app does not count.
         fs::write(two.join(".nsh-updater-old-pal"), b"x").unwrap();
         fs::write(two.join("assets/._app.js"), b"x").unwrap();
+        fs::write(two.join("unins000.exe"), b"x").unwrap();
+        fs::write(two.join("unins000.dat"), b"x").unwrap();
         let (mut a, mut b) = (Vec::new(), Vec::new());
         assert_eq!(base(&one, &mut a).unwrap(), base(&two, &mut b).unwrap());
         assert_eq!(a, b);
+        // An app that ships files of those names is installed with them.
+        let mut installed = Vec::new();
+        tree(&two, &mut installed).unwrap();
+        let mut entries = tar::Archive::new(&installed[..]);
+        assert!(
+            entries.entries().unwrap().any(|e| e
+                .unwrap()
+                .path()
+                .unwrap()
+                .ends_with("unins000.exe"))
+        );
         fs::write(two.join("pal"), b"main v2").unwrap();
         assert_ne!(
             base(&one, io::sink()).unwrap(),

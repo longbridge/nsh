@@ -90,7 +90,7 @@ mount(() => (
 | `"playback"` | 照常发声 | 暂停，视频暂停、播完或移除后恢复 |
 | `"mixWithOthers"` | 照常发声 | 继续播放 |
 
-设置在视频播放期间生效。在 iOS 上，第一个这样的视频开始播放时，会把 `AVAudioSession` 设为 `playback` 类别、`spokenAudio` 模式（`"mixWithOthers"` 时与其他应用混音）；没有这样的视频在播放后，会话恢复原来的设置，被暂停的应用可以继续播放；`"default"` 保持应用（或嵌入 NSH 的应用）自己设置的会话。在 Android 上，播放器的声音标记为语音，`"playback"` 的视频在播放期间持有音频焦点：其他应用拿走焦点时（来电、导航提示）它暂停，焦点回来后继续播放。在 Android 上修改 `audioSession` 会重新打开视频源。桌面平台和 Web 像播放其他视频一样播放声音。
+设置在视频播放期间生效。在 iOS 上，第一个这样的视频开始播放时，会把 `AVAudioSession` 设为 `playback` 类别、`spokenAudio` 模式（`"mixWithOthers"` 时与其他应用混音）；没有这样的视频在播放后，会话恢复原来的设置，被暂停的应用可以继续播放；`"default"` 保持应用（或嵌入 NSH 的应用）自己设置的会话。在 Android 上，播放器的声音标记为语音，`"playback"` 的视频在播放期间持有音频焦点：其他应用拿走焦点时（来电、导航提示）它暂停，焦点回来后继续播放。应用在后台时，`"default"` 的视频会暂停，回到前台后继续播放；另外两种仍会发声。在 Android 上修改 `audioSession` 会重新打开视频源。桌面平台和 Web 像播放其他视频一样播放声音。
 
 ```tsx
 <Video src="asset:/greeting.m4a" audioSession="playback" />

@@ -276,13 +276,31 @@ fn Mention(props: MentionProps) -> impl IntoElement {
     }))
 }
 
-/// The placeholder and JS's holder are not the app's views: the
-/// content's `verticalAlign` places the render in its line.
-#[test]
-fn a_render_in_a_paragraph_sits_by_its_contents_vertical_align() {
+/// A [`Mention`] in a box of the component's own (as `TextView` places an
+/// image's, which takes its press).
+#[component]
+fn FramedMention(props: MentionProps) -> impl IntoElement {
+    text("Hi ").child(
+        view()
+            .max_w(relative(1.0))
+            .__pass_position(true)
+            .child(dynamic(move || -> Option<Rendered> {
+                props
+                    .render_item
+                    .get()
+                    .map(|r| r.render("a", "Ann".to_owned()))
+            })),
+    )
+}
+
+/// Component `C` with JS's answer to its render: a holder (10) of the
+/// app's view, a chip (12) styled `chip`.
+fn core_with_mention<C: crate::element::Component<Props = MentionProps>>(
+    chip: &[(&str, StyleValue<'_>)],
+) -> (Core<FakeEngine>, MountBatch) {
     let mut c = core();
     let mut registry = Registry::new();
-    registry.register::<Mention>();
+    registry.register::<C>();
     c.set_components(registry);
     apply(
         &mut c,
@@ -293,7 +311,7 @@ fn a_render_in_a_paragraph_sits_by_its_contents_vertical_align() {
             },
             Op::SetProp {
                 id: 2,
-                prop: Prop::Component(std::any::type_name::<Mention>().into()),
+                prop: Prop::Component(std::any::type_name::<C>().into()),
             },
             Op::SetProp {
                 id: 2,
@@ -314,17 +332,6 @@ fn a_render_in_a_paragraph_sits_by_its_contents_vertical_align() {
     );
     c.commit().unwrap();
     assert_eq!(asked(&mut c), ["$render a Ann"]);
-    // JS's holder (10) of the content, a chip (12) set in the middle.
-    let chip = |align: &'static str| {
-        style_op(
-            12,
-            &[
-                ("width", StyleValue::Number(30.0)),
-                ("height", StyleValue::Number(20.0)),
-                ("verticalAlign", StyleValue::Str(align)),
-            ],
-        )
-    };
     apply(
         &mut c,
         vec![
@@ -340,7 +347,7 @@ fn a_render_in_a_paragraph_sits_by_its_contents_vertical_align() {
                 id: 12,
                 tag: Tag::View,
             },
-            chip("middle"),
+            style_op(12, chip),
             Op::Insert {
                 parent: 10,
                 child: 12,
@@ -353,28 +360,419 @@ fn a_render_in_a_paragraph_sits_by_its_contents_vertical_align() {
             },
         ],
     );
-    c.commit().unwrap();
-    let place = parent_of(&c, 10).unwrap();
-    let paragraph = parent_of(&c, place).unwrap();
-    let align = |c: &mut Core<FakeEngine>| {
-        let layout = c.nodes[c.key(paragraph).unwrap() as usize].layout.unwrap();
-        let cx = c.text_cx(layout);
-        assert_eq!(cx.text.attachments.len(), 1);
-        cx.alignments.get(cx.text.attachments[0].index)
-    };
-    assert_eq!(align(&mut c), crate::VerticalAlign::Middle);
-    // A change of the content's builds the text again.
-    apply(&mut c, vec![chip("text-top")]);
     let batch = c.commit().unwrap();
-    assert!(
-        batch
-            .items
-            .iter()
-            .any(|i| matches!(i, MountItem::Text { id, .. } if *id == paragraph)),
-        "{:?}",
-        batch.items
+    (c, batch)
+}
+
+/// The placeholder, JS's holder and a box of the component's own around
+/// them are not the app's views: the content's `verticalAlign` and
+/// `copyText` count for the render in its line.
+#[test]
+fn a_render_in_a_paragraph_sits_by_its_contents_vertical_align() {
+    fn check<C: crate::element::Component<Props = MentionProps>>() {
+        let chip = |align: &'static str| {
+            [
+                ("width", StyleValue::Number(30.0)),
+                ("height", StyleValue::Number(20.0)),
+                ("verticalAlign", StyleValue::Str(align)),
+            ]
+        };
+        let aligned = |c: &mut Core<FakeEngine>, batch: &MountBatch| {
+            let (paragraph, text) = batch
+                .items
+                .iter()
+                .find_map(|i| match i {
+                    MountItem::Text { id, text, .. } => Some((*id, text.clone())),
+                    _ => None,
+                })
+                .expect("the text is built again");
+            let layout = c.nodes[c.key(paragraph).unwrap() as usize].layout.unwrap();
+            assert_eq!(text.attachments.len(), 1);
+            let align = c.text_cx(layout).alignments.get(text.attachments[0].index);
+            (align, text.copied_text(0..text.len_utf16()))
+        };
+        let (mut c, batch) = core_with_mention::<C>(&chip("middle"));
+        let name = std::any::type_name::<C>();
+        assert_eq!(
+            aligned(&mut c, &batch),
+            (crate::VerticalAlign::Middle, "Hi ".to_owned()),
+            "{name}"
+        );
+        // A change of the content's builds the text again.
+        apply(&mut c, vec![style_op(12, &chip("text-top"))]);
+        let batch = c.commit().unwrap();
+        assert_eq!(
+            aligned(&mut c, &batch).0,
+            crate::VerticalAlign::TextTop,
+            "{name}"
+        );
+        apply(
+            &mut c,
+            vec![Op::SetProp {
+                id: 12,
+                prop: Prop::CopyText(Some("@ann".into())),
+            }],
+        );
+        let batch = c.commit().unwrap();
+        assert_eq!(aligned(&mut c, &batch).1, "Hi @ann", "{name}");
+    }
+    check::<Mention>();
+    check::<FramedMention>();
+}
+
+/// The percentages of a render's content in a paragraph are of the
+/// paragraph's width, though the boxes around it are as wide as it is.
+#[test]
+fn a_render_in_a_paragraph_takes_its_share_of_the_paragraphs_width() {
+    fn sizes(batch: &MountBatch) -> ((f32, f32), (f32, f32)) {
+        let chip = frame_of(batch, 12).expect("the content's frame").size;
+        let attached = batch.items.iter().find_map(|i| match i {
+            MountItem::Text { text, .. } => text.attachments.first(),
+            _ => None,
+        });
+        let attached = attached.expect("the text is built again");
+        (
+            (chip.width.0, chip.height.0),
+            (attached.width.0, attached.height.0),
+        )
+    }
+    fn check<C: crate::element::Component<Props = MentionProps>>() {
+        let name = std::any::type_name::<C>();
+        // 320 points of text: half of them, in a shape of its own, beside
+        // a margin.
+        let (mut c, batch) = core_with_mention::<C>(&[
+            ("width", StyleValue::Str("50%")),
+            ("aspectRatio", StyleValue::Number(2.0)),
+            ("marginLeft", StyleValue::Number(10.0)),
+        ]);
+        assert_eq!(sizes(&batch), ((160.0, 80.0), (170.0, 80.0)), "{name}");
+        // A new width of the text.
+        c.set_viewport(size_pt(200.0, 480.0));
+        let batch = c.commit().unwrap();
+        assert_eq!(sizes(&batch), ((100.0, 50.0), (110.0, 50.0)), "{name}");
+        // Held to a share of it.
+        apply(
+            &mut c,
+            vec![style_op(
+                12,
+                &[
+                    ("width", StyleValue::Number(400.0)),
+                    ("maxWidth", StyleValue::Str("25%")),
+                    ("height", StyleValue::Number(20.0)),
+                ],
+            )],
+        );
+        let batch = c.commit().unwrap();
+        assert_eq!(sizes(&batch), ((50.0, 20.0), (50.0, 20.0)), "{name}");
+    }
+    check::<Mention>();
+    check::<FramedMention>();
+    // A maximum of more than all of it, which the text has room for.
+    let (_, batch) = core_with_mention::<Mention>(&[
+        ("width", StyleValue::Number(700.0)),
+        ("maxWidth", StyleValue::Str("150%")),
+        ("height", StyleValue::Number(20.0)),
+    ]);
+    assert_eq!(sizes(&batch), ((480.0, 20.0), (480.0, 20.0)));
+}
+
+/// A view whose limits are percentages keeps its width where they leave it as
+/// it is, also after a width of the text that they did not.
+#[test]
+fn a_render_in_a_paragraph_keeps_the_width_its_shares_allow() {
+    let width = |c: &mut Core<FakeEngine>, text: f32| {
+        c.set_viewport(size_pt(text, 480.0));
+        let batch = c.commit().unwrap();
+        frame_of(&batch, 12)
+            .expect("the content's frame")
+            .size
+            .width
+            .0
+    };
+    // At most half as much again as the text.
+    let (mut c, _) = core_with_mention::<Mention>(&[
+        ("width", StyleValue::Number(300.0)),
+        ("maxWidth", StyleValue::Str("150%")),
+        ("height", StyleValue::Number(20.0)),
+    ]);
+    for (text, wide) in [(100.0, 150.0), (240.0, 300.0), (160.0, 240.0)] {
+        assert_eq!(width(&mut c, text), wide, "in {text}");
+    }
+    // At least a fifth of it.
+    let (mut c, _) = core_with_mention::<Mention>(&[
+        ("width", StyleValue::Number(40.0)),
+        ("minWidth", StyleValue::Str("20%")),
+        ("height", StyleValue::Number(20.0)),
+    ]);
+    for (text, wide) in [(150.0, 40.0), (400.0, 80.0), (100.0, 40.0)] {
+        assert_eq!(width(&mut c, text), wide, "in {text}");
+    }
+}
+
+/// A [`Mention`] with a width of its own.
+#[component]
+fn SizedMention(props: MentionProps) -> impl IntoElement {
+    text("Hi ").child(dynamic(move || -> Option<Rendered> {
+        let render = props.render_item.get();
+        render.map(|r| r.render("a", "Ann".to_owned()).w(px(100.0)))
+    }))
+}
+
+/// A [`Mention`] with a limit of its own.
+#[component]
+fn LimitedMention(props: MentionProps) -> impl IntoElement {
+    text("Hi ").child(dynamic(move || -> Option<Rendered> {
+        let render = props.render_item.get();
+        render.map(|r| r.render("a", "Ann".to_owned()).max_w(px(100.0)))
+    }))
+}
+
+/// A [`Mention`] with a padding of its own.
+#[component]
+fn PaddedMention(props: MentionProps) -> impl IntoElement {
+    text("Hi ").child(dynamic(move || -> Option<Rendered> {
+        let render = props.render_item.get();
+        render.map(|r| r.render("a", "Ann".to_owned()).p(px(10.0)))
+    }))
+}
+
+/// A [`Mention`] as wide as its height and proportions make it.
+#[component]
+fn ShapedMention(props: MentionProps) -> impl IntoElement {
+    text("Hi ").child(dynamic(move || -> Option<Rendered> {
+        let render = props.render_item.get();
+        render.map(|r| {
+            let place = r.render("a", "Ann".to_owned());
+            place.h(px(50.0)).aspect_ratio(2.0)
+        })
+    }))
+}
+
+/// A [`Mention`] in a column of a width of its own.
+#[component]
+fn GridMention(props: MentionProps) -> impl IntoElement {
+    text("Hi ").child(dynamic(move || -> Option<Rendered> {
+        let render = props.render_item.get();
+        render.map(|r| {
+            let place = r.render("a", "Ann".to_owned());
+            place.grid().grid_template_columns("100px")
+        })
+    }))
+}
+
+/// Where a box around a render's content has a width, a limit, a padding or
+/// a column of its own, the content's percentages are of what that leaves.
+#[test]
+fn a_render_in_a_paragraph_takes_its_share_of_a_sized_box_around_it() {
+    fn check<C: crate::element::Component<Props = MentionProps>>(room: f32) {
+        let name = std::any::type_name::<C>();
+        let width = |chip: [(&str, StyleValue<'_>); 2]| {
+            let height = ("height", StyleValue::Number(20.0));
+            let (_, batch) = core_with_mention::<C>(&[chip[0], chip[1], height]);
+            let chip = frame_of(&batch, 12).expect("the content's frame");
+            chip.size.width.0
+        };
+        let half = ("width", StyleValue::Str("50%"));
+        let wide = ("width", StyleValue::Number(400.0));
+        let held = ("maxWidth", StyleValue::Str("100%"));
+        assert_eq!(width([half, held]), room / 2.0, "{name}");
+        assert_eq!(width([wide, held]), room, "{name}");
+    }
+    check::<SizedMention>(100.0);
+    check::<ShapedMention>(100.0);
+    check::<LimitedMention>(100.0);
+    check::<GridMention>(100.0);
+    // 320 points of text less 20.
+    check::<PaddedMention>(300.0);
+    // Out of the flow, of the box it is placed in: 20 points of padding.
+    let (_, batch) = core_with_mention::<PaddedMention>(&[
+        ("position", StyleValue::Str("absolute")),
+        ("width", StyleValue::Str("50%")),
+        ("height", StyleValue::Number(20.0)),
+    ]);
+    assert_eq!(frame_of(&batch, 12).unwrap().size.width.0, 10.0);
+}
+
+/// A maximum that is a share of the paragraph's width narrows a render's
+/// content only where the content is wider. One of all the width costs no
+/// layout elsewhere, also in a paragraph that was narrower before.
+#[test]
+fn a_render_in_a_paragraph_is_narrowed_only_where_it_is_wider_than_its_maximum() {
+    fn run<C: crate::element::Component<Props = MentionProps>>(
+        chip: &[(&str, StyleValue<'_>)],
+    ) -> ([Option<f32>; 4], u64) {
+        let mut c = core_with_mention::<C>(chip).0;
+        let bar = [
+            ("width", StyleValue::Number(40.0)),
+            ("height", StyleValue::Number(10.0)),
+        ];
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 13,
+                    tag: Tag::View,
+                },
+                style_op(13, &bar),
+                Op::Insert {
+                    parent: 12,
+                    child: 13,
+                    before: None,
+                },
+            ],
+        );
+        c.commit().unwrap();
+        let seen = [30.0, 300.0, 280.0, 30.0].map(|width| {
+            c.set_viewport(size_pt(width, 480.0));
+            c.layout.computed = 0;
+            let batch = c.commit().unwrap();
+            let view = frame_of(&batch, 12).map(|f| f.size.width.0);
+            (view, c.layout.computed)
+        });
+        // The view's widths, and the layouts from one width with room for it
+        // to another.
+        (seen.map(|(view, _)| view), seen[2].1)
+    }
+    fn check<C: crate::element::Component<Props = MentionProps>>() {
+        let own = ("width", StyleValue::Number(40.0));
+        let all = ("maxWidth", StyleValue::Str("100%"));
+        let half = ("maxWidth", StyleValue::Str("50%"));
+        let (_, layouts) = run::<C>(&[own]);
+        for chip in [&[own, all][..], &[all]] {
+            let widths = [Some(30.0), Some(40.0), None, Some(30.0)];
+            assert_eq!(run::<C>(chip), (widths, layouts));
+        }
+        for chip in [&[own, half][..], &[half]] {
+            let widths = [Some(15.0), Some(40.0), None, Some(15.0)];
+            assert_eq!(run::<C>(chip).0, widths);
+        }
+    }
+    check::<Mention>();
+    check::<FramedMention>();
+}
+
+/// A view (12) styled `chip` straight in a text (2).
+fn core_with_view_in_text(chip: &[(&str, StyleValue<'_>)]) -> Core<FakeEngine> {
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Text,
+            },
+            Op::Create {
+                id: 12,
+                tag: Tag::View,
+            },
+            style_op(12, chip),
+            Op::Insert {
+                parent: 2,
+                child: 12,
+                before: None,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
     );
-    assert_eq!(align(&mut c), crate::VerticalAlign::TextTop);
+    c
+}
+
+/// A view in a paragraph is as wide as it is rounded to where its margin
+/// puts it, which another width of the paragraph changes: so is its room in
+/// the text, which its margin is part of.
+#[test]
+fn a_view_in_a_paragraph_is_rounded_where_its_margin_puts_it() {
+    let mut c = core_with_view_in_text(&[
+        ("width", StyleValue::Number(100.4)),
+        ("height", StyleValue::Number(20.0)),
+        ("marginLeft", StyleValue::Str("10%")),
+    ]);
+    let mut widths = Vec::new();
+    for width in [320.0, 324.0] {
+        c.set_viewport(size_pt(width, 480.0));
+        let batch = c.commit().unwrap();
+        let frame = frame_of(&batch, 12).expect("the view's frame");
+        let room = batch.items.iter().find_map(|i| match i {
+            MountItem::Text { text, .. } => text.attachments.first(),
+            _ => None,
+        });
+        widths.push((frame.size.width.0, room.map(|r| r.width.0)));
+    }
+    assert_eq!(widths, [(100.0, Some(132.0)), (101.0, Some(133.0))]);
+}
+
+/// The margins of what a render shows in a paragraph count for it in its
+/// line, through the holders around it, until they are taken off.
+#[test]
+fn a_render_in_a_paragraph_keeps_room_for_its_contents_margins() {
+    let chip = |left, right| {
+        [
+            ("width", StyleValue::Number(30.0)),
+            ("height", StyleValue::Number(20.0)),
+            ("marginLeft", StyleValue::Number(left)),
+            ("marginRight", StyleValue::Number(right)),
+        ]
+    };
+    let (mut c, batch) = core_with_mention::<Mention>(&chip(8.0, 4.0));
+    let room = |batch: &MountBatch| {
+        let sent = batch.items.iter().rev().find_map(|i| match i {
+            MountItem::Text { text, .. } => text.attachments.first().map(|a| a.width.0),
+            _ => None,
+        });
+        sent.expect("the text is sent")
+    };
+    assert_eq!(room(&batch), 42.0);
+    apply(&mut c, vec![style_op(12, &chip(0.0, 0.0))]);
+    assert_eq!(room(&c.commit().unwrap()), 30.0);
+}
+
+/// A view in a paragraph whose padding is a share of the paragraph's width
+/// holds its content elsewhere in another width, though its size stays.
+#[test]
+fn a_view_in_a_paragraph_moves_its_content_with_its_padding() {
+    let chip = [
+        ("width", StyleValue::Number(100.0)),
+        ("height", StyleValue::Number(20.0)),
+        ("paddingLeft", StyleValue::Str("10%")),
+    ];
+    let in_text = core_with_view_in_text(&chip);
+    let rendered = core_with_mention::<Mention>(&chip).0;
+    let framed = core_with_mention::<FramedMention>(&chip).0;
+    for (name, mut c) in [
+        ("a view", in_text),
+        ("a render", rendered),
+        ("a render in a box", framed),
+    ] {
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 13,
+                    tag: Tag::View,
+                },
+                style_op(
+                    13,
+                    &[
+                        ("width", StyleValue::Number(10.0)),
+                        ("height", StyleValue::Number(10.0)),
+                    ],
+                ),
+                Op::Insert {
+                    parent: 12,
+                    child: 13,
+                    before: None,
+                },
+            ],
+        );
+        let left = |batch: MountBatch| frame_of(&batch, 13).map(|f| f.origin.x.0);
+        assert_eq!(left(c.commit().unwrap()), Some(32.0), "{name}");
+        c.set_viewport(size_pt(200.0, 480.0));
+        assert_eq!(left(c.commit().unwrap()), Some(20.0), "{name}");
+    }
 }
 
 #[component]

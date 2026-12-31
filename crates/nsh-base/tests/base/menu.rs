@@ -23,12 +23,17 @@ use std::{
 };
 
 use nsh_base::{
-    ContextMenuEvents, MenuButtonItem, MenuEvent, SubmenuEvent, context_menu, dialog, input, menu,
-    menu_item, submenu, toolbar, toolbar_group,
+    ContextMenuEvents, MenuButtonItem, MenuEvent, PopoverEvent, SubmenuEvent, context_menu, dialog,
+    input, menu, menu_item, popover, submenu, toolbar, toolbar_group,
 };
 use nsh_core::{
     Checked, Command, MountItem, NodeId, Size,
-    element::Root,
+    element::{
+        Root,
+        desktop::{open_window, window},
+        next_frame,
+    },
+    keyboard::KeyEvent,
     platform::{CONTEXT_MENU_COMPONENT, Idiom, Os},
     prelude::*,
 };
@@ -1113,6 +1118,252 @@ fn a_choice_that_moves_the_focus_out_of_the_menu_keeps_it_there() {
     }
 }
 
+/// A popup with a Rename choice that makes a field with `autoFocus`, as one
+/// that starts editing in place does; the popup's `open` is the app's when
+/// `controlled` (the field is then made in the commit that closes it). The
+/// text logs the focus the trigger and the field take and lose.
+#[derive(Clone, PartialEq, Props)]
+struct EditPopupProps {
+    controlled: bool,
+    popover: bool,
+    /// The field is in a dialog the choice opens, not on the page.
+    in_dialog: bool,
+    /// The field is hidden: it cannot take the focus.
+    hidden: bool,
+}
+
+#[component]
+fn EditPopup(props: EditPopupProps) -> impl IntoElement {
+    let (in_dialog, hidden) = (props.in_dialog, props.hidden);
+    let log = signal(String::from("focus"));
+    let note = move |what: &'static str| log.update(|log| log.push_str(what));
+    let (open, editing) = (signal(false), signal(false));
+    let trigger = view()
+        .test_id("actions")
+        .w(px(80.0))
+        .h(px(30.0))
+        .on_focus(move |_: &()| note(" trigger"))
+        .child(text("Actions"));
+    let popup = if props.popover {
+        let mut popover = popover();
+        if props.controlled {
+            popover =
+                popover
+                    .open(move || Some(open.get()))
+                    .on_open_change(move |e: &PopoverEvent| {
+                        if let PopoverEvent::OpenChange(next, _) = e {
+                            open.set(*next);
+                        }
+                    });
+        }
+        popover
+            .trigger(trigger)
+            .child(
+                view()
+                    .test_id("rename")
+                    .on_press(move || {
+                        editing.set(true);
+                        open.set(false);
+                    })
+                    .child(text("Rename")),
+            )
+            .into_element()
+    } else {
+        let mut menu = menu();
+        if props.controlled {
+            menu = menu
+                .open(move || Some(open.get()))
+                .on_open_change(move |e: &MenuEvent| {
+                    if let MenuEvent::OpenChange(next, _) = e {
+                        open.set(*next);
+                    }
+                });
+        }
+        menu.trigger(trigger)
+            .child(
+                menu_item()
+                    .on_select(move || editing.set(true))
+                    .child(text("Rename")),
+            )
+            .into_element()
+    };
+    view()
+        .pt(px(100.0))
+        .pl(px(40.0))
+        .child(
+            // Configured again as the choice is made, it does not ask for
+            // the focus again.
+            input()
+                .auto_focus(true)
+                .placeholder(move || if editing.get() { "Renaming" } else { "Name" })
+                .w(px(120.0))
+                .h(px(30.0)),
+        )
+        .child(popup)
+        .child(when(
+            move || editing.get(),
+            move || {
+                let field = input()
+                    .test_id("field")
+                    .auto_focus(true)
+                    .w(px(120.0))
+                    .h(px(30.0))
+                    .on_focus(move |_: &()| note(" field"))
+                    .on_blur(move |_: &()| note(" blur"));
+                if in_dialog {
+                    dialog().label("Rename").child(field).into_element()
+                } else {
+                    view()
+                        .style_when(move || hidden, |s| s.invisible())
+                        .child(field)
+                        .into_element()
+                }
+            },
+        ))
+        .child(text(move || log.get()))
+}
+
+/// Opens an [`EditPopup`] on `os` and chooses Rename, with the pointer or
+/// the keys, the focus in the field before the trigger as it opens. What the log
+/// says since it opened, whether what is typed then is the field's, and
+/// how many views the choice told to take the focus.
+fn choose_rename(props: EditPopupProps, os: Os, pointer: bool) -> (String, bool, usize) {
+    let popover = props.popover;
+    let mut app = start_on(
+        nsh_testing::windowed_root_with::<EditPopup>(move || props.clone()),
+        os,
+    );
+    if pointer {
+        app.app.press("id:actions").unwrap();
+        app.app.wait_for("Rename").unwrap();
+        app.app.hover("text:Rename").unwrap();
+    } else {
+        app.app.press_key("tab").unwrap();
+        app.app.press_key("enter").unwrap();
+        app.app.wait_for("Rename").unwrap();
+        if popover {
+            // Unlike a menu, it leaves the focus on its trigger.
+            app.app.press_key("tab").unwrap();
+        }
+    }
+    let focuses = |app: &App| {
+        let commands = app.app.screen().commands().iter();
+        commands.filter(|(_, c)| *c == Command::Focus).count()
+    };
+    let told = focuses(&app);
+    let log = |app: &App| {
+        let texts = app.app.screen().texts();
+        let log = texts.iter().find(|t| t.starts_with("focus"));
+        log.expect("the log").to_string()
+    };
+    let before = log(&app);
+    if pointer {
+        app.app.press("text:Rename").unwrap();
+    } else {
+        app.app.press_key("enter").unwrap();
+    }
+    app.app.wait(std::time::Duration::from_millis(100)).unwrap();
+    let after = log(&app)[before.len()..].to_string();
+    let told = focuses(&app) - told;
+    app.app.press_key("x").unwrap();
+    let typed = app.app.screen().input_field_text("id:field").unwrap() == Some("x");
+    (after, typed, told)
+}
+
+#[test]
+fn a_choice_that_makes_an_auto_focused_field_leaves_the_focus_in_it() {
+    // #7994: the field takes the focus with no command of the app's, and
+    // the popup closing in the same commit took it back.
+    let mut wrong = Vec::new();
+    for os in [Os::Windows, Os::Linux, Os::MacOs] {
+        for controlled in [false, true] {
+            for (popover, in_dialog) in [(false, false), (false, true), (true, false), (true, true)]
+            {
+                // Only the app closes a popover on a press in it.
+                if popover && !controlled {
+                    continue;
+                }
+                for pointer in [true, false] {
+                    let props = EditPopupProps {
+                        controlled,
+                        popover,
+                        in_dialog,
+                        hidden: false,
+                    };
+                    let took = choose_rename(props, os, pointer);
+                    if took != (" field".to_owned(), true, 0) {
+                        wrong.push(format!(
+                            "{os:?}, controlled {controlled}, popover {popover}, \
+                             in_dialog {in_dialog}, pointer {pointer}: {took:?}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_choice_that_makes_a_hidden_auto_focused_field_gives_the_focus_back() {
+    // The field takes no focus while hidden: the trigger gets it.
+    for controlled in [false, true] {
+        let props = EditPopupProps {
+            controlled,
+            popover: false,
+            in_dialog: false,
+            hidden: true,
+        };
+        let (log, ..) = choose_rename(props, Os::Linux, false);
+        assert!(
+            log.ends_with(" trigger"),
+            "controlled {controlled}: {log:?}"
+        );
+    }
+}
+
+/// A menu whose choice opens a window with a field that has `autoFocus`.
+#[component]
+fn FindMenu() -> impl IntoElement {
+    menu()
+        .trigger(
+            view()
+                .test_id("actions")
+                .w(px(80.0))
+                .h(px(30.0))
+                .child(text("Actions")),
+        )
+        .child(
+            menu_item()
+                .on_select(|| {
+                    open_window(window().id("find").content(|| input().auto_focus(true)));
+                })
+                .child(text("Find")),
+        )
+}
+
+#[test]
+fn a_choice_that_makes_an_auto_focused_field_in_a_window_gives_the_focus_back() {
+    // Each window has its own focus: the page's goes back to the trigger.
+    let mut app = start_on(nsh_testing::windowed_root::<FindMenu>(), Os::Linux);
+    app.app.press_key("tab").unwrap();
+    app.app.press_key("enter").unwrap();
+    app.app.wait_for("Find").unwrap();
+    let trigger = app.app.screen().press_target("id:actions").unwrap();
+    let told = |app: &App| {
+        let commands = app.app.screen().commands().iter();
+        commands
+            .filter(|(id, c)| Some(*id) == trigger && *c == Command::Focus)
+            .count()
+    };
+    let before = told(&app);
+    app.app.press_key("enter").unwrap();
+    app.app.wait(std::time::Duration::from_millis(300)).unwrap();
+    let made = app.seen.lock().unwrap().items.join("\n");
+    assert!(made.contains("auto_focus: true"), "the window opened");
+    assert_eq!(told(&app), before + 1);
+}
+
 /// A More menu whose Delete item opens a dialog confirming with Return,
 /// as a destructive choice asks first. The text logs what was done.
 #[component]
@@ -1336,6 +1587,150 @@ fn an_item_made_again_under_a_still_pointer_leaves_the_keys_a_start() {
     app.app.press_key("down").unwrap();
     app.app.press_key("space").unwrap();
     app.app.wait_for("text:chose:Open").unwrap();
+}
+
+/// A menu whose app moves the focus itself: F5 makes the items again and
+/// focuses the first, F6 makes them again and focuses the last, F7 focuses
+/// the middle one as it is. The texts say the item chosen last, the one the
+/// app focused last, and how often the items were made.
+#[component]
+fn RemadeMenu() -> impl IntoElement {
+    let (chose, at) = (signal("none"), signal("none"));
+    let made = signal(1u32);
+    let (open, save, quit) = (element_ref(), element_ref(), element_ref());
+    let focus = move |label: &'static str, node: ElementRef, again: bool| {
+        if again {
+            made.update(|n| *n += 1);
+        }
+        drop(spawn(async move {
+            next_frame().await;
+            node.focus();
+            next_frame().await;
+            at.set(label);
+        }));
+    };
+    let item = move |label: &'static str, node: ElementRef| {
+        menu_item()
+            .element_ref(&node)
+            .accessibility_label(label)
+            .on_select(move || chose.set(label))
+            .child(text(label))
+    };
+    view()
+        .pt(px(100.0))
+        .pl(px(40.0))
+        .child(
+            menu()
+                .trigger(view().w(px(80.0)).h(px(30.0)).child(text("File")))
+                .child(
+                    view()
+                        .on_key_down(move |e: &KeyEvent| match e.key.as_str() {
+                            "F5" | "f5" => focus("Open", open, true),
+                            "F6" | "f6" => focus("Quit", quit, true),
+                            "F7" | "f7" => focus("Save", save, false),
+                            _ => {}
+                        })
+                        .child(dynamic(move || {
+                            made.get();
+                            view()
+                                .child(item("Open", open))
+                                .child(item("Save", save))
+                                .child(item("Quit", quit))
+                        })),
+                ),
+        )
+        .child(text(move || format!("chose:{}", chose.get())))
+        .child(text(move || format!("at:{}", at.get())))
+        .child(text(move || format!("made:{}", made.get())))
+}
+
+/// [`RemadeMenu`], opened from the keyboard: the focus is on Open. On
+/// Linux, whose test platform sends the key presses to the focused view.
+fn open_remade_menu() -> App {
+    let mut app = start_on(nsh_testing::windowed_root::<RemadeMenu>(), Os::Linux);
+    app.app.press_key("tab").unwrap();
+    app.app.press_key("enter").unwrap();
+    app.app.wait_for("Open").unwrap();
+    app
+}
+
+#[test]
+fn a_key_that_stays_on_its_item_leaves_nothing_for_a_later_return() {
+    // The keys before the last ask for the item that has the focus
+    // already, so no focus comes for them. The app then moves the focus,
+    // with or without making the items again: Return chooses the item with
+    // the focus, not the one those keys asked for.
+    for (keys, chosen) in [
+        (&["home", "f5"][..], "Open"),
+        (&["pageup", "f5"][..], "Open"),
+        (&["end", "end", "f6"][..], "Quit"),
+        (&["end", "pagedown", "f6"][..], "Quit"),
+        (&["home", "f7"][..], "Save"),
+        (&["pageup", "f7"][..], "Save"),
+        (&["end", "end", "f7"][..], "Save"),
+        (&["end", "pagedown", "f7"][..], "Save"),
+    ] {
+        let mut app = open_remade_menu();
+        for key in keys {
+            app.app.press_key(key).unwrap();
+        }
+        app.app
+            .wait_for(&format!("text:at:{chosen}"))
+            .unwrap_or_else(|e| panic!("{keys:?}: {e}"));
+        app.app.press_key("enter").unwrap();
+        app.app
+            .wait_for(&format!("text:chose:{chosen}"))
+            .unwrap_or_else(|e| panic!("{keys:?}: {e}"));
+    }
+}
+
+#[test]
+fn return_chooses_the_focused_item_when_the_one_the_keys_moved_to_is_gone() {
+    // Down and F5 in one batch: the item Down moves to is made again
+    // before the focus comes to it, and the app focuses the first one.
+    let mut app = open_remade_menu();
+    app.app.press_keys(&["down", "f5"]).unwrap();
+    app.app.wait_for("text:made:2").unwrap();
+    app.app.wait_for("text:at:Open").unwrap();
+    app.app.press_key("enter").unwrap();
+    app.app.wait_for("text:chose:Open").unwrap();
+}
+
+#[test]
+fn return_typed_ahead_chooses_the_item_the_last_key_moves_to() {
+    // One batch: no focus has come when Return is pressed. Up and Home
+    // come back to Open, which still has it.
+    for (keys, chosen) in [
+        (&["down", "enter"][..], "Save"),
+        (&["end", "enter"][..], "Quit"),
+        (&["home", "down", "enter"][..], "Save"),
+        (&["down", "up", "enter"][..], "Open"),
+        (&["down", "home", "enter"][..], "Open"),
+        (&["down", "home", "down", "enter"][..], "Save"),
+    ] {
+        let mut app = open_remade_menu();
+        app.app.press_keys(keys).unwrap();
+        app.app
+            .wait_for(&format!("text:chose:{chosen}"))
+            .unwrap_or_else(|e| panic!("{keys:?}: {e}"));
+    }
+}
+
+#[test]
+fn keys_typed_there_and_back_leave_nothing_for_a_later_return() {
+    // Down and Up in one batch, back to the item with the focus.
+    for (key, chosen) in [("f5", "Open"), ("f7", "Save")] {
+        let mut app = open_remade_menu();
+        app.app.press_keys(&["down", "up"]).unwrap();
+        app.app.press_key(key).unwrap();
+        app.app
+            .wait_for(&format!("text:at:{chosen}"))
+            .unwrap_or_else(|e| panic!("{key}: {e}"));
+        app.app.press_key("enter").unwrap();
+        app.app
+            .wait_for(&format!("text:chose:{chosen}"))
+            .unwrap_or_else(|e| panic!("{key}: {e}"));
+    }
 }
 
 /// A document whose context menu's first item is disabled: New

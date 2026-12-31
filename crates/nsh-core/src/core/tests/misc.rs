@@ -693,6 +693,45 @@ fn controls_exclude_held_modals_under_display_none() {
 }
 
 #[test]
+fn an_app_is_laid_out_in_the_direction_of_the_language_it_shows() {
+    use crate::platform::{Languages, LocaleSettings};
+    let lays_out = |translations: &[&str], languages: &[&str], rtl: bool, explicit: bool| {
+        let texts = translations
+            .iter()
+            .map(|language| (language.to_string(), Default::default()));
+        let mut c = core();
+        c.set_translations(crate::i18n::Translations::from_map(texts.collect()));
+        let languages = Languages::parse(languages.iter().copied()).unwrap();
+        c.lays_out_rtl(&crate::platform::Environment {
+            locale: languages.first(),
+            locale_settings: LocaleSettings {
+                languages,
+                ..Default::default()
+            },
+            rtl,
+            explicit_direction: explicit,
+            ..Default::default()
+        })
+    };
+    let lays_out_rtl = |translations: &[&str], languages: &[&str], rtl: bool| {
+        lays_out(translations, languages, rtl, false)
+    };
+    // The user's Arabic, and an app that shows English in its place.
+    assert!(lays_out_rtl(&["ar", "en"], &["ar-SA", "en-US"], true));
+    assert!(!lays_out_rtl(&["en", "zh-CN"], &["ar-SA"], true));
+    // Their second language, where the app has no French.
+    assert!(lays_out_rtl(&["ar", "en"], &["fr-FR", "ar-MA"], false));
+    // Without translations, the user's first.
+    assert!(lays_out_rtl(&[], &["ar-SA"], true));
+    // A direction that is not their language's stays.
+    assert!(lays_out_rtl(&["en"], &["en-US"], true));
+    assert!(!lays_out_rtl(&["ar"], &["ar-SA"], false));
+    // So does a page's own that is the same.
+    assert!(lays_out(&["en"], &["ar-SA"], true, true));
+    assert!(!lays_out(&["ar"], &["en-US", "ar-SA"], false, true));
+}
+
+#[test]
 fn right_to_left_layouts() {
     let mut c = core();
     let n = |v: f32| StyleValue::Number(v);
@@ -1196,6 +1235,51 @@ fn a_node_joining_a_group_in_a_state_reads_it() {
 }
 
 #[test]
+fn a_leaf_is_restyled_by_a_group_it_joins_or_leaves_only_for_a_state_it_reads() {
+    use crate::tailwind::state::HOVERED;
+    let mut c = core();
+    // A disabled handle in a hovered card: its line reads the handle's
+    // hover, a label the card's.
+    view_with_classes(&mut c, 2, "group/card");
+    views_in(&mut c, &[(3, 2, "group h-8")]);
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: 3,
+            prop: Prop::Native(NativeProp::Disabled(true)),
+        }],
+    );
+    c.set_states(2, HOVERED);
+    c.commit().unwrap();
+    let work = |c: &mut Core<FakeEngine>| c.components.group_work.replace((0, 0)).1;
+    let line = "h-4 opacity-100 group-hover:opacity-50";
+    let label = "h-4 opacity-100 group-hover/card:opacity-30";
+
+    work(&mut c);
+    views_in(&mut c, &[(10, 3, line)]);
+    let batch = c.commit();
+    assert_eq!(opacity_of(&batch, 10), None);
+    assert_eq!(work(&mut c), 0);
+    // The card is hovered beyond the handle, which is in no state it reads.
+    views_in(&mut c, &[(11, 3, label)]);
+    let batch = c.commit();
+    assert_eq!(opacity_of(&batch, 11), Some(0.3));
+    assert_eq!(work(&mut c), 1);
+
+    let out = |child| Op::Insert {
+        parent: ROOT_ID,
+        child,
+        before: None,
+    };
+    apply(&mut c, vec![out(10), out(11)]);
+    let batch = c.commit();
+    assert_eq!(opacity_of(&batch, 10), None);
+    assert_eq!(opacity_of(&batch, 11), Some(1.0));
+    assert_eq!(work(&mut c), 1);
+    c.assert_group_readers_counted();
+}
+
+#[test]
 fn a_groups_change_restyles_only_the_readers_of_what_changed() {
     use crate::tailwind::state::{FOCUSED, HOVERED};
     // A long list in a `group`: its hover restyles the few views that read
@@ -1327,6 +1411,52 @@ fn untracked_states_are_forgotten() {
         view_style_of(&batch, 2).unwrap().background_color,
         Color(0xffff_ffff)
     );
+}
+
+/// A platform that has not heard yet that a view stopped tracking a state
+/// still reports it: a press that selects a tab takes its `hover:` away,
+/// and its release goes out before the platform applies that batch.
+#[test]
+fn late_reports_of_untracked_states_are_dropped() {
+    use crate::tailwind::state::{FOCUSED, HOVERED, PRESSED};
+    const WHITE: Color = Color(0xffff_ffff);
+    // The ground and the opacity it shows, after a commit.
+    let mut shown = (WHITE, 1.0);
+    let mut show = move |c: &mut Core<FakeEngine>| {
+        if let Some(style) = c.commit().and_then(|batch| view_style_of(&batch, 2)) {
+            shown = (style.background_color, style.opacity);
+        }
+        shown
+    };
+    let idle = "bg-white hover:bg-red-500 focus:opacity-50 active:opacity-70";
+    let chosen = "bg-white focus:opacity-50 active:opacity-70";
+    let mut c = core();
+    view_with_classes(&mut c, 2, idle);
+    assert_eq!(show(&mut c), (WHITE, 1.0));
+    c.set_states(2, HOVERED | PRESSED | FOCUSED);
+    let (red, opacity) = show(&mut c);
+    assert!(red != WHITE && opacity == 0.7);
+
+    apply(&mut c, vec![class_op(2, chosen)]);
+    assert_eq!(show(&mut c), (WHITE, 0.7));
+    // The release, with the hover the platform still knows of. The states
+    // the view does track are taken.
+    c.set_states(2, HOVERED | FOCUSED);
+    assert_eq!(show(&mut c), (WHITE, 0.5));
+    // The platform applies the batch and forgets the hover: the pointer
+    // leaves unreported.
+    apply(&mut c, vec![class_op(2, idle)]);
+    assert_eq!(show(&mut c), (WHITE, 0.5));
+    // Tracked again, a pointer over it is reported and shows.
+    c.set_states(2, HOVERED | FOCUSED);
+    assert_eq!(show(&mut c), (red, 0.5));
+
+    // The same for a press: `active:` gone while the button is down.
+    apply(&mut c, vec![class_op(2, "bg-white hover:bg-red-500")]);
+    show(&mut c);
+    c.set_states(2, PRESSED);
+    apply(&mut c, vec![class_op(2, "bg-white active:bg-red-500")]);
+    assert_eq!(show(&mut c), (WHITE, 1.0));
 }
 
 #[test]
@@ -1528,6 +1658,7 @@ fn pressed_current_and_level_decode_from_js() {
         ("dialog", R::Dialog),
         ("alertdialog", R::AlertDialog),
         ("tabpanel", R::TabPanel),
+        ("splitter", R::Splitter),
     ] {
         assert_eq!(role(name), r);
     }

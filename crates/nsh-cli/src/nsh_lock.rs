@@ -48,16 +48,14 @@ pub(crate) fn registry_packages(lock: &str, names: &[&str]) -> Vec<String> {
 }
 
 /// Moves the packages of `names` that the workspace `ws`'s lock still takes
-/// from crates.io onto the patches its manifest has for them, then warns
-/// about any Cargo keeps on crates.io: an app crate asks for a version the
-/// patched nsh (`version`) does not satisfy, and the build would mix two
-/// nsh cores.
-pub(crate) fn follow_patches(ws: &Path, names: &[&str], version: &str) {
+/// from crates.io onto the patches its manifest has for them. Returns the
+/// ones Cargo keeps on crates.io ([`warn_unpatched`]).
+pub(crate) fn follow_patches(ws: &Path, names: &[&str]) -> Vec<String> {
     let lock = ws.join("Cargo.lock");
     let read = || std::fs::read_to_string(&lock).unwrap_or_default();
     let stale = registry_packages(&read(), names);
     if stale.is_empty() {
-        return;
+        return stale;
     }
     let mut cmd = crate::rust_app::cargo_command();
     cmd.arg("update")
@@ -69,7 +67,13 @@ pub(crate) fn follow_patches(ws: &Path, names: &[&str], version: &str) {
     // Cargo's own output names every package it moves; a failure shows
     // again, with the reason, when the build resolves the workspace.
     let _ = cmd.stdout(Stdio::null()).stderr(Stdio::null()).status();
-    let left = registry_packages(&read(), names);
+    registry_packages(&read(), names)
+}
+
+/// Warns about the packages `left` on crates.io by [`follow_patches`]: an
+/// app crate asks for a version the patched nsh (`version`) does not
+/// satisfy, and the build would mix two nsh cores.
+pub(crate) fn warn_unpatched(left: &[String], version: &str) {
     if !left.is_empty() {
         eprintln!(
             "warning: {} still come from crates.io, not from nsh {version} that builds the app: \

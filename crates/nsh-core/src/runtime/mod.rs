@@ -17,7 +17,7 @@ use crate::element::Registry;
 mod accessibility;
 mod android;
 mod app_settings;
-mod audio;
+pub(crate) mod audio;
 mod clipboard;
 mod desktop;
 mod desktop_files;
@@ -48,6 +48,13 @@ pub use updater::{
     UpdaterHost, UpdaterSink, UpdaterTransport, prompt_for_update, set_android_updater,
     set_update_presenter, set_updater_transport, updater_transport,
 };
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    feature = "websocket",
+    feature = "websocket-gate"
+))]
+#[doc(hidden)]
+pub use websocket::install_native_websocket;
 
 /// Whether this build has `nsh/updater` (the `updater` feature), so
 /// [`UpdaterHost::host_profile`] exists. `nsh-engine` checks it at compile

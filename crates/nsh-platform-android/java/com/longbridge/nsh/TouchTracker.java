@@ -14,7 +14,8 @@ import java.util.ArrayList;
  * also shows the pressed style and ripple of views that have one but no
  * press handler, so they never take the click from the view around them
  * that handles it. A finger is tracked when the view under it, or one
- * around it, listens to touches.
+ * around it, listens to touches. The pan of a `panActivation` with an edge
+ * is decided here for the others too, so the scroll views inside wait for it.
  */
 final class TouchTracker {
     private static int nextId;
@@ -26,6 +27,8 @@ final class TouchTracker {
     // Reused for every event that maps a touch into a feedback view.
     private final Matrix toView = new Matrix();
     private final float[] point = new float[2];
+    /** Where a report finds the root and a finger's view in the window (px): kept, as it runs for every move. */
+    private final int[] rootAt = new int[2], at = new int[2];
 
     private static final class Feedback {
         View view;
@@ -39,6 +42,8 @@ final class TouchTracker {
     private int gateId, gatePointer, gateState = 2;
     private float[] gateOffsets;
     private float gateX, gateY;
+    /** The scroll views inside an edge pan, along its axis, that wait for the gate to decide. */
+    private final ArrayList<ScrollBox> waiting = new ArrayList<>();
 
     private static final class Tracked {
         int pointer, id, target;
@@ -54,6 +59,12 @@ final class TouchTracker {
          * the root), pressure, tiltX, tiltY and time (uptime ms); empty once reported.
          */
         double[] history = NO_HISTORY;
+        /** Takes a point of the root into {@code view}, set by a report that says {@link #mapped}. */
+        final Matrix into = new Matrix();
+        boolean mapped;
+        /** Whether a transform is around {@code view}, as of {@link Mounter#transformChanges} {@link #asked}. */
+        boolean transformed;
+        int asked = -1;
     }
 
     /** Doubles per merged sample in {@link Tracked#history}. */
@@ -79,16 +90,25 @@ final class TouchTracker {
             case MotionEvent.ACTION_POINTER_DOWN: {
                 if (action == MotionEvent.ACTION_DOWN) {
                     tracked.clear();
-                    mounter.touchDown(e.getRawX(), e.getRawY());
+                    endGate();
+                    mounter.touchDown(e.getRawX(), e.getRawY(), e.getDownTime());
+                } else {
+                    // Two fingers may zoom or scroll what is under them: nothing waits for an edge pan then.
+                    if (tracked.isEmpty() && gateState == 0) endGate();
+                    stopWaiting();
                 }
-                if (mounter.touchListeners == 0) return observing;
                 int i = e.getActionIndex();
-                Tracked t = hit(e.getX(i), e.getY(i));
-                if (t == null) return observing;
+                Tracked t = mounter.touchListeners == 0 ? null : hit(e.getX(i), e.getY(i));
+                if (t == null) {
+                    if (action == MotionEvent.ACTION_DOWN && mounter.hasPanActivations()) {
+                        findGate(target(root, e.getX(), e.getY()), false, e);
+                    }
+                    return observing;
+                }
                 t.pointer = e.getPointerId(i);
                 t.id = nextId++;
                 tracked.add(t);
-                if (action == MotionEvent.ACTION_DOWN) findGate(t, e.getX(i), e.getY(i), e.getRawX(), e.getRawY());
+                if (action == MotionEvent.ACTION_DOWN) findGate(t.view, true, e);
                 update(e);
                 report(0, new int[] {t.id}, true, -1, e.getEventTime());
                 return true;
@@ -96,7 +116,12 @@ final class TouchTracker {
             case MotionEvent.ACTION_MOVE: {
                 mounter.touchMoved(e.getRawX(), e.getRawY(),
                         android.view.ViewConfiguration.get(root.getContext()).getScaledTouchSlop());
-                if (tracked.isEmpty()) return false;
+                if (tracked.isEmpty()) {
+                    // A view around took the touch: the pan can no longer start.
+                    if (gateState == 0 && gate instanceof Box && !((Box) gate).took(e.getDownTime())) endGate();
+                    decideGate(e);
+                    return false;
+                }
                 if (!update(e)) return false;
                 int[] all = new int[tracked.size()];
                 for (int i = 0; i < all.length; i++) all[i] = tracked.get(i).id;
@@ -117,7 +142,9 @@ final class TouchTracker {
                     tracked.remove(i);
                     break;
                 }
-                if (tracked.isEmpty()) endGate();
+                // Its finger lifted: an undecided gate is over, an activated one lasts until no finger is tracked.
+                boolean gone = pointer == gatePointer || e.findPointerIndex(gatePointer) < 0;
+                if (action == MotionEvent.ACTION_UP || gone && (gateState == 0 || tracked.isEmpty())) endGate();
                 return false;
             }
             case MotionEvent.ACTION_CANCEL:
@@ -139,8 +166,7 @@ final class TouchTracker {
         int action = e.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN) {
             cancelFeedback();
-            View target = deepest(root, e.getX(), e.getY());
-            for (View v = target; v != null; ) {
+            for (View v = target(root, e.getX(), e.getY()); v != null; ) {
                 if (v instanceof Node) {
                     int id = ((Node) v).nodeId();
                     // The first real handler owns its feedback, as a text's
@@ -194,8 +220,7 @@ final class TouchTracker {
      * when the view is no longer under this root.
      */
     private boolean toView(View view, MotionEvent e) {
-        toView.reset();
-        if (!toRoot(view, toView) || !toView.invert(toView)) return false;
+        if (!into(root, view, toView)) return false;
         point[0] = e.getX();
         point[1] = e.getY();
         toView.mapPoints(point);
@@ -203,13 +228,38 @@ final class TouchTracker {
         return true;
     }
 
-    /** Maps a descendant's coordinates to this root using APIs available on Android 9. */
-    private boolean toRoot(View view, Matrix transform) {
+    /**
+     * Sets {@code into} to what takes a point of {@code root} into {@code view}, through the scrolls and transforms
+     * between them; false when the view is not under that root, or a transform flattens it.
+     */
+    private static boolean into(View root, View view, Matrix into) {
+        into.reset();
+        return toRoot(root, view, into) && into.invert(into);
+    }
+
+    /** Takes {@code point} of {@code root} into {@code view} ({@link #into}), or leaves it and returns false. */
+    static boolean toLocal(View root, View view, float[] point) {
+        Matrix into = new Matrix();
+        if (!into(root, view, into)) return false;
+        into.mapPoints(point);
+        return true;
+    }
+
+    /** Takes {@code point} of {@code view} into {@code root} around it, or leaves it and returns false. */
+    static boolean fromLocal(View root, View view, float[] point) {
+        Matrix out = new Matrix();
+        if (!toRoot(root, view, out)) return false;
+        out.mapPoints(point);
+        return true;
+    }
+
+    /** Maps a descendant's coordinates to {@code root}'s using APIs available on Android 9. */
+    static boolean toRoot(View root, View view, Matrix transform) {
         if (view == root) return true;
         ViewParent parent = view.getParent();
         if (!(parent instanceof View)) return false;
         View p = (View) parent;
-        if (!toRoot(p, transform)) return false;
+        if (!toRoot(root, p, transform)) return false;
         transform.preTranslate(view.getLeft() - p.getScrollX(), view.getTop() - p.getScrollY());
         transform.preConcat(Skew.matrix(view));
         return true;
@@ -224,10 +274,18 @@ final class TouchTracker {
         feedback.clear();
     }
 
+    /** A responder took the touches on {@code v} as they moved: the pressed styles and ripples in it end. */
+    void endFeedback(View v) {
+        for (Feedback f : feedback) if (Mounter.within(f.view, v)) f.press.cancel();
+    }
+
     /** A native gesture took the touches: JS gets a cancel and no more of them. */
     void cancelAll() {
         cancelFeedback();
-        if (tracked.isEmpty()) return;
+        if (tracked.isEmpty()) {
+            endGate();
+            return;
+        }
         int[] all = new int[tracked.size()];
         for (int i = 0; i < all.length; i++) all[i] = tracked.get(i).id;
         // No event: the cancel is now (a native gesture took the touches).
@@ -236,21 +294,35 @@ final class TouchTracker {
         endGate();
     }
 
-    /** The view with a `panActivation` around the first finger's target, if any, that a finger going down at the
-     * screen point ({@code rawX}, {@code rawY}) may start. */
-    private void findGate(Tracked t, float x, float y, float rawX, float rawY) {
+    /** {@code page} is on its way out: the touches end if a finger went down in it. */
+    void cancelIn(View page) {
+        endFeedback(page);
+        boolean in = gate != null && Mounter.within(gate, page);
+        for (int i = 0; i < tracked.size() && !in; i++) in = Mounter.within(tracked.get(i).view, page);
+        if (in) cancelAll();
+    }
+
+    /**
+     * The view with a `panActivation` around {@code target}, the view under the first finger, that a finger going
+     * down as {@code e} says may start. Of a finger that is not {@code tracked}, only an edge pan: its own native pan
+     * decides any other (`Box.panStarts`), after the scroll views inside.
+     */
+    private void findGate(View target, boolean tracked, MotionEvent e) {
         endGate();
-        for (View v = t.view; v != null; ) {
-            if (v instanceof Node) {
+        for (View v = target; v != null; ) {
+            // Not the box that clips a shadowed view's children, which has the view's id: the pan is the view's own.
+            if (v instanceof Node && !(v instanceof Box && ((Box) v).contentWrapper)) {
                 float[] offsets = mounter.panActivation(((Node) v).nodeId());
-                if (offsets != null && startsAt(offsets, v, rawX, rawY, mounter.density)) {
+                if (offsets != null && (offsets[5] >= 0 ? followed(v, tracked) : tracked)
+                        && startsAt(offsets, v, e.getRawX(), e.getRawY(), mounter.density)) {
                     gate = v;
                     gateId = ((Node) v).nodeId();
                     gateOffsets = offsets;
-                    gatePointer = t.pointer;
-                    gateX = x;
-                    gateY = y;
+                    gatePointer = e.getPointerId(0);
+                    gateX = e.getX();
+                    gateY = e.getY();
                     gateState = 0;
+                    if (offsets[5] >= 0) waitInside(target);
                     return;
                 }
             }
@@ -258,6 +330,34 @@ final class TouchTracker {
             ViewParent p = v.getParent();
             v = p instanceof View ? (View) p : null;
         }
+    }
+
+    /**
+     * Whether a pan or a responder of {@code v} follows its `panActivation` (`nsh_core::input::gate_activation`):
+     * without one (a drawer with its pan off) the views inside keep the drags. No responder hears a finger that is
+     * not {@code tracked}.
+     */
+    private boolean followed(View v, boolean tracked) {
+        return tracked && mounter.wants(((Node) v).nodeId(), Native.TOUCH) || v instanceof Box && ((Box) v).pannable();
+    }
+
+    /**
+     * Makes the scroll views from {@code target} up to the gate that scroll along its axis wait: they start past the
+     * touch slop, before the pan's offset, and would take the drags from the edge.
+     */
+    private void waitInside(View target) {
+        boolean horizontal = axis(gateOffsets) == 1;
+        for (View v = target; v != gate; v = (View) v.getParent()) {
+            if (v instanceof ScrollBox && ((ScrollBox) v).scrollsAlong(horizontal)) {
+                ((ScrollBox) v).gateWaits = true;
+                waiting.add((ScrollBox) v);
+            }
+        }
+    }
+
+    private void stopWaiting() {
+        for (int i = 0; i < waiting.size(); i++) waiting.get(i).gateWaits = false;
+        waiting.clear();
     }
 
     /**
@@ -271,13 +371,39 @@ final class TouchTracker {
         float d = mounter.density;
         Boolean decision = decideActivation(gateOffsets, (e.getX(i) - gateX) / d, (e.getY(i) - gateY) / d);
         if (decision == null) return -1;
-        if (!decision) {
+        if (decision) for (int w = 0; w < waiting.size(); w++) waiting.get(w).comeToRest();
+        // They see this move: blocked if the pan activated, else free to scroll for the whole drag.
+        stopWaiting();
+        if (!decision || innerScrollTakes(e, i)) {
             gateState = 2;
             return -1;
         }
         gateState = 1;
         mounter.gateBlock(gate);
         return gateId;
+    }
+
+    /**
+     * Whether the drag about to activate the gate's pan stays with a scroll view inside it. A quick finger can pass
+     * the pan's offset in the same move as a scroll view's touch slop: one that can still move for the drag keeps it,
+     * as it does when a slower finger lets it start first. Not one across the pan's one axis (a vertical list in a
+     * sideways pan): it has only the drags the pan fails on. An edge pan has the drags from its edge ({@link #waitInside}).
+     */
+    private boolean innerScrollTakes(MotionEvent e, int pointer) {
+        if (gateOffsets[5] >= 0) return false;
+        float dx = e.getX(pointer) - gateX, dy = e.getY(pointer) - gateY;
+        int axis = axis(gateOffsets);
+        if (axis != 0 && (axis == 1) != (Math.abs(dx) > Math.abs(dy))) return false;
+        return Box.scrollTakes(gate, e.getDownTime(), dx, dy);
+    }
+
+    /** `PanActivation::axis`: the one axis the pan of a `panActivation` is for, 1 horizontal, 2 vertical; 0 either. */
+    static int axis(float[] a) {
+        int way = (int) a[4];
+        if (way >= 0) return way <= 1 ? 1 : 2;
+        boolean x = !Float.isNaN(a[0]) || !Float.isNaN(a[3]);
+        boolean y = !Float.isNaN(a[1]) || !Float.isNaN(a[2]);
+        return x == y ? 0 : x ? 1 : 2;
     }
 
     /**
@@ -341,6 +467,7 @@ final class TouchTracker {
     }
 
     private void endGate() {
+        stopWaiting();
         if (gateState == 1) mounter.gateRelease();
         gate = null;
         gateOffsets = null;
@@ -433,8 +560,8 @@ final class TouchTracker {
         float[] coords = new float[n * 10];
         int pathTotal = 0, sampleTotal = 0;
         float d = mounter.density;
-        int[] rootAt = new int[2], at = new int[2];
         root.getLocationInWindow(rootAt);
+        boolean placed = false;
         for (int i = 0; i < n; i++) {
             Tracked t = tracked.get(i);
             ids[i] = t.id;
@@ -444,11 +571,19 @@ final class TouchTracker {
                 pathLengths[i] = t.path.length;
                 pathTotal += t.path.length;
             }
-            t.view.getLocationInWindow(at);
+            // This runs for every move: a view's corner says where a finger is in it, and the matrices only where a
+            // transform is around it.
+            if (t.asked != mounter.transformChanges) {
+                t.asked = mounter.transformChanges;
+                t.transformed = mounter.transformedIn(t.view, root);
+            }
+            t.mapped = t.transformed && place(t);
+            placed |= t.mapped;
+            if (!t.mapped) t.view.getLocationInWindow(at);
             coords[i * 10] = t.x / d;
             coords[i * 10 + 1] = t.y / d;
-            coords[i * 10 + 2] = (t.x + rootAt[0] - at[0]) / d;
-            coords[i * 10 + 3] = (t.y + rootAt[1] - at[1]) / d;
+            coords[i * 10 + 2] = (t.mapped ? point[0] : t.x + rootAt[0] - at[0]) / d;
+            coords[i * 10 + 3] = (t.mapped ? point[1] : t.y + rootAt[1] - at[1]) / d;
             coords[i * 10 + 4] = t.pressure;
             coords[i * 10 + 5] = t.tiltX;
             coords[i * 10 + 6] = t.tiltY;
@@ -458,12 +593,13 @@ final class TouchTracker {
             if (isChanged[i]) sampleTotal += t.history.length / SAMPLE;
         }
         // Each changed finger's merged samples, oldest first: its index, pageX, pageY (dp), pressure, tiltX, tiltY
-        // and time (uptime ms, as doubles: floats lose the milliseconds).
-        double[] samples = new double[sampleTotal * 7];
+        // and time (uptime ms, as doubles: floats lose the milliseconds), and with `placed` locationX and locationY.
+        int stride = placed ? 9 : 7;
+        double[] samples = new double[sampleTotal * stride];
         for (int i = 0, k = 0; i < n; i++) {
             Tracked t = tracked.get(i);
             if (isChanged[i]) {
-                for (int s = 0; s < t.history.length; s += SAMPLE, k += 7) {
+                for (int s = 0; s < t.history.length; s += SAMPLE, k += stride) {
                     samples[k] = i;
                     samples[k + 1] = t.history[s] / d;
                     samples[k + 2] = t.history[s + 1] / d;
@@ -472,6 +608,8 @@ final class TouchTracker {
                     samples[k + 5] = t.history[s + 4];
                     samples[k + 6] = t.history[s + 5];
                 }
+                if (placed) placeSamples(t, samples, k, coords[i * 10 + 2] - coords[i * 10],
+                        coords[i * 10 + 3] - coords[i * 10 + 1]);
             }
             t.history = NO_HISTORY;
         }
@@ -481,16 +619,45 @@ final class TouchTracker {
             System.arraycopy(tracked.get(i).path, 0, flat, k, pathLengths[i]);
             k += pathLengths[i];
         }
-        mounter.touches(phase, ids, targets, pathLengths, flat, coords, samples, isChanged, time, activated);
+        mounter.touches(phase, ids, targets, pathLengths, flat, coords, samples, placed, isChanged, time, activated);
+    }
+
+    /**
+     * Sets {@link #point} to where {@code t}'s finger is in its view, through the transforms between; false when the
+     * view left the root under the finger: its corner says it then, as without transforms.
+     */
+    private boolean place(Tracked t) {
+        if (!into(root, t.view, t.into)) return false;
+        point[0] = t.x;
+        point[1] = t.y;
+        t.into.mapPoints(point);
+        return true;
+    }
+
+    /**
+     * Writes locationX and locationY (dp) of {@code t}'s merged samples, the last ones in {@code samples} before
+     * {@code end}: ({@code dx}, {@code dy}) from the page's for a finger whose view no transform places.
+     */
+    private void placeSamples(Tracked t, double[] samples, int end, float dx, float dy) {
+        int n = t.history.length / SAMPLE;
+        float[] in = new float[n * 2];
+        for (int s = 0; s < n; s++) {
+            in[s * 2] = (float) t.history[s * SAMPLE];
+            in[s * 2 + 1] = (float) t.history[s * SAMPLE + 1];
+        }
+        if (t.mapped && n > 0) t.into.mapPoints(in);
+        float d = mounter.density;
+        for (int s = 0, k = end - n * 9; s < n; s++, k += 9) {
+            samples[k + 7] = in[s * 2] / d + (t.mapped ? 0 : dx);
+            samples[k + 8] = in[s * 2 + 1] / d + (t.mapped ? 0 : dy);
+        }
     }
 
     /** The node view under ({@code x}, {@code y}) of the root and the nodes around it listening to touches. */
     private Tracked hit(float x, float y) {
-        View target = deepest(root, x, y);
-        if (target == null) return null;
         ArrayList<Integer> path = new ArrayList<>();
         View node = null;
-        for (View v = target; v != null; ) {
+        for (View v = target(root, x, y); v != null; ) {
             if (v instanceof Node) {
                 int id = ((Node) v).nodeId();
                 if (node == null) node = v;
@@ -517,7 +684,17 @@ final class TouchTracker {
         if (v instanceof InputBox) return ((InputBox) v).pointerEvents;
         if (v instanceof ScrollBox) return ((ScrollBox) v).retired ? 1 : 0;
         if (v instanceof StackBox) return ((StackBox) v).retired ? 1 : 0;
+        if (v instanceof StackBox.ScreenBox) return ((StackBox.ScreenBox) v).leaves ? 3 : 0;
         return 0;
+    }
+
+    /**
+     * The innermost node view that hears of what the user does at ({@code x}, {@code y}) of {@code root}, the ones
+     * around it after it. None on a page on its way out: that takes it ({@link #deepest}) and tells no one.
+     */
+    static View target(View root, float x, float y) {
+        View v = deepest(root, x, y);
+        return v instanceof StackBox.ScreenBox && ((StackBox.ScreenBox) v).leaves ? null : v;
     }
 
     /** The innermost node view that can take a touch at ({@code x}, {@code y}) of {@code v}. */
@@ -553,6 +730,8 @@ final class TouchTracker {
         if (pointerEvents == 2) return null;
         // Reached through its overflow area: only its descendants count.
         if (x < 0 || y < 0 || x >= v.getWidth() || y >= v.getHeight()) return null;
+        View out = v instanceof StackBox ? ((StackBox) v).shadedOut() : null;
+        if (out != null) return out;
         return v instanceof Node ? v : null;
     }
 }

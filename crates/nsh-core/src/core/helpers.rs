@@ -45,6 +45,10 @@ pub(super) fn not_granted(what: &str, uri: &str, capability: &str) -> String {
     format!("{what} {uri} is not granted: {advice}")
 }
 
+/// The message for a web view source that is a script and not a page
+/// (`access::is_script_address`).
+pub(super) const SCRIPT_ADDRESS: &str = "a web view loads no `javascript:` address, which runs code in the page it shows: run scripts with `injectJavaScript`";
+
 /// The message for a refused media source, read against `base` as
 /// `Access::media_url` reads it.
 pub(super) fn media_not_granted(what: &str, uri: &str, base: Option<&str>) -> String {
@@ -138,6 +142,28 @@ pub(super) fn scaled(mut style: ResolvedTextStyle, multiplier: f32) -> ResolvedT
     style
 }
 
+/// [`scaled`] for a text under a font curve: each span grows by the factor
+/// of its own size, the text's own font by `block`. A span's line height may
+/// be the text's, which grows with the text's font, not with a smaller one
+/// that grows more. Out of line: most text has no curve.
+#[cold]
+#[inline(never)]
+pub(super) fn scale_by_curve(
+    text: &mut AttributedText,
+    paragraph: &Paragraph,
+    scaling: &crate::platform::FontScaling,
+    block: f32,
+) {
+    if let Some(strut) = &mut text.paragraph_strut {
+        *strut = scaled(*strut, block);
+    }
+    for span in &mut text.spans {
+        let own = paragraph.font_multiplier(scaling, span.style.font_size);
+        span.style.font_size *= own;
+        span.style.line_height *= own.min(block);
+    }
+}
+
 pub(super) fn root_style(viewport: Size<Points>) -> taffy::Style {
     let mut style = taffy::Style {
         size: taffy::Size {
@@ -156,11 +182,16 @@ pub(super) fn text_layout_hash(
     alignments: &crate::AttachmentAlignments,
     text: &crate::AttributedText,
     options: &crate::TextOptions,
+    merge_paint_spans: bool,
 ) -> u64 {
-    use std::hash::{Hash as _, Hasher as _};
+    let base = alignments.layout_hash_for(text, merge_paint_spans);
+    let Some(indent) = options.indent else {
+        return base;
+    };
+    use std::hash::Hasher as _;
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    alignments.layout_hash(text).hash(&mut h);
-    options.indent.map(|indent| indent.0.to_bits()).hash(&mut h);
+    h.write_u64(base);
+    h.write_u32(indent.0.to_bits());
     h.finish()
 }
 
@@ -196,7 +227,7 @@ pub(super) const PRESSES: [EventKind; 4] = [
 ];
 
 /// The events a `disabled` view does not mount ([`Node::mounted_events`]).
-pub(super) const DISABLED_OFF: [EventKind; 9] = [
+pub(super) const DISABLED_OFF: [EventKind; 10] = [
     EventKind::Press,
     EventKind::LongPress,
     EventKind::PressDown,
@@ -204,6 +235,7 @@ pub(super) const DISABLED_OFF: [EventKind; 9] = [
     EventKind::AuxClick,
     EventKind::ContextMenu,
     EventKind::FileDragEnter,
+    EventKind::FileDragOver,
     EventKind::FileDragLeave,
     EventKind::FileDrop,
 ];
@@ -419,7 +451,7 @@ pub(super) struct StyleRecord<L, V, X> {
     /// A sticky box's insets, taken out of its layout.
     pub(super) sticky: Option<taffy::Rect<taffy::LengthPercentageAuto>>,
     pub(super) perspective: Option<Points>,
-    pub(super) object_fit: Option<ResizeMode>,
+    pub(super) image_fit: crate::style::ImageFit,
     pub(super) wants_fixed: bool,
     pub(super) env: crate::style::EnvEdges,
     pub(super) z_index: i32,
@@ -503,11 +535,12 @@ pub(super) fn empty_text() -> Arc<AttributedText> {
 /// What a leaf of `kind` measures with, if anything: texts and inputs (an
 /// input measures like a text block holding its text or placeholder) their
 /// text, images their image, native components the size they report.
-pub(super) fn leaf_context<P>(kind: Kind) -> Option<LeafContext<P>> {
+pub(super) fn leaf_context<P>(kind: Kind, merge_paint_spans: bool) -> Option<LeafContext<P>> {
     match kind {
-        Kind::Text | Kind::Input => {
-            Some(LeafContext::Text(Box::new(TextContext::new(empty_text()))))
-        }
+        Kind::Text | Kind::Input => Some(LeafContext::Text(Box::new(TextContext::new_for(
+            empty_text(),
+            merge_paint_spans,
+        )))),
         Kind::Image => Some(LeafContext::Image(None)),
         Kind::Native => Some(LeafContext::Native(None)),
         _ => None,
@@ -541,6 +574,7 @@ pub(super) fn shown_by(item: &MountItem) -> Shown {
         | M::Animation(_)
         | M::ComponentPropSlots { .. }
         | M::TrackStates { .. }
+        | M::Directions(_)
         | M::InputContent { .. }
         | M::Remove { .. }
         | M::Delete { .. } => Shown::Nothing,
@@ -564,6 +598,7 @@ pub(super) fn shown_by(item: &MountItem) -> Shown {
                 | C::SendInput { .. }
                 | C::SetJsResponder { .. }
                 | C::ClearJsResponder
+                | C::EndPresses
                 | C::Announce { .. }
                 | C::ImageInfo { .. }
                 | C::AccessibilityFocus
@@ -603,10 +638,27 @@ pub(super) struct TextAttachments<'a> {
     pub(super) alignments: crate::AttachmentAlignments,
     /// The empty attachments standing for spans' horizontal padding.
     pub(super) spacers: Vec<u32>,
-    /// The baselines of their own the views holding text stand by
-    /// ([`Core::attachment_baselines`]).
-    pub(super) baselines: &'a [(Key, Points)],
-    /// The first of `baselines` not met yet: they are in the attachments'
-    /// order ([`Core::attachments_of`]).
-    pub(super) next_baseline: usize,
+    /// How those not met yet stand in their line, in the order they are met
+    /// ([`Core::attachments_of`]).
+    pub(super) in_line: std::slice::Iter<'a, InLine>,
+}
+
+/// What laying out an attachment ([`Core::layout_attachment`]) found.
+pub(super) struct LaidOut {
+    /// There are percentages of the text's width, of its own or of the view
+    /// it shows: it can then keep its size in another width and still move
+    /// its content, as with a padding that is one.
+    pub(super) shares: bool,
+    /// The margins its style sets are others than its last layout had.
+    pub(super) margins_changed: bool,
+}
+
+/// How an attachment stands in its line ([`Core::attachments_in_line`]).
+pub(super) struct InLine {
+    pub(super) key: Key,
+    /// The view it shows, if it only wraps one
+    /// ([`Core::attachment_content`]).
+    pub(super) content: Option<Key>,
+    /// The baseline of its own it stands by.
+    pub(super) baseline: Option<Points>,
 }

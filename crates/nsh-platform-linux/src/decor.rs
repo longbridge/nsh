@@ -17,7 +17,8 @@
 //! Non-round `cornerShape` and `borderCurve: "continuous"` draw through a path
 //! ([`Shape`], the outline of `nsh_core::shape`), since GSK's rounded
 //! rectangles only have elliptical corners. Views with circular corners keep
-//! GSK's rounded nodes, which are cheaper.
+//! GSK's rounded nodes, which are cheaper, but for a shadow that an older GTK
+//! draws as a cross ([`Shape::shadow_slices_overlap`]).
 //!
 //! `maskImage` ([`push_mask`]) draws the topmost gradient of the list, as iOS
 //! and macOS do: its alpha masks the view's box, so what overflows the box
@@ -27,11 +28,11 @@
 //! cache shared by equal geometry, preserving GSK's raster cache while views
 //! move. Animated geometry replaces old entries rather than retaining every frame.
 
-use std::{cell::RefCell, collections::VecDeque};
+use std::{cell::RefCell, collections::VecDeque, sync::OnceLock};
 
 use gtk4::{self as gtk, gdk, graphene, gsk, prelude::*};
 use nsh_core::{
-    BorderStyle, ClipPath, Color, CornerShape, Filter, Gradient, GradientKind, GradientSize,
+    BorderStyle, ClipPath, Color, CornerShape, Filter, Gradient, GradientKind,
     canvas::FillRule,
     geometry::{Corners, Percentage, Points, Radians, Size, bounds, deg, point, size},
     shape::{self, Segment},
@@ -198,6 +199,24 @@ impl Shape {
             continuous: self.continuous,
             corner_shape: self.corner_shape,
         }
+    }
+
+    /// Whether the slices overlap in which GTK's `gl` renderer up to 4.16
+    /// draws the outset shadow of this box, which leaves a cross. It cuts the
+    /// shadow into nine when the box is at least two blurs long and its
+    /// corners are shorter than half of it, and gives a corner shorter than
+    /// the blur a slice for a much larger box.
+    fn shadow_slices_overlap(&self, spread: f32, blur: f32) -> bool {
+        let cut = self.w.min(self.h) >= 2.0 * blur
+            && (self.radii.iter()).all(|&(a, b)| a < self.w / 2.0 && b < self.h / 2.0);
+        let slice = |a: f32, b: f32| {
+            let (corner, blur) = (a.max(b).ceil(), blur.ceil());
+            corner + if blur > corner { 2.0 * blur } else { blur }
+        };
+        let grown = self.moved(0.0, 0.0, spread);
+        let [tl, tr, br, bl] = grown.radii;
+        cut && (slice(tl.0, bl.0) + slice(tr.0, br.0) > grown.w + 2.0 * blur
+            || slice(tl.1, tr.1) + slice(bl.1, br.1) > grown.h + 2.0 * blur)
     }
 
     /// The area between this box and `inner`.
@@ -504,9 +523,12 @@ impl ContinuousShadow {
             if resizing {
                 if self.inset {
                     draw_continuous_inset_shadow(snapshot, &self.shape, &self.color, self.params);
-                } else if !self.shape.corner_shape.is_round() {
-                    // Concave and bevelled corners cannot be approximated by
-                    // a rounded rectangle while the view is resizing.
+                } else if !self.shape.corner_shape.is_round()
+                    || (slices_shadows(widget)
+                        && (self.shape).shadow_slices_overlap(self.params.2, self.params.3))
+                {
+                    // Non-round corners cannot use a rounded approximation;
+                    // overlapping slices on older GTK also need the exact path.
                     draw_continuous_outset_shadow(snapshot, &self.shape, &self.color, self.params);
                 } else {
                     let s = &self.shape;
@@ -588,6 +610,17 @@ fn forget_freed_nodes_textures(renderer: &gsk::Renderer) {
     for _ in 0..2 {
         renderer.render_texture(&empty, None);
     }
+}
+
+/// Whether GSK cuts outset shadows into nine slices: the `gl` renderer before
+/// 4.18 does. GTK takes the same renderer for every window, so the answer for
+/// the first one is kept.
+fn slices_shadows(widget: &gtk::Widget) -> bool {
+    static SLICES: OnceLock<bool> = OnceLock::new();
+    *SLICES.get_or_init(|| {
+        let renderer = widget.native().and_then(|n| n.renderer());
+        gtk::minor_version() < 18 && renderer.is_some_and(|r| r.type_().name() == "GskGLRenderer")
+    })
 }
 
 fn continuous_outset_shadow(
@@ -768,10 +801,20 @@ pub(crate) fn draw_background(
         // CSS lists the top layer first.
         for b in e.box_shadows.iter().rev() {
             if !b.inset && b.is_visible() {
-                if let Some(shape) = &shape {
+                let draw = |shape: &Shape| {
                     let params = (b.offset_x.0, b.offset_y.0, b.spread.0, b.blur.0.max(0.0));
                     continuous_outset_shadow(snapshot, shape, &rgba(b.color), params, widget);
+                };
+                if let Some(shape) = &shape {
+                    draw(shape);
                     continue;
+                }
+                if slices_shadows(widget) {
+                    let shape = Shape::new((0.0, 0.0, w, h), radii, false);
+                    if shape.shadow_slices_overlap(b.spread.0, b.blur.0.max(0.0)) {
+                        draw(&shape);
+                        continue;
+                    }
                 }
                 outset_shadow(
                     snapshot,
@@ -1211,7 +1254,8 @@ fn draw_gradient(snapshot: &gtk::Snapshot, g: &Gradient, w: f32, h: f32) {
                 y,
             } => {
                 let (cx, cy) = (x.0 * w, y.0 * h);
-                let (rx, ry) = radial_radii(circle, shape, cx, cy, w, h);
+                let r = shape.radii(circle, point(x, y), size);
+                let (rx, ry) = (r.width.0, r.height.0);
                 // GSK's ray starts at the center or beyond.
                 let (lo, hi) = if repeating {
                     (first.max(0.0), last)
@@ -1397,30 +1441,6 @@ fn linear_line(angle: Radians, w: f32, h: f32) -> ((f32, f32), (f32, f32)) {
     ((cx - dx, cy - dy), (cx + dx, cy + dy))
 }
 
-/// The horizontal and vertical radii of a radial gradient's ending shape
-/// centered at `(cx, cy)` in a `w` × `h` box.
-fn radial_radii(circle: bool, size: GradientSize, cx: f32, cy: f32, w: f32, h: f32) -> (f32, f32) {
-    let near = (cx.min(w - cx).abs(), cy.min(h - cy).abs());
-    let far = (cx.max(w - cx).abs(), cy.max(h - cy).abs());
-    if circle {
-        let r = match size {
-            GradientSize::ClosestSide => near.0.min(near.1),
-            GradientSize::FarthestSide => far.0.max(far.1),
-            GradientSize::ClosestCorner => near.0.hypot(near.1),
-            GradientSize::FarthestCorner => far.0.hypot(far.1),
-        };
-        return (r, r);
-    }
-    // An ellipse to a corner keeps the side ellipse's aspect ratio.
-    let s = std::f32::consts::SQRT_2;
-    match size {
-        GradientSize::ClosestSide => near,
-        GradientSize::FarthestSide => far,
-        GradientSize::ClosestCorner => (near.0 * s, near.1 * s),
-        GradientSize::FarthestCorner => (far.0 * s, far.1 * s),
-    }
-}
-
 #[cfg(test)]
 #[path = "decor/bench.rs"]
 mod bench;
@@ -1564,6 +1584,79 @@ mod tests {
                 drawing.to_node().unwrap().node_type(),
                 gsk::RenderNodeType::TextureNode
             );
+            window.destroy();
+        });
+    }
+
+    #[test]
+    fn shadows_about_half_as_wide_as_their_box_are_whole() {
+        crate::gtk_test::run(|| {
+            use crate::view::NshView;
+
+            let view = NshView::new(1, nsh_core::ViewKind::View);
+            let window = gtk::Window::new();
+            window.set_child(Some(&view));
+            window.set_default_size(300, 300);
+            window.present();
+            assert!(crate::gtk_test::wait_until(|| view.width() > 0));
+            let renderer = window.renderer().unwrap();
+            let pixels = |draw: &dyn Fn(&gtk::Snapshot)| {
+                forget_freed_nodes_textures(&renderer);
+                let drawing = gtk::Snapshot::new();
+                draw(&drawing);
+                let area = graphene::Rect::new(-90.0, -90.0, 380.0, 280.0);
+                let texture = renderer.render_texture(drawing.to_node().unwrap(), Some(&area));
+                let mut downloader = gdk::TextureDownloader::new(&texture);
+                downloader.set_format(gdk::MemoryFormat::R8g8b8a8Premultiplied);
+                downloader.download_bytes().0
+            };
+            for ((w, h), radii, spread, blur) in [
+                ((84.0, 84.0), [16.0; 4], 0.0, 42.0),
+                ((200.0, 48.0), [16.0; 4], 0.0, 24.0),
+                ((200.0, 90.0), [16.0, 16.0, 0.0, 0.0], 4.0, 42.0),
+                ((81.0, 81.0), [40.0, 40.0, 10.0, 10.0], 0.0, 39.0),
+                // The next ones GSK draws right.
+                ((84.0, 84.0), [16.0; 4], 0.0, 24.0),
+                ((84.0, 84.0), [16.0; 4], 0.0, 43.0),
+                ((200.0, 48.0), [24.0; 4], 0.0, 23.0),
+            ] {
+                let shape = Shape::new((0.0, 0.0, w, h), radii, false);
+                let shadow = nsh_core::BoxShadow {
+                    offset_y: Points(6.0),
+                    spread: Points(spread),
+                    blur: Points(blur),
+                    color: RED,
+                    ..Default::default()
+                };
+                {
+                    let mut state = view.state_mut();
+                    state.frame = crate::gtk_test::frame(0.0, 0.0, w, h);
+                    let [tl, tr, br, bl] = radii.map(|r| Some(Points(r)));
+                    state.style.corner_radius = Corners {
+                        top_left: tl,
+                        top_right: tr,
+                        bottom_right: br,
+                        bottom_left: bl,
+                    };
+                    state.style.effects = Some(std::sync::Arc::new(nsh_core::Effects {
+                        box_shadows: vec![shadow],
+                        ..Default::default()
+                    }));
+                }
+                let actual =
+                    pixels(&|s| draw_background(s, &view.state(), false, view.upcast_ref()));
+                let expected = pixels(&|s| {
+                    draw_continuous_outset_shadow(s, &shape, &rgba(RED), (0.0, 6.0, spread, blur));
+                });
+                let error = (actual.iter().zip(expected.iter()))
+                    .map(|(a, b)| a.abs_diff(*b))
+                    .max();
+                // GTK's renderers blur up to 16 levels apart, a cross is 100 off.
+                assert!(
+                    error <= Some(24),
+                    "{w} x {h}, radii {radii:?}, spread {spread}, blur {blur}: {error:?} levels"
+                );
+            }
             window.destroy();
         });
     }
@@ -1725,16 +1818,6 @@ mod tests {
         let (a, b) = linear_line(deg(45.0), 100.0, 100.0);
         assert!(close(a.0, 0.0) && close(a.1, 100.0));
         assert!(close(b.0, 100.0) && close(b.1, 0.0));
-    }
-
-    #[test]
-    fn radial_sizes() {
-        let (rx, ry) = radial_radii(true, GradientSize::FarthestCorner, 50.0, 50.0, 100.0, 100.0);
-        assert!(close(rx, 50.0 * std::f32::consts::SQRT_2) && close(rx, ry));
-        let (rx, ry) = radial_radii(false, GradientSize::FarthestSide, 25.0, 50.0, 200.0, 100.0);
-        assert!(close(rx, 175.0) && close(ry, 50.0));
-        let (rx, _) = radial_radii(true, GradientSize::ClosestSide, 25.0, 50.0, 200.0, 100.0);
-        assert!(close(rx, 25.0));
     }
 
     #[test]

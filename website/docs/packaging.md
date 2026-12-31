@@ -300,6 +300,9 @@ ignores `screenOrientation` and lets the app fill the window in any orientation 
 The back gesture and key already reach the app as Android 13's back callbacks, and the app already draws edge to edge,
 as API 35 asked.
 
+An app that targets less than API 33 gets the back gesture as a press of the back key, without the predictive back
+animation.
+
 ### Minimum API level
 
 Android packages run on API 26 (Android 8) or later, the level NSH's runtime runs on. An app whose
@@ -338,7 +341,8 @@ unfolded foldable shows the app in any orientation: lay its pages out for both.
 
 Leave the key out to omit the attribute and keep Android's default behavior. `nsh run --target android` applies the same
 setting to the development host. A page's [`supportedOrientations`](../elements/nav-stack.md#navpage-props) still
-overrides the activity's orientation while that page is shown and restores it on exit.
+overrides the activity's orientation while that page is shown and restores it on exit, and
+[`setSupportedOrientations`](../modules/nsh-mobile.md#setsupportedorientations) overrides it for the app while it runs.
 
 ### Plain HTTP
 
@@ -406,8 +410,8 @@ ignores per-app `android.extractNativeLibs`.
 
 The manifest declares the permissions NSH's own features need: `INTERNET`, `ACCESS_NETWORK_STATE` for
 [`network()`](./device-and-environment.md#the-network), `POST_NOTIFICATIONS` for
-[notifications](./sandbox-and-capabilities.md#notifications), `RECORD_AUDIO` and `CAMERA` for a web view's `media`,
-and the signature permission `<package>.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION` (androidx's name) that keeps the
+[notifications](./sandbox-and-capabilities.md#notifications), `RECORD_AUDIO`, `MODIFY_AUDIO_SETTINGS` and `CAMERA` for a
+web view's `media`, and the signature permission `<package>.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION` (androidx's name) that keeps the
 receivers registered at run time to the app before Android 13. `android.permissions` adds
 others, for code of the app or an extension that calls Android itself: a bare name is one of Android's
 (`android.permission.<NAME>`), a dotted one is written as it is.
@@ -430,10 +434,37 @@ An entry may be a string or an object with `name` and optional `<uses-permission
 `"neverForLocation"`; NSH checks the flag token syntax, and `aapt2` validates the flag names against the target Android
 SDK when building). An entry in `nsh.json` takes precedence over crates and AAR libraries for that permission name
 (settling any `usesPermissionFlags` clash between them), while NSH's own built-in permissions (`INTERNET`,
-`ACCESS_NETWORK_STATE`, and when enabled `POST_NOTIFICATIONS`, `RECORD_AUDIO` and `CAMERA`) always stay unconditional.
+`ACCESS_NETWORK_STATE`, and when enabled `POST_NOTIFICATIONS`, `RECORD_AUDIO`, `MODIFY_AUDIO_SETTINGS` and
+`CAMERA`) always stay unconditional.
 A normal permission such as `ACCESS_WIFI_STATE` is granted when the app is installed. A runtime permission
 (`ACCESS_FINE_LOCATION`, say) is only declared: the app's own code still asks the user for it. `nsh run --target android`
 declares the same extra permissions as the packaged app.
+
+### Hardware features
+
+Google Play takes some permissions for a need of the hardware behind them: an app that declares `CAMERA` is offered only
+to devices with a camera that focuses by itself, unless its manifest says both are optional. `android.features` declares what the app
+uses (`<uses-feature>`), by its full name:
+
+```json
+{
+  "android": {
+    "permissions": ["CAMERA"],
+    "features": [
+      { "name": "android.hardware.camera", "required": false },
+      { "name": "android.hardware.camera.autofocus", "required": false },
+      "android.hardware.nfc"
+    ]
+  }
+}
+```
+
+A string, or an object without `required`, is a feature the app requires: Google Play offers the app only to devices
+that have it. With `"required": false` the app is offered to devices without it as well, and its code asks whether
+the feature is there. Android's documentation lists the
+[features each permission stands for](https://developer.android.com/guide/topics/manifest/uses-feature-element#permissions).
+The app's crates and Java libraries declare theirs too: a feature is required when one of them requires it, and the
+app's own entry in `nsh.json` settles it either way.
 
 ### Java code
 
@@ -1080,6 +1111,7 @@ On the Windows machine (or CI runner) that packages the app:
 | `id` | The installer's AppId, the Start menu shortcut's AppUserModelID | Groups the app's windows in the taskbar and identifies it for notifications; a newer installer with the same id upgrades the installed app. Keep it stable. |
 | `name` | `<Name>.exe`, the install directory and the Start menu entry | |
 | `version` | The installer's version and the Installed apps entry | Must be semver and grow for [self-updates](./app-updates.md). |
+| `windows.publisherDisplayName` | The publisher in the Installed apps entry | `name` by default. The [MSIX](#msix) shows the same publisher. |
 | `icon` (or `icon.windows`) | Embedded in `<Name>.exe`, written as `nsh\icon.ico` | Package on Windows: only Windows can embed the icon ([Icons](./packaging.md#icons)). |
 
 #### Build
@@ -1306,7 +1338,7 @@ says what to set instead:
 | `CFBundleShortVersionString`, `CFBundleVersion` | `version`, `build` |
 | `CFBundleURLTypes` | `schemes` |
 | `CFBundleDocumentTypes` | `fileTypes` ([Opening files](../modules/nsh-desktop.md#opening-files)) |
-| iOS: `CFBundleIcons`, `CFBundleIcons~ipad`, `CFBundleIconName`; macOS: `CFBundleIconFile` | `icon` |
+| iOS: `CFBundleIcons`, `CFBundleIcons~ipad`, `CFBundleIconName`; macOS: `CFBundleIconFile` | `icon`; on iOS also `ios/Assets.xcassets` ([Alternate icons](#ios-assets-and-alternate-icons)) |
 | iOS: `UIUserInterfaceStyle` | `appearance` |
 | iOS: `UIStatusBarStyle`, `UIStatusBarHidden` | `statusBar` |
 | iOS: `UILaunchScreen`, when `ios.launchScreen` is set | `ios.launchScreen` ([Launch screen](#launch-screen)) |
@@ -1444,7 +1476,10 @@ When packaging an SVG, NSH keeps its aspect ratio and centers it on a 1024×1024
 generating the platform assets:
 
 - **iOS:** compiled by Xcode's `actool` into the app's asset catalog (`Assets.car`), which derives every size iOS
-  needs.
+  needs. App Store Connect requires an opaque icon with no alpha channel (ITMS-90717): `nsh package --target ios`
+  device builds strip an unused alpha channel from fully opaque PNGs and SVGs (preserving color-space chunks), and
+  reject icons that contain transparent pixels. Simulator builds (`--target ios-simulator`) and `nsh run --target ios`
+  (for both TSX and Rust apps) are not rejected and keep compiling `ios/Assets.xcassets` as before.
 - **Android:** resized to 192×192 and used as the launcher icon (`mipmap-xxxhdpi`); see adaptive icons below.
 - **macOS:** converted by `sips` to `AppIcon.icns`. `nsh run --target macos` and `nsh test --target macos` show the
   PNG in the Dock and the app switcher.
@@ -1482,6 +1517,41 @@ suite. If compilation fails, the CLI warns and the host keeps its default icon.
 { "icon": { "ios": "Notes.icon", "macos": "Notes.icon", "android": "icon.png" } }
 ```
 
+### iOS assets and alternate icons
+
+An app's own iOS asset catalog goes in an `ios/Assets.xcassets` folder next to `nsh.json`. Packages and the iOS
+development host compile it into `Assets.car` together with the app's icon and launch screen.
+
+Each icon set (`.appiconset`) in it is an alternate icon under its own name, for an app that lets the user pick its
+icon:
+
+```text
+nsh.json
+icon.png
+ios/Assets.xcassets/
+  Sunset.appiconset/
+    Contents.json
+    sunset.png
+```
+
+`Contents.json` names one 1024×1024 PNG, from which Xcode makes every size:
+
+```json
+{
+  "images": [
+    { "filename": "sunset.png", "idiom": "universal", "platform": "ios", "size": "1024x1024" }
+  ],
+  "info": { "author": "xcode", "version": 1 }
+}
+```
+
+Rust code ([an nshm](./nshm.md) or the app's own) changes the icon with `UIApplication`'s `setAlternateIconName`,
+here `"Sunset"`; `nil` gives the app's own back. The app's own icon still comes from `icon`, which alternates need.
+The names `AppIcon` (or that of the `.icon` document), `LaunchBackground` and `LaunchImage` are for the sets NSH
+writes from `icon` and `ios.launchScreen`.
+
+### Android adaptive icons
+
 `icon.android` also takes an adaptive icon, whose layers the launcher masks to its own shape (circle, squircle, ...).
 Each layer is 108×108dp; the inner 72×72dp appears within the mask, and the outer 18dp on each side is left for the
 launcher's visual effects. Keep the artwork within the central circle of 66dp: about 61% of the width, 264 pixels of a
@@ -1499,9 +1569,10 @@ launcher's visual effects. Keep the artwork within the central circle of 66dp: a
 }
 ```
 
-- `foreground`: a square PNG with a transparent background, ideally 432×432 or larger.
-- `background`: a color (`"#rrggbb"`, `"#rrggbbaa"`) or a square PNG.
-- `monochrome` (optional): the artwork in one color on transparent, which Android 13 and later tint for themed icons.
+- `foreground`: an SVG, or a square PNG ideally 432×432 or larger, with a transparent background.
+- `background`: a color (`"#rrggbb"`, `"#rrggbbaa"`), or a square SVG or PNG.
+- `monochrome` (optional): an SVG or a square PNG, the artwork in one color on transparent, which Android 13 and later tint for themed icons. Its
+  outline is also the small icon of the app's notifications, in the status bar; without it, the outline of the foreground is.
 
 Only `icon.android` takes this form.
 
@@ -1601,7 +1672,7 @@ A packaged app declares the hardware NSH's own features use, from its `nsh.json`
 
 | Feature | iOS and macOS | Android |
 |---|---|---|
-| Web pages that capture media ([`capabilities.webview.media`](./sandbox-and-capabilities.md#webview)) | `NSMicrophoneUsageDescription`, `NSCameraUsageDescription`; on macOS the entitlements `com.apple.security.device.audio-input` and `com.apple.security.device.camera` | `RECORD_AUDIO`, `CAMERA` |
+| Web pages that capture media ([`capabilities.webview.media`](./sandbox-and-capabilities.md#webview)) | `NSMicrophoneUsageDescription`, `NSCameraUsageDescription`; on macOS the entitlements `com.apple.security.device.audio-input` and `com.apple.security.device.camera` | `RECORD_AUDIO` and `MODIFY_AUDIO_SETTINGS`, `CAMERA` |
 | [`Notifications`](../modules/nsh.md#notifications), when the app grants `notifications` or declares no capabilities | | `POST_NOTIFICATIONS` |
 
 The [nshm](./nshm.md) an app installs add what their features need: `nsh-extra`'s `speech`, for example, the
@@ -1649,7 +1720,7 @@ map that turns them into yours next to the package, as `<Name>-<target>.map`; ke
 
 ## Finding the runtime
 
-A Rust app builds its own runners, and so does a TSX app's package when Cargo is on the machine: they build in the generated workspace's `runner` profile, `release` with fat LTO over one codegen unit and without the symbol table, so linking one again after a change takes minutes rather than seconds, for a smaller executable. Without symbols, a crash report or a `RUST_BACKTRACE` backtrace of a packaged app shows addresses instead of Rust function names (a panic's message and source location are still logged); set `CARGO_PROFILE_RUNNER_STRIP=false` when packaging to keep them. Android's `libnsh.so` is the exception: the APK's copy is stripped, and the whole library, symbol table included, stays in `symbols/<abi>/` for `ndk-stack` and Play Console ([Android](./android.md#packaging)). A Rust app's development session is the other exception: `nsh run --target android` rebuilds its library on every Rust change, so it links plain `release` — no LTO, many codegen units — into its own `android-rust-run/`; the `runner` profile stays what this section is about, the artifacts `nsh package` ships. For TSX apps, `nsh package` looks for the prebuilt runtime next to the CLI (`bin/../runtime` in the distribution). In a checkout of
+A Rust app builds its own runners in the generated workspace's `runner` profile — `release` with fat LTO, one codegen unit and without the symbol table: it takes minutes rather than seconds to relink after a change, for the smallest executable and full release runtime performance. Without symbols, a crash report or a `RUST_BACKTRACE` backtrace of a packaged app shows addresses instead of Rust function names (a panic's message and source location are still logged); set `CARGO_PROFILE_RUNNER_STRIP=false` when packaging to keep them. Android's `libnsh.so` is the exception: the APK's copy is stripped, and the whole library, symbol table included, stays in `symbols/<abi>/` for `ndk-stack` and Play Console ([Android](./android.md#packaging)). A Rust app's development session is the other exception: `nsh run --target android` rebuilds its library on every Rust change, so it links plain `release` — no LTO, many codegen units — into its own `android-rust-run/`; the `runner` profile stays what this section is about, the artifacts `nsh package` ships. For TSX apps, `nsh package` uses the prebuilt runtime next to the CLI (`bin/../runtime` in the distribution, relinking its link kit to drop unused `nsh/base` parts when available). In a checkout of
 NSH it uses `target/<triple>/<profile>` and `target/android/<profile>`, with the CLI's own profile (a debug CLI uses
 debug runtimes): build them with `cargo build -p nsh-ios-app --target aarch64-apple-ios-sim` (or `aarch64-apple-ios`
 for devices) and `cargo xtask android` (add `--release` for a release CLI); `nsh-macos-app` (on macOS), `nsh-linux-app` (on Linux) and `nsh-windows-app` (on Windows) are built for this

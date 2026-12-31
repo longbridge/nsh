@@ -182,8 +182,8 @@ inline element takes the color of the text around it, as CSS's `color` reaches a
 
 An inline element is laid out in the width of the text's content box, as CSS lays out an `inline-block`: a
 percentage width (`width: "100%"`) is a share of that width, content wider than it wraps (a card holding a long
-sentence), and an element narrower than it keeps its own size. When the text changes width, the elements inside it
-are laid out again in the new one.
+sentence), and an element narrower than it keeps its own size. Its margins take room in the line around it. When the
+text changes width, the elements inside it are laid out again in the new one.
 
 The style key `verticalAlign` places an inline element in its line, as CSS's `vertical-align` places an image:
 `"baseline"` (the default) stands its bottom on the baseline, `"text-top"` and `"text-bottom"` put its top or bottom
@@ -350,6 +350,8 @@ text("Tab label").max_font_size_multiplier(1.3).text_size(px(13.0))
 ```
 
 Prefer limiting the scale over turning it off: large text is an accessibility setting people rely on.
+
+On Android 12 and newer, text, inputs and canvases also follow the system's bold text setting: each weight is drawn as much heavier as in the system's own text views. A heavier text can be wider, so leave it room to wrap.
 
 ## Selection
 

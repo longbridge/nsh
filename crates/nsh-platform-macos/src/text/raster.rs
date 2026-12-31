@@ -4,11 +4,13 @@
 //! by Core Animation during the main thread's transaction commit: a page
 //! that shows a hundred new texts spends that commit allocating a backing
 //! store per text and running CoreText into each. Instead, the engine
-//! thread paints the texts of a batch it hands over ([`prerender`]) into
+//! thread paints the texts of a batch it hands over ([`prerender_into`]) into
 //! IOSurfaces, in parallel, before the batch leaves it; the main thread
 //! sets a surface as the content layer's `contents` ([`show`]), which the
 //! window server shows as it is. The page's first frame shows its text,
-//! and the commit only carries the surfaces.
+//! and the commit only carries the surfaces. A batch with many new texts
+//! leaves as soon as each has its place, and the main thread waits for the
+//! painting once it has put the views in ([`Painting`]).
 //!
 //! Most of a batch's texts share a few atlas surfaces ([`Atlas`]), each
 //! text's layer showing its own place through `contentsRect`: Core
@@ -98,9 +100,11 @@ pub(crate) struct Raster {
     layout: TextLayout,
 }
 
-// SAFETY: the surface is written only while it is made, on one thread;
-// after that it is only read (shown), and IOSurfaces are shared between
-// threads and processes. The text and layout are `Send` themselves.
+// SAFETY: the surface is written only until the batch's texts are painted;
+// a main thread that has it before then only hands it to a layer, and waits
+// for the painting before anything reads it ([`Painting::wait`]). After that
+// it is only read (shown), and IOSurfaces are shared between threads and
+// processes. The text and layout are `Send` themselves.
 unsafe impl Send for Raster {}
 
 impl Raster {
@@ -113,7 +117,23 @@ impl Raster {
 /// The rasters of a batch's texts, by view, and of the texts it moves out
 /// of sparse atlases ([`State::moves`]).
 #[derive(Default)]
-pub(crate) struct Rasters(FxHashMap<NodeId, Raster>, Vec<Moved>);
+pub(crate) struct Rasters(FxHashMap<NodeId, Raster>, Vec<Moved>, Option<Painting>);
+
+/// The painting of a batch handed over before its texts were painted
+/// ([`HAND_OVER`]). The engine thread holds the lock from before the batch
+/// leaves it until the last text is painted, so a main thread that is done
+/// first waits on it, lending it its priority. It holds the texts not
+/// painted: all of them until the end, should painting panic.
+#[derive(Clone)]
+pub(crate) struct Painting(Arc<std::sync::Mutex<Vec<NodeId>>>);
+
+impl Painting {
+    /// Waits until the texts are painted; those that could not be, which the
+    /// main thread is to draw.
+    pub(crate) fn wait(self) -> Vec<NodeId> {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(|err| err.into_inner()))
+    }
+}
 
 /// A text painted again, unchanged, into a new atlas, for its layer to show
 /// instead of its place in the old one (the atlas's address).
@@ -138,6 +158,12 @@ impl Rasters {
         } else {
             None
         }
+    }
+
+    /// The painting still going on, if the batch did not wait for it: the
+    /// pictures are not to reach the screen before [`Painting::wait`].
+    pub(crate) fn painting(&mut self) -> Option<Painting> {
+        self.2.take()
     }
 
     /// The views whose texts it painted.
@@ -193,7 +219,7 @@ impl Rasters {
     }
 }
 
-/// What [`prerender`] remembers across a surface's batches so a text
+/// What [`prerender_into`] remembers across a surface's batches so a text
 /// updated without a new `MountItem::Frame` (such as a recycled `<List>`
 /// cell whose relative frame did not change) still paints off the main
 /// thread at its known view size.
@@ -306,6 +332,9 @@ impl State {
     /// [`OFFSCREEN_MARGIN`]) of some clipping ancestor. Returns `false`
     /// conservatively whenever geometry is incomplete, zoomed, or transformed.
     fn off_screen(&self, id: NodeId) -> bool {
+        if self.clips.is_empty() {
+            return false;
+        }
         let Some(&frame) = self.frames.get(&id) else {
             return false;
         };
@@ -437,7 +466,7 @@ impl State {
     }
 
     /// The texts of `atlases` that painted (`rasters`) are there now.
-    fn settle(&mut self, atlases: &[Atlas<'_>], rasters: &FxHashMap<NodeId, Raster>) {
+    fn settle(&mut self, atlases: &[Atlas], rasters: &FxHashMap<NodeId, Raster>) {
         for atlas in atlases {
             let key = surface_key(&atlas.surface);
             self.atlases.insert(
@@ -481,15 +510,37 @@ fn surface_key(surface: &IOSurfaceRef) -> usize {
     surface as *const IOSurfaceRef as usize
 }
 
+/// [`prerender_into`], for its rasters alone.
+#[cfg(test)]
+pub(crate) fn prerender(batch: &MountBatch, scale: CGFloat, state: &mut State) -> Rasters {
+    let mut out = Rasters::default();
+    prerender_into(batch, scale, state, |_, rasters| out = rasters);
+    out
+}
+
 /// Paints the texts of `batch` that are new, re-laid out, or resized at
 /// the backing `scale` using each view's latest `MountItem::Frame` size in
 /// `state`, on the engine thread and as many others as there are texts to
 /// share (up to [`MAX_THREADS`]). Each view's last text item counts: the
 /// earlier are replaced before anything draws. Same-layout updates at the
 /// same view size are skipped so partial color redraws keep their backing
-/// store.
-pub(crate) fn prerender(batch: &MountBatch, scale: CGFloat, state: &mut State) -> Rasters {
-    let rasters = paint_batch(batch, scale, state);
+/// store. `hand_over` gets the batch and its rasters once they are painted
+/// or, with at least [`HAND_OVER`] new texts in atlases, before
+/// ([`Rasters::painting`]).
+pub(crate) fn prerender_into<B: std::borrow::Borrow<MountBatch>>(
+    batch: B,
+    scale: CGFloat,
+    state: &mut State,
+    hand_over: impl FnOnce(B, Rasters),
+) {
+    let (jobs, moves) = jobs(batch.borrow(), scale, state);
+    if jobs.is_empty() && moves.is_empty() {
+        hand_over(batch, Rasters::default());
+    } else {
+        paint(jobs, moves, per_thread(state), scale, state, |rasters| {
+            hand_over(batch, rasters)
+        });
+    }
     // Once painted: a compaction waiting for the state then sees a batch
     // that just came, and leaves its fresh atlases alone.
     state.last_batch = now();
@@ -497,7 +548,6 @@ pub(crate) fn prerender(batch: &MountBatch, scale: CGFloat, state: &mut State) -
     // the main thread has applied it: [`POOL`] looks at them when the
     // batches keep quiet.
     POOL.batch(now(), collect_after);
-    rasters
 }
 
 /// Paints again, into atlases of their own, the texts that stay in sparse
@@ -515,21 +565,27 @@ pub(crate) fn compact(scale: CGFloat, state: &mut State) -> Rasters {
     if moves.is_empty() {
         return Rasters::default();
     }
-    let rasters = paint(Vec::new(), moves, per_thread(state), scale, state);
+    let mut rasters = Rasters::default();
+    paint(Vec::new(), moves, per_thread(state), scale, state, |r| {
+        rasters = r
+    });
     // The old atlases go back to the pool once the main thread shows the
     // new ones: the pool looks at them when this keeps quiet too.
     POOL.batch(now(), collect_after);
     rasters
 }
 
-/// [`prerender`]'s painting.
-fn paint_batch(batch: &MountBatch, scale: CGFloat, state: &mut State) -> Rasters {
-    let per_thread = per_thread(state);
+/// The texts of `batch` to paint, and those to move out of sparse atlases.
+fn jobs(batch: &MountBatch, scale: CGFloat, state: &mut State) -> (Vec<Job>, Vec<Move>) {
     let mut resized: FxHashSet<NodeId> = FxHashSet::default();
     let mut texts: FxHashMap<NodeId, usize> = FxHashMap::default();
+    let mut created: FxHashSet<NodeId> = FxHashSet::default();
     for (i, item) in batch.items.iter().enumerate() {
         match item {
             MountItem::Create { id, kind } => {
+                if *kind == ViewKind::Text {
+                    created.insert(*id);
+                }
                 state.frames.remove(id);
                 state.parents.remove(id);
                 state.transformed.remove(id);
@@ -611,7 +667,7 @@ fn paint_batch(batch: &MountBatch, scale: CGFloat, state: &mut State) -> Rasters
         }
     }
     if !(scale.is_finite() && scale > 0.0) {
-        return Rasters::default();
+        return Default::default();
     }
     // A text the batch changes is painted again or drawn on the main
     // thread: it leaves its atlas either way. One sent again as it was
@@ -629,7 +685,7 @@ fn paint_batch(batch: &MountBatch, scale: CGFloat, state: &mut State) -> Rasters
     }
     state.batches += 1;
     let moves = state.moves(MOVE_AGE);
-    let jobs: Vec<Job<'_>> = texts
+    let jobs: Vec<Job> = texts
         .into_iter()
         .filter_map(|(id, i)| {
             let MountItem::Text {
@@ -667,8 +723,9 @@ fn paint_batch(batch: &MountBatch, scale: CGFloat, state: &mut State) -> Rasters
             };
             Some(Job {
                 id,
-                text,
-                layout,
+                created: created.contains(&id),
+                text: text.clone(),
+                layout: layout.clone(),
                 content: *content,
                 // Its content layer's size: a nowrap line past the box
                 // widens it, and underlines below the box lengthen
@@ -681,31 +738,37 @@ fn paint_batch(batch: &MountBatch, scale: CGFloat, state: &mut State) -> Rasters
             })
         })
         .collect();
-    if jobs.is_empty() && moves.is_empty() {
-        return Rasters::default();
-    }
-    paint(jobs, moves, per_thread, scale, state)
+    (jobs, moves)
 }
 
-/// Paints `jobs` and `moves` (texts that stay, into atlases of their own).
+/// Paints `jobs` and `moves` (texts that stay, into atlases of their own),
+/// and hands their rasters over: painted, or before with [`HAND_OVER`] new
+/// texts in atlases.
 fn paint(
-    jobs: Vec<Job<'_>>,
+    jobs: Vec<Job>,
     moves: Vec<Move>,
     per_thread: usize,
     scale: CGFloat,
     state: &mut State,
-) -> Rasters {
+    hand_over: impl FnOnce(Rasters),
+) {
     // Most of a batch's texts share a few atlas surfaces: Core Animation's
     // commit pays per distinct picture a layer shows (about 15µs each), not
     // per pixel, so a page of 240 short texts commits a handful.
     let (mut atlases, mut jobs) = Atlas::pack(jobs, scale);
+    let created = atlases
+        .iter()
+        .flat_map(|atlas| &atlas.jobs)
+        .filter(|(job, _)| job.created)
+        .count();
     // The texts that stay go to atlases of their own, which they fill.
-    let moving: Vec<Job<'_>> = moves
+    let moving: Vec<Job> = moves
         .iter()
         .map(|m| Job {
             id: m.id,
-            text: &m.text,
-            layout: &m.layout,
+            created: false,
+            text: m.text.clone(),
+            layout: m.layout.clone(),
             content: m.content,
             size: m.size,
         })
@@ -726,27 +789,24 @@ fn paint(
         {
             continue;
         }
-        // A pooled atlas can hold what it showed before. The shelf above
-        // clears their shared horizontal gap only across its own width;
-        // when the shelf below is wider, the rest would keep stale pixels
-        // next to its texts' top edges. Clear each shelf's top band now,
-        // before the paint threads start, so their writes stay disjoint.
-        // SAFETY: the atlas is locked above, its rows are `width` 'BGRA'
-        // pixels, and no paint thread has started yet.
+        // A pooled atlas can hold what it showed before. Clear the entire used
+        // vertical band (including all places and horizontal/vertical gaps) in
+        // one contiguous vectorized `write_bytes` before paint threads start,
+        // avoiding thousands of fragmented row-by-row clears inside each place.
+        // SAFETY: the atlas is locked above, its rows are `bytes_per_row` bytes,
+        // `used_rows <= surface.height()`, and no paint thread has started yet.
         unsafe {
             let row = atlas.surface.bytes_per_row();
             let base = atlas.surface.base_address().as_ptr().cast::<u8>();
-            let bytes = atlas.surface.width() * 4;
-            let mut shelf_top = 0;
-            for (_, place) in &atlas.jobs {
-                let y = place.1;
-                if y == shelf_top {
-                    continue;
-                }
-                for r in y.saturating_sub(ATLAS_GAP)..y {
-                    std::ptr::write_bytes(base.add(r * row), 0, bytes);
-                }
-                shelf_top = y;
+            let used_rows = atlas
+                .jobs
+                .iter()
+                .map(|(_, (_, y, _, h))| y + h + ATLAS_GAP)
+                .max()
+                .unwrap_or(0)
+                .min(atlas.surface.height());
+            if used_rows > 0 {
+                std::ptr::write_bytes(base, 0, used_rows * row);
             }
         }
         locked.push(atlas);
@@ -757,13 +817,113 @@ fn paint(
             });
         }
     }
-    for job in &jobs {
-        targets.push(Target { job, atlas: None });
+    if created >= HAND_OVER {
+        // The long texts first: their surfaces are taken as they are painted.
+        let alone: Vec<Target<'_>> = jobs.iter().map(|job| Target { job, atlas: None }).collect();
+        let mut rasters = paint_all(alone, per_thread, scale);
+        rasters.extend(
+            targets
+                .iter()
+                .filter_map(|t| Some((t.job.id, t.raster(scale)?))),
+        );
+        state.settle(&atlases, &rasters);
+        let moved = take_moves(&moves, &mut rasters);
+        let painting = Painting(Arc::default());
+        let failed = painting.0.clone();
+        let mut failed = failed.lock().unwrap_or_else(|err| err.into_inner());
+        failed.extend(targets.iter().map(|target| target.job.id));
+        hand_over(Rasters(rasters, moved, Some(painting)));
+        let painted = paint_all(targets, per_thread, scale);
+        unlock(&locked);
+        failed.retain(|id| !painted.contains_key(id));
+        return;
     }
+    targets.extend(jobs.iter().map(|job| Target { job, atlas: None }));
+    let mut rasters = paint_all(targets, per_thread, scale);
+    unlock(&locked);
+    state.settle(&atlases, &rasters);
+    let moved = take_moves(&moves, &mut rasters);
+    hand_over(Rasters(rasters, moved, None));
+}
+
+/// The fewest texts with new views, in atlases, for a batch to leave before
+/// they are painted: the main thread makes the views meanwhile, and waits for
+/// the painting before the pictures can reach the screen ([`Painting`]). Texts
+/// that change in views they have give it too little to do meanwhile: a quotes
+/// feed handed over early costs the main thread a fifth more time.
+const HAND_OVER: usize = 64;
+
+/// The rasters of `moves`, taken out of `rasters`.
+fn take_moves(moves: &[Move], rasters: &mut FxHashMap<NodeId, Raster>) -> Vec<Moved> {
+    moves
+        .iter()
+        .filter_map(|m| Some((m.id, rasters.remove(&m.id)?, m.from)))
+        .collect()
+}
+
+/// Ends the writing into atlases [`paint`] locked.
+fn unlock(locked: &[&Atlas]) {
+    for atlas in locked {
+        // SAFETY: locked by `paint`, and every thread painting into it is done.
+        unsafe {
+            atlas
+                .surface
+                .unlock(IOSurfaceLockOptions::empty(), std::ptr::null_mut())
+        };
+    }
+}
+
+/// Paints `targets` on this thread and as many others as they are worth.
+fn paint_all(
+    mut targets: Vec<Target<'_>>,
+    per_thread: usize,
+    scale: CGFloat,
+) -> FxHashMap<NodeId, Raster> {
+    // Glyph-stamp ASCII blits take ~0.5us each; skip GCD wakeup and sorting
+    // overhead unless a batch is very large or includes non-ASCII CoreGraphics jobs.
+    let all_ascii = targets.iter().all(|t| {
+        t.job.text.shadow.is_none()
+            && !t.job.text.has_backgrounds()
+            && t.job
+                .layout
+                .downcast::<CoreTextLayout>()
+                .is_some_and(|l| l.ascii_fast().is_some())
+    });
+    let effective_per_thread = if all_ascii {
+        per_thread.max(384)
+    } else {
+        per_thread
+    };
+    let count_threads = targets.len().div_ceil(effective_per_thread);
+    // Large non-ASCII paragraphs (CJK/bidi/emoji) spend ~0.5-1.5ms each in
+    // CoreText/CoreGraphics, so even a small batch (e.g. 4-12 paragraphs)
+    // benefits strongly from spreading across warm GCD threads.
+    let area_threads = if !all_ascii && targets.len() >= 2 && per_thread <= PER_THREAD {
+        let heavy_pixels: usize = targets
+            .iter()
+            .filter(|t| {
+                t.job.text.shadow.is_some()
+                    || t.job.text.has_backgrounds()
+                    || !t
+                        .job
+                        .layout
+                        .downcast::<CoreTextLayout>()
+                        .is_some_and(|l| l.ascii_fast().is_some())
+            })
+            .map(|t| t.job.pixels(scale).map_or(0, |(w, h)| w * h))
+            .sum();
+        if heavy_pixels >= 200_000 {
+            (heavy_pixels / 100_000).min(targets.len())
+        } else {
+            1
+        }
+    } else {
+        1
+    };
     let threads = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
         .min(MAX_THREADS)
-        .min(targets.len().div_ceil(per_thread))
+        .min(count_threads.max(area_threads))
         .max(1);
     let mut rasters = FxHashMap::default();
     if threads == 1 {
@@ -792,20 +952,7 @@ fn paint(
             rasters.extend(share.into_inner().unwrap_or_default());
         }
     }
-    for atlas in locked {
-        // SAFETY: locked above, and every thread painting into it is done.
-        unsafe {
-            atlas
-                .surface
-                .unlock(IOSurfaceLockOptions::empty(), std::ptr::null_mut())
-        };
-    }
-    state.settle(&atlases, &rasters);
-    let moved = moves
-        .iter()
-        .filter_map(|m| Some((m.id, rasters.remove(&m.id)?, m.from)))
-        .collect();
-    Rasters(rasters, moved)
+    rasters
 }
 
 /// The most pixels wide an atlas is.
@@ -881,46 +1028,46 @@ fn standalone_height_range(h: usize) -> (usize, usize, usize) {
 type Place = (usize, usize, usize, usize);
 
 /// A surface a batch's texts share, each in its own place.
-struct Atlas<'a> {
+struct Atlas {
     surface: CFRetained<IOSurfaceRef>,
-    jobs: Vec<(Job<'a>, Place)>,
+    jobs: Vec<(Job, Place)>,
 }
 
-impl<'a> Atlas<'a> {
+impl Atlas {
     /// Packs the small texts of `jobs` into atlases, in shelves of the
     /// tallest first; the rest, to paint into surfaces of their own.
-    fn pack(jobs: Vec<Job<'a>>, scale: CGFloat) -> (Vec<Atlas<'a>>, Vec<Job<'a>>) {
-        let (mut small, alone): (Vec<_>, Vec<_>) = jobs.into_iter().partition(|job| {
-            job.pixels(scale)
-                .is_some_and(|(w, h)| w <= ATLAS_ITEM_WIDTH && h <= ATLAS_ITEM_HEIGHT)
-        });
+    fn pack(jobs: Vec<Job>, scale: CGFloat) -> (Vec<Atlas>, Vec<Job>) {
+        let mut small: Vec<(Job, (usize, usize))> = Vec::with_capacity(jobs.len());
+        let mut alone: Vec<Job> = Vec::new();
+        for job in jobs {
+            match job.pixels(scale) {
+                Some((w, h)) if w <= ATLAS_ITEM_WIDTH && h <= ATLAS_ITEM_HEIGHT => {
+                    small.push((job, (w, h)));
+                }
+                _ => alone.push(job),
+            }
+        }
         if small.len() < 2 {
-            let mut alone = alone;
-            alone.extend(small);
+            alone.extend(small.into_iter().map(|(job, _)| job));
             return (Vec::new(), alone);
         }
-        small.sort_unstable_by_key(|job| std::cmp::Reverse(job.pixels(scale).map_or(0, |p| p.1)));
+        small.sort_unstable_by_key(|(_, (_, h))| std::cmp::Reverse(*h));
         let mut max_w = 0usize;
         let mut est_area = 0usize;
-        for job in &small {
-            if let Some((w, h)) = job.pixels(scale) {
-                max_w = max_w.max(w);
-                est_area = est_area.saturating_add((w + ATLAS_GAP) * (h + ATLAS_GAP));
-            }
+        for (_, (w, h)) in &small {
+            max_w = max_w.max(*w);
+            est_area = est_area.saturating_add((*w + ATLAS_GAP) * (*h + ATLAS_GAP));
         }
         let atlas_width = ATLAS_WIDTHS
             .into_iter()
             .find(|&width| width >= max_w && est_area <= width * width)
             .unwrap_or(ATLAS_WIDTH);
         // Each page's texts and the height they take.
-        let mut pages: Vec<(Vec<(Job<'a>, Place)>, usize)> = Vec::new();
-        let mut page: Vec<(Job<'a>, Place)> = Vec::new();
+        let mut pages: Vec<(Vec<(Job, Place)>, usize)> = Vec::new();
+        let mut page: Vec<(Job, Place)> = Vec::new();
         // The shelf being filled: its top, height and next free x.
         let (mut top, mut shelf, mut x) = (0, 0, 0);
-        for job in small {
-            let Some((w, h)) = job.pixels(scale) else {
-                continue;
-            };
+        for (job, (w, h)) in small {
             if x + w > atlas_width {
                 (top, shelf, x) = (top + shelf + ATLAS_GAP, 0, 0);
             }
@@ -936,10 +1083,13 @@ impl<'a> Atlas<'a> {
         let mut atlases = Vec::new();
         let mut rest = alone;
         for (jobs, height) in pages {
-            // Stepped widths and heights, for the pool to reuse.
-            let height = (height.div_ceil(ATLAS_STEP) * ATLAS_STEP).min(ATLAS_HEIGHT);
+            // Stepped heights with up to 1.25x pooled reuse so minor layout
+            // fluctuations (e.g. live numeric grids) reuse existing atlases
+            // instead of allocating a new kernel IOSurface per 32px step.
+            let min_h = (height.div_ceil(ATLAS_STEP) * ATLAS_STEP).min(ATLAS_HEIGHT);
+            let max_h = (min_h + min_h / 4).min(ATLAS_HEIGHT);
             let surface = (jobs.len() > 1)
-                .then(|| POOL.take(atlas_width, height))
+                .then(|| POOL.take_fit(atlas_width, min_h, max_h, min_h))
                 .flatten();
             log::debug!(
                 "text raster atlas: {} items -> {}x{} (max_w={}, est_area={})",
@@ -960,15 +1110,15 @@ impl<'a> Atlas<'a> {
 
 /// A text to paint, and the atlas it goes into, if any (locked).
 struct Target<'a> {
-    job: &'a Job<'a>,
-    atlas: Option<(&'a Atlas<'a>, Place)>,
+    job: &'a Job,
+    atlas: Option<(&'a Atlas, Place)>,
 }
 
 // SAFETY: threads paint disjoint places of a locked atlas; IOSurfaces are
 // shared between threads.
 unsafe impl Sync for Target<'_> {}
 unsafe impl Send for Target<'_> {}
-unsafe impl Sync for Atlas<'_> {}
+unsafe impl Sync for Atlas {}
 
 /// Paints `targets` on this thread: an atlas's texts through one bitmap
 /// context over the whole atlas, made when this thread first paints into
@@ -978,28 +1128,32 @@ fn paint_share<'a>(
     targets: impl Iterator<Item = &'a Target<'a>>,
     scale: CGFloat,
 ) -> Vec<(NodeId, Raster)> {
-    let mut contexts: Vec<(*const Atlas<'_>, Option<CFRetained<CGContext>>)> = Vec::new();
+    let mut contexts: Vec<(*const Atlas, Option<CFRetained<CGContext>>)> = Vec::new();
     let mut painted = Vec::new();
     for target in targets {
         let raster = match target.atlas {
             None => target.job.paint(scale),
             Some((atlas, place)) => {
-                let key: *const Atlas<'_> = atlas;
-                let at = match contexts.iter().position(|(a, _)| *a == key) {
-                    Some(at) => at,
-                    None => {
-                        // SAFETY: `paint_batch` keeps the atlas locked for
-                        // writing until every paint thread is done, and
-                        // this context, dropped here, only writes where
-                        // `Target::paint_in` clips it to.
-                        contexts.push((key, unsafe { atlas_context(&atlas.surface) }));
-                        contexts.len() - 1
-                    }
-                };
-                contexts[at]
-                    .1
-                    .as_deref()
-                    .and_then(|cx| target.paint_in(cx, atlas, place, scale))
+                if let Some(raster) = target.paint_ascii_in(atlas, place, scale) {
+                    Some(raster)
+                } else {
+                    let key: *const Atlas = atlas;
+                    let at = match contexts.iter().position(|(a, _)| *a == key) {
+                        Some(at) => at,
+                        None => {
+                            // SAFETY: `paint` keeps the atlas locked for
+                            // writing until every paint thread is done, and
+                            // this context, dropped here, only writes where
+                            // `Target::paint_in` clips it to.
+                            contexts.push((key, unsafe { atlas_context(&atlas.surface) }));
+                            contexts.len() - 1
+                        }
+                    };
+                    contexts[at]
+                        .1
+                        .as_deref()
+                        .and_then(|cx| target.paint_in(cx, atlas, place, scale))
+                }
             }
         };
         if let Some(raster) = raster {
@@ -1070,34 +1224,55 @@ unsafe fn atlas_context(atlas: &IOSurfaceRef) -> Option<CFRetained<CGContext>> {
 }
 
 impl Target<'_> {
+    /// The raster of its place in its atlas, painted or not yet.
+    fn raster(&self, scale: CGFloat) -> Option<Raster> {
+        let (atlas, place) = self.atlas?;
+        Some(Raster {
+            surface: atlas.surface.clone(),
+            place: Some(place),
+            size: self.job.size,
+            scale,
+            text: self.job.text.clone(),
+            layout: self.job.layout.clone(),
+        })
+    }
+
+    /// Paints an eligible ASCII-fast text directly into its `place` of
+    /// `atlas` using cached glyph stamps without touching CoreGraphics.
+    fn paint_ascii_in(&self, atlas: &Atlas, (x, y, w, h): Place, scale: CGFloat) -> Option<Raster> {
+        let laid = self.job.layout.downcast::<CoreTextLayout>()?;
+        let ascii = laid.ascii_fast()?;
+        let surface = &atlas.surface;
+        let row = surface.bytes_per_row();
+        let origin = surface.base_address().as_ptr().cast::<u8>();
+        // SAFETY: the atlas is locked for writing by `paint` until every
+        // thread is done, its entire used vertical band was zero-cleared before
+        // paint threads started, and this place is disjoint from every other thread's.
+        let painted = unsafe {
+            super::ascii::try_blit(
+                origin,
+                row,
+                (x, y, w, h),
+                scale,
+                &self.job.text,
+                ascii,
+                self.job.content,
+            )
+        };
+        painted.then(|| self.raster(scale)).flatten()
+    }
+
     /// Paints its text into its `place` of `atlas` through `cx`, a
     /// context over the whole atlas ([`atlas_context`]).
     fn paint_in(
         &self,
         cx: &CGContext,
-        atlas: &Atlas<'_>,
+        atlas: &Atlas,
         (x, y, w, h): Place,
         scale: CGFloat,
     ) -> Option<Raster> {
         let laid = self.job.layout.downcast::<CoreTextLayout>()?;
         let surface = &atlas.surface;
-        // SAFETY: the atlas is locked for writing by `paint_batch` until
-        // every thread is done; this place (`w` × `h` pixels at `x`, `y`,
-        // and the gaps to its right and below) is disjoint from every other
-        // paint thread's, and the shelf's top band was cleared before they
-        // started.
-        unsafe {
-            let row = surface.bytes_per_row();
-            let origin = surface.base_address().as_ptr().cast::<u8>();
-            // A pooled atlas holds what it showed before: the place and the
-            // gaps to the right and below are cleared, so that nothing
-            // stale is next to the text where Core Animation samples its
-            // edges.
-            let right = (x + w + ATLAS_GAP).min(surface.width());
-            for r in y..(y + h + ATLAS_GAP).min(surface.height()) {
-                std::ptr::write_bytes(origin.add(r * row + x * 4), 0, (right - x) * 4);
-            }
-        }
         let c = Some(cx);
         // The context's y is up from the atlas's last row: the place's top
         // is `height - y` up, and nothing draws outside it.
@@ -1113,30 +1288,25 @@ impl Target<'_> {
         // y down from the place's top, in points, as [`paint_at`]'s.
         CGContext::translate_ctm(c, x as CGFloat, top);
         CGContext::scale_ctm(c, scale, -scale);
-        super::paint(cx, self.job.text, laid, self.job.content, None, None);
+        super::paint(cx, &self.job.text, laid, self.job.content, None, None);
         CGContext::restore_g_state(c);
-        Some(Raster {
-            surface: surface.clone(),
-            place: Some((x, y, w, h)),
-            size: self.job.size,
-            scale,
-            text: self.job.text.clone(),
-            layout: self.job.layout.clone(),
-        })
+        self.raster(scale)
     }
 }
 
 /// A text of a batch to paint.
-struct Job<'a> {
+struct Job {
     id: NodeId,
-    text: &'a Arc<AttributedText>,
-    layout: &'a TextLayout,
+    /// Its view is new in this batch.
+    created: bool,
+    text: Arc<AttributedText>,
+    layout: TextLayout,
     content: nsh_core::Bounds<Points>,
     /// Its view's size (points).
     size: CGSize,
 }
 
-impl Job<'_> {
+impl Job {
     /// The portion of the layer (from top-left, in points) that actually
     /// receives ink. Wide flex-stretched views with short left-aligned text
     /// pack only their tight ink box instead of empty trailing whitespace;
@@ -1150,9 +1320,13 @@ impl Job<'_> {
         if !self.text.text.is_empty()
             && let Some(tight) = laid.tight_size()
         {
-            let (pad_x, pad_y) = super::paint_margins(self.text);
-            // Underlines can reach past the tight box.
-            let pad_y = pad_y.max(super::underline_overflow(self.layout) + 2.0);
+            let (pad_x, pad_y) = if laid.ascii_fast().is_some() && self.text.shadow.is_none() {
+                (1.5, 1.5)
+            } else {
+                let (px, py) = super::paint_margins(&self.text);
+                // Underlines can reach past the tight box.
+                (px, py.max(super::underline_overflow(&self.layout) + 2.0))
+            };
             let w = (self.content.origin.x.0 as CGFloat + tight.width + pad_x)
                 .min(self.size.width)
                 .max(1.0);
@@ -1198,24 +1372,46 @@ impl Job<'_> {
             if surface.lock(IOSurfaceLockOptions::empty(), std::ptr::null_mut()) != 0 {
                 return None;
             }
-            // A pooled surface holds what it showed before: the gaps to
-            // the picture's right and below are cleared, as an atlas
-            // place's are, so that nothing stale is where Core Animation
-            // samples its edges. The rest is never sampled.
-            if (sw, sh) != (w, h) {
+            let painted = if let Some(ascii) = laid.ascii_fast() {
                 let row = surface.bytes_per_row();
                 let origin = surface.base_address().as_ptr().cast::<u8>();
-                let right = (w + ATLAS_GAP).min(sw);
-                for r in 0..h {
-                    std::ptr::write_bytes(origin.add(r * row + w * 4), 0, (right - w) * 4);
+                let clear_rows = (h + ATLAS_GAP).min(sh);
+                std::ptr::write_bytes(origin, 0, clear_rows * row);
+                if super::ascii::try_blit(
+                    origin,
+                    row,
+                    (0, 0, w, h),
+                    scale,
+                    &self.text,
+                    ascii,
+                    self.content,
+                ) {
+                    Some(())
+                } else {
+                    paint_into(&surface, (w, h), scale, |cx| {
+                        super::paint(cx, &self.text, laid, self.content, None, None);
+                    })
                 }
-                for r in h..(h + ATLAS_GAP).min(sh) {
-                    std::ptr::write_bytes(origin.add(r * row), 0, right * 4);
+            } else {
+                // A pooled surface holds what it showed before: the gaps to
+                // the picture's right and below are cleared, as an atlas
+                // place's are, so that nothing stale is where Core Animation
+                // samples its edges. The rest is never sampled.
+                if (sw, sh) != (w, h) {
+                    let row = surface.bytes_per_row();
+                    let origin = surface.base_address().as_ptr().cast::<u8>();
+                    let right = (w + ATLAS_GAP).min(sw);
+                    for r in 0..h {
+                        std::ptr::write_bytes(origin.add(r * row + w * 4), 0, (right - w) * 4);
+                    }
+                    for r in h..(h + ATLAS_GAP).min(sh) {
+                        std::ptr::write_bytes(origin.add(r * row), 0, right * 4);
+                    }
                 }
-            }
-            let painted = paint_into(&surface, (w, h), scale, |cx| {
-                super::paint(cx, self.text, laid, self.content, None, None);
-            });
+                paint_into(&surface, (w, h), scale, |cx| {
+                    super::paint(cx, &self.text, laid, self.content, None, None);
+                })
+            };
             surface.unlock(IOSurfaceLockOptions::empty(), std::ptr::null_mut());
             painted?;
         }
@@ -1357,8 +1553,9 @@ static POOL: Pool = Pool::new();
 const POOL_PER_SIZE: usize = 64;
 
 /// At most this many bytes of surfaces are kept to be reused; past it, the
-/// least recently used free ones are let go.
-const POOL_BYTES: usize = 64 << 20;
+/// least recently used free ones are let go. Fits triple-buffered full-width
+/// Retina atlases without kernel surface thrashing while bounding idle footprint.
+const POOL_BYTES: usize = 24 << 20;
 
 /// How long no batch comes before the pool marks the surfaces nothing shows
 /// volatile: time for the main thread to apply the last batch and for the
@@ -1525,7 +1722,8 @@ impl Pool {
         again
     }
 
-    /// A surface of exact size `w` × `h` pixels (used by atlases).
+    /// A surface of exact size `w` × `h` pixels.
+    #[cfg(test)]
     fn take(&self, w: usize, h: usize) -> Option<CFRetained<IOSurfaceRef>> {
         self.take_fit(w, h, h, h)
     }
@@ -1733,18 +1931,13 @@ pub(crate) const UNIT: CGRect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        cell::RefCell,
-        rc::Rc,
-        sync::{Arc, Mutex, MutexGuard},
-        time::Duration,
-    };
+    use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
 
     use nsh_core::{
         AttributedText, Bounds, Color, MountBatch, MountItem, Point, Points, ROOT_ID,
         ResolvedTextStyle, Size, TextEngine, ViewKind, ViewStyle, platform::Environment,
     };
-    use objc2::{ClassType, MainThreadMarker, define_class, msg_send, rc::Retained};
+    use objc2::{ClassType, define_class, msg_send, rc::Retained};
     use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
     use objc2_core_graphics::{
         CGBitmapContextCreate, CGBitmapContextGetBitmapInfo, CGBitmapContextGetBitsPerPixel,
@@ -1756,10 +1949,11 @@ mod tests {
     use objc2_quartz_core::CALayer;
 
     use super::{
-        super::CoreTextEngine, ATLAS_GAP, ATLAS_STEP, COMPACT_QUIET, MOVE_AGE, POOL, Place, Pool,
-        QUIET, RETRIES, Raster, Rasters, SURFACE_STEP_X, State, compact, prerender, stepped,
-        surface_key,
+        super::CoreTextEngine, ATLAS_GAP, ATLAS_STEP, COMPACT_QUIET, HAND_OVER, MOVE_AGE, POOL,
+        Painting, Place, Pool, QUIET, RETRIES, Raster, Rasters, SURFACE_STEP_X, State, compact,
+        prerender, prerender_into, stepped, surface_key,
     };
+    use crate::test_appkit::lock as detached_views_lock;
 
     /// What the probe layer paints.
     type Paint = Box<dyn Fn(&CGContext)>;
@@ -3046,23 +3240,10 @@ mod tests {
         );
     }
 
-    /// The detached AppKit hierarchies of these tests, one at a time: no
-    /// window or application ever joins them, and no two tests touch AppKit's
-    /// class/object state at once.
-    fn detached_views_lock() -> MutexGuard<'static, ()> {
-        static DETACHED_VIEWS: Mutex<()> = Mutex::new(());
-        DETACHED_VIEWS
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
     /// A surface with a root that visibility passes treat as shown, without
     /// opening a window. The view hierarchy never leaves the test thread.
     fn mounted_surface() -> Rc<crate::surface::Surface> {
-        // SAFETY: the marker is used only for a detached hierarchy: the test
-        // opens no window, starts no application or event monitor, and keeps
-        // every view on this thread.
-        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let mtm = crate::test_appkit::marker();
         let surface = crate::surface::Surface::detached_for_tests(mtm, Environment::default());
         surface.root.set_test_top_shown(true);
         let frame = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(300.0, 200.0));
@@ -3115,6 +3296,96 @@ mod tests {
                 before: None,
             },
         ]
+    }
+
+    /// A page of `n` texts in the root.
+    fn page(n: usize) -> MountBatch {
+        let engine = CoreTextEngine::default();
+        let mut items = Vec::new();
+        for i in 0..n {
+            let id = 60_000 + i as u32;
+            items.extend(create_and_insert(
+                id,
+                0.0,
+                (i % 8) as f32 * 20.0,
+                80.0,
+                20.0,
+            ));
+            items.push(positioned_text_item(&engine, id, &format!("Row {i}"), 0.0));
+        }
+        MountBatch { items }
+    }
+
+    #[test]
+    fn a_page_of_texts_is_handed_over_before_they_are_painted() {
+        for (n, before) in [(HAND_OVER - 1, false), (HAND_OVER, true)] {
+            let mut handed = None;
+            prerender_into(page(n), 2.0, &mut State::default(), |_, mut rasters| {
+                let painting = rasters.painting();
+                assert_eq!(painting.is_some(), before, "{n} texts");
+                if let Some(Painting(painting)) = &painting {
+                    assert!(painting.try_lock().is_err(), "still to be painted");
+                }
+                handed = Some((rasters, painting));
+            });
+            let (rasters, painting) = handed.expect("handed over");
+            assert_eq!(rasters.ids().count(), n);
+            if let Some(painting) = painting {
+                assert!(painting.wait().is_empty(), "every text is painted");
+            }
+            // Each has ink in its place.
+            for raster in rasters.0.values() {
+                let (x, y, w, h) = raster.place.expect("in an atlas");
+                let surface = &raster.surface;
+                // SAFETY: the surface is locked for reading while its memory
+                // is read, inside the raster's place.
+                let ink = unsafe {
+                    assert_eq!(
+                        surface.lock(IOSurfaceLockOptions::ReadOnly, std::ptr::null_mut()),
+                        0
+                    );
+                    let base = surface.base_address().as_ptr().cast::<u8>();
+                    let row = surface.bytes_per_row();
+                    let ink =
+                        (y..y + h).any(|r| (x..x + w).any(|c| *base.add(r * row + c * 4 + 3) != 0));
+                    surface.unlock(IOSurfaceLockOptions::ReadOnly, std::ptr::null_mut());
+                    ink
+                };
+                assert!(ink);
+            }
+        }
+    }
+
+    #[test]
+    fn a_batch_waits_for_its_painting_and_draws_what_was_not_painted() {
+        let _views = detached_views_lock();
+        let surface = mounted_surface();
+        let batch = page(2);
+        let mut rasters = prerender(&batch, 2.0, &mut State::default());
+        let painting = Painting(Arc::default());
+        rasters.2 = Some(painting.clone());
+        let (locked, is_locked) = std::sync::mpsc::channel();
+        let painter = std::thread::spawn(move || {
+            let mut failed = painting.0.lock().unwrap();
+            locked.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            // The second text could not be painted.
+            failed.push(60_001);
+            std::time::Instant::now()
+        });
+        is_locked.recv().unwrap();
+        apply_rasters(&surface, &batch, rasters);
+        let applied = std::time::Instant::now();
+        assert!(
+            applied >= painter.join().unwrap(),
+            "waited for the painting"
+        );
+        let needs_display = |id: u32| {
+            let view = surface.mounter.borrow().views[&id].clone();
+            view.shown_layer().expect("a text layer").needsDisplay()
+        };
+        assert!(!needs_display(60_000), "shows its picture");
+        assert!(needs_display(60_001), "drawn by the main thread");
     }
 
     /// A text item whose ink starts `x` points into its view, so a redrawn
@@ -3550,6 +3821,293 @@ mod tests {
             alpha_from(&layer_pixels(&layer), 0),
             "it draws once it shows"
         );
+    }
+
+    /// The texts of a row out of sight go in with no layers, and all get
+    /// them, in the row's order and at their places, once the row shows.
+    #[test]
+    fn a_row_out_of_sight_gets_its_layers_when_it_shows() {
+        let _guard = detached_views_lock();
+        const ROW: u32 = 731;
+        const TEXTS: [u32; 3] = [732, 733, 734];
+        let engine = CoreTextEngine::default();
+        let surface = mounted_surface();
+        let mut state = State::default();
+
+        let mut items = vec![MountItem::Create {
+            id: ROW,
+            kind: ViewKind::View,
+        }];
+        for (i, id) in TEXTS.into_iter().enumerate() {
+            let [create, frame, _] =
+                create_and_insert(id, i as f32 * 90.0, 6.0 + i as f32, 80.0, 20.0);
+            items.extend([
+                create,
+                MountItem::Insert {
+                    parent: ROW,
+                    child: id,
+                    before: None,
+                },
+                frame,
+                positioned_text_item(&engine, id, "cell", 4.0),
+            ]);
+        }
+        // The surface is 200 points high.
+        items.push(frame_item(ROW, 0.0, 500.0, 300.0, 32.0));
+        items.push(MountItem::Insert {
+            parent: ROOT_ID,
+            child: ROW,
+            before: None,
+        });
+        submit(&surface, &MountBatch { items }, &mut state);
+        let texts = TEXTS.map(|id| mounted_view(&surface, id));
+        for text in &texts {
+            assert!(text.is_leaf_layer(), "a leaf of its row");
+            assert!(text.is_stale(), "it waits until it shows");
+            assert!(!text.has_layer(), "it costs no layer until then");
+        }
+
+        // One moved, and one faded, before they show.
+        let mut faded = Box::<ViewStyle>::default();
+        faded.opacity = 0.5;
+        submit(
+            &surface,
+            &MountBatch {
+                items: vec![
+                    frame_item(TEXTS[1], 95.0, 9.0, 80.0, 20.0),
+                    MountItem::ViewStyle {
+                        id: TEXTS[2],
+                        style: faded,
+                    },
+                ],
+            },
+            &mut state,
+        );
+        assert!(texts.iter().all(|t| !t.has_layer()), "still out of sight");
+
+        submit(
+            &surface,
+            &MountBatch {
+                items: vec![frame_item(ROW, 0.0, 40.0, 300.0, 32.0)],
+            },
+            &mut state,
+        );
+        let layers = texts.each_ref().map(|t| {
+            assert!(!t.is_stale() && t.has_layer(), "it shows");
+            t.shown_layer().expect("its layer")
+        });
+        let host = layers[0].superlayer().expect("in its row's layer");
+        // SAFETY: a test-thread read of the layer tree.
+        let order: Vec<_> = unsafe { host.sublayers() }
+            .expect("the texts")
+            .iter()
+            .filter(|l| layers.contains(l))
+            .collect();
+        assert_eq!(order, layers, "in the row's order");
+        assert_eq!(layers[1].position(), CGPoint::new(95.0, 9.0));
+        assert_eq!(layers[2].opacity(), 0.5);
+        for layer in &layers {
+            layer.displayIfNeeded();
+            assert!(alpha_from(&layer_pixels(layer), 0), "it draws");
+        }
+    }
+
+    /// A text with no layer yet gets one when something asks where it is,
+    /// and a text put in before it goes below it.
+    #[test]
+    fn asking_for_a_layer_out_of_sight_makes_it() {
+        let _guard = detached_views_lock();
+        const FIRST: u32 = 741;
+        const SECOND: u32 = 742;
+        const BETWEEN: u32 = 743;
+        let engine = CoreTextEngine::default();
+        let surface = mounted_surface();
+        let mut state = State::default();
+
+        let mut items = Vec::new();
+        for (id, y) in [(FIRST, 0.0), (SECOND, 44.0)] {
+            items.extend(create_and_insert(id, 0.0, y, 180.0, 32.0));
+            items.push(hidden_item(id, true));
+            items.push(positioned_text_item(&engine, id, "text", 4.0));
+        }
+        submit(&surface, &MountBatch { items }, &mut state);
+        let (first, second) = (
+            mounted_view(&surface, FIRST),
+            mounted_view(&surface, SECOND),
+        );
+        assert!(!first.has_layer() && !second.has_layer());
+
+        let mut items = create_and_insert(BETWEEN, 0.0, 88.0, 180.0, 32.0).to_vec();
+        items[2] = MountItem::Insert {
+            parent: ROOT_ID,
+            child: BETWEEN,
+            before: Some(SECOND),
+        };
+        items.push(positioned_text_item(&engine, BETWEEN, "between", 4.0));
+        submit(&surface, &MountBatch { items }, &mut state);
+        let between = mounted_view(&surface, BETWEEN);
+        let layers = [&first, &between, &second].map(|t| t.shown_layer().expect("its layer"));
+        let host = layers[0].superlayer().expect("in the root's layer");
+        // SAFETY: a test-thread read of the layer tree.
+        let order: Vec<_> = unsafe { host.sublayers() }
+            .expect("the texts")
+            .iter()
+            .filter(|l| layers.contains(l))
+            .collect();
+        assert_eq!(order, layers);
+        assert!(layers[0].isHidden() && layers[2].isHidden());
+        assert_eq!(layers[2].position(), CGPoint::new(0.0, 44.0));
+        assert!(!layers[2].needsDisplay(), "it is drawn once it shows");
+    }
+
+    /// A text its own animation brings into sight, with no batch, frame or
+    /// scroll to tell of it, asks to be drawn although it has no layer whose
+    /// transform would have changed.
+    #[test]
+    fn an_animation_into_sight_draws_a_text_with_no_layer() {
+        let _guard = detached_views_lock();
+        const LABEL: u32 = 751;
+        let engine = CoreTextEngine::default();
+        let surface = mounted_surface();
+        let mut state = State::default();
+
+        // The surface is 200 points high.
+        let mut items = create_and_insert(LABEL, 0.0, 260.0, 180.0, 32.0).to_vec();
+        let mut style = Box::<ViewStyle>::default();
+        style
+            .transform
+            .push(nsh_core::TransformKind::TranslateY, 0.0);
+        items.push(MountItem::ViewStyle { id: LABEL, style });
+        items.push(positioned_text_item(&engine, LABEL, "toast", 4.0));
+        submit(&surface, &MountBatch { items }, &mut state);
+        let label = mounted_view(&surface, LABEL);
+        assert!(label.is_stale() && !label.has_layer());
+
+        let mut values = nsh_core::animation::AnimValues::default();
+        values.transform[0] = Some(-160.0);
+        label.state_mut().set_anim(values);
+        label.moved();
+        assert!(surface.needs_revisit(), "it may show now");
+        surface.revisit_if_moved();
+        assert!(!label.is_stale() && label.has_layer(), "it shows");
+    }
+
+    /// A scale taken away and given back while the text had no layer, or
+    /// around its making, still draws it at that scale.
+    #[test]
+    fn a_scale_changed_with_no_layer_stays_sharp() {
+        let _guard = detached_views_lock();
+        const ROW: u32 = 761;
+        const LABEL: u32 = 762;
+        let engine = CoreTextEngine::default();
+        let surface = mounted_surface();
+        let mut state = State::default();
+        let scaled = |scale: f32| {
+            let mut style = Box::<ViewStyle>::default();
+            style.transform.push(nsh_core::TransformKind::Scale, scale);
+            MountItem::ViewStyle { id: LABEL, style }
+        };
+
+        let [create, frame, _] = create_and_insert(LABEL, 0.0, 0.0, 180.0, 32.0);
+        let items = vec![
+            MountItem::Create {
+                id: ROW,
+                kind: ViewKind::View,
+            },
+            create,
+            MountItem::Insert {
+                parent: ROW,
+                child: LABEL,
+                before: None,
+            },
+            frame,
+            scaled(2.0),
+            positioned_text_item(&engine, LABEL, "label", 4.0),
+            // The surface is 200 points high.
+            frame_item(ROW, 0.0, 600.0, 300.0, 32.0),
+            MountItem::Insert {
+                parent: ROOT_ID,
+                child: ROW,
+                before: None,
+            },
+        ];
+        submit(&surface, &MountBatch { items }, &mut state);
+        let label = mounted_view(&surface, LABEL);
+        assert!(!label.has_layer());
+        let one = |item| MountBatch { items: vec![item] };
+        submit(&surface, &one(scaled(1.0)), &mut state);
+        assert!(!label.has_layer());
+
+        submit(
+            &surface,
+            &one(frame_item(ROW, 0.0, 40.0, 300.0, 32.0)),
+            &mut state,
+        );
+        assert!(label.has_layer(), "it shows");
+        let plain = label.shown_layer().unwrap().contentsScale();
+        submit(&surface, &one(scaled(2.0)), &mut state);
+        // Densities go in steps, up to the next.
+        assert!(label.shown_layer().unwrap().contentsScale() >= plain * 2.0);
+    }
+
+    /// Texts moved to another row, or made views, before they had a layer.
+    #[test]
+    fn a_text_with_no_layer_moves_and_becomes_a_view() {
+        let _guard = detached_views_lock();
+        const ROWS: [u32; 2] = [771, 772];
+        const TEXTS: [u32; 3] = [773, 774, 775];
+        const BOX: u32 = 776;
+        let engine = CoreTextEngine::default();
+        let surface = mounted_surface();
+        let mut state = State::default();
+        let insert = |parent, child, before| MountItem::Insert {
+            parent,
+            child,
+            before,
+        };
+
+        let mut items = Vec::new();
+        // The surface is 200 points high.
+        for (row, y) in ROWS.into_iter().zip([500.0, 540.0]) {
+            let [_, frame, insert] = create_and_insert(row, 0.0, y, 300.0, 32.0);
+            let kind = ViewKind::View;
+            items.extend([MountItem::Create { id: row, kind }, frame, insert]);
+        }
+        for (i, id) in TEXTS.into_iter().enumerate() {
+            let [create, frame, _] = create_and_insert(id, i as f32 * 90.0, 6.0, 80.0, 20.0);
+            let row = ROWS[usize::from(i == 2)];
+            items.extend([create, insert(row, id, None), frame]);
+            items.push(positioned_text_item(&engine, id, "cell", 4.0));
+        }
+        submit(&surface, &MountBatch { items }, &mut state);
+        let texts = TEXTS.map(|id| mounted_view(&surface, id));
+        assert!(texts.iter().all(|t| t.is_leaf_layer() && !t.has_layer()));
+
+        // The first goes after the last; what is left gets a view beside it.
+        let mut items = vec![
+            MountItem::Remove { id: TEXTS[0] },
+            insert(ROWS[1], TEXTS[0], None),
+        ];
+        let kind = ViewKind::View;
+        items.push(MountItem::Create { id: BOX, kind });
+        items.push(frame_item(BOX, 200.0, 0.0, 20.0, 20.0));
+        items.push(insert(ROWS[0], BOX, None));
+        for (row, y) in ROWS.into_iter().zip([0.0, 40.0]) {
+            items.push(frame_item(row, 0.0, y, 300.0, 32.0));
+        }
+        submit(&surface, &MountBatch { items }, &mut state);
+        let [moved, alone, last] = texts.each_ref().map(|t| t.shown_layer().unwrap());
+        assert!(texts.iter().all(|t| !t.is_stale()), "all show");
+        let host = last.superlayer().expect("in the second row's layer");
+        // SAFETY: a test-thread read of the layer tree.
+        let order: Vec<_> = unsafe { host.sublayers() }
+            .expect("the texts")
+            .iter()
+            .filter(|l| *l == last || *l == moved)
+            .collect();
+        assert_eq!(order, [last, moved], "in the order they went in");
+        assert_ne!(alone.superlayer(), Some(host));
+        assert!(alone.superlayer().is_some());
     }
 
     /// A leaf text emptied at a zero frame (a `display: none` panel) and

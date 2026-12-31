@@ -25,8 +25,9 @@ use objc2_foundation::{NSArray, NSString, NSURL};
 use crate::surface::Surface;
 
 /// The extensions the panel offers.
-const EXTENSIONS: [&str; 12] = [
-    "jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "avif", "tif", "tiff", "bmp", "jpe",
+const EXTENSIONS: [&str; 16] = [
+    "jpg", "jpeg", "jpe", "jfif", "pjpeg", "pjp", "png", "gif", "webp", "heic", "heif", "avif",
+    "tif", "tiff", "bmp", "dib",
 ];
 
 fn answer(control: &EngineControl, id: u32, files: Vec<PickedFile>) {

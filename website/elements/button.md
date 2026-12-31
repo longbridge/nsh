@@ -71,11 +71,12 @@ the typed style methods (`.px_4()`, `.bg(..)`) for its look, the state methods (
 | `disabled` | `.disabled(..)` | `boolean` | `false` | No presses and no press feedback; `disabled:` styles apply and screen readers say it is dimmed. |
 | `selected` | `.selected(..)` | `boolean` | `false` | Selected: the current item (a folder, a filter) or the trigger of an open menu. Something on or off is a `Toggle`. Screen readers say so. The app owns the value and styles it. |
 | `selectedStyle` | `.selected_style(\|s\| ..)` | `StyleProp<ViewStyle>` | none | The style while `selected` and not disabled, as `selected:` classes. |
-| `busy` | `.busy(..)` | `boolean` | `false` | Busy: its action is running, as a "Saving…" button. Screen readers say so. Presses still count; set `disabled` too to refuse them. |
+| `busy` | `.busy(..)` | `boolean` | `false` | Busy: its action is running, as a "Saving…" button. Screen readers say so. The button keeps the keyboard focus and presses still count: ignore them in `onPress`, or set `disabled` too to refuse them, which also gives the focus up. |
 | `expanded` | `.expanded(..)` | `boolean` | none | Expanded or collapsed, for a button that opens something: `true` while what it opens is shown. Screen readers say so; left out, the button opens nothing. |
 | `hasPopup` | `.has_popup(..)` | `boolean` | `false` | Opens a popup: a menu or a popover the app shows itself, whose being open `expanded` says. Without it, an `expanded` button is a disclosure that shows its content in place. |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | none | What screen readers say when the content is not enough, as for an icon. |
 | `accessibilityHint` | `.accessibility_hint(..)` | `string` | none | Explains what activating the button does, as a view's `accessibilityHint`. |
+| `accessibilityState` | `.accessibility_state(..)` | `AccessibilityState` | none | State for screen readers that no prop here gives, as a view's `accessibilityState`: `pressed`, `checked`, `current`. Its `disabled` has no effect: use the `disabled` prop. |
 | `role` | `.role(..)` | `AccessibilityRole` | `"button"` | What it is for screen readers when no `nsh/base` component is that control: `"link"` (it opens a URL), ... |
 | `hitSlop` | `.hit_slop(..)` | `number \| Partial<Edges>` | none | How far outside its bounds presses still count, in points: one number for every side, or the sides named. As a view's `hitSlop`. |
 | `children` | `.child(..)` | `JSX.Element` | none | The content: text, an icon, any layout. |
@@ -198,6 +199,11 @@ fn save(saving: Signal<bool>) -> impl IntoElement {
 }
 ```
 
+A disabled button also gives the keyboard focus up. One that is off for a moment and must keep it stays enabled:
+ignore the press in `onPress`, dim it with your own style, and show why in a line of text that the button's
+[`accessibilityDescribedBy`](../docs/accessibility.md#an-element-that-describes-another) names, so that screen readers
+read the reason with the button. While its own action runs, `busy` says so.
+
 ## The current item with selected
 
 `selected` shows a button as the current one of its kind or as the trigger of what is open: the folder a sidebar
@@ -286,9 +292,9 @@ element with its text as the label, and on the web the role makes its children p
 is not reached on its own. Prefer one of these:
 
 - A link in a paragraph beside the button, not inside it: a `<Text onPress role="link">` span in a `Text` is a link
-  inside its paragraph. VoiceOver lists it with the Links rotor, and in a terminal and in a browser it is a stop of
-  the keyboard focus (see [Text](./text.md#links)). Keep the button for the one action (the disclosure) and leave
-  the title text outside it.
+  inside its paragraph. VoiceOver lists it with the Links rotor, and on macOS, Windows and Android, in a terminal and
+  in a browser it is a stop of the keyboard focus (see [Text](./text.md#links)). Keep the button for the one action (the
+  disclosure) and leave the title text outside it.
 - Siblings: put the link and the button side by side in a `View`, so each is its own element and its own Tab stop.
 
 ```tsx tabs

@@ -40,14 +40,21 @@ websocket = ["nsh-platform-ios/websocket"]
 updater = ["nsh-platform-ios/updater"]
 # SVG images and (Linux, Windows) HTTP for `fetch` and remote images.
 svg = ["nsh-platform-ios/svg"]
+# Route `zlib`, `crypto`, `shader`, `websocket`, and `nsh-extra` through Link
+# Kit aliases so `runner_link` can dead-strip unused modules without recompiling.
+link-gates = ["dep:nsh-js", "nsh-js/link-gates", "nsh-core/websocket-gate", "nsh-engine/link-gates", "dep:nsh-extra"]
 
 [dependencies]
 log.workspace = true
 
 [target.'cfg(target_os = "ios")'.dependencies]
 nsh-base.workspace = true
+# The parts' registry type (`src/main.rs`).
+nsh-core.workspace = true
 nsh-platform-ios.workspace = true
 # The app's logs in the unified log (`unified_log`).
 nsh-platform-apple.workspace = true
 # Over-the-air packages of the app's code (`nsh_engine::updates`).
 nsh-engine.workspace = true
+nsh-extra = { workspace = true, optional = true, features = ["camera", "location", "photos", "push", "share", "speech"] }
+nsh-js = { workspace = true, optional = true }

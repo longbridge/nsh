@@ -1,5 +1,5 @@
 {
   "name": "Embedded environment",
   "id": "com.longbridge.nsh.environmentchecks",
-  "capabilities": { "host": ["platform"] }
+  "capabilities": { "host": ["platform", "safeArea"] }
 }

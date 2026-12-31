@@ -339,6 +339,97 @@ fn older_builds_are_refused_once_a_newer_one_was_accepted() {
     assert!(store.verify(&other, BYTECODE).is_ok());
 }
 
+/// Trust state in `dir`, opened by an app that trusts `roots`.
+fn open_store(dir: &std::path::Path, roots: &[&Keys]) -> TrustStore {
+    let mut store = TrustStore::open(dir).unwrap();
+    for keys in roots {
+        store.add_root(keys.root.public());
+    }
+    store
+}
+
+fn temp(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("nsh-trust-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Builds count while the store trusts the root that certified them.
+#[test]
+fn builds_of_a_root_no_longer_trusted_do_not_count() {
+    let dir = temp("roots");
+    let (old, new) = (keys(&["*"]), keys(&["*"]));
+    let package = |k: &Keys, number| build(&contents("a.b", number), &k.release, &k.cert).unwrap();
+    let mut store = open_store(&dir, &[&old]);
+    let highest = store.verify(&package(&old, u64::MAX), BYTECODE).unwrap();
+    store.accept(&highest).unwrap();
+
+    // The app replaced its root.
+    let mut store = open_store(&dir, &[&new]);
+    assert_eq!(store.accepted_build("a.b"), None);
+    let next = store.verify(&package(&new, 20), BYTECODE).unwrap();
+    store.accept(&next).unwrap();
+    for store in [&store, &open_store(&dir, &[&new])] {
+        assert_eq!(store.accepted_build("a.b"), Some(20));
+        assert!(matches!(
+            store.verify(&package(&new, 19), BYTECODE),
+            Err(Error::Rollback { accepted: 20, .. })
+        ));
+        assert!(store.verify(&package(&new, 20), BYTECODE).is_ok());
+    }
+
+    // An app that trusts the old root, too or again, still refuses.
+    for roots in [&[&old][..], &[&old, &new], &[&new, &old]] {
+        let store = open_store(&dir, roots);
+        assert_eq!(store.accepted_build("a.b"), Some(u64::MAX));
+        assert!(matches!(
+            store.verify(&package(roots[0], 21), BYTECODE),
+            Err(Error::Rollback { .. })
+        ));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Runtimes before `buildsByRoot` read and write the highest build only.
+#[test]
+fn builds_of_an_unknown_root_always_count() {
+    let dir = temp("unknown-root");
+    let file = dir.join("nsh-trust.json");
+    let (a, b) = (keys(&["*"]), keys(&["*"]));
+    let package = |k: &Keys, number| build(&contents("a.b", number), &k.release, &k.cert).unwrap();
+    std::fs::write(&file, r#"{"revocations":null,"builds":{"a.b":7}}"#).unwrap();
+    let mut store = open_store(&dir, &[&a, &b]);
+    assert_eq!(store.accepted_build("a.b"), Some(7));
+    assert!(store.verify(&package(&b, 6), BYTECODE).is_err());
+
+    // A later build of one root does not say whose 7 was.
+    let next = store.verify(&package(&a, 8), BYTECODE).unwrap();
+    store.accept(&next).unwrap();
+    assert_eq!(open_store(&dir, &[&a, &b]).accepted_build("a.b"), Some(8));
+    let store = open_store(&dir, &[&b]);
+    assert_eq!(store.accepted_build("a.b"), Some(7));
+    assert!(store.verify(&package(&b, 6), BYTECODE).is_err());
+
+    // An earlier runtime reads the highest build, and drops the roots when
+    // it writes.
+    let mut state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(state["builds"]["a.b"], 8);
+    state["builds"]["a.b"] = 9.into();
+    state.as_object_mut().unwrap().remove("buildsByRoot");
+    std::fs::write(&file, state.to_string()).unwrap();
+    let mut store = open_store(&dir, &[&b]);
+    assert_eq!(store.accepted_build("a.b"), Some(9));
+
+    // Not even accepting a build of that number says whose it was.
+    let same = store.verify(&package(&b, 9), BYTECODE).unwrap();
+    store.accept(&same).unwrap();
+    assert_eq!(open_store(&dir, &[&b]).accepted_build("a.b"), Some(9));
+    assert_eq!(open_store(&dir, &[&a]).accepted_build("a.b"), Some(9));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_verified_build_is_not_accepted_until_its_receipt_is() {
     let k = keys(&["*"]);
@@ -478,12 +569,11 @@ fn damaged_state_is_read_from_its_second_copy() {
     }
 
     std::fs::remove_file(&state).unwrap();
-    let store = TrustStore::open(&dir).unwrap();
+    let mut store = TrustStore::open(&dir).unwrap();
+    store.add_root(k.root.public());
     assert_eq!(store.accepted_build("a.b"), Some(5));
 
     // The next change writes both again.
-    let mut store = TrustStore::open(&dir).unwrap();
-    store.add_root(k.root.public());
     store
         .update_revocations(revoke(&k.root, 8, &[], &[]))
         .unwrap();

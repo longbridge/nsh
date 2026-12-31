@@ -186,7 +186,7 @@ fn window_bar() -> impl IntoElement {
 Android 上的默认路径分别为 `filesDir/nsh/<app id>` 和 `cacheDir/nsh/<app id>`。
 
 在 Web 上或未配置目录的无界面测试中，相应的函数返回 `None`。关闭磁盘缓存时，`cache_dir()` 返回 `None`。
-写入前请先创建目录。需要在后台任务中使用时，请先在引擎线程读取路径，再将返回的 `PathBuf` 传给后台任务。
+写入前请先创建目录。在 `blocking` 中也可以直接调用 `nsh_core::data_dir()` 和 `nsh_core::cache_dir()`。在 `background` 中或自己创建的线程上，它们返回 `None`：请先读取路径，再将返回的 `PathBuf` 传过去。
 
 ```rust
 let database = nsh_core::data_dir().map(|dir| dir.join("app.sqlite"));
@@ -201,6 +201,8 @@ let thumbnails = nsh_core::cache_dir().map(|dir| dir.join("thumbnails"));
 （macOS 告知时返回该项移到的位置）。用户取消时单选对话框返回 `Ok(None)`、
 多选对话框返回 `Ok(vec![])`，无法显示时返回错误（Linux 上没有文件选择 portal 时，
 以及没有文件对话框的平台上）。请求失败时一律返回错误，不返回 `false`。
+在手机上，`open_path` 也能打开应用自己的文件：iOS 上在应用上方用快速查看显示，文件显示出来后才返回；
+Android 上用用户的查看器打开。
 
 ```rust
 use nsh_core::prelude::*;
@@ -383,7 +385,7 @@ Rust 中；TSX 传入 props、接收事件。类型不对的 prop（`u32` 类型
 `{copies().count}` 在下一个 JS 轮次更新；TSX 通过模块的函数写入。高频数值流（音频电平、Shader uniform、平滑进度）可以通过 `AnimatedRef`（接收 TSX 传入的 `AnimatedValue`，在 `cx` 或 `async` 任务中直接调用 `.set(v)` / `.stop()` 驱动核心动画图）或从带 `cx` / `async` 的函数返回 Rust `AnimatedValue`，完全绕过 JS 轮次。事件处理函数
 接收一个对象：变体的值是它的字段 `value`，在变体上写 `#[args(price)]` 可以给它命名（`onSelect({ price })`），
 有多个值的变体用 `#[args(open, reason)]` 给各个字段命名。类型不对的参数在调用中抛出 `TypeError`，
-返回 Promise 的调用则以它 reject；`Err` 以其消息抛出（或 reject）。类的对象拥有它的
+返回 Promise 的调用则以它 reject；`Err` 以其消息抛出（或 reject），还可以带上 [`code`](#让-tsx-区分不同的错误)。类的对象拥有它的
 Rust 值：对象被回收时释放，或调用 `ledger.dispose()`（也可以 `using ledger = new Ledger()`）立即释放。指定 TSX 入口来运行它：`nsh run App.tsx` 或 `nsh package App.tsx --target …`。TSX 的修改是热更新，
 Rust 的修改会重新构建并重启应用。CLI 根据 crate 的描述知道它导出了什么，自己打包和编译 TSX；开发宿主和 `nsh test` 的
 无界面运行器则与你的 crate 和 QuickJS 一起构建。
@@ -395,6 +397,95 @@ Rust 用 `post` 调用的回调、`dispose()` 和 `using`），每个都有简�
 仓库中的 `examples/gallery-rs` 是一个完整的 Rust 应用：每个 demo 都是 Rust，`nsh run examples/gallery-rs --target web`
 （或 `ios`、`android` 等）运行它的根组件，`nsh test examples/gallery-rs` 以无界面方式运行它的测试，`cargo run -p gallery-native`
 在桌面后端上启动它。
+
+### 让 TSX 区分不同的错误
+
+函数返回你自己的错误类型时，TSX 得到的 `Error` 只有消息。如果 TSX 要按失败原因分别处理，就返回
+`Result<T, JsError>`，并给错误带上 `code`。用 `From` 写一次转换，之后用 `?` 就会自动转换：
+
+```rust
+use nsh_core::prelude::*;
+
+/// 登录失败的原因。
+#[derive(Debug)]
+pub enum LoginError {
+    InvalidCredentials,
+    EmailTooLong { max: u32 },
+}
+
+impl From<LoginError> for JsError {
+    fn from(error: LoginError) -> Self {
+        match error {
+            LoginError::InvalidCredentials => {
+                JsError::Error("wrong email or password".into()).with_code("INVALID_CREDENTIALS")
+            }
+            LoginError::EmailTooLong { max } => {
+                JsError::Error(format!("the email is longer than {max} characters"))
+                    .with_code("EMAIL_TOO_LONG")
+                    .with("max", max)
+            }
+        }
+    }
+}
+
+fn check_email(email: &str) -> Result<(), LoginError> {
+    let max = 254;
+    if email.chars().count() > max as usize {
+        return Err(LoginError::EmailTooLong { max });
+    }
+    Ok(())
+}
+
+/// 登录。
+#[module]
+pub struct Auth;
+
+#[module]
+impl Auth {
+    /// 登录；失败时以 `LoginError` reject。
+    pub async fn login(email: String, password: String) -> Result<(), JsError> {
+        check_email(&email)?; // `?` 会转换 `LoginError`
+        if password.is_empty() {
+            return Err(LoginError::InvalidCredentials.into());
+        }
+        Ok(())
+    }
+}
+```
+
+用 `registry.module::<Auth>()` 注册这个模块。在 TSX 中按 `code` 判断。消息是给人看的，以后可能会改：
+
+```tsx
+import { Auth } from "app/native";
+
+type LoginError = Error &
+  ({ code: "INVALID_CREDENTIALS" } | { code: "EMAIL_TOO_LONG"; max: number });
+
+async function signIn(email: string, password: string): Promise<string> {
+  try {
+    await Auth.login(email, password);
+    return "Signed in.";
+  } catch (e) {
+    const error = e as LoginError;
+    switch (error.code) {
+      case "EMAIL_TOO_LONG":
+        return `Use at most ${error.max} characters.`;
+      case "INVALID_CREDENTIALS":
+        return "Check your email and password.";
+      default:
+        throw e;
+    }
+  }
+}
+```
+
+- `with_code(code)` 设置 `code`，`with(name, value)` 添加其他属性，值以 JSON 传递。
+- `JsError::Error` 对应 `Error`，`JsError::Type` 对应 `TypeError`，`JsError::Range` 对应 `RangeError`。
+- 同步函数直接抛出这个错误，返回 Promise 的函数以它 reject。
+- 签名里要写 `JsError`。写成 `Result<T, LoginError>` 时，NSH 不会使用这个转换：`LoginError` 必须实现 `Display`，TSX
+  只能得到它的消息。
+- 生成的类型声明不包含错误。TypeScript 类型需要手写，并在修改 Rust 枚举时一起更新。TypeScript 不检查
+  `as LoginError` 这个断言，所以要保留 `default` 分支来处理其他错误。
 
 ### 读取字符串 children
 

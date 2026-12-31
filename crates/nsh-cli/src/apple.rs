@@ -22,7 +22,8 @@
 
 use std::{
     collections::BTreeMap,
-    path::{Path, PathBuf},
+    ffi::OsStr,
+    path::{Component, Path, PathBuf},
 };
 
 use anyhow::bail;
@@ -108,6 +109,10 @@ impl AppleMinimums {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AppleConfig {
+    /// The app's own asset catalog (`ios/Assets.xcassets` next to
+    /// `nsh.json`), when it has one: `read_config` looks for it.
+    #[serde(skip)]
+    pub(crate) asset_catalog: Option<PathBuf>,
     /// Keys added to the app's `Info.plist`.
     #[serde(default)]
     pub(crate) info_plist: serde_json::Map<String, serde_json::Value>,
@@ -1013,7 +1018,7 @@ pub(crate) fn write_localized_info(
                 .is_some_and(|language| !files.contains_key(language));
             let file = path.join("InfoPlist.strings");
             if stale && file.exists() {
-                std::fs::remove_file(&file)?;
+                crate::output_dir::remove_file(dir, &file)?;
                 // Only when empty: another file of the language stays.
                 let _ = std::fs::remove_dir(&path);
                 changed = true;
@@ -1027,8 +1032,7 @@ pub(crate) fn write_localized_info(
         if std::fs::read_to_string(&file).ok().as_deref() == Some(text.as_str()) {
             continue;
         }
-        std::fs::create_dir_all(file.parent().expect("a file in a directory"))?;
-        std::fs::write(&file, text)?;
+        crate::output_dir::write(dir, &file, text)?;
         changed = true;
     }
     Ok(changed)
@@ -1086,6 +1090,57 @@ pub(crate) const SIMULATOR_TEAM_ID: &str = "FAKETEAMID";
 /// Mac Catalyst (`*-apple-ios-macabi`).
 pub(crate) fn is_ios_simulator_triple(triple: &str) -> bool {
     matches!(triple, "aarch64-apple-ios-sim" | "x86_64-apple-ios")
+}
+
+/// Whether `triple` targets iOS or the iOS Simulator (which build against the
+/// `iphoneos` or `iphonesimulator` SDK), never macOS or Mac Catalyst
+/// (`*-apple-ios-macabi`, which builds against the `macosx` SDK).
+pub(crate) fn is_ios_sdk_triple(triple: &str) -> bool {
+    triple.contains("-apple-ios") && !triple.ends_with("-macabi")
+}
+
+/// Whether an `SDKROOT` value refers to a macOS SDK (such as
+/// `/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk`,
+/// `.../MacOSX.platform/Developer/SDKs/MacOSX15.2.sdk`, or the `macosx`
+/// shorthand), which must not be inherited by iOS device or simulator builds.
+pub(crate) fn is_macos_sdkroot(sdkroot: &OsStr) -> bool {
+    let path = Path::new(sdkroot);
+    let mut component_count = 0usize;
+    for component in path.components() {
+        component_count += 1;
+        if let Component::Normal(part) = component
+            && part
+                .to_string_lossy()
+                .eq_ignore_ascii_case("MacOSX.platform")
+        {
+            return true;
+        }
+    }
+    let Some(name) = path.file_name().and_then(OsStr::to_str) else {
+        return false;
+    };
+    is_macos_sdk_name(name, component_count == 1)
+}
+
+/// Whether `name` is a macOS SDK directory (`MacOSX.sdk`, `MacOSX15.2.sdk`)
+/// or, when `allow_shorthand` is true (no parent path components), an
+/// `xcrun` SDK shorthand (`macosx`, `macosx15.2`).
+fn is_macos_sdk_name(name: &str, allow_shorthand: bool) -> bool {
+    if !name.is_ascii() || name.len() < 6 || !name[..6].eq_ignore_ascii_case("macosx") {
+        return false;
+    }
+    let rest = &name[6..];
+    let version = if rest.len() >= 4 && rest[rest.len() - 4..].eq_ignore_ascii_case(".sdk") {
+        &rest[..rest.len() - 4]
+    } else if allow_shorthand {
+        rest
+    } else {
+        return false;
+    };
+    version.is_empty()
+        || version
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// `nsh.json` `<platform>.entitlements` as property list values.
@@ -2249,6 +2304,70 @@ mod tests {
         assert!(!is_ios_simulator_triple("aarch64-apple-ios-macabi"));
         assert!(!is_ios_simulator_triple("x86_64-apple-ios-macabi"));
         assert!(!is_ios_simulator_triple("aarch64-apple-darwin"));
+    }
+
+    #[test]
+    fn ios_sdk_triples_include_device_and_simulator_but_not_catalyst_or_macos() {
+        assert!(is_ios_sdk_triple("aarch64-apple-ios"));
+        assert!(is_ios_sdk_triple("aarch64-apple-ios-sim"));
+        assert!(is_ios_sdk_triple("x86_64-apple-ios"));
+        assert!(!is_ios_sdk_triple("aarch64-apple-ios-macabi"));
+        assert!(!is_ios_sdk_triple("x86_64-apple-ios-macabi"));
+        assert!(!is_ios_sdk_triple("aarch64-apple-darwin"));
+        assert!(!is_ios_sdk_triple("x86_64-apple-darwin"));
+        assert!(!is_ios_sdk_triple("aarch64-linux-android"));
+        assert!(!is_ios_sdk_triple("wasm32-unknown-unknown"));
+    }
+
+    #[test]
+    fn macos_sdkroot_matches_clt_xcode_versioned_and_shorthand_values() {
+        for macos in [
+            "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk",
+            "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/",
+            "/Library/Developer/CommandLineTools/SDKs/MacOSX15.sdk",
+            "/Library/Developer/CommandLineTools/SDKs/MacOSX15.2.sdk",
+            "/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk/",
+            "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk",
+            "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX15.2.sdk",
+            "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/custom-link",
+            "/opt/sdks/macosx.sdk",
+            "/opt/sdks/macosx15.2.sdk",
+            "/opt/sdks/MACOSX15.SDK",
+            "MacOSX.sdk",
+            "MacOSX15.2.sdk",
+            "macosx",
+            "MacOSX",
+            "macosx15.2",
+            "MacOSX26.5",
+        ] {
+            assert!(is_macos_sdkroot(OsStr::new(macos)), "should match {macos}");
+        }
+
+        for non_macos in [
+            "",
+            "/",
+            "/Applications/Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS.sdk",
+            "/Applications/Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.2.sdk",
+            "/Applications/Xcode.app/Contents/Developer/Platforms/iPhoneSimulator.platform/Developer/SDKs/iPhoneSimulator.sdk",
+            "/Applications/Xcode.app/Contents/Developer/Platforms/iPhoneSimulator.platform/Developer/SDKs/iPhoneSimulator18.2.sdk",
+            "/Users/macosx-ci/sdks/iPhoneOS18.2.sdk",
+            "/Users/macosx/sdks/iPhoneOS.sdk",
+            "/tmp/macosx",
+            "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/..",
+            "/Library/Developer/CommandLineTools/SDKs/MacOSX15..sdk",
+            "/tmp/iOS17测试.sdk",
+            "/tmp/MacOSX测试",
+            "MacOSX测试",
+            "macosx-custom",
+            "iphoneos",
+            "iphoneos18.2",
+            "iphonesimulator",
+        ] {
+            assert!(
+                !is_macos_sdkroot(OsStr::new(non_macos)),
+                "should not match {non_macos}"
+            );
+        }
     }
 
     #[test]

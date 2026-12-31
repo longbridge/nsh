@@ -42,7 +42,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc, LazyLock, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, RecvTimeoutError},
     },
     time::{Duration, Instant},
@@ -61,7 +61,10 @@ use nsh_core::{
         loader::{Context, Get, Priority, Ticket, Transport, loader},
     },
 };
-use nsh_platform_apple::image_source::{self, source_size};
+use nsh_platform_apple::{
+    http_store,
+    image_source::{self, source_size},
+};
 use objc2::{
     AnyThread, DefinedClass, define_class, msg_send,
     rc::{Retained, Weak},
@@ -77,9 +80,9 @@ use objc2_core_graphics::{
     CGImageComponentInfo, kCGColorSpaceDisplayP3, kCGColorSpaceSRGB,
 };
 use objc2_foundation::{
-    NSData, NSError, NSHTTPURLResponse, NSMutableURLRequest, NSObject, NSObjectProtocol, NSString,
-    NSURL, NSURLRequest, NSURLRequestCachePolicy, NSURLResponse, NSURLSession,
-    NSURLSessionDataDelegate, NSURLSessionDataTask, NSURLSessionDelegate,
+    NSCachedURLResponse, NSData, NSError, NSHTTPURLResponse, NSMutableURLRequest, NSObject,
+    NSObjectProtocol, NSString, NSURL, NSURLRequest, NSURLRequestCachePolicy, NSURLResponse,
+    NSURLSession, NSURLSessionDataDelegate, NSURLSessionDataTask, NSURLSessionDelegate,
     NSURLSessionResponseDisposition, NSURLSessionTask, NSURLSessionTaskDelegate,
 };
 use objc2_image_io::{
@@ -153,14 +156,23 @@ fn context(surface: &Surface, uri: &str) -> Context {
         disk: remote
             .then(|| surface.image_cache.borrow().clone())
             .flatten(),
-        transport: None,
+        transport: surface.image_transport.borrow().clone(),
     }
 }
 
 /// Has the core loader download with `NSURLSession` ([`UrlSession`]), for
 /// every load of the process (the engine's `svg()` too).
 pub(crate) fn install_transport() {
-    nsh_core::image::loader::set_transport(Arc::new(UrlSession));
+    nsh_core::image::loader::set_transport(transport(
+        nsh_platform_apple::http_store::shared_session,
+    ));
+}
+
+/// Downloads images in the session `session` returns, with its cookies.
+pub(crate) fn transport(
+    session: impl Fn() -> Retained<NSURLSession> + Send + Sync + 'static,
+) -> Arc<dyn Transport> {
+    Arc::new(UrlSession(session))
 }
 
 /// What a download's delegate hears (on the session's queue).
@@ -243,6 +255,17 @@ define_class!(
     }
 
     unsafe impl NSURLSessionDataDelegate for ImageDownload {
+        #[unsafe(method(URLSession:dataTask:willCacheResponse:completionHandler:))]
+        fn will_cache_response(
+            &self,
+            session: &NSURLSession,
+            task: &NSURLSessionDataTask,
+            proposed: &NSCachedURLResponse,
+            completion: &block2::DynBlock<dyn Fn(*mut NSCachedURLResponse)>,
+        ) {
+            http_store::store_image(session, task, proposed, completion);
+        }
+
         #[unsafe(method(URLSession:dataTask:didReceiveResponse:completionHandler:))]
         fn did_receive_response(
             &self,
@@ -294,15 +317,16 @@ fn cache_headers(response: &NSHTTPURLResponse) -> CacheHeaders {
     CacheHeaders::from_pairs(pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())))
 }
 
-/// Downloads with the shared `NSURLSession`: the system's proxies,
+/// Downloads with an `NSURLSession`, the shared one or an embedded app's
+/// ([`crate::net::embedded_network`]): the system's proxies,
 /// authentication and App Transport Security apply. The core loader keeps
 /// the policy; this keeps its limits: every redirect checked
 /// ([`nsh_core::image::loader::redirect`]), at most
 /// [`nsh_core::image::loader::MAX_BYTES`], a [`nsh_core::image::loader::TIMEOUT`]
 /// a request, and the task cancelled as soon as nobody waits for it.
-struct UrlSession;
+struct UrlSession<S>(S);
 
-impl Transport for UrlSession {
+impl<S: Fn() -> Retained<NSURLSession> + Send + Sync> Transport for UrlSession<S> {
     fn get(&self, get: Get<'_>) -> Result<Fetched, String> {
         use nsh_core::image::loader::{MAX_BYTES, TIMEOUT};
         let ns = NSURL::URLWithString(&NSString::from_str(get.url))
@@ -328,7 +352,7 @@ impl Transport for UrlSession {
                 &NSString::from_str(name),
             );
         }
-        let task = NSURLSession::sharedSession().dataTaskWithRequest(&request);
+        let task = (self.0)().dataTaskWithRequest(&request);
         // The task keeps its delegate until it completes.
         task.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
         task.resume();
@@ -392,7 +416,7 @@ impl Transport for UrlSession {
 /// `'BGRA'`: 8 bits per channel, premultiplied, blue first in memory.
 const BGRA: i32 = 0x4247_5241;
 
-/// Color spaces supported for single-frame 8-bit `IOSurface`-backed images.
+/// Color spaces supported for 8-bit `IOSurface`-backed frames.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SurfaceColorSpace {
     Srgb,
@@ -442,6 +466,36 @@ impl SurfaceColorSpace {
     }
 }
 
+/// At most this many `IOSurface`s hold images at once; frames past it keep a
+/// `CGImage`. macOS gives a process 16,384, and one-page frames would take
+/// nearly all of them as they fill the image budget: the rest are for texts,
+/// shaders and windows.
+const MAX_SURFACES: usize = 12_000;
+
+/// How many `IOSurface`s hold images.
+static SURFACES: AtomicUsize = AtomicUsize::new(0);
+
+/// One of the `IOSurface`s images may hold ([`MAX_SURFACES`]), given back on
+/// drop.
+struct SurfaceSlot(&'static AtomicUsize);
+
+impl SurfaceSlot {
+    /// A slot of the `max` that `used` counts, or `None` when all are taken.
+    fn take(used: &'static AtomicUsize, max: usize) -> Option<Self> {
+        used.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            (n < max).then_some(n + 1)
+        })
+        .ok()?;
+        Some(Self(used))
+    }
+}
+
+impl Drop for SurfaceSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// An 8-bit premultiplied `'BGRA'` frame backed by a single non-volatile
 /// `IOSurface`. Core Animation hands the surface directly to WindowServer
 /// without allocating a second display copy.
@@ -449,6 +503,7 @@ impl SurfaceColorSpace {
 struct SurfacePicture {
     surface: CFRetained<IOSurfaceRef>,
     color_space: SurfaceColorSpace,
+    _slot: Arc<SurfaceSlot>,
 }
 
 impl SurfacePicture {
@@ -537,8 +592,8 @@ impl SurfacePicture {
 enum Frame {
     /// 8-bit sRGB / Display P3 pixels in an `IOSurface`.
     Surface(SurfacePicture),
-    /// A `CGImage` (HDR / >8 bpc, non-sRGB/P3 color spaces, zero-copy opaque
-    /// RGBA, filtered variants, or allocation fallback).
+    /// A `CGImage` (HDR / >8 bpc, non-sRGB/P3 color spaces, filtered
+    /// variants, or allocation fallback).
     Image(CFRetained<CGImage>),
 }
 
@@ -684,12 +739,13 @@ impl Picture {
 }
 
 /// Allocates a non-volatile `'BGRA'` `IOSurface` of `width` × `height` pixels
-/// tagged with `color_space` (`kCGColorSpaceSRGB` or `kCGColorSpaceDisplayP3`).
+/// tagged with `color_space` (`kCGColorSpaceSRGB` or `kCGColorSpaceDisplayP3`),
+/// or `None` past [`MAX_SURFACES`].
 fn new_iosurface(
     width: usize,
     height: usize,
     color_space: SurfaceColorSpace,
-) -> Option<CFRetained<IOSurfaceRef>> {
+) -> Option<SurfacePicture> {
     if width == 0 || height == 0 {
         return None;
     }
@@ -710,6 +766,7 @@ fn new_iosurface(
     if row < unaligned_row || row.checked_mul(height).is_none() {
         return None;
     }
+    let slot = SurfaceSlot::take(&SURFACES, MAX_SURFACES)?;
     let numbers = [
         CFNumber::new_i64(i64::try_from(width).ok()?),
         CFNumber::new_i64(i64::try_from(height).ok()?),
@@ -724,11 +781,15 @@ fn new_iosurface(
     // SAFETY: `kIOSurfaceColorSpace` accepts CoreGraphics color-space name
     // `CFString` constants (`kCGColorSpaceSRGB` or `kCGColorSpaceDisplayP3`).
     unsafe { surface.set_value(kIOSurfaceColorSpace, color_space.iosurface_name().as_ref()) };
-    Some(surface)
+    Some(SurfacePicture {
+        surface,
+        color_space,
+        _slot: Arc::new(slot),
+    })
 }
 
-/// Converts an eligible single-frame 8-bit sRGB / Display P3 `CGImage` into a
-/// single `'BGRA'` `IOSurface`. Returns `None` for ineligible formats (>8 bpc,
+/// Converts an eligible 8-bit sRGB / Display P3 `CGImage` into a single
+/// `'BGRA'` `IOSurface`. Returns `None` for ineligible formats (>8 bpc,
 /// float/HDR, custom decode arrays, non-sRGB/P3 color spaces) or on allocation
 /// failure so callers fall back to `CGImage`.
 fn surface_from_cg_image(image: &CGImage) -> Option<SurfacePicture> {
@@ -747,7 +808,8 @@ fn surface_from_cg_image(image: &CGImage) -> Option<SurfacePicture> {
     let cg_space = CGImage::color_space(Some(image))?;
     let color_space = SurfaceColorSpace::from_cg(&cg_space)?;
     let target_space = color_space.cg_space()?;
-    let surface = new_iosurface(width, height, color_space)?;
+    let picture = new_iosurface(width, height, color_space)?;
+    let surface = &picture.surface;
     // SAFETY: `surface` is freshly allocated and exclusively owned by this
     // thread. We lock it for writing, draw into a `CGBitmapContext` over its
     // `height` rows of `bytes_per_row` bytes, flush and drop the context
@@ -789,10 +851,7 @@ fn surface_from_cg_image(image: &CGImage) -> Option<SurfacePicture> {
         result
     };
     drawn?;
-    Some(SurfacePicture {
-        surface,
-        color_space,
-    })
+    Some(picture)
 }
 
 /// Writes sRGB RGBA pixels directly into a fresh `'BGRA'` `IOSurface`,
@@ -809,7 +868,8 @@ fn rgba_surface(
     if rgba.len() < expected {
         return None;
     }
-    let surface = new_iosurface(width, height, SurfaceColorSpace::Srgb)?;
+    let picture = new_iosurface(width, height, SurfaceColorSpace::Srgb)?;
+    let surface = &picture.surface;
     // SAFETY: `surface` is freshly allocated and exclusively owned by this
     // thread. Locking for writing grants exclusive access to `height` rows of
     // `stride >= row_bytes` bytes, and we unlock before returning.
@@ -856,10 +916,7 @@ fn rgba_surface(
         surface.unlock(IOSurfaceLockOptions::empty(), std::ptr::null_mut());
         ok
     };
-    wrote.then_some(SurfacePicture {
-        surface,
-        color_space: SurfaceColorSpace::Srgb,
-    })
+    wrote.then_some(picture)
 }
 
 /// Page-rounded backing storage for a single `IOSurface` (composited directly
@@ -1058,6 +1115,23 @@ fn images() -> &'static Images<Picture> {
     &IMAGES
 }
 
+/// Pixel buffers to bake a look into, in the same budget: a filter reads a
+/// `CGImage`, so they are images over the buffer itself where [`images`] would
+/// first copy them into a surface to show.
+fn filter_sources() -> &'static Images<Picture> {
+    static SOURCES: LazyLock<Images<Picture>> = LazyLock::new(|| {
+        Images::new(
+            nsh_core::image::budget(),
+            |bytes: &ImageData, _: &Target| {
+                let picture = rgba_filter_source(bytes)?;
+                let cost = picture.cost();
+                Ok((picture.clone(), picture.natural, cost))
+            },
+        )
+    });
+    &SOURCES
+}
+
 /// Pictures with a look, in the same budget.
 fn variants() -> &'static MemoryCache<VariantKey, Picture> {
     static VARIANTS: LazyLock<MemoryCache<VariantKey, Picture>> =
@@ -1146,6 +1220,14 @@ impl Drop for Load {
     }
 }
 
+fn unbundled_check(request: Request, key: &Key) -> Option<(Request, String)> {
+    (matches!(
+        &request.location,
+        nsh_core::image::loader::Location::File(_)
+    ) && key.source != request.location.key())
+    .then(|| (request, key.source.clone()))
+}
+
 /// Loads `source` at `want` with `look` for `surface`; `done` runs on the
 /// main thread. Returns the load while it runs, `None` when `done` already
 /// ran (in memory, or a source that cannot load).
@@ -1163,10 +1245,32 @@ fn fetch(
     progress: Option<Progress>,
     done: Done,
 ) -> Option<Load> {
+    let (load, check) = fetch_inner(
+        surface, source, want, frames, look, priority, progress, done,
+    );
+    if let Some((request, current_source)) = check
+        && let Some(ticket) = images().revalidate(&request, &current_source, None)
+    {
+        ticket.detach();
+    }
+    load
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fetch_inner(
+    surface: &Surface,
+    source: &ImageSource,
+    want: Want,
+    frames: Frames,
+    look: Look,
+    priority: Priority,
+    progress: Option<Progress>,
+    done: Done,
+) -> (Option<Load>, Option<(Request, String)>) {
     let context = context(surface, &source.uri);
     let Some(location) = context.locate(source) else {
         done(Err(format!("unsupported image source `{}`", source.uri)));
-        return None;
+        return (None, None);
     };
     let listener = next_id();
     let progress = progress.map(|p| {
@@ -1194,48 +1298,50 @@ fn fetch(
         .and_then(|d| d.rgba())
         .map(|(w, h, _)| Natural::Pixels(w, h));
     let transient = rgba_natural.is_some();
+    let images = match transient && !look.plain() {
+        true => filter_sources(),
+        false => images(),
+    };
     // In memory: here and now, as the callers expect.
     if let Some(natural) = rgba_natural
         && !look.plain()
         && let Some(hit) =
-            get_live_transient_variant(&look.variant(images().key_of(&request, natural)))
+            get_live_transient_variant(&look.variant(images.key_of(&request, natural)))
     {
         PROGRESS.with_borrow_mut(|p| p.remove(&listener));
         done(Ok(hit));
-        return None;
+        return (None, None);
     }
-    if let Some((decoded, lease)) = images().cached(&request) {
+    if let Some((decoded, key, lease)) = images.cached_keyed(&request) {
         let hit = match look.plain() {
             true => Some((decoded.value, DisplayLease::from_lease(lease))),
             false if !transient => variants()
-                .get(&VariantKey::Static(
-                    look.variant(images().key_of(&request, decoded.natural)),
-                ))
+                .get(&VariantKey::Static(look.variant(key.clone())))
                 .map(|(picture, lease)| (picture, DisplayLease::from_lease(lease))),
             false => None,
         };
         if let Some(hit) = hit {
             PROGRESS.with_borrow_mut(|p| p.remove(&listener));
+            let check = unbundled_check(request, &key);
             done(Ok(hit));
-            return None;
+            return (None, check);
         }
     }
     let (id, done) = on_main(move |result| {
         PROGRESS.with_borrow_mut(|p| p.remove(&listener));
         done(result);
     });
-    let keyed = request.clone();
-    let ticket = images().load(
+    let ticket = images.load_keyed(
         request,
         Box::new(move |result| {
-            let (decoded, lease) = match result {
+            let (decoded, key, lease) = match result {
                 Ok(loaded) => loaded,
                 Err(e) => return done(Err(e)),
             };
             if look.plain() {
                 return done(Ok((decoded.value, DisplayLease::from_lease(lease))));
             }
-            let key = look.variant(images().key_of(&keyed, decoded.natural));
+            let key = look.variant(key);
             if transient {
                 if let Some(hit) = get_live_transient_variant(&key) {
                     return done(Ok(hit));
@@ -1264,10 +1370,13 @@ fn fetch(
             });
         }),
     );
-    Some(Load {
-        ticket: Some(ticket),
-        ids: (id, listener),
-    })
+    (
+        Some(Load {
+            ticket: Some(ticket),
+            ids: (id, listener),
+        }),
+        None,
+    )
 }
 
 /// ImageIO reports total plays for both formats, including the first
@@ -1307,6 +1416,34 @@ fn animation_plays(source: &CGImageSource) -> u32 {
     0
 }
 
+fn too_large((width, height): (u32, u32)) -> String {
+    format!("the image is too large: {width} × {height}")
+}
+
+/// The longest side the `count` frames of an image `size` pixels large
+/// decode at for `target` (0: their own). Over
+/// [`image_source::MAX_DECODED_BYTES`] together, they decode as small as
+/// they fit, as [`nsh_core::image::animation`]'s do. A canvas counts on the
+/// size of what it draws ([`Frames::First`]): that fails instead.
+fn fitting(target: &Target, size: (u32, u32), count: usize) -> Result<u32, String> {
+    let max = image_source::MAX_DECODED_BYTES as f64;
+    let side = size.0.max(size.1);
+    let shown = f64::from(match target.longest {
+        0 => side,
+        longest => longest.min(side),
+    });
+    let scale = shown / f64::from(side.max(1));
+    let area = (f64::from(size.0) * scale).ceil() * (f64::from(size.1) * scale).ceil();
+    let bytes = area * 4.0 * count as f64;
+    if bytes <= max {
+        return Ok(target.longest);
+    }
+    match target.frames {
+        Frames::First => Err(too_large(size)),
+        Frames::All => Ok(((shown * (max / bytes).sqrt()).floor() as u32).max(1)),
+    }
+}
+
 /// Decodes `bytes` at `target` with ImageIO (a thumbnail when it shrinks:
 /// `CGImageSourceCreateThumbnailAtIndex`), every frame of an animation
 /// when it asks, the one image of a still file of several (an icon's that
@@ -1330,9 +1467,13 @@ fn decode(bytes: &[u8], target: &Target) -> Result<Picture, String> {
         };
         let shown = image_source::shown(&source, target.longest, max_frames);
         let (w, h) = image_source::image_size(&source, shown.start);
+        if image_source::too_large_for_thumbnail(bytes, (w, h)) {
+            return Err(too_large((w, h)));
+        }
+        let longest = fitting(target, (w, h), shown.len())?;
         // Never above its own size (a thumbnail can grow it).
-        let shrinks = target.longest > 0 && target.longest < w.max(h);
-        let max = CFNumber::new_cgfloat(target.longest as CGFloat);
+        let shrinks = longest > 0 && longest < w.max(h);
+        let max = CFNumber::new_cgfloat(longest as CGFloat);
         let mut keys: Vec<&CFString> = vec![
             kCGImageSourceCreateThumbnailFromImageAlways,
             kCGImageSourceCreateThumbnailWithTransform,
@@ -1345,15 +1486,25 @@ fn decode(bytes: &[u8], target: &Target) -> Result<Picture, String> {
         }
         let options = CFDictionary::from_slices(&keys, &values);
         let options: &CFDictionary = options.as_opaque();
+        // At its own size a frame decodes as it draws into its surface; a
+        // thumbnail would be a bitmap of its own in between.
+        let direct = !shrinks && image_source::is_upright(&source, shown.start);
         let count = shown.len();
         let mut frames = Vec::with_capacity(count);
         let mut delays = Vec::with_capacity(count);
         for i in shown {
-            let Some(image) = source.thumbnail_at_index(i, Some(options)) else {
-                break;
-            };
+            let surface = direct
+                .then(|| source.image_at_index(i, None))
+                .flatten()
+                .and_then(|image| surface_from_cg_image(&image));
             // One at a time, so an animation never holds its frames twice.
-            frames.push(Frame::new(image));
+            frames.push(match surface {
+                Some(surface) => Frame::Surface(surface),
+                None => match source.thumbnail_at_index(i, Some(options)) {
+                    Some(image) => Frame::new(image),
+                    None => break,
+                },
+            });
             delays.push(if count > 1 {
                 image_source::frame_delay(&source, i)
             } else {
@@ -1367,12 +1518,13 @@ fn decode(bytes: &[u8], target: &Target) -> Result<Picture, String> {
             (0, _) | (_, 0) => Natural::Pixels(first.width() as u32, first.height() as u32),
             (w, h) => Natural::Pixels(w, h),
         };
-        let total: u32 = delays.iter().sum();
+        // Each is any `u32` a file says.
+        let total: u64 = delays.iter().map(|&delay| u64::from(delay)).sum();
         let mut key_times = Vec::with_capacity(frames.len() + 1);
         let mut at = 0;
         for delay in &delays {
             key_times.push(at as f64 / total as f64);
-            at += delay;
+            at += u64::from(*delay);
         }
         key_times.push(1.0);
         let plays = if frames.len() > 1 {
@@ -1397,15 +1549,31 @@ fn from_rgba(data: &ImageData) -> Result<Picture, String> {
 
     let (width, height, pixels) = data.rgba().ok_or("not an RGBA image")?;
     let natural = Natural::Pixels(width, height);
-    if rgba::is_opaque(pixels) {
+    let opaque = rgba::is_opaque(pixels);
+    // Opaque pixels go into a surface too, though an image over the
+    // buffer itself needs no copy here: Core Animation would convert and
+    // copy that image on the main thread, in the commit that shows it.
+    if let Some(surface) = rgba_surface(width as usize, height as usize, pixels, !opaque) {
+        return Ok(Picture::still(Frame::Surface(surface), natural));
+    }
+    if opaque {
         let image = rgba::opaque_image(data).ok_or("cannot make a CGImage")?;
         return Ok(Picture::still(Frame::Image(image), natural));
     }
-    if let Some(surface) = rgba_surface(width as usize, height as usize, pixels, true) {
-        return Ok(Picture::still(Frame::Surface(surface), natural));
-    }
     let image = rgba::premultiplied_image(width, height, pixels).ok_or("cannot make a CGImage")?;
     Ok(Picture::still(Frame::Image(image), natural))
+}
+
+/// A pixel buffer as what a filter reads ([`filter_sources`]): an image over
+/// its own pixels when they are opaque, else over one premultiplied copy; any
+/// thread.
+fn rgba_filter_source(data: &ImageData) -> Result<Picture, String> {
+    let (width, height, _) = data.rgba().ok_or("not an RGBA image")?;
+    let image = nsh_platform_apple::rgba::image(data).ok_or("cannot make a CGImage")?;
+    Ok(Picture::still(
+        Frame::Image(image),
+        Natural::Pixels(width, height),
+    ))
 }
 
 /// Draws an SVG, its longest side `longest` pixels; any thread.
@@ -1705,6 +1873,8 @@ pub(crate) struct ImageState {
     lease: DisplayLease,
     /// The source's load running (a first one, or a larger size).
     load: Option<Load>,
+    /// Background stat check refreshing a cached unbundled file.
+    refresh: Option<Ticket>,
     /// The longest side the last larger size was asked for with (0 after it
     /// failed): the decoder may give less, and is not asked for it again.
     asked: u32,
@@ -1751,6 +1921,7 @@ pub(crate) fn set(
             image.image = None;
             image.lease = DisplayLease::none();
             image.load = None;
+            image.refresh = None;
             image.asked = 0;
             image.placeholder_lease = DisplayLease::none();
             image.placeholder_load = None;
@@ -1782,6 +1953,7 @@ pub(crate) fn filters_changed(view: &NshView) {
         }
         image.generation += 1;
         image.load = None;
+        image.refresh = None;
         image.asked = 0;
         image.pending = true;
     }
@@ -1991,7 +2163,7 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
                 }
             }
         };
-        let load = fetch(
+        let (load, check) = fetch_inner(
             surface,
             &source,
             want,
@@ -2011,6 +2183,8 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
             if events.contains(EventKind::LoadStart) {
                 surface.event(id, EventKind::LoadStart, EventPayload::None);
             }
+        } else if let Some((request, current_source)) = check {
+            start_refresh(surface, view, id, generation, look, request, current_source);
         }
     }
     // The placeholder, until the image shows.
@@ -2154,8 +2328,9 @@ fn resized(surface: &Surface, view: &NshView) {
     // AppKit's scale includes it.
     let zoom = crate::scroll::zoom_around(view);
     let unzoomed = (crate::view::backing_scale_of(view.ns()) / zoom) as f32;
-    let (generation, source) = {
+    let (id, generation, source) = {
         let mut guard = view.state_mut();
+        let id = guard.id;
         let Some(image) = guard.image.as_mut() else {
             return;
         };
@@ -2174,7 +2349,8 @@ fn resized(surface: &Surface, view: &NshView) {
             return;
         };
         image.asked = longest;
-        (generation, source)
+        image.refresh = None;
+        (id, generation, source)
     };
     let weak = Weak::from_retained(&Retained::from(&**view as &ViewObj));
     let done = move |result: Result<(Picture, DisplayLease), String>| {
@@ -2205,7 +2381,7 @@ fn resized(surface: &Surface, view: &NshView) {
             resume(&view);
         }
     };
-    let load = fetch(
+    let (load, check) = fetch_inner(
         surface,
         &source,
         want,
@@ -2215,12 +2391,96 @@ fn resized(surface: &Surface, view: &NshView) {
         None,
         Box::new(done),
     );
-    if let Some(load) = load
-        && let Some(i) = view.state_mut().image.as_mut()
+    if let Some(load) = load {
+        if let Some(i) = view.state_mut().image.as_mut()
+            && i.generation == generation
+        {
+            i.load = Some(load);
+        }
+    } else if let Some((request, current_source)) = check {
+        start_refresh(surface, view, id, generation, look, request, current_source);
+    }
+}
+
+fn start_refresh(
+    surface: &Surface,
+    view: &NshView,
+    id: NodeId,
+    generation: u64,
+    look: Look,
+    request: Request,
+    current_source: String,
+) {
+    if !view
+        .state()
+        .image
+        .as_ref()
+        .is_some_and(|i| i.generation == generation)
+    {
+        return;
+    }
+    let refresh_surface = surface.key();
+    let refresh = images().revalidate(
+        &request,
+        &current_source,
+        Some(Box::new(move |result| {
+            let Ok((decoded, key, lease)) = result else {
+                return;
+            };
+            let apply = move |result: (Picture, DisplayLease)| {
+                on_main_queue(move || {
+                    let Some(surface) = Surface::with_key(refresh_surface) else {
+                        return;
+                    };
+                    let view = surface.mounter.borrow().views.get(&id).cloned();
+                    if let Some(view) = view {
+                        refreshed(&view, generation, result);
+                    }
+                });
+            };
+            if look.plain() {
+                return apply((decoded.value, DisplayLease::from_lease(lease)));
+            }
+            let vkey = look.variant(key);
+            if let Some((picture, vlease)) = variants().get(&VariantKey::Static(vkey.clone())) {
+                return apply((picture, DisplayLease::from_lease(vlease)));
+            }
+            in_background(move || {
+                let picture = look.apply(&decoded.value);
+                drop(lease);
+                let cost = picture.cost();
+                let vlease = DisplayLease::from_lease(variants().insert(
+                    VariantKey::Static(vkey),
+                    picture.clone(),
+                    cost,
+                ));
+                apply((picture, vlease));
+            });
+        })),
+    );
+    if let Some(i) = view.state_mut().image.as_mut()
         && i.generation == generation
     {
-        i.load = Some(load);
+        i.refresh = refresh;
     }
+}
+
+/// Swaps a background-revalidated unbundled file into `view` without
+/// replaying fade-in or emitting duplicate load events.
+fn refreshed(view: &NshView, generation: u64, (picture, lease): (Picture, DisplayLease)) {
+    {
+        let mut guard = view.state_mut();
+        let s = &mut *guard;
+        let Some(image) = s.image.as_mut().filter(|i| i.generation == generation) else {
+            return;
+        };
+        image.refresh = None;
+        image.image = Some(picture.clone());
+        image.lease = lease;
+        let natural = natural(picture.natural, image.source.as_ref());
+        quiet(|| s.decor_mut().set_image(Some((&picture, natural)), 0.0));
+    }
+    view.changed();
 }
 
 /// The source of `view` loaded (or failed); `waited`: it was not cached,
@@ -2375,8 +2635,8 @@ mod tests {
         use nsh_core::{MountItem, ROOT_ID, ViewKind};
         use nsh_engine::Environment;
 
-        // SAFETY: a detached hierarchy with no windows, on this thread.
-        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let _appkit = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
         let surface = Surface::detached_for_tests(mtm, Environment::default());
         {
             let mut mounter = surface.mounter.borrow_mut();
@@ -2481,6 +2741,37 @@ mod tests {
         decode(bytes, &target)
     }
 
+    #[test]
+    fn an_image_decodes_within_the_limit() {
+        let fit = |longest, size, frames, count| {
+            let target = Target {
+                natural: Natural::of(&[]),
+                longest,
+                frames,
+            };
+            fitting(&target, size, count)
+        };
+        // What fits decodes as asked.
+        for frames in [Frames::First, Frames::All] {
+            assert_eq!(fit(0, (16_384, 16_384), frames, 1), Ok(0));
+            assert_eq!(fit(100, (65_535, 65_535), frames, 1), Ok(100));
+            assert_eq!(fit(0, (0, 0), frames, 1), Ok(0));
+        }
+        assert_eq!(fit(0, (640, 480), Frames::All, MAX_FRAMES), Ok(0));
+        // 32768 × 32768 takes 4 GiB: a canvas draws none of it, a view that
+        // has no size yet shows it at half its size.
+        assert!(fit(0, (32_768, 32_768), Frames::First, 1).is_err());
+        assert_eq!(fit(0, (32_768, 32_768), Frames::All, 1), Ok(16_384));
+        assert_eq!(fit(40_000, (32_768, 32_768), Frames::All, 1), Ok(16_384));
+        // An animation shrinks until its frames fit together.
+        for (longest, size) in [(0, (2048, 2048)), (1800, (2048, 1024))] {
+            let side = f64::from(fit(longest, size, Frames::All, MAX_FRAMES).unwrap());
+            let area = side * side * f64::from(size.1) / f64::from(size.0);
+            let used = area * 4.0 * MAX_FRAMES as f64 / image_source::MAX_DECODED_BYTES as f64;
+            assert!((0.95..=1.0).contains(&used), "{size:?} at {side}: {used}");
+        }
+    }
+
     /// The pixels of `image` as premultiplied sRGB RGBA, row by row.
     fn rgba(image: &CGImage) -> (usize, usize, Vec<u8>) {
         use objc2_core_foundation::{CGPoint, CGRect, CGSize};
@@ -2553,17 +2844,64 @@ mod tests {
     }
 
     #[test]
-    fn opaque_rgba_keeps_source_alive_and_renders_without_premultiplication() {
+    fn opaque_rgba_is_ready_to_show_and_keeps_no_source() {
+        let pixels: Arc<[u8]> = Arc::from([255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255]);
+        let weak = Arc::downgrade(&pixels);
+        let data = pixel_source(3, 1, pixels);
+        let picture = from_rgba(&data).unwrap();
+        // Core Animation shows a surface as it is; it would convert a
+        // `CGImage` on the main thread.
+        assert!(picture.is_surface());
+        assert_eq!(picture.cost(), page_size());
+        drop(data);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(
+            rgba(&picture.cg_image().unwrap()).2,
+            [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255]
+        );
+    }
+
+    /// A filter reads a `CGImage`: opaque pixels reach it uncopied, not
+    /// through a surface, and it bakes the same pixels.
+    #[test]
+    fn a_filter_reads_opaque_rgba_from_the_source() {
+        let pixels: Arc<[u8]> = Arc::from([255, 0, 0, 255, 10, 200, 30, 255]);
+        let count = Arc::clone(&pixels);
+        let data = pixel_source(2, 1, pixels);
+        let source = rgba_filter_source(&data).unwrap();
+        assert!(!source.is_surface());
+        assert_eq!(source.pixel_width(), 2);
+
+        let mut invert = [0.0; 20];
+        for channel in 0..3 {
+            invert[channel * 6] = -1.0;
+            invert[channel * 5 + 4] = 1.0;
+        }
+        invert[18] = 1.0;
+        let look = Look {
+            blur: 0.0,
+            matrix: Some(invert),
+        };
+        let baked = |picture: &Picture| rgba(&look.apply(picture).cg_image().unwrap()).2;
+        assert_eq!(baked(&source), baked(&from_rgba(&data).unwrap()));
+
+        // The image shares the buffer, and lets go of it.
+        drop(data);
+        assert!(Arc::strong_count(&count) > 1);
+        drop(source);
+        assert_eq!(Arc::strong_count(&count), 1);
+    }
+
+    /// What opaque pixels fall back to without a surface.
+    #[test]
+    fn opaque_rgba_image_keeps_source_alive_and_copies_nothing() {
         use objc2_core_graphics::CGImageAlphaInfo;
 
         let pixels: Arc<[u8]> = Arc::from([255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255]);
         let weak = Arc::downgrade(&pixels);
         let data = pixel_source(3, 1, pixels);
-        let picture = from_rgba(&data).unwrap();
-        assert!(!picture.is_surface());
+        let image = nsh_platform_apple::rgba::opaque_image(&data).unwrap();
         drop(data);
-        assert!(weak.upgrade().is_some());
-        let image = picture.cg_image().unwrap();
         assert_eq!(
             CGImage::alpha_info(Some(&image)),
             CGImageAlphaInfo::NoneSkipLast
@@ -2572,7 +2910,6 @@ mod tests {
             rgba(&image).2,
             [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255]
         );
-        drop(picture);
         assert!(weak.upgrade().is_some());
         drop(image);
         assert!(weak.upgrade().is_none());
@@ -2629,21 +2966,16 @@ mod tests {
         let mut times = Vec::new();
         for _ in 0..30 {
             let start = Instant::now();
-            let image = if baseline {
-                nsh_platform_apple::rgba::premultiplied_image(
-                    width,
-                    height,
-                    std::hint::black_box(data.rgba().unwrap().2),
-                )
-                .unwrap()
+            let picture = if baseline {
+                let pixels = std::hint::black_box(data.rgba().unwrap().2);
+                let image =
+                    nsh_platform_apple::rgba::premultiplied_image(width, height, pixels).unwrap();
+                Picture::still(Frame::Image(image), Natural::Pixels(width, height))
             } else {
-                from_rgba(std::hint::black_box(&data))
-                    .unwrap()
-                    .cg_image()
-                    .unwrap()
+                from_rgba(std::hint::black_box(&data)).unwrap()
             };
             times.push(start.elapsed().as_secs_f64() * 1000.0);
-            std::hint::black_box(&image);
+            std::hint::black_box(&picture);
         }
         times.sort_by(f64::total_cmp);
         let after = usage();
@@ -3239,6 +3571,17 @@ mod tests {
     }
 
     #[test]
+    fn the_key_times_of_frames_that_show_for_years_are_in_order() {
+        // An ImageIO sequence of two 64 × 64 frames, each patched to show for
+        // 2^31 hundredths of a second: 2^32 together, 0 in 32 bits.
+        let bytes = include_bytes!("../tests/fixtures/long-delays.heics");
+        let picture = decoded(bytes, 0).unwrap();
+        assert_eq!(picture.frame_count(), 2);
+        assert_eq!(*picture.key_times, [0.0, 0.5, 1.0]);
+        assert_eq!(picture.duration, 42_949_672.96);
+    }
+
+    #[test]
     fn static_srgb_png_uses_iosurface_and_preserves_pixels_and_orientation() {
         use objc2_quartz_core::CALayer;
 
@@ -3350,7 +3693,7 @@ mod tests {
     #[test]
     fn animated_gif_respects_play_count_and_holds_last_frame() {
         use objc2_foundation::ns_string;
-        use objc2_quartz_core::CAMediaTiming;
+        use objc2_quartz_core::{CAMediaTiming, CATransaction};
 
         let mut decor = crate::decor::Decor::default();
         let key = ns_string!("frames");
@@ -3365,12 +3708,13 @@ mod tests {
             let picture = decoded(&gif, 0).unwrap();
             let frames = picture.animation_objects().unwrap();
             decor.set_image(Some((&picture, (1.0, 1.0))), 0.0);
+            // A commit while the view is in no window yet.
+            CATransaction::flush();
             let layer = decor.picture_layer();
             // SAFETY: set_image installed the animation and a CGImage on this layer.
             let animation = unsafe { layer.animationForKey(key) }.unwrap();
             assert_eq!(animation.repeatCount(), plays);
             if plays.is_finite() {
-                assert!(animation.isRemovedOnCompletion());
                 // SAFETY: the contents are a CGImage retained by the picture.
                 let contents = unsafe { layer.contents() }.unwrap();
                 assert!(std::ptr::eq(&*contents, &*frames[1]));
@@ -3410,6 +3754,127 @@ mod tests {
             shown.push(pixels);
         }
         assert_ne!(shown[0], shown[1]);
+    }
+
+    #[test]
+    fn surface_slots_run_out_and_come_back() {
+        static USED: AtomicUsize = AtomicUsize::new(0);
+        let first = SurfaceSlot::take(&USED, 2).unwrap();
+        let _second = SurfaceSlot::take(&USED, 2).unwrap();
+        assert!(SurfaceSlot::take(&USED, 2).is_none());
+        assert_eq!(USED.load(Ordering::Relaxed), 2, "a refusal takes none");
+        drop(first);
+        assert!(SurfaceSlot::take(&USED, 2).is_some());
+    }
+
+    #[test]
+    fn frames_at_their_own_size_match_their_thumbnails() {
+        // Not shrunk, each frame draws into its surface without a thumbnail.
+        for bytes in [
+            include_bytes!("../../../examples/gallery/bounce.gif").as_slice(),
+            include_bytes!("../../../examples/gallery/spinner.webp").as_slice(),
+        ] {
+            let picture = decoded(bytes, 0).unwrap();
+            assert!(picture.is_surface() && picture.frame_count() > 1);
+            let data = CFData::from_bytes(bytes);
+            // SAFETY: valid data, options of the documented types and frame
+            // indexes within the count.
+            unsafe {
+                let source = CGImageSource::with_data(&data, None).unwrap();
+                let yes: &CFType = kCFBooleanTrue.unwrap();
+                let options = CFDictionary::from_slices(
+                    &[kCGImageSourceCreateThumbnailFromImageAlways],
+                    &[yes],
+                );
+                for (i, frame) in picture.frames.iter().enumerate() {
+                    let thumbnail = source
+                        .thumbnail_at_index(i, Some(options.as_opaque()))
+                        .unwrap();
+                    assert!(
+                        rgba(&frame.cg_image().unwrap()) == rgba(&thumbnail),
+                        "frame {i}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_turned_photo_at_its_own_size_displays_upright() {
+        // 4 × 2 pixels stored, turned a quarter by EXIF orientation 6.
+        let png = png_with_pixels(4, 2, [255, 0, 0, 255].repeat(8), unsafe {
+            kCGColorSpaceSRGB
+        });
+        let exif = b"MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
+        let mut chunk = b"eXIf".to_vec();
+        chunk.extend_from_slice(exif);
+        let crc = !chunk.iter().fold(!0u32, |crc, byte| {
+            (0..8).fold(crc ^ u32::from(*byte), |c, _| {
+                (c >> 1) ^ (0xedb8_8320 & (c & 1).wrapping_neg())
+            })
+        });
+        // After the signature and IHDR.
+        let mut turned = png[..33].to_vec();
+        turned.extend_from_slice(&(exif.len() as u32).to_be_bytes());
+        turned.extend_from_slice(&chunk);
+        turned.extend_from_slice(&crc.to_be_bytes());
+        turned.extend_from_slice(&png[33..]);
+
+        let size = |bytes: &[u8]| {
+            let frame = &decoded(bytes, 0).unwrap().frames[0];
+            (frame.width(), frame.height())
+        };
+        assert_eq!(size(&png), (4, 2));
+        assert_eq!(size(&turned), (2, 4));
+    }
+
+    #[test]
+    fn an_animation_mixes_surfaces_and_cg_images() {
+        use objc2_foundation::ns_string;
+        use objc2_quartz_core::{CAKeyframeAnimation, CALayer};
+
+        // Plays once, so the last frame stays on the layer.
+        let mut gif = animated_gif_two_frames();
+        gif.drain(19..38);
+        let all = decoded(&gif, 0).unwrap();
+        // The second frame without its surface, as when one fails to allocate.
+        let fallback = all.frames[1].cg_image().unwrap();
+        let mixed = Picture {
+            frames: Arc::new([all.frames[0].clone(), Frame::Image(fallback)]),
+            ..all.clone()
+        };
+        assert!(matches!(mixed.frames[0], Frame::Surface(_)));
+        assert_eq!(
+            mixed.cost(),
+            page_size() * 3,
+            "one store for the surface, two for the CGImage"
+        );
+
+        let mut decor = crate::decor::Decor::default();
+        decor.set_image(Some((&mixed, (1.0, 1.0))), 0.0);
+        let layer = decor.picture_layer();
+        // SAFETY: set_image installed the animation on this layer.
+        let animation = unsafe { layer.animationForKey(ns_string!("frames")) }.unwrap();
+        let animation = animation.downcast::<CAKeyframeAnimation>().unwrap();
+        let values = animation.values().unwrap();
+        assert_eq!(values.len(), 2);
+        let render = |contents: &AnyObject| {
+            let layer = CALayer::new();
+            layer.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(1.0, 1.0)));
+            // SAFETY: an IOSurface or a CGImage, valid layer contents.
+            unsafe { layer.setContents(Some(contents)) };
+            render_layer(&layer, 1, 1)
+        };
+        let expected = all.animation_objects().unwrap();
+        for (i, value) in values.iter().enumerate() {
+            assert_eq!(render(&value), render(&expected[i]), "frame {i}");
+        }
+        // SAFETY: the contents are the last frame's CGImage, kept by the picture.
+        let rest = unsafe { layer.contents() }.unwrap();
+        assert!(std::ptr::eq(
+            &*rest,
+            &*mixed.animation_objects().unwrap()[1]
+        ));
     }
 
     #[test]

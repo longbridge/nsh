@@ -56,7 +56,7 @@ test('Tab wraps around inside the newest modal', { skip: !chromium }, async () =
     const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
       '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
   } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
@@ -111,7 +111,17 @@ test("Tab goes through a shown overlay's content right after the view it follows
         tab(item, true, true, opener);
         tab(item, false, true, bottom);
         tab(before, false, true, top);
-        modal.remove(); overlay.remove();
+        modal.remove();
+        // After a list: past its rows, not between it and them (#8760).
+        const list=div(screen); screen.insertBefore(list, after); player.views.set(8, list);
+        const one=stop(list,'one'), two=stop(list,'two');
+        overlay._tabAfter=8; overlay._tabAfterList=true;
+        tab(trigger, false, false);
+        tab(one, false, false);
+        tab(two, false, true, first);
+        tab(first, true, true, two);
+        tab(second, false, true, after);
+        overlay.remove();
         tab(trigger, false, false);
         document.body.dataset.result='passed';
       } catch(e) { document.body.dataset.result='failed: '+e.message; }
@@ -119,7 +129,7 @@ test("Tab goes through a shown overlay's content right after the view it follows
     const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
       '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
   } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
@@ -163,7 +173,73 @@ test('Tab keeps the tree order where zIndex moved a view after its sibling (#627
     const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
       '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
+    assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
+});
+
+test('Tab reaches a sticky cell in its place in the tree, not where its track is (#8566)', { skip: !chromium }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-sticky-tab-browser-'));
+  try {
+    const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { Player };').toString('base64');
+    await writeFile(join(dir, 'index.html'), `<!doctype html><body>
+    <script type="module">
+      import { Player } from '${module}';
+      try {
+        // The rows as the core has them: cells 4 and 7 are headers. The
+        // DOM has the cells in the order they were made, and the footer
+        // before them; the browser reads it so (no reading-flow).
+        for (const [label, dom, cells] of [
+          ['top', [8, 5, 4, 6, 7], [[4, 0, 80], [7, 120, 1e9]]],
+          ['bottom', [8, 5, 4, 6, 7], [[4, 0, -80], [7, 120, 40]]],
+          ['only the headers moved', [5, 6, 4, 8, 7], [[4, 0, 80], [7, 120, 1e9]]],
+        ]) {
+          const views=new Map();
+          const make=(id, parent)=>{ const el=document.createElement('div'); el._id=id; el.id='v'+id; views.set(id, el); parent?.append(el); return el; };
+          const root=make(1, document.body), before=make(2, root), list=make(3, root);
+          before.tabIndex=0; before.textContent='before';
+          list._kind='scroll'; list._content=[300, 200];
+          for (const id of dom) { const el=make(id, list); el.tabIndex=0; el.textContent=el.id; el._frame=[0, (id-4)*40, 300, 40]; }
+          const player=Object.create(Player.prototype); player.root=root; player.views=views; player.topModal=()=>null;
+          player.op_sticky(['sticky', 3, cells]);
+          if (list.querySelectorAll('.nsh-track').length!==2) throw Error(label+': no tracks');
+          player.op_tord(['tord', [1, 2, 3, 4, 5, 6, 7, 8]]);
+          if (!player.restacked) throw Error(label+': restack not seen');
+          const order=[2, 4, 5, 6, 7, 8], went=[];
+          const tab=(back, from, to)=>{
+            views.get(from).focus();
+            // Where the DOM's next stop is the right one, the browser moves.
+            if (!player.overlayTab(back, views.get(from))) {
+              const stops=[...root.querySelectorAll('[tabindex]')];
+              stops[stops.indexOf(views.get(from))+(back?-1:1)]?.focus();
+            }
+            if (document.activeElement!==views.get(to)) went.push((back?'Shift+Tab ':'Tab ')+from+' to '+document.activeElement.id);
+          };
+          for (let i=1;i<order.length;i++) { tab(false, order[i-1], order[i]); tab(true, order[i], order[i-1]); }
+          if (went.length) throw Error(label+': '+went.join(', '));
+          // Inserted anew after its siblings (its zIndex changed), a cell
+          // is out of its track, which has no place without it.
+          if (label==='top') {
+            for (const id of [4, 5, 6, 7, 8]) { const el=views.get(id); (el.parentNode===el._track?el._track:el).remove(); }
+            for (const id of [4, 5, 6, 7, 8]) list.append(views.get(id)._track ?? views.get(id));
+            player.op_tord(['tord', [1, 2, 3, 4, 5, 6, 7, 8]]);
+            if (player.restacked) throw Error('restacked in tree order');
+            player.op_i(['i', 3, 4, null]);
+            player.op_tord(['tord', [1, 2, 3, 4, 5, 6, 7, 8]]);
+            if (!player.restacked) throw Error('a cell out of its track: restack not seen');
+            tab(false, 2, 4); tab(false, 4, 5); tab(true, 4, 2);
+            if (went.length) throw Error('a cell out of its track: '+went.join(', '));
+          }
+          root.remove();
+        }
+        document.body.dataset.result='passed';
+      } catch(e) { document.body.dataset.result='failed: '+e.message; }
+    </script>`);
+    const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
+      '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
+      '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
   } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
@@ -337,6 +413,122 @@ test('a link with an href and focusable={false} is skipped by Tab and Shift+Tab,
     await evaluate('player.view(2).focus()');
     await pressKey('Tab', 'Tab', 9);
     assert.equal(await activeId(), 4, 'Tab still skips focusable={false} link after a11yFocus');
+  } finally {
+    ws?.close();
+    proc.kill();
+    await exit;
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test('Shift+Tab leaves the page past the scroll views a zIndex put before the first stop', { skip: !chromium }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-restack-exit-browser-'));
+  const profile = join(dir, 'profile');
+  const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+  const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { Player };').toString('base64');
+  const pageUrl = pathToFileURL(join(dir, 'index.html')).href;
+  // `before` is raised: the DOM puts it after the scroll view (one in another) that follows it in the tree.
+  await writeFile(join(dir, 'index.html'), `<!doctype html><style>body { margin:0; } #app { width:300px; height:400px; }</style>
+  <div id="app"></div>
+  <script type="module">
+    import { Player } from '${module}';
+    const p = new Player(document.querySelector('#app'), { history: false });
+    p.size = [300, 400];
+    p.wasm = new Proxy({}, { get: () => () => -1 });
+    p.call = (f) => f(p.wasm);
+    p.event = () => {};
+    p.installInput();
+    const make = (id, kind, parent, name, y, h) => {
+      p.op_c(['c', id, kind]);
+      const el = p.view(id);
+      p.view(parent).append(el);
+      p.op_f(['f', id, 0, y, 300, h]);
+      if (name) { el.tabIndex = 0; el.id = name; }
+      return el;
+    };
+    p.root._id = 1; p.views.set(1, p.root);
+    for (const [id, parent] of [[3, 1], [5, 3]]) {
+      make(id, 'scroll', parent, null, 40, 200);
+      p.op_sc(['sc', id, false, true, false, false]);
+      p.op_scs(['scs', id, 300, 1000]);
+    }
+    make(4, 'view', 3, 'outer', 0, 40);
+    make(6, 'view', 5, 'inner', 0, 40);
+    make(2, 'view', 1, 'before', 0, 40);
+    make(7, 'view', 1, 'after', 300, 40);
+    // Two that only hold text, which the browser stops at too: one before
+    // the first stop in the tree, reached as always, and one after it.
+    if (location.hash) for (const id of [8, 9]) {
+      const el = make(id, 'scroll', 1, null, 240, 50);
+      p.op_sc(['sc', id, false, true, false, false]);
+      p.op_scs(['scs', id, 300, 1000]);
+      el.id = id === 8 ? 'first' : 'text';
+      if (id === 8) p.root.prepend(el);
+      else p.view(2).before(el);
+    }
+    p.op_tord(['tord', location.hash ? [1, 8, 2, 3, 4, 5, 6, 9, 7] : [1, 2, 3, 4, 5, 6, 7]]);
+    window.player = p;
+    window.ready = p.restacked;
+  </script>`);
+  const proc = spawn(chromium, [
+    '--headless', '--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu',
+    '--no-first-run', '--no-default-browser-check', '--window-size=640,480',
+    '--remote-debugging-port=0', '--user-data-dir=' + profile, pageUrl,
+  ], { stdio: 'ignore' });
+  const exit = new Promise((resolve) => proc.once('exit', resolve));
+  let ws;
+  try {
+    const port = await devToolsPort(proc, profile);
+    let target;
+    for (let i = 0; i < 100 && !target; i++) {
+      const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
+      target = targets.find((t) => t.type === 'page' && t.url === pageUrl);
+      if (!target) await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.ok(target, 'test page target not found');
+    ws = new WebSocket(target.webSocketDebuggerUrl);
+    await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; });
+    let next = 0;
+    const waiting = new Map();
+    ws.onmessage = (m) => {
+      const d = JSON.parse(m.data);
+      waiting.get(d.id)?.(d);
+      waiting.delete(d.id);
+    };
+    const send = async (method, params = {}) => {
+      const id = ++next;
+      const d = await new Promise((resolve) => { waiting.set(id, resolve); ws.send(JSON.stringify({ id, method, params })); });
+      if (d.error) throw Error(d.error.message);
+      return d.result;
+    };
+    const evaluate = async (expression) => {
+      const r = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
+      if (r.exceptionDetails) throw Error(r.exceptionDetails.exception?.description ?? 'evaluate failed');
+      return r.result.value;
+    };
+    // The stops the key goes to from `from`, until it leaves the page.
+    const walk = async (from, back) => {
+      await evaluate(`document.getElementById('${from}').focus()`);
+      const stops = [];
+      while (stops.length < 8 && stops.at(-1) !== 'body') {
+        for (const type of ['rawKeyDown', 'keyUp']) {
+          await send('Input.dispatchKeyEvent', { type, key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9, modifiers: back ? 8 : 0 });
+        }
+        stops.push(await evaluate(`new Promise((done) => setTimeout(() => {
+          const el = document.activeElement;
+          done(el === document.body ? 'body' : el.id || el.className);
+        }))`));
+      }
+      return stops;
+    };
+    await send('Page.bringToFront');
+    for (let i = 0; i < 100 && !(await evaluate('window.ready === true')); i++) await new Promise((r) => setTimeout(r, 50));
+    assert.deepEqual(await walk('after', true), ['inner', 'outer', 'before', 'body']);
+    assert.equal(await evaluate('document.querySelectorAll("[inert]").length'), 0, 'what was passed over is back');
+    await evaluate('window.ready = false; location.hash = "texts"; location.reload()');
+    for (let i = 0; i < 100 && !(await evaluate('location.hash === "#texts" && window.ready === true').catch(() => false)); i++) await new Promise((r) => setTimeout(r, 50));
+    assert.deepEqual(await walk('after', true), ['inner', 'outer', 'before', 'first', 'body'], 'past one that only holds text');
+    assert.equal(await evaluate('document.querySelectorAll("[inert]").length'), 0, 'it is back too');
   } finally {
     ws?.close();
     proc.kill();

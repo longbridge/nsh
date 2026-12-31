@@ -53,6 +53,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
+    process::Stdio,
 };
 
 use anyhow::{Context as _, bail};
@@ -60,6 +61,7 @@ pub(crate) use cargo_toml::relative;
 use dep::Dep;
 pub(crate) use dep::{Added, Origin, Ref};
 pub(crate) use fetch::{Candidate, Fetch, Net, Unpublished, git};
+pub(crate) use manifest::needs_later;
 use nsh_core::platform::Os;
 use resolve::{Lock, Locked, Resolved};
 
@@ -273,15 +275,14 @@ pub(crate) fn untagged_commit(root: &Path, n: &LockedRust) -> Option<String> {
     };
     let commit = n.commit.as_deref()?;
     let repo = root.join(".git").join(fetch::repo_dir(&url));
-    if !repo.is_dir() {
+    if !fetch::is_clone_of(&repo, &url) {
         return None;
     }
     for tag in [format!("v{}", n.version), n.version.clone()] {
         let reference = format!("refs/tags/{tag}^{{commit}}");
-        if let Ok(tagged) = fetch::git(
-            Some(&repo),
-            &["rev-parse", "--verify", "--quiet", &reference],
-        ) {
+        if let Ok(tagged) =
+            fetch::git_in_clone(&repo, &["rev-parse", "--verify", "--quiet", &reference])
+        {
             return (tagged != commit).then_some(tag);
         }
     }
@@ -654,10 +655,13 @@ fn add_to(app: &mut App, backup: &mut Backup, added: Added) -> anyhow::Result<()
     let versioned = match &this.origin {
         _ if this.own => true,
         Origin::Registry => true,
-        Origin::Git { .. } => this
-            .dir
-            .file_name()
-            .is_some_and(|n| n.to_string_lossy() == this.locked.version),
+        // A version's tag named the commit it took.
+        Origin::Git { .. } => {
+            use fetch::Fetch as _;
+            net.candidates(&name, &this.origin)?
+                .iter()
+                .any(|c| c.version.is_some() && c.commit == this.locked.commit)
+        }
         Origin::Path(_) => false,
     };
     if req.is_none() && versioned {
@@ -670,7 +674,7 @@ fn add_to(app: &mut App, backup: &mut Backup, added: Added) -> anyhow::Result<()
         if this.manifest.module.is_none() {
             bail!("{name} has no Rust, so no Cargo features to turn on");
         }
-        let known = cargo_toml::crate_features(&this.dir)?;
+        let known = this.features()?;
         if let Some(unknown) = added.features.iter().find(|f| !known.contains(f)) {
             bail!(
                 "`{unknown}` is not a feature of {name} (its features: {})",
@@ -1144,36 +1148,46 @@ pub(crate) fn platform_program(cwd: &Path, name: &str) -> anyhow::Result<Option<
         "Building",
         format!("platform {name} ({} v{})", r.locked.name, r.locked.version),
     );
-    let ok = rust_app::cargo_command()
+    // Cargo says where it wrote the program: `CARGO_TARGET_DIR` and its
+    // configuration move it out of the copy's own `target/`.
+    let built = rust_app::cargo_command()
         .args([
             "build",
             "--release",
             "--quiet",
+            "--message-format=json-render-diagnostics",
             "--bin",
             &bin,
             "--manifest-path",
         ])
         .arg(build.join("Cargo.toml"))
-        .status()
-        .context("running cargo (is Rust installed?)")?
-        .success();
-    if !ok {
+        .stderr(Stdio::inherit())
+        .output()
+        .context("running cargo (is Rust installed?)")?;
+    if !built.status.success() {
         bail!(
             "{} could not build the platform {name} (its binary `{bin}`)",
             r.locked.name
         );
     }
-    let program = build
-        .join("target/release")
-        .join(format!("{bin}{}", std::env::consts::EXE_SUFFIX));
-    if !program.is_file() {
-        bail!(
-            "{}: no {} after the build",
-            r.locked.name,
-            program.display()
-        );
-    }
+    let program = built_program(&built.stdout, &bin).with_context(|| {
+        format!(
+            "{}: Cargo reported no program `{bin}` after the build",
+            r.locked.name
+        )
+    })?;
     Ok(Some(program))
+}
+
+/// The program of the binary `bin` among the messages of a
+/// `cargo build --message-format=json`.
+fn built_program(messages: &[u8], bin: &str) -> Option<PathBuf> {
+    messages
+        .split(|&byte| byte == b'\n')
+        .filter_map(|line| serde_json::from_slice::<serde_json::Value>(line).ok())
+        .filter(|message| message["reason"] == "compiler-artifact")
+        .filter(|message| message["target"]["name"] == bin)
+        .find_map(|message| message["executable"].as_str().map(PathBuf::from))
 }
 
 /// Makes the manifest at `path` the root of its own workspace: the copy in
@@ -1536,12 +1550,8 @@ mod tests {
         commit("1.1.0");
         update(&app, &[]).unwrap();
         assert_eq!(Lock::read(&app).unwrap().packages[0].version, "1.1.0");
-        assert!(
-            base.join("home/nshms")
-                .join(repo_rel(&url))
-                .join("1.0.0")
-                .is_dir()
-        );
+        // The earlier version's copy stays, for other apps.
+        assert!(installed.is_dir());
         remove(&app, &["acme-ui".into()]).unwrap();
         let config: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(app.join("nsh.json")).unwrap()).unwrap();
@@ -1551,10 +1561,6 @@ mod tests {
         // SAFETY: as above.
         unsafe { std::env::remove_var("NSH_HOME") };
         fs::remove_dir_all(&base).unwrap();
-    }
-
-    fn repo_rel(url: &str) -> String {
-        fetch::repo_dir(url)
     }
 
     #[test]

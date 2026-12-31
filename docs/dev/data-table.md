@@ -13,11 +13,11 @@ supplies padding, colors, borders and state feedback through `classes` and `styl
 |---|---|
 | `mod.rs` | The component: `DataTableProps`, `DataTableEvent`, `DataTableApi` (the ref's methods); the values: `DataTableAlign`, `DataTableSortDirection` (`PropEnum`s), `nsh_base::data_table::ColumnFixed` (`None` / `Left` / `Right`, following GPUI Kit's side naming), `DataTableColumn`, `DataTableColumnGroup`, `DataTableSort`, `DataTableSelection`, `DataTableRange`, `DataTableCell`, ... (`JsObject`s) |
 | `parts.rs` | The parts the app styles: one `parts!` list makes `DataTableClasses`, `DataTableStyles` and `DataTablePart` |
-| `data.rs` | `DataTableRows`: the rows from JS (arrays, or objects by the columns' keys) or from Rust a typed column at a time (`new`, `texts`, `numbers`, `bools`, as the core's `Rows::from_columns`), each field as a `Cell` |
+| `data.rs` | `DataTableRows`: the rows from JS (arrays, or objects by the columns' keys) or from Rust a typed column at a time (`new`, `texts`, `numbers`, `bools`, as the core's `Rows::from_columns`), each field as a `Cell`. A column has a place for every row; past 64 columns or so, one with few cells keeps them by row (`Filling`) |
 | `axis.rs` | `Axis`: one axis's real extent against the extent the scroll views get (see "Huge tables") |
 | `columns.rs` | `Columns`: the columns' order (a hidden column keeps its place), widths and prefix sums, the fixed ones, finding the column at an x, resizing, moving |
 | `selection.rs` | `Selection`, `Selectable` (gpui-component's `rowSelectable`, `columnSelectable`, `cellSelectable`), and `Nav`: what a key moves the selection to |
-| `controller.rs` | `Dt` and `State`: props and the ref's work, revisions bindings subscribe to, presses, keys, resizing, moving, fitting, copying |
+| `controller.rs` | `Dt`, the shared handle most closures keep, of the `Table` and its `State`: props and the ref's work, revisions bindings subscribe to, presses, keys, resizing, moving, fitting, copying |
 | `view.rs` | The view, in layers (below) |
 
 ## Choosing cell content
@@ -29,6 +29,12 @@ custom or native path; tables with no renderer anywhere skip it. Native cells ge
 (`Renderer`'s `JsValue`, nsh-core's `Kind::JsData`): JS calls it again for each value, as a prop's function. A
 `columns` value decoded again holds new renderers, so its custom cells render again.
 `tests/base/data_table.rs` and `tests/compat/cases/base/base-data-table-render.tsx` cover it.
+
+For `renderCell`, a row hash covers fields the app may read even if no column shows them. A sparse table
+indexes its field names and dense columns on the first hash. Later hashes visit those columns and only the
+loose cells in the requested row. Each value is hashed with its field name or array position. The field hashes
+are added in any order, so swapping the first occurrences of two names in other rows leaves this row alone.
+Replacing a column through a Rust builder invalidates the index.
 
 ## Layers
 
@@ -53,8 +59,12 @@ The table is a body, a hit layer over it and a header (`view.rs`), from the bott
 
 A press on a cell `renderCell` draws is passed on into it first (`Dt::press_with`): the cell's view, registered by
 row and column (`CustomCells`), gets `ElementRef::press_at` with the press, and the core presses the innermost view of
-the app's there that hears presses, with the commit's layout (`Core::press_target`). Only when none takes it does the
-press select and report `onRowPress`. That view gets `onPress`, not press states: the pointer stays on the hit layer.
+the app's there that hears presses, with the commit's layout (`Core::press_target`). It counts the `pointerEvents` set
+inside the cell, never the body's own `none`, which a view with a value of its own in the cell would otherwise pass down
+to the views beside it (#8598). Only when none takes it does the
+press select and report `onRowPress`. While the pointer is down, `Dt::press_state` passes it on from the hit layer's
+touches with `ElementRef::press_down_at`, and the core presses every view under it that reads `active:`, as a platform
+does, while it is over them (`Core::pass_presses_down`). The pointer going up, a scroll or a range selection ends it.
 An input there takes the focus and the caret instead (`Command::FocusInPlace`, then `Command::SetSelectionAt`): the
 platform puts the caret where a press on the uncovered input would (the GPUI backend leaves it where the focus put it).
 The pointer moving over the body is passed on the same way (`Dt::hover_at`): the cell under it gets
@@ -74,6 +84,16 @@ table reports.
 
 The fixed-column separator sits above each row background and below its cells, so app-supplied cell borders
 remain visible at the fixed boundary.
+
+While a column moves, the header keeps its title mounted as the touch responder even when it scrolls out of
+the column window. The body still recycles those cells. The drop line runs `Dt::watch_move` only during a drag,
+using the same edge ramp as tab drags, measured between the fixed columns. The pointer follows the gesture
+from its position at grant, not the moving title. Both the drop line and the drop use `Dt::move_target`
+with the current scroll offset. Releasing the drag, cancelling it or changing `columns` clears `column_drag`
+and stops the timer.
+
+A resize goes on while `columns` keeps its keys, so an app can give back each width `onColumnResize` reports.
+A changed key sequence ends it, since `resizing` holds a definition index.
 
 Rows come from `RowWindow::following` (`window.rs`): the rows and columns in view and a few past each edge. The rows'
 and the scrolling columns' origins move by whole device pixels (`region`, `on_pixel`, `view.rs`). The rows and the
@@ -116,7 +136,7 @@ draws no line until the pointer is on it (`PointerOnly`), so columns stand apart
 
 A column's `cellClass` and `headerClass` come after the part's classes (`column_parts`, `view.rs`), and a
 `cellClasses` entry for that cell comes after those. Two presses of a
-resize handle that moved less than `MOVE_SLOP`, within `DOUBLE_PRESS` (400 ms), fit the column (`Dt::resize_end`).
+resize handle that never moved past `MOVE_SLOP`, within `DOUBLE_PRESS` (400 ms), fit the column (`Dt::resize_end`).
 `bounces` sets the bounce of both scroll views.
 
 A resize handle supplies its hit band and a one-point indicator part. The app colors that part as its column
@@ -138,6 +158,10 @@ the full sample, so a short value at the far edge of the sample cannot set the w
 Settled columns never auto-fit.
 Native cells and column fits fold runs of mandatory line breaks (`TextLineBreak::is_mandatory`) into spaces.
 `copy`, `dump` and `renderCell` read the original text.
+A fit measures a cell in the font its classes give it (`CellFonts`): the `cell` part's, then the column's `cellClass`,
+rise or fall class and the cell's `cellClasses` entry, each set resolved once per fit by the core's
+`class_text_measurer`. A column with none of its own keeps the plain `measure_text`, so a font class on the `cell`
+part alone does not count, nor do a title's classes.
 
 ## Updating columns
 
@@ -171,7 +195,12 @@ of 120 rows, formatting only the rows a new page brings.
 
 A range copy reads the supplied rows directly in display column order and writes empty fields for unloaded values.
 A rectangle uses the same 100,000-row limit as a column copy. It copies every selected column in each of the
-first 100,000 rows of the range.
+first 100,000 rows of the range. Multi-cell ranges up to 10,000 cells and 1 MiB of HTML (outside a terminal) write an
+HTML `<table style="white-space: pre-wrap;">` alongside TSV (`set_clipboard_item`) in one pass over `data` (empty
+cells as `<td></td>`, normal single-line cells as `<td>...</td>`, whitespace-only cells in `<p>`, and multiline cells
+in `<p><span>...<br style="mso-data-placement:same-cell">...</span></p>` so leading/trailing spaces, trailing breaks,
+and Excel multiline cells survive clipboard parsing). Ranges past either limit, single cells, 1×1 ranges, rows,
+columns, and terminals write plain text only; GPUI drops the HTML flavor and keeps plain text.
 
 ## Live data
 
@@ -214,6 +243,12 @@ text input edits or a control inside the table has the focus; a terminal binds t
 `focus()` and `blur()` set the same flag. Tab stops at pressables and `focusable(true)` views on macOS and the web
 (`ViewProps::focus_stop`).
 
+The hit layer is a `RowGroup` with the table's label: a grid may hold row groups, so the stop has a name without a
+second grid inside the first (on iOS and Android it is no element, `voice_over` and `rows_read_in_scroll`). A sort
+button is named `Sort by` and its column's title, with the direction as its value; the title's cell then has a label of
+its own, as its content's name would hold the button's. `PointerOnly` hides the resize handles from
+assistive technologies, which cannot drag them.
+
 ### App-owned selection checkboxes
 
 No additional component API is needed to keep selection checkboxes out of Tab.
@@ -253,7 +288,7 @@ methods the ref's. Deliberate differences:
 - The sort cycle is unsorted, ascending, descending (gpui-component's starts descending): the order users expect.
 - `onColumnResize` reports the column's key and width at every step of a drag (gpui-component sends every width,
   keyless, once at the end).
-- `onLoadMore` fires once per number of rows and waits while `loading` (gpui-component's `load_more` comes again on
+- `onLoadMore` fires once until the number of rows changes, as `List`'s, and waits while `loading` (gpui-component's `load_more` comes again on
   every range change, for the delegate to guard).
 - One `onSelectionChange` with `{ selection }`, a `{ row?, column? }` or `null`, replaces `SelectRow` / `SelectColumn` / `SelectCell` /
   `ClearSelection`; the arrow keys skip columns that do not select (gpui-component's land on them).

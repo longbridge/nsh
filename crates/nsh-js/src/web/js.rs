@@ -8,7 +8,8 @@
 
 use std::{
     ffi::{CStr, CString, c_int, c_void},
-    ptr,
+    mem::MaybeUninit,
+    ptr::{self, NonNull},
 };
 
 use rquickjs::qjs;
@@ -349,7 +350,18 @@ pub(crate) fn opt_string(cx: Ctx, v: Raw) -> R<Option<String>> {
 }
 
 /// `ToNumber(v)`.
+#[inline]
 pub(crate) fn to_number(cx: Ctx, v: Raw) -> R<f64> {
+    // SAFETY: inline tag checks; a number is read without a call.
+    unsafe {
+        let tag = qjs::JS_VALUE_GET_TAG(v);
+        if tag == qjs::JS_TAG_INT {
+            return Ok(qjs::JS_VALUE_GET_INT(v) as f64);
+        }
+        if qjs::JS_TAG_IS_FLOAT64(tag) {
+            return Ok(qjs::JS_VALUE_GET_FLOAT64(v));
+        }
+    }
     let mut n = 0f64;
     // SAFETY: converting a live value.
     if unsafe { qjs::JS_ToFloat64(cx, &mut n, v) } < 0 {
@@ -364,14 +376,17 @@ pub(crate) fn to_bool(cx: Ctx, v: Raw) -> bool {
     unsafe { qjs::JS_ToBool(cx, v) == 1 }
 }
 
-/// WebIDL `unsigned long long` (enforce range off): a non-negative integer.
-pub(crate) fn to_index(cx: Ctx, v: Raw) -> R<u64> {
-    let n = to_number(cx, v)?;
-    Ok(if n.is_finite() && n > 0.0 {
-        n.trunc() as u64
+/// WebIDL `[EnforceRange] unsigned long long`: a `TypeError` outside
+/// 0..=2^53-1. A size past `usize` is `usize::MAX`, which no buffer has.
+pub(crate) fn to_index(cx: Ctx, v: Raw) -> R<usize> {
+    const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+    let n = to_number(cx, v)?.trunc();
+    if (0.0..=MAX_SAFE_INTEGER).contains(&n) {
+        // Saturating, as float casts are.
+        Ok(n as usize)
     } else {
-        0
-    })
+        Err(type_error(cx, "the number is out of range"))
+    }
 }
 
 pub(crate) fn new_object(cx: Ctx) -> R<V> {
@@ -385,6 +400,160 @@ pub(crate) fn new_array(cx: Ctx, items: Vec<V>) -> R<V> {
     V::checked(cx, unsafe {
         qjs::JS_NewArrayFrom(cx, raws.len() as c_int, raws.as_mut_ptr())
     })
+}
+
+/// As many items go through [`Items`] (8 KiB). More would hold a long array
+/// twice.
+const ITEMS: usize = 512;
+
+/// A buffer for [`Items::new`]: 1 KiB, as a value without lists has it on the
+/// stack too. Longer arrays get one from the heap.
+pub(crate) const ITEM_BUFFER: [MaybeUninit<Raw>; 64] = [const { MaybeUninit::uninit() }; 64];
+
+/// The items of the arrays being made, owned until their array takes them. One
+/// buffer for nested arrays too, which would hold one per level.
+pub(crate) struct Items<'a> {
+    cx: Ctx,
+    /// The first `len` are owned values.
+    values: &'a mut [MaybeUninit<Raw>],
+    len: usize,
+    /// Whether a long array's items can be assigned, once known.
+    assign: Option<bool>,
+}
+
+impl Drop for Items<'_> {
+    fn drop(&mut self) {
+        for value in &self.values[..self.len] {
+            // SAFETY: owned values of a live context.
+            unsafe { qjs::JS_FreeValue(self.cx, value.assume_init()) };
+        }
+    }
+}
+
+impl<'a> Items<'a> {
+    pub(crate) fn new(cx: Ctx, buffer: &'a mut [MaybeUninit<Raw>]) -> Items<'a> {
+        Items {
+            cx,
+            values: buffer,
+            len: 0,
+            assign: None,
+        }
+    }
+
+    /// An array of `make` for each of `items`, every one a property of its own
+    /// whatever the prototypes have. `make` runs no app code.
+    #[inline]
+    pub(crate) fn array_of<T>(
+        &mut self,
+        items: &[T],
+        make: impl Fn(&mut Items, &T) -> R<V>,
+    ) -> R<V> {
+        if items.len() > ITEMS {
+            self.array_one_by_one(items, make)
+        } else if items.len() > self.values.len() - self.len {
+            self.array_with_more_room(items, make)
+        } else {
+            self.array_at_once(items, make)
+        }
+    }
+
+    /// [`Items::array_of`] through the buffer, which has the room.
+    #[inline(never)]
+    fn array_at_once<T>(&mut self, items: &[T], make: impl Fn(&mut Items, &T) -> R<V>) -> R<V> {
+        let start = self.len;
+        for item in items {
+            let value = make(self, item)?.take();
+            self.values[self.len].write(value);
+            self.len += 1;
+        }
+        // The array's, no more the buffer's.
+        self.len = start;
+        let values = self.values[start..].as_ptr().cast::<Raw>();
+        // SAFETY: the array takes the values from `start` on, also when it
+        // cannot be made.
+        V::checked(self.cx, unsafe {
+            qjs::JS_NewArrayFrom(self.cx, items.len() as c_int, values)
+        })
+    }
+
+    /// [`Items::array_of`] through another buffer: the outer arrays' items
+    /// fill this one.
+    #[inline(never)]
+    fn array_with_more_room<T>(
+        &mut self,
+        items: &[T],
+        make: impl Fn(&mut Items, &T) -> R<V>,
+    ) -> R<V> {
+        // Little more than these need, for the lists in them: many levels may
+        // each hold one.
+        let mut buffer = Vec::with_capacity(items.len().max(64));
+        let mut more = Items::new(self.cx, buffer.spare_capacity_mut());
+        more.array_at_once(items, make)
+    }
+
+    /// [`Items::array_of`] without the buffer.
+    #[inline(never)]
+    fn array_one_by_one<T>(&mut self, items: &[T], make: impl Fn(&mut Items, &T) -> R<V>) -> R<V> {
+        let cx = self.cx;
+        let array = new_array(cx, Vec::new())?;
+        // Assigned where no prototype has the index, an item becomes the
+        // array's own too, and faster. The prototypes stay as they are:
+        // `make` runs no app code.
+        let assign = match self.assign {
+            Some(assign) => assign,
+            None => !inherits_an_index(cx, array.raw())?,
+        };
+        self.assign = Some(assign);
+        for (i, item) in items.iter().enumerate() {
+            let value = make(self, item)?.take();
+            // SAFETY: a live array, which takes the value.
+            let r = unsafe {
+                if assign {
+                    qjs::JS_SetPropertyUint32(cx, array.raw(), i as u32, value)
+                } else {
+                    let flags = qjs::JS_PROP_C_W_E as c_int;
+                    qjs::JS_DefinePropertyValueUint32(cx, array.raw(), i as u32, value, flags)
+                }
+            };
+            if r < 0 {
+                return Err(Throw);
+            }
+        }
+        Ok(array)
+    }
+}
+
+/// Whether an item assigned to `array` may meet a prototype's: one has an
+/// index of its own, or is no plain object or array (a proxy, a string).
+fn inherits_an_index(cx: Ctx, array: Raw) -> R<bool> {
+    let plain = new_object(cx)?;
+    let mut object = V::dup(cx, array);
+    // SAFETY: live objects; the names are owned until freed.
+    unsafe {
+        loop {
+            object = V::checked(cx, qjs::JS_GetPrototype(cx, object.raw()))?;
+            if !is_object(object.raw()) {
+                return Ok(false);
+            }
+            if !qjs::JS_IsArray(object.raw())
+                && qjs::JS_GetClassID(object.raw()) != qjs::JS_GetClassID(plain.raw())
+            {
+                return Ok(true);
+            }
+            let (mut names, mut len) = (ptr::null_mut(), 0);
+            let flags = qjs::JS_GPN_STRING_MASK as c_int;
+            if qjs::JS_GetOwnPropertyNames(cx, &mut names, &mut len, object.raw(), flags) < 0 {
+                return Err(Throw);
+            }
+            // QuickJS makes the atom of an index from the number, with this
+            // bit, and lists those first.
+            let index = len > 0 && (*names).atom & (1 << 31) != 0;
+            qjs::JS_FreePropertyEnum(cx, names, len);
+            if index {
+                return Ok(true);
+            }
+        }
+    }
 }
 
 pub(crate) fn global(cx: Ctx) -> V {
@@ -428,6 +597,12 @@ pub(crate) fn get_atom(cx: Ctx, obj: Raw, atom: qjs::JSAtom) -> R<V> {
 
 /// Defines data property `key` (writable, configurable; `enumerable`).
 pub(crate) fn define(cx: Ctx, obj: Raw, key: &str, value: V, enumerable: bool) -> R<()> {
+    try_define(cx, obj, key, value, enumerable).map(|_| ())
+}
+
+/// [`define`], and whether `obj` took the property: a frozen or a sealed one
+/// refuses, with no exception.
+fn try_define(cx: Ctx, obj: Raw, key: &str, value: V, enumerable: bool) -> R<bool> {
     let mut flags = qjs::JS_PROP_WRITABLE | qjs::JS_PROP_CONFIGURABLE;
     if enumerable {
         flags |= qjs::JS_PROP_ENUMERABLE;
@@ -440,7 +615,20 @@ pub(crate) fn define(cx: Ctx, obj: Raw, key: &str, value: V, enumerable: bool) -
         qjs::JS_FreeAtom(cx, atom);
         r
     };
-    if r < 0 { Err(Throw) } else { Ok(()) }
+    if r < 0 { Err(Throw) } else { Ok(r > 0) }
+}
+
+/// An app's assignment to lazy global `name`: a property in place of the
+/// accessor. Throws when the accessor cannot go, rather than lose the value
+/// (on a sealed `globalThis` too, where a plain property could be assigned).
+pub(crate) fn assign_global(cx: Ctx, name: &str, value: V, enumerable: bool) -> R<()> {
+    if try_define(cx, global(cx).raw(), name, value, enumerable)? {
+        return Ok(());
+    }
+    Err(type_error(
+        cx,
+        &format!("cannot assign to {name}: globalThis is frozen or sealed"),
+    ))
 }
 
 /// `{ value, done }`.
@@ -879,6 +1067,33 @@ pub(crate) fn record(cx: Ctx, obj: Raw) -> R<Vec<(String, V)>> {
 
 // --- Bytes ----------------------------------------------------------------
 
+/// Where the bytes of an ArrayBuffer or a view are, and how many: never
+/// null, and none for a detached buffer. Valid until JS runs.
+fn raw_bytes(cx: Ctx, v: Raw) -> Option<(NonNull<u8>, usize)> {
+    let whole = |buffer: Raw| {
+        let mut len: qjs::size_t = 0;
+        // SAFETY: reads a live value.
+        let p = unsafe { qjs::JS_GetArrayBuffer(cx, &mut len, buffer) };
+        match NonNull::new(p) {
+            Some(p) => (p, len as usize),
+            None => {
+                let _ = take_exception(cx);
+                (NonNull::dangling(), 0)
+            }
+        }
+    };
+    // SAFETY: an inline check of a live value.
+    if unsafe { qjs::JS_IsArrayBuffer(v) } {
+        return Some(whole(v));
+    }
+    let view = view(cx, v)?;
+    let (p, len) = whole(view.buffer.raw());
+    let end = view.offset.saturating_add(view.length).min(len);
+    let start = view.offset.min(end);
+    // SAFETY: `start` is within the buffer's `len` bytes.
+    Some((unsafe { p.add(start) }, end - start))
+}
+
 /// The bytes of an ArrayBuffer or a view (borrowed until JS runs).
 ///
 /// # Safety
@@ -886,31 +1101,9 @@ pub(crate) fn record(cx: Ctx, obj: Raw) -> R<Vec<(String, V)>> {
 /// The slice is valid until the buffer is detached, resized or freed: use
 /// it before running any JS.
 pub(crate) unsafe fn bytes_of<'a>(cx: Ctx, v: Raw) -> Option<&'a [u8]> {
-    // SAFETY: reads of a live value; per the contract for the slice.
-    unsafe {
-        if qjs::JS_IsArrayBuffer(v) {
-            let mut len: qjs::size_t = 0;
-            let p = qjs::JS_GetArrayBuffer(cx, &mut len, v);
-            if p.is_null() {
-                let _ = take_exception(cx);
-                return Some(&[]);
-            }
-            return Some(std::slice::from_raw_parts(p, len as usize));
-        }
-        let view = view(cx, v)?;
-        let mut len: qjs::size_t = 0;
-        let p = qjs::JS_GetArrayBuffer(cx, &mut len, view.buffer.raw());
-        if p.is_null() {
-            let _ = take_exception(cx);
-            return Some(&[]);
-        }
-        let len = len as usize;
-        let end = view.offset.saturating_add(view.length).min(len);
-        Some(std::slice::from_raw_parts(
-            p.add(view.offset.min(end)),
-            end - view.offset.min(end),
-        ))
-    }
+    let (p, len) = raw_bytes(cx, v)?;
+    // SAFETY: `len` live bytes at `p`; per the contract for how long.
+    Some(unsafe { std::slice::from_raw_parts(p.as_ptr(), len) })
 }
 
 /// The bytes of an ArrayBuffer or a view, writable.
@@ -919,10 +1112,10 @@ pub(crate) unsafe fn bytes_of<'a>(cx: Ctx, v: Raw) -> Option<&'a [u8]> {
 ///
 /// As [`bytes_of`], and no other slice of the same bytes is in use.
 pub(crate) unsafe fn bytes_mut<'a>(cx: Ctx, v: Raw) -> Option<&'a mut [u8]> {
-    // SAFETY: per the contract.
-    unsafe {
-        bytes_of(cx, v).map(|b| std::slice::from_raw_parts_mut(b.as_ptr().cast_mut(), b.len()))
-    }
+    let (p, len) = raw_bytes(cx, v)?;
+    // SAFETY: `len` live bytes at `p`, a pointer QuickJS gives for writing;
+    // per the contract for how long and that nothing else borrows them.
+    Some(unsafe { std::slice::from_raw_parts_mut(p.as_ptr(), len) })
 }
 
 /// Copies the bytes of a BufferSource (`None`: not one).
@@ -966,16 +1159,25 @@ pub(crate) fn view(cx: Ctx, v: Raw) -> Option<View> {
             });
         }
     }
-    // A DataView: by its getters.
-    let g = global(cx);
-    let data_view = get(cx, g.raw(), "DataView").ok()?;
-    // SAFETY: a live object and constructor.
-    if unsafe { qjs::JS_IsInstanceOf(cx, v, data_view.raw()) } != 1 {
+    // SAFETY: an inline check of a live value.
+    if !unsafe { qjs::JS_IsDataView(v) } {
         return None;
     }
-    let buffer = get(cx, v, "buffer").ok()?;
-    let offset = get(cx, v, "byteOffset").ok()?;
-    let length = get(cx, v, "byteLength").ok()?;
+    // By the engine's own getters: QuickJS has no C API for a DataView's
+    // fields, and the app may define properties of these names.
+    let read = |getter: usize| {
+        let getter = super::web(cx).data_view.get(getter)?.clone_ref();
+        match call(cx, getter.raw(), v, &[]) {
+            Ok(value) => Some(value),
+            Err(Throw) => {
+                // The buffer is detached, or shrank below the view.
+                let _ = take_exception(cx);
+                None
+            }
+        }
+    };
+    let buffer = read(0)?;
+    let (offset, length) = (read(1)?, read(2)?);
     Some(View {
         buffer,
         offset: to_number(cx, offset.raw()).ok()? as usize,
@@ -985,12 +1187,66 @@ pub(crate) fn view(cx: Ctx, v: Raw) -> Option<View> {
     })
 }
 
+/// The getters [`view`] reads a DataView with (`buffer`, `byteOffset`,
+/// `byteLength`), taken before the app can replace them.
+pub(crate) fn data_view_getters(cx: Ctx) -> R<Vec<V>> {
+    let g = global(cx);
+    let data_view = get(cx, g.raw(), "DataView")?;
+    let proto = get(cx, data_view.raw(), "prototype")?;
+    ["buffer", "byteOffset", "byteLength"]
+        .into_iter()
+        .map(|name| {
+            let atom = new_atom(cx, name)?;
+            // SAFETY: reads an own property's descriptor, whose values are
+            // owned when it is found.
+            unsafe {
+                let mut desc = std::mem::zeroed::<qjs::JSPropertyDescriptor>();
+                let found = qjs::JS_GetOwnProperty(cx, &mut desc, proto.raw(), atom);
+                qjs::JS_FreeAtom(cx, atom);
+                if found < 0 {
+                    return Err(Throw);
+                }
+                if found == 0 {
+                    return Err(type_error(cx, "DataView.prototype lacks a getter"));
+                }
+                qjs::JS_FreeValue(cx, desc.value);
+                qjs::JS_FreeValue(cx, desc.setter);
+                Ok(V::own(cx, desc.getter))
+            }
+        })
+        .collect()
+}
+
 /// A new ArrayBuffer holding `bytes`.
 pub(crate) fn array_buffer(cx: Ctx, bytes: &[u8]) -> R<V> {
     // SAFETY: a copy into a new buffer.
     V::checked(cx, unsafe {
         qjs::JS_NewArrayBufferCopy(cx, bytes.as_ptr(), bytes.len() as _)
     })
+}
+
+/// A new ArrayBuffer of `len` zeros, allocated in the JS heap: a `len` it
+/// has no room for throws.
+pub(crate) fn zeroed_buffer(cx: Ctx, len: usize) -> R<V> {
+    let len = V::num(len as f64);
+    let mut args = [len.raw()];
+    // SAFETY: a new typed array of a length, and its buffer.
+    unsafe {
+        let array = V::checked(
+            cx,
+            qjs::JS_NewTypedArray(
+                cx,
+                1,
+                args.as_mut_ptr(),
+                qjs::JSTypedArrayEnum_JS_TYPED_ARRAY_UINT8,
+            ),
+        )?;
+        let none = ptr::null_mut();
+        V::checked(
+            cx,
+            qjs::JS_GetTypedArrayBuffer(cx, array.raw(), none, none, none),
+        )
+    }
 }
 
 /// A new Uint8Array holding `bytes`.
@@ -1042,11 +1298,14 @@ pub(crate) fn transfer(cx: Ctx, buffer: Raw) -> R<V> {
     array_buffer(cx, &bytes)
 }
 
-/// Whether ArrayBuffer `buffer` is detached.
+/// Whether ArrayBuffer `buffer` is detached: as the engine has it, not by
+/// its `detached`, which the app may define.
 pub(crate) fn is_detached(cx: Ctx, buffer: Raw) -> bool {
-    get(cx, buffer, "detached")
-        .map(|d| to_bool(cx, d.raw()))
-        .unwrap_or(false)
+    let mut len: qjs::size_t = 0;
+    // SAFETY: reads a live value.
+    let p = unsafe { qjs::JS_GetArrayBuffer(cx, &mut len, buffer) };
+    // Null for a detached buffer, with an exception.
+    p.is_null() && is_object(take_exception(cx).raw())
 }
 
 /// Raw pointer to an object's opaque data, of either web class.

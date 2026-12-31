@@ -220,7 +220,8 @@ In Rust, each prop is a method of `input()` named in snake case (`.placeholder(.
 | `keyboardType` | `KeyboardType` | `"default"` | The keyboard layout. |
 | `returnKeyType` | `ReturnKeyType` | `"default"` | The return key's label. |
 | `autoCapitalize` | `"none" \| "sentences" \| "words" \| "characters"` | `"sentences"` | Automatic capitalization. |
-| `autoCorrect` | `boolean` | `true` | The system's corrections: spelling and, on iOS and macOS, smart quotes, dashes and text replacement. Turn it off for code and identifiers. |
+| `autoCorrect` | `boolean` | `true` | The system's autocorrection and, on iOS and macOS, smart quotes, dashes and text replacement. Turn it off for code and identifiers. Spelling is `spellCheck`'s. |
+| `spellCheck` | `boolean` | platform default | Whether misspelled words are underlined, with the system's suggestions. When unset, it follows `autoCorrect` on Android, Windows, the web and macOS multiline fields. On iOS the system decides, and it underlines nothing while `autoCorrect` is off. macOS single-line fields keep AppKit's own state. Linux ignores it and draws no underline. Passwords and read-only Windows fields never check. |
 | `autoComplete` | `AutoComplete` | | What the input holds, for autofill. |
 | `multiline` | `boolean` | `false` | Several lines; return inserts a line break unless `submitBehavior` says otherwise. |
 | `maxLength` | `number` | | The most characters the user can enter, counted as Unicode code points on every platform: an emoji such as 😀 or a rare CJK character counts once. A longer paste goes in cut to what fits, as in a browser, never inside a character such as an emoji with its skin tone. |
@@ -292,14 +293,17 @@ The keyboard type (`.keyboard_type(..)`, TSX `keyboardType`) picks the layout:
 | `KeyboardType::Numeric` | `"numeric"` | As React Native: iOS's decimal pad; on Android digits with a sign and a decimal separator. |
 | `KeyboardType::NumbersAndPunctuation` | `"numbers-and-punctuation"` | Digits, a minus sign and punctuation (iOS's numbers and punctuation keyboard; on Android digits with a sign and a decimal separator). Use it for negative numbers on iOS. |
 | `KeyboardType::Phone` | `"phone-pad"` | A phone dial pad. |
+| `KeyboardType::AsciiCapable` | `"ascii-capable"` | Latin letters and digits, for codes and commands: a keyboard that composes (Pinyin, Kana) shows its Latin layout. In a browser, the text keyboard. |
 
 On iOS, `.keyboard_appearance(KeyboardAppearance::Dark)` (TSX `ios={{ keyboardAppearance: "dark" }}`; or light, default) gives the keyboard a light or dark look regardless of the system's appearance, for a dark app in light mode. Android's keyboards always follow the system's theme.
 
+On Android these are requests to the keyboard: `spellCheck` off asks for no suggestions, and `autoCorrect` off does not ask for autocorrection. The keyboard decides, and Gboard may correct words in either case. On Windows, `spellCheck` off also turns autocorrection off; with `spellCheck` on and `autoCorrect` off, the underlines stay without autocorrection.
+
 Autofill (`.auto_fill(AutoFill::Email)`, TSX `autoComplete`) tells the system what the field holds, so it can offer saved names, addresses, passwords and one-time codes from messages. Rust's `AutoFill` has a variant per kind (`Name`, `GivenName`, `FamilyName`, `Email`, `Tel`, `Username`, `Password`, `NewPassword`, `OneTimeCode`, `StreetAddress`, `PostalCode`, `Country`, `CreditCardNumber`, `Url`, `Birthdate`, ..., and `Off`). TSX takes these values: `"name"`, `"given-name"`, `"family-name"`, `"email"`, `"tel"`, `"username"`, `"current-password"`, `"new-password"`, `"one-time-code"`, `"street-address"`, `"postal-code"`, `"country"`, `"cc-number"`, `"cc-exp"`, `"cc-csc"`, `"url"`, `"birthdate-full"` and others, or `"off"`; iOS's own names (`"emailAddress"`, `"oneTimeCode"`, ...) are accepted too, in `autoComplete` or `ios={{ textContentType }}`.
 
-A password field that is not masked, as after a "show password" toggle, is a password shown as plain text: with `autoComplete` `"current-password"` or `"new-password"` (`AutoFill::Password`, `AutoFill::NewPassword`) and `masked` off, it gets Android's visible password keyboard and iOS's ASCII keyboard, and no platform capitalizes, suggests or corrects it, whatever `autoCapitalize` and `autoCorrect` say. Toggling `masked` is all a reveal button needs.
+A password field with `masked` off and `autoComplete` set to `"current-password"` or `"new-password"` (`AutoFill::Password`, `AutoFill::NewPassword`) is shown as plain text. Android gives it the visible password keyboard, and iOS gives it the ASCII keyboard. No platform capitalizes, suggests, corrects or checks the spelling of that field, whatever `autoCapitalize`, `autoCorrect` and `spellCheck` say. Toggling `masked` is all a reveal button needs.
 
-On iOS a change of `keyboardType`, `returnKeyType`, `autoCapitalize`, `autoCorrect`, `autoComplete` or `keyboardAppearance` shows on the keyboard at once, also while the input has the focus.
+On iOS a change of `keyboardType`, `returnKeyType`, `autoCapitalize`, `autoCorrect`, `spellCheck`, `autoComplete` or `keyboardAppearance` shows on the keyboard at once, also while the input has the focus. Turning `spellCheck` on is the exception for the underlines: they appear for words typed after the input next takes the focus.
 
 ```tsx tabs
 <Input keyboardType="email-address" autoCapitalize="none" autoCorrect={false} autoComplete="email" placeholder="E-mail" />
@@ -334,7 +338,7 @@ The return key type (`.return_key_type(ReturnKeyType::Next)`, TSX `returnKeyType
 | `SubmitBehavior::Submit` | `"submit"` | fires the submit event; the input keeps focus | |
 | `SubmitBehavior::Newline` | `"newline"` | inserts a line break (multiline inputs only) | multiline inputs |
 
-A multiline input with `"submit"` or `"blurAndSubmit"` sends on return, as chat composers do, and still wraps its lines; on a hardware keyboard (desktops, a Mac, a tablet's keyboard) Shift+Return or Option / Alt+Return inserts a line break. A return that commits an input method's composition (Chinese or Japanese input, say) only commits it and never submits.
+A multiline input with `"submit"` or `"blurAndSubmit"` sends on return, as chat composers do, and still wraps its lines; on a hardware keyboard (desktops, a Mac, a tablet's keyboard) Shift+Return or Option / Alt+Return inserts a line break. On Android, the on-screen keyboard's action key sends, and a line break the keyboard types (Shift and return, in keyboards that have it) is inserted. A return that commits an input method's composition (Chinese or Japanese input, say) only commits it and never submits.
 
 To move to the next field, keep refs to the inputs (`element_ref()` and `.element_ref(&r)` in Rust, `ref` in TSX) and call `focus()`:
 
@@ -418,10 +422,12 @@ An input's ref has:
 | `focus()` | `focus()` | Focuses the input and shows the keyboard. |
 | `blur()` | `blur()` | Unfocuses it. |
 | `set_selection(start, end)` | `setSelection(start, end?)` | Selects `start..end` (UTF-16 units); a caret when they are equal (TSX: without `end`). |
-| `insert_text(text)` | `insertText(text)` | Inserts `text` in place of the selection as the user's edit: one step of the input's undo history, reported by `onChange`; iOS, macOS, Linux, the web and headless tests ([pasting](#pasting-images-and-files)). |
+| `insert_text(text)` | `insertText(text)` | Inserts `text` in place of the selection as the user's edit: one step of the input's undo history, reported by `onChange`; iOS, macOS, Linux, Windows, Android, the web and headless tests ([pasting](#pasting-images-and-files)). |
 | `commit_composition()` | `commitComposition()` | Ends an input method's composition as the user's commit would and applies a value set during it now ([input methods](#input-methods)). |
 
 On macOS, the web and Android, `focus()` and `blur()` on the ref of a view that takes presses move the keyboard focus as Tab does ([keyboard focus](../elements/index.md#keyboard-focus)); on Android the view is focusable in touch mode for that focus session, and a default button is touch-neutral again once it blurs.
+
+On macOS and Windows, `focus()` on a [`WebView`](./web-view-and-video.md)'s ref gives its page the keyboard, and the user types on where the page's caret was (after an app's dialog over the page closes); `blur()` takes it back.
 
 `dismiss_keyboard()` in Rust and `Keyboard.dismiss()` from `nsh` in TSX unfocus whichever input has focus:
 
@@ -571,7 +577,8 @@ The paste event (`.on_paste(..)`, TSX `onPaste`) tells what the user pasted, fro
 Paste or a keyboard's image: `text`, `html`, `files` and `uris`. `html` is the same content with its formatting, as a
 browser, an office suite or a rich text editor copied it (on Linux and the web). `files` are what the clipboard held as data, such as a
 screenshot or an image copied from a page or another app: `File`s whose bytes the app can upload or show, named
-`image.png` (or the type it is). `uris` are the `file:` URLs of files copied in a file manager, as a file drop's.
+`image.png` (or the type it is). `uris` are the `file:` URLs of files copied in a file manager, as a file drop's;
+Android gives copied files as `files`, and no `uris`.
 The platform reads the clipboard as the user pastes, and only then.
 
 The input inserts the pasted text by itself, as it always does: the event comes before the `onChange` of that text.
@@ -581,8 +588,8 @@ The input decides at once, from the prop, because the system asks it on the spot
 
 The event then comes before anything is inserted, so the app can allow the paste, cancel it or rewrite it. The
 ref's `insertText` (Rust `insert_text`) puts the text it allows in place of the selection as the user's edit:
-`maxLength` and the line rules apply, `onChange` reports it, and on Linux, Windows and the web it is one step of the input's
-undo history, so Ctrl+Z takes it out again. A new `value` replaces the text instead.
+`maxLength` and the line rules apply, `onChange` reports it, and on macOS, Linux, Windows, Android and the web it is one step
+of the input's undo history, so one undo takes it out again. A new `value` replaces the text instead.
 
 On macOS, an input that lost the focus takes the text too, over the selection it had, and stays unfocused. A menu or a
 button can therefore insert into the field the user was editing. A single-line input keeps an undo history only while
@@ -719,7 +726,7 @@ The reported height is the text's (at the input's width), so add the vertical pa
 
 ### Inside scroll views: automatic
 
-When the keyboard appears over a focused input that is inside a scroll view or a list, NSH gives the scroll view a bottom inset as tall as the part of it the keyboard covers once the app has laid out for the keyboard, and scrolls the input into view. A scroll view the app already lifts above the keyboard (a page padded by `env(keyboard-inset-height)`, below) gets no inset. This is native and needs no code. A long form is simply a scroll view of inputs:
+When the keyboard appears over a focused input that is inside a scroll view or a list, NSH gives the scroll view a bottom inset as tall as the part of it the keyboard covers once the app has laid out for the keyboard, and scrolls the input into view. A scroll view the app already lifts above the keyboard (a page padded by `env(keyboard-inset-height)`, below) gets no inset. On iOS and Android the scroll view then follows the caret as the user types or moves it: an input that [grows with its text](#multiline-inputs-that-grow) stays above the keyboard where the user writes, and one taller than the room above the keyboard shows the part its caret is in. This is native and needs no code. A long form is simply a scroll view of inputs:
 
 ```tsx tabs
 <Scroll style={{ flex: 1 }} keyboardDismissMode="on-drag" keyboardShouldPersistTaps="handled">

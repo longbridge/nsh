@@ -93,3 +93,60 @@ fn changing_only_the_size_relayouts_the_same_source() {
     assert_eq!(after.size, Some(size_pt(80.0, 20.0)));
     assert_eq!(frame_of(&next, id).unwrap().size, size_pt(80.0, 20.0));
 }
+
+thread_local! {
+    /// The pixels of the pages [`Page`] and [`RootPage`] show in turn.
+    static PAGES: std::cell::RefCell<Vec<std::sync::Arc<[u8]>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// An image of a page's pixels; a press shows the next page.
+fn page_image() -> crate::element::Image {
+    let shown = signal(0usize);
+    image(move || ImageSrc::rgba(2, 2, PAGES.with_borrow(|pages| pages[shown.get()].clone())))
+        .on_press(move || shown.update(|n| *n += 1))
+}
+
+#[component]
+fn Page() -> impl IntoElement {
+    view().child(page_image())
+}
+
+#[component]
+fn RootPage() -> impl IntoElement {
+    page_image()
+}
+
+/// The first picture of an image whose source is bound goes when the next
+/// one is shown, as every later one does.
+#[test]
+fn a_bound_image_keeps_only_the_pixels_it_shows() {
+    for root in [Root::new::<Page>(|| ()), Root::new::<RootPage>(|| ())] {
+        let pages: Vec<std::sync::Arc<[u8]>> = (0..3u8).map(|i| [i; 16].into()).collect();
+        PAGES.set(pages.clone());
+        // Beside the test's and `PAGES`' own.
+        let held = || {
+            pages
+                .iter()
+                .map(|page| std::sync::Arc::strong_count(page) > 2)
+                .collect::<Vec<_>>()
+        };
+        let mut c = core();
+        c.mount_root(&root);
+        let batch = c.commit().unwrap();
+        let id = batch
+            .items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Image { id, .. } => Some(*id),
+                _ => None,
+            })
+            .unwrap();
+        drop(batch);
+        assert_eq!(held(), [true, false, false]);
+        for shown in 1..3 {
+            assert!(c.component_event(id, EventKind::Press, &EventPayload::None));
+            drop(c.commit().unwrap());
+            assert_eq!(held(), [0, 1, 2].map(|page| page == shown));
+        }
+    }
+}

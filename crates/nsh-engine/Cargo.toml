@@ -32,10 +32,16 @@ net = ["dep:ureq"]
 # runtime (`gpu`), on wgpu. Without it both have the same API and find no
 # GPU, so shader views and GPU views draw nothing.
 shader = ["dep:wgpu", "dep:nsh-gpu", "dep:pollster", "nsh-core/shader", "dep:objc2-metal", "dep:objc2-core-foundation", "dep:block2", "dep:windows"]
+# Route native `shader` and `gpu` through Link Kit gates (`shader_gates`) so
+# Link Kits can dead-strip wgpu and naga when `nsh_feature_shader` is aliased
+# to a no-op.
+link-gates = ["nsh-core/shader-gate"]
 
 # The native WebSocket client (tokio-tungstenite, rustls). Without it
 # `connect` of `websocket` rejects with ERR_FEATURE_UNAVAILABLE_ON_PLATFORM.
-websocket = ["nsh-core/websocket", "nsh-js?/websocket"]
+# `nsh-js` follows `nsh-core`'s feature (`__if_websocket!`): naming it here,
+# weakly too, would lock the JS engine for apps without JS.
+websocket = ["nsh-core/websocket"]
 # App self-updates (`nsh/updater`). Without it a check finds no update.
 updater = ["nsh-core/updater"]
 
