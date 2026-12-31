@@ -240,7 +240,11 @@ pub fn format(
     let mut parts = date_parts(&c, f, calendar, dates, numbers);
     let time = time_parts(&c, f, locale, zone, offset, abbr, long);
     if !parts.is_empty() && !time.is_empty() {
-        literal(&mut parts, &dates.date_time_sep);
+        let sep = match (f.month, &dates.date_time_at) {
+            (Some(Month::Text(Text::Long)), Some(at)) => at,
+            _ => &dates.date_time_sep,
+        };
+        literal(&mut parts, sep);
     }
     parts.extend(time);
     parts
@@ -1017,7 +1021,7 @@ mod tests {
             ..DATE
         };
         assert_eq!(fmt("fa-IR", both), "۱۶ اکتبر ۲۰۲۶، ۱۵:۰۴:۰۵");
-        // After a long month a browser writes `ساعت` in place of the comma.
+        // After a long month `ساعت` stands in place of the comma.
         assert_eq!(
             fmt(
                 "fa-IR",
@@ -1026,7 +1030,7 @@ mod tests {
                     ..both
                 }
             ),
-            "۱۶ اکتبر ۲۰۲۶، ۱۵:۰۴:۰۵"
+            "۱۶ اکتبر ۲۰۲۶ ساعت ۱۵:۰۴:۰۵"
         );
         let hour = Format {
             minute: None,
@@ -1204,6 +1208,45 @@ mod tests {
         assert_eq!(fmt("en-US", both), "10/16/2026, 3:04:05 PM");
         assert_eq!(fmt("ja-JP", both), "2026/10/16 15:04:05");
         assert_eq!(fmt("ko-KR", both), "2026. 10. 16. 오후 3:04:05");
+    }
+
+    /// CLDR's `atTime` patterns: a date with its month's full name goes on
+    /// to the time with a word.
+    #[test]
+    fn long_dates_and_times() {
+        let long = Format {
+            month: Some(Month::Text(Text::Long)),
+            hour: Some(Num::Numeric),
+            minute: Some(Num::Numeric),
+            ..DATE
+        };
+        for (tag, text) in [
+            ("en-US", "October 16, 2026 at 3:04 PM"),
+            ("en-GB", "16 October 2026 at 15:04"),
+            ("de-DE", "16. Oktober 2026 um 15:04"),
+            ("fr-FR", "16 octobre 2026 à 15:04"),
+            ("it-IT", "16 ottobre 2026 alle ore 15:04"),
+            ("nl-NL", "16 oktober 2026 om 15:04"),
+            ("pl-PL", "16 października 2026 15:04"),
+            ("pt-BR", "16 de outubro de 2026 às 15:04"),
+            ("sv-SE", "16 oktober 2026 kl. 15:04"),
+            ("tr-TR", "16 Ekim 2026 15:04"),
+            ("ja-JP", "2026年10月16日 15:04"),
+        ] {
+            assert_eq!(fmt(tag, long), text);
+        }
+        let weekday = Format {
+            weekday: Some(Text::Long),
+            ..long
+        };
+        assert_eq!(fmt("en-US", weekday), "Friday, October 16, 2026 at 3:04 PM");
+        // A shorter name keeps the comma.
+        let short = Format {
+            month: Some(Month::Text(Text::Short)),
+            ..long
+        };
+        assert_eq!(fmt("en-US", short), "Oct 16, 2026, 3:04 PM");
+        assert_eq!(fmt("de-DE", short), "16. Okt. 2026, 15:04");
     }
 
     #[test]

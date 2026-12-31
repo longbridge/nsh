@@ -1489,6 +1489,20 @@ pub fn restart() {
     super::desktop_command(DesktopCommand::Restart);
 }
 
+/// [`restart`] for the updater, once an update is installed or a package is
+/// downloaded: needs no `application` capability, as the updater needs none.
+#[cfg(all(
+    feature = "updater",
+    any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
+        windows
+    )
+))]
+pub(crate) fn restart_for_updater() {
+    super::ambient::act(super::task::Action::UpdaterRestart);
+}
+
 /// The first launch of this desktop app (TS: `Application.launch()`), in
 /// the same form as [`super::next_second_instance`]. Empty in embedded
 /// views and on other platforms. Treat arguments as untrusted input.

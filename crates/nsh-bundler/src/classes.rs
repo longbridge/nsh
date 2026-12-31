@@ -14,6 +14,8 @@ use oxc::{
     span::Span,
 };
 
+use crate::jsx::{decode_entities, entity};
+
 /// One unknown class.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct UnknownClass {
@@ -222,9 +224,11 @@ fn parse_hex4(bytes: &[u8], start: usize) -> Option<u32> {
 
 #[derive(Clone, Copy)]
 enum EscapeMode {
-    /// Decoded bytes match raw source bytes 1:1 (unescaped strings, JSX
-    /// attribute string literals, identifiers).
+    /// Decoded bytes match raw source bytes 1:1 (unescaped strings,
+    /// identifiers).
     Verbatim,
+    /// JSX attribute string literal with character references.
+    Jsx,
     /// JS string literal (`"..."` or `'...'`) with backslash escapes.
     JsString { lone_surrogates: bool },
     /// JS template literal quasi (`` `...` ``) with backslash escapes and
@@ -294,6 +298,12 @@ impl<'a> EscapeMapper<'a> {
         let bytes = rest.as_bytes();
         let (in_template, lone_surrogates) = match self.mode {
             EscapeMode::Verbatim => unreachable!(),
+            EscapeMode::Jsx => {
+                let ch = rest.chars().next().expect("non-empty rest");
+                return entity(rest).map_or((ch.len_utf8(), ch.len_utf8()), |(ch, len)| {
+                    (len, ch.len_utf8())
+                });
+            }
             EscapeMode::JsString { lone_surrogates } => (false, lone_surrogates),
             EscapeMode::Template { lone_surrogates } => (true, lone_surrogates),
         };
@@ -542,8 +552,8 @@ impl<'a> Visit<'a> for Checker<'_> {
         };
         match (name.name.as_str(), &attr.value) {
             ("class" | "contentContainerClass", Some(JSXAttributeValue::StringLiteral(s))) => {
-                if let Some((offset, _)) = raw_string_inner(self.source, s.span) {
-                    self.classes(&s.value, offset);
+                if let Some((offset, raw)) = raw_string_inner(self.source, s.span) {
+                    self.check_classes(&decode_entities(&s.value), 0, raw, offset, EscapeMode::Jsx);
                 }
             }
             (
@@ -862,11 +872,12 @@ export function A(p: { on: boolean }) {
     }
 
     #[test]
-    fn jsx_string_literals_do_not_unescape_backslashes() {
+    fn jsx_string_literals_decode_entities_and_no_backslashes() {
         let source = concat!(
             "<View>\n",
             "  <View class=\"p-4\\t日 bad\" />\n",
             "  <View class=\"p-4&#x20;bad-ent\" />\n",
+            "  <View class=\"p-&#52; 日&eacute; bad&amp;cls\" />\n",
             "</View>\n",
         );
         let found = check_source(source, SourceType::tsx(), &Theme::default());
@@ -879,7 +890,9 @@ export function A(p: { on: boolean }) {
             [
                 ("p-4\\t日", 2, 16),
                 ("bad", 2, 23),
-                ("p-4&#x20;bad-ent", 3, 16),
+                ("bad-ent", 3, 25),
+                ("日é", 4, 24),
+                ("bad&cls", 4, 34),
             ]
         );
     }
