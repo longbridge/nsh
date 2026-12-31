@@ -514,6 +514,17 @@ impl Shortcut {
         };
         Some(Keystroke { modifiers, key })
     }
+
+    /// The shortcut a pressed key stands for.
+    pub(crate) fn pressed(Keystroke { modifiers, key }: Keystroke) -> Shortcut {
+        Shortcut {
+            key: menu_key(key),
+            ctrl: modifiers.ctrl,
+            alt: modifiers.alt,
+            shift: modifiers.shift,
+            meta: modifiers.cmd,
+        }
+    }
 }
 
 /// Why a shortcut's text is not one.
@@ -532,7 +543,12 @@ fn parse_key(text: &str, key: &str) -> Result<Key, keymap::KeystrokeError> {
     if matches!(key, "printscreen" | "print" | "prtsc") {
         return Ok(Key::PrintScreen);
     }
-    Ok(match keymap::parse_key(text, key)? {
+    Ok(menu_key(keymap::parse_key(text, key)?))
+}
+
+/// A key of `nsh/keymap` as a menu shortcut's.
+fn menu_key(key: keymap::Key) -> Key {
+    match key {
         keymap::Key::Char(' ') => Key::Space,
         keymap::Key::Char(c) => Key::Char(c),
         keymap::Key::Enter => Key::Enter,
@@ -550,7 +566,7 @@ fn parse_key(text: &str, key: &str) -> Result<Key, keymap::KeystrokeError> {
         keymap::Key::PageUp => Key::PageUp,
         keymap::Key::PageDown => Key::PageDown,
         keymap::Key::F(n) => Key::F(n),
-    })
+    }
 }
 
 /// A standard menu item: the platform carries it out (and labels it when
@@ -886,6 +902,9 @@ pub enum MenuItem {
         /// An SF Symbol name beside its label in iOS header menus and macOS
         /// menus; ignored elsewhere.
         symbol: Option<String>,
+        /// A second line under its label on macOS 14.4 and later
+        /// (`NSMenuItem.subtitle`), as an action's ([`MenuAction::subtitle`]).
+        subtitle: Option<String>,
         /// An inline section: on iOS, `UIMenuOptions.displayInline` with
         /// `label` as the section title; on the desktops, its items between
         /// separators, its label not shown ([`Self::with_inline_expanded`]).
@@ -970,6 +989,7 @@ impl MenuItem {
                     items,
                     icon,
                     symbol,
+                    subtitle,
                     inline: false,
                 } => out.push(MenuItem::Submenu {
                     label: label.clone(),
@@ -977,6 +997,7 @@ impl MenuItem {
                     items: Self::with_inline_expanded(items),
                     icon: icon.clone(),
                     symbol: symbol.clone(),
+                    subtitle: subtitle.clone(),
                     inline: false,
                 }),
                 // An explicit separator after an inline section would
@@ -1005,6 +1026,7 @@ impl MenuItem {
                 icon,
                 symbol,
                 inline,
+                subtitle,
                 ..
             } => MenuItem::Submenu {
                 label,
@@ -1012,6 +1034,7 @@ impl MenuItem {
                 items,
                 icon,
                 symbol,
+                subtitle,
                 inline,
             },
             MenuItem::Separator => MenuItem::Separator,
@@ -1070,28 +1093,34 @@ impl MenuItem {
     /// The action of `items` (or their submenus) that `shortcut` chooses:
     /// enabled, with an id or a role that is not a text field's own.
     pub fn find_shortcut<'a>(items: &'a [MenuItem], shortcut: &Shortcut) -> Option<&'a MenuAction> {
-        for item in items {
-            match item {
-                MenuItem::Action(action)
-                    if action.enabled
-                        && action.shortcut.as_ref() == Some(shortcut)
-                        && !action.role.is_some_and(MenuRole::edits_text) =>
-                {
-                    return Some(action);
-                }
-                MenuItem::Submenu {
-                    enabled: true,
-                    items,
-                    ..
-                } => {
-                    if let Some(found) = MenuItem::find_shortcut(items, shortcut) {
-                        return Some(found);
-                    }
-                }
-                _ => {}
+        MenuItem::find_shortcut_among(items, true, shortcut, &|_, chosen| chosen)
+            .map(|(action, _)| action)
+    }
+
+    /// The first item with `shortcut` that `takes` accepts, and whether the
+    /// shortcut chooses it, which `takes` is told too: it does unless the item,
+    /// a menu it is in or the whole of `items` (`enabled`) is disabled, or its
+    /// role is a text field's own.
+    pub(crate) fn find_shortcut_among<'a>(
+        items: &'a [MenuItem],
+        enabled: bool,
+        shortcut: &Shortcut,
+        takes: &impl Fn(&MenuAction, bool) -> bool,
+    ) -> Option<(&'a MenuAction, bool)> {
+        items.iter().find_map(|item| match item {
+            MenuItem::Action(action) => {
+                let chosen =
+                    enabled && action.enabled && !action.role.is_some_and(MenuRole::edits_text);
+                (action.shortcut.as_ref() == Some(shortcut) && takes(action, chosen))
+                    .then_some((action, chosen))
             }
-        }
-        None
+            MenuItem::Submenu {
+                enabled: own,
+                items,
+                ..
+            } => MenuItem::find_shortcut_among(items, enabled && *own, shortcut, takes),
+            MenuItem::Separator => None,
+        })
     }
 }
 
@@ -1149,6 +1178,7 @@ pub fn menu_bar(items: &[MenuItem], mac: bool) -> Vec<MenuItem> {
                     items,
                     icon,
                     symbol,
+                    subtitle,
                     inline,
                 } => out.push(MenuItem::Submenu {
                     label: label.clone(),
@@ -1156,6 +1186,7 @@ pub fn menu_bar(items: &[MenuItem], mac: bool) -> Vec<MenuItem> {
                     items: without(items, roles),
                     icon: icon.clone(),
                     symbol: symbol.clone(),
+                    subtitle: subtitle.clone(),
                     inline: *inline,
                 }),
                 other => out.push(other.clone()),
@@ -1190,6 +1221,7 @@ pub fn menu_bar(items: &[MenuItem], mac: bool) -> Vec<MenuItem> {
             .collect(),
         icon: None,
         symbol: None,
+        subtitle: None,
         inline: false,
     };
     if items.is_empty() {
@@ -1567,6 +1599,7 @@ mod tests {
             ],
             icon: None,
             symbol: None,
+            subtitle: None,
             inline: false,
         }]
     }
@@ -1789,6 +1822,7 @@ mod tests {
             items,
             icon: None,
             symbol: None,
+            subtitle: None,
             inline: false,
         };
         let bar = vec![
@@ -1986,6 +2020,7 @@ mod tests {
             ],
             icon: None,
             symbol: None,
+            subtitle: None,
             inline: false,
         }];
         assert_eq!(MenuItem::find_shortcut(&menu, &new).map(|a| a.id), Some(1));
@@ -2046,6 +2081,7 @@ mod tests {
                 items: vec![action("Delete"), action("Wipe")],
                 icon: None,
                 symbol: None,
+                subtitle: None,
                 inline: true,
             },
             action("Quit"),
@@ -2060,10 +2096,12 @@ mod tests {
                         items: vec![action("Deep")],
                         icon: None,
                         symbol: None,
+                        subtitle: None,
                         inline: true,
                     },
                 ],
                 icon: None,
+                subtitle: None,
                 symbol: None,
                 inline: false,
             },
@@ -2118,6 +2156,7 @@ mod tests {
             items: vec![action("A"), action("B")],
             icon: None,
             symbol: None,
+            subtitle: None,
             inline: true,
         }]);
         assert_eq!(
@@ -2139,6 +2178,7 @@ mod tests {
                 items: vec![action("B")],
                 icon: None,
                 symbol: None,
+                subtitle: None,
                 inline: true,
             },
             MenuItem::Separator,
@@ -2180,6 +2220,7 @@ mod tests {
             items,
             icon: None,
             symbol: None,
+            subtitle: None,
             inline: true,
         };
         let outline = |items: &[MenuItem]| {
@@ -2228,10 +2269,12 @@ mod tests {
                     items: vec![action("C")],
                     icon: None,
                     symbol: None,
+                    subtitle: None,
                     inline: false,
                 },
             ],
             icon: None,
+            subtitle: None,
             symbol: None,
             inline: true,
         };

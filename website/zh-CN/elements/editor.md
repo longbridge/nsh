@@ -776,7 +776,8 @@ let editor!: EditorRef;
 | `sortLinesAscending`、`sortLinesDescending` | 对所选的行排序（只有一个光标时为所有行）。 |
 | `transformToUppercase`、`transformToLowercase`、`transformToTitleCase` | 改变选区的大小写（光标：它所在的单词）。 |
 | `trimTrailingWhitespace` | 删除每行末尾的空白。 |
-| `moveLinesUp`、`moveLinesDown`、`duplicateLinesUp`、`duplicateLinesDown`、`joinLines`、`transposeCharacters` | 重新排列。 |
+| `moveLinesUp`、`moveLinesDown`、`duplicateLinesUp`、`duplicateLinesDown`、`joinLines` | 重新排列行。 |
+| `transposeCharacters` | 交换每个光标两侧的字符。光标在行尾时，交换最后两个字符。编辑器从左到右处理，每个字符最多交换一次。 |
 | `undo`、`redo` | 撤销和重做。 |
 | `fold`、`unfold`、`foldAll`、`unfoldAll` | 在光标所在行折叠，或折叠全部。 |
 | `foldRecursive`、`unfoldRecursive` | 折叠光标所在的折叠及其中的每个折叠，或把它们展开。 |

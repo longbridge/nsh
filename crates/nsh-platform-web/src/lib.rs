@@ -1604,11 +1604,12 @@ pub extern "C" fn nsh_test_start() {
 /// Answers a test step (JSON `nsh_dev::protocol::TestStep`, `len` bytes at
 /// `ptr`) from the app's model: the answer's length in bytes, its JSON at
 /// [`nsh_test_answer_ptr`]: `{"done": value}`, `{"failed": message}`, or
-/// `{"page": true}` when the page's views answer it (where a view is, the
-/// viewport, an input's text, a dialog's buttons). A clock step runs the
-/// engine first (a wait's, on a manual clock), so the page calls this
-/// under its guard against re-entering the engine (`call` in `nsh.js`):
-/// the batch it applies asks the engine for more (a screen's size, a focus).
+/// `{"page": true}` when the page's views answer it (where a view is, how
+/// far a scroll view can still scroll, the viewport, an input's text, a
+/// dialog's buttons). A clock step runs the engine first (a wait's, on a
+/// manual clock), so the page calls this under its guard against re-entering
+/// the engine (`call` in `nsh.js`): the batch it applies asks the engine for
+/// more (a screen's size, a focus).
 ///
 /// # Safety
 ///

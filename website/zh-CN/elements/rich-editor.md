@@ -424,6 +424,8 @@ const editor = createRichEditor({ extensions: [StarterKit, richExtension("mentio
 
 插件在列表中的位置就是它的优先级：列表中靠前的键位和输入规则先处理按键或文字。输入规则来自 `markdownRules()`（标题、引用、列表、代码围栏、分隔线、常用标记）、`typographyRules()`（智能引号、省略号、破折号）、`textRule(match, replacement)`、`markRule(match, mark)`、`wrappingRule(match, node)` 和 `textblockRule(match, node)`。规则的 `match` 是以 `$` 结尾的正则表达式，与光标前的文字匹配。
 
+插件和编辑器都没有用到的快捷键会继续传给应用：先是 [`keymap`](../modules/nsh.md#keymap) 的绑定，再是[应用菜单的快捷键](../modules/nsh-desktop.md#菜单项)。回车、退格、删除、方向键、Page Up 和 Page Down 例外，带修饰键时也留在编辑器里：需要 Command+回车时，用 `keymap` 插件绑定 `"Mod-Enter"`。`StarterKit` 中的 `Subscript`（下标）占用 `Mod-,`，要把它留给“设置”菜单项，用 `StarterKit.configure({ subscript: false })` 去掉下标。
+
 ### 应用的插件
 
 `new RichEditorPlugin(key)` 创建一个行为由应用决定的插件，用链式调用设置：
@@ -612,6 +614,7 @@ editor.run(replaceAll()); // 全部替换，一次撤销
 - `setSearchState(query, range?)` 设置查询：`search`（文本；`regexp: true` 时是正则表达式）、`caseSensitive`、`wholeWord`、`replace`，以及 `literal`。不设 `literal` 时，`search` 和 `replace` 里的 `\n`、`\t`、`\\` 分别是换行、制表符和反斜杠。`replace` 里 `$&` 表示整个匹配，`$1`..`$9` 表示正则表达式的分组。`range`（`{ from, to }`）只搜索文档的这一部分。空查询或无效的正则表达式找不到任何内容。
 - 匹配只在一个段落（或其他块）之内，可以跨过粗体、链接等标记，但不会跨过图片或提及。
 - `findNext()` / `findPrev()` 选中下一个 / 上一个匹配，到头后回绕；`findNextNoWrap()` / `findPrevNoWrap()` 到头即停。`replaceNext()` 替换选中的匹配并选中下一个（`replaceNextNoWrap()` 不回绕）；`replaceCurrent()` 替换后保持新文本选中；`replaceAll()` 作为一次修改替换全部匹配。什么都没做时返回 `false`。
+- 正则表达式（如 `$`）可以在光标处匹配空字符串。继续查找会跳过当前位置的空匹配，替换会在这里插入替换文本。空匹配没有高亮。
 - `editor.getSearchState()` 返回 `{ query, range }`（没有插件时为 `null`）；`editor.getMatchHighlights()` 按顺序返回各匹配的范围，「第 3 个，共 12 个」就是选区在其中的位置。在 `transaction` 事件里读取。
 - 匹配用 `matchClass`（`bg-amber-400/30`）绘制，选中的匹配用 `activeMatchClass`（`bg-amber-400/70`）：`search({ matchClass, activeMatchClass })`。`search({ initialQuery, initialRange })` 可以带初始查询。
 
@@ -731,7 +734,7 @@ Tab 与 Shift-Tab 在单元格之间移动，在最后一个单元格按 Tab 会
 - `setCellAttribute(name, value)`、`setCellSelection({ anchorCell, headCell })`、`goToNextCell()`、`goToPreviousCell()` 和 `fixTables()`（修复缺少或重叠单元格的表格）。
 - `moveTableRow({ from, to, select })` 与 `moveTableColumn({ from, to, select })` 移动一行或一列，连同其合并单元格跨越的行或列；`setColumnWidth({ col, width })` 与 `setRowHeight({ row, height })` 设置尺寸（`null` 表示随内容）。这些命令接受 `table`（表格之前的位置），以作用于选区所在表格之外的表格。
 
-表格可读写 HTML（`<table>` 与 `<th>` / `<td>`、`colspan`、`rowspan` 和 `data-colwidth`）和 Markdown：带表头行且每个单元格只有一个段落的表格写成 GFM 管道表格，其他表格写成其 HTML，读回后保持不变。纯文本中，一行是用制表符分隔的单元格组成的一行文字。
+表格可读写 HTML（`<table>` 与 `<th>` / `<td>`、`colspan`、`rowspan` 和 `data-colwidth`）和 Markdown：带表头行且每个单元格只有一个段落的表格写成 GFM 管道表格，其他表格写成 HTML。保存并重新打开 Markdown 后，单元格内的代码块会保留换行和空行。纯文本中，一行是用制表符分隔的单元格组成的一行文字。
 
 ## 无障碍
 

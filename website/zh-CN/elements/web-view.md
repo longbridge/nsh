@@ -60,7 +60,7 @@ web view 接受 [view](./view.md) 的属性（它没有子元素），另外还�
 | `injectedJavaScript` | `.injected_java_script(..)` | `string` | | 每个页面加载完成后执行。 |
 | `injectedJavaScriptBeforeContentLoaded` | `.injected_java_script_before_content(..)` | `string` | | 在每个页面自身的脚本之前执行。 |
 | `userAgent` | `.user_agent(..)` | `string` | | 浏览器的 user agent 字符串。 |
-| `javaScriptEnabled` | `.java_script_enabled(..)` | `boolean` | `true` | 页面可以运行脚本。 |
+| `javaScriptEnabled` | `.java_script_enabled(..)` | `boolean` | `true` | 页面可以运行脚本。关闭后，页面自己的脚本不再运行；应用的脚本（`injectedJavaScript`、`injectJavaScript`）在 iOS、macOS 和 Linux 上照常运行，在 Android 和 Web 上不运行，Windows 上未验证（见[只运行应用的脚本](../docs/web-view-and-video.md#只运行应用的脚本)）。 |
 | `scrollable` | `.scrollable(..)` | `boolean` | `true` | 用户可以滚动页面。关闭时页面仍会收到触摸，它自己的拖动处理（滑块、拖拽排序）照常工作，脚本也仍可滚动它。在 `Scroll` 中时，页面没有用到的拖动（页面自己的滚动区域在滚动，或用 `preventDefault`、`touch-action: none` 占用的除外）会滚动这个 `Scroll`，与 iOS 一致。 |
 | `incognito` | `.incognito(bool)` | `boolean` | `false` | 页面的网站数据（cookie、存储、缓存）只与网页视图同存亡，与应用的数据分开；Windows 上同时打开的 incognito 网页视图共用一份；Android 上 cookie 和存储仍与应用共用，网页视图只是加载时不使用 HTTP 缓存、不保存表单数据（见[网站数据](../docs/web-view-and-video.md#网站数据)）。在网页视图创建时读取。 |
 | `zoomable` | `.zoomable(bool)` | `boolean` | `false` | 用户可以双指缩放页面，也可以超出页面 viewport 的缩放限制：Android 上是内置缩放（不显示缩放按钮），iOS 上忽略 viewport 的缩放限制，macOS 上是放大。关闭时保持各平台自己的行为（Android 和 macOS 不缩放，iOS 在 viewport 允许的范围内缩放，Windows 可以缩放）。在网页视图创建时读取。 |
@@ -216,7 +216,7 @@ fn bridge() -> impl IntoElement {
 
 ## 平台说明
 
-- iOS 在第一次创建 web view 时才加载 WebKit，应用在显示 web view 时才为此付出开销。
+- iOS 在第一次创建 web view 时才加载 WebKit，应用在显示 web view 时才为此付出开销。最后一个 web view 关闭后，下一个会提前创建好，因此紧接着打开的页面能更快显示。它会保留 WebKit 的进程和它们占用的内存，10 秒内没有打开新页面、应用进入后台或内存不足时就会释放。
 - 在 macOS 上，`onDownload` 通过 WebKit 的 `WKDownload` 保存下载内容。
 - 在 Android 上，页面的 `postMessage` 调用会到达后台线程，再按顺序转发给应用。
 - 在 Android 上，页面的 `prefers-color-scheme` 与应用显示的外观一致：跟随系统，或 `setColorScheme` 设置的外观。

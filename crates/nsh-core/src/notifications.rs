@@ -283,8 +283,8 @@ pub enum NotificationCommand {
     Show {
         /// The request.
         id: u32,
-        /// What to show.
-        notification: Notification,
+        /// What to show, boxed: every op is as large as the largest one.
+        notification: Box<Notification>,
     },
     /// Remove the notification called this, shown or waiting to show.
     Close(String),

@@ -76,7 +76,9 @@ before applying it hides nothing:
 - **Where a git header ends.** At the first line git does not know, or a binary file's. A plain diff after a
   mode change or a binary file is a file of its own.
 - **Paths.** `git apply` takes the first directory off every path (`-p1`): `a/` and `b/`, or `i/`, `w/` and the
-  like of `diff.mnemonicPrefix`. Identical paths in a `diff --git` header mean Git omitted the prefixes
+  like of `diff.mnemonicPrefix`. A mode change can give both paths only on the `diff --git` line. Match the
+  repeated path after its prefixes even when their lengths differ and the path contains spaces.
+  Identical paths in a `diff --git` header mean Git omitted the prefixes
   (`--no-prefix`). A patch in which no file has a prefix keeps its paths whole, an `a/` or `b/` naming a directory:
   `git apply` needs `-p0` for it. With one that has, every path loses its first directory, as git does. For
   renames and copies the extended headers give the repository paths directly.

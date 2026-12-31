@@ -430,6 +430,7 @@ impl Decoder {
                 items: items?,
                 icon,
                 symbol,
+                subtitle: None,
                 inline: flag(cx, v, c"inline").unwrap_or(false),
             }));
         }
@@ -1819,7 +1820,9 @@ export type MenuItem =
       disabled?: boolean;
       /** A check mark: set (true or false) for a checkable item. */
       checked?: boolean;
-      /** Called when it is chosen (by a click or its shortcut). */
+      /** Called when it is chosen (by a click or its shortcut). An item
+       * with a `role` runs the role first; on macOS it runs only the
+       * role. */
       onSelect?: () => void;
       /** The image beside its label, as `<Image>`'s `src` takes it (an
        * imported file, or a URL such as a `data:` one), so that an app's menus
@@ -1882,8 +1885,9 @@ export interface MenuModule {
    * `"copy"`, `"paste"` and the other edit roles act on the focused view,
    * window roles on the focused window, `"quit"` asks as the Quit item does.
    * For menus the app draws itself, such as `MenuBar` from `nsh/base`.
-   * Standalone apps on macOS, Windows and Linux; elsewhere it does
-   * nothing. A `TypeError` for an unknown role. */
+   * Standalone apps on macOS, Windows and Linux; in a terminal only
+   * `"quit"` and `"close"`, which end the app. Elsewhere it does nothing.
+   * A `TypeError` for an unknown role. */
   perform(role: MenuRole): void;
   /** When the window's menu bar shows on Windows and Linux where the app's
    * window draws the application menu as a bar (the GPUI backend):

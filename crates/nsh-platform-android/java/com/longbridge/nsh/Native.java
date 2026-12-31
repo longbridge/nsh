@@ -602,6 +602,9 @@ final class Native {
      */
     static native void navTransitionEnd(long handle, int key);
 
+    /** These pages and dialogs are gone, and their shaders with them: they may go through them once deleted. */
+    static native void navShadersGone(long handle, int[] pages);
+
     /**
      * A scroll view's offset, after applying {@code applied} of the scrolls
      * the core asked for. Returns bound values when a scroll value changed,

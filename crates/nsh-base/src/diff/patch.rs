@@ -620,6 +620,18 @@ fn git_halves(names: &str) -> Option<(&str, &str)> {
         .then(|| (&names[..half], &names[half + 1..]))
 }
 
+/// With unequal prefixes the space between the two names can be off center.
+/// In `before/path after/path` the slash after `after` is still the middle
+/// slash once the first prefix is gone, even if the path contains ` b/`.
+fn same_git_path(names: &str) -> Option<&str> {
+    let (src, rest) = names.split_once('/')?;
+    let slashes = || rest.bytes().enumerate().filter(|&(_, b)| b == b'/');
+    let (at, _) = slashes().nth(slashes().count() / 2)?;
+    let path = &rest[at + 1..];
+    let dst = rest[..at].strip_prefix(path)?.strip_prefix(' ')?;
+    (!src.is_empty() && !dst.is_empty() && !dst.contains('/') && !path.is_empty()).then_some(path)
+}
+
 /// The names of `diff --git a/x b/x`, without their prefixes.
 fn git_names(names: &str) -> Option<(String, String)> {
     let paths = |old: &str, new: &str| {
@@ -634,7 +646,7 @@ fn git_names(names: &str) -> Option<(String, String)> {
         let (old, rest) = unquote(names)?;
         return paths(&old, &unquote_name(rest.strip_prefix(' ')?));
     }
-    if let Some(at) = names.find(" \"") {
+    if let Some(at) = names.as_bytes().windows(2).position(|w| w == b" \"") {
         return paths(&names[..at], &unquote(&names[at + 1..])?.0);
     }
     if let Some((old, new)) = git_halves(names)
@@ -642,11 +654,24 @@ fn git_names(names: &str) -> Option<(String, String)> {
     {
         return paths(old, new);
     }
-    if let Some(at) = names.find(" b/") {
+    let at = names.as_bytes().windows(3).position(|w| w == b" b/");
+    // After `a/`, a literal ` b/` in an unchanged path with a longer
+    // destination prefix ends before the midpoint and occurs in both copies.
+    if let Some(at) = at
+        && names.starts_with("a/")
+        && (at + 3 >= names.len() / 2 || !names[at + 3..].contains(" b/"))
+    {
         return paths(&names[..at], &names[at + 1..]);
     }
     let (old, new) = names.split_once(' ')?;
-    if old.contains('/') && new.contains('/') && !new.contains(' ') {
+    if new.contains(' ') {
+        if let Some(path) = same_git_path(names) {
+            return Some((path.to_owned(), path.to_owned()));
+        }
+        let at = at?;
+        return paths(&names[..at], &names[at + 1..]);
+    }
+    if at.is_some() || (old.contains('/') && new.contains('/')) {
         paths(old, new)
     } else {
         None
@@ -1346,6 +1371,29 @@ new mode 100755
         );
         assert_eq!(listed(&patch), [modified("config")]);
         assert_eq!(one(&patch).new_mode.as_deref(), Some("100755"));
+    }
+
+    #[test]
+    fn mode_changes_with_unequal_git_prefixes_keep_spaces_in_the_path() {
+        // A mode-only diff has no --- / +++ lines to supply the name.
+        for (src, path) in [
+            ("before", "docs/start here.sh"),
+            ("before", "one two"),
+            ("before", "dir b/start here.sh"),
+            ("a", "dir b/start here.sh"),
+        ] {
+            let patch =
+                format!("diff --git {src}/{path} after/{path}\nold mode 100644\nnew mode 100755\n");
+            assert_eq!(listed(&patch), [(Some(path.into()), Some(path.into()), 0)]);
+        }
+    }
+
+    #[test]
+    fn git_names_keep_a_new_directory_in_the_destination() {
+        assert_eq!(
+            git_names("a/start.sh b/docs/start.sh"),
+            Some(("start.sh".into(), "docs/start.sh".into()))
+        );
     }
 
     #[test]
