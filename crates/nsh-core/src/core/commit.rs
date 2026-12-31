@@ -218,7 +218,7 @@ impl<M: TextEngine> Core<M> {
             self.mount.push(MountItem::TreeOrder(order));
         }
         self.show_new_items();
-        self.drop_superseded_keymaps();
+        self.settle_keymap();
         self.end_laps(Phase::Mount);
         if !self.pace.in_turn {
             self.pace.turn += 1;

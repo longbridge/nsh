@@ -15,7 +15,9 @@
 //! layout's character of the same key, as menus do, so shortcuts work on
 //! any layout.
 
-use std::{borrow::Cow, fmt};
+use std::{borrow::Cow, fmt, sync::Arc};
+
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::platform::Os;
 
@@ -790,6 +792,18 @@ impl From<bool> for OverFocused {
 #[doc(hidden)]
 pub const OVERLAY_ESCAPE: u32 = u32::MAX - 1;
 
+/// The first id of the bindings JS sends for its actions, by their place in
+/// the table: `keymap.bind`'s own count up from 1 and stay below it.
+#[doc(hidden)]
+pub const ACTION_IDS: u32 = 1 << 30;
+
+/// Whether later bindings get id `id` again: an action's ([`ACTION_IDS`]),
+/// and those the core gives Escape, from `u32::MAX` down. The ids of
+/// `keymap.bind` and of a view's bindings (from 2^31) only count up.
+fn given_again(id: u32) -> bool {
+    id & ACTION_IDS != 0
+}
+
 /// One binding of a [`Keymap`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyBinding {
@@ -886,6 +900,15 @@ impl KeyBinding {
     /// ([`OverFocused::Pointer`]).
     fn over_pointer_focus(&self) -> bool {
         self.over_focused == OverFocused::Pointer
+    }
+
+    /// Whether a press that fires `other` would fire this one in its place.
+    fn fires_as(&self, other: &KeyBinding) -> bool {
+        self.keystroke == other.keystroke
+            && self.in_text == other.in_text
+            && self.window == other.window
+            && self.for_focus == other.for_focus
+            && self.over_focused == other.over_focused
     }
 }
 
@@ -1206,6 +1229,70 @@ impl Keymap {
     }
 }
 
+/// A surface's table as the platform has it. A binding that went as the same
+/// one was made again (an effect that binds a shortcut does that each time it
+/// runs) keeps its id there, for the platform may have matched a key with it
+/// before it learned of the new table.
+#[derive(Debug, Default)]
+pub(crate) struct MountedKeymap {
+    table: Arc<Keymap>,
+    /// The own ids of the bindings that took over another's, by that one.
+    own: FxHashMap<u32, u32>,
+}
+
+impl MountedKeymap {
+    /// Takes over the app's table, whose bindings have their own ids. The
+    /// table to mount, `None` when the platform has the same.
+    pub(crate) fn update(&mut self, app: &Keymap) -> Option<Arc<Keymap>> {
+        let mut table = app.clone();
+        let mut own = FxHashMap::default();
+        for (before, now) in [
+            (&self.table.bindings, &mut table.bindings),
+            (&self.table.typed, &mut table.typed),
+        ] {
+            let ids: FxHashSet<u32> = now.iter().map(|b| b.id).collect();
+            // The platform's ids of those that stay, by their own.
+            let mut stay = FxHashMap::default();
+            let mut gone = Vec::new();
+            for binding in before {
+                let id = self.own_id(binding.id);
+                if id != binding.id && ids.contains(&binding.id) {
+                    // The one it took over is back, with its view.
+                } else if ids.contains(&id) {
+                    stay.insert(id, binding.id);
+                } else if !given_again(id) {
+                    gone.push(binding);
+                }
+            }
+            // The newest first, as a key finds them.
+            for binding in now.iter_mut().rev() {
+                let id = binding.id;
+                if let Some(&mounted) = stay.get(&id) {
+                    binding.id = mounted;
+                } else if !given_again(id)
+                    && let Some(at) = gone.iter().rposition(|b| b.fires_as(binding))
+                {
+                    binding.id = gone.remove(at).id;
+                }
+                if binding.id != id {
+                    own.insert(binding.id, id);
+                }
+            }
+        }
+        self.own = own;
+        if table == *self.table {
+            return None;
+        }
+        self.table = Arc::new(table);
+        Some(self.table.clone())
+    }
+
+    /// The own id of the binding the platform has as `id`.
+    pub(crate) fn own_id(&self, id: u32) -> u32 {
+        self.own.get(&id).copied().unwrap_or(id)
+    }
+}
+
 /// Whether `text`, typed with `modifiers`, is text a binding of typed
 /// characters takes ([`Keymap::find_typed`]).
 fn is_typed_text(text: &str, modifiers: Modifiers, apple: bool) -> bool {
@@ -1231,9 +1318,98 @@ pub fn typed_payload(id: u32, text: &str) -> crate::EventPayload {
     ])
 }
 
+/// The binding's id in a [`crate::EventKind::KeyCommand`] payload, alone or
+/// with the text typed ([`typed_payload`]).
+pub(crate) fn payload_id(payload: &mut crate::EventPayload) -> Option<&mut f64> {
+    let value = match payload {
+        crate::EventPayload::Value(value) => value,
+        crate::EventPayload::Map(fields) => &mut fields.iter_mut().find(|f| f.0 == "id")?.1,
+        _ => return None,
+    };
+    match value {
+        crate::PayloadValue::Number(id) => Some(id),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A table of bindings by their ids and keystrokes.
+    fn table_of(bindings: &[(u32, &str)]) -> Keymap {
+        let bind = |&(id, keys): &(u32, &str)| {
+            let keystroke = Keystroke::parse_with(keys, false).unwrap();
+            KeyBinding::new(id, keystroke, When::Always, false)
+        };
+        Keymap::new(bindings.iter().map(bind).collect())
+    }
+
+    /// The platform's ids of `mounted`'s bindings, each with its own.
+    fn ids(mounted: &MountedKeymap) -> Vec<(u32, u32)> {
+        let bindings = mounted.table.bindings.iter().chain(&mounted.table.typed);
+        bindings.map(|b| (b.id, mounted.own_id(b.id))).collect()
+    }
+
+    #[test]
+    fn a_binding_made_again_keeps_the_id_the_platform_has() {
+        let mut mounted = MountedKeymap::default();
+        assert!(mounted.update(&table_of(&[])).is_none(), "nothing yet");
+        assert!(mounted.update(&table_of(&[(1, "tab")])).is_some());
+        for again in [2, 3] {
+            let same = mounted.update(&table_of(&[(again, "tab")]));
+            assert!(same.is_none(), "the platform has this table");
+            assert_eq!(ids(&mounted), [(1, again)]);
+        }
+        // Another keystroke is another binding, and one that went for good
+        // leaves its id to nobody.
+        mounted.update(&table_of(&[(3, "tab"), (4, "enter")]));
+        assert_eq!(ids(&mounted), [(1, 3), (4, 4)]);
+        mounted.update(&table_of(&[(4, "enter")]));
+        mounted.update(&table_of(&[(4, "enter"), (5, "tab")]));
+        assert_eq!(ids(&mounted), [(4, 4), (5, 5)]);
+        assert_eq!(mounted.own_id(1), 1);
+        // Of two alike, the newest is the newest again.
+        mounted.update(&table_of(&[(5, "tab"), (6, "tab")]));
+        mounted.update(&table_of(&[(5, "tab"), (7, "tab")]));
+        assert_eq!(ids(&mounted), [(5, 5), (6, 7)]);
+        mounted.update(&table_of(&[(8, "tab"), (9, "tab")]));
+        assert_eq!(ids(&mounted), [(5, 8), (6, 9)]);
+    }
+
+    #[test]
+    fn a_binding_back_with_its_view_has_its_id_again() {
+        let mut mounted = MountedKeymap::default();
+        // A page with Escape gives way to another one with it.
+        mounted.update(&table_of(&[(1, "escape")]));
+        mounted.update(&table_of(&[(2, "escape")]));
+        assert_eq!(ids(&mounted), [(1, 2)]);
+        mounted.update(&table_of(&[(1, "escape"), (2, "escape")]));
+        assert_eq!(ids(&mounted), [(1, 1), (2, 2)]);
+        // Back as the other goes and a third comes.
+        mounted.update(&table_of(&[(2, "escape")]));
+        mounted.update(&table_of(&[(3, "escape")]));
+        mounted.update(&table_of(&[(2, "escape"), (4, "escape")]));
+        assert_eq!(ids(&mounted), [(2, 2), (4, 4)]);
+    }
+
+    #[test]
+    fn ids_given_again_are_taken_over_by_nobody() {
+        let mut mounted = MountedKeymap::default();
+        mounted.update(&table_of(&[(ACTION_IDS, "mod+k"), (u32::MAX, "escape")]));
+        mounted.update(&table_of(&[(1, "mod+k"), (2, "escape")]));
+        assert_eq!(ids(&mounted), [(1, 1), (2, 2)]);
+        mounted.update(&table_of(&[(ACTION_IDS, "mod+k"), (u32::MAX, "escape")]));
+        assert_eq!(
+            ids(&mounted),
+            [(ACTION_IDS, ACTION_IDS), (u32::MAX, u32::MAX)]
+        );
+        // Nor does a binding of typed characters take a keystroke's.
+        let typed = table_of(&[(3, "a")]).bindings;
+        mounted.update(&table_of(&[(4, "a")]));
+        mounted.update(&table_of(&[]).with_typed(typed));
+        assert_eq!(ids(&mounted), [(3, 3)]);
+    }
 
     fn typed_table() -> Keymap {
         let any = Keystroke::parse_with("a", false).unwrap();

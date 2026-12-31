@@ -8819,13 +8819,19 @@ impl<M: TextEngine> Core<M> {
     /// on a fallback listener ([`crate::ops::Prop::ContextMenuFallback`])
     /// goes to the app's listener around it, a JS handler as a Rust one
     /// (the engine hands JS the events no component took, on the node it
-    /// names). Any other event stays.
+    /// names). A shortcut's comes with the id its binding has now, not the
+    /// one the platform has (`MountedKeymap`). Any other event stays.
     pub fn event_target(
         &self,
         id: NodeId,
         kind: EventKind,
-        payload: EventPayload,
+        mut payload: EventPayload,
     ) -> (NodeId, EventPayload) {
+        if kind == EventKind::KeyCommand
+            && let Some(binding) = crate::keymap::payload_id(&mut payload)
+        {
+            *binding = f64::from(self.mounted_keymap.own_id(*binding as u32));
+        }
         if kind == EventKind::ContextMenu
             && let EventPayload::ContextMenu(event) = &payload
             && let Some((outer, event)) = self.context_menu_outer(id, event)
@@ -11778,6 +11784,12 @@ impl<M: TextEngine> Core<M> {
             event: EventKind::BackProgress,
             enabled: rust || self.components.js_back_progress,
         });
+    }
+
+    /// Whether views' shortcuts came or went since the last commit.
+    #[doc(hidden)]
+    pub fn changed_keys(&self) -> bool {
+        self.components.executor.keys.borrow().changed
     }
 
     /// The root's shortcuts follow the views' bindings coming and going:

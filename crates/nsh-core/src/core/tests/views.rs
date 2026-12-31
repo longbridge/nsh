@@ -6830,6 +6830,50 @@ fn a_views_shortcuts_join_jss_and_run_in_the_core() {
     assert_eq!(tables(&c.commit().unwrap()), [vec![1]]);
 }
 
+/// A press counts, and Mod+K, bound again as it does, shows the count.
+#[component]
+fn ShortcutBoundAgain() -> impl IntoElement {
+    let count = signal(0);
+    let shown = signal(0);
+    effect(move || {
+        let count = count.get();
+        on_key("mod+k", move |_| shown.set(count));
+    });
+    view()
+        .on_press(move |_: &()| count.update(|c| *c += 1))
+        .child(text(move || format!("k {}", shown.get())))
+}
+
+#[test]
+fn a_shortcut_bound_again_hears_a_key_the_platform_matched_before() {
+    let tables = |batch: &MountBatch| -> Vec<u32> {
+        let tables = batch.items.iter().filter_map(|i| match i {
+            MountItem::Keymap(k) => Some(k.bindings()),
+            _ => None,
+        });
+        tables.flatten().map(|b| b.id).collect()
+    };
+    let mut c = core();
+    c.mount_root(&Root::new::<ShortcutBoundAgain>(|| ()));
+    let batch = c.commit().unwrap();
+    let host = root_host(&batch);
+    let [id] = tables(&batch)[..] else {
+        panic!("one binding");
+    };
+    for count in 1..=2 {
+        assert!(!c.changed_keys());
+        assert!(c.component_event(host, EventKind::Press, &EventPayload::None));
+        assert!(c.changed_keys());
+        if let Some(batch) = c.commit() {
+            assert_eq!(tables(&batch), [0; 0], "the platform has this table");
+        }
+        let key = EventPayload::Value(crate::PayloadValue::Number(id as f64));
+        let (root, key) = c.event_target(ROOT_ID, EventKind::KeyCommand, key);
+        assert!(c.component_event(root, EventKind::KeyCommand, &key));
+        assert_eq!(texts(&c.commit().unwrap()), [format!("k {count}")]);
+    }
+}
+
 #[component]
 fn DetachedShortcutOwner() -> impl IntoElement {
     on_key("escape", |_| {});

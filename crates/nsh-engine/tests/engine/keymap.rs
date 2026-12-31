@@ -232,6 +232,44 @@ fn bindings_go_when_unbound_and_with_their_component() {
     assert!(gone.keymap.unwrap().is_empty());
 }
 
+/// Tab is bound again each time Mod+K counts.
+const AGAIN: &str = r#"import { effect, keymap, mount, signal, Text } from "nsh";
+import { Window } from "nsh/desktop";
+
+const count = signal(0);
+const log = signal("none");
+keymap.bind("mod+k", () => {
+  count.set(count() + 1);
+  // The next key comes meanwhile.
+  for (const end = performance.now() + 5; performance.now() < end; );
+});
+effect(() => {
+  const n = count();
+  keymap.bind("tab", () => log.set(`tab ${n}`), { when: "always" });
+});
+
+mount(() => (
+  <Window id="main">
+    <Text>{`count ${count()}`}</Text>
+    <Text>{`log ${log()}`}</Text>
+  </Window>
+));
+"#;
+
+#[test]
+fn a_shortcut_bound_again_hears_a_key_the_platform_matched_before() {
+    let (engine, rx) = start(AGAIN);
+    let keymap = table_of(&rx, 2);
+    // Handled in one turn, then in one after the other.
+    press(&engine, &keymap, "cmd+k", false);
+    press(&engine, &keymap, "tab", true);
+    assert!(shows(&rx, "log tab 1"));
+    press(&engine, &keymap, "cmd+k", false);
+    assert!(shows(&rx, "count 2"));
+    press(&engine, &keymap, "tab", true);
+    assert!(shows(&rx, "log tab 2"));
+}
+
 /// Escape bound by JS and Shift+Enter by a Rust view (`test/ui`'s
 /// `Shortcut`); Mod+T shows and hides the view. `VIEW_FIRST` shows it from
 /// the start and binds Escape after it mounted, else Escape is bound

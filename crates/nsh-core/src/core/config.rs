@@ -212,6 +212,7 @@ impl<M: TextEngine> Core<M> {
             focus_by_keyboard: false,
             focus_by_pointer: false,
             pointer_keymap: None,
+            mounted_keymap: Default::default(),
             restoring_modal_focus: false,
             modals_opened: Vec::new(),
             modals_awaiting_content: Vec::new(),

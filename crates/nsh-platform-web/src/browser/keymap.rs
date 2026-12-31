@@ -9,7 +9,7 @@ use nsh_core::{
     actions::{Action, ActionError, ActionKeymap},
     element::{JsHost, PropError},
     js::host::HostInput,
-    keymap::{KeyBinding, Keymap, Keystroke, OverFocused, When},
+    keymap::{ACTION_IDS, KeyBinding, Keymap, Keystroke, OverFocused, When},
     platform::Os,
 };
 
@@ -17,11 +17,6 @@ use super::{
     bindings::Bindings,
     values::{Args, Value},
 };
-
-/// The first id of the bindings `keymap.js` sends for actions (its
-/// `ACTION_IDS`), as on native: the ids of `keymap.bind`'s handlers stay
-/// below it, and those of Rust's own shortcuts start at `1 << 31`.
-const ACTION_IDS: u32 = 1 << 30;
 
 type ActionsFn = fn(&Bindings, u32, &Args) -> Result<Value, PropError>;
 
