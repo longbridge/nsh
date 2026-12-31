@@ -637,6 +637,68 @@ fn a_list_measures_where_its_viewport_starts_among_its_rows() {
     assert_eq!(scroll_position(&mut c, 2), at);
 }
 
+/// A list made anew goes back into a row much taller than its estimate,
+/// however far: the estimate puts that row above every row the list
+/// renders, and it is rendered and measured all the same (nsh#9379).
+#[test]
+fn a_list_made_anew_scrolls_back_far_into_a_tall_row() {
+    let row_height = |index: u32| if index % 2 == 1 { 875.0 } else { 40.0 };
+    for (columns, inverted) in [(1, false), (2, false), (1, true)] {
+        for (index, offset) in [(13, 746.5), (501, 860.0), (13, 0.0), (0, 0.0)] {
+            // Asked as the list opens, and once it has laid out rows.
+            for (animated, opened) in [(false, false), (false, true), (true, true)] {
+                let case = format!("{columns} columns, {inverted}, {index}, {animated}, {opened}");
+                let mut c = core();
+                thousand_rows(&mut c);
+                c.apply(Op::SetProp {
+                    id: 2,
+                    prop: Prop::Columns(columns),
+                })
+                .unwrap();
+                c.apply(Op::SetProp {
+                    id: 2,
+                    prop: Prop::Inverted(inverted),
+                })
+                .unwrap();
+                let (mut next_id, mut cells) = (100, Vec::new());
+                let mut platform = ScrollingPlatform::default();
+                if opened {
+                    platform.settle(&mut c, &mut next_id, &mut cells, &row_height);
+                }
+                c.apply(Op::Command {
+                    id: 2,
+                    command: Command::ScrollToIndex {
+                        index,
+                        animated,
+                        view_position: crate::geometry::Percentage(0.0),
+                        view_offset: px(-offset),
+                    },
+                })
+                .unwrap();
+                platform.settle(&mut c, &mut next_id, &mut cells, &row_height);
+                let list = c.nodes[c.key(2).unwrap() as usize].list.as_ref().unwrap();
+                let target = list.target_offset(super::super::list::PinTarget::Index {
+                    index,
+                    view_position: 0.0,
+                    view_offset: -offset,
+                });
+                assert_eq!(platform.y, target, "{case}");
+                if !inverted {
+                    let (shown, at) = row_laid_out_at(&c, platform.y);
+                    assert_eq!((shown / columns, at), (index / columns, offset), "{case}");
+                }
+                let size = list.row_extent(index);
+                let tall = if columns == 2 {
+                    875.0
+                } else {
+                    row_height(index)
+                };
+                assert_eq!(size, tall, "{case}: the row was not measured");
+            }
+        }
+    }
+}
+
 #[test]
 fn list_keeps_visible_content_anchored() {
     let mut c = core();
