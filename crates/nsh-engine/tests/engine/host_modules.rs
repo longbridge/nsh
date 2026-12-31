@@ -17,7 +17,7 @@ use nsh_core::{
     ApproxTextEngine, AttributedText, MountBatch, Points, Size, TextEngine, TextLayout,
     element::Registry, prelude::*,
 };
-use nsh_engine::{Bundle, Engine, EngineConfig, EngineContext, Environment};
+use nsh_engine::{Engine, EngineConfig, EngineContext, Environment};
 use tokio::sync::watch;
 
 use crate::{ChannelSink, rust_classes::shown};
