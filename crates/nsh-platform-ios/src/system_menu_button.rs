@@ -38,7 +38,10 @@ use objc2_ui_kit::{
     UIScreen, UIScrollView, UITargetedPreview, UIView, UIWindow,
 };
 
-use crate::component::{ComponentContext, ComponentFactory, NativeComponent};
+use crate::{
+    component::{ComponentContext, ComponentFactory, NativeComponent},
+    surface::KeyboardHold,
+};
 
 /// One entry of the menu as the props give it (`ContextMenu`'s system menu
 /// reads the same items: `system_context_menu.rs`).
@@ -46,7 +49,7 @@ use crate::component::{ComponentContext, ComponentFactory, NativeComponent};
 pub(crate) struct Entry {
     id: String,
     label: String,
-    /// An action's second line (`UIMenuElement.subtitle`); empty: none.
+    /// An action's or a submenu's second line (`UIMenuElement.subtitle`); empty: none.
     subtitle: String,
     icon: String,
     /// An SVG document, its icon without an SF Symbol; empty: none.
@@ -291,13 +294,21 @@ pub(crate) fn whole_menu(
     choose: &Choose,
     mtm: MainThreadMarker,
 ) -> Retained<UIMenu> {
-    let children = level(ROOT, entries, false, false, choose, mtm);
+    menu_of(title, &level(ROOT, entries, false, false, choose, mtm), mtm)
+}
+
+/// A whole menu of `children`.
+pub(crate) fn menu_of(
+    title: &str,
+    children: &NSArray<UIMenuElement>,
+    mtm: MainThreadMarker,
+) -> Retained<UIMenu> {
     UIMenu::menuWithTitle_image_identifier_options_children(
         &NSString::from_str(title),
         None,
         Some(&NSString::from_str(ROOT)),
         UIMenuOptions::empty(),
-        &children,
+        children,
         mtm,
     )
 }
@@ -495,6 +506,9 @@ fn level(
                     &children,
                     mtm,
                 );
+                if !entry.inline && !entry.subtitle.is_empty() {
+                    menu.setSubtitle(Some(&NSString::from_str(&entry.subtitle)));
+                }
                 Retained::into_super(menu)
             }
         })
@@ -512,6 +526,8 @@ struct Shown {
     /// opening on: given to the button at once, UIKit closes the open
     /// menu's submenu.
     next: RefCell<Option<Retained<UIMenu>>>,
+    /// Keeps the button by its menu when the keyboard gets lower under it.
+    keyboard: Cell<Option<KeyboardHold>>,
 }
 
 define_class!(
@@ -625,6 +641,7 @@ define_class!(
             animator: Option<&ProtocolObject<dyn UIContextMenuInteractionAnimating>>,
         ) {
             self.ivars().up.set(true);
+            self.ivars().keyboard.set(Some(KeyboardHold::new(self.mtm())));
             // SAFETY: calling the superclass implementation (UIControl's
             // delegate method, declared for subclasses to override).
             let () = unsafe {
@@ -645,6 +662,11 @@ define_class!(
             animator: Option<&ProtocolObject<dyn UIContextMenuInteractionAnimating>>,
         ) {
             self.ivars().up.set(false);
+            // Until the menu is gone: the keyboard is whole again by then.
+            let keyboard = Cell::new(self.ivars().keyboard.take());
+            if let Some(animator) = animator {
+                animator.addCompletion(&RcBlock::new(move || drop(keyboard.take())));
+            }
             // SAFETY: as above.
             let () = unsafe {
                 msg_send![
@@ -853,10 +875,47 @@ pub(crate) fn factory() -> ComponentFactory {
 
 #[cfg(test)]
 mod tests {
-    use objc2_ui_kit::UIMenuOptions;
+    use std::rc::Rc;
+
+    use objc2::{MainThreadMarker, rc::Retained};
+    use objc2_ui_kit::{UIMenu, UIMenuElement, UIMenuOptions};
     use serde_json::json;
 
-    use super::{Entry, MAX_DEPTH, identifiers, lists_only, options, parse_items};
+    use super::{
+        Entry, MAX_DEPTH, identifiers, lists_only, options, parse_items, renewed, whole_menu,
+    };
+
+    /// A submenu shows its second line as an action does, also once an open
+    /// menu is updated; a section's title has none.
+    #[test]
+    fn a_submenu_shows_its_subtitle() {
+        // SAFETY: the menus are made, read and dropped on this test thread.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let menu = |model: &str| {
+            let entries = parse_items(&[
+                json!({ "id": "plain", "label": "Plain", "subtitle": "An action's" }),
+                json!({ "id": "", "label": "Model", "subtitle": model,
+                    "items": [{ "id": "one", "label": "One" }] }),
+                json!({ "id": "", "label": "Section", "subtitle": "Not shown", "inline": true,
+                    "items": [{ "id": "two", "label": "Two" }] }),
+            ]);
+            whole_menu("", &entries, &(Rc::new(|_| {}) as _), mtm)
+        };
+        let subtitles = |menu: &Retained<UIMenu>| -> Vec<Option<String>> {
+            let subtitle = |child: Retained<UIMenuElement>| Some(child.subtitle()?.to_string());
+            menu.children().iter().map(subtitle).collect()
+        };
+        let shown = menu("Fast");
+        let action = Some("An action's".to_owned());
+        assert_eq!(
+            subtitles(&shown),
+            [action.clone(), Some("Fast".into()), None]
+        );
+        assert_eq!(
+            subtitles(&renewed(&shown, &menu("Slow"))),
+            [action, Some("Slow".into()), None]
+        );
+    }
 
     #[test]
     fn only_the_buttons_own_list_is_cleared_on_removal() {

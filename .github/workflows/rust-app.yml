@@ -18,6 +18,7 @@ on:
       - "crates/nsh-engine/**"
       - "crates/nsh-gpu/**"
       - "crates/nsh-i18n/**"
+      - "crates/nsh-intl/**"
       - "crates/nsh-js/**"
       - "crates/nsh-macros/**"
       - "crates/nsh-base/**"
@@ -343,9 +344,10 @@ jobs:
       # The smoke set (`examples/gallery/tests/smoke.test.tsx`: typing, the
       # focus a press gives, the keymap's shortcuts; and
       # `crates/nsh-testing/tests/testing/clock-navigation`: a wait's clock
-      # step runs the engine on the page) in Chrome on pull requests that
-      # touch the web backend, the components or the test runner; the full
-      # set below runs on main.
+      # step runs the engine on the page; and `hover-at-end` beside it: a
+      # press keeps the mouse on a row at a list's end) in Chrome on pull
+      # requests that touch the web backend, the components or the test
+      # runner; the full set below runs on main.
       - name: Check whether the web smoke set applies
         if: github.event_name == 'pull_request'
         id: web-smoke
@@ -361,6 +363,7 @@ jobs:
         run: |
           ./target/debug/nsh test examples/gallery/tests/smoke.test.tsx --target web
           ./target/debug/nsh test crates/nsh-testing/tests/testing/clock-navigation --target web
+          ./target/debug/nsh test crates/nsh-testing/tests/testing/hover-at-end --target web
       - name: Install the wasm-bindgen CLI
         run: |
           # rust-exports registers a GPU view renderer, so its web runtime

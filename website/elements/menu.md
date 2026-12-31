@@ -212,7 +212,7 @@ menu's trigger opens that menu in its place, and the arrow keys move between the
 
 `MenuBar` draws the application menu (`Menu.setApplicationMenu`) as such a bar, for a title bar the app draws itself on
 Windows and Linux. It shows the same items, with the standard menus the platform's own bar adds (an Edit menu, Exit or
-Quit), and follows the menu when the app sets it again; a chosen item runs the app's `onSelect` or its role, as in the
+Quit), and follows the menu when the app sets it again; a chosen item runs its role and the app's `onSelect`, as in the
 platform's bar. On macOS, whose menu bar is the system's, and off the desktops it draws nothing, so one app keeps one
 menu everywhere. It has no look of its own: style its parts with the `…Class` props.
 
@@ -582,9 +582,9 @@ order, an appearance) and the app checks one: iOS shows it as a single-selection
 desktops as check marks; without it, checks are independent. The choice is that menu's own actions: a section or
 submenu inside it sets its own. A menu whose items are all one choice puts them in an untitled `inline` section with
 `singleSelection` (`{ id: "", label: "", inline: true, singleSelection: true, items }`). The children, `class` and
-`style` are the trigger, drawn by the app on every platform. An action's `subtitle` is a second line under its label
-in the system's secondary text (a setting's current value, what a command acts on); it shows on Apple platforms only:
-iOS, and macOS 14.4 and later. Android, Windows, Linux and earlier macOS show the label alone, and a submenu's or a
+`style` are the trigger, drawn by the app on every platform. An action's or a submenu's `subtitle` is a second line
+under its label in the system's secondary text (a setting's current value, what a command acts on); it shows on Apple
+platforms only: iOS, and macOS 14.4 and later. Android, Windows, Linux and earlier macOS show the label alone, and a
 section's `subtitle` is not shown.
 
 An action closes the menu when it is chosen. With `closeOnSelect: false` the menu stays open on iOS and Android, so the

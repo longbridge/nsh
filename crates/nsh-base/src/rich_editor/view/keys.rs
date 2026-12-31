@@ -8,6 +8,8 @@
 //! Characters typed without those modifiers are text, which the native
 //! input takes; `mod+v` is left to it too (the paste comes as an event).
 
+use std::{cell::RefCell, rc::Rc};
+
 use nsh_core::{
     keymap::Keystroke,
     platform::Os,
@@ -21,7 +23,7 @@ use crate::rich_editor::state::KeyEvent;
 pub(crate) struct KeySpec {
     /// In `nsh/keymap`'s syntax (`"ctrl+shift+left"`).
     pub(crate) keystroke: String,
-    pub(crate) event: KeyEvent,
+    pub(crate) event: Rc<KeyEvent>,
     /// Held, it repeats (moves and deletions).
     pub(crate) repeat: bool,
     /// The platform's Copy (Command+C on Apple keyboards, Control+C
@@ -59,9 +61,28 @@ struct Mods {
     cmd: bool,
 }
 
-/// Every keystroke the view binds on this platform.
-pub(crate) fn key_table() -> Vec<KeySpec> {
-    key_table_for(os(), apple_keys())
+/// A key table and what it is for: the system, with Apple's keyboard or not.
+type KeyTable = (Os, bool, Rc<[KeySpec]>);
+
+nsh_core::pooled_thread_local! {
+    /// The table last made.
+    static TABLE: RefCell<Option<KeyTable>> = const { RefCell::new(None) };
+}
+
+/// Every keystroke the view binds on this platform. Kept, since the view
+/// binds them again each time a composition ends.
+pub(crate) fn key_table() -> Rc<[KeySpec]> {
+    let (os, apple) = (os(), apple_keys());
+    TABLE.with_borrow_mut(|table| {
+        if let Some((made_os, made_apple, keys)) = table
+            && (*made_os, *made_apple) == (os, apple)
+        {
+            return keys.clone();
+        }
+        let keys: Rc<[KeySpec]> = key_table_for(os, apple).into();
+        *table = Some((os, apple, keys.clone()));
+        keys
+    })
 }
 
 fn key_table_for(os: Os, apple: bool) -> Vec<KeySpec> {
@@ -79,7 +100,7 @@ fn key_table_for(os: Os, apple: bool) -> Vec<KeySpec> {
         match Keystroke::parse_with(&keystroke, apple) {
             Ok(parsed) if parsed.reserved(os).is_none() => out.push(KeySpec {
                 keystroke,
-                event,
+                event: Rc::new(event),
                 repeat,
                 copy,
             }),

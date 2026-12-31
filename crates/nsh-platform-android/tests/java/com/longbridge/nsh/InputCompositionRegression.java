@@ -6,11 +6,14 @@ import android.content.Intent;
 import android.graphics.RectF;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.SystemClock;
 import android.text.GraphemeClusterSegmentFinder;
 import android.text.InputType;
 import android.text.Layout;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.DeleteGesture;
 import android.view.inputmethod.EditorInfo;
@@ -24,7 +27,8 @@ import java.util.concurrent.atomic.AtomicReference;
  * its text changes) keeps the composition, and still takes the changes its keyboard depends on. An editor's hidden
  * input takes the text before the caret after each step of a held Delete without a restart of its keyboard. A multiline
  * input that submits takes the line breaks a keyboard commits, and submits on the keyboard's action key. A stylus
- * gesture whose text Android cannot find fails rather than ending the app.
+ * gesture whose text Android cannot find fails rather than ending the app. A view that listens with `onTextInput`
+ * hears what a keyboard changes in the text it has typed.
  */
 public final class InputCompositionRegression extends Instrumentation {
     /** Starts the native regression on the instrumentation thread. */
@@ -48,6 +52,7 @@ public final class InputCompositionRegression extends Instrumentation {
                 changesType(host);
                 refills(host);
                 breaksLines(host);
+                typesIntoView(host);
             });
             String gestures = "";
             if (Build.VERSION.SDK_INT >= 34) {
@@ -209,6 +214,128 @@ public final class InputCompositionRegression extends Instrumentation {
                 "a gesture over no text did not fall back");
         check(other.edit.getText().toString().equals("x" + text), "after a fallback the input holds " + other.edit.getText());
         return true;
+    }
+
+    /** Texts in brackets, compositions in parentheses, `<` for Backspace and `~` for Return, as the app hears them. */
+    private static void typesIntoView(HostActivity host) {
+        StringBuilder heard = new StringBuilder();
+        Box view = new Box(host, host.surface.mounter(), 1001) {
+            @Override boolean wantsTextInput() {
+                return true;
+            }
+
+            @Override void commitCustomText(String text) {
+                heard.append('[').append(text).append(']');
+                super.commitCustomText(text);
+            }
+
+            @Override void sendCustomComposition(boolean composing, String text) {
+                heard.append('(').append(text).append(')');
+            }
+
+            @Override public boolean onKeyDown(int code, KeyEvent event) {
+                heard.append(code == KeyEvent.KEYCODE_DEL ? "<" : code == KeyEvent.KEYCODE_ENTER ? "~" : "?");
+                return true;
+            }
+        };
+        view.setFocusable(true);
+        view.setFocusableInTouchMode(true);
+        ((ViewGroup) host.surface.getChildAt(0)).addView(view);
+        view.layout(0, 0, 100, 100);
+        check(view.requestFocus(), "the view takes no focus");
+        EditorInfo info = new EditorInfo();
+        InputConnection method = view.onCreateInputConnection(info);
+        int caret = method.getTextBeforeCursor(9, 0).length();
+        // The system asks for connections it does not use.
+        InputConnection unused = view.onCreateInputConnection(new EditorInfo());
+
+        // A keyboard that corrects a word, one that makes a full stop of two spaces.
+        for (String letter : new String[] {"t", "e", "h"}) method.commitText(letter, 1);
+        method.beginBatchEdit();
+        method.deleteSurroundingText(3, 0);
+        method.commitText("the ", 1);
+        method.endBatchEdit();
+        method.deleteSurroundingText(1, 0);
+        method.commitText(". ", 1);
+        hears(heard, "[t][e][h]<<[he ]<[. ]");
+        check(info.initialSelStart == caret, "the keyboard counts from " + info.initialSelStart + ", its caret is at " + caret);
+        if (Build.VERSION.SDK_INT >= 34) {
+            method.replaceText(3, 4, "\u1ebf", 1, null);
+            hears(heard, "<<<[\u1ebf. ]");
+        }
+
+        // The app's caret moves: the keyboard finds nothing to change, and its Backspace is still heard.
+        long now = SystemClock.uptimeMillis();
+        MotionEvent finger = MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, 50, 50, 0);
+        host.surface.dispatchTouchEvent(finger);
+        finger.setAction(MotionEvent.ACTION_CANCEL);
+        host.surface.dispatchTouchEvent(finger);
+        finger.recycle();
+        check(method.getTextBeforeCursor(9, 0).toString().equals("\n"), "after a touch the keyboard finds " + method.getTextBeforeCursor(9, 0));
+        for (int i = 0; i < 2; i++) method.deleteSurroundingText(1, 0);
+        hears(heard, "<<");
+
+        // A family is one character to the user.
+        String family = "\ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67";
+        method.commitText(family, 1);
+        method.deleteSurroundingText(family.length(), 0);
+        hears(heard, "[" + family + "]<");
+
+        // Keys the app hears change the text too.
+        method.commitText("ab", 1);
+        KeyEvent delete = new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL);
+        host.getWindow().getDecorView().dispatchKeyEvent(delete);
+        method.commitText("c", 1);
+        check(method.getTextBeforeCursor(9, 0).toString().equals("\nac"), "after a key the keyboard finds " + method.getTextBeforeCursor(9, 0));
+        hears(heard, "[ab]<[c]");
+
+        // Composed text that is chosen, ended and cancelled, and a line break that is the Return key.
+        method.setComposingText("ni", 1);
+        method.commitText("\u4f60", 1);
+        method.setComposingText("hao", 1);
+        method.beginBatchEdit();
+        method.finishComposingText();
+        method.commitText("\n", 1);
+        method.endBatchEdit();
+        method.setComposingText("ni", 1);
+        unused.closeConnection();
+        view.cancelCustomComposition();
+        method.finishComposingText();
+        hears(heard, "(ni)[\u4f60]()(hao)[hao]()~(ni)()");
+
+        // A finger slides from Backspace: the keyboard selects what it deletes when the finger lifts, from either end.
+        method.commitText("one two", 1);
+        method.setSelection(caret + 6, caret + 7);
+        method.setSelection(caret + 4, caret + 7);
+        method.commitText("", 1);
+        method.setSelection(caret + 4, caret + 2);
+        method.commitText("", 1);
+        hears(heard, "[one two]<<<<<");
+        // It moves the caret: typing goes on at the end.
+        method.setSelection(caret, caret);
+        method.commitText("c", 1);
+        hears(heard, "[c]");
+
+        // However much it has typed, the keyboard finds the last of it, and the app hears each edit.
+        String much = new String(new char[2500]).replace("\0", "\ud83d\ude00") + "m";
+        method.commitText(much, 1);
+        method.commitText("ab", 1);
+        method.deleteSurroundingText(1, 0);
+        String found = method.getTextBeforeCursor(9999, 0).toString();
+        check(found.endsWith("ma") && found.length() < 2100, "the keyboard finds " + found.length() + " characters");
+        check(Character.isHighSurrogate(found.charAt(caret)), "the keyboard finds half an emoji");
+        hears(heard, "[" + much + "][ab]<");
+
+        // The keyboard leaves in the middle of a word.
+        method.setComposingText("ni", 1);
+        method.closeConnection();
+        view.cancelCustomComposition();
+        hears(heard, "(ni)()");
+    }
+
+    private static void hears(StringBuilder heard, String expected) {
+        check(heard.toString().equals(expected), "the view hears " + heard + ", not " + expected);
+        heard.setLength(0);
     }
 
     /** A multiline input 700 px wide that holds {@code text}, its caret at the start. */

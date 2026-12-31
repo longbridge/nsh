@@ -25,6 +25,11 @@ fn test_run(filter: Option<&str>) -> TestRun {
     }
 }
 
+/// Whether test files and apps run on nshs (`nsh_testing::compiler`).
+fn nshs() -> bool {
+    cfg!(feature = "nshs") && std::env::var_os("NSH_TEST_VM").is_some_and(|vm| vm == "nshs")
+}
+
 #[test]
 fn a_test_file_runs_its_tests_in_order_with_what_they_set_up() {
     let mut reported = Vec::new();
@@ -52,7 +57,9 @@ fn a_test_file_runs_its_tests_in_order_with_what_they_set_up() {
     // Where it failed, in the test file.
     let stack = failure.stack.as_deref().unwrap();
     assert!(
-        stack.contains("(tests/testing/todo/App.test.tsx:30:23)"),
+        // (nshs: where the call begins, not its method's name.)
+        stack.contains("(tests/testing/todo/App.test.tsx:30:23)")
+            || stack.contains("(tests/testing/todo/App.test.tsx:30:3)"),
         "{stack}"
     );
     assert_eq!(
@@ -217,6 +224,11 @@ fn selectors_find_one_view_and_steps_act_on_it() {
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
     assert_eq!(results.len(), 11);
+    if !nshs() {
+        let results = run_file(&run, &dir.join("Thrown.test.tsx"), &mut |_| {}).unwrap();
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(|r| r.failure.is_none()), "{results:#?}");
+    }
 }
 
 #[test]
@@ -767,6 +779,17 @@ fn a_view_removed_under_the_pointer_or_with_the_focus_hears_no_more() {
     assert_eq!(results.len(), 2);
 }
 
+/// The file `nsh test` runs on the web too (`.github/workflows/rust-app.yml`):
+/// there the wheel that scrolls a target into view takes the mouse with it.
+#[test]
+fn a_press_at_either_end_of_a_list_reaches_the_button_its_hovered_row_shows() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/hover-at-end");
+    let results = run_file(&test_run(None), &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 8);
+}
+
 #[test]
 fn a_removed_item_whose_ref_the_app_keeps_leaves_its_group_and_menu() {
     let run = TestRun {
@@ -778,7 +801,7 @@ fn a_removed_item_whose_ref_the_app_keeps_leaves_its_group_and_menu() {
     let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 4);
+    assert_eq!(results.len(), 11);
 }
 
 #[test]
@@ -999,6 +1022,9 @@ fn the_page_s_host_answers_the_apps_tests_open() {
     };
     assert_eq!(run(Some("host.js"), "Host.test.tsx"), 13);
     assert_eq!(run(None, "NoHost.test.tsx"), 5);
+    if !nshs() {
+        assert_eq!(run(None, "Thrown.test.tsx"), 1);
+    }
     assert_eq!(run(Some("none.js"), "Broken.test.tsx"), 1);
 }
 
@@ -1241,10 +1267,15 @@ fn the_app_hears_reopens_and_its_last_window_closing() {
 #[test]
 fn menu_shortcuts_choose_the_application_menu_s_items() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/menus");
-    let results = run_file(&test_run(None), &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 3);
+    assert_eq!(results.len(), 4);
 }
 
 #[test]
@@ -1522,6 +1553,7 @@ mod controlled_input;
 mod drag;
 mod drag_escape;
 mod list_reclaim;
+mod pagination_children;
 mod region_twice;
 mod scroll_ownership;
 mod scrollbar;
@@ -2009,7 +2041,7 @@ fn desktop_back_dismisses_overlays_before_stacks_and_dialogs() {
     let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 27);
+    assert_eq!(results.len(), 32);
 }
 
 #[test]

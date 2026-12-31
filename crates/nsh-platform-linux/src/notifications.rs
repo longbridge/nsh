@@ -15,6 +15,9 @@
 //! - Buttons ([`Notification::action`]) show where the daemon has the
 //!   `actions` capability. A daemon may leave a notification on the screen
 //!   once its button is pressed (dunst does), so NSH closes it.
+//! - The service has no place for a subtitle ([`Notification::subtitle`]): it
+//!   is the first line of the text, in bold where the daemon has the
+//!   `body-markup` capability.
 //! - The badge is the Unity launcher API's signal
 //!   (`com.canonical.Unity.LauncherEntry`), the one standard docks share
 //!   (Plasma, Ubuntu's and Dash to Dock). No one listening means no badge.
@@ -208,7 +211,7 @@ pub(crate) fn command(
             let call = Call::Show {
                 control: control.clone(),
                 id: *id,
-                notification: Box::new(notification.clone()),
+                notification: notification.clone(),
                 sound: sound_file(notification, base),
                 icon: None,
                 surface: Rc::downgrade(surface),
@@ -521,10 +524,11 @@ fn show(
 }
 
 /// The app's sound for `notification` on disk, for the daemon: an asset
-/// served over HTTP (the dev server) has none, and plays the default.
+/// served over HTTP (the dev server) has none, and plays the default, as does
+/// a path that leaves the app's assets.
 fn sound_file(notification: &Notification, base: Option<&AssetBase>) -> Option<String> {
-    let file = base?.file(notification.sound_path()?)?;
-    file.exists().then(|| file.to_string_lossy().into_owned())
+    let file = base?.asset_file(&format!("asset:/{}", notification.sound_path()?))?;
+    Some(file.to_string_lossy().into_owned())
 }
 
 /// The arguments of `Notify`.
@@ -539,10 +543,16 @@ fn notify_args(
 ) -> glib::Variant {
     // A daemon that reads markup would read the app's text as markup, where
     // `<` and `&` go wrong and tags can load images.
-    let body = if can.markup {
-        glib::markup_escape_text(&notification.body).to_string()
+    let text = if can.markup {
+        let mut marked = notification.clone();
+        marked.body = glib::markup_escape_text(&notification.body).into();
+        if !notification.subtitle.is_empty() {
+            let subtitle = glib::markup_escape_text(&notification.subtitle);
+            marked.subtitle = format!("<b>{subtitle}</b>");
+        }
+        marked.text()
     } else {
-        notification.body.clone()
+        notification.text()
     };
     // The daemon finds the app's name and icon in the `.desktop` file.
     let mut hints = HashMap::from([("desktop-entry", app_id.to_variant())]);
@@ -567,7 +577,7 @@ fn notify_args(
         replaces,
         "",
         notification.title.as_str(),
-        body,
+        text,
         actions,
         hints,
         expire,
@@ -811,6 +821,14 @@ mod tests {
         );
         let missing = Notification::new("a", "T", "").sound("sounds/none.wav");
         assert_eq!(sound_file(&missing, Some(&base)), None);
+        // Outside the assets, by its path or through a link: the default.
+        let assets = AssetBase::Directory(dir.join("sounds"));
+        std::fs::write(dir.join("outside.wav"), b"RIFF").unwrap();
+        std::os::unix::fs::symlink(dir.join("outside.wav"), dir.join("sounds/link.wav")).unwrap();
+        for path in ["asset:/../outside.wav", "../outside.wav", "link.wav"] {
+            let outside = Notification::new("a", "T", "").sound(path);
+            assert_eq!(sound_file(&outside, Some(&assets)), None, "{path}");
+        }
         let served = AssetBase::Http("http://localhost/assets".into());
         assert_eq!(sound_file(&found, Some(&served)), None);
         std::fs::remove_dir_all(dir).unwrap();
@@ -827,6 +845,21 @@ mod tests {
         };
         assert_eq!(body(MARKUP), "x &lt; y &amp; &lt;img src=&quot;u&quot;&gt;");
         assert_eq!(body(NONE), "x < y & <img src=\"u\">");
+    }
+
+    #[test]
+    fn a_subtitle_is_the_first_line_in_bold_where_markup_is_read() {
+        let text = |notification: &Notification, can| {
+            notify_args("id", "App", 0, notification, None, None, can)
+                .child_value(4)
+                .get::<String>()
+                .expect("text")
+        };
+        let both = Notification::new("a", "T", "x < y").subtitle("R&D");
+        assert_eq!(text(&both, MARKUP), "<b>R&amp;D</b>\nx &lt; y");
+        assert_eq!(text(&both, NONE), "R&D\nx < y");
+        let alone = Notification::new("a", "T", "").subtitle("S");
+        assert_eq!(text(&alone, MARKUP), "<b>S</b>");
     }
 
     #[test]

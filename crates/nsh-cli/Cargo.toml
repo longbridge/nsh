@@ -17,18 +17,20 @@ name = "nsh"
 path = "src/main.rs"
 
 [dependencies]
+# `--nshs`: apps on nshs in place of QuickJS, or checked by it for the web.
+nsh-nshs.workspace = true
 dunce.workspace = true
 semver.workspace = true
 nsh-bundler = { workspace = true, features = ["bundle"] }
 nsh-core = { workspace = true, features = ["declarations", "websocket", "updater", "svg", "shader"] }
 # A Rust app's translations (`locales/`), compiled into its runners.
 nsh-i18n = { workspace = true, features = ["build"] }
-nsh-engine = { workspace = true, features = ["js"] }
+nsh-engine = { workspace = true, features = ["js", "nshs"] }
 nsh-dev = { workspace = true, features = ["server", "client"] }
 nsh-js = { workspace = true, features = ["zlib", "crypto"] }
 nsh-base = { workspace = true, features = ["editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term"] }
 nsh-package.workspace = true
-nsh-testing = { workspace = true, features = ["agent", "bundle"] }
+nsh-testing = { workspace = true, features = ["agent", "bundle", "nshs"] }
 crossbeam-channel.workspace = true
 anyhow.workspace = true
 clap = { workspace = true, features = ["env"] }
@@ -49,6 +51,7 @@ quick-xml.workspace = true
 zip.workspace = true
 brotli.workspace = true
 flate2.workspace = true
+libdeflater.workspace = true
 tar.workspace = true
 sha2.workspace = true
 md-5.workspace = true

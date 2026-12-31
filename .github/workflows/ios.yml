@@ -26,6 +26,7 @@ on:
       - "crates/nsh-extra/**"
       - "crates/nsh-gpu/**"
       - "crates/nsh-i18n/**"
+      - "crates/nsh-intl/**"
       - "crates/nsh-ios-app/**"
       - "crates/nsh-ios-host/**"
       - "crates/nsh-js/**"

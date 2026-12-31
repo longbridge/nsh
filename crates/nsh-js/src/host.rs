@@ -707,7 +707,7 @@ impl Host {
     #[doc(hidden)]
     pub fn set_extension_runtime_handler(
         &self,
-        handler: Rc<dyn Fn(crate::runtime_extensions::Event)>,
+        handler: Rc<dyn Fn(nsh_core::runtime::extension_requests::Event)>,
     ) {
         if self.fatal().is_some() || !self.cx.is_live() {
             return;
@@ -998,6 +998,22 @@ impl Host {
             })
         })
         .unwrap_or(ListItemKey::Failed)
+    }
+
+    /// What recycling pool type id row `index` of virtual list `list` belongs
+    /// to (`itemType`), or `0` when untyped, out of range, or the callback
+    /// threw (reported as an uncaught exception).
+    #[doc(hidden)]
+    pub fn list_item_type(&self, list: NodeId, index: u32) -> u32 {
+        self.guarded(Phase::Call, || {
+            self.cx.with(|cx| {
+                crate::list::row_type(cx.as_raw().as_ptr(), list, index).unwrap_or_else(|()| {
+                    self.report::<()>(&cx, Err(rquickjs::Error::Exception));
+                    0
+                })
+            })
+        })
+        .unwrap_or(0)
     }
 
     /// Resolves the promises of finished (or interrupted) native animations.
@@ -3982,6 +3998,33 @@ const report = (v) => text(String(v));
             expected.push("agrees");
         }
         assert_eq!(reported(&host), expected);
+    }
+
+    /// A formatter and `toLocaleDateString` both write a month without a day
+    /// by its stand-alone name.
+    #[test]
+    fn formats_a_month_without_a_day_by_its_stand_alone_name() {
+        let host = Host::new().unwrap();
+        let mut languages = serde_json::Map::new();
+        let data = nsh_i18n::language_data("ru").unwrap();
+        languages.insert("ru".into(), serde_json::from_str(data).unwrap());
+        host.cx
+            .with(|cx| crate::web::add_languages(cx.as_raw().as_ptr(), languages));
+        host.eval_source(&format!(
+            r#"{REPORT}
+            const at = Date.UTC(2026, 0, 15);
+            const month = {{ timeZone: "UTC", month: "long", year: "numeric" }};
+            const day = {{ ...month, day: "numeric" }};
+            report(new Intl.DateTimeFormat("ru", month).format(at));
+            report(new Date(at).toLocaleDateString("ru", month));
+            report(new Intl.DateTimeFormat("ru", day).format(at));
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            ["январь 2026", "январь 2026", "15 января 2026"]
+        );
     }
 
     /// `Intl` and the `toLocaleString`s format natively, in the device's

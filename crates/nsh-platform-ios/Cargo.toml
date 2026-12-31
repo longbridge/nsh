@@ -13,12 +13,17 @@ repository.workspace = true
 workspace = true
 
 [features]
-default = ["js", "shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "zlib", "crypto", "websocket", "updater", "svg"]
+default = ["js", "zlib", "crypto", "parts"]
 # JS apps (bundles, signed packages, the embedding API's loaders); without
 # it, a Rust app links no QuickJS.
 js = ["nsh-engine/js-core"]
+# Apps compiled from TypeScript by nshs (`nsh-nshs`, an experiment) in place
+# of QuickJS; turn `js` off with it.
+nshs = ["nsh-engine/nshs"]
+# What an app may use on either VM.
+parts = ["shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "websocket", "updater", "svg"]
 # Development host support: dev-server client, log forwarding, error overlay.
-dev = ["js", "shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "zlib", "crypto", "websocket", "updater", "dep:nsh-dev", "dep:nsh-testing", "svg"]
+dev = ["parts", "dep:nsh-dev", "dep:nsh-testing"]
 # The C ABI the NativeShell Swift module is built on (`embed`), exported for
 # the static library `cargo xtask dist` builds with `cargo rustc --crate-type
 # staticlib`. Off for nsh-ios-host / nsh-ios-app, so they export nothing.

@@ -174,7 +174,7 @@ const popup = () =>
 
 ### 应用菜单：MenuBar
 
-`MenuBar` 把应用菜单（`Menu.setApplicationMenu`）画成这样的菜单栏，用于应用在 Windows 和 Linux 上自己绘制的标题栏。它显示同样的条目，并加上平台菜单栏会添加的标准菜单（编辑菜单、退出），应用重新设置菜单时随之更新；选中的条目运行应用的 `onSelect` 或其角色，与平台菜单栏一致。在 macOS（菜单栏由系统提供）和非桌面平台上它什么也不画，因此一个应用在各处保持同一套菜单。它没有自带外观，请用各个 `…Class` 属性设置样式。
+`MenuBar` 把应用菜单（`Menu.setApplicationMenu`）画成这样的菜单栏，用于应用在 Windows 和 Linux 上自己绘制的标题栏。它显示同样的条目，并加上平台菜单栏会添加的标准菜单（编辑菜单、退出），应用重新设置菜单时随之更新；选中的条目会执行自己的角色和应用的 `onSelect`，与平台菜单栏一致。在 macOS（菜单栏由系统提供）和非桌面平台上它什么也不画，因此一个应用在各处保持同一套菜单。它没有自带外观，请用各个 `…Class` 属性设置样式。
 
 ```tsx
 import { MenuBar } from "nsh/base";
@@ -487,7 +487,7 @@ import { MenuButton } from "nsh/base";
 </MenuButton>;
 ```
 
-条目是数据，每个都有应用自己的 `id`，由 `onSelect({ id })` 报告；勾选、`disabled` 和 `destructive`（在 iOS 上为红色，在 Android 上为主题的错误色）是条目的状态，由应用改变；带 `items` 的条目是子菜单，再加 `inline` 则是以 `label` 为标题、就地显示的分组。子菜单或分组加上 `singleSelection` 后，它自己的操作是一组单选（排序方式、外观），由应用勾选其中一项：iOS 显示为单选菜单，Android 显示为单选按钮，桌面显示为勾选标记；不加时各个勾选互相独立。这组单选只含该菜单自己的操作，其中的分组或子菜单各自设定。整个菜单的条目都是一组单选时，把它们放进一个不带标题、带 `singleSelection` 的 `inline` 分组（`{ id: "", label: "", inline: true, singleSelection: true, items }`）。子元素、`class` 和 `style` 构成触发器，在所有平台上都由应用绘制。操作的 `subtitle` 是标签下方的第二行，用系统的次要文字显示（某项设置的当前值、命令作用的对象），只在苹果平台显示：iOS，以及 macOS 14.4 及以上。Android、Windows、Linux 和更早的 macOS 只显示标签；子菜单和分组的 `subtitle` 不显示。
+条目是数据，每个都有应用自己的 `id`，由 `onSelect({ id })` 报告；勾选、`disabled` 和 `destructive`（在 iOS 上为红色，在 Android 上为主题的错误色）是条目的状态，由应用改变；带 `items` 的条目是子菜单，再加 `inline` 则是以 `label` 为标题、就地显示的分组。子菜单或分组加上 `singleSelection` 后，它自己的操作是一组单选（排序方式、外观），由应用勾选其中一项：iOS 显示为单选菜单，Android 显示为单选按钮，桌面显示为勾选标记；不加时各个勾选互相独立。这组单选只含该菜单自己的操作，其中的分组或子菜单各自设定。整个菜单的条目都是一组单选时，把它们放进一个不带标题、带 `singleSelection` 的 `inline` 分组（`{ id: "", label: "", inline: true, singleSelection: true, items }`）。子元素、`class` 和 `style` 构成触发器，在所有平台上都由应用绘制。操作或子菜单的 `subtitle` 是标签下方的第二行，用系统的次要文字显示（某项设置的当前值、命令作用的对象），只在苹果平台显示：iOS，以及 macOS 14.4 及以上。Android、Windows、Linux 和更早的 macOS 只显示标签；分组的 `subtitle` 不显示。
 
 选中一个操作会关闭菜单。加上 `closeOnSelect: false` 后，菜单在 iOS 和 Android 上保持打开，用户可以连续勾选几项：
 
