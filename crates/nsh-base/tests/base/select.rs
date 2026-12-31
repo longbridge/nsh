@@ -3513,3 +3513,87 @@ fn a_popup_is_wider_by_the_padding_of_its_list() {
         }
     }
 }
+
+#[derive(Clone, PartialEq, Props)]
+struct LoadedProps {
+    /// The items it opens with, an index of [`loaded`]; each press of
+    /// `id:next` goes on to the next.
+    from: u32,
+}
+
+/// What a search finds, one after another: nothing, items in sections or not.
+fn loaded(at: usize) -> Vec<SelectItem> {
+    let short = || SelectItem::new("s", "S");
+    let wide = || SelectItem::new("long", WIDE);
+    match at {
+        1 => vec![short()],
+        2 => vec![short(), wide()],
+        3 => vec![short().group(WIDE)],
+        5 => vec![short().group("G"), wide().group("H")],
+        6 => vec![short().group("G")],
+        8 => vec![wide()],
+        _ => vec![],
+    }
+}
+
+#[component]
+fn LoadedSelect(props: LoadedProps) -> impl IntoElement {
+    let at = signal(props.from as usize);
+    view()
+        .flex_row()
+        .p_4()
+        .child(
+            select()
+                .items(move || loaded(at.get()))
+                .open(|| Some(true))
+                .accessibility_label("Size")
+                .group_class("px-3")
+                .trigger(view().w(px(60.0)).h(px(30.0)).child(text("Pick"))),
+        )
+        .child(
+            view()
+                .test_id("next")
+                .absolute()
+                .top(px(600.0))
+                .left(px(0.0))
+                .w(px(40.0))
+                .h(px(40.0))
+                .on_press(move || at.update(|at| *at += 1)),
+        )
+}
+
+/// The popup is as wide for items that come while it is open as for the ones
+/// it opens with, also after none.
+#[test]
+fn a_popup_is_as_wide_as_the_items_that_come_while_it_is_open() {
+    let start = |from: u32| {
+        let mut config = EngineConfig {
+            viewport: Size::new(px(1000.0), px(700.0)),
+            ..EngineConfig::new(nsh_testing::windowed_root_with::<LoadedSelect>(move || {
+                LoadedProps { from }
+            }))
+        };
+        config.environment.os = Os::Linux;
+        let mut app = Headless::start(config).expect("the engine starts");
+        app.first_render().unwrap();
+        app.idle(Duration::from_millis(400)).unwrap();
+        app
+    };
+    let width = |app: &Headless| {
+        let list = app.screen().layout("role:listbox").unwrap();
+        list.map(|list| list.bounds.size.width.0)
+    };
+    let mut app = start(0);
+    let mut widths = Vec::new();
+    for at in 1..=8 {
+        app.press("id:next").unwrap();
+        app.idle(Duration::from_millis(100)).unwrap();
+        if loaded(at).is_empty() {
+            continue;
+        }
+        let came = width(&app).expect("the list");
+        assert_eq!(Some(came), width(&start(at as u32)), "the items {at}");
+        widths.push(came > 250.0);
+    }
+    assert_eq!(widths, [false, true, true, true, false, true]);
+}

@@ -5,7 +5,10 @@
 //! where its text shows, and a drag or a finger on a handle selects what it
 //! goes over.
 
-use std::{collections::BTreeSet, time::Duration};
+use std::{
+    collections::BTreeSet,
+    time::{Duration, SystemTime},
+};
 
 use nsh_base::{
     Editor, EditorApi, EditorContextMenuEvent, EditorHoverEvent, EditorPosition, EditorRange,
@@ -14,10 +17,10 @@ use nsh_base::{
 use nsh_core::{
     ApproxTextEngine, Core, EventKind, EventPayload, MountItem, MouseEvent, NodeId,
     element::{Environment, JsEvent, StyleRefinement},
-    platform::{Idiom, Os},
+    platform::{ColorScheme, Idiom, Os},
     prelude::*,
 };
-use nsh_engine::EngineConfig;
+use nsh_engine::{Clock, EngineConfig};
 use nsh_testing::{DragOptions, Headless, TouchAction, TouchPointer};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -352,6 +355,429 @@ fn a_popup_as_wide_as_its_trigger_stays_so_with_a_border() {
         }
     }
     no_warning();
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct PartsProps {
+    /// [`Which`], by number: a list's.
+    which: u32,
+    rtl: bool,
+    popup_class: String,
+    /// What each press of `id:classed` makes it, and back.
+    then_popup_class: String,
+    list_class: String,
+    /// [`Look`], by number.
+    look: u32,
+    /// The items' titles, none for what the popup says without items.
+    titles: Vec<String>,
+}
+
+/// What the app's styles give the popup, over its classes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Look {
+    Not,
+    /// No minimum width.
+    Painted,
+    /// None at all as the minimum width.
+    Least,
+    /// The same, bound.
+    BoundLeast,
+    /// The same as it comes in, and as it goes.
+    LeastAtFirst,
+    LeastAtLast,
+}
+
+const LOOKS: [Look; 6] = [
+    Look::Not,
+    Look::Painted,
+    Look::Least,
+    Look::BoundLeast,
+    Look::LeastAtFirst,
+    Look::LeastAtLast,
+];
+
+impl Look {
+    fn popup(self, s: StyleRefinement) -> StyleRefinement {
+        match self {
+            Self::Painted => s.bg(rgb(0xffffff)),
+            Self::Least => s.min_w(px(0.0)),
+            Self::BoundLeast => s.min_w(|| Length::from(px(0.0))),
+            Self::Not | Self::LeastAtFirst | Self::LeastAtLast => s,
+        }
+    }
+
+    fn starting(self, s: StyleRefinement) -> StyleRefinement {
+        match self {
+            Self::LeastAtFirst => s.min_w(px(0.0)),
+            _ => s,
+        }
+    }
+
+    fn ending(self, s: StyleRefinement) -> StyleRefinement {
+        match self {
+            Self::LeastAtLast => s.min_w(px(0.0)),
+            _ => s,
+        }
+    }
+}
+
+/// A trigger 160 points wide in a scroll view (`id:page`), its popup open
+/// until `id:closed`, with something in each place around the items.
+#[component]
+fn Parts(props: PartsProps) -> impl IntoElement {
+    let items: Vec<_> = props
+        .titles
+        .iter()
+        .map(|title| SelectItem::new(title.clone(), title.clone()))
+        .collect();
+    let (which, rtl, look) = (props.which, props.rtl, LOOKS[props.look as usize]);
+    let list_class = props.list_class.clone();
+    let (classed, closed) = (signal(false), signal(false));
+    let popup = move || {
+        let class = match classed.get() {
+            true => &props.then_popup_class,
+            false => &props.popup_class,
+        };
+        Some(nsh_core::element::SharedString::from(class.clone()))
+    };
+    let list = Some(nsh_core::element::SharedString::from(list_class));
+    let part = |id: &str| view().test_id(id).h(px(10.0));
+    let field: AnyElement = match ALL[which as usize] {
+        Which::Select => select()
+            .items(move || items.clone())
+            .cover(false)
+            .open(move || Some(!closed.get()))
+            .popup_class(popup)
+            .popup_style(|s| look.popup(s))
+            .popup_starting_style(|s| look.starting(s))
+            .popup_ending_style(|s| look.ending(s))
+            .list_class(list)
+            .header(part("header"))
+            .empty(part("empty"))
+            .trigger(view().w(px(160.0)).h(px(24.0)))
+            .into_element(),
+        _ => combobox()
+            .items(move || items.clone())
+            .open(move || Some(!closed.get()))
+            .popup_class(popup)
+            .popup_style(|s| look.popup(s))
+            .popup_starting_style(|s| look.starting(s))
+            .popup_ending_style(|s| look.ending(s))
+            .list_class(list)
+            .header(part("header"))
+            .empty(part("empty"))
+            .footer(part("footer"))
+            .w(px(160.0))
+            .h(px(24.0))
+            .into_element(),
+    };
+    view()
+        .direction(match rtl {
+            true => LayoutDirection::Rtl,
+            false => LayoutDirection::Ltr,
+        })
+        .child(
+            scroll()
+                .test_id("page")
+                .w(px(1000.0))
+                .h(px(700.0))
+                .child(view().flex_row().child(field)),
+        )
+        .children([("classed", classed), ("closed", closed)].map(|(id, on)| {
+            view()
+                .test_id(id)
+                .absolute()
+                .top(px(680.0))
+                .left(px(if id == "closed" { 20.0 } else { 0.0 }))
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || on.update(|on| *on = !*on))
+        }))
+}
+
+const SHORT: [&str; 2] = ["A", "B"];
+
+fn open_parts(which: Which, rtl: bool, popup: &str, list: &str, titles: &[&str]) -> Headless {
+    open_parts_with(PartsProps {
+        which: which as u32,
+        rtl,
+        popup_class: popup.into(),
+        then_popup_class: popup.into(),
+        list_class: list.into(),
+        look: Look::Not as u32,
+        titles: titles.iter().map(|t| t.to_string()).collect(),
+    })
+}
+
+fn open_parts_with(props: PartsProps) -> Headless {
+    let mut app = start(move || parts_config(props));
+    app.idle(Duration::from_millis(400)).unwrap();
+    app
+}
+
+fn parts_config(props: PartsProps) -> EngineConfig {
+    EngineConfig::new(nsh_testing::windowed_root_with::<Parts>(move || {
+        props.clone()
+    }))
+}
+
+/// What is around the items: a `Select` has no footer.
+fn parts_of(which: Which) -> &'static [&'static str] {
+    match which {
+        Which::Select => &["id:header"],
+        _ => &["id:header", "id:footer"],
+    }
+}
+
+fn width_of(app: &Headless, selector: &str) -> f32 {
+    let screen = app.screen();
+    let layout = screen.layout(selector).unwrap();
+    layout.expect(selector).bounds.size.width.0
+}
+
+/// The width of the popup around `id:header` and the view that places it.
+fn list_popup_width(app: &Headless) -> f32 {
+    let nodes = app.screen().layout_nodes();
+    let parent = |id| nodes.iter().find(|n| n.id == id).expect("a view").parent;
+    let header = nodes
+        .iter()
+        .find(|n| n.test_id.as_deref() == Some("header"));
+    let popup = parent(header.expect("the header").parent);
+    let popup = nodes.iter().find(|n| n.id == popup).expect("the popup");
+    popup.bounds.size.width.0
+}
+
+/// The window has no room for a popup as wide as its trigger shows at 8: it
+/// and what it holds are as wide as the window, and as the trigger again
+/// after, from right to left too.
+#[test]
+fn a_popup_without_room_for_its_triggers_width_goes_back_to_it() {
+    for which in [Which::Select, Which::Combobox] {
+        for rtl in [false, true] {
+            let mut app = open_parts(which, rtl, "", "", &SHORT);
+            for (scale, width) in [(8.0, 1000.0), (1.0, 160.0), (8.0, 1000.0), (2.0, 320.0)] {
+                zoom(&mut app, scale);
+                let what = format!("{which:?} at {scale}, right to left: {rtl}");
+                assert_eq!(list_popup_width(&app), width, "{what}");
+                for part in parts_of(which).iter().chain(&["role:listbox"]) {
+                    assert_eq!(width_of(&app, part), width, "{part}: {what}");
+                }
+            }
+        }
+    }
+}
+
+/// The app's maximum keeps the popup narrower than its trigger: what is around
+/// the items is as wide as the popup, not as the trigger, at every zoom.
+#[test]
+fn what_a_popup_narrower_than_its_trigger_holds_is_as_wide_as_it() {
+    for which in [Which::Select, Which::Combobox] {
+        for rtl in [false, true] {
+            for titles in [&SHORT[..], &[]] {
+                let mut app = open_parts(which, rtl, "min-w-0 max-w-[100px]", "", titles);
+                // First as it opened, before any zoom.
+                for scale in [None, Some(2.0), Some(1.0)] {
+                    if let Some(scale) = scale {
+                        zoom(&mut app, scale);
+                    }
+                    let what = format!("{which:?} at {scale:?}, right to left: {rtl}");
+                    assert_eq!(list_popup_width(&app), 100.0, "{what}");
+                    for part in parts_of(which) {
+                        assert_eq!(width_of(&app, part), 100.0, "{part}: {what}");
+                    }
+                    if titles.is_empty() {
+                        assert_eq!(width_of(&app, "id:empty"), 100.0, "{what}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The padding of the list is inside the popup's width, whatever makes it as
+/// wide as its trigger.
+#[test]
+fn a_list_with_a_padding_is_as_wide_as_its_trigger_shows() {
+    for which in [Which::Select, Which::Combobox] {
+        for popup in ["", "min-w-[60px]"] {
+            let mut app = open_parts(which, false, popup, "px-5", &SHORT);
+            for scale in [1.0, 2.0, 1.0] {
+                zoom(&mut app, scale);
+                let what = format!("{which:?} {popup} at {scale}");
+                assert_eq!(list_popup_width(&app), 160.0 * scale, "{what}");
+                assert_eq!(width_of(&app, "role:listbox"), 160.0 * scale, "{what}");
+                let row = width_of(&app, "role:option[B]");
+                assert_eq!(row, 160.0 * scale - 40.0, "{what}");
+            }
+        }
+    }
+}
+
+/// Items wider than the trigger make the popup wide enough as it opens. Where
+/// the app set its minimum, also only while it is open, nothing is laid out as
+/// the trigger shows wider than them, and the popup is to follow it all the
+/// same.
+#[test]
+fn a_popup_wide_enough_as_it_opened_follows_its_trigger() {
+    let title = "A title wider than the trigger";
+    for which in [Which::Select, Which::Combobox] {
+        for (popup, then) in [
+            ("", ""),
+            ("min-w-0", "min-w-0"),
+            ("min-w-32", "min-w-32"),
+            ("", "min-w-0"),
+            ("p-1", "p-1 min-w-32"),
+        ] {
+            let mut app = open_parts_with(PartsProps {
+                which: which as u32,
+                rtl: false,
+                popup_class: popup.into(),
+                then_popup_class: then.into(),
+                list_class: String::new(),
+                look: Look::Not as u32,
+                titles: vec![title.into()],
+            });
+            let what = format!("{which:?} {popup:?} then {then:?}");
+            let own = list_popup_width(&app);
+            assert!(160.0 < own && own < 480.0, "{own}: {what}");
+            app.press("id:classed").unwrap();
+            app.idle(Duration::from_millis(50)).unwrap();
+            assert_eq!(list_popup_width(&app), own, "{what}");
+            for (scale, width) in [(3.0, 480.0), (4.0, 640.0), (1.0, own), (3.0, 480.0)] {
+                zoom(&mut app, scale);
+                assert_eq!(list_popup_width(&app), width, "{what} at {scale}");
+            }
+        }
+    }
+}
+
+/// The popup is as wide as its trigger shows at every zoom, or as the app's
+/// own minimum where that is more, whatever the app sets it with.
+#[test]
+fn a_popup_follows_its_trigger_whatever_sets_its_minimum() {
+    use Look::*;
+    // With how wide the app has the popup at least by itself, in light.
+    let cases: &[(&str, Look, f32)] = &[
+        ("", Not, 0.0),
+        ("rounded border-2 p-1", Not, 0.0),
+        ("min-w-0", Not, 0.0),
+        ("min-w-32", Not, 128.0),
+        ("min-w-[200px] p-2", Not, 200.0),
+        ("p-1 min-w-32!", Not, 128.0),
+        ("!min-w-0 border", Not, 0.0),
+        ("md:min-w-32", Not, 128.0),
+        ("lg:min-w-32", Not, 0.0),
+        ("min-w-0 md:min-w-32", Not, 128.0),
+        ("dark:min-w-0", Not, 0.0),
+        ("dark:min-w-32", Not, 0.0),
+        ("hover:min-w-0", Not, 0.0),
+        // Not a minimum: the trigger's holds against them.
+        ("w-[120px]", Not, 120.0),
+        ("w-32 max-w-[100px]", Not, 100.0),
+        ("max-w-[100px]", Not, 0.0),
+        ("", Painted, 0.0),
+        ("", Least, 0.0),
+        ("", BoundLeast, 0.0),
+        // The class is over what Rust styles it with.
+        ("min-w-32 p-1", Least, 128.0),
+        ("p-1", Least, 0.0),
+        ("p-1", BoundLeast, 0.0),
+        ("p-1", Painted, 0.0),
+        ("p-1", LeastAtFirst, 0.0),
+        ("p-1", LeastAtLast, 0.0),
+    ];
+    for which in [Which::Select, Which::Combobox] {
+        for &(class, look, own) in cases {
+            let mut app = open_parts_with(PartsProps {
+                which: which as u32,
+                rtl: false,
+                popup_class: class.into(),
+                then_popup_class: class.into(),
+                list_class: String::new(),
+                look: look as u32,
+                titles: SHORT.map(String::from).to_vec(),
+            });
+            let check = |app: &Headless, scale: f32, when: &str| {
+                let width = (160.0 * scale).max(own);
+                let what = format!("{which:?} {class:?} {look:?} at {scale}, {when}");
+                assert_eq!(list_popup_width(app), width, "{what}");
+            };
+            check(&app, 1.0, "as it opened");
+            for scale in [2.0, 0.5, 3.0, 1.0] {
+                zoom(&mut app, scale);
+                check(&app, scale, "light");
+            }
+            app.set_environment("dark", |env| env.color_scheme = ColorScheme::Dark)
+                .unwrap();
+            for scale in [2.0, 1.0] {
+                zoom(&mut app, scale);
+                check(&app, scale, "dark");
+            }
+        }
+    }
+}
+
+/// The app sets the popup's minimum width while it is open, and takes it back.
+#[test]
+fn an_open_popup_follows_its_trigger_as_its_minimum_comes_and_goes() {
+    for which in [Which::Select, Which::Combobox] {
+        for (popup, then) in [
+            ("", "min-w-0"),
+            ("p-2", "p-2 md:min-w-[60px]"),
+            ("min-w-0 border", "border"),
+        ] {
+            let mut app = open_parts_with(PartsProps {
+                which: which as u32,
+                rtl: false,
+                popup_class: popup.into(),
+                then_popup_class: then.into(),
+                list_class: String::new(),
+                look: Look::Not as u32,
+                titles: SHORT.map(String::from).to_vec(),
+            });
+            for turn in 0..4 {
+                for scale in [2.0, 3.0, 1.0] {
+                    zoom(&mut app, scale);
+                    let what = format!("{which:?} {popup:?}, {then:?}, turn {turn} at {scale}");
+                    assert_eq!(list_popup_width(&app), 160.0 * scale, "{what}");
+                }
+                // And changed at a zoom that no layout follows.
+                zoom(&mut app, 2.0);
+                app.press("id:classed").unwrap();
+                app.idle(Duration::from_millis(50)).unwrap();
+                assert_eq!(list_popup_width(&app), 320.0, "{which:?} turn {turn}");
+            }
+        }
+    }
+}
+
+/// The minimum of the look a popup goes with does not make it narrower on its
+/// way out.
+#[test]
+fn a_popup_on_its_way_out_is_as_wide_as_its_trigger() {
+    for which in [Which::Select, Which::Combobox] {
+        let props = PartsProps {
+            which: which as u32,
+            rtl: false,
+            popup_class: "transition-opacity duration-300 p-1".into(),
+            then_popup_class: String::new(),
+            list_class: String::new(),
+            look: Look::LeastAtLast as u32,
+            titles: SHORT.map(String::from).to_vec(),
+        };
+        let mut app = start(move || EngineConfig {
+            clock: Clock::manual(SystemTime::now()),
+            ..parts_config(props)
+        });
+        app.idle(Duration::from_millis(400)).unwrap();
+        zoom(&mut app, 2.0);
+        assert_eq!(list_popup_width(&app), 320.0, "{which:?}");
+        app.press("id:closed").unwrap();
+        app.run_for(Duration::from_millis(50)).unwrap();
+        assert_eq!(list_popup_width(&app), 320.0, "{which:?} on its way out");
+        app.run_for(Duration::from_millis(600)).unwrap();
+        assert!(app.screen().layout("id:header").unwrap().is_none());
+    }
 }
 
 /// A trigger 160 by 24 at (20, 8) of a bar that sticks 5 below the top of a

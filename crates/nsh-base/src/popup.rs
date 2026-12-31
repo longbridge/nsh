@@ -984,15 +984,7 @@ impl TriggerWidth {
 
     /// As it shows; `None` before it is laid out.
     pub(crate) fn shown(self) -> Option<Points> {
-        Self::as_shown(self.0.get())
-    }
-
-    /// [`Self::shown`], subscribing nothing.
-    pub(crate) fn shown_untracked(self) -> Option<Points> {
-        Self::as_shown(self.0.get_untracked())
-    }
-
-    fn as_shown(trigger: AnchorWidth) -> Option<Points> {
+        let trigger = self.0.get();
         trigger.laid.map(|width| width * trigger.scale)
     }
 }
