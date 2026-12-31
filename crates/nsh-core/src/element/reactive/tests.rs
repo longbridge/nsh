@@ -619,7 +619,8 @@ fn only_the_row_that_runs_is_kept_when_a_pulled_list_drops_many() {
     r::FINISHES_RUNS.set(true);
     let before = runtime.slots_in_use();
     let (outer, (tick, drops)) = create_root(|| (signal(0), signal(false)));
-    let rows: Rc<RefCell<Vec<(Owner, std::rc::Weak<()>)>>> = Rc::default();
+    type Row = (Owner, std::rc::Weak<()>);
+    let rows: Rc<RefCell<Vec<Row>>> = Rc::default();
     let kept_early = Rc::new(Cell::new(usize::MAX));
     let (cells, count) = (rows.clone(), kept_early.clone());
     let value = Rc::new(());
