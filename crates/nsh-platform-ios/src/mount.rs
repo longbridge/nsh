@@ -979,6 +979,9 @@ pub(crate) struct Mounter {
     batch_motion: f64,
     /// Views created by the current batch (they appear, not move).
     created: Vec<NodeId>,
+    /// The inputs of them that UIKit has not laid out yet
+    /// ([`Self::lay_out_new_inputs`]).
+    new_inputs: Vec<NodeId>,
     /// Those of them placed without an animation, where a move the batch
     /// gives them starts: a shared element at its pair's frame.
     placed: Vec<NodeId>,
@@ -1221,6 +1224,7 @@ impl Mounter {
             follow_runs: Cell::new(0),
             batch_motion: 0.0,
             created: Vec::new(),
+            new_inputs: Vec::new(),
             placed: Vec::new(),
             stale_values: Vec::new(),
             leaving: Vec::new(),
@@ -1379,6 +1383,7 @@ impl Mounter {
         self.frame_content = None;
         self.carried.clear();
         self.created.clear();
+        self.new_inputs.clear();
         self.placed.clear();
         self.stale_values.clear();
         self.finish_navigation();
@@ -1899,6 +1904,7 @@ impl Mounter {
                                 input.set_content(content);
                             }
                         }
+                        self.new_inputs.push(id);
                         Native::Input(input)
                     }
                     ViewKind::Stack => {
@@ -2259,6 +2265,9 @@ impl Mounter {
                 let update = self.layout_animation.and_then(|a| a.update);
                 if update.is_none() && self.created.contains(&id) {
                     self.placed.push(id);
+                }
+                if update.is_some() && !self.new_inputs.is_empty() {
+                    self.lay_out_new_inputs();
                 }
                 let followed = self.follow_content(id, content, update.is_some());
                 if let Some(s) = self.slot(id) {
@@ -7870,6 +7879,29 @@ impl Mounter {
         self.created.contains(&id) && !self.placed.contains(&id)
     }
 
+    /// Lays out the inputs this batch created, before it animates a frame:
+    /// UIKit lays out what is in a view as it resizes it in a property
+    /// animator, and a text field laid out for the first time there has its
+    /// text slide in from its edge.
+    ///
+    /// Not those of a page or modal that does not show yet: laying one out
+    /// lays out the views around it too, up to a controller's, which would
+    /// report its size before UIKit presents it.
+    fn lay_out_new_inputs(&mut self) {
+        for id in std::mem::take(&mut self.new_inputs) {
+            if let Some(s) = self.slot(id) {
+                let view = s.native.view();
+                // The tests' views are in no window.
+                if view.window().is_none() && !cfg!(test) {
+                    continue;
+                }
+                let view = view.retain();
+                let lay_out = block2::RcBlock::new(move || view.layoutIfNeeded());
+                UIView::performWithoutAnimation(&lay_out, self.mtm);
+            }
+        }
+    }
+
     /// Fades or grows in the views a layout animation created.
     fn animate_appearing(
         &mut self,
@@ -11036,6 +11068,110 @@ mod tests {
         assert_eq!(before, Some(3), "the shared canvas and the view's two");
         assert_eq!(mounting, Some(3), "a borrowed mounter keeps its canvases");
         assert_eq!(after, Some(0));
+    }
+
+    /// UIKit has laid out an input the batch created when the batch starts to
+    /// animate a frame, whether the animation is of the whole commit (it
+    /// leads the batch) or of an element (after the views are made): its
+    /// text does not slide in with the animation (nsh#9156).
+    #[test]
+    fn a_new_input_is_laid_out_before_a_frame_animates() {
+        use dispatch2::MainThreadBound;
+        use nsh_core::{
+            InputConfig, MountBatch,
+            geometry::{Bounds, point, size},
+            prelude::*,
+        };
+
+        struct NoopSink;
+        impl nsh_engine::MountSink for NoopSink {
+            fn submit(&self, _batch: MountBatch) {}
+        }
+
+        #[component]
+        fn EmptyApp() -> impl IntoElement {
+            view()
+        }
+
+        // SAFETY: as in the tests above, all on this thread, no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let engine = nsh_engine::Engine::start(
+            nsh_engine::EngineConfig::new(
+                nsh_engine::App::Rust(nsh_engine::Root::of::<EmptyApp>()),
+            ),
+            crate::text::CoreTextEngine::default,
+            NoopSink,
+        )
+        .expect("engine starts");
+        let shared = SharedMounter::new(MainThreadBound::new(RefCell::new(None), mtm));
+        let mut mounter = Mounter::new(
+            mtm,
+            UIView::new(mtm),
+            &engine,
+            shared.clone(),
+            None,
+            std::sync::Arc::new(nsh_engine::Access::default()),
+            crate::component::Components::default(),
+        );
+        let panel = 10;
+        let frame = |id, height: f32| MountItem::Frame {
+            id,
+            frame: Bounds::new(point(px(0.0), px(0.0)), size(px(300.0), px(height))),
+        };
+        let create = |id, kind, parent| {
+            [
+                MountItem::Create { id, kind },
+                MountItem::Insert {
+                    parent,
+                    child: id,
+                    before: None,
+                },
+            ]
+        };
+        mounter.apply(MountBatch {
+            items: create(panel, ViewKind::View, nsh_core::ROOT_ID)
+                .into_iter()
+                .chain([frame(panel, 40.0)])
+                .collect(),
+        });
+        let animation = |on: bool| {
+            MountItem::LayoutAnimation(LayoutAnimation {
+                create: None,
+                update: on.then(|| LayoutTransition::new(LayoutCurve::Linear, 300.0)),
+                delete: None,
+            })
+        };
+        let mut laid_out = |id, whole_commit: bool, animates: bool, height: f32| {
+            let mut items = Vec::new();
+            if whole_commit {
+                items.push(animation(animates));
+            }
+            items.extend(create(id, ViewKind::Input, panel));
+            items.push(MountItem::Input {
+                id,
+                config: Box::new(InputConfig::default()),
+            });
+            if !whole_commit {
+                items.push(animation(animates));
+            }
+            items.extend([frame(panel, height), frame(id, 44.0)]);
+            mounter.apply(MountBatch { items });
+            let view = mounter.ui_view(id).expect("the input");
+            let field = view.subviews().firstObject().unwrap_or(view);
+            !field.layer().needsLayout()
+        };
+        let whole_commit = laid_out(20, true, true, 300.0);
+        let element = laid_out(21, false, true, 100.0);
+        let still = laid_out(22, true, false, 200.0);
+
+        drop(mounter);
+        drop(engine);
+        if let Ok(bound) = std::sync::Arc::try_unwrap(shared) {
+            let _ = bound.into_inner(mtm);
+        }
+        assert!(whole_commit, "with the animation leading the batch");
+        assert!(element, "with an element's animation");
+        assert!(!still, "nothing animates: UIKit lays it out when it draws");
     }
 
     /// What makes room for the keyboard moves on the spring UIKit moves the
