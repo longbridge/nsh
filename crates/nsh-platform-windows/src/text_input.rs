@@ -1282,12 +1282,14 @@ impl InputState {
             // changed (its lines kept the width they were first laid out
             // at until it next drew).
             let size = |r: RECT| (r.right - r.left, r.bottom - r.top);
-            let resized = if size(old) != size(client) {
+            let before = size(old);
+            let after = size(client);
+            let resized = if before != after {
                 TXTBIT_EXTENTCHANGE
             } else {
                 0
             };
-            let typing = self.visible_typing_position(e, resized != 0);
+            let typing = self.visible_typing_position(e, after.0 != before.0 || after.1 < before.1);
             if old != RECT::default() {
                 e.shift_caret(client.left - old.left, client.top - old.top);
             }
