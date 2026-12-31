@@ -75,6 +75,10 @@ layer's `onMouseLeave`, gets `hover_at(None)`. The hovered row's views in every 
 press and hover a view that takes no pointer (the body's) where it is, through the hit layer, as a pointer would
 (`Screen::routed_press`, `Screen::hit_pointer`).
 
+`Core::pointer_in_view` converts the page point to the cell's own points using the scroll offsets and zoom around
+the cell. `Core::pointer_hit` handles scroll views inside the cell. A mouse leaving a child gets its position in
+that child's points.
+
 The platforms count a press as the next of a row of presses by the place it lands on, a few points from the last press,
 and the headless driver by the view: one for the whole body, the hit layer's box. So the table counts its presses itself
 (`Dt::clicks_on`): a press is the next of a row only where the press before it landed, on the same cell, row number or

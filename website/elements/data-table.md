@@ -442,6 +442,9 @@ A view with `onPress` in a cell (a copy button) gets the presses on it, and the 
 reports `onRowPress`; a press elsewhere in the cell selects as usual. While the pointer is down on it, its `active:`
 classes apply, and the `group-active:` classes in it; they end when a scroll or a range selection takes the pointer.
 
+When a [scroll view](./scroll.md#zooming) zooms the table, the button takes presses and hovers where you see it.
+At 2× zoom, pressing 10 points from its left edge gives `position.x = 5`. `pagePosition` stays in root view points.
+
 `fontFamily` and `fontSize` (default `14`) set the font of the cells, which the table also measures texts in to fit
 columns. Where a column's `cellClass`, `positiveClass`, `negativeClass` or the `cellClasses` change how the text looks
 (`tabular-nums`, `font-bold`), it is measured that way; `fitPadding` makes room for the paddings of those classes.
