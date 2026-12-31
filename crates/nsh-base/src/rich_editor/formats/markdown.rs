@@ -1496,19 +1496,14 @@ fn pair_details(items: &[BlockItem<'_>], has_tables: bool) -> Vec<Option<usize>>
 /// A blank line would end the Markdown HTML block. Character references
 /// keep line endings in preformatted text and attributes on a single line.
 fn single_line_html(node: &Node) -> String {
-    let html = DomSerializer::from_schema(node.ty().schema()).serialize_node(node);
-    if !html.contains(['\r', '\n']) {
-        return html;
+    let mut html = DomSerializer::from_schema(node.ty().schema()).serialize_node(node);
+    if html.contains('\n') {
+        html = html.replace('\n', LINE_FEED_REFERENCE);
     }
-    let mut out = String::with_capacity(html.len());
-    for c in html.chars() {
-        match c {
-            '\r' => out.push_str("&#13;"),
-            '\n' => out.push_str(LINE_FEED_REFERENCE),
-            _ => out.push(c),
-        }
+    if html.contains('\r') {
+        html = html.replace('\r', "&#13;");
     }
-    out
+    html
 }
 
 // An HTML block holding a table.
