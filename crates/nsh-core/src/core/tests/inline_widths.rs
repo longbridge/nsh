@@ -784,6 +784,58 @@ fn a_label_between_auto_margins_sizes_the_text() {
 }
 
 /// A label that grows while the box around its text does is cut by what a view
+/// A view that changes together with the maximum and the padding of its text is
+/// cut by what these leave it now, also where the one beside it needs more.
+#[test]
+fn a_view_that_changes_with_its_text_takes_the_room_there_is() {
+    struct Step {
+        text: &'static str,
+        view: &'static str,
+    }
+    let class = |text: &str| format!("text-[10px] {text}");
+    let shown = |around: &str, step: &Step, label: &str, beside: (&str, &str)| {
+        let mut c = Core::new(LongestLine, size_pt(320.0, 480.0));
+        let mut ops = Vec::new();
+        ops.extend(create(1000, Tag::View, around));
+        ops.extend(create(TEXT, Tag::Text, &class(step.text)));
+        ops.extend(labelled(20, label));
+        ops.extend([raw(50, " after"), insert(TEXT, 50)]);
+        ops.extend(labelled(30, beside.1));
+        ops.extend([class_op(20, step.view), class_op(30, beside.0)]);
+        ops.extend([insert(1000, TEXT), insert(ROOT_ID, 1000)]);
+        apply(&mut c, ops);
+        let batch = settled(&mut c);
+        (c, batch)
+    };
+    let step = |text, view| Step { text, view };
+    for (around, was, now, label, beside) in [
+        (
+            "items-center w-[110px]",
+            step("px-2", "my-1"),
+            step("max-w-full", "mx-2"),
+            "a label on several lines",
+            ("max-w-[80px]", "hello"),
+        ),
+        (
+            "items-start w-[130px]",
+            step("px-2", "mr-3 -ml-1"),
+            step("absolute max-w-full", "px-2"),
+            LABELS[4],
+            ("mx-2", "hello world"),
+        ),
+    ] {
+        let (mut c, mut sent) = shown(around, &was, label, beside);
+        let ops = vec![class_op(TEXT, &class(now.text)), class_op(20, now.view)];
+        apply(&mut c, ops);
+        sent.items.extend(settled(&mut c).items);
+        let (_, fresh) = shown(around, &now, label, beside);
+        for id in [TEXT, 20, 22, 30, 32] {
+            let what = format!("{:?} {:?} {id}", now.text, now.view);
+            assert_eq!(frame(&sent, id), frame(&fresh, id), "{what}");
+        }
+    }
+}
+
 /// beside the text leaves it, not by all of that box.
 #[test]
 fn a_label_that_grows_with_its_box_leaves_room_beside_it() {

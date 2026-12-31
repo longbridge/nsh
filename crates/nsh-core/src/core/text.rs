@@ -1115,17 +1115,20 @@ impl<M: TextEngine> Core<M> {
             }
             if limited {
                 cx.attachments_fit = fit;
-                // Those that stay are as they would be in it, if it is no less
-                // than they need.
-                if width.is_none_or(|room| stay && had_need > room) {
-                    // Others were laid out in more room.
-                    (cx.attachment_width, cx.attachments_need) = (f32::NAN, f32::INFINITY);
-                } else {
-                    let need = if stay { need.max(had_need) } else { need };
+                if let Some(room) = width {
+                    // Those that stay are as they would be in it, if it is no
+                    // less than they need. Else all are fitted again.
+                    let need = match stay {
+                        true if had_need > room => f32::INFINITY,
+                        true => need.max(had_need),
+                        false => need,
+                    };
                     (cx.cut, cx.attachments_need) = (Cut::Widened, need);
                     // What is around it may get wider in the very next layout.
                     let share = takes_share(self.layout.style(l));
                     self.set_cut_by_share(key, share);
+                } else {
+                    (cx.attachment_width, cx.attachments_need) = (f32::NAN, f32::INFINITY);
                 }
             } else if anew && cx.cut == Cut::Widened {
                 (cx.cut, cx.attachments_need) = (Cut::Around, f32::INFINITY);
