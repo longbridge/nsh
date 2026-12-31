@@ -15,9 +15,9 @@ use std::{
 };
 
 use nsh_base::{
-    DiffAnnotation, DiffChange, DiffExpand, DiffFile, DiffHunk, DiffHunkBounds, DiffInline,
-    DiffLayout, DiffLineRange, DiffRevealOptions, DiffSide, DiffView, DiffViewApi, DiffViewClasses,
-    DiffViewEvent, diff_view, input,
+    DiffAnnotation, DiffChange, DiffExpand, DiffFile, DiffHunk, DiffHunkBounds, DiffIndicators,
+    DiffInline, DiffLayout, DiffLineRange, DiffRevealOptions, DiffSide, DiffView, DiffViewApi,
+    DiffViewClasses, DiffViewEvent, diff_view, input,
 };
 use nsh_core::{
     Command, MountItem, ScrollAlignment, Size,
@@ -1816,6 +1816,94 @@ fn rows_with_line_classes_share_their_styles_as_their_lines_change_kind() {
     see(&mut app, "one 1");
     let resolved = app.work_counts().unwrap().style_cache_misses - before;
     assert_eq!(resolved, 0, "styles made afresh for the rows");
+}
+
+/// A row whose line changes kind keeps its views: they change where they are.
+/// A row of the gutter has two that need a native view, its place and, right
+/// in it, the box with the name of its line, which has the numbers: on macOS
+/// a number beside the box or in another named view would have one too.
+#[test]
+fn rows_keep_their_views_as_their_lines_change_kind() {
+    #[component]
+    fn Changing() -> impl IntoElement {
+        let step = signal(0usize);
+        let lines = |odd: &str, even: &str| {
+            let line = |i: usize| format!("{} {i}\n", if i % 2 == 1 { odd } else { even });
+            SharedString::from((0..12).map(line).collect::<String>())
+        };
+        view()
+            .w(px(700.0))
+            .child(
+                text("Change")
+                    .test_id("change")
+                    .on_press(move || step.update(|n| *n += 1)),
+            )
+            .child(when(
+                move || step.get() > 0,
+                move || {
+                    diff_view()
+                        .layout(DiffLayout::Unified)
+                        // A bar would come with a changed line.
+                        .indicators(DiffIndicators::None)
+                        .old_value(lines("same", "same"))
+                        .new_value(move || match step.get() % 2 {
+                            1 => lines("same", "zero"),
+                            _ => lines("one", "same"),
+                        })
+                        .h(px(600.0))
+                },
+            ))
+    }
+
+    let config = EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<Changing>())
+    };
+    let mut app = Headless::start(config).expect("the engine starts");
+    see(&mut app, "Change");
+    let items = Arc::new(Mutex::new(Vec::new()));
+    let seen = items.clone();
+    app.observe(move |_, batch| seen.lock().unwrap().extend(batch.items.iter().cloned()));
+    app.press("id:change").unwrap();
+    see(&mut app, "zero 0");
+    {
+        let items = items.lock().unwrap();
+        let parent = |id| {
+            items.iter().rev().find_map(|item| match item {
+                MountItem::Insert { parent, child, .. } if *child == id => Some(*parent),
+                _ => None,
+            })
+        };
+        let named: Vec<_> = items
+            .iter()
+            .filter_map(|item| match item {
+                MountItem::ViewProps { id, props } => {
+                    let name = props.test_id.as_deref()?.strip_prefix("diff-line:")?;
+                    Some((*id, name.rsplit(':').next()?.to_owned()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(named.len(), 18, "12 lines, 6 of them changed");
+        let gutter = parent(named[0].0).and_then(parent);
+        assert!(gutter.is_some());
+        for (id, number) in named {
+            assert_eq!(parent(id).and_then(parent), gutter, "the box is in a place");
+            let has_number = items.iter().any(|item| match item {
+                MountItem::Text { id: at, text, .. } => {
+                    text.text == number && parent(*at).and_then(parent) == Some(id)
+                }
+                _ => false,
+            });
+            assert!(has_number, "line {number}'s number is in its named box");
+        }
+    }
+    items.lock().unwrap().clear();
+    app.press("id:change").unwrap();
+    see(&mut app, "one 1");
+    let items = items.lock().unwrap();
+    let made = |item: &&MountItem| matches!(item, MountItem::Create { .. });
+    assert_eq!(items.iter().filter(made).count(), 0, "views made anew");
 }
 
 #[test]

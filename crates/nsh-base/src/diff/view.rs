@@ -355,14 +355,12 @@ fn row_place(dv: &Dv, row: usize, column: Column, part: HoverPart) -> View {
 }
 
 /// The tint of a selected line: over the row's background and under its
-/// text.
+/// text. It has a background and nothing else, no `pointer_events` either
+/// (what is under it gets a press on it anyway): on macOS it is then only a
+/// layer beside a line of code, which needs no view of its own to be on top.
 fn selected_tint(props: DiffViewProps) -> View {
     part(
-        view()
-            .absolute()
-            .inset_0()
-            .pointer_events(PointerEvents::None)
-            .bg(theme().selection()),
+        view().absolute().inset_0().bg(theme().selection()),
         props,
         DiffViewPart::LineSelected,
     )
@@ -390,28 +388,32 @@ fn gutter_row(
             })
         })
     };
-    // Stable views per row: `each` keeps them while the row stays in view,
-    // whatever the row shows. The background is on a box of its own, so the
-    // places of a row's numbers and text have equal styles, which the core
-    // shares.
-    let place = row_place(&dv, row, column, HoverPart::Gutter);
+    // Bottom to top: the row's place with its background, the tint while the
+    // row is selected, a box with the numbers. The place and the tint stay as
+    // the kind of the row's line changes, and the box, made again, has no
+    // region in it: the core then updates its views where they are, while a
+    // region within it would be made again with all its views.
     let changes = props.background;
-    let line = view().absolute().inset_0().bg(move || {
+    let place = row_place(&dv, row, column, HoverPart::Gutter).bg(move || {
         let tint = gutter_cell.with(|cell| cell.as_ref().map(|((tint, _), _)| *tint));
         row_background(changes, tint)
     });
     let selected = computed(dv.row_selected(row, column.side()));
     let numbers = move || {
-        let Some(((tint, number), old_number)) = gutter_cell.get() else {
-            return Vec::new();
-        };
+        let ((tint, number), old_number) = gutter_cell.get()?;
         // A name per line for tests (`diff-line:new:2`): a line number's
-        // text is ambiguous when an old and a new line share it.
+        // text is ambiguous when an old and a new line share it. A named
+        // view has a native view of its own, and on macOS a number has none
+        // if it is right in that: so not on a view within this one.
         let named = match (column, tint) {
             (_, Tint::Filler) => None,
             (Column::Old, _) | (Column::Both, Tint::Deleted) => Some(("old", number)),
             _ => Some(("new", number)),
         };
+        let mut el = view().absolute().inset_0();
+        if let Some((side, Some(number))) = named {
+            el = el.test_id(&format!("diff-line:{side}:{number}"));
+        }
         // The numbers and signs beside the first wrapped line.
         let lh = lh.clone();
         let mut first = view()
@@ -422,9 +424,6 @@ fn gutter_row(
             .h(move || Length::from(lh()))
             .flex_row()
             .items_center();
-        if let Some((side, Some(number))) = named {
-            first = first.test_id(&format!("diff-line:{side}:{number}"));
-        }
         if props.line_numbers.get() {
             let numbers: Vec<Option<usize>> = match column {
                 Column::Old | Column::New => vec![number],
@@ -490,7 +489,7 @@ fn gutter_row(
                 None => sign,
             });
         }
-        let mut els = vec![first];
+        el = el.child(first);
         if props.indicators.get() == DiffIndicators::Bars {
             let which = match tint {
                 Tint::Added => Some((DiffViewPart::IndicatorAdded, ADDED)),
@@ -498,7 +497,7 @@ fn gutter_row(
                 _ => None,
             };
             if let Some((p, color)) = which {
-                els.push(part(
+                el = el.child(part(
                     view()
                         .absolute()
                         .right_0()
@@ -511,14 +510,13 @@ fn gutter_row(
                 ));
             }
         }
-        els
+        Some(el)
     };
-    place.child(
-        line.child(dynamic(move || {
+    place
+        .child(dynamic(move || {
             selected.get().then(|| selected_tint(props))
         }))
-        .child(dynamic(numbers)),
-    )
+        .child(dynamic(numbers))
 }
 
 /// The tint of a row's background, `None` for none. `changes`: whether
@@ -533,8 +531,8 @@ fn line_tint(changes: Prop<bool>, tint: Tint) -> Option<AdaptiveColor> {
     }
 }
 
-/// The background of a row's box, for the appearance now: one color, so a
-/// row whose kind changes takes it without its styles made again.
+/// The background of a row, for the appearance now: one color, so a row
+/// whose kind changes takes it without its styles made again.
 fn row_background(changes: Prop<bool>, kind: Option<Tint>) -> Hsla {
     let tint = kind.and_then(|kind| line_tint(changes, kind));
     color(tint.unwrap_or(AdaptiveColor::TRANSPARENT))
@@ -794,6 +792,11 @@ fn line_texts(
             .absolute()
             .left(px(PAD))
             .children(spans);
+        // To the end of the row: in a browser a drag that ends beside the
+        // text would else be on the look or the tint under it, which come
+        // before the text, and leave the line out of the selection.
+        #[cfg(target_arch = "wasm32")]
+        let line = line.right_0().text_left();
         let line = match index {
             0 => line.top_0(),
             _ => {

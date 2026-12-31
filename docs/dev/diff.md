@@ -280,12 +280,22 @@ behind its text, over the tint. A change of `decorations` bumps `hl_rev`, so onl
 `highlighting={false}` drops the highlighter's tokens from the cells and stops `load_syntaxes` and
 `schedule_highlight`: the texts are not parsed while it is off.
 
-A row is a box in the row's place (`row_place`), with the tint of the line's kind, and in the text's column the `line`
-parts. In it are two `dynamic`s: first what is under the text, the decorations' look of the row and over it the selected
-line's tint, then the numbers or the text. So new text leaves what is under it, a new selection leaves the text, and a
-line of another kind changes the box in place instead of making the row again. The box is not the place itself: an app's
-styles may set its insets, which the look and the tint then follow, and the places of a row's numbers and text share
-their styles.
+A row's code is a box in the row's place (`row_place`), with the tint of the line's kind and the `line` parts. In it are
+two `dynamic`s: first what is under the text, the decorations' look of the row and over it the selected line's tint, then
+the text. So new text leaves what is under it, a new selection leaves the text, and a line of another kind changes the
+box in place instead of making the row again. The box is not the place itself: an app's styles may set its insets, which
+the look and the tint then follow, and the places of the code's rows share their styles. In a browser a line of code is as
+wide as its row, so a drag that ends beside its text is on it and not on the look or the tint before it.
+
+A row's numbers have the background on the place itself. Over it are the selected line's tint, in a `dynamic`, and a
+box with the numbers and signs, in another. The box has the line's name for tests (`diff-line:new:2`), so it is made
+again when the row gets another line, and the core updates its views where they are. This keeps macOS's native views as
+few as they can be, and changing one of these costs its main thread 10% to 60% more (nsh-docs, `dev/diff.md`):
+
+- No region in the box: one in an element made again is made again too, with a new view for each number.
+- The box is right in the place, and the numbers in the box with no other named view: a view with a `testID` is an
+  `NSView`, and a number is only a layer unless it is named or beside an `NSView`.
+- The tint has a background and no props, so over a line of code it is a layer too, and leaves the text one.
 
 Where the app styles a `line` part, the text's box does not stay: it is made again with each new cell (another line,
 its tokens, its wrapping), with only the selected line's tint in a `dynamic`. A background that changes on a view with
