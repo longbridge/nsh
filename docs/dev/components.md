@@ -234,7 +234,8 @@ design and its reasons: `reactive-components.md`.
     O(1) queues), while slots with non-plain views (event/touch handlers, `hover:` / `group` / `peer` / `transition-*`
     classes, transitions, `focusable`, `ref`, `Image`, `Input`, `importantForAccessibility` / accessibility relations,
     Rust-kept callbacks, component nodes, externally retained JS nodes) or `> 64` nodes disarm onto the untracked path
-    with zero tracking overhead. Detached children defer `touch::terminate` until after the new content is mounted, and
+    with zero tracking overhead. An element the function gives again (the app keeps its elements) stays in the holder
+    (`dom::replace_children`). Detached children defer `touch::terminate` until after the new content is mounted, and
     throws from either the render function or `onResponderTerminate` route through `ErrorBoundary`. `recycle_flags: u8`
     packs into existing `NodeData` padding with side-table `recycle_meta` so `NodeData` keeps its size for every view.
     If an adopted node gains a disqualifying prop mid-render, `disqualify_node` swaps it to a fresh `NodeId`, replays

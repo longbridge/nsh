@@ -1795,22 +1795,21 @@ pub(crate) fn abort_arming(cx: *mut JsContext, holder: JsValue) {
 }
 
 /// Prepares an existing render slot for an update pass, disarming non-plain or
-/// oversized (`> 64`-node) slots onto the untracked path immediately. On that
-/// path the old children stay in `holder`: the caller takes them out once the
-/// new content is made, as a reactive child does.
+/// oversized (`> 64`-node) slots onto the untracked path immediately. The old
+/// children stay in `holder` except in a recycling pass: the caller shows the
+/// new content over them once it is made ([`replace_children`]).
 pub(crate) fn prepare_slot_update(
     cx: *mut JsContext,
     holder: JsValue,
     state: i32,
-    terminated: &mut Option<Box<crate::touch::Terminated>>,
-) -> Result<(SlotPass, i32, Vec<JsValue>), JsValue> {
+) -> (SlotPass, i32) {
     if state == SLOT_STATE_DISABLED {
-        return Ok((SlotPass::Untracked, SLOT_STATE_DISABLED, Vec::new()));
+        return (SlotPass::Untracked, SLOT_STATE_DISABLED);
     }
     let d = dom(cx);
     let hp = node_ptr(cx, holder);
     if hp.is_null() {
-        return Ok((SlotPass::Untracked, SLOT_STATE_DISABLED, Vec::new()));
+        return (SlotPass::Untracked, SLOT_STATE_DISABLED);
     }
     // SAFETY: `hp` is live `NodeData`.
     let hp_id = unsafe { (*hp).id };
@@ -1822,25 +1821,24 @@ pub(crate) fn prepare_slot_update(
             // SAFETY: `hp` is live `NodeData`.
             unsafe { purge_node_subtree_meta(d, hp) };
         }
-        return Ok((SlotPass::Untracked, SLOT_STATE_UNTESTED, Vec::new()));
+        return (SlotPass::Untracked, SLOT_STATE_UNTESTED);
     }
     match check_slot_subtree_ptr(hp) {
-        SlotCheck::Empty => Ok((SlotPass::Untracked, SLOT_STATE_UNTESTED, Vec::new())),
+        SlotCheck::Empty => (SlotPass::Untracked, SLOT_STATE_UNTESTED),
         SlotCheck::Reject => {
             if state == SLOT_STATE_RECYCLING {
                 // SAFETY: `hp` is live `NodeData`.
                 unsafe { purge_node_subtree_meta(d, hp) };
             }
-            Ok((SlotPass::Untracked, SLOT_STATE_DISABLED, Vec::new()))
+            (SlotPass::Untracked, SLOT_STATE_DISABLED)
         }
         SlotCheck::Plain(_) if state == SLOT_STATE_UNTESTED => {
-            let old = detach_children_deferred(cx, holder, terminated)?;
             begin_arming(cx);
-            Ok((SlotPass::Arming, SLOT_STATE_RECYCLING, old))
+            (SlotPass::Arming, SLOT_STATE_RECYCLING)
         }
         SlotCheck::Plain(_) => {
             begin_recycle_inner(cx, d, hp, hp_id);
-            Ok((SlotPass::Recycling, SLOT_STATE_RECYCLING, Vec::new()))
+            (SlotPass::Recycling, SLOT_STATE_RECYCLING)
         }
     }
 }
@@ -6285,43 +6283,8 @@ fn insert_value(
     value: JsValue,
     marker: Option<JsValue>,
 ) -> Result<(), JsValue> {
-    if !each_handle(cx, value).is_null() {
-        let shown = new_shown(cx);
-        let r = insert_effect(
-            cx,
-            insert_each_run,
-            [parent, marker.unwrap_or(UNDEFINED), value, shown],
-        );
-        unsafe { qjs::JS_FreeValue(cx, shown) };
-        r?;
-        let r = reactive::finish_value(cx, UNDEFINED);
-        return if unsafe { qjs::JS_IsException(r) } {
-            Err(r)
-        } else {
-            Ok(())
-        };
-    }
-    if is_dynamic(cx, value, 0) {
-        // What the insert shows now, which its effects update.
-        let shown = new_shown(cx);
-        let r = if unsafe { qjs::JS_IsFunction(cx, value) } {
-            insert_effect(
-                cx,
-                insert_run,
-                [parent, marker.unwrap_or(UNDEFINED), value, shown],
-            )
-        } else {
-            insert_items(cx, parent, marker.unwrap_or(UNDEFINED), value, shown)
-        };
-        unsafe { qjs::JS_FreeValue(cx, shown) };
-        r?;
-        // A throw in the effect is the round's error.
-        let r = reactive::finish_value(cx, UNDEFINED);
-        return if unsafe { qjs::JS_IsException(r) } {
-            Err(r)
-        } else {
-            Ok(())
-        };
+    if !each_handle(cx, value).is_null() || is_dynamic(cx, value, 0) {
+        return insert_dynamic(cx, parent, value, marker, new_shown(cx));
     }
     let mut items = Vec::new();
     let mut keep = Vec::new();
@@ -6335,6 +6298,87 @@ fn insert_value(
                 break;
             }
         }
+        free_values(cx, nodes);
+        result
+    });
+    free_values(cx, keep);
+    result
+}
+
+/// [`insert_value`] of what changes over time: an `<Each>`, a function or an
+/// array holding one. `shown` (owned) holds what the insert shows now, which
+/// its effects update.
+fn insert_dynamic(
+    cx: *mut JsContext,
+    parent: JsValue,
+    value: JsValue,
+    marker: Option<JsValue>,
+    shown: JsValue,
+) -> Result<(), JsValue> {
+    let marker = marker.unwrap_or(UNDEFINED);
+    let r = if !each_handle(cx, value).is_null() {
+        insert_effect(cx, insert_each_run, [parent, marker, value, shown])
+    } else if unsafe { qjs::JS_IsFunction(cx, value) } {
+        insert_effect(cx, insert_run, [parent, marker, value, shown])
+    } else {
+        insert_items(cx, parent, marker, value, shown)
+    };
+    unsafe { qjs::JS_FreeValue(cx, shown) };
+    r?;
+    // A throw in the effect is the round's error.
+    let r = reactive::finish_value(cx, UNDEFINED);
+    if unsafe { qjs::JS_IsException(r) } {
+        Err(r)
+    } else {
+        Ok(())
+    }
+}
+
+/// Shows `value` in `parent`, a render slot's holder, in place of all its
+/// children. A node that is there already (the app keeps its elements) stays:
+/// taken out and put back, it would lose its focus and a finger on it. What
+/// goes is as [`detach_children_deferred`] leaves it.
+pub(crate) fn replace_children(
+    cx: *mut JsContext,
+    parent: JsValue,
+    value: JsValue,
+    old: &mut Vec<JsValue>,
+    terminated: &mut Option<Box<crate::touch::Terminated>>,
+) -> Result<(), JsValue> {
+    let p = node_ptr(cx, parent);
+    if !each_handle(cx, value).is_null() || is_dynamic(cx, value, 0) {
+        let shown = new_shown(cx);
+        let sp = shown_data(cx, shown);
+        if !sp.is_null() {
+            // SAFETY: new shown data, which owns the children's dups.
+            unsafe { (*sp).nodes = dup_children(cx, p) };
+        }
+        return insert_dynamic(cx, parent, value, None, shown);
+    }
+    let mut items = Vec::new();
+    let mut keep = Vec::new();
+    let result = resolve(cx, value, &mut items, &mut keep, 0).and_then(|()| {
+        let stays = items.iter().any(|item| match item {
+            // SAFETY: a live node's data.
+            Item::Node(v) => unsafe { (*node_ptr(cx, *v)).parent_ptr == p },
+            Item::Text(_) => false,
+        });
+        if !stays {
+            *old = detach_children_deferred(cx, parent, terminated)?;
+        }
+        let nodes = materialize(cx, items, None)?;
+        let result = if stays {
+            let shown = dup_children(cx, p);
+            let result = reconcile(cx, parent, &shown, &nodes, None, terminated);
+            if terminated.is_some() {
+                *old = shown;
+            } else {
+                free_values(cx, shown);
+            }
+            result
+        } else {
+            (nodes.iter()).try_for_each(|&n| insert_before(cx, parent, n, None))
+        };
         free_values(cx, nodes);
         result
     });
@@ -15125,13 +15169,9 @@ mod tests {
         host.with_raw(|cx| {
             let h = global_holder(cx);
             let mut term = None;
-            let (pass, next_state, old) =
-                super::prepare_slot_update(cx, h, super::SLOT_STATE_DISABLED, &mut term)
-                    .ok()
-                    .unwrap();
+            let (pass, next_state) = super::prepare_slot_update(cx, h, super::SLOT_STATE_DISABLED);
             assert_eq!(pass as u8, super::SlotPass::Untracked as u8);
             assert_eq!(next_state, super::SLOT_STATE_DISABLED);
-            assert!(old.is_empty());
             let old = super::detach_children_deferred(cx, h, &mut term)
                 .ok()
                 .unwrap();
@@ -15679,14 +15719,11 @@ mod tests {
             let (old_children, terminated) = host.with_raw(|cx| {
                 let h = global_holder(cx);
                 let mut term = None;
-                let (pass, _next_state, old) =
-                    super::prepare_slot_update(cx, h, super::SLOT_STATE_UNTESTED, &mut term)
-                        .ok()
-                        .unwrap();
+                let (pass, _next_state) =
+                    super::prepare_slot_update(cx, h, super::SLOT_STATE_UNTESTED);
                 assert_eq!(pass as u8, super::SlotPass::Untracked as u8);
                 assert_eq!(super::dom(cx).slot_mode.get(), super::SLOT_OFF);
                 // The caller takes the old content out before it inserts.
-                assert!(old.is_empty() && term.is_none());
                 let old = super::detach_children_deferred(cx, h, &mut term)
                     .ok()
                     .unwrap();
@@ -15733,11 +15770,9 @@ mod tests {
             let (pass, mut next_state, old_children, terminated) = host.with_raw(|cx| {
                 let h = global_holder(cx);
                 let mut term = None;
-                let (pass, next_state, mut old) =
-                    super::prepare_slot_update(cx, h, state, &mut term)
-                        .ok()
-                        .unwrap();
-                if pass == SlotPass::Untracked {
+                let (pass, next_state) = super::prepare_slot_update(cx, h, state);
+                let mut old = Vec::new();
+                if pass != SlotPass::Recycling {
                     old = super::detach_children_deferred(cx, h, &mut term)
                         .ok()
                         .unwrap();

@@ -2160,14 +2160,11 @@ impl Renders {
                 let mut terminated = None;
                 // A lone text is written in place, as a reactive child does.
                 let lone_text = dom::lone_text(ctx, holder.1).map(|v| Owned(ctx, v));
-                let (pass, mut next_state, mut old_children) = if lone_text.is_some() {
-                    (
-                        dom::SlotPass::Untracked,
-                        dom::SLOT_STATE_UNTESTED,
-                        Vec::new(),
-                    )
+                let mut old_children = Vec::new();
+                let (pass, mut next_state) = if lone_text.is_some() {
+                    (dom::SlotPass::Untracked, dom::SLOT_STATE_UNTESTED)
                 } else {
-                    dom::prepare_slot_update(ctx, holder.1, state, &mut terminated)?
+                    dom::prepare_slot_update(ctx, holder.1, state)
                 };
                 let (new_root, (root_handle, ran)) = reactive::untracked_with(ctx, || {
                     reactive::with_root_under(ctx, self.owner, || {
@@ -2177,16 +2174,16 @@ impl Renders {
                                 Some(text) => {
                                     dom::update_lone_text(ctx, holder.1, text.1, content.1)
                                 }
-                                None => {
-                                    if matches!(pass, dom::SlotPass::Untracked) {
-                                        old_children = dom::detach_children_deferred(
-                                            ctx,
-                                            holder.1,
-                                            &mut terminated,
-                                        )?;
-                                    }
+                                None if matches!(pass, dom::SlotPass::Recycling) => {
                                     dom::insert_value_at(ctx, holder.1, content.1, None)
                                 }
+                                None => dom::replace_children(
+                                    ctx,
+                                    holder.1,
+                                    content.1,
+                                    &mut old_children,
+                                    &mut terminated,
+                                ),
                             }
                         });
                         (handle, r)
@@ -2306,10 +2303,7 @@ impl Renders {
                                     terminated = aborted_term;
                                 }
                             }
-                            dom::SlotPass::Arming => {
-                                dom::abort_arming(ctx, holder.1);
-                            }
-                            dom::SlotPass::Untracked => {
+                            dom::SlotPass::Arming | dom::SlotPass::Untracked => {
                                 // The function threw with the old content
                                 // still shown: a responder in it is told.
                                 if old_children.is_empty() && terminated.is_none() {
@@ -2320,7 +2314,11 @@ impl Renders {
                                     )
                                     .unwrap_or_default();
                                 }
-                                dom::discard_children_silent(ctx, holder.1);
+                                if matches!(pass, dom::SlotPass::Arming) {
+                                    dom::abort_arming(ctx, holder.1);
+                                } else {
+                                    dom::discard_children_silent(ctx, holder.1);
+                                }
                             }
                         }
                         // SAFETY: restore `exc` before `finish_detached_children`

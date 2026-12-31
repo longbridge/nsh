@@ -558,6 +558,72 @@ mount(() => (
 }
 
 #[test]
+fn tsx_data_table_an_element_rendered_again_stays_where_it_is() {
+    let source = r##"
+import { mount, signal, Text, View } from "nsh";
+import { DataTable, Input } from "nsh/base";
+
+const rev = signal(0);
+const cache = new Map<string, JSX.Element>();
+const cached = (key: string, make: () => JSX.Element) => {
+  let el = cache.get(key);
+  if (!el) cache.set(key, (el = make()));
+  return el;
+};
+const renders = signal(0);
+const column = (key: string, make: (row: number) => JSX.Element) => ({
+  key,
+  title: key,
+  width: 100,
+  renderCell: (c) => {
+    renders.update((n) => n + 1);
+    return cached(`${key}${c.row}`, () => make(c.row));
+  },
+});
+const columns = [
+  column("plain", (r) => <View><Text>{`plain-${r}`}</Text></View>),
+  column("press", (r) => <View onPress={() => {}}><Text>{`press-${r}`}</Text></View>),
+  column("input", (r) => <Input testID={`input-${r}`} />),
+  column("two", (r) => <><Text>{`a-${r}`}</Text><View onPress={() => {}} /></>),
+  column("live", (r) => {
+    const kept = <View onPress={() => {}} />;
+    return <><Text>{`live-${r}`}</Text>{rev() >= 0 ? kept : null}</>;
+  }),
+];
+
+mount(() => (
+  <View style={{ flex: 1 }}>
+    <View testID="flip" onPress={() => rev.update((n) => n + 1)}><Text>Flip</Text></View>
+    <Text>{`renders:${renders()}`}</Text>
+    <DataTable
+      style={{ width: 520, height: 200 }}
+      rowHeight={40}
+      rowHeader={false}
+      columns={columns}
+      data={Array.from({ length: 3 }, (_, r) => ({ plain: `${r}`, hidden: rev() }))}
+    />
+  </View>
+));
+"##;
+    let mut app = start_tsx(source, Size::new(px(500.0), px(400.0)));
+    app.wait_for("text:plain-0").unwrap();
+    app.wait_for("text:renders:15").unwrap();
+    let seen: Arc<Mutex<Vec<MountItem>>> = Arc::default();
+    let into = seen.clone();
+    app.observe(move |_, batch| into.lock().unwrap().extend(batch.items.iter().cloned()));
+    for renders in [30, 45, 60, 75] {
+        app.press("id:flip").unwrap();
+        app.wait_for(&format!("text:renders:{renders}")).unwrap();
+        app.settle();
+        let moved: Vec<_> = std::mem::take(&mut *seen.lock().unwrap())
+            .into_iter()
+            .filter(|i| matches!(i, MountItem::Insert { .. } | MountItem::Remove { .. }))
+            .collect();
+        assert!(moved.is_empty(), "after {renders} renders: {moved:?}");
+    }
+}
+
+#[test]
 fn tsx_data_table_error_boundary_catches_first_and_scrolled_render_throws() {
     let first_throw = r##"
 import { ErrorBoundary, mount, Text } from "nsh";
