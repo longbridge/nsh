@@ -509,7 +509,8 @@ enum Command {
         /// the app in use, and input sent to its windows still reaches it
         /// (TSX entries). With `--target ios`: the simulator's window does
         /// not come to the front.
-        #[arg(long)]
+        // `--background` is the name released versions gave it.
+        #[arg(long = "no-focus", alias = "background")]
         background: bool,
         /// Nothing of the app shows on this machine's screen: it runs as
         /// `nsh test --target <platform> --headless` runs its apps, for an
@@ -2207,6 +2208,24 @@ mod command_tests {
             "--auto-reload",
             "--server-only"
         ]));
+    }
+
+    /// `--background`, the name released versions gave `--no-focus`, still
+    /// works, and only the new one is in the help.
+    #[test]
+    fn run_takes_no_focus_by_both_names() {
+        let no_focus = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
+            Command::Run { background, .. } => background,
+            _ => panic!("not a run"),
+        };
+        assert!(!no_focus(&["nsh", "run"]));
+        assert!(no_focus(&["nsh", "run", "--no-focus"]));
+        assert!(no_focus(&["nsh", "run", "--background"]));
+
+        let help = Cli::try_parse_from(["nsh", "run", "--help"]).err().unwrap();
+        let help = help.to_string();
+        assert!(help.contains("--no-focus"));
+        assert!(!help.contains("--background"));
     }
 
     #[test]

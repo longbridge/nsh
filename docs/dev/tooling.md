@@ -1125,7 +1125,7 @@ offscreen (`docs/dev/linux.md`). Windows (`nsh-platform-windows`, feature `dev`)
 points as on GPUI, screenshots captured with `PrintWindow` (`docs/dev/windows.md`). iOS (`nsh-platform-ios`,
 feature `dev`; `nsh-cli/src/test_ios.rs`): the CLI installs the host in a simulator (the one `--device` names, else a
 booted one, else the newest iPhone; the Simulator app opened behind the app in use, where `nsh run` without
-`--background` brings it to the front: `run::SimulatorWindow`) and launches it per `open` with `--dev-server` and a fresh `--data-dir` (the
+`--no-focus` brings it to the front: `run::SimulatorWindow`) and launches it per `open` with `--dev-server` and a fresh `--data-dir` (the
 simulator shares the Mac's network and files). As `nsh run --target ios` and
 `nsh package --target ios-simulator --run` do, it passes the app the variables of its environment that the app's
 `capabilities.process.env` declares (`run::simctl_app_env`), so `process.env` reads them as on the desktops, whose
