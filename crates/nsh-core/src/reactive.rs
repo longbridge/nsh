@@ -1930,21 +1930,22 @@ fn run_computation<H: Host>(h: H, id: u32, time: u64) {
     // The run let the node go (its owner was disposed: a list letting a
     // cell's content go) and its slot was freed, maybe made another node
     // since: the result is no one's.
-    // If this node was freed/reused OR a newer re-entrant execution of this
-    // same node already started while `h.call` was on the stack, discard this
-    // stale run's outcome without touching its value, `failed`, or `owned`.
-    // A slot made another node starts with no run, and no two runs share a
-    // token, so `last_run` tells both.
-    if graph
-        .slot(id)
-        .is_none_or(|n| n.is_free() || n.last_run != run)
-    {
+    // If this slot was made another node (or compacted away) OR a newer
+    // re-entrant execution of this same node already started while `h.call`
+    // was on the stack, discard this stale run's outcome without touching its
+    // value, `failed`, or `owned`. A slot made another node starts with no
+    // run, and no two runs share a token, so `last_run` tells both. A slot
+    // that is only free still has the token: both ways on below look for that.
+    if graph.slot(id).is_none_or(|n| n.last_run != run) {
         if let Some(next) = result {
             h.free(next);
         }
         return;
     }
     let Some(next) = result else {
+        if graph.nodes[id as usize].is_free() {
+            return;
+        }
         // Keep `state == DirtyState::Clean` so dependency writes and
         // `mark_downstream` still propagate through this memo normally;
         // `failed` separately tells direct reads to retry.
@@ -1976,7 +1977,7 @@ fn run_computation<H: Host>(h: H, id: u32, time: u64) {
     };
     let n = &mut graph.nodes[id as usize];
     if !n.is_live() {
-        // Disposed while running (its owner re-ran).
+        // Disposed while running (its owner re-ran), its slot maybe free.
         #[cfg(any(panic = "abort", test))]
         return ended_disposed(h, id, time, next);
         #[cfg(not(any(panic = "abort", test)))]
@@ -2240,11 +2241,13 @@ fn clean_owner<H: Host>(h: H, id: u32) {
     // those too: it frees them. There are none with cleanups alone, as an
     // effect that runs again often has.
     let owns = !n.owned.is_empty() || n.accompanied;
-    // It runs again, inside another run, which it may have made.
+    // It runs again, inside another run, which it may have made. One that is
+    // disposed is not live by now: asked first, that answers for every row
+    // that goes.
     #[cfg(any(panic = "abort", test))]
-    if owns
-        && n.is_live()
+    if n.is_live()
         && graph.running != NONE
+        && owns
         && !graph.holds
         && finishes_runs::<H>()
         && stops_a_run(graph, id)
@@ -2920,13 +2923,14 @@ fn runs_within<H: Host>(graph: &Graph<H>, id: u32) -> bool {
 
 /// Node `id` was disposed while it ran (its owner ran again), and gives
 /// `next`: no one's, but on its first run where runs go on
-/// ([`finishes_runs`]). What made it reads it.
+/// ([`finishes_runs`]). What made it reads it. Where its slot is free the
+/// value is no one's then too: a free slot holds nothing.
 #[cfg(any(panic = "abort", test))]
 #[cold]
 #[inline(never)]
 fn ended_disposed<H: Host>(h: H, id: u32, time: u64, next: H::Value) {
     let n = &mut g(h).nodes[id as usize];
-    let next = if n.updated_at == 0 && finishes_runs::<H>() {
+    let next = if !n.is_free() && n.updated_at == 0 && finishes_runs::<H>() {
         n.updated_at = time;
         std::mem::replace(&mut n.value, next)
     } else {
