@@ -256,9 +256,6 @@ pub(crate) struct TextViewIvars {
     /// its delegate. `overflow` is visible; `overflow-hidden` clips the
     /// view's sublayers.
     overflow: RefCell<Option<(Retained<CALayer>, Retained<OverflowDrawer>)>>,
-    /// A layout animation resizes the text ([`TextView::pin`]), and its new
-    /// lines are not here yet.
-    pinned: std::cell::Cell<bool>,
 }
 
 define_class!(
@@ -682,13 +679,8 @@ impl TextView {
     /// `UIViewContentMode::Redraw` would stretch that over the box, with the
     /// letters out of shape on the way.
     pub(crate) fn pin(&self) {
-        self.ivars().pinned.set(true);
-        self.pin_to_lines();
-    }
-
-    fn pin_to_lines(&self) {
         let text = self.ivars().text.borrow();
-        // `set_layout` comes back here with the first one.
+        // The mounter comes back here when the batch brought the first one.
         let Some(text) = text.as_ref() else { return };
         let rtl = paragraph_is_rtl(text.writing_direction, &text.text, 0);
         self.setContentMode(match flush_factor(text.align, text.rtl, rtl) {
@@ -776,11 +768,6 @@ impl TextView {
             .is_none_or(|t| t.text != text.text);
         *self.ivars().layout.borrow_mut() = Some((layout, content));
         *self.ivars().text.borrow_mut() = Some(text);
-        // A batch brings a text's new size before its new lines, which may
-        // be flush with the other side. Once: a text at rest fills its box.
-        if self.ivars().pinned.take() {
-            self.pin_to_lines();
-        }
         if selectable || self.ivars().selection.is_on() {
             self.set_selectable(selectable, color, changed);
         }
