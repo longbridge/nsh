@@ -3551,11 +3551,32 @@ mod tests {
 
     #[test]
     fn a_label_drawn_by_the_layer_needs_no_clip_when_it_still_fits() {
+        use nsh_core::TextAlign;
+
         let _guard = detached_views_lock();
         let engine = CoreTextEngine::default();
+        for align in [TextAlign::Left, TextAlign::Right, TextAlign::Center] {
+            check_fitting_label(&engine, align);
+        }
+    }
+
+    fn check_fitting_label(engine: &CoreTextEngine, align: nsh_core::TextAlign) {
         let surface = mounted_surface();
         let mut items = Vec::from(create_and_insert(706, 0.0, 0.0, 180.0, 32.0));
-        let mut label = positioned_text_item(&engine, 706, "same", 4.0);
+        let mut label = positioned_text_item(engine, 706, "same", 4.0);
+        if let MountItem::Text {
+            text,
+            layout,
+            content,
+            ..
+        } = &mut label
+        {
+            Arc::make_mut(text).align = align;
+            let prepared = engine.prepare(text);
+            content.size = engine.measure(&prepared, Some(Points(72.0)));
+            content.size.width = Points(72.0);
+            *layout = engine.layout(&prepared, content.size);
+        }
         items.push(label.clone());
         apply_rasters(&surface, &MountBatch { items }, Rasters::default());
         let layer = mounted_view(&surface, 706).shown_layer().unwrap();
@@ -3568,12 +3589,23 @@ mod tests {
         let items = vec![frame_item(706, 0.0, 0.0, 104.0, 32.0), label];
         apply_rasters(&surface, &MountBatch { items }, Rasters::default());
         assert_eq!(layer_contents(&layer), Some(old));
-        assert!(!layer.masksToBounds(), "the same lines still fit");
+        assert!(
+            !layer.masksToBounds(),
+            "the same lines still fit: {align:?}"
+        );
 
         let items = vec![frame_item(706, 0.0, 0.0, 84.0, 32.0)];
         apply_rasters(&surface, &MountBatch { items }, Rasters::default());
         assert_eq!(layer_contents(&layer), Some(old));
-        assert!(!layer.masksToBounds(), "only the frame changed");
+        assert!(!layer.masksToBounds(), "only the frame changed: {align:?}");
+
+        if align != nsh_core::TextAlign::Left {
+            let viewport = layer.superlayer().unwrap();
+            assert!(alpha_from(&layer_pixels(&viewport), 48));
+            let items = vec![frame_item(706, 0.0, 0.0, 48.0, 32.0)];
+            apply_rasters(&surface, &MountBatch { items }, Rasters::default());
+            assert!(!alpha_from(&layer_pixels(&viewport), 48));
+        }
     }
 
     #[test]

@@ -439,6 +439,8 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   grows. If the frame alone shrinks below the picture still on the layer, `set_content_frame` clips it until
   it fits again or is replaced. The raster and a drawing in Core Animation's backing store both use
   `CoreTextLayout::paint_size`: a short label's picture can fit even when the old box does not.
+  For a single line without a tight measure (centered or right-aligned, for example), the
+  Core Animation draw uses the line's actual position and width plus the paint margin.
   A selection drawn with the glyphs can reach the edge, so it counts the whole layer.
   A text that only changed colors or hidden runs in the same layout redraws only the lines of what changed,
   across the view (`text::damage`, through `NshView::redraw_rect`).

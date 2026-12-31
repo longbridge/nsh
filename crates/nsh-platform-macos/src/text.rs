@@ -3292,12 +3292,6 @@ pub(crate) fn draw(cx: &CGContext, state: &crate::view::ViewState, layer: CGSize
         .paints_selection_inline()
         .then(|| drawn.selected_range())
         .flatten();
-    // An inline selection can reach the edge even where the glyphs do not.
-    drawn.picture.set(if selected.is_some() {
-        layer
-    } else {
-        text.paint_size(&drawn.text, drawn.content, layer)
-    });
     if let Some((background, gradients)) = state.text_background() {
         let size = CGSize::new(
             state.frame.size.width.0 as CGFloat,
@@ -3314,6 +3308,17 @@ pub(crate) fn draw(cx: &CGContext, state: &crate::view::ViewState, layer: CGSize
         );
     }
     paint(cx, &drawn.text, text, drawn.content, selected, color);
+    // An inline selection can reach the edge even where the glyphs do not.
+    drawn.picture.set(if selected.is_some() {
+        layer
+    } else if text.tight.is_none() && text.lines.len() == 1 {
+        // An aligned label has no tight measure. Its line is laid out now.
+        let reach = text.hanging_reach() + paint_margins(&drawn.text).0;
+        let width = hanging_width(drawn.content, reach, 0.0);
+        CGSize::new(width.min(layer.width), layer.height)
+    } else {
+        text.paint_size(&drawn.text, drawn.content, layer)
+    });
 }
 
 /// `backgroundClip: "text"`: paints the view's background (a box of
