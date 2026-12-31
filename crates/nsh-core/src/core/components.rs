@@ -561,7 +561,7 @@ pub(super) struct Instance {
     given_events: EventMask,
     /// The view, expanded (its root is the host); a list cell's row as
     /// built last.
-    root: Option<Expanded>,
+    pub(super) root: Option<Expanded>,
     /// The host's JS children, in order.
     pub(super) js_children: JsChildren,
     /// Those of `js_children` that are text (a string, a `Text`), which
@@ -1518,6 +1518,11 @@ pub(super) struct Components {
     /// goes at its next render -> that host. Releasing that element leaves
     /// the node where JS has put it since. Cleared after each commit.
     pub(super) left_each: FxHashMap<NodeId, NodeId>,
+    /// JS children put back in the host they left ([`Self::left_each`]) in
+    /// the same commit: that host and the child. Their elements stay, so
+    /// nothing in the views would put them in again
+    /// ([`Core::put_back_children`]).
+    pub(super) back_each: Vec<(NodeId, NodeId)>,
     #[cfg(test)]
     pub(super) cleanup_work: super::views::CleanupWork,
     /// The handlers dispatches looked at to find a node's (for a probe that
@@ -1863,6 +1868,7 @@ impl Default for Components {
             releasing_hosts: FxHashSet::default(),
             js_child_hosts: FxHashMap::default(),
             left_each: FxHashMap::default(),
+            back_each: Vec::new(),
             #[cfg(test)]
             cleanup_work: Default::default(),
             #[cfg(test)]
@@ -3111,11 +3117,13 @@ impl<M: TextEngine> Core<M> {
                 let inst = self.components.instances.get_mut(&parent).expect("host");
                 let was_empty = inst.js_children.is_empty();
                 let (moved, at) = inst.js_children.insert_before(child, before);
-                // Back in the host it left: its element there stays its own.
+                // Back in the host it left: its element there stays its own,
+                // and takes it again before the views render.
                 if !self.components.left_each.is_empty()
                     && self.components.left_each.get(&child) == Some(&parent)
                 {
                     self.components.left_each.remove(&child);
+                    self.components.back_each.push((parent, child));
                 }
                 if is_text {
                     inst.js_texts.insert(child, kind == Kind::RawText);
@@ -3159,8 +3167,10 @@ impl<M: TextEngine> Core<M> {
                 inst.child_left |= removed && place == Placement::Each;
                 let empty = inst.js_children.is_empty();
                 if removed {
+                    // (The first it left in this commit: only that one has
+                    // an element for it.)
                     if place == Placement::Each {
-                        self.components.left_each.insert(child, parent);
+                        self.components.left_each.entry(child).or_insert(parent);
                     }
                     self.mark_js_children_changed(parent);
                     if empty || place == Placement::Each {
@@ -3778,6 +3788,9 @@ impl<M: TextEngine> Core<M> {
     /// components marked, until neither is left.
     pub(super) fn render_components(&mut self) {
         let _entered = self.components.runtime.enter();
+        if !self.components.back_each.is_empty() {
+            self.put_back_children();
+        }
         // Views' patches, then the marked components, until none is left (a
         // patch may mark a component, a view made queues patches).
         loop {

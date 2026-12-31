@@ -375,3 +375,217 @@ fn a_child_replaced_moves_no_page_in_a_nested_component() {
         .filter(|item| matches!(item, MountItem::Insert { .. }));
     assert_eq!(inserts.count(), 2, "the new page and the new child");
 }
+
+/// Each of its children in a view of its own, between two others.
+#[component]
+fn WrapsEach(props: GroupProps) -> impl IntoElement {
+    view()
+        .test_id("row")
+        .child(pages(1))
+        .children_each(props.children, |child, _| {
+            view()
+                .child(view().test_id("before"))
+                .child(child)
+                .child(view().test_id("after"))
+        })
+}
+
+/// Each of its children in a component of its own.
+#[component]
+fn ShellsEach(props: GroupProps) -> impl IntoElement {
+    view()
+        .test_id("row")
+        .child(pages(1))
+        .children_each(props.children, |child, _| {
+            shell()
+                .child(view().test_id("before"))
+                .child(child)
+                .child(view().test_id("after"))
+        })
+}
+
+/// Each of its children in the slot of a component of its own.
+#[component]
+fn FillsEach(props: GroupProps) -> impl IntoElement {
+    view()
+        .test_id("row")
+        .child(pages(1))
+        .children_each(props.children, |child, _| {
+            LabeledPager::element(LabeledProps::default()).fill("label", child)
+        })
+}
+
+/// Passes its children on to a [`WrapsEach`], as they are.
+#[component]
+fn PassesToEach(props: GroupProps) -> impl IntoElement {
+    wraps_each().child(props.children)
+}
+
+/// The test ids of `id`'s descendants, depth first.
+fn within(c: &Core<FakeEngine>, id: NodeId) -> Vec<String> {
+    fn walk(c: &Core<FakeEngine>, key: u32, out: &mut Vec<String>) {
+        for &child in &c.nodes[key as usize].children {
+            let props = c.nodes[child as usize].props.as_deref();
+            out.extend(props.and_then(|p| p.test_id.as_deref()).map(String::from));
+            walk(c, child, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(c, c.key(id).expect("the node"), &mut out);
+    out
+}
+
+/// Takes children out and puts them back in one commit, each way JS can,
+/// and compares what shows with a component mounted with the same children.
+fn stays_when_put_back<C: Component>(wrong: &mut Wrong) {
+    let insert = |child, before| Op::Insert {
+        parent: 2,
+        child,
+        before,
+    };
+    // (What JS does, the children after.)
+    let steps: [(&str, Vec<Op>, [NodeId; 3]); 6] = [
+        (
+            "the first",
+            vec![js_removes(4), insert(4, Some(6))],
+            [4, 6, 8],
+        ),
+        ("the last", vec![js_removes(8), insert(8, None)], [4, 6, 8]),
+        (
+            "to another place",
+            vec![js_removes(4), insert(4, None)],
+            [6, 8, 4],
+        ),
+        (
+            "all, in the order they left",
+            vec![
+                js_removes(4),
+                js_removes(6),
+                js_removes(8),
+                insert(4, None),
+                insert(6, None),
+                insert(8, None),
+            ],
+            [4, 6, 8],
+        ),
+        (
+            "two, the later one first",
+            vec![
+                js_removes(8),
+                js_removes(6),
+                insert(8, None),
+                insert(6, Some(8)),
+            ],
+            [4, 6, 8],
+        ),
+        (
+            "twice, through a view of the app's",
+            vec![
+                js_removes(6),
+                insert(6, Some(8)),
+                Op::Create {
+                    id: 20,
+                    tag: Tag::View,
+                },
+                Op::Insert {
+                    parent: 20,
+                    child: 6,
+                    before: None,
+                },
+                insert(6, Some(8)),
+            ],
+            [4, 6, 8],
+        ),
+    ];
+    let name = std::any::type_name::<C>().rsplit("::").next().unwrap();
+    for (step, ops, kids) in steps {
+        let expected = within(&mount_js::<C>(&kids), 2).join(" ");
+        let mut c = mount_js::<C>(&[4, 6, 8]);
+        apply(&mut c, ops);
+        let _ = c.commit();
+        let got = within(&c, 2).join(" ");
+        if got != expected {
+            wrong.0.push(format!(
+                "{name}: {step}\n  got      {got}\n  expected {expected}"
+            ));
+        }
+        assert!(c.components.left_each.is_empty(), "{name}: {step}");
+    }
+}
+
+/// The child's element in the view was kept, but the child was out of the
+/// tree: it showed no more.
+#[test]
+fn a_child_taken_out_and_put_back_in_one_commit_stays() {
+    let mut wrong = Wrong::default();
+    stays_when_put_back::<Pager>(&mut wrong);
+    stays_when_put_back::<EachPager>(&mut wrong);
+    stays_when_put_back::<NestedEachPager>(&mut wrong);
+    stays_when_put_back::<PassesEach>(&mut wrong);
+    stays_when_put_back::<WrapsEach>(&mut wrong);
+    stays_when_put_back::<ShellsEach>(&mut wrong);
+    stays_when_put_back::<FillsEach>(&mut wrong);
+    stays_when_put_back::<PassesToEach>(&mut wrong);
+    wrong.finish();
+}
+
+/// Through another component that places its children one by one, and back.
+#[test]
+fn a_child_put_back_after_another_component_had_it_stays() {
+    let mut c = mount_js::<WrapsEach>(&[4, 6]);
+    let expected = within(&c, 2);
+    let into = |parent, before| Op::Insert {
+        parent,
+        child: 4,
+        before,
+    };
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 20,
+                tag: Tag::View,
+            },
+            Op::SetProp {
+                id: 20,
+                prop: crate::Prop::Component(std::any::type_name::<WrapsEach>().into()),
+            },
+            into(20, None),
+            into(2, Some(6)),
+        ],
+    );
+    let _ = c.commit();
+    assert_eq!(within(&c, 2), expected);
+}
+
+/// A region before the children puts its nodes in while the first child is
+/// out and back, before the region of the children runs.
+#[test]
+fn a_region_fills_as_the_child_after_it_is_put_back() {
+    let mut wrong = Wrong::default();
+    for nested in [false, true] {
+        let mut c = if nested {
+            mount_js::<NestedEachPager>(&[4, 6])
+        } else {
+            mount_js::<EachPager>(&[4, 6])
+        };
+        apply(
+            &mut c,
+            vec![
+                js_removes(4),
+                Op::Insert {
+                    parent: 2,
+                    child: 4,
+                    before: Some(6),
+                },
+            ],
+        );
+        write(&mut c, || set_pages(4));
+        wrong.check(
+            &c,
+            format!("nested: {nested}"),
+            "page-0 page-1 page-2 page-3 kid-4 kid-6",
+        );
+    }
+    wrong.finish();
+}

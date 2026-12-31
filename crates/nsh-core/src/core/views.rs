@@ -16,7 +16,7 @@
 
 use std::{cell::RefCell, rc::Rc};
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{
     Core, NO_KEY,
@@ -173,6 +173,21 @@ impl RegionState {
                 .is_some_and(|e| e.key.as_ref() == Some(key))
         })
     }
+}
+
+/// Where a view has a JS child that came back to it
+/// ([`Core::put_back_children`]).
+enum BackPlace {
+    /// In node `parent`, before `before`.
+    In {
+        parent: NodeId,
+        child: NodeId,
+        before: Option<NodeId>,
+    },
+    /// Among what is passed on to the component hosted by this node.
+    Nested(NodeId),
+    /// In what fills this slot of the component hosted by this node.
+    Fill(NodeId, &'static str),
 }
 
 /// What a region's nodes (or a host's JS children) go before in their
@@ -1411,6 +1426,148 @@ impl<M: TextEngine> Core<M> {
         self.components.mark(nested);
         self.join_fill(nested, name, None);
         self.place_fill(nested, name);
+    }
+
+    /// Puts the JS children that left a host placing them one by one
+    /// (`children_each`) and came back in the same commit where they were:
+    /// taken out as they left, their elements were kept, so to the views
+    /// they only moved. Before anything renders, as a region may put its
+    /// nodes before one of them.
+    pub(super) fn put_back_children(&mut self) {
+        let mut back = std::mem::take(&mut self.components.back_each);
+        while let Some(&(host, _)) = back.first() {
+            let (of_host, others) = back.into_iter().partition(|&(h, _)| h == host);
+            back = others;
+            let children: FxHashSet<NodeId> = Vec::into_iter(of_host).map(|(_, c)| c).collect();
+            self.put_back_in(host, &children);
+        }
+    }
+
+    /// Puts those of `children` that are `host`'s and out of the tree where
+    /// its view has them.
+    fn put_back_in(&mut self, host: NodeId, children: &FxHashSet<NodeId>) {
+        let Some(inst) = self.components.instances.get(&host) else {
+            return;
+        };
+        match inst.children_at {
+            Placement::None => {}
+            Placement::Nested(nested, _) => self.put_back_in(nested, children),
+            Placement::At(parent, anchor) => {
+                let kids = inst.js_children.to_vec();
+                let mut before = self.anchor_node(anchor);
+                for child in kids.into_iter().rev() {
+                    if self.is_detached(child) {
+                        // Another one that left in this commit.
+                        if !children.contains(&child) {
+                            continue;
+                        }
+                        let _ = self.apply_op(Op::Insert {
+                            parent,
+                            child,
+                            before,
+                        });
+                    }
+                    before = Some(child);
+                }
+            }
+            Placement::Each => {
+                let mut places = Vec::new();
+                let root = inst.root.as_slice();
+                self.back_places(host, inst, host, root, children, &mut places);
+                for place in places {
+                    match place {
+                        BackPlace::In {
+                            parent,
+                            child,
+                            before,
+                        } => {
+                            let _ = self.apply_op(Op::Insert {
+                                parent,
+                                child,
+                                before,
+                            });
+                        }
+                        BackPlace::Nested(nested) => self.put_back_in(nested, children),
+                        BackPlace::Fill(nested, name) => self.refill(nested, name),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Collects into `places` where `elements`, content of `parent` in the
+    /// view of `inst` (`host`'s), and what they hold have those of `children`
+    /// that are out of the tree: each before what follows it there, the
+    /// last first.
+    fn back_places(
+        &self,
+        host: NodeId,
+        inst: &Instance,
+        parent: NodeId,
+        elements: &[Expanded],
+        children: &FxHashSet<NodeId>,
+        places: &mut Vec<BackPlace>,
+    ) {
+        let mut flat = Vec::with_capacity(elements.len());
+        self.flatten_regions(elements, &mut flat);
+        let is_back = |e: &Expanded| {
+            e.part == Part::JsChild
+                && children.contains(&e.id)
+                && inst.js_children.contains(&e.id)
+                && self.is_detached(e.id)
+        };
+        // Its own view places what it is given.
+        let nested = parent != host && self.is_host(parent);
+        if nested && flat.iter().any(|e| is_back(e)) {
+            places.push(BackPlace::Nested(parent));
+        }
+        let mut before = None;
+        for e in flat.into_iter().rev() {
+            if let Part::Fill(name) = e.part {
+                let mut fill = Vec::with_capacity(e.children.len());
+                self.flatten_regions(&e.children, &mut fill);
+                if fill.iter().any(|e| is_back(e)) {
+                    places.push(BackPlace::Fill(parent, name));
+                }
+                for e in fill {
+                    self.back_places(host, inst, e.id, &e.children, children, places);
+                }
+                continue;
+            }
+            if !nested {
+                if is_back(e) {
+                    places.push(BackPlace::In {
+                        parent,
+                        child: e.id,
+                        before,
+                    });
+                }
+                before = self.node_of(e, Some(inst)).or(before);
+            }
+            if !e.children.is_empty() {
+                self.back_places(host, inst, e.id, &e.children, children, places);
+            }
+        }
+    }
+
+    /// `elements` with each region's own in its place.
+    fn flatten_regions<'a>(&'a self, elements: &'a [Expanded], out: &mut Vec<&'a Expanded>) {
+        for e in elements {
+            match e.part {
+                Part::Region(region) => {
+                    if let Some(state) = self.components.regions.get(&region) {
+                        self.flatten_regions(&state.children, out);
+                    }
+                }
+                _ => out.push(e),
+            }
+        }
+    }
+
+    /// Whether node `id` is in no parent.
+    fn is_detached(&self, id: NodeId) -> bool {
+        self.key(id)
+            .is_ok_and(|key| self.nodes[key as usize].parent == NO_KEY)
     }
 
     /// Forgets what each affected host's view knew of the nodes and regions
