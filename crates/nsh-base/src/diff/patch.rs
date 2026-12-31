@@ -625,7 +625,8 @@ fn git_halves(names: &str) -> Option<(&str, &str)> {
 /// slash once the first prefix is gone, even if the path contains ` b/`.
 fn same_git_path(names: &str) -> Option<&str> {
     let (src, rest) = names.split_once('/')?;
-    let (at, _) = rest.match_indices('/').nth(rest.matches('/').count() / 2)?;
+    let slashes = || rest.bytes().enumerate().filter(|&(_, b)| b == b'/');
+    let (at, _) = slashes().nth(slashes().count() / 2)?;
     let path = &rest[at + 1..];
     let dst = rest[..at].strip_prefix(path)?.strip_prefix(' ')?;
     (!src.is_empty() && !dst.is_empty() && !dst.contains('/') && !path.is_empty()).then_some(path)
@@ -645,7 +646,7 @@ fn git_names(names: &str) -> Option<(String, String)> {
         let (old, rest) = unquote(names)?;
         return paths(&old, &unquote_name(rest.strip_prefix(' ')?));
     }
-    if let Some(at) = names.find(" \"") {
+    if let Some(at) = names.as_bytes().windows(2).position(|w| w == b" \"") {
         return paths(&names[..at], &unquote(&names[at + 1..])?.0);
     }
     if let Some((old, new)) = git_halves(names)
@@ -653,14 +654,22 @@ fn git_names(names: &str) -> Option<(String, String)> {
     {
         return paths(old, new);
     }
-    if let Some(path) = same_git_path(names) {
-        return Some((path.to_owned(), path.to_owned()));
-    }
-    if let Some(at) = names.find(" b/") {
+    let at = names.as_bytes().windows(3).position(|w| w == b" b/");
+    // An unchanged path under Git's own prefixes has equal halves (above).
+    if let Some(at) = at
+        && names.starts_with("a/")
+    {
         return paths(&names[..at], &names[at + 1..]);
     }
     let (old, new) = names.split_once(' ')?;
-    if old.contains('/') && new.contains('/') && !new.contains(' ') {
+    if new.contains(' ') {
+        if let Some(path) = same_git_path(names) {
+            return Some((path.to_owned(), path.to_owned()));
+        }
+        let at = at?;
+        return paths(&names[..at], &names[at + 1..]);
+    }
+    if at.is_some() || (old.contains('/') && new.contains('/')) {
         paths(old, new)
     } else {
         None
