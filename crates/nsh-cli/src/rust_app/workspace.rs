@@ -97,15 +97,15 @@ impl RustApp {
         let js = self.has_js_members();
         let mut members = vec!["hack", "describe"];
         if js {
+            if self.nsh.has_nshs() {
+                members.push("compile-nshs");
+            }
             members.extend(JS_MEMBERS);
         }
         // A Rust app's runners too (`nsh.json` "root"), only then: they
         // name its root component.
         if self.root.is_some() {
             members.extend(RUST_MEMBERS);
-        }
-        if js && self.nsh.has_nshs() {
-            members.push("compile-nshs");
         }
         self.write_workspace_manifest(
             ws,
