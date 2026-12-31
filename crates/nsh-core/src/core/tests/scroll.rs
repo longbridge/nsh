@@ -1579,19 +1579,6 @@ fn reveal_counts_the_room_beside_the_content_of_a_strip_scrolled_before_it() {
     c.set_scroll_offset(2, point(px(0.0), px(0.0)), u32::MAX);
     c.apply(reveal()).unwrap();
     assert_eq!(scrolls_of_scroll_view(&mut c), vec![252.0]);
-    // Turned before the platform reported the scroll, it stays where that
-    // one goes.
-    c.apply(Op::SetProp {
-        id: 8,
-        prop: Prop::Horizontal(false),
-    })
-    .unwrap();
-    let down = Command::ScrollTo {
-        x: px(0.0),
-        y: px(40.0),
-        animated: false,
-    };
-    assert_eq!(c.scrolled_to(8, &down), Some((80.0, 40.0)));
 }
 
 /// A zoomed scroll view scrolls over its zoomed content: `reveal` of a view

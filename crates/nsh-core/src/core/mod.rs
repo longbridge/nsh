@@ -673,15 +673,14 @@ fn scroll_axis_range(
 
 /// Where `ScrollTo` puts a scroll view asked to go to `(x, y)`: content that
 /// zooms goes to both, any other along its axis, keeping its cross-axis
-/// offset, or the one a scroll not reported yet goes to.
+/// offset.
 fn scroll_to_offset(scroll: &ScrollState, (x, y): (f32, f32)) -> (f32, f32) {
-    let at = scroll.target.map_or(scroll.offset, |(_, to)| to);
     if scroll.behavior.zooms() {
         (x, y)
     } else if scroll.horizontal {
-        (x, at.1)
+        (x, scroll.offset.1)
     } else {
-        (at.0, y)
+        (scroll.offset.0, y)
     }
 }
 
