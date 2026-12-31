@@ -12,8 +12,7 @@
   lines moves nothing on screen, through a window's drag and when text that waited catches up (`docs/dev/text.md`).
   After its first size report, a window or modal that changes size or insets (`set_root_size`) anchors only its own
   scroll views, each as the layout walk reaches it and before new frames go to its rows (`Core::anchor_before_frames`):
-  a scroll view that is not laid out again keeps its place anyway, so no work is spent on it. A viewport resize or
-  resize burst still anchors all of them. Lists keep their rows themselves.
+  no work is spent on one that is not laid out again. A viewport resize or resize burst still anchors all of them. Lists keep their rows themselves.
 - **A component keeps what its scroll view shows** (`ElementRef::scroll_by`, `Command::ScrollBy`, doc-hidden): a
   component that moves what is above the rows the user sees (a row above the top one changes its size) asks the same
   relative scroll. The core resolves it in `commit.rs` through `ask_outer` (the asks of a commit sum, one

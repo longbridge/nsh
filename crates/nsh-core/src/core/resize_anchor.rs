@@ -82,17 +82,30 @@ impl<M: TextEngine> Core<M> {
 
     /// Notes what scroll view `key` shows as the layout of its resized window
     /// or modal first reaches it in a commit, before new frames go to it and
-    /// to what is in it: until it is laid out again it keeps its place anyway.
+    /// to what is in it. One the walk does not reach is not noted.
     /// Out of line: the walk goes over every view.
     #[cold]
     #[inline(never)]
     pub(super) fn anchor_before_frames(&mut self, key: Key) {
         if self.in_resized_root(key)
             && self.resized_anchors.iter().all(|a| a.view != key)
+            && !self.scrolled_in_batch(key)
             && let Some(anchor) = self.note_anchor(key, &self.nodes[key as usize])
         {
             self.resized_anchors.push(anchor);
         }
+    }
+
+    /// Whether an earlier round of this commit sent the view an app's scroll:
+    /// `ScrollState::offset` is where it was before that until the platform
+    /// reports it.
+    fn scrolled_in_batch(&self, key: Key) -> bool {
+        let node = &self.nodes[key as usize];
+        node.scroll.as_ref().is_some_and(|s| s.target.is_some())
+            && self.mount.iter().any(|item| {
+                matches!(item, MountItem::Command { id, command: Command::ScrollTo { .. } }
+                    if *id == node.id)
+            })
     }
 
     /// [`Core::keep_resize_anchors`] for the scroll views in resized windows

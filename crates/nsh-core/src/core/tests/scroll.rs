@@ -3046,6 +3046,20 @@ fn a_scroll_view_keeps_its_place_when_a_container_query_answers_the_modal() {
 
     c.set_root_size(3, size_pt(500.0, 400.0), Default::default());
     assert_eq!(scrolled_from(&c.commit().unwrap(), 100.0), 140.0);
+
+    // The app's own scroll in the same commit wins.
+    c.set_scroll_offset(2, point(px(0.0), px(140.0)), u32::MAX);
+    c.apply(Op::Command {
+        id: 2,
+        command: Command::ScrollTo {
+            x: px(0.0),
+            y: px(80.0),
+            animated: false,
+        },
+    })
+    .unwrap();
+    c.set_root_size(3, size_pt(300.0, 400.0), Default::default());
+    assert_eq!(scrolled_from(&c.commit().unwrap(), 140.0), 80.0);
 }
 
 /// Right to left, a boundary is walked again after its modal: what it keeps
