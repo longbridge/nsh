@@ -2,9 +2,12 @@
 //! ticks it, drags and scroll offsets update it, and bound properties are
 //! written into the views' [`crate::view::ViewState::anim`].
 
-use std::ops::{Deref, DerefMut};
+use std::{
+    cell::RefCell,
+    ops::{Deref, DerefMut},
+};
 
-use nsh_core::{Points, animation::Animator, geometry::Point};
+use nsh_core::{Points, animation::Animator, geometry::Point, scroll::MovedBars};
 
 use crate::mount::Mounter;
 
@@ -56,21 +59,29 @@ impl UiAnimation {
         );
     }
 
-    /// Writes every dirty bound property's current value into its view.
-    pub(crate) fn write(&mut self, mounter: &Mounter) {
+    /// Writes every dirty bound property's current value into its view;
+    /// `bars` gets the views it moves that hold scroll views. Whether any does.
+    pub(crate) fn write(&mut self, mounter: &Mounter, bars: &RefCell<MovedBars>) -> bool {
+        let mut moves_bars = false;
         self.0.write_dirty(
             |id| mounter.views.get(id),
             |view, values, canvas| {
                 let view = &view;
-                let moved = {
+                let (id, moved) = {
                     let mut s = view.state_mut();
                     let moved = s.anim.transform != values.transform;
                     let changed = moved || s.anim != values;
                     s.anim = values;
-                    changed.then_some(moved)
+                    (s.id, changed.then_some(moved))
                 };
                 match moved {
-                    Some(true) => view.moved(),
+                    Some(true) => {
+                        view.moved();
+                        if view.scroll_count() > 0 {
+                            bars.borrow_mut().bound_moved(id);
+                            moves_bars = true;
+                        }
+                    }
                     Some(false) => view.changed(),
                     None => {}
                 }
@@ -83,5 +94,6 @@ impl UiAnimation {
                 }
             },
         );
+        moves_bars
     }
 }

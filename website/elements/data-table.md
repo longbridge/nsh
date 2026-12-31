@@ -208,7 +208,9 @@ number (`row` only) or a title (`column` only). Until the next press, the cell a
 `cellActive` part, or its row the `rowActive` part where cells do not select.
 
 Screen readers get a grid (named by `accessibilityLabel`) whose header and body rows hold their group labels,
-column headers and cells, the selected ones said to be selected.
+column headers and cells, the selected ones said to be selected. The table's stop of Tab says the table's name too. A sort
+button is named `Sort by` and its column's title, with `ascending` or `descending` as its value while the column is sorted. The resize
+handles only take a pointer's drag, so screen readers pass over them.
 
 ### Dragging a range of cells
 
@@ -437,11 +439,65 @@ own. In Rust, set `column.render_cell = Some(Renderer::new(|cell: &DataTableCell
 `dump()` use the cell text, not what a renderer draws.
 
 A view with `onPress` in a cell (a copy button) gets the presses on it, and the table then neither selects the row nor
-reports `onRowPress`; a press elsewhere in the cell selects as usual. Such a view gets `onPress`, without hover or
-pressed styles.
+reports `onRowPress`; a press elsewhere in the cell selects as usual. While the pointer is down on it, its `active:`
+classes apply, and the `group-active:` classes in it; they end when a scroll or a range selection takes the pointer.
 
 `fontFamily` and `fontSize` (default `14`) set the font of the cells, which the table also measures texts in to fit
-columns.
+columns. Where a column's `cellClass`, `positiveClass`, `negativeClass` or the `cellClasses` change how the text looks
+(`tabular-nums`, `font-bold`), it is measured that way; `fitPadding` makes room for the paddings of those classes.
+
+### A menu for each row
+
+Use `onContextMenu` to open a [`Menu`](./menu.md) for the row under the pointer. `Menu` opens next to its trigger, so
+put it in a one-point view where the event happened. `x` and `y` are in the root view, which is what `fixed` positions
+against:
+
+```tsx
+import { signal, Text, View } from "nsh";
+import { DataTable, type DataTableContextMenu, type DataTableRef, Menu, MenuItem } from "nsh/base";
+
+function People() {
+  let table: DataTableRef | undefined;
+  const people = signal([{ name: "Ada" }, { name: "Grace" }]);
+  const at = signal<DataTableContextMenu>({ x: 0, y: 0 });
+  const open = signal(false);
+  return (
+    <View class="flex-1">
+      <DataTable
+        ref={(ref) => { table = ref; }}
+        class="flex-1"
+        columns={[{ key: "name", title: "Name", width: 160 }]}
+        data={people()}
+        onContextMenu={(event) => {
+          if (typeof event.row !== "number") return;
+          at.set(event);
+          open.set(true);
+        }}
+      />
+      <View class="fixed size-px" style={{ left: at().x, top: at().y }}>
+        <Menu
+          open={open()}
+          onOpenChange={(event) => {
+            open.set(event.open);
+            if (!event.open) table?.clearMenuTarget();
+          }}
+          trigger={<View class="size-px" />}
+          popupClass="rounded-lg bg-white p-1 shadow-lg"
+        >
+          <MenuItem class="px-3 py-1" onSelect={() => people.set(people().filter((_, row) => row !== at().row))}>
+            <Text>Remove</Text>
+          </MenuItem>
+        </Menu>
+      </View>
+    </View>
+  );
+}
+```
+
+`clearMenuTarget()` drops the mark on the row when the menu closes. A title has no `row`, so this example
+ignores it.
+
+A `ContextMenu` around the table does not open, because the table handles the secondary press itself.
 
 ## The ref
 

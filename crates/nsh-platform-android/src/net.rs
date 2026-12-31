@@ -212,11 +212,13 @@ extern "system" fn Java_com_longbridge_nsh_Net_nativeHead(
     _: JClass<'_>,
     key: jlong,
     status: jint,
+    status_text: JString<'_>,
     url: JString<'_>,
     redirected: jboolean,
     headers: JObjectArray<'_>,
 ) {
     let head = (|| -> jni::errors::Result<HttpHead> {
+        let status_text = String::from(env.get_string(&status_text)?);
         let url = String::from(env.get_string(&url)?);
         let count = env.get_array_length(&headers)?;
         let mut pairs = Vec::with_capacity(count as usize / 2);
@@ -230,7 +232,7 @@ extern "system" fn Java_com_longbridge_nsh_Net_nativeHead(
         }
         Ok(HttpHead {
             status: status as u16,
-            status_text: String::new(),
+            status_text,
             url,
             redirected: redirected != 0,
             headers: pairs,

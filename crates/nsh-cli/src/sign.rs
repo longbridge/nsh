@@ -271,7 +271,7 @@ pub(crate) fn publish(options: PublishOptions<'_>) -> anyhow::Result<()> {
     write_package(&contents, &key, &cert, options.out, separate_map)
 }
 
-/// Signs `contents` into a package at `out` (default: [`default_out`]),
+/// Signs `contents` into a package at `out` (default: [`write_signed`]'s),
 /// with the source map `separate_map` next to it.
 fn write_package(
     contents: &Contents,
@@ -282,10 +282,10 @@ fn write_package(
 ) -> anyhow::Result<()> {
     let bytes = build(contents, key, cert)?;
     let (id, build_number) = (&contents.app.id, contents.app.build);
-    let out = out.unwrap_or_else(|| default_out(id, build_number));
-    write(&out, &bytes)?;
+    let out = write_signed(out, id, build_number, &bytes)?;
     if let Some(map) = &separate_map {
-        write_source_map(&map_path(&out), map)?;
+        let map_path = map_path(&out);
+        write_source_map(map_path.parent().unwrap_or(Path::new("")), &map_path, map)?;
     }
     println!(
         "{}: {}{} {} (build {}), {} assets, {} KB, signed by {}, for runtime {} or newer",
@@ -334,9 +334,22 @@ pub(crate) fn is_package(entry: &Path) -> bool {
     entry.extension().is_some_and(|e| e == "nshpkg")
 }
 
-/// Where `nsh publish` writes a package unless told otherwise.
-fn default_out(id: &str, build: impl std::fmt::Display) -> PathBuf {
-    PathBuf::from(".nsh/out").join(format!("{id}-{build}.nshpkg"))
+/// Writes the package `bytes` to `out`, the file the user named, or to
+/// `<id>-<build>.nshpkg` in the default output directory; where it is.
+fn write_signed(
+    out: Option<PathBuf>,
+    id: &str,
+    build: impl std::fmt::Display,
+    bytes: &[u8],
+) -> anyhow::Result<PathBuf> {
+    if let Some(out) = out {
+        write(&out, bytes)?;
+        return Ok(out);
+    }
+    let dir = crate::output_dir::of(None, Path::new(""))?;
+    let out = dir.join(format!("{id}-{build}.nshpkg"));
+    crate::output_dir::write(&dir, &out, bytes)?;
+    Ok(out)
 }
 
 /// `nsh publish <package>`: `package` signed again with another release key,
@@ -356,8 +369,7 @@ pub(crate) fn resign(
         .with_context(|| format!("{}", package.display()))?;
     let header = verify_signature(&signed)?;
     let app = header.app();
-    let out = out.unwrap_or_else(|| default_out(&app.id, app.build));
-    write(&out, &signed)?;
+    let out = write_signed(out, &app.id, app.build, &signed)?;
     println!(
         "{}: {} {} (build {}), signed again by {}, for runtime {} or newer",
         out.display(),
@@ -370,9 +382,10 @@ pub(crate) fn resign(
     Ok(())
 }
 
-/// Writes a bundle's source map to `path`, for [`symbolicate`].
-pub(crate) fn write_source_map(path: &Path, map: &str) -> anyhow::Result<()> {
-    write(path, map.as_bytes())?;
+/// Writes a bundle's source map to `path` in the output directory `out`, for
+/// [`symbolicate`].
+pub(crate) fn write_source_map(out: &Path, path: &Path, map: &str) -> anyhow::Result<()> {
+    crate::output_dir::write(out, path, map)?;
     crate::ui::done(format!(
         "wrote the source map to {} ({})",
         crate::ui::path(path),

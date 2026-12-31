@@ -168,15 +168,19 @@ mod app {
     };
 
     use super::Hashing;
-    use crate::Error;
+    use crate::{
+        Error,
+        install::{STAGING, installer_owned},
+    };
 
     /// Writes `app` (a directory or `.app`) into `out` as a patch's reference
     /// and returns its SHA-256: entries in byte order under `app/`, every mode,
-    /// owner and time the same. Skips AppleDouble files (`._<name>`) and what
-    /// the updater leaves in an app (`.nsh-updater-…`).
+    /// owner and time the same. Skips AppleDouble files (`._<name>`), what
+    /// the updater leaves in an app (`.nsh-updater-…`) and the uninstaller
+    /// that a Windows installer writes beside the app's files.
     pub fn base(app: &Path, out: impl Write) -> Result<String, Error> {
         let mut out = Hashing::new(out);
-        write_tree(app, "app", false, &mut out)?;
+        write_tree(app, "app", true, &mut out)?;
         Ok(out.finish()?)
     }
 
@@ -189,14 +193,14 @@ mod app {
             .and_then(|name| name.to_str())
             .ok_or_else(|| Error::Install(format!("{}: no file name", app.display())))?;
         let mut out = Hashing::new(out);
-        write_tree(app, name, true, &mut out)?;
+        write_tree(app, name, false, &mut out)?;
         Ok(out.finish()?)
     }
 
-    fn write_tree(root: &Path, name: &str, modes: bool, out: impl Write) -> Result<(), Error> {
+    fn write_tree(root: &Path, name: &str, base: bool, out: impl Write) -> Result<(), Error> {
         let mut tar = tar::Builder::new(out);
         tar.follow_symlinks(false);
-        append(&mut tar, root, name, modes)?;
+        append(&mut tar, root, name, base)?;
         tar.into_inner()?.flush()?;
         Ok(())
     }
@@ -212,11 +216,13 @@ mod app {
         header
     }
 
+    /// Appends `path` as `name`; for a `base`, without what an installed app
+    /// has and the publisher's copy of it has not.
     fn append<W: Write>(
         tar: &mut tar::Builder<W>,
         path: &Path,
         name: &str,
-        modes: bool,
+        base: bool,
     ) -> Result<(), Error> {
         let meta = fs::symlink_metadata(path)?;
         if meta.file_type().is_symlink() {
@@ -237,13 +243,17 @@ mod app {
                         path.display()
                     )));
                 };
-                if child.starts_with("._") || child.starts_with(crate::install::STAGING) {
+                let top = !name.contains('/');
+                if child.starts_with("._")
+                    || child.starts_with(STAGING)
+                    || (base && top && installer_owned(&entry))
+                {
                     continue;
                 }
-                append(tar, &path.join(child), &format!("{name}/{child}"), modes)?;
+                append(tar, &path.join(child), &format!("{name}/{child}"), base)?;
             }
         } else {
-            let mode = if modes && executable(&meta) {
+            let mode = if !base && executable(&meta) {
                 0o755
             } else {
                 0o644
@@ -517,12 +527,25 @@ mod tests {
         let two = app(&dir.join("two"), b"main v1", None);
         fs::rename(&two, dir.join("two/Renamed")).unwrap();
         let two = dir.join("two/Renamed");
-        // What the updater and macOS leave in an app does not count.
+        // What the updater, macOS and an installer leave in an app does not count.
         fs::write(two.join(".nsh-updater-old-pal"), b"x").unwrap();
         fs::write(two.join("assets/._app.js"), b"x").unwrap();
+        fs::write(two.join("unins000.exe"), b"x").unwrap();
+        fs::write(two.join("unins000.dat"), b"x").unwrap();
         let (mut a, mut b) = (Vec::new(), Vec::new());
         assert_eq!(base(&one, &mut a).unwrap(), base(&two, &mut b).unwrap());
         assert_eq!(a, b);
+        // An app that ships files of those names is installed with them.
+        let mut installed = Vec::new();
+        tree(&two, &mut installed).unwrap();
+        let mut entries = tar::Archive::new(&installed[..]);
+        assert!(
+            entries.entries().unwrap().any(|e| e
+                .unwrap()
+                .path()
+                .unwrap()
+                .ends_with("unins000.exe"))
+        );
         fs::write(two.join("pal"), b"main v2").unwrap();
         assert_ne!(
             base(&one, io::sink()).unwrap(),

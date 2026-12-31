@@ -167,6 +167,8 @@ runtime does not know: they are not granted there.
 
 Covers `fetch` (including every redirect), WebSockets, remote images (`<Image>`, `placeholder`, canvas images,
 `Image.getSize` / `Image.prefetch`), video and sound sources and raw TCP sockets (`net.connect`).
+Of the native platforms, only Android checks
+[redirects of videos and sounds](#redirects-of-videos-and-sounds).
 
 | Key | Type | Description |
 |---|---|---|
@@ -289,7 +291,9 @@ of one the web view may show: list a meeting service's host under `hosts` to emb
 ### `statusBar`
 
 `"statusBar": true` lets the app change the status bar (the `statusBar` of pages and dialogs in
-[`nsh/base`](../modules/nsh-base.md#status-bar), and `nsh.json`'s `"statusBar"` default).
+[`nsh/base`](../modules/nsh-base.md#status-bar), and `nsh.json`'s `"statusBar"` default), and hide the system's bars
+while a page or dialog fills the screen (`systemBarsHidden`): the status bar, Android's navigation bar and iOS's home
+indicator ([System bars](../modules/nsh-base.md#system-bars)).
 
 ### `clipboard`
 
@@ -435,7 +439,7 @@ if (host.available()) {
 | Files (`fs/promises`) | The promise rejects with `ERR_ACCESS_DENIED`, `permission` `"fs"` and `resource` the path; the disk is never touched. |
 | Processes (`process`) | `run` rejects, and `spawn` and `exit` throw, with `ERR_ACCESS_DENIED`, `permission` `"process"` and `resource` the command (`"exit"` for `exit`); no child starts. |
 | TCP socket (`net.connect`) | The promise rejects with `ERR_ACCESS_DENIED`, `permission` `"network"` and `resource` the `"host:port"`, before any DNS lookup. |
-| Window (`Window.open`, `<Window>`) | Throws `ERR_ACCESS_DENIED`, `permission` `"windows"` and `resource` the window's id; nothing opens. An attribute of `set()` not granted is left as it is, with a warning. |
+| Window (`Window.open`, `<Window>`) | Throws `ERR_ACCESS_DENIED`, `permission` `"windows"` and `resource` the window's id; nothing opens. An attribute of `set()` not granted is left as it is, with a warning. The main window of an app that declares no `<Window>` always opens, without the attributes it needs a grant for (click-through, `"screenSaver"`, a level `levels` leaves out), with a warning. |
 | WebSocket | The `websocket` module's `connect` rejects with `ERR_ACCESS_DENIED`, `permission` `"network"` and `resource` the URL; the global `WebSocket` fires `error` and then `close` (code 1006), as a connection that fails does. |
 
 The errors of the [standard modules](../modules/standard-modules.md#failures) carry `code` `"ERR_ACCESS_DENIED"`, so an
@@ -465,6 +469,24 @@ fetch GET https://evil.example.org/x is not granted: add `evil.example.org` to c
 
 Redirects are followed by NSH, not by the platform's HTTP stack, so every hop is checked against the capabilities. (A
 streamed request body is not sent twice, so a `307` / `308` redirect of a streamed upload fails.)
+
+#### Redirects of videos and sounds
+
+NSH checks the URL you give a `<Video>` or an `AudioPlayer` on every platform. The system's player then loads it, and
+what happens to a redirect depends on the platform:
+
+| Platform | A redirect to a host `network` does not grant |
+|---|---|
+| Android | Fails with `onError` (the player's `error` event); the other host is not asked. |
+| iOS, macOS, Windows, Linux | **Not checked**: the system's player follows it. |
+
+- On iOS, macOS, Windows and Linux, grant only media hosts whose redirects you trust.
+- On Android, a redirect to a granted host is followed before the media plays, and it takes a little longer to start.
+  While the media plays, a redirect to any other host fails, a granted one too.
+- An HLS stream's playlist may name segments on any host, and segments may redirect to any host. No native platform
+  checks those: Android checks the redirects of the playlist's own URL only.
+- On the web the browser loads media, under the published page's Content-Security-Policy ([Web](./web.md#deploy-it)).
+- An app that does not restrict `network` plays as the platform does, with no extra request.
 
 ### Where capabilities travel
 

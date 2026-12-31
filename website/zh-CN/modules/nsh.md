@@ -468,7 +468,7 @@ CSS 的环境变量让内容避开系统界面，可用于任何视图的内边�
 
 ### reservedRegions
 
-`reservedRegions()` 列出设备在安全区内保留的区域（Rust 中为 `reserved_regions()`），是响应式的 `readonly ReservedRegion[]`。每个区域有 `kind`：`"division"` 表示屏幕在此处分隔（折叠处），`"occlusion"` 表示有东西遮挡（摄像头）；`bounds` 以界面的点为单位，已包含可交互内容需要保持的边距。平台没有报告时列表为空。见[保留区域](../docs/device-and-environment.md#reserved-regions)。
+`reservedRegions()` 列出设备在安全区内保留的区域（Rust 中为 `reserved_regions()`），是响应式的 `readonly ReservedRegion[]`。每个区域有 `kind`：`"division"` 表示屏幕在此处分隔（折叠处），`"occlusion"` 表示有东西遮挡（摄像头）；`bounds` 以界面的点为单位：在 iOS 上已包含可交互内容需要保持的边距，在 Android 上是宿主传入的折痕本身，不含边距。平台没有报告时列表为空。见[保留区域](../docs/device-and-environment.md#reserved-regions)。
 
 <a id="keyboard-and-keyboardframe"></a>
 
@@ -1487,7 +1487,7 @@ button()
 
 - URL 必须是绝对地址（带 scheme）。会执行代码或访问应用自身数据的 URL，即 `javascript:`、`data:`、`blob:`、`file:`、`about:` 和 `asset:`，以及相对地址、文件路径（Windows 上的 `C:/…`）和 Windows 系统自己用于文件夹、搜索和帮助的 scheme（`shell:`、`search-ms:`），会让 Promise 以 `TypeError` reject。`openUrl` 从不抛出：所有失败都以 reject 报告。
 - 声明了能力的应用需要 `openUrl`：`"openUrl": true` 允许所有 scheme，`"openUrl": { "schemes": ["https", "mailto"] }` 只允许列出的 scheme；其他 URL 以一个 `Error` reject，其 `code` 为 `"ERR_ACCESS_DENIED"`，`permission` 为 `"openUrl"`，`resource` 为该 URL（见[沙箱与能力](../docs/sandbox-and-capabilities.md)）。在 Rust 中，`open_url` 对这些 URL 回答 `false`，并在日志中说明原因。
-- 嵌入它的应用先看到这个 URL，可以改由自己的路由处理（Swift `NshAppView.onOpenURL`、Java `NshView.setOpenUrlHandler`、Rust `AppView::host().handle_open_url`；见 [iOS](../docs/ios.md#应用打开的链接) 和 [Android](../docs/android.md#应用打开的链接)），此时 `opened` 为 `true`。
+- 嵌入它的应用先看到这个 URL，可以改由自己的路由处理（Swift `NshAppView.onOpenURL`、Java `NshView.setOpenUrlHandler`、Rust `AppView::host().handle_open_url`，Web 上是 `createPlayer` 的 `host` 中的 `openUrl`；见 [iOS](../docs/ios.md#应用打开的链接)、[Android](../docs/android.md#应用打开的链接) 和 [Web](../docs/web.md#应用打开的链接)），此时 `opened` 为 `true`。
 - 各平台用自己的方式打开：iOS 用 `UIApplication.open`（嵌入时是宿主应用的 application），Android 用 `ACTION_VIEW` Intent，macOS 用 `NSWorkspace`，Windows 用 `ShellExecuteW`，Linux 用 `GtkUriLauncher`，GPUI 用它的 `open_url`，Web 在新标签页中打开。`nsh test` 记录这些 URL，而不真正打开。
 - [`TextView`](../elements/text-view.md) 设置 `links="open"` 后，以同样的方式打开其中的链接。
 
@@ -1995,7 +1995,7 @@ set_clipboard_image(image.url.clone());
 readFiles(): Promise<string[]>;
 ```
 
-返回在文件管理器（访达、资源管理器、Files）里复制的文件和文件夹的 `file:` URL，按原顺序，没有时为 `[]`：与[文件拖放](../elements/view.md#桌面文件拖放)给出的 URL 相同。Rust：`clipboard_files()`。解析 URL 得到路径。Android 上是其他应用以 `content:` URI 放到剪贴板上的文件（包括 `writeImage` 放上的图片），拷贝到应用的缓存中。
+返回在文件管理器（访达、资源管理器、Files）里复制的文件和文件夹的 `file:` URL，按原顺序，没有时为 `[]`：与[文件拖放](../elements/view.md#桌面文件拖放)给出的 URL 相同。Rust：`clipboard_files()`。解析 URL 得到路径。iOS 和 Android 的剪贴板放的是文件内容而不是路径（Android 上为 `content:` URI，包括 `writeImage` 放上的图片），这时 URL 指向应用临时目录或缓存目录里的副本。iOS 上的图片（例如在“照片”里复制的照片）是图像而不是文件，用 [`Clipboard.readImage`](#clipboardreadimage) 读取。
 
 ```tsx tabs
 const files = await Clipboard.readFiles();
@@ -2286,7 +2286,7 @@ Rust 代码使用 `nsh_core::prelude` 的 `request_notification_permission`、`s
 await Notifications.show({ id: "sync", title: "Synced", body: "12 new photos", silent: true });
 ```
 
-`sound` 播放应用自带的声音来代替系统默认提示音，让用户分辨出这个应用的通知（例如新的客户消息）；`silent: true` 优先于它。传入打包的资源路径或导入的声音。`nsh package` 会把应用的声音复制到系统读取的位置：Apple 平台从 `Library/Sounds` 按文件名播放不超过 30 秒的 `.caf`、`.aiff`、`.wav`，所以每个声音的文件名要不同；Android 播放 `.ogg`、`.mp3`、`.wav` 原始资源，每个声音一个通知渠道，用户可在系统设置里修改；Linux 把文件交给通知服务（`sound-file`）。Windows（未打包的应用）、Web，以及找不到声音的平台播放默认提示音。
+`sound` 播放应用自带的声音来代替系统默认提示音，让用户分辨出这个应用的通知（例如新的客户消息）；`silent: true` 优先于它。传入打包的资源路径或导入的声音；指向应用资源之外的路径会以 `RangeError` 被 reject。`nsh package` 会把应用的声音复制到系统读取的位置：Apple 平台从 `Library/Sounds` 按文件名播放不超过 30 秒的 `.caf`、`.aiff`、`.wav`，所以每个声音的文件名要不同；Android 播放 `.ogg`、`.mp3`、`.wav` 原始资源，每个声音一个通知渠道，用户可在系统设置里修改；Linux 把文件交给通知服务（`sound-file`）。Windows（未打包的应用）、Web，以及找不到声音的平台播放默认提示音。
 
 ```tsx
 import ding from "./sounds/message.caf";
@@ -2484,7 +2484,7 @@ spawn(async {
 （id 确实存在、操作经用户确认）。NSH 只放行应用自己的 scheme、长度不超过 16 KB 的链接，并且从不自行导航：链接打开什么由应用决定。
 
 scheme 以字母开头，后面是字母、数字、`+`、`-` 或 `.`，按小写比较。Web、文件和系统应用的 scheme（`http`、`https`、`file`、
-`mailto`、`tel`、`sms` 等）在构建应用时会被拒绝。
+`tel`、`sms` 等）在构建应用时会被拒绝。邮件应用可以认领 `mailto`（见[邮件链接](#邮件链接)）。
 
 | 平台 | 应用如何认领 scheme |
 | --- | --- |
@@ -2492,7 +2492,28 @@ scheme 以字母开头，后面是字母、数字、`+`、`-` 或 `.`，按小�
 | iOS、Mac Catalyst | 应用 `Info.plist` 中的 `CFBundleURLTypes`；包括启动应用的链接和运行中到达的链接 |
 | Android | `nsh package` 写入清单的 `ACTION_VIEW` intent filter；Activity 以 `singleTask` 运行，链接会交给正在运行的应用 |
 | Windows | 应用每次启动时写入 `HKEY_CURRENT_USER\\Software\\Classes`；[MSIX](../docs/packaging.md#msix) 包则由清单声明（`windows.protocol`）。第二次启动会把 URL 交给正在运行的应用 |
-| Linux | 应用启动时在 `~/.local/share/applications` 写入带 `x-scheme-handler/<scheme>` 的桌面文件（`<应用 id>.desktop`）。安装器为本可执行文件放在那里的条目会保留，只补上它缺少的 scheme；属于应用另一份副本的条目不会改动。只有某个 scheme 还没有任何应用处理时，应用才设为它的默认处理程序。`nsh run` 以同样方式注册开发宿主。第二次启动会把 URL 交给正在运行的应用 |
+| Linux | 应用启动时检查其桌面文件（`<应用 id>.desktop`）是否声明了 `x-scheme-handler/<scheme>`。如果 `XDG_DATA_DIRS`（如 `/usr/share/applications`）中的系统级条目已指向本可执行文件并包含全部 scheme，则不再在 `~/.local/share/applications` 写入遮挡条目（并顺手清理旧的 NSH 生成副本）；否则在 `~/.local/share/applications/<应用 id>.desktop` 写入或更新。安装器或用户为本可执行文件放在那里的条目会保留，只补上它缺少的 scheme；属于应用另一份副本的条目不会改动。只有某个 scheme 还没有任何应用处理时，应用才设为它的默认处理程序。`nsh run` 以同样方式注册开发宿主。第二次启动会把 URL 交给正在运行的应用 |
+
+### 邮件链接
+
+邮件应用可以认领 `mailto`，也就是网页和其他应用里邮箱地址的 scheme：
+
+```json
+{ "schemes": ["myapp", "mailto"] }
+```
+
+`mailto:ada@example.com?subject=Hello` 这样的链接会交给同一个 `open` 监听器。任何网页都能写这样的链接，并带上收件人、主题和正文。
+请先把邮件显示给用户检查，附件由用户添加，邮件由用户发送。
+
+用哪个应用打开这些链接由用户选择：你的应用会成为其中一个候选，现在的默认应用不变。
+
+| 平台 | 用户在哪里选择 |
+| --- | --- |
+| macOS | “邮件”应用的设置：通用 › 默认的电子邮件阅读程序 |
+| Windows | 设置 › 应用 › 默认应用，应用第一次启动后就会列在里面。在 Windows 11 上，应用可以直接打开自己的那一页：`openUrl("ms-settings:defaultapps?registeredAppUser=com.example.mail")`，填应用的 id，也就是它在 `HKEY_CURRENT_USER\\Software\\RegisteredApplications` 中的名称。[MSIX](../docs/packaging.md#msix) 包改用 `registeredAUMID=` 和它的 Application User Model ID |
+| Linux | 桌面环境的设置，例如 GNOME 的“设置 › 应用 › 默认应用”。如果还没有应用打开这类链接，应用会成为默认应用 |
+| iOS | 设置 › App › 默认 App › 电子邮件。需要 Apple 先批准：向 Apple 申请 `com.apple.developer.mail-client` entitlement，再写入 [`ios.entitlements`](../docs/packaging.md#infoplist-键与-entitlements) |
+| Android | 系统的应用选择框，适用于用 `ACTION_VIEW` 打开的链接，浏览器就是这样打开的。其他应用写邮件时用的 `ACTION_SENDTO` 不会列出你的应用 |
 
 ### Web 链接
 
@@ -3269,7 +3290,7 @@ keymap.label(keymap.keystrokesFor("workspace::Search")[0]); // 显示动作的�
 - **内置上下文。** 默认表覆盖所有内置组件：`Editor`（及 `Editor && completing`）、`TextField`、`RichEditor`、`Slider`、`NumberInput`、`TimeField`、`Tabs`、`Select`、`Combobox`、`Listbox`、`Tree`、`DataTable`、`Calendar`、`EmojiPicker`、`Menu`、`MenuBar`、`CommandPalette`，以及 `Dialog`、`Popover`、`Sheet`、`Tooltip`（Escape 对应 `overlay::Dismiss`，可按上下文解绑）。各平台遵循自己的习惯：macOS 用 Command 与方向键组合（`cmd+left` 到行首，`ctrl+cmd+e` 重命名），不用功能键；Windows 和 Linux 用 `home`、`ctrl+home`、`f2`、`f12`。
 - **覆盖。** 表按顺序加载。后加载的、同一上下文里的同一按键会改绑它；值为 `null` 表示解绑。
 - **上下文。** 每节的 `context` 是一个谓词，从焦点元素开始向外逐个匹配它和祖先的 key context：名字（`Editor`）、`!`、`&&`、`||`、`key == value`、`key != value` 和括号。最内层有该按键绑定的上下文说了算，解绑也一样；没有 `context` 的绑定属于根，最后匹配。
-- **读取按键。** `keymap.keystrokesFor(name)` 按绑定顺序返回在根上运行该 action 的按键组合（默认表、已加载的表和 `bind` 的结果），格式与 `ActionEvent.keystroke` 相同（`"cmd+shift+k"`），没有按键时返回空数组；传给 `keymap.label` 即可在菜单或提示中显示。
+- **读取按键。** `keymap.keystrokesFor(name)` 按绑定顺序返回在根上运行该 action 的按键组合（默认表、已加载的表和 `bind` 的结果），格式与 `ActionEvent.keystroke` 相同（`"shift+cmd+k"`），没有按键时返回空数组；传给 `keymap.label` 即可在菜单或提示中显示。
 - **参数。** Action 可以写名字，也可以写 `[name, args]`；处理器收到 `{ action, args, keystroke }`。
 
 > [!NOTE]
@@ -3380,6 +3401,8 @@ iOS 与 macOS 一致（`mod` 是 Command），Android 与 Windows、Linux 一致
 
 快捷键适用于任何键盘布局：在西里尔或希腊字母布局下，`mod+k` 是美式布局中输入 K 的那个键，与菜单快捷键一致。
 
+在 iPhone 和 iPad 上，Command 加句点就是 Escape，供没有这个键的键盘使用。它触发 `escape` 的绑定，不会触发 `mod+.` 的绑定。
+
 对于无效的按键组合，`bind` 会抛出一个说明问题所在的 `TypeError`（`keymap.bind: invalid keystroke "cmd+kk": unknown key "kk"`），并拒绝系统保留的按键组合，应用因此永远无法让它们失效：
 
 | 平台 | 保留 |
@@ -3416,7 +3439,7 @@ on_key_with("mod+enter", KeyOptions { when: When::Always, ..KeyOptions::default(
 on_key_with("mod+e", KeyOptions { when: When::NotEditing, ..KeyOptions::default() }, move |_| archive());
 ```
 
-在 iOS 和 Android 上，输入法正在组字时用到的按键（选候选词、上屏）仍归输入法。在 GPUI 后端上，拥有键盘焦点的原生组件按文本输入框对待，因为它可能是文本编辑器。它先看到每个按键：它自己处理的按键不会到达绑定，它放过的按键交给在编辑文本时也会触发的绑定。
+在 iOS、Android 和 Linux 上，输入法正在组字时用到的按键（选候选词、上屏）仍归输入法。在 GPUI 后端上，拥有键盘焦点的原生组件按文本输入框对待，因为它可能是文本编辑器。它先看到每个按键：它自己处理的按键不会到达绑定，它放过的按键交给在编辑文本时也会触发的绑定。
 
 ### 运行哪个绑定
 

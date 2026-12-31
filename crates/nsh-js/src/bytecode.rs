@@ -28,7 +28,7 @@ pub fn quickjs_version() -> String {
 /// version). The test `engines_build_the_named_quickjs` holds them to the
 /// lockfile.
 #[cfg(test)]
-const ENGINES: &[(&str, &str)] = &[("quickjs-jit-sys", "0.15.3")];
+const ENGINES: &[(&str, &str)] = &[("quickjs-jit-sys", "0.15.5")];
 
 /// Module name every bundle is evaluated under; JS stack frames reference
 /// it as `bundle.js:LINE:COL`.

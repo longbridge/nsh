@@ -38,13 +38,13 @@ final class LegacySystemBars {
     /** {@code SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR}: dark icons on both bars. */
     static final int LIGHT_BARS = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
 
-    /** The light-bar flags of {@code decor}'s window that {@code mask} covers (below API 30). */
-    static int lightBars(View decor, int mask) {
+    /** The bar flags of {@code decor}'s window that {@code mask} covers. */
+    static int flags(View decor, int mask) {
         return decor.getSystemUiVisibility() & mask;
     }
 
-    /** Sets the light-bar flags {@code mask} covers on {@code decor}'s window to {@code flags} (below API 30). */
-    static void setLightBars(View decor, int flags, int mask) {
+    /** Sets the bar flags {@code mask} covers on {@code decor}'s window to {@code flags} (below API 30). */
+    static void setFlags(View decor, int flags, int mask) {
         decor.setSystemUiVisibility(decor.getSystemUiVisibility() & ~mask | flags & mask);
     }
 
@@ -61,6 +61,11 @@ final class LegacySystemBars {
         return (view.getWindowSystemUiVisibility() & View.SYSTEM_UI_FLAG_FULLSCREEN) != 0;
     }
 
+    /** Whether {@code view}'s window hides the navigation bar (below API 30). */
+    static boolean navigationBarHidden(View view) {
+        return (view.getWindowSystemUiVisibility() & View.SYSTEM_UI_FLAG_HIDE_NAVIGATION) != 0;
+    }
+
     /** Hides the navigation bar over {@code decor}'s window as {@code under}'s does (below API 30). */
     static void matchNavigationBar(View under, View decor) {
         int mask = View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE
@@ -68,6 +73,13 @@ final class LegacySystemBars {
         int flags = under.getWindowSystemUiVisibility();
         if ((flags & View.SYSTEM_UI_FLAG_HIDE_NAVIGATION) == 0) return;
         decor.setSystemUiVisibility(decor.getSystemUiVisibility() | flags & mask);
+    }
+
+    /** The navigation bar of {@code decor}'s window, hidden or shown (below API 30). */
+    static void navigationBar(View decor, boolean hidden) {
+        int bar = View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY;
+        int flags = decor.getSystemUiVisibility();
+        decor.setSystemUiVisibility(hidden ? flags | bar : flags & ~bar);
     }
 
     /**

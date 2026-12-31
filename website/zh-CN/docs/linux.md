@@ -184,7 +184,7 @@ app.connect_activate(|app| {
 ```
 
 TSX 应用用 [`<Window>` 和 `Window.open`](../modules/nsh-desktop.md#windows) 打开窗口：它们运行在应用唯一的 JS 运行时中，
-因此直接共享信号和模块。对话框、面板和弹出窗口相对其父窗口是临时窗口，所有窗口由窗口管理器摆放。
+因此直接共享信号和模块。对话框、面板和弹出窗口相对其父窗口是临时窗口；Wayland 上由合成器摆放所有窗口，X11 上则应用显式位置和 EWMH 窗口提示。
 
 原生组件通过 `AppView::register_component` 注册，见[原生组件](./native-components.md#在-linux-上注册rust)。
 `set_ui_sets(sets)` 设置每个引擎提供的 UI 集合：NSH 的（`nsh_base::registry()`）和你的 crate 的（`my_app::registry()`，
@@ -236,7 +236,7 @@ Web 视图是绘制在 NSH 视图之内的 WebKitGTK 页面：sheet、对话框�
 - **`mixBlendMode` 和 `backdropFilter`**（背景色仍会绘制）。背景模糊尚未实现；使用 GTK 4.22 copy 和 paste 节点的实验不属于当前渲染实现。
 - **窗口的 `backdrop`**：不绘制系统材质，窗口保留自身的背景。
 - **输入辅助视图**和**状态栏**（桌面上没有对应物）。
-- **无障碍**：`accessible` 分组、自定义 `accessibilityActions`；实时区域改为播报。
+- **无障碍**：`accessible` 分组；实时区域改为播报。自定义 `accessibilityActions` 通过 `GAction` 名称暴露且不包含 `label`（仅含 ASCII 字母、数字、`-` 和 `.` 且不以 `x-` 开头的名称原样暴露；其他名称会按十六进制编码为 `x-<hex>`，例如 `move_up` 变为 `x-6d6f76655f7570`，因此在 Linux 上建议使用 ASCII 字母、数字、`-` 和 `.` 命名）。
 
 ## 另见
 

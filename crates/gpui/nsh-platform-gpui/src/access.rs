@@ -166,7 +166,11 @@ fn groups_role(role: Role) -> bool {
 fn is_range(role: Role) -> bool {
     matches!(
         role,
-        Role::Slider | Role::ProgressIndicator | Role::SpinButton | Role::ScrollBar
+        Role::Slider
+            | Role::ProgressIndicator
+            | Role::SpinButton
+            | Role::ScrollBar
+            | Role::Splitter
     )
 }
 
@@ -180,6 +184,7 @@ fn focusable(role: Role) -> bool {
             | Role::PasswordInput
             | Role::SearchInput
             | Role::Slider
+            | Role::Splitter
             | Role::CheckBox
             | Role::ComboBox
             | Role::MenuItem
@@ -270,6 +275,7 @@ pub(crate) fn role_for(a: &Accessibility, kind: ViewKind, pressable: bool) -> Op
         AxRole::Dialog => Role::Dialog,
         AxRole::AlertDialog => Role::AlertDialog,
         AxRole::TabPanel => Role::TabPanel,
+        AxRole::Splitter => Role::Splitter,
     })
 }
 
@@ -537,6 +543,9 @@ fn describe(
     }
     if state.invalid {
         node.set_invalid(Invalid::True);
+    }
+    if state.required {
+        node.set_required();
     }
     let range = range_of(a, role);
     if let Some((min, max, now)) = range {
@@ -1723,6 +1732,33 @@ mod tests {
         assert_eq!(built(&root).top, [8, 10, 4, 6].map(|id| node_id(7, id)));
     }
 
+    /// A horizontal scroll view laid out right to left
+    /// (`ViewProps::right_to_left`) is read from its right.
+    #[test]
+    fn a_right_to_left_scroll_view_is_read_from_its_right() {
+        let root = view(0, ViewKind::View, Accessibility::default());
+        root.set_invalidate(Rc::new(|| {}));
+        let row = view(2, ViewKind::Scroll, Accessibility::default());
+        row.state_mut().scroll.as_mut().unwrap().horizontal = true;
+        row.insert_before(&root, None);
+        // The first two are one above the other: their right edges are the
+        // same but for rounding.
+        for (id, x, y, width) in [
+            (4, 220.33333, 0.0, 79.66668),
+            (6, 200.66667, 40.0, 99.333336),
+            (8, 100.0, 0.0, 60.0),
+            (10, 80.0, 40.0, 40.0),
+        ] {
+            let cell = pressable(id, Accessibility::default());
+            cell.state_mut().frame = crate::geom::rect(x, y, width, 40.0);
+            cell.insert_before(&row, None);
+        }
+        let read = || node(&built(&root), 2).children().to_vec();
+        assert_eq!(read(), [10, 8, 6, 4].map(|id| node_id(7, id)));
+        row.state_mut().props.right_to_left = true;
+        assert_eq!(read(), [4, 6, 8, 10].map(|id| node_id(7, id)));
+    }
+
     #[test]
     fn hierarchy() {
         let (root, all) = tree();
@@ -1787,12 +1823,15 @@ mod tests {
             (AxRole::Dialog, Role::Dialog),
             (AxRole::AlertDialog, Role::AlertDialog),
             (AxRole::TabPanel, Role::TabPanel),
+            (AxRole::Splitter, Role::Splitter),
         ] {
             assert_eq!(
                 role_for(&with_role(role), ViewKind::View, false),
                 Some(expected)
             );
         }
+        assert!(is_range(Role::Splitter));
+        assert!(focusable(Role::Splitter));
         let root = view(0, ViewKind::View, Accessibility::default());
         root.set_invalidate(Rc::new(|| {}));
         let toggle = pressable(
@@ -1892,6 +1931,7 @@ mod tests {
             Accessibility {
                 state: AccessibilityState {
                     invalid: true,
+                    required: true,
                     ..Default::default()
                 },
                 ..labelled("Password")
@@ -1915,6 +1955,7 @@ mod tests {
         assert_eq!(s.description(), Some("Volume"));
         assert!(s.is_busy());
         assert_eq!(s.invalid(), None);
+        assert!(!s.is_required());
         assert_eq!(s.live(), Some(Live::Assertive));
         assert!(s.supports_action(Action::Increment));
         assert!(!s.supports_action(Action::Decrement));
@@ -1936,6 +1977,8 @@ mod tests {
         assert!(f.supports_action(Action::SetValue));
         // Its content rejected by the app (ARIA's `aria-invalid`).
         assert_eq!(f.invalid(), Some(Invalid::True));
+        // Required before submission (ARIA's `aria-required`).
+        assert!(f.is_required());
     }
 
     /// `visibility: hidden` takes the view and its subtree out of the tree,

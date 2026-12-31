@@ -35,6 +35,8 @@ struct Node {
     disposed: bool,
     /// This node was explicitly removed from a parent via `remove_child`.
     removed: bool,
+    /// The last `captureKeys` sent for it named keys ([`Dom::keep_capture`]).
+    captures: bool,
     /// What effects gave it that the user can type over ([`Dom::edited`]).
     texts: Option<Box<Texts>>,
 }
@@ -87,6 +89,7 @@ impl Dom {
                 content: None,
                 disposed: false,
                 removed: false,
+                captures: false,
                 texts: None,
             },
         );
@@ -124,6 +127,7 @@ impl Dom {
                     content: None,
                     disposed: false,
                     removed: false,
+                    captures: false,
                     texts: None,
                 },
             );
@@ -396,6 +400,10 @@ impl Dom {
                 let value = value.call0()?;
                 self.flatten(value, previous, out, depth + 1)?;
             }
+            // An object (a tab's `<Icon>` outside its bar) or a symbol.
+            7 | 8 => self.warnings.borrow_mut().warn(
+                "a child that is not an element, text, array or function is not rendered".into(),
+            ),
             _ => {
                 let text = Value::checked(invoke(43, value.0, 0, 0, 0.0))?
                     .as_string()
@@ -617,6 +625,14 @@ impl Dom {
             })
         });
         true
+    }
+    /// Node at `slot` is given a key capture rule, one that names keys if
+    /// `keys`. Whether to send it: a view without a rule has none to take back.
+    fn keep_capture(&self, slot: usize, keys: bool) -> bool {
+        self.nodes
+            .borrow_mut()
+            .get_mut(slot)
+            .is_some_and(|node| std::mem::replace(&mut node.captures, keys) || keys)
     }
     /// The running effect returns prop `name` of the Rust component on `id`
     /// (of spec `spec`).
@@ -854,6 +870,12 @@ impl Dom {
                         } = &op
                     {
                         self.keep_text(slot, id, args.index(3)?.truthy().then_some(text))
+                    } else if let Op::SetProp {
+                        prop: Prop::KeyCapture(rule),
+                        ..
+                    } = &op
+                    {
+                        self.keep_capture(slot, !rule.is_none())
                     } else {
                         true
                     };

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crossbeam_channel::Receiver;
 use nsh_core::{ApproxTextEngine, MountBatch, MountItem, Size, element::Registry, prelude::*};
-use nsh_engine::{Engine, EngineConfig, Environment};
+use nsh_engine::{Bundle, Engine, EngineConfig, Environment, MountSink};
 
 use crate::ChannelSink;
 
@@ -506,6 +506,20 @@ pub(crate) fn start_with(
     ui_sets: Vec<Registry>,
     capabilities: Option<&str>,
 ) -> (Engine, Receiver<MountBatch>) {
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let engine = start_to(app, ui_sets, capabilities, ChannelSink(tx));
+    crate::wait_until(|| !rx.is_empty());
+    (engine, rx)
+}
+
+/// [`start_with`], handing what the engine sends to `sink`; it does not wait
+/// for the first batch.
+pub(crate) fn start_to(
+    app: &str,
+    ui_sets: Vec<Registry>,
+    capabilities: Option<&str>,
+    sink: impl MountSink,
+) -> Engine {
     static APPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!(
         "nsh-classes-{}-{}",
@@ -525,7 +539,6 @@ pub(crate) fn start_with(
     .unwrap();
     let described: Vec<_> = ui_sets.iter().map(Into::into).collect();
     let bytecode = nsh_js::compile_bytecode_with(&bundle.code, false, &described).unwrap();
-    let (tx, rx) = crossbeam_channel::unbounded();
     let config = EngineConfig {
         // SAFETY: compiled just now by this runtime.
         app: nsh_engine::App::Js(
@@ -560,9 +573,7 @@ pub(crate) fn start_with(
         login_item: None,
         data_dir: None,
     };
-    let engine = Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap();
-    crate::wait_until(|| !rx.is_empty());
-    (engine, rx)
+    Engine::start(config, || ApproxTextEngine, sink).unwrap()
 }
 
 /// The last text shown once one starts with `prefix` (or after 5 s).

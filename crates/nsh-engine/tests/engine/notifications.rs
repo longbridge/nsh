@@ -199,19 +199,19 @@ fn the_platform_answers_the_app() {
     assert!(commands.contains(&N::Permission { id: 0, ask: true }));
     assert!(commands.contains(&N::Show {
         id: 1,
-        notification: Notification::new("a", "T", "B"),
+        notification: Box::new(Notification::new("a", "T", "B")),
     }));
     assert!(commands.contains(&N::Show {
         id: 2,
-        notification: Notification::new("d", "T", "").sound("sounds/ding.caf"),
+        notification: Box::new(Notification::new("d", "T", "").sound("sounds/ding.caf")),
     }));
     assert!(commands.contains(&N::Show {
         id: 6,
-        notification: Notification::new("reply-to", "T", "").action("reply", "Reply"),
+        notification: Box::new(Notification::new("reply-to", "T", "").action("reply", "Reply")),
     }));
     assert!(commands.contains(&N::Show {
         id: 7,
-        notification: Notification::new("b", "T", "").silent(true),
+        notification: Box::new(Notification::new("b", "T", "").silent(true)),
     }));
     let icon = |name: &str| {
         commands.iter().find_map(|c| match c {

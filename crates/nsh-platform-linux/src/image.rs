@@ -426,6 +426,19 @@ fn images() -> &'static Images<Picture> {
     &IMAGES
 }
 
+/// How long a batch waits for the icons it shows ([`decode_icons`]): a frame
+/// at 120 Hz. A hundred of them take the decode threads a few milliseconds.
+/// A drawing that takes longer (nested deeply, or with text, whose first one
+/// loads the system's fonts) shows when it is done.
+const ICONS_WAIT: Duration = Duration::from_millis(8);
+
+/// Has `icons` decoded before the batch that shows them reaches the main
+/// thread (called on the engine's), which then finds them in memory as it
+/// mounts their views, in the frame of the text beside them.
+pub(crate) fn decode_icons(icons: Vec<Request>) {
+    images().prepare(icons, ICONS_WAIT);
+}
+
 /// Called with a load's picture (and the lease that keeps it) or error.
 type Done = Box<dyn FnOnce(Result<(Picture, Lease), String>)>;
 
@@ -743,6 +756,23 @@ struct Fade {
     duration: i64,
 }
 
+/// A picture an image view shows in place of its source's, and the source it
+/// came from.
+struct Previous {
+    picture: Picture,
+    _lease: Lease,
+    source: Option<ImageSource>,
+}
+
+/// Whether `source` is a pixel buffer (`ImageSrc::rgba`): each is an image of
+/// its own, never in memory when it is set, and often a frame of a live
+/// picture.
+fn is_pixels(source: Option<&ImageSource>) -> bool {
+    source
+        .and_then(|s| s.data.as_ref())
+        .is_some_and(|d| d.rgba().is_some())
+}
+
 /// What an image view shows.
 #[derive(Default)]
 pub(crate) struct ImageState {
@@ -754,6 +784,11 @@ pub(crate) struct ImageState {
     lease: Lease,
     /// The source's load running (a first one, or a larger size).
     load: Option<Load>,
+    /// The pixel buffer shown before this one, until this one is ready.
+    previous: Option<Box<Previous>>,
+    /// The first load of an earlier pixel buffer, and its generation: when
+    /// buffers come faster than they load, it still gets to its end.
+    earlier: Option<Box<(u64, ImageSource, Load)>>,
     /// Background stat check refreshing a cached unbundled file.
     refresh: Option<Refresh>,
     /// The placeholder's picture, until the image shows.
@@ -774,6 +809,55 @@ pub(crate) struct ImageState {
     /// The view's map / unmap handlers (start and pause playback) are
     /// connected.
     hooked: bool,
+}
+
+impl ImageState {
+    /// The source changes to `next`: from one pixel buffer to another, what
+    /// shows stays until the new one is ready, and so does the first load
+    /// that would show something newer.
+    fn keep_pixels(&mut self, next: Option<&ImageSource>) {
+        if !is_pixels(next) || !is_pixels(self.source.as_ref()) {
+            self.previous = None;
+            self.earlier = None;
+            return;
+        }
+        // Only its size is read from here on: the app's pixels go now.
+        if let Some(source) = self.source.as_mut() {
+            source.data = None;
+        }
+        if let Some(picture) = self.image.take() {
+            self.previous = Some(Box::new(Previous {
+                picture,
+                _lease: std::mem::take(&mut self.lease),
+                source: self.source.take(),
+            }));
+        } else if self.earlier.is_none()
+            && let (Some(source), Some(load)) = (self.source.take(), self.load.take())
+        {
+            self.earlier = Some(Box::new((self.generation, source, load)));
+        }
+    }
+
+    /// The load of an earlier source ended: its picture shows until the
+    /// source's is ready. Returns whether it does.
+    fn loaded_earlier(
+        &mut self,
+        generation: u64,
+        result: Result<(Picture, Lease), String>,
+    ) -> bool {
+        let Some(earlier) = self.earlier.take_if(|e| e.0 == generation) else {
+            return false;
+        };
+        let Ok((picture, lease)) = result else {
+            return false;
+        };
+        self.previous = Some(Box::new(Previous {
+            picture,
+            _lease: lease,
+            source: Some(earlier.1),
+        }));
+        true
+    }
 }
 
 /// Where an animation is in its timeline: pure bookkeeping, in monotonic
@@ -955,11 +1039,12 @@ pub(crate) fn set(
     mode: ResizeMode,
     options: &ImageOptions,
 ) {
-    {
+    let stays = {
         let mut s = view.state_mut();
         let image = s.image.get_or_insert_with(Box::default);
         let same_source = image.source.as_ref() == source;
         let same_placeholder = image.options.placeholder == options.placeholder;
+        let same_look = image.mode == mode && image.options == *options && image.fade.is_none();
         image.mode = mode;
         image.options = options.clone();
         if same_source && same_placeholder {
@@ -970,6 +1055,7 @@ pub(crate) fn set(
             return;
         }
         if !same_source {
+            image.keep_pixels(source);
             image.generation += 1;
             image.source = source.cloned();
             image.image = None;
@@ -988,8 +1074,12 @@ pub(crate) fn set(
             image.placeholder_lease = Lease::none();
             image.placeholder_load = None;
         }
+        same_look && image.image.is_none() && image.previous.is_some()
+    };
+    // The buffer before this one still shows as it did: nothing to draw yet.
+    if !stays {
+        view.changed();
     }
-    view.changed();
     let laid_out = {
         let frame = view.state().frame.size;
         frame.width.0 > 0.0 || frame.height.0 > 0.0
@@ -1368,9 +1458,20 @@ fn loaded(
     let (events, id, fades, hook) = {
         let mut s = view.state_mut();
         let (events, id) = (s.events, s.id);
-        let Some(image) = s.image.as_mut().filter(|i| i.generation == generation) else {
+        let Some(image) = s.image.as_mut() else {
             return;
         };
+        if image.generation != generation {
+            let changed = image.loaded_earlier(generation, result);
+            drop(s);
+            if changed {
+                view.changed();
+            }
+            return;
+        }
+        // A buffer replaces the one on screen at once, with no fade.
+        let replaces = image.previous.take().is_some();
+        image.earlier = None;
         image.load = None;
         let mut hook = false;
         match &result {
@@ -1390,7 +1491,7 @@ fn loaded(
                 let ms = image.options.fade_ms.unwrap_or(0.0);
                 image.alpha = 1.0;
                 image.fade = None;
-                if waited && ms > 0.0 {
+                if waited && !replaces && ms > 0.0 {
                     image.alpha = 0.0;
                     image.fade = Some(Fade {
                         start: None,
@@ -1654,6 +1755,18 @@ fn draw_one(
 /// `scale`: the surface's, fractional ones included.
 pub(crate) fn draw(snapshot: &gtk::Snapshot, state: &ViewState, scale: f32) {
     let Some(image) = &state.image else { return };
+    if let (None, Some(previous)) = (&image.image, &image.previous) {
+        let shown = (&previous.picture.texture, previous.picture.natural);
+        draw_one(
+            snapshot,
+            state,
+            image,
+            shown,
+            previous.source.as_ref(),
+            scale,
+        );
+        return;
+    }
     let fading = image.fade.is_some();
     if let Some(placeholder) = &image.placeholder
         && (image.image.is_none() || fading)
@@ -2050,21 +2163,21 @@ mod tests {
                 "it is sized for the target"
             );
 
-            assert!(!crate::transition::step_for_test(&view, 0.0));
+            assert!(!crate::transition::step_for_test(&surface, &view, 0.0));
             assert!(
-                !crate::transition::step_for_test(&view, 100.0),
+                !crate::transition::step_for_test(&surface, &view, 100.0),
                 "still on its way"
             );
             assert!(view.state().frame.size.width.0 < large.size.width.0);
             assert_eq!(target_size(&view), Some(large.size));
             assert!(
-                crate::transition::step_for_test(&view, 1000.0),
+                crate::transition::step_for_test(&surface, &view, 1000.0),
                 "the move landed"
             );
             assert_eq!(view.state().frame, large);
             assert_eq!(target_size(&view), Some(large.size));
             assert!(
-                !crate::transition::step_for_test(&view, 1100.0),
+                !crate::transition::step_for_test(&surface, &view, 1100.0),
                 "it lands once"
             );
 
@@ -2579,6 +2692,174 @@ mod tests {
         assert_eq!(scaling_filter((724.0, 362.0), (153.0, 140.0), 2.0), Linear);
     }
 
+    /// The source an `image()` of a buffer of one `pixel` repeated mounts.
+    fn pixels_source(pixel: [u8; 4]) -> ImageSource {
+        use nsh_core::{
+            ApproxTextEngine, Core, MountItem,
+            element::{ImageSrc, Root},
+            prelude::*,
+        };
+
+        thread_local! {
+            static SOURCE: RefCell<Option<ImageSrc>> = const { RefCell::new(None) };
+        }
+        #[component]
+        fn TestImage() -> impl IntoElement {
+            image(SOURCE.with_borrow_mut(|s| s.take().unwrap()))
+        }
+        SOURCE.set(Some(ImageSrc::rgba(4, 4, pixel.repeat(16))));
+        let mut core = Core::new(ApproxTextEngine, Size::new(Points(100.0), Points(100.0)));
+        core.mount_root(&Root::of::<TestImage>());
+        let batch = core.commit().unwrap();
+        batch
+            .items
+            .into_iter()
+            .find_map(|item| match item {
+                MountItem::Image { source, .. } => source,
+                _ => None,
+            })
+            .expect("an image")
+    }
+
+    #[test]
+    fn a_pixel_buffer_shows_until_the_next_one_is_ready() {
+        let _ = crate::gtk_test::run(a_pixel_buffer_shows_until_the_next_one_is_ready_inner);
+    }
+
+    fn a_pixel_buffer_shows_until_the_next_one_is_ready_inner() {
+        use nsh_core::{MountItem, ROOT_ID, ViewKind};
+
+        const NONE: [u8; 4] = [0; 4];
+
+        let surface = crate::gtk_test::surface();
+        crate::gtk_test::apply(
+            &surface,
+            &[
+                MountItem::Create {
+                    id: 2,
+                    kind: ViewKind::Image,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 2,
+                    frame: crate::gtk_test::frame(0.0, 0.0, 16.0, 16.0),
+                },
+            ],
+        );
+        let view = crate::gtk_test::view(&surface, 2);
+        let window = crate::gtk_test::show(&surface);
+        assert!(crate::gtk_test::wait_until(|| view.width() == 16));
+        // What the view draws in its middle: red, green, blue, alpha.
+        // Drawn here and now: GTK keeps what a widget drew until its next frame.
+        let center = || {
+            let snapshot = gtk::Snapshot::new();
+            draw(&snapshot, &view.state(), 1.0);
+            let Some(node) = snapshot.to_node() else {
+                return NONE;
+            };
+            let texture = window
+                .renderer()
+                .unwrap()
+                .render_texture(&node, Some(&graphene::Rect::new(0.0, 0.0, 16.0, 16.0)));
+            let mut downloader = gdk::TextureDownloader::new(&texture);
+            downloader.set_format(gdk::MemoryFormat::R8g8b8a8Premultiplied);
+            let (bytes, stride) = downloader.download_bytes();
+            let at = 8 * stride + 8 * 4;
+            <[u8; 4]>::try_from(&bytes[at..at + 4]).unwrap()
+        };
+        let wait = |done: &dyn Fn() -> bool| {
+            assert!(crate::gtk_test::wait_until(done), "the buffer never showed");
+        };
+
+        const RED: [u8; 4] = [255, 0, 0, 255];
+        const GREEN: [u8; 4] = [0, 255, 0, 255];
+        const BLUE: [u8; 4] = [0, 0, 255, 255];
+        let show = |source: &ImageSource, fade_ms: Option<f32>| {
+            let options = ImageOptions {
+                fade_ms,
+                ..Default::default()
+            };
+            set(&surface, &view, Some(source), ResizeMode::Stretch, &options);
+        };
+        let generation = || view.state().image.as_ref().unwrap().generation;
+        let settled = || {
+            let s = view.state();
+            let i = s.image.as_ref().unwrap();
+            i.image.is_some() && i.previous.is_none() && i.earlier.is_none()
+        };
+
+        show(&pixels_source(RED), None);
+        assert_eq!(center(), NONE);
+        wait(&settled);
+        assert_eq!(center(), RED);
+
+        // The next buffer loads on another thread: the last one stays, and
+        // the new one takes its place at once.
+        show(&pixels_source(GREEN), Some(10_000.0));
+        assert_eq!(center(), RED);
+        wait(&settled);
+        assert_eq!(center(), GREEN);
+
+        // Buffers that come faster than they load: the first of them still
+        // gets to show, whatever came after it.
+        show(&pixels_source(RED), None);
+        let first = generation();
+        show(&pixels_source(GREEN), None);
+        show(&pixels_source(BLUE), None);
+        assert_eq!(center(), GREEN);
+        loaded(
+            &surface,
+            &view,
+            first,
+            Ok((
+                Picture::still(texture(image::RgbaImage::from_pixel(
+                    4,
+                    4,
+                    image::Rgba(RED),
+                ))),
+                Lease::none(),
+            )),
+            true,
+        );
+        assert_eq!(center(), RED);
+        assert!(view.state().image.as_ref().unwrap().earlier.is_none());
+        wait(&settled);
+        assert_eq!(center(), BLUE);
+
+        // One that fails leaves nothing behind.
+        show(&pixels_source(RED), None);
+        assert_eq!(center(), BLUE);
+        let failed = Err("failed".to_owned());
+        loaded(&surface, &view, generation(), failed, true);
+        assert_eq!(center(), NONE);
+
+        // Another image clears the view, as it always did.
+        show(&pixels_source(RED), None);
+        wait(&settled);
+        let other = ImageSource {
+            uri: "asset:/missing.png".into(),
+            ..Default::default()
+        };
+        show(&other, None);
+        assert_eq!(center(), NONE);
+        show(&pixels_source(GREEN), None);
+        assert_eq!(center(), NONE);
+        wait(&settled);
+        set(
+            &surface,
+            &view,
+            None,
+            ResizeMode::Stretch,
+            &ImageOptions::default(),
+        );
+        assert_eq!(center(), NONE);
+        window.destroy();
+    }
+
     #[test]
     fn reloads_textures_shown_larger_or_much_smaller_than_decoded() {
         // Decoded at the bucket it wants, or a little larger: kept.
@@ -2818,5 +3099,159 @@ mod tests {
             budget.used() >> 20,
             memory().0
         );
+    }
+
+    /// An icon as an icon crate carries it: strokes of its own (`n`).
+    fn icon_uri(n: usize) -> String {
+        let (x, y) = (4 + n % 13, 3 + n % 17);
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' \
+             fill='none' stroke='rgb({},{},90)' stroke-width='2' stroke-linecap='round'>\
+             <path d='M{x} 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2'/><circle cx='9' cy='{y}' r='4'/>\
+             <path d='m22 {y}-5 5-3-3'/></svg>",
+            n % 251,
+            n / 251 % 251,
+        );
+        format!("data:image/svg+xml,{svg}")
+    }
+
+    fn icon(n: usize) -> ImageSource {
+        ImageSource {
+            uri: icon_uri(n).into(),
+            ..Default::default()
+        }
+        .inline()
+    }
+
+    #[nsh_core::prelude::component]
+    fn IconApp() -> impl nsh_core::prelude::IntoElement {
+        use nsh_core::prelude::*;
+        let next = signal(false);
+        view()
+            .size_full()
+            .on_press(move || next.set(true))
+            .child(image(move || icon_uri(if next.get() { 901 } else { 900 })).size(px(16.0)))
+            .child("beside")
+    }
+
+    /// An icon an app carries is in the view once its load starts, before
+    /// the frame that shows the text beside it: decoded on the way there,
+    /// not on the main thread.
+    #[test]
+    fn an_icon_is_there_in_the_frame_that_mounts_it() {
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            surface.start(nsh_engine::EngineConfig::new(
+                nsh_engine::Root::of::<IconApp>(),
+            ));
+            let window = crate::gtk_test::show(&surface);
+            // What the view has as soon as it asked for source `n`.
+            let asked = |n: usize| {
+                let uri = icon(n).uri;
+                let mut there = None;
+                assert!(crate::gtk_test::wait_until(|| {
+                    let mounter = surface.mounter.borrow();
+                    let view = mounter
+                        .views
+                        .values()
+                        .find(|view| view.kind() == nsh_core::ViewKind::Image);
+                    there = view.and_then(|view| {
+                        let state = view.state();
+                        let image = state.image.as_ref()?;
+                        let source = image.source.as_ref()?;
+                        (source.uri == uri && !image.deferred)
+                            .then(|| image.image.is_some() && image.load.is_none())
+                    });
+                    there.is_some()
+                }));
+                there
+            };
+            assert_eq!(asked(900), Some(true), "a new view's");
+            let pressed = surface
+                .mounter
+                .borrow()
+                .views
+                .values()
+                .find(|view| view.state().events.contains(EventKind::Press))
+                .map(NshView::id)
+                .expect("the pressed view");
+            surface.event(pressed, EventKind::Press, EventPayload::None);
+            assert_eq!(asked(901), Some(true), "another in the same view");
+            window.destroy();
+        });
+    }
+
+    /// The icons of a batch, new ones each time: what the main thread takes
+    /// to ask for them and how long the engine's holds the batch, against
+    /// decoding them where they are asked for.
+    #[test]
+    #[ignore = "a benchmark: run in release with --ignored --nocapture"]
+    fn bench_the_icons_of_a_batch() {
+        use std::time::Instant;
+
+        let request = |n: usize, side: f32| {
+            let source = icon(n);
+            let context = Context::default();
+            Request {
+                location: context.locate(&source).unwrap(),
+                context,
+                declared: None,
+                want: Want {
+                    size: size(Points(side), Points(side)),
+                    scale: 2.0,
+                    mode: ResizeMode::Contain,
+                },
+                frames: Frames::All,
+                priority: Priority::Visible,
+                progress: None,
+            }
+        };
+        let mut from = 10_000;
+        // The first loads what later ones share.
+        decode_icons(vec![request(from, 16.0)]);
+        for side in [16.0, 24.0, 64.0] {
+            for count in [1, 20, 200] {
+                let mut runs: Vec<_> = (0..21)
+                    .map(|_| {
+                        let icons: Vec<_> = (from + 1..=from + count)
+                            .map(|n| request(n, side))
+                            .collect();
+                        let here: Vec<_> = (from + count + 1..=from + 2 * count)
+                            .map(|n| request(n, side))
+                            .collect();
+                        from += 2 * count;
+                        let started = Instant::now();
+                        decode_icons(icons.clone());
+                        let held = started.elapsed();
+                        let started = Instant::now();
+                        let there = icons
+                            .iter()
+                            .filter(|r| images().cached(r).is_some())
+                            .count();
+                        let main = started.elapsed();
+                        let started = Instant::now();
+                        for request in &here {
+                            let Location::Memory(_, bytes) = &request.location else {
+                                unreachable!("an icon is in memory");
+                            };
+                            let longest = (side * 2.0) as u32;
+                            let target = Target {
+                                natural: Natural::of(bytes),
+                                longest,
+                                frames: Frames::All,
+                            };
+                            std::hint::black_box(decode(bytes, &target).unwrap());
+                        }
+                        (held, main, started.elapsed(), there)
+                    })
+                    .collect();
+                runs.sort();
+                let (held, main, inline, there) = runs[runs.len() / 2];
+                println!(
+                    "{count} icons at {}px: batch held {held:?} ({there} there), main thread {main:?} (decoding there: {inline:?})",
+                    side * 2.0
+                );
+            }
+        }
     }
 }

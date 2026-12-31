@@ -2,7 +2,7 @@ use nsh_core::{keymap::Keystroke, platform::Os, prelude::*};
 use nsh_platform_tui::{App, Handled, Input, Modifiers, Root};
 use ratatui_core::{backend::TestBackend, terminal::Terminal};
 
-use super::app::{draw_until, surface};
+use super::app::{draw_until, draw_until_still, surface};
 
 /// The Cell is in a focused control's reversed label (its `focus` style
 /// fill is the GUI's and draws nothing).
@@ -1127,6 +1127,56 @@ fn tab_stays_in_an_open_popup_until_escape_closes_it() {
     draw_until(&mut view, &mut terminal, &rx, "seen trigger After.");
 }
 
+/// A calendar before a control.
+#[component]
+fn CalendarBefore() -> impl IntoElement {
+    let seen = signal(String::new());
+    view()
+        .flex_1()
+        .child(text(move || format!("seen{}.", seen.get())))
+        .child(
+            nsh_base::calendar().default_value(nsh_base::Date::Single("2026-08-12".parse().ok())),
+        )
+        .child(stop("After", seen))
+}
+
+/// The terminal draws the updates of several keys at once and gives the
+/// focus to the last day only: the days' keys end as it leaves them.
+#[test]
+fn the_keys_of_a_calendar_end_after_days_passed_between_two_draws() {
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(60, 24)).unwrap();
+    view.load(App::Rust(Root::new::<CalendarBefore>(|| ())))
+        .unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "28");
+    // The day is the stop before `After`.
+    let shift = Modifiers {
+        shift: true,
+        ..Default::default()
+    };
+    view.handle(key("Tab", shift));
+    draw_until(&mut view, &mut terminal, &rx, "seen After.");
+    view.handle(key("Tab", shift));
+    draw_until_still(&mut view, &mut terminal, &rx);
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    for name in ["Right", "Left", "Right"] {
+        assert_eq!(view.handle(key(name, Modifiers::default())), Handled::Yes);
+        // An update of its own, not drawn yet.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    draw_until_still(&mut view, &mut terminal, &rx);
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    view.handle(key("Tab", Modifiers::default()));
+    draw_until(&mut view, &mut terminal, &rx, "seen After After.");
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    draw_until_still(&mut view, &mut terminal, &rx);
+    assert_eq!(
+        view.handle(key("PageDown", Modifiers::default())),
+        Handled::Ignored,
+        "the calendar still has the key"
+    );
+}
+
 /// A menu whose trigger has a tall stop beside it, level with the menu's
 /// items; what took the focus or was chosen, on screen.
 #[component]
@@ -1788,8 +1838,9 @@ fn another_portals_capture_does_not_take_a_sibling_portals_keys() {
 }
 
 /// A view that captures every key and listens, around a disabled view that
-/// does both and a focus stop of its own: the focused stop hears the key,
-/// the disabled view hears nothing, and the enabled ancestor still decides.
+/// does both and a portaled focus stop of its own: the focused stop hears
+/// the key, the disabled view hears nothing, and the enabled ancestor still
+/// decides.
 #[component]
 fn DisabledAncestorKeys() -> impl IntoElement {
     let heard = signal(String::from("none"));
@@ -1817,12 +1868,20 @@ fn DisabledAncestorKeys() -> impl IntoElement {
                     ))
                 })
                 .child(
-                    view()
+                    overlay()
+                        .absolute()
+                        .left(px(0.0))
+                        .top(px(0.0))
+                        .w(px(80.0))
                         .h(px(16.0))
-                        .focusable(true)
-                        .on_press(|_: &()| {})
-                        .on_focus(move |_: &()| focused.set("child".into()))
-                        .child(text("child")),
+                        .child(
+                            view()
+                                .h(px(16.0))
+                                .focusable(true)
+                                .on_press(|_: &()| {})
+                                .on_focus(move |_: &()| focused.set("child".into()))
+                                .child(text("child")),
+                        ),
                 ),
         )
         .child(
@@ -2192,4 +2251,81 @@ fn an_app_binding_of_ctrl_h_wins_over_the_diagnostics_prefix() {
     view.handle(key("e", Default::default()));
     draw_until(&mut view, &mut terminal, &rx, "Logs and errors");
     let _ = std::fs::remove_file(&path);
+}
+
+#[component]
+fn StaleRawKeyOnDisable() -> impl IntoElement {
+    let disabled = signal(false);
+    let focused = signal("none");
+    let heard = signal(String::from("none"));
+    let probes = signal(0);
+    on_key("ctrl+k", move |_| probes.update(|n| *n += 1));
+    view()
+        .flex_1()
+        .child(
+            view().disabled(disabled).child(
+                view()
+                    .h(px(16.0))
+                    .focusable(true)
+                    .on_focus(move |_: &()| {
+                        focused.set("child");
+                        disabled.set(true);
+                    })
+                    .on_key_down(move |e: &KeyEvent| heard.set(e.key.to_string()))
+                    .child(text("stale-child")),
+            ),
+        )
+        .child(
+            view().disabled(disabled).child(
+                view()
+                    .h(px(16.0))
+                    .focusable(true)
+                    .on_focus(move |_: &()| focused.set("sibling"))
+                    .child(text("stale-sibling")),
+            ),
+        )
+        .child(
+            view()
+                .h(px(16.0))
+                .focusable(true)
+                .on_focus(move |_: &()| focused.set("after"))
+                .child(text("after")),
+        )
+        .child(text(move || {
+            format!(
+                "dis:{} foc:{} heard:{} pr:{}",
+                disabled.get(),
+                focused.get(),
+                heard.get(),
+                probes.get()
+            )
+        }))
+}
+
+#[test]
+fn stale_raw_key_and_tab_skip_disabled_ancestor_before_redraw() {
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(60, 8)).unwrap();
+    view.load(App::Rust(Root::new::<StaleRawKeyOnDisable>(|| ())))
+        .unwrap();
+    draw_until(
+        &mut view,
+        &mut terminal,
+        &rx,
+        "dis:false foc:none heard:none pr:0",
+    );
+
+    assert_eq!(view.handle(key("Tab", Default::default())), Handled::Yes);
+    // Before render() runs reconcile(), catch_up_with_focus applies the batch
+    // that disabled both ancestors; raw_target must not dispatch KeyDown to it,
+    // and Tab must fall back to a live tree check and skip stale-sibling.
+    assert_eq!(view.handle(key("a", Default::default())), Handled::Ignored);
+    assert_eq!(view.handle(key("Tab", Default::default())), Handled::Yes);
+    view.handle(ctrl("k"));
+    draw_until(&mut view, &mut terminal, &rx, "pr:1");
+    let dump = super::dock::dump(&terminal);
+    assert!(
+        dump.contains("dis:true foc:after heard:none pr:1"),
+        "stale raw key or Tab reached disabled descendant:\n{dump}"
+    );
 }

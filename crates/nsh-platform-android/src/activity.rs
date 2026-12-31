@@ -115,7 +115,7 @@ static NEXT: AtomicI64 = AtomicI64::new(1);
 pub fn start_for_result(
     env: &mut JNIEnv<'_>,
     intent: &JObject<'_>,
-) -> impl Future<Output = Answer> + Send + 'static {
+) -> impl Future<Output = Answer> + Send + 'static + use<> {
     let (sender, receiver) = oneshot::channel();
     let key = NEXT.fetch_add(1, Ordering::Relaxed);
     PENDING

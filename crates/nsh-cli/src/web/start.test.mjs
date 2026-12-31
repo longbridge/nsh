@@ -147,6 +147,26 @@ test("the page keeps the spinner while the entry's side modules and code load", 
   assert.equal(status.hidden, true);
 });
 
+test("the page's host module answers for the player's host", async () => {
+  const hosted = async (members) => {
+    const module = `export const createHost = () => ({ prefix: "lb:", call: (name, args) => [name, args], ${members} });`;
+    const app = { host: `data:text/javascript,${encodeURIComponent(module)}` };
+    return (await start({ createPlayer: startingPlayer, app })).options.host;
+  };
+  const host = await hosted("openUrl(url) { return url.startsWith(this.prefix); }");
+  assert.deepEqual(host.call("echo", 1), ["echo", 1]);
+  assert.equal(host.openUrl("lb://quote/AAPL"), true);
+  assert.equal(host.openUrl("https://example.com/"), false);
+  // Without one of its own, the browser opens every URL.
+  assert.equal((await hosted("")).openUrl("lb://quote/AAPL"), undefined);
+});
+
+test("the development page hands the player the same host functions", async () => {
+  const dev = await readFile(new URL("dev.html", import.meta.url), "utf8");
+  const functions = (page) => /\bhost: \S+ \? (\{.+\}) : undefined,/.exec(page)[1];
+  assert.equal(functions(dev), functions(source));
+});
+
 test("an error the player reports while starting stays visible when the entry returns", async () => {
   const { status } = await start({
     createPlayer: (container, options) => ({

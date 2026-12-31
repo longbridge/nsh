@@ -485,6 +485,8 @@ final class Audio {
         float rate;
         boolean looped;
         MediaPlayer mp;
+        /** What {@link #mp} loads. */
+        private MediaSources media;
         boolean prepared;
         boolean playing;
         /** Resume was asked and the player has not started yet. */
@@ -564,6 +566,10 @@ final class Audio {
 
         void releasePlayer() {
             prepared = false;
+            if (media != null) {
+                media.cancel();
+                media = null;
+            }
             if (mp != null) {
                 MediaPlayer p = mp;
                 mp = null;
@@ -583,6 +589,13 @@ final class Audio {
         /** Makes the {@code MediaPlayer} and starts its load, once. */
         void ensure() {
             if (mp != null || failed || closed) return;
+            media = mounter.host.media(src);
+            load();
+        }
+
+        /** Makes the player of {@link #media}, in place of one that failed on its redirects. */
+        private void load() {
+            if (mp != null) mp.release();
             MediaPlayer p = new MediaPlayer();
             mp = p;
             atEnd = false;
@@ -625,15 +638,12 @@ final class Audio {
                 return false;
             });
             p.setOnErrorListener((m, what, extra) -> {
-                if (m == mp) fail("media error " + what + " (" + extra + ")");
+                if (m != mp) return true;
+                String message = "media error " + what + " (" + extra + ")";
+                if (prepared || !media.redirected(message, this::load, this::fail)) fail(message);
                 return true;
             });
-            try {
-                mounter.host.setMediaSource(p, src);
-                p.prepareAsync();
-            } catch (IOException | RuntimeException e) {
-                fail(String.valueOf(e.getMessage()));
-            }
+            media.prepare(p, this::fail);
         }
 
         /** Volume and loop, which can change at any time once prepared. */

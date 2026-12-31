@@ -12,7 +12,9 @@
 //!
 //! The window (sparse prefix sums over measured row deltas) renders one extra screen above
 //! and below the viewport, at most [`MAX_OVERSCAN`], less once its rows are
-//! laid out and cost many native views ([`ListState::update_cost`]). The core
+//! laid out and cost many native views ([`ListState::update_cost`]). A round
+//! about to add a burst of rows far taller than the estimate adds as many as
+//! fit at the size of the rows shown ([`ListState::burst_range`]). The core
 //! asks JS to bind cells with
 //! `__nsh_list(listId, [slot, index, …])`; JS updates a cell's content inside
 //! `batch` and then sets its `cellIndex` to confirm, and only confirmed cells
@@ -78,7 +80,7 @@
 //! their ranges are in its offsets, and the last one stops at the end of
 //! the list's content, as CSS `position: sticky` stops at its container's.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, ops::RangeInclusive};
 
 use rustc_hash::FxHashMap;
 
@@ -442,8 +444,15 @@ const MIN_OVERSCAN: f32 = 200.0;
 const URGENT_STEPS: f32 = 4.0;
 /// What the step [`ListState::urgent_span`] reads keeps of a longer one
 /// before it, per report, while the scroll goes the same way: one slow
-/// frame between fast ones does not shrink the span.
+/// frame between fast ones does not shrink the span. While paced views
+/// wait, the reports of a turn count as one.
 const LEAD_DECAY: f32 = 0.75;
+/// How many times the estimate the rows shown have to average for a round
+/// to count new rows at that length ([`ListState::burst_range`]).
+const BURST_TALL: f32 = 4.0;
+/// Views, by what the rows shown cost, a round's new rows have to come to
+/// for that: twice what a turn makes before views out of sight wait.
+const BURST_VIEWS: f32 = 2.0 * super::pace::PACE_AFTER as f32;
 /// Default `loadMoreThreshold`, in viewports.
 const END_THRESHOLD: f32 = 1.0;
 /// Default `loadMoreAtStartThreshold`, in viewports.
@@ -803,6 +812,9 @@ pub(super) struct ListState {
     /// The list's viewport grew since [`ListState::anchor_end`] last
     /// anchored the end: the platform clamps to an end that came nearer.
     pub(super) grew: bool,
+    /// How much longer than the content the platform was told it is
+    /// ([`ListState::hold_end`]).
+    pub(super) held: f32,
     /// Where the list rests ([`ListAlignment`]; an inverted list ignores it).
     pub(super) alignment: ListAlignment,
     /// `stickyHeaderIndices`, sorted.
@@ -832,6 +844,10 @@ pub(super) struct ListState {
     /// The most overscan on each side, in points: [`MAX_OVERSCAN`], less
     /// for costly rows ([`Self::update_cost`]).
     max_overscan: f32,
+    /// The mean main-axis size and views of the items shown, as of the last
+    /// [`Self::update_cost`]; zero before.
+    shown_size: f32,
+    shown_views: f32,
     /// A cell was laid out since [`Self::update_cost`] last costed the
     /// rows.
     cost_stale: bool,
@@ -872,7 +888,8 @@ pub(super) struct ListState {
     pub(super) cells_cross: f32,
     load_more_at: Option<u32>,
     /// The count `onLoadMoreAtStart` last fired at while the viewport has
-    /// stayed near the start; cleared when it leaves.
+    /// stayed near the start; cleared when it leaves, and when a new first
+    /// row arrives without changing the count ([`Self::reorder`]).
     load_more_at_start: Option<u32>,
     /// The list listens to `onLoadMoreAtStart`: an inverted one keeps its
     /// visible rows in place when scrolled away from its start, so the
@@ -907,9 +924,51 @@ pub(super) struct ListState {
     pub(super) paced: bool,
     /// The scroll step the platform reported last, in natural coordinates
     /// (its sign is the scroll direction), or a longer recent one in the
-    /// same direction, decayed ([`LEAD_DECAY`]). The core's own moves
-    /// (anchoring a splice, measured rows, following a pin) are not steps.
+    /// same direction, decayed ([`LEAD_DECAY`]). Decays to zero on idle
+    /// updates without new scroll reports. The core's own moves (anchoring
+    /// a splice, measured rows, following a pin) are not steps.
     lead: f32,
+    /// Last direction of travel (`true` toward higher indices, `false`
+    /// toward lower indices): preserved when [`Self::lead`] decays to zero
+    /// at rest so `prefetch` and `take_paced` do not flip direction.
+    forward: bool,
+    /// Per-turn scroll lead used by [`Self::sight_span`] when paced views
+    /// wait (`pace.waiting`): reflects the full coalesced displacement of
+    /// the scroll turn even on the first heavy-row turn that transitions
+    /// `pace.waiting` from empty to non-empty, without widening
+    /// [`Self::urgent_span`] on plain lists.
+    sight_lead: f32,
+    /// A jump longer than the viewport set `lead`; the next continuous
+    /// report starts over from zero instead of keeping it.
+    lead_jumped: bool,
+    /// The list went where it is by a jump: a scroll command, or a report
+    /// further than the viewport. Until its whole window is taken there, a
+    /// component's list limits the rows it binds a round
+    /// ([`Self::burst_range`]).
+    jumped: bool,
+    /// Rounds in a row that left part of the window for the next one, those
+    /// before since measured: each counts new rows shorter
+    /// ([`Self::burst_range`]).
+    burst_rounds: u8,
+    /// Highest `Pace::turn` through which `Core::sight` widens to
+    /// [`Self::sight_span`] and `consume_turn_lead` keeps `lead` undecayed
+    /// across follow-up rounds of the same scrolling turn.
+    pub(super) sight_until: u64,
+    /// Scroll displacement accumulated since the last window update, in
+    /// natural coordinates (reset on reversal or jump). Always feeds
+    /// [`Self::sight_lead`]; also feeds [`Self::lead`] when
+    /// [`Self::turn_coalesced`] is set (while paced views wait).
+    turn_step: f32,
+    /// Whether any report in this turn arrived while paced views waited
+    /// (`pace.waiting`), so [`Self::turn_step`] should also update
+    /// [`Self::lead`].
+    turn_coalesced: bool,
+    /// A scroll report moved this list since the last window update.
+    turn_scrolled: bool,
+    /// The reports in this turn include a jump longer than the viewport; kept
+    /// for the whole turn so a small report after it cannot drop the jump and
+    /// inherit pre-jump lead.
+    turn_jumped: bool,
     /// Scroll that keeps the visible content in place after a splice or a
     /// change of columns.
     splice_anchor: f32,
@@ -986,8 +1045,11 @@ impl ListState {
             revealing: false,
             resized: false,
             grew: false,
+            held: 0.0,
             start_threshold: START_THRESHOLD,
             max_overscan: MAX_OVERSCAN,
+            shown_size: 0.0,
+            shown_views: 0.0,
             cost_stale: false,
             cost_first: false,
             windowed: false,
@@ -1011,6 +1073,16 @@ impl ListState {
             items_changed: false,
             paced: false,
             lead: 0.0,
+            forward: true,
+            sight_lead: 0.0,
+            lead_jumped: false,
+            jumped: false,
+            burst_rounds: 0,
+            sight_until: 0,
+            turn_step: 0.0,
+            turn_coalesced: false,
+            turn_scrolled: false,
+            turn_jumped: false,
             splice_anchor: 0.0,
             kept_item: None,
             pin: None,
@@ -1099,7 +1171,10 @@ impl ListState {
         let resized = viewport != self.viewport;
         self.viewport = viewport;
         let before = self.offset;
-        self.moved_to(offset - start, settled);
+        // A splice moved the offset already, not yet the view, as in
+        // [`Self::reported`].
+        let spliced = self.splice_anchor;
+        self.moved_to(offset - start + spliced, settled && spliced == 0.0);
         resized || before != self.offset
     }
 
@@ -1222,6 +1297,18 @@ impl ListState {
         self.prefetched = None;
         self.pin = None;
         self.reorder_sparse(diff);
+        // A page that comes in before the first row while as many rows go at
+        // the end keeps the count: still a page to `onLoadMoreAtStart`. Not
+        // for a list too short to leave the start, which would ask for page
+        // after page. Asked after the rows moved, which looked up where the
+        // measured ones went.
+        if self.loads_at_start
+            && self.load_more_at_start == Some(diff.new_len)
+            && self.blocks().total > self.viewport * (1.0 + self.start_threshold)
+            && diff.first_row_is_new()
+        {
+            self.load_more_at_start = None;
+        }
     }
 
     /// The first visible item that kept its order, and where it starts in
@@ -1628,12 +1715,56 @@ impl ListState {
     /// The platform reports its offset after applying `applied` of the
     /// issued scrolls: scrolls it has not applied yet still count, so a
     /// report that predates them does not move the window backwards.
-    pub(super) fn reported(&mut self, offset: f32, applied: u32) {
+    /// `coalesce`: true while paced views are waiting (`pace.waiting`), so
+    /// multiple scroll reports arriving before the next commit accumulate into
+    /// one turn step instead of each decaying `lead` on its own.
+    pub(super) fn reported_scroll(&mut self, offset: f32, applied: u32, coalesce: bool) {
         self.pending.retain(|&(n, _)| n > applied);
         // Any uncommitted splice anchor shifts the pending coordinate frame
         // after every already-issued scroll until `commit` emits its ScrollBy.
         let at = replay(offset, &self.pending) + self.splice_anchor;
-        self.moved_to(at, self.settled());
+        self.moved_to_with(at, self.settled(), coalesce);
+        if !self.pending.is_empty() {
+            self.land_in_place(offset, 0.0, &[]);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn reported(&mut self, offset: f32, applied: u32) {
+        self.reported_scroll(offset, applied, false);
+    }
+
+    /// Ends the pin of an animated scroll to where the list is already, with
+    /// nothing left to measure there: a platform reports no scroll that
+    /// moves nothing, so none may tell of the landing. The platform's last
+    /// report tells where that is (`offset` is where an animation goes),
+    /// with the scrolls sent since and the `anchor` to be sent, no further
+    /// than a platform scrolls. The last instant one of this commit's
+    /// `scrolls`, not sent yet, takes the list elsewhere first.
+    pub(super) fn land_in_place(&mut self, reported: f32, anchor: f32, scrolls: &[(f32, bool)]) {
+        // The view around a list in its parent's viewport scrolls, not it.
+        if !self.parent
+            && self.viewport > 0.0
+            && let Some(pin) = self.pin.filter(|pin| pin.animating)
+            && {
+                let jumped = scrolls.iter().rev().find(|(_, animated)| !animated);
+                let shown = jumped.map_or_else(
+                    || self.shown_offset(reported) + anchor,
+                    |&(offset, _)| offset,
+                );
+                (self.clamped(shown) - pin.at).abs() <= PIN_SLACK
+            }
+            && self.viewport_measured()
+        {
+            // The row it scrolled to may be out of the viewport and not
+            // measured yet: followed from here as after a landing.
+            let measured = self.unmeasured_target().is_none();
+            self.dirty |= !measured;
+            self.pin = (!measured).then_some(Pin {
+                animating: false,
+                ..pin
+            });
+        }
     }
 
     /// Where `reported`, the platform's last reported offset, shows the
@@ -1652,6 +1783,10 @@ impl ListState {
     /// applied, so a pinned target the list is away from was left by the
     /// user.
     fn moved_to(&mut self, at: f32, settled: bool) {
+        self.moved_to_with(at, settled, false);
+    }
+
+    fn moved_to_with(&mut self, at: f32, settled: bool, coalesce: bool) {
         // Within a platform's rounding of where the core put the list, the
         // core's own offset stands. Taking the rounded one instead leaves
         // the list a fraction short of where it went after each scroll,
@@ -1672,10 +1807,48 @@ impl ListState {
             }
             let step = at - self.offset;
             let step = if self.inverted { -step } else { step };
-            self.lead = next_lead(self.lead, step, self.viewport);
+            let first_in_turn = !self.turn_scrolled;
+            self.forward = step >= 0.0;
+            // A component's list binds its window whole and never paces it:
+            // the turn's steps have nothing to widen there.
+            self.turn_scrolled = self.paced;
+            self.jumped |= step.abs() > self.viewport;
+            self.burst_rounds = 0;
+            if !self.paced {
+                self.lead = next_lead(self.lead, step, self.viewport);
+            } else if self.viewport > 0.0 && step.abs() > self.viewport {
+                self.lead = 0.0;
+                self.sight_lead = 0.0;
+                self.lead_jumped = true;
+                self.turn_step = 0.0;
+                self.turn_coalesced = false;
+                self.turn_jumped = true;
+            } else if self.turn_jumped {
+                // Keep `turn_jumped` latched for the whole turn so a small
+                // report after a jump cannot inherit pre-jump fling `lead`.
+            } else {
+                if first_in_turn {
+                    self.turn_coalesced = coalesce;
+                }
+                if self.turn_step != 0.0 && step.signum() != self.turn_step.signum() {
+                    self.turn_step = step;
+                } else {
+                    self.turn_step += step;
+                }
+                if !self.turn_coalesced {
+                    // No views waiting on pacing at turn start: update `lead`
+                    // per report so plain lists keep their exact per-report
+                    // lookahead without double-applying decay.
+                    self.lead = next_lead(self.lead, step, self.viewport);
+                }
+            }
             if (at - self.offset).abs() > PIN_SLACK {
-                // Not a platform's rounding: the user scrolled.
-                self.moved_by_scroll = true;
+                // Not a platform's rounding: the user scrolled. But for a list
+                // that opens under a `contentInset`: the platform tells that
+                // it is at the start of that room, less than 0. One that was
+                // past its start (it opened at its end) was scrolled there.
+                self.moved_by_scroll |=
+                    self.offset > PIN_SLACK || (at + self.inset.0).abs() > PIN_SLACK;
                 self.kept_item = None;
             }
             self.offset = at;
@@ -1706,6 +1879,80 @@ impl ListState {
         }
     }
 
+    /// Whether a scroll report arrived since the last window update.
+    pub(super) fn has_turn_scroll(&self) -> bool {
+        self.turn_scrolled
+    }
+
+    /// Consumes the scroll reports received since the last window update and
+    /// arms one-step sight for `turn`: coalesced reports (`turn_step`, while
+    /// paced views wait) add up into one turn step, while a jump longer than
+    /// the viewport keeps lookahead cleared (`lead_jumped`) until a real step
+    /// follows. Idle updates without new scroll reports decay `lead` back to
+    /// zero while preserving [`Self::forward`].
+    fn consume_turn_lead(&mut self, turn: u64) {
+        if !self.turn_scrolled {
+            // Follow-up rounds of the same scrolling turn keep `lead`
+            // intact; any subsequent idle turn (or direct `update_window`
+            // with `turn == 0`) decays it immediately.
+            if turn != 0 && turn <= self.sight_until {
+                return;
+            }
+            if self.lead != 0.0 || self.sight_lead != 0.0 || self.lead_jumped {
+                self.lead *= 0.5;
+                if self.lead.abs() < 1.0 {
+                    self.lead = 0.0;
+                }
+                self.sight_lead *= 0.5;
+                if self.sight_lead.abs() < 1.0 {
+                    self.sight_lead = 0.0;
+                }
+                if self.lead == 0.0 && self.sight_lead == 0.0 {
+                    self.lead_jumped = false;
+                }
+            }
+            return;
+        }
+        self.turn_scrolled = false;
+        let step = std::mem::take(&mut self.turn_step);
+        let coalesced = std::mem::take(&mut self.turn_coalesced);
+        if std::mem::take(&mut self.turn_jumped) {
+            self.lead_jumped = true;
+            self.sight_until = 0;
+            return;
+        }
+        if step != 0.0 {
+            let clamped = if self.viewport > 0.0 {
+                step.clamp(-self.viewport, self.viewport)
+            } else {
+                step
+            };
+            self.sight_lead = next_lead(self.sight_lead, clamped, self.viewport);
+            if coalesced {
+                self.lead = next_lead(self.lead, clamped, self.viewport);
+            }
+            self.lead_jumped = false;
+        }
+        self.sight_until = turn;
+    }
+
+    /// The platform reported `ScrollEnd`: clear scroll lookahead and any
+    /// unconsumed scroll step queued in the same turn unless a new drag is
+    /// already underway, keeping [`Self::forward`] (which `moved_to_with`
+    /// already updated from the latest report).
+    pub(super) fn scroll_ended(&mut self) {
+        if !matches!(self.ownership, ScrollOwnership::Dragging) {
+            self.lead = 0.0;
+            self.sight_lead = 0.0;
+            self.lead_jumped = false;
+            self.sight_until = 0;
+            self.turn_step = 0.0;
+            self.turn_coalesced = false;
+            self.turn_jumped = false;
+            self.turn_scrolled = false;
+        }
+    }
+
     /// Keeps following `target` after a scroll command sent the list to
     /// `offset` (animated or not); `None` (a plain offset) ends the pin.
     pub(super) fn pin(&mut self, target: Option<PinTarget>, offset: f32, animated: bool) {
@@ -1713,6 +1960,7 @@ impl ListState {
         // lands may be near the start, and other rows are read there.
         self.moved_by_scroll = true;
         self.kept_item = None;
+        self.burst_rounds = 0;
         self.pin = target.map(|target| Pin {
             target,
             at: offset,
@@ -1836,8 +2084,8 @@ impl ListState {
 
     /// After measurements: where a pinned list goes for its target, which
     /// moved as estimated sizes became real ones. The pin ends once the
-    /// list is there and every item in the viewport is measured (nothing
-    /// visible can move it any more).
+    /// list is there and every item in the viewport and the target's row
+    /// are measured (nothing visible can move it any more).
     pub(super) fn follow_pin(&mut self, anchored: f32) -> Follow {
         let Some(mut pin) = self.pin else {
             return Follow::Stay;
@@ -1868,7 +2116,7 @@ impl ListState {
             self.jump(target);
         }
         pin.at = target;
-        self.pin = (!self.viewport_measured()).then_some(pin);
+        self.pin = (!self.viewport_measured() || self.unmeasured_target().is_some()).then_some(pin);
         if delta == 0.0 {
             Follow::Stay
         } else {
@@ -1879,6 +2127,25 @@ impl ListState {
     /// Whether a scroll command's target is still followed.
     pub(super) fn pinned(&self) -> bool {
         self.pin.is_some()
+    }
+
+    /// The items of the row `scrollToIndex` went to.
+    fn target_row(&self) -> Option<RangeInclusive<u32>> {
+        let PinTarget::Index { index, .. } = self.pin?.target else {
+            return None;
+        };
+        let first = self.row_of(index.min(self.count.checked_sub(1)?)) * self.columns;
+        let last = first.saturating_add(self.columns).min(self.count) - 1;
+        Some(first..=last)
+    }
+
+    /// The items of [`Self::target_row`] while one of them is not measured.
+    /// `viewOffset` may put the viewport far into a row, and the row's
+    /// estimate then ends above all that the window renders: it is bound
+    /// wherever it is, or its size would never be known.
+    fn unmeasured_target(&self) -> Option<RangeInclusive<u32>> {
+        self.target_row()
+            .filter(|row| row.clone().any(|i| !self.sizes.items.contains_key(&i)))
     }
 
     /// Whether every item overlapping the viewport has its measured size.
@@ -2363,6 +2630,12 @@ impl ListState {
         }
     }
 
+    /// Whether it has cells side by side that go from the left also right to
+    /// left: it is not mirrored. One cell a row has no order.
+    pub(super) fn cells_from_left(&self) -> bool {
+        self.parent || !self.horizontal && self.columns > 1
+    }
+
     /// Whether it shows mirrored (horizontal, right to left): its left and
     /// right content padding keep their sides on screen.
     pub(super) fn set_mirrored(&mut self, mirrored: bool) {
@@ -2552,19 +2825,26 @@ impl ListState {
         }
     }
 
-    /// Records the size of item `i` when it has none yet, without
-    /// scrolling: for a cell the window just bound to the row it already
-    /// shows (a cell that took back the row now at its index after the
-    /// items changed, [`Self::adopt_orphans`]). No render lays it out
-    /// again, so it is measured where it is placed, in the same commit, and
-    /// the rows after it move with it. The window was set from the
-    /// estimate: the list updates again in the next commit.
-    pub(super) fn measured_unknown(&mut self, i: u32, size: f32) {
+    /// Records the size of item `i` when it has none yet: for a cell the
+    /// window just bound to the row it already shows (a cell that took back
+    /// the row now at its index after the items changed,
+    /// [`Self::adopt_orphans`]). No render lays it out again, so it is
+    /// measured where it is placed, in the same commit, and the rows after
+    /// it move with it. The window was set from the estimate: the list
+    /// updates again in the next commit.
+    ///
+    /// Returns the scroll that keeps the rows being read in place, as
+    /// [`Self::measured`] does, for a row above the item that change kept in
+    /// place ([`Self::kept_item`]). The offset, and the end the list last
+    /// anchored to, moved by it already.
+    pub(super) fn measured_unknown(&mut self, i: u32, size: f32) -> f32 {
         if i >= self.count || size.is_nan() || self.sizes.items.contains_key(&i) {
-            return;
+            return 0.0;
         }
         let row = self.row_of(i);
+        let keep = self.above_kept_item(row) && self.keeps_visible_rows();
         let before = self.row_size(row);
+        let (end, leading) = (self.own_end(), self.leading());
         self.sizes.items.insert(i, size);
         let after = self.row_size(row);
         if after != before {
@@ -2573,6 +2853,16 @@ impl ListState {
                 .set(row, after as f64 - self.estimated as f64);
         }
         self.dirty = true;
+        if !keep {
+            return 0.0;
+        }
+        // Rows of a bottom-aligned list shorter than its viewport move up
+        // as it fills the space before them.
+        let scroll = after - before + (self.leading() - leading);
+        self.offset += scroll;
+        // NaN before the first anchoring, and stays so.
+        self.anchored_end += self.own_end() - end;
+        scroll
     }
 
     /// Records the size of an extra cell; returns the anchoring change as
@@ -2667,7 +2957,11 @@ impl ListState {
             // short of the end. Let the platform finish its drag and bounce
             // instead of sending a competing ScrollBy on every report.
             let settle = bottom && (0.0..=PIN_SLACK).contains(&distance);
-            if !opening && (was.is_nan() || distance > threshold || (end <= was && !settle)) {
+            // The new end and the old one shifted by `kept` round separately.
+            let grew_below = !revealing && distance >= 0.0 && end > was + kept + PIN_SLACK;
+            if !opening
+                && (was.is_nan() || distance > threshold || (end <= was && !settle && !grew_below))
+            {
                 return 0.0;
             }
             // A row growing under its own layout animation: the scroll
@@ -2708,6 +3002,24 @@ impl ListState {
         delta
     }
 
+    /// After [`ListState::anchor_end`]: works out how much longer than the
+    /// content the platform is told it is ([`ListState::held`]). A list that
+    /// waits for its last row's size scrolls once, to where the row really
+    /// ends; when its viewport grew meanwhile by more than the row's
+    /// estimate, a platform would clamp the offset first, and that scroll
+    /// count it twice.
+    ///
+    /// Not when rows went away until the content ends above the offset: no
+    /// row would show there, so the last one would never be measured.
+    pub(super) fn hold_end(&mut self) {
+        let shows_rows = self.offset < self.content_len();
+        self.held = if self.grew && shows_rows && !self.user_owns_scroll() {
+            (self.offset - self.end_offset()).max(0.0)
+        } else {
+            0.0
+        };
+    }
+
     /// Whether the last [`ListState::anchor_end`] left the end to an animated
     /// scroll, once: the core pins the end and sends the scroll.
     pub(super) fn take_animated_end(&mut self) -> bool {
@@ -2740,6 +3052,15 @@ impl ListState {
     /// follows it right away, and inverted lists anchor to it.
     pub(super) fn jump(&mut self, offset: f32) {
         self.offset = offset;
+        self.lead = 0.0;
+        self.sight_lead = 0.0;
+        self.lead_jumped = false;
+        self.jumped = true;
+        self.sight_until = 0;
+        self.turn_step = 0.0;
+        self.turn_coalesced = false;
+        self.turn_scrolled = false;
+        self.turn_jumped = false;
         if self.inverted {
             self.anchored_end = self.own_end();
         }
@@ -2880,6 +3201,74 @@ impl ListState {
         Some((first, last))
     }
 
+    /// The part of the window `start..end` (natural coordinates; the items
+    /// `first..=last`) a round takes when it would add a burst of items, with
+    /// the viewport at `at`. Rows with no size yet count at the estimate in
+    /// the window; here they count at the mean of the rows shown, walking
+    /// from the row that stays in place: the target of an instant scroll, the
+    /// edge the list scrolls away from, or the end it rests at. The rest
+    /// waits for the next round, which knows their size. One very tall row
+    /// can keep the mean far above the rows that come, so every further round
+    /// counts them at a quarter of the round before, down to the estimate:
+    /// the window is whole after a few.
+    #[cold]
+    fn burst_range(&self, at: f32, start: f32, end: f32, (first, last): (u32, u32)) -> (u32, u32) {
+        let (first_row, last_row) = (self.row_of(first), self.row_of(last));
+        let body = self.blocks().body;
+        let row_at = |y: f32| {
+            self.find_row(f64::from((y - body).max(0.0)))
+                .clamp(first_row, last_row)
+        };
+        // An animated scroll's offset is still where the user reads.
+        let pinned = self.pin.filter(|pin| !pin.animating).map(|pin| {
+            self.row_of(match pin.target {
+                PinTarget::End => self.count - 1,
+                PinTarget::Index { index, .. } => index.min(self.count - 1),
+            })
+        });
+        let bottom = at + self.viewport;
+        let from = match pinned.filter(|row| (first_row..=last_row).contains(row)) {
+            Some(row) => row,
+            None if !self.jumped && self.lead < 0.0 => row_at(bottom),
+            None if bottom >= body + self.items_len() - PIN_SLACK => last_row,
+            None => row_at(at),
+        };
+
+        let cols = self.columns;
+        let items = &self.sizes.items;
+        let gap = self.main_gap();
+        let quarters = self.burst_rounds.saturating_sub(1);
+        let new_size = (self.shown_size * 0.25f32.powi(i32::from(quarters))).max(self.estimated);
+        // The rows of `rows` that fill `length`.
+        let fill = |rows: &mut dyn Iterator<Item = u32>, length: f32| {
+            let (mut filled, mut to) = (0.0, from);
+            for row in rows {
+                if filled >= length {
+                    break;
+                }
+                let start = row * cols;
+                let mut of_row = start..start.saturating_add(cols);
+                let measured = of_row.any(|i| items.contains_key(&i));
+                filled += gap
+                    + if measured {
+                        self.row_size(row)
+                    } else {
+                        new_size
+                    };
+                to = row;
+            }
+            to
+        };
+        let top = self.item_at(from * cols);
+        let down = fill(&mut (from..=last_row), end - top);
+        let up = fill(
+            &mut (first_row..=from).rev(),
+            top + self.row_size(from) - start,
+        );
+        let end = down.saturating_add(1).saturating_mul(cols);
+        (up * cols, end.min(self.count) - 1)
+    }
+
     /// How far beyond the viewport, on each side, items stay rendered.
     fn overscan(&self) -> f32 {
         (self.viewport * OVERSCAN).min(self.max_overscan)
@@ -2907,7 +3296,7 @@ impl ListState {
         if !self.cost_stale {
             return;
         }
-        let (mut views, mut length) = (0u64, 0.0f64);
+        let (mut views, mut length, mut items) = (0u64, 0.0f64, 0u32);
         for s in &self.slots {
             if let Some(i) = s.ready()
                 && s.views > 0
@@ -2915,6 +3304,7 @@ impl ListState {
             {
                 views += u64::from(s.views);
                 length += f64::from(size);
+                items += 1;
             }
         }
         // Cells laid out before they show their item or are measured count
@@ -2923,6 +3313,8 @@ impl ListState {
             return;
         }
         self.cost_stale = false;
+        self.shown_size = (length / f64::from(items)) as f32;
+        self.shown_views = views as f32 / items as f32;
         // Items side by side share their row's length.
         let length = length / f64::from(self.columns.max(1));
         let cap = (f64::from(OVERSCAN_VIEWS) * length / views as f64) as f32;
@@ -3059,7 +3451,21 @@ impl ListState {
     /// pushed to `binds`: cells whose item moved, and new ones in the
     /// viewport or just ahead of it (all of them unless `paced`). Returns
     /// the load-more events to raise.
+    #[cfg(test)]
     pub(super) fn update_window(&mut self, binds: &mut Vec<(u32, u32)>) -> Edges {
+        self.update_window_for_turn(binds, 0)
+    }
+
+    /// [`Self::update_window`] tagging any consumed scroll move with `turn`
+    /// (`Pace::turn`) so `Core::sight` widens only for the active scroll turn.
+    pub(super) fn update_window_for_turn(
+        &mut self,
+        binds: &mut Vec<(u32, u32)>,
+        turn: u64,
+    ) -> Edges {
+        if self.paced {
+            self.consume_turn_lead(turn);
+        }
         self.update_cost();
         self.dirty = false;
         // Cells whose item moved: the runtime learns their new index (cheap:
@@ -3084,20 +3490,61 @@ impl ListState {
                 .last()
                 .copied()
         });
-        let kept = std::mem::take(&mut self.kept);
-        let wanted = |i: u32| {
-            range.is_some_and(|(f, l)| (f..=l).contains(&i))
-                || sticky == Some(i)
-                || before == Some(i)
-                || kept.contains(&i)
-        };
-
+        let mut kept = std::mem::take(&mut self.kept);
+        let kept_len = kept.len();
+        // The row a scroll went to is kept rendered too until it is
+        // measured, also outside the window. An animated scroll goes by the
+        // estimate and is corrected as it lands.
+        if self.pin.is_some_and(|pin| !pin.animating)
+            && self
+                .target_row()
+                .is_some_and(|row| range.is_none_or(|(f, l)| *row.start() < f || l < *row.end()))
+            && let Some(target) = self.unmeasured_target()
+        {
+            kept.extend(target);
+        }
+        let mut shown = 0;
         for slot in 0..self.slots.len() as u32 {
-            if let Some(i) = self.slots[slot as usize].index
-                && !wanted(i)
-            {
+            let Some(i) = self.slots[slot as usize].index else {
+                continue;
+            };
+            if range.is_some_and(|(f, l)| (f..=l).contains(&i)) {
+                shown += 1;
+            } else if sticky != Some(i) && before != Some(i) && !kept.contains(&i) {
                 self.unbind(slot);
             }
+        }
+        // The items of the window that have no cell yet: most rounds none.
+        let new_items = range.map_or(0, |(first, last)| last - first + 1 - shown);
+        // Where rows are far taller than the estimate, a jump or a fling into
+        // rows never shown would add many times the rows that fit. A
+        // component's list binds what it adds within this commit, so an
+        // ordinary step takes them as they come.
+        let mut range = range;
+        let mut held = false;
+        if self.shown_size > self.estimated * BURST_TALL
+            && (self.paced || self.jumped)
+            && new_items as f32 * self.shown_views > BURST_VIEWS
+            && let Some((first, last)) = range
+        {
+            // Cells of the round before still to be measured: what they
+            // leave to fill is not known yet.
+            let waits = (first..=last)
+                .any(|i| self.by_index.contains_key(&i) && !self.sizes.items.contains_key(&i));
+            if !waits {
+                self.burst_rounds = self.burst_rounds.saturating_add(1);
+            }
+            let (from, to) = self.burst_range(at, start, end, (first, last));
+            // With nothing to add, what is left only touches the window.
+            held = (from, to) != (first, last)
+                && (waits || (from..=to).any(|i| !self.by_index.contains_key(&i)));
+            if held {
+                range = Some((from, to));
+            }
+        }
+        if !held {
+            self.jumped = false;
+            self.burst_rounds = 0;
         }
         // First the items whose own cell is free and still shows them (the
         // window shrank and grew back: a dock showed and went, the window
@@ -3157,7 +3604,9 @@ impl ListState {
             &[true, false]
         };
         for &own in passes {
-            if let Some((first, last)) = range {
+            if new_items > 0
+                && let Some((first, last)) = range
+            {
                 for i in first..=last {
                     bind(self, i, own);
                 }
@@ -3196,10 +3645,11 @@ impl ListState {
             }
         }
         binds[new..].sort_unstable_by_key(|b| b.1);
+        kept.truncate(kept_len);
         self.kept = kept;
         // The overscan binds the next round, once the viewport's rows are
         // laid out.
-        self.dirty |= hold;
+        self.dirty |= hold || held;
 
         let total = self.blocks().total;
         let near_end = at + self.viewport >= total - self.viewport * self.end_threshold;
@@ -3222,22 +3672,70 @@ impl ListState {
         edges
     }
 
+    /// How far ahead of the viewport in the scroll direction cells still
+    /// bind with the window: [`URGENT_STEPS`] of [`Self::lead`], at most the
+    /// overscan, and none after a jump longer than the viewport.
+    fn urgent_ahead(&self) -> f32 {
+        if self.lead_jumped || self.viewport <= 0.0 {
+            return 0.0;
+        }
+        let step = self.lead.abs();
+        if step <= self.viewport {
+            (URGENT_STEPS * step).min(self.overscan())
+        } else {
+            0.0
+        }
+    }
+
+    /// How far ahead of the viewport in the scroll direction views count as
+    /// showing for pacing (`pace.rs`): one step ([`super::cull::SIGHT_STEPS`],
+    /// matching scroll views) of [`Self::sight_lead`], at most the overscan,
+    /// and none after a jump longer than the viewport. Views further ahead in
+    /// the lookahead still materialize nearest-first within `PACE_VIEWS`.
+    fn sight_ahead(&self) -> f32 {
+        if self.lead_jumped || self.viewport <= 0.0 {
+            return 0.0;
+        }
+        let step = self.sight_lead.abs();
+        if step <= self.viewport {
+            (super::cull::SIGHT_STEPS * step).min(self.overscan())
+        } else {
+            0.0
+        }
+    }
+
     /// The span (natural coordinates) whose cells bind with the window:
     /// the viewport, and ahead of it in the scroll direction
     /// [`URGENT_STEPS`] steps (what the next frames of a fling show, by the
     /// time the rows bound now do). A step longer than the viewport is a
     /// jump: only the viewport.
     fn urgent_span(&self, at: f32) -> (f32, f32) {
-        let step = self.lead.abs();
-        let ahead = if step <= self.viewport {
-            (URGENT_STEPS * step).min(self.overscan())
-        } else {
-            0.0
-        };
+        let ahead = self.urgent_ahead();
         if self.lead > 0.0 {
             (at, at + self.viewport + ahead)
         } else {
             (at - ahead, at + self.viewport)
+        }
+    }
+
+    /// The span of content (main axis, content coordinates) whose views
+    /// count as showing for pacing on a scrolling turn: the viewport and
+    /// one scroll step ahead ([`Self::sight_ahead`]). Mirrored horizontal
+    /// lists keep the content's left-to-right coordinates here; an inverted
+    /// list's content direction is its natural lead negated.
+    pub(super) fn sight_span(&self, viewport: f32) -> (f32, f32) {
+        let ahead = self.sight_ahead();
+        let content_lead = if self.inverted {
+            -self.sight_lead
+        } else {
+            self.sight_lead
+        };
+        if content_lead > 0.0 {
+            (self.offset, self.offset + viewport + ahead)
+        } else if content_lead < 0.0 {
+            (self.offset - ahead, self.offset + viewport)
+        } else {
+            (self.offset, self.offset + viewport)
         }
     }
 
@@ -3277,7 +3775,7 @@ impl ListState {
     fn nearest_waiting(&self) -> Option<(u32, u32)> {
         let at = self.natural_offset();
         let (top, bottom) = (at, at + self.viewport);
-        let forward = self.lead >= 0.0;
+        let forward = self.forward;
         let mut best: Option<((bool, f32), u32, u32)> = None;
         for (slot, s) in self.slots.iter().enumerate() {
             let Some(i) = s.index else { continue };
@@ -3340,7 +3838,7 @@ impl ListState {
         let (first_row, last_row) = (self.row_of(first), self.row_of(last));
         let rows = self.row_of(self.count - 1) + 1;
         let ahead = PREFETCH_LOOKAHEAD;
-        let (from, to) = if self.lead < 0.0 {
+        let (from, to) = if !self.forward {
             (first_row > 0).then(|| (first_row.saturating_sub(ahead), first_row - 1))?
         } else {
             (last_row + 1 < rows)
@@ -4023,6 +4521,47 @@ mod tests {
     }
 
     #[test]
+    fn load_more_at_start_fires_for_a_page_that_keeps_the_count() {
+        let mut l = list(100, 50.0, 400.0);
+        l.loads_at_start = true;
+        let mut binds = Vec::new();
+        l.update_window(&mut binds);
+        l.reported(2000.0, 0);
+        l.update_window(&mut binds);
+        l.reported(100.0, 0);
+        assert!(l.update_window(&mut binds).start);
+        // An app that holds 100 rows: two arrive at the start and two leave
+        // at the end, and the list is still near its start.
+        let old: Vec<u64> = (0..100).collect();
+        let page: Vec<u64> = [100, 101].into_iter().chain(0..98).collect();
+        let diff = ListDiff::of_keys(old.into(), page.clone().into()).unwrap();
+        l.reorder(&diff);
+        // Keyed lists pair no rows until asked, and the page is told apart
+        // without pairing them all.
+        assert!(diff.is_lazy());
+        assert_eq!(l.offset, 200.0);
+        assert!(l.update_window(&mut binds).start);
+        assert!(!l.update_window(&mut binds).start);
+        // A row the list had, moved to the top, is no page.
+        let mut moved = page.clone();
+        let row = moved.remove(50);
+        moved.insert(0, row);
+        l.reorder(&ListDiff::of_keys(page.into(), moved.into()).unwrap());
+        assert!(!l.update_window(&mut binds).start);
+        // A list too short to leave its start would ask for page after page:
+        // it asks once.
+        let mut short = list(20, 50.0, 800.0);
+        short.loads_at_start = true;
+        short.update_window(&mut binds);
+        short.reported(100.0, 0);
+        assert!(short.update_window(&mut binds).start);
+        let old: Vec<u64> = (0..20).collect();
+        let page: Vec<u64> = [20, 21].into_iter().chain(0..18).collect();
+        short.reorder(&ListDiff::of_keys(old.into(), page.into()).unwrap());
+        assert!(!short.update_window(&mut binds).start);
+    }
+
+    #[test]
     fn load_more_at_start_fires_where_a_scroll_command_lands() {
         // `initialScrollIndex` near the start: the app put the list there.
         let mut l = list(100, 50.0, 400.0);
@@ -4215,6 +4754,52 @@ mod tests {
         l.splice(2, 0, 1);
         assert_eq!(l.anchor_end(0.0), 0.0);
         assert_eq!(l.to_content(l.item_at(0), 50.0), 250.0);
+    }
+
+    #[test]
+    fn a_list_that_opens_under_a_content_inset_does_not_load_at_the_start() {
+        let mut l = list(100, 50.0, 400.0);
+        let mut binds = Vec::new();
+        l.inset = (40.0, 0.0);
+        assert!(!l.update_window(&mut binds).start);
+        // The platform tells where the list opened: no scroll.
+        l.reported(-40.0, 0);
+        assert!(!l.update_window(&mut binds).start);
+        // Nor is one the room before the rows, which grows and goes.
+        l.inset = (60.0, 0.0);
+        l.reported(-60.0, 0);
+        assert!(!l.update_window(&mut binds).start);
+        l.inset = (0.0, 0.0);
+        l.reported(0.0, 0);
+        assert!(!l.update_window(&mut binds).start);
+        // The user scrolls, near the start as it is.
+        l.inset = (40.0, 0.0);
+        l.reported(-40.0, 0);
+        l.reported(-20.0, 0);
+        assert!(l.update_window(&mut binds).start);
+        // Pulled down past the start, too.
+        let mut pulled = list(100, 50.0, 400.0);
+        pulled.inset = (40.0, 0.0);
+        pulled.reported(-40.0, 0);
+        assert!(!pulled.update_window(&mut binds).start);
+        pulled.reported(-70.0, 0);
+        assert!(pulled.update_window(&mut binds).start);
+    }
+
+    #[test]
+    fn a_list_scrolled_from_its_end_to_its_start_at_once_loads_there() {
+        // One report, as from a wheel step or the Home key.
+        for inset in [0.0, 40.0] {
+            let mut l = list(10, 50.0, 400.0);
+            let mut binds = Vec::new();
+            l.inset = (inset, 0.0);
+            l.set_alignment(ListAlignment::Bottom);
+            l.anchor_end(0.0);
+            assert_eq!(l.offset, 100.0);
+            assert!(!l.update_window(&mut binds).start);
+            l.reported(-inset, 0);
+            assert!(l.update_window(&mut binds).start, "inset {inset}");
+        }
     }
 
     #[test]
@@ -4563,6 +5148,46 @@ mod tests {
         l.anchor_end(0.0);
         l.offset = l.own_end();
         l
+    }
+
+    #[test]
+    fn a_followed_list_stays_at_the_end_as_rows_trade_height() {
+        for revealing in [false, true] {
+            let mut l = followed_list();
+            let kept = l.measured(50, 30.0);
+            l.measured(99, 70.0);
+            l.offset += kept;
+            l.revealing = revealing;
+            let scroll = l.anchor_end(kept);
+            if revealing {
+                assert_eq!(scroll, 0.0);
+            } else {
+                assert_eq!(kept + scroll, 0.0);
+                assert_eq!(l.offset, l.own_end());
+            }
+        }
+    }
+
+    #[test]
+    fn a_followed_log_shows_the_new_row_when_it_drops_the_oldest() {
+        let mut l = followed_list();
+        l.splice(0, 1, 0);
+        l.splice(l.count, 0, 1);
+        lay_out(&mut l, &[]);
+        assert_eq!(l.offset, l.own_end());
+    }
+
+    #[test]
+    fn shrinking_rows_above_does_not_pull_a_reader_to_the_end() {
+        let mut l = list(4000, 47.1, 400.0);
+        l.set_follow_end(Some(50.0), false);
+        l.anchor_end(0.0);
+        for i in 0..3000 {
+            l.offset = l.own_end() - 30.0;
+            let kept = l.measured(i, if i % 2 == 0 { 33.3 } else { 33.4 });
+            l.offset += kept;
+            assert_eq!(l.anchor_end(kept), 0.0, "row {i}");
+        }
     }
 
     /// The last row grows by `by`: `end` moves away by that much.
@@ -6416,6 +7041,81 @@ mod tests {
         assert_eq!(l.sizes.items.len(), 0);
         assert!(l.sizes.row_deltas.blocks.is_empty());
         assert_eq!(l.row_prefix(N), N as f64 * 50.0);
+    }
+
+    #[test]
+    fn an_animated_pin_keeps_the_rows_in_view_bound() {
+        let mut l = list(15, 50.0, 800.0);
+        l.paced = true;
+        for i in 0..5 {
+            l.measured(i, 700.0);
+        }
+        l.offset = 2700.0; // rows 3 and 4 show
+        let mut binds = Vec::new();
+        l.update_window(&mut binds);
+        while l.take_paced(100, &mut binds) > 0 {}
+        let end = l.end_offset();
+        l.pin(Some(PinTarget::End), end, true);
+        l.update_window(&mut binds);
+        assert!(l.by_index.contains_key(&3) && l.by_index.contains_key(&4));
+    }
+
+    #[test]
+    fn an_animated_index_pin_keeps_the_rows_in_view_bound() {
+        let mut l = list(15, 50.0, 800.0);
+        l.paced = true;
+        for i in 0..5 {
+            l.measured(i, 700.0);
+        }
+        l.offset = 2700.0; // rows 3 and 4 show
+        let mut binds = Vec::new();
+        l.update_window(&mut binds);
+        while l.take_paced(100, &mut binds) > 0 {}
+        let target = l.offset_for_index(13, 0.0, 0.0);
+        l.pin(
+            Some(PinTarget::Index {
+                index: 13,
+                view_position: 0.0,
+                view_offset: 0.0,
+            }),
+            target,
+            true,
+        );
+        l.update_window(&mut binds);
+        assert!(l.by_index.contains_key(&3) && l.by_index.contains_key(&4));
+    }
+
+    #[test]
+    fn rows_inserted_in_view_keep_the_visible_rows_below_bound() {
+        let mut l = list(40, 50.0, 800.0);
+        for i in 0..30 {
+            l.measured(i, 300.0);
+        }
+        l.offset = 3000.0;
+        let mut binds = Vec::new();
+        l.update_window(&mut binds);
+        l.splice(11, 0, 9); // row 11 is now row 20, at 3750 of 3800
+        l.update_window(&mut binds);
+        assert!(l.by_index.contains_key(&20));
+    }
+
+    #[test]
+    fn scroll_ended_after_reverse_scroll_keeps_prefetch_direction() {
+        for coalesce in [false, true] {
+            let mut l = list(200, 50.0, 800.0);
+            let mut binds = Vec::new();
+            l.reported_scroll(5000.0, 0, coalesce);
+            l.update_window(&mut binds);
+            let _ = l.prefetch();
+            l.reported_scroll(4700.0, 0, coalesce);
+            l.scroll_ended();
+            l.update_window(&mut binds);
+            assert_eq!(
+                l.prefetch(),
+                [Some((72, 77)), None],
+                "coalesce={coalesce}: reverse scroll + ScrollEnd must prefetch above the viewport"
+            );
+        }
     }
 }
 

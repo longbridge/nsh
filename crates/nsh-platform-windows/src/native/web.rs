@@ -21,9 +21,11 @@
 //! `Hosted::focus` / `Hosted::blur` let Tab, Shift+Tab, `ref.focus()` and
 //! `ref.blur()` enter and leave the page, a click on nsh content returns
 //! focus to the window, Tab out of the page (`MoveFocusRequested`) hands
-//! off to the next or previous stop, and history shortcuts (`Alt+Left` /
-//! `Alt+Right`, Browser Back / Forward via `AcceleratorKeyPressed`, and
-//! mouse side buttons) navigate the page when it has history or forward
+//! off to the next or previous stop, the app's shortcuts (`keymap`) take the
+//! keys the page has first, and history shortcuts (`Alt+Left` /
+//! `Alt+Right`, Browser Back / Forward, both in one `AcceleratorKeyPressed`
+//! handler, and mouse side buttons) navigate the page when it has history or forward
+
 //! Back to [`crate::navigation::go_back`] in the web view's window. The
 //! page is rasterized at the window's
 //! scale (`RasterizationScale`); its bounds are where its view is in the
@@ -134,7 +136,7 @@ use webview2_com::{
     CallDevToolsProtocolMethodCompletedHandler, ContentLoadingEventHandler,
     CreateCoreWebView2CompositionControllerCompletedHandler,
     CreateCoreWebView2EnvironmentCompletedHandler, CursorChangedEventHandler,
-    DownloadStartingEventHandler, FocusChangedEventHandler,
+    DOMContentLoadedEventHandler, DownloadStartingEventHandler, FocusChangedEventHandler,
     Microsoft::Web::WebView2::Win32::{
         COREWEBVIEW2_COLOR, COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON,
         COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_HASH_MISMATCH,
@@ -206,8 +208,10 @@ use crate::{
     view::{Hosted, ItemPointer, NshView},
 };
 
-/// Lets pages talk to the app: `window.nsh.postMessage(data)`.
-const BRIDGE: &str = "window.nsh = window.nsh || { postMessage: function (data) { window.chrome.webview.postMessage(String(data)); } };";
+/// Lets pages talk to the app: `window.nsh.postMessage(data)`. Only the page
+/// itself, not its frames: WebView2 runs document scripts in those too, but
+/// raises `WebMessageReceived` for what the top-level document posts alone.
+const BRIDGE: &str = "if (window === window.top) { window.nsh = window.nsh || { postMessage: function (data) { window.chrome.webview.postMessage(String(data)); } }; }";
 
 const VK_LEFT: u16 = 0x25;
 const VK_RIGHT: u16 = 0x27;
@@ -269,6 +273,39 @@ fn accelerator_history_key(
     u16::try_from(vk)
         .ok()
         .and_then(|vk| history_key(vk, modifiers))
+}
+
+/// Where a key the page has goes ([`route_page_key`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PageKey {
+    /// One of the app's shortcuts took it.
+    Shortcut,
+    /// A history key no shortcut took.
+    History(History),
+    /// The page's.
+    Page,
+}
+
+/// Where a key the page has goes (`AcceleratorKeyPressed`): to one of the
+/// app's shortcuts first (`take`: whether one takes virtual key `vk`, an
+/// auto-repeat or not), then to the page's history; a key neither takes is
+/// the page's. Releases are the page's: a shortcut fires on its key down.
+fn route_page_key(
+    kind: COREWEBVIEW2_KEY_EVENT_KIND,
+    vk: u32,
+    status: COREWEBVIEW2_PHYSICAL_KEY_STATUS,
+    modifiers: Modifiers,
+    take: impl FnOnce(u16, bool) -> bool,
+) -> PageKey {
+    if !history_key_event_kind(kind) {
+        return PageKey::Page;
+    }
+    if let Ok(key) = u16::try_from(vk)
+        && take(key, status.WasKeyDown.as_bool())
+    {
+        return PageKey::Shortcut;
+    }
+    accelerator_history_key(kind, vk, status, modifiers).map_or(PageKey::Page, PageKey::History)
 }
 
 /// The history action a non-touch/pen mouse button names (`XBUTTON1` = 3,
@@ -962,6 +999,9 @@ pub(crate) struct WebItem {
     opening: RefCell<Vec<String>>,
     /// The navigation reported with `onLoadStart` and not ended yet.
     loading: RefCell<Option<Loading>>,
+    /// Whether the page shown runs scripts: it keeps the `javaScriptEnabled`
+    /// it was loaded with.
+    page_scripts: Cell<bool>,
     /// Where the last frame put it.
     at: Cell<Option<Placement>>,
     /// The controller's bounds applied (window pixels; `None`: hidden).
@@ -1023,6 +1063,7 @@ impl WebItem {
             defer_pending: Cell::new(0),
             opening: RefCell::default(),
             loading: RefCell::default(),
+            page_scripts: Cell::new(true),
             flushing_pending: Cell::new(false),
             scripts: RefCell::default(),
             scroll_script: RefCell::default(),
@@ -1719,6 +1760,20 @@ impl WebItem {
             Ok(())
         }));
         let weak = Rc::downgrade(self);
+        let parsed = DOMContentLoadedEventHandler::create(Box::new(move |sender, _| {
+            let (Some(item), Some(sender)) =
+                (weak.upgrade().filter(|item| item.is_active()), sender)
+            else {
+                return Ok(());
+            };
+            let none = None::<&ICoreWebView2ExecuteScriptCompletedHandler>;
+            for script in item.scripts_left() {
+                // SAFETY: a WebView2 call on the live web view, on its thread.
+                unsafe { sender.ExecuteScript(&HSTRING::from(script), none)? };
+            }
+            Ok(())
+        }));
+        let weak = Rc::downgrade(self);
         let completed = NavigationCompletedEventHandler::create(Box::new(move |sender, args| {
             let (Some(item), Some(sender), Some(args)) =
                 (weak.upgrade().filter(|item| item.is_active()), sender, args)
@@ -1827,6 +1882,9 @@ impl WebItem {
             let _ = webview.add_NewWindowRequested(&popup, &mut token);
             let _ = webview.add_NavigationStarting(&starting, &mut token);
             let _ = webview.add_ContentLoading(&committed, &mut token);
+            if let Ok(webview) = webview.cast::<ICoreWebView2_2>() {
+                let _ = webview.add_DOMContentLoaded(&parsed, &mut token);
+            }
             let _ = webview.add_NavigationCompleted(&completed, &mut token);
             let _ = webview.add_WebMessageReceived(&message, &mut token);
             let _ = webview.add_ProcessFailed(&failed, &mut token);
@@ -1847,7 +1905,11 @@ impl WebItem {
         if let Some(asked) = &asked {
             state.url.clone_from(asked);
         }
-        *self.loading.borrow_mut() = id.map(|id| Loading { id, asked });
+        *self.loading.borrow_mut() = id.map(|id| Loading {
+            id,
+            asked,
+            scripts: self.javascript_enabled(),
+        });
         self.emitter.emit(EventKind::LoadStart, || state.payload());
         self.emitter
             .emit(EventKind::NavigationStateChange, || state.payload());
@@ -1882,10 +1944,35 @@ impl WebItem {
     /// The page of navigation `id` replaced the one before it and is still
     /// loading, perhaps for long: its URL is the current one from now on.
     fn on_load_committed(&self, id: u64, state: impl FnOnce() -> Navigation) {
-        if self.is_loading(id) {
+        let started = match &*self.loading.borrow() {
+            Some(l) if l.id == id => Some(l.scripts),
+            _ => None,
+        };
+        self.page_scripts
+            .set(started.unwrap_or_else(|| self.javascript_enabled()));
+        if started.is_some() {
             self.emitter
                 .emit(EventKind::NavigationStateChange, || state().payload());
         }
+    }
+
+    /// Whether the page that is loaded next may run scripts.
+    fn javascript_enabled(&self) -> bool {
+        let applied = self.applied.borrow();
+        applied.as_ref().is_none_or(|p| p.javascript_enabled)
+    }
+
+    /// The document scripts to run again now that the document is parsed.
+    /// Those that wait for it do so with a listener, and in a page without
+    /// scripts Chromium calls none, the app's own included.
+    fn scripts_left(&self) -> Vec<String> {
+        let applied = self.applied.borrow();
+        let Some(p) = applied.as_ref().filter(|_| !self.page_scripts.get()) else {
+            return Vec::new();
+        };
+        let scroll = (!p.scrollable).then(|| scroll_style(false));
+        let injected = p.injected_js.as_deref().map(after_content);
+        scroll.into_iter().chain(injected).collect()
     }
 
     /// Navigation `id` ended without loading its page: the page shown is
@@ -2562,6 +2649,9 @@ impl WebItem {
             }
             Ok(())
         }));
+        // The window never hears the keys the page has: the app's shortcuts
+        // take theirs first, then the history keys go back and forward. One
+        // handler, so a key one of them took does nothing else.
         let weak = Rc::downgrade(self);
         let keys = AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
             let (Some(item), Some(args)) = (weak.upgrade().filter(|item| item.is_active()), args)
@@ -2581,9 +2671,20 @@ impl WebItem {
             {
                 return Ok(());
             }
-            if let Some(way) = accelerator_history_key(kind, vk, status, crate::window::modifiers())
-                && (item.dialog_shown() || item.handle_history(way))
-            {
+            let shortcut = |vk: u16, repeat: bool| {
+                let (Some(surface), Some((window, _))) = (item.surface.upgrade(), item.host.get())
+                else {
+                    return false;
+                };
+                crate::keymap::component_key(&surface, window, vk, repeat)
+            };
+            let handled =
+                match route_page_key(kind, vk, status, crate::window::modifiers(), shortcut) {
+                    PageKey::Shortcut => true,
+                    PageKey::History(way) => item.dialog_shown() || item.handle_history(way),
+                    PageKey::Page => false,
+                };
+            if handled {
                 // SAFETY: a WebView2 call on the event's live object.
                 let _ = unsafe { args.SetHandled(true) };
             }
@@ -3508,11 +3609,7 @@ impl WebItem {
         }
         if self.should_defer_actions() {
             if let Command::Evaluate { request, .. } = command
-                && !self
-                    .applied
-                    .borrow()
-                    .as_ref()
-                    .is_none_or(|p| p.javascript_enabled)
+                && !self.javascript_enabled()
             {
                 self.evaluations.reject_scripts_disabled(*request);
             } else {
@@ -3539,12 +3636,8 @@ impl WebItem {
         }
         match command {
             Command::Evaluate { request, script } => {
-                let scripts = self
-                    .applied
-                    .borrow()
-                    .as_ref()
-                    .is_none_or(|p| p.javascript_enabled);
-                self.evaluations.start(*request, script, scripts);
+                self.evaluations
+                    .start(*request, script, self.javascript_enabled());
                 return;
             }
             Command::CancelEvaluate { request } => {
@@ -5164,12 +5257,12 @@ fn html_filter_uri(base: &str) -> String {
 /// scrolling (a style on `html` and `body`; scripts still scroll it).
 fn scroll_style(enabled: bool) -> String {
     format!(
-        "(function () {{ var on = {enabled}; var id = 'nsh-no-scroll'; \
+        "if (window === window.top) {{ (function () {{ var on = {enabled}; var id = 'nsh-no-scroll'; \
          function apply() {{ var s = document.getElementById(id); \
          if (on) {{ if (s) s.remove(); return; }} \
          if (!s && document.documentElement) {{ s = document.createElement('style'); s.id = id; \
          s.textContent = 'html, body {{ overflow: hidden !important; }}'; document.documentElement.appendChild(s); }} }} \
-         if (document.documentElement) apply(); else document.addEventListener('readystatechange', apply, {{ once: true }}); }})();"
+         if (document.documentElement) apply(); else document.addEventListener('readystatechange', apply, {{ once: true }}); }})(); }}"
     )
 }
 
@@ -5180,6 +5273,10 @@ struct Loading {
     /// The URL the app itself asked for, when it did; `None` for a
     /// navigation the page or the user started, reload and history included.
     asked: Option<String>,
+    /// Whether its page runs scripts: WebView2 takes the setting as it starts
+    /// (each redirect is a start too), and a change on the way has to wait
+    /// for the next page.
+    scripts: bool,
 }
 
 /// The page's navigation state, as `WebViewNavigation`.
@@ -5725,6 +5822,23 @@ mod tests {
         assert!(after.contains("DOMContentLoaded") && after.contains("\ny()\n"));
     }
 
+    /// WebView2 runs document scripts in every frame, and a frame has no way
+    /// to the app.
+    #[test]
+    fn document_scripts_run_in_the_main_frame_only() {
+        for script in [
+            BRIDGE.to_owned(),
+            before_content("x()"),
+            after_content("x()"),
+            scroll_style(false),
+        ] {
+            assert!(
+                script.starts_with("if (window === window.top) {"),
+                "{script}"
+            );
+        }
+    }
+
     #[test]
     fn makes_navigation_payloads() {
         let state = Navigation {
@@ -6248,6 +6362,48 @@ mod tests {
         assert_eq!(navigations(&surface)[0].1, NEXT);
         item.on_load_failed(3, || page(NEXT, false));
         assert_eq!(navigations(&surface), []);
+    }
+
+    /// In a page without scripts nothing hears `DOMContentLoaded`: what the
+    /// document scripts leave to it runs from the host.
+    #[test]
+    fn a_page_without_scripts_gets_what_waits_for_its_document_from_the_host() {
+        let (_surface, item) = test_web_item();
+        let scripts = |on| {
+            *item.applied.borrow_mut() = Some(WebProps {
+                injected_js: Some("x()".into()),
+                injected_js_before: Some("y()".into()),
+                scrollable: false,
+                javascript_enabled: on,
+                ..WebProps::default()
+            });
+        };
+        let start = |id| item.on_load_started(Some(id), String::new(), Navigation::default());
+        let commit = |id| item.on_load_committed(id, Navigation::default);
+        scripts(true);
+        start(1);
+        commit(1);
+        assert!(item.scripts_left().is_empty());
+        // The page shown keeps its scripts, and one on its way gets them.
+        start(2);
+        scripts(false);
+        assert!(item.scripts_left().is_empty());
+        commit(2);
+        assert!(item.scripts_left().is_empty());
+        // The next goes without, unless they are back before a redirect.
+        for (redirected, left) in [
+            (false, vec![scroll_style(false), after_content("x()")]),
+            (true, vec![]),
+        ] {
+            scripts(false);
+            start(3);
+            scripts(true);
+            if redirected {
+                start(3);
+            }
+            commit(3);
+            assert_eq!(item.scripts_left(), left);
+        }
     }
 
     #[test]
@@ -9807,6 +9963,74 @@ mod tests {
         assert_eq!(history_button(0), None);
         assert_eq!(history_button(1), None);
         assert_eq!(history_button(2), None);
+    }
+
+    /// A key the page has goes to one of the app's shortcuts first, and a
+    /// shortcut that takes it leaves the page's history alone (`Alt+Left`
+    /// acts once); the shortcuts hear key downs only.
+    #[test]
+    fn the_apps_shortcuts_take_a_pages_key_before_its_history() {
+        use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_KEY_EVENT_KIND_KEY_UP;
+
+        let menu = COREWEBVIEW2_PHYSICAL_KEY_STATUS {
+            IsMenuKeyDown: BOOL(1),
+            ..Default::default()
+        };
+        let alt_left = |take: bool| {
+            let mut asked = None;
+            let way = route_page_key(
+                COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
+                u32::from(VK_LEFT),
+                menu,
+                Modifiers::default(),
+                |vk, repeat| {
+                    asked = Some((vk, repeat));
+                    take
+                },
+            );
+            (way, asked)
+        };
+        assert_eq!(alt_left(true), (PageKey::Shortcut, Some((VK_LEFT, false))));
+        assert_eq!(
+            alt_left(false),
+            (PageKey::History(History::Back), Some((VK_LEFT, false)))
+        );
+
+        // Ctrl+F: an app that binds it gets it, else the page finds.
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        let f = u32::from(b'F');
+        let down = COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN;
+        let status = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
+        assert_eq!(
+            route_page_key(down, f, status, ctrl, |_, _| true),
+            PageKey::Shortcut
+        );
+        assert_eq!(
+            route_page_key(down, f, status, ctrl, |_, _| false),
+            PageKey::Page
+        );
+
+        // An auto-repeat is asked as one; a release is the page's, unasked.
+        let held = COREWEBVIEW2_PHYSICAL_KEY_STATUS {
+            WasKeyDown: BOOL(1),
+            ..Default::default()
+        };
+        let mut repeat = None;
+        route_page_key(down, f, held, ctrl, |_, r| {
+            repeat = Some(r);
+            false
+        });
+        assert_eq!(repeat, Some(true));
+        let up = COREWEBVIEW2_KEY_EVENT_KIND_KEY_UP;
+        assert_eq!(
+            route_page_key(up, f, status, ctrl, |_, _| unreachable!(
+                "a release is not asked"
+            )),
+            PageKey::Page
+        );
     }
 
     #[test]

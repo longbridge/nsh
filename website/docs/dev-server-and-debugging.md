@@ -42,6 +42,7 @@ nsh dev App.tsx --server-only       # server only
 | `--port <port>` | Dev server port, replacing the previous NSH session on it. Default: the port this app had last, replacing its previous session, else the first free one from 8790. |
 | `--release` | Serve release builds of TSX (minified, no debug info, no hot updates). |
 | `--trace` | Log the time of every commit on the host (TSX apps). |
+| `--without-token` | Let every device on the network connect, without the app's token ([Devices on your network](#devices-on-your-network)). |
 
 What each target does:
 
@@ -91,7 +92,7 @@ nsh dev App.tsx --server-only
 ```text
 ✓ Built App.tsx (3.2 KB js, 9.8 KB bytecode, 21ms)
 → dev server ws://127.0.0.1:8790/ws
-  devices on this network: ws://192.168.1.20:8790/ws
+  devices on this network: ws://192.168.1.20:8790/ws?token=4f1d…
 ```
 
 | Flag | Description |
@@ -99,6 +100,7 @@ nsh dev App.tsx --server-only
 | `--port <port>` | Dev server port. As for `nsh run`; with `--server-only`, the default is 8790, replacing the previous NSH session on it. |
 | `--host <ipv4>` | IPv4 address to bind. Defaults to `0.0.0.0` for `--server-only` and `--target ios`, `android` or `web`, and `127.0.0.1` for local targets. With `--target android`, only `127.0.0.1` and `0.0.0.0` are supported (`adb reverse` forwards to this machine's `127.0.0.1`). |
 | `--release` | Serve release builds. |
+| `--without-token` | Let every device on the network connect, without the app's token ([Devices on your network](#devices-on-your-network)). |
 
 By default, `nsh dev --server-only` listens on every address of this computer (`0.0.0.0`), so phones and other machines on the network can
 connect. `nsh run` and `nsh dev` with a host on this computer (a window, the terminal, Catalyst) default to `127.0.0.1`;
@@ -107,14 +109,31 @@ with `--target ios`, `android` or `web` they default to every address, as `--ser
 Connect hosts to the printed URL:
 
 - **Your own iOS app**, linked with `NativeShellDev.xcframework`:
-  `try app.connectDevServer(URL(string: "ws://192.168.1.20:8790/ws")!)`. See [Embedding in iOS apps](./ios.md#development).
-- **Your own Android app**, with `nsh-dev.aar`: `nsh.connectDevServer("ws://192.168.1.20:8790/ws")`, or
+  `try app.connectDevServer(URL(string: "ws://192.168.1.20:8790/ws?token=4f1d…")!)`. See [Embedding in iOS apps](./ios.md#development).
+- **Your own Android app**, with `nsh-dev.aar`: `nsh.connectDevServer("ws://192.168.1.20:8790/ws?token=4f1d…")`, or
   `adb reverse tcp:8790 tcp:8790` and `ws://127.0.0.1:8790/ws`. See [Embedding in Android apps](./android.md#development).
 
 Any number of hosts can be connected at once; every build goes to all of them. A host that connects later receives the
 current build right away. A host that cannot run the app, because it lacks a UI set the app imports (a development
 host built for another app), gets no build: it shows why, and the terminal prints a `warn` line with the command that
 installs the app's host.
+
+### Devices on your network
+
+The addresses the terminal prints for your network end in `?token=…`. The token lets a device in: the dev server gives
+other machines the app only when they bring it, so copy the whole address. It belongs to the app and stays the same
+from one session to the next, so an address you put into your own app keeps working. Treat it as a secret: whoever has
+it can read the app's source while the dev server runs, so keep it out of a public repository.
+
+- `nsh run` and `nsh test` give the token to the devices they start the app on.
+- Hosts on this computer need none: windows, simulators, emulators, and Android devices over `adb reverse`.
+- In a browser on your phone, open the printed address once. The page keeps the token in a cookie, and the address bar
+  no longer shows it.
+
+When a device connects without the token, the terminal prints a `warn` line with its address. Give that device the
+printed address. If its address cannot carry the token, `--without-token` lets every device on the network in: anyone
+there can then read the app's source and connect as one of its hosts, so use it only on a network you trust. The
+connection is plain `ws://` and `http://`: the token keeps other devices out, and does not encrypt what is sent.
 
 > [!NOTE]
 > A device on the LAN needs to reach your computer on the dev server's port: same network, no firewall in between.
@@ -131,13 +150,18 @@ bundle otherwise. Several saves before you reload make one prompt with the lates
 form while you, or an agent, edit the code. A build error still shows the [error overlay](#the-error-overlay) at once, and
 the app keeps running the last build that worked.
 
+NSH builds once your files stop changing, so a branch switch, a formatter or an agent that writes many files makes one
+build rather than one per file. It waits for 200 ms without a change to TSX, assets and configuration, and for 500 ms
+without any change when Rust code changed too; files that never stop changing are built after 2 seconds. Rust code
+that changes while it builds is built once more when that build ends.
+
 Test sessions apply each build at once: `nsh test` runs its own, and a host `nsh test --attach` drives applies the build
 that waits before each step. The desktop hosts (macOS, Linux, Windows and the GPUI backend) ask first; iOS, Android, the web and the terminal
 host still apply each build as it comes.
 
 To have the desktop hosts apply each build as it comes too, run with `--auto-reload` (or set `NSH_AUTO_RELOAD=1`):
 `nsh run --auto-reload`, `nsh dev --auto-reload`. There is no prompt then, and a change to the app's Rust code restarts
-the app at once. It is off by default; use it for quick layout iteration, or as a way out when the prompt cannot be
+the app by itself. It is off by default; use it for quick layout iteration, or as a way out when the prompt cannot be
 reached.
 
 ## Rust edits
@@ -146,7 +170,7 @@ Rust is compiled: a change to an app's crate, or to a crate it depends on by pat
 that asks before reloading is connected, `nsh run` builds the new code while the running app stays open and usable, then
 the host shows the same **Update ready · Reload** prompt; reloading starts the app again with the new code. A build
 error is printed in the terminal and shown in the app, which keeps running; the next save that compiles offers the
-reload. Without such a host, `nsh run` restarts the app as soon as the code changed. The app's state starts afresh
+reload. Without such a host, `nsh run` restarts the app once the code stops changing. The app's state starts afresh
 after a restart; keep what must survive one in [storage](../modules/nsh.md#storage). In an app with TSX and Rust, TSX
 edits stay hot updates (below).
 
@@ -154,7 +178,8 @@ edits stay hot updates (below).
 
 TSX development builds keep one module per source file. When you save, NSH rebuilds, compares the modules with the last
 good build and sends a **patch** with only the modules that changed. The host applies it in place in well under a
-millisecond; from saving a file to seeing the change takes roughly 120 ms.
+millisecond; from saving a file to seeing the change takes roughly 300 ms, 200 ms of it
+waiting for the save's other files.
 
 What happens to your app:
 
@@ -203,7 +228,7 @@ Anything loaded from a dev server, `--release` or not, skips the runtime's harde
 ## Logs
 
 A Rust app logs with the `log` crate (`log::info!`, `log::warn!`, `log::error!`): `nsh run` shows the lines in its
-terminal, with the app's output, on the desktops and in the iOS simulator.
+terminal, with what the app prints (`println!`), on the desktops and in the iOS simulator.
 
 In TSX, `console.log`, `console.info`, `console.debug`, `console.warn` and `console.error` go to the native log with
 target `js`. While a host is connected, its log lines are forwarded to the terminal running `nsh run` / `nsh dev`: your
@@ -219,7 +244,8 @@ error iPhone 16 Pro: uncaught exception: TypeError: cannot read property 'id' of
 ```
 
 `console.log` formats values like a browser console: strings as they are, errors with their stack, functions by name,
-objects and arrays as JSON. When the host is not connected, its logs go to Xcode's console on iOS (when Xcode runs the
+objects and arrays as JSON. ANSI colors in a line (`\x1b[31m`) show on the terminal; other terminal control sequences
+are left out. When the host is not connected, its logs go to Xcode's console on iOS (when Xcode runs the
 app) and to `adb logcat` on Android; a packaged app's go to the platform's log
 ([A packaged app's logs](#a-packaged-apps-logs)).
 
@@ -281,15 +307,16 @@ exceptions and unhandled rejections. This works on macOS, iOS, Windows, Linux an
 
 #### Log files and levels on the desktop
 
-A packaged macOS, Windows or Linux app also writes its log lines to a file in its data directory, `logs/app.log`,
-beside the platform's log. An app can choose another directory for the files with `nsh.json` `logDir`
-([Project structure](./project-structure.md)); the table is the default:
+A packaged macOS, Windows or Linux app also writes its log lines to a file, `logs/app.log`, beside the platform's log.
+The file is in the app's data directory, and on Linux in its state directory, so a backup of the app's data takes no new
+logs with it. An app can choose another directory for the files with `nsh.json` `logDir`, and one that sets `dataDir` has them
+in `logs` there on every system ([Project structure](./project-structure.md)); the table is the default:
 
 | Platform | Log file |
 |---|---|
 | macOS | `~/Library/Application Support/<app id>/logs/app.log` |
 | Windows | `%APPDATA%\<app id>\logs\app.log` |
-| Linux | `$XDG_DATA_HOME/<app id>/logs/app.log` (`~/.local/share/<app id>/logs/app.log`) |
+| Linux | `$XDG_STATE_HOME/<app id>/logs/app.log` (`~/.local/state/<app id>/logs/app.log`) |
 
 Each line has the time in UTC, the level, the target and the message:
 `2026-11-12T08:30:05.123Z INFO  js: signed in`. At 5 MB the file becomes `app.1.log` and a new `app.log` starts; the
@@ -297,7 +324,10 @@ three files before it are kept (`app.1.log` to `app.3.log`). The app runs on as 
 
 `log_file()` in Rust and `process.logFile` in TSX give the file's path, so the app can attach it to a diagnostics
 report or offer to open its folder; it is `None` (`null`) where the lines go to the platform's log only (development
-hosts, embedding apps, mobile, the web).
+hosts, embedding apps, mobile, the web). A TSX app that reads the file with `fs`, or opens or
+reveals it, needs its directory in the `fs.read` [capability](../modules/standard-modules.md). `${dataDir}` does not
+cover the default on Linux; `${homeDir}/.local/state/<app id>/logs` does, except where `XDG_STATE_HOME` names another
+directory, as it does in a Flatpak.
 
 ```tsx tabs
 import process from "process";

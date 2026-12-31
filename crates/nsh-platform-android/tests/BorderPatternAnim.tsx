@@ -3,7 +3,7 @@ import { mount, signal, View } from "nsh";
 function App() {
   const big = signal(false);
   return (
-    <View testID="root" style={{ position: "absolute", left: 0, top: 0, width: 390, height: 844, backgroundColor: "#ffffff" }}>
+    <View testID="root" style={{ position: "absolute", left: 0, top: 0, right: 0, height: 844, backgroundColor: "#ffffff" }}>
       <View
         testID="anim_box"
         style={{

@@ -141,9 +141,9 @@ impl Net {
         status("Updating", format!("git repository `{url}`"));
         if is_clone_of(&repo, url) {
             // The same repository, asked for by another user or token.
-            git(Some(&repo), &["config", "remote.origin.url", url])?;
-            git(
-                Some(&repo),
+            git_in_clone(&repo, &["config", "remote.origin.url", url])?;
+            git_in_clone(
+                &repo,
                 &[
                     "fetch",
                     "--quiet",
@@ -154,7 +154,7 @@ impl Net {
                     "+refs/heads/*:refs/heads/*",
                 ],
             )?;
-            git(Some(&repo), &["remote", "set-head", "origin", "--auto"]).ok();
+            git_in_clone(&repo, &["remote", "set-head", "origin", "--auto"]).ok();
         } else {
             let _ = fs::remove_dir_all(&repo);
             fs::create_dir_all(repo.parent().expect("a repository has a parent"))?;
@@ -174,7 +174,7 @@ impl Net {
             .with_context(|| format!("cloning {url}"))?;
             // As written: Git makes a relative path absolute, and
             // `is_clone_of` compares it.
-            git(Some(&repo), &["config", "remote.origin.url", url])?;
+            git_in_clone(&repo, &["config", "remote.origin.url", url])?;
         }
         self.fetched.insert(url.to_owned());
         Ok(repo)
@@ -184,11 +184,7 @@ impl Net {
     fn repository_with(&mut self, url: &str, commit: &str) -> anyhow::Result<PathBuf> {
         let repo = self.root.join(".git").join(repo_dir(url));
         let has = |repo: &Path| {
-            git(
-                Some(repo),
-                &["cat-file", "-e", &format!("{commit}^{{commit}}")],
-            )
-            .is_ok()
+            git_in_clone(repo, &["cat-file", "-e", &format!("{commit}^{{commit}}")]).is_ok()
         };
         if is_clone_of(&repo, url) && has(&repo) {
             return Ok(repo);
@@ -257,8 +253,8 @@ impl Fetch for Net {
                 let repo = self.repository(url)?;
                 match reference {
                     Ref::Default => {
-                        let tags = git(
-                            Some(&repo),
+                        let tags = git_in_clone(
+                            &repo,
                             &[
                                 "for-each-ref",
                                 "--format=%(refname:strip=2) %(objectname) %(*objectname)",
@@ -270,7 +266,7 @@ impl Fetch for Net {
                             return Ok(versions);
                         }
                         // No versions: its default branch.
-                        let commit = git(Some(&repo), &["rev-parse", "HEAD^{commit}"])
+                        let commit = git_in_clone(&repo, &["rev-parse", "HEAD^{commit}"])
                             .with_context(|| format!("{url}: no default branch"))?;
                         Ok(vec![Candidate {
                             version: None,
@@ -280,8 +276,8 @@ impl Fetch for Net {
                         }])
                     }
                     Ref::Tag(tag) => {
-                        let commit = git(
-                            Some(&repo),
+                        let commit = git_in_clone(
+                            &repo,
                             &[
                                 "rev-parse",
                                 "--verify",
@@ -338,7 +334,7 @@ impl Fetch for Net {
             let commit = candidate.commit.as_deref().context("a commit")?;
             let repo = self.repository_with(url, commit)?;
             let manifest = format!("{commit}:{s}/Cargo.toml");
-            if git(Some(&repo), &["cat-file", "-e", &manifest]).is_ok() {
+            if git_in_clone(&repo, &["cat-file", "-e", &manifest]).is_ok() {
                 paths = vec!["Cargo.toml".to_owned(), s.clone()];
             } else {
                 sub = None;
@@ -391,10 +387,8 @@ impl Fetch for Net {
             Origin::Git { url, .. } => {
                 let commit = candidate.commit.as_deref().context("a commit")?;
                 let repo = self.repository_with(url, commit)?;
-                let mut archive = Command::new("git");
+                let mut archive = clone_command(&repo);
                 archive
-                    .arg("-C")
-                    .arg(&repo)
                     .args(["archive", "--format=tar", commit])
                     .args(&paths)
                     .env("GIT_TERMINAL_PROMPT", "0");
@@ -502,8 +496,8 @@ fn get(agent: &ureq::Agent, url: &str) -> anyhow::Result<Option<Vec<u8>>> {
 
 /// The commit `rev` names in `repo`.
 fn rev_commit(repo: &Path, rev: &str) -> anyhow::Result<String> {
-    git(
-        Some(repo),
+    git_in_clone(
+        repo,
         &[
             "rev-parse",
             "--verify",
@@ -518,7 +512,7 @@ fn rev_commit(repo: &Path, rev: &str) -> anyhow::Result<String> {
 /// two that differ in case for one.
 pub(crate) fn is_clone_of(repo: &Path, url: &str) -> bool {
     repo.join("HEAD").is_file()
-        && git(Some(repo), &["config", "--get", "remote.origin.url"])
+        && git_in_clone(repo, &["config", "--get", "remote.origin.url"])
             .is_ok_and(|origin| repo_dir(&origin) == repo_dir(url))
 }
 
@@ -530,7 +524,7 @@ fn cached_commit(repo: &Path, rev: &str) -> Option<String> {
     }
     let is_ref = |kind: &str| {
         let reference = format!("refs/{kind}/{rev}");
-        git(Some(repo), &["show-ref", "--verify", "--quiet", &reference]).is_ok()
+        git_in_clone(repo, &["show-ref", "--verify", "--quiet", &reference]).is_ok()
     };
     if is_ref("heads") || is_ref("tags") {
         return None;
@@ -541,7 +535,7 @@ fn cached_commit(repo: &Path, rev: &str) -> Option<String> {
 
 /// The directory of nsh's own nshm `name` ([`rust_app::OWN_NSHM`]) in a
 /// repository of nsh that `origin` is: `crates/<name>`.
-fn own_crate(name: &str, origin: &Origin) -> Option<String> {
+pub(super) fn own_crate(name: &str, origin: &Origin) -> Option<String> {
     (matches!(origin, Origin::Git { .. }) && rust_app::OWN_NSHM.contains(&name))
         .then(|| format!("crates/{name}"))
 }
@@ -738,10 +732,28 @@ fn checksum(bytes: &[u8]) -> String {
 /// kept unsigned, so fixtures and nshm plumbing don't pick up the user's
 /// signing configuration (a locked signing helper fails headless runs).
 pub(crate) fn git(dir: Option<&Path>, args: &[&str]) -> anyhow::Result<String> {
-    let mut cmd = Command::new("git");
+    let mut cmd = crate::git::command();
     if let Some(dir) = dir {
         cmd.arg("-C").arg(dir);
     }
+    output_of(cmd, args)
+}
+
+/// [`git`] in the bare clone `repo`.
+pub(crate) fn git_in_clone(repo: &Path, args: &[&str]) -> anyhow::Result<String> {
+    output_of(clone_command(repo), args)
+}
+
+/// `git` in the bare clone `repo`, named as the repository: where the user
+/// sets `safe.bareRepository` to `explicit`, Git refuses a bare repository it
+/// finds from the directory it runs in.
+fn clone_command(repo: &Path) -> Command {
+    let mut cmd = crate::git::command();
+    cmd.arg("-C").arg(repo).args(["--git-dir", "."]);
+    cmd
+}
+
+fn output_of(mut cmd: Command, args: &[&str]) -> anyhow::Result<String> {
     let out = cmd
         .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
         .args(args)

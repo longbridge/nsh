@@ -10,7 +10,10 @@
 use std::{
     path::Path,
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -25,15 +28,53 @@ use crate::{build, run::Target, ui};
 /// How long a host may take to start and connect.
 const CONNECT: Duration = Duration::from_secs(60);
 
+/// How many hosts a run may have open at once. Each is a process with an
+/// engine and a dev server of its own, and they stay until the test that
+/// opened them ends: a test opening apps in a loop filled the machine's
+/// memory, its time limit not counting the time hosts take to start.
+const MAX_HOSTS: usize = 32;
+
+/// The hosts a run has open.
+#[derive(Clone, Default)]
+struct Hosts(Arc<AtomicUsize>);
+
+impl Hosts {
+    /// A place for one more, or why there is none.
+    fn take(&self) -> Result<HostPlace, String> {
+        self.0
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |open| {
+                (open < MAX_HOSTS).then_some(open + 1)
+            })
+            .map_err(|open| {
+                format!(
+                    "{open} apps are open, the most a run has at once on this target, \
+                     as each is a process with its own memory: an app stays open until \
+                     the test that opened it ends (a `beforeAll`'s, until its block \
+                     does), so split the pages into separate tests"
+                )
+            })?;
+        Ok(HostPlace(self.0.clone()))
+    }
+}
+
+/// A host's place among [`Hosts`], given back as it drops.
+struct HostPlace(Arc<AtomicUsize>);
+
+impl Drop for HostPlace {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Starts the apps tests open on `target`'s host; `browser` is the one
 /// `--target web` runs them in (else the one found on this machine); `fps`
 /// has the host log its performance monitor's readings; `device` is the iOS
-/// simulator (name or UDID) or the Android device (its serial); `display` (one-based) is the display the
-/// macOS and GPUI hosts open their windows on (by default a secondary one
-/// when there is one: [`opens_on_a_display`]); `foreground` lets the apps of the
-/// hosts that run them in the background ([`runs_in_background`]) become the
-/// active app; `headless` keeps everything off this machine's screen
-/// ([`crate::headless`]).
+/// simulator (name or UDID) or the Android device (its serial); `display`
+/// (one-based) is the display the macOS, Windows and GPUI hosts open their
+/// windows on (by default a secondary one when there is one:
+/// [`opens_on_a_display`]); `foreground` lets the apps of the hosts that run
+/// them in the background ([`runs_in_background`]) become the active app;
+/// `headless` keeps everything off this machine's screen ([`crate::headless`]).
 #[allow(
     clippy::too_many_arguments,
     reason = "the flags of `nsh test --target`, one each"
@@ -92,8 +133,11 @@ pub(crate) fn starter(
     } else {
         OffScreen::No
     };
+    let hosts = Hosts::default();
     Ok(Arc::new(move |entry: &Path, options: &HostOptions| {
+        let place = hosts.take()?;
         start(
+            place,
             target,
             &host,
             entry,
@@ -161,11 +205,11 @@ pub(crate) fn runs_in_background(target: Target) -> bool {
 /// `--display`), at the size the test asks for on a smaller one too (its
 /// `--keep-window-size`): a test run keeps off the screen in use.
 pub(crate) fn opens_on_a_display(target: Target) -> bool {
-    matches!(target, Target::Macos | Target::Gpui)
+    matches!(target, Target::Macos | Target::Windows | Target::Gpui)
 }
 
 /// The error `--display` gives with any other target.
-pub(crate) const DISPLAY_TARGETS: &str = "--display goes with --target macos or gpui";
+pub(crate) const DISPLAY_TARGETS: &str = "--display goes with --target macos, windows or gpui";
 
 /// The error `--foreground` gives with any other target.
 pub(crate) const FOREGROUND_TARGETS: &str =
@@ -218,6 +262,9 @@ struct TestHost {
     /// drops, once `drop` has seen the host go.
     #[expect(dead_code, reason = "kept for its Drop guard")]
     data: DataDir,
+    /// Given back last, once the host is gone.
+    #[expect(dead_code, reason = "held while the host runs")]
+    place: HostPlace,
 }
 
 impl Host for TestHost {
@@ -245,12 +292,55 @@ impl Drop for TestHost {
     }
 }
 
+/// Appends the display, window-size, background and off-screen flags for a
+/// desktop test host.
+fn apply_window_args(
+    command: &mut Command,
+    target: Target,
+    display: Option<usize>,
+    foreground: bool,
+    off_screen: &OffScreen,
+    options: &HostOptions,
+) {
+    if opens_on_a_display(target) {
+        // Off the main screen, which the user works on: the display
+        // `--display` names, else a secondary one when there is one (the
+        // host knows the screens).
+        let display = display.map_or_else(|| "secondary".to_owned(), |n| n.to_string());
+        command.args(["--display", &display]);
+        // At the size the test opens the app at, on a display smaller than
+        // it too: the window would be fitted to the screen (AppKit and Win32
+        // shrink it as it opens), and the app would lay out in less room than
+        // the test expects.
+        command.arg("--keep-window-size");
+    }
+    // Never the active app: the keyboard stays with the app the user types
+    // in, and the agent's input goes to the window directly.
+    if runs_in_background(target) && !foreground {
+        command.arg("--background");
+    }
+    if target == Target::Gpui && cfg!(target_os = "linux") && std::env::var_os("DISPLAY").is_some()
+    {
+        // Screenshots read the window from the X server: under X11
+        // (Xwayland on a Wayland desktop).
+        command.env_remove("WAYLAND_DISPLAY");
+    }
+    off_screen.apply(command);
+    if let Some(size) = options.size {
+        command.args([
+            "--window-size",
+            &format!("{}x{}", size.width.0, size.height.0),
+        ]);
+    }
+}
+
 /// Builds `entry`, serves it in a test session and starts `host` on it.
 #[allow(
     clippy::too_many_arguments,
     reason = "the flags of `nsh test --target`, one each"
 )]
 fn start(
+    place: HostPlace,
     target: Target,
     host: &Path,
     entry: &Path,
@@ -310,36 +400,14 @@ fn start(
             .map_err(|e| format!("{e:#}"))?;
         command.args(config.macos_host_args(&dir.join(".nsh")));
     }
-    if opens_on_a_display(target) {
-        // Off the main screen, which the user works on: the display
-        // `--display` names, else a secondary one when there is one (the
-        // host knows the screens).
-        let display = display.map_or_else(|| "secondary".to_owned(), |n| n.to_string());
-        command.args(["--display", &display]);
-        // At the size the test opens the app at, on a display smaller than
-        // it too: the window would be fitted to the screen (AppKit shrinks
-        // it as it shows it), and the app would lay out in less room than
-        // the test expects.
-        command.arg("--keep-window-size");
-    }
-    // Never the active app: the keyboard stays with the app the user types
-    // in, and the agent's input goes to the window directly.
-    if runs_in_background(target) && !foreground {
-        command.arg("--background");
-    }
-    if target == Target::Gpui && cfg!(target_os = "linux") && std::env::var_os("DISPLAY").is_some()
-    {
-        // Screenshots read the window from the X server: under X11
-        // (Xwayland on a Wayland desktop).
-        command.env_remove("WAYLAND_DISPLAY");
-    }
-    off_screen.apply(&mut command);
-    if let Some(size) = options.size {
-        command.args([
-            "--window-size",
-            &format!("{}x{}", size.width.0, size.height.0),
-        ]);
-    }
+    apply_window_args(
+        &mut command,
+        target,
+        display,
+        foreground,
+        off_screen,
+        options,
+    );
     let (child, output) =
         ui::quiet(&mut command).map_err(|e| format!("cannot start {}: {e}", host.display()))?;
     #[cfg(windows)]
@@ -375,6 +443,7 @@ fn start(
         #[cfg(windows)]
         job,
         data,
+        place,
     })
 }
 
@@ -407,6 +476,7 @@ pub(crate) fn serve(
 ) -> Result<DevServer, String> {
     serve_on(
         "127.0.0.1:0".parse().expect("an address"),
+        None,
         entry,
         options,
         release,
@@ -415,9 +485,11 @@ pub(crate) fn serve(
 }
 
 /// [`serve`] listening on `addr`: every interface for a physical iOS
-/// device, which reaches this machine over the local network.
+/// device, which reaches this machine over the local network and brings
+/// `token`.
 pub(crate) fn serve_on(
     addr: std::net::SocketAddr,
+    token: Option<&str>,
     entry: &Path,
     options: &HostOptions,
     release: bool,
@@ -450,34 +522,33 @@ pub(crate) fn serve_on(
     // (The web's page takes the script.)
     let nshs = crate::nshs::packages_apps() && !root;
     let trace = options.trace.clone();
-    let server =
-        DevServer::start(
-            addr,
-            crate::nshs::code_version(),
-            Some(dir),
-            move |event| match event {
-                // The app's log lines, as `nsh run` shows them (a traced app's
-                // commit timings among them); the host's own coming and going
-                // is the test's business.
-                ClientEvent::Log(log) => {
-                    let level = match log.level {
-                        LogLevel::Error => log::Level::Error,
-                        LogLevel::Warn => log::Level::Warn,
-                        LogLevel::Info => log::Level::Info,
-                        LogLevel::Debug => log::Level::Debug,
-                        LogLevel::Trace => log::Level::Trace,
-                    };
-                    crate::logger::forward(level, &log.target, &log.message);
-                }
-                ClientEvent::Trace { items } => {
-                    if let Some(trace) = &trace {
-                        trace(items);
-                    }
-                }
-                _ => {}
-            },
-        )
-        .map_err(|e| format!("cannot start a dev server: {e}"))?;
+    let on_event = move |event| match event {
+        // The app's log lines, as `nsh run` shows them (a traced app's
+        // commit timings among them); the host's own coming and going
+        // is the test's business.
+        ClientEvent::Log(log) => {
+            let level = match log.level {
+                LogLevel::Error => log::Level::Error,
+                LogLevel::Warn => log::Level::Warn,
+                LogLevel::Info => log::Level::Info,
+                LogLevel::Debug => log::Level::Debug,
+                LogLevel::Trace => log::Level::Trace,
+            };
+            crate::logger::forward(level, &log.target, &log.message);
+        }
+        ClientEvent::Trace { items } => {
+            if let Some(trace) = &trace {
+                trace(items);
+            }
+        }
+        _ => {}
+    };
+    let bytecode = crate::nshs::code_version();
+    let server = match token {
+        Some(token) => DevServer::start_with_host_token(addr, bytecode, Some(dir), token, on_event),
+        None => DevServer::start(addr, bytecode, Some(dir), on_event),
+    }
+    .map_err(|e| format!("cannot start a dev server: {e}"))?;
     server.serve_files(build::crate_assets().map(|a| (a.path, a.source)));
     server.test_session();
     // What the app starts with and what answers its requests: the test's.
@@ -563,6 +634,21 @@ pub(crate) fn indented(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_run_has_so_many_hosts_open_and_a_closed_one_makes_room() {
+        let hosts = Hosts::default();
+        let mut open: Vec<HostPlace> = (0..MAX_HOSTS).map(|_| hosts.take().unwrap()).collect();
+        let error = hosts.take().err().unwrap();
+        assert!(error.starts_with("32 apps are open"), "{error}");
+        assert!(error.ends_with("into separate tests"), "{error}");
+        // A refused one took no place.
+        open.pop();
+        open.push(hosts.take().unwrap());
+        assert!(hosts.take().is_err());
+        drop(open);
+        assert!(hosts.take().is_ok());
+    }
 
     #[test]
     fn native_test_publish_keeps_url_claims_and_uses_the_android_id() {
@@ -676,9 +762,12 @@ mod tests {
     /// other targets refuse it before anything is built or started.
     #[test]
     fn display_is_for_the_hosts_that_place_windows() {
+        assert_eq!(
+            DISPLAY_TARGETS,
+            "--display goes with --target macos, windows or gpui"
+        );
         for target in [
             Target::Linux,
-            Target::Windows,
             Target::Tui,
             Target::Web,
             Target::Ios,
@@ -703,9 +792,64 @@ mod tests {
                 "{target:?}"
             );
         }
-        for target in [Target::Macos, Target::Gpui] {
+        for target in [Target::Macos, Target::Windows, Target::Gpui] {
             assert!(opens_on_a_display(target), "{target:?}");
         }
+    }
+
+    #[test]
+    fn windows_host_passes_display_keep_size_background_and_headless_args() {
+        let collect = |display, foreground, off_screen: &OffScreen, options: &HostOptions| {
+            let mut command = Command::new("nsh-windows-host");
+            apply_window_args(
+                &mut command,
+                Target::Windows,
+                display,
+                foreground,
+                off_screen,
+                options,
+            );
+            command
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+
+        let default = HostOptions::default();
+        assert_eq!(
+            collect(None, false, &OffScreen::No, &default),
+            [
+                "--display",
+                "secondary",
+                "--keep-window-size",
+                "--background"
+            ]
+        );
+        assert_eq!(
+            collect(Some(2), false, &OffScreen::No, &default),
+            ["--display", "2", "--keep-window-size", "--background"]
+        );
+        assert_eq!(
+            collect(None, true, &OffScreen::No, &default),
+            ["--display", "secondary", "--keep-window-size"]
+        );
+        let mut sized = HostOptions::default();
+        sized.size = Some(nsh_core::Size::new(
+            nsh_core::Points(390.0),
+            nsh_core::Points(844.0),
+        ));
+        assert_eq!(
+            collect(Some(1), false, &OffScreen::Host, &sized),
+            [
+                "--display",
+                "1",
+                "--keep-window-size",
+                "--background",
+                "--headless",
+                "--window-size",
+                "390x844"
+            ]
+        );
     }
 
     /// `--device` names an iOS simulator or an Android device: the other
@@ -779,6 +923,7 @@ mod tests {
             |_| {},
         )
         .unwrap();
+        let hosts = Hosts::default();
         drop(TestHost {
             server,
             child: Arc::new(Mutex::new(child)),
@@ -786,7 +931,9 @@ mod tests {
             #[cfg(windows)]
             job: None,
             data,
+            place: hosts.take().unwrap(),
         });
         assert!(!path.exists());
+        assert_eq!(hosts.0.load(Ordering::Relaxed), 0);
     }
 }

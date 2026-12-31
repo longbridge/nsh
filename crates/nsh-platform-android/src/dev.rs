@@ -8,7 +8,7 @@ use std::sync::{
 
 use nsh_dev::{
     DevClient, DevEvent, HostInfo,
-    protocol::{BundleFormat, HostPlatform},
+    protocol::{BundleFormat, HostPlatform, shown_url},
 };
 use nsh_engine::{BYTECODE_VERSION, Bundle, COMPILED_VERSIONS, Limits, Policy};
 
@@ -49,7 +49,7 @@ struct DevState {
 
 impl DevSession {
     pub(crate) fn start(host: Arc<Host>, url: String) -> Option<DevSession> {
-        host.dev_status(Some(&format!("Connecting to {url}…")));
+        host.dev_status(Some(&format!("Connecting to {}…", shown_url(&url))));
         let weak = Arc::downgrade(&host);
         let state = Arc::new(Mutex::new(DevState::default()));
         let client_state = state.clone();

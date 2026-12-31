@@ -520,7 +520,7 @@ pub(crate) fn build(entry: &Path, out: &Path, release: bool, split: bool) -> any
     if built.rust_root {
         // No bundle; one left from a TSX entry would not be this app.
         for (name, _) in files.drain(..) {
-            let _ = fs::remove_file(out.join(name));
+            crate::output_dir::remove_file(out, &out.join(name))?;
         }
     }
     for chunk in &built.chunks {
@@ -531,10 +531,7 @@ pub(crate) fn build(entry: &Path, out: &Path, release: bool, split: bool) -> any
         files.push((format!("{stem}.nshc"), &chunk.bytecode[..]));
     }
     for (name, bytes) in files {
-        let path = out.join(name);
-        // (A new file: an app that runs may use the one there.)
-        let _ = fs::remove_file(&path);
-        fs::write(&path, bytes).with_context(|| format!("write {}", path.display()))?;
+        crate::output_dir::write(out, &out.join(name), bytes)?;
     }
     // The app's id, which names where it keeps its data, and the links it
     // claims (`Bundle::read`).
@@ -542,7 +539,8 @@ pub(crate) fn build(entry: &Path, out: &Path, release: bool, split: bool) -> any
     let id = crate::package::app_id(entry)?;
     let config = crate::package::read_config(&dunce::canonicalize(entry)?)?;
     let links = config.app_links();
-    fs::write(
+    crate::output_dir::write(
+        out,
         &app,
         crate::package::app_json(
             {
@@ -557,24 +555,17 @@ pub(crate) fn build(entry: &Path, out: &Path, release: bool, split: bool) -> any
             &links,
             config.window.as_ref(),
         ),
-    )
-    .with_context(|| format!("write {}", app.display()))?;
+    )?;
     let declared = out.join("capabilities.json");
     match built.capabilities_json() {
-        Some(json) => {
-            fs::write(&declared, json).with_context(|| format!("write {}", declared.display()))?
-        }
-        None => {
-            let _ = fs::remove_file(&declared);
-        }
+        Some(json) => crate::output_dir::write(out, &declared, json)?,
+        None => crate::output_dir::remove_file(out, &declared)?,
     }
     // Assets keep their paths: `asset:/img/a.png` -> `out/assets/img/a.png`.
     for asset in &built.assets {
         let dest = out.join("assets").join(&asset.path);
-        if let Some(dir) = dest.parent() {
-            fs::create_dir_all(dir)?;
-        }
-        fs::copy(&asset.source, &dest).with_context(|| format!("copy {}", asset.path))?;
+        crate::output_dir::copy(&asset.source, out, &dest)
+            .with_context(|| format!("copy {}", asset.path))?;
     }
     let assets = match built.assets.len() {
         0 => String::new(),

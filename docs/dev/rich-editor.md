@@ -45,6 +45,8 @@ At the start of a paragraph line, the writer encodes the first space or tab as `
 The reference prevents Markdown from consuming the indentation or starting a new block. At the end of a
 paragraph or before a soft break, it encodes the last space or tab so Markdown keeps the whitespace and
 does not turn the soft break into a hard break. These rules also apply to copied inline content.
+At the start of a line, the writer encodes a soft break as a character reference. This keeps
+blank lines inside the paragraph and preserves its marks. A CRLF pair counts as one break.
 Explicit hard breaks and code keep their usual Markdown forms.
 
 Markdown trims both ends of a heading. After closing the inline marks, the writer encodes the outermost
@@ -94,7 +96,9 @@ keystroke, a paste, a command, an IME commit. `EditorState::apply_transaction` a
 
 Positions are ProseMirror's linear positions: a text counts its length, a leaf node one, a node with content its two
 boundaries. Text lengths are UTF-16 code units, as the platforms' text systems and JS count them (texts are stored as
-UTF-8; `model::utf16_to_byte` converts). Commands and the view move by grapheme clusters, never inside one, and never
+UTF-8; `model::utf16_to_byte` converts). A single logical step keeps the UTF-16 offset
+at the converted byte boundary and counts only the units between it and the new stop. The grapheme cursor
+still sees the whole paragraph for context. Commands and the view move by grapheme clusters, never inside one, and never
 split a surrogate pair. An exception is a Backspace key in a script typed a code point per key (Hebrew,
 Arabic and the scripts beside them up to U+08FF, the Indic scripts from Devanagari to Sinhala, Thai, Lao,
 Tibetan, Myanmar, Khmer): it takes the code point before the caret alone (a vowel sign, a virama, the last
@@ -300,7 +304,8 @@ when the caret moves and once it holds 256 bytes; on iOS it is set to the text o
 instead (`sink_context`, 128 bytes at most), as UIKit's keyboard repeats a held Delete (and speeds up to words) only
 over text it sees before the input's caret; on macOS to the last 8 bytes of it (whole characters), what input methods
 that put a space between Chinese and Latin text read before the caret, and no more: the sink is a point wide, so each
-character it holds is a line of it, and the candidates open where its text ends. Because `empty_sink` can run more than
+character it holds is a line of it, and the candidates open where its text ends. The sink holds that context from the
+moment the view is made, as the keyboard `auto_focus` opens reads there whether a sentence begins. Because `empty_sink` can run more than
 once before the platform's next text report (for example a caret move or 8-byte context refill applied by AppKit,
 followed by a `Backspace` whose replacement `InputValue` is dropped when the next character lands first), `Sink::emptied`
 keeps both the text the platform last reported and any intermediate context values until the next `sink_edited`, matching
@@ -335,15 +340,33 @@ for a correction that shortens the word it falls inside the old word, and the ch
 before the word's end ("helllo" to "hell|o"). The caret of an announced edit is skipped only until the edit's text, the
 next key or a caret the editor follows (`follow_sink_caret`), so an edit whose text never comes does not keep a later
 move there from being followed.
-While an input method composes, its text shows in the line at the caret with the block's
-typography, and the document waits; the caret is drawn after it, as a native text view draws it after its marked
+What an input method composes is the document's text as anyone reads it, as in ProseMirror (`Rv::compose`, #8498), so a
+read has what the user sees and a clear takes it with the rest. A key of a composition is not a transaction, though: an
+edit would cost more than drawing the text. The session holds it beside its state (`EditorSession::compose`), and the
+view draws it over the document (`Rv::compose_over`: `ComposedOver`, in its block's `InlineMap`, maps the positions).
+`EditorSession::state()` gives the state with it, made when something reads it; the view's own drawing reads
+`settled_state()`, without it. The state takes it for good, as one transaction, when the composition ends or something
+else dispatches (`settle`). The transaction has the composition's id (`composition` meta, which the history groups with
+the commit). No one hears of a key, except that an empty document is not empty any more, or is again
+(`tell_composed`), which a Send button needs. A composition over a selection is drawn at
+the selection's head, and the selection stays until the commit, so a cancel leaves it; a selected block or a gap cursor
+has no place to draw it (`ComposedPlace::at`). A transaction started from the state as read takes the text in, also one
+without steps: a meta can hold positions in the document it was read from. The composition keeps the state it replaced
+the selection of (`Composition::replaced`), and with all of its text gone puts that content back (`restore`): text, an
+inline node or a whole document, not a selected block or table cells. A transaction
+started before the text composed was read applies beside it (`EditorState::read_over`): an app that commits a word a
+turn later (`dispatchTransaction`) finds the next one being composed. The composed text is underlined, the caret is drawn after it, as a native text view draws it after its marked
 text (on its line, also where the text after it wraps to the next), while the sink (where the candidates open) stays
-at its start. The commit is one transaction tagged with the composition's id (`composition`
-meta, which the history groups). `RichEditorEvent::CompositionChange(bool)` (Rust
+at its start. Platforms report it in three ways: in the input's text (UIKit, Android, a browser), with its place there
+but not always the text (AppKit's `start`), or apart from the text, which changes only with a commit (GTK, RichEdit,
+GPUI); `Composition::text` makes the sink's text with it for the last two. The third kind says where in its text a
+composition starts (`at`, which does not reach JS): the platform may compose in a text the sink held before
+(`Sink::emptied`), when the app was busy as the caret moved. The plugins' `handle_text_input` (input rules)
+hears of it once it ends, before it goes in, as of typed text; when a change of the app's had taken some of it in,
+after that (`composed_rules`), and text a plugin takes comes out again. An app's change of the text around the caret, or of the caret, ends it (`composition_moved`). `RichEditorEvent::CompositionChange(bool)` (Rust
 `.on_composition_change`, JS `onCompositionChange({ composing })`) reports each view's start/end transitions,
-including cancellation, after its session flag, held input and composition signal are updated. Updates within an
-active composition keep the same state and emit no further transition. Starting and canceling composition leave
-the document and transaction revision unchanged; a text commit remains a normal transaction. Observers can retain
+including cancellation, after its session flag and the document are updated. Updates within an
+active composition keep the same state and emit no further transition. Observers can retain
 the view while composing and release it on the end notification. While the editor cannot be edited (`editable` false,
 the session's `editable` / `setEditable(false)`, or a plugin's `editable`), the sink still takes text and the document keeps it out: each sink change that inserts
 text reports `RichEditorEvent::ReadonlyInput` (Rust
@@ -367,7 +390,8 @@ passes the key on to the binding below the editor's (`KeyBindingHandle::pass_on`
 runs (Escape stays bound for the plugins' own, a suggestion's). With no such binding, an Escape inside a dialog goes
 back in its window (`Command::Back` to the window's root, from the core's `pass_key`), as one nothing used would: the
 platform took the key for the editor's. Any other key left at the end goes on to the app's bindings the same way, an app's
-Command+S, unless it repeats while held (`Rv::pass_on`). What follows the plugins is `key_default`. A key a JS plugin
+Command+S, unless it repeats while held (`Rv::pass_on`), then to the application menu: `pass_key` chooses its item with
+that shortcut, as the platforms do with a key nothing binds. What follows the plugins is `key_default`. A key a JS plugin
 captured (`captureKeys`) is taken at once, so the press never waits for JS; `hand_back_later` awaits the handler's
 answer and, when it is `false` (ProseMirror's `handleKeyDown` returning `false`), runs `key_default` for the key in
 the focused view, outside a composition, unless the document or selection changed meanwhile (a key typed after it):
@@ -734,7 +758,8 @@ not.
   `^` / `$` per line). Unless `literal`, `\n` `\r` `\t` `\\` in a plain `search` and in `replace` are the
   characters. A replacement expands `$&` (the match), `$1`..`$9` (a regexp's groups) and `$$`, one digit as
   `prosemirror-search`'s `parseReplacement`. Empty matches (`^`) are found for
-  replacement and get no decoration.
+  replacement and get no decoration. The caret selects an empty match at its position. Navigation skips that
+  match on both passes, including the scan after wrapping. A nonempty match at the caret remains eligible.
 - State: `apply` rebuilds the matches and decorations when the meta sets a query, and when a transaction changes
   the document or sets the selection (the range mapped through it), as `prosemirror-search` does: the match equal to
   the selection gets the active class. The plugin finds matches once per such transaction; a find bar showing
@@ -826,7 +851,8 @@ view reads: `cellMinWidth`, `resizable`, `lastColumnResizable`, `fullWidth`), `t
 - Formats: Markdown reads GFM pipe tables (the first row as header cells, short rows filled) and HTML blocks
   starting with `<table` (through `DomParser`); it writes a pipe table when the table has a header row of header
   cells only, no merged cells and one paragraph of text per cell, and the table's HTML on one line otherwise, which
-  reads back as it was (tables are not among `MarkdownFormat::losses`). Plain text writes a row as a line of
+  reads back as it was (tables are not among `MarkdownFormat::losses`). As in a details summary, character
+  references preserve line breaks in the HTML, including blank lines in code blocks. Plain text writes a row as a line of
   tab-separated cells.
 
 Not ported yet: pasting cells into tables (prosemirror-tables' `clipCells` / `insertCells`; pasting into a cell

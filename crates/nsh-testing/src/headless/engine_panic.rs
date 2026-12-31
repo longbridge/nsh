@@ -18,8 +18,16 @@ use std::{
 
 thread_local! {
     /// This thread is an engine thread the driver started.
+    #[allow(
+        clippy::missing_const_for_thread_local,
+        reason = "it is const; clippy misreads Android's expansion"
+    )]
     static WATCHED: Cell<bool> = const { Cell::new(false) };
     /// The last panic of this (watched) thread, as [`describe`] gives it.
+    #[allow(
+        clippy::missing_const_for_thread_local,
+        reason = "it is const; clippy misreads Android's expansion"
+    )]
     static LAST: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
@@ -136,6 +144,9 @@ mod tests {
         }
         fn uniform_input_line_height(&self) -> bool {
             self.0.uniform_input_line_height()
+        }
+        fn round_input_line_height(&self, line_height: Points) -> Points {
+            self.0.round_input_line_height(line_height)
         }
         fn breaks_lines_greedily(&self) -> bool {
             self.0.breaks_lines_greedily()

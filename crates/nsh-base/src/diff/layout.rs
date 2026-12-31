@@ -50,7 +50,7 @@ pub(crate) enum Row {
         lines: usize,
         first: bool,
         last: bool,
-        header: Option<String>,
+        header: Option<SharedString>,
     },
     /// The header of file `file` of a patch of several files (`files.rs`):
     /// its rows follow unless it is collapsed.
@@ -80,7 +80,7 @@ pub(crate) struct Header {
     pub(crate) new: usize,
     /// What the separator shows (the view decides: e.g. the text after the
     /// second `@@`, or the whole `@@ -1,3 +1,4 @@` line).
-    pub(crate) text: String,
+    pub(crate) text: SharedString,
 }
 
 /// What the rows are made of besides the model.
@@ -627,7 +627,7 @@ mod tests {
             lines: 0,
             first: gap == 0,
             last: false,
-            header: Some(text.into()),
+            header: Some(text.to_string().into()),
         };
         let rows = layout(&old, &new, &options, &Expansions::default());
         assert_eq!(

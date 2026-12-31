@@ -1033,6 +1033,15 @@ pub(crate) fn current(cx: *mut JsContext) -> Environment {
     (*env(cx).current.borrow()).unwrap_or_default()
 }
 
+/// [`Environment::apple_keyboard`] of [`current`], without copying the rest.
+pub(crate) fn apple_keyboard(cx: *mut JsContext) -> bool {
+    env(cx)
+        .current
+        .borrow()
+        .as_ref()
+        .is_some_and(|env| env.apple_keyboard)
+}
+
 /// The user's locale and preferred languages, read so that what reads them
 /// (`nsh/i18n`'s `t`) runs again when they change.
 pub(crate) fn tracked_languages(
@@ -1451,8 +1460,10 @@ export interface ReservedRegion {
    * (a camera); `"division"`, the display divides there (a fold), so keep
    * content on either side of it. */
   readonly kind: "occlusion" | "division";
-  /** Where it is, in the surface's points (as layout places views), with
-   * the margin interactive content keeps from it. */
+  /** Where it is, in the surface's points (as layout places views). On iOS
+   * it takes in the margin interactive content keeps from it; on Android it
+   * is the fold as the host gives it, without a margin: a line, one pixel
+   * wide, on a display that folds without a gap. */
   readonly bounds: Bounds;
 }
 

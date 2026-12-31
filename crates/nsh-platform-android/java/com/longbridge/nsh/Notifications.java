@@ -428,13 +428,10 @@ final class Notifications {
         }
         if (largeIcon != null) builder.setLargeIcon(largeIcon);
         if (badge > 0) builder.setNumber(badge);
-        PendingIntent press = pressIntent(context, id, null, id.hashCode());
+        PendingIntent press = pressIntent(context, id, null);
         if (press != null) builder.setContentIntent(press);
         for (String[] action : actions) {
-            // Intents that differ only in extras share one pending intent unless their codes differ. Ids are often
-            // alike (`msg-1`, `msg-1A`), and a digest keeps their codes apart where `String.hashCode` would not.
-            byte[] key = (id + '\0' + action[0]).getBytes(StandardCharsets.UTF_8);
-            PendingIntent button = pressIntent(context, id, action[0], UUID.nameUUIDFromBytes(key).hashCode());
+            PendingIntent button = pressIntent(context, id, action[0]);
             if (button == null) break;
             builder.addAction(new Notification.Action.Builder((Icon) null, action[1], button).build());
         }
@@ -451,14 +448,17 @@ final class Notifications {
      * What a press of the notification {@code id}, or of its button {@code action}, sends: the app's launcher activity
      * with both in its extras, null for an app without one.
      */
-    private static PendingIntent pressIntent(Context context, String id, String action, int code) {
+    private static PendingIntent pressIntent(Context context, String id, String action) {
         Intent launch = context.getPackageManager().getLaunchIntentForPackage(context.getPackageName());
         if (launch == null) return null;
         launch.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
         launch.putExtra(EXTRA, id);
         launch.putExtra(MARK_EXTRA, mark(context));
         if (action != null) launch.putExtra(ACTION_EXTRA, action);
-        return PendingIntent.getActivity(context, code, launch,
+        // Intents that differ only in extras share one pending intent unless their codes differ. Ids are often alike
+        // (`row-1O`, `row-20`), and a digest keeps their codes apart where `String.hashCode` would not.
+        byte[] key = (action == null ? id : id + '\0' + action).getBytes(StandardCharsets.UTF_8);
+        return PendingIntent.getActivity(context, UUID.nameUUIDFromBytes(key).hashCode(), launch,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
     }
 

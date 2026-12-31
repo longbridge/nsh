@@ -29,6 +29,7 @@ function Home() {
   const measured = signal("unmeasured");
   const sheet = signal(false);
   const shown = signal(0);
+  const dialogs = signal(0);
   const keyFocus = signal("none");
   const avatar = signal("picture");
   let target: ViewRef | undefined;
@@ -40,11 +41,13 @@ function Home() {
         <Text>{`Pasted: ${pasted()}`}</Text>
         <Text>{`Moved: ${moved()}`}</Text>
         <Text>{`Shown: ${shown()}`}</Text>
+        <Text>{`Dialogs: ${dialogs()}`}</Text>
         <Press label="Open" onPress={() => nav.push({ name: "detail" })} />
         <Press label="Draft" onPress={() => nav.push({ name: "draft" })} />
         <Press
           label="Delete"
           onPress={async () => {
+            dialogs.set(dialogs() + 1);
             const { action } = await AlertDialog.show({
               title: "Delete?",
               description: "It is gone after.",

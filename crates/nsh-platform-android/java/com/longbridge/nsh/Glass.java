@@ -57,16 +57,15 @@ final class Glass implements View.OnAttachStateChangeListener {
 
     /**
      * The material over the blurred backdrop, in points. `backdrop` is the
-     * node's content: the blurred backdrop at the view's size (px). The two
-     * appearances differ in `body` only, each a program of its own, so
-     * neither pays for the other.
+     * node's content: the blurred backdrop at the view's size (px). Regular
+     * in the light appearance, regular in the dark one and clear are each a
+     * program of its own, with its own `body`, so none pays for another.
      */
     private static final String HEAD = ""
             + "uniform shader backdrop;\n"
             + "uniform float2 size;\n" // The view (px).
             + "uniform float density;\n" // Px per point.
             + "uniform float4 radii;\n" // Fitted corner radii (pt): top left, top right, bottom right, bottom left.
-            + "uniform float clearStyle;\n" // 0 regular, 1 clear.
             + "uniform float4 tint;\n" // `glassTintColor`, unpremultiplied (alpha 0: none).
             + "uniform float press;\n" // How far an interactive glass is held: 0 at rest, 1 held.
             + "uniform float2 glow;\n" // Where the finger is (pt).
@@ -80,10 +79,6 @@ final class Glass implements View.OnAttachStateChangeListener {
             + "const float REGULAR_WHITE = 0.977;\n"
             + "const float REGULAR_TINT = 0.525;\n"
             + "const float REGULAR_SATURATION = 2.2;\n"
-            // Clear: what is behind brightened, not whitened, and not resaturated. Regular and
-            // clear both match the reference material on light and dark backgrounds.
-            + "const float CLEAR_GAIN = 1.3;\n"
-            + "const float CLEAR_LIFT = 0.103;\n"
             // Inner highlight strength.
             + "const float INNER = 0.02;\n"
             // Held, regular's body follows 1 - PRESS_TINT e^(-PRESS_CURVE c) of what is behind
@@ -129,11 +124,11 @@ final class Glass implements View.OnAttachStateChangeListener {
             + "}\n"
             + "\n";
 
-    /** `body` in the light appearance. */
+    /** `body` of regular glass in the light appearance. */
     private static final String DAY = ""
-            // The body at a point (pt): regular mixes towards a near white and resaturates what is left;
-            // clear brightens what is behind. `glassTintColor`: the tint, shaded by the body's
-            // lightness, over the body by its alpha. Held, a faint glow under the finger.
+            // The body at a point (pt): what is behind mixed towards a near white, and what is left
+            // of it resaturated. `glassTintColor`: the tint, shaded by the body's lightness, over the
+            // body by its alpha. Held, a faint glow under the finger.
             + "float3 body(float3 col, float2 pt) {\n"
             + "  float3 regular = mix(col, float3(REGULAR_WHITE), REGULAR_TINT);\n"
             + "  float bl = dot(col, LUMA);\n"
@@ -143,9 +138,7 @@ final class Glass implements View.OnAttachStateChangeListener {
             + "  regular = mix(regular, held, press);\n"
             + "  float rl = dot(regular, LUMA);\n"
             + "  float saturation = mix(REGULAR_SATURATION, 1.0, press);\n"
-            + "  regular = clamp(float3(rl) + (regular - float3(rl)) * saturation, 0.0, 1.0);\n"
-            + "  float3 clear = clamp(col * CLEAR_GAIN + CLEAR_LIFT, 0.0, 1.0);\n"
-            + "  col = mix(regular, clear, clearStyle);\n"
+            + "  col = clamp(float3(rl) + (regular - float3(rl)) * saturation, 0.0, 1.0);\n"
             + "  float3 tinted = tint.rgb * (0.4 + 0.6 * dot(col, LUMA));\n"
             + "  col = mix(col, tinted, tint.a);\n"
             + "  float sigma = max(size.x / density * 0.45, 8.0);\n"
@@ -154,23 +147,48 @@ final class Glass implements View.OnAttachStateChangeListener {
             + "}\n"
             + "\n";
 
-    /** `body` in the dark appearance, matched like the light one. */
+    /** `body` of regular glass in the dark appearance, matched like the light one. */
     private static final String NIGHT = ""
             + "const float NIGHT_LIFT = 0.1255;\n"
             + "const float NIGHT_CURVE = 0.4;\n"
             + "const float NIGHT_HUE = 1.1;\n"
-            // Regular takes a curve of the lightness behind, which lifts dark content a little and
+            // It takes a curve of the lightness behind, which lifts dark content a little and
             // holds light content back, and keeps its hue; `glassTintColor` keeps its own lightness
-            // over it. Clear at rest is the light appearance's. Held, both brighten, dark glass most.
+            // over it. Held, it brightens, dark glass most.
             + "float3 body(float3 col, float2 pt) {\n"
             + "  float bl = dot(col, LUMA);\n"
             + "  float3 regular = clamp(float3(NIGHT_LIFT + bl - NIGHT_CURVE * bl * bl) + (col - float3(bl)) * NIGHT_HUE, 0.0, 1.0);\n"
-            + "  float3 clear = clamp(col * CLEAR_GAIN + CLEAR_LIFT, 0.0, 1.0);\n"
-            + "  col = mix(regular, clear, clearStyle);\n"
-            + "  float l = dot(col, LUMA);\n"
-            + "  col = clamp(float3(l + press * (0.134 - 0.098 * l)) + (col - float3(l)) * (1.0 + 0.1 * press), 0.0, 1.0);\n"
-            + "  float3 tinted = tint.rgb * mix(1.0, 0.4 + 0.6 * dot(col, LUMA), clearStyle);\n"
-            + "  col = mix(col, tinted, tint.a);\n"
+            + "  float l = dot(regular, LUMA);\n"
+            + "  col = clamp(float3(l + press * (0.134 - 0.098 * l)) + (regular - float3(l)) * (1.0 + 0.1 * press), 0.0, 1.0);\n"
+            + "  col = mix(col, tint.rgb, tint.a);\n"
+            + "  float sigma = max(size.x / density * 0.45, 8.0);\n"
+            + "  float2 dg = pt - glow;\n"
+            + "  return col + press * 0.004 * exp(-dot(dg, dg) / (2.0 * sigma * sigma));\n"
+            + "}\n"
+            + "\n";
+
+    /** `body` of clear glass, the same in both appearances. */
+    private static final String CLEAR_BODY = ""
+            // `glassTintColor` over it, worked out when the material is set (`GlassTint`): the layer it
+            // adds is tintDark + tintLight * lightness + tintThrough * color, over the body by `tint.a`.
+            + "uniform float3 tintDark;\n"
+            + "uniform float3 tintLight;\n"
+            + "uniform float tintThrough;\n"
+            // Clear over what is behind, and held clear over clear at rest: how much of the color it
+            // keeps, what it adds, and how much of the lightness it takes back (`lift`).
+            + "const float3 CLEAR = float3(1.06, 0.1255, 0.105);\n"
+            + "const float3 CLEAR_HELD = float3(1.058, 0.132, 0.158);\n"
+            // Grays are lifted by about the same amount at every lightness, and the hue grows a little.
+            + "float3 lift(float3 col, float3 k) {\n"
+            + "  return clamp(col * k.x + (k.y - k.z * dot(col, LUMA)), 0.0, 1.0);\n"
+            + "}\n"
+            // A gray tint reaches past white, to the 1.078 fitted to iOS. Held, the glass brightens with
+            // its tint, dark glass most.
+            + "float3 body(float3 col, float2 pt) {\n"
+            + "  col = lift(col, CLEAR);\n"
+            + "  float3 layer = tintDark + tintLight * dot(col, LUMA) + tintThrough * col;\n"
+            + "  col = mix(col, clamp(layer, 0.0, 1.078), tint.a);\n"
+            + "  col = mix(col, lift(col, CLEAR_HELD), press);\n"
             + "  float sigma = max(size.x / density * 0.45, 8.0);\n"
             + "  float2 dg = pt - glow;\n"
             + "  return col + press * 0.004 * exp(-dot(dg, dg) / (2.0 * sigma * sigma));\n"
@@ -197,11 +215,16 @@ final class Glass implements View.OnAttachStateChangeListener {
             + "  float2 base = center + (pt - center) * (1.0 - MAG * pull) - n * bend;\n"
             + "  float3 col = body(behind(base), pt);\n"
             + "  float3 raw = behind(pt);\n"
-            + "  float rawLuma = dot(raw, LUMA);\n"
-            // Held: regular's warm band inside the top edge.
+            + "  float rawLuma = dot(raw, LUMA);\n";
+
+    /** Goes on from {@link #MAIN} for regular glass: held, the warm band inside the top edge. */
+    private static final String WARM = ""
             + "  float warm = smoothstep(3.5, 8.0, depth) * (1.0 - smoothstep(12.0, 18.0, depth)) * sqrt(max(-n.y, 0.0));\n"
             + "  float yellow = max((raw.r + raw.g) * 0.5 - raw.b, 0.0);\n"
-            + "  col.b -= press * (1.0 - clearStyle) * PRESS_WARM * warm * rawLuma * rawLuma * yellow;\n"
+            + "  col.b -= press * PRESS_WARM * warm * rawLuma * rawLuma * yellow;\n";
+
+    /** The end of {@link #MAIN}: what the edge draws over the body. */
+    private static final String EDGE = ""
             // Thickness: a faint shade inside the top edge and the ends, gone while held.
             + "  float dip = smoothstep(2.0, 4.0, depth) * (1.0 - smoothstep(5.0, FLAT, depth))\n"
             + "      * max(max(-n.y, 0.0), 0.5 * abs(n.x));\n"
@@ -226,13 +249,15 @@ final class Glass implements View.OnAttachStateChangeListener {
             + "  return half4(half3(col * inside), half(inside));\n"
             + "}\n";
 
-    private static final String LIGHT = HEAD + DAY + MAIN, DARK = HEAD + NIGHT + MAIN;
+    private static final String LIGHT = HEAD + DAY + MAIN + WARM + EDGE, DARK = HEAD + NIGHT + MAIN + WARM + EDGE,
+            CLEAR = HEAD + CLEAR_BODY + MAIN + EDGE;
 
     private final View view;
     /** The backdrop drawn through the material, at the view's size. */
     final RenderNode node = new RenderNode("nsh-glass");
-    /** Whether {@link #shader} draws the dark appearance. */
+    /** Whether the dark appearance shows. */
     private boolean night;
+    /** The program of {@link #style} in this appearance (null until {@link #set}). */
     private RuntimeShader shader;
     /** What {@link #node} was recorded at and the uniforms were set to (NaN: not yet). */
     private int width = -1, height = -1;
@@ -254,24 +279,26 @@ final class Glass implements View.OnAttachStateChangeListener {
 
     Glass(View view, boolean night) {
         this.view = view;
+        this.night = night;
         view.addOnAttachStateChangeListener(this);
-        load(night);
     }
 
     /** Takes the material of the appearance shown: dark, or light. */
     void setNight(boolean night) {
         if (night == this.night) return;
-        load(night);
+        this.night = night;
+        // Clear glass is the same in both.
+        if (style == 2) return;
+        load();
         view.invalidate();
     }
 
-    /** Makes the appearance's shader; the uniforms set by {@link #set} and {@link #draw} are set again there. */
-    private void load(boolean night) {
-        this.night = night;
-        shader = new RuntimeShader(night ? DARK : LIGHT);
+    /** Makes the shader of the material; the uniforms set by {@link #draw} are set again there. */
+    private void load() {
+        shader = new RuntimeShader(style == 2 ? CLEAR : night ? DARK : LIGHT);
         shader.setFloatUniform("press", Math.max(0, press.value));
         shader.setFloatUniform("glow", glowX.value, glowY.value);
-        if (style >= 0) material();
+        material();
         width = -1;
         radii[0] = Float.NaN;
         effectStale = true;
@@ -280,13 +307,17 @@ final class Glass implements View.OnAttachStateChangeListener {
     /** Sets the uniforms of {@link #set}. */
     private void material() {
         shader.setFloatUniform("density", density);
-        shader.setFloatUniform("clearStyle", style == 2 ? 1 : 0);
         shader.setFloatUniform("tint", Color.red(tint) / 255f, Color.green(tint) / 255f, Color.blue(tint) / 255f,
                 Color.alpha(tint) / 255f);
+        if (style != 2) return;
+        float[] layer = GlassTint.layer(tint);
+        shader.setFloatUniform("tintDark", layer[0], layer[1], layer[2]);
+        shader.setFloatUniform("tintLight", layer[3], layer[4], layer[5]);
+        shader.setFloatUniform("tintThrough", layer[6]);
     }
 
     /**
-     * The blur radius {@link Backdrop#setBlur} takes for the material
+     * The blur radius {@link Backdrop#setFilters} takes for the material
      * `style` (1 regular, 2 clear): hwui converts a radius to the deviation
      * as 0.57735 r + 0.5 (`Blur::convertRadiusToSigma`).
      */
@@ -302,6 +333,7 @@ final class Glass implements View.OnAttachStateChangeListener {
             if (!interactive) rest();
         }
         if (style == this.style && tint == this.tint && density == this.density) return;
+        boolean other = style != this.style;
         this.style = style;
         this.tint = tint;
         if (density != this.density) {
@@ -309,7 +341,8 @@ final class Glass implements View.OnAttachStateChangeListener {
             // The corners are in points.
             radii[0] = Float.NaN;
         }
-        material();
+        if (other) load();
+        else material();
         effectStale = true;
         view.invalidate();
     }
@@ -350,6 +383,22 @@ final class Glass implements View.OnAttachStateChangeListener {
         canvas.translate(b.left, b.top);
         canvas.drawRenderNode(node);
         canvas.restore();
+    }
+
+    /**
+     * Draws about what the body adds to what is behind it, without that, over `b` (the caller clips to the
+     * shape): for a backdrop over it that leaves out its blur ({@link Backdrop#leftOut}).
+     */
+    void drawBody(Canvas canvas, Rect b) {
+        android.graphics.Paint paint = new android.graphics.Paint();
+        // REGULAR_WHITE by REGULAR_TINT; what CLEAR_GAIN and CLEAR_LIFT add to a middle grey.
+        paint.setColor(style == 2 ? 0x59ffffff : 0x86f9f9f9);
+        canvas.drawRect(b, paint);
+        if (Color.alpha(tint) == 0) return;
+        // The tint as the shader shades it, over a body of three quarters' lightness.
+        paint.setColor(Color.argb(Color.alpha(tint), Color.red(tint) * 85 / 100, Color.green(tint) * 85 / 100,
+                Color.blue(tint) * 85 / 100));
+        canvas.drawRect(b, paint);
     }
 
     /** Whether the glass reacts to presses. */

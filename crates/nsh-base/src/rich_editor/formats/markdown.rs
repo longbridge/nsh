@@ -10,6 +10,7 @@
 //! line from turning its indentation into block syntax.
 //! A reference for the last space or tab keeps it from being trimmed
 //! or turning a soft break into a hard break.
+//! References for consecutive soft breaks keep a blank line inside its paragraph.
 //! A URL in a link label keeps the enclosing link's destination and title.
 //! URLs in link text and image alt text keep their literal punctuation.
 //! A reference link or image uses the first matching definition in the
@@ -1492,22 +1493,17 @@ fn pair_details(items: &[BlockItem<'_>], has_tables: bool) -> Vec<Option<usize>>
     pairs
 }
 
-/// Serializes `detailsSummary` as a single-line `<summary>...</summary>` HTML
-/// element so raw line endings cannot split the CommonMark HTML block.
-fn details_summary_html(summary: &Node) -> String {
-    let html = DomSerializer::from_schema(summary.ty().schema()).serialize_node(summary);
-    if !html.contains(['\r', '\n']) {
-        return html;
+/// A blank line would end the Markdown HTML block. Character references
+/// keep line endings in preformatted text and attributes on a single line.
+fn single_line_html(node: &Node) -> String {
+    let mut html = DomSerializer::from_schema(node.ty().schema()).serialize_node(node);
+    if html.contains('\n') {
+        html = html.replace('\n', LINE_FEED_REFERENCE);
     }
-    let mut out = String::with_capacity(html.len());
-    for c in html.chars() {
-        match c {
-            '\r' => out.push_str("&#13;"),
-            '\n' => out.push_str(LINE_FEED_REFERENCE),
-            _ => out.push(c),
-        }
+    if html.contains('\r') {
+        html = html.replace('\r', "&#13;");
     }
-    out
+    html
 }
 
 // An HTML block holding a table.
@@ -1660,7 +1656,7 @@ impl Writer<'_> {
         } else {
             "<details>"
         };
-        let summary = details_summary_html(node.child(0));
+        let summary = single_line_html(node.child(0));
         let body = self.blocks(node.child(1));
         if body.is_empty() {
             format!("{open_tag}\n{summary}\n\n</details>")
@@ -1674,9 +1670,7 @@ impl Writer<'_> {
     fn table(&self, table: &Node) -> String {
         match self.pipe_table(table) {
             Some(text) => text,
-            None => DomSerializer::from_schema(table.ty().schema())
-                .serialize_node(table)
-                .replace('\n', " "),
+            None => single_line_html(table),
         }
     }
 
@@ -2615,6 +2609,12 @@ fn escape(
         }
         match c {
             '\r' | '\n' if !in_label => {
+                // Another break at line start would end the paragraph.
+                // Keep line_start set for the rest of the run. CRLF is one break.
+                if line_start && (c != '\n' || !out.ends_with('\r')) {
+                    out.push_str(line_ending_reference(c).unwrap());
+                    continue;
+                }
                 // Do not leave the opening delimiter against a soft break.
                 if out.len() == start
                     && let Some(c) = out.chars().next_back().filter(|&c| unicode_space(c))
@@ -3839,6 +3839,16 @@ mod tests {
     }
 
     #[test]
+    fn a_tab_that_indents_a_line_is_not_its_text() {
+        let schema = starter::schema();
+        let f = MarkdownFormat::default();
+        for md in ["- a\n\tb", "> a\n>\tb"] {
+            let doc = f.parse(&schema, md).unwrap();
+            assert_eq!(doc.text_content(), "a\nb", "{md:?}");
+        }
+    }
+
+    #[test]
     fn paragraph_trailing_whitespace_in_copied_inline_content() {
         let schema = starter::schema();
         let f = MarkdownFormat::default();
@@ -3920,6 +3930,25 @@ mod tests {
     }
 
     #[test]
+    fn consecutive_soft_breaks_stay_in_one_paragraph() {
+        for md in [
+            "**Plan\n&#10;Next**",
+            "*one\r&#13;two*",
+            "~~one\r\n&#13;&#10;two~~",
+            "one\n&#13;&#10;two",
+            "> **one\n> &#10;&#10;two**",
+            "- *one\n  &#10;two*",
+            "&#10;&#10;first",
+            "last\n&#10;",
+            "first\\\n&#10;second",
+            "**first\r\nsecond**",
+            "**first**\n\n**second**",
+        ] {
+            assert_eq!(round_trip(md).1, format!("{md}\n"));
+        }
+    }
+
+    #[test]
     fn soft_breaks_keep_continuing_marks_and_line_escapes() {
         let schema = starter::schema();
         let f = MarkdownFormat::default();
@@ -3931,6 +3960,7 @@ mod tests {
         for (runs, expected) in [
             (vec![both("A\n"), strong("B")], "***A*\nB**"),
             (vec![strong("A"), both("\nB")], "**A\n*B***"),
+            (vec![strong("A\n"), plain("\nB")], "**A**\n&#10;B"),
             (vec![plain("A"), strong("\n\t\n"), plain("B")], "A\n&#9;\nB"),
             (
                 vec![plain("A"), strong("\nB\u{a0}\n"), plain("C")],
@@ -4434,6 +4464,15 @@ mod tests {
             (large.child_count(), large.child(1).child_count()),
             (1001, 1)
         );
+    }
+
+    #[test]
+    fn markdown_keeps_line_breaks_in_a_table_code_block() {
+        let schema = crate::rich_editor::tables::test_util::schema();
+        let md = "<table><tr><td><pre><code>one&#10;&#10;  two</code></pre></td></tr></table>";
+        let (doc, out) = round_trip_in(schema, md);
+        assert_eq!(doc.text_content(), "one\n\n  two");
+        assert_eq!(out.lines().count(), 1);
     }
 
     #[test]

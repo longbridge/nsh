@@ -11,10 +11,16 @@
 //! which keeps them (the caret, a selection, the edit menu): a tap there is
 //! the input's press, a drag or a touch held there is not.
 
-use std::cell::{Cell, RefCell};
+use std::{
+    cell::{Cell, RefCell},
+    time::{Duration, Instant},
+};
 
 use dispatch2::{DispatchQueue, DispatchTime, MainThreadBound};
-use nsh_core::{EventKind, NodeId, TextLink, input::PRESS_SLOP};
+use nsh_core::{
+    EventKind, NodeId, TextLink,
+    input::{PRESS_SLOP, tap_feedback_delay},
+};
 use objc2::{
     ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
     rc::Retained,
@@ -28,6 +34,7 @@ use objc2_ui_kit::{
 
 use crate::{
     input::{Area, Field},
+    mount::reduce_motion,
     target::EventTarget,
     text_view::TextView,
 };
@@ -46,8 +53,10 @@ pub(crate) struct PressIvars {
     /// Where the touch began in window coordinates (transform-independent),
     /// shared with `selectable_view` for `PRESS_SLOP` pointer drag checks.
     start_in_window: Cell<CGPoint>,
-    /// `onPressDown` was reported.
-    pressed: Cell<bool>,
+    /// When `onPressDown` was reported, until `onPressUp` is.
+    pressed: Cell<Option<Instant>>,
+    /// The finger lifted on the view, rather than left it or scrolled.
+    lifted: Cell<bool>,
     /// `onLongPress` fired: the release is not a press.
     long_pressed: Cell<bool>,
     /// The touch only dismisses the keyboard if it is a tap
@@ -133,16 +142,17 @@ define_class!(
                 };
             ivars.deeper_long.replace(deeper_long);
             ivars.start.set(touch.locationInView(Some(&view)));
-            ivars.start_in_window.set(touch.locationInView(None));
+            ivars.start_in_window.set(crate::touch::in_window(&touch));
             // SAFETY: UIEvent's `modifierFlags` (iOS 13.4), a
             // UIKeyModifierFlags (NSInteger).
             let modifiers: isize = unsafe { msg_send![event, modifierFlags] };
             ivars.at.set(PressAt {
-                in_window: touch.locationInView(None),
+                in_window: crate::touch::in_window(&touch),
                 modifiers,
                 clicks: touch.tapCount().max(1) as u32,
             });
-            ivars.pressed.set(false);
+            ivars.pressed.set(None);
+            ivars.lifted.set(false);
             ivars.long_pressed.set(false);
             let generation = ivars.generation.get() + 1;
             ivars.generation.set(generation);
@@ -161,9 +171,7 @@ define_class!(
             }
             if long_press {
                 self.after(ivars.long_press_delay.get(), generation, |r| {
-                    if !r.ivars().pressed.get() {
-                        r.press_in();
-                    }
+                    r.press_in();
                     r.ivars().long_pressed.set(true);
                     r.ivars().target.press_held();
                     r.report(Report::LongPress);
@@ -189,7 +197,7 @@ define_class!(
             // row cannot make PressRecognizer and selectable_view disagree.
             let dragged = if touch.r#type() == objc2_ui_kit::UITouchType::IndirectPointer {
                 let start = self.ivars().start_in_window.get();
-                let wp = touch.locationInView(None);
+                let wp = crate::touch::in_window(&touch);
                 (wp.x - start.x).hypot(wp.y - start.y) > CGFloat::from(PRESS_SLOP.0)
             } else {
                 let start = self.ivars().start.get();
@@ -206,10 +214,9 @@ define_class!(
             if let Some(touch) = touches.anyObject() {
                 self.track(&touch);
             }
-            if !self.ivars().pressed.get() {
-                // A quick tap inside a scroll view: report the press in now.
-                self.press_in();
-            }
+            // A quick tap inside a scroll view: report the press in now.
+            self.press_in();
+            self.ivars().lifted.set(true);
             // A style observer reports the pressed state without competing
             // with an ancestor that handles the click.
             // A long press recognizer without taps leaves a tap to the
@@ -235,9 +242,7 @@ define_class!(
             let _: () = unsafe { msg_send![super(self), reset] };
             let ivars = self.ivars();
             ivars.generation.set(ivars.generation.get() + 1);
-            if ivars.pressed.replace(false) {
-                self.report(Report::PressOut);
-            }
+            self.press_out();
             ivars.link.set(None);
             ivars.editor.set(false);
         }
@@ -282,7 +287,8 @@ define_class!(
 #[derive(Clone, Copy)]
 enum Report {
     PressIn,
-    PressOut,
+    /// With how much longer the pressed look stays.
+    PressOut(Option<Duration>),
     LongPress,
 }
 
@@ -292,7 +298,8 @@ impl PressRecognizer {
             target: target.clone(),
             start: Cell::new(CGPoint::ZERO),
             start_in_window: Cell::new(CGPoint::ZERO),
-            pressed: Cell::new(false),
+            pressed: Cell::new(None),
+            lifted: Cell::new(false),
             long_pressed: Cell::new(false),
             tap_only: Cell::new(false),
             generation: Cell::new(0),
@@ -361,7 +368,7 @@ impl PressRecognizer {
     fn track(&self, touch: &UITouch) {
         let at = self.ivars().at.get();
         self.ivars().at.set(PressAt {
-            in_window: touch.locationInView(None),
+            in_window: crate::touch::in_window(touch),
             ..at
         });
     }
@@ -370,9 +377,7 @@ impl PressRecognizer {
     /// true if this was a press (not a long press, nor a tap that only
     /// dismisses the keyboard).
     pub(crate) fn release(&self) -> bool {
-        if self.ivars().pressed.replace(false) {
-            self.report(Report::PressOut);
-        }
+        self.press_out();
         let deeper_long = self
             .ivars()
             .deeper_long
@@ -387,10 +392,26 @@ impl PressRecognizer {
         let _: () = unsafe { msg_send![self, setState: state] };
     }
 
+    /// Reports `onPressDown`, unless it already was.
     fn press_in(&self) {
-        if !self.ivars().pressed.replace(true) {
+        let pressed = &self.ivars().pressed;
+        if pressed.get().is_none() {
+            pressed.set(Some(Instant::now()));
             self.report(Report::PressIn);
         }
+    }
+
+    /// Reports `onPressUp` after an `onPressDown`. A tap too short to see
+    /// keeps its pressed look a moment longer: inside a scroll view, one
+    /// quicker than `SCROLL_PRESS_DELAY` only gets it as the finger lifts.
+    fn press_out(&self) {
+        let ivars = self.ivars();
+        let Some(since) = ivars.pressed.take() else {
+            return;
+        };
+        let tap = ivars.lifted.get() && !ivars.tap_only.get();
+        let hold = tap_feedback_delay(since.elapsed(), !tap, reduce_motion());
+        self.report(Report::PressOut(hold));
     }
 
     fn report(&self, report: Report) {
@@ -401,14 +422,14 @@ impl PressRecognizer {
         if let Some(link) = self.ivars().link.get() {
             let kind = match report {
                 Report::PressIn => EventKind::PressDown,
-                Report::PressOut => EventKind::PressUp,
+                Report::PressOut(_) => EventKind::PressUp,
                 Report::LongPress => EventKind::LongPress,
             };
             return target.link_event(&link, kind, id, at);
         }
         match report {
-            Report::PressIn => target.press_changed(id, true, at),
-            Report::PressOut => target.press_changed(id, false, at),
+            Report::PressIn => target.press_changed(id, true, None, at),
+            Report::PressOut(hold) => target.press_changed(id, false, hold, at),
             Report::LongPress => target.long_press(id, at),
         }
     }
@@ -493,6 +514,23 @@ impl PressRecognizer {
         }
         None
     }
+}
+
+/// Whether a tap at `point` (in `view`'s coordinates) acts on `view`
+/// itself: its press recognizer has tap handlers
+/// ([`PressRecognizer::handles_tap`]), or the point is on a pressable text
+/// span that has one. A view that only takes long presses, or only shows a
+/// pressed style, leaves taps to the views around it.
+pub(crate) fn takes_tap(view: &UIView, point: CGPoint) -> bool {
+    view.downcast_ref::<TextView>()
+        .and_then(|t| t.link_at(point))
+        .is_some_and(|link| nsh_core::input::has_tap(link.events))
+        || view.gestureRecognizers().is_some_and(|recognizers| {
+            recognizers.iter().any(|r| {
+                r.downcast_ref::<PressRecognizer>()
+                    .is_some_and(PressRecognizer::handles_tap)
+            })
+        })
 }
 
 /// A tap recognizer UIKit attaches to a window or a navigation bar (the

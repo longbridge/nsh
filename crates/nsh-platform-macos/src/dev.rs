@@ -34,7 +34,7 @@ use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use nsh_dev::{
     DevClient, DevEvent, HostInfo,
-    protocol::{BundleFormat, HostPlatform},
+    protocol::{BundleFormat, HostPlatform, shown_url},
 };
 use nsh_engine::{App, BYTECODE_VERSION, Bundle, COMPILED_VERSIONS, HotUpdate, Limits, Policy};
 use objc2::{
@@ -135,7 +135,7 @@ pub(crate) fn start(view: &Rc<AppView>, url: String) {
         error: None,
     }));
     SESSIONS.with(|s| s.borrow_mut().insert(key, ui.clone()));
-    show_status(&ui, &format!("Connecting to {url}…"));
+    show_status(&ui, &format!("Connecting to {}…", shown_url(&url)));
 
     let surface = view.surface();
     surface.set_error_handler(Box::new(move |message| {

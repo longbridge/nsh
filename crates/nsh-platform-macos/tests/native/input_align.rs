@@ -8,6 +8,12 @@
 //! the first character of aligned text: the click that focuses the input puts
 //! the caret there and selects nothing.
 //!
+//! An input without an alignment starts at the side its own layout direction
+//! does, whatever language AppKit runs the app in: `ltr` fails without that in
+//! an Arabic app, `rtl` in an English one. For an Arabic one, run the test
+//! binary with `-AppleLanguages "(ar)" -AppleTextDirection YES
+//! -NSForceRightToLeftWritingDirection YES` after `--ignored`.
+//!
 //! `NSH_INPUT_ALIGN_CHECK_ONLY=1` runs this check alone.
 //! `NSH_INPUT_ALIGN_SHOTS=<prefix>` (outside the repository) also writes the
 //! window's content as `<prefix>-<state>.png`.
@@ -40,7 +46,7 @@ enum Align {
 }
 
 /// The inputs: id and alignment. Ids name what else each one has.
-const INPUTS: [(&str, Align); 7] = [
+const INPUTS: [(&str, Align); 11] = [
     ("left", Align::Left),
     ("center", Align::Center),
     ("right", Align::Right),
@@ -48,6 +54,10 @@ const INPUTS: [(&str, Align); 7] = [
     ("right-placeholder", Align::Right),
     ("center-animated", Align::Center),
     ("number-right", Align::Right),
+    ("ltr", Align::Left),
+    ("rtl", Align::Right),
+    ("rtl-justify", Align::Right),
+    ("rtl-placeholder", Align::Right),
 ];
 
 /// The secure inputs exercised for focusing clicks (not focused beforehand,
@@ -76,14 +86,17 @@ fn Page() -> impl IntoElement {
             recolor.set(now);
         }
     });
-    let field = |id: &'static str, align: Align| {
-        let field = input()
+    let plain = |id: &'static str| {
+        input()
             .test_id(id)
             .w(px(WIDTH))
             .h(px(28.0))
             .px(px(PADDING))
             .text_size(px(16.0))
-            .text_color(rgb(0x000000));
+            .text_color(rgb(0x000000))
+    };
+    let field = |id: &'static str, align: Align| {
+        let field = plain(id);
         match align {
             Align::Left => field.text_left(),
             Align::Center => field.text_center(),
@@ -131,6 +144,19 @@ fn Page() -> impl IntoElement {
                             .text_right()
                     }),
             ),
+        )
+        .child(
+            view()
+                .direction(LayoutDirection::Ltr)
+                .child(plain("ltr").default_value("123")),
+        )
+        .child(
+            view()
+                .direction(LayoutDirection::Rtl)
+                .gap(px(8.0))
+                .child(plain("rtl").default_value("123"))
+                .child(plain("rtl-justify").text_justify().default_value("123"))
+                .child(plain("rtl-placeholder").placeholder("Hint")),
         )
         .child(
             field("secure-left", Align::Left)
@@ -315,7 +341,7 @@ pub(super) fn run() {
     let window = unsafe {
         NSWindow::initWithContentRect_styleMask_backing_defer(
             NSWindow::alloc(mtm),
-            NSRect::new(NSPoint::new(200.0, 100.0), NSSize::new(360.0, 400.0)),
+            NSRect::new(NSPoint::new(200.0, 100.0), NSSize::new(360.0, 560.0)),
             NSWindowStyleMask::Titled,
             NSBackingStoreType::Buffered,
             false,
@@ -326,7 +352,7 @@ pub(super) fn run() {
     let surface = platform::AppView::new(
         mtm,
         platform::AppOptions {
-            size: (360, 400),
+            size: (360, 560),
             ..Default::default()
         },
     );
@@ -379,7 +405,7 @@ pub(super) fn run() {
         settle();
         check(id, "blurred", align, ink(&host));
     }
-    for id in ["right", "center"] {
+    for id in ["right", "center", "rtl"] {
         let field = field(&root, id).unwrap();
         // SAFETY: an AppKit getter on the main thread.
         let host = unsafe { field.superview() }.unwrap();

@@ -34,15 +34,17 @@ in `crates/nsh-core/src/runtime/updater.rs`, the toolchain's side in `crates/nsh
    with HTTP `Range`), checks its size (at most 4 GiB when the manifest says none) and SHA-256 (and
    ZIP/APK structure on Android via `nsh_updater::apk::validate_apk`), and renames it to `download-<sha256>`. When `Available::delta`
    offers a patch from the running version on desktop it goes first: the installed app written as the patch's reference
-   (`delta::base`: entries sorted, no modes, owners or times, so publisher and app write the same bytes) must hash to
-   `base`, the patch downloads resumably as `delta-<result>.patch`, and what it makes, a `.tar` of the new app, must
-   hash to `result`. That `.tar` may take 2 GiB of disk at most; memory is not bounded further there, because a result
-   that large needs the largest zstd window. Any failure logs and downloads the archive. `{ signal }`
+   (`delta::base`: entries sorted, no modes, owners or times, and not the uninstaller a Windows installer added, so
+   publisher and app write the same bytes) must hash to `base`, the patch downloads resumably as `delta-<result>.patch`,
+   and what it makes, a `.tar` of the new app, must hash to `result`. That `.tar` may take 2 GiB of disk at most; memory
+   is not bounded further there, because a result that large needs the largest zstd window. Any failure logs and
+   downloads the archive. `{ signal }`
    (`updater/abort.rs`) rejects at once with `AbortError` and lets the blocking transfer stop at its next chunk, retry
    wait or stall timeout, deleting its `.part` files; the next download waits for that transfer to end first.
 5. `installAndRestart`:
-   - On desktop, unpacks next to the app (at most 8 GiB, and 1,000,000 parts in the paths of its entries and 64 in one, `install::LIMITS`; permissions kept, but no
-     set-user-ID, set-group-ID or sticky bit; symbolic links are made last, so an archive with an entry behind one is refused), checks the new app, swaps it in (or, on Windows when Restart
+   - On desktop, checks the download against the manifest's size and SHA-256 again (a patched `.tar` against the
+     patch's `result`), then unpacks that same open file next to the app (at most 8 GiB, and 1,000,000 parts in the paths of its entries and 64 in one, `install::LIMITS`; permissions kept, but no
+     set-user-ID, set-group-ID or sticky bit; symbolic links are made last, so an archive with an entry behind one is refused), checks the new app (on macOS a `.app` is replaced only by a `.app` with a valid signature), swaps it in (or, on Windows when Restart
      Manager confirms that only this process holds an open-file lock blocking the swap, finishes the rolled-back stage at `run_at_exit`
      once the app's windows and media engines have closed; locks held by another process or of unknown ownership reject
      immediately with the holding process names when known), then restarts the app as
@@ -209,14 +211,17 @@ outside its own resources sets an empty `Bundle::updater_config` itself. `runnin
   holding the running executable or an open file (such as a file-backed font), but can rename the files themselves:
   `swap_entries` swaps entry by entry (descending into in-use directories and evacuating removed ones), undoes on
   failure, and records any nested directories that kept leftovers in `.nsh-updater-leftovers` so the next
-  `remove_leftovers` cleans only them without walking the whole installation. When a file opened without
+  `remove_leftovers` cleans only them without walking the whole installation. An installer's uninstaller knows neither
+  these nor the files an update brings: the one of `nsh package` removes both by name. It does not remove a stage that
+  a crash left beside the app's folder (below). When a file opened without
   `FILE_SHARE_DELETE` (such as a local media file played by Media Foundation) refuses renaming while the app runs,
   `swap_entries` rolls back and queries Windows Restart Manager (`rstrtmgr`); `Staged::finish(&self)` returns
   `io::ErrorKind::ResourceBusy` and keeps the unpacked stage only when rollback succeeded and this process alone holds
   the lock, letting `installAndRestart` finish the stage in `run_at_exit` (retrying briefly for async handle release)
   after the windows and views have been dropped. Locks held by other processes or of unknown ownership fail immediately
   (keeping the app open and the downloaded archive on disk) and include the other process names in the error when
-  Restart Manager reports them.
+  Restart Manager reports them. After the swap `uninstall_entry` writes the new version into the entry that
+  `nsh package`'s installer made in Settings › Apps, when that entry is of this installation.
 - **Restarting** is `Application.restart()`'s path, the one way an NSH app starts again: the app quits as the user's
   quit does (storage written, windows closed), and the new version starts only after this process has exited, so the
   two never run side by side. Everything that can refuse the new app (its id, its executable, its signature) is

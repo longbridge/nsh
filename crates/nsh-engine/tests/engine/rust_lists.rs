@@ -494,3 +494,30 @@ fn rust_components_call_the_methods_of_components_they_render() {
         tree.texts
     );
 }
+
+/// A list whose rows turn out far shorter than estimated.
+#[component]
+fn ShortRows() -> impl IntoElement {
+    list(200, |at| {
+        text(move || format!("row {}", at.index())).h(px(20.0))
+    })
+    .estimated_item_size(px(230.0))
+    .flex_1()
+}
+
+/// Filling the window takes more rounds than a commit has: the rows its last
+/// round asked for come with the next one (#9145).
+#[test]
+fn rows_a_commit_ran_out_of_rounds_for_are_made() {
+    let (engine, rx) = start(Root::of::<ShortRows>());
+    let mut tree = Tree::default();
+    tree.drain(&rx);
+    let list = tree.cell(tree.find("row 0").unwrap()).unwrap().0;
+    engine.control().scroll(list, point(px(0.0), px(900.0)), 0);
+    tree.drain(&rx);
+    // 900 / 20 = 45 is the first row in view, 844 points hold 43.
+    let missing: Vec<u32> = (45..88)
+        .filter(|n| !tree.shows(&format!("row {n}")))
+        .collect();
+    assert_eq!(missing, [0; 0]);
+}

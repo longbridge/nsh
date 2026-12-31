@@ -645,3 +645,142 @@ test('a horizontal right-to-left list starts at its right and scrolls to the lef
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
   } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
+
+test('a built-in bar stays on its view\'s edge as the views around it slide, zoom and move', { skip: !chromium }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-bar-browser-'));
+  try {
+    const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { Player, KEYFRAMES, CLASSES };').toString('base64');
+    await writeFile(join(dir, 'index.html'), `<!doctype html><style>body { margin:0; }</style>
+    <script type="module">
+      import { Player, KEYFRAMES, CLASSES } from '${module}';
+      try {
+        const style=document.createElement('style'); style.textContent=KEYFRAMES; document.head.append(style);
+        let ids=0;
+        const setup=()=>{
+          const player=Object.create(Player.prototype);
+          Object.assign(player,{ views:new Map(), removals:[], appearing:[], disappearing:[], changedStacks:new Set(), batchCount:0, measureBatchBaselines(){}, focusPending(){} });
+          const make=(kind,parent,frame,css='')=>{
+            const el=document.createElement('div'); el.className='nsh-v'; el._id=++ids; el._kind=kind; el._animation={}; el.style.cssText=css; parent.append(el); player.views.set(el._id,el);
+            if (kind==='scroll') { el.classList.add('nsh-scroll'); el._spacer=document.createElement('div'); el._spacer.className='nsh-spacer'; el.append(el._spacer); el._applied=0; }
+            if (kind==='scroll' || css.includes('overflow')) el._clips=true;
+            return [el,['f',el._id,...frame]];
+          };
+          return { player, make };
+        };
+        // What the frames add up to is what the browser shows, at rest.
+        {
+          const { player, make }=setup();
+          const check=(what,el,clip)=>{
+            const got=player.barVisible(el), r=el.getBoundingClientRect(), c=clip.getBoundingClientRect(), k=r.width/el.offsetWidth;
+            const real={ top:Math.max(0,(c.top-r.top)/k), left:Math.max(0,(c.left-r.left)/k), bottom:Math.min(el.offsetHeight,(c.bottom-r.top)/k), right:Math.min(el.offsetWidth,(c.right-r.left)/k) };
+            for (const side in real) if (Math.abs(got[side]-real[side])>0.6) throw Error(what+': '+JSON.stringify(got)+' is not '+JSON.stringify(real));
+          };
+          const [clip,a]=make('view',document.body,[0,0,300,200],'overflow:hidden;');
+          const [strip,b]=make('view',clip,[0,0,600,200]);
+          const [page,c]=make('scroll',strip,[300,0,300,200]);
+          player.apply([a,b,c]);
+          for (const [css,origin] of [['translateX(-300px)',''],['translateX(-180px)',''],['scale(1.5)','0% 100%'],['translateX(-40px) scale(0.6)',''],['scale(1.2)','500px 20px']]) {
+            const rule='origin'+(++ids), sheet=document.createElement('style');
+            sheet.textContent=origin?'.'+rule+'{transform-origin:'+origin+'}':''; document.head.append(sheet);
+            strip._transform=strip.style.transform=css; strip.className='nsh-v '+rule; strip._class=rule;
+            if (origin) CLASSES.rules.set(rule,sheet.sheet.cssRules[0]);
+            check(css+' '+origin,page,clip);
+          }
+          clip.remove();
+          // In a cell held at the start or the end of its list.
+          for (const horizontal of [false,true]) for (const range of [[100,700],[100,1e9],...(horizontal?[]:[[500,-160]])]) {
+            const frame=(at,size)=>horizontal?[at,0,size,300]:[0,at,300,size];
+            const [list,d]=make('scroll',document.body,frame(0,200),'overflow:auto;scrollbar-width:none;'); list._horizontal=horizontal;
+            const at=range[1]<range[0]?660:100;
+            const [cell,e]=make('cell',list,frame(at,40));
+            const [inner,f]=make('scroll',cell,frame(0,90));
+            player.apply([d,e,f,['scs',list._id,...(horizontal?[2000,300]:[300,2000])],['sticky',list._id,[[cell._id,...range]]]]);
+            for (const offset of [0,90,130,480,520,690,1700]) {
+              list[horizontal?'scrollLeft':'scrollTop']=offset; list._offset=[list.scrollLeft,list.scrollTop];
+              check((horizontal?'across ':'down ')+range+' at '+offset,inner,list);
+            }
+            list.remove();
+          }
+        }
+        // A list that keeps its rows in place as one above them grows moves
+        // the row and scrolls by as much in one batch: the bar stays.
+        {
+          const { player, make }=setup();
+          const [list,a]=make('scroll',document.body,[0,0,300,200],'overflow:auto;scrollbar-width:none;');
+          const [row,b]=make('scroll',list,[0,0,300,1000]); row._horizontal=true;
+          const [bar,c]=make('cell',row,[0,0,300,1000]);
+          player.apply([a,b,c,['scs',list._id,300,3000],['scs',row._id,900,1000],['sticky',row._id,[[bar._id,0,1e9,true]]]]);
+          list.scrollTop=80; player.scrolledInFrame(list); player.placeNestedBars(list);
+          const before=bar.style.translate;
+          player.apply([['f',row._id,0,500,300,1000],['sb',list._id,0,500]]);
+          if (before!=='0px -720px' || bar.style.translate!==before) throw Error('anchored, the bar moved from '+before+' to '+bar.style.translate);
+          list.remove();
+        }
+        // Only the bars in what a batch moved are placed, each once, and
+        // none for a color or a scroll.
+        {
+          const { player, make }=setup();
+          const [list,a]=make('scroll',document.body,[0,0,300,200],'overflow:auto;scrollbar-width:none;');
+          const ops=[a], rows=[];
+          for (let i=0;i<3;i++) {
+            const [row,b]=make('view',list,[0,i*300,300,300]); ops.push(b);
+            const strips=[];
+            // The last row has two.
+            for (let j=0;j<(i===2?2:1);j++) {
+              const [strip,c]=make('scroll',row,[0,j*150,300,150]); strip._horizontal=true;
+              const [bar,d]=make('cell',strip,[0,0,300,150]);
+              ops.push(c,d,['sticky',strip._id,[[bar._id,0,1e9,true]]]); strips.push(strip);
+            }
+            rows.push([row,strips]);
+          }
+          player.apply([...ops,['scs',list._id,300,3000]]);
+          const placed=[], place=player.placeBuiltInBar;
+          player.placeBuiltInBar=function(el) { placed.push(el._id); return place.call(this,el); };
+          const check=(what,op,strips)=>{
+            placed.length=0; player.apply(op);
+            if (String(placed)!==String(strips.map((el)=>el._id))) throw Error(what+' placed '+placed);
+          };
+          const [[one,first],,[two,both]]=rows;
+          check('a row',[['f',one._id,0,10,300,300],['f',first[0]._id,0,10,300,150]],first);
+          check('a row of two',[['f',two._id,0,610,300,300],['f',both[0]._id,0,10,300,150]],both);
+          check('the list',[['f',list._id,0,10,300,200]],rows.flatMap(([,strips])=>strips));
+          player.styleClass=(css)=>css;
+          const style=(css,transform)=>['s',one._id,css,null,null,transform];
+          player.apply([style('red',null)]);
+          check('a color',[style('blue',null)],[]);
+          check('a transform',[style('blue','translateX(9px)')],first);
+          check('a scroll',[['sb',list._id,0,50]],[]);
+          list.remove();
+        }
+        for (const way of ['translateX(272px)','translateY(-90px)','scale(0.2)','translateX(100%) rotate(5deg)']) {
+          const { player, make }=setup();
+          const [window_,a]=make('view',document.body,[0,0,390,300],'overflow:hidden;');
+          const [page,b]=make('view',window_,[0,0,390,300]);
+          const [list,c]=make('scroll',page,[0,0,390,300]);
+          const [bar,d]=make('cell',list,[0,0,390,300]);
+          const gap=()=>Math.round(page.getBoundingClientRect().right-bar.getBoundingClientRect().right);
+          // The list comes while the page is on its way in.
+          const motion=page.animate([{transform:way},{transform:'none'}],{duration:100000}); motion.pause(); motion.currentTime=30000;
+          player.apply([a,b,c,d,['scs',list._id,390,2000],['sticky',list._id,[[bar._id,0,1e9,true]]]]);
+          const shift=bar.style.translate;
+          motion.cancel();
+          if (shift || gap()!==0) throw Error(way+' left the bar '+gap()+' from the edge');
+          // Laid out partly out of sight, the bar is on what shows; and back
+          // on the edge as only the page moves.
+          player.apply([['f',page._id,200,0,390,300]]);
+          if (gap()!==200) throw Error(way+': cut off, the bar is '+gap()+' from the edge');
+          player.apply([['f',page._id,0,0,390,300]]);
+          if (gap()!==0) throw Error(way+': moved back, the bar is '+gap()+' from the edge');
+          window_.remove();
+        }
+        document.body.dataset.result='passed';
+      } catch(e) { document.body.dataset.result='failed: '+e.message; }
+    </script>`);
+    const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
+      '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
+      '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
+    assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
+});

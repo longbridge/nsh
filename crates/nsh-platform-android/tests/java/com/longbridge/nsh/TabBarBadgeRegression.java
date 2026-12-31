@@ -8,6 +8,7 @@ import android.content.Intent;
 import android.os.Bundle;
 import android.os.SystemClock;
 import android.view.InputDevice;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
@@ -85,14 +86,9 @@ public final class TabBarBadgeRegression extends Instrumentation {
     }
 
     private void keyboard() {
-        setInTouchMode(false);
-        // The window hears of it later.
-        boolean[] touch = {true};
-        long end = SystemClock.uptimeMillis() + 5_000;
-        while (touch[0] && SystemClock.uptimeMillis() < end) {
-            SystemClock.sleep(20);
-            onMain(() -> touch[0] = bar.isInTouchMode());
-        }
+        // Leaves touch mode as a keyboard does: a window already open does not hear setInTouchMode on Android 11.
+        sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN);
+        waitForIdleSync();
         onMain(() -> expect(bar.getChildAt(1).requestFocus(), "a tab takes the keyboard's focus"));
         badge("5");
         onMain(() -> expect(bar.getChildAt(1).isFocused(), "the keyboard's focus leaves its tab as a badge changes"));

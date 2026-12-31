@@ -43,6 +43,7 @@ use std::{
 use anyhow::{Context as _, bail};
 use nsh_bundler::BundleOptions;
 use nsh_core::element::description::SetDescription;
+use nsh_dev::terminal;
 use nsh_engine::Bundle;
 use nsh_js::CoverageSnapshot;
 use nsh_testing::{
@@ -699,7 +700,7 @@ impl Tally {
     fn failed(&mut self, file: &str, message: &str) {
         self.failed += 1;
         if self.reporter != Reporter::Json {
-            ui::error(format!("{file}: {message}"));
+            ui::error(format!("{file}: {}", terminal::message(message)));
         }
         self.file(file).2 = Some(message.to_owned());
     }
@@ -1314,13 +1315,14 @@ fn compile_bundle(
 /// Prints how a test of the file shown as `file` ended: a line, and for a
 /// failure what was thrown, where, and what was on screen.
 fn show(file: &str, result: &TestResult) {
+    // A failure quotes the app's texts, which may hold anything.
+    let name = terminal::message(&result.name);
     // `cargo test` does not time its tests: theirs show no time.
     let line = if result.elapsed.is_zero() {
-        format!("{file} › {}", result.name)
+        format!("{file} › {name}")
     } else {
         format!(
-            "{file} › {} {}",
-            result.name,
+            "{file} › {name} {}",
             ui::dim(format!("({})", ui::duration(result.elapsed)))
         )
     };
@@ -1331,9 +1333,8 @@ fn show(file: &str, result: &TestResult) {
         }
         (TestStatus::Todo, _) => {
             ui::plain(format!(
-                "{} {file} › {} {}",
+                "{} {file} › {name} {}",
                 ui::yellow("✎"),
-                result.name,
                 ui::yellow("todo")
             ));
             return;
@@ -1360,14 +1361,17 @@ fn show(file: &str, result: &TestResult) {
     } else {
         ui::plain(format!("{} {line}", ui::red("✗")));
     }
-    for text in failure.message.lines() {
+    for text in terminal::message(&failure.message).lines() {
         ui::detail(format!("  {text}"));
     }
     if let Some(stack) = &failure.stack {
         // The frames in the test file: the runtime's own (QuickJS's, or
         // nshs's: nsh's modules and its library) say nothing.
         let own = ["(native)", "(nsh:", "(nsh/", "(<prelude:"];
-        for frame in (stack.lines()).filter(|l| !own.iter().any(|o| l.contains(o))) {
+        for frame in terminal::message(stack)
+            .lines()
+            .filter(|l| !own.iter().any(|o| l.contains(o)))
+        {
             ui::detail(ui::dim(format!("  {}", frame.trim_start())));
         }
     }

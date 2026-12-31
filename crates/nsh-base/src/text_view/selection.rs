@@ -1048,17 +1048,25 @@ fn md_block(block: &Block, indent: &str, out: &mut String) {
     match block {
         Block::Paragraph { content, .. } => {
             let from = out.len();
-            // A bare <img> on a line of its own starts an HTML block. Keep
-            // it inline so it cannot consume a following nested list or fence.
-            let standalone = !indent.is_empty()
-                && matches!(content.as_slice(),
-                [Inline::Image(image)] if image.width.is_some() || image.height.is_some());
-            if standalone {
-                out.push_str("<span>");
-            }
-            md_inlines(content, out);
-            if standalone {
-                out.push_str("</span>");
+            // A sized image alone on its line can start an HTML block,
+            // even after a hard break in a paragraph following a list.
+            for (i, line) in content
+                .split(|node| matches!(node, Inline::Break))
+                .enumerate()
+            {
+                if i > 0 {
+                    md_inline(&Inline::Break, out);
+                }
+                let standalone = (i > 0 || !indent.is_empty())
+                    && matches!(line,
+                        [Inline::Image(image)] if image.width.is_some() || image.height.is_some());
+                if standalone {
+                    out.push_str("<span>");
+                }
+                md_inlines(line, out);
+                if standalone {
+                    out.push_str("</span>");
+                }
             }
             escape_block_start(out, from);
             // A hard break keeps the rest of the paragraph inside the item
@@ -1891,6 +1899,20 @@ mod tests {
             let source = Parser::new().html(html);
             let copied = to_markdown(&source);
             assert_eq!(doc(&copied), source, "{copied}");
+        }
+    }
+
+    #[test]
+    fn a_sized_image_after_a_list_stays_in_its_paragraph() {
+        for html in [
+            r#"<ul><li>x</li></ul><p><strong>Logo</strong><br><img src="a.png" width="20"></p>"#,
+            r#"<ol><li>x</li></ol><p><code>Logo</code><br><img src="a.png" alt="图" height="30%"></p><p>Next</p>"#,
+        ] {
+            let source = Parser::new().html(html);
+            let copied = to_markdown(&source);
+            let read = doc(&copied);
+            assert_eq!(read, source, "{copied}");
+            assert_eq!(to_markdown(&read), copied);
         }
     }
 

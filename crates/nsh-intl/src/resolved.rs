@@ -239,9 +239,9 @@ pub fn date_time_format(
         ("second", f.second),
     ] {
         if let Some(n) = value {
-            // Minutes and seconds are written with two digits next to the
-            // hour, as browsers report.
-            let n = if (key == "minute" && f.hour.is_some())
+            // The two digits a minute or a second is written with, as
+            // browsers report them.
+            let n = if (key == "minute" && f.pads_minute(&locale.dates))
                 || (key == "second" && f.minute.is_some())
             {
                 Num::TwoDigit

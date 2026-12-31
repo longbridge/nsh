@@ -121,6 +121,8 @@ pub(crate) struct Dom {
     merge_live: Cell<Option<JsValue>>,
     /// The atoms of [`ELEMENT_PROPS`] (owned).
     element_atoms: [qjs::JSAtom; ELEMENT_PROPS.len()],
+    /// The atoms of [`STATE_FIELDS`], only held (owned).
+    state_atoms: [qjs::JSAtom; STATE_FIELDS.len()],
 }
 
 #[derive(Clone, Copy)]
@@ -213,6 +215,13 @@ fn dom<'a>(cx: *mut JsContext) -> &'a Dom {
     // SAFETY: a projection of the state's field; the renderer is only ever
     // reached by shared reference.
     unsafe { &(*crate::state::state(cx)).dom }
+}
+
+/// The most values a canvas may record ([`Limits::max_canvas_ops`]).
+///
+/// [`Limits::max_canvas_ops`]: nsh_core::js::Limits::max_canvas_ops
+pub(crate) fn max_canvas_ops(cx: *mut JsContext) -> usize {
+    dom(cx).shared.limits.max_canvas_ops
 }
 
 /// Whether a plain app root mounts in the host surface.
@@ -459,6 +468,10 @@ impl Dom {
             element_atoms: ELEMENT_PROPS.map(|name| unsafe {
                 qjs::JS_NewAtomLen(raw, name.as_ptr().cast(), name.len() as _)
             }),
+            // SAFETY: as above.
+            state_atoms: STATE_FIELDS.map(|name| unsafe {
+                qjs::JS_NewAtomLen(raw, name.as_ptr().cast(), name.len() as _)
+            }),
         })
     }
 
@@ -472,6 +485,10 @@ impl Dom {
         }
         for atom in std::mem::take(&mut self.element_atoms) {
             // SAFETY: made in `new`; the null atom it leaves needs no free.
+            unsafe { qjs::JS_FreeAtom(raw, atom) };
+        }
+        for atom in std::mem::take(&mut self.state_atoms) {
+            // SAFETY: as above.
             unsafe { qjs::JS_FreeAtom(raw, atom) };
         }
         for page in self.departing.take() {
@@ -2692,10 +2709,25 @@ fn set_prop(
     }
     match decoded {
         Ok(Some(op)) => dom(cx).push(cx, op),
-        Ok(None) => Ok(()),
+        Ok(None) => unset_prop(cx, id, name, prev),
         Err(rquickjs::Error::Exception) => Err(qjs::JS_EXCEPTION),
         Err(e) => Err(throw_type(cx, &format!("nsh: prop `{name}`: {e}"))),
     }
+}
+
+/// What [`set_prop`] sends for a value that sets nothing. A `captureKeys`
+/// that no longer names keys takes back the ones set before: a view starts
+/// with no rule, so with nothing set before there is none to take back.
+/// Out of line, so that the other props do not pay for it.
+#[cold]
+#[inline(never)]
+fn unset_prop(cx: *mut JsContext, id: NodeId, name: &str, prev: JsValue) -> Result<(), JsValue> {
+    // SAFETY: an inline check of a borrowed value.
+    if unsafe { qjs::JS_IsUndefined(prev) } || name != "captureKeys" {
+        return Ok(());
+    }
+    let prop = nsh_core::Prop::KeyCapture(nsh_core::KeyCapture::None);
+    dom(cx).push(cx, Op::SetProp { id, prop })
 }
 
 /// The props whose value is an element, shown aside from the children.
@@ -2706,6 +2738,14 @@ fn set_prop(
 /// read with the others, the element would be built again each time any of
 /// them changed, and a `Tooltip` on screen would go with the one replaced.
 const ELEMENT_PROPS: [&str; 2] = ["tooltip", "dragPreview"];
+
+/// The fields of `accessibilityState`, which decoding one looks up by name.
+/// Most are not there, and the atom of a name nothing else in the app uses
+/// would be made and freed again at each lookup, for each view.
+const STATE_FIELDS: [&str; 10] = [
+    "disabled", "selected", "checked", "busy", "expanded", "pressed", "current", "hasPopup",
+    "invalid", "required",
+];
 
 /// Whether prop `name` is one of [`ELEMENT_PROPS`].
 pub(crate) fn takes_element(name: &str) -> bool {
@@ -9988,6 +10028,75 @@ mod tests {
         assert_eq!(values(&host), ["12"]);
     }
 
+    /// The `captureKeys` rules sent since the last call, each as whether it
+    /// names no keys.
+    fn key_captures(host: &Host) -> Vec<bool> {
+        let mut ops = Vec::new();
+        for op in host.take_ops().ops {
+            match op {
+                Op::CreateTemplate { id, template } => {
+                    assert!(template.for_each_op(id, |op| ops.push(op)));
+                }
+                op => ops.push(op),
+            }
+        }
+        ops.into_iter()
+            .filter_map(|op| match op {
+                Op::SetProp {
+                    prop: nsh_core::Prop::KeyCapture(rule),
+                    ..
+                } => Some(rule.is_none()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A view starts with no key capture rule, so a `captureKeys` that names
+    /// none sends nothing until there is one to take back.
+    #[test]
+    fn a_view_without_a_key_capture_rule_is_not_sent_one_that_names_no_keys() {
+        let host = Host::new().unwrap();
+        let rules = || key_captures(&host);
+        host.eval_source(
+            r#"
+            import { signal } from "nsh";
+            import { bindProp, clone, element, prop, spread, template } from "nsh:rt";
+            for (const none of [undefined, null, false]) {
+                prop(element("view"), "captureKeys", none);
+                bindProp(element("view"), "captureKeys", () => none);
+                spread(element("view"), { captureKeys: none });
+                clone(template(["view", { captureKeys: none }]));
+            }
+            globalThis.keys = signal(false);
+            bindProp(element("view"), "captureKeys", () => keys());
+            "#,
+        )
+        .unwrap();
+        assert_eq!(rules(), [] as [bool; 0]);
+        for (script, sent) in [("keys.set(['down'])", false), ("keys.set(undefined)", true)] {
+            host.eval_script("write.js", script).unwrap();
+            assert_eq!(rules(), [sent], "{script}");
+        }
+    }
+
+    /// `"none"` is a rule of its own: it replaces a list set before it, also in
+    /// the first run of a spread, which has no previous value.
+    #[test]
+    fn a_spread_capture_keys_none_replaces_a_static_list() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { clone, element, prop, spread, template } from "nsh:rt";
+            const set = element("view");
+            prop(set, "captureKeys", ["down"]);
+            spread(set, { captureKeys: "none" });
+            spread(clone(template(["view", { captureKeys: ["down"] }])), { captureKeys: "none" });
+            "#,
+        )
+        .unwrap();
+        assert_eq!(key_captures(&host), [false, true, false, true]);
+    }
+
     /// An input (node 2) that `props`, an expression, are spread on, which
     /// read the signals `code` ("12") and `hint`.
     fn spread_input(props: &str) -> Host {
@@ -12186,5 +12295,153 @@ mod tests {
             expected_sibling = serde_json::to_string(expected_sibling).unwrap(),
         );
         host.eval_source(&source).unwrap();
+    }
+
+    /// Functions Rust keeps of a prop's data.
+    #[derive(Clone)]
+    struct Kept(Vec<std::rc::Rc<dyn nsh_core::element::CallbackHandle>>);
+
+    impl PartialEq for Kept {
+        fn eq(&self, _: &Self) -> bool {
+            false
+        }
+    }
+
+    impl nsh_core::element::JsValue for Kept {
+        fn ts_type(_: &mut nsh_core::element::TsTypes) -> String {
+            "(() => unknown)[]".into()
+        }
+
+        fn from_js(
+            value: nsh_core::element::JsIn<'_>,
+        ) -> Result<Self, nsh_core::element::PropError> {
+            let mut kept = Vec::new();
+            for i in 0..value.array_len()?.unwrap_or(0) {
+                kept.extend(value.host().callback(value.index(i)?.get().raw()));
+            }
+            Ok(Kept(kept))
+        }
+
+        fn to_js<'a>(
+            &self,
+            host: &'a dyn nsh_core::element::JsHost,
+        ) -> Result<nsh_core::element::JsOwned<'a>, nsh_core::element::PropError> {
+            Ok(nsh_core::element::JsOwned::new(host, host.undefined()))
+        }
+    }
+
+    /// A component given functions in a prop's data.
+    #[derive(Default)]
+    struct Keeper;
+
+    #[derive(Clone, PartialEq, nsh_core::prelude::Props)]
+    struct KeeperProps {
+        #[prop(default)]
+        items: nsh_core::element::Prop<Option<Kept>>,
+    }
+
+    impl nsh_core::prelude::Component for Keeper {
+        type Props = KeeperProps;
+        type Event = nsh_core::prelude::NoEvent;
+
+        fn view(
+            _: KeeperProps,
+            _: nsh_core::prelude::Scope<Self::Event>,
+        ) -> impl nsh_core::prelude::IntoElement {
+            nsh_core::prelude::view()
+        }
+    }
+
+    fn keeper_host() -> Host {
+        let mut registry = nsh_core::element::Registry::ui_set("test/keeper");
+        registry.register::<Keeper>();
+        let host = Host::with_options(crate::HostOptions {
+            ui_sets: vec![registry],
+            ..Default::default()
+        })
+        .unwrap();
+        host.with_raw(|raw| {
+            // SAFETY: the host owns the live context for this closure.
+            let cx = unsafe { rquickjs::Ctx::from_raw(std::ptr::NonNull::new_unchecked(raw)) };
+            crate::reactive::install_globals(&cx);
+        });
+        // A component whose owner is gone, as one closed.
+        host.eval_source(
+            r#"
+            import { Keeper } from "test/keeper";
+            globalThis.closed = (props) => {
+                let node;
+                __nsh_reactive.createRoot(dispose => { node = Keeper(props); dispose(); });
+                return node;
+            };
+            "#,
+        )
+        .unwrap();
+        host
+    }
+
+    /// What Rust keeps of `ops`' props, as the core does: by node.
+    fn kept_of(ops: Vec<Op>) -> Vec<(NodeId, Kept)> {
+        let mut kept = Vec::new();
+        for op in ops {
+            if let Op::SetProp {
+                id,
+                prop: nsh_core::Prop::RustProp(_, Some(value)),
+            } = op
+            {
+                kept.extend(value.take::<Option<Kept>>().flatten().map(|v| (id, v)));
+            }
+        }
+        kept
+    }
+
+    /// What the function `handle` keeps returns, as a string; `None` once
+    /// it is gone.
+    fn call_kept(host: &Host, handle: &dyn nsh_core::element::CallbackHandle) -> Option<String> {
+        host.with_raw(|cx| {
+            let call = crate::classes::host_outside_calls(cx);
+            let f = crate::web::js::V::own(cx, crate::classes::from_raw(handle.value(&call)?));
+            let r = crate::web::js::call(cx, f.raw(), super::UNDEFINED, &[]).ok()?;
+            crate::web::js::to_string(cx, r.raw()).ok()
+        })
+    }
+
+    /// A render the core asked for before the component's node was collected
+    /// comes with a function that is gone: nothing is rendered, and the value
+    /// made for it goes too.
+    #[test]
+    fn rendering_with_a_function_that_is_gone_keeps_nothing() {
+        let host = keeper_host();
+        host.eval_source(
+            r#"
+            (() => { const node = closed({ items: [() => node] }); })();
+            "#,
+        )
+        .unwrap();
+        let kept = kept_of(host.take_ops().ops);
+        let (node, func) = (kept[0].0, kept[0].1.0[0].clone());
+        host.collect_garbage();
+        assert!(call_kept(&host, &*func).is_none(), "the node is collected");
+        let render = |call| {
+            host.deliver(nsh_core::element::JsEvent::Render {
+                host: node,
+                prop: "$data",
+                key: "a".into(),
+                value: std::rc::Rc::new(vec![1.0f64, 2.0]),
+                inline: false,
+                func: Some(func.clone()),
+                call,
+            });
+        };
+        render(true);
+        render(false);
+        host.collect_garbage();
+        let (_, before) = host.heap_usage();
+        for _ in 0..100 {
+            render(true);
+            render(false);
+        }
+        host.collect_garbage();
+        assert_eq!(host.heap_usage().1, before);
     }
 }

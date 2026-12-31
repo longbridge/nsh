@@ -360,17 +360,26 @@ pub enum SystemZone {
     /// daylight saving time included, which no offset would be.
     Named(String),
     /// A zone without a name: a `TZ` of nothing but its `:`.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg_attr(any(windows, target_arch = "wasm32"), allow(dead_code))]
     Unnamed,
-    /// Nothing: the C library reads the system's setting itself (Windows,
-    /// Android).
+    /// The system zone could not be named.
     Unknown,
+}
+
+/// QuickJS on Windows reads the system setting for each instant, ignoring
+/// `TZ`. A headless device can report a different zone in `localeSettings()`.
+#[cfg(windows)]
+pub fn system_zone() -> SystemZone {
+    match TimeZone::windows() {
+        Some(zone) => SystemZone::Named(zone.as_str().to_owned()),
+        None => SystemZone::Unknown,
+    }
 }
 
 /// The system's time zone: the zone `TZ` names, as the C library that
 /// computes `Date`'s local times reads it, else the zone `/etc/localtime`
 /// links to (`/var/db/timezone/zoneinfo/Europe/Berlin`).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(windows, target_arch = "wasm32")))]
 pub fn system_zone() -> SystemZone {
     system_zone_of(std::env::var("TZ").ok().as_deref(), || {
         std::fs::read_link("/etc/localtime")
@@ -385,7 +394,7 @@ pub fn system_zone() -> SystemZone {
 /// system's own file (`:/etc/localtime`) is named by its text: a POSIX
 /// rule (`JST-9`), which the C library follows, or what it cannot read,
 /// which it takes for UTC.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), any(not(windows), test)))]
 fn system_zone_of(tz: Option<&str>, system: impl FnOnce() -> Option<TimeZone>) -> SystemZone {
     let mut asked = false;
     let mut known = true;

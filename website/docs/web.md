@@ -278,7 +278,9 @@ At a path with several segments (`/sports/football`), the page loads its files f
 An app published for the web runs like a packaged native app: as a release, with the capabilities its `nsh.json` declares
 ([Sandbox and capabilities](./sandbox-and-capabilities.md)), a TSX app on the browser's JavaScript engine. When they restrict `network`, the page also carries a
 Content-Security-Policy `connect-src` with the declared hosts (and the page's own origin, and the origin of `--asset-url`), so the browser itself
-refuses requests and redirect hops to any other host. When they list the hosts web views may show, its `frame-src`
+refuses requests and redirect hops to any other host. `img-src` and `media-src` do the same for images, videos and sounds, and also allow
+`data:` and `blob:` URLs. A page with [`webview`](./sandbox-and-capabilities.md#webview) declared has neither, because a web view's `html` inherits
+the page's policy and may show images of any host. When the capabilities list the hosts web views may show, its `frame-src`
 holds them to those hosts ([`webview`](./sandbox-and-capabilities.md#webview)). An error that keeps it from starting is shown on the page;
 later errors go to the browser's console.
 
@@ -293,7 +295,7 @@ that sends a strict policy such as
 default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' blob: data:; base-uri 'none'
 ```
 
-serves it as it is, and `nsh package` prints what it needs:
+serves it as it is, and `nsh package` prints what it needs (for an app that restricts `network`, with its hosts in `img-src` and `media-src`):
 
 ```text
 ✓ Packaged .nsh/out/Sports, 5.1 MB
@@ -326,7 +328,8 @@ starts the dev server and prints its page's address, `http://127.0.0.1:8790/`: o
 like the others: it runs each build of the app, shows build errors and runtime errors over the app, and sends the app's
 logs to the terminal. Its tab shows the app's `icon` from `nsh.json`. A change to a Rust app's crate builds its runtime again and the open page loads it by itself;
 TSX edits are applied in place (hot updates). Phones on the same network open the
-address `nsh run` prints under it (`on this network: http://192.168.…:8790/`). `nsh dev` serves the same page once the
+address `nsh run` prints under it (`on this network: http://192.168.…:8790/?token=…`), whole: its token lets
+them in ([Devices on your network](./dev-server-and-debugging.md#devices-on-your-network)). `nsh dev` serves the same page once the
 web runtime is there (in the distribution, always).
 
 ### Your own API server
@@ -459,7 +462,7 @@ cooperation; without it, presentation remains within that document and the playe
 
 ## The host's functions
 
-On the web the page is the app's host: it answers [`host`](../modules/nsh.md#host)'s `host.call(name, args)`, takes its `host.post(name, args)` and sends the events `host.on` listens to. `createPlayer`'s `host` is an object whose `call(name, args)` returns the result, or a promise of it; a throw or a rejection rejects the app's call with the error's message. Its optional `post(name, args)` takes the app's posts; without one, a post goes to `call`. A post has no answer: its result, a throw or a rejection stays with the page. `player.hostEvent(event, payload)` sends an event with a JSON payload (a payload that is not JSON throws). With a `host`, `host.available()` is `true`.
+On the web the page is the app's host: it answers [`host`](../modules/nsh.md#host)'s `host.call(name, args)`, takes its `host.post(name, args)` and sends the events `host.on` listens to. `createPlayer`'s `host` is an object whose `call(name, args)` returns the result, or a promise of it; a throw or a rejection rejects the app's call with the error's message. Its optional `post(name, args)` takes the app's posts; without one, a post goes to `call`. A post has no answer: its result, a throw or a rejection stays with the page. Its optional `openUrl(url)` takes the [links the app opens](#links-the-app-opens). `player.hostEvent(event, payload)` sends an event with a JSON payload (a payload that is not JSON throws). With a `host`, `host.available()` is `true`.
 
 ```js
 const player = await createPlayer(container, {
@@ -515,9 +518,35 @@ The host looks each name up as it is in a table of its functions, as above, and 
 
 Events sent before the app runs, such as from `createHost` itself, are delivered in order as soon as it starts, so the app's top-level `host.on` listeners receive them. An event sent before a listener registers is not replayed to it: an app reads the state it starts with through a call (`host.call("user.info")`) and follows its changes through events.
 
-The host module runs in the app's page and shares its Content-Security-Policy: when the app's capabilities restrict `network`, the page's `connect-src` holds the page's origin, the origin of `--asset-url`, the hosts `capabilities.network` lists and the hosts `web.connect` lists. `web.connect` names the hosts the host module's own requests (`fetch`, `XMLHttpRequest`, `WebSocket`) reach, as patterns like those of `capabilities.network.hosts` (`api.example.com`, `*.example.com`, `"*"`), as `api.example.com` above; the app's own requests stay checked against its `capabilities`. When the page has a `frame-src` for the app's [web views](./sandbox-and-capabilities.md#webview), a frame (`<iframe>`) the host module adds shows only the hosts `capabilities.webview` lists too.
+The host module runs in the app's page and shares its Content-Security-Policy: when the app's capabilities restrict `network`, the page's `connect-src` holds the page's origin, the origin of `--asset-url`, the hosts `capabilities.network` lists and the hosts `web.connect` lists (its `img-src` and `media-src` hold the same hosts). `web.connect` names the hosts the host module's own requests (`fetch`, `XMLHttpRequest`, `WebSocket`) reach, as patterns like those of `capabilities.network.hosts` (`api.example.com`, `*.example.com`, `"*"`), as `api.example.com` above; the app's own requests stay checked against its `capabilities`. When the page has a `frame-src` for the app's [web views](./sandbox-and-capabilities.md#webview), a frame (`<iframe>`) the host module adds shows only the hosts `capabilities.webview` lists too.
 
 The module is copied as it is, so it imports other code by absolute URL. The app still needs its `host` [capability](./sandbox-and-capabilities.md) for each function it calls. `nsh run --target web` runs it on the development page, and `nsh test` runs the same module for every app its tests open, headless or in a browser (`--target web`), so the app and its host are tested together ([Testing](./testing-and-trace.md#the-pages-host)).
+
+### Links the app opens
+
+The host object can also have an `openUrl(url)` function. It gets each URL the app opens ([`openUrl`](../modules/nsh.md#openurl), a `TextView`'s links with `links="open"`) before the browser does. URLs reach it after the app's `openUrl` [capability](./sandbox-and-capabilities.md#openurl) allowed them. Return `true` when the page opened the URL itself, for example with its own router. The app's `openUrl` then resolves `{ opened: true }`. After any other answer, the browser opens the URL in a new tab. Without this function, the browser opens every URL.
+
+```js
+const player = await createPlayer(container, {
+  wasm: "./nsh.wasm",
+  host: {
+    call(name) {
+      throw new Error(`no host function ${name}`);
+    },
+    openUrl(url) {
+      const { protocol, origin } = new URL(url);
+      // The site's own links open in the site.
+      if (protocol === "lb:" || origin === location.origin) {
+        router.open(url);
+        return true;
+      }
+      return false;
+    },
+  },
+});
+```
+
+`openUrl` may also return a promise of `true`, for example after a request to the site's server. To leave a URL to the browser, return `false` right away, not a promise of it. Browsers let a page open a tab only shortly after the user's click, Safari most strictly. They may block a later one, and the app's `openUrl` then resolves `{ opened: false }`. When `openUrl` throws or its promise rejects, the console shows the error and the browser opens the URL.
 
 ## The browser as a platform
 

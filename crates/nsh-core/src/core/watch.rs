@@ -5,16 +5,18 @@
 //! their elements share; and their watches of where elements are,
 //! measured at the end of every round.
 
-use std::{cell::Cell, rc::Rc};
+use std::rc::Rc;
 
 use rustc_hash::FxHashSet;
 
-use super::{Core, Key, NO_KEY};
+use super::{Core, Key, NO_KEY, Positional};
 use crate::{
     Measurement, NodeId, TextEngine,
     element::{
         ElementRef, ScrollEvent, caught, untracked,
-        watch::{FocusHandler, MeasureHandler, Order, OrderElements, OrderHandler, ScrollHandler},
+        watch::{
+            FocusHandler, MeasureHandler, OrderElements, OrderHandler, ScrollHandler, Watches,
+        },
     },
     geometry::{Points, Size},
 };
@@ -22,11 +24,11 @@ use crate::{
 /// An order watch due to be looked at, taken out of the executor's list so
 /// its elements and handler run with no borrow held.
 struct Due {
+    id: u32,
     elements: OrderElements,
     handler: OrderHandler,
-    away: Rc<Cell<bool>>,
     placement: bool,
-    container: Rc<Cell<Option<NodeId>>>,
+    container: Option<NodeId>,
 }
 
 /// A watch as one round sees it, taken out of the executor's list so its
@@ -275,18 +277,47 @@ impl<M: TextEngine> Core<M> {
 
     /// Notes that node `key` leaves its parent, for the order watches that
     /// follow their elements out of the tree.
+    #[inline]
     pub(super) fn note_departure(&mut self, key: Key) {
         let parent = self.nodes[key as usize].parent;
-        if parent != NO_KEY && self.components.executor.watches.borrow().placements > 0 {
+        if parent != NO_KEY && self.components.placement_counts.watches.get() > 0 {
             self.note_relinked(parent);
         }
     }
 
-    /// Notes that a node of no parent came into `parent`: what an order
-    /// watch knows to be out of the tree may be back.
-    pub(super) fn note_arrival(&mut self, parent: Key) {
-        if self.components.executor.watches.borrow().away {
-            self.note_relinked(parent);
+    /// Notes that a node of no parent, `marked` or not
+    /// ([`Positional::PLACEMENT`]), came into `parent`: what an order watch
+    /// knows to be out of the tree may be back. Every node that leads to a
+    /// group that left whole is marked ([`Self::is_back`]), so one taken out
+    /// of another, or left by one released, is known here too.
+    #[inline]
+    pub(super) fn note_arrival(&mut self, parent: Key, marked: bool) {
+        if marked || self.components.placement_counts.apart.get() > 0 {
+            self.note_awaited_arrival(parent, marked);
+        }
+    }
+
+    /// Out of line: every view inserted passes [`Self::note_arrival`].
+    #[cold]
+    fn note_awaited_arrival(&mut self, parent: Key, marked: bool) {
+        let counts = &self.components.placement_counts;
+        if marked && counts.whole.get() > 0 {
+            counts.stale.set(true);
+        } else if counts.apart.get() == 0 {
+            return;
+        }
+        self.note_relinked(parent);
+    }
+
+    /// Notes that node `id` was asked to take the focus or to scroll: out of
+    /// the tree, it left with all its watch follows, which the watch was not
+    /// told of ([`Self::dirty_relinked_orders`]).
+    pub(super) fn note_reached(&mut self, id: NodeId) {
+        if self.components.placement_counts.watches.get() > 0
+            && let Ok(key) = self.key(id)
+            && !self.in_tree(key)
+        {
+            self.note_relinked(key);
         }
     }
 
@@ -305,7 +336,7 @@ impl<M: TextEngine> Core<M> {
         if !self.components.moved.is_empty() {
             let mut moved = std::mem::take(&mut self.components.moved);
             if !watches.borrow().orders.is_empty() {
-                self.dirty_moved_orders(&watches.borrow().orders, &moved);
+                self.dirty_moved_orders(&watches.borrow(), &moved);
             }
             // The buffer is kept for the next round's moves.
             moved.clear();
@@ -313,11 +344,11 @@ impl<M: TextEngine> Core<M> {
         }
         if !self.components.relinked.is_empty() {
             let mut relinked = std::mem::take(&mut self.components.relinked);
-            self.dirty_relinked_orders(&watches.borrow().orders, &relinked);
+            self.dirty_relinked_orders(&watches.borrow(), &relinked);
             relinked.clear();
             self.components.relinked = relinked;
         }
-        if !watches.borrow().orders_dirty() {
+        if !watches.borrow().take_pending() {
             return false;
         }
         let due: Vec<Due> = watches
@@ -326,44 +357,61 @@ impl<M: TextEngine> Core<M> {
             .iter()
             .filter(|o| o.dirty.replace(false))
             .map(|o| Due {
+                id: o.id,
                 elements: o.elements.clone(),
                 handler: o.handler.clone(),
-                container: o.container.clone(),
-                away: o.away.clone(),
                 placement: o.placement,
+                container: o.container,
             })
             .collect();
         let _entered = self.components.runtime.enter();
         let mut ran = false;
         for Due {
+            id,
             elements,
             handler,
-            container,
-            away,
             placement,
+            container,
         } in due
         {
             let nodes: Vec<Option<NodeId>> = untracked(|| (elements)())
                 .iter()
                 .map(ElementRef::node)
                 .collect();
-            let paths: Vec<Option<Vec<u32>>> = nodes
-                .iter()
-                .map(|node| node.and_then(|id| self.tree_path(id)))
-                .collect();
+            // Elements still below the container they shared are placed in
+            // it: what is above or beside it changes nothing about them.
+            let shared = container.and_then(|id| self.key(id).ok()).filter(|&at| {
+                let mut found = nodes.iter().flatten().peekable();
+                found.peek().is_some()
+                    && found.all(|&id| self.key(id).is_ok_and(|key| self.is_ancestor(at, key)))
+            });
+            let left = shared.filter(|&at| !self.in_tree(at));
+            let paths = if left.is_some() {
+                vec![None; nodes.len()]
+            } else {
+                self.tree_paths(shared.unwrap_or(self.root), &nodes)
+            };
             let out: Vec<bool> = nodes
                 .iter()
                 .zip(&paths)
                 .map(|(node, path)| node.is_some() && path.is_none())
                 .collect();
-            // One away may come back anywhere, beside a lone element left too.
-            let followed_away = placement && out.contains(&true);
-            away.set(followed_away);
-            container.set(if followed_away {
-                None
-            } else {
-                self.common_ancestor(&paths)
-            });
+            let away = placement && out.contains(&true);
+            let container = match left {
+                _ if !away => self.common_ancestor(shared.unwrap_or(self.root), &paths),
+                Some(at) => Some(self.nodes[at as usize].id),
+                None if paths.iter().all(Option::is_none) => self.container_away(&nodes),
+                // One away may come back anywhere, beside a lone element
+                // left too.
+                None => None,
+            };
+            watches.borrow_mut().place_order(id, away, container);
+            if placement && let Some(key) = container.and_then(|id| self.key(id).ok()) {
+                self.nodes[key as usize].positional |= Positional::PLACEMENT;
+                if away {
+                    self.is_back(key);
+                }
+            }
             let mut order: Vec<usize> = (0..nodes.len()).collect();
             // Stable: what is not in the tree keeps its place among itself.
             order.sort_by(|&a, &b| match (&paths[a], &paths[b]) {
@@ -382,8 +430,6 @@ impl<M: TextEngine> Core<M> {
             self.apply_actions();
             ran = true;
         }
-        let mut watches = watches.borrow_mut();
-        watches.away = watches.orders.iter().any(|o| o.away.get());
         ran
     }
 
@@ -392,32 +438,13 @@ impl<M: TextEngine> Core<M> {
     /// or into, or an ancestor of one. The order of nodes changes only
     /// among the children of a parent a node moved in or out of, so
     /// elements below none of those parents keep theirs.
-    fn dirty_moved_orders(&self, orders: &[Order], moved: &[NodeId]) {
+    fn dirty_moved_orders(&mut self, watches: &Watches, moved: &[NodeId]) {
         // A parent gone since (released in the same round) leaves its
         // ancestors unknown: every watch looks again.
         let all = moved.iter().any(|&id| self.key(id).is_err());
-        self.dirty_orders_above(orders.iter(), moved, all);
-    }
-
-    /// [`Self::dirty_moved_orders`] for the watches that follow their
-    /// elements' placement, of the parents nodes left or came to. One
-    /// released since is skipped: as it went, the parent it left was noted.
-    /// Elements that leave with what holds them all (a page with its groups,
-    /// a group's only element) are not noticed.
-    fn dirty_relinked_orders(&self, orders: &[Order], relinked: &[NodeId]) {
-        self.dirty_orders_above(orders.iter().filter(|o| o.placement), relinked, false);
-    }
-
-    /// Marks those of `orders` whose container is one of `parents` or above
-    /// one, or all of them.
-    fn dirty_orders_above<'a>(
-        &self,
-        orders: impl Iterator<Item = &'a Order>,
-        parents: &[NodeId],
-        all: bool,
-    ) {
-        let mut above: FxHashSet<Key> = FxHashSet::default();
-        for &id in parents {
+        // Room for most trees: growing it costs more than the walk.
+        let mut above: FxHashSet<Key> = FxHashSet::with_capacity_and_hasher(28, Default::default());
+        for &id in moved {
             let Ok(mut key) = self.key(id) else {
                 continue;
             };
@@ -426,26 +453,136 @@ impl<M: TextEngine> Core<M> {
                 key = self.nodes[key as usize].parent;
             }
         }
-        for order in orders {
+        for order in &watches.orders {
             if order.dirty.get() {
                 continue;
             }
             let reached = all
                 || order
                     .container
-                    .get()
                     .and_then(|id| self.key(id).ok())
                     .is_none_or(|key| above.contains(&key));
             if reached {
-                order.dirty.set(true);
+                watches.dirty_order(order);
+            }
+        }
+        let out = || {
+            let mut moved = moved.iter().filter_map(|&id| self.key(id).ok());
+            moved.any(|key| !self.in_tree(key))
+        };
+        if watches.counts.whole.get() > 0 && out() {
+            watches.counts.stale.set(true);
+        }
+        self.dirty_returned_orders(watches);
+    }
+
+    /// Marks the watches that follow their elements' placement whose
+    /// container is one of `relinked`, the parents nodes left or came to, or
+    /// above one. One released since is skipped: as it went, the parent it
+    /// left was noted.
+    /// Elements that leave with what holds them all (a page with its groups,
+    /// a popup's items) are not noticed, nor is their return, unless the watch
+    /// looked meanwhile. So a page or a panel that comes and goes costs its
+    /// groups nothing. Nothing in them
+    /// has changed by then: their order is the same, and the core blurs a
+    /// focus among them (`blur_detached_focus`). The watch looks again when
+    /// one of them is asked for ([`Self::note_reached`]).
+    ///
+    /// The containers on the way up are marked, so the other watches are
+    /// not asked, however many there are.
+    fn dirty_relinked_orders(&mut self, watches: &Watches, relinked: &[NodeId]) {
+        // Most rounds have one parent that is still there: a set is made for
+        // the second.
+        let mut seen: Option<FxHashSet<Key>> = None;
+        let mut first = true;
+        for &id in relinked {
+            let Ok(mut key) = self.key(id) else {
+                continue;
+            };
+            if !std::mem::take(&mut first) && seen.is_none() {
+                seen = Some(FxHashSet::with_capacity_and_hasher(28, Default::default()));
+            }
+            // What was seen already has its ancestors seen too.
+            while seen.as_mut().is_none_or(|seen| seen.insert(key)) {
+                let node = &mut self.nodes[key as usize];
+                if node.positional.has(Positional::PLACEMENT)
+                    && !watches.dirty_contained(node.id)
+                    && watches.counts.whole.get() == 0
+                {
+                    // No container any more, and no group is out.
+                    node.positional.remove(Positional::PLACEMENT);
+                }
+                if node.parent == NO_KEY {
+                    break;
+                }
+                key = node.parent;
+            }
+        }
+        if watches.some_uncontained() {
+            for order in &watches.orders {
+                if order.placement && order.container.is_none() && !order.dirty.get() {
+                    watches.dirty_order(order);
+                }
+            }
+        }
+        self.dirty_returned_orders(watches);
+    }
+
+    /// Once what holds a group that left whole may have changed
+    /// (`PlacementCounts::stale`), finds where each of those is now and
+    /// marks the watches of those that are back.
+    fn dirty_returned_orders(&mut self, watches: &Watches) {
+        let counts = &watches.counts;
+        if !counts.stale.replace(false) || counts.whole.get() == 0 {
+            return;
+        }
+        for order in &watches.orders {
+            if order.placement
+                && order.away
+                && !order.dirty.get()
+                && let Some(key) = order.container.and_then(|id| self.key(id).ok())
+                && self.is_back(key)
+            {
+                watches.dirty_order(order);
             }
         }
     }
 
-    /// The node the paths ([`Self::tree_path`]) of elements in the tree all
+    /// Whether the container `key` of a group that left whole is in the
+    /// tree; if not, what leads to it is marked, so that only a move of one
+    /// of those has the group looked for ([`Self::note_arrival`]).
+    fn is_back(&mut self, key: Key) -> bool {
+        if self.in_tree(key) {
+            return true;
+        }
+        let mut at = key;
+        while at != NO_KEY {
+            let node = &mut self.nodes[at as usize];
+            node.positional |= Positional::PLACEMENT;
+            at = node.parent;
+        }
+        false
+    }
+
+    /// The nearest common ancestor of `nodes`, none of which is in the tree:
+    /// none has to be looked at before it is back. `None` when they left
+    /// apart.
+    fn container_away(&self, nodes: &[Option<NodeId>]) -> Option<NodeId> {
+        let mut found = nodes.iter().flatten();
+        let mut top = self.key(*found.next()?).ok()?;
+        while self.nodes[top as usize].parent != NO_KEY {
+            top = self.nodes[top as usize].parent;
+        }
+        if !found.all(|&id| self.key(id).is_ok_and(|key| self.is_ancestor(top, key))) {
+            return None;
+        }
+        self.common_ancestor(top, &self.tree_paths(top, nodes))
+    }
+
+    /// The node the paths ([`Self::tree_paths`]) of elements below `top` all
     /// go through last: their nearest common ancestor (an element itself,
-    /// when it is the only one); `None` when none is in the tree.
-    fn common_ancestor(&self, paths: &[Option<Vec<u32>>]) -> Option<NodeId> {
+    /// when it is the only one); `None` when none is below it.
+    fn common_ancestor(&self, top: Key, paths: &[Option<Vec<u32>>]) -> Option<NodeId> {
         let mut present = paths.iter().flatten();
         let first = present.next()?;
         let shared = present.fold(first.len(), |len, path| {
@@ -455,33 +592,55 @@ impl<M: TextEngine> Core<M> {
                 .take_while(|(a, b)| a == b)
                 .count()
         });
-        let mut key = self.root;
+        let mut key = top;
         for &at in &first[..shared] {
             key = *self.nodes[key as usize].children.get(at as usize)?;
         }
         Some(self.nodes[key as usize].id)
     }
 
-    /// The indices of node `id` and its ancestors among their parents'
-    /// children, from the root's down: what orders nodes as the tree does.
-    /// `None` when it is not in the root's tree.
-    fn tree_path(&self, id: NodeId) -> Option<Vec<u32>> {
-        let mut key: Key = self.key(id).ok()?;
-        let mut path = Vec::new();
-        while key != self.root {
+    /// For each of `nodes`, its index and its ancestors' among their parents'
+    /// children, from below `top` down: what orders nodes as the tree does.
+    /// `None` for one that is not `top` or below it.
+    fn tree_paths(&self, top: Key, nodes: &[Option<NodeId>]) -> Vec<Option<Vec<u32>>> {
+        let mut paths: Vec<Option<Vec<u32>>> = Vec::with_capacity(nodes.len());
+        let mut last_parent = NO_KEY;
+        for node in nodes {
+            let key = node.and_then(|id| self.key(id).ok());
+            let parent = key.map_or(NO_KEY, |key| self.nodes[key as usize].parent);
+            let path = key.and_then(|key| {
+                if parent == NO_KEY || parent != last_parent || key == top {
+                    return self.tree_path(top, key);
+                }
+                // A sibling of the last one takes the same way.
+                let mut path = paths.last()?.clone()?;
+                *path.last_mut()? = self.child_index(parent, key)?;
+                Some(path)
+            });
+            paths.push(path);
+            last_parent = parent;
+        }
+        paths
+    }
+
+    fn tree_path(&self, top: Key, mut key: Key) -> Option<Vec<u32>> {
+        // Room for most trees: growing it costs more than the walk.
+        let mut path = Vec::with_capacity(16);
+        while key != top {
             let parent = self.nodes[key as usize].parent;
             if parent == NO_KEY {
                 return None;
             }
-            let at = self.nodes[parent as usize]
-                .children
-                .iter()
-                .position(|&c| c == key)?;
-            path.push(at as u32);
+            path.push(self.child_index(parent, key)?);
             key = parent;
         }
         path.reverse();
         Some(path)
+    }
+
+    fn child_index(&self, parent: Key, key: Key) -> Option<u32> {
+        let children = &self.nodes[parent as usize].children;
+        children.iter().position(|&c| c == key).map(|at| at as u32)
     }
 
     /// Resolves the scroll watches' targets and runs those whose target

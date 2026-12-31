@@ -1,16 +1,25 @@
 //! Render functions of Rust components (`Option<Renderer<T>>` props)
 //! through an engine: the app's TSX function renders each key the view
 //! places, under the component's context; a new value renders it again, a
-//! key that leaves and the component going release what was rendered.
+//! key that leaves and the component going release what was rendered. One
+//! that throws reports its error and renders nothing.
 
-use std::{collections::HashSet, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    rc::Rc,
+    time::Duration,
+};
 
-use crossbeam_channel::Receiver;
+use crossbeam_channel::{Receiver, Sender};
 use nsh_core::{
     MountBatch, MountItem,
-    element::{Registry, Rendered, Renderer, dynamic},
+    element::{
+        CallbackHandle, JsHost, JsIn, JsOwned, PropError, Registry, Rendered, Renderer, TsTypes,
+        dynamic,
+    },
     prelude::*,
 };
+use nsh_engine::MountSink;
 
 /// Renders each item (`key:label`) with the app's function, keyed by its
 /// key.
@@ -86,10 +95,100 @@ impl Component for Picker {
     }
 }
 
+/// A function component the app gives, held as a value of its own rather
+/// than as a renderer (as a rich editor holds its node views).
+#[derive(Clone)]
+pub(crate) struct CardFn(Rc<dyn CallbackHandle>);
+
+impl PartialEq for CardFn {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl JsValue for CardFn {
+    fn ts_type(_: &mut TsTypes) -> String {
+        "(props: { label: string }) => JSX.Element".to_owned()
+    }
+
+    fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
+        let func = value.host().callback(value.raw());
+        func.map(Self)
+            .ok_or_else(|| value.expected("a component function"))
+    }
+
+    fn to_js<'a>(&self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
+        let func = self.0.value(host).unwrap_or_else(|| host.undefined());
+        Ok(JsOwned::new(host, func))
+    }
+}
+
+/// The props a [`CardFn`] reads.
+#[derive(Clone, PartialEq, nsh_core::element::JsObject)]
+pub(crate) struct CardValue {
+    label: String,
+}
+
+/// The host of the app's `Cards`: the first view its JS makes.
+const CARDS_HOST: u32 = 2;
+
+/// A list whose rows are 80 pt of the component's own (`row <key>`) and,
+/// under them, what the app draws.
+#[derive(Default)]
+pub(crate) struct Cards;
+
+#[derive(Clone, PartialEq, Props)]
+pub(crate) struct CardsProps {
+    /// The items, `key:label`.
+    #[prop(default)]
+    items: nsh_core::element::Prop<Vec<String>>,
+    /// Renders an item's label.
+    render_item: nsh_core::element::Prop<Option<Renderer<String>>>,
+    /// Renders an item's label, in place of `render_item`.
+    card: nsh_core::element::Prop<Option<CardFn>>,
+}
+
+impl Component for Cards {
+    type Props = CardsProps;
+    type Event = NoEvent;
+
+    fn view(props: CardsProps, _: Scope<NoEvent>) -> impl IntoElement {
+        let CardsProps {
+            items,
+            render_item,
+            card,
+        } = props;
+        view().h(px(600.0)).child(
+            list(
+                move || items.with(Vec::len),
+                move |at| {
+                    let item = move || items.with(|i| split(&i[at.index()]));
+                    view()
+                        .child(
+                            view()
+                                .h(px(80.0))
+                                .child(text(move || format!("row {}", item().0))),
+                        )
+                        .child(dynamic(move || -> Option<Rendered> {
+                            let (key, label) = item();
+                            if let Some(CardFn(func)) = card.get() {
+                                let card = Renderer::__js_fn("card", CARDS_HOST, func);
+                                return Some(card.render(key, CardValue { label }));
+                            }
+                            render_item.get().map(|r| r.render(key, label))
+                        }))
+                },
+            )
+            .flex_1(),
+        )
+    }
+}
+
 fn registry() -> Registry {
     let mut r = Registry::ui_set("test/renders");
     r.register::<Shelf>();
     r.register::<Picker>();
+    r.register::<Cards>();
     r
 }
 
@@ -286,4 +385,204 @@ fn a_lists_rows_drawn_by_the_app_show_in_a_view_sized_by_them() {
         scroll >= rows,
         "the scroll view: {scroll}, the rows: {rows}"
     );
+}
+
+/// Hands over the batches and the errors reported.
+struct ReportingSink(Sender<MountBatch>, Sender<String>);
+
+impl MountSink for ReportingSink {
+    fn submit(&self, batch: MountBatch) {
+        let _ = self.0.send(batch);
+    }
+
+    fn report_error(&self, message: &str) {
+        let _ = self.1.send(message.to_owned());
+    }
+}
+
+/// What an app shows, folded from its batches.
+#[derive(Default)]
+struct Shown {
+    texts: HashMap<u32, String>,
+    parents: HashMap<u32, u32>,
+    /// The top and height of each view in its parent.
+    frames: HashMap<u32, (f32, f32)>,
+}
+
+impl Shown {
+    fn apply(&mut self, batch: &MountBatch) {
+        for item in &batch.items {
+            match item {
+                MountItem::Text { id, text, .. } => {
+                    self.texts.insert(*id, text.text.clone());
+                }
+                MountItem::Insert { parent, child, .. } => {
+                    self.parents.insert(*child, *parent);
+                }
+                MountItem::Remove { id } => {
+                    self.parents.remove(id);
+                }
+                MountItem::Delete { id } => {
+                    self.texts.remove(id);
+                    self.parents.remove(id);
+                }
+                MountItem::Frame { id, frame } => {
+                    self.frames
+                        .insert(*id, (frame.origin.y.0, frame.size.height.0));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Where `text` is in the window, if it is in the tree.
+    fn top(&self, text: &str) -> Option<f32> {
+        self.texts
+            .iter()
+            .filter(|(_, t)| *t == text)
+            .find_map(|(id, _)| {
+                let (mut id, mut top) = (*id, 0.0);
+                while id != nsh_core::ROOT_ID {
+                    top += self.frames.get(&id)?.0;
+                    id = *self.parents.get(&id)?;
+                }
+                Some(top)
+            })
+    }
+
+    /// The tops of rows `a`, `b` and `c`.
+    fn rows(&self) -> [Option<f32>; 3] {
+        ["row a", "row b", "row c"].map(|row| self.top(row))
+    }
+}
+
+/// An app of [`Cards`] showing `cards`, whose `b` turns from `boom` into
+/// `Banana` when `fix` runs, 600 ms after the start. `Draw` throws for a
+/// label of `boom`.
+fn cards_app(cards: &str) -> String {
+    r#"import { ErrorBoundary, mount, signal, Text, View } from "nsh";
+import { Cards } from "test/renders";
+
+const items = signal(["a:Apple", "b:boom", "c:Cherry"]);
+setTimeout(() => items.set(["a:Apple", "b:Banana", "c:Cherry"]), 600);
+function Draw(props: { label: string }) {
+  if (props.label === "boom") throw new Error("cannot draw");
+  return <Text>{props.label}</Text>;
+}
+
+mount(() => CARDS);
+"#
+    .replace("CARDS", cards)
+}
+
+/// Runs [`cards_app`]: what it shows before the fix, what it shows at the
+/// end, the tops of the rows after every batch and the errors reported.
+fn run_cards(cards: &str) -> (Shown, Shown, Vec<[Option<f32>; 3]>, Vec<String>) {
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let (errors_tx, errors) = crossbeam_channel::unbounded();
+    let _engine = crate::rust_classes::start_to(
+        &cards_app(cards),
+        vec![registry()],
+        None,
+        ReportingSink(tx, errors_tx),
+    );
+    crate::wait_until(|| !rx.is_empty());
+    let mut tops = Vec::new();
+    let mut settle = |quiet: u64, shown: &mut Shown| {
+        while let Ok(batch) = rx.recv_timeout(Duration::from_millis(quiet)) {
+            shown.apply(&batch);
+            tops.push(shown.rows());
+        }
+    };
+    let mut before = Shown::default();
+    settle(300, &mut before);
+    let mut after = Shown {
+        texts: before.texts.clone(),
+        parents: before.parents.clone(),
+        frames: before.frames.clone(),
+    };
+    settle(900, &mut after);
+    (before, after, tops, errors.try_iter().collect())
+}
+
+/// The height of a line of [`Draw`](cards_app)'s text.
+const LINE: f32 = 17.0;
+
+/// `cards` renders `b` with a function that throws, outside any error
+/// boundary: the error is reported, the row is as high as the rest of it and
+/// the rows after it follow it; its next value draws it.
+fn a_failed_row_is_measured_and_recovers(cards: &str) {
+    let (before, after, _, errors) = run_cards(cards);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("cannot draw"), "{errors:?}");
+    let c = 80.0 + LINE + 80.0;
+    assert_eq!(before.rows(), [Some(0.0), Some(80.0 + LINE), Some(c)]);
+    assert!(before.top("Cherry").is_some());
+
+    assert_eq!(after.top("Banana"), Some(80.0 + LINE + 80.0));
+    assert_eq!(after.rows(), [Some(0.0), Some(80.0 + LINE), Some(c + LINE)]);
+}
+
+#[test]
+fn a_row_whose_render_function_throws_is_measured_without_it() {
+    a_failed_row_is_measured_and_recovers(
+        "<Cards items={items()} renderItem={(label) => <Draw label={label} />} />",
+    );
+}
+
+/// The same for a function the component holds itself, which is called once
+/// per key and then follows its props.
+#[test]
+fn a_row_whose_component_function_throws_is_measured_without_it() {
+    a_failed_row_is_measured_and_recovers("<Cards items={items()} card={Draw} />");
+}
+
+/// A list still waits for what the app draws: no row is ever placed after
+/// one measured without its content.
+#[test]
+fn a_row_is_not_measured_before_the_app_drew_it() {
+    let (before, _, tops, errors) =
+        run_cards("<Cards items={items()} renderItem={(label) => <Text>{label}</Text>} />");
+    assert_eq!(errors, [""; 0]);
+    let drawn = 80.0 + LINE;
+    assert_eq!(before.rows(), [Some(0.0), Some(drawn), Some(2.0 * drawn)]);
+    assert!(
+        tops.iter().all(|rows| rows[1] != Some(80.0)),
+        "a row measured empty: {tops:?}"
+    );
+}
+
+/// An error boundary in what the app draws shows its fallback in the row.
+#[test]
+fn an_error_boundary_in_a_row_shows_its_fallback_there() {
+    let (before, _, _, errors) = run_cards(
+        r#"<Cards items={items()} renderItem={(label) => (
+  <ErrorBoundary fallback={<Text>caught</Text>}><Draw label={label} /></ErrorBoundary>
+)} />"#,
+    );
+    assert_eq!(errors, [""; 0]);
+    let drawn = 80.0 + LINE;
+    assert_eq!(before.top("caught"), Some(drawn + 80.0));
+    assert_eq!(before.rows(), [Some(0.0), Some(drawn), Some(2.0 * drawn)]);
+}
+
+/// One around the component shows its fallback in the component's place: the
+/// error is the boundary's, not reported.
+#[test]
+fn an_error_boundary_around_the_component_replaces_it() {
+    let (before, after, _, errors) = run_cards(
+        r#"(
+  <ErrorBoundary fallback={<Text>caught</Text>}>
+    <Cards items={items()} renderItem={(label) => <Draw label={label} />} />
+  </ErrorBoundary>
+)"#,
+    );
+    assert!(
+        errors.iter().all(|e| !e.contains("cannot draw")),
+        "{errors:?}"
+    );
+    for shown in [before, after] {
+        assert_eq!(shown.top("caught"), Some(0.0));
+        assert_eq!(shown.rows(), [None; 3]);
+    }
 }

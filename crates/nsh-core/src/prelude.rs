@@ -290,7 +290,7 @@ pub use crate::file_dialog::{FileDialog, FileFilter};
 /// System media controls ([`crate::media_session`]; TS: `nsh`'s `MediaSession`).
 pub use crate::media_session::{MediaMetadata, MediaSessionAction, MediaSessionPlaybackState};
 /// The app's page in the system's settings ([`crate::mobile`]).
-pub use crate::mobile::{app_settings_available, open_app_settings};
+pub use crate::mobile::{app_settings_available, open_app_settings, set_supported_orientations};
 /// The runtime that runs the app ([`crate::runtime::runtime_info`]).
 pub use crate::runtime::{JsEngine, RuntimeInfo, runtime_info};
 pub use crate::{

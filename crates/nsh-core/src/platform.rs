@@ -4,6 +4,8 @@
 
 pub mod clipboard;
 pub mod web_evaluation;
+#[cfg(windows)]
+mod windows_zone;
 
 use crate::geometry::{Bounds, Edges, Points, Size};
 
@@ -1070,8 +1072,11 @@ impl ReservedRegionKind {
 pub struct ReservedRegion {
     /// What it asks of the content in it.
     pub kind: ReservedRegionKind,
-    /// Where it is, in the surface's points (as layout places views),
-    /// with the margin interactive content keeps from it.
+    /// Where it is, in the surface's points (as layout places views). On
+    /// iOS it takes in the margin interactive content keeps from it; on
+    /// Android it is the fold as the host gives it
+    /// (`NshView.setWindowFold`), without a margin: a line, one pixel wide,
+    /// on a display that folds without a gap.
     pub bounds: Bounds<Points>,
 }
 
@@ -2406,14 +2411,14 @@ pub fn file_mime_type(uri: &str) -> &'static str {
     }
     match ext.to_ascii_lowercase().as_str() {
         "png" => "image/png",
-        "jpg" | "jpeg" | "jpe" => "image/jpeg",
+        "jpg" | "jpeg" | "jpe" | "jfif" | "pjpeg" | "pjp" => "image/jpeg",
         "gif" => "image/gif",
         "webp" => "image/webp",
         "avif" => "image/avif",
         "heic" => "image/heic",
         "heif" => "image/heif",
-        "svg" => "image/svg+xml",
-        "bmp" => "image/bmp",
+        "svg" | "svgz" => "image/svg+xml",
+        "bmp" | "dib" => "image/bmp",
         "tif" | "tiff" => "image/tiff",
         "ico" => "image/x-icon",
         "mp4" | "m4v" => "video/mp4",

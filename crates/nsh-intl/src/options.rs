@@ -301,11 +301,13 @@ fn zone_option<S: Source>(
     if let Some(zone) = zone::fixed(&name) {
         return Ok(zone);
     }
-    if local_name()?.is_some_and(|local| local.eq_ignore_ascii_case(&name)) {
-        return Ok(date::Zone::Local);
-    }
+    // An explicit zone keeps its bundled rules and display names even when
+    // the machine happens to be in that zone.
     if let Some(index) = zones.find(&name) {
         return Ok(date::Zone::Named(index));
+    }
+    if local_name()?.is_some_and(|local| local.eq_ignore_ascii_case(&name)) {
+        return Ok(date::Zone::Local);
     }
     Err(o.range_error(&format!(
         "Invalid time zone specified: {name} (nsh knows the device's zone, UTC, offsets such as +08:00 and the zones nsh.json's timeZones lists)"

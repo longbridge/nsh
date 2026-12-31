@@ -469,9 +469,10 @@ pub(super) fn shares_layout<M: TextEngine>(
 }
 
 /// Commits text block `key`'s final layout `layout` of `text` in its
-/// `content` box: kept in its context as what it was laid out as, its
-/// lines reported to its `TextLayout` listener when `report`, its
-/// attachment views queued to be placed after the flush, and mounted.
+/// `content` box, its lines typeset in `width`: kept in its context as what
+/// it was laid out as, its lines reported to its `TextLayout` listener when
+/// `report`, its attachment views queued to be placed after the flush, and
+/// mounted.
 ///
 /// A free function over the core's fields it writes, borrowed apart from
 /// its layout tree, which holds `cx`.
@@ -490,6 +491,7 @@ pub(super) fn commit_text<M: TextEngine>(
     key: Key,
     id: NodeId,
     content: Bounds<Points>,
+    width: Points,
     text: Arc<AttributedText>,
     layout: TextLayout,
     report: bool,
@@ -497,6 +499,7 @@ pub(super) fn commit_text<M: TextEngine>(
 ) {
     cx.laid_out = Some(LaidText {
         content,
+        width,
         layout: layout.clone(),
         text: text.clone(),
         shared,
@@ -1758,6 +1761,9 @@ pub(super) fn measure_text<M: TextEngine>(
         let size = match cache.get(cx.layout_hash, typed) {
             Some(size) => {
                 cache.hits += 1;
+                if typed.is_none() {
+                    cx.whole = size.width.0;
+                }
                 size
             }
             None => {
@@ -1781,6 +1787,9 @@ pub(super) fn measure_text<M: TextEngine>(
     let size = match cache.get(cx.layout_hash, typed) {
         Some(size) => {
             cache.hits += 1;
+            if typed.is_none() {
+                cx.whole = size.width.0;
+            }
             size
         }
         None => {
@@ -1828,10 +1837,11 @@ pub(super) fn measure_text<M: TextEngine>(
                 Some(found) => found,
                 None => {
                     measures += 1;
-                    (
-                        max_width.unwrap_or(f32::INFINITY),
-                        on_pixels(engine.measure(prepared, typed)),
-                    )
+                    let size = engine.measure(prepared, typed);
+                    if typed.is_none() {
+                        cx.whole = size.width.0;
+                    }
+                    (max_width.unwrap_or(f32::INFINITY), on_pixels(size))
                 }
             };
             cache.measures += measures;
@@ -1946,6 +1956,10 @@ pub(super) fn narrower_lines<M: TextEngine>(
     // Lines past the clamp are cut where they break at the box's width;
     // narrowing never adds a line, so a text within its clamp stays uncut.
     if clamp > 0 && lines > clamp {
+        return None;
+    }
+    // No lines once the engine stops (`UiScaled::set_stop_flag`).
+    if lines < 2 {
         return None;
     }
     let (mut lo, mut hi) = (width * ((lines - 1) as f32 / lines as f32), width);

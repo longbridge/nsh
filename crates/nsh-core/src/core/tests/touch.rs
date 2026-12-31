@@ -425,7 +425,10 @@ fn a_pan_claim_waits_for_the_platform_to_activate_it() {
     assert_eq!(log(&batch), Some("grant".into()), "{batch:?}");
     assert_eq!(
         commands(&batch),
-        [(id, Command::SetJsResponder { block: true })]
+        [
+            (id, Command::EndPresses),
+            (id, Command::SetJsResponder { block: true })
+        ]
     );
 }
 
@@ -600,4 +603,48 @@ fn pinches_and_rotations_drive_animated_values() {
         .collect();
     assert_eq!(values.pinch, Some(created[0]));
     assert_eq!(values.rotation, Some(created[1]));
+}
+
+#[test]
+fn a_responder_granted_on_a_move_ends_the_presses_inside_it() {
+    let ended = |batch: Option<MountBatch>| -> Vec<NodeId> {
+        commands(&batch.unwrap())
+            .into_iter()
+            .filter_map(|(id, command)| (command == Command::EndPresses).then_some(id))
+            .collect()
+    };
+    let (mut c, outer, inner) = mount_pad(false);
+    let path = [inner, outer];
+    let mut send = |phase, x, t| {
+        c.component_event(ROOT_ID, EventKind::Touch, &touch(phase, &path, x, t));
+        ended(c.commit())
+    };
+    // Granted as the finger goes down: the presses inside go on.
+    assert!(send(TouchPhase::Start, 0.0, 0.0).is_empty());
+    assert!(send(TouchPhase::Move, 30.0, 16.0).is_empty());
+    // The outer view takes over on a move, once.
+    assert_eq!(send(TouchPhase::Move, 80.0, 32.0), [outer]);
+    assert!(send(TouchPhase::Move, 90.0, 48.0).is_empty());
+    assert!(send(TouchPhase::End, 90.0, 64.0).is_empty());
+}
+
+#[test]
+fn a_second_finger_claimed_as_it_goes_down_keeps_its_press() {
+    let (mut c, outer, inner) = mount_pad(false);
+    let send = |c: &mut Core<FakeEngine>, phase, finger, path: &[NodeId], x| {
+        let EventPayload::Touch(mut event) = touch(phase, path, x, 0.0) else {
+            unreachable!()
+        };
+        event.points[0].id = finger;
+        c.component_event(ROOT_ID, EventKind::Touch, &EventPayload::Touch(event));
+        c.commit().unwrap()
+    };
+    // The first finger moves on the outer view, which does not claim it.
+    send(&mut c, TouchPhase::Start, 7, &[outer], 0.0);
+    send(&mut c, TouchPhase::Move, 7, &[outer], 20.0);
+    let batch = send(&mut c, TouchPhase::Start, 8, &[inner, outer], 30.0);
+    assert_eq!(
+        commands(&batch),
+        [(inner, Command::SetJsResponder { block: true })]
+    );
 }

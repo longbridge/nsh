@@ -68,6 +68,10 @@ pub(crate) struct Mounter {
     pub(crate) focused_span: Option<NodeId>,
     /// Where image views load and how the terminal shows them.
     pub(crate) images: crate::image::Loader,
+    /// Set when the tree mutates after the last `render::draw`, so keyboard
+    /// candidate filtering falls back from cached `Geometry` scope/disabled
+    /// flags to a live ancestor walk until the next frame paints.
+    pub(crate) geometry_stale: bool,
     unhandled: HashSet<Discriminant<MountItem>>,
     unsupported: HashSet<String>,
 }
@@ -103,6 +107,7 @@ impl Default for Mounter {
             images: Default::default(),
             dialogs: Default::default(),
             menus: Default::default(),
+            geometry_stale: true,
             unhandled: HashSet::new(),
             unsupported: HashSet::new(),
         };
@@ -269,9 +274,13 @@ impl Mounter {
         self.modals.clear();
         self.pending_modals.clear();
         self.back_requests = 0;
+        self.geometry_stale = true;
     }
 
     pub(crate) fn apply(&mut self, batch: MountBatch) {
+        if !batch.items.is_empty() {
+            self.geometry_stale = true;
+        }
         // The scroll views whose viewport or content changed: their offset
         // is pulled back within the content once the batch is applied.
         let mut resized: Vec<NodeId> = Vec::new();
@@ -632,11 +641,22 @@ impl Mounter {
                     command: Command::PerfMonitor(enabled),
                     ..
                 } => self.perf_monitor = Some(enabled),
-                // `Application.quit()`: the app ends, as with a menu's quit role.
+                // `Application.quit()`, or a menu's quit or close role
+                // (`Menu.perform`, a shortcut a view passed on): the app
+                // ends.
                 MountItem::Command {
                     command: Command::Desktop(ref desktop),
                     ..
-                } if **desktop == nsh_core::desktop::DesktopCommand::Quit => self.exit = true,
+                } if matches!(
+                    **desktop,
+                    nsh_core::desktop::DesktopCommand::Quit
+                        | nsh_core::desktop::DesktopCommand::PerformMenuRole(
+                            nsh_core::desktop::MenuRole::Quit | nsh_core::desktop::MenuRole::Close
+                        )
+                ) =>
+                {
+                    self.exit = true;
+                }
                 // The app's design tokens, for the platform's own controls
                 // (Linux's menus, iOS's and Android's alerts). The
                 // terminal's own controls (menus, the menu bar, system
@@ -708,6 +728,7 @@ impl Mounter {
                 // Nothing moves on its way in a terminal.
                 MountItem::Overflow { .. }
                 | MountItem::LayoutDirection { .. }
+                | MountItem::Directions(_)
                 | MountItem::FrameFrom { .. } => {}
                 other => {
                     if self.unhandled.insert(discriminant(&other)) {

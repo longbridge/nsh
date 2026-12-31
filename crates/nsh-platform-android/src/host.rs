@@ -23,8 +23,8 @@ use jni::{
 use nsh_core::{
     EventKind, EventPayload, ImageData, MountBatch, MountItem, NodeId, PayloadValue, Points, Size,
     canvas::render::RenderFailure,
-    geometry::{DevicePixels, point, px, size},
-    platform::{Network, NetworkKind},
+    geometry::{Bounds, DevicePixels, point, px, size},
+    platform::{Network, NetworkKind, ReservedRegion, ReservedRegionKind, ReservedRegions},
 };
 use nsh_engine::{
     App, AppError, AppErrorKind, Assets, Bundle, ColorScheme, DatePattern, Edges, Engine,
@@ -840,8 +840,9 @@ extern "system" fn Java_com_longbridge_nsh_Native_create(
         .map(|dir| std::path::PathBuf::from(String::from(dir)));
     let mut ui = UiAnimation::default();
     ui.gpu.set_view(view.clone());
+    // A library linked without shaders opens no Vulkan device to guard.
     #[cfg(feature = "shader")]
-    {
+    if nsh_engine::shader::linked() {
         let vulkan_guard =
             crate::vulkan_guard::init(&mut env, view.as_obj(), support_dir.as_deref());
         ui.shaders.set_vulkan_guard(vulkan_guard.clone());
@@ -872,7 +873,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_create(
             webview_requests: true,
             // wgpu on Vulkan or GLES, in builds with it, until it finds no
             // GPU.
-            shaders: nsh_engine::shader::LINKED,
+            shaders: nsh_engine::shader::linked(),
             ..Environment::default()
         }),
         animation_queue: Mutex::new(VecDeque::new()),
@@ -1355,6 +1356,76 @@ extern "system" fn Java_com_longbridge_nsh_Native_mediaRedirect<'local>(
     }
 }
 
+/// Whether the running app may reach some hosts only.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_restrictsHosts(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+) -> jboolean {
+    // SAFETY: Java passes its live handle.
+    let host = unsafe { host(handle) };
+    let access = host.access.lock().expect("access").clone();
+    let restricts = |capabilities: &nsh_core::access::Capabilities| {
+        let hosts = &capabilities.network.hosts;
+        !hosts.iter().any(|host| host.as_str() == "*")
+    };
+    (restricts(&access.declared) || access.granted.as_ref().is_some_and(restricts)).into()
+}
+
+/// Whether `access` lets the app get everything on the host of `url`, an
+/// `http(s)` URL as [`nsh_core::access::Access::media_url`] writes it, with
+/// its scheme: every port and path. No for a host that cannot be told.
+fn grants_host(access: &nsh_core::access::Access, url: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    if authority.contains('\\') {
+        return false;
+    }
+    let at = authority.rsplit_once('@').map_or(authority, |(_, at)| at);
+    let host = match at.find(']') {
+        Some(end) => &at[..=end],
+        None => at.split(':').next().unwrap_or(at),
+    };
+    if host.is_empty() || host.contains('%') {
+        return false;
+    }
+    let grants = |capabilities: &nsh_core::access::Capabilities| {
+        let network = &capabilities.network;
+        network.hosts.iter().any(|pattern| pattern.matches(host))
+            || network.http.iter().any(|grant| {
+                grant.host.matches(host)
+                    && (grant.methods.is_empty() || grant.methods.iter().any(|m| m == "GET"))
+                    && (grant.schemes.is_empty() || grant.schemes.iter().any(|s| s == scheme))
+                    && grant.port.is_none()
+                    && grant.paths.is_empty()
+                    && grant.path_prefixes.is_empty()
+            })
+    };
+    grants(&access.declared) && access.granted.as_ref().is_none_or(grants)
+}
+
+/// Whether the running app may reach everything on the host of `url` with
+/// its scheme ([`grants_host`]), where the player may then follow redirects
+/// unseen.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_grantsHost(
+    mut env: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+    url: JString<'_>,
+) -> jboolean {
+    // SAFETY: Java passes its live handle.
+    let view = unsafe { host(handle) };
+    let Ok(url) = env.get_string(&url).map(String::from) else {
+        return 0;
+    };
+    let access = view.access.lock().expect("access").clone();
+    grants_host(&access, &url).into()
+}
+
 /// The bytes of the in-memory image `uri` (a source's `data:` URI or blob,
 /// while a view shows it; an `Image.getSize` `data:` URI, decoded), or
 /// null. Called on the image threads.
@@ -1691,8 +1762,10 @@ extern "system" fn Java_com_longbridge_nsh_Native_resize(
 /// app state (0 resumed, 1 paused, 2 stopped), 24-hour time (1), the
 /// default network's kind (`NetworkState.java`: 0 unknown, 1 none, 2 Wi-Fi,
 /// 3 cellular, 4 wired, 5 other), metered (1), Data Saver on it (1), UI
-/// scale, the size text of each of `NshView.CURVE_SIZES` is drawn at (0: the
-/// font scale times its size).
+/// scale, where a fold that divides the display crosses the view
+/// (`NshView.setWindowFold`: `x, y, width, height`, or zeros), the size text
+/// of each of `NshView.CURVE_SIZES` is drawn at (0: the font scale times its
+/// size).
 /// `locale`: `Locale.getDefault()`'s language tag; `regional`: the format
 /// locale's, with Android 14's regional preferences as its extension;
 /// `short_date`: `DateFormat.getDateFormat`'s pattern, or empty; `accent`: the dynamic colors' primary in light and in dark (ARGB), null
@@ -1713,7 +1786,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_environment(
 ) {
     // SAFETY: Java passes its live handle.
     let host = unsafe { host(handle) };
-    let mut v = [0f32; 19 + 9];
+    let mut v = [0f32; 23 + 9];
     if env.get_float_array_region(&values, 0, &mut v).is_err() {
         return;
     }
@@ -1727,7 +1800,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_environment(
     environment.keyboard_height = Points(v[4]);
     environment.keyboard_duration = v[5];
     environment.font_scale = v[6];
-    environment.font_curve = (v[19] > 0.0).then(|| std::array::from_fn(|i| Points(v[19 + i])));
+    environment.font_curve = (v[23] > 0.0).then(|| std::array::from_fn(|i| Points(v[23 + i])));
     environment.rtl = v[7] != 0.0;
     environment.reduce_motion = v[8] != 0.0;
     environment.pixel_ratio = v[9];
@@ -1762,6 +1835,16 @@ extern "system" fn Java_com_longbridge_nsh_Native_environment(
     .constrained(v[17] != 0.0);
     // `NshView.setUiScale` (the engine holds it to its range).
     environment.ui_scale = v[18];
+    // `NshView.setWindowFold`, where it crosses the view.
+    environment.reserved_regions = ReservedRegions::new((v[21] > 0.0).then(|| {
+        ReservedRegion::new(
+            ReservedRegionKind::Division,
+            Bounds {
+                origin: point(Points(v[19]), Points(v[20])),
+                size: size(Points(v[21]), Points(v[22])),
+            },
+        )
+    }));
     if let Ok(tag) = env.get_string(&locale) {
         environment.locale = Locale::parse(&String::from(tag)).unwrap_or_default();
     }
@@ -2168,7 +2251,7 @@ const TOUCH_STRIDE: usize = 10;
 
 /// Doubles per merged sample in `Native.touch`'s `samples`: the finger's
 /// index, pageX, pageY, pressure, tiltX, tiltY, time (uptime ms, the clock
-/// of the event's `time`).
+/// of the event's `time`), and with `placed` locationX and locationY.
 const SAMPLE_STRIDE: usize = 7;
 
 /// Touches for the JS responder system (see `Native.touch`).
@@ -2185,6 +2268,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_touch(
     paths: jni::objects::JIntArray<'_>,
     coords: JFloatArray<'_>,
     samples: jni::objects::JDoubleArray<'_>,
+    placed: jni::sys::jboolean,
     changed: jni::objects::JBooleanArray<'_>,
     time: jlong,
     activated: jint,
@@ -2208,10 +2292,11 @@ extern "system" fn Java_com_longbridge_nsh_Native_touch(
     let n = ids.len();
     let mut c = vec![0.0; n * TOUCH_STRIDE];
     let mut flags = vec![0u8; n];
+    let stride = SAMPLE_STRIDE + if placed != 0 { 2 } else { 0 };
     let mut merged = vec![0.0; env.get_array_length(&samples).unwrap_or(0).max(0) as usize];
     if targets.len() != n
         || path_lengths.len() != n
-        || !merged.len().is_multiple_of(SAMPLE_STRIDE)
+        || !merged.len().is_multiple_of(stride)
         || env.get_float_array_region(&coords, 0, &mut c).is_err()
         || env
             .get_double_array_region(&samples, 0, &mut merged)
@@ -2254,7 +2339,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_touch(
             }
         })
         .collect();
-    for s in merged.as_chunks::<SAMPLE_STRIDE>().0 {
+    for s in merged.chunks_exact(stride) {
         if let Some(p) = points.get_mut(s[0] as usize) {
             p.push_coalesced(
                 point(px(s[1] as f32), px(s[2] as f32)),
@@ -2263,6 +2348,12 @@ extern "system" fn Java_com_longbridge_nsh_Native_touch(
                 s[5] as f32,
                 s[6],
             );
+            // Not as far from the page's as this point's: in a scaled view the two differ.
+            if let (Some(sample), [.., x, y]) = (p.coalesced.last_mut(), s)
+                && placed != 0
+            {
+                sample.location = point(px(*x as f32), px(*y as f32));
+            }
         }
     }
     if phase == 0 {
@@ -3184,6 +3275,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_tick(
     let host = unsafe { host(handle) };
     let mut anim_updates = Vec::new();
     let mut refusals = Vec::new();
+    let mut ended = Vec::new();
     let mut gpu_events = Vec::new();
     let out = {
         let mut ui = host.ui.lock().expect("ui");
@@ -3212,7 +3304,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_tick(
             } else {
                 vec![0.0]
             };
-            let shading = ui.shaders.render(host.view.as_obj(), &mut refusals);
+            let shading = (ui.shaders).render(host.view.as_obj(), &mut refusals, &mut ended);
             out[0] = if ui.animating() || shading { 1.0 } else { 0.0 };
             out
         };
@@ -3223,6 +3315,9 @@ extern "system" fn Java_com_longbridge_nsh_Native_tick(
         }
         out
     };
+    for key in ended {
+        crate::shader::tell_ended(host.view.as_obj(), key);
+    }
     if !gpu_events.is_empty()
         && let Some(control) = host.control()
     {
@@ -3477,6 +3572,28 @@ extern "system" fn Java_com_longbridge_nsh_Native_navTransition(
         reduce_motion,
     );
     runs.into()
+}
+
+/// Java let go of these pages and dialogs, which may have gone through their
+/// `transitionShader`s after the app deleted them: nothing asks for them any
+/// more.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_navShadersGone(
+    env: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+    pages: JIntArray<'_>,
+) {
+    // SAFETY: Java passes its live handle.
+    let host = unsafe { host(handle) };
+    let mut ids = vec![0; env.get_array_length(&pages).unwrap_or(0) as usize];
+    if env.get_int_array_region(&pages, 0, &mut ids).is_err() {
+        return;
+    }
+    let mut ui = host.ui.lock().expect("ui");
+    for id in ids {
+        ui.shaders.set_nav(id as u32, None);
+    }
 }
 
 /// The page or dialog transition over view `key` ends at once (a change

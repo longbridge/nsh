@@ -60,8 +60,16 @@ final class SystemUi {
      * open dialog's own window (which the bar follows while it is up).
      */
     static void statusBar(Window window, int style, boolean hidden, boolean night) {
-        if (window == null) return;
-        boolean darkIcons = style == 2 || (style == 0 && !night);
+        if (window != null) statusBar(window, darkIcons(style, night), hidden);
+    }
+
+    /** Whether a status bar of {@code style} has dark icons. */
+    static boolean darkIcons(int style, boolean night) {
+        return style == 2 || (style == 0 && !night);
+    }
+
+    /** The status bar while {@code window} is on top: dark icons or light, hidden or shown. */
+    static void statusBar(Window window, boolean darkIcons, boolean hidden) {
         if (Build.VERSION.SDK_INT >= 30) {
             WindowInsetsController c = window.getInsetsController();
             if (c == null) return;
@@ -78,10 +86,57 @@ final class SystemUi {
         }
     }
 
+    /**
+     * The status bar {@code window} has: dark icons (1 or 0), hidden (1 or 0), and what a swipe does with a hidden one
+     * (API 30+).
+     */
+    static int[] statusBarOf(Window window) {
+        View decor = window.getDecorView();
+        // Set by the host's theme or its own flags, also on API 30+: the controller tells only what it was given itself.
+        boolean dark = LegacySystemBars.flags(decor, View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR) != 0;
+        if (Build.VERSION.SDK_INT < 30) {
+            boolean hidden = LegacySystemBars.flags(decor, View.SYSTEM_UI_FLAG_FULLSCREEN) != 0;
+            return new int[] {dark ? 1 : 0, hidden ? 1 : 0, 0};
+        }
+        WindowInsetsController c = window.getInsetsController();
+        if (c == null) return new int[] {dark ? 1 : 0, 0, 0};
+        dark |= (c.getSystemBarsAppearance() & WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS) != 0;
+        return new int[] {dark ? 1 : 0, statusBarHidden(decor) ? 1 : 0, c.getSystemBarsBehavior()};
+    }
+
+    /**
+     * Gives {@code window} the status bar it {@code had} ({@link #statusBarOf}) back from one with {@code darkIcons}
+     * and {@code hidden}: only what differs, as the host may have changed the rest since. {@code hid}: it was hidden
+     * meanwhile, which set what a swipe does.
+     */
+    static void restoreStatusBar(Window window, int[] had, boolean darkIcons, boolean hidden, boolean hid) {
+        boolean icons = darkIcons != (had[0] != 0), visibility = hidden != (had[1] != 0);
+        if (Build.VERSION.SDK_INT < 30) {
+            int light = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR, full = View.SYSTEM_UI_FLAG_FULLSCREEN;
+            LegacySystemBars.setFlags(window.getDecorView(), (had[0] != 0 ? light : 0) | (had[1] != 0 ? full : 0),
+                    (icons ? light : 0) | (visibility ? full : 0));
+            return;
+        }
+        WindowInsetsController c = window.getInsetsController();
+        if (c == null) return;
+        int light = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS;
+        if (icons) c.setSystemBarsAppearance(had[0] != 0 ? light : 0, light);
+        if (hid) c.setSystemBarsBehavior(had[2]);
+        if (!visibility) return;
+        if (had[1] != 0) c.hide(WindowInsets.Type.statusBars());
+        else c.show(WindowInsets.Type.statusBars());
+    }
+
     /** Whether the status bar is hidden over the window {@code view} is in. */
     static boolean statusBarHidden(View view) {
         if (Build.VERSION.SDK_INT >= 30) return hides(view, WindowInsets.Type.statusBars());
         return LegacySystemBars.statusBarHidden(view);
+    }
+
+    /** Whether the navigation bar is hidden over the window {@code view} is in. */
+    static boolean navigationBarHidden(View view) {
+        if (Build.VERSION.SDK_INT >= 30) return hides(view, WindowInsets.Type.navigationBars());
+        return LegacySystemBars.navigationBarHidden(view);
     }
 
     /**
@@ -108,6 +163,23 @@ final class SystemUi {
         if (from == null || to == null || !hides(under, WindowInsets.Type.navigationBars())) return;
         to.setSystemBarsBehavior(from.getSystemBarsBehavior());
         to.hide(WindowInsets.Type.navigationBars());
+    }
+
+    /** The navigation bar while {@code window} is on top; hidden, a swipe from the edge shows it for a moment. */
+    static void navigationBar(Window window, boolean hidden) {
+        if (window == null) return;
+        if (Build.VERSION.SDK_INT >= 30) {
+            WindowInsetsController c = window.getInsetsController();
+            if (c == null) return;
+            if (hidden) {
+                c.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                c.hide(WindowInsets.Type.navigationBars());
+            } else {
+                c.show(WindowInsets.Type.navigationBars());
+            }
+        } else {
+            LegacySystemBars.navigationBar(window.getDecorView(), hidden);
+        }
     }
 
     /**
@@ -543,30 +615,67 @@ final class SystemUi {
         }
     }
 
+    /** The packages of the apps that take {@code intent}, those this app may know of (its manifest's {@code queries}). */
+    private static java.util.List<String> takers(Context context, android.content.Intent intent) {
+        java.util.List<String> packages = new java.util.ArrayList<>();
+        for (android.content.pm.ResolveInfo app : context.getPackageManager().queryIntentActivities(intent,
+                android.content.pm.PackageManager.MATCH_DEFAULT_ONLY)) {
+            packages.add(app.activityInfo.packageName);
+        }
+        return packages;
+    }
+
     /**
      * {@code openPath}: opens the file at {@code path} with the app Android resolves for it, as a
      * {@code content:} URI the app's {@link FilesProvider} serves (a {@code file:} URI would not
-     * leave the app). Whether an app took it: false when there is no regular file, the provider
-     * will not serve it, or none handles it.
+     * leave the app). {@code opened} hears on the main thread whether an app took it: false when
+     * there is no regular file, the provider will not serve it, or none shows any of its {@link
+     * ViewTypes#of types}. The file is looked at off the main thread.
      */
-    static boolean openPath(Context context, String path) {
-        java.io.File file = new java.io.File(path);
+    static void openPath(Context context, String path, java.util.function.Consumer<Boolean> opened) {
+        new Thread(() -> {
+            java.util.List<android.content.Intent> views = new java.util.ArrayList<>();
+            try {
+                views = views(context, new java.io.File(path));
+            } catch (RuntimeException e) {
+                android.util.Log.w("nsh", "cannot look at the file to open", e);
+            }
+            java.util.List<android.content.Intent> found = views;
+            new android.os.Handler(android.os.Looper.getMainLooper())
+                    .post(() -> opened.accept(startFirst(context, found)));
+        }, "nsh-open-path").start();
+    }
+
+    /** What to start to view {@code file}, in the order to try. */
+    private static java.util.List<android.content.Intent> views(Context context, java.io.File file) {
+        java.util.List<android.content.Intent> views = new java.util.ArrayList<>();
         android.net.Uri uri = FilesProvider.uriFor(context, file);
         // Share the provider's root check with URI creation: a file the
         // provider would refuse must fail here, not after the viewer has
         // already been launched (the caller could not handle that failure).
-        if (uri == null || !file.isFile()) return false;
-        android.content.Intent intent = new android.content.Intent(android.content.Intent.ACTION_VIEW);
-        intent.setDataAndType(uri, FilesProvider.typeOf(context, file));
-        intent.addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION);
-        Activity activity = activity(context);
-        if (activity == null) intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
-        try {
-            (activity != null ? activity : context).startActivity(intent);
-            return true;
-        } catch (android.content.ActivityNotFoundException | SecurityException e) {
-            return false;
+        if (uri == null || !file.isFile()) return views;
+        for (String type : ViewTypes.of(FilesProvider.typeOf(context, file), FilesProvider.isText(file))) {
+            android.content.Intent intent = new android.content.Intent(android.content.Intent.ACTION_VIEW);
+            intent.setDataAndType(uri, type);
+            intent.addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            if (!ViewTypes.shownByNone(type, takers(context, intent))) views.add(intent);
         }
+        return views;
+    }
+
+    /** Starts the first of {@code intents} an app takes; false when none does. */
+    private static boolean startFirst(Context context, java.util.List<android.content.Intent> intents) {
+        Activity activity = activity(context);
+        for (android.content.Intent intent : intents) {
+            if (activity == null) intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+            try {
+                (activity != null ? activity : context).startActivity(intent);
+                return true;
+            } catch (android.content.ActivityNotFoundException | SecurityException e) {
+                // The next type.
+            }
+        }
+        return false;
     }
 
     /**

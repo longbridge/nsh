@@ -147,6 +147,19 @@ impl AppSource {
     }
 }
 
+/// Which display [`AppOptions::display`] places the windows on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WindowDisplay {
+    /// Zero-based index into the displays (`0` is the primary one;
+    /// `--display` counts from `1`). Falls back to the primary display when
+    /// fewer are connected.
+    Index(usize),
+    /// A display other than the primary one, or the primary one when it is
+    /// the only display.
+    Secondary,
+}
+
 /// Options of an [`AppView`] and [`run_app`].
 #[derive(Debug, Clone)]
 pub struct AppOptions {
@@ -260,6 +273,16 @@ pub struct AppOptions {
     /// `nsh test --target windows --headless` sets it (the development
     /// host's `--headless`). False by default.
     pub headless: bool,
+    /// Which display the app's windows open on, centered on its work area
+    /// (`--display`, [`WindowDisplay`]): for the host's main window and any
+    /// `<Window>` without an explicit position, display or restored placement.
+    /// `None` leaves placement to the system and each window's own options.
+    pub display: Option<WindowDisplay>,
+    /// Keeps the content size a window asks for even when it exceeds its
+    /// display's work area (`--keep-window-size`): `nsh test --target windows`
+    /// sets it so tests laid out at a fixed viewport do not shrink on smaller
+    /// or scaled displays. False by default.
+    pub keep_size: bool,
 }
 
 impl Default for AppOptions {
@@ -288,6 +311,8 @@ impl Default for AppOptions {
             host: nsh_engine::HostChannel::default(),
             background: false,
             headless: false,
+            display: None,
+            keep_size: false,
         }
     }
 }
@@ -345,6 +370,8 @@ impl AppView {
     ) -> windows::core::Result<Rc<AppView>> {
         let surface = Surface::new(initial_environment());
         surface.appearance.set(options.appearance);
+        surface.display.set(options.display);
+        surface.keep_size.set(options.keep_size);
         if options.notifications {
             crate::notifications::start_app(
                 &options.app_id,
@@ -420,6 +447,13 @@ impl AppView {
         let usable = |s: &Size<nsh_core::Points>| s.width.0 >= 1.0 && s.height.0 >= 1.0;
         let made = content_size(hwnd).filter(usable);
         crate::shell::apply(&self.surface, hwnd, &launch.attributes);
+        let keep_size = self.surface.keep_size.get();
+        let host_display = || {
+            self.surface
+                .display
+                .get()
+                .and_then(crate::window_state::resolve_display)
+        };
         let mode = match kept {
             Some(placement) => {
                 crate::window_state::set_placement(hwnd, placement);
@@ -430,21 +464,46 @@ impl AppView {
                 match (launch.default_position, launch.display) {
                     (Some(WindowPosition::At(at)), display) => {
                         if let Some(content) = content {
-                            crate::window_state::open_at(hwnd, content, Some(at), None, display);
+                            crate::window_state::open_at(
+                                hwnd,
+                                content,
+                                Some(at),
+                                None,
+                                display,
+                                keep_size,
+                            );
                         }
                     }
                     // The main window has no parent: centered on its display.
                     (Some(_), display) | (None, display @ Some(_)) => {
                         if let Some(content) = content {
-                            crate::window_state::open_at(hwnd, content, None, None, display);
+                            crate::window_state::open_at(
+                                hwnd,
+                                content,
+                                None,
+                                None,
+                                display.or_else(host_display),
+                                keep_size,
+                            );
                         }
                     }
                     (None, None) => {
                         if let Some(content) = content {
-                            if content_size(hwnd) != Some(content) {
-                                crate::window_state::size_content(hwnd, content);
+                            if let Some(display) = host_display() {
+                                crate::window_state::open_at(
+                                    hwnd,
+                                    content,
+                                    None,
+                                    None,
+                                    Some(display),
+                                    keep_size,
+                                );
+                            } else {
+                                if content_size(hwnd) != Some(content) {
+                                    crate::window_state::size_content(hwnd, content);
+                                }
+                                crate::window_state::open_in_work_area(hwnd, content, keep_size);
                             }
-                            crate::window_state::open_in_work_area(hwnd, content);
                         }
                     }
                 }
@@ -685,6 +744,7 @@ fn initial_environment() -> Environment {
 pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::ExitCode {
     if unregistering(std::env::args_os().skip(1)) {
         crate::notifications::unregister(&options.app_id);
+        crate::linking::unregister(&options.app_id, &options.schemes, &options.file_types);
         return std::process::ExitCode::SUCCESS;
     }
     wait_for_replaced_process();
@@ -731,7 +791,8 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
 /// Whether the app was started with
 /// [`UNREGISTER_ARG`](nsh_core::notifications::windows_registry::UNREGISTER_ARG),
 /// which an installer passes from its uninstall step: the app then removes
-/// its notification registration and exits without opening a window.
+/// what it registered (notifications, links and file types) and exits without
+/// opening a window.
 fn unregistering(mut args: impl Iterator<Item = std::ffi::OsString>) -> bool {
     args.any(|arg| arg == nsh_core::notifications::windows_registry::UNREGISTER_ARG)
 }
@@ -761,23 +822,38 @@ pub(crate) fn request_restart() -> bool {
 /// standby list without disk reads. A view embedded in another app leaves the
 /// process to that app.
 pub(crate) fn release_process_memory() {
-    use windows::Win32::{
-        Foundation::HANDLE,
-        System::{
-            Memory::{GetProcessHeaps, HEAP_FLAGS, HeapCompact},
-            Threading::{GetCurrentProcess, SetProcessWorkingSetSize},
+    use windows::Win32::System::{
+        Memory::{
+            GetProcessHeap, HEAP_FLAGS, HeapCompact, HeapOptimizeResources, HeapSetInformation,
         },
+        SystemServices::{
+            HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, HEAP_OPTIMIZE_RESOURCES_INFORMATION,
+        },
+        Threading::{GetCurrentProcess, SetProcessWorkingSetSize},
     };
     if !STANDALONE.get() {
         return;
     }
-    // SAFETY: the process's own heap handles, read into a buffer of the
-    // count asked for; `usize::MAX` for both sizes empties the working set.
+    let optimize = HEAP_OPTIMIZE_RESOURCES_INFORMATION {
+        Version: HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION,
+        Flags: 0,
+    };
+    // SAFETY: the process heap lives as long as the process. The other heaps
+    // are left to Windows, which walks them under its own lock: they belong
+    // to system libraries and drivers, and one of their threads may destroy
+    // its heap at any time. `usize::MAX` for both sizes empties the working
+    // set.
     unsafe {
-        let mut heaps = vec![HANDLE::default(); GetProcessHeaps(&mut []) as usize];
-        let count = GetProcessHeaps(&mut heaps) as usize;
-        for heap in &heaps[..count.min(heaps.len())] {
-            HeapCompact(*heap, HEAP_FLAGS(0));
+        if let Ok(heap) = GetProcessHeap() {
+            HeapCompact(heap, HEAP_FLAGS(0));
+        }
+        if let Err(error) = HeapSetInformation(
+            None,
+            HeapOptimizeResources,
+            Some((&raw const optimize).cast()),
+            size_of_val(&optimize),
+        ) {
+            log::debug!("could not optimize the heaps: {error}");
         }
         if let Err(error) = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX) {
             log::debug!("could not empty the working set: {error}");

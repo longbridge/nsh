@@ -127,7 +127,7 @@ pub(crate) fn check(entry: &Path, tsc: Option<&Path>, args: &[String]) -> anyhow
         bail!(
             "{} has no tsconfig.json: `nsh init {}` adds one",
             dir.display(),
-            dir.display()
+            crate::ui::word(&dir.display().to_string())
         );
     }
     set_root(&dir);

@@ -159,7 +159,7 @@ pub(crate) struct Hooks {
     /// measure watch last saw it.
     outer_page: Rc<Cell<Option<Point<Points>>>>,
     /// Changes when `place` is measured again.
-    placed: Signal<u64>,
+    pub(super) placed: Signal<u64>,
     hover: Rc<RefCell<Hover>>,
 }
 

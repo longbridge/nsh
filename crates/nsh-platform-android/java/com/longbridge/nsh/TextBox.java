@@ -215,8 +215,18 @@ final class TextBox extends android.view.ViewGroup implements Node {
         if (drawnFor != layout) {
             drawnFor = layout;
             drawn = TextLayouts.drawLayout(layout);
+            lineXs = null;
         }
         return drawn;
+    }
+
+    /** Where {@link #drawn} has the ends of its backgrounds and underlines. */
+    private LineXs lineXs;
+
+    private LineXs lineXs() {
+        Layout drawn = drawn();
+        if (lineXs == null) lineXs = new LineXs(drawn);
+        return lineXs;
     }
 
     Layout layout() {
@@ -518,6 +528,13 @@ final class TextBox extends android.view.ViewGroup implements Node {
         return -1;
     }
 
+    /** Whether a tap at ({@code x}, {@code y}) presses a link: one may have only a hint or a hover style. */
+    boolean tapsLink(float x, float y) {
+        int i = linkAt(x, y);
+        long taps = 1L << Native.PRESS | 1L << Native.PRESS_IN | 1L << Native.PRESS_OUT;
+        return i >= 0 && (linkEvents[i] & taps) != 0;
+    }
+
     boolean linkWants(int node, int kind) {
         int i = linkIndex(node);
         return i >= 0 && (linkEvents[i] & (1L << kind)) != 0;
@@ -629,6 +646,13 @@ final class TextBox extends android.view.ViewGroup implements Node {
             if (best < 0 || end - start < links[best * 3 + 1] - links[best * 3]) best = i;
         }
         return best;
+    }
+
+    /** Whether a tap at ({@code x}, {@code y}) (view pixels) is this text's, or a span's in it. */
+    boolean takesTap(float x, float y) {
+        if (mounter.handlesTap(id)) return true;
+        int link = linkAt(x, y);
+        return link >= 0 && Mounter.hasTap(linkEvents(link));
     }
 
     int linkNode(int link) {
@@ -1066,8 +1090,8 @@ final class TextBox extends android.view.ViewGroup implements Node {
                 if (lineStart >= end) break;
                 int a = Math.max(start, lineStart), b = Math.min(end, lineEnd);
                 if (a >= b) continue;
-                float x1 = drawn().getPrimaryHorizontal(a);
-                float x2 = b < layout.getLineEnd(line) ? drawn().getPrimaryHorizontal(b) : drawn().getLineRight(line);
+                float x1 = lineXs().x(line, a);
+                float x2 = b < layout.getLineEnd(line) ? lineXs().x(line, b) : drawn().getLineRight(line);
                 if (layout.getParagraphDirection(line) < 0 && b >= lineEnd) x2 = drawn().getLineLeft(line);
                 float baseline = layout.getLineBaseline(line);
                 backgroundRect.set(Math.min(x1, x2), baseline - bg.ascentPx - bg.topPx, Math.max(x1, x2), baseline + bg.descentPx + bg.bottomPx);
@@ -1132,8 +1156,8 @@ final class TextBox extends android.view.ViewGroup implements Node {
                 if (cut && layout.getLineTop(line) >= shownHeight) break;
                 int a = Math.max(start, lineStart), b = Math.min(end, lineEnd);
                 if (a >= b) continue;
-                float x1 = drawn().getPrimaryHorizontal(a);
-                float x2 = b < layout.getLineEnd(line) ? drawn().getPrimaryHorizontal(b) : drawn().getLineRight(line);
+                float x1 = lineXs().x(line, a);
+                float x2 = b < layout.getLineEnd(line) ? lineXs().x(line, b) : drawn().getLineRight(line);
                 if (layout.getParagraphDirection(line) < 0 && b >= lineEnd) x2 = drawn().getLineLeft(line);
                 // A shifted run's lines go with its glyphs.
                 float baseline = layout.getLineBaseline(line) - d.shiftPx;
@@ -1252,7 +1276,7 @@ final class TextBox extends android.view.ViewGroup implements Node {
                     int e = s + 1;
                     while (e < next && layout.isRtlCharAt(e) == rtl) e++;
                     // The segment's leading edge: where its direction's caret goes at its start.
-                    float origin = rtl == paragraphRtl ? drawn().getPrimaryHorizontal(s) : drawn().getSecondaryHorizontal(s);
+                    float origin = rtl == paragraphRtl ? lineXs().x(line, s) : drawn().getSecondaryHorizontal(s);
                     float[] ink = segmentInk(tp, spanned.subSequence(s, e).toString(), top, bottom, rtl);
                     for (int i = 0; i < ink.length; i += 2) {
                         if (rtl) addInk(origin - ink[i + 1], origin - ink[i]);

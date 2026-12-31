@@ -258,8 +258,11 @@ fn a_shrunken_first_row_leaves_the_viewport_full_on_return() {
     }
 }
 
+/// The new row takes the cell of the old one and is measured in it, 50
+/// points above its estimate. The list scrolls by that, as for a new row in
+/// a cell of its own, and the row at the viewport's start stays (#8866).
 #[test]
-fn a_replacement_in_its_predecessors_cell_does_not_scroll() {
+fn a_replacement_in_its_predecessors_cell_leaves_the_rows_being_read_in_place() {
     let (mut c, id, cells) = eight_rows(false, 100.0, 200.0);
     c.apply(Op::SetProp {
         id,
@@ -267,7 +270,7 @@ fn a_replacement_in_its_predecessors_cell_does_not_scroll() {
     })
     .unwrap();
     c.apply(height(cells[0], 150.0)).unwrap();
-    assert_eq!(page_scrolls(&c.commit().unwrap()), []);
+    assert_eq!(page_scrolls(&c.commit().unwrap()), [(false, 50.0)]);
     assert_eq!(cell_showing(&c, id, 0), cells[0]);
     assert_eq!(c.measure(cells[1]).unwrap().frame.origin.y, px(150.0));
 }

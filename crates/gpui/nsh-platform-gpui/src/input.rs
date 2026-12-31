@@ -748,8 +748,9 @@ fn css_cursor(cursor: nsh_core::Cursor) -> Option<Cursor> {
         C::Grab => Cursor::Hand,
         C::Grabbing => Cursor::Move,
         C::NotAllowed => Cursor::NotAllowed,
-        // Nor zoom cursors.
-        C::ZoomIn | C::ZoomOut => Cursor::Crosshair,
+        // Nor zoom cursors, on any platform: the arrow, as for the others
+        // GPUI has nothing like (`cursor_style`).
+        C::ZoomIn | C::ZoomOut => Cursor::Arrow,
         C::ColResize => Cursor::ResizeColumn,
         C::RowResize => Cursor::ResizeRow,
         C::EwResize => Cursor::ResizeEw,
@@ -4536,6 +4537,8 @@ mod tests {
         assert_eq!(css_cursor(C::NwseResize), Some(Cursor::ResizeNwse));
         assert_eq!(css_cursor(C::NeswResize), Some(Cursor::ResizeNesw));
         assert_eq!(css_cursor(C::VerticalText), Some(Cursor::VerticalText));
+        assert_eq!(css_cursor(C::ZoomIn), Some(Cursor::Arrow));
+        assert_eq!(css_cursor(C::ZoomOut), Some(Cursor::Arrow));
         // Dividers keep their barred cursors; edges get plain arrows (#4535).
         assert_eq!(css_cursor(C::ColResize), Some(Cursor::ResizeColumn));
         assert_eq!(css_cursor(C::RowResize), Some(Cursor::ResizeRow));
@@ -5349,6 +5352,33 @@ mod tests {
         // The embedding window gets Tab after the final stop.
         assert!(!press(&surface, VK_TAB, true, tab()));
         assert_eq!(crate::key_focus::focused(&surface), Some(second));
+    }
+
+    /// Tab goes through a horizontal scroll view laid out right to left
+    /// (`ViewProps::right_to_left`) from its right.
+    #[test]
+    fn tab_goes_through_a_right_to_left_scroll_view_from_its_right() {
+        let surface = Surface::new(nsh_core::platform::Environment::default());
+        surface.root.state_mut().frame = rect(0.0, 0.0, 400.0, 400.0);
+        let row = view(
+            &surface.root,
+            2,
+            ViewKind::Scroll,
+            rect(0.0, 0.0, 300.0, 40.0),
+        );
+        row.state_mut().scroll.as_mut().unwrap().horizontal = true;
+        for (id, x) in [(4, 200.0), (6, 100.0), (8, 0.0)] {
+            let stop = view(&row, id, ViewKind::View, rect(x, 0.0, 100.0, 40.0));
+            stop.state_mut().events.set(EventKind::Press, true);
+        }
+        let stops = || {
+            let mut stops = Vec::new();
+            collect_stops(&surface, &surface.root, &mut stops);
+            stops.iter().map(NshView::id).collect::<Vec<_>>()
+        };
+        assert_eq!(stops(), [8, 6, 4]);
+        row.state_mut().props.right_to_left = true;
+        assert_eq!(stops(), [4, 6, 8]);
     }
 
     #[test]

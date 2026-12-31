@@ -78,18 +78,20 @@ impl<M: TextEngine> Core<M> {
         let lifted = matches!(phase, TouchPhase::End | TouchPhase::Cancel);
         if phase == TouchPhase::Start {
             for p in touch.points.iter().filter(|p| p.changed) {
-                let path: Vec<(NodeId, NodeId)> = p
-                    .path
-                    .iter()
-                    .copied()
-                    .flat_map(|id| {
-                        self.touch_hosts(id)
-                            .into_iter()
-                            .flatten()
-                            .map(move |host| (id, host))
-                    })
-                    .filter(|&(id, host)| self.hears_touches(id, host))
-                    .collect();
+                let mut path = Vec::new();
+                for &id in p.path.iter() {
+                    let (hosts, more) = self.touch_hosts(id);
+                    for host in hosts.into_iter().flatten() {
+                        if self.hears_touches(id, host) {
+                            path.push((id, host));
+                        }
+                    }
+                    for host in more {
+                        if self.hears_touches(id, host) {
+                            path.push((id, host));
+                        }
+                    }
+                }
                 let paths = &mut self.components.touch.paths;
                 paths.retain(|(finger, _)| *finger != p.id);
                 if !path.is_empty() {
@@ -135,7 +137,8 @@ impl<M: TextEngine> Core<M> {
         if let Some(id) = touch.activated {
             let responder = self.live_responder();
             let event = self.responder_event_now(about, touch);
-            for host in self.touch_hosts(id).into_iter().flatten() {
+            let (hosts, more) = self.touch_hosts(id);
+            for host in hosts.into_iter().flatten().chain(more) {
                 let target = (id, host);
                 if responder != Some(target)
                     && let Some(block) = self.claims(target, ClaimPhase::Pan, false, event)
@@ -183,29 +186,38 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// The component's own root is inside the slot's listeners, even
-    /// though both occupy the same platform node.
-    fn touch_hosts(&self, id: NodeId) -> [Option<NodeId>; 2] {
+    /// The components that hear the touches of node `id`, innermost first:
+    /// a component's own root is inside the listeners of the slots it is in,
+    /// even though they occupy the same platform node. The second ones are
+    /// those of a slot that was passed on; no other node has them.
+    fn touch_hosts(&self, id: NodeId) -> ([Option<NodeId>; 2], Vec<NodeId>) {
         if self.is_host(id) {
             let own = self.base_of(id);
-            let slot = self.adopted_host(id).filter(|&host| host != own);
-            [Some(own), slot]
-        } else {
-            // A slot's node: the component it is a slot of (a context
-            // menu's trigger), then the one whose view made it, as its
-            // other events go ([`Core::dispatch_event`]).
-            let slot = self
-                .components
-                .slot_hosts
-                .get(&id)
-                .copied()
-                .or_else(|| self.adopted_host(id));
-            let owner = self.host_of(id).filter(|&host| Some(host) != slot);
-            match slot {
-                Some(slot) => [Some(slot), owner],
-                None => [owner, None],
-            }
+            let (slot, outer) = self.adopted_hosts(id, own);
+            let slot = slot.filter(|&host| host != own);
+            return (
+                [Some(own), slot],
+                outer.filter(|&host| host != own).collect(),
+            );
         }
+        // A slot's node: the component it is a slot of (a context
+        // menu's trigger), then the one whose view made it, as its
+        // other events go ([`Core::dispatch_event`]).
+        let (slot, mut more) = match self.components.slot_hosts.get(&id) {
+            Some(&slot) => (Some(slot), Vec::new()),
+            None => {
+                let (slot, outer) = self.adopted_hosts(id, id);
+                (slot, outer.collect())
+            }
+        };
+        let owner = self.host_of(id).filter(|&host| Some(host) != slot);
+        if more.is_empty() {
+            return ([slot, owner], more);
+        }
+        if let Some(owner) = owner.filter(|host| !more.contains(host)) {
+            more.push(owner);
+        }
+        ([slot, None], more)
     }
 
     fn hears_touches(&self, id: NodeId, host: NodeId) -> bool {
@@ -346,6 +358,11 @@ impl<M: TextEngine> Core<M> {
         self.hold_pressed(Side::Rust, Some(id));
         let event = self.responder_event_now(about, touch);
         self.responder_event(target, |el| el.grant.as_ref(), event);
+        // As JS's grants (`nsh-js`): one as a finger goes down leaves the
+        // presses inside be.
+        if touch.phase == TouchPhase::Move {
+            self.commands.push((id, Command::EndPresses));
+        }
         self.block_native(Side::Rust, block.then_some(id));
     }
 

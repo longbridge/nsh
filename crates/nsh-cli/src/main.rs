@@ -13,11 +13,13 @@ mod cdp;
 mod check;
 mod compat;
 mod component;
+mod debounce;
 mod dev;
 mod dev_port;
 mod elf;
 mod entry;
 mod extension;
+mod git;
 mod headless;
 mod icon_resize;
 mod init;
@@ -32,6 +34,7 @@ mod nsh_lock;
 mod nshm;
 mod nshm_api;
 mod nshs;
+mod output_dir;
 mod package;
 mod platforms;
 mod play;
@@ -179,9 +182,9 @@ enum Command {
         /// whose `nsh.json` `"entry"` is the entry (default: its `App.tsx`).
         #[arg(default_value = ".")]
         entry: PathBuf,
-        /// Output directory.
-        #[arg(short, long, default_value = ".nsh/out")]
-        out: PathBuf,
+        /// Output directory (default: `.nsh/out`).
+        #[arg(short, long)]
+        out: Option<PathBuf>,
         /// Minify and strip debug info.
         #[arg(long)]
         release: bool,
@@ -316,12 +319,12 @@ enum Command {
         /// the host's bundle id (a wildcard profile signs any).
         #[arg(long)]
         profile: Vec<PathBuf>,
-        /// With `--target macos` or `gpui`: the display the apps' windows
-        /// open on, centered: 1 is the primary display (on macOS the one with
-        /// the menu bar), 2 the next, and so on; the main one when there is
-        /// no such display. Default: the first display besides the primary
-        /// one (not a mirror of it), so that a run keeps off the screen in
-        /// use; the primary one when there is no other.
+        /// With `--target macos`, `windows` or `gpui`: the display the apps'
+        /// windows open on, centered: 1 is the primary display (on macOS the
+        /// one with the menu bar), 2 the next, and so on; the primary one when
+        /// there is no such display. Default: the first display besides the
+        /// primary one (not a mirror of it), so that a run keeps off the screen
+        /// in use; the primary one when there is no other.
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
         display: Option<u32>,
         /// With `--target macos`, `windows`, `gpui` or `linux`: lets the apps
@@ -423,6 +426,13 @@ enum Command {
             value_parser = clap::builder::BoolishValueParser::new()
         )]
         auto_reload: bool,
+        /// Answer every device on the network, without asking for the app's
+        /// token (the `?token=…` of the addresses printed for this
+        /// network). Anyone on the network can then read the app's source
+        /// and act as one of its hosts: only for a network you trust, with
+        /// a host whose address cannot carry the token.
+        #[arg(long)]
+        without_token: bool,
         /// Experimental: run the app on nshs in place of QuickJS.
         #[arg(long)]
         nshs: bool,
@@ -507,8 +517,10 @@ enum Command {
         /// never becomes the active app, as `nsh test` runs its apps. Its
         /// window shows (behind the active app's), the keyboard stays with
         /// the app in use, and input sent to its windows still reaches it
-        /// (TSX entries).
-        #[arg(long)]
+        /// (TSX entries). With `--target ios`: the simulator's window does
+        /// not come to the front. Logs print as without it.
+        // `--background` is the name released versions gave it.
+        #[arg(long = "silent", alias = "background")]
         background: bool,
         /// Nothing of the app shows on this machine's screen: it runs as
         /// `nsh test --target <platform> --headless` runs its apps, for an
@@ -544,6 +556,13 @@ enum Command {
             value_parser = clap::builder::BoolishValueParser::new()
         )]
         auto_reload: bool,
+        /// Answer every device on the network, without asking for the app's
+        /// token (the `?token=…` of the addresses printed for this
+        /// network). Anyone on the network can then read the app's source
+        /// and act as one of its hosts: only for a network you trust, with
+        /// a host whose address cannot carry the token.
+        #[arg(long)]
+        without_token: bool,
         /// Experimental: run the app on nshs in place of QuickJS (with
         /// `--target web`, only check it with nshs).
         #[arg(long)]
@@ -555,15 +574,20 @@ enum Command {
         /// Path and name of the key files, e.g. `keys/root`.
         name: PathBuf,
     },
-    /// Upgrade this nsh itself to the latest release, or to the latest
-    /// nightly build of `main` (`nsh upgrade nightly`), as `bun upgrade`
-    /// upgrades Bun; it stays on the channel it was installed from unless
-    /// one is named.
+    /// Upgrade this nsh itself to the latest release (`--stable`) or the
+    /// latest nightly build of `main` (`--nightly`); it stays on the channel
+    /// it was installed from unless one is named. Both stay installed, so
+    /// switching back downloads only what is newer.
     Upgrade {
-        /// `stable` (the releases) or `nightly` (every night `main` changes);
-        /// default: the channel this nsh is on.
-        #[arg(value_enum)]
+        /// The same as `--stable` or `--nightly`.
+        #[arg(value_enum, conflicts_with_all = ["stable", "nightly"])]
         channel: Option<self_update::Channel>,
+        /// Use the latest release.
+        #[arg(long, conflicts_with = "nightly")]
+        stable: bool,
+        /// Use the latest nightly build, made every night `main` changes.
+        #[arg(long)]
+        nightly: bool,
     },
     /// Add an nshm (NSH module) to the app in this directory (or the nearest
     /// one above it with `nsh.json`): a package of components, modules and
@@ -934,9 +958,9 @@ struct PackageArgs {
     /// `--target web`, only check it with nshs).
     #[arg(long)]
     nshs: bool,
-    /// Output directory.
-    #[arg(short, long, default_value = ".nsh/out")]
-    out: PathBuf,
+    /// Output directory (default: `.nsh/out`).
+    #[arg(short, long)]
+    out: Option<PathBuf>,
     /// Display name.
     #[arg(long)]
     name: Option<String>,
@@ -1285,7 +1309,7 @@ fn warn_of_stale_checkout() {
     let Some(dir) = exe.as_deref().and_then(checkout_of) else {
         return;
     };
-    let Ok(output) = std::process::Command::new("git")
+    let Ok(output) = git::command()
         .current_dir(dir)
         .args(["rev-parse", "HEAD"])
         .output()
@@ -1635,9 +1659,11 @@ fn run(mut command: Command) -> anyhow::Result<ExitCode> {
         None => None,
     };
     // `.nsh/types` declare the app's modules as every target has them: a
-    // command that leaves some out keeps the ones written before.
+    // command that leaves some out keeps the ones written before, and
+    // writes its own when there are none (a fresh checkout), so the type
+    // check has what `tsconfig.json` extends.
     if types && let Some(entry) = command.entry_mut() {
-        types = nshm::left_out(entry, target)?.is_empty();
+        types = nshm::left_out(entry, target)?.is_empty() || !init::has_types(entry);
     }
     let Some(app) = app else {
         if let Some(entry) = command.entry_mut() {
@@ -1665,6 +1691,7 @@ fn run(mut command: Command) -> anyhow::Result<ExitCode> {
     }
     let needs_describe = needs_describe(&app, types, target, &command);
     let describe_host = describe_host_platform(&app, &command);
+    let watches = matches!(command, Command::Run { .. } | Command::Dev { .. });
     let mut restarted = false;
     loop {
         if ui::stop_requested() {
@@ -1675,6 +1702,9 @@ fn run(mut command: Command) -> anyhow::Result<ExitCode> {
         // anew, `ios.linkerArgs` and the `Info.plist` keys with it.
         module_meta::clear_cache();
         rust_app::clear_metadata_cache();
+        if watches {
+            app.before_build();
+        }
         if needs_describe {
             match app.describe_with(describe_host) {
                 Ok((sets, splits)) => set_app_sets(sets, splits),
@@ -1782,6 +1812,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
                 nshs::announce();
             }
             check::advise(&entry);
+            let out = output_dir::of(out, Path::new(""))?;
             build::build(&entry, &out, release, split)
         }
         Command::Check {
@@ -1863,6 +1894,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             device,
             server_only,
             auto_reload,
+            without_token,
             nshs,
         } => {
             no_limits_for_rust(&entry, limits)?;
@@ -1875,6 +1907,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
                 nshs::announce();
             }
             dev::set_auto_reload(auto_reload);
+            dev::set_without_token(without_token);
             let listen = dev_listen(port, target, server_only, host);
             if server_only {
                 let session = dev::DevSession::start(&entry, listen, release, limits, None)?;
@@ -1932,6 +1965,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
                 nshs::announce();
             }
             check::advise(&entry);
+            let out = output_dir::of(out, Path::new(""))?;
             let mut config = package::read_config(&entry)?;
             config.name = name.or(config.name);
             config.version = version.or(config.version);
@@ -1983,6 +2017,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             profile,
             extensions,
             auto_reload,
+            without_token,
             nshs,
         } => {
             no_limits_for_rust(&entry, limits)?;
@@ -1991,6 +2026,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
                 ios_device::set_signing(sign.clone(), profile);
             }
             dev::set_auto_reload(auto_reload);
+            dev::set_without_token(without_token);
             if nshs {
                 if target == run::Target::Web {
                     nshs::check_builds();
@@ -2030,7 +2066,11 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             )
         }
         Command::Keygen { name } => sign::keygen(&name),
-        Command::Upgrade { channel } => self_update::update(channel),
+        Command::Upgrade {
+            channel,
+            stable,
+            nightly,
+        } => self_update::update(channel.or(self_update::Channel::from_flags(stable, nightly))),
         Command::Add {
             source,
             path,
@@ -2248,6 +2288,38 @@ mod command_tests {
             "--auto-reload",
             "--server-only"
         ]));
+    }
+
+    /// `--background`, the name released versions gave `--silent`, still
+    /// works, and only the new one is in the help.
+    #[test]
+    fn run_takes_silent_by_both_names() {
+        let silent = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
+            Command::Run { background, .. } => background,
+            _ => panic!("not a run"),
+        };
+        assert!(!silent(&["nsh", "run"]));
+        assert!(silent(&["nsh", "run", "--silent"]));
+        assert!(silent(&["nsh", "run", "--background"]));
+
+        let help = Cli::try_parse_from(["nsh", "run", "--help"]).err().unwrap();
+        let help = help.to_string();
+        assert!(help.contains("--silent"));
+        assert!(!help.contains("--background"));
+    }
+
+    #[test]
+    fn other_machines_need_the_token_unless_told_otherwise() {
+        let without = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
+            Command::Run { without_token, .. } | Command::Dev { without_token, .. } => {
+                without_token
+            }
+            _ => unreachable!(),
+        };
+        for command in ["run", "dev"] {
+            assert!(!without(&["nsh", command]), "{command}");
+            assert!(without(&["nsh", command, "--without-token"]), "{command}");
+        }
     }
 
     #[test]
@@ -2496,18 +2568,40 @@ mod command_tests {
     }
 
     #[test]
+    fn upgrade_names_a_channel_by_flag_or_word() {
+        use crate::self_update::Channel::{self, Nightly, Stable};
+
+        let channel = |args: &[&str]| {
+            let args = ["nsh", "upgrade"].iter().chain(args);
+            match Cli::try_parse_from(args).map(|cli| cli.command) {
+                Ok(Command::Upgrade {
+                    channel,
+                    stable,
+                    nightly,
+                }) => Ok(channel.or(Channel::from_flags(stable, nightly))),
+                Ok(_) => panic!("another command"),
+                Err(e) => Err(e.kind()),
+            }
+        };
+        assert_eq!(channel(&[]), Ok(None));
+        assert_eq!(channel(&["--stable"]), Ok(Some(Stable)));
+        assert_eq!(channel(&["--nightly"]), Ok(Some(Nightly)));
+        assert_eq!(channel(&["stable"]), Ok(Some(Stable)));
+        assert_eq!(channel(&["nightly"]), Ok(Some(Nightly)));
+        let conflict = Err(clap::error::ErrorKind::ArgumentConflict);
+        assert_eq!(channel(&["--stable", "--nightly"]), conflict);
+        assert_eq!(channel(&["stable", "--nightly"]), conflict);
+    }
+
+    #[test]
     fn generated_outputs_default_to_the_project_cache() {
         let cli = Cli::try_parse_from(["nsh", "build"]).unwrap();
-        assert!(
-            matches!(cli.command, Command::Build { out, .. } if out == std::path::Path::new(".nsh/out"))
-        );
+        assert!(matches!(cli.command, Command::Build { out: None, .. }));
         let cli = Cli::try_parse_from(["nsh", "package", "--target", "web"]).unwrap();
-        assert!(
-            matches!(cli.command, Command::Package(args) if args.out == std::path::Path::new(".nsh/out"))
-        );
+        assert!(matches!(cli.command, Command::Package(args) if args.out.is_none()));
         let cli = Cli::try_parse_from(["nsh", "build", "--out", "custom"]).unwrap();
         assert!(
-            matches!(cli.command, Command::Build { out, .. } if out == std::path::Path::new("custom"))
+            matches!(cli.command, Command::Build { out: Some(out), .. } if out == std::path::Path::new("custom"))
         );
     }
 

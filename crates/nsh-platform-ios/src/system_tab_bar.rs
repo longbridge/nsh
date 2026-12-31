@@ -49,6 +49,9 @@ struct BarIvars {
     /// reuses them at once, so a change of a badge or a title does not blank
     /// them while they are drawn again.
     svg_icons: RefCell<SvgIcons>,
+    /// The badges whose tabs' icons came, by tab, until the bar has its items
+    /// ([`show_badges`]).
+    badges: RefCell<Vec<(usize, String)>>,
     /// The size the items were last laid out at: an element is made before
     /// the layout that sizes it, so the first `setItems:` lands at width 0
     /// and draws nothing until the bar is laid out again; and a bar left
@@ -251,6 +254,7 @@ impl NshTabBar {
             labels_hidden: Cell::new(false),
             icon_generation: Cell::new(0),
             svg_icons: RefCell::default(),
+            badges: RefCell::default(),
             laid_out: Cell::new((0.0, 0.0)),
             height: Cell::new(0.0),
             visibility: Default::default(),
@@ -319,7 +323,13 @@ fn parse_items(items: &[JsonValue]) -> Vec<Tab> {
 
 /// Fits the SVG into a 24-point icon slot and lets UIKit tint its alpha mask.
 fn svg_image(svg: &str, scale: f64) -> Option<Retained<UIImage>> {
-    let pixels = (24.0 * scale).round() as u32;
+    svg_icon(svg, 24.0, scale)
+}
+
+/// The SVG with its longest side `side` points long, drawn at `scale`
+/// pixels per point, as a template: UIKit tints its alpha mask.
+pub(crate) fn svg_icon(svg: &str, side: f64, scale: f64) -> Option<Retained<UIImage>> {
+    let pixels = (side * scale).round() as u32;
     let raster = nsh_core::svg::rasterize(svg.as_bytes(), pixels).ok()?;
     let image = crate::image::rgba_image(&raster)?;
     Some(
@@ -379,6 +389,15 @@ fn tab_image(
     }
 }
 
+/// Whether the badge of tab `index` waits for its icons: one is being drawn.
+/// A badge sits by the image its item has, none or a symbol standing in. When
+/// the drawn icon takes that image's place while the items are set again, iOS
+/// 27.0 can leave the badge where it was and add a second one by the icon
+/// (#8792).
+fn badge_waits(index: usize, pending: &[(usize, Slot, String)]) -> bool {
+    pending.iter().any(|(tab, ..)| *tab == index)
+}
+
 /// Shows `items` on `bar`, with `selected` chosen.
 fn show(bar: &NshTabBar, items: &[Retained<UITabBarItem>], selected: usize) {
     if items.is_empty() {
@@ -396,6 +415,19 @@ fn show(bar: &NshTabBar, items: &[Retained<UITabBarItem>], selected: usize) {
     bar.setNeedsLayout();
     // An index past the tabs selects none.
     bar.setSelectedItem(items.get(selected).map(|item| &**item));
+    show_badges(bar, items);
+}
+
+/// Shows the badges that waited for their tabs' icons, once the bar has
+/// `items`: between two layouts it has none (`layoutSubviews`), and iOS 27.0
+/// draws the badge of an item given one then in the bar's corner as well.
+fn show_badges(bar: &NshTabBar, items: &[Retained<UITabBarItem>]) {
+    if bar.items().is_none_or(|shown| shown.is_empty()) {
+        return;
+    }
+    for (index, badge) in bar.ivars().badges.take() {
+        set_badge(&items[index], &badge);
+    }
 }
 
 /// How far UIKit's classic tab bar leaves an untitled item's image above the
@@ -512,6 +544,16 @@ fn set_dot_badge(item: &UITabBarItem) {
     }
 }
 
+/// Shows `badge` on `item`: the system's, in its color; VoiceOver says it with
+/// the tab. An empty text is a small dot.
+fn set_badge(item: &UITabBarItem, badge: &str) {
+    if badge.is_empty() {
+        set_dot_badge(item);
+    } else {
+        item.setBadgeValue(Some(&NSString::from_str(badge)));
+    }
+}
+
 /// The tab bar of one `TabBar` element.
 pub(crate) struct SystemTabBar {
     bar: Retained<NshTabBar>,
@@ -543,10 +585,14 @@ impl SystemTabBar {
         let ivars = self.bar.ivars();
         let generation = ivars.icon_generation.get().wrapping_add(1);
         ivars.icon_generation.set(generation);
+        // Of the list that is gone.
+        ivars.badges.take();
         let scale = self.display_scale();
         let mut cached = ivars.svg_icons.take();
         let mut drawn = HashMap::new();
         let mut pending = Vec::new();
+        // The badges that wait for their tab's icons.
+        let mut badges = Vec::new();
         self.titles = tabs.iter().map(|tab| tab.title.clone()).collect();
         let items: Vec<_> = tabs
             .into_iter()
@@ -591,12 +637,12 @@ impl SystemTabBar {
                 if let Some(selected_image) = selected_image {
                     item.setSelectedImage(Some(&selected_image));
                 }
-                // The system's badge, in its color; VoiceOver says it with
-                // the tab. An empty text is a small dot.
-                match badge.as_deref() {
-                    Some("") => set_dot_badge(&item),
-                    Some(badge) => item.setBadgeValue(Some(&NSString::from_str(badge))),
-                    None => {}
+                if let Some(badge) = badge {
+                    if badge_waits(index, &pending) {
+                        badges.push((index, badge));
+                    } else {
+                        set_badge(&item, &badge);
+                    }
                 }
                 item
             })
@@ -644,6 +690,9 @@ impl SystemTabBar {
                     }
                     cache.insert((svg, scale.to_bits()), image);
                 }
+                // Also of a tab whose icon could not be drawn.
+                ivars.badges.replace(badges);
+                show_badges(&bar, &items);
             });
         });
     }
@@ -746,9 +795,21 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        Slot, SvgIcons, Tab, lays_out_items_again, parse_items, parse_tint, svg_image,
+        Slot, SvgIcons, Tab, badge_waits, lays_out_items_again, parse_items, parse_tint, svg_image,
         symbol_image, tab_image,
     };
+
+    /// A badge waits for either icon of its own tab, and for no other's.
+    #[test]
+    fn a_badge_waits_for_its_tabs_icons() {
+        let pending = [
+            (0, Slot::Normal, "<svg/>".to_owned()),
+            (2, Slot::Selected, "<svg/>".to_owned()),
+        ];
+        assert!(badge_waits(0, &pending));
+        assert!(!badge_waits(1, &pending));
+        assert!(badge_waits(2, &pending));
+    }
 
     /// The items are laid out again for every new size once the bar has a
     /// width: a bar left to its intrinsic height grows from the height it

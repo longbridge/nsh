@@ -260,8 +260,8 @@ pub enum NotificationCommand {
     Show {
         /// The request.
         id: u32,
-        /// What to show.
-        notification: Notification,
+        /// What to show, boxed: every op is as large as the largest one.
+        notification: Box<Notification>,
     },
     /// Remove the notification called this, shown or waiting to show.
     Close(String),
@@ -420,8 +420,9 @@ mod tests {
 /// `--nsh-unregister`) removes them. Not public API.
 #[doc(hidden)]
 pub mod windows_registry {
-    /// The argument a Windows app built with `run_app` takes to remove its
-    /// notification registration and exit, for installers' uninstall steps.
+    /// The argument a Windows app built with `run_app` takes to remove what
+    /// it registered (notifications, and the links and file types this
+    /// executable opens) and exit, for installers' uninstall steps.
     pub const UNREGISTER_ARG: &str = "--nsh-unregister";
 
     /// The key of the app's AppUserModelID registration.

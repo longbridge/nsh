@@ -1335,7 +1335,10 @@ pub(crate) fn set_content_size(hwnd: HWND, width: Option<Points>, height: Option
     let bottom_extra = b.max(0);
     let (_, mt, _, mb) = crate::window_state::margins(hwnd, rect);
     let attrs = crate::window::shell(hwnd).map(|s| s.attrs());
-    let work = crate::window_state::resize_area_of(hwnd);
+    let keep_size = crate::window::surface_of(hwnd).is_some_and(|s| s.keep_size.get());
+    let work = (!keep_size)
+        .then(|| crate::window_state::resize_area_of(hwnd))
+        .flatten();
     let next = clamp_content_resize_frame(
         rect,
         (

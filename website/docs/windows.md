@@ -55,6 +55,14 @@ dist\nsh\runtime\windows\nsh-windows-host --bundle build\bundle.nshc --window-si
 
 `--window-size` is the window's size in points (`<width>x<height>`; TSX apps).
 
+`nsh test --target windows` runs a TSX app's tests in Win32 windows, on a secondary display when there is one (the main
+screen stays yours; `--display <n>` picks another, where `1` is the primary display): each app a test opens gets a window
+of its own, at the size the test asks for even on a display smaller than it, and the steps click, type and scroll with
+the system's input at the views their selectors name ([Testing](./testing-and-trace.md#on-a-real-platform)). The apps run
+in the background: their windows show while the keyboard stays with the app you type in (`--foreground` lets them become
+the active app). When starting `nsh-windows-host` directly, `--display <n|secondary>` and `--keep-window-size` apply the
+same display placement and size preservation.
+
 ### Performance monitor
 
 `--fps` (`nsh run App.tsx --target windows --fps`, `nsh test --target windows --fps`, the host's `--fps`,
@@ -88,23 +96,29 @@ and spaces dropped, a device name such as `NUL` prefixed with `_`; display metad
   WebView2Loader.dll     starts WebView2, when nsh's x86_64 release runner may show a web view; its licence is next to it
 .nsh\out\<Name>.zip
 .nsh\out\<Name>.iss        the Inno Setup script for the installer
-.nsh\out\<Name>-setup.exe  the installer, when Inno Setup 6 is installed
+.nsh\out\<Name>-setup.exe  the installer, when Inno Setup is installed
 ```
 
 The executable finds `nsh\` next to itself; copy the whole directory (or unpack the `.zip`) wherever the app should
 live, or ship the installer. `nsh package` also writes `.nsh\out\<Name>.iss`, an [Inno Setup](https://jrsoftware.org/isinfo.php)
-script, and compiles it to `.nsh\out\<Name>-setup.exe` when Inno Setup 6 is installed (`winget install
-JRSoftware.InnoSetup`). The installer needs no administrator rights: it installs for the current user in
-`%LOCALAPPDATA%\Programs\<Name>`, adds a Start menu shortcut (with the app id, which the taskbar and notifications use)
-and an entry in Installed apps that uninstalls it. Its AppId is the app id, so the installer of a newer version
+script, and compiles it to `.nsh\out\<Name>-setup.exe` when Inno Setup is installed (`winget install
+JRSoftware.InnoSetup.7`). The installer is in the language Windows is in, or in English when Inno Setup has no
+translation for it: Inno Setup 7 has one for Chinese, 6 does not. It needs no administrator rights: it installs for
+the current user in `%LOCALAPPDATA%\Programs\<Name>`, adds a Start menu shortcut (with the app id, which the taskbar
+and notifications use) and an entry in Installed apps that uninstalls it and shows the installed version, also after an
+[app update](./app-updates.md). Its AppId is the app id, so the installer of a newer version
 upgrades the installed one in place, closing the app first; the app's data is kept, by upgrades and by the
 uninstaller, except what `nsh.json` `windows.removeOnUninstall` names: paths in the app's data directory (`%APPDATA%\<id>`,
 or `"dataDir"`) that the uninstaller deletes, such as files the app unpacks or caches there
 (`"windows": { "removeOnUninstall": ["engine"] }`). The uninstaller removes the app's [login item](../modules/nsh-desktop.md#opening-at-login) when it starts the copy
-it uninstalls. The uninstaller also removes the app's notification registration (its AppUserModelID and the
+it uninstalls, and takes the folders of that copy off the user's `PATH`. The uninstaller also removes the app's notification registration (its AppUserModelID and the
 class that starts the app when a notification is pressed), so Settings stops listing the app and an old notification
-does not start the removed executable. With another installer (Velopack, MSIX tooling, your own), run the app with
-`--nsh-unregister` from its uninstall step: the app removes the same registration and exits without opening a window. The icon from `nsh.json` is embedded in the executable (Explorer and the taskbar show it)
+does not start the removed executable, and the [links](../modules/nsh.md#urlscheme) and file types of `nsh.json`
+(`schemes`, `fileTypes`) that open with the copy it uninstalls. If the app is running, the uninstaller closes it first,
+as an upgrade does: the app cannot hold or refuse it, so it has to save its work when it goes to the background
+(`lifecycle()`) or quits (`Application.on("quit")`). With another installer (Velopack, MSIX tooling, your own), close the
+app and run it with `--nsh-unregister` from the uninstall step: the app removes its notification registration, links and
+file types and exits without opening a window. The icon from `nsh.json` is embedded in the executable (Explorer and the taskbar show it)
 without any extra tools; packaging on another system keeps the default icon. The app id groups the app's windows in
 the taskbar. `--run` launches the app after packaging it. The executable is not signed: sign it with your own
 certificate (`signtool`) to distribute it.
@@ -163,7 +177,8 @@ own binary, handle three Windows details:
   `AppOptions::app_id` to your own identifier instead of the default `"com.longbridge.nsh.host"`. When your app uses
   notifications, Windows registers that id under `HKEY_CURRENT_USER`. If your `main` parses command-line arguments, let
   `--nsh-unregister` reach `run_app` with the same `app_id`. In a custom installer's uninstall step, invoke the
-  executable with `--nsh-unregister` to remove that registration without opening a window, as described in
+  executable with `--nsh-unregister` to remove that registration, and the `schemes` and `file_types` of the same
+  `AppOptions`, without opening a window, as described in
   [Packaging](#packaging).
 
 ## Embedding in a Win32 app
@@ -287,6 +302,7 @@ The `cursor` style follows updates while the mouse rests over a view. When a bat
 Windows applies the new shape or `"none"` after the whole batch, using the view under the pointer in
 the client area of the app window, including an app-owned window. Removing a view with `cursor: "grab"`
 or `"grabbing"`, such as a drag preview, also refreshes the cursor under the pointer.
+`"grab"` shows an open hand and `"grabbing"` a closed hand. Both follow the system pointer size.
 The title bar and resize borders keep their system cursors.
 
 An app declares its windows with [`<Window>` and `Window.open`](../modules/nsh-desktop.md#windows): each is a
@@ -296,6 +312,10 @@ that window. The app host is an invisible message-only dispatcher with a hidden 
 closes only that window, and closing the last one quits only when the app's quit mode says so (the Windows default).
 
 ### Keyboard
+
+Windows input tools can send a Unicode character to the focused field or a view listening for `onTextInput`
+with `WM_UNICHAR`. Sending `UNICODE_NOCHAR` first checks support without inserting text. For `WM_CHAR`,
+both halves of a character such as 😀 must reach the same input in the same window.
 
 | Keys | Do |
 |---|---|
@@ -334,6 +354,16 @@ Different, or not supported:
   language > Typing > Touch keyboard lets it (by default, when no keyboard is attached); `focus()` does not. Keyboard
   types and autofill do not apply. Tab moves between text fields. A right click opens the edit menu (Undo, Cut, Copy,
   Paste, Delete, Select All), as on selectable text (Copy, Select All).
+  When a screen reader moves by character in an `Input` through UI Automation, it steps over a letter with
+  combining marks or a joined emoji in one move.
+  Case-insensitive searches through UI Automation match Greek `Σ`, `σ` and `ς` and keep the original spelling
+  in the result.
+  In a multiline `Input`, screen readers using UI Automation can move by the lines shown on screen, including
+  automatic wraps. Moving by paragraph still follows the line breaks in the text.
+  In a non-password `Input` or an alert's text field, a screen reader can also ask which end of a selection
+  holds the caret and whether the field has keyboard focus.
+  In an alert's text field, it can locate text under the pointer, read the visible part of a long value
+  and scroll a range into view without changing the selection.
 - **Input accessory views** and the **status bar** (no desktop equivalent).
 
 ## See also

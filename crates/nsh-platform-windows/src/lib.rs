@@ -80,6 +80,7 @@ mod synth;
 mod system;
 mod text;
 mod text_input;
+mod touch_keyboard;
 mod transition;
 mod tray;
 mod view;
@@ -105,8 +106,8 @@ pub use crate::app::set_root;
 pub use crate::nshs::nshs_app;
 pub use crate::{
     app::{
-        AppOptions, AppSource, AppView, debug_output, fatal_error, run_app, set_components,
-        set_ui_sets,
+        AppOptions, AppSource, AppView, WindowDisplay, debug_output, fatal_error, run_app,
+        set_components, set_ui_sets,
     },
     compose::Placement,
     image::AssetBase,

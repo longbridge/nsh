@@ -198,7 +198,9 @@ press), as `gpui-base`'s.
 
 The function is asked once per shown day, in the next JS turn, and not again for a day it answered: turning the
 months asks only about the days they bring, so its answer is a pure function of the date. Passing another function
-asks again. A disabled day is `disabled:`: it takes no press, and Return and Space do not pick it.
+asks again. A disabled day is `disabled:`: it takes no press, and Return and Space do not pick it. A key moves to a
+day not answered yet at once; if the answer disables it, the keyboard goes on to the next day that is not disabled,
+else back. Return and Space on such a day pick it once it is answered.
 
 ## Items
 

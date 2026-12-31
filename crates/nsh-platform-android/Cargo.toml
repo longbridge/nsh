@@ -62,6 +62,9 @@ updater = ["nsh-core/updater", "nsh-engine/updater"]
 # SVG images (resvg). Without it an SVG is recognized and shows nothing,
 # its load failing with a message naming the feature.
 svg = ["nsh-core/svg"]
+# Reach the parts `nsh package` can leave out through link kit gates
+# (`src/gates.rs`): `cargo xtask dist` builds the release library with it.
+link-gates = ["js", "dep:nsh-js", "nsh-js/link-gates", "nsh-core/websocket-gate", "nsh-engine/link-gates"]
 
 [dependencies]
 log.workspace = true
@@ -79,6 +82,7 @@ jni-verifier = { package = "jni", version = "0.22", optional = true }
 nsh-core.workspace = true
 nsh-engine.workspace = true
 nsh-base.workspace = true
+nsh-js = { workspace = true, optional = true }
 serde_json.workspace = true
 rustc-hash.workspace = true
 skrifa.workspace = true

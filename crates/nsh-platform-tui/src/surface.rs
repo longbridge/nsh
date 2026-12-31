@@ -1,6 +1,6 @@
 use std::{
     sync::{
-        Arc, RwLock,
+        Arc, Condvar, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -36,6 +36,19 @@ pub(crate) enum Message {
 pub(crate) struct Wake {
     pending: AtomicBool,
     callback: RwLock<Option<WakeCallback>>,
+    waiting: Mutex<Waiting>,
+    /// Ends [`Self::wait`] when [`Waiting::encoded`] is set.
+    encoded: Condvar,
+}
+
+/// What [`Wake::wait`] goes by.
+#[derive(Default)]
+struct Waiting {
+    /// Every picture given to the encoder since the last frame is encoded.
+    encoded: bool,
+    /// The last wait ended early.
+    #[cfg(any(test, feature = "run-app"))]
+    early: bool,
 }
 
 impl Wake {
@@ -61,6 +74,36 @@ impl Wake {
         if !self.pending.swap(true, Ordering::AcqRel) {
             self.call();
         }
+    }
+
+    fn waiting(&self) -> std::sync::MutexGuard<'_, Waiting> {
+        self.waiting.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// No picture is left to encode: ends a [`Self::wait`], after
+    /// [`Self::notify`] for the pictures.
+    pub(crate) fn encoded(&self) {
+        self.waiting().encoded = true;
+        self.encoded.notify_all();
+    }
+
+    /// Waits `timeout`, or until the pictures to encode are encoded. The
+    /// engine's commits do not end it: those of one wait are drawn as one
+    /// frame. After a wait that ended early the next is whole: pictures that
+    /// change all the time get at most one early frame for each whole wait.
+    #[cfg(any(test, feature = "run-app"))]
+    pub(crate) fn wait(&self, timeout: Duration) {
+        let mut waiting = self.waiting();
+        if std::mem::take(&mut waiting.early) {
+            drop(waiting);
+            std::thread::sleep(timeout);
+            return;
+        }
+        let (mut waiting, _) = self
+            .encoded
+            .wait_timeout_while(waiting, timeout, |w| !w.encoded)
+            .unwrap_or_else(|e| e.into_inner());
+        waiting.early = std::mem::take(&mut waiting.encoded);
     }
 }
 
@@ -159,6 +202,7 @@ impl Surface {
 
     pub(crate) fn begin_frame(&mut self) {
         self.wake.pending.store(false, Ordering::Release);
+        self.wake.waiting().encoded = false;
         if self
             .frame
             .is_some_and(|deadline| deadline <= Instant::now())
@@ -213,5 +257,58 @@ impl Surface {
         self.animation_frame = None;
         self.animation_start = Instant::now();
         self.wake.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FRAME: Duration = Duration::from_millis(40);
+
+    #[test]
+    fn a_wait_ends_when_the_pictures_are_encoded_but_not_twice_running() {
+        let wake = Arc::new(Wake::default());
+        let begun = Instant::now();
+        wake.wait(FRAME);
+        assert!(begun.elapsed() >= FRAME, "none to draw");
+        let encoder = wake.clone();
+        let thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            encoder.encoded();
+        });
+        wake.wait(Duration::from_secs(60));
+        assert!(begun.elapsed() < Duration::from_secs(30));
+        thread.join().unwrap();
+        // The next one is whole, whatever was encoded, and the one after
+        // may end early again.
+        wake.encoded();
+        let begun = Instant::now();
+        wake.wait(FRAME);
+        assert!(begun.elapsed() >= FRAME);
+        wake.wait(Duration::from_secs(60));
+        assert!(begun.elapsed() < Duration::from_secs(30));
+    }
+
+    #[test]
+    fn a_wait_gathers_the_commits_of_the_engine() {
+        let wake = Arc::new(Wake::default());
+        let (sender, inbox) = crossbeam_channel::unbounded();
+        let sink = Sink {
+            sender,
+            wake: wake.clone(),
+        };
+        let begun = Instant::now();
+        let thread = std::thread::spawn(move || {
+            for _ in 0..3 {
+                std::thread::sleep(Duration::from_millis(5));
+                sink.submit(MountBatch::default());
+            }
+        });
+        wake.wait(FRAME);
+        assert!(begun.elapsed() >= FRAME);
+        thread.join().unwrap();
+        assert!(wake.pending.load(Ordering::Acquire), "drawn after the wait");
+        assert_eq!(inbox.len(), 3);
     }
 }

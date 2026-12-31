@@ -79,7 +79,7 @@ pub(crate) use self::motion_cache::{
 pub(crate) use self::motion_cache::{motion_cache_bypassed_for_test, motion_cache_bytes_for_test};
 use crate::{
     compose::{Composition, Placement},
-    geom::Mat4,
+    geom::{Mat4, Upright},
     gfx::{self, Gfx, SwapChain},
     surface::Surface,
     view::{Hosted, NshView, ViewState},
@@ -158,6 +158,11 @@ pub(crate) struct DrawCx<'a> {
     /// The world transform of the view being drawn (its coordinates to
     /// the target's DIPs).
     pub(crate) transform: Mat4,
+    /// While a scale moves, the world transform with the scale it comes to
+    /// rest at ([`text_reference`]): text aligns to device pixels in it, so
+    /// it moves with its view and stays in place on the last frame. Scoped to
+    /// the current subtree; the device context always uses the real world.
+    pub(crate) text_reference: Option<Upright>,
     /// Pixels per point.
     pub(crate) scale: f32,
     /// The surface draws in its dark appearance.
@@ -301,6 +306,7 @@ impl<'a> DrawCx<'a> {
             dc,
             text_params,
             transform: Mat4::new(),
+            text_reference: None,
             scale,
             dark,
             now,
@@ -701,6 +707,14 @@ impl<'a> DrawCx<'a> {
         // SAFETY: a COM call on a live brush.
         unsafe { self.brush.SetColor(&c) };
         &self.brush
+    }
+
+    /// Only for aligning ink. Visibility, clipping and drawing use the world matrix.
+    pub(crate) fn text_transform(&self) -> Matrix3x2 {
+        match self.text_reference {
+            Some(reference) => reference.to_3x2(),
+            None => self.transform.to_3x2(),
+        }
     }
 
     /// Sets the world transform (`m` must be affine: see
@@ -1552,7 +1566,36 @@ pub(crate) fn cached_geometry(
 /// Draws `view` and its subtree; `parent` is the world transform of the
 /// parent's coordinates and `origin` where the view goes in them.
 pub(crate) fn draw_view(cx: &mut DrawCx<'_>, view: &NshView, parent: Mat4, place: Mat4) {
+    let saved = cx.text_reference;
     draw_view_inner(cx, view, parent, place, false);
+    cx.text_reference = saved;
+}
+
+/// Where `state`'s text aligns ([`DrawCx::text_reference`]), or `None` where
+/// no scale moves or a turn, a skew or a mirroring leaves nothing to align to.
+fn text_reference(
+    inherited: Option<Upright>,
+    state: &ViewState,
+    parent: &Mat4,
+    place: &Mat4,
+    transform: Option<&Mat4>,
+) -> Option<Upright> {
+    let own = match transform {
+        Some(t) if !t.is_pure_translation() => match state.resting_scale() {
+            Some(resting) => resting,
+            None if inherited.is_none() => return None,
+            None => t.upright()?,
+        },
+        // Most views: nothing above them scales, and neither do they.
+        _ if inherited.is_none() => return None,
+        Some(t) => t.upright()?,
+        None => Upright::IDENTITY,
+    };
+    let outer = match inherited {
+        Some(outer) => outer,
+        None => parent.upright()?,
+    };
+    Some(own.then(place.upright()?).then(outer))
 }
 
 fn draw_view_inner(
@@ -1571,14 +1614,19 @@ fn draw_view_inner(
         }
         return;
     }
-    let local = if flatten_self {
-        place
+    let transform = if flatten_self {
+        None
     } else {
-        match state.transform() {
-            Some(t) => Mat4::mul(&t, &place),
-            None => place,
-        }
+        state.transform()
     };
+    cx.text_reference = text_reference(
+        cx.text_reference,
+        &state,
+        &parent,
+        &place,
+        transform.as_ref(),
+    );
+    let local = transform.map_or(place, |t| Mat4::mul(&t, &place));
     let world = Mat4::mul(&local, &parent);
     if !flatten_self && crate::decor::backface_away(&state, &world) {
         drop(state);
@@ -2076,7 +2124,11 @@ pub(super) fn draw_content_inner(
         cx.realize();
     }
     if paint_own {
-        cx.set_transform(world);
+        // `realize` and a hosted item leave another one. Otherwise it is
+        // still set, and setting it again costs all the same.
+        if above || !natives.is_empty() {
+            cx.set_transform(world);
+        }
         crate::scroll::draw_indicator(cx, view, &state);
     }
     if clip {
@@ -3842,6 +3894,7 @@ mod tests {
 
     mod capture;
     mod corners;
+    mod text_scale;
 
     thread_local! {
         /// How many views the passes on this thread drew ([`draw_content`]).
@@ -6494,10 +6547,10 @@ mod tests {
                 {
                     let mut s = icon.state_mut();
                     s.style.tint_color = Some(Color(0xff0000ff));
-                    s.image = Some(crate::image::ImageState::loaded_for_test(
+                    s.image = Some(Box::new(crate::image::ImageState::loaded_for_test(
                         (18.0 * scale).ceil() as u32,
                         18.0,
-                    ));
+                    )));
                 }
                 let into = target(&gfx, size);
                 draw_into(&surface, &gfx, &into, scale, false, None, None, None).unwrap();
@@ -8953,6 +9006,673 @@ mod tests {
         assert_eq!(count(&opaque, green), 0, "the gradient covers the color");
     }
 
+    struct TextClipCase<'a> {
+        label: &'a str,
+        color: Color,
+        background_color: Option<&'a str>,
+        background_image: Option<&'a str>,
+        prepend_gradients: &'a [nsh_core::Gradient],
+        clip_text: bool,
+        dip_size: (f32, f32),
+        view_width: Option<f32>,
+        scale: f32,
+        center_x: bool,
+    }
+
+    impl Default for TextClipCase<'_> {
+        fn default() -> Self {
+            Self {
+                label: "MW",
+                color: Color::TRANSPARENT,
+                background_color: None,
+                background_image: None,
+                prepend_gradients: &[],
+                clip_text: true,
+                dip_size: (140.0, 80.0),
+                view_width: None,
+                scale: 1.0,
+                center_x: false,
+            }
+        }
+    }
+
+    /// Renders a single `<Text>` view configured by `case` over a white
+    /// surface, returning physical BGR pixels and pixel dimensions.
+    fn render_text_clip_pixels(gfx: &Gfx, case: TextClipCase<'_>) -> (Vec<[u8; 3]>, (u32, u32)) {
+        use nsh_core::{AttributedText, ResolvedTextStyle, StyleValue, TextEngine, TextSpan};
+        let engine = crate::text::DWriteTextEngine::new(crate::text::ui_family());
+        let text = std::sync::Arc::new(AttributedText {
+            text: case.label.into(),
+            spans: vec![TextSpan {
+                start: 0,
+                end: case.label.encode_utf16().count() as u32,
+                style: ResolvedTextStyle {
+                    font_size: Points(40.0),
+                    color: case.color,
+                    ..Default::default()
+                },
+            }],
+            ..Default::default()
+        });
+        let prepared = engine.prepare(&text);
+        let measured = engine.measure(&prepared, None);
+        let layout = engine.layout(&prepared, measured);
+        let px_size = (
+            (case.dip_size.0 * case.scale).round() as u32,
+            (case.dip_size.1 * case.scale).round() as u32,
+        );
+        let surface = Surface::new(Default::default());
+        surface.resized(px_size, case.scale);
+        surface.root.state_mut().style.background_color = Color::rgba(255, 255, 255, 255);
+        let tv = view(
+            Some(&surface.root),
+            2,
+            ViewKind::Text,
+            rect(
+                0.0,
+                0.0,
+                case.view_width.unwrap_or(case.dip_size.0),
+                case.dip_size.1,
+            ),
+        );
+        let mut style = nsh_core::Style::default();
+        if let Some(bg) = case.background_color {
+            style.set("backgroundColor", StyleValue::Str(bg)).unwrap();
+        }
+        if let Some(img) = case.background_image {
+            style.set("backgroundImage", StyleValue::Str(img)).unwrap();
+        }
+        if case.clip_text {
+            style
+                .set("backgroundClip", StyleValue::Str("text"))
+                .unwrap();
+        }
+        if !case.prepend_gradients.is_empty() {
+            let effects =
+                std::sync::Arc::make_mut(style.view.effects.get_or_insert_with(Default::default));
+            let mut imgs = case.prepend_gradients.to_vec();
+            imgs.append(&mut effects.background_images);
+            effects.background_images = imgs;
+        }
+        *tv.state_mut().style = style.view;
+        let ox = if case.center_x {
+            ((case.dip_size.0 - measured.width.0) * 0.5).max(0.0)
+        } else {
+            10.0
+        };
+        let content = Bounds::new(Point::new(Points(ox), Points(10.0)), measured);
+        crate::text::set(&tv, &text, &layout, content);
+        let into = opaque_target_at(gfx, px_size, case.scale);
+        draw_into(&surface, gfx, &into, case.scale, false, None, None, None).unwrap();
+        let pixels = read_opaque(gfx, &into, px_size)
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| [p[0], p[1], p[2]])
+            .collect();
+        (pixels, px_size)
+    }
+
+    fn bgr_near(a: [u8; 3], b: [u8; 3], tol: i32) -> bool {
+        (i32::from(a[0]) - i32::from(b[0])).abs() <= tol
+            && (i32::from(a[1]) - i32::from(b[1])).abs() <= tol
+            && (i32::from(a[2]) - i32::from(b[2])).abs() <= tol
+    }
+
+    fn assert_box_corners_white(pixels: &[[u8; 3]], (w, h): (u32, u32), context: &str) {
+        let white = [255, 255, 255];
+        let (w, h) = (w as usize, h as usize);
+        for (name, idx) in [
+            ("top-left", 0),
+            ("top-right", w - 1),
+            ("bottom-left", (h - 1) * w),
+            ("bottom-right", h * w - 1),
+        ] {
+            assert_eq!(
+                pixels[idx], white,
+                "{context}: {name} corner leaked background"
+            );
+        }
+    }
+
+    /// `backgroundClip: "text"` composites every gradient layer (linear,
+    /// radial, conic) bottom to top over `backgroundColor`, strictly inside
+    /// the glyphs.
+    #[test]
+    fn background_clip_text_composites_multiple_gradient_layers_and_base_color() {
+        let Ok(gfx) = gfx::get() else {
+            return;
+        };
+
+        // Semi-transparent blue linear gradient over opaque red linear gradient
+        // composites to purple (BGR ~[128, 0, 127]), never light blue over white.
+        let (stacked_linear, px) = render_text_clip_pixels(
+            &gfx,
+            TextClipCase {
+                background_image: Some(
+                    "linear-gradient(rgba(0, 0, 255, 0.5), rgba(0, 0, 255, 0.5)), \
+                     linear-gradient(#ff0000, #ff0000)",
+                ),
+                ..Default::default()
+            },
+        );
+        assert_box_corners_white(&stacked_linear, px, "two linear gradients");
+        let purple = stacked_linear
+            .iter()
+            .filter(|&&p| bgr_near(p, [128, 0, 127], 4))
+            .count();
+        assert!(
+            purple > 50,
+            "lower gradient did not show through semi-transparent top gradient: {purple}"
+        );
+
+        // Semi-transparent green gradient over opaque red base `backgroundColor`
+        // composites to olive (BGR ~[0, 128, 127]) with box corners untouched.
+        let (over_base, px) = render_text_clip_pixels(
+            &gfx,
+            TextClipCase {
+                background_color: Some("#ff0000"),
+                background_image: Some(
+                    "linear-gradient(rgba(0, 255, 0, 0.5), rgba(0, 255, 0, 0.5))",
+                ),
+                ..Default::default()
+            },
+        );
+        assert_box_corners_white(&over_base, px, "gradient over backgroundColor");
+        let olive = over_base
+            .iter()
+            .filter(|&&p| bgr_near(p, [0, 128, 127], 4))
+            .count();
+        assert!(
+            olive > 50,
+            "base backgroundColor did not show through semi-transparent gradient: {olive}"
+        );
+
+        // Semi-transparent radial gradient over opaque green linear gradient
+        // composites to teal (BGR ~[128, 127, 0]).
+        let (radial_over_linear, px) = render_text_clip_pixels(
+            &gfx,
+            TextClipCase {
+                background_image: Some(
+                    "radial-gradient(rgba(0, 0, 255, 0.5), rgba(0, 0, 255, 0.5)), \
+                     linear-gradient(#00ff00, #00ff00)",
+                ),
+                ..Default::default()
+            },
+        );
+        assert_box_corners_white(&radial_over_linear, px, "radial over linear");
+        let teal = radial_over_linear
+            .iter()
+            .filter(|&&p| bgr_near(p, [128, 127, 0], 4))
+            .count();
+        assert!(
+            teal > 50,
+            "radial gradient did not composite over lower linear gradient: {teal}"
+        );
+
+        // Semi-transparent conic gradient (bitmap paint) over opaque green base
+        // `backgroundColor` composites to olive (BGR ~[0, 127, 128]).
+        let (conic_over_base, px) = render_text_clip_pixels(
+            &gfx,
+            TextClipCase {
+                background_color: Some("#00ff00"),
+                background_image: Some(
+                    "conic-gradient(rgba(255, 0, 0, 0.5), rgba(255, 0, 0, 0.5))",
+                ),
+                ..Default::default()
+            },
+        );
+        assert_box_corners_white(&conic_over_base, px, "conic over backgroundColor");
+        let conic_olive = conic_over_base
+            .iter()
+            .filter(|&&p| bgr_near(p, [0, 127, 128], 4))
+            .count();
+        assert!(
+            conic_olive > 50,
+            "conic gradient did not composite over backgroundColor: {conic_olive}"
+        );
+    }
+
+    /// Foreground text color composites over a multi-layer clipped background,
+    /// and an opaque top layer over a contrasting base color keeps crisp glyph
+    /// edges with no lower-layer fringe.
+    #[test]
+    fn background_clip_text_composites_foreground_over_layers_and_keeps_crisp_edges() {
+        let Ok(gfx) = gfx::get() else {
+            return;
+        };
+
+        // Semi-transparent blue foreground over olive clipped background
+        // (50% green over red -> BGR [0, 128, 127]) blends to BGR ~[128, 64, 63].
+        let (semi_fg, px) = render_text_clip_pixels(
+            &gfx,
+            TextClipCase {
+                color: Color::rgba(0, 0, 255, 128),
+                background_color: Some("#ff0000"),
+                background_image: Some(
+                    "linear-gradient(rgba(0, 255, 0, 0.5), rgba(0, 255, 0, 0.5))",
+                ),
+                ..Default::default()
+            },
+        );
+        assert_box_corners_white(&semi_fg, px, "semi-transparent foreground");
+        let blended = semi_fg
+            .iter()
+            .filter(|&&p| bgr_near(p, [128, 64, 63], 5))
+            .count();
+        assert!(
+            blended > 50,
+            "semi-transparent foreground did not blend over clipped layers: {blended}"
+        );
+
+        // Opaque blue foreground completely covers the clipped layers inside the glyphs.
+        let (opaque_fg, px) = render_text_clip_pixels(
+            &gfx,
+            TextClipCase {
+                color: Color::rgba(0, 0, 255, 255),
+                background_color: Some("#ff0000"),
+                background_image: Some(
+                    "linear-gradient(rgba(0, 255, 0, 0.5), rgba(0, 255, 0, 0.5))",
+                ),
+                ..Default::default()
+            },
+        );
+        assert_box_corners_white(&opaque_fg, px, "opaque foreground");
+        let blue = opaque_fg.iter().filter(|&&p| p == [255, 0, 0]).count();
+        let leaked_olive = opaque_fg
+            .iter()
+            .filter(|&&p| bgr_near(p, [0, 128, 127], 4))
+            .count();
+        assert!(blue > 50, "opaque foreground text not drawn: {blue}");
+        assert_eq!(
+            leaked_olive, 0,
+            "clipped background showed over opaque text"
+        );
+
+        // Opaque blue gradient over opaque red base color must match a single
+        // blue gradient pixel-for-pixel at glyph edges (no red fringe/halo).
+        let (single_blue, _) = render_text_clip_pixels(
+            &gfx,
+            TextClipCase {
+                background_image: Some("linear-gradient(#0000ff, #0000ff)"),
+                ..Default::default()
+            },
+        );
+        let (blue_over_red, _) = render_text_clip_pixels(
+            &gfx,
+            TextClipCase {
+                background_color: Some("#ff0000"),
+                background_image: Some("linear-gradient(#0000ff, #0000ff)"),
+                ..Default::default()
+            },
+        );
+        assert_eq!(single_blue.len(), blue_over_red.len());
+        for (i, (&a, &b)) in single_blue.iter().zip(&blue_over_red).enumerate() {
+            assert!(
+                bgr_near(a, b, 1),
+                "pixel {i} differed between single-layer {a:?} and layered {b:?}"
+            );
+            assert!(
+                i32::from(b[2]) <= i32::from(b[1]) + 2,
+                "red base color leaked at edge pixel {i}: {b:?}"
+            );
+        }
+    }
+
+    /// Multi-layer `backgroundClip: "text"` fills text glyphs without
+    /// flattening color emoji or adding a background halo around them.
+    #[test]
+    fn background_clip_text_preserves_color_emoji() {
+        let Ok(gfx) = gfx::get() else {
+            return;
+        };
+        let white = [255, 255, 255];
+
+        // Plain transparent text: 'M' is invisible while '😀' draws its COLR layers.
+        let (plain, _) = render_text_clip_pixels(
+            &gfx,
+            TextClipCase {
+                label: "M  😀",
+                clip_text: false,
+                dip_size: (220.0, 80.0),
+                ..Default::default()
+            },
+        );
+        let emoji_pixels: Vec<(usize, [u8; 3])> = plain
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|&(_, p)| p != white)
+            .collect();
+        assert!(
+            emoji_pixels.len() > 50,
+            "expected Segoe UI Emoji color glyph pixels, got {}",
+            emoji_pixels.len()
+        );
+
+        // With multi-layer cyan clipped background (50% green over blue -> BGR ~[127, 128, 0]),
+        // 'M' receives cyan while '😀' keeps its exact native color pixels.
+        let (clipped, px) = render_text_clip_pixels(
+            &gfx,
+            TextClipCase {
+                label: "M  😀",
+                background_color: Some("#0000ff"),
+                background_image: Some(
+                    "linear-gradient(rgba(0, 255, 0, 0.5), rgba(0, 255, 0, 0.5))",
+                ),
+                dip_size: (220.0, 80.0),
+                ..Default::default()
+            },
+        );
+        assert_box_corners_white(&clipped, px, "color emoji clipped text");
+        let cyan = clipped
+            .iter()
+            .filter(|&&p| bgr_near(p, [127, 128, 0], 4))
+            .count();
+        assert!(
+            cyan > 50,
+            "text glyph did not receive multi-layer cyan fill: {cyan}"
+        );
+        for (idx, want) in emoji_pixels {
+            assert_eq!(
+                clipped[idx], want,
+                "color emoji pixel {idx} was altered under backgroundClip: text"
+            );
+        }
+    }
+
+    /// Single-layer `backgroundClip: "text"` (including an opaque top gradient
+    /// over a fallback `backgroundColor` or lower gradients) takes the direct
+    /// brush fast path with zero offscreen bitmaps, while multi-layer
+    /// compositing trims obscured layers, caches cleanly, and aligns with HiDPI
+    /// coordinates.
+    #[test]
+    fn background_clip_text_single_layer_fast_path_and_hidpi_alignment() {
+        let Ok(gfx) = gfx::get() else {
+            return;
+        };
+        // Keep one surface alive across the helper calls so dropping a helper's
+        // temporary surface does not empty `SURFACES` and call
+        // `gfx::release_thread_resources()`, which would clear `decor::cache`.
+        let _keep = Surface::new(Default::default());
+
+        // Single solid `backgroundColor` only: paints glyphs directly, zero cached bitmaps.
+        crate::decor::clear_caches();
+        let (solid_only, px) = render_text_clip_pixels(
+            &gfx,
+            TextClipCase {
+                background_color: Some("#00ff00"),
+                ..Default::default()
+            },
+        );
+        assert_box_corners_white(&solid_only, px, "solid backgroundColor only");
+        assert!(
+            solid_only.iter().filter(|&&p| p == [0, 255, 0]).count() > 50,
+            "solid backgroundColor did not fill clipped glyphs"
+        );
+        assert_eq!(
+            crate::decor::cache_stats().1,
+            0,
+            "solid backgroundColor fast path must not bake an offscreen bitmap"
+        );
+
+        // Single linear gradient only: paints glyphs directly, zero cached bitmaps.
+        crate::decor::clear_caches();
+        let (gradient_only, px) = render_text_clip_pixels(
+            &gfx,
+            TextClipCase {
+                background_image: Some("linear-gradient(#00ff00, #00ff00)"),
+                ..Default::default()
+            },
+        );
+        assert_box_corners_white(&gradient_only, px, "single linear gradient only");
+        assert!(
+            gradient_only.iter().filter(|&&p| p == [0, 255, 0]).count() > 50,
+            "single gradient did not fill clipped glyphs"
+        );
+        assert_eq!(
+            crate::decor::cache_stats().1,
+            0,
+            "single linear gradient fast path must not bake an offscreen bitmap"
+        );
+
+        // Opaque top gradient over fallback `backgroundColor` (and/or lower
+        // gradients) takes the direct brush fast path with zero cached bitmaps.
+        crate::decor::clear_caches();
+        let (opaque_grad_alone, _) = render_text_clip_pixels(
+            &gfx,
+            TextClipCase {
+                background_image: Some("linear-gradient(90deg, #7c3aed, #f59e0b)"),
+                scale: 2.0,
+                ..Default::default()
+            },
+        );
+        assert_eq!(crate::decor::cache_stats(), (0, 0));
+        let (opaque_grad_with_fallback, px) = render_text_clip_pixels(
+            &gfx,
+            TextClipCase {
+                background_color: Some("#7c3aed"),
+                background_image: Some(
+                    "linear-gradient(90deg, #7c3aed, #f59e0b), \
+                     radial-gradient(#00ff00, transparent)",
+                ),
+                scale: 2.0,
+                ..Default::default()
+            },
+        );
+        assert_box_corners_white(&opaque_grad_with_fallback, px, "opaque top gradient");
+        assert_eq!(
+            crate::decor::cache_stats(),
+            (0, 0),
+            "opaque top gradient over backgroundColor must keep cache empty"
+        );
+        assert_eq!(
+            opaque_grad_alone, opaque_grad_with_fallback,
+            "opaque top gradient over obscured layers must match standalone brush"
+        );
+
+        // Opaque radial top gradient over `backgroundColor` also stays on the
+        // direct brush fast path.
+        let (opaque_radial_alone, _) = render_text_clip_pixels(
+            &gfx,
+            TextClipCase {
+                background_image: Some("radial-gradient(#7c3aed, #f59e0b)"),
+                ..Default::default()
+            },
+        );
+        let (opaque_radial_over_bg, _) = render_text_clip_pixels(
+            &gfx,
+            TextClipCase {
+                background_color: Some("#ff0000"),
+                background_image: Some("radial-gradient(#7c3aed, #f59e0b)"),
+                ..Default::default()
+            },
+        );
+        assert_eq!(crate::decor::cache_stats(), (0, 0));
+        assert_eq!(opaque_radial_alone, opaque_radial_over_bg);
+
+        // Semi-transparent top gradient over an opaque middle gradient omits
+        // obscured lower gradients and `backgroundColor` from both painting and
+        // the cache key, hitting the same single cache entry.
+        crate::decor::clear_caches();
+        let (trimmed_a, _) = render_text_clip_pixels(
+            &gfx,
+            TextClipCase {
+                background_color: Some("#ff0000"),
+                background_image: Some(
+                    "linear-gradient(rgba(0, 0, 255, 0.5), rgba(0, 0, 255, 0.5)), \
+                     linear-gradient(#00ff00, #00ff00), \
+                     radial-gradient(#ffff00, #ff00ff)",
+                ),
+                ..Default::default()
+            },
+        );
+        let (trimmed_bytes, trimmed_entries) = crate::decor::cache_stats();
+        assert_eq!(trimmed_entries, 1);
+        assert!(trimmed_bytes > 0);
+        let (trimmed_b, _) = render_text_clip_pixels(
+            &gfx,
+            TextClipCase {
+                background_color: Some("#123456"),
+                background_image: Some(
+                    "linear-gradient(rgba(0, 0, 255, 0.5), rgba(0, 0, 255, 0.5)), \
+                     linear-gradient(#00ff00, #00ff00)",
+                ),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            crate::decor::cache_stats(),
+            (trimmed_bytes, 1),
+            "changing obscured layers below an opaque middle gradient must reuse the cached bitmap"
+        );
+        assert_eq!(trimmed_a, trimmed_b);
+
+        // Degenerate (`stops.len() < 2`) or unpaintable (`gradient::paint`
+        // returning `None`) top gradients must not mask layers beneath them.
+        crate::decor::clear_caches();
+        let degenerate = [
+            nsh_core::Gradient {
+                kind: nsh_core::GradientKind::Linear {
+                    angle: nsh_core::geometry::deg(90.0),
+                },
+                stops: Vec::new(),
+                repeating: false,
+            },
+            nsh_core::Gradient {
+                kind: nsh_core::GradientKind::Linear {
+                    angle: nsh_core::geometry::deg(90.0),
+                },
+                stops: vec![nsh_core::ColorStop {
+                    color: Color(0x0000_ffff),
+                    position: None,
+                }],
+                repeating: false,
+            },
+        ];
+        let (under_degenerate, _) = render_text_clip_pixels(
+            &gfx,
+            TextClipCase {
+                background_color: Some("#00ff00"),
+                prepend_gradients: &degenerate,
+                ..Default::default()
+            },
+        );
+        assert_eq!(under_degenerate, solid_only);
+        assert_eq!(crate::decor::cache_stats(), (0, 0));
+
+        // A 2-stop opaque conic gradient whose bitmap exceeds
+        // `GetMaximumBitmapSize()` returns `None` from `gradient::paint`;
+        // `text_clip_brush` falls back to the underlying `backgroundColor`.
+        // SAFETY: a COM call on the live context.
+        let max_side = unsafe { gfx.dc.GetMaximumBitmapSize() };
+        let unpaintable_conic = [nsh_core::Gradient {
+            kind: nsh_core::GradientKind::Conic {
+                from: nsh_core::geometry::deg(0.0),
+                x: nsh_core::geometry::Percentage(0.5),
+                y: nsh_core::geometry::Percentage(0.5),
+            },
+            stops: vec![
+                nsh_core::ColorStop {
+                    color: Color(0x0000_ffff),
+                    position: None,
+                },
+                nsh_core::ColorStop {
+                    color: Color(0x0000_ffff),
+                    position: None,
+                },
+            ],
+            repeating: false,
+        }];
+        let (under_unpaintable, _) = render_text_clip_pixels(
+            &gfx,
+            TextClipCase {
+                background_color: Some("#00ff00"),
+                prepend_gradients: &unpaintable_conic,
+                view_width: Some((max_side + 100) as f32 * 100.0),
+                ..Default::default()
+            },
+        );
+        assert_eq!(under_unpaintable, solid_only);
+        assert_eq!(crate::decor::cache_stats(), (0, 0));
+
+        // Multi-layer compositing bakes once and hits the decoration cache on redraw.
+        crate::decor::clear_caches();
+        let (first, _) = render_text_clip_pixels(
+            &gfx,
+            TextClipCase {
+                background_color: Some("#ff0000"),
+                background_image: Some(
+                    "linear-gradient(rgba(0, 255, 0, 0.5), rgba(0, 255, 0, 0.5))",
+                ),
+                ..Default::default()
+            },
+        );
+        let (cached_bytes, cached_entries) = crate::decor::cache_stats();
+        assert_eq!(cached_entries, 1);
+        assert!(cached_bytes > 0);
+        let (second, _) = render_text_clip_pixels(
+            &gfx,
+            TextClipCase {
+                background_color: Some("#ff0000"),
+                background_image: Some(
+                    "linear-gradient(rgba(0, 255, 0, 0.5), rgba(0, 255, 0, 0.5))",
+                ),
+                ..Default::default()
+            },
+        );
+        assert_eq!(crate::decor::cache_stats(), (cached_bytes, 1));
+        assert_eq!(first, second, "cached redraw must match first draw");
+
+        // HiDPI (2.0x) alignment: a hard 50% horizontal split (opaque blue left,
+        // transparent right over opaque red base) must split at the physical
+        // midpoint (x = 200 px for a 200 pt box at 2.0x).
+        let (hidpi, px) = render_text_clip_pixels(
+            &gfx,
+            TextClipCase {
+                label: "MMMM",
+                background_color: Some("#ff0000"),
+                background_image: Some(
+                    "linear-gradient(90deg, rgba(0, 0, 255, 1) 0%, rgba(0, 0, 255, 1) 49%, \
+                     rgba(0, 0, 255, 0) 51%, rgba(0, 0, 255, 0) 100%)",
+                ),
+                dip_size: (200.0, 80.0),
+                scale: 2.0,
+                center_x: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(px, (400, 160));
+        assert_box_corners_white(&hidpi, px, "HiDPI split gradient");
+        let (mut left_blue, mut left_red, mut right_blue, mut right_red) = (0, 0, 0, 0);
+        for y in 0..px.1 as usize {
+            for x in 0..px.0 as usize {
+                let p = hidpi[y * px.0 as usize + x];
+                if x < 190 {
+                    if p == [255, 0, 0] {
+                        left_blue += 1;
+                    } else if p == [0, 0, 255] {
+                        left_red += 1;
+                    }
+                } else if x > 210 {
+                    if p == [255, 0, 0] {
+                        right_blue += 1;
+                    } else if p == [0, 0, 255] {
+                        right_red += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            left_blue > 100 && left_red == 0,
+            "2x HiDPI left half wrong: blue={left_blue}, red={left_red}"
+        );
+        assert!(
+            right_red > 100 && right_blue == 0,
+            "2x HiDPI right half wrong: blue={right_blue}, red={right_red}"
+        );
+    }
+
     /// `Readback::read` and `read_back` match an opaque `D2D1_ALPHA_MODE_IGNORE`
     /// source's pixel format so `CopyFromBitmap` succeeds, and normalize the
     /// undefined BGRX alpha byte to `255`.
@@ -9196,6 +9916,75 @@ mod tests {
         );
         assert_eq!(clip.radii, [12.0; 4]);
         assert_eq!(at.radii, [0.0; 4]);
+    }
+
+    /// A border around a composed item is drawn on the layer above the item,
+    /// where its view is and not at the window's corner.
+    #[test]
+    fn a_border_above_a_composed_item_stays_on_its_view() {
+        struct Item;
+        impl Hosted for Item {
+            fn draw(&self, _cx: &mut DrawCx<'_>, _size: (f32, f32)) {}
+            fn composed(&self) -> bool {
+                true
+            }
+        }
+
+        let Ok(gfx) = gfx::get() else { return };
+        let app = crate::app::AppView::new(
+            None,
+            crate::app::AppOptions {
+                size: (200, 120),
+                transparent: true,
+                skip_taskbar: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let composition = app.surface().base.borrow().clone().unwrap();
+        let size = (200, 120);
+        let surface = Surface::new(Default::default());
+        surface.resized(size, 1.0);
+        surface.root.state_mut().frame = rect(0.0, 0.0, 200.0, 120.0);
+        let panel = view(
+            Some(&surface.root),
+            2,
+            ViewKind::View,
+            rect(100.0, 50.0, 60.0, 40.0),
+        );
+        panel.state_mut().style.borders.widths = Edges::all(Points(4.0));
+        panel.state_mut().style.borders.colors = [Color::rgba(255, 0, 0, 255); 4];
+        let host = view(
+            Some(&panel),
+            3,
+            ViewKind::Native,
+            rect(10.0, 10.0, 20.0, 20.0),
+        );
+        host.state_mut().natives.push(crate::view::Native {
+            item: Rc::new(Item),
+            rect: rect(0.0, 0.0, 20.0, 20.0),
+        });
+
+        let back = target(&gfx, size);
+        let drawn = draw_into(
+            &surface,
+            &gfx,
+            &back,
+            1.0,
+            false,
+            Some(&composition),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(drawn.layers.len(), 1);
+        let layer = composition.layer_target(&gfx, 0, size, 1.0).unwrap();
+        let pixels = read(&gfx, &layer, size);
+        let red = |x: usize, y: usize| pixels[(y * 200 + x) * 4 + 2];
+        assert_eq!((red(102, 70), red(2, 20)), (255, 0));
+        app.stop();
+        // SAFETY: the test's own window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
     }
 
     /// An embedded item under a scaled ancestor lays out at the scaled

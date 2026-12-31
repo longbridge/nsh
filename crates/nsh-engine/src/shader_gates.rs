@@ -73,7 +73,17 @@ impl RendererOps for shader_real::Renderer {
     }
 }
 
-trait ShaderViewOps {
+/// What the views' threads ask of them: Android's backend moves them between
+/// its engine and UI threads, the others keep them on one, where they need
+/// not be `Send`.
+#[cfg(target_os = "android")]
+use Send as ViewThread;
+#[cfg(not(target_os = "android"))]
+trait ViewThread {}
+#[cfg(not(target_os = "android"))]
+impl<T: ?Sized> ViewThread for T {}
+
+trait ShaderViewOps: ViewThread {
     fn set_layer(&mut self, layer: Option<Arc<ShaderLayer>>);
     fn set_input(
         &mut self,
@@ -294,7 +304,7 @@ impl ShaderViewOps for shader_real::ShaderView {
     }
 }
 
-trait GpuViewsOps {
+trait GpuViewsOps: ViewThread {
     fn on_ready(&self, f: Box<dyn Fn() + Send + Sync + 'static>);
     fn set(&mut self, id: NodeId, source: Option<GpuSource>);
     fn set_props(&mut self, id: NodeId, props: &[(Arc<str>, Option<JsonValue>)]);
@@ -317,6 +327,10 @@ trait GpuViewsOps {
     );
     fn remove(&mut self, id: NodeId);
     fn wants_frame(&self) -> bool;
+    #[cfg(target_os = "macos")]
+    fn has_unscheduled_change(&self) -> bool;
+    #[cfg(target_os = "macos")]
+    fn needs_clock(&self) -> bool;
     fn due_out_of_sight(&self) -> bool;
     fn tick(&mut self, f: &mut dyn FnMut(NodeId));
     fn take_events(&mut self) -> Vec<(NodeId, Arc<str>, JsonValue)>;
@@ -386,6 +400,16 @@ impl GpuViewsOps for gpu_real::GpuViews {
 
     fn wants_frame(&self) -> bool {
         self.wants_frame()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn has_unscheduled_change(&self) -> bool {
+        self.has_unscheduled_change()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn needs_clock(&self) -> bool {
+        self.needs_clock()
     }
 
     fn due_out_of_sight(&self) -> bool {
@@ -1048,6 +1072,26 @@ pub mod gpu {
             match &self.0 {
                 GpuViewsInner::Off(v) => v.wants_frame(),
                 GpuViewsInner::On(v) => v.wants_frame(),
+            }
+        }
+
+        /// Whether a change still needs a call to [`Self::tick`].
+        #[cfg(target_os = "macos")]
+        #[doc(hidden)]
+        pub fn has_unscheduled_change(&self) -> bool {
+            match &self.0 {
+                GpuViewsInner::Off(v) => v.has_unscheduled_change(),
+                GpuViewsInner::On(v) => v.has_unscheduled_change(),
+            }
+        }
+
+        /// Whether a view needs the frame clock.
+        #[cfg(target_os = "macos")]
+        #[doc(hidden)]
+        pub fn needs_clock(&self) -> bool {
+            match &self.0 {
+                GpuViewsInner::Off(v) => v.needs_clock(),
+                GpuViewsInner::On(v) => v.needs_clock(),
             }
         }
 

@@ -237,6 +237,12 @@ final class Native {
      */
     static native String mediaRedirect(long handle, String base, String location);
 
+    /** Whether the running app may reach some hosts only: its media's redirects are then checked. */
+    static native boolean restrictsHosts(long handle);
+
+    /** Whether the running app may reach everything on the host of {@code url} with its scheme, on any port. */
+    static native boolean grantsHost(long handle, String url);
+
     /**
      * The bytes of the in-memory image {@code uri}: a {@code data:} URI's or a
      * {@code blob:} URL's that a view shows, or an {@code Image.getSize}
@@ -596,6 +602,9 @@ final class Native {
      */
     static native void navTransitionEnd(long handle, int key);
 
+    /** These pages and dialogs are gone, and their shaders with them: they may go through them once deleted. */
+    static native void navShadersGone(long handle, int[] pages);
+
     /**
      * A scroll view's offset, after applying {@code applied} of the scrolls
      * the core asked for. Returns bound values when a scroll value changed,
@@ -645,10 +654,12 @@ final class Native {
      * floats in {@code coords}) and whether it changed. {@code samples}: the
      * samples a move merged before its own, oldest first, 7 doubles each:
      * the finger's index, pageX, pageY (dp), pressure, tiltX, tiltY and
-     * time. {@code time} and the samples' times: uptime ms.
+     * time, and with {@code placed} 2 more, locationX and locationY, for a
+     * finger whose view is transformed (without it they are as far from the
+     * page's as the finger's). {@code time} and the samples' times: uptime ms.
      */
     static native void touch(long handle, int phase, int[] ids, int[] targets, int[] pathLengths, int[] paths,
-            float[] coords, double[] samples, boolean[] changed, long time, int activated);
+            float[] coords, double[] samples, boolean placed, boolean[] changed, long time, int activated);
 
     static native boolean hasPan(long handle, int id);
 

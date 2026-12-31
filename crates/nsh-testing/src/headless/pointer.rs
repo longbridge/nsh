@@ -43,8 +43,9 @@ enum Mode {
     Free,
     /// A pan of the view.
     Pan(NodeId),
-    /// The scroll view, dragged from its offset then and the finger there.
-    Scroll(NodeId, Points, Point<Points>),
+    /// The scroll view, dragged from its offset then and the finger there,
+    /// and the offset the drag last gave it.
+    Scroll(NodeId, Points, Point<Points>, Points),
     /// The mouse selects in the selectable view.
     Select(NodeId),
 }
@@ -121,9 +122,9 @@ impl Headless {
 
     /// The step `drop()`: the finger [`Self::drag_and_hold`] left down
     /// lifts where it is, at rest as a finger held still: the app's time
-    /// since the drag left it down (a `wait`) passed for it, and it rests
-    /// out what that lacks of [`REST`] first, so its touch comes that much
-    /// after its last move and the gesture ends with no speed.
+    /// since the drag left it down (a `wait`) passed for it. A moving
+    /// drag rests out what that lacks of [`REST`] first, so it lifts with
+    /// no speed. A stationary hold needs no added rest.
     pub fn drop_held(&mut self) -> Result<(), String> {
         self.step(String::from("drop()"));
         if self.finger.is_none() {
@@ -136,11 +137,13 @@ impl Headless {
     /// Lifts the finger [`Self::drag_and_hold`] left down, at rest
     /// ([`Self::drop_held`]).
     fn held_finger_lifted(&mut self) {
-        // It rests out what it lacks still down, so a long press due
-        // meanwhile comes first.
+        // Only a moved drag needs to rest out its velocity window. A
+        // stationary hold has no velocity to settle, and adding time on
+        // release could fire a long press that was not yet due.
         let still = self
             .finger
             .as_ref()
+            .filter(|finger| finger.moved)
             .and_then(|finger| finger.held_at)
             .map(|at| self.clock.now().saturating_duration_since(at));
         if let Some(lacking) = still
@@ -157,6 +160,13 @@ impl Headless {
             finger.time += still.as_secs_f64() * 1000.0;
         }
         self.finger_lifted(finger);
+    }
+
+    /// Whether the finger [`Self::drag_and_hold`] left down scrolls `view`.
+    pub(super) fn held_scroll(&self, view: NodeId) -> bool {
+        self.finger
+            .as_ref()
+            .is_some_and(|finger| matches!(finger.mode, Mode::Scroll(id, ..) if id == view))
     }
 
     fn drag_from(
@@ -210,6 +220,7 @@ impl Headless {
         let Grab {
             path,
             candidates,
+            pressed,
             in_scroll,
             gate,
             ..
@@ -233,6 +244,16 @@ impl Headless {
             })
             .transpose()?;
 
+        let (press_watch, long_watch) = press.as_ref().map_or((Vec::new(), None), |p| {
+            let nodes = if p.view == p.node {
+                vec![p.view]
+            } else {
+                vec![p.view, p.node]
+            };
+            let long = p.target(EventKind::LongPress);
+            let long = (long != p.view && long != p.node).then_some(long);
+            (nodes, long)
+        });
         let mut finger = Finger {
             pointer,
             start,
@@ -256,6 +277,9 @@ impl Headless {
         if finger.reporting {
             self.finger_touch(TouchPhase::Start, &finger, None);
         }
+        self.set_pressed(&pressed, true);
+        self.screen.set_pressed_views(pressed);
+        self.screen.set_press_watch(press_watch, long_watch);
         // Inside a scroll view a touch presses only once it rests: a drag
         // moves away before. The mouse presses at once (a drag selects text
         // there rather than scrolling).
@@ -276,6 +300,7 @@ impl Headless {
             } else {
                 self.display_frame();
             }
+            self.finger_batch_applied(&mut finger);
             finger.time += frame;
             if press_due.is_some_and(|due| finger.time >= due) {
                 press_due = None;
@@ -285,25 +310,31 @@ impl Headless {
                 self.long_press_due(&mut finger);
             }
         }
-        let steps = (by.x.abs().max(by.y.abs()) / DRAG_STEP).ceil().max(1.0) as u32;
-        for step in 1..=steps {
-            if long_press {
-                self.elapse(super::animation::FRAME);
-            } else {
-                self.display_frame();
+        // A stationary hold stays on pointer down without dispatching a
+        // synthetic zero-displacement move (which would falsely trigger move
+        // responders and cancel inner pressed states).
+        if by != Point::default() {
+            let steps = (by.x.abs().max(by.y.abs()) / DRAG_STEP).ceil().max(1.0) as u32;
+            for step in 1..=steps {
+                if long_press {
+                    self.elapse(super::animation::FRAME);
+                } else {
+                    self.display_frame();
+                }
+                self.finger_batch_applied(&mut finger);
+                finger.time += frame;
+                if press_due.is_some_and(|due| finger.time >= due) {
+                    press_due = None;
+                    self.press_in(&mut finger);
+                }
+                if long_press {
+                    self.long_press_due(&mut finger);
+                }
+                let t = step as f32 / steps as f32;
+                let at = point(start.x + by.x * t, start.y + by.y * t);
+                self.finger_moved(&mut finger, at);
+                self.responder_granted(&mut finger);
             }
-            finger.time += frame;
-            if press_due.is_some_and(|due| finger.time >= due) {
-                press_due = None;
-                self.press_in(&mut finger);
-            }
-            if long_press {
-                self.long_press_due(&mut finger);
-            }
-            let t = step as f32 / steps as f32;
-            let at = point(start.x + by.x * t, start.y + by.y * t);
-            self.finger_moved(&mut finger, at);
-            self.responder_granted(&mut finger);
         }
         if held {
             finger.held_at = Some(self.clock.now());
@@ -366,7 +397,7 @@ impl Headless {
                     finger.gate = None;
                     let from = self.scroll_offset(view);
                     self.send(view, EventKind::ScrollDragStart, self.scroll_payload(view));
-                    finger.mode = Mode::Scroll(view, from, at);
+                    finger.mode = Mode::Scroll(view, from, at, from);
                 }
                 None => {}
             }
@@ -378,16 +409,66 @@ impl Headless {
             Mode::Pan(view) => self
                 .animator
                 .pan_moved(view, point(tx, ty), &mut self.screen),
-            Mode::Scroll(view, from, origin) => {
+            Mode::Scroll(view, from, origin, set) => {
                 let along = if self.scroll_horizontal(view) {
                     origin.x - at.x
                 } else {
                     origin.y - at.y
                 };
+                // What moved the offset meanwhile (a `contentInset`, the
+                // app's `scrollTo`) moves the drag with it, as in `scroll`.
+                let from = from + self.scroll_offset(view) - set;
                 self.scroll_dragged(view, from + along);
+                finger.mode = Mode::Scroll(view, from, origin, self.scroll_offset(view));
             }
             Mode::Idle | Mode::Free | Mode::Select(_) => {}
         }
+    }
+
+    /// Reconciles an active finger with a newly applied mount batch: a press
+    /// whose view left the tree (even if re-inserted in the same batch) loses
+    /// ownership and its long-press deadline (clearing text-span `PRESSED`
+    /// without firing stale callbacks), a removed long-press-only child cancels
+    /// only the long-press deadline, and any JS responder grant that arrived
+    /// takes over from an in-progress press or pan.
+    pub(in crate::headless) fn finger_batch_applied(&mut self, finger: &mut Finger) {
+        if self.screen.take_press_lost() {
+            finger.press = None;
+            finger.long_at = None;
+            if let Some(span) = self.screen.take_lost_span() {
+                // Text spans track `PRESSED` in core via press events rather
+                // than `TrackStates`; clear reported states directly so a
+                // re-inserted span does not keep stale active styling without
+                // firing a stale `onPressUp`.
+                self.engine.control().set_states(span, 0);
+            }
+        } else if self.screen.take_long_press_lost() {
+            finger.long_at = None;
+            if let Some(press) = &mut finger.press {
+                press.events.set(EventKind::LongPress, false);
+            }
+        }
+        self.responder_granted(finger);
+    }
+
+    /// Sets or clears `PRESSED` on `views`, forwarding changed tracked states
+    /// to the engine.
+    fn set_pressed(&mut self, views: &[NodeId], on: bool) {
+        let control = self.engine.control();
+        for &id in views {
+            if let Some(states) = self
+                .screen
+                .set_state(id, nsh_core::tailwind::state::PRESSED, on)
+            {
+                control.set_states(id, states);
+            }
+        }
+    }
+
+    /// Releases `PRESSED` on every remaining view pressed by the active finger.
+    pub(super) fn release_pressed(&mut self) {
+        let pressed = self.screen.take_pressed_views();
+        self.set_pressed(&pressed, false);
     }
 
     /// What a JS responder granted since the last frame does to the drag:
@@ -412,6 +493,8 @@ impl Headless {
         if finger.reporting {
             self.finger_touch(TouchPhase::End, &finger, None);
         }
+        self.release_pressed();
+        self.screen.clear_press_watch();
         match finger.mode {
             Mode::Pan(view) => {
                 let (tx, ty) = (finger.at.x - finger.start.x, finger.at.y - finger.start.y);

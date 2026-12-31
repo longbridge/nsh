@@ -904,6 +904,10 @@ impl Downloads {
     /// now; the session (and its staging file) stays until the platform
     /// confirms its writer stopped, even though the node is gone.
     pub(crate) fn teardown(&mut self, node: NodeId) -> Vec<Effect> {
+        // Asked for every node that goes.
+        if self.sessions.is_empty() {
+            return Vec::new();
+        }
         self.cancel_node(node, CancelReason::Teardown, NOT_MOUNTED)
     }
 

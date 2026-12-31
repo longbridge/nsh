@@ -25,13 +25,14 @@
 //! the language has for that system, as browsers do (`locale.rs`).
 //! `resolvedOptions().numberingSystem` names the system and `locale` the
 //! tag with it. Local time is
-//! `Date`'s, and is named as the zone it is computed in: as the C library
-//! computing it reads that zone (`TZ`, `/etc/localtime`; the browser's on
-//! the web), or where that is out of its sight (Windows, Android) as the
-//! platform reports it (`LocaleSettings::time_zone`, `localeSettings()`'s
+//! `Date`'s, and is named as the zone it is computed in: the system's
+//! setting on Windows, the browser's on the web, or the C library's
+//! (`TZ`, `/etc/localtime`). Where the name is unavailable, the platform
+//! reports it (`LocaleSettings::time_zone`, `localeSettings()`'s
 //! `timeZone`), so on a device `localeSettings()` names it too.
-//! `resolvedOptions().timeZone` gives the name and a `timeZone` naming it
-//! is local time; a `TZ` holding a POSIX rule
+//! `resolvedOptions().timeZone` gives the name. An explicit `timeZone` uses
+//! the app's rules if shipped, else a match with that name is local time.
+//! A `TZ` holding a POSIX rule
 //! (`CET-1CEST,M3.5.0,M10.5.0/3`) is named by its text, so its daylight
 //! saving time stays. A test's zone
 //! (`open({ localeSettings: { timeZone } })`) names the device's zone
@@ -512,9 +513,9 @@ native!(
 
 /// The local time zone's name: the zone local times are computed in
 /// (`Date`'s, and so these formats'), so that a `timeZone` naming it
-/// formats as local time does. The system's as the C library computing
-/// them reads it ([`system_zone`]); where that is out of its sight
-/// (Windows, Android), the platform's report of the same setting
+/// formats as local time does. The system's as `Date` reads it
+/// ([`system_zone`]); where that is out of sight (Android), the
+/// platform's report of the same setting
 /// ([`reported_zone_name`]); `None` for a zone without a name, where
 /// `resolvedOptions()` reports the current offset instead, local time
 /// only in the half of the year it was taken from.

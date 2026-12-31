@@ -1287,6 +1287,152 @@ fn a_placement_watch_hears_an_element_leave_with_a_released_wrapper_and_come_bac
     );
 }
 
+/// Both items stay alive inside their group while the flap is closed.
+#[component]
+fn FlappedGroup() -> impl IntoElement {
+    let refs = [element_ref(), element_ref()];
+    let open = signal(true);
+    OPEN.with(|o| o.set(Some(open)));
+    let _ = crate::element::watch_placement(
+        move || refs.to_vec(),
+        move |_, away| {
+            AWAY.with(|a| a.borrow_mut().push(away.to_vec()));
+            false
+        },
+    );
+    // Keep a parent around the group when the flap releases its own view.
+    flap().open(open).child(
+        view().child(
+            view()
+                .child(view().element_ref(&refs[0]))
+                .child(view().element_ref(&refs[1])),
+        ),
+    )
+}
+
+#[test]
+fn a_placement_watch_is_not_asked_about_a_group_that_goes_and_comes_whole() {
+    let mut c = core();
+    c.mount_root(&Root::new::<FlappedGroup>(|| ()));
+    c.commit().unwrap();
+    for shown in [false, true, false] {
+        {
+            let _entered = c.components.runtime.enter();
+            OPEN.with(Cell::get).unwrap().set(shown);
+        }
+        c.commit().unwrap();
+    }
+    // Closed, it moves straight back into the tree.
+    let group = c.components.executor.watches.borrow().orders[0]
+        .container
+        .unwrap();
+    assert!(native_parent(&c, group).is_some());
+    c.apply(Op::Insert {
+        parent: ROOT_ID,
+        child: group,
+        before: None,
+    })
+    .unwrap();
+    c.commit().unwrap();
+    AWAY.with(|a| assert_eq!(*a.borrow(), [vec![false; 2]]));
+}
+
+/// Once told that the whole group is out, the watch waits for the group: a
+/// view that comes or goes elsewhere is not a reason to look at its items.
+#[test]
+fn a_placement_watch_told_its_group_is_out_looks_again_only_once_it_is_back() {
+    let mut c = core();
+    c.mount_root(&Root::new::<FlappedGroup>(|| ()));
+    c.commit().unwrap();
+    let looks = || AWAY.with(|a| std::mem::take(&mut *a.borrow_mut()));
+    let set_open = |c: &mut Core<_>, open| {
+        let _entered = c.components.runtime.enter();
+        OPEN.with(Cell::get).unwrap().set(open);
+    };
+    let group = c.components.executor.watches.borrow().orders[0]
+        .container
+        .unwrap();
+    let item = c.nodes[c.nodes[c.key(group).unwrap() as usize].children[0] as usize].id;
+    looks();
+    set_open(&mut c, false);
+    c.commit().unwrap();
+    assert!(looks().is_empty(), "nothing was asked of it");
+    c.note_reached(item);
+    c.commit();
+    assert_eq!(looks(), [vec![true; 2]]);
+
+    let id = 90_001;
+    c.apply(Op::Create { id, tag: Tag::View }).unwrap();
+    for _ in 0..3 {
+        c.apply(Op::Insert {
+            parent: ROOT_ID,
+            child: id,
+            before: None,
+        })
+        .unwrap();
+        c.commit().unwrap();
+        c.apply(Op::Remove {
+            parent: ROOT_ID,
+            child: id,
+        })
+        .unwrap();
+        c.commit().unwrap();
+    }
+    assert!(looks().is_empty(), "the group is still out");
+
+    // Its container goes into a view that is out too, then in with it.
+    c.apply(Op::Insert {
+        parent: id,
+        child: group,
+        before: None,
+    })
+    .unwrap();
+    c.commit();
+    looks();
+    c.apply(Op::Insert {
+        parent: ROOT_ID,
+        child: id,
+        before: None,
+    })
+    .unwrap();
+    c.commit().unwrap();
+    assert_eq!(looks(), [vec![false; 2]]);
+}
+
+#[test]
+fn a_placement_watch_hears_items_return_after_their_container_is_released() {
+    let mut c = core();
+    c.mount_root(&Root::new::<FlappedGroup>(|| ()));
+    c.commit().unwrap();
+    let group = c.components.executor.watches.borrow().orders[0]
+        .container
+        .unwrap();
+    let items: Vec<_> = c.nodes[c.key(group).unwrap() as usize]
+        .children
+        .iter()
+        .map(|&key| c.nodes[key as usize].id)
+        .collect();
+    {
+        let _entered = c.components.runtime.enter();
+        OPEN.with(Cell::get).unwrap().set(false);
+    }
+    c.commit().unwrap();
+    // In a later commit, as when the script's wrapper is collected.
+    c.apply(Op::Release { id: group }).unwrap();
+    c.commit();
+    AWAY.with(|a| assert_eq!(a.borrow().last(), Some(&vec![true; 2])));
+    for child in items {
+        c.apply(Op::Insert {
+            parent: ROOT_ID,
+            child,
+            before: None,
+        })
+        .unwrap();
+    }
+    c.commit().unwrap();
+    AWAY.with(|a| assert_eq!(a.borrow().last(), Some(&vec![false; 2])));
+}
+
 thread_local! {
     static STOPS: Cell<Option<[crate::element::ElementRef; 2]>> = const { Cell::new(None) };
 }
@@ -5465,8 +5611,8 @@ fn a_fills_element_takes_the_slots_ref_with_its_own_box() {
     let element = native_parent(&c, inner).expect("placed");
     let holder = native_parent(&c, element).expect("in the node around the fill");
     assert_eq!(
-        c.components.adopted.get(&element),
-        Some(&holder),
+        (c.components.adopted.get(&element)).map(|a| a.holders().collect::<Vec<_>>()),
+        Some(vec![holder]),
         "the element takes the slot's props"
     );
     assert!(c.component_event(top, EventKind::Press, &EventPayload::None));
@@ -7216,6 +7362,177 @@ fn a_passed_on_key_runs_the_binding_below() {
     assert!(fire_binding(&mut c, passing));
     assert_eq!(texts(&c.commit().unwrap()), ["ran ba"]);
     assert!(key_commands(&mut c).is_empty());
+}
+
+/// `key` bound around an input only to pass it on, in an app with a menu and
+/// an older binding of Command+K.
+#[component]
+fn PassesOnToMenu(props: PassesOnAroundProps) -> impl IntoElement {
+    use crate::{
+        desktop::MenuRole,
+        element::desktop::{MenuItem, set_application_menu},
+    };
+    let chosen = signal(String::new());
+    let always = KeyOptions {
+        when: crate::keymap::When::Always,
+        ..Default::default()
+    };
+    on_key_with("mod+k", always, move |_| chosen.set("bound".into()));
+    let item = move |label: &'static str, shortcut: &str| {
+        MenuItem::new(label)
+            .shortcut(shortcut)
+            .on_select(move || chosen.set(label.into()))
+    };
+    let mut items = vec![
+        item("New", "mod+n"),
+        item("Find", "mod+e").shortcut_when(crate::keymap::When::NotEditing),
+        item("Save", "mod+s").disabled(true),
+        item("Send", "mod+s"),
+        item("Kill", "ctrl+k"),
+    ];
+    let role = |role, shortcut: &str| {
+        MenuItem::role(role)
+            .shortcut(shortcut)
+            .on_select(move || chosen.set("Role".into()))
+    };
+    // Each only for its own key: macOS adds no Window menu to one with the
+    // first role, no app menu to one with the second and no Edit menu to one
+    // with the third.
+    if props.key.ends_with("+j") {
+        items.push(role(MenuRole::Close, "mod+j"));
+    }
+    if props.key.ends_with("+o") {
+        items.push(role(MenuRole::HideOthers, "mod+o"));
+        items.push(item("Open", "mod+o"));
+    }
+    if props.key.ends_with("+u") {
+        items.push(role(MenuRole::Undo, "mod+u"));
+        items.push(item("Upload", "mod+u"));
+    }
+    set_application_menu(vec![MenuItem::submenu("File", items)]);
+    view()
+        .child(text(move || format!("chosen {}", chosen.get())))
+        .child(PassesOnAround::element(props))
+}
+
+#[test]
+fn a_passed_on_key_no_binding_takes_chooses_from_the_application_menu() {
+    use crate::{
+        desktop::{DesktopCommand, MenuRole},
+        platform::{Idiom, Os},
+    };
+    /// The item chosen by `key`, passed on while the input has the focus if
+    /// `focused`, and the roles the platform is to perform.
+    fn press(
+        c: &mut Core<FakeEngine>,
+        key: &'static str,
+        focused: bool,
+    ) -> (String, Vec<MenuRole>) {
+        c.mount_root(&Root::new::<PassesOnToMenu>(move || PassesOnAroundProps {
+            key: key.into(),
+            dialog: false,
+            own: false,
+        }));
+        let batch = c.commit().unwrap();
+        let (passing, input) = passing_binding_and_input(&batch);
+        let mut shown = texts(&batch);
+        if focused {
+            c.set_states(input, crate::tailwind::state::FOCUSED);
+            c.commit();
+        }
+        assert!(fire_binding(c, passing));
+        let batch = c.commit();
+        shown.extend(batch.iter().flat_map(texts));
+        let performed = batch
+            .iter()
+            .flat_map(|batch| &batch.items)
+            .filter_map(|i| match i {
+                MountItem::Command {
+                    command: crate::Command::Desktop(command),
+                    ..
+                } => match **command {
+                    DesktopCommand::PerformMenuRole(role) => Some(role),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        (shown.pop().unwrap(), performed)
+    }
+    let on = |os, idiom| {
+        let mut c = core();
+        c.set_environment(crate::element::Environment {
+            os,
+            idiom,
+            ctrl_for_command: idiom == Idiom::Terminal,
+            ..Default::default()
+        });
+        c
+    };
+    for (os, key, focused, chosen, performed) in [
+        (Os::MacOs, "mod+n", true, "New", None),
+        (Os::Windows, "mod+n", true, "New", None),
+        (Os::Ios, "mod+n", true, "New", None),
+        (Os::Android, "mod+n", true, "", None),
+        (Os::MacOs, "mod+shift+n", true, "", None),
+        // The first item keeps a shortcut on Apple's platforms, also while
+        // it is disabled.
+        (Os::MacOs, "mod+s", true, "", None),
+        (Os::Ios, "mod+s", true, "", None),
+        (Os::Windows, "mod+s", true, "Send", None),
+        // Or a text field's own. An iPad's menu shows no such item.
+        (Os::MacOs, "mod+u", true, "", None),
+        (Os::Ios, "mod+u", true, "Upload", None),
+        (Os::Windows, "mod+u", true, "Upload", None),
+        // The item leaves its key to a text field.
+        (Os::MacOs, "mod+e", true, "", None),
+        (Os::MacOs, "mod+e", false, "Find", None),
+        // The standard Undo would press its key again where it came from.
+        (Os::MacOs, "mod+z", true, "", None),
+        // Close is in the Window menu macOS adds to the app's.
+        (Os::MacOs, "mod+w", true, "", Some(MenuRole::Close)),
+        (Os::Linux, "mod+w", true, "", None),
+        // AppKit runs a role without the item's handler, iPadOS shows none
+        // but About.
+        (Os::MacOs, "mod+j", true, "", Some(MenuRole::Close)),
+        (Os::Linux, "mod+j", true, "Role", Some(MenuRole::Close)),
+        (Os::Ios, "mod+j", true, "", None),
+        // Only macOS shows Hide Others: elsewhere its key is the next item's.
+        (Os::MacOs, "mod+o", true, "", Some(MenuRole::HideOthers)),
+        (Os::Windows, "mod+o", true, "Open", None),
+        (Os::Ios, "mod+o", true, "Open", None),
+        (Os::MacOs, "ctrl+n", true, "", None),
+        (Os::MacOs, "ctrl+k", true, "Kill", None),
+    ] {
+        assert_eq!(
+            press(&mut on(os, Idiom::Phone), key, focused),
+            (format!("chosen {chosen}"), Vec::from_iter(performed)),
+            "{key} on {os:?}, focused {focused}"
+        );
+    }
+    // A terminal on macOS that cannot report Command sends Ctrl for it. It
+    // shows the app's menu alone, so Ctrl+W closes nothing.
+    for (key, chosen, performed) in [
+        ("ctrl+n", "New", None),
+        ("ctrl+k", "bound", None),
+        ("ctrl+s", "Send", None),
+        ("ctrl+w", "", None),
+        ("ctrl+j", "Role", Some(MenuRole::Close)),
+        ("ctrl+o", "Open", None),
+    ] {
+        assert_eq!(
+            press(&mut on(Os::MacOs, Idiom::Terminal), key, true),
+            (format!("chosen {chosen}"), Vec::from_iter(performed)),
+            "{key} in a terminal"
+        );
+    }
+    // The platform shows no menu of an app without the capability.
+    let mut c = on(Os::MacOs, Idiom::Phone);
+    c.set_access(std::sync::Arc::new(crate::access::Access {
+        declared: crate::access::Capabilities::from_json(&serde_json::json!({})).unwrap(),
+        granted: None,
+    }));
+    assert_eq!(press(&mut c, "mod+n", true).0, "chosen ");
 }
 
 #[component]

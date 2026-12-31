@@ -544,6 +544,51 @@ fn a_test_session_asks_its_host_for_steps_and_hears_their_outcomes() {
 }
 
 #[test]
+fn a_step_is_answered_as_soon_as_the_host_took_it() {
+    use nsh_dev::protocol::{StepOutcome, TestStep};
+
+    const STEPS: usize = 50;
+    let server = DevServer::start("127.0.0.1:0".parse().unwrap(), "bc-1", None, |_| {}).unwrap();
+    server.test_session();
+    let url = format!("ws://{}{WS_PATH}", server.local_addr());
+    let (tx, taken) = mpsc::channel();
+    let client = DevClient::start(url, stepping_host("tester", "bc-1", false), move |event| {
+        if let DevEvent::Step { id, .. } = event {
+            let _ = tx.send(id);
+        }
+    })
+    .unwrap();
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    while !server.has_tester() {
+        assert!(std::time::Instant::now() < deadline, "the host never came");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let client = &client;
+    let median = std::thread::scope(|scope| {
+        // As a test agent, on a thread of its own.
+        scope.spawn(move || {
+            for _ in 0..STEPS {
+                let id = taken.recv_timeout(TIMEOUT).expect("a step");
+                let value = serde_json::Value::Null;
+                client.step_done(id, StepOutcome::Done { value });
+            }
+        });
+        let mut times = [Duration::ZERO; STEPS];
+        for time in &mut times {
+            let started = std::time::Instant::now();
+            server
+                .step(TestStep::Texts { selector: None }, TIMEOUT)
+                .unwrap();
+            *time = started.elapsed();
+        }
+        times.sort();
+        times[STEPS / 2]
+    });
+    // An answer that waits for the client's read to give up takes 15 ms.
+    assert!(median < Duration::from_millis(10), "{median:?}");
+}
+
+#[test]
 fn a_step_taken_after_a_build_is_published_reaches_the_host_after_it() {
     use nsh_dev::protocol::{StepOutcome, TestStep};
 
@@ -591,6 +636,155 @@ fn a_step_taken_after_a_build_is_published_reaches_the_host_after_it() {
             "the step of build {build}"
         );
     }
+}
+
+/// Only the host a step was sent to ends it: the outcome another connection
+/// reports for its id changes nothing.
+#[test]
+fn a_step_ends_with_the_outcome_of_the_host_that_took_it() {
+    use nsh_dev::protocol::{StepOutcome, TestStep};
+
+    let (events_tx, events) = mpsc::channel();
+    let server = DevServer::start("127.0.0.1:0".parse().unwrap(), "bc-1", None, move |e| {
+        let _ = events_tx.send(e);
+    })
+    .unwrap();
+    server.test_session();
+    let url = format!("ws://{}{WS_PATH}", server.local_addr());
+    let connected = |device: &str| loop {
+        if let ClientEvent::Connected { device: name, .. } = events.recv_timeout(TIMEOUT).unwrap()
+            && name == device
+        {
+            break;
+        }
+    };
+    let bystander = DevClient::start(
+        url.clone(),
+        stepping_host("bystander", "bc-1", false),
+        |_| {},
+    )
+    .unwrap();
+    connected("bystander");
+    // The last host to connect takes the steps.
+    let (step_tx, steps) = mpsc::channel();
+    let tester = DevClient::start(url, stepping_host("tester", "bc-1", false), move |event| {
+        if let DevEvent::Step { id, .. } = event {
+            let _ = step_tx.send(id);
+        }
+    })
+    .unwrap();
+    connected("tester");
+
+    let outcome = |value: &str| StepOutcome::Done {
+        value: serde_json::json!(value),
+    };
+    std::thread::scope(|scope| {
+        let step = scope.spawn(|| server.step(TestStep::Texts { selector: None }, TIMEOUT));
+        let id = steps.recv_timeout(TIMEOUT).expect("the step");
+        bystander.step_done(id, outcome("bystander"));
+        // Replies go out before a trace sent after them: once it arrives,
+        // the server has seen the outcome.
+        bystander.trace(vec!["sent".into()]);
+        loop {
+            if let ClientEvent::Trace { .. } = events.recv_timeout(TIMEOUT).unwrap() {
+                break;
+            }
+        }
+        tester.step_done(id, outcome("tester"));
+        assert_eq!(step.join().unwrap(), Ok(serde_json::json!("tester")));
+    });
+}
+
+/// What hosts send for people to read reaches the server's owner without
+/// what a terminal would act on; colors stay in log messages.
+#[test]
+fn text_from_hosts_carries_no_terminal_controls() {
+    use nsh_dev::protocol::{StepOutcome, TestStep};
+
+    const HOSTILE: &str = "a\u{1b}]0;title\u{7}b\u{1b}[2Jc\rd\u{8}e\u{9b}31mf\u{85}g";
+    let (events_tx, events) = mpsc::channel();
+    let server = DevServer::start("127.0.0.1:0".parse().unwrap(), "bc-1", None, move |e| {
+        let _ = events_tx.send(e);
+    })
+    .unwrap();
+    server.test_session();
+    let url = format!("ws://{}{WS_PATH}", server.local_addr());
+    let (step_tx, steps) = mpsc::channel();
+    let device = format!("{HOSTILE}\n\u{1b}[31mPhone\u{1b}[0m");
+    let client = DevClient::start(url, stepping_host(&device, "bc-1", false), move |event| {
+        if let DevEvent::Step { id, .. } = event {
+            let _ = step_tx.send(id);
+        }
+    })
+    .unwrap();
+    let next = || events.recv_timeout(TIMEOUT).unwrap();
+    // A name is one line of plain text.
+    let name = "abcdefg Phone";
+    match next() {
+        ClientEvent::Connected { device, .. } => assert_eq!(device, name),
+        other => panic!("{other:?}"),
+    }
+
+    client.log(LogLevel::Info, HOSTILE, &format!("{HOSTILE}\n\tnext"));
+    match next() {
+        ClientEvent::Log(log) => {
+            assert_eq!(log.device, name);
+            assert_eq!(log.target, "abcdefg");
+            assert_eq!(log.message, "abcdefg\n\tnext");
+        }
+        other => panic!("{other:?}"),
+    }
+    let colored = "\u{1b}[1;38;5;208mwarm\u{1b}[0m";
+    client.log(LogLevel::Info, "js", colored);
+    match next() {
+        ClientEvent::Log(log) => assert_eq!(log.message, colored),
+        other => panic!("{other:?}"),
+    }
+    client.trace(vec![HOSTILE.into()]);
+    match next() {
+        ClientEvent::Trace { items } => assert_eq!(items, ["abcdefg"]),
+        other => panic!("{other:?}"),
+    }
+
+    // Why a step failed is for people; what a query gives is data, exact.
+    for (outcome, expected) in [
+        (
+            StepOutcome::Failed {
+                message: HOSTILE.into(),
+            },
+            Err("abcdefg".to_owned()),
+        ),
+        (
+            StepOutcome::Done {
+                value: serde_json::json!(HOSTILE),
+            },
+            Ok(serde_json::json!(HOSTILE)),
+        ),
+    ] {
+        std::thread::scope(|scope| {
+            let step = scope.spawn(|| server.step(TestStep::Back, TIMEOUT));
+            let id = steps.recv_timeout(TIMEOUT).expect("the step");
+            client.step_done(id, outcome);
+            assert_eq!(step.join().unwrap(), expected);
+        });
+    }
+    drop(client);
+    match next() {
+        ClientEvent::Disconnected { device } => assert_eq!(device, name),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// An attached session hears the names of the hosts as the session shows
+/// them.
+#[test]
+fn an_attached_session_lists_hosts_by_their_plain_names() {
+    use nsh_dev::Attachment;
+    let server = DevServer::start("127.0.0.1:0".parse().unwrap(), "bc-1", None, |_| {}).unwrap();
+    server.set_attach_token(Some("secret".into()));
+    let _host = attached_host(&server, "Pho\u{1b}[2Jne\r\u{9b}K");
+    let (_, hosts) = Attachment::connect(server.local_addr(), "secret").unwrap();
+    assert_eq!(hosts[0].device, "Phone");
 }
 
 /// A host on `server` that takes steps `nsh test --attach` sends, answering
@@ -2046,4 +2240,329 @@ fn a_held_patch_whose_bundle_fails_to_compile_does_not_replay_an_older_bundle() 
         rx.recv_timeout(Duration::from_millis(200)).is_err(),
         "stale bundle 2 must not be delivered after patches reached v3"
     );
+}
+
+const TOKEN: &str = "00112233445566778899aabbccddeeff";
+
+/// This machine's address on a network, from which it reaches itself as
+/// another machine would; `None` without a network. The addresses asked for
+/// a route are sent nothing; a VPN's interface may not lead back here, so
+/// each address found is tried.
+fn network_address() -> Option<std::net::IpAddr> {
+    use std::net::{TcpListener, TcpStream, UdpSocket};
+    let found = ["224.0.0.251", "10.0.0.1", "192.168.0.1", "192.0.2.1"]
+        .into_iter()
+        .find_map(|to| {
+            let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
+            socket.connect((to, 9)).ok()?;
+            let ip = socket.local_addr().ok()?.ip();
+            if ip.is_loopback() || ip.is_unspecified() {
+                return None;
+            }
+            let listener = TcpListener::bind((ip, 0)).ok()?;
+            listener.set_nonblocking(true).ok()?;
+            let addr = listener.local_addr().ok()?;
+            let _stream = TcpStream::connect_timeout(&addr, Duration::from_secs(1)).ok()?;
+            let deadline = std::time::Instant::now() + Duration::from_secs(1);
+            loop {
+                match listener.accept() {
+                    Ok((_, peer)) => return (peer.ip() == ip).then_some(ip),
+                    Err(_) if std::time::Instant::now() >= deadline => return None,
+                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        });
+    if found.is_none() {
+        eprintln!("skipped: this machine has no network address that reaches itself");
+    }
+    found
+}
+
+/// A server on this machine's network address that serves an app, its web
+/// page and `/assets/logo.png`, asking other machines for `token`, and its
+/// address on loopback.
+fn network_server(
+    name: &str,
+    token: Option<&str>,
+) -> Option<(DevServer, std::net::SocketAddr, std::path::PathBuf)> {
+    let ip = network_address()?;
+    let dir = std::env::temp_dir().join(format!("nsh-dev-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("logo.png"), b"png").unwrap();
+    let (addr, assets) = ((ip, 0).into(), Some(dir.clone()));
+    let server = match token {
+        Some(token) => DevServer::start_with_host_token(addr, "bc-1", assets, token, |_| {}),
+        None => DevServer::start(addr, "bc-1", assets, |_| {}),
+    }
+    .unwrap();
+    server.publish(
+        vec![1, 2, 3],
+        "the app's source".into(),
+        Some("the source map".into()),
+        AppInfo::default(),
+        None,
+        Vec::new(),
+    );
+    server.serve_web("<p>page</p>".into(), [("nsh.js".into(), b"js".to_vec())]);
+    let loopback = server
+        .listen_also((std::net::Ipv4Addr::LOCALHOST, 0).into())
+        .unwrap();
+    Some((server, loopback, dir))
+}
+
+/// The status a WebSocket handshake at `url` ends with (`101`: connected),
+/// sending `headers`.
+fn handshake(url: &str, headers: &[(&'static str, String)]) -> u16 {
+    use tungstenite::client::IntoClientRequest;
+    let mut request = url.into_client_request().unwrap();
+    for (name, value) in headers {
+        request.headers_mut().insert(*name, value.parse().unwrap());
+    }
+    match tungstenite::connect(request) {
+        Ok(_) => 101,
+        Err(tungstenite::Error::Http(response)) => response.status().as_u16(),
+        Err(err) => panic!("{url}: {err}"),
+    }
+}
+
+#[test]
+fn another_machine_needs_the_token_and_this_one_does_not() {
+    let Some((server, loopback, dir)) = network_server("token", Some(TOKEN)) else {
+        return;
+    };
+    let addr = server.local_addr();
+    let wrong = "f".repeat(TOKEN.len());
+    // Nothing a request says of itself makes it this machine's.
+    let forged =
+        "X-Forwarded-For: 127.0.0.1\r\nX-Real-IP: 127.0.0.1\r\nForwarded: for=127.0.0.1\r\n";
+    for path in [
+        "/bundle.js",
+        "/assets/logo.png",
+        "/",
+        "/index.html",
+        "/sports/football",
+        "/nsh.js",
+        "/missing.js",
+        WS_PATH,
+    ] {
+        assert_eq!(status(addr, path, ""), 403, "{path}");
+        assert_eq!(status(addr, path, forged), 403, "{path}, forged");
+        assert_eq!(status(addr, path, "Accept: text/html\r\n"), 403, "{path}");
+        let path = format!("{path}?token={wrong}");
+        assert_eq!(status(addr, &path, ""), 403, "{path}");
+    }
+    for path in ["/bundle.js", "/assets/logo.png", "/nsh.js"] {
+        assert_eq!(
+            status(addr, &format!("{path}?token={TOKEN}"), ""),
+            200,
+            "{path}"
+        );
+        assert_eq!(status(loopback, path, ""), 200, "{path} on this machine");
+    }
+    assert_eq!(status(loopback, "/", ""), 200);
+
+    let url = format!("ws://{addr}{WS_PATH}");
+    assert_eq!(handshake(&url, &[]), 403);
+    assert_eq!(handshake(&format!("{url}?token={wrong}"), &[]), 403);
+    assert_eq!(handshake(&format!("{url}?token="), &[]), 403);
+    assert_eq!(handshake(&format!("{url}?token={TOKEN}"), &[]), 101);
+    assert_eq!(handshake(&format!("ws://{loopback}{WS_PATH}"), &[]), 101);
+    // The token opens no other page's WebSocket, and no attached session.
+    let other_page = [("Origin", "https://evil.example".to_owned())];
+    assert_eq!(handshake(&format!("{url}?token={TOKEN}"), &other_page), 403);
+    server.set_attach_token(Some("attach".into()));
+    let attach = format!(
+        "ws://{addr}{}?token={TOKEN}",
+        nsh_dev::protocol::ATTACH_PATH
+    );
+    assert_eq!(handshake(&attach, &[]), 403);
+
+    // What a host does with the URL it is given: it connects and runs.
+    let (tx, rx) = mpsc::channel();
+    let _client = DevClient::start(
+        format!("{url}?token={TOKEN}"),
+        host("phone", "bc-1"),
+        move |event| {
+            let _ = tx.send(event);
+        },
+    )
+    .unwrap();
+    assert!(matches!(next_non_status(&rx), DevEvent::Bundle { bytes, .. } if bytes == [1, 2, 3]));
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_server_without_a_token_answers_any_machine() {
+    let Some((server, _, dir)) = network_server("open", None) else {
+        return;
+    };
+    let addr = server.local_addr();
+    for path in ["/bundle.js", "/assets/logo.png", "/", "/nsh.js"] {
+        assert_eq!(status(addr, path, ""), 200, "{path}");
+    }
+    assert_eq!(handshake(&format!("ws://{addr}{WS_PATH}"), &[]), 101);
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_token_is_letters_and_digits() {
+    for token in ["", "a b", "a;b", "a&b", "é"] {
+        let addr = "127.0.0.1:0".parse().unwrap();
+        let refused = DevServer::start_with_host_token(addr, "bc-1", None, token, |_| {});
+        assert!(refused.is_err(), "{token:?}");
+    }
+}
+
+/// Hosts name assets by the server's address alone, without the token.
+#[test]
+fn assets_go_to_an_address_while_a_host_is_connected_from_it() {
+    let Some((server, _, dir)) = network_server("token-assets", Some(TOKEN)) else {
+        return;
+    };
+    let addr = server.local_addr();
+    let logo = || status(addr, "/assets/logo.png", "");
+    let wait_for = |expected: u16| {
+        let deadline = std::time::Instant::now() + TIMEOUT;
+        while logo() != expected {
+            assert!(std::time::Instant::now() < deadline, "not {expected}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    assert_eq!(logo(), 403);
+    let url = format!("ws://{addr}{WS_PATH}?token={TOKEN}");
+    let (first, _) = tungstenite::connect(url.as_str()).unwrap();
+    let (second, _) = tungstenite::connect(url.as_str()).unwrap();
+    wait_for(200);
+    // Its assets only: the app's source still takes the token.
+    assert_eq!(status(addr, "/bundle.js", ""), 403);
+    assert_eq!(status(addr, "/nsh.js", ""), 403);
+    drop(first);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(logo(), 200);
+    drop(second);
+    wait_for(403);
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_browser_brings_the_token_once_and_a_cookie_from_then_on() {
+    let Some((server, loopback, dir)) = network_server("token-web", Some(TOKEN)) else {
+        return;
+    };
+    let addr = server.local_addr();
+    let accept = format!("Accept: {BROWSER}\r\n");
+    let (head, sent) = exchange(
+        addr,
+        &format!("/sports/football?tab=live&token={TOKEN}"),
+        &accept,
+    );
+    assert!(head.contains(" 200 "), "{head}");
+    assert!(!String::from_utf8_lossy(&sent).contains(TOKEN));
+    let field = |name: &str| {
+        head.lines()
+            .find_map(|line| {
+                let (key, value) = line.split_once(": ")?;
+                key.eq_ignore_ascii_case(name).then(|| value.to_owned())
+            })
+            .unwrap_or_default()
+    };
+    assert_eq!(field("refresh"), "0;url=/sports/football?tab=live");
+    let name = format!("nsh-dev-{}", addr.port());
+    assert_eq!(
+        field("set-cookie"),
+        // As `exchange` gives it, lowercased.
+        format!("{name}={TOKEN}; path=/; httponly; samesite=strict")
+    );
+
+    let cookie = format!("Cookie: theme=dark; {name}={TOKEN}\r\n");
+    let (head, page) = exchange(
+        addr,
+        "/sports/football?tab=live",
+        &format!("{accept}{cookie}"),
+    );
+    assert!(head.contains(" 200 "), "{head}");
+    // The page and its headers carry no token for a script to read.
+    assert!(!head.contains(TOKEN) && !String::from_utf8_lossy(&page).contains(TOKEN));
+    for path in ["/", "/nsh.js", "/bundle.js", "/assets/logo.png"] {
+        assert_eq!(status(addr, path, &cookie), 200, "{path}");
+    }
+    // The app's own parameter of that name stays with the app.
+    assert_eq!(
+        status(addr, "/reset?token=mine", &format!("{accept}{cookie}")),
+        200
+    );
+    // The page's WebSocket, which another page cannot open with the cookie.
+    let url = format!("ws://{addr}{WS_PATH}");
+    let with = |origin: String| {
+        let headers = [("Origin", origin), ("Cookie", format!("{name}={TOKEN}"))];
+        handshake(&url, &headers)
+    };
+    assert_eq!(with(format!("http://{addr}")), 101);
+    assert_eq!(with(format!("http://{}:1", addr.ip())), 403);
+    // Another port's cookie, and a wrong one.
+    for cookie in [
+        format!("Cookie: nsh-dev-1={TOKEN}\r\n"),
+        format!("Cookie: {name}={}\r\n", "f".repeat(TOKEN.len())),
+    ] {
+        assert_eq!(status(addr, "/", &cookie), 403, "{cookie}");
+    }
+    // On this machine the page opens as before.
+    assert_eq!(get(loopback, "/", BROWSER).1, "<p>page</p>");
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The lines the CLI shows of this process's log, whichever test wrote them.
+static LOGGED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+struct Capture;
+
+impl log::Log for Capture {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.target().starts_with("nsh") || metadata.level() <= log::Level::Warn
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if self.enabled(record.metadata()) {
+            LOGGED.lock().unwrap().push(record.args().to_string());
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+#[test]
+fn a_refusal_is_logged_without_any_token() {
+    log::set_logger(&Capture).unwrap();
+    log::set_max_level(log::LevelFilter::Trace);
+    let Some((server, _, dir)) = network_server("token-log", Some(TOKEN)) else {
+        return;
+    };
+    let addr = server.local_addr();
+    let wrong = "deadbeefdeadbeefdeadbeefdeadbeef";
+    for path in ["/", "/bundle.js", WS_PATH] {
+        assert_eq!(status(addr, &format!("{path}?token={wrong}"), ""), 403);
+    }
+    // Refused for its `Host`, which logs the request's path.
+    let (line, _) = request(addr, &format!("/?token={TOKEN}"), "evil.example", "");
+    assert!(line.contains("403"), "{line}");
+    let page = [("Origin", "https://evil.example".to_owned())];
+    let url = format!("ws://{addr}{WS_PATH}?token={TOKEN}");
+    assert_eq!(handshake(&url, &page), 403);
+    assert_eq!(handshake(&url, &[]), 101);
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+    let logged = LOGGED.lock().unwrap();
+    let refused = format!("refused {}", addr.ip());
+    assert!(
+        logged.iter().any(|line| line.contains(&refused)),
+        "{logged:?}"
+    );
+    for line in logged.iter() {
+        assert!(!line.contains(TOKEN) && !line.contains(wrong), "{line}");
+    }
 }

@@ -14,8 +14,9 @@
 //! `percentBefore`, `currencyGroup`, `currencyDecimal`, `currencyMark` and `digits` with `numberingSystem`, which a language
 //! may leave out when they are what English writes: `+`, `NaN`, `E`, no
 //! mark and Latin digits; and in `dates` the `calendar` (Gregorian),
-//! `buddhistEra`, `short` and the names' `monthsNarrow` and `monthsAlone`,
-//! which only some languages have.
+//! `buddhistEra`, `short`, `shortMinute` and the names' `monthsNarrow`,
+//! `monthsAlone` and `monthsStanding`, which only some languages have,
+//! as is `compactLongOne` in `numbers`.
 //!
 //! `units` holds a language's unit patterns by display, unit and plural
 //! category, and `unitRegions` by region the ones that differ there;
@@ -108,6 +109,10 @@ pub struct Numbers {
     pub compact_short: Vec<(u8, String)>,
     /// `compactDisplay: "long"` (the short ones where there are none).
     pub compact_long: Vec<(u8, String)>,
+    /// The long suffixes of a number in the `one` plural category (German
+    /// `Million` beside `Millionen`), for the units that have one.
+    #[serde(default)]
+    pub compact_long_one: Vec<(u8, String)>,
     /// The digits numbers are written with: the language's own, which its
     /// `numbers` states with `digits` and `numberingSystem`, or the ones
     /// the tag asks for ([`numbering_keyword`]); [`read`] resolves them.
@@ -256,6 +261,10 @@ pub struct Dates {
     pub hour12: bool,
     /// 24-hour times pad the hour (`09:05`).
     pub pad_hour24: bool,
+    /// Minutes and seconds without an hour keep the minute unpadded
+    /// (Persian `۴:۰۵`).
+    #[serde(default)]
+    pub short_minute: bool,
     pub am: String,
     pub pm: String,
     /// The day period before the time (`오후 3:04`).
@@ -301,6 +310,61 @@ pub struct Dates {
     /// that number and `월` (`1월`), a name that keeps its digits under
     /// another numbering system.
     pub cjk: bool,
+    /// How a month with a name is written beside a day, and without one:
+    /// chosen once ([`Self::choose_months`]), as every date with a name asks.
+    #[serde(skip)]
+    pub months: [Months; 2],
+    /// Where each name in [`Names::months_standing`] ends.
+    #[serde(skip)]
+    standing: Vec<usize>,
+}
+
+/// How a date writes a month with a name.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Months {
+    /// By its name in a date (`16 января`).
+    #[default]
+    Dated,
+    /// By its name in a date without a day ([`Names::months_standing`]).
+    Standing,
+    /// By its number, for a language that has no names in a date: Chinese
+    /// and Japanese (`10月`), and one without a pattern for them.
+    Numbered,
+}
+
+impl Dates {
+    /// Fills [`Self::months`] and [`Self::standing`] from the data.
+    fn choose_months(mut self) -> Self {
+        let names = self.names.as_ref();
+        let unnamed = self.cjk && names.is_some_and(|n| n.months[0].is_empty());
+        self.months = if unnamed || self.text.is_none() {
+            [Months::Numbered; 2]
+        } else if let Some(text) = names.and_then(|n| n.months_standing.as_deref()) {
+            let spaces = text.bytes().enumerate().filter(|(_, b)| *b == b' ');
+            self.standing = Vec::with_capacity(24);
+            self.standing.extend(spaces.map(|(at, _)| at));
+            self.standing.push(text.len());
+            [Months::Dated, Months::Standing]
+        } else {
+            [Months::Dated; 2]
+        };
+        self
+    }
+
+    /// A month's stand-alone name (from 0), `None` where it is the one
+    /// after a day.
+    pub fn standing_month(&self, month: usize, short: bool) -> Option<&str> {
+        let at = if short { month + 12 } else { month };
+        let end = *self.standing.get(at)?;
+        let start = at
+            .checked_sub(1)
+            .map_or(0, |before| self.standing[before] + 1);
+        self.names
+            .as_ref()?
+            .months_standing
+            .as_deref()?
+            .get(start..end)
+    }
 }
 
 /// A calendar dates can be written in: the Gregorian one, or the Buddhist
@@ -371,6 +435,12 @@ pub struct Names {
     /// (Chinese `十月` beside `2026年10月16日`).
     #[serde(default)]
     pub months_alone: Option<[String; 12]>,
+    /// The names in a date without a day, where they differ from those
+    /// after one (Russian `январь 2026` beside `16 января`): the long ones,
+    /// then the short ones if they differ too, between spaces. One text, as
+    /// each start of an app with the language reads it.
+    #[serde(default)]
+    pub months_standing: Option<Box<str>>,
 }
 
 /// The patterns `Intl.ListFormat` joins a list with (CLDR's
@@ -551,7 +621,7 @@ impl Languages {
             name,
             calendar,
             numbers: Rc::new(numbers),
-            dates: Rc::new(dates),
+            dates: Rc::new(dates.choose_months()),
             lists: Rc::new(lists),
             relative: Rc::new(relative),
         };

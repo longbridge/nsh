@@ -332,6 +332,9 @@ impl State {
     /// [`OFFSCREEN_MARGIN`]) of some clipping ancestor. Returns `false`
     /// conservatively whenever geometry is incomplete, zoomed, or transformed.
     fn off_screen(&self, id: NodeId) -> bool {
+        if self.clips.is_empty() {
+            return false;
+        }
         let Some(&frame) = self.frames.get(&id) else {
             return false;
         };
@@ -786,27 +789,24 @@ fn paint(
         {
             continue;
         }
-        // A pooled atlas can hold what it showed before. The shelf above
-        // clears their shared horizontal gap only across its own width;
-        // when the shelf below is wider, the rest would keep stale pixels
-        // next to its texts' top edges. Clear each shelf's top band now,
-        // before the paint threads start, so their writes stay disjoint.
-        // SAFETY: the atlas is locked above, its rows are `width` 'BGRA'
-        // pixels, and no paint thread has started yet.
+        // A pooled atlas can hold what it showed before. Clear the entire used
+        // vertical band (including all places and horizontal/vertical gaps) in
+        // one contiguous vectorized `write_bytes` before paint threads start,
+        // avoiding thousands of fragmented row-by-row clears inside each place.
+        // SAFETY: the atlas is locked above, its rows are `bytes_per_row` bytes,
+        // `used_rows <= surface.height()`, and no paint thread has started yet.
         unsafe {
             let row = atlas.surface.bytes_per_row();
             let base = atlas.surface.base_address().as_ptr().cast::<u8>();
-            let bytes = atlas.surface.width() * 4;
-            let mut shelf_top = 0;
-            for (_, place) in &atlas.jobs {
-                let y = place.1;
-                if y == shelf_top {
-                    continue;
-                }
-                for r in y.saturating_sub(ATLAS_GAP)..y {
-                    std::ptr::write_bytes(base.add(r * row), 0, bytes);
-                }
-                shelf_top = y;
+            let used_rows = atlas
+                .jobs
+                .iter()
+                .map(|(_, (_, y, _, h))| y + h + ATLAS_GAP)
+                .max()
+                .unwrap_or(0)
+                .min(atlas.surface.height());
+            if used_rows > 0 {
+                std::ptr::write_bytes(base, 0, used_rows * row);
             }
         }
         locked.push(atlas);
@@ -879,10 +879,51 @@ fn paint_all(
     per_thread: usize,
     scale: CGFloat,
 ) -> FxHashMap<NodeId, Raster> {
+    // Glyph-stamp ASCII blits take ~0.5us each; skip GCD wakeup and sorting
+    // overhead unless a batch is very large or includes non-ASCII CoreGraphics jobs.
+    let all_ascii = targets.iter().all(|t| {
+        t.job.text.shadow.is_none()
+            && !t.job.text.has_backgrounds()
+            && t.job
+                .layout
+                .downcast::<CoreTextLayout>()
+                .is_some_and(|l| l.ascii_fast().is_some())
+    });
+    let effective_per_thread = if all_ascii {
+        per_thread.max(384)
+    } else {
+        per_thread
+    };
+    let count_threads = targets.len().div_ceil(effective_per_thread);
+    // Large non-ASCII paragraphs (CJK/bidi/emoji) spend ~0.5-1.5ms each in
+    // CoreText/CoreGraphics, so even a small batch (e.g. 4-12 paragraphs)
+    // benefits strongly from spreading across warm GCD threads.
+    let area_threads = if !all_ascii && targets.len() >= 2 && per_thread <= PER_THREAD {
+        let heavy_pixels: usize = targets
+            .iter()
+            .filter(|t| {
+                t.job.text.shadow.is_some()
+                    || t.job.text.has_backgrounds()
+                    || !t
+                        .job
+                        .layout
+                        .downcast::<CoreTextLayout>()
+                        .is_some_and(|l| l.ascii_fast().is_some())
+            })
+            .map(|t| t.job.pixels(scale).map_or(0, |(w, h)| w * h))
+            .sum();
+        if heavy_pixels >= 200_000 {
+            (heavy_pixels / 100_000).min(targets.len())
+        } else {
+            1
+        }
+    } else {
+        1
+    };
     let threads = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
         .min(MAX_THREADS)
-        .min(targets.len().div_ceil(per_thread))
+        .min(count_threads.max(area_threads))
         .max(1);
     let mut rasters = FxHashMap::default();
     if threads == 1 {
@@ -996,23 +1037,26 @@ impl Atlas {
     /// Packs the small texts of `jobs` into atlases, in shelves of the
     /// tallest first; the rest, to paint into surfaces of their own.
     fn pack(jobs: Vec<Job>, scale: CGFloat) -> (Vec<Atlas>, Vec<Job>) {
-        let (mut small, alone): (Vec<_>, Vec<_>) = jobs.into_iter().partition(|job| {
-            job.pixels(scale)
-                .is_some_and(|(w, h)| w <= ATLAS_ITEM_WIDTH && h <= ATLAS_ITEM_HEIGHT)
-        });
+        let mut small: Vec<(Job, (usize, usize))> = Vec::with_capacity(jobs.len());
+        let mut alone: Vec<Job> = Vec::new();
+        for job in jobs {
+            match job.pixels(scale) {
+                Some((w, h)) if w <= ATLAS_ITEM_WIDTH && h <= ATLAS_ITEM_HEIGHT => {
+                    small.push((job, (w, h)));
+                }
+                _ => alone.push(job),
+            }
+        }
         if small.len() < 2 {
-            let mut alone = alone;
-            alone.extend(small);
+            alone.extend(small.into_iter().map(|(job, _)| job));
             return (Vec::new(), alone);
         }
-        small.sort_unstable_by_key(|job| std::cmp::Reverse(job.pixels(scale).map_or(0, |p| p.1)));
+        small.sort_unstable_by_key(|(_, (_, h))| std::cmp::Reverse(*h));
         let mut max_w = 0usize;
         let mut est_area = 0usize;
-        for job in &small {
-            if let Some((w, h)) = job.pixels(scale) {
-                max_w = max_w.max(w);
-                est_area = est_area.saturating_add((w + ATLAS_GAP) * (h + ATLAS_GAP));
-            }
+        for (_, (w, h)) in &small {
+            max_w = max_w.max(*w);
+            est_area = est_area.saturating_add((*w + ATLAS_GAP) * (*h + ATLAS_GAP));
         }
         let atlas_width = ATLAS_WIDTHS
             .into_iter()
@@ -1023,10 +1067,7 @@ impl Atlas {
         let mut page: Vec<(Job, Place)> = Vec::new();
         // The shelf being filled: its top, height and next free x.
         let (mut top, mut shelf, mut x) = (0, 0, 0);
-        for job in small {
-            let Some((w, h)) = job.pixels(scale) else {
-                continue;
-            };
+        for (job, (w, h)) in small {
             if x + w > atlas_width {
                 (top, shelf, x) = (top + shelf + ATLAS_GAP, 0, 0);
             }
@@ -1042,10 +1083,13 @@ impl Atlas {
         let mut atlases = Vec::new();
         let mut rest = alone;
         for (jobs, height) in pages {
-            // Stepped widths and heights, for the pool to reuse.
-            let height = (height.div_ceil(ATLAS_STEP) * ATLAS_STEP).min(ATLAS_HEIGHT);
+            // Stepped heights with up to 1.25x pooled reuse so minor layout
+            // fluctuations (e.g. live numeric grids) reuse existing atlases
+            // instead of allocating a new kernel IOSurface per 32px step.
+            let min_h = (height.div_ceil(ATLAS_STEP) * ATLAS_STEP).min(ATLAS_HEIGHT);
+            let max_h = (min_h + min_h / 4).min(ATLAS_HEIGHT);
             let surface = (jobs.len() > 1)
-                .then(|| POOL.take(atlas_width, height))
+                .then(|| POOL.take_fit(atlas_width, min_h, max_h, min_h))
                 .flatten();
             log::debug!(
                 "text raster atlas: {} items -> {}x{} (max_w={}, est_area={})",
@@ -1090,22 +1134,26 @@ fn paint_share<'a>(
         let raster = match target.atlas {
             None => target.job.paint(scale),
             Some((atlas, place)) => {
-                let key: *const Atlas = atlas;
-                let at = match contexts.iter().position(|(a, _)| *a == key) {
-                    Some(at) => at,
-                    None => {
-                        // SAFETY: `paint` keeps the atlas locked for
-                        // writing until every paint thread is done, and
-                        // this context, dropped here, only writes where
-                        // `Target::paint_in` clips it to.
-                        contexts.push((key, unsafe { atlas_context(&atlas.surface) }));
-                        contexts.len() - 1
-                    }
-                };
-                contexts[at]
-                    .1
-                    .as_deref()
-                    .and_then(|cx| target.paint_in(cx, atlas, place, scale))
+                if let Some(raster) = target.paint_ascii_in(atlas, place, scale) {
+                    Some(raster)
+                } else {
+                    let key: *const Atlas = atlas;
+                    let at = match contexts.iter().position(|(a, _)| *a == key) {
+                        Some(at) => at,
+                        None => {
+                            // SAFETY: `paint` keeps the atlas locked for
+                            // writing until every paint thread is done, and
+                            // this context, dropped here, only writes where
+                            // `Target::paint_in` clips it to.
+                            contexts.push((key, unsafe { atlas_context(&atlas.surface) }));
+                            contexts.len() - 1
+                        }
+                    };
+                    contexts[at]
+                        .1
+                        .as_deref()
+                        .and_then(|cx| target.paint_in(cx, atlas, place, scale))
+                }
             }
         };
         if let Some(raster) = raster {
@@ -1189,6 +1237,31 @@ impl Target<'_> {
         })
     }
 
+    /// Paints an eligible ASCII-fast text directly into its `place` of
+    /// `atlas` using cached glyph stamps without touching CoreGraphics.
+    fn paint_ascii_in(&self, atlas: &Atlas, (x, y, w, h): Place, scale: CGFloat) -> Option<Raster> {
+        let laid = self.job.layout.downcast::<CoreTextLayout>()?;
+        let ascii = laid.ascii_fast()?;
+        let surface = &atlas.surface;
+        let row = surface.bytes_per_row();
+        let origin = surface.base_address().as_ptr().cast::<u8>();
+        // SAFETY: the atlas is locked for writing by `paint` until every
+        // thread is done, its entire used vertical band was zero-cleared before
+        // paint threads started, and this place is disjoint from every other thread's.
+        let painted = unsafe {
+            super::ascii::try_blit(
+                origin,
+                row,
+                (x, y, w, h),
+                scale,
+                &self.job.text,
+                ascii,
+                self.job.content,
+            )
+        };
+        painted.then(|| self.raster(scale)).flatten()
+    }
+
     /// Paints its text into its `place` of `atlas` through `cx`, a
     /// context over the whole atlas ([`atlas_context`]).
     fn paint_in(
@@ -1200,23 +1273,6 @@ impl Target<'_> {
     ) -> Option<Raster> {
         let laid = self.job.layout.downcast::<CoreTextLayout>()?;
         let surface = &atlas.surface;
-        // SAFETY: the atlas is locked for writing by `paint` until
-        // every thread is done; this place (`w` × `h` pixels at `x`, `y`,
-        // and the gaps to its right and below) is disjoint from every other
-        // paint thread's, and the shelf's top band was cleared before they
-        // started.
-        unsafe {
-            let row = surface.bytes_per_row();
-            let origin = surface.base_address().as_ptr().cast::<u8>();
-            // A pooled atlas holds what it showed before: the place and the
-            // gaps to the right and below are cleared, so that nothing
-            // stale is next to the text where Core Animation samples its
-            // edges.
-            let right = (x + w + ATLAS_GAP).min(surface.width());
-            for r in y..(y + h + ATLAS_GAP).min(surface.height()) {
-                std::ptr::write_bytes(origin.add(r * row + x * 4), 0, (right - x) * 4);
-            }
-        }
         let c = Some(cx);
         // The context's y is up from the atlas's last row: the place's top
         // is `height - y` up, and nothing draws outside it.
@@ -1264,9 +1320,13 @@ impl Job {
         if !self.text.text.is_empty()
             && let Some(tight) = laid.tight_size()
         {
-            let (pad_x, pad_y) = super::paint_margins(&self.text);
-            // Underlines can reach past the tight box.
-            let pad_y = pad_y.max(super::underline_overflow(&self.layout) + 2.0);
+            let (pad_x, pad_y) = if laid.ascii_fast().is_some() && self.text.shadow.is_none() {
+                (1.5, 1.5)
+            } else {
+                let (px, py) = super::paint_margins(&self.text);
+                // Underlines can reach past the tight box.
+                (px, py.max(super::underline_overflow(&self.layout) + 2.0))
+            };
             let w = (self.content.origin.x.0 as CGFloat + tight.width + pad_x)
                 .min(self.size.width)
                 .max(1.0);
@@ -1312,24 +1372,46 @@ impl Job {
             if surface.lock(IOSurfaceLockOptions::empty(), std::ptr::null_mut()) != 0 {
                 return None;
             }
-            // A pooled surface holds what it showed before: the gaps to
-            // the picture's right and below are cleared, as an atlas
-            // place's are, so that nothing stale is where Core Animation
-            // samples its edges. The rest is never sampled.
-            if (sw, sh) != (w, h) {
+            let painted = if let Some(ascii) = laid.ascii_fast() {
                 let row = surface.bytes_per_row();
                 let origin = surface.base_address().as_ptr().cast::<u8>();
-                let right = (w + ATLAS_GAP).min(sw);
-                for r in 0..h {
-                    std::ptr::write_bytes(origin.add(r * row + w * 4), 0, (right - w) * 4);
+                let clear_rows = (h + ATLAS_GAP).min(sh);
+                std::ptr::write_bytes(origin, 0, clear_rows * row);
+                if super::ascii::try_blit(
+                    origin,
+                    row,
+                    (0, 0, w, h),
+                    scale,
+                    &self.text,
+                    ascii,
+                    self.content,
+                ) {
+                    Some(())
+                } else {
+                    paint_into(&surface, (w, h), scale, |cx| {
+                        super::paint(cx, &self.text, laid, self.content, None, None);
+                    })
                 }
-                for r in h..(h + ATLAS_GAP).min(sh) {
-                    std::ptr::write_bytes(origin.add(r * row), 0, right * 4);
+            } else {
+                // A pooled surface holds what it showed before: the gaps to
+                // the picture's right and below are cleared, as an atlas
+                // place's are, so that nothing stale is where Core Animation
+                // samples its edges. The rest is never sampled.
+                if (sw, sh) != (w, h) {
+                    let row = surface.bytes_per_row();
+                    let origin = surface.base_address().as_ptr().cast::<u8>();
+                    let right = (w + ATLAS_GAP).min(sw);
+                    for r in 0..h {
+                        std::ptr::write_bytes(origin.add(r * row + w * 4), 0, (right - w) * 4);
+                    }
+                    for r in h..(h + ATLAS_GAP).min(sh) {
+                        std::ptr::write_bytes(origin.add(r * row), 0, right * 4);
+                    }
                 }
-            }
-            let painted = paint_into(&surface, (w, h), scale, |cx| {
-                super::paint(cx, &self.text, laid, self.content, None, None);
-            });
+                paint_into(&surface, (w, h), scale, |cx| {
+                    super::paint(cx, &self.text, laid, self.content, None, None);
+                })
+            };
             surface.unlock(IOSurfaceLockOptions::empty(), std::ptr::null_mut());
             painted?;
         }
@@ -1471,8 +1553,9 @@ static POOL: Pool = Pool::new();
 const POOL_PER_SIZE: usize = 64;
 
 /// At most this many bytes of surfaces are kept to be reused; past it, the
-/// least recently used free ones are let go.
-const POOL_BYTES: usize = 64 << 20;
+/// least recently used free ones are let go. Fits triple-buffered full-width
+/// Retina atlases without kernel surface thrashing while bounding idle footprint.
+const POOL_BYTES: usize = 24 << 20;
 
 /// How long no batch comes before the pool marks the surfaces nothing shows
 /// volatile: time for the main thread to apply the last batch and for the
@@ -1639,7 +1722,8 @@ impl Pool {
         again
     }
 
-    /// A surface of exact size `w` × `h` pixels (used by atlases).
+    /// A surface of exact size `w` × `h` pixels.
+    #[cfg(test)]
     fn take(&self, w: usize, h: usize) -> Option<CFRetained<IOSurfaceRef>> {
         self.take_fit(w, h, h, h)
     }
@@ -1847,18 +1931,13 @@ pub(crate) const UNIT: CGRect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        cell::RefCell,
-        rc::Rc,
-        sync::{Arc, Mutex, MutexGuard},
-        time::Duration,
-    };
+    use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
 
     use nsh_core::{
         AttributedText, Bounds, Color, MountBatch, MountItem, Point, Points, ROOT_ID,
         ResolvedTextStyle, Size, TextEngine, ViewKind, ViewStyle, platform::Environment,
     };
-    use objc2::{ClassType, MainThreadMarker, define_class, msg_send, rc::Retained};
+    use objc2::{ClassType, define_class, msg_send, rc::Retained};
     use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
     use objc2_core_graphics::{
         CGBitmapContextCreate, CGBitmapContextGetBitmapInfo, CGBitmapContextGetBitsPerPixel,
@@ -1874,6 +1953,7 @@ mod tests {
         Painting, Place, Pool, QUIET, RETRIES, Raster, Rasters, SURFACE_STEP_X, State, compact,
         prerender, prerender_into, stepped, surface_key,
     };
+    use crate::test_appkit::lock as detached_views_lock;
 
     /// What the probe layer paints.
     type Paint = Box<dyn Fn(&CGContext)>;
@@ -3160,23 +3240,10 @@ mod tests {
         );
     }
 
-    /// The detached AppKit hierarchies of these tests, one at a time: no
-    /// window or application ever joins them, and no two tests touch AppKit's
-    /// class/object state at once.
-    fn detached_views_lock() -> MutexGuard<'static, ()> {
-        static DETACHED_VIEWS: Mutex<()> = Mutex::new(());
-        DETACHED_VIEWS
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
     /// A surface with a root that visibility passes treat as shown, without
     /// opening a window. The view hierarchy never leaves the test thread.
     fn mounted_surface() -> Rc<crate::surface::Surface> {
-        // SAFETY: the marker is used only for a detached hierarchy: the test
-        // opens no window, starts no application or event monitor, and keeps
-        // every view on this thread.
-        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let mtm = crate::test_appkit::marker();
         let surface = crate::surface::Surface::detached_for_tests(mtm, Environment::default());
         surface.root.set_test_top_shown(true);
         let frame = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(300.0, 200.0));

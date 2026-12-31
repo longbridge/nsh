@@ -190,6 +190,197 @@ fn tom_range(
         .then(|| unsafe { windows::Win32::UI::Controls::RichEdit::ITextRange::from_raw(raw) })
 }
 
+/// The font of `range` through TOM: its getters answer for the whole range, its setters
+/// format it.
+fn tom_font(
+    range: &windows::Win32::UI::Controls::RichEdit::ITextRange,
+) -> Option<windows::Win32::UI::Controls::RichEdit::ITextFont2> {
+    use windows::Win32::UI::Controls::RichEdit::{ITextFont2, ITextRange2};
+    let range = range.cast::<ITextRange2>().ok()?;
+    let mut raw: *mut c_void = std::ptr::null_mut();
+    // SAFETY: live `ITextRange2` with a writable out-pointer.
+    let hr = unsafe {
+        guarded_vtable!(
+            "ITextRange2::GetFont2",
+            Interface::vtable(&range).GetFont2,
+            (this: *mut c_void = range.as_raw(), out: *mut *mut c_void = &mut raw) -> HRESULT,
+        )
+    }?;
+    hr.ok().ok()?;
+    // SAFETY: non-null owned `ITextFont2` returned by `ITextRange2::GetFont2`.
+    (!raw.is_null()).then(|| unsafe { ITextFont2::from_raw(raw) })
+}
+
+/// The language of the text `font` came from, or `None` when it has several.
+fn tom_lcid(font: &windows::Win32::UI::Controls::RichEdit::ITextFont) -> Option<i32> {
+    use windows::Win32::UI::Controls::RichEdit::tomUndefined;
+    let mut lcid = tomUndefined.0;
+    // SAFETY: live `ITextFont` with a writable out-pointer.
+    let hr = unsafe {
+        guarded_vtable!(
+            "ITextFont::GetLanguageID",
+            Interface::vtable(font).GetLanguageID,
+            (this: *mut c_void = font.as_raw(), out: *mut i32 = &mut lcid) -> HRESULT,
+        )
+    }?;
+    (hr.is_ok() && lcid != tomUndefined.0).then_some(lcid)
+}
+
+/// The face, the character repertoire and the language of the text `font` came from, or `None`
+/// when they are not the same for all of it.
+fn tom_format(font: &windows::Win32::UI::Controls::RichEdit::ITextFont2) -> Option<CharFormat> {
+    use windows::{Win32::UI::Controls::RichEdit::tomUndefined, core::BSTR};
+    let lcid = tom_lcid(font)?;
+    let mut rep = tomUndefined.0;
+    let mut face: *mut c_void = std::ptr::null_mut();
+    // SAFETY: live `ITextFont2` with writable out-pointers.
+    let (got_rep, got_face) = unsafe {
+        (
+            guarded_vtable!(
+                "ITextFont2::GetCharRep",
+                Interface::vtable(font).GetCharRep,
+                (this: *mut c_void = font.as_raw(), out: *mut i32 = &mut rep) -> HRESULT,
+            ),
+            guarded_vtable!(
+                "ITextFont::GetName",
+                Interface::vtable(font).base__.GetName,
+                (this: *mut c_void = font.as_raw(), out: *mut *mut c_void = &mut face) -> HRESULT,
+            ),
+        )
+    };
+    // SAFETY: owned BSTR allocated by TOM (or null), freed on drop.
+    let face = unsafe { BSTR::from_raw(face as *const u16) };
+    let got = got_rep.is_some_and(|hr| hr.is_ok()) && got_face.is_some_and(|hr| hr.is_ok());
+    (got && rep != tomUndefined.0 && !face.is_empty()).then_some(CharFormat { face, rep, lcid })
+}
+
+/// Sets the language of the text `font` came from.
+fn set_tom_lcid(font: &windows::Win32::UI::Controls::RichEdit::ITextFont, lcid: u32) {
+    // SAFETY: live `ITextFont2`.
+    unsafe {
+        guarded_vtable!(
+            "ITextFont::SetLanguageID",
+            Interface::vtable(font).SetLanguageID,
+            (this: *mut c_void = font.as_raw(), lcid: i32 = lcid as i32) -> HRESULT,
+        );
+    }
+}
+
+/// What RichEdit binds text to a font by, read back from a run: see [`Editor::format_runs`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CharFormat {
+    pub(crate) face: windows::core::BSTR,
+    /// The character repertoire (`ITextFont2::GetCharRep`): the character set of a
+    /// `CHARFORMAT2W`. Setting a face or a language can move text to another one.
+    pub(crate) rep: i32,
+    pub(crate) lcid: i32,
+}
+
+/// Sets the face of the UTF-16 range `start..end`. `reset` starts from what RichEdit binds the
+/// text to by itself.
+fn set_range_face(
+    doc: &windows::Win32::UI::Controls::RichEdit::ITextDocument,
+    start: u32,
+    end: u32,
+    face: &str,
+    reset: bool,
+) {
+    use windows::{
+        Win32::UI::Controls::RichEdit::{
+            tomBIG5, tomDefaultCharRep, tomGB2312, tomHangul, tomShiftJIS,
+        },
+        core::BSTR,
+    };
+    if start >= end {
+        return;
+    }
+    #[cfg(test)]
+    tests::note_formatted(start, end);
+    let Some(range) = tom_range(doc, start as i32, end as i32) else {
+        return;
+    };
+    let Some(font) = tom_font(&range) else {
+        return;
+    };
+    let name = BSTR::from(face);
+    let set_char_rep = |rep: i32| {
+        // SAFETY: live `ITextFont2`.
+        unsafe {
+            guarded_vtable!(
+                "ITextFont2::SetCharRep",
+                Interface::vtable(&font).SetCharRep,
+                (this: *mut c_void = font.as_raw(), value: i32 = rep) -> HRESULT,
+            );
+        }
+    };
+    let set_name = || {
+        // SAFETY: `BSTR` is `#[repr(transparent)]` over its raw ABI pointer and
+        // `name` stays alive across the call.
+        let raw_bstr: *mut c_void = unsafe { std::mem::transmute_copy(&name) };
+        // SAFETY: live `ITextFont2` and live BSTR pointer.
+        unsafe {
+            guarded_vtable!(
+                "ITextFont::SetName",
+                Interface::vtable(&font).base__.SetName,
+                (this: *mut c_void = font.as_raw(), bstr: *mut c_void = raw_bstr)
+                    -> HRESULT,
+            );
+        }
+    };
+    let took = || {
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        // SAFETY: live `ITextFont2` with a writable out BSTR pointer.
+        let hr = unsafe {
+            guarded_vtable!(
+                "ITextFont::GetName",
+                Interface::vtable(&font).base__.GetName,
+                (this: *mut c_void = font.as_raw(), out: *mut *mut c_void = &mut raw)
+                    -> HRESULT,
+            )
+        };
+        // SAFETY: owned BSTR allocated by TOM (or null), freed on drop.
+        let current = unsafe { BSTR::from_raw(raw as *const u16) };
+        hr.is_some_and(|h| h.is_ok()) && current == face
+    };
+    if reset {
+        // Undo an earlier repertoire move: let RichEdit bind the
+        // run from its text again.
+        set_char_rep(tomDefaultCharRep.0);
+    }
+    set_name();
+    if reset || took() {
+        return;
+    }
+    // RichEdit's font binding keeps a CJK run in a face that covers
+    // the run's character repertoire (e.g. Shift JIS for a Japanese
+    // face) and ignores the new name. Move the run to a repertoire
+    // the fallback face covers, then set the name again.
+    let mut original = tomDefaultCharRep.0;
+    // SAFETY: live `ITextFont2` with a writable out-pointer.
+    let hr = unsafe {
+        guarded_vtable!(
+            "ITextFont2::GetCharRep",
+            Interface::vtable(&font).GetCharRep,
+            (this: *mut c_void = font.as_raw(), out: *mut i32 = &mut original)
+                -> HRESULT,
+        )
+    };
+    let original = if hr.is_some_and(|h| h.is_ok()) {
+        original
+    } else {
+        tomDefaultCharRep.0
+    };
+    for rep in [tomGB2312, tomBIG5, tomShiftJIS, tomHangul] {
+        set_char_rep(rep.0);
+        set_name();
+        if took() {
+            return;
+        }
+    }
+    // No repertoire took the face: leave the run as it was.
+    set_char_rep(original);
+}
+
 /// The text of `range` and the story length, or `None` when either call fails.
 fn try_tom_range_text(
     range: &windows::Win32::UI::Controls::RichEdit::ITextRange,
@@ -1021,11 +1212,18 @@ impl Editor {
     /// `tomResume`) so programmatic format updates do not push spurious undo
     /// entries onto the user's undo stack.
     pub(crate) fn without_undo(&self, f: impl FnOnce()) {
-        use windows::{
-            Win32::UI::Controls::RichEdit::{ITextDocument, tomResume, tomSuspend},
-            core::Interface,
-        };
-        let doc = self.services.cast::<ITextDocument>().ok();
+        use windows::Win32::UI::Controls::RichEdit::ITextDocument;
+        match self.services.cast::<ITextDocument>() {
+            Ok(doc) => Self::without_undo_in(&doc, f),
+            Err(_) => f(),
+        }
+    }
+
+    fn without_undo_in(
+        doc: &windows::Win32::UI::Controls::RichEdit::ITextDocument,
+        f: impl FnOnce(),
+    ) {
+        use windows::Win32::UI::Controls::RichEdit::{ITextDocument, tomResume, tomSuspend};
         let undo = |doc: &ITextDocument, count: i32| {
             let mut out = 0;
             // SAFETY: valid live `ITextDocument` queried from `self.services`.
@@ -1038,177 +1236,165 @@ impl Editor {
                 );
             }
         };
-        if let Some(doc) = &doc {
-            undo(doc, tomSuspend.0);
-        }
+        undo(doc, tomSuspend.0);
         f();
-        if let Some(doc) = &doc {
-            undo(doc, tomResume.0);
-        }
+        undo(doc, tomResume.0);
     }
 
     /// Sets `CFM_LCID` on only the UTF-16 range `start..end` via TOM without
     /// touching selection, keyboard layout, or the user's undo stack.
     pub(crate) fn set_range_lcid(&self, start: u32, end: u32, lcid: u32) {
-        use windows::{
-            Win32::UI::Controls::RichEdit::{ITextDocument, ITextFont},
-            core::Interface,
-        };
-        if start >= end {
-            return;
-        }
-        let Ok(doc) = self.services.cast::<ITextDocument>() else {
-            return;
-        };
-        self.not_an_edit(|| {
-            self.without_undo(|| {
-                let Some(range) = tom_range(&doc, start as i32, end as i32) else {
-                    return;
-                };
-                let mut font_raw: *mut c_void = std::ptr::null_mut();
-                // SAFETY: live `ITextRange` with a writable out-pointer.
-                let hr = unsafe {
-                    guarded_vtable!(
-                        "ITextRange::GetFont",
-                        Interface::vtable(&range).GetFont,
-                        (this: *mut c_void = range.as_raw(), out: *mut *mut c_void = &mut font_raw)
-                            -> HRESULT,
-                    )
-                };
-                if hr.is_some_and(|h| h.is_ok()) && !font_raw.is_null() {
-                    // SAFETY: owned `ITextFont` returned by `ITextRange::GetFont`.
-                    let font = unsafe { ITextFont::from_raw(font_raw) };
-                    // SAFETY: live `ITextFont`.
-                    unsafe {
-                        guarded_vtable!(
-                            "ITextFont::SetLanguageID",
-                            Interface::vtable(&font).SetLanguageID,
-                            (this: *mut c_void = font.as_raw(), lcid: i32 = lcid as i32) -> HRESULT,
-                        );
-                    }
-                }
-            });
-        });
+        self.set_lcid(start, end, lcid, None);
     }
 
-    /// Sets the face of the UTF-16 range `start..end` via TOM without
-    /// touching selection or the user's undo stack.
-    pub(crate) fn set_range_face(&self, start: u32, end: u32, face: &str, reset: bool) {
-        use windows::{
-            Win32::UI::Controls::RichEdit::{
-                ITextDocument, ITextFont2, ITextRange2, tomBIG5, tomDefaultCharRep, tomGB2312,
-                tomHangul, tomShiftJIS,
-            },
-            core::{BSTR, Interface},
-        };
+    /// [`set_range_lcid`](Self::set_range_lcid) for text an edit just inserted, which most often
+    /// has the language already: setting it again makes RichEdit lay the text out again for
+    /// nothing. `known` remembers, for the formats seen with their language, whether setting it
+    /// leaves them as they are. In a face with Chinese glyphs it can move the text to their
+    /// repertoire, which what an input method inserts next then follows. Returns whether the text
+    /// had the language.
+    pub(crate) fn set_inserted_lcid(
+        &self,
+        start: u32,
+        end: u32,
+        lcid: u32,
+        known: &mut Vec<(CharFormat, bool)>,
+    ) -> bool {
+        self.set_lcid(start, end, lcid, Some(known))
+    }
+
+    fn set_lcid(
+        &self,
+        start: u32,
+        end: u32,
+        lcid: u32,
+        known: Option<&mut Vec<(CharFormat, bool)>>,
+    ) -> bool {
+        use windows::Win32::UI::Controls::RichEdit::{ITextDocument, ITextFont, ITextFont2};
         if start >= end {
-            return;
+            return false;
         }
+        let Ok(doc) = self.services.cast::<ITextDocument>() else {
+            return false;
+        };
+        let Some(range) = tom_range(&doc, start as i32, end as i32) else {
+            return false;
+        };
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        // SAFETY: live `ITextRange` with a writable out-pointer.
+        let hr = unsafe {
+            guarded_vtable!(
+                "ITextRange::GetFont",
+                Interface::vtable(&range).GetFont,
+                (this: *mut c_void = range.as_raw(), out: *mut *mut c_void = &mut raw) -> HRESULT,
+            )
+        };
+        if !hr.is_some_and(|hr| hr.is_ok()) || raw.is_null() {
+            return false;
+        }
+        // SAFETY: owned `ITextFont` returned by `ITextRange::GetFont`.
+        let font = unsafe { ITextFont::from_raw(raw) };
+        let mut learn = None;
+        let had_it = known.is_some() && tom_lcid(&font) == Some(lcid as i32);
+        if had_it
+            && let Some(known) = known
+            && let Ok(font) = font.cast::<ITextFont2>()
+            && let Some(now) = tom_format(&font)
+        {
+            match known.iter().find(|(format, _)| *format == now) {
+                Some((_, true)) => return true,
+                Some((_, false)) => {}
+                None => learn = Some((known, now, font)),
+            }
+        }
+        #[cfg(test)]
+        tests::note_formatted(start, end);
+        self.not_an_edit(|| Self::without_undo_in(&doc, || set_tom_lcid(&font, lcid)));
+        if let Some((known, before, font)) = learn
+            && let Some(after) = tom_format(&font)
+        {
+            let stays = after == before;
+            known.push((before, stays));
+        }
+        had_it
+    }
+
+    /// Calls `f` with each run of one format in the UTF-16 range `start..end`, in order, until it
+    /// returns false. Returns whether `f` saw them all.
+    pub(crate) fn format_runs(
+        &self,
+        start: u32,
+        end: u32,
+        mut f: impl FnMut(u32, u32, &CharFormat) -> bool,
+    ) -> bool {
+        use windows::Win32::UI::Controls::RichEdit::{ITextDocument, tomCharFormat, tomEnd};
+        let Ok(doc) = self.services.cast::<ITextDocument>() else {
+            return false;
+        };
+        // One range moved from run to run: its font answers for where it is.
+        let Some(range) = tom_range(&doc, start as i32, start as i32) else {
+            return false;
+        };
+        let Some(font) = tom_font(&range) else {
+            return false;
+        };
+        let mut at = start;
+        while at < end {
+            let (mut moved, mut stop) = (0, 0);
+            // SAFETY: live `ITextRange` with writable out-pointers.
+            unsafe {
+                guarded_vtable!(
+                    "ITextRange::MoveEnd",
+                    Interface::vtable(&range).MoveEnd,
+                    (
+                        this: *mut c_void = range.as_raw(),
+                        unit: i32 = tomCharFormat.0,
+                        count: i32 = 1,
+                        out: *mut i32 = &mut moved,
+                    ) -> HRESULT,
+                );
+                guarded_vtable!(
+                    "ITextRange::GetEnd",
+                    Interface::vtable(&range).GetEnd,
+                    (this: *mut c_void = range.as_raw(), out: *mut i32 = &mut stop) -> HRESULT,
+                );
+            }
+            // The last run holds RichEdit's own final mark too.
+            let stop = (stop.max(0) as u32).min(end);
+            if stop <= at {
+                return false;
+            }
+            let Some(format) = tom_format(&font) else {
+                return false;
+            };
+            if !f(at, stop, &format) {
+                return false;
+            }
+            at = stop;
+            // SAFETY: live `ITextRange`.
+            unsafe {
+                guarded_vtable!(
+                    "ITextRange::Collapse",
+                    Interface::vtable(&range).Collapse,
+                    (this: *mut c_void = range.as_raw(), to: i32 = tomEnd.0) -> HRESULT,
+                );
+            }
+        }
+        true
+    }
+
+    /// Sets the faces of UTF-16 ranges (`start..end`, the face, whether to reset the range
+    /// first) via TOM without touching selection or the user's undo stack.
+    pub(crate) fn set_faces<'a>(&self, faces: impl IntoIterator<Item = (u32, u32, &'a str, bool)>) {
+        use windows::Win32::UI::Controls::RichEdit::ITextDocument;
         let Ok(doc) = self.services.cast::<ITextDocument>() else {
             return;
         };
-        let name = BSTR::from(face);
         self.not_an_edit(|| {
-            self.without_undo(|| {
-                let Some(range) = tom_range(&doc, start as i32, end as i32) else {
-                    return;
-                };
-                let Ok(range2) = range.cast::<ITextRange2>() else {
-                    return;
-                };
-                let mut font_raw: *mut c_void = std::ptr::null_mut();
-                // SAFETY: live `ITextRange2` with a writable out-pointer.
-                let hr = unsafe {
-                    guarded_vtable!(
-                        "ITextRange2::GetFont2",
-                        Interface::vtable(&range2).GetFont2,
-                        (
-                            this: *mut c_void = range2.as_raw(),
-                            out: *mut *mut c_void = &mut font_raw,
-                        ) -> HRESULT,
-                    )
-                };
-                if !hr.is_some_and(|h| h.is_ok()) || font_raw.is_null() {
-                    return;
+            Self::without_undo_in(&doc, || {
+                for (start, end, face, reset) in faces {
+                    set_range_face(&doc, start, end, face, reset);
                 }
-                // SAFETY: owned `ITextFont2` returned by `ITextRange2::GetFont2`.
-                let font = unsafe { ITextFont2::from_raw(font_raw) };
-                let set_char_rep = |rep: i32| {
-                    // SAFETY: live `ITextFont2`.
-                    unsafe {
-                        guarded_vtable!(
-                            "ITextFont2::SetCharRep",
-                            Interface::vtable(&font).SetCharRep,
-                            (this: *mut c_void = font.as_raw(), value: i32 = rep) -> HRESULT,
-                        );
-                    }
-                };
-                let set_name = || {
-                    // SAFETY: `BSTR` is `#[repr(transparent)]` over its raw ABI pointer and
-                    // `name` stays alive across the call.
-                    let raw_bstr: *mut c_void = unsafe { std::mem::transmute_copy(&name) };
-                    // SAFETY: live `ITextFont2` and live BSTR pointer.
-                    unsafe {
-                        guarded_vtable!(
-                            "ITextFont::SetName",
-                            Interface::vtable(&font).base__.SetName,
-                            (this: *mut c_void = font.as_raw(), bstr: *mut c_void = raw_bstr)
-                                -> HRESULT,
-                        );
-                    }
-                };
-                let took = || {
-                    let mut raw: *mut c_void = std::ptr::null_mut();
-                    // SAFETY: live `ITextFont2` with a writable out BSTR pointer.
-                    let hr = unsafe {
-                        guarded_vtable!(
-                            "ITextFont::GetName",
-                            Interface::vtable(&font).base__.GetName,
-                            (this: *mut c_void = font.as_raw(), out: *mut *mut c_void = &mut raw)
-                                -> HRESULT,
-                        )
-                    };
-                    // SAFETY: owned BSTR allocated by TOM (or null), freed on drop.
-                    let current = unsafe { BSTR::from_raw(raw as *const u16) };
-                    hr.is_some_and(|h| h.is_ok()) && current == face
-                };
-                if reset {
-                    // Undo an earlier repertoire move: let RichEdit bind the
-                    // run from its text again.
-                    set_char_rep(tomDefaultCharRep.0);
-                }
-                set_name();
-                if took() || reset {
-                    return;
-                }
-                // RichEdit's font binding keeps a CJK run in a face that covers
-                // the run's character repertoire (e.g. Shift JIS for a Japanese
-                // face) and ignores the new name. Move the run to a repertoire
-                // the fallback face covers, then set the name again.
-                let mut original = tomDefaultCharRep.0;
-                // SAFETY: live `ITextFont2` with a writable out-pointer.
-                let hr = unsafe {
-                    guarded_vtable!(
-                        "ITextFont2::GetCharRep",
-                        Interface::vtable(&font).GetCharRep,
-                        (this: *mut c_void = font.as_raw(), out: *mut i32 = &mut original)
-                            -> HRESULT,
-                    )
-                };
-                let original = if hr.is_some_and(|h| h.is_ok()) {
-                    original
-                } else {
-                    tomDefaultCharRep.0
-                };
-                for rep in [tomGB2312, tomBIG5, tomShiftJIS, tomHangul] {
-                    set_char_rep(rep.0);
-                    set_name();
-                    if took() {
-                        return;
-                    }
-                }
-                // No repertoire took the face: leave the run as it was.
-                set_char_rep(original);
             });
         });
     }
@@ -1416,22 +1602,54 @@ impl Editor {
     /// The prefix of up to `max_units` UTF-16 units, lines broken by `\r` as
     /// the services keep them.
     pub(crate) fn try_text_units_up_to(&self, max_units: usize) -> Option<Vec<u16>> {
-        if max_units == 0 {
+        self.try_text_units_in(0, max_units)
+    }
+
+    /// The selected plain text for Copy and Cut, with NSH line breaks.
+    /// Read the raw endpoints: the range read excludes the implicit final
+    /// paragraph mark without asking for the whole text to find its length.
+    pub(crate) fn selected_text(&self) -> Option<String> {
+        let (start, end) = self.raw_selection();
+        if start == end {
+            return None;
+        }
+        let mut units = self.try_text_units_in(start as usize, end as usize)?;
+        for u in &mut units {
+            if *u == u16::from(b'\r') {
+                *u = u16::from(b'\n');
+            }
+        }
+        (!units.is_empty()).then(|| String::from_utf16_lossy(&units))
+    }
+
+    /// Read only the requested UTF-16 span. TOM's story length includes
+    /// rich text's final paragraph mark, which is not part of the field.
+    fn try_text_units_in(&self, start: usize, end: usize) -> Option<Vec<u16>> {
+        if start >= end {
             return Some(Vec::new());
         }
         use windows::Win32::UI::Controls::RichEdit::ITextDocument;
         let bits = self.host().props.borrow().bits;
         if let Ok(doc) = self.services.cast::<ITextDocument>()
-            && let Some(range) = tom_range(&doc, 0, max_units.min(i32::MAX as usize) as i32)
+            && let Some(range) = tom_range(
+                &doc,
+                start.try_into().ok()?,
+                end.min(i32::MAX as usize) as i32,
+            )
             && let Some((mut units, story_len)) = try_tom_range_text(&range)
         {
             let available =
                 story_len.saturating_sub(usize::from(has_implicit_paragraph_mark(bits)));
-            units.truncate(max_units.min(available));
-            return Some(units);
+            let wanted = end.min(available).saturating_sub(start);
+            // Never let Cut remove more than we could put on the clipboard.
+            if units.len() >= wanted {
+                units.truncate(wanted);
+                return Some(units);
+            }
         }
         let mut units = self.try_text_units()?;
-        units.truncate(max_units);
+        units.truncate(end);
+        units.drain(..start.min(units.len()));
         Some(units)
     }
 
@@ -1714,6 +1932,12 @@ impl Editor {
     /// phantom selection highlight (over an empty field's placeholder) and
     /// hides the caret.
     pub(crate) fn clamp_selection(&self) -> bool {
+        self.clamp_selection_to(None)
+    }
+
+    /// [`clamp_selection`](Self::clamp_selection), for a caller that may know the text's length
+    /// in UTF-16 units.
+    pub(crate) fn clamp_selection_to(&self, len: Option<usize>) -> bool {
         if self.host().props.borrow().bits & TXTBIT_RICHTEXT == 0 {
             return false;
         }
@@ -1721,10 +1945,10 @@ impl Editor {
         if raw_end == 0 {
             return false;
         }
-        let Some(units) = self.try_text_units() else {
+        let Some(len) = len.or_else(|| Some(self.try_text_units()?.len())) else {
             return false;
         };
-        let len = units.len().min(i32::MAX as usize) as u32;
+        let len = len.min(i32::MAX as usize) as u32;
         let start = raw_start.min(len);
         let end = raw_end.min(len);
         if start == raw_start && end == raw_end {
@@ -1778,6 +2002,30 @@ impl Editor {
     pub(crate) fn selects_backward(&self) -> bool {
         self.tom_selection()
             .is_some_and(|(_, start_active)| start_active)
+    }
+
+    /// UTF-16 units with one unit per line break, without copying the text.
+    pub(crate) fn text_len(&self) -> Option<usize> {
+        use windows::Win32::UI::Controls::RichEdit::{
+            EM_GETTEXTLENGTHEX, GETTEXTLENGTHEX, GTL_DEFAULT,
+        };
+        let query = GETTEXTLENGTHEX {
+            flags: GTL_DEFAULT,
+            codepage: 1200,
+        };
+        let (len, handled) = self.send(EM_GETTEXTLENGTHEX, &query as *const _ as usize, 0);
+        (handled && len.0 >= 0).then_some(len.0 as usize)
+    }
+
+    /// The insertion point in UTF-16 units. Only a nonempty selection
+    /// needs TOM to tell which end moves when the selection is extended.
+    pub(crate) fn caret_offset(&self) -> Option<u32> {
+        let (start, end) = self.try_selection(self.text_len()?)?;
+        Some(if start != end && self.selects_backward() {
+            start
+        } else {
+            end
+        })
     }
 
     /// Sets the selection to `start..end` via TOM while keeping a backward
@@ -1877,7 +2125,8 @@ impl Editor {
     /// insertion point at `end` belongs to the next line.
     pub(crate) fn range_rect(&self, start: u32, end: u32, whole_row: bool) -> Option<RECT> {
         use windows::Win32::UI::Controls::RichEdit::{
-            ITextDocument, ITextRange2, tomAllowOffClient, tomClientCoord, tomConstants, tomStart,
+            ITextDocument, ITextRange2, TXTBIT_MULTILINE, tomAllowOffClient, tomClientCoord,
+            tomConstants, tomStart,
         };
         let doc = self.services.cast::<ITextDocument>().ok()?;
         let span = tom_range(&doc, start.try_into().ok()?, end.try_into().ok()?)?;
@@ -1902,6 +2151,14 @@ impl Editor {
             )
         }?;
         hr.ok().ok()?;
+        // On a single line GetRect can count the client's left inset twice
+        // and return a displaced subrange. Both insertion points are on
+        // this row, so use the same client pixels as EM_CHARFROMPOS.
+        // A multiline end, by contrast, can be on the next wrapped row.
+        if self.props().bits & TXTBIT_MULTILINE == 0 {
+            rect.left = self.position(start).x;
+            rect.right = self.position(end).x;
+        }
         if rect.left > rect.right {
             std::mem::swap(&mut rect.left, &mut rect.right);
         }
@@ -1957,11 +2214,11 @@ impl Editor {
         self.scroll_pos()
     }
 
-    /// Vertical bounds `(top, bottom)` of the display line containing `at`,
-    /// in RichEdit client pixels, without clipping off-screen lines.
-    pub(crate) fn point_vertical_bounds(&self, at: u32) -> Option<(i32, i32)> {
+    /// Edges of the character at `at`, including off-screen characters.
+    /// At a direction change the next insertion point can be far away.
+    pub(crate) fn character_rect(&self, at: u32) -> Option<RECT> {
         use windows::Win32::{
-            Graphics::Gdi::{TA_BOTTOM, TA_TOP},
+            Graphics::Gdi::{TA_BOTTOM, TA_RIGHT, TA_TOP},
             UI::Controls::RichEdit::{
                 ITextDocument, tomAllowOffClient, tomClientCoord, tomConstants, tomStart,
             },
@@ -1969,7 +2226,7 @@ impl Editor {
         let doc = self.services.cast::<ITextDocument>().ok()?;
         let pos = at.try_into().ok()?;
         let span = tom_range(&doc, pos, pos)?;
-        let get_y = |edge: i32| -> Option<i32> {
+        let point = |edge: i32| -> Option<POINT> {
             let flags = tomConstants(tomClientCoord.0 | tomAllowOffClient.0 | tomStart.0 | edge);
             let (mut x, mut y) = (0, 0);
             // SAFETY: temporary range on this thread's live document, with
@@ -1987,11 +2244,16 @@ impl Editor {
                 )
             }?;
             hr.ok().ok()?;
-            Some(y)
+            Some(POINT { x, y })
         };
-        let top = get_y(TA_TOP.0 as i32)?;
-        let bottom = get_y(TA_BOTTOM.0 as i32)?;
-        (bottom > top).then_some((top, bottom))
+        let a = point(TA_TOP.0 as i32)?;
+        let b = point((TA_BOTTOM.0 | TA_RIGHT.0) as i32)?;
+        (b.y > a.y).then_some(RECT {
+            left: a.x.min(b.x),
+            right: a.x.max(b.x),
+            top: a.y,
+            bottom: b.y,
+        })
     }
 
     /// The top left of the character at `at` (UTF-16; the text's length:
@@ -3198,6 +3460,18 @@ pub(crate) mod tests {
 
     thread_local! {
         static KEY_DOWNS: RefCell<Vec<(usize, isize)>> = const { RefCell::new(Vec::new()) };
+        static FORMATTED: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Records a range whose language or face is set.
+    pub(super) fn note_formatted(start: u32, end: u32) {
+        FORMATTED.with_borrow_mut(|f| f.push((start, end)));
+    }
+
+    /// The ranges this thread's editors set a language or a face for since
+    /// the last call.
+    pub(crate) fn take_formatted() -> Vec<(u32, u32)> {
+        FORMATTED.take()
     }
 
     /// Records a key down sent to the services.
@@ -3842,8 +4116,52 @@ pub(crate) mod tests {
                 assert_eq!(e.try_selection(units.len()), Some(sel));
                 // Confirm the armed `fail_next_get_text` was NOT consumed by `try_selection`.
                 assert_eq!(e.try_text_units(), None);
+                e.fail_next_get_text();
+                assert_eq!(e.text_len(), Some(units.len()));
+                assert_eq!(e.caret_offset(), Some(sel.1));
+                assert_eq!(e.try_text_units(), None, "caret lookup read the document");
+                e.fail_next_get_selection();
+                assert_eq!(e.caret_offset(), None);
             }
         }
+    }
+
+    #[test]
+    fn selected_text_excludes_the_final_mark_and_falls_back_to_the_same_span() {
+        use windows::Win32::UI::Controls::RichEdit::{
+            EM_SETTEXTMODE, TM_MULTICODEPAGE, TM_MULTILEVELUNDO, TM_RICHTEXT, TXTBIT_MULTILINE,
+        };
+        const EM_SETSEL: u32 = 0x00B1;
+        let e = Editor::new(
+            HWND::default(),
+            Props {
+                bits: TXTBIT_RICHTEXT | TXTBIT_MULTILINE,
+                ..Default::default()
+            },
+            Box::new(|| {}),
+            Box::new(|| {}),
+        )
+        .expect("RichEdit");
+        e.send(
+            EM_SETTEXTMODE,
+            (TM_RICHTEXT.0 | TM_MULTILEVELUNDO.0 | TM_MULTICODEPAGE.0) as usize,
+            0,
+        );
+        e.send(EM_SETSEL, 0, -1);
+        assert_eq!(e.selected_text(), None);
+        e.set_text("abc😀\r");
+        e.send(EM_SETSEL, 3, -1);
+        assert_eq!(e.raw_selection(), (3, 7));
+        assert_eq!(e.selected_text().as_deref(), Some("😀\n"));
+        fail_next_tom_text();
+        assert_eq!(e.selected_text().as_deref(), Some("😀\n"));
+        assert!(e.try_set_selection(1, 3));
+        fail_next_tom_text();
+        assert_eq!(e.selected_text().as_deref(), Some("bc"));
+        fail_next_tom_text();
+        e.fail_next_get_text();
+        assert_eq!(e.selected_text(), None);
+        assert_eq!(e.raw_selection(), (1, 3));
     }
 
     #[test]

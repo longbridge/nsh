@@ -135,8 +135,9 @@ public final class SamsungPenRegression extends Instrumentation {
         List<Seen> seen = new ArrayList<>();
         dispatch(pen, seen, event(DOWN, 1, 2, MotionEvent.TOOL_TYPE_STYLUS, 0));
         seen.clear();
-        MotionEvent move = event(MOVE, 12, 24, MotionEvent.TOOL_TYPE_STYLUS, 0);
-        move.addBatch(1500, 11, 22, 0.5f, 1, 0);
+        MotionEvent move = event(MOVE, 11, 22, MotionEvent.TOOL_TYPE_STYLUS, 0);
+        // The sample added last is the event's own; the one before it becomes its history.
+        move.addBatch(1500, 12, 24, 0.5f, 1, 0);
         dispatch(pen, seen, move);
         require(seen.size() == 1, "a Samsung move passed " + seen.size() + " events");
         Seen s = seen.get(0);

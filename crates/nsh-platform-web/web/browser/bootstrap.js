@@ -3050,6 +3050,29 @@
 			const decoder = new TextDecoder();
 			const bytes = (ptr, length) => new Uint8Array(memory().buffer, ptr >>> 0, length >>> 0);
 			const text = (ptr, length) => decoder.decode(bytes(ptr, length));
+			const names = /* @__PURE__ */ new Map();
+			let heap = /* @__PURE__ */ new Uint8Array(0);
+			const fieldName = (ptr, length) => {
+				const known = names.get(ptr);
+				if (known !== void 0 && known.length === length) {
+					const { buffer } = memory();
+					if (heap.buffer !== buffer) heap = new Uint8Array(buffer);
+					let i = 0;
+					while (i < length && heap[ptr + i] === known.charCodeAt(i)) i++;
+					if (i === length) return known;
+				}
+				const name = text(ptr, length);
+				if (length <= 32 && name.length === length) {
+					if (names.size === 1024) names.clear();
+					names.set(ptr, name);
+				}
+				return name;
+			};
+			let words = /* @__PURE__ */ new Uint32Array(0);
+			const u32s = () => {
+				const { buffer } = memory();
+				return words.buffer === buffer ? words : words = new Uint32Array(buffer);
+			};
 			let scratch = /* @__PURE__ */ new Uint8Array(1024), view = new DataView(scratch.buffer);
 			let packed = -1, packedMode = 0, packedLength = 0, packing = false;
 			let jsonHandle = -1, jsonBytes = null, jsonEncoding = false;
@@ -3135,6 +3158,34 @@
 				view.setUint32(0, count, true);
 				return at;
 			};
+			const drop = (id) => {
+				if (id !== 4294967295) this.release(id);
+			};
+			const takeItems = (to, at, count) => {
+				const out = to === 0 ? [] : this.get(to), ids = u32s(), end = at + count;
+				try {
+					for (; at < end; at++) {
+						out.push(this.get(ids[at]));
+						this.release(ids[at]);
+					}
+				} finally {
+					for (; at < end; at++) drop(ids[at]);
+				}
+				return to === 0 ? this.put(out) : 0;
+			};
+			const takeArguments = (a, b, c, count) => {
+				try {
+					return this.put(count === 1 ? [this.get(a)] : count === 2 ? [this.get(a), this.get(b)] : [
+						this.get(a),
+						this.get(b),
+						this.get(c)
+					]);
+				} finally {
+					drop(a);
+					drop(b);
+					drop(c);
+				}
+			};
 			return { value: (op, a, b, c, number) => {
 				a >>>= 0;
 				b >>>= 0;
@@ -3153,7 +3204,11 @@
 							return typeof v === "object" ? 7 : typeof v === "bigint" ? 9 : 8;
 						}
 						case 1: return typeof this.get(a) === "boolean" ? Number(this.get(a)) : NaN;
-						case 2: return typeof this.get(a) === "number" ? this.get(a) : NaN;
+						case 2: {
+							const v = this.get(a);
+							if (typeof v !== "number") return NaN;
+							return b !== 0 ? v === v ? 1 : 2 : v === v ? v : EXCEPTION;
+						}
 						case 3: {
 							const v = this.get(a);
 							return typeof v === "string" ? v.length : NaN;
@@ -3161,8 +3216,10 @@
 						case 4: {
 							const v = this.get(a);
 							if (typeof v !== "string") return NaN;
-							const to = bytes(b, c), n = v.length;
-							if (n <= 32 && n <= c) {
+							const n = v.length;
+							if (n > c) return -n;
+							const to = bytes(b, c);
+							if (n <= 32) {
 								let i = 0;
 								for (let code; i < n && (code = v.charCodeAt(i)) < 128; i++) to[i] = code;
 								if (i === n) return n;
@@ -3176,7 +3233,7 @@
 							return 0;
 						case 7: return Array.isArray(this.get(a)) ? this.get(a).length : NaN;
 						case 8: return this.put(this.get(a)[b]);
-						case 9: return this.put(this.get(a)?.[text(b, c)]);
+						case 9: return this.put(this.get(a)?.[number ? fieldName(b, c) : text(b, c)]);
 						case 10: return this.put(Object.keys(this.get(a)));
 						case 11: try {
 							return Date.prototype.getTime.call(this.get(a));
@@ -3203,14 +3260,8 @@
 						case 18: return this.put(number);
 						case 19: return this.put(text(b, c));
 						case 20: return this.put(bytes(b, c).slice());
-						case 21: {
-							const ids = new Uint32Array(memory().buffer, b, c).slice();
-							try {
-								return this.put(Array.from(ids, (id) => this.get(id)));
-							} finally {
-								for (const id of ids) if (id !== 4294967295) this.release(id);
-							}
-						}
+						case 21: return c === 0 ? this.put([]) : takeItems(a, b >>> 2, c);
+						case 22: return takeArguments(a, b, c, number);
 						case 23: return this.put({});
 						case 24:
 							Object.defineProperty(this.get(a), this.get(b), {
@@ -4545,23 +4596,33 @@
 					if (typeof render !== "function") return;
 					return reactive.root((dispose) => {
 						const signal = typeof func === "function" ? reactive.signal(value) : void 0;
-						const holder = dom.rt.element(isInline ? "text" : "view");
-						dom.rt.prop(holder, "componentRender", `${prop}\x1f${key}`);
+						const newHolder = () => {
+							const holder = dom.rt.element(isInline ? "text" : "view");
+							dom.rt.prop(holder, "componentRender", `${prop}\x1f${key}`);
+							return holder;
+						};
+						const place = (holder, value) => {
+							dom.rt.append(current.node, holder);
+							let entries = current.renders.get(prop);
+							if (!entries) current.renders.set(prop, entries = /* @__PURE__ */ new Map());
+							entries.set(key, {
+								holder,
+								dispose,
+								value,
+								inline: isInline
+							});
+						};
+						const holder = newHolder();
 						try {
 							dom.rt.insert(holder, reactive.untracked(() => signal ? render(propsOf(signal)) : spread ? render(...value) : render(value)));
-							dom.rt.append(current.node, holder);
+							place(holder, signal);
 						} catch (error) {
 							dispose();
+							try {
+								place(newHolder());
+							} catch {}
 							throw error;
 						}
-						let entries = current.renders.get(prop);
-						if (!entries) current.renders.set(prop, entries = /* @__PURE__ */ new Map());
-						entries.set(key, {
-							holder,
-							dispose,
-							value: signal,
-							inline: isInline
-						});
 					});
 				}));
 			},
@@ -5939,6 +6000,7 @@
 						"backdropStyle",
 						"backdropClass",
 						"backdropTestID",
+						"backdropMacos",
 						"open",
 						"animation",
 						"onOpen",
@@ -5998,31 +6060,33 @@
 
 //#endregion
 //#region ../nsh-platform-web/web/browser/keymap.js
-	const ACTION_IDS = 4026531840;
+	const ACTION_IDS = 1 << 30;
 	function createKeymap(invoke, reactive, dom, platform, wake, hot) {
-		let next = 1, entries = [], nextHandler = 1, actionKeys = [];
-		const actions = /* @__PURE__ */ new Map(), handlers = [];
-		const call = (op, args) => {
+		let next = 1, entries = [], handlers = [];
+		let made = false;
+		const call = (name, op, args) => {
 			try {
 				const result = invoke(op, args);
 				wake();
 				return result;
 			} catch (error) {
-				throw new TypeError(error.message);
+				throw new TypeError(`keymap.${name}: ${error.message}`);
 			}
 		};
-		const send = (list) => {
-			const keys = [...actions.values()].filter((b) => b.context == null && b.name != null && handlers.some((h) => h.name === b.name)).map((b) => b.text);
-			const table = keys.map((text, i) => [
-				text,
-				ACTION_IDS + i,
-				void 0,
-				false,
-				false,
-				false,
-				false
+		const label = (name, text) => call(name, 450, [String(text), !!platform.appleKeyboard]);
+		const actions = (name, op, a, b, c) => {
+			const result = call(name, op, [
+				a,
+				b,
+				c,
+				!!platform.appleKeyboard,
+				made
 			]);
-			const result = call(451, [[...table, ...list.map((e) => [
+			made = true;
+			return result;
+		};
+		const send = (name, list, named = handlers) => {
+			const rows = list.map((e) => [
 				e.text,
 				e.id,
 				e.when,
@@ -6030,9 +6094,9 @@
 				e.passThrough,
 				e.forFocus,
 				e.overFocused
-			])], !!platform.appleKeyboard]);
-			actionKeys = keys;
-			return result;
+			]);
+			if (named.length) actions(name, 455, named.map((h) => h.name), rows);
+			else call(name, 451, [rows, !!platform.appleKeyboard]);
 		};
 		const undo = (remove) => {
 			if (reactive.getOwner()) reactive.cleanup(remove);
@@ -6040,12 +6104,10 @@
 		};
 		dom.rootProp("onKeyCommand", (id) => {
 			if (id >= ACTION_IDS) {
-				const keystroke = actionKeys[id - ACTION_IDS];
-				const action = [...actions.values()].find((b) => b.context == null && b.text === keystroke)?.name;
-				const handler = [...handlers].reverse().find((h) => h.name === action);
-				if (handler) handler.handler({
+				const [action, args, keystroke] = actions("onAction", 456, id - ACTION_IDS) ?? [];
+				handlers.findLast((h) => h.name === action)?.handler({
 					action,
-					args: void 0,
+					args,
 					keystroke
 				});
 				return;
@@ -6055,29 +6117,14 @@
 		});
 		return {
 			label(text) {
-				return call(450, [String(text), !!platform.appleKeyboard]);
+				return label("label", text);
 			},
 			bind(first, handler, options) {
 				if ((first === null || typeof first !== "object") && (typeof handler === "string" || handler === null)) {
-					if (first == null) throw new TypeError("keymap.bind: expected a keystroke or object of handlers");
-					if (handler === "") throw new TypeError("keymap.bind: an action name cannot be empty");
-					if (options != null && typeof options !== "object") throw new TypeError("keymap.bind: options must be an object");
-					const text = String(first), context = options?.context == null ? void 0 : String(options.context);
-					const key = `${context ?? ""}\0${call(450, [text, !!platform.appleKeyboard])}`;
-					const before = actions.has(key), previous = actions.get(key);
-					actions.delete(key);
-					actions.set(key, {
-						text,
-						name: handler,
-						context
-					});
-					try {
-						send(entries);
-					} catch (error) {
-						actions.delete(key);
-						if (before) actions.set(key, previous);
-						throw error;
-					}
+					const context = options?.context;
+					actions("bind", 453, String(first), handler, context == null ? void 0 : String(context));
+					label("bind", first);
+					if (handlers.length) send("bind", entries);
 					return;
 				}
 				let pairs;
@@ -6107,13 +6154,13 @@
 					};
 				});
 				const updated = [...entries, ...added];
-				send(updated);
+				send("bind", updated);
 				entries = updated;
 				let removed = false;
 				const unbind = () => {
 					if (removed) return;
 					const remaining = entries.filter((entry) => !added.includes(entry));
-					send(remaining);
+					send("bind", remaining);
 					entries = remaining;
 					removed = true;
 					hot?.forgetUndo(unbind);
@@ -6121,22 +6168,26 @@
 				undo(unbind);
 				return unbind;
 			},
+			load(table) {
+				actions("load", 452, typeof table === "string" ? table : String(JSON.stringify(table)));
+				if (handlers.length) send("load", entries);
+			},
+			keystrokesFor(name) {
+				return actions("keystrokesFor", 454, String(name));
+			},
 			onAction(name, handler) {
-				if (typeof name !== "string" || name === "") throw new TypeError("keymap.onAction: expected an action name");
 				if (typeof handler !== "function") throw new TypeError("keymap.onAction: the handler is not a function");
 				const entry = {
-					id: nextHandler++,
-					name,
+					name: String(name),
 					handler
-				};
-				handlers.push(entry);
-				send(entries);
-				let removed = false;
+				}, added = [...handlers, entry];
+				send("onAction", entries, added);
+				handlers = added;
 				const remove = () => {
-					if (removed) return;
-					handlers.splice(handlers.indexOf(entry), 1);
-					send(entries);
-					removed = true;
+					const remaining = handlers.filter((h) => h !== entry);
+					if (remaining.length === handlers.length) return;
+					send("onAction", entries, remaining);
+					handlers = remaining;
 					hot?.forgetUndo(remove);
 				};
 				undo(remove);
@@ -6315,6 +6366,11 @@
 				setTheme(theme) {
 					write(406, [theme]);
 					tokens.update((value) => value + 1);
+				},
+				setSnapToWindowMargin(points) {
+					if (!Number.isFinite(points) || points < 0) throw new TypeError("setSnapToWindowMargin: expected a number of points, 0 or more");
+					dom.rootProp("snapToWindowMargin", points);
+					wake();
 				}
 			},
 			insets,
@@ -7361,6 +7417,9 @@
 			displays: () => [],
 			Menu: {
 				setApplicationMenu() {},
+				setDockMenu() {},
+				setMenuBar() {},
+				perform() {},
 				popup: () => Promise.resolve()
 			},
 			Tray: { set() {} },
@@ -7370,6 +7429,12 @@
 				unregisterAll() {}
 			}
 		});
+		const childless = /* @__PURE__ */ new Set([
+			"webview",
+			"video",
+			"screeneffect",
+			"screentransition"
+		]);
 		for (const [name, tag] of Object.entries({
 			View: "view",
 			Text: "text",
@@ -7378,12 +7443,16 @@
 			Image: "image",
 			WebView: "webview",
 			Video: "video",
-			Shader: "shader"
+			Shader: "shader",
+			ShaderEffect: "shadereffect",
+			ShaderTransition: "shadertransition",
+			ScreenEffect: "screeneffect",
+			ScreenTransition: "screentransition"
 		})) {
 			const Component = (props) => {
 				const node = dom.rt.element(tag);
 				dom.rt.spread(node, props);
-				if ("children" in props) dom.rt.insert(node, () => props.children);
+				if ("children" in props && !childless.has(tag)) dom.rt.insert(node, () => props.children);
 				return node;
 			};
 			nsh[name] = Object.assign(Component, nsh[name]);
@@ -7434,6 +7503,24 @@
 		};
 		const mobile = modules.exports.get("nsh/mobile") ?? {};
 		mobile.InputAccessoryView = () => null;
+		mobile.setSupportedOrientations = (orientations) => {
+			const names = [
+				"portrait",
+				"portrait-upside-down",
+				"landscape",
+				"landscape-left",
+				"landscape-right"
+			];
+			if (!Array.isArray(orientations) || ![...orientations].every((name) => names.includes(name))) throw new TypeError("setSupportedOrientations: expected a list of orientation names");
+		};
+		mobile.Icon = (props) => {
+			const icon = {};
+			for (const key of ["svg", "symbol"]) {
+				const value = props?.[key];
+				if (typeof value === "string") icon[key] = value;
+			}
+			return icon;
+		};
 		modules.exports.set("nsh/mobile", mobile);
 		const base = modules.exports.get("nsh/base");
 		if (base) base.Input = (props) => {

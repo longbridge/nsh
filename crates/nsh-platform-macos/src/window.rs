@@ -824,7 +824,6 @@ pub(crate) fn root_view(surface: &Surface, id: NodeId) -> Option<NshView> {
 /// The surface's window that has the keyboard: its key window, else (an
 /// app in the background has none) the frontmost of its windows on the
 /// screen, else the main window.
-#[cfg(feature = "dev")]
 pub(crate) fn key_window(surface: &Surface) -> Option<Retained<NSWindow>> {
     let main = surface.root.ns().window();
     let own: Vec<Retained<NSWindow>> = surface
@@ -2142,7 +2141,9 @@ fn open_window(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
 }
 
 /// Places a new window: at `position`, on `display`, by its `kind` and
-/// over its parent.
+/// over its parent. Without a parent it goes by the app's window in front:
+/// the main window is the hidden host of an app that opens its own, and
+/// stays where the app started.
 fn place(
     surface: &Surface,
     window: &NSWindow,
@@ -2155,19 +2156,27 @@ fn place(
     let screen = display
         .and_then(|d| crate::window_state::screen(mtm, d))
         .or_else(|| parent.and_then(|p| p.screen()))
-        .or_else(|| surface.root.ns().window().and_then(|w| w.screen()))
+        .or_else(|| key_window(surface).and_then(|w| w.screen()))
         .or_else(|| NSScreen::mainScreen(mtm));
     let Some(position) = opening_position(position, kind, parent.is_some(), display.is_some())
     else {
-        // Cascaded from the parent's (or the main window's) top left.
+        // Cascaded from the parent's (or the front window's) top left.
         let step = CASCADE * (surface.windows.borrow().len() % 8 + 1) as f64;
         let from = parent
             .map(|p| p.frame())
-            .or_else(|| surface.root.ns().window().map(|w| w.frame()));
+            .or_else(|| key_window(surface).map(|w| w.frame()));
         let top_left = from.map_or(NSPoint::new(step, step), |f| {
             NSPoint::new(f.origin.x + step, f.origin.y + f.size.height - step)
         });
         window.setFrameTopLeftPoint(top_left);
+        // The window it goes by may be at an edge, and AppKit keeps only a
+        // window with a title bar on the screen.
+        if let Some(screen) = screen {
+            window.setFrameOrigin(crate::window_state::within(
+                window.frame(),
+                screen.visibleFrame(),
+            ));
+        }
         return;
     };
     match position {
@@ -2189,7 +2198,7 @@ fn place(
 
 /// Where a window opens: the app's `position` (`WindowOptions`'
 /// `default_position`) when it gives one, else its kind's default; `None`
-/// cascades it from its parent's (or the main window's) top left. Kept
+/// cascades it from its parent's (or the front window's) top left. Kept
 /// apart from placing the window, so a default is never chosen, and
 /// applied, over the app's position.
 fn opening_position(

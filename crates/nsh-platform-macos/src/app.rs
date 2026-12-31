@@ -26,8 +26,8 @@ use objc2_app_kit::{
     NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_foundation::{
-    NSAppleEventManager, NSArray, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect,
-    NSSize, NSString, NSURL,
+    NSAppleEventDescriptor, NSAppleEventManager, NSAppleEventManagerSuspensionID, NSArray,
+    NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSURL,
 };
 
 use crate::{
@@ -91,18 +91,24 @@ fn register_app_components(components: &crate::native::Components) {
 }
 
 /// The UI sets engines serve: [`set_ui_sets`]'s, else `nsh/base`'s core
-/// part only. A Rust app makes `nsh/base`'s components by type, so
-/// registering every part would link every component into its binary;
-/// hosts that run JS register the sets their code imports.
+/// part when JS is enabled (or empty for pure-Rust builds, where components
+/// are instantiated directly by Rust type so unused components dead-strip).
 pub(crate) fn ui_sets() -> Vec<nsh_core::element::Registry> {
     UI_SETS
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone()
         .unwrap_or_else(|| {
-            vec![nsh_base::registry_of([
-                nsh_base::parts::core as nsh_base::parts::Part
-            ])]
+            #[cfg(feature = "js")]
+            {
+                vec![nsh_base::registry_of([
+                    nsh_base::parts::core as nsh_base::parts::Part
+                ])]
+            }
+            #[cfg(not(feature = "js"))]
+            {
+                Vec::new()
+            }
         })
 }
 
@@ -771,6 +777,8 @@ struct Running {
 struct QuitRequests {
     /// `Some(true)` also owes AppKit a termination reply.
     pending: Option<bool>,
+    /// The quit events of other processes that wait for the same answer.
+    events: Vec<QuitEvent>,
     serial: u64,
 }
 
@@ -1030,6 +1038,24 @@ define_class!(
         fn did_finish_launching(&self, _notification: &NSNotification) {
             LAUNCHED.set(true);
             start_pending();
+            // Defer Services registration and standard menu bar creation to a
+            // post-launch main-queue turn so they never delay the first frame.
+            dispatch2::DispatchQueue::main().exec_async(|| {
+                let Some(mtm) = MainThreadMarker::new() else {
+                    return;
+                };
+                let surface = RUNNING.with(|r| {
+                    r.borrow()
+                        .as_ref()
+                        .map(|running| running.view.surface().clone())
+                });
+                let Some(surface) = surface else {
+                    return;
+                };
+                let app = NSApplication::sharedApplication(mtm);
+                crate::text::register_services(&app);
+                crate::chrome::show_standard_menu(&surface);
+            });
         }
 
         #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
@@ -1043,7 +1069,9 @@ define_class!(
                 return reply;
             }
             finish_running(app);
-            answer_quit_event();
+            if let Some(event) = QuitEvent::current() {
+                event.answer(true);
+            }
             // The caller owns process termination after run_app returns.
             NSApplicationTerminateReply::TerminateCancel
         }
@@ -1233,7 +1261,18 @@ pub(crate) fn close_main_window(key: u64) -> bool {
 /// With an intercepted system quit pending, runs the engine's cleanup
 /// first, then approves AppKit's process termination instead of returning.
 pub fn quit_app() {
-    dispatch2::DispatchQueue::main().exec_async(|| {
+    exit_app(false);
+}
+
+/// Quits the standalone runner as [`quit_app`] does, and starts the app
+/// again once this process has exited ([`nsh_core::restart`]), unless the
+/// system is already quitting. With no standalone runner this has no effect.
+pub(crate) fn restart_app() {
+    exit_app(true);
+}
+
+fn exit_app(restart: bool) {
+    dispatch2::DispatchQueue::main().exec_async(move || {
         if RUNNING.with(|running| running.borrow().is_some())
             && let Some(mtm) = MainThreadMarker::new()
         {
@@ -1248,22 +1287,9 @@ pub fn quit_app() {
                 stop_running();
                 app.replyToApplicationShouldTerminate(true);
             } else {
+                RESTART.set(restart);
                 finish_running(&app);
             }
-        }
-    });
-}
-
-/// Quits the standalone runner as [`quit_app`] does, and starts the app
-/// again once this process has exited ([`nsh_core::restart`]). With no
-/// standalone runner this has no effect.
-pub(crate) fn restart_app() {
-    dispatch2::DispatchQueue::main().exec_async(|| {
-        if RUNNING.with(|running| running.borrow().is_some())
-            && let Some(mtm) = MainThreadMarker::new()
-        {
-            RESTART.set(true);
-            finish_running(&NSApplication::sharedApplication(mtm));
         }
     });
 }
@@ -1324,7 +1350,8 @@ fn engine_thread_lost_on_main() {
 }
 
 /// Reports a standalone quit request without waiting for the engine.
-/// System requests keep AppKit's termination pending until answered.
+/// System requests keep AppKit's termination pending until answered, and the
+/// quit event of a script waits for the same answer.
 fn ask_quit(system: bool) -> Option<NSApplicationTerminateReply> {
     let request = RUNNING.with(|running| {
         let mut running = running.borrow_mut();
@@ -1334,33 +1361,41 @@ fn ask_quit(system: bool) -> Option<NSApplicationTerminateReply> {
             return None;
         }
         let extended = running.quit_options.system || running.quit_options.main_window_close;
-        let notify = !extended || running.quit_requests.request(system);
-        Some((surface.clone(), notify, running.quit_requests.serial))
+        let requests = &mut running.quit_requests;
+        let notify = requests.request(system) || !extended;
+        // AppKit holds the system's event itself until it has our reply.
+        let event = if system { None } else { QuitEvent::current() };
+        let awaited = system || event.is_some();
+        requests.events.extend(event);
+        Some((surface.clone(), notify, awaited, requests.serial))
     });
-    let (surface, notify, serial) = request?;
+    let (surface, notify, awaited, serial) = request?;
     if notify {
         crate::chrome::ask_quit(&surface);
     }
-    if system {
-        // AppKit gives logout two minutes. Explicitly cancel before that
-        // deadline rather than leaving our pending state behind.
+    if awaited {
+        // AppKit gives logout two minutes, and AppleScript an event as
+        // long. Explicitly cancel before that deadline rather than leaving
+        // our pending state behind.
         let key = surface.key();
         crate::surface::after(110_000, move || {
             let expired = RUNNING.with(|running| {
                 running.borrow().as_ref().is_some_and(|running| {
                     running.view.surface().key() == key
                         && running.quit_requests.serial == serial
-                        && running.quit_requests.pending == Some(true)
+                        && running.quit_requests.pending.is_some()
                 })
             });
             if expired {
                 cancel_quit_request(key);
             }
         });
-        Some(NSApplicationTerminateReply::TerminateLater)
-    } else {
-        Some(NSApplicationTerminateReply::TerminateCancel)
     }
+    Some(if system {
+        NSApplicationTerminateReply::TerminateLater
+    } else {
+        NSApplicationTerminateReply::TerminateCancel
+    })
 }
 
 /// The main close uses either the window's guard or the shared quit
@@ -1401,12 +1436,18 @@ pub(crate) fn pending_quit_request(key: u64) -> Option<u64> {
 
 /// Resolves AppKit's pending request outside a mount or delegate callback.
 pub(crate) fn cancel_quit_request(key: u64) {
-    let system = RUNNING.with(|running| {
+    let (system, events) = RUNNING.with(|running| {
         let mut running = running.borrow_mut();
-        running.as_mut().is_some_and(|running| {
-            running.view.surface().key() == key && running.quit_requests.take()
-        })
+        let ours = |running: &&mut Running| running.view.surface().key() == key;
+        let Some(running) = running.as_mut().filter(ours) else {
+            return Default::default();
+        };
+        let requests = &mut running.quit_requests;
+        (requests.take(), std::mem::take(&mut requests.events))
     });
+    for event in events {
+        event.answer(false);
+    }
     if system {
         dispatch2::DispatchQueue::main().exec_async(move || {
             let mtm = MainThreadMarker::new().unwrap();
@@ -1431,16 +1472,35 @@ fn system_quit() -> bool {
     reason.is_some()
 }
 
-/// Tells the sender of the quit Apple event AppKit is handling, if one
-/// asked, that the app quits. For our `TerminateCancel` AppKit would
-/// answer `userCanceledErr`, which stops a logout, restart or shutdown.
-fn answer_quit_event() {
-    let manager = NSAppleEventManager::sharedAppleEventManager();
-    let event = manager.suspendCurrentAppleEvent();
-    if !event.is_null() {
-        // Resuming sends the reply, which holds no error yet.
-        // SAFETY: the id the manager just returned, used once.
-        unsafe { manager.resumeWithSuspensionID(event) };
+/// A quit Apple event that another process sent, held until its answer is
+/// known. For our `TerminateCancel` AppKit would answer `userCanceledErr` at
+/// once, which fails a script and stops a logout, restart or shutdown.
+struct QuitEvent(NSAppleEventManagerSuspensionID);
+
+impl QuitEvent {
+    /// The one AppKit is handling, if another process asked.
+    fn current() -> Option<Self> {
+        let event = NSAppleEventManager::sharedAppleEventManager().suspendCurrentAppleEvent();
+        (!event.is_null()).then_some(Self(event))
+    }
+
+    /// Tells its sender that the app quits, or that the user cancelled.
+    fn answer(self, quits: bool) {
+        /// `keyErrorNumber`, `'errn'`.
+        const ERROR_NUMBER: u32 = u32::from_be_bytes(*b"errn");
+        /// `userCanceledErr`.
+        const CANCELLED: i32 = -128;
+        let manager = NSAppleEventManager::sharedAppleEventManager();
+        // SAFETY: the id the manager returned, resumed once.
+        unsafe {
+            if !quits {
+                let reply = manager.replyAppleEventForSuspensionID(self.0);
+                let error = NSAppleEventDescriptor::descriptorWithInt32(CANCELLED);
+                let _: () =
+                    msg_send![&reply, setParamDescriptor: &*error, forKeyword: ERROR_NUMBER];
+            }
+            manager.resumeWithSuspensionID(self.0);
+        }
     }
 }
 
@@ -1496,6 +1556,9 @@ fn stop_running() {
         }
         running.view.stop();
         drop(running.window);
+        for event in running.quit_requests.events {
+            event.answer(true);
+        }
     }
 }
 
@@ -1562,7 +1625,6 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
     }
     name_app(&options.title);
     crate::chrome::set_app_name(&options.title);
-    crate::text::register_services(&app);
     let delegate: Retained<Delegate> = unsafe { msg_send![Delegate::alloc(mtm), init] };
     app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
 
@@ -1715,7 +1777,6 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
     if !dev_host {
         start_pending();
     }
-    crate::chrome::show_standard_menu(&view_surface);
     app.run();
     stop_running();
     app.setDelegate(None);

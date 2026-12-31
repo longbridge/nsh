@@ -200,14 +200,23 @@ pub(crate) fn root() -> PathBuf {
 /// table for the names in crash reports; `symbols/<abi>` keeps them whole,
 /// for `ndk-stack`, debuggers, Play Console and the AAR (Gradle strips what
 /// it packages and keeps the symbols itself).
+///
+/// `link_kits`: the distribution's release libraries, each from the one
+/// object of a fat LTO build, with its link kit in `link/<abi>`
+/// ([`cargo_lib_with_kit`]).
 pub(crate) fn build(
     release: bool,
     dev: bool,
     nshs: bool,
     abis: &[String],
     dex_only: bool,
+    link_kits: bool,
     runtime: Option<&RuntimeCrate>,
 ) -> anyhow::Result<PathBuf> {
+    ensure!(
+        !link_kits || (release && !dev && !nshs && runtime.is_none()),
+        "only nsh's own release library has a link kit"
+    );
     let sdk = Sdk::find()?;
     let android_jar = sdk.android_jar()?;
     let profile = if release { "release" } else { "debug" };
@@ -227,9 +236,18 @@ pub(crate) fn build(
         None => root().join("target/android").join(variant),
     };
     if !dex_only {
+        let kits = out.join("link");
+        // `nsh package` would link an app from a kit of older sources.
+        if !link_kits && kits.exists() {
+            fs::remove_dir_all(&kits)?;
+        }
         for abi in abis {
             let triple = triple(abi)?;
-            let so = cargo_lib(&sdk, triple, abi, release, dev, nshs, runtime)?;
+            let kit = link_kits.then(|| kits.join(abi));
+            let so = match &kit {
+                Some(kit) => cargo_lib_with_kit(&sdk, triple, abi, kit)?,
+                None => cargo_lib(&sdk, triple, abi, release, dev, nshs, runtime)?,
+            };
             check_elf(&sdk, &so)?;
             check_exports(&sdk, &so, runtime.is_some())?;
             let dest = out.join("lib").join(abi);
@@ -264,7 +282,7 @@ pub(crate) fn build(
     collect_dirs(&java_dir, &mut inputs)?;
     if !up_to_date(&out.join("classes.dex"), &inputs) || !out.join("classes.jar").exists() {
         let step = term::Step::start("compiling the Java runtime");
-        java(&sdk, &android_jar, &out, &sources)?;
+        java(&sdk, &android_jar, &out, &sources, release)?;
         step.done("compiled the Java runtime");
     }
     term::note(out.strip_prefix(root()).unwrap_or(&out).display());
@@ -506,7 +524,7 @@ pub(crate) fn clippy() -> anyhow::Result<()> {
             "-p",
             "nsh-extra",
             "--features",
-            "nsh-extra/camera,nsh-extra/location,nsh-extra/share,nsh-extra/speech",
+            "nsh-extra/camera,nsh-extra/location,nsh-extra/photos,nsh-extra/share,nsh-extra/speech",
             "--target",
             "aarch64-linux-android",
             "--all-targets",
@@ -572,6 +590,47 @@ fn cargo_lib(
         .join("libnsh.so"))
 }
 
+/// The release `libnsh.so` for `triple`, linked from the one object of a fat
+/// LTO build, and its link kit written to `kit` (#1644): the objects and
+/// static libraries of that link, with `link.rsp`. `nsh package` links it
+/// again with only the parts an app uses, in a second and with no NDK.
+///
+/// Only the `cdylib` is built: Cargo does no LTO for a library that is an
+/// `rlib` as well, as `nsh-platform-android` is in a plain build.
+fn cargo_lib_with_kit(sdk: &Sdk, triple: &str, abi: &str, kit: &Path) -> anyhow::Result<PathBuf> {
+    let built = crate::cargo::target_dir()?.join(triple).join("release");
+    let library = built.join("libnsh.so");
+    let link_args = built.join("libnsh.link-args.txt");
+    // Only rustc prints the link's arguments, and Cargo runs it again for new
+    // arguments, not for a library or a file that is gone: these are new each
+    // time, so the library, its objects and the file are of one build.
+    let build = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+    if link_args.exists() {
+        fs::remove_file(&link_args)?;
+    }
+    let mut cmd = ndk_cargo(sdk, triple, "rustc");
+    // `--config` wins over the release workflow's `CARGO_PROFILE_RELEASE_*`.
+    cmd.args(["--release", "-p", "nsh-platform-android", "--lib"])
+        .args(["--crate-type", "cdylib", "--target", triple])
+        .args(["--features", "link-gates"])
+        .args(["--config", "profile.release.lto=\"fat\""])
+        .args(["--config", "profile.release.codegen-units=1"])
+        .args(["--", "-C", "save-temps", "--print"])
+        .arg(format!("link-args={}", link_args.display()))
+        .args(["--cfg", &format!("nsh_link_kit=\"{}\"", build.as_nanos())]);
+    term::cargo(&mut cmd, &format!("libnsh.so for {abi}"))?;
+    let step = term::Step::start(format!("making the link kit for {abi}"));
+    term::run(
+        Command::new("node")
+            .arg(root().join("crates/nsh-platform-android/script/link-kit.js"))
+            .arg(&link_args)
+            .arg(sdk.toolchain().join("bin/llvm-ar"))
+            .arg(kit),
+    )?;
+    step.done(format!("made the link kit for {abi}"));
+    Ok(library)
+}
+
 /// Whether `file` exists and is newer than each of `sources`.
 fn up_to_date(file: &Path, sources: &[PathBuf]) -> bool {
     let modified = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).ok();
@@ -583,8 +642,16 @@ fn up_to_date(file: &Path, sources: &[PathBuf]) -> bool {
         .all(|s| modified(s).is_some_and(|m| m <= built))
 }
 
-/// Compiles the Java runtime (`sources`) to `out/classes.dex`.
-fn java(sdk: &Sdk, android_jar: &Path, out: &Path, sources: &[PathBuf]) -> anyhow::Result<()> {
+/// Compiles the Java runtime (`sources`) to `out/classes.dex`; for `release`
+/// in d8's release mode, whose code is smaller (the line numbers of stack
+/// traces stay).
+fn java(
+    sdk: &Sdk,
+    android_jar: &Path,
+    out: &Path,
+    sources: &[PathBuf],
+    release: bool,
+) -> anyhow::Result<()> {
     let classes = out.join("classes");
     if classes.exists() {
         fs::remove_dir_all(&classes)?;
@@ -628,6 +695,9 @@ fn java(sdk: &Sdk, android_jar: &Path, out: &Path, sources: &[PathBuf]) -> anyho
         .arg("--output")
         .arg(out)
         .arg(&jar);
+    if release {
+        d8.arg("--release");
+    }
     // `d8.bat` runs the `java` it finds on the PATH: the JDK's bin first.
     if let Some(home) = env::var_os("JAVA_HOME").map(PathBuf::from) {
         let mut paths = vec![home.join("bin")];
@@ -731,7 +801,7 @@ pub(crate) fn embed(options: EmbedOptions) -> anyhow::Result<PathBuf> {
         &[(false, "nsh.aar"), (true, "nsh-dev.aar")]
     };
     for &(dev, name) in variants {
-        let built = build(true, dev, false, &abis, false, runtime.as_ref())?;
+        let built = build(true, dev, false, &abis, false, false, runtime.as_ref())?;
         let aar = out.join(name);
         make_aar(&built, &abis, dev, &aar)?;
         term::done(format!(
@@ -794,11 +864,17 @@ pub(crate) fn make_aar(built: &Path, abis: &[String], dev: bool, aar: &Path) -> 
     <!-- The default network's callback (`network()`). -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- Text actions (Translate and the like) the selection menu offers,
-        as TextView's: Android 11+ hides other apps' activities otherwise. -->
+        as TextView's, and the apps a file of no known type opens in
+        (`SystemUi.openPath`): Android 11+ hides other apps' activities
+        otherwise. -->
     <queries>
         <intent>
             <action android:name="android.intent.action.PROCESS_TEXT" />
             <data android:mimeType="text/plain" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="content" android:mimeType="application/octet-stream" />
         </intent>
     </queries>{}
 </manifest>
@@ -972,13 +1048,16 @@ mod tests {
         fs::remove_dir_all(platforms.parent().unwrap()).unwrap();
     }
 
-    /// A runtime crate's library is linked as the official one.
+    /// A runtime crate's library is linked as the official one. The gates of
+    /// the link kit are not among its arguments: only nsh's own release library
+    /// has a kit (`build`), and without `link-gates` nothing refers to a gate.
     #[test]
     fn runtime_crates_link_as_the_platform_crate() {
         let build_rs =
             fs::read_to_string(super::root().join("crates/nsh-platform-android/build.rs")).unwrap();
         let official: Vec<&str> = build_rs
             .lines()
+            .filter(|line| !line.contains("--defsym="))
             .filter_map(|line| {
                 line.trim()
                     .strip_prefix("println!(\"cargo:rustc-link-arg-cdylib=")

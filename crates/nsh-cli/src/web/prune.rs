@@ -429,6 +429,10 @@ struct Module<'a> {
     func_names: Vec<(u32, &'a str)>,
     code_relocs: Vec<RelocationEntry>,
     data_relocs: Vec<DataReloc>,
+    /// The functions each defined function's body names directly, read once
+    /// from its operators: wasm-ld does not always relocate a call, so the
+    /// relocations alone do not say what a body reaches.
+    body_calls: std::cell::OnceCell<Vec<Vec<u32>>>,
 }
 
 /// What [`Module::mark`] found reachable.
@@ -772,6 +776,47 @@ impl<'a> Module<'a> {
         }
     }
 
+    /// The function indices a defined function's body names directly
+    /// (`call`, `return_call` and `ref.func`), with the range of each index
+    /// in the body (its size byte left out).
+    fn body_func_refs(&self, defined: usize) -> anyhow::Result<Vec<(Range<usize>, u32)>> {
+        let range = self.bodies[defined].clone();
+        let reader = wasmparser::BinaryReader::new(&self.wasm[range.clone()], 0);
+        let mut ops = wasmparser::FunctionBody::new(reader).get_operators_reader()?;
+        let mut refs = Vec::new();
+        while !ops.eof() {
+            let start = ops.original_position() as usize;
+            let func = match ops.read()? {
+                Operator::Call { function_index }
+                | Operator::ReturnCall { function_index }
+                | Operator::RefFunc { function_index } => function_index,
+                _ => continue,
+            };
+            // These operators' only immediate is the function index, right
+            // after the opcode.
+            refs.push((start + 1..ops.original_position() as usize, func));
+        }
+        Ok(refs)
+    }
+
+    /// The functions each defined function's body names directly, in the
+    /// order the bodies appear.
+    fn body_calls(&self) -> anyhow::Result<&[Vec<u32>]> {
+        if let Some(calls) = self.body_calls.get() {
+            return Ok(calls);
+        }
+        let mut all = Vec::with_capacity(self.bodies.len());
+        for defined in 0..self.bodies.len() {
+            all.push(
+                self.body_func_refs(defined)?
+                    .into_iter()
+                    .map(|(_, func)| func)
+                    .collect(),
+            );
+        }
+        Ok(self.body_calls.get_or_init(|| all))
+    }
+
     /// The relocations in each defined function's body.
     fn body_relocs(&self) -> anyhow::Result<Vec<Range<usize>>> {
         let offsets = |body: &Range<usize>| {
@@ -826,6 +871,7 @@ impl<'a> Module<'a> {
         loop {
             let entries: &[RelocationEntry];
             let data_entries: &[DataReloc];
+            let mut calls: &[u32] = &[];
             if let Some(func) = funcs.pop() {
                 if std::mem::replace(&mut live.funcs[func as usize], true) {
                     continue;
@@ -835,6 +881,7 @@ impl<'a> Module<'a> {
                 };
                 entries = &self.code_relocs[body_relocs[defined as usize].clone()];
                 data_entries = &[];
+                calls = &self.body_calls()?[defined as usize];
             } else if let Some(range @ (_, start, end, _)) = ranges.pop() {
                 live.data.push(range);
                 let lo = self.data_relocs.partition_point(|r| r.address < start);
@@ -844,6 +891,7 @@ impl<'a> Module<'a> {
             } else {
                 break;
             }
+            funcs.extend_from_slice(calls);
             let all = entries
                 .iter()
                 .chain(data_entries.iter().map(|reloc| &reloc.entry));
@@ -911,6 +959,7 @@ impl<'a> Module<'a> {
                 let Some(defined) = func.checked_sub(self.imported_funcs) else {
                     continue;
                 };
+                funcs.extend_from_slice(&self.body_calls()?[defined as usize]);
                 self.code_relocs[body_relocs[defined as usize].clone()].to_vec()
             } else if let Some((start, end)) = ranges.pop() {
                 let lo = self.data_relocs.partition_point(|r| r.address < start);
@@ -1311,7 +1360,7 @@ pub(super) mod tests {
         // `a` calls the function that was 2, now 1, and loads `d0` where it
         // was: nothing moves.
         assert_eq!(read_uleb5(&main.bodies[0][2..]), 1);
-        assert_eq!(read_sleb5(&main.bodies[0][9..]), 1040);
+        assert_eq!(read_sleb5(&main.bodies[0][5..]), 1040);
         // Function 2 keeps slot 2; slot 1 is `b`'s, filled by its module.
         assert_eq!(read_sleb5(&main.bodies[1][2..]), 2);
         assert_eq!(main.elements, [(2, vec![1])]);

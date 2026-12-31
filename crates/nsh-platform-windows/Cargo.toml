@@ -115,3 +115,5 @@ nsh-extra = { path = "../nsh-extra", features = ["share", "speech", "location"] 
 name = "nshs_run"
 required-features = ["nshs"]
 test = false
+# Text inserted as an input method does (`src/text_input.rs`'s tests).
+windows = { workspace = true, features = ["Win32_UI_TextServices"] }

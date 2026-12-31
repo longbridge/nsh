@@ -1,10 +1,10 @@
 //! Offline builds of an app's Rust (`nsh vendor`, `--offline`).
 //!
 //! `nsh vendor`, run once with a network, writes the generated workspace
-//! (`.nsh/rust`, with the GPUI and terminal hosts' own) and runs
-//! `cargo vendor` over it and the app's crates into `<app>/.nsh/vendor`,
-//! with the source replacement Cargo prints for it (`config.toml`).
-//! A build with `--offline` then runs every
+//! (`.nsh/rust-describe`, with the GPUI and terminal hosts' own, and a Rust
+//! app's of `nsh test`) and runs `cargo vendor` over them and the app's
+//! crates into `<app>/.nsh/vendor`, with the source replacement Cargo
+//! prints for it (`config.toml`). A build with `--offline` then runs every
 //! Cargo it starts offline, and with that replacement when the app has
 //! one: the crates come from the vendored directory, never the network.
 
@@ -16,7 +16,7 @@ use std::{
 
 use anyhow::Context as _;
 
-use super::{RustApp, cargo};
+use super::{RustApp, cargo, of};
 
 /// The vendored sources of an app, below its directory.
 pub(crate) const DIR: &str = ".nsh/vendor";
@@ -44,6 +44,11 @@ pub(crate) fn go_offline(app_dir: &Path) -> anyhow::Result<()> {
     };
     let _ = OFFLINE.set(config);
     Ok(())
+}
+
+/// Whether this command builds with no network ([`go_offline`]).
+pub(crate) fn is_offline() -> bool {
+    OFFLINE.get().is_some()
 }
 
 /// The configuration of the vendored sources in `dir`, made to name `dir`
@@ -126,18 +131,35 @@ impl RustApp {
             .map(|c| c.dir().join("Cargo.toml"))
             .filter(|m| m.is_file())
             .collect();
-        // The GPUI and terminal hosts' workspaces too, when they resolve
+        let manifest = |ws: PathBuf| ws.join("Cargo.toml");
+        // A Rust app's workspace of `nsh test` too: this one has no crate of
+        // the JS engine its test files run on.
+        let tests = if self.is_rust_root() {
+            of(&self.dir.join("nsh.json"), true, None)?.map(|app| manifest(app.workspace))
+        } else {
+            None
+        };
+        // And the GPUI and terminal hosts' workspaces, when they resolve
         // (an nsh from crates.io before the terminal backend lacks its
-        // crates): without them only those hosts need the network.
+        // crates): without them only those hosts need the network, and
+        // without that of the tests only `nsh test`.
         let hosts: Vec<PathBuf> = [self.gpui_workspace(), self.tui_workspace()]
             .into_iter()
             .filter_map(Result::ok)
-            .map(|ws| ws.join("Cargo.toml"))
+            .map(manifest)
             .collect();
         let step = crate::ui::Step::start("vendoring the app's crates");
-        let mut result = self.cargo_vendor(&out, hosts.iter().chain(&crates));
+        let mut result = self.cargo_vendor(&out, hosts.iter().chain(&tests).chain(&crates));
         if result.is_err() {
+            result = self.cargo_vendor(&out, tests.iter().chain(&crates));
+        }
+        if result.is_err() && tests.is_some() {
             result = self.cargo_vendor(&out, crates.iter());
+            if result.is_ok() {
+                crate::ui::warn(
+                    "the crates of `nsh test` are not vendored: Cargo cannot resolve them with the app's",
+                );
+            }
         }
         let config = result?;
         std::fs::write(out.join(CONFIG), config)

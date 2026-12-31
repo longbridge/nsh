@@ -201,6 +201,9 @@ pub(crate) enum Action {
     /// The distance overlays without a `margin` keep from the window's
     /// edges ([`crate::element::set_snap_to_window_margin`]).
     SnapToWindowMargin(crate::geometry::Points),
+    /// The orientations the screen may take while no page sets its own
+    /// ([`crate::mobile::set_supported_orientations`]).
+    Orientations(u8),
     /// Chooses the application menu's item `id`, as the platform reports
     /// a choice of its menu bar ([`super::desktop::choose_application_menu_item`]).
     ChooseMenuItem(u32),
@@ -335,6 +338,9 @@ pub(crate) enum Action {
     /// the node, with the layout of the last commit; `None`: the pointer
     /// left.
     HoverAt(NodeId, Option<crate::MouseEvent>, AnswerSlot<crate::Cursor>),
+    /// Holds what a pointer down at the page position would press inside
+    /// the node, with the layout of the last commit; `None`: it is up.
+    PressDownAt(NodeId, Option<crate::Point<crate::Points>>),
 }
 
 /// What a sound or a player asks of the core ([`Action::Audio`]).
@@ -638,6 +644,8 @@ pub(crate) struct Executor {
     /// What waits for the views of the commit being made
     /// ([`super::after_render`]).
     rendered: RefCell<Vec<AfterAnswer>>,
+    /// How many rounds rendered ([`super::render_round`]).
+    pub(crate) rounds: std::cell::Cell<u64>,
     /// The engine's sounds ([`super::audio`]).
     pub(crate) sounds: RefCell<super::audio::Sounds>,
 }

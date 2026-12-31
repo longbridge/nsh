@@ -46,6 +46,19 @@ fn Scrolled() -> impl IntoElement {
         .child(at(30., "Second"))
 }
 
+/// Rows side by side, the first furthest right.
+#[component]
+fn RightToLeft() -> impl IntoElement {
+    scroll()
+        .horizontal()
+        .direction(LayoutDirection::Rtl)
+        .w(px(600.))
+        .h(px(40.))
+        .child(row().child(text("First")))
+        .child(row().child(text("Second")))
+        .child(row().child(text("Third")))
+}
+
 /// A button around a scroll view, whose rows stay in reach.
 #[component]
 fn Pressed() -> impl IntoElement {
@@ -84,6 +97,15 @@ pub(super) fn run() {
             ("AXScrollArea", ""),
             ("AXStaticText", "Copy"),
             ("AXStaticText", "Last"),
+        ],
+    );
+    check(
+        Root::of::<RightToLeft>(),
+        &[
+            ("AXScrollArea", ""),
+            ("AXStaticText", "First"),
+            ("AXStaticText", "Second"),
+            ("AXStaticText", "Third"),
         ],
     );
     println!("accessibility ruled rows: ok");

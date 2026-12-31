@@ -297,6 +297,28 @@ fn focus_waits_for_layout_and_for_the_input_to_mount_again() {
 }
 
 #[test]
+fn the_insert_key_reaches_the_program() {
+    let mut app = start_options();
+    app.press("id:open").unwrap();
+    app.press("id:focus").unwrap();
+    app.wait_for("text:focused").unwrap();
+    app.press_key("insert").unwrap();
+    app.wait_for("text:Sent [<ESC>[2~]").unwrap();
+}
+
+#[test]
+fn a_function_key_with_a_modifier_reaches_the_program() {
+    let mut app = start_options();
+    app.press("id:open").unwrap();
+    app.press("id:focus").unwrap();
+    app.wait_for("text:focused").unwrap();
+    app.press_key("shift+f4").unwrap();
+    app.wait_for("text:Sent [<ESC>[1;2S]").unwrap();
+    app.press_key("ctrl+f5").unwrap();
+    app.wait_for("text:Sent [<ESC>[1;2S<ESC>[15;5~]").unwrap();
+}
+
+#[test]
 fn read_only_cancels_focus_blocks_input_and_keeps_replies_and_selectable_history() {
     let mut app = start_options();
     app.press("id:focus").unwrap();
@@ -1157,4 +1179,80 @@ fn typing_or_pasting_while_scrolled_up_returns_to_bottom_and_resumes_following()
     app.idle(Duration::from_millis(100)).unwrap();
     assert!(visible("text:line20")(app.screen()));
     assert!(!visible("text:next1")(app.screen()));
+}
+
+/// A terminal whose cursor blinks as `blink` says, with a button for each
+/// of `OUTPUTS`.
+#[component]
+fn BlinkingShell() -> impl IntoElement {
+    let field = component_ref::<Terminal>();
+    let api = move || field.api::<TerminalApi>().unwrap();
+    let blink = signal(true);
+    let output = |id: &'static str, bytes: &'static [u8]| {
+        view()
+            .test_id(id)
+            .size(px(20.0))
+            .on_press(move || api().write_bytes(bytes))
+    };
+    view()
+        .child(
+            view().w(px(400.0)).h(px(90.0)).child(
+                terminal()
+                    .component_ref(&field)
+                    .cursor_blink(move || blink.get())
+                    .flex_1(),
+            ),
+        )
+        .child(
+            view()
+                .test_id("focus")
+                .size(px(20.0))
+                .on_press(move || api().focus()),
+        )
+        .child(
+            view()
+                .test_id("blink")
+                .size(px(20.0))
+                .on_press(move || blink.update(|b| *b = !*b)),
+        )
+        .child(output("steady", b"\x1b[2 q"))
+        .child(output("blinking", b"\x1b[5 q"))
+        .child(output("default", b"\x1b[0 q"))
+        .child(output("cnorm", b"\x1b[?12l\x1b[?25h"))
+        .child(output("reset", b"\x1bc"))
+}
+
+#[test]
+fn a_program_says_whether_the_cursor_blinks() {
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<BlinkingShell>());
+    config.clock = nsh_engine::Clock::manual(std::time::SystemTime::now());
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("id:terminal-cursor").unwrap();
+    let cursor = app.screen().id("id:terminal-cursor").unwrap();
+    app.press("id:focus").unwrap();
+    // Whether the cursor is hidden at some of the next ticks.
+    let blinks = |app: &mut Headless| {
+        (0..4).fold(false, |seen, _| {
+            app.run_for(Duration::from_millis(550)).unwrap();
+            let nodes = app.screen().layout_nodes();
+            let node = nodes.iter().find(|n| n.id == cursor).unwrap();
+            seen | node.hidden
+        })
+    };
+    assert!(blinks(&mut app), "by default");
+    app.press("id:steady").unwrap();
+    assert!(!blinks(&mut app), "a steady block");
+    app.press("id:default").unwrap();
+    assert!(blinks(&mut app), "the app's default again");
+    // The app turned it off: only a program that asks for it has it.
+    app.press("id:blink").unwrap();
+    assert!(!blinks(&mut app), "off by the app");
+    app.press("id:blinking").unwrap();
+    assert!(blinks(&mut app), "a blinking bar");
+    app.press("id:reset").unwrap();
+    assert!(!blinks(&mut app), "a reset is the app's default");
+    // Showing the cursor as terminfo's `cnorm` does is no such request.
+    app.press("id:blink").unwrap();
+    app.press("id:cnorm").unwrap();
+    assert!(blinks(&mut app), "after cnorm");
 }

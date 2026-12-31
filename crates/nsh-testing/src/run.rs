@@ -183,8 +183,9 @@ pub struct TestRun {
     pub target: Option<HostTarget>,
     /// The web page's host module (`nsh.json` `web.host`, exporting
     /// `createHost(player)`): each app opened headless gets one of its own,
-    /// which answers its `nsh/host` calls and sends its events, and
-    /// `host.available()` is true. `None`: the apps have no host.
+    /// which answers its `nsh/host` calls, may take the URLs it opens and
+    /// sends its events, and `host.available()` is true. `None`: the apps
+    /// have no host.
     pub page_host: Option<PathBuf>,
 }
 
@@ -1228,6 +1229,8 @@ impl Session {
             host.attach(app.engine().control());
             let poster = host.clone();
             app.on_host_post(move |name, args| poster.post(name, args));
+            let opener = host.clone();
+            app.on_open_url(move |id, url, opens| opener.open_url(id, url, opens));
             app.on_host_call(move |id, name, args| host.call(id, name, args));
         }
         if let Some(out) = &self.run.trace {

@@ -18,8 +18,9 @@ mount(() => (
     <Dialog open={true} style={{ flex: 1, paddingTop: 200, backgroundColor: "#ffffff" }}>
       <View
         testID="target"
-        style={{ height: 200, backgroundColor: "#8ab4f8" }}
+        style={{ width: 200, height: 200, backgroundColor: "#8ab4f8" }}
         onFileDragEnter={() => say("enter")}
+        onFileDragOver={(e) => say(`over ${Math.round(e.position.x)},${Math.round(e.position.y)}`)}
         onFileDragLeave={() => say("leave")}
         onFileDrop={(e) => say(`drop ${e.uris.length} ${e.mimeTypes[0]}`)}
       />

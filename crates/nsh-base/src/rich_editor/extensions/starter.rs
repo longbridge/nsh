@@ -278,7 +278,9 @@ pub mod nodes {
                     DomOutputSpec::tag("img")
                         .attr_of("src", "src")
                         .attr_of("alt", "alt")
-                        .attr_of("title", "title"),
+                        .attr_of("title", "title")
+                        .attr_of("width", "width")
+                        .attr_of("height", "height"),
                 ),
                 parse_dom: vec![ParseRule::tag("img[src]").with_get_attrs(|input| {
                     let img = input.element()?;

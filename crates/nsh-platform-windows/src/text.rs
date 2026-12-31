@@ -1155,6 +1155,44 @@ pub(crate) struct ResolvedFamily {
 }
 
 impl ResolvedFamily {
+    /// Whether the family RichEdit draws with has Chinese, Japanese or Korean
+    /// glyphs in its regular face, or cannot be found. Looked up once per
+    /// family and set of registered fonts.
+    pub(crate) fn has_cjk(&self) -> bool {
+        thread_local! {
+            static KNOWN: RefCell<(u64, Vec<(String, bool)>)> = const { RefCell::new((0, Vec::new())) };
+        }
+        let generation = font_generation();
+        KNOWN.with_borrow_mut(|(seen, known)| {
+            if *seen != generation {
+                known.clear();
+                *seen = generation;
+            }
+            if let Some((_, cjk)) = known.iter().find(|(name, _)| *name == self.gdi_name) {
+                return *cjk;
+            }
+            let font = if self.gdi_custom {
+                let name = self.name.to_string_lossy();
+                self.collection
+                    .as_ref()
+                    .and_then(|c| find_matching_font(c, &name, 400, false))
+            } else {
+                let mut system = None;
+                // SAFETY: a COM call with a local out value.
+                let _ = unsafe { crate::gfx::dwrite().GetSystemFontCollection(&mut system, false) };
+                system.and_then(|c| find_matching_font(&c, &self.gdi_name, 400, false))
+            };
+            // A Han character, a kana and a Hangul syllable.
+            let cjk = font.is_none_or(|font| {
+                [0x4E2D, 0x3042, 0xAC00]
+                    .into_iter()
+                    .any(|c| font_has_char(&font, c))
+            });
+            known.push((self.gdi_name.clone(), cjk));
+            cjk
+        })
+    }
+
     pub(crate) fn apply_canvas_presentation(
         &self,
         layout: &IDWriteTextLayout,
@@ -2410,6 +2448,17 @@ enum ReleasePolicy {
 
 fn width_bits(w: f32) -> u32 {
     if w == 0.0 { 0 } else { w.to_bits() }
+}
+
+/// A width as a text is broken at: on a grid of 1/1024 point, as Pango's
+/// units put it on Linux. The sums of a layout in `f32` hand a text the
+/// width it measured less its last bits (47.999996 for 48) where a border
+/// or a padding is no whole point, as a pixel is at 150 % or 175 %, and
+/// DirectWrite breaks a line that is as wide as that to the bit: four
+/// ideographs of 12 points, 48 wide, put their last on a second line.
+fn on_grid(width: f32) -> f32 {
+    const GRID: f32 = 1024.0;
+    (width * GRID).round() / GRID
 }
 
 /// What [`DWriteTextEngine::prepare`] makes.
@@ -4039,6 +4088,7 @@ impl DWriteTextEngine {
     }
 
     fn layout_inner(&self, p: &Prepared, size: Size<Points>, policy: ReleasePolicy) -> TextLayout {
+        let size = Size::new(Points(on_grid(size.width.0)), size.height);
         let Some(grown) = &p.grown else {
             return TextLayout(Arc::new(self.lay_out(p, size, policy, (0, 0.0))));
         };
@@ -4978,7 +5028,7 @@ impl DWriteTextEngine {
     }
 
     fn measure_exact(&self, p: &Prepared, max_width: Option<Points>) -> Size<Points> {
-        let max_width = max_width.map(|m| m.0);
+        let max_width = max_width.map(|m| on_grid(m.0));
         p.pending_measure_width.set(max_width.map(width_bits));
         // A grown text's lines stack on from its pieces', as when typeset whole.
         let mut height = 0.0;
@@ -5799,8 +5849,9 @@ struct Painter<'a> {
     /// their colors and decorations to the text's own pass.
     fill: Option<&'a ID2D1Brush>,
     res: &'a Resources,
-    /// Context world transform, to snap glyph baselines and decorations to
-    /// device pixels under axis-aligned transforms.
+    /// The transform to snap line origins, baselines and decorations to
+    /// device pixels in ([`DrawCx::text_transform`]): the context's world
+    /// transform, less the scales that move.
     transform: Matrix3x2,
     /// Pixels per point.
     scale: f32,
@@ -5965,10 +6016,21 @@ impl Painter<'_> {
                 let rtl = run.rtl();
                 let n = run.glyphs.len();
                 if let (Some(layers), None) = (&run.layers, over) {
+                    // Fixed-palette color emoji layers keep their own colors
+                    // in the main text pass rather than receiving the clipped
+                    // background (avoiding halos and stacked alpha under COLR
+                    // layers); foreground-colored layers (`l.color.is_none()`)
+                    // still paint the clipped background.
+                    if self.fill.is_some() && layers.iter().all(|l| l.color.is_some()) {
+                        continue;
+                    }
                     let first = run.indices.first().copied().unwrap_or(0);
                     let s = style(first);
                     let draw_layers = |s: &ResolvedTextStyle| {
                         for l in layers.iter() {
+                            if self.fill.is_some() && l.color.is_some() {
+                                continue;
+                            }
                             self.glyphs(
                                 &l.face.0,
                                 l.size,
@@ -6726,7 +6788,7 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, state: &ViewState) {
             dc: cx.dc,
             brush: &brush,
             res: &res,
-            transform: cx.transform.to_3x2(),
+            transform: cx.text_transform(),
             scale,
             px: 1.0 / scale,
         };
@@ -6887,6 +6949,9 @@ fn draw_clipped_background(
     layout: &WinLayout,
     y_clip: Option<&YClip>,
 ) {
+    if layout.runs.is_empty() {
+        return;
+    }
     let Some(fill) = crate::decor::text_clip_brush(cx, state) else {
         return;
     };
@@ -6898,7 +6963,7 @@ fn draw_clipped_background(
         dc: cx.dc,
         brush: &brush,
         res: &res,
-        transform: cx.transform.to_3x2(),
+        transform: cx.text_transform(),
         scale,
         px: 1.0 / scale,
     };
@@ -8865,6 +8930,48 @@ mod tests {
         t.no_wrap = true;
         let prepared = engine.prepare(&t);
         assert_eq!(engine.measure(&prepared, Some(px(50.0))), one);
+    }
+
+    #[test]
+    fn a_width_less_its_last_bits_keeps_the_line() {
+        let engine = engine();
+        for (words, size) in [
+            ("\u{5f39}\u{5e55}\u{8bbe}\u{7f6e}", 12.0),
+            ("\u{64ad}\u{653e}\u{5217}\u{8868}", 14.0),
+            ("Settings", 12.0),
+        ] {
+            let mut t = text(&[(words, plain(size))]);
+            let prepared = engine.prepare(&t);
+            let one = engine.measure(&prepared, None);
+            let whole = one.width.0;
+            // What a box with a border of a pixel at 175 % each side
+            // leaves of the width it was made for, and a bit and two less.
+            let border = 1.0 / 1.75_f32;
+            let outer = whole + 16.0 + border + border;
+            for left in [
+                outer - border - 8.0 - 8.0 - border,
+                f32::from_bits(whole.to_bits() - 1),
+                f32::from_bits(whole.to_bits() - 2),
+            ] {
+                assert_eq!(engine.measure(&prepared, Some(px(left))), one, "{words}");
+                let layout = engine.layout(&prepared, Size::new(px(left), one.height));
+                assert_eq!(engine.lines(&layout).len(), 1, "{words} in {left}");
+                assert_eq!(drawn(&t, &layout), words, "in {left}");
+            }
+            // One line of it is not cut to an ellipsis either.
+            t.max_lines = 1;
+            t.ellipsize = EllipsizeMode::Tail;
+            let prepared = engine.prepare(&t);
+            let left = f32::from_bits(whole.to_bits() - 1);
+            let layout = engine.layout(&prepared, Size::new(px(left), one.height));
+            let signs = layout.downcast::<WinLayout>().unwrap().runs.iter();
+            assert_eq!(signs.filter(|r| r.sign).count(), 0, "{words} in {left}");
+            assert_eq!(drawn(&t, &layout), words, "one line in {left}");
+        }
+        assert_eq!(on_grid(47.999_996), 48.0);
+        assert_eq!(on_grid(48.000_004), 48.0);
+        assert_eq!(on_grid(47.5), 47.5);
+        assert!(on_grid(f32::INFINITY).is_infinite());
     }
 
     #[test]

@@ -234,13 +234,13 @@ pub(crate) fn location(
         let view: Option<Retained<objc2_ui_kit::UIView>> = msg_send![interaction, view];
         let view = view?;
         let local: objc2_core_foundation::CGPoint = msg_send![session, locationInView: &*view];
-        Some(view.convertPoint_toView(local, None))
+        Some(view.convertPoint_toView(local, crate::touch::window_of(&view).as_deref()))
     }
 }
 
-/// The directory this drop's copies go to: a new one in the app's
-/// temporary directory, so files of the same name do not collide.
-fn drop_directory() -> Option<std::path::PathBuf> {
+/// The directory the copies of one drop or paste go to: a new one in the
+/// app's temporary directory, so files of the same name do not collide.
+pub(crate) fn drop_directory() -> Option<std::path::PathBuf> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = std::env::temp_dir().join("nsh-drops").join(format!(

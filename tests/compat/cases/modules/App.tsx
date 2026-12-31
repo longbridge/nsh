@@ -27,6 +27,7 @@ import ModI18n from "./mod-i18n";
 import ModIos from "./mod-ios";
 import ModKeymap from "./mod-keymap";
 import ModMobile from "./mod-mobile";
+import ModOrientations from "./mod-orientations";
 import ModPicker from "./mod-picker";
 import ModNotifications from "./mod-notifications";
 import ModMediaSession from "./mod-media-session";
@@ -58,6 +59,7 @@ const cases: Record<string, () => JSX.Element> = {
   "mod-ios": ModIos,
   "mod-keymap": ModKeymap,
   "mod-mobile": ModMobile,
+  "mod-orientations": ModOrientations,
   "mod-picker": ModPicker,
   "mod-notifications": ModNotifications,
   "mod-media-session": ModMediaSession,

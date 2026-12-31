@@ -151,6 +151,9 @@ pub enum AccessibilityRole {
     /// `accessibilityControls`.
     #[prop(rename = "tabpanel")]
     TabPanel,
+    /// A movable divider between two resizable panes (ARIA's focusable
+    /// `separator`, AppKit's `AXSplitter`, AccessKit's `Splitter`).
+    Splitter,
 }
 
 impl AccessibilityRole {
@@ -178,6 +181,7 @@ impl AccessibilityRole {
                 | Self::Adjustable
                 | Self::Spinbutton
                 | Self::Scrollbar
+                | Self::Splitter
         )
     }
 }
@@ -240,6 +244,9 @@ pub struct AccessibilityState {
     /// `aria-invalid`): a field whose text was rejected, a select left
     /// empty that must not be.
     pub invalid: bool,
+    /// User input or selection is required before submission (ARIA's
+    /// `aria-required`).
+    pub required: bool,
 }
 
 /// The value of a range or textual element (`accessibilityValue`).
@@ -480,6 +487,19 @@ pub struct Ripple {
     pub foreground: bool,
 }
 
+/// The view a shown overlay follows in the Tab order
+/// ([`ViewProps::tab_after`]). Only the core makes one, for the backends.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TabAfter {
+    /// Right after this view and before its children.
+    View(crate::NodeId),
+    /// After this list and all in it. The core names no row: a list
+    /// recycles its cells, so another shows its last row with each one a
+    /// scroll brings, and some show none.
+    List(crate::NodeId),
+}
+
 /// Non-style properties of a view that only the platform needs.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ViewProps {
@@ -493,12 +513,11 @@ pub struct ViewProps {
     /// tree for focus, keys, hit testing and accessibility.
     #[doc(hidden)]
     pub beyond_root: bool,
-    /// A shown overlay's place in the Tab order: right after this view
-    /// and before its children, where the app put the overlay (a popover's
-    /// content follows its trigger), not at the end of the root view its
-    /// native view is in. Set by the core; platforms that order Tab
-    /// themselves walk with [`crate::input::tab_order`].
-    pub tab_after: Option<crate::NodeId>,
+    /// A shown overlay's place in the Tab order: where the app put the
+    /// overlay (a popover's content follows its trigger), not at the end of
+    /// the root view its native view is in. Set by the core; platforms that
+    /// order Tab themselves walk with [`crate::input::tab_order`].
+    pub tab_after: Option<TabAfter>,
     /// Tab and screen readers go through the view's children as they are
     /// on screen, along this axis and then across it, instead of in tree
     /// order. The core sets it on a list in its parent's viewport: a list

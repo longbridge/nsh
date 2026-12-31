@@ -23,8 +23,9 @@ use crate::{
 
 /// The largest file `readFile` returns.
 const MAX_READ: usize = 64 * 1024 * 1024;
-/// The most data one `writeFile` writes.
-const MAX_WRITE: usize = 8 * 1024 * 1024;
+/// The most data one `writeFile` writes: what `readFile` returns, so an app
+/// can read back every file it writes.
+const MAX_WRITE: usize = MAX_READ;
 /// Operations one VM may have outstanding.
 const MAX_PENDING: usize = 1024;
 /// File data one VM may hold in flight: data handed to `writeFile` until it
@@ -78,7 +79,8 @@ impl Fs {
     }
 
     /// Writes UTF-8 or Uint8Array bytes, replacing an existing regular
-    /// file; at most 8 MiB.
+    /// file; at most 64 MiB, which count toward the file data in flight
+    /// until they are written.
     pub(crate) fn write_file(
         path: String,
         data: FileData,
@@ -509,15 +511,176 @@ pub(crate) struct Grant {
     within: Vec<(PathBuf, PathBuf)>,
     /// A write creates its root when it does not exist yet.
     write: bool,
-    /// Its root is opened to look names up in, never to list: the folder
-    /// of a file the user pasted or dropped, which the platform may keep
-    /// from the app (on macOS, a screenshot's floating thumbnail is written
-    /// to a folder no app may list, and the drag grants the file alone).
-    search: bool,
     name: String,
     /// The path as the call gave it (an error's `path`).
     path: String,
+    /// The [`UPDATES`] a write is kept out of; none for a read.
+    updates: Option<std::sync::Arc<Updates>>,
 }
+
+/// The directory in the app's data directory that NSH keeps installed updates
+/// and their record in. Apps may read it and never write it, whatever
+/// `capabilities.fs.write` grants: NSH runs what it finds there.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const UPDATES: &str = "updates";
+
+/// Whether `path`, absolute, is the [`UPDATES`] of the data directory `data`,
+/// or in it, or, when `moved`, above it. Told by what the disk has there, not
+/// by the text; a link as the last component is itself.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn is_kept(data: &Path, path: &Path, moved: bool) -> bool {
+    Updates::of(data).hold(&unlinked(path), moved)
+}
+
+/// `path` with its links resolved but the last component, when that is one.
+#[cfg(not(target_arch = "wasm32"))]
+fn unlinked(path: &Path) -> PathBuf {
+    let link = std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_symlink());
+    let real = match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) if link => resolved(parent).map(|p| p.join(name)),
+        _ => resolved(path),
+    };
+    // Nothing can be written through what the disk does not resolve: its text
+    // is enough.
+    real.unwrap_or_else(|_| lexical(path))
+}
+
+/// The places of a data directory's [`UPDATES`]: itself, and when a link is on
+/// the way to it or in its place, every such link and where they lead. Each by
+/// its components, as they are and [`folded`].
+#[cfg(not(target_arch = "wasm32"))]
+struct Updates(Vec<Vec<(std::ffi::OsString, String)>>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Updates {
+    fn of(data: &Path) -> Self {
+        if !data.is_absolute() {
+            return Self(Vec::new());
+        }
+        let updates = resolved(data)
+            .unwrap_or_else(|_| lexical(data))
+            .join(UPDATES);
+        let target = resolved(&updates).ok().filter(|target| *target != updates);
+        let parts = |path: PathBuf| {
+            path.components()
+                .map(|part| (part.as_os_str().to_owned(), folded(part)))
+                .collect()
+        };
+        let links = links_on(&data.join(UPDATES));
+        let places = [updates].into_iter().chain(target).chain(links);
+        Self(places.map(parts).collect())
+    }
+
+    /// Those of the app of `sys`, found once while it runs, as its [`Roots`]
+    /// are: it cannot make a link, nor move one or anything else to where
+    /// they are or above.
+    fn kept(sys: &System) -> Option<std::sync::Arc<Self>> {
+        let data = sys.data_dir.as_ref()?;
+        let known = sys.locals.get::<KnownUpdates>();
+        let mut known = known.0.borrow_mut();
+        Some(known.get_or_insert_with(|| Self::of(data).into()).clone())
+    }
+
+    /// Whether `real`, with its links resolved, is there or below, or, when
+    /// `moved`, above.
+    fn hold(&self, real: &Path, moved: bool) -> bool {
+        self.0.iter().any(|kept| {
+            let mut parts = real.components();
+            for (name, fold) in kept {
+                match parts.next() {
+                    Some(part) if part.as_os_str() == name || folded(part) == *fold => {}
+                    Some(_) => return false,
+                    None => return moved,
+                }
+            }
+            true
+        })
+    }
+}
+
+/// The links that are followed from the root to `path`, which is absolute, each
+/// in the resolved directory it is in.
+#[cfg(not(target_arch = "wasm32"))]
+fn links_on(path: &Path) -> Vec<PathBuf> {
+    use std::path::Component;
+    let reversed = |path: &Path| -> Vec<PathBuf> {
+        let parts = path.components().rev();
+        parts.map(|part| part.as_os_str().into()).collect()
+    };
+    let mut links = Vec::new();
+    let mut current = PathBuf::new();
+    let mut rest = reversed(path);
+    while let Some(part) = rest.pop() {
+        match part.components().next() {
+            None | Some(Component::CurDir) => {}
+            Some(Component::ParentDir) => {
+                current.pop();
+            }
+            // From its start again when it is a root.
+            Some(Component::Prefix(_) | Component::RootDir) => current.push(part),
+            Some(Component::Normal(_)) => {
+                let next = current.join(&part);
+                match std::fs::read_link(&next) {
+                    Ok(target) if links.len() < MAX_LINK_HOPS => {
+                        rest.extend(reversed(&target));
+                        links.push(resolved(&current).unwrap_or(current.clone()).join(part));
+                    }
+                    _ => current = next,
+                }
+            }
+        }
+    }
+    links
+}
+
+/// [`Updates::kept`] of one VM.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct KnownUpdates(std::cell::RefCell<Option<std::sync::Arc<Updates>>>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl crate::element::Local for KnownUpdates {}
+
+/// `part` of a path as disks that ignore case compare names, and as Windows
+/// reads them.
+#[cfg(not(target_arch = "wasm32"))]
+fn folded(part: std::path::Component<'_>) -> String {
+    let name = part.as_os_str().to_string_lossy().to_uppercase();
+    #[cfg(windows)]
+    if matches!(part, std::path::Component::Normal(_)) {
+        let name = name.split(':').next().unwrap_or_default();
+        return name.trim_end_matches(['.', ' ']).to_owned();
+    }
+    name
+}
+
+/// Whether a disk may have an entry under `name` that [`Updates::hold`] does not
+/// see is the same: one with characters that a disk ignores or writes in another
+/// way, or a short name that Windows made, which has a `~`. What else Windows
+/// reads as the same name is [`folded`].
+#[cfg(not(target_arch = "wasm32"))]
+fn has_other_names(name: &std::ffi::OsStr) -> bool {
+    let name = name.as_encoded_bytes();
+    !name.is_ascii() || name.contains(&b'~')
+}
+
+/// The error of a write into [`UPDATES`], until [`Grant::error`] names it.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+struct Kept;
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::fmt::Display for Kept {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "`{UPDATES}` in the data directory holds installed updates, which are not the app's to change"
+        )
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::error::Error for Kept {}
 
 /// One VM's granted roots, resolved: the canonical form of each root path
 /// (the anchors and the manifest's root expanded), made the first time a
@@ -810,17 +973,15 @@ pub(crate) fn grant(sys: &System, path: &str, write: bool) -> Result<Grant, JsEr
                 return Ok(Grant {
                     within: vec![(folder, name.clone())],
                     write,
-                    search: true,
                     name: name.display().to_string(),
                     path: path.to_owned(),
+                    updates: write.then(|| Updates::kept(sys)).flatten(),
                 });
             }
         }
     }
     // A file the user pasted or dropped: read at its exact path, still
-    // within the host's grant when the host narrows the app's. Before the
-    // declared roots: a root that holds it would open every folder on the
-    // way for reading, and the user granted the file, not its folders.
+    // within the host's grant when the host narrows the app's.
     #[cfg(not(target_arch = "wasm32"))]
     if !write && available {
         let data = sys.data_dir.clone().unwrap_or_default();
@@ -840,9 +1001,9 @@ pub(crate) fn grant(sys: &System, path: &str, write: bool) -> Result<Grant, JsEr
                 return Ok(Grant {
                     within: vec![(folder, name.clone())],
                     write,
-                    search: true,
                     name: name.display().to_string(),
                     path: path.to_owned(),
+                    updates: write.then(|| Updates::kept(sys)).flatten(),
                 });
             }
         }
@@ -878,9 +1039,9 @@ pub(crate) fn grant(sys: &System, path: &str, write: bool) -> Result<Grant, JsEr
                 return Ok(Grant {
                     within: vec![(folder, relative)],
                     write,
-                    search: false,
                     name,
                     path: path.to_owned(),
+                    updates: write.then(|| Updates::kept(sys)).flatten(),
                 });
             }
         }
@@ -949,9 +1110,9 @@ pub(crate) fn grant(sys: &System, path: &str, write: bool) -> Result<Grant, JsEr
             return Ok(Grant {
                 within,
                 write,
-                search: false,
                 name,
                 path: path.to_owned(),
+                updates: write.then(|| Updates::kept(sys)).flatten(),
             });
         }
     }
@@ -1128,9 +1289,14 @@ pub(super) async fn blocking<T: Send + 'static>(
 
 /// `relative` in canonical `root` with the symlinks on the way resolved
 /// (the last component too when `follow`), when they lead to a place still
-/// in `root`; else `relative` as it is.
+/// in `root`; else `relative` as it is. With it, the absolute path that was
+/// resolved; `None` when that is to be asked of the disk again.
 #[cfg(not(target_arch = "wasm32"))]
-fn through_links(root: &Path, relative: &Path, follow: bool) -> std::io::Result<PathBuf> {
+fn through_links(
+    root: &Path,
+    relative: &Path,
+    follow: bool,
+) -> std::io::Result<(PathBuf, Option<PathBuf>)> {
     through_links_at(root, relative, follow, true, 0)
 }
 
@@ -1141,7 +1307,7 @@ fn through_links_without_dangling(
     root: &Path,
     relative: &Path,
     follow: bool,
-) -> std::io::Result<PathBuf> {
+) -> std::io::Result<(PathBuf, Option<PathBuf>)> {
     through_links_at(root, relative, follow, false, 0)
 }
 
@@ -1158,7 +1324,7 @@ fn through_links_at(
     follow: bool,
     follow_dangling: bool,
     hops: usize,
-) -> std::io::Result<PathBuf> {
+) -> std::io::Result<(PathBuf, Option<PathBuf>)> {
     if follow
         && follow_dangling
         && hops < MAX_LINK_HOPS
@@ -1172,20 +1338,21 @@ fn through_links_at(
         Some(name) if !follow => (relative.parent().unwrap_or(Path::new("")), Some(name)),
         _ => (relative, None),
     };
-    let Ok(real) = resolved(&root.join(dirs)) else {
-        return Ok(relative.to_path_buf());
+    let Ok(mut real) = resolved(&root.join(dirs)) else {
+        return Ok((relative.to_path_buf(), None));
     };
     let Some(mut rest) = inside(&real, root) else {
-        return Ok(relative.to_path_buf());
+        return Ok((relative.to_path_buf(), None));
     };
     if let Some(last) = last {
         rest.push(last);
+        real.push(last);
     }
     if rest.as_os_str().is_empty() {
-        Ok(PathBuf::from("."))
-    } else {
-        Ok(rest)
+        rest.push(".");
     }
+    let real = (!last.is_some_and(has_other_names)).then_some(real);
+    Ok((rest, real))
 }
 
 /// Where `relative` in `root` leads when its last component is a symlink
@@ -1343,35 +1510,32 @@ impl Grant {
     /// A target outside the root keeps the path as written, so cap-std
     /// still refuses it.
     fn open(&self, follow: bool) -> std::io::Result<(cap_std::fs::Dir, PathBuf)> {
-        self.open_resolving(follow, true)
+        self.open_resolving(follow, true, false)
     }
 
     /// [`open`], leaving a dangling last link for operations such as
     /// `mkdir` that must meet the link itself rather than create its target.
     fn open_without_dangling(&self, follow: bool) -> std::io::Result<(cap_std::fs::Dir, PathBuf)> {
-        self.open_resolving(follow, false)
+        self.open_resolving(follow, false, false)
     }
 
     fn open_resolving(
         &self,
         follow: bool,
         follow_dangling: bool,
+        moved: bool,
     ) -> std::io::Result<(cap_std::fs::Dir, PathBuf)> {
         let mut failed = None;
         for (root, relative) in &self.within {
-            let opened = if self.search {
-                confined::open_folder(root)
-            } else {
-                confined::open_root(root)
-            };
-            match opened {
+            match confined::open_root(root) {
                 Ok(dir) => {
-                    let relative = if follow_dangling {
+                    let (relative, real) = if follow_dangling {
                         through_links(root, relative, follow)
                     } else {
                         through_links_without_dangling(root, relative, follow)
                     }?;
-                    return Ok((dir, relative));
+                    self.refuse_kept(real, &root.join(&relative), moved)?;
+                    return Ok(confined::enter(dir, relative));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => {
@@ -1385,13 +1549,37 @@ impl Grant {
         let Some((root, relative)) = self.within.first().filter(|_| self.write) else {
             return Err(std::io::ErrorKind::NotFound.into());
         };
+        self.refuse_kept(None, &root.join(relative), moved)?;
         std::fs::create_dir_all(root)?;
         Ok((confined::open_root(root)?, relative.clone()))
+    }
+
+    /// Refuses a write to `path`, `real` when that is known, in [`Updates`].
+    fn refuse_kept(&self, real: Option<PathBuf>, path: &Path, moved: bool) -> std::io::Result<()> {
+        match &self.updates {
+            Some(updates) if updates.hold(&real.unwrap_or_else(|| unlinked(path)), moved) => {
+                Err(std::io::Error::other(Kept))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// [`Grant::open`] for an entry to move, or to put one in place of: not a
+    /// directory that holds what the app is kept from either.
+    fn open_moved(&self) -> std::io::Result<(cap_std::fs::Dir, PathBuf)> {
+        self.open_resolving(false, true, true)
     }
 
     /// I/O error `error` of `syscall` as Node's: the message names the
     /// entry, `code`, `syscall` and `path` tell it apart.
     fn error(&self, verb: &str, syscall: &'static str, error: std::io::Error) -> JsError {
+        if error.get_ref().is_some_and(|inner| inner.is::<Kept>()) {
+            return JsError::access_denied(
+                format!("cannot {verb} `{}`: {error}", self.path),
+                "fs",
+                self.path.as_str(),
+            );
+        }
         let code = crate::element::io_code(&error);
         let thrown = JsError::Error(format!("cannot {verb} `{}`: {error}", self.name));
         match code {
@@ -1592,9 +1780,9 @@ impl Grant {
 
     async fn rename(self, to: Self) -> Result<(), JsError> {
         blocking(move || {
-            self.open(false)
+            self.open_moved()
                 .and_then(|(dir, relative)| {
-                    let (target, to_relative) = to.open(false)?;
+                    let (target, to_relative) = to.open_moved()?;
                     dir.rename(relative, &target, to_relative)
                 })
                 .map_err(|e| self.error("rename", "rename", e))
@@ -1875,13 +2063,16 @@ impl VirtualGrant {
 /// Opening granted roots and the files in them.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod confined {
-    use std::{io, path::Path};
+    use std::{
+        io,
+        path::{Path, PathBuf},
+    };
 
     use cap_std::fs::{Dir, File, Metadata, OpenOptions};
 
-    /// How a root's ancestors are opened: for search only where the OS has
-    /// such a mode (`O_PATH` on Linux and Android, `O_SEARCH` on Apple's),
-    /// else for reading.
+    /// How a folder is opened to look names up in: for search only where the
+    /// OS has such a mode (`O_PATH` on Linux and Android, `O_SEARCH` on
+    /// Apple's), else for reading.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     const SEARCH: libc::c_int = libc::O_PATH;
     #[cfg(target_vendor = "apple")]
@@ -1892,58 +2083,67 @@ pub(crate) mod confined {
     ))]
     const SEARCH: libc::c_int = libc::O_RDONLY;
 
-    /// Opens a canonical root. On Unix every component is opened with
-    /// `O_NOFOLLOW` from `/`, so a symlink swapped in after the grant check
-    /// cannot redirect the root.
+    /// Opens a canonical root to look names up in. On Unix every component is
+    /// opened with `O_NOFOLLOW` from `/`, so a symlink swapped in after the
+    /// grant check cannot redirect the root, and for search only: the
+    /// platform may let an app open files under a folder it may not list
+    /// (`/` and most of what is above the app's own folders on a phone, the
+    /// folder of a screenshot's floating thumbnail on macOS). Listing the
+    /// root opens it for reading then.
     #[cfg(unix)]
     pub(crate) fn open_root(path: &Path) -> io::Result<Dir> {
-        open_root_as(path, false)
-    }
+        use std::{os::fd::AsRawFd, path::Component};
 
-    /// Opens a canonical folder as [`open_root`] does, but only to look
-    /// names up in (search, `O_SEARCH` on Apple's), never to list it: the
-    /// folder of one granted file, which the platform may let the app open
-    /// files in but not read (macOS's `com.apple.macl`).
-    #[cfg(unix)]
-    pub(crate) fn open_folder(path: &Path) -> io::Result<Dir> {
-        open_root_as(path, true)
-    }
-
-    #[cfg(unix)]
-    fn open_root_as(path: &Path, search_only: bool) -> io::Result<Dir> {
-        use std::{
-            ffi::CString,
-            os::{fd::AsRawFd, unix::ffi::OsStrExt},
-            path::Component,
-        };
-
-        let mut parts = path.components().peekable();
+        let mut parts = path.components();
         if parts.next() != Some(Component::RootDir) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        // A sandbox may permit traversing / without permitting its contents to be listed.
-        let mut current = open_dir_at(libc::AT_FDCWD, c"/", search_only || parts.peek().is_some())?;
-        while let Some(part) = parts.next() {
+        let mut current = open_dir_at(libc::AT_FDCWD, c"/")?;
+        for part in parts {
             let Component::Normal(name) = part else {
                 return Err(io::ErrorKind::InvalidInput.into());
             };
-            let name = CString::new(name.as_bytes())
-                .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-            current = open_dir_at(
-                current.as_raw_fd(),
-                &name,
-                search_only || parts.peek().is_some(),
-            )?;
+            current = open_dir_at(current.as_raw_fd(), &c_name(name)?)?;
         }
         Ok(Dir::from_std_file(current))
     }
 
+    /// The folder below `dir` that holds `path`'s last component, opened as
+    /// the root is, and the rest of `path` in it: without an `O_PATH`, cap-std
+    /// opens the folders it goes through for reading. It takes over at one
+    /// that does not open (a missing folder, a link).
+    #[cfg(target_vendor = "apple")]
+    pub(crate) fn enter(mut dir: Dir, path: PathBuf) -> (Dir, PathBuf) {
+        use std::{os::fd::AsRawFd, path::Component};
+
+        let mut rest = path.as_path();
+        let mut parts = path.components();
+        while let Some(Component::Normal(name)) = parts.next()
+            && !parts.as_path().as_os_str().is_empty()
+            && let Ok(next) = c_name(name).and_then(|name| open_dir_at(dir.as_raw_fd(), &name))
+        {
+            dir = Dir::from_std_file(next);
+            rest = parts.as_path();
+        }
+        let rest = rest.to_path_buf();
+        (dir, rest)
+    }
+
+    #[cfg(not(target_vendor = "apple"))]
+    pub(crate) fn enter(dir: Dir, path: PathBuf) -> (Dir, PathBuf) {
+        (dir, path)
+    }
+
     #[cfg(unix)]
-    fn open_dir_at(
-        parent: std::os::fd::RawFd,
-        name: &std::ffi::CStr,
-        through: bool,
-    ) -> io::Result<std::fs::File> {
+    fn c_name(name: &std::ffi::OsStr) -> io::Result<std::ffi::CString> {
+        use std::os::unix::ffi::OsStrExt;
+
+        std::ffi::CString::new(name.as_bytes()).map_err(|_| io::ErrorKind::InvalidInput.into())
+    }
+
+    /// Opens folder `name` in `parent` to look names up in.
+    #[cfg(unix)]
+    fn open_dir_at(parent: std::os::fd::RawFd, name: &std::ffi::CStr) -> io::Result<std::fs::File> {
         use std::os::fd::FromRawFd;
 
         let open = |access| {
@@ -1957,8 +2157,8 @@ pub(crate) mod confined {
                 )
             }
         };
-        let mut fd = open(if through { SEARCH } else { libc::O_RDONLY });
-        if fd < 0 && through && SEARCH != libc::O_RDONLY {
+        let mut fd = open(SEARCH);
+        if fd < 0 && SEARCH != libc::O_RDONLY {
             // Some older kernels do not support the search-only mode.
             fd = open(libc::O_RDONLY);
         }
@@ -1975,13 +2175,6 @@ pub(crate) mod confined {
     #[cfg(not(unix))]
     pub(crate) fn open_root(path: &Path) -> io::Result<Dir> {
         Dir::open_ambient_dir(path, cap_std::ambient_authority())
-    }
-
-    /// [`open_root`]: other platforms have no folder that opens its files
-    /// but not its listing.
-    #[cfg(not(unix))]
-    pub(crate) fn open_folder(path: &Path) -> io::Result<Dir> {
-        open_root(path)
     }
 
     /// Opens a regular file to read or to write (created when missing). On
@@ -2057,7 +2250,7 @@ pub(crate) mod confined {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[test]
     fn extreme_times_are_told_without_a_panic() {
         use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -2084,8 +2277,8 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
-    fn writable_system(root: &std::path::Path) -> crate::element::System {
+    #[cfg(any(unix, windows))]
+    pub(crate) fn writable_system(root: &std::path::Path) -> crate::element::System {
         use std::sync::Arc;
 
         use crate::{
@@ -2094,6 +2287,7 @@ mod tests {
         };
         let mut declared = Capabilities::default();
         declared.fs.write = vec![root.to_str().unwrap().into()];
+        declared.fs.read = declared.fs.write.clone();
         System::new(
             Arc::new(Access {
                 declared,
@@ -2125,6 +2319,280 @@ mod tests {
         super::grant(sys, path.to_str().unwrap(), true)?
             .mkdir(recursive, None)
             .await
+    }
+
+    /// By the names a disk may take for it, there or not yet; a directory above
+    /// it only when that is moved.
+    #[test]
+    fn the_directory_of_updates_is_known_by_its_other_names() {
+        let temp = std::env::temp_dir().join(format!("nsh-kept-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        let data = temp.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let kept = |name: &str, moved| super::is_kept(&data, &data.join(name), moved);
+        for there in [false, true] {
+            if there {
+                std::fs::create_dir(data.join("updates")).unwrap();
+            }
+            for name in ["updates", "updates/a", "Updates/a", "UPDATES"] {
+                assert!(kept(name, false), "{name}");
+            }
+            #[cfg(windows)]
+            for name in [
+                "updates.",
+                "updates ",
+                "Updates. ./a",
+                "updates:stream",
+                "updates::$INDEX_ALLOCATION",
+            ] {
+                assert!(kept(name, false), "{name}");
+            }
+            for name in ["updates-2", "my/updates", "a"] {
+                assert!(!kept(name, false) && !kept(name, true), "{name}");
+            }
+            assert!(!super::is_kept(&data, &data, false));
+            assert!(super::is_kept(&data, &data, true));
+            assert!(super::is_kept(&data, &temp, true));
+        }
+        // Before there is a data directory, one put in its place holds it.
+        std::fs::remove_dir_all(&data).unwrap();
+        assert!(super::is_kept(&data, &data, true));
+        assert!(!super::is_kept(&data, &temp.join("other"), true));
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    /// By each name the disk takes for it, writing, deleting and moving are
+    /// refused; everything beside it stays the app's.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn an_app_cannot_change_its_updates_by_another_name() {
+        let temp = std::env::temp_dir().join(format!("nsh-kept-other-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        std::fs::create_dir_all(temp.join("data/updates")).unwrap();
+        let root = crate::access::canonicalize(&temp).unwrap();
+        let data = root.join("data");
+        for file in ["data/updates/a.txt", "data/mine", "data/gone"] {
+            std::fs::write(root.join(file), "a").unwrap();
+        }
+        std::fs::create_dir(root.join("dir")).unwrap();
+        let mut sys = writable_system(&root);
+        sys.data_dir = Some(data.clone());
+        let of = |name: &str| super::grant(&sys, root.join(name).to_str().unwrap(), true).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let refused = |what: &str, result: Result<(), super::JsError>| {
+            let error = result.expect_err(what);
+            assert_eq!(error.code(), Some("ERR_ACCESS_DENIED"), "{what}: {error:?}");
+        };
+
+        let file = "data/updates/a.txt";
+        refused(file, runtime.block_on(of(file).write(b"b".to_vec())));
+        refused(file, runtime.block_on(of(file).unlink()));
+        refused("rmdir", runtime.block_on(of("data/updates").rmdir()));
+        let mut names = vec!["data/updates", "data"];
+        // A disk that ignores case has the same directory there.
+        if data.join("UPDATES").exists() {
+            names.extend(["data/UPDATES", "DATA"]);
+        }
+        if cfg!(windows) {
+            names.extend([
+                "data/updates.",
+                "data/updates ",
+                "data/updates::$INDEX_ALLOCATION",
+                "DATA.",
+            ]);
+        }
+        for name in names {
+            refused(name, runtime.block_on(of(name).rename(of("other"))));
+            refused(name, runtime.block_on(of("dir").rename(of(name))));
+        }
+        assert_eq!(std::fs::read(data.join("updates/a.txt")).unwrap(), b"a");
+
+        runtime
+            .block_on(of("data/mine").write(b"b".to_vec()))
+            .unwrap();
+        runtime
+            .block_on(of("data/mine").rename(of("data/updates-2")))
+            .unwrap();
+        runtime.block_on(of("data/gone").unlink()).unwrap();
+        assert_eq!(std::fs::read(data.join("updates-2")).unwrap(), b"b");
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    /// Whatever name leads there, and by moving a directory above it neither;
+    /// everything beside it stays the app's.
+    #[cfg(unix)]
+    #[test]
+    fn an_app_cannot_write_its_updates() {
+        let temp = std::env::temp_dir().join(format!("nsh-kept-updates-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        std::fs::create_dir_all(&temp).unwrap();
+        let root = std::fs::canonicalize(&temp).unwrap();
+        let data = root.join("data");
+        let updates = data.join("updates");
+        std::fs::create_dir_all(updates.join("assets")).unwrap();
+        std::fs::create_dir_all(data.join("mine")).unwrap();
+        std::fs::write(updates.join("assets/a.txt"), "a").unwrap();
+        std::fs::write(data.join("mine/file"), "").unwrap();
+        std::os::unix::fs::symlink(&updates, data.join("link")).unwrap();
+        std::os::unix::fs::symlink(updates.join("new"), data.join("dangling")).unwrap();
+        let mut sys = writable_system(&root);
+        sys.data_dir = Some(data.clone());
+
+        let path = |name: &str| data.join(name).to_str().unwrap().to_owned();
+        let of = |name: &str, write| super::grant(&sys, &path(name), write).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let run = |work: std::pin::Pin<Box<dyn Future<Output = Result<(), super::JsError>>>>| {
+            runtime.block_on(work)
+        };
+        let refused = |result: Result<(), super::JsError>| {
+            let error = result.unwrap_err();
+            assert_eq!(error.code(), Some("ERR_ACCESS_DENIED"), "{error:?}");
+        };
+        let mut names = vec!["updates/assets/a.txt", "link/assets/a.txt", "dangling"];
+        // A disk that ignores case has the same file there.
+        if data.join("UPDATES").exists() {
+            names.push("UPDATES/assets/a.txt");
+        }
+        for name in names {
+            refused(run(Box::pin(of(name, true).write(b"b".to_vec()))));
+            if name != "dangling" {
+                refused(run(Box::pin(of(name, true).unlink())));
+            }
+        }
+        refused(run(Box::pin(of("updates/more", true).mkdir(true, None))));
+        refused(run(Box::pin(of("updates", true).rmdir())));
+        refused(run(Box::pin(
+            of("mine/file", true).rename(of("updates/file", true)),
+        )));
+        refused(run(Box::pin(
+            of("updates/assets", true).rename(of("mine/assets", true)),
+        )));
+        for (from, to) in [("", "../other"), ("mine", "")] {
+            refused(run(Box::pin(of(from, true).rename(of(to, true)))));
+        }
+        assert_eq!(std::fs::read(updates.join("assets/a.txt")).unwrap(), b"a");
+        assert!(!updates.join("new").exists());
+
+        run(Box::pin(of("mine/file", true).write(b"b".to_vec()))).unwrap();
+        run(Box::pin(of("mine", true).rename(of("updates-2", true)))).unwrap();
+        run(Box::pin(of("link", true).unlink())).unwrap();
+        run(Box::pin(async {
+            of("updates/assets/a.txt", false)
+                .stat(false)
+                .await
+                .map(drop)
+        }))
+        .unwrap();
+
+        // A name the disk may spell in another way is asked of it again.
+        for (name, other) in [("a.txt", false), ("UPDATE~1", true), ("updat\u{e9}s", true)] {
+            assert_eq!(super::has_other_names(name.as_ref()), other, "{name}");
+            let (_, real) = super::through_links(&data, name.as_ref(), false).unwrap();
+            assert_eq!(real.is_none(), other, "{name}");
+        }
+
+        // As the directory's `cwd`, a program would write there.
+        let access = |name: &str| {
+            sys.access
+                .authorize_file_with_paths(&data.join(name), &data, &sys.paths, true)
+        };
+        assert!(matches!(
+            access("updates/assets"),
+            Err(crate::access::FileRefusal::NotGranted(_))
+        ));
+        assert!(access("updates-2").is_ok());
+
+        // Wherever a link in its place, or in the data directory's, leads: only
+        // others make one, which is seen at the next launch.
+        let relaunch = || sys.locals.get::<super::KnownUpdates>().0.take();
+        let elsewhere = root.join("elsewhere");
+        std::fs::rename(&updates, &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &updates).unwrap();
+        relaunch();
+        refused(run(Box::pin(
+            of("updates/assets/a.txt", true).write(b"b".to_vec()),
+        )));
+        refused(run(Box::pin(
+            of("../elsewhere/assets/a.txt", true).write(b"b".to_vec()),
+        )));
+        std::fs::remove_file(&updates).unwrap();
+        std::fs::rename(&elsewhere, &updates).unwrap();
+        let moved = root.join("moved");
+        std::fs::rename(&data, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &data).unwrap();
+        relaunch();
+        for name in ["updates/assets/a.txt", "../moved/updates/assets/a.txt"] {
+            refused(run(Box::pin(of(name, true).write(b"b".to_vec()))));
+        }
+        std::fs::remove_file(&data).unwrap();
+        std::fs::rename(&moved, &data).unwrap();
+        relaunch();
+        assert_eq!(std::fs::read(updates.join("assets/a.txt")).unwrap(), b"a");
+
+        // The app itself cannot put a link there while it runs: it makes none,
+        // and one it finds goes neither to its place nor above.
+        std::fs::create_dir_all(elsewhere.join("data/updates")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, data.join("found")).unwrap();
+        for to in ["updates", "Updates", "", "../data"] {
+            refused(run(Box::pin(of("found", true).rename(of(to, true)))));
+        }
+
+        // A link on the way there is as much a part of it.
+        std::fs::rename(&updates, root.join("last")).unwrap();
+        std::fs::create_dir(root.join("way")).unwrap();
+        for (link, to) in [
+            (updates.clone(), "../step"),
+            (root.join("step"), "way/on/last"),
+            (root.join("way/on"), ".."),
+        ] {
+            std::os::unix::fs::symlink(to, link).unwrap();
+        }
+        assert!(updates.join("assets/a.txt").exists());
+        relaunch();
+        for name in ["../step", "../way/on"] {
+            refused(run(Box::pin(of(name, true).unlink())));
+            refused(run(Box::pin(of(name, true).rename(of("mine-2", true)))));
+            refused(run(Box::pin(of("found", true).rename(of(name, true)))));
+        }
+        refused(run(Box::pin(
+            of("../way", true).rename(of("../way-2", true)),
+        )));
+        refused(run(Box::pin(
+            of("../last/assets/a.txt", true).write(b"b".to_vec()),
+        )));
+        std::fs::remove_file(&updates).unwrap();
+        std::fs::rename(root.join("last"), &updates).unwrap();
+        relaunch();
+
+        // Before there is a data directory, neither a directory nor a link to
+        // one takes its place.
+        let away = root.join("away");
+        std::fs::rename(&data, &away).unwrap();
+        std::fs::create_dir_all(root.join("plain/updates")).unwrap();
+        std::os::unix::fs::symlink(root.join("plain"), root.join("linked")).unwrap();
+        for launched in [false, true] {
+            if launched {
+                relaunch();
+            }
+            for from in ["../plain", "../linked"] {
+                refused(run(Box::pin(of(from, true).rename(of("", true)))));
+                assert!(std::fs::symlink_metadata(&data).is_err(), "{from}");
+            }
+        }
+        std::fs::rename(&away, &data).unwrap();
+        relaunch();
+
+        // Nor make the directory where there is none yet.
+        std::fs::remove_dir_all(&updates).unwrap();
+        for name in ["updates", "Updates"] {
+            refused(run(Box::pin(of(name, true).mkdir(false, None))));
+            refused(run(Box::pin(of("updates-2", true).rename(of(name, true)))));
+        }
+        let _ = std::fs::remove_dir_all(&temp);
     }
 
     /// A dangling link's target is resolved as the filesystem resolves it:
@@ -2483,16 +2951,16 @@ mod tests {
         std::fs::remove_dir_all(&base).unwrap();
     }
 
-    /// A pasted or dropped file in a folder the app may search but not list
-    /// (mode `--x` here; on macOS, the folder of a screenshot's floating
-    /// thumbnail, whose `com.apple.macl` lets no app list it) is read: its
-    /// folder is opened for search only. A declared root that also holds
-    /// the file does not take over: it would open each folder on the way
-    /// for reading where the platform has no `O_PATH` (macOS).
+    /// A file in a folder the app may search but not list (mode `--x` here;
+    /// `/` and most of what is above the app's own folders on a phone; on
+    /// macOS, the folder of a screenshot's floating thumbnail, whose
+    /// `com.apple.macl` lets no app list it) is read when the user pasted or
+    /// dropped it, in a declared root that is that folder, and in one above
+    /// it. The folder is still not listed.
     #[cfg(unix)]
     #[test]
-    fn a_pasted_file_in_an_unlistable_folder_is_read() {
-        use std::{os::unix::fs::PermissionsExt, sync::Arc};
+    fn a_file_in_an_unlistable_folder_is_read() {
+        use std::{io::ErrorKind, os::unix::fs::PermissionsExt, path::Path, sync::Arc};
 
         use crate::{
             access::{Access, Capabilities, TrustedPaths},
@@ -2508,14 +2976,13 @@ mod tests {
         let shot = base.join("shot");
         std::fs::create_dir_all(&data).unwrap();
         std::fs::create_dir_all(&shot).unwrap();
-        std::fs::write(shot.join("Screenshot.png"), "picture").unwrap();
-        std::fs::set_permissions(&shot, std::fs::Permissions::from_mode(0o111)).unwrap();
         let file = shot.join("Screenshot.png");
-        let file = file.to_str().unwrap();
-        let app = |roots: Vec<String>| {
+        std::fs::write(&file, "picture").unwrap();
+        std::fs::set_permissions(&shot, std::fs::Permissions::from_mode(0o111)).unwrap();
+        let app = |root: &Path| {
             let mut declared = Capabilities::default();
-            declared.fs.read = roots;
-            let app = System::new(
+            declared.fs.read = vec![root.to_str().unwrap().into()];
+            System::new(
                 Arc::new(Access {
                     declared,
                     granted: None,
@@ -2523,25 +2990,25 @@ mod tests {
                 Some(data.clone()),
                 TrustedPaths::default(),
                 Quotas::default(),
-            );
-            super::grant_user_files(&app.locals, &[crate::platform::clipboard::file_url(file)]);
-            app
+            )
         };
-        let read = |app: &System| {
-            let grant = super::grant(app, file, false).unwrap();
-            assert!(grant.search, "the pasted file's own grant");
-            let (dir, relative) = grant.open(true).unwrap();
+        let open = |app: &System, path: &Path| {
+            let grant = super::grant(app, path.to_str().unwrap(), false).unwrap();
+            grant.open(true).unwrap()
+        };
+        let pasted = app(&data);
+        let url = crate::platform::clipboard::file_url(file.to_str().unwrap());
+        super::grant_user_files(&pasted.locals, &[url]);
+        for app in [pasted, app(&shot), app(&base)] {
+            let (dir, relative) = open(&app, &file);
             assert_eq!(dir.metadata(&relative).unwrap().len(), 7);
-            dir.read_to_string(&relative).unwrap()
-        };
-        assert_eq!(read(&app(vec!["${dataDir}".into()])), "picture");
-        assert_eq!(
-            read(&app(vec![
-                "${dataDir}".into(),
-                base.to_str().unwrap().into()
-            ])),
-            "picture"
-        );
+            assert_eq!(dir.read_to_string(&relative).unwrap(), "picture");
+        }
+        for root in [&shot, &base] {
+            let (dir, relative) = open(&app(root), &shot);
+            let listed = dir.read_dir(relative).map(drop);
+            assert_eq!(listed.unwrap_err().kind(), ErrorKind::PermissionDenied);
+        }
         std::fs::set_permissions(&shot, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::remove_dir_all(&base).unwrap();
     }
@@ -2588,7 +3055,9 @@ mod tests {
         symlink(&outside, root.join("away")).unwrap();
         let dir = super::confined::open_root(&root).unwrap();
         let read = |path: &str, follow: bool| {
-            let relative = super::through_links(&root, Path::new(path), follow).unwrap();
+            let relative = super::through_links(&root, Path::new(path), follow)
+                .unwrap()
+                .0;
             let mut text = String::new();
             super::confined::open_file(&dir, &relative, false)?.read_to_string(&mut text)?;
             std::io::Result::Ok(text)
@@ -2600,16 +3069,22 @@ mod tests {
         assert!(read("away/a.txt", true).is_err());
         // An operation on the link itself keeps its last component.
         assert_eq!(
-            super::through_links(&root, Path::new("dir/file"), false).unwrap(),
+            super::through_links(&root, Path::new("dir/file"), false)
+                .unwrap()
+                .0,
             Path::new("real/file")
         );
         assert_eq!(
-            super::through_links(&root, Path::new("file"), false).unwrap(),
+            super::through_links(&root, Path::new("file"), false)
+                .unwrap()
+                .0,
             Path::new("file")
         );
         // A path that does not exist yet (a write) resolves its ancestors.
         assert_eq!(
-            super::through_links(&root, Path::new("dir/new.txt"), true).unwrap(),
+            super::through_links(&root, Path::new("dir/new.txt"), true)
+                .unwrap()
+                .0,
             Path::new("real/new.txt")
         );
         std::fs::remove_dir_all(&base).unwrap();

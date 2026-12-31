@@ -15,14 +15,14 @@ use anyhow::Context as _;
 use notify::{RecursiveMode, Watcher};
 use nsh_dev::{
     ClientEvent, DevServer,
-    protocol::{HostPlatform, WS_PATH},
+    protocol::{HOST_TOKEN_QUERY, HostPlatform, WS_PATH},
 };
 
-use crate::{build, logger, ui};
-
-/// File events arriving within this window are coalesced into one rebuild,
-/// or into a restart when one of them changes the app's Rust code.
-const DEBOUNCE: Duration = Duration::from_millis(30);
+use crate::{
+    build,
+    debounce::{Action, Changes},
+    logger, ui,
+};
 
 /// A running dev server plus the source watcher feeding it.
 pub(crate) struct DevSession {
@@ -66,6 +66,8 @@ pub(crate) struct DevSession {
     /// The token `nsh test --attach` drives the session's hosts with, kept
     /// where that command finds it while the session runs.
     _attach: Option<crate::dev_port::AttachFile>,
+    /// What hosts on other machines bring ([`host_token`]).
+    host_token: Option<String>,
     /// The extension packages run on top of the app (`nsh run
     /// --extension`), by entry, and the API the app offers them.
     extensions: Vec<PathBuf>,
@@ -83,6 +85,52 @@ static AUTO_RELOAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 /// on every build ([`DevServer::set_auto_reload`]).
 pub(crate) fn set_auto_reload(on: bool) {
     AUTO_RELOAD.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `--without-token`: dev servers ask other machines for no token.
+static WITHOUT_TOKEN: AtomicBool = AtomicBool::new(false);
+
+/// Makes dev servers started from now on answer any machine that reaches
+/// them.
+pub(crate) fn set_without_token(on: bool) {
+    WITHOUT_TOKEN.store(on, Ordering::Relaxed);
+}
+
+/// The token hosts on other machines bring to `entry`'s server at `host`:
+/// `None` for one that only this machine reaches, or that takes them
+/// `without_token`.
+fn host_token(entry: &Path, host: Ipv4Addr, without_token: bool) -> anyhow::Result<Option<String>> {
+    if host.is_loopback() || without_token {
+        return Ok(None);
+    }
+    crate::dev_port::host_token(entry)
+        .or_else(|err| {
+            ui::warn(format!(
+                "the app's token for devices on this network is this session's only: {err:#}"
+            ));
+            crate::dev_port::fresh_host_token()
+        })
+        .map(Some)
+}
+
+/// `url`, at `addr`, as a host is given it: with the `token` a server asks
+/// other machines for. Not on loopback, where it asks for none: the
+/// arguments of a host's process are there for every user to read.
+fn with_token(url: String, addr: SocketAddr, token: Option<&str>) -> String {
+    match token {
+        Some(token) if !addr.ip().is_loopback() => format!("{url}?{HOST_TOKEN_QUERY}={token}"),
+        _ => url,
+    }
+}
+
+/// The WebSocket URL of the dev server at `addr` that takes `token`.
+pub(crate) fn ws_url(addr: SocketAddr, token: Option<&str>) -> String {
+    with_token(format!("ws://{addr}{WS_PATH}"), addr, token)
+}
+
+/// The web host's page on the dev server at `addr` that takes `token`.
+fn page_url(addr: SocketAddr, token: Option<&str>) -> String {
+    with_token(format!("http://{addr}/"), addr, token)
 }
 
 /// Where a dev server listens.
@@ -128,7 +176,9 @@ impl DevSession {
         // What its `"watch"` leaves out of the watcher.
         let config = crate::package::read_config_or_default_on_parse_error(&entry)?;
         let watch_ignored = ignored_dirs(&config.watch.ignore, &app_dir);
-        let server = start_server(listen, &app_dir, devices.clone())?;
+        let without_token = WITHOUT_TOKEN.load(Ordering::Relaxed);
+        let host_token = host_token(&entry, listen.host, without_token)?;
+        let server = start_server(listen, &app_dir, host_token.as_deref(), devices.clone())?;
         server.serve_files(crate::build::crate_assets().map(|a| (a.path, a.source)));
         server.install_commands(install_commands(&app_dir));
         server.set_limits(limits.map(|l| l.to_string()));
@@ -186,6 +236,7 @@ impl DevSession {
             building: Default::default(),
             rust_root,
             _attach: attach,
+            host_token,
             extensions,
             extension_api,
             published_extensions: Default::default(),
@@ -215,9 +266,14 @@ impl DevSession {
         &self.server
     }
 
+    /// The token hosts on other machines bring, if the server asks for one.
+    pub(crate) fn host_token(&self) -> Option<&str> {
+        self.host_token.as_deref()
+    }
+
     /// WebSocket URL for hosts on this machine.
     pub(crate) fn local_url(&self) -> String {
-        format!("ws://{}{WS_PATH}", self.local_endpoint())
+        ws_url(self.local_endpoint(), self.host_token())
     }
 
     /// WebSocket URL for a host reaching the server through `127.0.0.1`
@@ -228,7 +284,7 @@ impl DevSession {
 
     /// The web host's page for browsers on this machine.
     pub(crate) fn web_url(&self) -> String {
-        format!("http://{}/", self.local_endpoint())
+        page_url(self.local_endpoint(), self.host_token())
     }
 
     fn local_endpoint(&self) -> SocketAddr {
@@ -258,11 +314,16 @@ impl DevSession {
             ui::detail(format!("browsers: {}", self.web_url()));
         }
         for ip in self.network_ips() {
+            let addr = SocketAddr::from((ip, port));
             ui::detail(format!(
-                "devices on this network: ws://{ip}:{port}{WS_PATH}"
+                "devices on this network: {}",
+                ws_url(addr, self.host_token())
             ));
             if web {
-                ui::detail(format!("browsers on this network: http://{ip}:{port}/"));
+                ui::detail(format!(
+                    "browsers on this network: {}",
+                    page_url(addr, self.host_token())
+                ));
             }
         }
     }
@@ -272,8 +333,11 @@ impl DevSession {
     pub(crate) fn print_web_url(&self) {
         let port = self.server.local_addr().port();
         ui::note(format!("open in a browser: {}", ui::link(&self.web_url())));
-        if let Some(ip) = self.network_ips().first() {
-            ui::detail(ui::dim(format!("on this network: http://{ip}:{port}/")));
+        if let Some(&ip) = self.network_ips().first() {
+            ui::detail(ui::dim(format!(
+                "on this network: {}",
+                page_url((ip, port).into(), self.host_token())
+            )));
         }
     }
 
@@ -310,6 +374,10 @@ impl DevSession {
             ui::debug(format!("watching {}", ui::path(&self.app_dir)));
         }
         self.watch_imports(&mut watcher, &mut imported_dirs)?;
+        let mut changes = Changes::default();
+        if rust.as_ref().is_some_and(|app| app.edited_in_build()) {
+            changes.rust(Instant::now());
+        }
         loop {
             if ui::stop_requested() || stop()? {
                 return Ok(());
@@ -318,47 +386,39 @@ impl DevSession {
             if self.devices.reload.swap(false, Ordering::Relaxed) {
                 return Err(crate::rust_app::Restart.into());
             }
-            let Ok(event) = rx.recv_timeout(Duration::from_millis(200)) else {
+            match changes.take_due(Instant::now()) {
+                Some(Action::Rust) => {
+                    if let Some(app) = &rust {
+                        match self.rust_changed(app) {
+                            RustChange::Restart => return Err(crate::rust_app::Restart.into()),
+                            RustChange::Wait => {}
+                            RustChange::Failed => changes.rust_failed(Instant::now()),
+                        }
+                    }
+                }
+                Some(Action::Source(paths)) => {
+                    self.rebuild_with(Some(&paths));
+                    self.watch_imports(&mut watcher, &mut imported_dirs)?;
+                }
+                None => {}
+            }
+            let Ok(event) = rx.recv_timeout(changes.wait(Instant::now())) else {
                 continue;
             };
-            // inotify reports reads too (FSEvents does not): the build's
-            // own would start the next one, forever.
-            if matches!(event.kind, notify::EventKind::Access(_)) {
-                continue;
-            }
-            if let Some(app) = &rust
-                && event
-                    .paths
-                    .iter()
-                    .any(|p| app.is_rust(p) && !app.in_watch_ignore(p))
-            {
-                if self.rust_changed(app) == RustChange::Restart {
-                    return Err(crate::rust_app::Restart.into());
+            // All that is queued counts before the changes are due: a build
+            // blocks this loop, and what changed meanwhile is one more build.
+            for event in std::iter::once(event).chain(rx.try_iter()) {
+                // inotify reports reads too (FSEvents does not): the build's
+                // own would start the next one, forever.
+                if matches!(event.kind, notify::EventKind::Access(_)) {
+                    continue;
                 }
-                continue;
-            }
-            if !self.should_rebuild(&event) {
-                continue;
-            }
-            // A Rust change saved with this one (a checkout, a formatter)
-            // starts the session again, which builds the TSX too: built
-            // now, it would check its imports against the old UI sets.
-            let deadline = Instant::now() + DEBOUNCE;
-            let mut changed_paths = event.paths.clone();
-            let is_rust = |p: &Path| {
-                rust.as_ref()
-                    .is_some_and(|app| app.is_rust(p) && !app.in_watch_ignore(p))
-            };
-            if collect_until_deadline(&rx, deadline, is_rust, &mut changed_paths)
-                && let Some(app) = &rust
-            {
-                if self.rust_changed(app) == RustChange::Restart {
-                    return Err(crate::rust_app::Restart.into());
+                if rust.as_ref().is_some_and(|app| app.is_change(&event)) {
+                    changes.rust(Instant::now());
+                } else if self.should_rebuild(&event) {
+                    changes.source(event.paths, Instant::now());
                 }
-                continue;
             }
-            self.rebuild_with(Some(&changed_paths));
-            self.watch_imports(&mut watcher, &mut imported_dirs)?;
         }
     }
 
@@ -855,6 +915,7 @@ fn install_commands(dir: &Path) -> Vec<(HostPlatform, String)> {
 fn start_server(
     listen: Listen,
     assets_root: &Path,
+    host_token: Option<&str>,
     devices: Arc<Devices>,
 ) -> anyhow::Result<DevServer> {
     let Listen { port, host } = listen;
@@ -862,12 +923,12 @@ fn start_server(
         anyhow::bail!("development session is stopping");
     }
     let addr = SocketAddr::from((host, port));
-    DevServer::start(
-        addr,
-        crate::nshs::code_version(),
-        Some(assets_root.to_path_buf()),
-        move |event| devices.on_event(event),
-    )
+    let (bytecode, assets) = (crate::nshs::code_version(), Some(assets_root.to_path_buf()));
+    let on_event = move |event| devices.on_event(event);
+    match host_token {
+        Some(token) => DevServer::start_with_host_token(addr, bytecode, assets, token, on_event),
+        None => DevServer::start(addr, bytecode, assets, on_event),
+    }
     .map_err(|error| {
         let message = if error.kind() == std::io::ErrorKind::AddrInUse {
             format!(
@@ -880,10 +941,6 @@ fn start_server(
     })
 }
 
-/// Waits out the debounce of a source change: whether one of the events
-/// arriving until `deadline` changes the app's Rust code (`is_rust`; the
-/// first that does ends the wait). Reads change nothing, as in the watch
-/// loop.
 /// What a change to the app's Rust code does to a development session.
 #[derive(Debug, PartialEq, Eq)]
 enum RustChange {
@@ -891,6 +948,8 @@ enum RustChange {
     Restart,
     /// It keeps running until a host reloads ([`ClientEvent::Reload`]).
     Wait,
+    /// It keeps running the last build: this one failed.
+    Failed,
 }
 
 /// A change to the app's Rust code with `prompting` hosts that ask before
@@ -906,37 +965,15 @@ fn rust_change(
         return RustChange::Restart;
     }
     match prebuild() {
-        Ok(()) => ready(),
-        Err(error) => failed(error),
-    }
-    RustChange::Wait
-}
-
-fn collect_until_deadline(
-    rx: &mpsc::Receiver<notify::Event>,
-    deadline: Instant,
-    is_rust: impl Fn(&Path) -> bool,
-    changed_paths: &mut Vec<PathBuf>,
-) -> bool {
-    while let Ok(event) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-        if !matches!(event.kind, notify::EventKind::Access(_)) {
-            if event.paths.iter().any(|p| is_rust(p)) {
-                return true;
-            }
-            changed_paths.extend(event.paths);
+        Ok(()) => {
+            ready();
+            RustChange::Wait
+        }
+        Err(error) => {
+            failed(error);
+            RustChange::Failed
         }
     }
-    false
-}
-
-#[cfg(test)]
-fn rust_changed_until(
-    rx: &mpsc::Receiver<notify::Event>,
-    deadline: Instant,
-    is_rust: impl Fn(&Path) -> bool,
-) -> bool {
-    let mut ignored = Vec::new();
-    collect_until_deadline(rx, deadline, is_rust, &mut ignored)
 }
 
 /// Match canonical watcher paths even when an ignored directory does not
@@ -1226,9 +1263,9 @@ mod tests {
     fn only_a_network_listen_is_open_to_other_machines() {
         let dir = std::env::temp_dir();
         let local = Listen::new(0, false);
-        let server = super::start_server(local, &dir, Default::default()).unwrap();
+        let server = super::start_server(local, &dir, None, Default::default()).unwrap();
         assert!(server.local_addr().ip().is_loopback());
-        let server = super::start_server(on_network(0), &dir, Default::default()).unwrap();
+        let server = super::start_server(on_network(0), &dir, None, Default::default()).unwrap();
         assert!(server.local_addr().ip().is_unspecified());
     }
 
@@ -1239,7 +1276,7 @@ mod tests {
             host: Ipv4Addr::LOCALHOST,
         };
         let server =
-            super::start_server(listen, &std::env::temp_dir(), Default::default()).unwrap();
+            super::start_server(listen, &std::env::temp_dir(), None, Default::default()).unwrap();
         assert_eq!(server.local_addr().ip(), listen.host);
     }
 
@@ -1253,7 +1290,42 @@ mod tests {
         let session = super::DevSession::start(&entry, on_network(0), false, None, None).unwrap();
         let expected = format!("ws://127.0.0.1:{}{}", session.port(), super::WS_PATH);
         assert_eq!(session.loopback_url(), expected);
+        // Nor does a host on this machine get the token, for `ps` to show.
+        assert_eq!(session.local_url(), expected);
+        assert!(!session.web_url().contains(super::HOST_TOKEN_QUERY));
+        // Devices keep their address: the next session has the same token.
+        let token = session.host_token().expect("a token").to_owned();
+        assert_ne!(session._attach.as_ref().expect("a token").token(), token);
+        drop(session);
+        let session = super::DevSession::start(&entry, on_network(0), false, None, None).unwrap();
+        assert_eq!(session.host_token(), Some(&*token));
+        drop(session);
+        crate::dev_port::forget_host_token(&entry);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn only_addresses_on_the_network_carry_the_token() {
+        let (lan, local) = ("192.168.1.20:8790", "127.0.0.1:8790");
+        let ws = |addr: &str, token| super::ws_url(addr.parse().unwrap(), token);
+        assert_eq!(ws(lan, Some("ab")), "ws://192.168.1.20:8790/ws?token=ab");
+        assert_eq!(ws(local, Some("ab")), "ws://127.0.0.1:8790/ws");
+        assert_eq!(ws(lan, None), "ws://192.168.1.20:8790/ws");
+        // This Mac's end of a device's USB tunnel.
+        assert_eq!(
+            ws("[fd00::2]:8790", Some("ab")),
+            "ws://[fd00::2]:8790/ws?token=ab"
+        );
+        let page = super::page_url(lan.parse().unwrap(), Some("ab"));
+        assert_eq!(page, "http://192.168.1.20:8790/?token=ab");
+    }
+
+    #[test]
+    fn a_server_on_loopback_or_open_to_any_host_has_no_token() {
+        let entry = std::path::Path::new("/apps/no-token/App.tsx");
+        let (local, network) = (Ipv4Addr::LOCALHOST, Ipv4Addr::UNSPECIFIED);
+        assert_eq!(super::host_token(entry, local, false).unwrap(), None);
+        assert_eq!(super::host_token(entry, network, true).unwrap(), None);
     }
 
     #[test]
@@ -1271,6 +1343,7 @@ mod tests {
         let session = super::DevSession::start(&entry, on_network(0), false, None, None).unwrap();
         assert!(session.build_failed.get());
         drop(session);
+        crate::dev_port::forget_host_token(&entry);
 
         std::fs::write(dir.join("nsh.json"), b"{ \"name\": \"Caf\xe9\" }").unwrap();
         let error = super::DevSession::start(&entry, on_network(0), false, None, None)
@@ -1290,10 +1363,14 @@ mod tests {
     fn occupied_port_fails_without_moving_or_stopping_the_listener() {
         let taken = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
         let port = taken.local_addr().unwrap().port();
-        let error =
-            super::start_server(on_network(port), &std::env::temp_dir(), Default::default())
-                .err()
-                .expect("must not move to another port");
+        let error = super::start_server(
+            on_network(port),
+            &std::env::temp_dir(),
+            None,
+            Default::default(),
+        )
+        .err()
+        .expect("must not move to another port");
         assert!(error.to_string().contains(&format!("port {port}")));
         assert_eq!(
             error
@@ -1309,11 +1386,18 @@ mod tests {
     #[test]
     fn zero_allocates_a_port_and_an_explicit_port_is_kept() {
         let dir = std::env::temp_dir();
-        let server = super::start_server(on_network(0), &dir, Default::default()).unwrap();
-        let port = server.local_addr().port();
-        assert_ne!(port, 0);
-        drop(server);
-        let server = super::start_server(on_network(port), &dir, Default::default()).unwrap();
+        let server = super::start_server(on_network(0), &dir, None, Default::default()).unwrap();
+        let allocated = server.local_addr().port();
+        assert_ne!(allocated, 0);
+        // Not `allocated` again with its server stopped: a program that
+        // another test is starting may have the socket open too until it runs.
+        let (port, server) = (1024..allocated)
+            .rev()
+            .find_map(|port| {
+                let server = super::start_server(on_network(port), &dir, None, Default::default());
+                Some((port, server.ok()?))
+            })
+            .expect("a free port");
         assert_eq!(server.local_addr().port(), port);
     }
 
@@ -1336,36 +1420,6 @@ mod tests {
             "iOS Simulator (iPad Air)".to_owned(),
         ];
         assert_eq!(super::short_name(&two, &two[1]), "iOS Simulator (iPad Air)");
-    }
-
-    #[test]
-    fn a_rust_change_right_after_a_tsx_change_is_not_lost() {
-        use std::{path::Path, time::Instant};
-
-        use notify::{
-            Event, EventKind,
-            event::{AccessKind, DataChange, ModifyKind},
-        };
-
-        let saved = |path: &str| {
-            Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content)))
-                .add_path(path.into())
-        };
-        let is_rust = |path: &Path| path.extension().is_some_and(|e| e == "rs");
-        let (tx, rx) = std::sync::mpsc::channel();
-        // `App.tsx`, then `src/lib.rs` within the debounce (a checkout, a
-        // formatter): the session starts again.
-        tx.send(saved("/app/App.tsx")).unwrap();
-        tx.send(saved("/app/src/lib.rs")).unwrap();
-        let deadline = Instant::now() + super::DEBOUNCE;
-        assert!(super::rust_changed_until(&rx, deadline, is_rust));
-        // A read of the Rust code (inotify reports a build's own) is no
-        // change: only the TSX is built again.
-        tx.send(saved("/app/App.tsx")).unwrap();
-        tx.send(Event::new(EventKind::Access(AccessKind::Read)).add_path("/app/src/lib.rs".into()))
-            .unwrap();
-        let deadline = Instant::now() + super::DEBOUNCE;
-        assert!(!super::rust_changed_until(&rx, deadline, is_rust));
     }
 
     #[test]
@@ -1914,7 +1968,7 @@ mod tests {
                 || panic!(),
                 |e| reported = Some(e.to_string())
             ),
-            RustChange::Wait
+            RustChange::Failed
         );
         assert_eq!(reported.as_deref(), Some("error[E0308]"));
         // The host's reload is what ends it.

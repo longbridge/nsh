@@ -64,7 +64,7 @@ use std::{
 
 use block2::RcBlock;
 use nsh_core::{
-    EventKind, EventPayload, KeyCapture, KeyEvent, ROOT_ID, ViewKind,
+    EventKind, EventMask, EventPayload, KeyCapture, KeyEvent, ROOT_ID, ViewKind,
     element::SharedString,
     keymap::Keystroke,
     platform::{InputModality, Os},
@@ -181,6 +181,18 @@ fn press(surface: &Rc<Surface>, event: &NSEvent) -> bool {
 /// whether the mounted capture rules consumed it (then no default, menu or
 /// text follows). Called by the monitor and by `NshView::keyDown:`.
 pub(crate) fn key_down(surface: &Surface, event: &NSEvent) -> bool {
+    if capture_key_down(surface, event) {
+        return true;
+    }
+    // Test-only fallback after application bindings and raw key capture.
+    #[cfg(feature = "dev")]
+    if surface.testing() {
+        return crate::synth::secure_shortcut(surface, event);
+    }
+    false
+}
+
+fn capture_key_down(surface: &Surface, event: &NSEvent) -> bool {
     reconcile(surface, event.modifierFlags(), None);
     let Some(view) = focused(surface, event).or_else(|| passing_field(surface, event)) else {
         return false;
@@ -488,7 +500,8 @@ fn focused(surface: &Surface, event: &NSEvent) -> Option<NshView> {
     if view.id() == ROOT_ID {
         return Some(root);
     }
-    {
+    // A text with a link that has the focus ([`crate::links`]) is no stop.
+    if view.focused_link().is_none() {
         let state = view.state();
         if !state
             .props()
@@ -587,13 +600,17 @@ fn key_start(surface: &Surface, view: &NshView) -> NshView {
 /// keys: only then is a [`KeyEvent`] built. A view that hears none takes
 /// the existing path.
 fn listens(surface: &Surface, view: &NshView) -> bool {
+    let raw = |events: EventMask| {
+        events.contains(EventKind::KeyDown) || events.contains(EventKind::KeyUp)
+    };
+    if crate::links::focused_events(view).is_some_and(raw) {
+        return true;
+    }
     let mut current = Some(key_start(surface, view));
     while let Some(view) = current {
         {
             let state = view.state();
-            let raw = state.events.contains(EventKind::KeyDown)
-                || state.events.contains(EventKind::KeyUp);
-            if raw || !state.props().key_capture.is_none() {
+            if raw(state.events) || !state.props().key_capture.is_none() {
                 return true;
             }
         }
@@ -966,10 +983,10 @@ fn reconcile(surface: &Surface, flags: NSEventModifierFlags, except: Option<u16>
     });
 }
 
-/// Reports `key` at `view` (the engine bubbles it to the ancestors) as
-/// `kind`.
+/// Reports `key` at `view`, or the link of its text that has the focus (the
+/// engine bubbles it to the ancestors), as `kind`.
 fn notify(surface: &Surface, view: &NshView, kind: EventKind, key: KeyEvent) {
-    let id = view.id();
+    let id = view.focused_link().unwrap_or(view.id());
     if !key.default_prevented {
         log::debug!(
             target: "nsh::keyboard",
@@ -1047,8 +1064,8 @@ mod tests {
             1.0,
         )
         .expect("a mouse event");
-        // SAFETY: a detached hierarchy with no windows, on this thread.
-        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let _appkit = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
         let surface = Surface::detached_for_tests(mtm, nsh_engine::Environment::default());
         assert_eq!(key_event(&surface, &key, Phase::Down).timestamp, 12_500.0);
         assert_eq!(crate::input::event_time(&surface, &mouse), 12_500.0);

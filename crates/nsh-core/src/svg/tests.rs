@@ -1,6 +1,10 @@
 use std::{io::Write, path::PathBuf, time::Instant};
 
-use super::{nesting::Sheets, *};
+use super::{
+    nesting::Sheets,
+    root::{MAX_NODES, MIN_CONTENT},
+    *,
+};
 
 const ICON: &[u8] = include_bytes!("testdata/icon.svg");
 const LOGO: &[u8] = include_bytes!("testdata/logo.svg");
@@ -179,6 +183,114 @@ fn svg_raster_size_percentages() {
         pt(22.0, 13.0)
     );
     assert_eq!(size(&drawing("")).unwrap(), pt(22.0, 13.0));
+}
+
+#[test]
+fn svg_size_from_the_root_alone_is_that_of_the_whole_document() {
+    let is_alone = |text: &str| {
+        let doc = xml(text).unwrap();
+        root_alone(&doc, text, Nesting::of(&doc).unwrap()).is_some()
+    };
+    let ns = r#"xmlns="http://www.w3.org/2000/svg""#;
+    let filler = format!(
+        r##"<path d="M1 2h6v4z"/><!--{}-->"##,
+        "x".repeat(MIN_CONTENT)
+    );
+    let style = "<style>svg{font-size:30px;width:77px;height:9px}</style>";
+    // The prolog, the root's attributes, what is in it before the drawing, and
+    // whether its size comes from the root alone.
+    let cases = [
+        ("", r#"viewBox="0 0 24 24""#, "", true),
+        ("", r#"viewBox="-5,-5, 10 ,20.5""#, "", true),
+        ("", r#"viewBox="0 0 24 24" width="50%""#, "", true),
+        ("", r#"width="1in" height="2.5cm""#, "", true),
+        ("", r#"width="8" viewBox="0 0 32 64""#, "", true),
+        (
+            "",
+            r#"height="8pt" viewBox="0 0 32 64" data-x="a>b""#,
+            "",
+            true,
+        ),
+        ("", r#"viewBox="0 0 24 24" display="none""#, "", true),
+        ("<!-- > --><?a >?>", r#"viewBox="0 0 24 24""#, "text", true),
+        // A stylesheet sets the font size of `em`, but no side.
+        ("", r#"width="9" height="9""#, style, true),
+        ("", r#"width="2em" height="9""#, style, false),
+        ("", r#"width="2ex" viewBox="0 0 32 64""#, style, false),
+        // As large as the drawing.
+        ("", "", "", false),
+        ("", r#"width="50%" height="9""#, "", false),
+        ("", r#"viewBox="0 0 0 24""#, "", false),
+        (
+            "",
+            r#"viewBox="9007199791611905 0 536870912 24""#,
+            "",
+            false,
+        ),
+        ("", r#"viewBox="0 0 24""#, "", false),
+        ("", r#"viewBox="0 0 24 24x" width="9""#, "", false),
+        // Refused, as a whole.
+        ("", r#"width="0" height="9""#, "", true),
+        ("", r#"width="-3" height="9""#, "", true),
+        // What an entity stands for is not in the tag, nor in the root.
+        (
+            r#"<!DOCTYPE svg [<!ENTITY e "24">]>"#,
+            r#"width="&e;" height="9""#,
+            "",
+            false,
+        ),
+        (
+            r#"<!DOCTYPE svg [<!ENTITY e "24">]>"#,
+            r#"width="9" height="9""#,
+            "&e;",
+            false,
+        ),
+        // usvg reads these as if they had no prefix.
+        ("", r#"xlink:width="7" viewBox="0 0 24 24""#, "", false),
+    ];
+    for (prolog, attributes, content, alone) in cases {
+        let text = format!(
+            r#"{prolog}<svg {ns} xmlns:xlink="{XLINK_NS}" {attributes}>{content}{filler}</svg>"#
+        );
+        assert_eq!(is_alone(&text), alone, "{text}");
+        let whole = parse(checked(&text).unwrap(), &text).map(|tree| points(tree.size()));
+        assert_eq!(size(text.as_bytes()), whole, "{text}");
+    }
+    // Sooner converted than another document is parsed.
+    let icon = format!(r#"<svg {ns} viewBox="0 0 24 24"><path d="M1 2h6v4z"/></svg>"#);
+    assert!(!is_alone(&icon));
+    // usvg refuses these: they nest too deep, or are too many with the copies.
+    let deep = format!("<defs>{}{}</defs>", "<g>".repeat(1100), "</g>".repeat(1100));
+    let cycle =
+        r##"<symbol id="a"><use href="#b"/></symbol><symbol id="b"><use href="#a"/></symbol>"##;
+    let copies: String = (1..21)
+        .map(|n| {
+            format!(
+                r##"<g id="g{n}">{}</g>"##,
+                format!(r##"<use href="#g{}"/>"##, n - 1).repeat(2)
+            )
+        })
+        .collect();
+    let copies = format!(r#"<defs><g id="g0"/>{copies}</defs>"#);
+    let many = format!("<defs>{}</defs>", "<g/>".repeat(1_000_001));
+    for content in [&deep, cycle, &copies, &many] {
+        let text = format!(r#"<svg {ns} viewBox="0 0 24 24">{content}{filler}</svg>"#);
+        assert!(
+            matches!(size(text.as_bytes()), Err(Error::Invalid(_))),
+            "{:.200}",
+            text
+        );
+    }
+    // The document, its root, the path and the comment are the others.
+    let few = "<g/>".repeat(MAX_NODES - 4);
+    for (more, alone) in [("", true), ("<g/>", false)] {
+        let text = format!(r#"<svg {ns} viewBox="0 0 24 24">{few}{more}{filler}</svg>"#);
+        assert_eq!(is_alone(&text), alone);
+    }
+    // What is too much to draw has no size either.
+    let text = "x".repeat(MAX_TEXT_CHARS + 1);
+    let doc = format!(r#"<svg {ns} viewBox="0 0 24 24"><text>{text}</text></svg>"#);
+    assert_eq!(size(doc.as_bytes()), Err(Error::TooMuchText));
 }
 
 #[test]
@@ -758,7 +870,7 @@ fn svg_safety_text_reference_fan_out_is_bounded() {
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><defs><rect id="g0" width="1" height="1"/>{groups}</defs><use href="#g8"/></svg>"##
     );
     let tree = xml(&doc).unwrap();
-    assert_eq!(check_text(&tree), Err(Error::TooManyNodes));
+    assert_eq!(check_text(&tree, None), Err(Error::TooManyNodes));
     assert_eq!(size(doc.as_bytes()), Err(Error::TooManyNodes));
 }
 
@@ -1052,7 +1164,7 @@ fn svg_safety_text_only_in_a_clip_path_asks_for_fonts() {
     // load the font database; otherwise the clip path comes out empty.
     let doc = r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><defs><clipPath id="c"><text x="0" y="9">SALE</text></clipPath></defs><rect width="10" height="10" clip-path="url(#c)"/></svg>"#;
     let tree = xml(doc).unwrap();
-    assert_eq!(check_text(&tree), Ok(true));
+    assert_eq!(check_text(&tree, None), Ok(true));
 }
 
 #[test]
@@ -1491,7 +1603,10 @@ fn svg_safety_references_in_a_document_are_limited() {
     let docs = [
         format!(r#"{OPEN}<g id="a" a="url{hashes}"/></svg>"#),
         format!(r#"{OPEN}<g id="a" a="url{distinct}"/></svg>"#),
-        format!("{OPEN}<style>a{{b:url{distinct}}}</style></svg>"),
+        format!(
+            "{OPEN}<style>a{{b:{}}}</style></svg>",
+            distinct.replace('#', "url(#")
+        ),
         format!(r##"{OPEN}{}</svg>"##, r##"<use href="#a"/>"##.repeat(many)),
         format!(
             r##"{OPEN}<g mask="url(#a)"/>{}</svg>"##,
@@ -1522,6 +1637,41 @@ fn svg_safety_references_in_a_document_are_limited() {
         .collect();
     for content in [format!(r#"<path id="p"/>{point}"#), clips] {
         assert!(!is_deep(&format!("{OPEN}{content}</svg>")));
+    }
+}
+
+/// The colors of a stylesheet are no references, but a `#` may follow what usvg
+/// skips after the parenthesis of one.
+#[test]
+fn svg_safety_references_of_a_stylesheet_are_followed() {
+    let doc = |value: &str| {
+        format!(
+            r##"{OPEN}<style>a{{fill:#abc;mask:{value}}}</style><mask id="m">{}</mask></svg>"##,
+            "<g>".repeat(30) + &"</g>".repeat(30)
+        )
+    };
+    let none = nesting(&doc("none")).levels;
+    assert_eq!(nesting(&doc("url(m);stroke:#m")).levels, none);
+    for value in ["url(#m)", "url( '#m')", "url(\n\"\t#m\")", "url(  #m  )"] {
+        assert!(nesting(&doc(value)).levels > none, "{value}");
+    }
+}
+
+#[test]
+fn a_word_is_found_wherever_it_starts() {
+    // Its first letters come before it, and it is read some bytes at once.
+    for before in 0..70 {
+        let text = format!("{}print inh in", "x".repeat(before));
+        assert!(!limits::has_word(&text, "inherit"), "{before}");
+        assert!(limits::has_word(&(text + "Herit"), "inherit"), "{before}");
+    }
+}
+
+#[test]
+fn the_colons_of_a_long_text_are_counted() {
+    for length in [0, 1, 63, 64, 65, 1_000] {
+        assert_eq!(limits::colons(&":".repeat(length)), length as u64);
+        assert_eq!(limits::colons(&"é:".repeat(length)), length as u64);
     }
 }
 
@@ -1905,7 +2055,7 @@ fn svg_safety_whitespace_is_not_a_visited_node() {
     let doc =
         format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10">{paths}</svg>"#);
     let tree = xml(&doc).unwrap();
-    assert_eq!(check_text(&tree), Ok(false));
+    assert_eq!(check_text(&tree, None), Ok(false));
 }
 
 const OPEN: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="10" height="10">"#;
@@ -1917,7 +2067,7 @@ fn obb_clip(text: &str) -> String {
 }
 
 fn check(doc: &str) -> Result<bool, Error> {
-    check_text(&xml(doc).unwrap())
+    check_text(&xml(doc).unwrap(), None)
 }
 
 #[test]
