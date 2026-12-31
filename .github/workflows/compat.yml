@@ -87,6 +87,7 @@ jobs:
               - "crates/nsh-engine/**"
               - "crates/nsh-gpu/**"
               - "crates/nsh-i18n/**"
+              - "crates/nsh-intl/**"
               - "crates/nsh-js/**"
               - "crates/nsh-macros/**"
               - "crates/nsh-package/**"

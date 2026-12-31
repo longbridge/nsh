@@ -3749,7 +3749,7 @@ impl<C: Component> ComponentElement<C> {
         node.kind = ElKind::Component(ComponentEl {
             name: super::component::name_of::<C>(),
             make: super::component::make_instance::<C>,
-            spec: ComponentSpec::of::<C>,
+            spec: || ComponentSpec::of::<C>(super::TsTypes::left_out()),
             props: Box::new(props),
             on_event: Vec::new(),
             by_name: None,

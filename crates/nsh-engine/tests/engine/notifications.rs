@@ -18,7 +18,7 @@ const APP: &str = r#"
 import { mount, Notifications, signal, Text } from "nsh";
 function App() {
   const said = signal("");
-  const say = (s) => said.set(`${said()} ${s}`);
+  const say = (s: string) => said.set(`${said()} ${s}`);
   Notifications.on("press", ({ id, action }) => say(`pressed:${id}/${action}`));
   (async () => {
     await Notifications.setBadge(4);
@@ -36,7 +36,11 @@ function App() {
     URL.revokeObjectURL(url);
     await blob;
     await Notifications.show({ id: "g", title: "T", icon: "" });
-    await Notifications.show({ id: "h", title: "T", icon: 3 }).catch((e) => say(e.name));
+    try {
+      await Notifications.show({ id: "h", title: "T", icon: 3 as any });
+    } catch (e) {
+      say(e.name);
+    }
     const actions = [{ id: "reply", label: "Reply" }];
     for (const bad of [{ id: "", label: "L" }, { id: "x", label: "" }])
       await Notifications.show({ id: "i", title: "T", actions: [bad] }).catch((e) => say(`action:${e.name}`));
@@ -52,7 +56,7 @@ const DENIED: &str = r#"
 import { mount, Notifications, signal, Text } from "nsh";
 function App() {
   const said = signal("");
-  const say = (e) => said.set(`${said()} ${e.code}/${e.permission}`);
+  const say = (e: any) => said.set(`${said()} ${e.code}/${e.permission}`);
   try {
     Notifications.on("press", () => {});
   } catch (e) {
@@ -74,7 +78,7 @@ fn bundle(app: &str, name: &str) -> Bundle {
     let entry = dir.join("App.tsx");
     std::fs::write(&entry, app).unwrap();
     let ui_sets = [nsh_base::registry()];
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundle = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,
         split: false,
@@ -89,7 +93,7 @@ fn bundle(app: &str, name: &str) -> Bundle {
     )
     .unwrap();
     // SAFETY: compiled just now by this runtime.
-    unsafe { Bundle::bytecode(bytecode) }
+    unsafe { crate::vm::bytecode(bytecode) }
 }
 
 /// Plays a platform that shows notifications until a text contains `end`,
@@ -174,7 +178,12 @@ fn the_platform_answers_the_app() {
         text.contains("RangeError RangeError RangeError granted"),
         "{text}"
     );
-    assert!(text.contains("shown:true RangeError"), "{text}");
+    // (Its press may come before the next call's answer.)
+    assert!(
+        text.contains("shown:true RangeError")
+            || text.contains("shown:true pressed:a/null RangeError"),
+        "{text}"
+    );
     assert!(text.contains("TypeError"), "{text}");
     assert!(text.contains("shown:true"), "{text}");
     assert!(text.contains("pressed:a/null"), "{text}");

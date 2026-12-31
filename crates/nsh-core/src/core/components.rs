@@ -11058,7 +11058,13 @@ impl<M: TextEngine> Core<M> {
                         {
                             self.components.runtime.main_close_pressed(*reason);
                         }
-                        crate::desktop::WindowEvent::QuitRequest if id == crate::ROOT_ID => {
+                        // The core's listeners hear it; without them (an
+                        // app whose runtime listens itself, nshs's) it
+                        // goes on to the app.
+                        crate::desktop::WindowEvent::QuitRequest
+                            if id == crate::ROOT_ID
+                                && !self.components.executor.quit_requests.borrow().is_empty() =>
+                        {
                             self.quit_requested();
                             return true;
                         }

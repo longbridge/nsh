@@ -707,7 +707,7 @@ impl Host {
     #[doc(hidden)]
     pub fn set_extension_runtime_handler(
         &self,
-        handler: Rc<dyn Fn(crate::runtime_extensions::Event)>,
+        handler: Rc<dyn Fn(nsh_core::runtime::extension_requests::Event)>,
     ) {
         if self.fatal().is_some() || !self.cx.is_live() {
             return;

@@ -2,6 +2,10 @@
 
 use super::*;
 
+/// For how many items of the next batch there is room ahead at most: what an
+/// app that waits holds on to (memory it does not touch until then).
+const MOST_ITEMS_AHEAD: usize = 2048;
+
 impl<M: TextEngine> Core<M> {
     /// Finishes a turn: rebuilds text, runs layout, updates lists and
     /// returns the mount items, or `None` when nothing changed.
@@ -207,8 +211,14 @@ impl<M: TextEngine> Core<M> {
         } else {
             self.batches += 1;
             self.scale_mount();
+            // While a list scrolls or an animation runs, one batch is about as
+            // long as the one before. Growing each from nothing copies it, and
+            // the system may take back a block outgrown at once, which costs
+            // more than all else the batch does.
+            let room = self.mount.len().next_power_of_two();
+            let next = Vec::with_capacity(room.min(MOST_ITEMS_AHEAD));
             Some(MountBatch {
-                items: std::mem::take(&mut self.mount),
+                items: std::mem::replace(&mut self.mount, next),
             })
         }
     }

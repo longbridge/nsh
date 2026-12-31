@@ -407,6 +407,31 @@ const { version, build, development } = appInfo();
 export const About = () => <Text>{`${version} (${build})${development ? " · dev" : ""}`}</Text>;
 ```
 
+## runtimeInfo
+
+```ts
+function runtimeInfo(): RuntimeInfo;
+
+interface RuntimeInfo {
+  version: string;
+  engine: "quickjs" | "nshs" | "browser" | null;
+  engineVersion: string | null;
+}
+```
+
+运行应用的运行时：`version` 是 NSH 的版本，`engine` 是运行应用代码的 JS 引擎，`engineVersion` 是该引擎自己的版本，在浏览器
+中为 `null`。它报告的是应用此刻实际所在的运行时，与用哪条命令构建或启动无关，适合写进问题报告和日志。以后的版本可能增加
+新的引擎：`switch` 请写上 `default`。用 [`--nshs`](../docs/nshs.md) 运行的应用，`engine` 为 `"nshs"`。Rust：
+`runtime_info()`，只用 Rust 编写的应用中 `engine` 为 `None`。
+
+```tsx
+import { runtimeInfo } from "nsh";
+
+const { version, engine, engineVersion } = runtimeInfo();
+
+console.log(`NSH ${version}, ${engine} ${engineVersion ?? ""}`);
+```
+
 ## View、Text、Scroll、Overlay
 
 ```ts

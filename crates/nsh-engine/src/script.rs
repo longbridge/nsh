@@ -4,7 +4,12 @@
 //! uninhabited, so the loop needs no `cfg`).
 
 /// Host-owned permissions, data root and event wakeup for native system modules.
-#[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
+#[cfg(any(
+    feature = "js-core",
+    feature = "nshs",
+    all(feature = "browser", target_arch = "wasm32")
+))]
+#[cfg_attr(all(feature = "nshs", not(feature = "js-core")), allow(dead_code))]
 pub(crate) struct SystemConfig {
     pub(crate) access: nsh_core::access::Access,
     pub(crate) websocket: Option<std::sync::Arc<dyn nsh_core::websocket::WebSocketTransport>>,
@@ -18,15 +23,16 @@ pub(crate) struct SystemConfig {
     #[cfg_attr(not(feature = "js-core"), allow(dead_code))]
     pub(crate) extensions: crate::ExtensionStates,
     /// Dynamic asset directories registered by runtime-installed extensions.
-    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
     pub(crate) extension_assets: crate::ExtensionAssetDirs,
     /// Engine-internal handler for runtime extension events (`install`,
     /// `uninstall`, activation, and restore).
-    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
-    pub(crate) extension_runtime: Option<std::rc::Rc<dyn Fn(nsh_js::runtime_extensions::Event)>>,
+    #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
+    pub(crate) extension_runtime:
+        Option<std::rc::Rc<dyn Fn(nsh_core::runtime::extension_requests::Event)>>,
     /// Notification fired when runtime extension assets change on rollback
     /// and `image_context` / `system_asset_base` should refresh.
-    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "packages", not(target_arch = "wasm32")))]
     pub(crate) extension_assets_changed: Option<std::rc::Rc<dyn Fn()>>,
     /// The core's address, which every VM reads (`UrlScheme.url()`).
     pub(crate) app_url: nsh_core::url_scheme::AppUrlCell,
@@ -49,25 +55,35 @@ pub(crate) struct SystemConfig {
     pub(crate) lazy_rows: bool,
 }
 
-#[cfg(not(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32"))))]
+#[cfg(not(any(
+    feature = "js-core",
+    feature = "nshs",
+    all(feature = "browser", target_arch = "wasm32")
+)))]
 pub(crate) struct SystemConfig;
 
-#[cfg(feature = "js-core")]
+#[cfg(all(feature = "js-core", feature = "nshs"))]
+pub(crate) use imp::Script as Js;
+#[cfg(all(feature = "js-core", not(feature = "nshs")))]
 pub(crate) use imp::Script;
 #[cfg(all(
     not(feature = "js-core"),
+    not(feature = "nshs"),
     not(all(feature = "browser", target_arch = "wasm32"))
 ))]
 pub(crate) use stub::Script;
 
 #[cfg(all(feature = "browser", target_arch = "wasm32", not(feature = "js-core")))]
 pub(crate) use crate::browser::Script;
+#[cfg(all(feature = "nshs", feature = "js-core"))]
+pub(crate) use crate::script_both::Script;
+#[cfg(all(feature = "nshs", not(feature = "js-core")))]
+pub(crate) use crate::script_nshs::Script;
 
 #[cfg(feature = "js-core")]
 mod imp {
     use std::{
         cell::{Cell, RefCell},
-        collections::HashMap,
         rc::Rc,
         sync::{
             Arc,
@@ -80,34 +96,8 @@ mod imp {
 
     use crate::{
         AppError, AppErrorKind, Bundle, BundleCode, Chunk, Environment, FetchEvent, HotUpdate,
-        Limits, MountSink, PackageInfo, symbolicate::Symbolicator,
+        Limits, MountSink, PackageInfo, extension_run::ExtensionRun, symbolicate::Symbolicator,
     };
-
-    /// An active extension trial tracked by the running VM (from launch or a
-    /// committed runtime `Extensions.install`).
-    struct ExtensionTrialEntry {
-        trial: Arc<dyn crate::Trial>,
-        #[cfg(not(target_arch = "wasm32"))]
-        runtime_trial: Option<Arc<crate::updates::ExtensionTrial>>,
-    }
-
-    /// An in-flight runtime `Extensions.install` awaiting `activate(api)`.
-    /// Kept separate from `extension_trials` so a failed upgrade rolls back
-    /// only the candidate trial and assets without disturbing the active
-    /// working generation.
-    #[cfg(not(target_arch = "wasm32"))]
-    struct PendingRuntimeInstall {
-        info: nsh_core::runtime::ExtensionInfo,
-        trial: Arc<crate::updates::ExtensionTrial>,
-        previous_info: Option<nsh_core::runtime::ExtensionInfo>,
-        previous_assets: Option<std::path::PathBuf>,
-    }
-
-    type ExtensionTrialMap = Rc<RefCell<HashMap<String, ExtensionTrialEntry>>>;
-    #[cfg(not(target_arch = "wasm32"))]
-    type PendingInstallMap = Rc<RefCell<HashMap<String, PendingRuntimeInstall>>>;
-    #[cfg(not(target_arch = "wasm32"))]
-    type RestorableInfoMap = Rc<RefCell<HashMap<String, nsh_core::runtime::ExtensionInfo>>>;
 
     /// A JS app's VM.
     pub(crate) struct Script {
@@ -122,58 +112,20 @@ mod imp {
         package: Option<Arc<PackageInfo>>,
         /// Told of fatal errors ([`Bundle::trial`]).
         trial: Option<Arc<dyn crate::Trial>>,
-        /// The trials of the currently active extensions on trial, by id.
-        extension_trials: ExtensionTrialMap,
-        /// In-flight runtime install candidates not yet committed by `activate`.
-        #[cfg(not(target_arch = "wasm32"))]
-        pending_installs: PendingInstallMap,
-        /// Previous working `ExtensionInfo` remembered across a failed upgrade
-        /// until JS signals `restored(id)`.
-        #[cfg(not(target_arch = "wasm32"))]
-        restorable_infos: RestorableInfoMap,
-        /// Shared with `UpdaterOverNetwork` so `installedExtensions()` stays
-        /// in sync with runtime hot-installs, promotions, and removals.
-        #[cfg(not(target_arch = "wasm32"))]
-        extension_states: crate::ExtensionStates,
-        /// Shared with `DynamicAssets` so hot-installed extension assets resolve
-        /// immediately and roll back on failure or uninstall.
-        #[cfg(not(target_arch = "wasm32"))]
-        extension_assets: crate::ExtensionAssetDirs,
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn upsert_extension_state(
-        states: &crate::ExtensionStates,
-        info: nsh_core::runtime::ExtensionInfo,
-    ) {
-        let mut guard = states.lock().unwrap_or_else(|e| e.into_inner());
-        match guard.iter_mut().find(|existing| existing.id == info.id) {
-            Some(existing) => *existing = info,
-            None => {
-                guard.push(info);
-                guard.sort_by(|a, b| a.id.cmp(&b.id));
-            }
-        }
+        /// The extensions it runs.
+        extensions: Rc<ExtensionRun>,
     }
 
     /// Gives the VM the run's extensions (`nsh/extensions`) and what to do
     /// when one fails to activate: mark it failed, tell its trial, report.
-    #[allow(clippy::too_many_arguments, reason = "wires the VM's extension hooks")]
     fn start_extensions(
         host: &Host,
         bundle: &Bundle,
-        states: &crate::ExtensionStates,
-        #[cfg(not(target_arch = "wasm32"))] extension_assets: &crate::ExtensionAssetDirs,
+        extensions: &Rc<ExtensionRun>,
         #[cfg(not(target_arch = "wasm32"))] runtime_handler: Option<
-            Rc<dyn Fn(nsh_js::runtime_extensions::Event)>,
+            Rc<dyn Fn(nsh_core::runtime::extension_requests::Event)>,
         >,
-        #[cfg(not(target_arch = "wasm32"))] assets_changed: Option<Rc<dyn Fn()>>,
-        #[cfg(not(target_arch = "wasm32"))] pending_installs: &PendingInstallMap,
-        #[cfg(not(target_arch = "wasm32"))] restorable_infos: &RestorableInfoMap,
         symbolicator: &Rc<RefCell<Symbolicator>>,
-        trials: &ExtensionTrialMap,
-        sink: &Rc<dyn MountSink>,
-        stop: &Arc<AtomicBool>,
     ) {
         for extension in &bundle.extensions {
             if let Some(map) = &extension.source_map {
@@ -182,87 +134,14 @@ mod imp {
                     .add(&nsh_core::js::extension_chunk(&extension.id), map.clone());
             }
         }
-        let list = states.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        host.set_extensions(list);
+        host.set_extensions(extensions.list());
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(handler) = runtime_handler {
             host.set_extension_runtime_handler(handler);
         }
-        let (states, map, trials, sink, stop, package) = (
-            states.clone(),
-            symbolicator.clone(),
-            trials.clone(),
-            sink.clone(),
-            stop.clone(),
-            bundle.package.clone(),
-        );
-        #[cfg(not(target_arch = "wasm32"))]
-        let (assets, pending, restorable) = (
-            extension_assets.clone(),
-            pending_installs.clone(),
-            restorable_infos.clone(),
-        );
+        let (extensions, map) = (extensions.clone(), symbolicator.clone());
         host.set_extension_failure_handler(Rc::new(move |id, text| {
-            #[cfg(not(target_arch = "wasm32"))]
-            if let Some(candidate) = pending.borrow_mut().remove(id) {
-                // Roll back only the candidate install's assets and trial;
-                // leave any active working trial untouched.
-                crate::set_extension_asset_dir(&assets, id, candidate.previous_assets);
-                nsh_core::image::loader::loader().clear();
-                if let Some(notify) = &assets_changed {
-                    notify();
-                }
-                let current_working = states
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .iter()
-                    .find(|info| info.id == id)
-                    .cloned();
-                if let Some(working) = current_working.or(candidate.previous_info) {
-                    restorable
-                        .borrow_mut()
-                        .insert(id.to_owned(), working.clone());
-                    let mut failed_info = working;
-                    failed_info.state = nsh_core::runtime::ExtensionState::Failed;
-                    upsert_extension_state(&states, failed_info);
-                } else {
-                    states
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .retain(|info| info.id != id);
-                }
-                if stop.load(Ordering::Relaxed) {
-                    return;
-                }
-                let message = map.borrow_mut().rewrite(text);
-                log::error!(target: "js", "extension {id} failed to activate: {message}");
-                let error = AppError::new(AppErrorKind::Uncaught, &message)
-                    .with_package(package.clone())
-                    .with_extension(Some(id.to_owned()));
-                crate::Trial::failed(candidate.trial.as_ref(), &error);
-                sink.report(&error);
-                return;
-            }
-            if let Some(info) = states
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .iter_mut()
-                .find(|info| info.id == id)
-            {
-                info.state = nsh_core::runtime::ExtensionState::Failed;
-            }
-            if stop.load(Ordering::Relaxed) {
-                return;
-            }
-            let message = map.borrow_mut().rewrite(text);
-            log::error!(target: "js", "extension {id} failed to activate: {message}");
-            let error = AppError::new(AppErrorKind::Uncaught, &message)
-                .with_package(package.clone())
-                .with_extension(Some(id.to_owned()));
-            if let Some(trial) = trials.borrow().get(id).map(|e| e.trial.clone()) {
-                trial.failed(&error);
-            }
-            sink.report(&error);
+            extensions.failed(id, || map.borrow_mut().rewrite(text));
         }));
     }
 
@@ -350,31 +229,19 @@ mod imp {
             let request = exit_requested.clone();
             host.set_exit_handler(Rc::new(move |_code| request.set(true)));
             let symbolicator = Rc::new(RefCell::new(Symbolicator::from_bundle(bundle)));
-            let extension_trials: ExtensionTrialMap = Rc::new(RefCell::new(
-                bundle
-                    .extensions
-                    .iter()
-                    .filter_map(|e| {
-                        Some((
-                            e.id.clone(),
-                            ExtensionTrialEntry {
-                                trial: e.trial.clone()?,
-                                #[cfg(not(target_arch = "wasm32"))]
-                                runtime_trial: None,
-                            },
-                        ))
-                    })
-                    .collect(),
-            ));
-            #[cfg(not(target_arch = "wasm32"))]
-            let pending_installs: PendingInstallMap = Rc::new(RefCell::new(HashMap::new()));
-            #[cfg(not(target_arch = "wasm32"))]
-            let restorable_infos: RestorableInfoMap = Rc::new(RefCell::new(HashMap::new()));
+            let extensions = ExtensionRun::new(
+                bundle,
+                system.extensions,
+                #[cfg(not(target_arch = "wasm32"))]
+                system.extension_assets,
+                #[cfg(not(target_arch = "wasm32"))]
+                system.extension_assets_changed,
+                sink.clone(),
+                stop.clone(),
+            );
             let (map, errors, stopping) = (symbolicator.clone(), sink.clone(), stop.clone());
             let package = bundle.package.clone();
-            let trials = extension_trials.clone();
-            #[cfg(not(target_arch = "wasm32"))]
-            let error_states = system.extensions.clone();
+            let run = extensions.clone();
             host.set_error_handler(Box::new(move |err| {
                 if stopping.load(Ordering::Relaxed) {
                     return;
@@ -387,23 +254,7 @@ mod imp {
                 let error = AppError::new(AppErrorKind::Uncaught, &message)
                     .with_package(package.clone())
                     .with_extension(extension);
-                // An extension on trial that throws out of its own code has
-                // not proved it runs; the app's trial is not told.
-                if let Some(id) = error.extension.as_deref()
-                    && let Some(trial) = trials.borrow().get(id).map(|e| e.trial.clone())
-                {
-                    trial.failed(&error);
-                    #[cfg(not(target_arch = "wasm32"))]
-                    if let Some(info) = error_states
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .iter_mut()
-                        .find(|info| info.id == id)
-                        && info.state == nsh_core::runtime::ExtensionState::Trial
-                    {
-                        info.state = nsh_core::runtime::ExtensionState::Failed;
-                    }
-                }
+                run.uncaught(&error);
                 errors.report(&error);
             }));
             #[cfg(debug_assertions)]
@@ -447,21 +298,10 @@ mod imp {
             start_extensions(
                 &host,
                 bundle,
-                &system.extensions,
-                #[cfg(not(target_arch = "wasm32"))]
-                &system.extension_assets,
+                &extensions,
                 #[cfg(not(target_arch = "wasm32"))]
                 system.extension_runtime,
-                #[cfg(not(target_arch = "wasm32"))]
-                system.extension_assets_changed,
-                #[cfg(not(target_arch = "wasm32"))]
-                &pending_installs,
-                #[cfg(not(target_arch = "wasm32"))]
-                &restorable_infos,
                 &symbolicator,
-                &extension_trials,
-                &sink,
-                &stop,
             );
             let script = Script {
                 host,
@@ -470,15 +310,7 @@ mod imp {
                 stop,
                 package: bundle.package.clone(),
                 trial: bundle.trial.clone(),
-                extension_trials,
-                #[cfg(not(target_arch = "wasm32"))]
-                pending_installs,
-                #[cfg(not(target_arch = "wasm32"))]
-                restorable_infos,
-                #[cfg(not(target_arch = "wasm32"))]
-                extension_states: system.extensions,
-                #[cfg(not(target_arch = "wasm32"))]
-                extension_assets: system.extension_assets,
+                extensions,
             };
             // The chunks that come with the bundle: the entry may import
             // them statically, `import()` without waiting.
@@ -495,12 +327,18 @@ mod imp {
                     BundleCode::Bytecode(bytes) => unsafe {
                         script.host.add_chunk_bytecode(&id, bytes.clone())
                     },
+                    #[cfg(feature = "nshs")]
+                    BundleCode::Nshs { .. } | BundleCode::NshsPackage(_) => {}
                 }
             }
             let start = Instant::now();
             let loaded: Result<(), JsError> = match &bundle.code {
                 BundleCode::Bytecode(bytes) => script.host.eval_bytecode(bytes),
                 BundleCode::Source(code) => script.host.eval_source(code),
+                #[cfg(feature = "nshs")]
+                BundleCode::Nshs { .. } | BundleCode::NshsPackage(_) => {
+                    unreachable!("`script_both` starts nshs's apps on nshs")
+                }
             };
             if let Err(err) = loaded {
                 script.report(&*sink, AppErrorKind::Load, "bundle failed", &err.message);
@@ -530,11 +368,7 @@ mod imp {
                 // An extension's error fails its trial only: the app's
                 // code did not fail.
                 let trial = match &error.extension {
-                    Some(id) => self
-                        .extension_trials
-                        .borrow()
-                        .get(id)
-                        .map(|e| e.trial.clone()),
+                    Some(id) => self.extensions.trial(id),
                     None => self.trial.clone(),
                 };
                 if let Some(trial) = trial {
@@ -558,6 +392,8 @@ mod imp {
                         BundleCode::Bytecode(bytes) => unsafe {
                             self.host.add_chunk_bytecode(&chunk.id, bytes)
                         },
+                        #[cfg(feature = "nshs")]
+                        BundleCode::Nshs { .. } | BundleCode::NshsPackage(_) => {}
                     }
                 }
                 Err((id, message)) => self.host.chunk_failed(&id, &message),
@@ -580,6 +416,7 @@ mod imp {
             let mut assets_changed = false;
             match result {
                 Ok(install) => {
+                    assets_changed = self.extensions.installing(&install);
                     let id = install.info.id.clone();
                     let (chunk_name, is_fresh) = self.host.next_extension_chunk(&id);
                     if let Some(map) = &install.source_map {
@@ -592,23 +429,6 @@ mod imp {
                             self.host.add_chunk_bytecode(&chunk_name, bytecode);
                         },
                         _ => self.host.add_chunk_source(&chunk_name, install.source),
-                    }
-                    let previous_assets = crate::set_extension_asset_dir(
-                        &self.extension_assets,
-                        &id,
-                        install.assets.clone(),
-                    );
-                    assets_changed = install.assets.is_some() || previous_assets.is_some();
-                    if let Some(old_pending) = self.pending_installs.borrow_mut().insert(
-                        id,
-                        PendingRuntimeInstall {
-                            info: install.info.clone(),
-                            trial: install.trial,
-                            previous_info: install.previous_info,
-                            previous_assets,
-                        },
-                    ) {
-                        old_pending.trial.cancel();
                     }
                     self.host
                         .complete_extension_install(request_id, Ok((install.info, chunk_name)));
@@ -629,69 +449,27 @@ mod imp {
             &self,
             id: &str,
         ) -> Option<Arc<crate::updates::ExtensionTrial>> {
-            let pending = self.pending_installs.borrow_mut().remove(id)?;
-            self.restorable_infos.borrow_mut().remove(id);
-            {
-                let mut trials = self.extension_trials.borrow_mut();
-                if let Some(old) = trials.remove(id) {
-                    if let Some(rt) = old.runtime_trial {
-                        rt.cancel();
-                    } else {
-                        old.trial.failed(&AppError::new(
-                            AppErrorKind::Load,
-                            "superseded by runtime upgrade",
-                        ));
-                    }
-                }
-                trials.insert(
-                    id.to_owned(),
-                    ExtensionTrialEntry {
-                        trial: pending.trial.clone() as Arc<dyn crate::Trial>,
-                        runtime_trial: Some(pending.trial.clone()),
-                    },
-                );
-            }
-            upsert_extension_state(&self.extension_states, pending.info);
-            Some(pending.trial)
+            self.extensions.activated(id)
         }
 
         /// Restores the previous working generation's state in
         /// `ExtensionStates` after a failed upgrade preserved or restored it.
         #[cfg(not(target_arch = "wasm32"))]
         pub(crate) fn on_extension_restored(&self, id: &str) {
-            if let Some(working) = self.restorable_infos.borrow_mut().remove(id) {
-                upsert_extension_state(&self.extension_states, working);
-            }
+            self.extensions.restored(id);
         }
 
         /// Cancels any active or pending trial for `id` before disk removal.
         #[cfg(not(target_arch = "wasm32"))]
         pub(crate) fn cancel_extension_trials(&self, id: &str) {
-            if let Some(pending) = self.pending_installs.borrow_mut().remove(id) {
-                pending.trial.cancel();
-            }
-            if let Some(entry) = self.extension_trials.borrow_mut().remove(id) {
-                if let Some(rt) = entry.runtime_trial {
-                    rt.cancel();
-                } else {
-                    entry.trial.failed(&AppError::new(
-                        AppErrorKind::Load,
-                        "uninstalled at run time",
-                    ));
-                }
-            }
-            self.restorable_infos.borrow_mut().remove(id);
+            self.extensions.cancel(id);
         }
 
         /// Finalizes an uninstall after disk removal succeeded: clears
         /// `ExtensionStates` and dynamic asset mapping.
         #[cfg(not(target_arch = "wasm32"))]
         pub(crate) fn finalize_extension_uninstall(&self, id: &str) -> bool {
-            self.extension_states
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .retain(|info| info.id != id);
-            crate::set_extension_asset_dir(&self.extension_assets, id, None).is_some()
+            self.extensions.uninstalled(id)
         }
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -711,15 +489,7 @@ mod imp {
             id: &str,
             state: nsh_core::runtime::ExtensionState,
         ) {
-            if let Some(info) = self
-                .extension_states
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .iter_mut()
-                .find(|info| info.id == id)
-            {
-                info.state = state;
-            }
+            self.extensions.mark(id, state);
             self.host.set_extension_state(id, state);
         }
 
@@ -882,8 +652,26 @@ mod imp {
             self.host.collect_garbage();
         }
 
+        /// (QuickJS counts references: little waits for a collection.)
+        pub(crate) fn work_while_idle(&self) -> bool {
+            false
+        }
+
+        /// (They come with the next commit.)
+        pub(crate) fn has_released(&self) -> bool {
+            false
+        }
+
+        /// (QuickJS frees what it can when it collects.)
+        pub(crate) fn trim_memory(&self) {}
+
         pub(crate) fn take_auto_gcs(&self) -> (u32, std::time::Duration) {
             self.host.take_auto_gcs()
+        }
+
+        /// (References are counted: only cycles stay.)
+        pub(crate) fn keeps_garbage(&self) -> bool {
+            false
         }
 
         pub(crate) fn heap_usage(&self) -> (u64, u64) {
@@ -911,6 +699,7 @@ mod imp {
 }
 
 #[cfg(not(feature = "js-core"))]
+#[cfg_attr(feature = "nshs", allow(dead_code))]
 mod stub {
     #[cfg(not(all(feature = "browser", target_arch = "wasm32")))]
     use std::{
@@ -1097,7 +886,23 @@ mod stub {
             match *self {}
         }
 
+        pub(crate) fn work_while_idle(&self) -> bool {
+            match *self {}
+        }
+
+        pub(crate) fn has_released(&self) -> bool {
+            match *self {}
+        }
+
+        pub(crate) fn trim_memory(&self) {
+            match *self {}
+        }
+
         pub(crate) fn take_auto_gcs(&self) -> (u32, std::time::Duration) {
+            match *self {}
+        }
+
+        pub(crate) fn keeps_garbage(&self) -> bool {
             match *self {}
         }
 

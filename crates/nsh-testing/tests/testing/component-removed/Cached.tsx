@@ -1,4 +1,4 @@
-import { type Element, mount, signal, Text, View, type ViewRef } from "nsh";
+import { type JSX, mount, signal, Text, View, type ViewRef } from "nsh";
 import { Window } from "nsh/desktop";
 import { Tab, Tabs } from "nsh/base";
 
@@ -8,7 +8,7 @@ const refs = new Map<string, ViewRef>();
 const shown = signal(true);
 const other = signal(true);
 const focused = signal("none");
-let kept: Element | undefined;
+let kept: JSX.Element;
 
 function item(id: string, selected: boolean) {
   return (

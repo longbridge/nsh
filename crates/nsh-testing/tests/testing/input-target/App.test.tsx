@@ -26,7 +26,7 @@ test("typing a shared prefix after clearing the Editor keeps the whole input", a
 });
 
 test("clear empties the Editor's whole document", async () => {
-  for (const platform of ["macos", "linux"]) {
+  for (const platform of ["macos", "linux"] as const) {
     const app = await open("./App.tsx", { platform });
     await app.clear("ed");
     expect(app.value("ed")).toBe("");
