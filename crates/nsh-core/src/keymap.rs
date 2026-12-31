@@ -17,7 +17,7 @@
 
 use std::{borrow::Cow, fmt, sync::Arc};
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 
 use crate::platform::Os;
 
@@ -792,17 +792,9 @@ impl From<bool> for OverFocused {
 #[doc(hidden)]
 pub const OVERLAY_ESCAPE: u32 = u32::MAX - 1;
 
-/// The first id of the bindings JS sends for its actions, by their place in
-/// the table: `keymap.bind`'s own count up from 1 and stay below it.
-#[doc(hidden)]
-pub const ACTION_IDS: u32 = 1 << 30;
-
-/// Whether later bindings get id `id` again: an action's ([`ACTION_IDS`]),
-/// and those the core gives Escape, from `u32::MAX` down. The ids of
-/// `keymap.bind` and of a view's bindings (from 2^31) only count up.
-fn given_again(id: u32) -> bool {
-    id & ACTION_IDS != 0
-}
+/// The ids from here up are those the core gives Escape, from `u32::MAX` down:
+/// they say what Escape does and in which window ([`OVERLAY_ESCAPE`]).
+const ESCAPE_IDS: u32 = 3 << 30;
 
 /// One binding of a [`Keymap`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -902,13 +894,16 @@ impl KeyBinding {
         self.over_focused == OverFocused::Pointer
     }
 
-    /// Whether a press that fires `other` would fire this one in its place.
-    fn fires_as(&self, other: &KeyBinding) -> bool {
-        self.keystroke == other.keystroke
-            && self.in_text == other.in_text
-            && self.window == other.window
-            && self.for_focus == other.for_focus
-            && self.over_focused == other.over_focused
+    /// Whether this is `before` still, whose options may be others now. An
+    /// action's id is its place in the app's table, where another one may be.
+    fn is_still(&self, before: &KeyBinding) -> bool {
+        self.id == before.id && self.keystroke == before.keystroke
+    }
+
+    /// Whether this is `before` made again: the same but for its id.
+    fn is_again(&self, before: &KeyBinding) -> bool {
+        let id = self.id;
+        *self == KeyBinding { id, ..*before }
     }
 }
 
@@ -1229,15 +1224,18 @@ impl Keymap {
     }
 }
 
-/// A surface's table as the platform has it. A binding that went as the same
-/// one was made again (an effect that binds a shortcut does that each time it
-/// runs) keeps its id there, for the platform may have matched a key with it
-/// before it learned of the new table.
+/// A surface's table as the platform has it. The platform may have matched a
+/// key with it before it learned of the next one, so an id there stays with its
+/// binding, or with the one made again in its place (an effect that binds a
+/// shortcut does that each time it runs), and is no other one's in the next.
 #[derive(Debug, Default)]
 pub(crate) struct MountedKeymap {
     table: Arc<Keymap>,
-    /// The own ids of the bindings that took over another's, by that one.
+    /// The own ids of the bindings that have another id there, by that one.
     own: FxHashMap<u32, u32>,
+    /// How many ids it gave that are no binding's own, from [`ESCAPE_IDS`]
+    /// down.
+    spares: u32,
 }
 
 impl MountedKeymap {
@@ -1246,37 +1244,49 @@ impl MountedKeymap {
     pub(crate) fn update(&mut self, app: &Keymap) -> Option<Arc<Keymap>> {
         let mut table = app.clone();
         let mut own = FxHashMap::default();
+        let give = |binding: &mut KeyBinding, id: u32, own: &mut FxHashMap<u32, u32>| {
+            if binding.id != id {
+                own.insert(id, binding.id);
+                binding.id = id;
+            }
+        };
         for (before, now) in [
             (&self.table.bindings, &mut table.bindings),
             (&self.table.typed, &mut table.typed),
         ] {
-            let ids: FxHashSet<u32> = now.iter().map(|b| b.id).collect();
-            // The platform's ids of those that stay, by their own.
-            let mut stay = FxHashMap::default();
-            let mut gone = Vec::new();
-            for binding in before {
-                let id = self.own_id(binding.id);
-                if id != binding.id && ids.contains(&binding.id) {
-                    // The one it took over is back, with its view.
-                } else if ids.contains(&id) {
-                    stay.insert(id, binding.id);
-                } else if !given_again(id) {
-                    gone.push(binding);
-                }
-            }
+            // Each as the app had it, with its id on the platform.
+            let mut before: Vec<(KeyBinding, u32)> = before
+                .iter()
+                .filter(|b| b.id < ESCAPE_IDS)
+                .map(|b| {
+                    let id = self.own.get(&b.id).copied().unwrap_or(b.id);
+                    (KeyBinding { id, ..*b }, b.id)
+                })
+                .collect();
             // The newest first, as a key finds them.
-            for binding in now.iter_mut().rev() {
-                let id = binding.id;
-                if let Some(&mounted) = stay.get(&id) {
-                    binding.id = mounted;
-                } else if !given_again(id)
-                    && let Some(at) = gone.iter().rposition(|b| b.fires_as(binding))
-                {
-                    binding.id = gone.remove(at).id;
+            let mut new: Vec<&mut KeyBinding> =
+                now.iter_mut().rev().filter(|b| b.id < ESCAPE_IDS).collect();
+            let same: [fn(&KeyBinding, &KeyBinding) -> bool; 2] =
+                [KeyBinding::is_still, KeyBinding::is_again];
+            for same in same {
+                new.retain_mut(|binding| {
+                    let at = before.iter().rposition(|(b, _)| same(binding, b));
+                    if let Some(at) = at {
+                        give(binding, before.remove(at).1, &mut own);
+                    }
+                    at.is_none()
+                });
+            }
+            for binding in new {
+                // The platform may have its id for another: for the one made
+                // again in its place, or for the action that was where this
+                // one is now in the app's table.
+                let mut id = binding.id;
+                if self.has(id) {
+                    self.spares += 1;
+                    id = ESCAPE_IDS - self.spares;
                 }
-                if binding.id != id {
-                    own.insert(binding.id, id);
-                }
+                give(binding, id, &mut own);
             }
         }
         self.own = own;
@@ -1287,9 +1297,20 @@ impl MountedKeymap {
         Some(self.table.clone())
     }
 
-    /// The own id of the binding the platform has as `id`.
+    /// The own id of the binding the platform has as `id`; 0, which is no
+    /// binding's, once it went.
     pub(crate) fn own_id(&self, id: u32) -> u32 {
-        self.own.get(&id).copied().unwrap_or(id)
+        if id >= ESCAPE_IDS || self.has(id) {
+            self.own.get(&id).copied().unwrap_or(id)
+        } else {
+            0
+        }
+    }
+
+    /// Whether the platform has a binding as `id`.
+    fn has(&self, id: u32) -> bool {
+        let mut bindings = self.table.bindings.iter().chain(&self.table.typed);
+        bindings.any(|b| b.id == id)
     }
 }
 
@@ -1366,49 +1387,77 @@ mod tests {
         mounted.update(&table_of(&[(3, "tab"), (4, "enter")]));
         assert_eq!(ids(&mounted), [(1, 3), (4, 4)]);
         mounted.update(&table_of(&[(4, "enter")]));
+        assert_eq!(mounted.own_id(1), 0);
         mounted.update(&table_of(&[(4, "enter"), (5, "tab")]));
         assert_eq!(ids(&mounted), [(4, 4), (5, 5)]);
-        assert_eq!(mounted.own_id(1), 1);
         // Of two alike, the newest is the newest again.
         mounted.update(&table_of(&[(5, "tab"), (6, "tab")]));
         mounted.update(&table_of(&[(5, "tab"), (7, "tab")]));
         assert_eq!(ids(&mounted), [(5, 5), (6, 7)]);
         mounted.update(&table_of(&[(8, "tab"), (9, "tab")]));
         assert_eq!(ids(&mounted), [(5, 8), (6, 9)]);
+        // With other options it is another one: a platform may be repeating
+        // the key held.
+        let mut again = table_of(&[(8, "tab"), (10, "tab")]);
+        again.bindings[1].repeat = true;
+        mounted.update(&again);
+        assert_eq!(ids(&mounted), [(5, 8), (10, 10)]);
     }
 
+    /// A page's Escape goes as another page with one comes over it, and is
+    /// back with the page while the other one stays.
     #[test]
-    fn a_binding_back_with_its_view_has_its_id_again() {
+    fn a_binding_that_comes_back_takes_no_id_from_another() {
         let mut mounted = MountedKeymap::default();
-        // A page with Escape gives way to another one with it.
         mounted.update(&table_of(&[(1, "escape")]));
         mounted.update(&table_of(&[(2, "escape")]));
         assert_eq!(ids(&mounted), [(1, 2)]);
         mounted.update(&table_of(&[(1, "escape"), (2, "escape")]));
-        assert_eq!(ids(&mounted), [(1, 1), (2, 2)]);
-        // Back as the other goes and a third comes.
-        mounted.update(&table_of(&[(2, "escape")]));
-        mounted.update(&table_of(&[(3, "escape")]));
-        mounted.update(&table_of(&[(2, "escape"), (4, "escape")]));
-        assert_eq!(ids(&mounted), [(2, 2), (4, 4)]);
+        let spare = ESCAPE_IDS - 1;
+        assert_eq!(ids(&mounted), [(spare, 1), (1, 2)]);
+        mounted.update(&table_of(&[(1, "escape"), (3, "escape"), (2, "escape")]));
+        assert_eq!(ids(&mounted), [(spare, 1), (3, 3), (1, 2)]);
+        mounted.update(&table_of(&[(1, "escape")]));
+        assert_eq!(ids(&mounted), [(spare, 1)]);
+        assert_eq!(mounted.own_id(1), 0, "the page that closed had it");
+    }
+
+    /// The id of an action is its place in the app's table, where another one
+    /// may be in the next.
+    #[test]
+    fn an_actions_id_goes_to_no_other_action() {
+        const FIRST: u32 = 1 << 30;
+        let mut mounted = MountedKeymap::default();
+        mounted.update(&table_of(&[(FIRST, "mod+s"), (FIRST + 1, "mod+k")]));
+        mounted.update(&table_of(&[(FIRST, "mod+k")]));
+        assert_eq!(ids(&mounted), [(FIRST + 1, FIRST)]);
+        assert_eq!(mounted.own_id(FIRST), 0);
+        mounted.update(&table_of(&[(FIRST, "mod+s"), (FIRST + 1, "mod+k")]));
+        assert_eq!(ids(&mounted), [(FIRST, FIRST), (FIRST + 1, FIRST + 1)]);
+        mounted.update(&table_of(&[(FIRST, "mod+o"), (FIRST + 1, "mod+k")]));
+        let spare = ESCAPE_IDS - 1;
+        assert_eq!(ids(&mounted), [(spare, FIRST), (FIRST + 1, FIRST + 1)]);
+        assert_eq!(mounted.own_id(FIRST), 0);
     }
 
     #[test]
-    fn ids_given_again_are_taken_over_by_nobody() {
+    fn the_cores_escape_keeps_an_id_of_its_own() {
         let mut mounted = MountedKeymap::default();
-        mounted.update(&table_of(&[(ACTION_IDS, "mod+k"), (u32::MAX, "escape")]));
-        mounted.update(&table_of(&[(1, "mod+k"), (2, "escape")]));
-        assert_eq!(ids(&mounted), [(1, 1), (2, 2)]);
-        mounted.update(&table_of(&[(ACTION_IDS, "mod+k"), (u32::MAX, "escape")]));
-        assert_eq!(
-            ids(&mounted),
-            [(ACTION_IDS, ACTION_IDS), (u32::MAX, u32::MAX)]
-        );
-        // Nor does a binding of typed characters take a keystroke's.
-        let typed = table_of(&[(3, "a")]).bindings;
-        mounted.update(&table_of(&[(4, "a")]));
+        mounted.update(&table_of(&[(OVERLAY_ESCAPE, "escape")]));
+        mounted.update(&table_of(&[(1, "escape")]));
+        assert_eq!(ids(&mounted), [(1, 1)]);
+        assert_eq!(mounted.own_id(OVERLAY_ESCAPE), OVERLAY_ESCAPE);
+        mounted.update(&table_of(&[(OVERLAY_ESCAPE, "escape")]));
+        assert_eq!(ids(&mounted), [(OVERLAY_ESCAPE, OVERLAY_ESCAPE)]);
+    }
+
+    #[test]
+    fn typed_characters_take_no_keystrokes_id() {
+        let mut mounted = MountedKeymap::default();
+        let typed = table_of(&[(2, "a")]).bindings;
+        mounted.update(&table_of(&[(1, "a")]));
         mounted.update(&table_of(&[]).with_typed(typed));
-        assert_eq!(ids(&mounted), [(3, 3)]);
+        assert_eq!(ids(&mounted), [(2, 2)]);
     }
 
     fn typed_table() -> Keymap {

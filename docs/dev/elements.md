@@ -679,9 +679,9 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   (`MountItem::Keymap`); the platform matches a key against it on the spot, consumes it and reports the root's
   `KeyCommand` (the binding's id), so the main thread never waits for JS (`docs/dev/js-modules.md`, the macOS and
   Linux pages' "Keyboard"). By then the table may be another: an effect that binds a shortcut binds it again each
-  time it runs. A binding that went as the same one was made again keeps its id on the platform
-  (`nsh_core::keymap::MountedKeymap`), `Core::event_target` turns that id into the binding's own, and the engine
-  commits a changed table before it handles the turn's next `KeyCommand`. A binding that passes its key through
+  time it runs. So an id the platform has stays with its binding, or with the same one made again in its place
+  (`nsh_core::keymap::MountedKeymap`), `Core::event_target` turns it into the binding's own, and the engine commits a
+  changed table before it handles the turn's next `KeyCommand`. A binding that passes its key through
   (`passThrough`, Rust's `KeyOptions::pass_through`; `KeyMatch::Notify`) is reported and the key goes on as if
   nothing were bound: Tab still moves the focus, which is how `Select` and `Combobox` close an open list on Tab.
   iOS and Android match a hardware keyboard's keys: iOS in `pressesBegan:` of a focused

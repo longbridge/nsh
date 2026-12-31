@@ -19,7 +19,7 @@ use std::{
 use nsh_core::{
     EventKind, NodeId, Op, Prop, ROOT_ID,
     actions::ActionKeymap,
-    keymap::{ACTION_IDS, KeyBinding, Keystroke, OverFocused, When, apple_keys},
+    keymap::{KeyBinding, Keystroke, OverFocused, When, apple_keys},
 };
 use rquickjs::qjs;
 
@@ -87,6 +87,10 @@ struct ActionHandler {
     name: String,
     handler: V,
 }
+
+/// The first id of the bindings sent for actions (`keymap.bind`'s own ids
+/// stay below it).
+const ACTION_IDS: u32 = 1 << 30;
 
 impl Keymap {
     /// Frees the handlers (the state is unregistered).

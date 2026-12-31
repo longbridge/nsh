@@ -270,6 +270,28 @@ fn a_shortcut_bound_again_hears_a_key_the_platform_matched_before() {
     assert!(shows(&rx, "log tab 2"));
 }
 
+/// Close goes once it ran, and Save has its place among the actions.
+const ACTIONS: &str = r#"import { keymap, mount, signal, Text } from "nsh";
+
+const log = signal("ran");
+keymap.load([{ bindings: { "mod+k": "app::Close", "mod+s": "app::Save" } }]);
+const close = keymap.onAction("app::Close", () => {
+  log.set(`${log()} close`);
+  close();
+});
+keymap.onAction("app::Save", () => log.set(`${log()} save`));
+mount(() => <Text>{log()}</Text>);
+"#;
+
+#[test]
+fn an_action_hears_a_key_the_platform_matched_before_another_one_went() {
+    let (engine, rx) = start(ACTIONS);
+    let keymap = table_of(&rx, 2);
+    press(&engine, &keymap, "cmd+k", false);
+    press(&engine, &keymap, "cmd+s", false);
+    assert!(shows(&rx, "ran close save"));
+}
+
 /// Escape bound by JS and Shift+Enter by a Rust view (`test/ui`'s
 /// `Shortcut`); Mod+T shows and hides the view. `VIEW_FIRST` shows it from
 /// the start and binds Escape after it mounted, else Escape is bound

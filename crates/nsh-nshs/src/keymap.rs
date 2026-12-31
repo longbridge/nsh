@@ -12,7 +12,7 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 use nsh_core::{
     NodeId, Op, Prop, ROOT_ID,
     actions::{Action, ActionKeymap},
-    keymap::{ACTION_IDS, KeyBinding, Keystroke, OverFocused, When, apple_keys},
+    keymap::{KeyBinding, Keystroke, OverFocused, When, apple_keys},
     platform::Environment,
 };
 use nshs::{HostError, HostModule};
@@ -82,6 +82,10 @@ pub(crate) struct Keymap {
     /// The keystrokes sent for actions, by `id - ACTION_IDS`.
     action_keys: Vec<Keystroke>,
 }
+
+/// The first id of the bindings sent for actions (`keymap.bind`'s own ids
+/// stay below it), as on nsh-js.
+const ACTION_IDS: u32 = 1 << 30;
 
 fn error(message: impl std::fmt::Display) -> HostError {
     HostError::type_error(message.to_string())
