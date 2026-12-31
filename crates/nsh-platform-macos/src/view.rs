@@ -1140,6 +1140,8 @@ define_class!(
                 if desired != asynchronous {
                     layer.setDrawsAsynchronously(desired);
                 }
+            } else if state.text.is_some() && layer.masksToBounds() {
+                layer.setMasksToBounds(false);
             }
         }
 
@@ -4293,7 +4295,7 @@ impl NshView {
                 clip.removeFromSuperlayer();
             }
         }
-        self.ivars().rastered.set(false);
+        self.forget_picture();
         self.clear_canvas_painted();
         crate::text::clear_selection_layer(self);
     }
@@ -4573,6 +4575,13 @@ impl NshView {
 
     /// Puts its content layer at `bounds` ([`NshView::content_frame`]).
     fn set_content_frame(&self, layer: &CALayer, bounds: CGRect) {
+        if let Some(text) = &self.state().text {
+            let picture = text.picture.get();
+            let clip = picture.width > bounds.size.width || picture.height > bounds.size.height;
+            if layer.masksToBounds() != clip {
+                layer.setMasksToBounds(clip);
+            }
+        }
         if self.is_leaf_layer() {
             layer.setBounds(CGRect::new(CGPoint::new(0.0, 0.0), bounds.size));
         } else {
@@ -4687,8 +4696,8 @@ impl NshView {
     /// ([`crate::mount::Mounter::revisit`]).
     ///
     /// Text content layers use `kCAGravityBottomLeft` (unscaled, pinned to the
-    /// visual top left) and leave `masksToBounds` off unless the view clips
-    /// (#5335, #5341). Keeping an outdated bitmap on a deferred text lets a previously
+    /// visual top left) and normally leave `masksToBounds` off (#5335, #5341).
+    /// Keeping an outdated bitmap on a deferred text lets a previously
     /// taller or wider picture protrude past a resized box into the viewport,
     /// and keeps pinning its shared atlas or pooled `IOSurface`.
     pub(crate) fn drop_stale_content(&self) {
@@ -4717,7 +4726,19 @@ impl NshView {
             }
         }
         if is_text {
-            self.ivars().rastered.set(false);
+            self.forget_picture();
+        }
+    }
+
+    fn forget_picture(&self) {
+        self.ivars().rastered.set(false);
+        if let Some(text) = &self.state().text {
+            text.picture.set(CGSize::ZERO);
+            if let Some((layer, _)) = self.ivars().content.borrow().as_deref()
+                && layer.masksToBounds()
+            {
+                layer.setMasksToBounds(false);
+            }
         }
     }
 
