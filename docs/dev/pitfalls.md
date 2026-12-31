@@ -387,6 +387,11 @@ Things that were found the hard way. Read the section of the area you change bef
   range the text never had (`NSMutableRLEArray` out of bounds). Inserting other text from the delegate during that
   paste crashes the same way. An input with `maxLength` therefore pastes by itself (`input::paste_text`): it clips the
   text, asks the delegate and calls `insertText:`, whose undo is right.
+- **A subclass of `UITextField` does not hear typing in `insertText:` or `setMarkedText:selectedRange:`** (iOS 27.3):
+  a character comes by the private `insertFilteredText:`, an input method's text by
+  `setAttributedMarkedText:selectedRange:`, and neither calls those. `UIControlEventEditingChanged` follows every edit
+  of the user's. The hidden field of a view that listens with `onTextInput` (`input.rs`, `CustomImeField`) reads its
+  text there and empties itself. It has no undo manager, as undoing text that has left crashes the app like above.
 - **An input method's marked range and caret are drawn in the input's tint whatever its colors**: an editor's sink
   (transparent text, `caret={false}`, whose `caretRectForPosition:` is empty) showed UIKit's blue marked range and
   caret at the editor's caret while composing pinyin. An input that draws no caret and no text is tinted clear
