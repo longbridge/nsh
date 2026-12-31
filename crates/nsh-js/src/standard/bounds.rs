@@ -314,6 +314,10 @@ fn copy<'js>(
     }
     let mut given = [None; 3];
     for (i, number) in numbers.0.into_iter().enumerate() {
+        // As if omitted.
+        if number.is_undefined() {
+            continue;
+        }
         let number = usize::from_js(&cx, number)?;
         if let Some(slot) = given.get_mut(i) {
             *slot = Some(number);
@@ -672,6 +676,8 @@ mod tests {
               [() => letters().copy(letters(), 7), '0'],
               [() => letters().copy(letters(), 0, 4, 2), '0'],
               [() => letters().copy(letters(), 0, 7), 'RangeError:undefined'],
+              [() => { const b = letters(); return [b.copy(b, undefined, 2, undefined), b]; }, '4,cdefef'],
+              [() => { const b = letters(); return [b.copy(b, 2, undefined, 4), b]; }, '4,ababcd'],
               [() => Buffer.prototype.copy.length, '1'],
             ",
         );
