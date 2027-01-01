@@ -496,10 +496,11 @@ impl Windows {
         closes
     }
 
-    /// The user pressed the close button of the window `root`: it reports
-    /// the press and closes when its `closeOnPress` lets it. An error when
-    /// it has no close button (`closable: false`).
-    pub(crate) fn press_close(&mut self, root: NodeId) -> Result<(), String> {
+    /// The user asked to close the window `root` (`reason`: its close button,
+    /// or the system's key): it reports the press and closes when its
+    /// `closeOnPress` lets it. An error when it cannot be closed
+    /// (`closable: false`).
+    pub(crate) fn press_close(&mut self, root: NodeId, reason: CloseReason) -> Result<(), String> {
         let (attributes, name) = if root == ROOT_ID {
             (&self.main_attributes, "main")
         } else {
@@ -514,12 +515,8 @@ impl Windows {
             ));
         }
         let closes = attributes.close_on_press != Some(false);
-        self.reports.push(Report::Window(
-            root,
-            WindowEvent::ClosePress {
-                reason: CloseReason::CloseButton,
-            },
-        ));
+        self.reports
+            .push(Report::Window(root, WindowEvent::ClosePress { reason }));
         if closes {
             if root == ROOT_ID {
                 self.change(root, |s| s.visible = false);
@@ -893,7 +890,7 @@ mod tests {
         let mut w = windows();
         open(&mut w, NOTES, "notes", WindowKind::Normal);
         w.take_reports();
-        w.press_close(NOTES).unwrap();
+        w.press_close(NOTES, CloseReason::CloseButton).unwrap();
         let reports = w.take_reports();
         assert!(reports.contains(&Report::Window(
             NOTES,
@@ -908,7 +905,7 @@ mod tests {
         keep.close_on_press = Some(false);
         w.command(POPUP, &DesktopCommand::SetAttributes(Box::new(keep)));
         w.take_reports();
-        w.press_close(POPUP).unwrap();
+        w.press_close(POPUP, CloseReason::CloseButton).unwrap();
         let reports = w.take_reports();
         assert!(closed(&reports).is_empty());
         assert!(w.state(POPUP).unwrap().visible);
@@ -916,7 +913,7 @@ mod tests {
         let mut fixed = WindowAttributes::default();
         fixed.closable = Some(false);
         w.command(POPUP, &DesktopCommand::SetAttributes(Box::new(fixed)));
-        assert!(w.press_close(POPUP).is_err());
+        assert!(w.press_close(POPUP, CloseReason::CloseButton).is_err());
     }
 
     #[test]

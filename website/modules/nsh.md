@@ -3649,7 +3649,7 @@ On iPhone and iPad, Command-period is Escape, for keyboards without that key. It
 | Platform | Reserved |
 |---|---|
 | macOS, iOS | Cmd+Q (quit), Cmd+H (hide), Option+Cmd+H (hide others), Cmd+M (minimize), Ctrl+Cmd+F (full screen) |
-| Linux, Windows, Android | Ctrl+Q (quit), Alt+F4 (close), F11 (full screen) |
+| Linux, Windows, Android | Ctrl+Q (quit, on Linux), Alt+F4 (close), F11 (full screen) |
 | Web | None (the browser keeps its own keys) |
 
 ### While typing
