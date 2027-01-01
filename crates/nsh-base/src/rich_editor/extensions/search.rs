@@ -32,7 +32,7 @@ use serde_json::{Value, json};
 
 use crate::rich_editor::{
     commands::{BoxCommand, CommandRegistry, Dispatch, command},
-    model::{Fragment, Node, utf16_len},
+    model::{Node, utf16_len, utf16_position},
     state::{
         Decoration, DecorationSet, EditorState, EditorStateConfig, Plugin, PluginKey, PluginSpec,
         PluginState, TextSelection, Transaction,
@@ -187,8 +187,6 @@ impl SearchQuery {
         })
     }
 
-    // Searching needs the captured strings. Replacing needs their exact
-    // positions instead: equal strings can carry different marks.
     fn collect_matches<T>(
         &self,
         doc: &Node,
@@ -201,13 +199,22 @@ impl SearchQuery {
         };
         let mut found = Vec::new();
         for_each_run(doc, from, to, &mut |run| {
-            run.find(&regex, self, from, &mut |start, end, captures| {
-                if end <= to {
-                    found.push(collect(start, end, captures));
+            run.find(&regex, self, from, |start, end, captures| {
+                if end > to {
+                    return false;
                 }
+                found.push(collect(start, end, captures));
+                true
             })
         });
         found
+    }
+
+    fn replacement_matches(&self, doc: &Node, from: usize, to: usize) -> Vec<ReplaceMatch> {
+        let references = self.replace.contains('$');
+        self.collect_matches(doc, from, to, |from, to, captures| {
+            ReplaceMatch::new(from, to, captures, references)
+        })
     }
 
     /// The first match at or after `from` (and ending before `to`).
@@ -346,18 +353,22 @@ impl Run {
 
     /// Its matches starting at or after document position `from`: the scan
     /// starts there, so a match starting before `from` does not hide one
-    /// overlapping it.
+    /// overlapping it. Stop when `found` returns false.
     fn find(
         &self,
         regex: &Regex,
         query: &SearchQuery,
         from: usize,
-        found: &mut dyn FnMut(usize, usize, &Captures<'_>),
+        mut found: impl FnMut(usize, usize, &Captures<'_>) -> bool,
     ) {
-        // Round up a starting position inside a surrogate pair.
-        let mut pos = self.start;
-        let mut first = 0;
-        while pos < from {
+        let (mut first, offset) = if from > self.start {
+            utf16_position(&self.text, from - self.start)
+        } else {
+            (0, 0)
+        };
+        let mut pos = self.start + offset;
+        if pos < from {
+            // The run ended before `from`, or `from` splits a surrogate pair.
             let Some(c) = self.text[first..].chars().next() else {
                 return;
             };
@@ -382,7 +393,9 @@ impl Run {
                 let start = pos + utf16_len(&self.text[last_end.unwrap_or(first)..range.start]);
                 pos = start + utf16_len(m.as_str());
                 last_end = Some(range.end);
-                found(start, pos, &captures);
+                if !found(start, pos, &captures) {
+                    break;
+                }
                 at = if range.is_empty() {
                     next_char(&self.text, range.end)
                 } else {
@@ -820,16 +833,26 @@ fn find_command(forward: bool, wrap: bool) -> BoxCommand {
     })
 }
 
-/// The match in document positions and its first nine groups as UTF-16
-/// offsets within the match. A group that did not participate is empty.
+/// Keep the matched text for references so replacing from the end never
+/// has to scan the growing text node to recover each group.
 struct ReplaceMatch {
     from: usize,
     to: usize,
+    text: String,
+    // Byte ranges within the match. A group that did not participate is empty.
     groups: Vec<Range<usize>>,
 }
 
 impl ReplaceMatch {
-    fn new(from: usize, to: usize, captures: &Captures<'_>) -> Self {
+    fn new(from: usize, to: usize, captures: &Captures<'_>, references: bool) -> Self {
+        if !references {
+            return Self {
+                from,
+                to,
+                text: String::new(),
+                groups: Vec::new(),
+            };
+        }
         let matched = captures.get(0).expect("a match has group zero");
         let groups = captures
             .iter()
@@ -837,13 +860,26 @@ impl ReplaceMatch {
             .take(9)
             .map(|group| {
                 let Some(group) = group else { return 0..0 };
-                // Count from this match, never from the start of the run.
-                let offset = group.start() - matched.start();
-                let start = utf16_len(&matched.as_str()[..offset]);
-                start..start + utf16_len(group.as_str())
+                group.start() - matched.start()..group.end() - matched.start()
             })
             .collect();
-        Self { from, to, groups }
+        Self {
+            from,
+            to,
+            text: matched.as_str().to_owned(),
+            groups,
+        }
+    }
+
+    /// The group's text and its UTF-16 range within the match.
+    fn group(&self, n: usize) -> (&str, Range<usize>) {
+        if n == 0 {
+            return (&self.text, 0..self.to - self.from);
+        }
+        let range = &self.groups[n - 1];
+        let group = &self.text[range.clone()];
+        let offset = utf16_len(&self.text[..range.start]);
+        (group, offset..offset + utf16_len(group))
     }
 
     fn insert(&self, tr: &mut Transaction, parts: &[Part]) -> bool {
@@ -851,26 +887,55 @@ impl ReplaceMatch {
             tr.insert_text(text, Some(self.from), Some(self.to));
             return true;
         }
-        let Ok(matched) = tr.doc().slice(self.from, self.to, false) else {
+        let Ok(start) = tr.doc().resolve(self.from) else {
             return false;
         };
+        let marks = match tr.stored_marks() {
+            Some(marks) => marks.to_vec(),
+            None => tr.range_marks(&start, self.to),
+        };
+        let parent = start.parent().content();
+        // Accumulate a single text node until a reference copies other
+        // marks. Matches never leave their textblock.
+        let mut text = String::new();
         let mut nodes = Vec::new();
-        let marks = tr.insert_marks(self.from, self.to);
         for part in parts {
-            match part {
-                Part::Text(text) => nodes.push(tr.schema().text(text, marks.clone())),
-                Part::Group(0) => nodes.extend(matched.content.iter().cloned()),
-                Part::Group(n) => {
-                    let range = &self.groups[n - 1];
-                    let group = matched.content.cut(range.start, range.end);
-                    nodes.extend(group.iter().cloned());
+            let (group, range) = match part {
+                Part::Text(literal) => {
+                    text.push_str(literal);
+                    continue;
                 }
+                Part::Group(n) => self.group(*n),
+            };
+            if group.is_empty() {
+                continue;
             }
+            let from = start.parent_offset + range.start;
+            let to = start.parent_offset + range.end;
+            let (index, offset) = parent.find_index(from, -1);
+            let child = parent.child(index);
+            if to <= offset + child.node_size() && child.marks() == marks {
+                text.push_str(group);
+                continue;
+            }
+            if !text.is_empty() {
+                nodes.push(tr.schema().text(&text, marks.clone()));
+                text.clear();
+            }
+            nodes.extend(parent.cut(from, to).iter().cloned());
+        }
+        if nodes.is_empty() && !text.is_empty() {
+            let node = tr.schema().text(&text, marks);
+            tr.insert_inline(self.from, self.to, node.into());
+            return true;
+        }
+        if !text.is_empty() {
+            nodes.push(tr.schema().text(&text, marks));
         }
         if nodes.is_empty() {
             tr.insert_text("", Some(self.from), Some(self.to));
         } else {
-            tr.insert_inline(self.from, self.to, Fragment::from(nodes));
+            tr.insert_inline(self.from, self.to, nodes.into());
         }
         true
     }
@@ -892,6 +957,7 @@ fn selected_match(state: &EditorState, search: &SearchState) -> Option<ReplaceMa
             .map(|m| ReplaceMatch {
                 from: at,
                 to: at,
+                text: String::new(),
                 groups: vec![0..0; (m.groups.len() - 1).min(9)],
             });
     }
@@ -903,12 +969,7 @@ fn selected_match(state: &EditorState, search: &SearchState) -> Option<ReplaceMa
     }
     search
         .query
-        .collect_matches(
-            state.doc(),
-            selection.from(),
-            selection.to(),
-            ReplaceMatch::new,
-        )
+        .replacement_matches(state.doc(), selection.from(), selection.to())
         .into_iter()
         .next()
         .filter(|m| m.from == selection.from() && m.to == selection.to())
@@ -994,9 +1055,7 @@ pub fn replace_all() -> BoxCommand {
         let Some((search, from, to)) = active(state) else {
             return false;
         };
-        let matches = search
-            .query
-            .collect_matches(state.doc(), from, to, ReplaceMatch::new);
+        let matches = search.query.replacement_matches(state.doc(), from, to);
         let Some(first) = matches.first() else {
             return false;
         };
@@ -1260,6 +1319,31 @@ mod tests {
             assert!(run(&mut replaced, &undo));
             assert_eq!(replaced.doc(), &original);
         }
+    }
+
+    #[test]
+    fn replacing_within_a_single_node_respects_non_inclusive_marks() {
+        let mut s = state(&["😀a 😀a"], SearchOptions::default());
+        let schema = s.schema().clone();
+        let bold = schema.mark("bold", None).unwrap();
+        let attrs = [("href".into(), json!("https://example.com"))].into();
+        let link = schema.mark("link", Some(attrs)).unwrap();
+        let mut tr = s.tr();
+        tr.add_mark(1, 4, bold.clone()).unwrap();
+        tr.add_mark(5, 8, link.clone()).unwrap();
+        s = s.apply(tr).unwrap();
+        let query = SearchQuery::new("(😀)(a)").regexp(true).replace("<$2$1>");
+        set(&mut s, query, None);
+        assert!(run(&mut s, &*replace_all()));
+        assert_eq!(
+            s.doc().child(0).content().children(),
+            &[
+                schema.text("<a😀>", vec![bold]),
+                schema.text(" <", vec![]),
+                schema.text("a😀", vec![link]),
+                schema.text(">", vec![]),
+            ]
+        );
     }
 
     #[test]

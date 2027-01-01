@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use super::{plugin::PluginKey, selection::Selection};
 use crate::rich_editor::{
-    model::{Fragment, Mark, MarkType, Node, Schema, Slice},
+    model::{Fragment, Mark, MarkType, Node, ResolvedPos, Schema, Slice},
     transform::Transform,
 };
 
@@ -278,23 +278,28 @@ impl Transaction {
             let _ = self.transform.delete_range(from, to);
             return self;
         }
-        let node = self.schema.text(text, self.insert_marks(from, to));
+        let marks = match self.stored_marks() {
+            Some(marks) => marks.to_vec(),
+            None => self
+                .doc()
+                .resolve(from)
+                .map(|start| self.range_marks(&start, to))
+                .unwrap_or_default(),
+        };
+        let node = self.schema.text(text, marks);
         self.insert_inline(from, to, Fragment::from(node))
     }
 
-    /// The marks new text inherits when replacing this range.
-    pub(crate) fn insert_marks(&self, from: usize, to: usize) -> Vec<Mark> {
-        match self.stored_marks() {
-            Some(marks) => marks.to_vec(),
-            None => match self.transform.doc().resolve(from) {
-                Ok(start) if to == from => start.marks(),
-                Ok(start) => match self.transform.doc().resolve(to) {
-                    Ok(end) => start.marks_across(&end).unwrap_or_default(),
-                    Err(_) => Vec::new(),
-                },
-                Err(_) => Vec::new(),
-            },
+    /// The marks new text inherits from the range in the absence of stored marks.
+    pub(crate) fn range_marks(&self, start: &ResolvedPos, to: usize) -> Vec<Mark> {
+        if to == start.pos {
+            return start.marks();
         }
+        self.doc()
+            .resolve(to)
+            .ok()
+            .and_then(|end| start.marks_across(&end))
+            .unwrap_or_default()
     }
 
     /// Like `insert_text`, with marks already set on each run of text.
