@@ -4346,7 +4346,10 @@ fn a_release_runner_asks_cargo_once_whether_it_runs_tsx() {
     );
     write(
         ws.join("engine/Cargo.toml"),
-        &package("nsh-engine", "[features]\njs-core = []\nnshs = []\n"),
+        &package(
+            "nsh-engine",
+            "[features]\njs-core = []\njs-none = []\nnshs = []\n",
+        ),
     );
     write(ws.join("engine/src/lib.rs"), "");
     write(dir.join("src/lib.rs"), "");
@@ -4416,6 +4419,52 @@ fn a_release_runner_asks_cargo_once_whether_it_runs_tsx() {
     )
     .unwrap();
     write(ws.join("Cargo.lock"), &format!("{lock}\n"));
+    assert_eq!(args(), without);
+    // Manifests that are not new are told by their size and time: with those
+    // the same, what the record says of their text does not count.
+    let manifests = [
+        ws.join("Cargo.toml"),
+        ws.join("engine/Cargo.toml"),
+        ws.join("rust-macos/Cargo.toml"),
+        dir.join("Cargo.toml"),
+    ];
+    let age = |seconds: u64| {
+        let time = std::time::SystemTime::now() - std::time::Duration::from_secs(seconds);
+        for manifest in &manifests {
+            let file = std::fs::File::options().write(true).open(manifest);
+            file.unwrap().set_modified(time).unwrap();
+        }
+    };
+    let stamps = || {
+        let kept = std::fs::read_to_string(&record).unwrap();
+        kept.lines().nth(1).unwrap().to_owned()
+    };
+    features("\"js-none\"");
+    assert_eq!(args(), without);
+    assert_eq!(stamps(), "");
+    age(60);
+    assert_eq!(args(), without);
+    assert_ne!(stamps(), "");
+    let kept = std::fs::read_to_string(&record).unwrap();
+    let (answer, rest) = kept.split_once('\n').unwrap();
+    let [_, from, lock] = answer.split(' ').collect::<Vec<_>>()[..] else {
+        panic!("{answer}");
+    };
+    let planted = kept.replace(from, "other");
+    std::fs::write(&record, &planted).unwrap();
+    assert_eq!(args(), without);
+    assert_eq!(std::fs::read_to_string(&record).unwrap(), planted);
+    // Only the time differs: the text is read, and Cargo is not asked.
+    std::fs::write(&record, format!("false {from} {lock}\n{rest}")).unwrap();
+    age(30);
+    assert_eq!(args(), whole);
+    // A change that keeps the size.
+    std::fs::write(&record, &kept).unwrap();
+    features("\"js-core\"");
+    age(30);
+    assert_eq!(args(), whole);
+    assert_ne!(stamps(), "");
+    features("");
     assert_eq!(args(), without);
     // A manifest Cargo cannot read: whole, which is not kept as its answer.
     let _ = std::fs::remove_file(&record);

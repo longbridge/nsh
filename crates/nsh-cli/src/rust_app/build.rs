@@ -705,7 +705,8 @@ impl RustApp {
     ///
     /// The answer is kept (`<ws>/.built/<dir>-parts…`, one per target) with
     /// what it follows from ([`Self::runner_resolution`]): Cargo is asked
-    /// again when that changes, not at every package.
+    /// again when that changes, not at every package. The manifests are read
+    /// again only when one's size or time changed ([`manifest_stamps`]).
     pub(super) fn app_parts_args(
         &self,
         dir: &str,
@@ -720,23 +721,43 @@ impl RustApp {
             .workspace
             .join(".built")
             .join(format!("{dir}-parts{suffix}"));
-        let manifests = self.runner_resolution(dir, args);
-        // Read anew once Cargo answered, as it may write the lock file.
         let lock = || content_hash(&self.workspace.join("Cargo.lock")).unwrap_or_default();
-        let kept = fs::read_to_string(&record).ok().and_then(|kept| {
-            let (leaves_out, from) = kept.split_once(' ')?;
-            (from == format!("{manifests} {}", lock())).then(|| leaves_out.parse::<bool>().ok())?
+        let setting = runner_setting(args);
+        let now = std::time::SystemTime::now();
+        // `<answer> <manifests> <lock file>`, then the stamps, then the
+        // directories they are of.
+        let kept = fs::read_to_string(&record).unwrap_or_default();
+        let (answer, rest) = kept.split_once('\n').unwrap_or((&kept, ""));
+        let (stamps, dirs) = rest.split_once('\n').unwrap_or((rest, ""));
+        let (leaves_out, from) = answer.split_once(' ').unwrap_or_default();
+        let (manifests, locked) = from.split_once(' ').unwrap_or_default();
+        let kept: Option<bool> = leaves_out.parse().ok().filter(|_| locked == lock());
+        let leaves_out = kept.filter(|_| {
+            !stamps.is_empty()
+                && manifest_stamps(&setting, dirs.lines().map(Path::new), now).as_deref()
+                    == Some(stamps)
         });
-        let leaves_out = kept.unwrap_or_else(|| {
-            let Some(tree) = self.runner_tree(&self.bin(dir), args, triple) else {
-                return false;
+        let leaves_out = leaves_out.unwrap_or_else(|| {
+            let (read, dirs) = self.runner_resolution(dir, &setting);
+            // None for a manifest that changed since `now`, and taken before
+            // Cargo is asked: a change meanwhile is seen next time.
+            let stamps = manifest_stamps(&setting, dirs.iter().map(PathBuf::as_path), now);
+            let (leaves_out, lock) = match kept.filter(|_| manifests == read) {
+                Some(kept) => (kept, locked.to_owned()),
+                None => match self.runner_tree(&self.bin(dir), args, triple) {
+                    // Cargo may have written the lock file.
+                    Some(tree) => (!runs_tsx(&tree), lock()),
+                    // Not written, the next package asks again.
+                    None => return false,
+                },
             };
-            let leaves_out = !runs_tsx(&tree);
-            // Not written, the next package asks again.
+            let dirs: Option<Vec<_>> = dirs.iter().map(|dir| dir.to_str()).collect();
+            let (stamps, dirs) = stamps.zip(dirs).unwrap_or_default();
             if let Some(built) = record.parent()
                 && fs::create_dir_all(built).is_ok()
             {
-                let _ = write(&record, &format!("{leaves_out} {manifests} {}", lock()));
+                let answer = format!("{leaves_out} {read} {lock}");
+                let _ = write(&record, &format!("{answer}\n{stamps}\n{}", dirs.join("\n")));
             }
             leaves_out
         });
@@ -757,42 +778,15 @@ impl RustApp {
     }
 
     /// A digest of what decides, beside the lock file, which features Cargo
-    /// gives the runner `dir` built with `args`: this `nsh`, `args`, Cargo's
-    /// variables and configuration, and every manifest those, the runner's
-    /// and the workspace's name by path, with the workspace each inherits
-    /// from.
-    fn runner_resolution(&self, dir: &str, args: &[impl AsRef<std::ffi::OsStr>]) -> String {
+    /// gives the runner `dir` built in `setting`: that, and every manifest
+    /// its configuration, the runner's and the workspace's name by path, with
+    /// the workspace each inherits from. With it, the directories where a
+    /// manifest was looked for.
+    fn runner_resolution(&self, dir: &str, setting: &RunnerSetting) -> (String, Vec<PathBuf>) {
         use sha2::Digest as _;
-        let mut hash = sha2::Sha256::new();
-        let mut add = |part: &[u8]| {
-            hash.update(part);
-            hash.update(b"\0");
-        };
-        let exe = env::current_exe().ok().and_then(|exe| binary_stamp(&exe));
-        add(exe.unwrap_or_default().as_bytes());
-        for arg in args {
-            add(arg.as_ref().as_encoded_bytes());
-        }
-        let mut vars: Vec<_> = env::vars_os()
-            .filter(|(name, _)| {
-                let name = name.as_encoded_bytes();
-                name.starts_with(b"CARGO") || name.starts_with(b"RUST")
-            })
-            .collect();
-        vars.sort();
-        for (name, value) in vars {
-            add(name.as_encoded_bytes());
-            add(value.as_encoded_bytes());
-        }
+        let mut hash = setting.hash.clone();
         let mut queue = vec![self.workspace.join(dir), self.workspace.clone()];
-        for (dir, text) in cargo_configs() {
-            add(dir.as_os_str().as_encoded_bytes());
-            add(text.as_bytes());
-            // A `[patch]` or `paths` in it may name a crate: any string is
-            // tried, and one that is no crate's directory has no manifest.
-            let strings = text.split('"').chain(text.split('\''));
-            queue.extend(strings.map(|path| resolve_path(&dir, path)));
-        }
+        queue.extend(setting.named.iter().cloned());
         let mut manifests = Manifests::default();
         let mut seen = std::collections::HashSet::new();
         while let Some(dir) = queue.pop() {
@@ -802,8 +796,10 @@ impl RustApp {
             let Some(text) = manifests.read(&dir) else {
                 continue;
             };
-            add(dir.as_os_str().as_encoded_bytes());
-            add(text.as_bytes());
+            for part in [dir.as_os_str().as_encoded_bytes(), text.as_bytes()] {
+                hash.update(part);
+                hash.update(b"\0");
+            }
             // TOML takes a path in single quotes too. One in double quotes
             // may hold an apostrophe, so both readings are followed.
             let mut paths = toml_paths(&text);
@@ -813,7 +809,7 @@ impl RustApp {
             queue.extend(paths.iter().map(|path| resolve_path(&dir, path)));
             queue.extend(manifests.workspace_root(&dir));
         }
-        hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
+        (hex(hash), manifests.0.into_keys().collect())
     }
 
     /// Whether a Rust app's Windows release runner, built already, links
@@ -2413,6 +2409,89 @@ fn retargeted_source_dir(text: &str) -> Option<PathBuf> {
     let manifest = rest.strip_suffix(": do not edit.")?;
     let dir = Path::new(manifest).parent()?;
     dir.is_dir().then(|| dir.to_path_buf())
+}
+
+/// What decides, beside manifests and the lock file, how Cargo builds a
+/// runner.
+struct RunnerSetting {
+    /// Of this `nsh`, the build's arguments, and Cargo's variables and
+    /// configuration.
+    hash: sha2::Sha256,
+    /// The crates' directories that configuration may name.
+    named: Vec<PathBuf>,
+}
+
+fn runner_setting(args: &[impl AsRef<std::ffi::OsStr>]) -> RunnerSetting {
+    use sha2::Digest as _;
+    let mut hash = sha2::Sha256::new();
+    let mut add = |part: &[u8]| {
+        hash.update(part);
+        hash.update(b"\0");
+    };
+    let exe = env::current_exe().ok().and_then(|exe| binary_stamp(&exe));
+    add(exe.unwrap_or_default().as_bytes());
+    for arg in args {
+        add(arg.as_ref().as_encoded_bytes());
+    }
+    let mut vars: Vec<_> = env::vars_os()
+        .filter(|(name, _)| {
+            let name = name.as_encoded_bytes();
+            name.starts_with(b"CARGO") || name.starts_with(b"RUST")
+        })
+        .collect();
+    vars.sort();
+    for (name, value) in vars {
+        add(name.as_encoded_bytes());
+        add(value.as_encoded_bytes());
+    }
+    let mut named = Vec::new();
+    for (dir, text) in cargo_configs() {
+        add(dir.as_os_str().as_encoded_bytes());
+        add(text.as_bytes());
+        // A `[patch]` or `paths` in it may name a crate: any string that
+        // is the path of one counts.
+        let strings = text.split('"').chain(text.split('\''));
+        for path in strings.filter(|path| !path.contains('\n')) {
+            let crate_dir = resolve_path(&dir, path);
+            if crate_dir.join("Cargo.toml").is_file() {
+                add(crate_dir.as_os_str().as_encoded_bytes());
+                named.push(crate_dir);
+            }
+        }
+    }
+    RunnerSetting { hash, named }
+}
+
+/// A digest of `setting` and the size and time of the manifest in each of
+/// `dirs`, or that there is none. Not when one changed in the last seconds
+/// before `now` ([`STAT_CACHE_RACY_WINDOW_NANOS`]), or since: another change
+/// may leave it the same.
+fn manifest_stamps<'a>(
+    setting: &RunnerSetting,
+    dirs: impl Iterator<Item = &'a Path>,
+    now: std::time::SystemTime,
+) -> Option<String> {
+    use sha2::Digest as _;
+    let mut hash = setting.hash.clone();
+    for dir in dirs {
+        hash.update(dir.as_os_str().as_encoded_bytes());
+        hash.update(b"\0");
+        if let Ok(meta) = fs::metadata(dir.join("Cargo.toml")) {
+            let time = meta.modified().ok()?;
+            if now.duration_since(time).ok()?.as_nanos() < STAT_CACHE_RACY_WINDOW_NANOS {
+                return None;
+            }
+            let time = time.duration_since(std::time::UNIX_EPOCH).ok()?;
+            hash.update(format!("{}:{}", meta.len(), time.as_nanos()));
+        }
+        hash.update(b"\0");
+    }
+    Some(hex(hash))
+}
+
+fn hex(hash: sha2::Sha256) -> String {
+    use sha2::Digest as _;
+    hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// The configuration files Cargo reads when run here, each with the
