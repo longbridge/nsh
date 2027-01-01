@@ -1201,12 +1201,11 @@ impl<M: TextEngine> Core<M> {
     /// `group-data-*:` classes inside it when it is a group. A node whose
     /// classes read none sends nothing.
     pub(super) fn set_projected_data(&mut self, key: Key, data: Box<[&'static str]>) {
-        let node = &mut self.nodes[key as usize];
-        if node.rare().data == data {
+        if self.nodes[key as usize].rare().data == data {
             return;
         }
-        node.set_rare(data, |r| &mut r.data);
-        let Some(classes) = node.classes.clone() else {
+        self.nodes.set_data(key, data);
+        let Some(classes) = self.nodes[key as usize].classes.clone() else {
             return;
         };
         if classes.deps() & deps::DATA != 0 {

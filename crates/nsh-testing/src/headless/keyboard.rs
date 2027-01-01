@@ -14,6 +14,7 @@
 //! `KeyUp`. A press the platform keeps goes on to its defaults:
 //! Return and Space press the focused control, then on a desktop the
 //! application menu's item with that shortcut is chosen (`onMenu`); else
+//! Alt+F4 closes the focused window on Windows and Linux (`onClosePress`),
 //! Tab moves the keyboard focus between the inputs and the views that are
 //! its stops (those that take presses, and `focusable` ones that take none)
 //! where the platform does (macOS, the web, Linux), Shift+F10 asks it for
@@ -26,7 +27,7 @@
 use nsh_core::{
     Command, EventKind, EventPayload, KeyEvent, MountBatch, MountItem, NodeId, PayloadValue,
     ROOT_ID,
-    desktop::{MenuItem, Shortcut},
+    desktop::{CloseReason, MenuItem, MenuRole, Shortcut},
     element::{PropEnum, SharedString},
     geometry::Points,
     keymap::{self, KeyFocus, KeyMatch, Keystroke},
@@ -365,10 +366,21 @@ impl Headless {
                 // The bar the platform shows: the app's menus with the
                 // standard ones, roles with their platform shortcuts.
                 let mac = self.environment.os == Os::MacOs;
+                // A Linux desktop quits with Ctrl+Q, unless an item of the
+                // app's has it.
+                let mut quits = None;
+                if self.environment.os == Os::Linux
+                    && self.environment.idiom != nsh_core::platform::Idiom::Terminal
+                {
+                    quits = Shortcut::parse("ctrl+q", false).ok();
+                    MenuItem::each_action(self.screen.app_menu().unwrap_or_default(), &mut |a| {
+                        quits = quits.filter(|_| a.shortcut != quits);
+                    });
+                }
                 let bar = self.screen.app_menu().map(|items| {
                     let mut bar = nsh_core::desktop::menu_bar(items, mac);
                     nsh_core::desktop::MenuLabels::default().title_menus(&mut bar);
-                    with_role_shortcuts(bar, mac)
+                    with_role_shortcuts(bar, mac, quits)
                 });
                 if self.environment.desktop()
                     && let Ok(pressed) = Shortcut::parse(keys, apple)
@@ -381,7 +393,7 @@ impl Headless {
                     // A role item (id 0) is the system's on a platform:
                     // Quit asks to quit, the others take the key and do
                     // nothing here.
-                    if role == Some(nsh_core::desktop::MenuRole::Quit) {
+                    if role == Some(MenuRole::Quit) {
                         self.engine.control().dispatch_event(
                             ROOT_ID,
                             EventKind::Window,
@@ -396,6 +408,16 @@ impl Headless {
                             EventPayload::Map(vec![("id", PayloadValue::Number(f64::from(id)))]),
                         );
                     }
+                    break 'defaults;
+                }
+                // Alt+F4 closes the window it is pressed in, if that can be closed.
+                if matches!(self.environment.os, Os::Windows | Os::Linux)
+                    && closes_window(&stroke)
+                    && let Some(windows) = &mut self.windows
+                    && let Some(focused) = windows.focused()
+                {
+                    let _ = windows.press_close(focused, CloseReason::Shortcut);
+                    self.report_windows();
                     break 'defaults;
                 }
                 let plain = !(m.ctrl || m.alt || m.cmd);
@@ -680,13 +702,7 @@ impl Headless {
     fn captures_key(&self, id: NodeId, stroke: &Keystroke) -> bool {
         let kept = match self.environment.os {
             Os::MacOs => stroke.reserved(Os::MacOs).is_some(),
-            Os::Windows => {
-                let alt = keymap::Modifiers {
-                    alt: true,
-                    ..Default::default()
-                };
-                stroke.key == keymap::Key::F(4) && stroke.modifiers == alt
-            }
+            Os::Windows => closes_window(stroke),
             _ => false,
         };
         !kept && self.screen.captures_key(id, Some(stroke))
@@ -1312,16 +1328,28 @@ fn shifted(c: char) -> char {
         .map_or(c.to_ascii_uppercase(), |(_, s)| *s)
 }
 
+/// Whether `stroke` is the key that closes a window off a Mac, Alt+F4.
+fn closes_window(stroke: &Keystroke) -> bool {
+    let alt = keymap::Modifiers {
+        alt: true,
+        ..Default::default()
+    };
+    stroke.key == keymap::Key::F(4) && stroke.modifiers == alt
+}
+
 /// `items` with each role item that has no shortcut of its own given its
-/// platform's ([`nsh_core::desktop::MenuRole::shortcut`]), as the
-/// platforms' menus show and answer them.
-fn with_role_shortcuts(items: Vec<MenuItem>, mac: bool) -> Vec<MenuItem> {
+/// platform's ([`nsh_core::desktop::MenuRole::shortcut`]; Quit's off a
+/// Mac is `quits`), as the platforms' menus show and answer them.
+fn with_role_shortcuts(items: Vec<MenuItem>, mac: bool, quits: Option<Shortcut>) -> Vec<MenuItem> {
     items
         .into_iter()
         .map(|item| match item {
             MenuItem::Action(mut action) => {
                 if action.shortcut.is_none() {
-                    action.shortcut = action.role.and_then(|r| r.shortcut(mac));
+                    action.shortcut = match action.role {
+                        Some(MenuRole::Quit) if !mac => quits,
+                        role => role.and_then(|r| r.shortcut(mac)),
+                    };
                 }
                 MenuItem::Action(action)
             }
@@ -1336,7 +1364,7 @@ fn with_role_shortcuts(items: Vec<MenuItem>, mac: bool) -> Vec<MenuItem> {
             } => MenuItem::Submenu {
                 label,
                 enabled,
-                items: with_role_shortcuts(items, mac),
+                items: with_role_shortcuts(items, mac, quits),
                 icon,
                 symbol,
                 subtitle,
