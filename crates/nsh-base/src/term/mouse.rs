@@ -294,6 +294,25 @@ impl Mouse {
         });
     }
 
+    /// Asks the list whether the view is scrolled back.
+    fn find_scrolled_back(self: &Rc<Self>) {
+        let (mouse, at) = (self.clone(), self.term.list.measure_scroll_position());
+        spawn(async move {
+            if let Some(at) = at.await {
+                let rows = mouse
+                    .term
+                    .emu
+                    .borrow()
+                    .line_count()
+                    .saturating_sub(at.index as usize);
+                let lh = mouse.lh.get_untracked().0;
+                let height = mouse.term.rows_frame.get_untracked().size.height.0;
+                let left = rows as f32 * lh - at.offset.0 - height;
+                mouse.term.set_scrolled_back(left >= lh / 2.0);
+            }
+        });
+    }
+
     /// Puts row `row` at the top, or the view at its end. By row: one on
     /// the screen is not `lh` high to the last fraction of a pixel.
     fn scroll_to_row(&self, row: f32) {
@@ -380,24 +399,8 @@ pub(super) fn layer(term: Term, cell_width: Memo<Points>, lh: Memo<Points>) -> i
         // which hear the key come up.
         move || {
             let list = mouse.term.list;
-            {
-                // The view may be scrolled back already.
-                let (mouse, at) = (mouse.clone(), list.measure_scroll_position());
-                spawn(async move {
-                    if let Some(at) = at.await {
-                        let rows = mouse
-                            .term
-                            .emu
-                            .borrow()
-                            .line_count()
-                            .saturating_sub(at.index as usize);
-                        let lh = mouse.lh.get_untracked().0;
-                        let height = mouse.term.rows_frame.get_untracked().size.height.0;
-                        let left = rows as f32 * lh - at.offset.0 - height;
-                        mouse.term.set_scrolled_back(left >= lh / 2.0);
-                    }
-                });
-            }
+            // The view may be scrolled back already.
+            mouse.find_scrolled_back();
             let rows = mouse.clone();
             list.listen_mouse_move(move |e| rows.pointer(e));
             let rows = mouse.clone();
@@ -414,15 +417,16 @@ pub(super) fn layer(term: Term, cell_width: Memo<Points>, lh: Memo<Points>) -> i
                 let at = e.offset.y.0;
                 let before = top.replace(at);
                 let left = e.content_size.height.0 - e.size.height.0 - at;
-                // Following new output only moves on: going back is the
-                // user.
+                // Going back is the user, or the lines a full scrollback
+                // dropped: the view goes back with those it shows, then on
+                // to the end if it was there.
                 if left < mouse.lh.get_untracked().0 / 2.0 {
                     if mouse.term.scrolled_back.get_untracked() {
                         mouse.spent.set(Some(now()));
                         mouse.term.set_scrolled_back(false);
                     }
-                } else if at < before {
-                    mouse.term.set_scrolled_back(true);
+                } else if at < before && !mouse.term.scrolled_back.get_untracked() {
+                    mouse.find_scrolled_back();
                 }
             });
         }

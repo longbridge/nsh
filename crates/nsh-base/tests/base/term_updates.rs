@@ -107,3 +107,69 @@ fn a_rewritten_screen_takes_few_nodes_per_line_and_remakes_only_its_text() {
         "a text item per line and the label: {c:?}"
     );
 }
+
+/// A terminal that keeps four lines besides its screen, and a button that
+/// writes the next one.
+#[component]
+fn Log() -> impl IntoElement {
+    let term_ref = component_ref::<Terminal>();
+    let written = signal(0usize);
+    view()
+        .child(
+            view().w(px(640.0)).h(px(18.0 * 16.5)).child(
+                terminal()
+                    .font_family("monospace")
+                    .component_ref(&term_ref)
+                    .scrollback(4_u32)
+                    .flex_1(),
+            ),
+        )
+        .child(
+            view()
+                .test_id("write")
+                .w(px(40.0))
+                .h(px(20.0))
+                .on_press(move || {
+                    let Some(api) = term_ref.api::<TerminalApi>() else {
+                        return;
+                    };
+                    let n = written.get_untracked() + 1;
+                    api.write(format!("line {n}\r\n"));
+                    written.set(n);
+                }),
+        )
+        .child(text(move || format!("Written {}", written.get())))
+}
+
+/// A build that prints past the scrollback: the rows move with their lines,
+/// and only the new one is drawn.
+#[test]
+fn a_line_past_a_full_scrollback_draws_no_other_again() {
+    let config = EngineConfig {
+        viewport: Size::new(px(800.0), px(600.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<Log>())
+    };
+    let mut app = Headless::start(config).expect("the engine starts");
+    let drawn = Arc::new(Mutex::new(Vec::<String>::new()));
+    let into = drawn.clone();
+    app.observe(move |_, batch| {
+        let texts = batch.items.iter().filter_map(|item| match item {
+            MountItem::Text { text, .. } => Some(text.text.to_string()),
+            _ => None,
+        });
+        into.lock()
+            .unwrap()
+            .extend(texts.filter(|t| t.starts_with("line ")));
+    });
+    app.wait_for("id:write").unwrap();
+    for n in 1..=35 {
+        if n == 31 {
+            drawn.lock().unwrap().clear();
+        }
+        app.press("id:write").unwrap();
+        app.wait_for(&format!("text:Written {n}")).unwrap();
+    }
+    app.wait_for("text:line 35").unwrap();
+    let written: Vec<String> = (31..=35).map(|n| format!("line {n}")).collect();
+    assert_eq!(*drawn.lock().unwrap(), written);
+}

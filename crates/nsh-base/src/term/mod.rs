@@ -35,7 +35,7 @@ use nsh_core::{
     time::{Instant, now},
 };
 
-use self::vt::CursorStyle;
+use self::vt::{CursorStyle, DroppedLines};
 pub use self::{
     emulator::{
         TerminalColor, TerminalCursor, TerminalEmulator, TerminalEmulatorEvent,
@@ -747,11 +747,13 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
     let size = TerminalSize::default();
     let scrollback = props.scrollback.get_untracked() as usize;
     let mut cursor_style = CursorStyle::default();
+    let mut dropped = DroppedLines::default();
     let emu = match use_context::<TerminalEmulatorFactory>() {
         Some(factory) => factory.make(size, scrollback),
         None => {
             let emu = VtEmulator::new(size, scrollback);
             cursor_style = emu.cursor_style();
+            dropped = emu.dropped_lines();
             Box::new(emu)
         }
     };
@@ -811,9 +813,11 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
         });
     }
 
-    let count = {
-        let term = term.clone();
-        move || {
+    // The lines gone from the top and how many there are: output that
+    // changes neither leaves the list as it is.
+    let lines = {
+        let (term, dropped) = (term.clone(), dropped.clone());
+        computed(move || {
             term.rev.get();
             let emu = term.emu.borrow();
             // Once for all the output of a turn, where it is read anyway: a
@@ -823,8 +827,8 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
             if term.mouse_tracking.get_untracked() != tracking {
                 term.mouse_tracking.set(tracking);
             }
-            emu.line_count()
-        }
+            (dropped.get(), emu.line_count())
+        })
     };
     let (focused, program_blink) = (term.focused, term.program_blink);
     // The program's word goes before the app's default, not before the
@@ -838,17 +842,23 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
             && !reduce_motion()
     });
     let row_term = term.clone();
-    let rows = list(count, move |at| {
-        row(
-            row_term.clone(),
-            props,
-            font,
-            cell_width,
-            lh,
-            wants_blink,
-            at,
-        )
-    })
+    let rows = list(
+        move || lines.get().1,
+        move |at| {
+            row(
+                row_term.clone(),
+                props,
+                font,
+                cell_width,
+                lh,
+                wants_blink,
+                at,
+            )
+        },
+    )
+    // A line stays the same row when a full scrollback drops the oldest:
+    // the view keeps the lines it shows, and those selected.
+    .key_at(move |i| dropped.get() + i)
     .element_ref(&term.list)
     .alignment(ListAlignment::Bottom)
     .estimated_item_size(lh.get_untracked());

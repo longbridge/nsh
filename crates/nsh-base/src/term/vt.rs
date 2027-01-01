@@ -9,7 +9,7 @@ use std::{
     collections::{HashMap, VecDeque},
     sync::{
         Arc,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicU8, AtomicUsize, Ordering},
     },
 };
 
@@ -272,12 +272,30 @@ impl CursorStyle {
     }
 }
 
+/// How many lines went off the top for good, the scrollback being full or
+/// cleared: a line's index and this together number it for as long as it is
+/// kept. Shared with the terminal, as [`CursorStyle`] is.
+#[derive(Clone, Default)]
+pub(super) struct DroppedLines(Arc<AtomicUsize>);
+
+impl DroppedLines {
+    fn add(&self, lines: usize) {
+        // The emulator alone writes it.
+        self.0.store(self.get() + lines, Ordering::Relaxed);
+    }
+
+    pub(super) fn get(&self) -> usize {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
 struct State {
     cols: usize,
     rows: usize,
     screen: Vec<Row>,
     scrollback: VecDeque<Row>,
     max_scrollback: usize,
+    dropped: DroppedLines,
     clusters: Clusters,
     /// The primary screen while the alternate one shows.
     primary: Option<(Vec<Row>, Saved)>,
@@ -319,6 +337,7 @@ impl VtEmulator {
                 screen: vec![blank(cols, TerminalStyle::default()); rows],
                 scrollback: VecDeque::new(),
                 max_scrollback: scrollback,
+                dropped: DroppedLines::default(),
                 clusters: Clusters::default(),
                 primary: None,
                 x: 0,
@@ -343,6 +362,11 @@ impl VtEmulator {
     /// The cursor style the program asks for, as it changes.
     pub(super) fn cursor_style(&self) -> CursorStyle {
         self.state.cursor_style.clone()
+    }
+
+    /// The count of the lines gone from the top, as it grows.
+    pub(super) fn dropped_lines(&self) -> DroppedLines {
+        self.state.dropped.clone()
     }
 }
 
@@ -415,11 +439,18 @@ fn runs(row: &Row, clusters: &Clusters) -> TerminalLine {
     TerminalLine::new(out)
 }
 
-fn push_scrollback_row(scrollback: &mut VecDeque<Row>, max_scrollback: usize, row: Row) -> Row {
+fn push_scrollback_row(
+    scrollback: &mut VecDeque<Row>,
+    max_scrollback: usize,
+    dropped: &DroppedLines,
+    row: Row,
+) -> Row {
     if max_scrollback == 0 {
+        dropped.add(1);
         return row;
     }
     let spare = if scrollback.len() == max_scrollback {
+        dropped.add(1);
         scrollback.pop_front().unwrap_or_default()
     } else {
         Row::new()
@@ -435,7 +466,7 @@ fn resize_grid(
     y: &mut usize,
     cols: usize,
     rows: usize,
-    mut scrollback: Option<(&mut VecDeque<Row>, usize)>,
+    mut scrollback: Option<(&mut VecDeque<Row>, usize, &DroppedLines)>,
 ) {
     for row in grid.iter_mut() {
         resize_row(row, cols);
@@ -447,8 +478,8 @@ fn resize_grid(
             grid.pop();
         } else {
             let row = grid.remove(0);
-            if let Some((history, max)) = &mut scrollback {
-                push_scrollback_row(history, *max, row);
+            if let Some((history, max, dropped)) = &mut scrollback {
+                push_scrollback_row(history, *max, dropped, row);
             }
             *y = y.saturating_sub(1);
         }
@@ -468,10 +499,11 @@ impl State {
         if cols == self.cols && rows == self.rows {
             return;
         }
-        let active_scrollback = self
-            .primary
-            .is_none()
-            .then_some((&mut self.scrollback, self.max_scrollback));
+        let active_scrollback = self.primary.is_none().then_some((
+            &mut self.scrollback,
+            self.max_scrollback,
+            &self.dropped,
+        ));
         resize_grid(&mut self.screen, &mut self.y, cols, rows, active_scrollback);
         if let Some((primary, saved)) = &mut self.primary {
             resize_grid(
@@ -479,7 +511,7 @@ impl State {
                 &mut saved.y,
                 cols,
                 rows,
-                Some((&mut self.scrollback, self.max_scrollback)),
+                Some((&mut self.scrollback, self.max_scrollback, &self.dropped)),
             );
             saved.x = saved.x.min(cols - 1);
             saved.y = saved.y.min(rows - 1);
@@ -534,7 +566,12 @@ impl State {
         if self.primary.is_some() {
             return row;
         }
-        push_scrollback_row(&mut self.scrollback, self.max_scrollback, row)
+        push_scrollback_row(
+            &mut self.scrollback,
+            self.max_scrollback,
+            &self.dropped,
+            row,
+        )
     }
 
     /// A line feed at the lower margin. Only a region starting at the
@@ -889,7 +926,10 @@ impl Perform for State {
                             self.erase(r, 0, self.cols);
                         }
                     }
-                    3 => self.scrollback.clear(),
+                    3 => {
+                        self.dropped.add(self.scrollback.len());
+                        self.scrollback.clear();
+                    }
                     _ => {}
                 }
                 // Once the screen and history no longer refer to any cluster,
@@ -1039,9 +1079,11 @@ impl Perform for State {
                 let events = std::mem::take(&mut self.events);
                 let cursor_style = std::mem::take(&mut self.cursor_style);
                 cursor_style.set(0);
+                let dropped = std::mem::take(&mut self.dropped);
                 *self = VtEmulator::new(TerminalSize::new(cols as u16, rows as u16), max).state;
                 self.events = events;
                 self.cursor_style = cursor_style;
+                self.dropped = dropped;
             }
             _ => {}
         }
@@ -1103,6 +1145,23 @@ mod tests {
         t.feed(b"D\r\n123456");
         assert_eq!(screen(&t), ["D", "123456"]);
         assert_eq!(t.line(0).text(), "C");
+    }
+
+    #[test]
+    fn the_lines_gone_from_the_top_are_counted() {
+        let mut t = VtEmulator::new(TerminalSize::new(4, 2), 1);
+        let dropped = t.dropped_lines();
+        t.feed(b"A\r\nB\r\nC");
+        assert_eq!(dropped.get(), 0);
+        t.feed(b"\r\nD");
+        assert_eq!((dropped.get(), t.line(0).text()), (1, "B".into()));
+        // The alternate screen keeps none of its own, and drops none.
+        t.feed(b"\x1b[?1049h\r\n\r\n\r\n\x1b[?1049l");
+        assert_eq!((dropped.get(), t.line(0).text()), (1, "B".into()));
+        t.resize(TerminalSize::new(4, 1));
+        assert_eq!((dropped.get(), t.line(0).text()), (2, "C".into()));
+        t.feed(b"\x1b[3J");
+        assert_eq!((dropped.get(), t.line(0).text()), (3, "D".into()));
     }
 
     #[test]
