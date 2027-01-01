@@ -13,8 +13,8 @@ use std::{
 use nsh_core::{
     NodeId, Op,
     element::{
-        ClassDef, FunctionCall, JsEvent, JsHost as _, JsRaw, MemberCall, MemberKind, Registry,
-        RustCall, RustOp, Thrown,
+        ClassDef, FunctionCall, FunctionKind, JsEvent, JsHost as _, JsRaw, MemberCall, MemberKind,
+        Registry, RustCall, RustOp, Thrown,
     },
     host_channel::{HostBridge, ModuleFake},
 };
@@ -112,43 +112,74 @@ fn run(
     Ok(AnyValue::number(cx, f64::from(call)))
 }
 
+/// A stand-in `nsh test` gives an export, and the type of what the export
+/// gives at once where that type takes no promise: a function cannot stand
+/// in for it.
+pub(crate) type StandIn = (ModuleFake, Option<String>);
+
+/// `ts`, the type of what an export gives (`None`: nothing), where a
+/// promise is no value of it.
+fn no_promise(ts: Option<&String>) -> Option<String> {
+    ts.filter(|ts| {
+        !ts.split(" | ")
+            .any(|t| matches!(t, "any" | "unknown" | "void"))
+    })
+    .cloned()
+}
+
 /// The stand-ins `host` gives functions of `sets`' modules and static
 /// members of their classes ([`Shared::fakes`]).
 pub(crate) fn fakes(
     host: &dyn HostBridge,
     sets: &[&Registry],
-) -> HashMap<(String, String), ModuleFake> {
+) -> HashMap<(String, String), StandIn> {
     let mut out = HashMap::new();
     for set in sets.iter().flat_map(|r| r.sets()) {
         let specifier = set.specifier().unwrap_or_default();
-        for (path, fake) in host.module_fakes(specifier) {
+        let fakes = host.module_fakes(specifier);
+        // (What its functions give is in the specs of a described set only.)
+        let answered = fakes.iter().any(|(_, f)| matches!(f, ModuleFake::Call(_)));
+        let described = answered.then(|| set.described());
+        let set = described.as_ref().unwrap_or(set);
+        for (path, fake) in fakes {
             let function = |module: &nsh_core::element::ModuleSpec, name: &str| {
                 module.functions.iter().any(|f| f.name == name)
+            };
+            let gives = |module: &nsh_core::element::ModuleSpec, name: &str| {
+                let mut all = module.functions.iter().filter(|f| f.name == name);
+                all.find_map(|f| match f.kind {
+                    FunctionKind::Sync if f.overloads.is_empty() => no_promise(f.returns.as_ref()),
+                    _ => None,
+                })
             };
             let modules = set.module_specs();
             let of = match path.split_once('.') {
                 // (A flat module's functions are exports of their own.)
                 None => (modules.iter())
                     .find(|m| m.flat && function(m, &path))
-                    .map(|m| (m.name.to_owned(), path.clone())),
+                    .map(|m| ((m.name.to_owned(), path.clone()), gives(m, &path))),
                 Some((export, name)) => (modules.iter())
                     .find(|m| m.name == export && function(m, name))
-                    .map(|m| m.name.to_owned())
+                    .map(|m| (m.name.to_owned(), gives(m, name)))
                     .or_else(|| {
+                        let is = |kind: MemberKind, member: &str| {
+                            kind == MemberKind::Static && member == name
+                        };
                         let of = |c: &&ClassDef| {
-                            let mut members = c.members.iter();
-                            c.name == export
-                                && members.any(|m| m.kind == MemberKind::Static && m.name == name)
+                            c.name == export && c.members.iter().any(|m| is(m.kind, m.name))
                         };
                         let classes = set.class_specs();
-                        let class = classes.iter().map(|c| c.def).find(of)?;
-                        Some(crate::ui_sets::class_key(set, class.name))
+                        let class = classes.iter().find(|c| of(&c.def))?;
+                        let gives = (class.members.iter())
+                            .find(|m| is(m.kind, m.name) && !m.is_async && m.overloads.is_empty())
+                            .and_then(|m| no_promise(m.returns.as_ref()));
+                        Some((crate::ui_sets::class_key(set, class.name), gives))
                     })
-                    .map(|of| (of, name.to_owned())),
+                    .map(|(of, gives)| ((of, name.to_owned()), gives)),
             };
             match of {
-                Some(of) => {
-                    out.insert(of, fake);
+                Some((of, gives)) => {
+                    out.insert(of, (fake, gives));
                 }
                 None => log::warn!(
                     target: "js",
@@ -160,17 +191,17 @@ pub(crate) fn fakes(
     out
 }
 
-/// Answers a call of `name` with its stand-in `fake`, as [`run`] does; a
-/// value a promise is of comes in an array. `sync`: the function gives its
-/// value at once.
+/// Answers a call of `name` with its stand-in, as [`run`] does; a value a
+/// promise is of comes in an array. Without `wait`, what the test's
+/// function answers comes as its promise: the export gives its value at
+/// once, or nothing.
 fn stand_in(
     shared: &Rc<RefCell<Shared>>,
     cx: &mut HostCx<'_>,
     name: &str,
-    fake: &ModuleFake,
+    (fake, gives): &StandIn,
     args: AnyValue,
     wait: bool,
-    sync: bool,
 ) -> Result<AnyValue, HostError> {
     let test = match fake {
         ModuleFake::Value(value) => {
@@ -183,9 +214,10 @@ fn stand_in(
         ModuleFake::Call(test) => test,
         _ => return Ok(AnyValue::UNDEFINED),
     };
-    if sync {
+    if let Some(ts) = gives {
         return Err(HostError::type_error(format!(
-            "`{name}` gives its value at once: open's `modules` takes a value for it, not a function"
+            "`{name}` gives a `{ts}` at once, which a promise is not: open's `modules` takes a \
+             value for it, not a function"
         )));
     }
     let (host, bridge, call) = {
@@ -201,7 +233,12 @@ fn stand_in(
         host.call_module_fake(u64::from(call), test, data)
             .map_err(HostError::type_error)?;
     }
-    Ok(AnyValue::number(cx, f64::from(call)))
+    let call = AnyValue::number(cx, f64::from(call));
+    if wait {
+        return Ok(call);
+    }
+    cx.as_current(|| bridge.answer_of(call))
+        .map_err(|e| HostError::type_error(e.0))
 }
 
 /// The message of a panic's payload.
@@ -302,10 +339,7 @@ pub(crate) fn natives(module: HostModule, shared: &Rc<RefCell<Shared>>) -> HostM
                 let key = (module.clone(), name.clone());
                 let fake = s.borrow().fakes.get(&key).cloned();
                 if let Some(fake) = fake {
-                    let sync = (s.borrow().functions.get(&module))
-                        .and_then(|m| m.get(&(name.clone(), false)))
-                        .is_some_and(|f| matches!(f, FunctionCall::Sync(_)));
-                    return stand_in(&s, cx, &name, &fake, args, wait, sync);
+                    return stand_in(&s, cx, &name, &fake, args, wait);
                 }
             }
             let call = s
@@ -361,8 +395,7 @@ pub(crate) fn natives(module: HostModule, shared: &Rc<RefCell<Shared>>) -> HostM
                 let key = (class.clone(), name.clone());
                 let fake = s.borrow().fakes.get(&key).cloned();
                 if let Some(fake) = fake {
-                    let sync = member.is_some_and(|m| matches!(m.call, MemberCall::Sync(_)));
-                    return stand_in(&s, cx, &name, &fake, args, wait, sync);
+                    return stand_in(&s, cx, &name, &fake, args, wait);
                 }
             }
             run(&s, cx, args, this, wait, |host| {

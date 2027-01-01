@@ -58,6 +58,8 @@ pub mod open_url;
 mod ops;
 pub mod overlay;
 pub mod picker;
+#[doc(hidden)]
+pub mod pieces;
 pub mod platform;
 #[doc(hidden)]
 #[cfg(any(target_os = "android", all(test, unix)))]

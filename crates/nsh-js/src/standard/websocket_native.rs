@@ -6,10 +6,11 @@
 //! Transport futures are owned by QuickJS and disappear with the VM.
 use std::{cell::Cell, rc::Rc};
 
-use nsh_core::__websocket::{futures_util, rustls, rustls_platform_verifier, tokio_tungstenite};
-
 use futures_util::{FutureExt, SinkExt, StreamExt};
-use nsh_core::read_share::{ReadShare, SharedStream};
+use nsh_core::{
+    __websocket::{futures_util, rustls, rustls_platform_verifier, tokio_tungstenite},
+    read_share::{ReadShare, SharedStream},
+};
 use rquickjs::{Ctx, Exception, Function, Object, Result, Value, function::Func};
 use tokio::{net::TcpStream, sync::mpsc};
 use tokio_tungstenite::tungstenite::{
@@ -232,30 +233,34 @@ fn open<'js>(
                 crate::web::blob::blob_of(send_cx.as_raw().as_ptr(), data.as_raw())
                     .map_err(|_| rquickjs::Error::Exception)?
             {
-                if blob.bytes().len() > MAX_MESSAGE {
+                if blob.len() > MAX_MESSAGE {
                     return Err(Exception::throw_range(
                         &send_cx,
                         "WebSocket message exceeds 8 MiB",
                     ));
                 }
-                Message::Binary(blob.bytes().to_vec().into())
+                Message::Binary(
+                    blob.read(send_cx.as_raw().as_ptr())
+                        .map_err(|_| rquickjs::Error::Exception)?
+                        .into(),
+                )
             } else {
-                // SAFETY: the bytes are copied while the JS value is alive.
-                let bytes =
-                    unsafe { crate::web::js::bytes_of(send_cx.as_raw().as_ptr(), data.as_raw()) }
-                        .ok_or_else(|| {
-                        Exception::throw_type(
-                            &send_cx,
-                            "send expects text, Blob, ArrayBuffer or a typed array",
-                        )
-                    })?;
-                if bytes.len() > MAX_MESSAGE {
+                let raw = send_cx.as_raw().as_ptr();
+                let length = crate::web::js::byte_length(raw, data.as_raw()).ok_or_else(|| {
+                    Exception::throw_type(
+                        &send_cx,
+                        "send expects text, Blob, ArrayBuffer or a typed array",
+                    )
+                })?;
+                if length > MAX_MESSAGE {
                     return Err(Exception::throw_range(
                         &send_cx,
                         "WebSocket message exceeds 8 MiB",
                     ));
                 }
-                Message::Binary(bytes.to_vec().into())
+                let bytes = crate::web::js::buffer_source(raw, data.as_raw())
+                    .map_err(|_| rquickjs::Error::Exception)?;
+                Message::Binary(bytes.unwrap_or_default().into())
             };
             let length = message.len();
             if send_buffered.get().saturating_add(length) > MAX_MESSAGE {
