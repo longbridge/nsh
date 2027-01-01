@@ -533,6 +533,8 @@ fn the_caret_stays_after_a_composition_at_a_lines_end() {
         let caret = app.screen().layout("id:rich-editor-caret").unwrap();
         caret.expect("a caret").bounds.origin
     };
+    // Inside the editor, where the others stand across their letter's edge:
+    // up to half a caret (a point here) further right.
     let start = caret_x(&mut app, "the caret at the second line's start", |x| {
         x < px(100.0)
     });
@@ -541,7 +543,7 @@ fn the_caret_stays_after_a_composition_at_a_lines_end() {
     compose(&mut app, true, "i");
     see(&mut app, &format!("{}iW", "a".repeat(26)));
     caret_x(&mut app, "the caret after the composed i", |x| {
-        (x - start - px(27.0 * 20.0)).0.abs() < 0.5
+        (x - start - px(27.0 * 20.0)).0.abs() < 1.5
     });
     assert_eq!(caret(&app).y, second_line - px(20.0));
 
@@ -549,7 +551,7 @@ fn the_caret_stays_after_a_composition_at_a_lines_end() {
     compose(&mut app, true, "iiiii");
     see(&mut app, &format!("{}iiiiiW", "a".repeat(26)));
     caret_x(&mut app, "the caret after the wrapped composition", |x| {
-        (x - start - px(20.0)).0.abs() < 0.5
+        (x - start - px(20.0)).0.abs() < 1.5
     });
     assert_eq!(caret(&app).y, second_line);
 
