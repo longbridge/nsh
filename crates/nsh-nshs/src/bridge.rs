@@ -1178,10 +1178,10 @@ impl JsHost for ValueHost {
         if !self.is_a(v, "ViewNode") {
             return None;
         }
-        let id = self.number_field(v, "id")?;
-        // (To give it back by its id: `node_value`.)
+        // (To give it back by its id: `node_value`. The id of an element the
+        // app kept may be known only then: `restored` of `runtime/dom.ts`.)
         let _ = self.bridge.make("crossed", &[value(v)]);
-        Some(id as NodeId)
+        Some(self.number_field(v, "id")? as NodeId)
     }
 
     fn node_value(&self, id: NodeId) -> JsRaw {

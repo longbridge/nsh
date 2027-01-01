@@ -25,7 +25,8 @@ import {
 } from "native:nsh";
 import { AnimatedValue } from "nsh:animated";
 import { list } from "nsh:list";
-import { Elements, Text, ViewNode, awaitReply, blobOf, crossed, element, followProps, inEventOf, insert, insertBefore, nodeOf, prop, remove, renderRows, replies, setTextsOf, spread, takesElement } from "nsh:dom";
+import { Redraw } from "nsh:redraw";
+import { Elements, Text, ViewNode, awaitReply, blobOf, crossed, element, followProps, inEventOf, insert, insertBefore, named, nodeOf, prop, remove, renderRows, replies, setTextsOf, spread, takesElement } from "nsh:dom";
 import {
   Cell,
   Computation,
@@ -336,19 +337,25 @@ class ComponentHost {
 /** Shows `f(value)` in `holder`; the function returned shows another. */
 function renderedEach(holder: ViewNode, f: any, value: any, spread: boolean): (f: any, value: any, spread: boolean) => void {
   const shown = new Cell<RenderCall>({ f, value, spread }, null, true);
-  insert(
+  // (Made for the second value: most holders never get one.)
+  let redraw: Redraw | null = null;
+  const place = insert(
     holder,
     memo<any>(
       (): any => {
         track(shown);
         const { f, value, spread } = shown.value;
-        return untracked<any>((): any => (spread ? f(value[0], value[1]) : f(value)));
+        const draw = (): any => (spread ? f(value[0], value[1]) : f(value));
+        return untracked<any>(redraw === null ? draw : (): any => redraw!.draw(draw));
       },
       null,
       true,
     ),
   );
-  return (f: any, value: any, spread: boolean): void => write<RenderCall>(shown, { f, value, spread });
+  return (f: any, value: any, spread: boolean): void => {
+    if (redraw === null) redraw = new Redraw(place);
+    write<RenderCall>(shown, { f, value, spread });
+  };
 }
 
 /** Shows `f(props)` in `holder`, the props reading the latest value; the
@@ -767,7 +774,10 @@ setMakers({
   },
   blob: (handle: number, type: string, size: number, name: string | null, lastModified: number): any =>
     blobOf(handle, size, type, name, lastModified),
-  crossed: (node: any): void => crossed(node),
+  crossed: (node: any): void => {
+    crossed(node);
+    named(node);
+  },
   node: (id: number): any => nodeOf(id) ?? null,
   animated: (id: number, kept: number): any => AnimatedValue.wrap(id, new HeldValue("kept", kept)),
   cleanup: (f: () => void): void => undoWithOwner(f),

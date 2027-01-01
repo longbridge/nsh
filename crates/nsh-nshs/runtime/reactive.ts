@@ -501,6 +501,7 @@ function rewrite(): void {
 /** The host stopped the code that ran (over its time budget), whose
  * `finally` blocks did not run: the graph as with none running. */
 export function recover(): void {
+  collected = null;
   listener = null;
   owner = null;
   batchDepth = 0;
@@ -547,9 +548,24 @@ export function run(c: Computation): void {
   }
 }
 
+/** The computations made, while [`collect`] has them kept. */
+let collected: Computation[] | null = null;
+
+/** Runs `fn`, adding the computations made meanwhile to `into`. */
+export function collect<T>(into: Computation[], fn: () => T): T {
+  const outer = collected;
+  collected = into;
+  try {
+    return fn();
+  } finally {
+    collected = outer;
+  }
+}
+
 /** A computation owned by the current owner. */
 export function computation(fn: () => void, user: boolean): Computation {
   const c = new Computation(owner, fn, user);
+  if (collected !== null) collected.push(c);
   if (owner !== null) {
     if (owner.owned === null) owner.owned = [c];
     else owner.owned.push(c);

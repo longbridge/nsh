@@ -29,7 +29,12 @@ use std::{
     rc::Rc,
 };
 
-use nsh_core::{EventKind, NodeId, Op, Tag, decl, platform::Os, reactive::TextBinding};
+use nsh_core::{
+    EventKind, NodeId, Op, Tag, decl,
+    js::host::{class_forbids_recycle, style_forbids_recycle},
+    platform::Os,
+    reactive::TextBinding,
+};
 use rquickjs::{Ctx, Value, qjs};
 use rustc_hash::FxHashMap;
 
@@ -1845,84 +1850,6 @@ pub(crate) fn clear_children(cx: *mut JsContext, parent: JsValue) -> Result<(), 
     let mut terminated = None;
     let old = detach_children_deferred(cx, parent, &mut terminated)?;
     finish_detached_children(cx, old, terminated, Ok(()))
-}
-
-/// Whether a Tailwind class string uses interaction states, group/peer
-/// markers, selection, transitions, or keyframe animations that belong to a
-/// single mounted view and must not be recycled across items.
-fn class_forbids_recycle(s: &str) -> bool {
-    for token in s.split_ascii_whitespace() {
-        let mut parts = token.split(':');
-        let Some(last) = parts.next_back() else {
-            continue;
-        };
-        for variant in parts {
-            if matches!(
-                variant,
-                "hover"
-                    | "active"
-                    | "focus"
-                    | "focus-visible"
-                    | "focus-within"
-                    | "selection"
-                    | "data-dragging"
-            ) || variant.starts_with("group-hover")
-                || variant.starts_with("group-active")
-                || variant.starts_with("group-focus")
-                || variant.starts_with("peer-")
-            {
-                return true;
-            }
-        }
-        let util = last.strip_prefix('!').unwrap_or(last);
-        if matches!(
-            util,
-            "group" | "peer" | "transition" | "select-text" | "select-all" | "select-auto"
-        ) || util.starts_with("group/")
-            || util.starts_with("peer/")
-            || util.starts_with("duration-")
-            || util.starts_with("delay-")
-            || util.starts_with("ease-")
-            || (util.starts_with("transition-") && util != "transition-none")
-            || (util.starts_with("animate-") && util != "animate-none")
-        {
-            return true;
-        }
-    }
-    false
-}
-
-/// Whether a decoded style uses transitions, animations, interactive glass,
-/// user-select, or animated values that must not be recycled across items.
-fn style_forbids_recycle(
-    style: &nsh_core::Style,
-    patch: &nsh_core::StylePatch,
-    has_animated: bool,
-) -> bool {
-    use nsh_core::{StyleDecl, StyleKey};
-    has_animated
-        || style.view.transition.is_some()
-        || style.view.animation.is_some()
-        || style.view.glass_interactive
-        || patch.decls().iter().any(|d| {
-            matches!(
-                d,
-                StyleDecl::Set(
-                    StyleKey::TransitionProperty
-                        | StyleKey::TransitionDuration
-                        | StyleKey::TransitionDelay
-                        | StyleKey::TransitionTimingFunction
-                        | StyleKey::AnimationName
-                        | StyleKey::AnimationDuration
-                        | StyleKey::AnimationDelay
-                        | StyleKey::AnimationTimingFunction
-                        | StyleKey::AnimationIterationCount
-                        | StyleKey::AnimationFrameRate
-                        | StyleKey::UserSelect,
-                    _
-                )
-            )
-        })
 }
 
 /// Whether a host prop forbids recycling this node across render-slot items.

@@ -126,9 +126,10 @@ impl App {
     pub fn take_ops_in_runs(&mut self, out: &mut Vec<Op>, runs: &mut Vec<std::ops::Range<usize>>) {
         let bridge = self.shared.borrow().bridge.clone();
         bridge.sweep();
-        let released = {
+        let mut released = {
             let mut s = self.shared.borrow_mut();
             s.runs.take(out.len(), runs);
+            s.drawings.layout_animated = false;
             // (The caller gives a large buffer's memory back.)
             match out.is_empty() {
                 true => std::mem::swap(out, &mut s.ops),
@@ -148,6 +149,7 @@ impl App {
             if !s.bound_props.is_empty() {
                 s.bound_props.retain(|(id, _), _| !released.contains(id));
             }
+            s.drawings.released(&mut released);
             s.forget.take()
         };
         out.extend(released.iter().map(|&id| Op::Release { id }));
