@@ -3478,7 +3478,8 @@ fn build(
     let changes = layout.runs.windows(2).filter(|w| !same(&w[0], &w[1]));
     let by_font = changes.take(3).count() == 3;
     let mut stretches: Vec<Stretch> = Vec::new();
-    let mut last_font: Option<(&Arc<str>, Option<pango::Font>)> = None;
+    // The fonts of the text, few.
+    let mut fonts: Vec<TextFont> = Vec::with_capacity(1);
     let default = ResolvedTextStyle::default();
     let px = device_pixel();
     // One underline per line: a line set in several fonts (a CJK fallback
@@ -3496,13 +3497,18 @@ fn build(
     }
     let mut pieces = Vec::new();
     for (index, run) in layout.runs.iter().enumerate() {
-        if last_font
-            .as_ref()
-            .is_none_or(|(of, _)| !Arc::ptr_eq(of, &run.font.desc))
-        {
-            last_font = Some((&run.font.desc, main_font(&run.font.desc)));
-        }
-        let Some((_, Some(font))) = &last_font else {
+        let known = (fonts.iter()).position(|f| Arc::ptr_eq(f.desc, &run.font.desc));
+        let font_index = known.unwrap_or_else(|| {
+            let font = main_font(&run.font.desc);
+            let map = font.as_ref().filter(|_| by_font);
+            fonts.push(TextFont {
+                desc: &run.font.desc,
+                _map: map.and_then(|font| font.font_map()),
+                font,
+            });
+            fonts.len() - 1
+        });
+        let Some(font) = &fonts[font_index].font else {
             continue;
         };
         let underline = match underlines[index] {
@@ -3578,7 +3584,7 @@ fn build(
                 let color = crate::decor::rgba(style.color);
                 let at = graphene::Point::new(origin + first, baseline);
                 if by_font {
-                    stretches.push((font.clone(), font.font_map(), string, color, at));
+                    stretches.push((font_index, string, color, at));
                 } else if let Some(node) = gsk::TextNode::new(font, &string, &color, &at) {
                     nodes.push(node.upcast());
                 }
@@ -3605,7 +3611,7 @@ fn build(
         }
     }
     if by_font {
-        nodes.extend(text_nodes(&stretches));
+        nodes.extend(text_nodes(&fonts, &stretches));
     }
     // The bounds of the glyphs.
     let ink = nodes.iter().filter(|_| room).map(|node| node.bounds());
@@ -3648,24 +3654,28 @@ fn build(
     })
 }
 
-/// What `build` makes a text node of. With the font map, which a font does not hold
-/// and [`main_font`] may drop before the node is made.
-type Stretch = (
-    pango::Font,
-    Option<pango::FontMap>,
-    pango::GlyphString,
-    gtk::gdk::RGBA,
-    graphene::Point,
-);
+/// A font of a text that `build` draws.
+struct TextFont<'a> {
+    desc: &'a Arc<str>,
+    font: Option<pango::Font>,
+    /// Held where the nodes are made last: a font does not hold its font map, and
+    /// [`main_font`] may drop it for another font of the text.
+    _map: Option<pango::FontMap>,
+}
+
+/// What `build` makes a text node of, in the font at an index.
+type Stretch = (usize, pango::GlyphString, gtk::gdk::RGBA, graphene::Point);
 
 /// The nodes of `stretches` in their order, made font by font.
-fn text_nodes(stretches: &[Stretch]) -> impl Iterator<Item = gsk::RenderNode> {
-    let mut order: Vec<usize> = (0..stretches.len()).collect();
-    order.sort_by_key(|i| stretches[*i].0.as_ptr());
+fn text_nodes(fonts: &[TextFont], stretches: &[Stretch]) -> impl Iterator<Item = gsk::RenderNode> {
     let mut nodes = vec![None; stretches.len()];
+    let mut order: Vec<usize> = (0..stretches.len()).collect();
+    order.sort_by_key(|i| stretches[*i].0);
     for i in order {
-        let (font, _, glyphs, color, at) = &stretches[i];
-        nodes[i] = gsk::TextNode::new(font, glyphs, color, at).map(|node| node.upcast());
+        let (font, glyphs, color, at) = &stretches[i];
+        let node = (fonts[*font].font.as_ref())
+            .and_then(|font| gsk::TextNode::new(font, glyphs, color, at));
+        nodes[i] = node.map(|node| node.upcast());
     }
     nodes.into_iter().flatten()
 }
