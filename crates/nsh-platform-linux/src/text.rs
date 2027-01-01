@@ -2908,8 +2908,8 @@ impl UnhintedCopies {
         }
     }
 
-    /// `None` for an unhinted font, which GSK measures itself, and before Pango
-    /// 1.52.
+    /// `None` where GSK measures with the font itself, an unhinted one or any on
+    /// GTK 4.16, and before Pango 1.52.
     fn copy(&mut self, font: &pango::Font) -> Option<pango::Font> {
         use std::{ffi::c_void, sync::OnceLock};
 
@@ -2929,6 +2929,9 @@ impl UnhintedCopies {
             fn dlsym(handle: *mut c_void, symbol: *const std::ffi::c_char) -> *mut c_void;
         }
 
+        if gtk::minor_version() == 16 {
+            return None;
+        }
         static RELOAD: OnceLock<Option<Reload>> = OnceLock::new();
         let reload = (*RELOAD.get_or_init(|| {
             // SAFETY: a lookup in the libraries the process has loaded (a null
@@ -3476,7 +3479,8 @@ fn build(
     // at every run: its nodes are made font by font, in `text_nodes`.
     let same = |a: &Run, b: &Run| Arc::ptr_eq(&a.font.desc, &b.font.desc);
     let changes = layout.runs.windows(2).filter(|w| !same(&w[0], &w[1]));
-    let by_font = changes.take(3).count() == 3;
+    let changes = changes.take(3).count();
+    let by_font = changes == 3;
     let mut stretches: Vec<Stretch> = Vec::new();
     // The fonts of the text, few.
     let mut fonts: Vec<TextFont> = Vec::with_capacity(1);
@@ -3500,7 +3504,7 @@ fn build(
         let known = (fonts.iter()).position(|f| Arc::ptr_eq(f.desc, &run.font.desc));
         let font_index = known.unwrap_or_else(|| {
             let font = main_font(&run.font.desc);
-            let map = font.as_ref().filter(|_| by_font);
+            let map = font.as_ref().filter(|_| changes > 1);
             fonts.push(TextFont {
                 desc: &run.font.desc,
                 _map: map.and_then(|font| font.font_map()),
@@ -3658,8 +3662,8 @@ fn build(
 struct TextFont<'a> {
     desc: &'a Arc<str>,
     font: Option<pango::Font>,
-    /// Held where the nodes are made last: a font does not hold its font map, and
-    /// [`main_font`] may drop it for another font of the text.
+    /// Held where the font may be used after another one of the text is loaded: it
+    /// does not hold its font map, which [`main_font`] may drop then.
     _map: Option<pango::FontMap>,
 }
 
@@ -5776,10 +5780,6 @@ mod tests {
     #[test]
     fn gsk_measures_with_the_kept_unhinted_copy() {
         crate::gtk_test::run(|| {
-            // GTK 4.16 measured with the font itself.
-            if gtk::minor_version() == 16 {
-                return;
-            }
             let context = context(
                 &pangocairo::FontMap::default(),
                 FontRendering::default(),
@@ -5791,7 +5791,7 @@ mod tests {
                 let other = context.load_font(&pango::FontDescription::from_string("serif 9px"));
                 let mut copies = UnhintedCopies::default();
                 let Some(copy) = copies.copy(&font) else {
-                    // Before Pango 1.52.
+                    // GTK 4.16, or before Pango 1.52.
                     continue;
                 };
                 let mut glyphs = pango::GlyphString::new();
