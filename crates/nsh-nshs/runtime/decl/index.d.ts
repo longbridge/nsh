@@ -43,7 +43,7 @@ export interface ResourceOptions<T> {
 export interface ResourceControls<T> {
   /** Whether a load runs. */
   loading(): boolean;
-  /** The last load's error; `undefined` once a load gives a value. */
+  /** The last load's error; `undefined` once a load gives a value or the source is not set. */
   error(): unknown;
   state(): ResourceState;
   /** Loads again from the same source, keeping the value meanwhile (a retry, a pull to refresh). */

@@ -64,7 +64,8 @@ impl<T: 'static, E: 'static> Resource<T, E> {
         self.value.with(|v| f(v.as_ref()))
     }
 
-    /// The last load's error (a clone); `None` once a load gave a value.
+    /// The last load's error (a clone); `None` once a load gave a value or the
+    /// source gives `None`.
     pub fn error(&self) -> Option<E>
     where
         E: Clone,
@@ -243,7 +244,10 @@ where
             // The running load no longer counts: its task goes.
             drop(task.replace(None));
             let Some(source) = source else {
-                resource.state.set(resource.runs.with(Runs::skip));
+                batch(|| {
+                    resource.error.set(None);
+                    resource.state.set(resource.runs.with(Runs::skip));
+                });
                 return;
             };
             let (run, state) = resource.runs.with(Runs::start);

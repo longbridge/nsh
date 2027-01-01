@@ -4192,6 +4192,40 @@ fn resources_go_with_their_owners_and_give_back_their_loading_boundary() {
     assert_eq!(c.components.executor.task_count(), 0);
 }
 
+thread_local! {
+    static FAILING_SOURCE: Cell<Option<Signal<Option<u32>>>> = const { Cell::new(None) };
+}
+
+/// A resource whose load fails, with its source for the test to unset.
+#[component]
+fn FailingResource() -> impl IntoElement {
+    let id = signal(Some(3u32));
+    FAILING_SOURCE.with(|s| s.set(Some(id)));
+    let user = resource(
+        move || id.get(),
+        |id, _| async move { Err::<u32, _>(format!("no user {id}")) },
+    );
+    view().child(text(move || {
+        format!("{:?} {:?}", user.state(), user.error())
+    }))
+}
+
+#[test]
+fn an_unset_source_clears_the_last_error() {
+    let mut c = core();
+    c.mount_root(&crate::element::Root::new::<FailingResource>(|| ()));
+    c.commit();
+    c.run_component_tasks();
+    c.commit();
+    assert_eq!(texts_shown(&c), [r#"Errored Some("no user 3")"#]);
+    {
+        let _entered = c.components.runtime.enter();
+        FAILING_SOURCE.with(Cell::get).unwrap().set(None);
+    }
+    c.commit();
+    assert_eq!(texts_shown(&c), ["Unresolved None"]);
+}
+
 /// Runs the tasks and commits until `done` holds of what was shown.
 fn run_until(c: &mut Core<FakeEngine>, done: impl Fn(&[String]) -> bool) -> Vec<String> {
     let mut shown = Vec::new();
