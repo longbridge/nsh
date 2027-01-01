@@ -8,7 +8,7 @@
 
 use nsh_base::{
     TextView, TextViewApi, TextViewRange, text_view,
-    text_view::{Block, CustomNode, MarkdownExtension},
+    text_view::{Block, CustomNode, MarkdownExtension, MarkdownPlugin, MarkdownPlugins},
 };
 use nsh_core::{Size, prelude::*};
 use nsh_engine::EngineConfig;
@@ -141,6 +141,36 @@ fn matches_inside_inline_code_keep_the_code_font_and_layout() {
     wait(&mut app, "café", &[Some(0.25), Some(0.55)]);
     app.press("text:Clear").unwrap();
     wait(&mut app, "café", &[Some(0.06), Some(0.06)]);
+}
+
+#[component]
+fn CodeWithMention() -> impl IntoElement {
+    struct Mentions;
+    impl MarkdownPlugin for Mentions {
+        fn name(&self) -> &str {
+            "mentions"
+        }
+
+        fn render(&self, node: &CustomNode) -> Option<AnyElement> {
+            assert_eq!(node.name, "mention");
+            None
+        }
+    }
+    provide_context(MarkdownPlugins::new().with(Mentions));
+    text_view()
+        .test_id("view")
+        .markdown("`pre_needle_post` @you")
+        .extensions(vec![MarkdownExtension::pattern("mention", "@you")])
+        .search_matches(vec![TextViewRange::new(4, 10)])
+        .render_custom(|node: &CustomNode| text(format!("Hello {}", node.text)))
+}
+
+#[test]
+fn plugins_and_render_custom_only_see_the_apps_own_nodes() {
+    let config = EngineConfig::new(nsh_testing::windowed_root::<CodeWithMention>());
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("text:/Hello @you/").unwrap();
+    wait(&mut app, "needle", &[Some(0.25)]);
 }
 
 #[test]

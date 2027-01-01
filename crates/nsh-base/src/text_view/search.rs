@@ -26,6 +26,10 @@ use super::{
     markdown::{Parsed, SharedBlock},
 };
 
+/// A code span split for display. An app can give a node any name, but
+/// only the view puts search matches in it.
+pub(super) const MARKED_CODE: &str = "\0nsh:marked-code";
+
 /// A range of a `TextView`'s plain text (`TextView.plainText`), in UTF-16
 /// code units, as JS strings index: `start` included, `end` not.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -205,7 +209,6 @@ fn inline_units(inline: &Inline) -> u32 {
         | Inline::Underline { content }
         | Inline::Highlight { content, .. }
         | Inline::SearchMatch { content, .. }
-        | Inline::MarkedCode { content }
         | Inline::TextStyle { content, .. }
         | Inline::Superscript { content }
         | Inline::Subscript { content }
@@ -417,16 +420,23 @@ impl Marker {
                 | Inline::Subscript { content }
                 | Inline::Small { content }
                 | Inline::Link { content, .. } => self.inlines(content),
-                Inline::Custom(node) => self.custom(node),
+                Inline::Custom(node) => {
+                    // A node shown as its content can gain matches too.
+                    // Keep it distinct without changing what renderers get.
+                    if self.custom && node.name == MARKED_CODE {
+                        node.name.clear();
+                    }
+                    self.custom(node);
+                }
                 Inline::Code { code } => {
                     // Keep one code span and override the background
                     // only on the matching characters.
                     let len = units(code);
                     self.advance_to(self.cursor);
-                    if self.touches(len) {
-                        let mut content = Vec::new();
-                        self.text(std::mem::take(code), &mut content);
-                        inline = Inline::MarkedCode { content };
+                    if len > 0 && self.touches(len) {
+                        let mut node = CustomNode::new(MARKED_CODE);
+                        self.text(std::mem::take(code), &mut node.content);
+                        inline = Inline::Custom(node);
                     } else {
                         self.cursor += len;
                     }
@@ -534,7 +544,6 @@ mod tests {
                     }
                     Inline::Strong { content }
                     | Inline::Emphasis { content }
-                    | Inline::MarkedCode { content }
                     | Inline::Link { content, .. }
                     | Inline::Custom(CustomNode { content, .. }) => walk(content, out),
                     _ => {}

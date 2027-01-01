@@ -23,7 +23,7 @@ use super::{
     markdown::{Incremental, Parsed, SharedBlock},
     merge_styles,
     parts::{TextViewClasses, TextViewPart as Part, TextViewParts, TextViewStyles},
-    search::TextViewRange,
+    search::{MARKED_CODE, TextViewRange},
     selection::{Reported, Source, TextSelectionFormat, TextSelectionOptions, selected},
 };
 use crate::{
@@ -1245,7 +1245,6 @@ impl Cx {
                     | Inline::Strikethrough { content }
                     | Inline::Underline { content }
                     | Inline::Highlight { content, .. }
-                    | Inline::MarkedCode { content }
                     | Inline::TextStyle { content, .. }
                     | Inline::Superscript { content }
                     | Inline::Subscript { content }
@@ -2951,8 +2950,8 @@ impl Cx {
             Inline::Code { code } => self
                 .part(code_span(text(code.clone())), Part::Code)
                 .into_element(),
-            Inline::MarkedCode { content } => self
-                .part(code_span(self.span(content, key)), Part::Code)
+            Inline::Custom(node) if is_marked_code(node) => self
+                .part(code_span(self.span(&node.content, key)), Part::Code)
                 .into_element(),
             Inline::Keyboard { text: keys } => self
                 .part(code_span(text(keys.clone())), Part::Keyboard)
@@ -3998,6 +3997,15 @@ impl BlockKey {
     }
 }
 
+/// A name alone could intercept an app's own node before its renderer.
+fn is_marked_code(node: &CustomNode) -> bool {
+    node.name == MARKED_CODE
+        && node
+            .content
+            .iter()
+            .any(|part| matches!(part, Inline::SearchMatch { .. }))
+}
+
 /// Inlines whose rendered copy is exactly their document text.
 fn copyable_inlines(inlines: &[Inline]) -> bool {
     inlines.iter().all(|inline| match inline {
@@ -4008,11 +4016,11 @@ fn copyable_inlines(inlines: &[Inline]) -> bool {
         | Inline::Underline { content }
         | Inline::Highlight { content, .. }
         | Inline::SearchMatch { content, .. }
-        | Inline::MarkedCode { content }
         | Inline::TextStyle { content, .. }
         | Inline::Superscript { content }
         | Inline::Subscript { content }
         | Inline::Small { content } => copyable_inlines(content),
+        Inline::Custom(node) if is_marked_code(node) => copyable_inlines(&node.content),
         _ => false,
     })
 }
@@ -4336,6 +4344,25 @@ mod tests {
     use nsh_core::geometry::Points;
 
     use super::*;
+
+    #[test]
+    fn marked_code_stays_copyable_but_a_custom_node_of_the_same_name_does_not() {
+        use crate::text_view::search::mark;
+
+        let doc = Document::new(vec![Block::paragraph(vec![
+            Inline::Code { code: "abc".into() },
+            Inline::Custom(CustomNode::new(MARKED_CODE).with_text("abc")),
+        ])])
+        .into();
+        for custom in [false, true] {
+            let shown = mark(&doc, &[TextViewRange::new(1, 5)], None, custom);
+            let Block::Paragraph { content, .. } = &*shown.blocks[0] else {
+                panic!()
+            };
+            assert!(copyable_inlines(&content[..1]));
+            assert!(!copyable_inlines(&content[1..]));
+        }
+    }
 
     #[test]
     fn context_menu_link_schemes() {

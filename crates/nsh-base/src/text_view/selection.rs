@@ -273,7 +273,6 @@ fn atom_spans(doc: &Document, plain: &str) -> (String, Vec<(Atom, std::ops::Rang
                 | Inline::Underline { content }
                 | Inline::Highlight { content, .. }
                 | Inline::SearchMatch { content, .. }
-                | Inline::MarkedCode { content }
                 | Inline::TextStyle { content, .. }
                 | Inline::Superscript { content }
                 | Inline::Subscript { content }
@@ -1325,12 +1324,6 @@ fn md_inline(inline: &Inline, out: &mut String) {
             out.push_str("</mark>");
         }
         Inline::SearchMatch { content, .. } => md_inlines(content, out),
-        Inline::MarkedCode { .. } => md_inline(
-            &Inline::Code {
-                code: inline.plain_text(),
-            },
-            out,
-        ),
         // Markdown has no colors: a colored run is written as the HTML
         // span that carries its color, its content Markdown.
         Inline::TextStyle { content, color } => match style_color(color.as_deref()) {
@@ -1695,7 +1688,6 @@ fn html_inline(inline: &Inline, out: &mut String) {
             out.push_str("</mark>");
         }
         Inline::SearchMatch { content, .. } => html_inlines(content, out),
-        Inline::MarkedCode { content } => tag("code", content, out),
         Inline::TextStyle { content, color } => match style_color(color.as_deref()) {
             Some(color) => {
                 out.push_str("<span style=\"color: ");

@@ -336,7 +336,6 @@ fn inline_heap_bytes(inline: &Inline) -> usize {
         | Inline::Strikethrough { content }
         | Inline::Underline { content }
         | Inline::SearchMatch { content, .. }
-        | Inline::MarkedCode { content }
         | Inline::Superscript { content }
         | Inline::Small { content }
         | Inline::Subscript { content } => inlines_heap_bytes(content),
