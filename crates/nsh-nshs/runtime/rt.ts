@@ -12,8 +12,8 @@ import {
   templateElement,
   templateText,
 } from "native:nsh";
-import { Cell, Failure, Owner, batch, boundaryKey, currentOwner, dispose, guarded, memo, onCleanup, provide, recover, root, runWithOwner, sharesReads, track, untracked, write } from "nsh-reactive";
-import { ViewNode, dropPlaceholder, giveRef, growing, hold, live, newIds, ownOutput, placeholder, placed } from "nsh:dom";
+import { Cell, Failure, Owner, batch, boundaryKey, currentOwner, dispose, give, guarded, heldUnder, memo, onCleanup, provide, recover, root, runWithOwner, sharesReads, track, untracked, write } from "nsh-reactive";
+import { ViewNode, dropPlaceholder, growing, live, newIds, ownOutput, placeholder, placed } from "nsh:dom";
 import type { JSX } from "nsh:types";
 
 export * from "nsh:dom";
@@ -468,14 +468,15 @@ export function merge<P extends object, R>(c: (props: P) => R, ...parts: (Partia
  * it cannot be assigned. */
 // (Generic: a component's ref gives what the component does, a `ListRef`.)
 export function ref<T>(target: any, node: T, name?: string): boolean {
-  const given = giveRef(target, node);
-  if (!given && name !== undefined) {
+  const given = typeof target === "function";
+  if (given) give(target, node);
+  else if (name !== undefined) {
     throw new TypeError(
       `ref={${name}}: \`${name}\` cannot be assigned (a const or an import) and is neither ` +
         "a signal nor a function: declare it with `let`, or give a signal or a function",
     );
   }
-  if (node instanceof ViewNode) hold(node);
+  if (node instanceof ViewNode) node.owner = heldUnder(node.owner);
   return given;
 }
 

@@ -413,8 +413,8 @@ function settleRound(): void {
   }
   if (edits.length > 0) rewrite();
   // (Or the last views made would be kept until others are.)
-  made = null;
-  held = null;
+  if (made !== null) made = null;
+  if (held !== null) held = null;
   const e = uncaught;
   if (e !== null) {
     uncaught = null;
@@ -684,12 +684,14 @@ export function untracked<T>(fn: () => T): T {
   }
 }
 
-/** `fn(value)`, untracked, without a function made for it. */
-export function giveUntracked(fn: any, value: any): void {
+/** Gives `value` to a `ref`, a signal or a function, untracked. (Without a
+ * function made for it.) */
+export function give(target: any, value: any): void {
   const prev = listener;
   listener = null;
   try {
-    fn(value);
+    if (typeof target.set === "function" && typeof target.update === "function") target.set(value);
+    else target(value);
   } finally {
     listener = prev;
   }

@@ -18,7 +18,7 @@ import {
   setForget,
   Held,
 } from "native:nsh";
-import { Computation, Owner, answered, currentOwner, edited, giveUntracked, heldUnder, madeHere, memo, rebound, renderEffect, runWithOwner, textEffect, untracked } from "nsh-reactive";
+import { Computation, Owner, answered, currentOwner, edited, give, heldUnder, madeHere, memo, rebound, renderEffect, runWithOwner, textEffect, untracked } from "nsh-reactive";
 import { platformApplies } from "native:nsh-desktop";
 import { MenuFunctions, forgetMenus, setMenuProp } from "nsh:menus";
 import { forgetTouches, isTouchHandler, setPanGated, touchHandlerChanged, terminateRemoved, touchRemoved, touchesFollowed } from "nsh:touch";
@@ -927,21 +927,14 @@ const special: Set<string> = new Set<string>([
   "desktop",
 ]);
 
-/** Gives `target` (a signal, set; a function, called) the element `node`,
- * untracked; `false` when it is neither. */
-export function giveRef(target: any, node: any): boolean {
-  if (typeof target !== "function") return false;
-  if (typeof target.set === "function" && typeof target.update === "function") {
-    untracked((): void => target.set(node));
-  } else giveUntracked(target, node);
-  return true;
-}
-
 /** Sets a [`special`] prop; `false` when it is sent too. */
 function specialProp(node: ViewNode, name: string, value: any): boolean {
   switch (name) {
     case "ref":
-      if (giveRef(value, node)) hold(node);
+      if (typeof value === "function") {
+        give(value, node);
+        node.owner = heldUnder(node.owner);
+      }
       return true;
     case "tooltip":
     case "dragPreview":
