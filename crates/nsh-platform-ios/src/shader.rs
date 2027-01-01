@@ -219,13 +219,14 @@ impl Shaders {
                 .host
                 .convertRect_toView(state.host.bounds(), Some(&window));
             let (w, h) = (at.size.width + 2.0 * o, at.size.height + 2.0 * o);
-            // A picture the renderer's limit scales down is taken on its own.
-            if w.max(h) * state.scale > nsh_engine::shader::MAX_SIDE as CGFloat {
-                continue;
-            }
-            let Some(pixels) = picture_size(w, h, state.scale) else {
+            let Some((pw, ph, scale)) = picture_size(w, h, state.scale) else {
                 continue;
             };
+            // A picture the renderer's limit scales down is taken on its own.
+            if scale != state.scale {
+                continue;
+            }
+            let pixels = (pw, ph);
             let area = grow(at, o);
             if !finite(area) {
                 continue;
@@ -659,7 +660,7 @@ impl Shaders {
         if self.held.iter().any(|h| h.key == key) || !matches!(self.renderer.get(), Some(Some(_))) {
             return;
         }
-        let Some((pw, ph)) = picture_size(rect.size.width, rect.size.height, scale) else {
+        let Some((pw, ph, scale)) = picture_size(rect.size.width, rect.size.height, scale) else {
             return;
         };
         let layers: Vec<Retained<CALayer>> =
@@ -985,14 +986,14 @@ impl ShaderState {
             let at = self
                 .host
                 .convertRect_toView(self.host.bounds(), Some(&window));
-            let Some((pw, ph)) = picture_size(
+            let Some(size) = picture_size(
                 at.size.width + 2.0 * o,
                 at.size.height + 2.0 * o,
                 self.scale,
             ) else {
                 return;
             };
-            let Some(canvas) = Canvas::of(&mut self.backdrop_canvas, (pw, ph, self.scale)) else {
+            let Some(canvas) = Canvas::of(&mut self.backdrop_canvas, size) else {
                 return;
             };
             let layer = self.host.layer();
@@ -1201,16 +1202,21 @@ fn is_screen(role: ShaderRole) -> bool {
     matches!(role, ShaderRole::Screen | ShaderRole::ScreenTransition)
 }
 
-/// The size in pixels of a picture of `w` × `h` points at `scale` (at most
-/// as large as the renderer draws).
-fn picture_size(w: CGFloat, h: CGFloat, scale: CGFloat) -> Option<(usize, usize)> {
-    if w <= 0.0 || h <= 0.0 {
+/// The size in pixels and the scale of a picture of `w` × `h` points at
+/// `scale` (at most as large as the renderer draws).
+fn picture_size(w: CGFloat, h: CGFloat, scale: CGFloat) -> Option<(usize, usize, CGFloat)> {
+    if !(w > 0.0 && h > 0.0 && scale > 0.0)
+        || !w.is_finite()
+        || !h.is_finite()
+        || !scale.is_finite()
+    {
         return None;
     }
     let scale = scale.min(nsh_engine::shader::MAX_SIDE as CGFloat / w.max(h));
     Some((
         (w * scale).round().max(1.0) as usize,
         (h * scale).round().max(1.0) as usize,
+        scale,
     ))
 }
 
@@ -1238,8 +1244,8 @@ fn children_picture<'a>(
     let children = children.as_ref()?;
     let o = view.overflow().0 as f64;
     let b = host.bounds().size;
-    let (pw, ph) = picture_size(b.width + 2.0 * o, b.height + 2.0 * o, scale)?;
-    let canvas = Canvas::of(canvas, (pw, ph, scale))?;
+    let size = picture_size(b.width + 2.0 * o, b.height + 2.0 * o, scale)?;
+    let canvas = Canvas::of(canvas, size)?;
     let layer = children.layer();
     Some(quiet(|| {
         let mask = layer.mask();
@@ -1454,7 +1460,7 @@ impl NavOverlay {
         others: &[Retained<CALayer>],
         held: Option<Vec<u8>>,
     ) -> Option<NavOverlay> {
-        let (pw, ph) = picture_size(rect.size.width, rect.size.height, scale)?;
+        let (pw, ph, scale) = picture_size(rect.size.width, rect.size.height, scale)?;
         let before = held.filter(|p| p.len() == pw * ph * 4).unwrap_or_else(|| {
             without(others, || {
                 render(&host.layer(), (rect.origin.x, rect.origin.y), pw, ph, scale)
@@ -1787,5 +1793,103 @@ mod tests {
         assert_eq!(hidden, (true, true));
         assert!(!a.isHidden(), "shown again");
         assert!(b.isHidden(), "one hidden before stays hidden");
+    }
+
+    #[test]
+    fn a_picture_over_the_renderer_limit_covers_the_whole_layer() {
+        use objc2::{MainThreadMarker, MainThreadOnly};
+        use objc2_core_graphics::CGColor;
+
+        assert_eq!(picture_size(100.0, 200.0, 3.0), Some((300, 600, 3.0)));
+        assert_eq!(picture_size(0.0, 200.0, 3.0), None);
+        assert_eq!(picture_size(100.0, 200.0, f64::NAN), None);
+
+        // SAFETY: the detached views are created, rendered and dropped on this
+        // thread alone, outside any window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let rect = CGRect::new(CGPoint::ZERO, CGSize::new(300.0, 5000.0));
+        let host = UIView::initWithFrame(UIView::alloc(mtm), rect);
+        let children = UIView::initWithFrame(UIView::alloc(mtm), rect);
+        let root = children.layer();
+        for (frame, (r, g, b)) in [
+            (
+                CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(150.0, 2500.0)),
+                (1.0, 0.0, 0.0),
+            ),
+            (
+                CGRect::new(CGPoint::new(150.0, 0.0), CGSize::new(150.0, 2500.0)),
+                (0.0, 1.0, 0.0),
+            ),
+            (
+                CGRect::new(CGPoint::new(0.0, 2500.0), CGSize::new(150.0, 2500.0)),
+                (0.0, 0.0, 1.0),
+            ),
+            (
+                CGRect::new(CGPoint::new(150.0, 2500.0), CGSize::new(150.0, 2500.0)),
+                (1.0, 1.0, 0.0),
+            ),
+        ] {
+            let quad = CALayer::new();
+            quad.setFrame(frame);
+            quad.setBackgroundColor(Some(&CGColor::new_srgb(r, g, b, 1.0)));
+            root.addSublayer(&quad);
+        }
+        host.addSubview(&children);
+
+        let mut slot = None;
+        let shader_view = view(ShaderRole::Effect);
+        let (pixels, w, h, stride) =
+            children_picture(&mut slot, &Some(children), &host, &shader_view, 3.0).unwrap();
+        assert_eq!(h, nsh_engine::shader::MAX_SIDE);
+        assert!(w < 300);
+        let at = |buf: &[u8], row_bytes: usize, x: usize, y: usize| -> [u8; 4] {
+            let i = y * row_bytes + x * 4;
+            buf[i..i + 4].try_into().unwrap()
+        };
+        let (rx, by) = (w as usize - 3, h as usize - 3);
+        assert_eq!(
+            at(pixels, stride as usize, 2, 2),
+            [255, 0, 0, 255],
+            "top-left"
+        );
+        assert_eq!(
+            at(pixels, stride as usize, rx, 2),
+            [0, 255, 0, 255],
+            "top-right"
+        );
+        assert_eq!(
+            at(pixels, stride as usize, 2, by),
+            [0, 0, 255, 255],
+            "bottom-left"
+        );
+        assert_eq!(
+            at(pixels, stride as usize, rx, by),
+            [255, 255, 0, 255],
+            "bottom-right"
+        );
+
+        let nav = nsh_core::NavShader::new(
+            shader_view.layer().unwrap().clone(),
+            Duration::from_millis(300),
+        );
+        let overlay = NavOverlay::new(1, &host, rect, 3.0, &nav, false, &[], None).unwrap();
+        let before = overlay.before.as_ref().unwrap();
+        assert_eq!(overlay.size, (w as usize, h as usize));
+        assert!(overlay.scale < 1.0);
+        assert_eq!(
+            at(before, w as usize * 4, rx, 2),
+            [0, 255, 0, 255],
+            "nav top-right"
+        );
+        assert_eq!(
+            at(before, w as usize * 4, 2, by),
+            [0, 0, 255, 255],
+            "nav bottom-left"
+        );
+        assert_eq!(
+            at(before, w as usize * 4, rx, by),
+            [255, 255, 0, 255],
+            "nav bottom-right"
+        );
     }
 }
