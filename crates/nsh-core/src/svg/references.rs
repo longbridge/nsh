@@ -218,6 +218,16 @@ impl Rules<'_> {
         selectors.all(|selectors| selectors.is_some_and(|it| all_have_class(it.as_bytes())))
     }
 
+    /// Whether one may be for an element by what is around it too.
+    fn are_by_around(&self) -> bool {
+        let is_around = |byte| byte == b'>' || matches!(SELECTOR[usize::from(byte)], Sign::Space);
+        let mut all = self.selectors[1..].iter().flatten();
+        all.any(|it| {
+            it.split(',')
+                .any(|it| it.trim_ascii().bytes().any(is_around))
+        })
+    }
+
     /// The classes in the selectors of the rules with a name that `is_sought`, if all
     /// [are for classes](Self::are_for_classes).
     fn classes(&self, is_sought: impl Fn(&SheetName) -> bool) -> HashSet<&str, Random> {
@@ -515,7 +525,7 @@ pub(super) struct References<'a, 'input> {
     /// Whether elements may have a copy of the paint around them.
     pub(super) has_context: bool,
     /// Whether an element that was read names a pattern or a marker and may pass it on, or
-    /// names both, if `has_context`.
+    /// may have both, if `has_context`.
     passes_paint: bool,
     /// For those that name one of these only and have a class, the place of that in
     /// `classes`, and the bits.
@@ -989,7 +999,9 @@ impl<'a, 'input> References<'a, 'input> {
             (if has_any(&painted) { PATTERN } else { 0 })
                 | (if has_any(&marked) { MARKER } else { 0 })
         };
-        !self.are_paints_apart(named) && self.is_pattern_around(named)
+        // What is around an element that a `<use>` copies may not have been read.
+        let is_read = !self.has_uses || !rules.is_some_and(Rules::are_by_around);
+        !(is_read && self.are_paints_apart(named)) && self.is_pattern_around(named)
     }
 
     /// Whether no element that was read has both a pattern and a marker, and none of those
@@ -1010,7 +1022,7 @@ impl<'a, 'input> References<'a, 'input> {
         if !self.linked_classes.iter().all(is_apart) {
             return false;
         }
-        // What a `<use>` copies has what is around the `<use>`, not what is around itself.
+        // What a `<use>` copies inherits from that, not from what is around it itself.
         let passes_on = |node: Node<'_, '_>| node.has_children() || node.tag_name().name() == "use";
         let holds = |&id: &NodeId| self.doc.get_node(id).is_none_or(passes_on);
         for (place, (class, first, others)) in self.classes.iter().enumerate() {
@@ -1037,7 +1049,10 @@ impl<'a, 'input> References<'a, 'input> {
             }
             parent.is_none_or(|parent| {
                 parent.ancestors().all(|node| {
-                    left = left.saturating_sub(1 + node.attributes().len());
+                    // Many may be in one with a long value.
+                    let length = |it: Attribute<'_, '_>| 1 + it.value().len() / 8;
+                    let takes = node.attributes().map(length).sum::<usize>() + 1;
+                    left = left.saturating_sub(takes);
                     left > 0
                         && node.attributes().all(|it| match it.name() {
                             "class" => named(it.value()) == 0,
@@ -2193,13 +2208,22 @@ impl<'a, 'input> References<'a, 'input> {
             return;
         }
         self.passes_paint |= leaf.is_none() || linked == PATTERN | MARKER;
-        let (Some(leaf), Some((_, first, others))) = (leaf, self.classes.last()) else {
+        let (Some(leaf), [before @ .., (_, first, others)]) = (leaf, &self.classes[..]) else {
             return;
         };
         // Its class is the last one that was read, if it has one.
-        let last = self.classed[*others as usize..].last().unwrap_or(first);
-        let linked = (self.classes.len() as u32 - 1, linked);
-        if *last == leaf && self.linked_classes.last() != Some(&linked) {
+        let (earlier, same) = self.classed.split_at(*others as usize);
+        if *same.last().unwrap_or(first) != leaf {
+            return;
+        }
+        // With one in another namespace too, it is not known which of them counts.
+        let has_second = before.last().is_some_and(|(_, first, others)| {
+            let same = &earlier[*others as usize..];
+            *same.last().unwrap_or(first) == leaf
+        });
+        self.passes_paint |= has_second;
+        let linked = (before.len() as u32, linked);
+        if self.linked_classes.last() != Some(&linked) {
             self.linked_classes.push(linked);
         }
     }
