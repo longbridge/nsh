@@ -89,29 +89,26 @@ pub(crate) fn mark(
     }
     let mut blocks = Vec::with_capacity(parsed.blocks.len());
     for (i, block) in parsed.blocks.iter().enumerate() {
-        // As `Document::plain_text`: a blank line after any text.
-        if marker.cursor > 0 {
-            marker.cursor += 2;
-        }
-        marker.advance_to(marker.cursor);
-        if marker.next >= marker.ranges.len() {
-            blocks.extend(parsed.blocks[i..].iter().cloned());
-            break;
-        }
-        let len = block_units(block);
-        if marker.touches(len) {
+        if marker.touches_block(block) {
             let mut block = Block::clone(block);
             marker.block(&mut block);
             blocks.push(SharedBlock::new(block));
+        } else if marker.next >= marker.ranges.len() {
+            blocks.extend(parsed.blocks[i..].iter().cloned());
+            break;
         } else {
-            marker.cursor += len;
             blocks.push(block.clone());
         }
     }
-    Parsed {
-        blocks,
-        footnotes: parsed.footnotes.clone(),
+    let mut footnotes = parsed.footnotes.clone();
+    for block in footnotes.iter_mut().flat_map(|note| &mut note.children) {
+        if marker.touches_block(block) {
+            marker.block(block);
+        } else if marker.next >= marker.ranges.len() {
+            break;
+        }
     }
+    Parsed { blocks, footnotes }
 }
 
 /// The place of the block of `parsed` that UTF-16 offset `at` of its plain
@@ -324,6 +321,24 @@ impl Marker {
         self.ranges
             .get(self.next)
             .is_some_and(|&(start, _, _)| start < self.cursor + len)
+    }
+
+    /// As `Document::plain_text`, the footnotes' blocks follow the body's,
+    /// with a blank line after any text. Skip blocks outside the matches.
+    fn touches_block(&mut self, block: &Block) -> bool {
+        if self.cursor > 0 {
+            self.cursor += 2;
+        }
+        self.advance_to(self.cursor);
+        if self.next >= self.ranges.len() {
+            return false;
+        }
+        let len = block_units(block);
+        if self.touches(len) {
+            return true;
+        }
+        self.cursor += len;
+        false
     }
 
     fn blocks(&mut self, blocks: &mut [Block], sep: u32) {

@@ -145,6 +145,58 @@ fn empty_ranges_or_a_new_text_show_no_match() {
     wait(&mut app, "café", &[None]);
 }
 
+#[component]
+fn FootnoteSearch() -> impl IntoElement {
+    let markdown = format!(
+        "Reply 🦀[^a][^b]\n\n[^a]: First needle {}\n\n[^b]: Last needle",
+        "文字 ".repeat(100)
+    );
+    let ranges = ranges_of(&markdown, "needle");
+    let last = ranges[1];
+    let current = signal(Some(0));
+    let view_ref = component_ref::<TextView>();
+    view()
+        .child(
+            scroll().h(px(100.0)).child(
+                text_view()
+                    .test_id("view")
+                    .component_ref(&view_ref)
+                    .markdown(SharedString::from(markdown))
+                    .search_matches(ranges)
+                    .current_search_match(move || current.get()),
+            ),
+        )
+        .child(button("Next", move || {
+            current.set(Some(1));
+            view_ref.api::<TextViewApi>().unwrap().reveal_range(last);
+        }))
+}
+
+#[test]
+fn a_search_match_in_a_footnote_shows_and_comes_into_view() {
+    let config = EngineConfig {
+        viewport: Size::new(px(400.0), px(800.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<FootnoteSearch>())
+    };
+    let mut app = Headless::start(config).unwrap();
+    app.first_render().unwrap();
+    let cut =
+        |screen: &nsh_testing::Screen| screen.layout("text:Last needle").unwrap().unwrap().clipped;
+    assert!(cut(app.screen()));
+    assert_eq!(
+        backgrounds(app.screen(), "needle"),
+        [Some(0.55), Some(0.25)]
+    );
+    app.press("text:Next").unwrap();
+    wait(&mut app, "needle", &[Some(0.25), Some(0.55)]);
+    app.wait_until(
+        "the second footnote in view",
+        std::time::Duration::from_secs(5),
+        |screen| !cut(screen),
+    )
+    .unwrap();
+}
+
 #[derive(Clone, PartialEq, Props)]
 struct AsideProps {
     /// Whether the app shows the `<aside>` itself.

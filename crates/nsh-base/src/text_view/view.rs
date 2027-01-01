@@ -690,7 +690,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
     // not made again.
     let kept_notes = std::cell::RefCell::new(Footnotes::default());
     let footnotes = computed(move || {
-        document.with(|d| {
+        shown_document.with(|d| {
             let mut kept = kept_notes.borrow_mut();
             if *kept.notes != *d.footnotes {
                 kept.notes = d.footnotes.as_slice().into();

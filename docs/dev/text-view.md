@@ -46,7 +46,8 @@ colored with the theme's tokens; the app restyles each part over it.
   keeps rows by their root's key; it passes its position on (`Element::__pass_position`), as do the views `block` wraps
   a block in (the caret's line, a terminal's blank row), so a part's `first:` / `last:` read the block's place among
   the blocks, as they do inside a quote. Footnotes follow the blocks in one region of
-  their own.
+  their own. Search marks their blocks after the body in `Document::plain_text` order. Both regions read
+  `shown_document` so `revealRange` can find the text holding a match in either.
 - **Built on `Text`** (`text.md`): every paragraph, heading, table cell and code block is one native text
   block, so wrapping, font scale, selection, span backgrounds (inline code), pressable
   spans (links) and inline attachments (images, inline custom nodes, the caret) are the text element's, with nothing of
