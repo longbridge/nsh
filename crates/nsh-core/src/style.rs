@@ -3513,6 +3513,16 @@ impl StyleKey {
                 K::BorderStartColor,
                 K::BorderEndColor,
             ],
+            K::BorderRadius => &[
+                K::BorderTopLeftRadius,
+                K::BorderTopRightRadius,
+                K::BorderBottomRightRadius,
+                K::BorderBottomLeftRadius,
+                K::BorderTopStartRadius,
+                K::BorderTopEndRadius,
+                K::BorderBottomEndRadius,
+                K::BorderBottomStartRadius,
+            ],
             K::Gap => &[K::RowGap, K::ColumnGap],
             K::Flex => &[K::FlexGrow, K::FlexShrink, K::FlexBasis],
             K::GridColumn => &[K::GridColumnStart, K::GridColumnEnd],
@@ -5234,7 +5244,11 @@ impl Style {
             (K::BackgroundColor, V::Color(c)) => {
                 self.view.background_color = c.unwrap_or(Color::TRANSPARENT)
             }
-            (K::BorderRadius, V::Points(r)) => self.view.border_radius = *r,
+            (K::BorderRadius, V::Points(r)) => {
+                self.view.border_radius = *r;
+                self.view.corner_radius = Corners::default();
+                self.logical.radius = [None; 4];
+            }
             (K::BorderTopLeftRadius, V::OptPoints(r)) => {
                 self.view.corner_radius.top_left = *r;
                 self.pending
@@ -7122,15 +7136,36 @@ mod tests {
 
     #[test]
     fn corner_radii_override_the_shorthand_in_any_order() {
+        use StyleValue::{Null, Number};
+        in_any_order(
+            &[
+                ("borderTopLeftRadius", Number(4.0)),
+                ("borderRadius", Number(10.0)),
+                ("borderBottomEndRadius", Number(6.0)),
+            ],
+            |s| {
+                let r = s.view.radii();
+                assert_eq!(r.to_array(), [px(4.0), px(10.0), px(10.0), px(10.0)]);
+                assert_eq!(r.shared(), None);
+                assert_eq!(s.logical.radius, [None, None, Some(px(6.0)), None]);
+            },
+        );
+        in_any_order(
+            &[
+                ("borderTopLeftRadius", Null),
+                ("borderRadius", Number(10.0)),
+            ],
+            |s| assert_eq!(s.view.radii().shared(), Some(px(10.0))),
+        );
+        // Over the corners of the style before it (its classes).
         let mut s = Style::default();
-        s.set("borderTopLeftRadius", StyleValue::Number(4.0))
+        s.set("borderTopLeftRadius", Number(4.0)).unwrap();
+        s.set("borderBottomEndRadius", Number(6.0)).unwrap();
+        StylePatch::default()
+            .set(&mut s, "borderRadius", Number(0.0))
             .unwrap();
-        s.set("borderRadius", StyleValue::Number(10.0)).unwrap();
-        let r = s.view.radii();
-        assert_eq!(r.to_array(), [px(4.0), px(10.0), px(10.0), px(10.0)]);
-        assert_eq!(r.shared(), None);
-        s.set("borderTopLeftRadius", StyleValue::Null).unwrap();
-        assert_eq!(s.view.radii().shared(), Some(px(10.0)));
+        assert!(s.view.radii().is_zero());
+        assert!(s.logical.is_empty());
     }
 
     #[test]

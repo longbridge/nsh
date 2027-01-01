@@ -718,8 +718,8 @@ fn rich(s: &mut Style, v: f32) {
     );
     set("filter", format!("blur({}px)", 2.0 + 20.0 * v));
     let mut set = |key: &str, value: f32| s.set(key, StyleValue::Number(value)).unwrap();
-    set("borderTopLeftRadius", 4.0 + 50.0 * v);
     set("borderRadius", 30.0 * v);
+    set("borderTopLeftRadius", 4.0 + 50.0 * v);
     set("borderWidth", 1.0 + 9.0 * v);
     set("opacity", 0.2 + 0.8 * v);
 }
