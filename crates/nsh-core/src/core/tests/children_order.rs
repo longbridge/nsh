@@ -2529,3 +2529,124 @@ fn a_slot_comes_back_to_its_row_before_another_slot() {
         wrong.join("\n")
     );
 }
+
+thread_local! {
+    /// The rows of the region in the first row of a [`SlotInRowRegion`].
+    static INNER: Cell<Option<Signal<Vec<u32>>>> = const { Cell::new(None) };
+}
+
+/// Its children one by one, in place of the one with id 4 a region of rows by
+/// [`INNER`]: 30 has slot `other` in a region, the others are views. Then, by
+/// [`KIDS`], one more such region as row 50, slot `label` as rows 0 (itself)
+/// and 10 (in a region), and views. While [`LENT`] says so a region after
+/// them has `label` instead.
+#[component]
+fn SlotInRowRegion(props: TwoSlotsProps) -> impl IntoElement {
+    let (_, in_shell) = SLOT_ROW.with(Cell::get);
+    let (rows, inner) = (signal(Vec::<u32>::new()), signal(vec![30u32]));
+    let lent = signal(false);
+    KIDS.with(|s| s.set(Some(rows)));
+    INNER.with(|s| s.set(Some(inner)));
+    LENT.with(|s| s.set(Some(lent)));
+    let (label, other) = (props.label, props.other);
+    let slot = move || label.get_untracked().expect("a slot").element();
+    let region = move || {
+        each(
+            inner,
+            |&i| i,
+            move |i, _| match i.get_untracked() {
+                30 => when(|| true, move || other.place(|s| s)).into_element(),
+                i => view().test_id(&format!("in-{i}")).into_element(),
+            },
+        )
+        .into_element()
+    };
+    let rows = each(
+        rows,
+        |&i| i,
+        move |i, _| match i.get_untracked() {
+            0 => slot().into_element(),
+            10 => when(|| true, slot).into_element(),
+            50 => region(),
+            i => view().test_id(&format!("row-{i}")).into_element(),
+        },
+    );
+    let kids = move |child: Child, _| {
+        if format!("{child:?}").contains("Js(4,") {
+            region()
+        } else {
+            child.into_element()
+        }
+    };
+    let lent = when(move || lent.get(), slot);
+    let tail = view().test_id("tail");
+    if in_shell {
+        let all = shell().children_each(props.children, kids);
+        all.child(rows).child(lent).child(tail).into_element()
+    } else {
+        let all = view().children_each(props.children, kids);
+        all.child(rows).child(lent).child(tail).into_element()
+    }
+}
+
+#[component]
+fn FillsSlotInRowRegion(props: GroupProps) -> impl IntoElement {
+    view().child(
+        SlotInRowRegion::element(TwoSlotsProps::default())
+            .fill("label", view().test_id("label"))
+            .fill("other", view().test_id("other"))
+            .child(props.children),
+    )
+}
+
+/// A region in a row that stays may place a row of its own by what left since:
+/// the rows put it where it goes, also with a slot among them.
+#[test]
+fn rows_that_stay_around_a_slot_are_put_in_order() {
+    let mut wrong = Vec::new();
+    for in_shell in [false, true] {
+        let mut check = |c: &Core<FakeEngine>, step: &str, expected: &str| {
+            let mut got = within(c, 2);
+            got.retain(|id| id != "row");
+            let got = got.join(" ");
+            if got != expected {
+                wrong.push(format!(
+                    "in_shell {in_shell}, {step}\n  got      {got}\n  expected {expected}"
+                ));
+            }
+        };
+        let set_inner = |rows: &[u32]| {
+            INNER.with(Cell::get).expect("mounted").set(rows.to_vec());
+        };
+        SLOT_ROW.with(|s| s.set((0, in_shell)));
+
+        // The child after the region leaves as the region gets a row.
+        let mut c = mount_js::<FillsSlotInRowRegion>(&[4, 6]);
+        check(&c, "mounted", "other kid-6 tail");
+        {
+            let _entered = c.components.runtime.enter();
+            set_inner(&[30, 5]);
+        }
+        apply(&mut c, vec![js_removes(6)]);
+        let _ = c.commit();
+        check(&c, "a child left", "other in-5 tail");
+
+        // The slot after the region is elsewhere as the region gets a row.
+        for (slot, step) in [(0, "slot itself"), (10, "slot in a region")] {
+            let mut c = mount_js::<FillsSlotInRowRegion>(&[]);
+            write(&mut c, || set_kids(&[50, slot, 1]));
+            check(&c, step, "other label row-1 tail");
+            write(&mut c, || LENT.with(Cell::get).expect("mounted").set(true));
+            check(&c, step, "other row-1 label tail");
+            write(&mut c, || set_inner(&[30, 5]));
+            write(&mut c, || set_kids(&[50, slot, 1, 2]));
+            check(&c, step, "other in-5 row-1 row-2 label tail");
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
