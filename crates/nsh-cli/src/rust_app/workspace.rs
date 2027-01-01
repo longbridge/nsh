@@ -1272,6 +1272,7 @@ opt-level = \"s\"
             &self.workspace.join("Cargo.toml"),
             name,
             Some(VERSION),
+            None,
             Some(triple),
         )
     }
