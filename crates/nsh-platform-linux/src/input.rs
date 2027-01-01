@@ -2398,14 +2398,15 @@ fn put(surface: &Surface, p: Pointer) {
     surface.input.pointers.borrow_mut().push(p);
 }
 
-/// Whether `field` is in a popup and a press on `views` (innermost first)
-/// beside it: that ends the editing, as the press usually closes the popup,
-/// and a field that goes with it hears no blur.
+/// Whether `field` is in an overlay and a press on `views` (innermost first)
+/// beside it: that ends the editing, as the press usually closes the overlay,
+/// and a field that goes with it hears no blur. An overlay is anchored, or
+/// has its place in the Tab order (one that holds a list or a menu has none).
 fn beside_popup_of(field: &NshView, views: &[NshView]) -> bool {
     std::iter::successors(Some(field.clone()), NshView::parent_view)
         .find(|view| {
             let state = view.state();
-            state.props.beyond_root || state.props.tab_after.is_some()
+            state.props.overlay_anchor.is_some() || state.props.tab_after.is_some()
         })
         .is_some_and(|popup| !views.contains(&popup))
 }

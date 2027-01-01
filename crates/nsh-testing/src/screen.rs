@@ -545,6 +545,8 @@ struct View {
     /// An overlay the platform shows beyond its root view
     /// (`ViewProps::beyond_root`): its window's bounds do not hide it.
     beyond_root: bool,
+    /// An overlay placed beside an anchor (`ViewProps::overlay_anchor`).
+    anchored: bool,
     /// A node of a canvas's drawing, not a view of its own.
     canvas_node: bool,
     /// The registered native component the view hosts (`native()`).
@@ -1098,6 +1100,7 @@ impl Screen {
                 view.screen_order = props.screen_order;
                 view.right_to_left = props.right_to_left;
                 view.beyond_root = props.beyond_root;
+                view.anchored = props.overlay_anchor.is_some();
             }
             MountItem::Keymap(keymap) => self.keymap = Some(keymap.clone()),
             MountItem::TrackStates { id, states } => {
@@ -5003,8 +5006,9 @@ impl Screen {
     /// PressDown. On Windows and Linux the stop under the pointer takes it,
     /// which may be inside the view that hears the press; on macOS only a
     /// `focusable` view not around a control. A press on anything else
-    /// leaves it where it is, in a field too, unless the field is in a popup
-    /// and the press beside it.
+    /// leaves it where it is, in a field too, unless the field is in an
+    /// overlay and the press beside it. A text to select takes it from a
+    /// view, and leaves a field editing.
     pub(crate) fn desktop_press_focus(
         &self,
         view: NodeId,
@@ -5032,16 +5036,37 @@ impl Screen {
                     && self.receives_pointer(id)
             })
             .or_else(|| {
-                let popup = self.window_chain(focus.input?).into_iter().find(|id| {
-                    self.nodes
-                        .get(id)
-                        .is_some_and(|v| v.beyond_root || v.tab_after.is_some())
+                let field = focus.input;
+                if self.selects_text(hit) {
+                    return field;
+                }
+                let overlay = field.and_then(|field| {
+                    self.window_chain(field).into_iter().find(|id| {
+                        self.nodes
+                            .get(id)
+                            .is_some_and(|v| v.anchored || v.tab_after.is_some())
+                    })
                 });
-                focus
-                    .input
-                    .filter(|_| popup.is_none_or(|popup| self.within(hit, popup)))
+                field
+                    .filter(|_| overlay.is_none_or(|overlay| self.within(hit, overlay)))
+                    .or(focus.view)
             })
-            .or(focus.view)
+    }
+
+    /// Whether a mouse press on `id` starts a text selection: it is on a text
+    /// to select, and on no control or link in it.
+    fn selects_text(&self, id: NodeId) -> bool {
+        let own = self
+            .nodes
+            .get(&id)
+            .and_then(|v| v.attributed.as_ref())
+            .is_some_and(|t| t.selectable == Some(true));
+        (own || self.selection_area(id).is_some())
+            && !self.disabled_from(id, None)
+            && !self
+                .window_chain(id)
+                .into_iter()
+                .any(|id| self.hears(id, EventKind::Press))
     }
 
     /// Whether `id` or a view it is in is `focusable={false}`: a press

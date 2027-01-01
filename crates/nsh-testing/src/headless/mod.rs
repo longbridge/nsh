@@ -3157,7 +3157,8 @@ impl Headless {
         let down = self.clock.now();
         // A desktop moves the focus first: an overlay the press closes takes
         // the field in it along.
-        let focus_first = self.environment.idiom == nsh_core::platform::Idiom::Desktop;
+        let focus_first = self.environment.idiom == nsh_core::platform::Idiom::Desktop
+            && self.environment.os != Os::Web;
         if !focus_first && !path.is_empty() {
             self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), at, down);
         }
@@ -3217,7 +3218,8 @@ impl Headless {
         let path = self.screen.touch_path(id);
         let down = self.clock.now();
         // As in `press`: a desktop moves the focus first.
-        let focus_first = self.environment.idiom == nsh_core::platform::Idiom::Desktop;
+        let focus_first = self.environment.idiom == nsh_core::platform::Idiom::Desktop
+            && self.environment.os != Os::Web;
         if !focus_first && !path.is_empty() {
             self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), page, down);
         }
@@ -3328,7 +3330,8 @@ impl Headless {
         let path = self.screen.touch_path(id);
         let down = self.clock.now();
         // As in `press`: a desktop moves the focus first.
-        let focus_first = self.environment.idiom == nsh_core::platform::Idiom::Desktop;
+        let focus_first = self.environment.idiom == nsh_core::platform::Idiom::Desktop
+            && self.environment.os != Os::Web;
         if !focus_first && !path.is_empty() {
             self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), page, down);
         }
@@ -3363,7 +3366,8 @@ impl Headless {
         let path = self.screen.touch_path(id);
         let down = self.clock.now();
         // As in `press`: a desktop moves the focus first.
-        let focus_first = self.environment.idiom == nsh_core::platform::Idiom::Desktop;
+        let focus_first = self.environment.idiom == nsh_core::platform::Idiom::Desktop
+            && self.environment.os != Os::Web;
         if !focus_first && !path.is_empty() {
             self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), None, down);
         }

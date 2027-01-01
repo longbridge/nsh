@@ -2841,6 +2841,20 @@ fn put(surface: &Surface, p: Pointer) {
     *surface.input.pointer.borrow_mut() = Some(p);
 }
 
+/// Whether `field` is in an overlay and a press on `views` (innermost first)
+/// beside it: that ends the editing, as the press usually closes the overlay,
+/// and a field that goes with it hears no blur. An overlay is anchored, or
+/// has its place in the Tab order (one that holds a list or a menu has none).
+fn beside_popup_of(field: &NshView, views: &[NshView]) -> bool {
+    chain(field)
+        .iter()
+        .find(|view| {
+            let state = view.state();
+            state.props().overlay_anchor.is_some() || state.props().tab_after.is_some()
+        })
+        .is_some_and(|popup| !views.contains(popup))
+}
+
 fn down(
     surface: &Rc<Surface>,
     x: f32,
@@ -2896,17 +2910,18 @@ fn down(
                 let state = view.state();
                 state.kind == ViewKind::Input || state.props().focusable == Some(false)
             });
+        // A field in an overlay, pressed beside it.
+        let beside = leaves_field
+            && crate::text_input::focused_in(&window)
+                .is_some_and(|field| beside_popup_of(&field, &views));
+        if leaves_field && (target.is_some() || beside) {
+            // The window first: a focusable view under an editing field
+            // would refuse it (`NshView::acceptsFirstResponder`).
+            crate::popup::make_first_responder(&window, None);
+        }
         if let Some(target) = target {
-            if leaves_field {
-                // The window first: a focusable view under an editing field
-                // would refuse it (`NshView::acceptsFirstResponder`).
-                crate::popup::make_first_responder(&window, None);
-            }
             crate::links::move_to(&window, target.ns(), crate::links::Stop::View);
-        } else if leaves_field && *crate::popup::focus_window(&window) != *window {
-            // A field in an overlay's panel, pressed beside it: the press makes
-            // this window the key one, so the field would show its caret and
-            // get no keys.
+        } else if beside {
             crate::popup::make_first_responder(&window, Some(root_in(surface, &window).ns()));
         }
     }
