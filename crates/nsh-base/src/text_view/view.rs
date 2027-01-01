@@ -331,6 +331,7 @@ pub enum TextViewEvent {
 pub struct TextViewApi {
     document: Memo<Parsed>,
     props: TextViewProps,
+    no_plugins: bool,
     reported: Rc<std::cell::RefCell<Reported>>,
     blocks: Rows,
 }
@@ -359,8 +360,17 @@ impl TextViewApi {
         } else {
             Source::None
         };
-        self.document
-            .with_untracked(|doc| selected(&doc.document(), &source, &reported, format))
+        let custom_as_content =
+            self.no_plugins && self.props.render_custom.with_untracked(Option::is_none);
+        self.document.with_untracked(|doc| {
+            selected(
+                &doc.document(),
+                &source,
+                &reported,
+                format,
+                custom_as_content,
+            )
+        })
     }
 
     /// Scrolls the scroll views around the view so `range` of its plain
@@ -710,6 +720,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
     cx.methods(TextViewApi {
         document,
         props,
+        no_plugins,
         reported: reported.clone(),
         blocks: blocks.clone(),
     });

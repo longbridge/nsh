@@ -21,7 +21,8 @@ use std::fmt::Write as _;
 use nsh_core::prelude::*;
 
 use super::document::{
-    Alert, Block, ColumnAlign, Document, Image, ImageLength, Inline, ListItem, Table, TableCell,
+    Alert, Block, ColumnAlign, CustomNode, Document, Image, ImageLength, Inline, ListItem, Table,
+    TableCell,
 };
 use crate::mdast_parse::starts_character_reference;
 
@@ -78,6 +79,7 @@ pub(crate) fn selected(
     source: &Source,
     reported: &Reported,
     format: TextSelectionFormat,
+    custom_as_content: bool,
 ) -> String {
     let text = reported.text.as_str();
     if text.is_empty() || format == TextSelectionFormat::Plain {
@@ -186,7 +188,11 @@ pub(crate) fn selected(
         | (TextSelectionFormat::Html, Source::Html(s), true) => return s.clone(),
         _ => {}
     }
-    let part = if all { doc.clone() } else { cut(doc, from, to) };
+    let part = if all {
+        doc.clone()
+    } else {
+        cut(doc, from, to, custom_as_content)
+    };
     match format {
         TextSelectionFormat::Html => to_html(&part),
         _ => to_markdown(&part),
@@ -241,7 +247,7 @@ enum Atom {
 /// text never shift offsets.
 fn atom_spans(doc: &Document, plain: &str) -> (String, Vec<(Atom, std::ops::Range<usize>)>) {
     fn walk_custom(
-        node: &super::document::CustomNode,
+        node: &CustomNode,
         out: &mut String,
         spans: &mut Vec<(Atom, std::ops::Range<usize>)>,
     ) {
@@ -720,6 +726,7 @@ struct Cut {
     pos: usize,
     from: usize,
     to: usize,
+    custom_as_content: bool,
 }
 
 impl Cut {
@@ -752,6 +759,21 @@ impl Cut {
         start < self.to && start + len > self.from
     }
 
+    /// Follow `CustomNode::write_text` when the view shows the node's own
+    /// content. An app's renderer may show something else entirely.
+    fn custom(&mut self, node: &CustomNode) -> Option<CustomNode> {
+        let part = || CustomNode::new(&node.name);
+        if !node.content.is_empty() {
+            let content = self.inlines(&node.content);
+            (!content.is_empty()).then(|| part().with_content(content))
+        } else if !node.children.is_empty() {
+            let children = self.blocks(&node.children, "\n\n");
+            (!children.is_empty()).then(|| part().with_children(children))
+        } else {
+            self.take(&node.text).map(|text| part().with_text(text))
+        }
+    }
+
     fn inlines(&mut self, inlines: &[Inline]) -> Vec<Inline> {
         let mut out = Vec::new();
         for inline in inlines {
@@ -759,6 +781,9 @@ impl Cut {
                 Inline::Text { text } => self.take(text).map(Inline::text),
                 Inline::Keyboard { text } => self.take(text).map(|text| Inline::Keyboard { text }),
                 Inline::Code { code } => self.take(code).map(|code| Inline::Code { code }),
+                Inline::Custom(node) if self.custom_as_content => {
+                    self.custom(node).map(Inline::Custom)
+                }
                 Inline::Strong { content }
                 | Inline::Emphasis { content }
                 | Inline::Strikethrough { content }
@@ -801,6 +826,14 @@ impl Cut {
 
     fn block(&mut self, block: &Block) -> Option<Block> {
         match block {
+            Block::Custom(node) if self.custom_as_content => {
+                let part = self.custom(node)?;
+                Some(if part.content.is_empty() {
+                    Block::Custom(part)
+                } else {
+                    Block::paragraph(part.content)
+                })
+            }
             Block::Paragraph { content, align } => {
                 let content = self.inlines(content);
                 (!content.is_empty()).then_some(Block::Paragraph {
@@ -976,8 +1009,13 @@ fn ceil(s: &str, mut i: usize) -> usize {
 }
 
 /// The part of `doc` in bytes `from..to` of its plain text.
-fn cut(doc: &Document, from: usize, to: usize) -> Document {
-    let mut cut = Cut { pos: 0, from, to };
+fn cut(doc: &Document, from: usize, to: usize, custom_as_content: bool) -> Document {
+    let mut cut = Cut {
+        pos: 0,
+        from,
+        to,
+        custom_as_content,
+    };
     let mut blocks = Vec::new();
     let notes = doc.footnotes.iter().flat_map(|f| f.children.iter());
     for block in doc.blocks.iter().chain(notes) {
@@ -1802,7 +1840,17 @@ fn escape(text: &str, out: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::text_view::Parser;
+    use crate::text_view::{MarkdownExtension, Parser};
+
+    /// [`super::selected`] for a view that shows custom nodes as their content.
+    fn selected(
+        doc: &Document,
+        source: &Source,
+        reported: &Reported,
+        format: TextSelectionFormat,
+    ) -> String {
+        super::selected(doc, source, reported, format, true)
+    }
 
     fn doc(md: &str) -> Document {
         Parser::new().markdown(md)
@@ -1854,6 +1902,38 @@ mod tests {
             sel(md, "is pa", TextSelectionFormat::Html),
             "<p><strong>is</strong> pa</p>"
         );
+    }
+
+    #[test]
+    fn a_selection_in_custom_nodes_keeps_only_the_selected_content() {
+        let html = concat!(
+            "<aside><p>omitted 🦀</p><p>the <strong>needle</strong></p></aside>",
+            "<p>See <badge>the <em>guide</em></badge> by @amy.</p>",
+        );
+        let doc = Parser::new()
+            .extension(MarkdownExtension::tag("aside", "aside"))
+            .extension(MarkdownExtension::tag("badge", "badge"))
+            .extension(MarkdownExtension::pattern("mention", "@[a-z]+"))
+            .html(html);
+        let source = Source::Html(html.into());
+        for (text, markdown, html) in [
+            ("needle", "**needle**", "<p><strong>needle</strong></p>"),
+            ("guide", "*guide*", "<p><em>guide</em></p>"),
+            ("am", "am", "<p>am</p>"),
+            (
+                "dle\nSee the gu",
+                "**dle**\n\nSee the *gu*",
+                "<p><strong>dle</strong></p>\n<p>See the <em>gu</em></p>",
+            ),
+        ] {
+            let reported = Reported {
+                text: text.into(),
+                start: None,
+            };
+            let copy = |format| selected(&doc, &source, &reported, format);
+            assert_eq!(copy(TextSelectionFormat::Markdown), markdown);
+            assert_eq!(copy(TextSelectionFormat::Html), html);
+        }
     }
 
     #[test]
