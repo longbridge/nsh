@@ -465,32 +465,36 @@ fn the_generated_windows_host_never_uses_the_test_harness_as_rustc() {
 /// script can supply the process manifest to the final link (#9283).
 #[cfg(all(windows, target_env = "msvc"))]
 #[test]
-fn the_generated_windows_host_keeps_the_apps_manifest_or_gets_nshs() {
+fn the_generated_windows_programs_keep_the_apps_manifest_or_get_nshs() {
     let default = include_str!("../windows.manifest");
     let custom = default.replace(
         "</windowsSettings>",
         r#"<activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage></windowsSettings>"#,
     );
-    for resource in [
-        Some((1000u16, 0u16)),
-        Some((1000, 1033)),
-        Some((1, 1033)),
-        Some((1, 0)),
-        None,
+    for (program, resource) in [
+        ("windows-host", Some((1000u16, 0u16))),
+        ("windows-host", Some((1000, 1033))),
+        ("windows-host", Some((1, 1033))),
+        ("windows-host", Some((1, 0))),
+        ("windows-host", None),
+        ("rust-windows", Some((1, 0))),
+        ("rust-windows", None),
     ] {
         let case = resource.map_or("default".to_owned(), |(id, lang)| format!("{id}-{lang}"));
+        let case = format!("{program}-{case}");
         let name = format!("manifest-{}-{case}", std::process::id());
         let dir = std::env::temp_dir().join(&name);
         let native = dir.join("native");
-        let app = app(&dir, &[(&name, native.clone())], None);
+        let root = (program == "rust-windows").then(bare_root);
+        let app = app(&dir, &[(&name, native.clone())], root);
         app.write_workspace().unwrap();
-        let host = app.workspace.join("windows-host");
+        let host = app.workspace.join(program);
         let cargo = host.join("Cargo.toml");
         let manifest = fs::read_to_string(&cargo).unwrap();
         let (package, _) = manifest.split_once("[dependencies]").unwrap();
         write(
             &app.workspace.join("Cargo.toml"),
-            "[workspace]\nresolver = \"3\"\nmembers = [\"windows-host\"]\n",
+            &format!("[workspace]\nresolver = \"3\"\nmembers = [{program:?}]\n"),
         )
         .unwrap();
         write(
@@ -542,7 +546,10 @@ pub fn probe() {
             )
             .unwrap();
         }
-        let exe = app.test_host(crate::runtime::Platform::Windows).unwrap();
+        let package = app.bin(program);
+        let exe = app
+            .build_profiled(&app.workspace, &package, None, false, None, &[], program)
+            .unwrap();
         let bytes = fs::read(&exe).unwrap();
         let has = |s: &str| bytes.windows(s.len()).any(|w| w == s.as_bytes());
         assert!(has("GetWindowSubclass"));
@@ -563,6 +570,73 @@ pub fn probe() {
         }
         fs::remove_dir_all(dir).unwrap();
     }
+}
+
+/// The root of a Rust app that sets nothing in `nsh.json`.
+fn bare_root() -> RootConfig {
+    RootConfig {
+        component: "App".into(),
+        theme: None,
+        appearance: None,
+        app_id: None,
+        status_bar: None,
+        url_schemes: Vec::new(),
+        links: None,
+        window: None,
+        application: None,
+        capabilities: None,
+        translations: None,
+        app_info: "{}".into(),
+    }
+}
+
+/// `nsh run` starts a Rust app's debug runner in place, so that build links
+/// the fallback manifest. A release build does not: `nsh package` embeds it.
+#[test]
+fn a_rust_apps_windows_runner_links_the_manifest_in_debug_builds_only() {
+    let dir = std::env::temp_dir().join(format!("nsh-rust-manifest-{}", std::process::id()));
+    let app = app(
+        &dir,
+        &[("app-native", dir.join("native"))],
+        Some(bare_root()),
+    );
+    app.write_workspace().unwrap();
+    let runner = app.workspace.join("rust-windows");
+    let res = runner.join("fallback.res");
+    assert_eq!(fs::read(&res).unwrap(), crate::windows::host_manifest_res());
+    let script = runner.join(format!("script{}", std::env::consts::EXE_SUFFIX));
+    let built = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .args(["--edition", "2024", "-o"])
+        .arg(&script)
+        .arg(runner.join("build.rs"))
+        .env("CARGO_MANIFEST_DIR", &runner)
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    for (profile, env, links) in [
+        ("debug", "msvc", true),
+        ("debug", "gnu", false),
+        ("release", "msvc", false),
+    ] {
+        let run = Command::new(&script)
+            .env("CARGO_CFG_WINDOWS", "")
+            .env("CARGO_CFG_TARGET_ENV", env)
+            .env("PROFILE", profile)
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{profile} {env}: {run:?}");
+        let out = String::from_utf8(run.stdout).unwrap();
+        assert_eq!(
+            out.contains("cargo:rustc-link-arg-bins="),
+            links,
+            "{profile} {env}: {out}"
+        );
+    }
+    fs::remove_dir_all(dir).unwrap();
 }
 
 /// An app's own `libnsh.so` links as nsh's prebuilt one does: the
