@@ -2968,6 +2968,19 @@ pub enum PropertyValue {
     /// `flex` with a basis in `rem` (`"0 0 2rem"`), as
     /// [`PropertyValue::Rems`]: grow, shrink and basis.
     FlexRems(OrderedFloat<f32>, OrderedFloat<f32>, crate::geometry::Rems),
+    /// [`PropertyValue::Transform`] at the default base font size, and which
+    /// of its steps are in `rem` (the first is bit 0).
+    TransformRems(
+        Box<[(TransformKind, f32, Option<crate::animation::NodeId>)]>,
+        u32,
+    ),
+    /// [`PropertyValue::ClipPath`]'s `inset()`, as
+    /// [`PropertyValue::TransformRems`]: its edges from the top, then its
+    /// radii from the top left.
+    InsetRems(crate::ClipInset, u8),
+    /// [`PropertyValue::Filters`], as [`PropertyValue::TransformRems`]: its
+    /// `blur()`s.
+    FilterRems(Rc<[(Filter, bool)]>, u32),
     /// The property's default (`null`).
     Default,
     /// `borderStyle`, `outlineStyle`: the style and whether it hides the
@@ -3139,6 +3152,9 @@ impl std::hash::Hash for PropertyValue {
                 (p.x.from_end, p.x.offset, p.y.from_end, p.y.offset).hash(state)
             }
             V::Transform(steps) => steps.len().hash(state),
+            V::TransformRems(steps, rems) => (steps.len(), rems).hash(state),
+            V::InsetRems(c, rems) => (c.offsets, c.fractions, c.radii, rems).hash(state),
+            V::FilterRems(l, rems) => (l.len(), rems).hash(state),
             V::TransformOrigin(o) => (o.x, o.y, o.z).hash(state),
             V::FontWeight(w) => w.hash(state),
             V::LineHeight(l) => {
@@ -3235,38 +3251,45 @@ pub enum StyleDecl {
     CurrentColor(StyleKey),
 }
 
-/// The values with a `rem` inside that were written last, by property and
-/// text: the rows of a list are written alike, and one value does for all.
-struct WrittenInRem;
+/// The values with a `rem` inside that were written last: the rows of a
+/// list are written alike, and one value does for all.
+struct WrittenInRem {
+    last: [Option<Written>; 8],
+    /// Which one the next takes the place of.
+    next: usize,
+}
 
 /// What [`PropertyValue::Rem`] holds.
 type Written = Rc<(StyleKey, Box<str>, PropertyValue)>;
 
-thread_local! {
-    static WRITTEN_IN_REM: RefCell<[Option<Written>; 8]> = const { RefCell::new([const { None }; 8]) };
+crate::pooled_thread_local! {
+    static WRITTEN_IN_REM: RefCell<WrittenInRem> = const {
+        RefCell::new(WrittenInRem {
+            last: [const { None }; 8],
+            next: 0,
+        })
+    };
 }
 
 impl WrittenInRem {
-    /// Where among the last ones: another value there is replaced.
-    fn place(key: StyleKey, s: &str) -> usize {
-        (key as usize ^ s.len()) % 8
-    }
-
     fn find(key: StyleKey, s: &str) -> Option<Written> {
-        WRITTEN_IN_REM.with_borrow(|last| {
-            last[Self::place(key, s)]
-                .as_ref()
-                .filter(|written| written.0 == key && *written.1 == *s)
-                .cloned()
+        WRITTEN_IN_REM.with(|written| {
+            let written = written.borrow();
+            let mut last = written.last.iter().flatten();
+            last.find(|w| w.0 == key && *w.1 == *s).cloned()
         })
     }
 
     fn keep(key: StyleKey, s: &str, value: PropertyValue) -> Written {
-        let written = Rc::new((key, s.into(), value));
+        let new = Rc::new((key, s.into(), value));
         // The one it takes the place of is dropped after the borrow.
-        let _before = WRITTEN_IN_REM
-            .with_borrow_mut(|last| last[Self::place(key, s)].replace(written.clone()));
-        written
+        let _before = WRITTEN_IN_REM.with(|written| {
+            let written = &mut *written.borrow_mut();
+            let place = written.next;
+            written.next = (place + 1) % written.last.len();
+            written.last[place].replace(new.clone())
+        });
+        new
     }
 }
 
@@ -3300,6 +3323,9 @@ impl PropertyValue {
                 return;
             }
         }
+        if self.mark_rems(s) {
+            return;
+        }
         if let Some(written) = WrittenInRem::find(key, s) {
             *self = PropertyValue::Rem(written);
             return;
@@ -3309,6 +3335,53 @@ impl PropertyValue {
         }
         let value = std::mem::replace(self, PropertyValue::Default);
         *self = PropertyValue::Rem(WrittenInRem::keep(key, s, value));
+    }
+
+    /// Marks which lengths of a transform, an `inset()` or a list of filters
+    /// are in `rem`, going by the numbers of its text `s`: a text is not kept
+    /// then, which would take two allocations. `false` if they do not match
+    /// one to one (a `calc()`, a `drop-shadow()`).
+    fn mark_rems(&mut self, s: &str) -> bool {
+        use PropertyValue as V;
+        let mut numbers = css::Numbers::new(s);
+        let marked = match self {
+            V::Transform(steps) => {
+                let lengths = steps.iter().map(|&(kind, value, _)| {
+                    use TransformKind::{Perspective, TranslateX, TranslateY};
+                    matches!(kind, TranslateX | TranslateY | Perspective).then_some(value)
+                });
+                let Some(rems @ 1..) = numbers.rems_of(lengths) else {
+                    return false;
+                };
+                V::TransformRems(std::mem::take(steps), rems)
+            }
+            V::Filters(list) => {
+                let all = list.iter();
+                if all
+                    .clone()
+                    .any(|(f, _)| matches!(f, Filter::DropShadow { .. }))
+                {
+                    return false;
+                }
+                let lengths = all.map(|(filter, _)| match filter {
+                    Filter::Blur(radius) => Some(radius.0),
+                    _ => None,
+                });
+                let Some(rems @ 1..) = numbers.rems_of(lengths) else {
+                    return false;
+                };
+                V::FilterRems(list.clone(), rems)
+            }
+            V::ClipPath(Some(ClipPath::Inset(inset))) => {
+                let Some(rems @ 1..) = css::inset_rems(s, inset) else {
+                    return false;
+                };
+                V::InsetRems(*inset, rems)
+            }
+            _ => return false,
+        };
+        *self = marked;
+        true
     }
 
     /// The points of a value that is one length, for the properties that take
@@ -3332,6 +3405,10 @@ impl PropertyValue {
         key: StyleKey,
         rem: Points,
     ) -> Option<Result<PropertyValue, StyleError>> {
+        let scale = |rems: u32, i: usize| match rems >> i & 1 {
+            1 => rem / REM_SIZE,
+            _ => 1.0,
+        };
         match self {
             PropertyValue::Rem(written) => Some(key.parse_at(&written.1, rem)),
             PropertyValue::Rems(crate::geometry::Rems(n))
@@ -3343,6 +3420,30 @@ impl PropertyValue {
                 *shrink,
                 Dimension::length(n.0 * rem.0),
             ))),
+            PropertyValue::TransformRems(steps, rems) => {
+                let mut steps = steps.clone();
+                for (i, step) in steps.iter_mut().enumerate() {
+                    step.1 *= scale(*rems, i);
+                }
+                Some(Ok(PropertyValue::Transform(steps)))
+            }
+            PropertyValue::InsetRems(inset, rems) => {
+                let mut inset = *inset;
+                for (i, length) in css::inset_lengths(&mut inset).into_iter().enumerate() {
+                    length.0 *= scale((*rems).into(), i);
+                }
+                Some(Ok(PropertyValue::ClipPath(Some(inset.into()))))
+            }
+            PropertyValue::FilterRems(list, rems) => {
+                let list = list.iter().enumerate().map(|(i, &(filter, named))| {
+                    let filter = match filter {
+                        Filter::Blur(radius) => Filter::Blur(radius * scale(*rems, i)),
+                        other => other,
+                    };
+                    (filter, named)
+                });
+                Some(Ok(PropertyValue::Filters(list.collect())))
+            }
             _ => None,
         }
     }
@@ -3354,6 +3455,9 @@ impl PropertyValue {
             PropertyValue::Rem(..)
                 | PropertyValue::Rems(_)
                 | PropertyValue::FlexRems(..)
+                | PropertyValue::TransformRems(..)
+                | PropertyValue::InsetRems(..)
+                | PropertyValue::FilterRems(..)
                 | PropertyValue::LineHeight(LineHeight::Rems(_))
         )
     }
@@ -5228,6 +5332,16 @@ impl Style {
         use PropertyValue as V;
         match value {
             V::Rem(written) => self.apply_value(key, &written.2),
+            V::TransformRems(steps, _) => {
+                let property = match key {
+                    StyleKey::Transform => TransformProperty::Transform,
+                    StyleKey::Translate => TransformProperty::Translate,
+                    _ => return Err(StyleError::InvalidValue),
+                };
+                self.set_transform(property, steps)
+            }
+            V::InsetRems(inset, _) => self.apply_value(key, &V::ClipPath(Some((*inset).into()))),
+            V::FilterRems(list, _) => self.apply_value(key, &V::Filters(list.clone())),
             V::Deferred(text, probe) => {
                 self.apply_value(key, probe)?;
                 self.pending.current_values.push((key, text.clone()));
@@ -5255,7 +5369,14 @@ impl Style {
         // Variants in a row: one comparison for all other values.
         if matches!(
             value,
-            V::Deferred(..) | V::Rem(..) | V::Rems(_) | V::FlexRems(..) | V::Default
+            V::Deferred(..)
+                | V::Rem(..)
+                | V::Rems(_)
+                | V::FlexRems(..)
+                | V::TransformRems(..)
+                | V::InsetRems(..)
+                | V::FilterRems(..)
+                | V::Default
         ) {
             if !matches!(value, V::Default) {
                 return self.apply_written(key, value);

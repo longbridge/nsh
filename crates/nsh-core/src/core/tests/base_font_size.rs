@@ -276,37 +276,121 @@ fn one_inline_length_in_rem_is_the_points_it_stands_for() {
     }
 }
 
+/// A value as a style keeps it: parsed, then its lengths in `rem` marked.
+fn kept(key: crate::StyleKey, text: &str) -> crate::PropertyValue {
+    let before = crate::css::rems_read();
+    let mut value = key.parse_value(StyleValue::Str(text)).expect(text);
+    value.keep_rem(key, text, before);
+    value
+}
+
 /// Styles written alike share the value kept with its text; another property,
 /// text or a value without a `rem` takes no part in it.
 #[test]
 fn values_written_alike_in_rem_are_kept_once() {
     use crate::{PropertyValue, StyleKey};
-    let kept = |key: StyleKey, text: &str| {
-        let before = crate::css::rems_read();
-        let mut value = key.parse_value(StyleValue::Str(text)).unwrap();
-        value.keep_rem(key, text, before);
-        value
-    };
     let shared = |a: &PropertyValue, b: &PropertyValue| match (a, b) {
         (PropertyValue::Rem(a), PropertyValue::Rem(b)) => std::rc::Rc::ptr_eq(a, b),
         other => panic!("{other:?}"),
     };
-    let moved = kept(StyleKey::Transform, "translateX(1rem)");
-    assert!(shared(
-        &moved,
-        &kept(StyleKey::Transform, "translateX(1rem)")
-    ));
-    let other = kept(StyleKey::Transform, "translateX(2rem)");
-    assert!(!shared(&moved, &other));
-    assert_ne!(moved, other);
+    let clip = "inset(calc(1rem + 4px))";
+    let others = [
+        (StyleKey::BoxShadow, "0 1px 1rem red"),
+        (StyleKey::Filter, "drop-shadow(0 1px 1rem red)"),
+        (StyleKey::BackdropFilter, "drop-shadow(0 1px 1rem red)"),
+        (StyleKey::TransformOrigin, "1rem 2rem"),
+        (StyleKey::ClipPath, "inset(calc(2rem + 4px))"),
+    ];
+    let first = kept(StyleKey::ClipPath, clip);
+    let firsts = others.map(|(key, text)| kept(key, text));
+    // A row has several, which do not take each other's place.
+    for _ in 0..3 {
+        assert!(shared(&first, &kept(StyleKey::ClipPath, clip)));
+        for ((key, text), first) in others.iter().zip(&firsts) {
+            assert!(shared(first, &kept(*key, text)), "{text}");
+        }
+    }
+    assert!(!shared(&first, &firsts[4]));
+    assert_ne!(first, firsts[4]);
     // Many others in between: made again, and equal.
     for n in 0..40 {
-        kept(StyleKey::ClipPath, &format!("inset({n}rem)"));
-        kept(StyleKey::Transform, &format!("translateY({n}rem)"));
+        kept(StyleKey::ClipPath, &format!("inset(calc({n}rem + 1px))"));
     }
-    assert_eq!(moved, kept(StyleKey::Transform, "translateX(1rem)"));
-    let points = kept(StyleKey::Transform, "translateX(16px)");
-    assert!(!matches!(points, PropertyValue::Rem(_)));
+    let again = kept(StyleKey::ClipPath, clip);
+    assert!(!shared(&first, &again));
+    assert_eq!(first, again);
+    let points = kept(StyleKey::ClipPath, "inset(calc(16px + 4px))");
+    assert!(!points.reads_rem());
+}
+
+/// A transform, an `inset()` and filters keep which of their lengths are in
+/// `rem`, without their text: the same value as their text parsed at the size.
+#[test]
+fn lengths_marked_as_rem_are_those_written_so() {
+    use crate::{PropertyValue as V, StyleKey as K};
+    let marked = [
+        (K::Transform, "translateX(1rem)"),
+        (K::Transform, "translate(16px, 1rem)"),
+        (K::Transform, "translate(1rem, 16px)"),
+        (K::Transform, "translate(0, -1.5REM) rotate(16deg)"),
+        (K::Transform, "scale(16) translateX(1rem) scale(2, 3)"),
+        (K::Transform, "scale(0) translateX( 1rem ) translateY(50%)"),
+        (
+            K::Transform,
+            "skew(1deg, 2deg) perspective(50rem) rotateY(.25turn)",
+        ),
+        (
+            K::Transform,
+            "translateX(1e1rem) translateX(+1rem) translateX(12pt)",
+        ),
+        (K::Translate, "1rem"),
+        (K::Translate, "16px 1rem"),
+        (K::Translate, "50% 1rem"),
+        (K::ClipPath, "inset(1rem)"),
+        (K::ClipPath, "inset(16px 1rem)"),
+        (K::ClipPath, "inset(1rem 16px 50%)"),
+        (K::ClipPath, "inset(0 1rem 0 16px round 1rem)"),
+        (K::ClipPath, "inset(16px round 16px 1rem 4px)"),
+        (K::Filter, "blur(1rem)"),
+        (
+            K::Filter,
+            "brightness(16) blur(1rem) hue-rotate(16deg) blur(16px)",
+        ),
+        (K::BackdropFilter, "saturate(180%) blur(0.5rem)"),
+    ];
+    // Kept with their text: a number of theirs is no length of the value.
+    let written = [
+        (K::ClipPath, "inset(calc(1rem + 4px) 2rem)"),
+        (K::ClipPath, "polygon(0 0, 1rem 0, 1rem 16px)"),
+        (K::Filter, "brightness() blur(1rem)"),
+        (K::Filter, "blur() blur(1rem)"),
+        (K::Filter, "blur(1rem) drop-shadow(0 1px 1rem #1e1e16)"),
+    ];
+    let texts = marked.iter().map(|v| (v, true));
+    for (&(key, text), marks) in texts.chain(written.iter().map(|v| (v, false))) {
+        let value = kept(key, text);
+        assert!(value.reads_rem(), "{text}");
+        let kind = matches!(
+            value,
+            V::TransformRems(..) | V::InsetRems(..) | V::FilterRems(..)
+        );
+        assert_eq!(kind, marks, "{text}");
+        for size in [16.0, 20.0, 32.0] {
+            let at = value.at_rem(key, px(size)).unwrap().unwrap();
+            assert_eq!(
+                at,
+                key.parse_at(text, px(size)).unwrap(),
+                "{text} at {size}"
+            );
+        }
+        let (mut plain, mut again) = (crate::Style::default(), crate::Style::default());
+        plain.set(key.name(), StyleValue::Str(text)).unwrap();
+        again.apply_value(key, &value).unwrap();
+        assert_eq!(format!("{plain:?}"), format!("{again:?}"), "{text}");
+    }
+    for (key, text) in [(K::Transform, "translateX(16px)"), (K::Filter, "blur(2px)")] {
+        assert!(!kept(key, text).reads_rem(), "{text}");
+    }
 }
 
 /// A line height in `rems()` that a `Style` was given as a value.

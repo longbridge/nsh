@@ -160,6 +160,105 @@ pub(crate) fn mentions_rem(s: &str) -> bool {
         .any(|w| w[1] | 0x20 == b'e' && w.eq_ignore_ascii_case(b"rem"))
 }
 
+/// The numbers a value is written with, in order, each with its unit.
+#[derive(Clone)]
+pub(crate) struct Numbers<'a> {
+    rest: &'a str,
+}
+
+impl<'a> Numbers<'a> {
+    pub(crate) fn new(s: &'a str) -> Self {
+        Numbers { rest: s }
+    }
+
+    /// Which of `lengths` are in `rem` (the first is bit 0), where each is
+    /// one of the numbers left: `None` stands for a number that is no
+    /// length. `None` if the numbers are not these, or a name has a digit.
+    pub(crate) fn rems_of(&mut self, lengths: impl Iterator<Item = Option<f32>>) -> Option<u32> {
+        let mut rems = 0;
+        for (i, expected) in lengths.enumerate() {
+            let (rem, points) = self.next()??;
+            if i >= 32 || expected.is_some_and(|n| points != Some(n)) {
+                return None;
+            }
+            rems |= u32::from(rem && expected.is_some()) << i;
+        }
+        self.next().is_none().then_some(rems)
+    }
+}
+
+impl Iterator for Numbers<'_> {
+    /// Whether it is in `rem`, and its points if it is a length; `None` for
+    /// a digit inside a word.
+    type Item = Option<(bool, Option<f32>)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let b = self.rest.as_bytes();
+        let signed = |b: &u8| matches!(b, b'0'..=b'9' | b'.' | b'+' | b'-');
+        let mut start = b.iter().position(signed)?;
+        // The `-` of a name (`hue-rotate`).
+        while start > 0 && b[start] == b'-' && b[start - 1].is_ascii_alphabetic() {
+            start += 1 + b[start + 1..].iter().position(signed)?;
+        }
+        let ends = |b: &u8| matches!(b, b' ' | b',' | b')' | b'\t' | b'\n' | b'\r' | b'\x0c');
+        let len = b[start..].iter().position(ends);
+        let word = &self.rest[start..len.map_or(b.len(), |len| start + len)];
+        self.rest = &self.rest[start + word.len()..];
+        if start > 0 && (b[start - 1].is_ascii_alphanumeric() || b[start - 1] == b'#') {
+            return Some(None);
+        }
+        Some(Some((strip_unit(word, "rem").is_some(), length(word))))
+    }
+}
+
+/// The lengths of an `inset()`: its edges from the top, then its radii from
+/// the top left.
+pub(crate) fn inset_lengths(inset: &mut ClipInset) -> [&mut Points; 8] {
+    let (o, r) = (&mut inset.offsets, &mut inset.radii);
+    [
+        &mut o.top,
+        &mut o.right,
+        &mut o.bottom,
+        &mut o.left,
+        &mut r.top_left,
+        &mut r.top_right,
+        &mut r.bottom_right,
+        &mut r.bottom_left,
+    ]
+}
+
+/// Which of [`inset_lengths`] are in `rem` in `s`, the `inset()` that
+/// `inset` was parsed from; `None` if one is a `calc()`.
+pub(crate) fn inset_rems(s: &str, inset: &ClipInset) -> Option<u8> {
+    if s.contains("calc") {
+        return None;
+    }
+    let (edges, radii) = match s.split_once("round") {
+        Some((edges, radii)) => (edges, Some(radii)),
+        None => (s, None),
+    };
+    let mut expected = *inset;
+    let expected = inset_lengths(&mut expected).map(|length| length.0);
+    let mut rems = 0;
+    for (k, part) in [Some(edges), radii].into_iter().enumerate() {
+        let Some(part) = part else { continue };
+        let (mut read, mut count) = ([(false, None); 4], 0);
+        for number in Numbers::new(part) {
+            *read.get_mut(count)? = number?;
+            count += 1;
+        }
+        for (i, (rem, points)) in sides(&read[..count])?.into_iter().enumerate() {
+            let at = k * 4 + i;
+            // A percentage has no points, and the edge has none.
+            if points.unwrap_or(0.0) != expected[at] {
+                return None;
+            }
+            rems |= u8::from(rem) << at;
+        }
+    }
+    Some(rems)
+}
+
 /// A length (in points) or a percentage (a fraction).
 pub(crate) fn length_or_percent(s: &str) -> Option<DefiniteLength> {
     match s.trim().strip_suffix('%') {
