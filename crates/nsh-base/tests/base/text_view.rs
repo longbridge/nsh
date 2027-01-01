@@ -1923,6 +1923,45 @@ mod streaming {
         ]);
     }
 
+    /// `count` lines of code.
+    fn code_lines(count: usize) -> String {
+        (0..count)
+            .map(|n| format!("let value_{n} = {n};\n"))
+            .collect()
+    }
+
+    /// A long streamed code block lays out, prepares and mounts again only
+    /// the text its last lines are in, however long it is (#9622).
+    #[test]
+    fn streamed_code_makes_again_only_its_last_text() {
+        let snapshots = |lines: usize| {
+            (0..4)
+                .map(|n| format!("```\n{}", code_lines(lines + n)))
+                .collect()
+        };
+        let (short, short_work, _) = run_steps_measured_with_caret(snapshots(85), false);
+        let (long, long_work, _) = run_steps_measured_with_caret(snapshots(885), false);
+        assert_eq!(short, long);
+        assert_eq!(short_work.text_prepares, long_work.text_prepares);
+        assert_eq!(short_work.text_prepares, 3);
+    }
+
+    #[test]
+    fn streamed_code_caret_stays_unique_across_its_texts() {
+        let code = |lines: usize| format!("```\n{}", code_lines(lines));
+        assert_one_caret_through(vec![
+            code(39),
+            code(40),
+            code(41),
+            code(42),
+            code(130),
+            code(131),
+            format!("{}```\n\nAfter the code", code(131)),
+            code(90),
+            code(3),
+        ]);
+    }
+
     #[test]
     fn streaming_list_caret_stays_unique_across_items_nesting_blocks_and_shrink() {
         assert_one_caret_through(vec![
@@ -4169,6 +4208,131 @@ mod narrow_updates {
         assert_eq!(same, "true", "selectedText differs from {selected:?}");
     }
 
+    /// The code [`StreamedCode`] has before its first press, one line more
+    /// with each.
+    fn streamed_lines(count: usize) -> String {
+        (0..count).map(|n| format!("line {n} of it\n")).collect()
+    }
+
+    /// What is selected in [`StreamedCode`], and the lock of the tests that
+    /// read it.
+    static HELD: Mutex<String> = Mutex::new(String::new());
+    static HELD_TEST: Mutex<()> = Mutex::new(());
+    /// The lines it has at first.
+    static START: Mutex<usize> = Mutex::new(0);
+
+    fn held() -> String {
+        HELD.lock().unwrap().clone()
+    }
+
+    /// A selectable code block being streamed.
+    #[component]
+    fn StreamedCode() -> impl IntoElement {
+        let lines = signal(*START.lock().unwrap());
+        let streaming = signal(true);
+        scroll()
+            .items_start()
+            .child(text("Grow").on_press(move || lines.update(|n| *n += 10)))
+            .child(text("End").on_press(move || streaming.set(false)))
+            .child(
+                text_view()
+                    .selectable(true)
+                    .markdown(move || {
+                        Some(SharedString::from(format!(
+                            "```\n{}",
+                            streamed_lines(lines.get())
+                        )))
+                    })
+                    .options(move || nsh_base::MarkdownOptions {
+                        streaming: streaming.get(),
+                        ..Default::default()
+                    })
+                    .on_selection_change(|e: &TextViewSelectionEvent| {
+                        *HELD.lock().unwrap() = e.text.to_string();
+                    }),
+            )
+    }
+
+    /// The texts of a streamed code block share a selection: what it holds
+    /// across them is the code as written, and it stays while lines come.
+    #[test]
+    fn a_selection_runs_across_the_texts_of_streamed_code() {
+        let _serial = HELD_TEST.lock().unwrap();
+        *START.lock().unwrap() = 95;
+        let mut config = EngineConfig::new(nsh_testing::windowed_root::<StreamedCode>());
+        config.environment.os = Os::MacOs;
+        config.environment.idiom = Idiom::Desktop;
+        config.viewport = nsh_core::Size::new(px(800.0), px(4000.0));
+        let mut app = Headless::start(config).unwrap();
+        app.wait_for("Grow").unwrap();
+        let texts: Vec<String> = app
+            .screen()
+            .texts()
+            .into_iter()
+            .filter(|t| t.starts_with("line "))
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(texts.len(), 3, "{texts:?}");
+        assert_eq!(texts.join("\n").trim_end(), streamed_lines(95).trim_end());
+
+        // From the middle of the first text to the middle of the last.
+        app.drag(
+            &texts[0],
+            point(px(0.0), px(1400.0)),
+            DragOptions::default(),
+        )
+        .unwrap();
+        let selected = held();
+        let code = streamed_lines(95);
+        assert!(code.contains(&selected), "not as written: {selected:?}");
+        assert!(
+            selected.contains("line 39 of it\nline 40 of it\n")
+                && selected.contains("line 79 of it\nline 80 of it\n"),
+            "{selected:?}"
+        );
+        // The text it ends in grows, and ones after it come.
+        for _ in 0..4 {
+            app.press("Grow").unwrap();
+            assert_eq!(held(), selected);
+        }
+        // The stream ends: nothing of it is made again in one text.
+        let shown = |app: &Headless| {
+            let screen = app.screen();
+            let texts = screen
+                .texts()
+                .into_iter()
+                .filter(|t| t.starts_with("line "));
+            texts.map(str::to_owned).collect::<Vec<_>>()
+        };
+        let streamed = shown(&app);
+        assert_eq!(streamed.len(), 4);
+        app.press("End").unwrap();
+        assert_eq!(shown(&app), streamed);
+        assert_eq!(held(), selected);
+    }
+
+    /// Every line of a code block far past what shows is there to copy.
+    #[test]
+    fn all_of_a_long_streamed_code_block_is_selected() {
+        let _serial = HELD_TEST.lock().unwrap();
+        *START.lock().unwrap() = 3000;
+        let mut config = EngineConfig::new(nsh_testing::windowed_root::<StreamedCode>());
+        config.environment.os = Os::MacOs;
+        config.environment.idiom = Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+        app.wait_for("Grow").unwrap();
+        let first = streamed_lines(40);
+        app.drag(
+            first.trim_end(),
+            point(px(0.0), px(60.0)),
+            DragOptions::default(),
+        )
+        .unwrap();
+        app.press_key("mod+a").unwrap();
+        assert_eq!(held().lines().count(), 3000);
+        assert_eq!(held().trim_end(), streamed_lines(3000).trim_end());
+    }
+
     /// A long selectable document whose first selection times plain
     /// `selectedText` calls ([`PLAIN_CALL`]).
     #[component]
@@ -5947,5 +6111,167 @@ fn blocks_on_phones_keep_first_and_last_pseudo_classes() {
         assert_eq!(color("text:Alpha"), Color(0x00ff_00ff), "{os:?}");
         assert_eq!(color("text:Bravo"), Color(0xff00_00ff), "{os:?}");
         assert_eq!(color("text:Charlie"), Color(0x0000_ffff), "{os:?}");
+    }
+}
+
+/// A streamed code block whose part has a style that is of one text keeps
+/// its code in one (`line-clamp-3` counts the lines of a text).
+#[test]
+fn streamed_code_with_a_line_limit_stays_one_text() {
+    use nsh_base::text_view::{MarkdownOptions, PartStyle, TextViewClasses, TextViewStyles};
+    use nsh_core::element::StyleRefinement;
+
+    fn code(lines: usize) -> String {
+        (0..lines).map(|n| format!("line {n}\n")).collect()
+    }
+
+    #[component]
+    fn Clamped() -> impl IntoElement {
+        let lines = signal(95usize);
+        let streamed = move || {
+            text_view()
+                .markdown(move || Some(SharedString::from(format!("```\n{}", code(lines.get())))))
+                .options(MarkdownOptions {
+                    streaming: true,
+                    ..Default::default()
+                })
+        };
+        view()
+            .flex_col()
+            .child(text("Grow").on_press(move || lines.update(|n| *n += 1)))
+            .child(streamed().classes(TextViewClasses {
+                code_block_code: Some("p-0 line-clamp-3".into()),
+                ..Default::default()
+            }))
+            .child(streamed().styles(TextViewStyles {
+                code_block_code: Some(PartStyle(
+                    StyleRefinement::default().number_of_lines(3).into(),
+                )),
+                ..Default::default()
+            }))
+    }
+
+    let mut app =
+        Headless::start(EngineConfig::new(nsh_testing::windowed_root::<Clamped>())).unwrap();
+    app.wait_for("Grow").unwrap();
+    for lines in [95, 96, 97] {
+        let screen = app.screen();
+        let texts: Vec<&str> = screen
+            .texts()
+            .into_iter()
+            .filter(|t| t.starts_with("line "))
+            .collect();
+        assert_eq!(texts.len(), 2, "{texts:?}");
+        for shown in texts {
+            assert_eq!(shown.trim_end(), code(lines).trim_end());
+        }
+        app.press("Grow").unwrap();
+    }
+}
+
+/// A streamed code block is as large as the same one made whole, and its
+/// texts stand where the lines of one do, whatever language it is in, with
+/// the font and padding the app gives it. One that wraps stays one text.
+#[test]
+fn streamed_code_in_texts_takes_the_room_of_one_text() {
+    use nsh_base::text_view::{
+        Block, CodeBlock, Document, MarkdownOptions, PartStyle, TextViewClasses, TextViewStyles,
+    };
+    use nsh_core::{StyleDecl, StyleKey, StyleValue, element::Style};
+
+    fn code(name: &str, lines: usize) -> String {
+        (0..lines)
+            .map(|n| format!("let {name}{n} = \"{}\";\n", "long ".repeat(n % 50)))
+            .collect()
+    }
+    fn set(key: StyleKey, value: f32) -> StyleDecl {
+        StyleDecl::Set(key, key.parse_value(StyleValue::Number(value)).unwrap())
+    }
+
+    #[component]
+    fn Both() -> impl IntoElement {
+        let lines = signal(35usize);
+        let one = move |streaming: bool, language: &'static str, wrap: bool, styled: u8| {
+            let name = format!(
+                "{}{language}{wrap}{styled}x",
+                ["w", "s"][usize::from(streaming)]
+            );
+            text_view()
+                .test_id(&format!("{name}v"))
+                .document(move || {
+                    let code = code(&name, lines.get());
+                    let mut block = CodeBlock::default();
+                    block.language = Some(language.to_owned()).filter(|l| !l.is_empty());
+                    block.code = code.trim_end().into();
+                    block.wrap = wrap;
+                    Some(Document::new(vec![Block::CodeBlock(block)]))
+                })
+                .options(MarkdownOptions {
+                    streaming,
+                    ..Default::default()
+                })
+                .classes(TextViewClasses {
+                    code_block: Some("gap-3".into()),
+                    code_block_code: (styled == 1).then(|| "p-3 text-[13px]".into()),
+                    ..Default::default()
+                })
+                .styles(TextViewStyles {
+                    code_block_code: (styled == 2).then(|| {
+                        PartStyle(Style::from_decls([
+                            set(StyleKey::Padding, 20.0),
+                            set(StyleKey::LineHeight, 18.0),
+                        ]))
+                    }),
+                    ..Default::default()
+                })
+        };
+        let mut all = scroll()
+            .w(px(600.0))
+            .child(text("Grow").on_press(move || lines.update(|n| *n += 30)));
+        for (language, wrap, styled) in cases() {
+            all = all
+                .child(one(false, language, wrap, styled))
+                .child(one(true, language, wrap, styled));
+        }
+        all
+    }
+    fn cases() -> impl Iterator<Item = (&'static str, bool, u8)> {
+        ["", "rust"].into_iter().flat_map(|language| {
+            [false, true]
+                .into_iter()
+                .flat_map(move |wrap| (0..3).map(move |styled| (language, wrap, styled)))
+        })
+    }
+
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<Both>());
+    config.viewport = Size::new(px(700.0), px(200_000.0));
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("Grow").unwrap();
+    for lines in [35usize, 65, 95] {
+        for (language, wrap, styled) in cases() {
+            let case = format!("{language}{wrap}{styled}x");
+            let size = |name: &str| bounds_of(&app, &format!("{name}{case}v")).size;
+            // Heights of text that are no whole number of points round up.
+            let (streamed, whole) = (size("s"), size("w"));
+            assert_eq!(streamed.width, whole.width);
+            let more = (streamed.height - whole.height).abs();
+            assert!(
+                more <= px(2.0),
+                "{case} of {lines}: {streamed:?}, {whole:?}"
+            );
+            let screen = app.screen();
+            let texts: Vec<&str> = screen
+                .texts()
+                .into_iter()
+                .filter(|t| t.starts_with("let ") && t.contains(&format!("s{case}")))
+                .collect();
+            let expected = if wrap { 1 } else { lines.div_ceil(40) };
+            assert_eq!(texts.len(), expected, "{case}");
+            assert_eq!(
+                texts.join("\n"),
+                code(&format!("s{case}"), lines).trim_end()
+            );
+        }
+        app.press("Grow").unwrap();
     }
 }

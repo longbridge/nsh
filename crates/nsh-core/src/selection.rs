@@ -991,11 +991,7 @@ impl SelectionModel {
             };
             let place = match previous {
                 Some((before, _)) if before + 1 == i && continues(texts, i) => Place::Continues,
-                Some((_, previous))
-                    if previous.top() < frame.bottom() && frame.top() < previous.bottom() =>
-                {
-                    Place::Cell
-                }
+                Some((_, previous)) if on_one_row(previous, frame) => Place::Cell,
                 Some((_, previous)) => Place::Row {
                     gap: frame.top() - previous.bottom() >= BLOCK_BREAK,
                 },
@@ -1180,9 +1176,7 @@ fn copied_utf16_len_up_to(
             Some((before, _)) if before + 1 == i && continues(texts, i) => {
                 total += part_len;
             }
-            Some((_, prev_frame))
-                if prev_frame.top() < frame.bottom() && frame.top() < prev_frame.bottom() =>
-            {
+            Some((_, prev_frame)) if on_one_row(prev_frame, frame) => {
                 cur_row_cells += 1;
                 total += 1 + part_len;
             }
@@ -2161,6 +2155,15 @@ fn unit_at(
 /// between them, as between two paragraphs: wider than the spacing of a
 /// list's items or a text's lines, narrower than a paragraph's.
 pub const BLOCK_BREAK: Points = Points(8.0);
+
+/// Whether texts at `a` and `b` are side by side: their frames overlap
+/// vertically, by more than an edge that two texts one under the other share
+/// is rounded by for each of them (on a screen whose scale is no whole
+/// number).
+fn on_one_row(a: Bounds<Points>, b: Bounds<Points>) -> bool {
+    const ROUNDING: Points = Points(0.05);
+    a.top() + ROUNDING < b.bottom() && b.top() + ROUNDING < a.bottom()
+}
 
 /// The marker of a text whose frame is `frame`, given the last text that
 /// selection leaves out before it (`chrome`, its content and frame): that
@@ -3618,6 +3621,19 @@ mod tests {
         let none = Fake(Vec::new());
         assert!(!model.select_all(&none));
         assert!(!model.press(&none, at(0.0, 0.0), 1, false));
+    }
+
+    /// Texts one under the other whose shared edge a fractional scale rounds
+    /// are two lines of a copy, not two cells of a row.
+    #[test]
+    fn a_rounded_edge_between_texts_is_no_row() {
+        let texts = Fake::new(&[
+            ("ab", (0.0, 0.0, 80.0, 832.001)),
+            ("cd", (0.0, 832.0, 80.0, 20.0)),
+        ]);
+        let mut model = SelectionModel::new();
+        model.select_all(&texts);
+        assert_eq!(model.text(&texts), "ab\ncd");
     }
 
     #[test]

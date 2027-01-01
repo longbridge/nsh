@@ -257,6 +257,11 @@ impl TextViewParts {
         style
     }
 
+    /// Whether `part` has one.
+    pub(crate) fn has(&self, part: TextViewPart) -> bool {
+        self.0.iter().any(|(p, _)| *p == part)
+    }
+
     /// Whether there are none.
     pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()

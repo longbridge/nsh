@@ -3,11 +3,11 @@
 use std::rc::Rc;
 
 use nsh_core::{
-    PayloadValue, ResizeMode, TouchEvent,
+    PayloadValue, ResizeMode, StyleDecl, StyleKey, StyleValue, TouchEvent,
     color::Hsla,
     desktop::MenuRole,
     element::{
-        InContext, Reactive, Renderer, StyleRefinement,
+        InContext, Reactive, Renderer, Style, StyleRefinement,
         desktop::{MenuItem, popup_menu_at},
     },
     geometry::{DefiniteLength, Edges, Length},
@@ -16,10 +16,11 @@ use nsh_core::{
     prelude::*,
 };
 
-use super::link_menus::{LinkedView, held_menu, hold};
 use super::{
     Alert, Block, CodeBlock, ColumnAlign, CustomNode, Document, Footnote, Image, ImageLength,
     Inline, ListItem, MarkdownExtension, MarkdownOptions, MarkdownPlugins, Parser, Table,
+    highlight::{CodeChunk, CodeChunks, CodePart, HighlightedLater},
+    link_menus::{LinkedView, held_menu, hold},
     markdown::{Incremental, Parsed, SharedBlock},
     merge_styles,
     parts::{TextViewClasses, TextViewPart as Part, TextViewParts, TextViewStyles},
@@ -802,8 +803,8 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                 let table_shape = row
                     .with_untracked(|r| matches!(&*r.block, Block::Table(_)))
                     .then(|| computed(move || row.with(|r| regular_table_shape(&r.block))));
-                // A code block of a streaming view whose tokens the built-in
-                // highlighter has at once: its frame is made once, and only
+                // A code block of a streaming view that the built-in
+                // highlighter colors: its frame is made once, and only
                 // the lines still being written are made again
                 // (`Cx::streaming_code`). Read out of the row's render, which
                 // hears of its shape alone.
@@ -811,17 +812,30 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                 let streamed_code = row
                     .with_untracked(|r| matches!(&*r.block, Block::CodeBlock(_)))
                     .then(|| {
-                        computed(move || {
+                        // Whether the view has streamed since the row was
+                        // made: its code stays in the texts it was streamed in
+                        // once the stream ends. One text of it all would be
+                        // laid out and drawn again whole, and a selection in
+                        // it would go.
+                        let has_streamed = std::cell::Cell::new(false);
+                        let streamed = computed(move || {
+                            let streaming = props.options.with(|o| o.streaming);
+                            has_streamed.set(streaming || has_streamed.get());
+                            has_streamed.get()
+                        });
+                        let later = HighlightedLater::new();
+                        let code = computed(move || {
                             let built_in = !is_terminal()
                                 && !app_highlighter
-                                && props.options.with(|o| o.streaming)
+                                && streamed.get()
                                 && props.render_code_block.with(Option::is_none);
                             if built_in {
-                                row.with(StreamedCode::of)
+                                row.with(|r| StreamedCode::of(r, &later))
                             } else {
                                 None
                             }
-                        })
+                        });
+                        (streamed, code)
                     });
                 // A list of a streaming view without tasks at any depth (their
                 // boxes number the document's tasks): its column is
@@ -848,6 +862,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                             })
                         })
                     });
+                let (streamed, streamed_code) = streamed_code.unzip();
                 let code_shape = streamed_code.map(|code| {
                     computed(move || code.with(|c| c.as_ref().map(|c| c.shape.clone())))
                 });
@@ -856,10 +871,13 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                     .element_ref(&root)
                     .child(dynamic(move || {
                         let props = &blocks.props;
-                        let cx = Cx::read(props, cx, plugins.clone(), math_loaded, blocks.clone());
+                        let mut cx =
+                            Cx::read(props, cx, plugins.clone(), math_loaded, blocks.clone());
+                        cx.streamed = streamed.is_some_and(|streamed| streamed.get());
                         if !is_terminal()
+                            && let Some(shape) = table_shape
                             && props.options.get().streaming
-                            && let Some((width, align)) = table_shape.and_then(|shape| shape.get())
+                            && let Some((width, align)) = shape.get()
                             && cx.render_table_actions.with(Option::is_none)
                         {
                             return cx.streaming_grid(row, width, align);
@@ -874,7 +892,9 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                         }
                         let row = row.get();
                         cx.task.set(row.tasks_before);
-                        if !props.options.get().streaming
+                        // Only a list hears of the stream's end here.
+                        if matches!(&*row.block, Block::List { .. })
+                            && !props.options.get().streaming
                             && let Some(list) = cx.deferred_list(&row, &shown)
                         {
                             return list;
@@ -1031,6 +1051,9 @@ struct Cx {
     /// on an image there is the link's, and its hint the link's.
     link: std::cell::RefCell<Option<LinkTo>>,
     highlighter: Option<CodeHighlighter>,
+    /// Whether code is in the texts a stream shows it in
+    /// (`highlight::chunks`): the view streams, or did when it was made.
+    streamed: bool,
     links: TextViewLinks,
     /// `contextMenu` and `linkMenus`, read for a link: most blocks have none.
     context_menu: Prop<Vec<TextViewMenuItem>>,
@@ -1066,6 +1089,7 @@ impl Cx {
             math_loaded,
             typed: use_context::<TextViewParts>().unwrap_or_default(),
             highlighter: use_context::<CodeHighlighter>(),
+            streamed: false,
             caret_placed: Rc::default(),
             list_depth: std::cell::Cell::new(0),
             in_done: std::cell::Cell::new(false),
@@ -2045,19 +2069,54 @@ impl Cx {
                 Some(h) => text("").children(h.spans(code)),
                 None => match super::highlight::built_in(code) {
                     Some(spans) => text("").children(spans),
+                    None if self.streamed && self.code_in_texts(code.wrap) => {
+                        return self.streamed_plain_code(code, key, tail);
+                    }
                     None => text(code.code.clone()),
                 },
             },
         };
+        let body = self.caret_after(self.code_text(body, code.wrap), tail);
         let block = code.clone();
-        self.code_frame(body, code.wrap, key, tail, move || block.clone())
+        self.code_frame(body, None, code.wrap, key, move || block.clone())
     }
 
-    /// A top-level code block of a streaming view whose tokens the built-in
-    /// highlighter has at once: its frame is made once, and its code is one
-    /// text of runs of spans each made again on its own
-    /// (`highlight::CodeParts`), so a token streamed in makes again only the
-    /// spans of the last few lines. Its actions are handed the block as it
+    /// A code block of a streaming view in no language highlighted, in texts
+    /// of a few dozen lines each, one under the other (`highlight::chunks`):
+    /// matched in place on each change, so only the last one's is a change.
+    fn streamed_plain_code(&self, code: &CodeBlock, key: &str, tail: bool) -> AnyElement {
+        let mut chunks = super::highlight::chunks(&code.code).peekable();
+        let mut above = false;
+        let mut texts = std::iter::from_fn(|| {
+            let chunk = chunks.next()?;
+            let below = chunks.peek().is_some();
+            let code_text = if above || below {
+                let style = self.styles.get(Part::CodeBlockCode);
+                let style = joined(style.unwrap_or(&Style::default()), above, below);
+                self.code_text(text(chunk.to_owned()), code.wrap)
+                    .inline_style(style)
+            } else {
+                self.code_text(text(code.code.clone()), code.wrap)
+            };
+            above = true;
+            Some(self.caret_after(code_text, tail && !below))
+        });
+        let first = texts.next().unwrap_or_else(|| text(""));
+        let rest: Vec<_> = texts.map(IntoElement::into_element).collect();
+        let more = Reactive::Static(!rest.is_empty());
+        let block = code.clone();
+        self.code_frame(first, Some((rest, more)), code.wrap, key, move || {
+            block.clone()
+        })
+    }
+
+    /// A top-level code block of a streaming view that the built-in
+    /// highlighter colors: its frame is made once, and its lines are in
+    /// texts of a few dozen each, one under the other
+    /// (`highlight::CodeChunks`), so a token streamed in makes, lays out and
+    /// draws again only the last of them, whose spans are in runs made again
+    /// on their own. The texts share one selection as blocks do, and a copy
+    /// breaks the line between two. Its actions are handed the block as it
     /// is when pressed.
     fn streaming_code(
         &self,
@@ -2065,23 +2124,32 @@ impl Cx {
         code: Memo<Option<StreamedCode>>,
         shape: CodeShape,
     ) -> AnyElement {
-        let cache = std::cell::RefCell::new(super::highlight::CodeParts::default());
-        let parts = computed(move || {
-            let tokens = code.with(|c| c.as_ref().map(|c| c.tokens.clone()));
+        let in_texts = self.code_in_texts(shape.wrap);
+        let cache = std::cell::RefCell::new(CodeChunks::new(!in_texts));
+        let chunks = computed(move || {
+            let tokens = code.with(|c| c.as_ref().map(|c| (c.tokens.clone(), c.all)));
             row.with(|r| {
                 let mut cache = cache.borrow_mut();
                 match (&*r.block, tokens) {
-                    (Block::CodeBlock(block), Some(tokens)) => cache.update(&block.code, &tokens),
+                    (Block::CodeBlock(block), Some((tokens, all))) => {
+                        cache.update(&block.code, &tokens, all).to_vec()
+                    }
                     // On its way back to the general path, which makes the
                     // block again: nothing to make here meanwhile.
-                    _ => cache.current(),
+                    _ => cache.current().to_vec(),
                 }
             })
         });
-        let body = text("").children((0..super::highlight::CodeParts::COUNT).map(|i| {
-            let part = computed(move || parts.with(|p| p.get(i).cloned()));
-            dynamic(move || part.with(|p| p.as_ref().map(|p| p.spans()).unwrap_or_default()))
-        }));
+        let wrap = shape.wrap;
+        let first = self.code_text(
+            text("").children((0..CodeChunk::PARTS).map(|i| {
+                let part = computed(move || {
+                    chunks.with(|c| c.first().map(|chunk| chunk.parts[i].clone()))
+                });
+                dynamic(move || part.with(|p| p.as_ref().map(CodePart::spans).unwrap_or_default()))
+            })),
+            wrap,
+        );
         let key = row.with_untracked(|r| r.index.to_string());
         let block = move || {
             row.with_untracked(|r| match &*r.block {
@@ -2089,19 +2157,149 @@ impl Cx {
                 _ => CodeBlock::default(),
             })
         };
-        self.code_frame(body, shape.wrap, &key, shape.last, block)
+        if !in_texts {
+            let first = self.caret_after(first, shape.last);
+            return self.code_frame(first, None, wrap, &key, block);
+        }
+        let caret = self
+            .caret
+            .filter(|_| shape.last && !self.caret_placed.replace(true));
+        let style = self.styles.get(Part::CodeBlockCode).cloned();
+        let style = style.unwrap_or_default();
+        // Chunks are in views of 32: an `each` in a scroll view makes rows
+        // past its first 32 as they come near, where a copy would miss them.
+        let groups = computed(move || {
+            chunks.with(|c| {
+                let rest = c.get(1..).unwrap_or_default().chunks(32);
+                rest.map(<[CodeChunk]>::to_vec).collect::<Vec<_>>()
+            })
+        });
+        // Read from the groups, which most updates leave as they are.
+        let below = computed(move || groups.with(|groups| !groups.is_empty()));
+        let first = caret_in_last(first, caret, move || !below.get()).inline_style({
+            let style = style.clone();
+            move || joined(&style, false, below.get())
+        });
+        let cx = Rc::new(self.clone());
+        let rest = each(
+            groups,
+            |group| group[0].index,
+            move |group, _| {
+                let (cx, style) = (cx.clone(), style.clone());
+                view()
+                    .flex_col()
+                    .inline_style(with(&Style::default(), WIDEST))
+                    .child(each(
+                        computed(move || group.get()),
+                        |chunk| chunk.index,
+                        move |chunk, _| {
+                            let last = computed(move || chunk.with(|c| c.last));
+                            let code = text("").children((0..CodeChunk::PARTS).map(|i| {
+                                let part = computed(move || chunk.with(|c| c.parts[i].clone()));
+                                dynamic(move || part.with(CodePart::spans))
+                            }));
+                            let style = style.clone();
+                            caret_in_last(cx.code_text(code, wrap), caret, move || last.get())
+                                .inline_style(move || joined(&style, true, !last.get()))
+                        },
+                    ))
+            },
+        );
+        let more = (move || below.get()).into_reactive();
+        self.code_frame(first, Some((vec![rest], more)), wrap, &key, block)
     }
 
-    /// A code block's frame around its code `body`: the app's actions
-    /// floating over its top right corner, handed the block `code` gives
-    /// when pressed, the code's padding, and a horizontal scroll view unless
-    /// it wraps.
+    /// Whether code that streams can be in several texts: not when it wraps,
+    /// where the block's gap would be between them, and not with a style
+    /// of the app's for it that is of one text (a limit on its lines, an
+    /// ellipsis) or of the box around it (a background, a border). One that
+    /// sets its font, color and padding is each text's. What typed styles
+    /// set cannot be read.
+    fn code_in_texts(&self, wrap: bool) -> bool {
+        use StyleKey as K;
+        let part = Part::CodeBlockCode;
+        !wrap
+            && !self.typed.has(part)
+            && self.classes.get(part).is_none_or(|classes| {
+                classes.split_whitespace().all(|class| {
+                    let class = class.strip_prefix("dark:").unwrap_or(class);
+                    // An important one is over the paddings left out.
+                    !class.ends_with('!')
+                        && !matches!(class, "text-ellipsis" | "text-clip")
+                        && class.split_once('-').is_some_and(|(name, _)| {
+                            matches!(
+                                name,
+                                "text"
+                                    | "font"
+                                    | "leading"
+                                    | "tracking"
+                                    | "p"
+                                    | "px"
+                                    | "py"
+                                    | "pt"
+                                    | "pr"
+                                    | "pb"
+                                    | "pl"
+                            )
+                        })
+                })
+            })
+            && self.styles.get(part).is_none_or(|style| {
+                !style.is_typed()
+                    && style.decls().iter().all(|decl| {
+                        matches!(
+                            decl,
+                            StyleDecl::Set(
+                                K::Color
+                                    | K::FontFamily
+                                    | K::FontSize
+                                    | K::FontStyle
+                                    | K::FontWeight
+                                    | K::LetterSpacing
+                                    | K::LineHeight
+                                    | K::Padding
+                                    | K::PaddingHorizontal
+                                    | K::PaddingVertical
+                                    | K::PaddingTop
+                                    | K::PaddingRight
+                                    | K::PaddingBottom
+                                    | K::PaddingLeft,
+                                _
+                            )
+                        )
+                    })
+            })
+    }
+
+    /// `body`, a text of a code block's code, with the code's font and
+    /// padding and the app's style of it.
+    fn code_text(&self, body: Text, wrap: bool) -> Text {
+        // The padding is the code's, inside the scroll view: the code
+        // scrolls to the edges, and the scroll bar sits in the bottom
+        // padding rather than over the last line.
+        // Code reads left to right in every language, as a browser shows
+        // `<pre>` in an RTL page with `dir="ltr"`: unpinned, the bidi
+        // algorithm moves a line's trailing punctuation to its other end.
+        let body = body
+            .font_family(mono_font)
+            .writing_direction(WritingDirection::Ltr)
+            .px(px(16.0))
+            .py(px(14.0))
+            .when(self.selectable, |t| t.select_text());
+        let body = self.part(body, Part::CodeBlockCode);
+        if wrap { body.w_full().min_w_0() } else { body }
+    }
+
+    /// A code block's frame around its code, the text `first` and those
+    /// under it, with whether there are any: the app's actions floating over its top
+    /// right corner, handed the block `code` gives when pressed, and a
+    /// horizontal scroll view unless the code wraps.
     fn code_frame(
         &self,
-        body: Text,
+        first: Text,
+        rest: Option<(Vec<AnyElement>, Reactive<bool>)>,
         wrap: bool,
         key: &str,
-        tail: bool,
         code: impl Fn() -> CodeBlock + Clone + 'static,
     ) -> AnyElement {
         // The app's actions float over the top right corner, so the code
@@ -2131,20 +2329,6 @@ impl Cx {
                 }),
             )
         });
-        // The padding is the code's, inside the scroll view: the code
-        // scrolls to the edges, and the scroll bar sits in the bottom
-        // padding rather than over the last line.
-        // Code reads left to right in every language, as a browser shows
-        // `<pre>` in an RTL page with `dir="ltr"`: unpinned, the bidi
-        // algorithm moves a line's trailing punctuation to its other end.
-        let body = self.caret_after(
-            body.font_family(mono_font)
-                .writing_direction(WritingDirection::Ltr)
-                .px(px(16.0))
-                .py(px(14.0))
-                .when(self.selectable, |t| t.select_text()),
-            tail,
-        );
         let block = view()
             .flex_col()
             .direction(LayoutDirection::Ltr)
@@ -2155,18 +2339,38 @@ impl Cx {
             .bg(move || theme().muted)
             .text_size(px(CODE_SIZE))
             .line_height(px(CODE_SIZE * CODE_LINE));
-        let body = self.part(body, Part::CodeBlockCode);
         let content = if wrap {
-            body.w_full().min_w_0().into_element()
+            first.into_element()
         } else {
-            self.part(
+            let scroll = self.part(
                 scroll()
                     .horizontal()
                     .scrollbar(self.code_scroll_indicator.get()),
                 Part::CodeBlockScroll,
-            )
-            .child(body)
-            .into_element()
+            );
+            // It lays out in a row, but as a block one under the other.
+            let style = self.styles.get(Part::CodeBlockScroll);
+            let stacked =
+                |style: &Style| with(style, [(StyleKey::Display, StyleValue::Str("block"))]);
+            let (scroll, rest) = match rest {
+                None | Some((_, Reactive::Static(false))) => (scroll, Vec::new()),
+                Some((rest, Reactive::Static(true))) => {
+                    let style = stacked(style.unwrap_or(&Style::default()));
+                    (scroll.inline_style(style), rest)
+                }
+                Some((rest, Reactive::Bound(more))) => {
+                    let style = style.cloned().unwrap_or_default();
+                    let style = move || {
+                        if more() {
+                            stacked(&style)
+                        } else {
+                            style.clone()
+                        }
+                    };
+                    (scroll.inline_style(style), rest)
+                }
+            };
+            scroll.child(first).children(rest).into_element()
         };
         // The actions last, so they are drawn over the code.
         self.part(block, Part::CodeBlock)
@@ -4329,13 +4533,15 @@ struct CodeShape {
     last: bool,
 }
 
-/// A top-level code block whose tokens the built-in highlighter has at
-/// once, with them. Compared by the tokens' pointer: the cache hands out the
-/// same ones for the same code and new ones for code that changed.
+/// A top-level code block the built-in highlighter colors, with its tokens.
+/// Compared by the tokens' pointer: the cache hands out the same ones for the
+/// same code and new ones for code that changed.
 #[derive(Clone)]
 struct StreamedCode {
     shape: CodeShape,
     tokens: super::highlight::SharedTokens,
+    /// Whether these are all of them: the rest come later.
+    all: bool,
 }
 
 impl PartialEq for StreamedCode {
@@ -4345,7 +4551,7 @@ impl PartialEq for StreamedCode {
 }
 
 impl StreamedCode {
-    fn of(row: &Row) -> Option<Self> {
+    fn of(row: &Row, later: &HighlightedLater) -> Option<Self> {
         let Block::CodeBlock(code) = &*row.block else {
             return None;
         };
@@ -4353,8 +4559,10 @@ impl StreamedCode {
         if !code.content.is_empty() {
             return None;
         }
+        let (tokens, all) = later.tokens(code)?;
         Some(Self {
-            tokens: super::highlight::highlighted_now(code)?,
+            tokens,
+            all,
             shape: CodeShape {
                 language: code.language.clone(),
                 wrap: code.wrap,
@@ -4362,6 +4570,41 @@ impl StreamedCode {
             },
         })
     }
+}
+
+/// `style`, the app's of a code block's code, for one of its texts: no
+/// padding where the code goes on in the text `above` or `below`, and then
+/// as wide as its longest line.
+fn joined(style: &Style, above: bool, below: bool) -> Style {
+    if !above && !below {
+        return style.clone();
+    }
+    let edges = [
+        above.then_some((StyleKey::PaddingTop, StyleValue::Number(0.0))),
+        below.then_some((StyleKey::PaddingBottom, StyleValue::Number(0.0))),
+    ];
+    with(style, edges.into_iter().flatten().chain(WIDEST))
+}
+
+/// As wide as the longest line, whatever room there is.
+const WIDEST: [(StyleKey, StyleValue); 1] = [(StyleKey::Width, StyleValue::Str("max-content"))];
+
+/// `style` with `values` over it.
+fn with(style: &Style, values: impl IntoIterator<Item = (StyleKey, StyleValue<'static>)>) -> Style {
+    let values = values.into_iter().filter_map(|(key, value)| {
+        let value = key.parse_value(value).ok()?;
+        Some(StyleDecl::Set(key, value))
+    });
+    style.then(&Style::from_decls(values))
+}
+
+/// `code`, one of the texts of a streamed code block, with the caret after
+/// it while it is the `last`.
+fn caret_in_last(code: Text, caret: Option<Slot>, last: impl Fn() -> bool + 'static) -> Text {
+    if caret.is_none() {
+        return code;
+    }
+    code.child(when(last, move || text("").slot(caret, |s| s)))
 }
 
 /// A code block's annotated `content`, when it has one whose plain text is
