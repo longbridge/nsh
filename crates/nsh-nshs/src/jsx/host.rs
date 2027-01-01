@@ -108,6 +108,34 @@ impl Child {
     }
 }
 
+/// What gives an element props before a spread of it.
+#[derive(Default)]
+struct Under {
+    /// The variable of the last layer (`Layer` of `runtime/dom.ts`).
+    last: Option<String>,
+    /// The attributes since whose values never change, and these.
+    fixed: Vec<(String, String)>,
+}
+
+impl Under {
+    fn is_empty(&self) -> bool {
+        self.last.is_none() && self.fixed.is_empty()
+    }
+
+    /// The function giving the value of a fixed attribute by its name.
+    fn take_fixed(&mut self) -> String {
+        if self.fixed.is_empty() {
+            return "null".to_owned();
+        }
+        let mut code = format!("({HOLE}k: string): any => ");
+        for (name, value) in self.fixed.drain(..).rev() {
+            code.push_str(&format!("{HOLE}k === {} ? {value} : ", quote(&name)));
+        }
+        code.push_str("undefined");
+        code
+    }
+}
+
 impl Compiler<'_> {
     /// A host element: its statements go to `body`; returns its variable.
     pub(super) fn host(
@@ -212,6 +240,10 @@ impl Compiler<'_> {
         let any_order = (names.iter().enumerate()).all(|(i, name)| {
             (name.as_ref()).is_some_and(|n| !sets_props(n) && !names[..i].contains(name))
         });
+        // The last spread: what is before it is a layer under it.
+        let last_spread = (names.iter().enumerate().rev())
+            .find_map(|(i, _)| matches!(el.attrs[i], JsxAttr::Spread(_)).then_some(i));
+        let mut under = Under::default();
         let mut props = Vec::new();
         for (i, attr) in el.attrs.into_iter().enumerate() {
             match attr {
@@ -241,24 +273,36 @@ impl Compiler<'_> {
                             continue;
                         }
                     }
+                    let layered = last_spread.is_some_and(|last| i < last)
+                        && name != "ref"
+                        && name != "children";
                     match value {
-                        None => body.push_str(&self.prop(v, &name, "true")),
+                        None => {
+                            body.push_str(&self.prop(v, &name, "true"));
+                            if layered {
+                                under.fixed.push((name, "true".to_owned()));
+                            }
+                        }
                         Some(Expr {
                             kind: ExprKind::JsxElement(child),
                             ..
                         }) if !braces => {
                             let value = self.element(*child, g);
-                            body.push_str(&self.prop(v, &name, &value));
+                            if layered {
+                                self.fixed_attr(v, name, value, &mut under, body);
+                            } else {
+                                body.push_str(&self.prop(v, &name, &value));
+                            }
                         }
                         Some(e) => {
                             let e = self.expression(e);
-                            self.host_attr(v, &name, e, g, body);
+                            let under = layered.then_some(&mut under);
+                            self.host_attr(v, &name, e, under, g, body);
                         }
                     }
                 }
                 JsxAttr::Spread(e) => {
                     let e = self.expression(e);
-                    let spread = self.use_helper("spread");
                     let source = spread_source(e, g);
                     // A later attribute wins (JSX): the spread leaves its
                     // name out.
@@ -269,16 +313,42 @@ impl Compiler<'_> {
                         .collect();
                     later.sort_unstable();
                     later.dedup();
-                    if later.is_empty() {
-                        body.push_str(&format!("{spread}({v}, {source});"));
-                    } else {
+                    let skip = (!later.is_empty()).then(|| {
                         let skip = later
                             .iter()
                             .map(|n| format!("{}: 1", quote(n)))
                             .collect::<Vec<_>>()
                             .join(", ");
-                        body.push_str(&format!("{spread}({v}, {source}, {{ {skip} }});"));
+                        format!("{{ {skip} }}")
+                    });
+                    if last_spread == Some(i) && under.is_empty() {
+                        let spread = self.use_helper("spread");
+                        let skip = skip.map_or_else(String::new, |s| format!(", {s}"));
+                        body.push_str(&format!("{spread}({v}, {source}{skip});"));
+                        continue;
                     }
+                    // So does a later spread, whenever it gives the prop.
+                    let skip = skip.as_deref().unwrap_or("undefined");
+                    let last = last_spread == Some(i);
+                    let light = last && under.last.is_none() && core != "input";
+                    let fixed = under.take_fixed();
+                    if light {
+                        // (Nothing under it changes: it needs no layer.)
+                        let spread = self.use_helper("spread");
+                        body.push_str(&format!("{spread}({v}, {source}, {skip}, {fixed});"));
+                        continue;
+                    }
+                    let spread = self.use_helper("spreadOver");
+                    let before = under.last.take();
+                    let before = before.as_deref().unwrap_or("null");
+                    if !last {
+                        let layer = self.var();
+                        body.push_str(&format!("const {layer} = "));
+                        under.last = Some(layer);
+                    }
+                    body.push_str(&format!(
+                        "{spread}({v}, {source}, {skip}, {before}, {fixed}, {last});"
+                    ));
                 }
             }
         }
@@ -383,7 +453,57 @@ impl Compiler<'_> {
         )
     }
 
-    fn host_attr(&mut self, v: &str, name: &str, e: Expr, g: &mut Gen, body: &mut String) {
+    /// An attribute before a spread whose `value` never changes: set, and
+    /// kept for the spread to leave the prop to.
+    fn fixed_attr(
+        &mut self,
+        v: &str,
+        name: String,
+        value: String,
+        under: &mut Under,
+        body: &mut String,
+    ) {
+        let kept = self.var();
+        body.push_str(&format!("const {kept} = {value};"));
+        if matches!(&*name, "tooltip" | "dragPreview") {
+            // (It may be a function giving the element, which changes.)
+            self.layer(v, &name, &kept, false, under, body);
+            return;
+        }
+        body.push_str(&self.prop(v, &name, &kept));
+        under.fixed.push((name, kept));
+    }
+
+    /// Attribute `name` of `v`, following `value`, as the last layer.
+    fn layer(
+        &mut self,
+        v: &str,
+        name: &str,
+        value: &str,
+        makes: bool,
+        under: &mut Under,
+        body: &mut String,
+    ) {
+        let bind = self.use_helper("bindUnder");
+        let layer = self.var();
+        let before = under.last.as_deref().unwrap_or("null");
+        body.push_str(&format!(
+            "const {layer} = {bind}({v}, {}, () => {value}, {makes}, {before});",
+            quote(name)
+        ));
+        under.last = Some(layer);
+    }
+
+    /// Attribute `name` of `v`; `under`: with a spread after it.
+    fn host_attr(
+        &mut self,
+        v: &str,
+        name: &str,
+        e: Expr,
+        under: Option<&mut Under>,
+        g: &mut Gen,
+        body: &mut String,
+    ) {
         if name == "ref" {
             match self.ref_target(e, v, g) {
                 Ok(statement) => body.push_str(&statement),
@@ -404,12 +524,19 @@ impl Compiler<'_> {
         } else {
             is_dynamic(&e)
         };
-        let made = if makes_object(&e) { ", true" } else { "" };
+        let makes = makes_object(&e);
         let hole = g.hole(e);
         let hole = self.checked(name, hole);
-        if dynamic {
+        if let Some(under) = under {
+            if !dynamic {
+                self.fixed_attr(v, name.to_owned(), hole, under, body);
+                return;
+            }
+            self.layer(v, name, &hole, makes, under, body);
+        } else if dynamic {
             let bind = self.use_helper("bindProp");
             let name = quote(name);
+            let made = if makes { ", true" } else { "" };
             body.push_str(&format!("{bind}({v}, {name}, () => {hole}{made});"));
         } else {
             body.push_str(&self.prop(v, name, &hole));
