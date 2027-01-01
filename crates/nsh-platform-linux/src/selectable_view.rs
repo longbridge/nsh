@@ -1325,7 +1325,8 @@ The allow list is saved with one click. The Worker checks every address before i
                 view()
                     .selectable(true)
                     .child(text("alpha beta gamma"))
-                    .child(view().on_press(|| {}).child(text("Copy"))),
+                    .child(view().on_press(|| {}).child(text("Copy")))
+                    .child(view().on_press(|| {}).disabled(true).child(text("Paste"))),
             )
             .child(text("delta epsilon").selectable(true))
             .child(view().on_press(|| {}).child(text("Reply")))
@@ -1423,6 +1424,8 @@ The allow list is saved with one click. The Worker checks every address before i
             click("Editor");
             assert!(GtkWindowExt::focus(&window).is_some());
             click("Copy");
+            assert!(GtkWindowExt::focus(&window).is_some());
+            click("Paste");
             assert!(GtkWindowExt::focus(&window).is_some());
             click("alpha beta gamma");
             assert!(GtkWindowExt::focus(&window).is_none());

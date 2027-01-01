@@ -3696,6 +3696,29 @@ mod tests {
             link_text("Quoted passage", Vec::new()),
         );
         quote.state_mut().props.selectable_view = true;
+        // A view to select (9) with a disabled control in it (10).
+        add(9, ROOT_ID, 240.0).state_mut().props.selectable_view = true;
+        let copy = add(10, 9, 0.0);
+        copy.state_mut().events.set(EventKind::Press, true);
+        copy.state_mut().props.accessibility.state.disabled = true;
+        // A text to select that is a link (12).
+        let link = text_under(
+            &surface,
+            ROOT_ID,
+            12,
+            rect(0.0, 280.0, 300.0, 30.0),
+            link_text(
+                "Linked passage",
+                vec![nsh_core::TextLink {
+                    start: 0,
+                    end: 14,
+                    node: 102,
+                    events: link_events_mask(true, false, false),
+                    focus_stop: true,
+                }],
+            ),
+        );
+        link.state_mut().props.selectable_view = true;
 
         let click = |y: f32| {
             for kind in [PointerKind::Down, PointerKind::Up] {
@@ -3726,7 +3749,9 @@ mod tests {
             (90.0, "a plain view"),
             (130.0, "a disabled control"),
             (170.0, "a control in a disabled region"),
-            (300.0, "blank space"),
+            (250.0, "a disabled control in a text to select"),
+            (290.0, "a link in a text to select"),
+            (340.0, "blank space"),
         ] {
             click(y);
             assert_eq!(focused().as_ref(), Some(&table), "a press on {on}");

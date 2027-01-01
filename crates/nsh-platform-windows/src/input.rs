@@ -3033,8 +3033,14 @@ fn down(
                     // does: the view would keep Ctrl+C and the arrows
                     // (#6664). A field keeps it, so Ctrl+C copies the
                     // selection around a chat's composer
-                    // (copy-selection-windows.test.tsx).
-                    crate::keyboard::blur_window(surface, window);
+                    // (copy-selection-windows.test.tsx). A press on a link
+                    // or a disabled control in the text leaves it too.
+                    let (lx, ly) = local(&hit.view, x, y);
+                    let link = link_at_local(&hit.view, lx, ly)
+                        .is_some_and(|link| nsh_core::input::has_press(link.events));
+                    if !link && crate::keyboard::seen(&hit.view) {
+                        crate::keyboard::blur_window(surface, window);
+                    }
                 } else if let Some(field) = crate::text_input::focused(surface)
                     && crate::app_window::window_of(surface, &field) == window
                 {

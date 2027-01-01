@@ -2518,11 +2518,13 @@ fn press(
         }
     } else if !native {
         crate::text_input::flush_in(event_root(surface).upcast_ref());
-        // A text to select takes the focus from a stop, not a control or a
-        // link in it.
+        // A text to select takes the focus from a stop, not a control (one
+        // that is disabled too) or a link in it.
         if selects
             && !views.iter().any(|v| {
-                crate::key_focus::is_stop(v) || v.state().props.focusable == Some(false)
+                crate::key_focus::is_stop(v)
+                    || crate::key_focus::skips_subtree(v)
+                    || v.state().props.focusable == Some(false)
             })
             && !on_link(&hit.view, local(surface, &hit.view, x, y))
         {
