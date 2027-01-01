@@ -2333,11 +2333,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             float x = e.getX(), y = e.getY();
             boolean outside = x < 0 || y < 0 || x >= getWidth() || y >= getHeight();
             if (outside || hasOverflowingChild() || hasSkewedChild()) {
-                View target = pointerEvents == 3 ? null : overflowChild(x, y, outside);
-                if (target != null && dispatchTo(target, e)) {
-                    overflowTarget = target;
-                    return true;
-                }
+                if (pointerEvents != 3 && offerToOverflow(e, x, y, outside)) return true;
                 // Outside this box but in a child's hit slop, which the
                 // box's area takes in: moved inside the child, as below.
                 if (outside && pointerEvents != 3 && mounter.hasHitSlop()) {
@@ -2376,7 +2372,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
 
     /**
      * Whether {@code v} is not where the DOWN being dispatched landed: under the sibling box it landed on, or skewed,
-     * which ViewGroup does not know ({@link #overflowChild} gives it those that land where it shows).
+     * which ViewGroup does not know ({@link #offerToOverflow} gives it those that land where it shows).
      */
     static boolean covered(View v) {
         ViewParent parent = v.getParent();
@@ -2468,12 +2464,15 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     }
 
     /**
-     * The topmost child to deliver a touch at ({@code x}, {@code y}) to
-     * that ViewGroup would not: one whose overflow area holds it, or (with
-     * {@code inBounds}) one that contains it. Null when a child above
-     * contains the point (the regular dispatch delivers it).
+     * Offers the DOWN {@code e}, at ({@code x}, {@code y}) of this box, to the children there that ViewGroup would
+     * not deliver it to, the topmost first: one whose overflow area holds the point, a skewed one and, {@code outside}
+     * this box, one that contains it. An area is the bounds of all that is in it: where it has nothing, the touch is
+     * for the children under it, which a child with a view there covers, whether or not that takes the touch. Ends at
+     * a child that the regular dispatch delivers the touch to.
+     *
+     * @return whether a child took it: the rest of the touch goes to that one ({@link #overflowTarget})
      */
-    private View overflowChild(float x, float y, boolean inBounds) {
+    private boolean offerToOverflow(MotionEvent e, float x, float y, boolean outside) {
         ViewGroup group = container();
         for (int i = group.getChildCount() - 1; i >= 0; i--) {
             View c = group.getChildAt(i);
@@ -2483,15 +2482,20 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             Decor clipped = Decor.of(c);
             if (clipped != null && clipped.clipsOut(c, pt[0], pt[1])) continue;
             if (pt[0] >= 0 && pt[1] >= 0 && pt[0] < c.getWidth() && pt[1] < c.getHeight()) {
-                return inBounds || Skew.of(c) != 0 ? c : null;
-            }
-            if (c instanceof Box) {
+                if (!outside && Skew.of(c) == 0) return false;
+            } else {
+                if (!(c instanceof Box)) continue;
                 Box b = (Box) c;
-                if (b.overflow != null && b.pointerEvents != 1 && b.pointerEvents != 3 && !b.clip
-                        && b.overflow.contains(pt[0], pt[1])) return c;
+                if (b.overflow == null || b.pointerEvents == 1 || b.pointerEvents == 3 || b.clip
+                        || !b.overflow.contains(pt[0], pt[1])) continue;
             }
+            if (dispatchTo(c, e)) {
+                overflowTarget = c;
+                return true;
+            }
+            if (!(c instanceof Node) || TouchTracker.deepest(c, pt[0], pt[1]) != null) return false;
         }
-        return null;
+        return false;
     }
 
     /** Delivers {@code e} (of this box) to child {@code c}, in its coordinates. */
