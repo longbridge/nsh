@@ -377,9 +377,13 @@ impl Nsh {
     }
 
     /// Whether the generated crates run apps on nshs too (`--nshs`): nsh's
-    /// crates are a checkout with it (no published ones have it, and Cargo
-    /// refuses a workspace that asks for a feature a crate lacks).
+    /// crates are this nightly's own commit, or a checkout with it (no
+    /// published ones have it, and Cargo refuses a workspace that asks for a
+    /// feature a crate lacks).
     pub(super) fn has_nshs(&self) -> bool {
+        if matches!(self, Nsh::Nightly(_)) {
+            return true;
+        }
         self.crate_dir("nsh-macos-host")
             .and_then(|dir| std::fs::read_to_string(dir.join("Cargo.toml")).ok())
             .is_some_and(|manifest| manifest.lines().any(|l| l.starts_with("nshs = ")))
