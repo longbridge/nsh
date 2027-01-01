@@ -1848,15 +1848,13 @@ impl Mounter {
         };
         let now = layer.convertTime_fromLayer(objc2_quartz_core::CACurrentMediaTime(), None);
         let begin = surface.beginTime();
-        if begin != 0.0 && !resize.certain {
+        // Later batches leave it to the link, which reads what shows now.
+        if begin != 0.0 && !resize.certain && resize.link.is_none() {
             resize.settle(&layer, &surface, now);
-            if resize.link.is_none() {
-                // SAFETY: the target answers it, taking the link.
-                let link =
-                    unsafe { crate::animation::Link::new(&self.target, sel!(surfaceFrame:)) };
-                link.set_running(true);
-                resize.link = Some(link);
-            }
+            // SAFETY: the target answers it, taking the link.
+            let link = unsafe { crate::animation::Link::new(&self.target, sel!(surfaceFrame:)) };
+            link.set_running(true);
+            resize.link = Some(link);
         }
         if begin == 0.0 || now - begin - resize.late_by < surface.duration() {
             resize.next_batch(&surface, now);

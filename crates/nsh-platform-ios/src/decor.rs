@@ -23,15 +23,17 @@ use nsh_platform_apple::{
     gradient_layer, outline,
 };
 use objc2::{
-    MainThreadMarker, MainThreadOnly, Message, msg_send, rc::Retained, runtime::AnyObject,
+    Encode, Encoding, MainThreadMarker, MainThreadOnly, Message, msg_send, rc::Retained,
+    runtime::AnyObject,
 };
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGColor, CGImage};
 use objc2_foundation::{NSArray, NSNumber, NSString, NSValue, ns_string};
 use objc2_quartz_core::{
     CAAnimation, CABasicAnimation, CACornerMask, CAGradientLayer, CALayer, CAMediaTiming,
-    CAShapeLayer, CASpringAnimation, CATransaction, CATransform3D, kCACornerCurveCircular,
-    kCACornerCurveContinuous, kCAFilterLinear, kCAFilterNearest, kCAGravityResize,
+    CAMediaTimingFunction, CAShapeLayer, CASpringAnimation, CATransaction, CATransform3D,
+    kCACornerCurveCircular, kCACornerCurveContinuous, kCAFilterLinear, kCAFilterNearest,
+    kCAGravityResize,
 };
 use objc2_ui_kit::{
     NSValueUIGeometryExtensions as _, UIBezierPath, UIColor, UIImage, UIView, UIViewAutoresizing,
@@ -1271,17 +1273,27 @@ pub(crate) fn runs_late_by(layer: &CALayer, surface: &CABasicAnimation, now: f64
     if from.abs() < 1.0 || !(0.0005..0.9995).contains(&done) {
         return None;
     }
-    // SAFETY: plain getters; a control point is two floats.
-    let [p1, p2] = unsafe {
-        let curve: Option<Retained<AnyObject>> = msg_send![surface, timingFunction];
-        let curve = curve?;
-        [1usize, 2].map(|i| {
-            let mut point = [0f32; 2];
-            let () = msg_send![&*curve, getControlPointAtIndex: i, values: point.as_mut_ptr()];
-            point.map(f64::from)
-        })
-    };
+    let [p1, p2] = control_points(&*surface.timingFunction()?);
     Some((now - surface.beginTime() - time_of(done, p1, p2) * surface.duration()).clamp(0.0, 0.1))
+}
+
+/// The two control points of `curve` between its ends.
+fn control_points(curve: &CAMediaTimingFunction) -> [[f64; 2]; 2] {
+    /// What a C parameter declared `float[2]` takes. The runtime names its
+    /// type an array, not a pointer, which debug builds check.
+    #[repr(transparent)]
+    struct Floats(*mut f32);
+    // SAFETY: a pointer, as the C parameter is.
+    unsafe impl Encode for Floats {
+        const ENCODING: Encoding = Encoding::Array(2, &Encoding::Float);
+    }
+    [1usize, 2].map(|i| {
+        let mut point = [0f32; 2];
+        let to = Floats(point.as_mut_ptr());
+        // SAFETY: it writes the two floats of the point there.
+        let () = unsafe { msg_send![curve, getControlPointAtIndex: i, values: to] };
+        point.map(f64::from)
+    })
 }
 
 /// When, from 0 to 1, the timing curve with these control points has come as
@@ -1630,6 +1642,10 @@ mod tests {
         assert!((time(0.019_7) - 0.1).abs() < 1e-3, "{}", time(0.019_7));
         let linear = super::time_of(0.3, [1.0 / 3.0; 2], [2.0 / 3.0; 2]);
         assert!((linear - 0.3).abs() < 1e-6);
+        // Debug builds check what the message sends.
+        let curve = CAMediaTimingFunction::functionWithControlPoints(0.42, 0.0, 0.58, 1.0);
+        let points = control_points(&curve).map(|p| p.map(|v| v as f32));
+        assert_eq!(points, [[0.42, 0.0], [0.58, 1.0]]);
     }
 
     #[test]
