@@ -4615,11 +4615,13 @@ impl Mounter {
         let background = dynamic_background(s, animator);
         let kind = s.native.kind();
         let bound = bound_style(s, animator);
+        let target = self.target.clone();
         s.decor.apply_animated(
             s.native.view(),
             kind,
             bound.as_ref().unwrap_or(&s.style),
             background,
+            move || target.with_mounter(move |m| m.decorate(id)),
             mtm,
         );
         if bound.is_some() {

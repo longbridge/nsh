@@ -21,8 +21,8 @@ use objc2_core_foundation::{CFRetained, CGFloat};
 use objc2_core_graphics::CGPath;
 use objc2_foundation::{NSArray, NSNumber, NSString, ns_string};
 use objc2_quartz_core::{
-    CABasicAnimation, CAKeyframeAnimation, CALayer, CAMediaTiming, CAMediaTimingFunction,
-    CASpringAnimation, CATransaction, kCAFillModeBackwards,
+    CABasicAnimation, CACurrentMediaTime, CAKeyframeAnimation, CALayer, CAMediaTiming,
+    CAMediaTimingFunction, CASpringAnimation, CATransaction, kCAFillModeBackwards,
 };
 use objc2_ui_kit::{
     UIAxis, UIPointerEffect, UIPointerShape, UIPointerStyle, UITargetedPreview, UIView,
@@ -55,6 +55,9 @@ thread_local! {
     /// The property groups of the transition [`transition`] runs, while it
     /// restyles ([`transitions`]).
     static PROPS: Cell<TransitionProps> = const { Cell::new(TransitionProps(0)) };
+    /// The seconds before the transition [`transition`] runs starts, while it
+    /// restyles ([`animate_in`]).
+    static DELAY: Cell<f64> = const { Cell::new(0.0) };
 }
 
 /// Whether the transition restyling the view now animates `group`
@@ -197,14 +200,21 @@ fn spring_change(
 /// no implicit action, so they would otherwise jump while the radius next to
 /// them transitions.
 pub(crate) fn animate_geometry(layer: &CALayer, key: &NSString, apply: impl FnOnce()) {
+    animate_after(0.0, layer, key, apply);
+}
+
+/// [`animate_geometry`] once `delay` seconds have passed.
+fn animate_after(delay: f64, layer: &CALayer, key: &NSString, apply: impl FnOnce()) {
     if CATransaction::disableActions() {
         apply();
         return;
     }
     // From what is on screen now, mid-animation included.
     // SAFETY: the presentation layer is only read.
-    let presented = unsafe { layer.presentationLayer() };
-    let from = value(presented.as_deref().unwrap_or(layer), key);
+    let from = match unsafe { layer.presentationLayer() } {
+        Some(presented) => value(&presented, key),
+        None => crate::decor::shown(layer, key),
+    };
     apply();
     let (Some(from), Some(to)) = (from, value(layer, key)) else {
         return;
@@ -215,7 +225,12 @@ pub(crate) fn animate_geometry(layer: &CALayer, key: &NSString, apply: impl FnOn
     let (from, to) = between(from, to);
     let animation = match SPRING.get() {
         Some(spring) => {
-            let velocity = crate::spring::carried(layer, key, &from, &to);
+            // After a delay the value has stood still.
+            let velocity = if delay > 0.0 {
+                0.0
+            } else {
+                crate::spring::carried(layer, key, &from, &to)
+            };
             spring_change(key, &from, &to, spring, velocity)
         }
         None => change(
@@ -226,7 +241,35 @@ pub(crate) fn animate_geometry(layer: &CALayer, key: &NSString, apply: impl FnOn
             CATransaction::animationTimingFunction().as_deref(),
         ),
     };
+    delayed(&animation, delay);
     layer.addAnimation_forKey(&animation, Some(key));
+}
+
+/// Lets `animation` begin in `delay` seconds, if any, and show its first
+/// value until then.
+fn delayed(animation: &CABasicAnimation, delay: f64) {
+    if delay > 0.0 {
+        animation.setBeginTime(CACurrentMediaTime() + delay);
+        // SAFETY: an immutable Core Animation constant.
+        animation.setFillMode(unsafe { kCAFillModeBackwards });
+    }
+}
+
+/// [`animate_geometry`] where the transition restyling the view now animates
+/// `group` ([`transitions`]), after its delay; else `apply` holds at once.
+pub(crate) fn animate_in(group: u8, layer: &CALayer, key: &NSString, apply: impl FnOnce()) {
+    let apply = || crate::decor::quiet(apply);
+    if transitions(group) {
+        animate_after(DELAY.get(), layer, key, apply);
+    } else {
+        apply();
+    }
+}
+
+/// Leaves `group` out of what the transition restyling the view now animates
+/// on the view's own layer: other layers draw it, and move by themselves.
+pub(crate) fn leave_out(group: u8) {
+    PROPS.set(TransitionProps(PROPS.get().0 & !group));
 }
 
 /// Runs `apply` (which restyles the view) so that the changes animate
@@ -253,13 +296,18 @@ pub(crate) fn transition(view: &UIView, t: &Transition, apply: impl FnOnce()) {
     CATransaction::setAnimationTimingFunction(Some(&curve));
     SPRING.set(spring);
     PROPS.set(t.properties);
+    let delay = t.delay as f64 / 1000.0;
+    DELAY.set(delay);
     apply();
-    PROPS.set(TransitionProps(0));
+    let left = self::keys(PROPS.replace(TransitionProps(0)));
     SPRING.set(None);
+    DELAY.set(0.0);
     CATransaction::commit();
-    // SAFETY: a plain clock read.
-    let now = objc2_quartz_core::CACurrentMediaTime();
     for (key, from) in keys.iter().zip(before) {
+        if !left.contains(key) {
+            layer.removeAnimationForKey(key);
+            continue;
+        }
         let (Some(from), Some(to)) = (from, value(&layer, key)) else {
             continue;
         };
@@ -269,7 +317,7 @@ pub(crate) fn transition(view: &UIView, t: &Transition, apply: impl FnOnce()) {
         let a = match spring {
             Some(spring) => {
                 // After a delay the value has stood still.
-                let velocity = if t.delay > 0.0 {
+                let velocity = if delay > 0.0 {
                     0.0
                 } else {
                     crate::spring::carried(&layer, key, &from, &to)
@@ -278,11 +326,7 @@ pub(crate) fn transition(view: &UIView, t: &Transition, apply: impl FnOnce()) {
             }
             None => change(key, &from, &to, duration, Some(&curve)),
         };
-        if t.delay > 0.0 {
-            a.setBeginTime(now + t.delay as f64 / 1000.0);
-            // SAFETY: an immutable Core Animation constant.
-            a.setFillMode(unsafe { kCAFillModeBackwards });
-        }
+        delayed(&a, delay);
         layer.addAnimation_forKey(&a, Some(key));
     }
 }

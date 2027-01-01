@@ -3,7 +3,9 @@
 //!
 //! The cheap path is the view's own layer: `cornerRadius` + `maskedCorners`
 //! covers every shape whose rounded corners share one radius. Only corners
-//! with different radii need shape layers, and only a view that both clips
+//! with different radii need shape layers (and, until a transition of them
+//! ends, corners it can't move with `cornerRadius` alone: `maskedCorners`
+//! change at once), and only a view that both clips
 //! its children and draws outside its bounds (an outer box shadow, an
 //! outline) needs an extra content view (clipping a layer also clips what it
 //! draws outside).
@@ -12,9 +14,10 @@
 //! content. Known limits: scroll views and lists take one radius (the
 //! largest); a `<text>` with different radii is masked.
 
+use block2::RcBlock;
 use nsh_core::{
     BorderStyle, Borders, Color, CornerRadii, ImageRendering, ObjectPosition, Points, ResizeMode,
-    SharedResize, ViewStyle,
+    SharedResize, TransitionProps, ViewStyle,
     geometry::{Point, Size, px, size},
 };
 pub(crate) use nsh_platform_apple::outline::{add_rounded, inset, rounded};
@@ -25,13 +28,14 @@ use nsh_platform_apple::{
 use objc2::{
     MainThreadMarker, MainThreadOnly, Message, msg_send, rc::Retained, runtime::AnyObject,
 };
-use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
-use objc2_core_graphics::{CGColor, CGImage};
+use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
+use objc2_core_graphics::{CGColor, CGImage, CGMutablePath};
 use objc2_foundation::{NSArray, NSNumber, NSString, NSValue, ns_string};
 use objc2_quartz_core::{
-    CAAnimation, CABasicAnimation, CACornerMask, CAGradientLayer, CALayer, CAMediaTiming,
-    CAShapeLayer, CASpringAnimation, CATransaction, CATransform3D, kCACornerCurveCircular,
-    kCACornerCurveContinuous, kCAFilterLinear, kCAFilterNearest, kCAGravityResize,
+    CAAnimation, CABasicAnimation, CACornerMask, CACurrentMediaTime, CAGradientLayer, CALayer,
+    CAMediaTiming, CAShapeLayer, CASpringAnimation, CATransaction, CATransform3D,
+    kCACornerCurveCircular, kCACornerCurveContinuous, kCAFilterLinear, kCAFilterNearest,
+    kCAGravityResize,
 };
 use objc2_ui_kit::{
     NSValueUIGeometryExtensions as _, UIBezierPath, UIColor, UIImage, UIView, UIViewAutoresizing,
@@ -43,6 +47,43 @@ use objc2_ui_kit::{
 const BEHIND: CGFloat = -1024.0;
 const BORDER_BEHIND: CGFloat = BEHIND + 1.0;
 const IN_FRONT: CGFloat = 1024.0;
+
+/// The corners of a box, for the layers that draw it.
+#[derive(Clone, Copy)]
+pub(crate) struct Corners {
+    /// Their radii, fitted to the box.
+    pub(crate) radii: CornerRadii,
+    /// Shapes draw them even if they share a radius ([`Decor::reshape`]).
+    pub(crate) reshape: bool,
+    /// What the layers' own corners showed until now: where a shape made for
+    /// the transition under way starts.
+    pub(crate) from: Option<CornerRadii>,
+}
+
+impl Corners {
+    /// The radius the layers round their own corners by, if they draw them.
+    pub(crate) fn shared(&self) -> Option<CGFloat> {
+        let shared = self.radii.shared().filter(|_| !self.reshape);
+        shared.map(|r| r.0 as CGFloat)
+    }
+
+    /// Sets what `layer` draws or clips to: `outline`, of these corners. A
+    /// transition of the corners takes it there.
+    pub(crate) fn shape(
+        &self,
+        layer: &CAShapeLayer,
+        outline: impl Fn(CornerRadii) -> CFRetained<CGMutablePath>,
+    ) {
+        if let Some(from) = self.from
+            && layer.path().is_none()
+        {
+            layer.setPath(Some(&outline(from)));
+        }
+        crate::interaction::animate_in(TransitionProps::SHAPE, layer, ns_string!("path"), || {
+            layer.setPath(Some(&outline(self.radii)))
+        });
+    }
+}
 
 /// What a native view is, as far as decoration goes.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -110,6 +151,13 @@ pub(crate) struct Decor {
     front_overlay: Option<Retained<CALayer>>,
     /// The shapes depend on the view's size: update them on resize.
     sized: bool,
+    /// Shapes draw the corners, not the layer itself.
+    shaped: bool,
+    /// Shapes draw corners the layer's own would do for, until a transition
+    /// has brought them there ([`Decor::reshape`]): called once it has.
+    reshaping: Option<RcBlock<dyn Fn()>>,
+    /// The size the shapes were made for.
+    size: CGSize,
     /// The style's radius for the corners the layer draws itself. They get
     /// it only where they have room for it.
     radius: f32,
@@ -498,20 +546,85 @@ impl Decor {
         background: Color,
         mtm: MainThreadMarker,
     ) {
-        quiet(|| self.apply_quietly(view, kind, style, background, mtm));
+        // Corners on their way would show a box that took another size at
+        // once at its old one until they are there.
+        let resized = self.size != view.bounds().size;
+        if self.reshaping.is_some() {
+            let mut moving = false;
+            for shape in self.shapes() {
+                let path = ns_string!("path");
+                if resized {
+                    shape.removeAnimationForKey(path);
+                }
+                // SAFETY: a plain getter.
+                moving |= unsafe { shape.animationForKey(path) }.is_some();
+            }
+            if !moving {
+                self.reshaping = None;
+            }
+        }
+        quiet(|| self.apply_quietly(view, kind, style, background, None, mtm));
     }
 
     /// Like [`Decor::apply`], letting the current transaction animate the
-    /// changes of the extra layers (transitions).
+    /// changes of the extra layers (transitions). Shapes may have to draw the
+    /// corners meanwhile: `arrived` is called at the end, to apply the style
+    /// again without them.
     pub(crate) fn apply_animated(
         &mut self,
         view: &UIView,
         kind: Kind,
         style: &ViewStyle,
         background: Color,
+        arrived: impl Fn() + 'static,
         mtm: MainThreadMarker,
     ) {
-        self.apply_quietly(view, kind, style, background, mtm);
+        let (reshape, from) = self.reshape(view, kind, style);
+        self.reshaping = reshape.then(|| RcBlock::new(arrived));
+        self.call_arrived();
+        self.apply_quietly(view, kind, style, background, from, mtm);
+    }
+
+    /// Whether shapes draw the corners of `style` while a transition takes
+    /// them there, though the layer's own would do: it has one radius to move,
+    /// so it can't show corners whose radii differ on their way to ones that
+    /// share theirs, and which of its corners are round changes at once. With
+    /// what its own corners show now, if they drew them so far.
+    fn reshape(&self, view: &UIView, kind: Kind, style: &ViewStyle) -> (bool, Option<CornerRadii>) {
+        // A text is masked to its shape, with what it draws past its box, and
+        // a backdrop takes no mask.
+        if !crate::interaction::transitions(TransitionProps::SHAPE)
+            || !matches!(kind, Kind::View | Kind::Image)
+            || crate::visual::has_backdrop(style)
+        {
+            return (false, None);
+        }
+        let to = style.radii();
+        if self.shaped {
+            return (to.shared().is_some(), None);
+        }
+        let (w, h) = (view.bounds().size.width, view.bounds().size.height);
+        let from = layer_radii(&presented(&view.layer())).fit(size(px(w as f32), px(h as f32)));
+        let moves = !from.is_zero() && corner_mask(&from) != corner_mask(&to);
+        let reshape = to.shared().is_some() && moves;
+        (reshape, (reshape || to.shared().is_none()).then_some(from))
+    }
+
+    /// Has the current transaction call [`Decor::reshaping`] once the
+    /// animations it gets from here on have ended.
+    fn call_arrived(&self) {
+        if let Some(arrived) = &self.reshaping {
+            // SAFETY: a block for the main thread, where transactions of views
+            // are made.
+            unsafe { CATransaction::setCompletionBlock(Some(arrived)) };
+        }
+    }
+
+    /// The shapes that draw the corners.
+    fn shapes(&self) -> impl Iterator<Item = Retained<CAShapeLayer>> {
+        let own = [&self.fill, &self.stroke, &self.mask, &self.image_mask];
+        let own = own.into_iter().flatten().chain(&self.ring).cloned();
+        own.chain(self.visual.gradient_masks())
     }
 
     /// Like [`Decor::apply`] once `view` was resized in a UIKit animation
@@ -538,7 +651,11 @@ impl Decor {
         let is_edge = |l: &CALayer| l.downcast_ref().is_some_and(gradient_layer::is_edge);
         let before = self.sized_values(view, &layer);
         let edges: Vec<bool> = before.iter().map(|(l, ..)| is_edge(l)).collect();
+        // Corners on their way go on along with the resize.
+        self.size = view.bounds().size;
         self.apply(view, kind, style, background, mtm);
+        CATransaction::begin();
+        self.call_arrived();
         for ((l, key, from), was_edge) in before.into_iter().zip(edges) {
             // The ends of a gradient drawn as an edge at only one of the two
             // sizes are around that edge there, and those of its whole line at
@@ -590,6 +707,7 @@ impl Decor {
                 move_picture(g, &a);
             }
         }
+        CATransaction::commit();
     }
 
     /// The values the layers drawn at the view's size show now, by layer
@@ -666,6 +784,7 @@ impl Decor {
         kind: Kind,
         style: &ViewStyle,
         background: Color,
+        from: Option<CornerRadii>,
         mtm: MainThreadMarker,
     ) {
         let layer = view.layer();
@@ -697,6 +816,11 @@ impl Decor {
         // paths are not reshaped on resize.
         let raw = style.radii();
         let radii = raw.fit(size(px(w), px(h)));
+        let corners = Corners {
+            radii,
+            reshape: self.reshaping.is_some(),
+            from,
+        };
         let borders = &style.borders;
         // Sides that differ are drawn as colored rings; equal sides by the
         // layer's border or a stroke.
@@ -710,11 +834,15 @@ impl Decor {
 
         // Corners sharing one radius are drawn by the layer itself. Scroll
         // views always do so (their sublayers scroll): the largest radius
-        // stands in for the others.
-        let shared = raw.shared().map(|r| r.0).or_else(|| {
+        // stands in for the others. Shapes draw the others, and those a
+        // transition moves as a layer can't ([`Decor::reshape`]).
+        let shared = raw.shared().filter(|_| !corners.reshape).map(|r| r.0);
+        let shared = shared.or_else(|| {
             (kind == Kind::Scroll).then(|| raw.to_array().into_iter().fold(0.0, |m, r| r.0.max(m)))
         });
-        let corners = corner_mask(&raw);
+        self.shaped = shared.is_none();
+        self.size = bounds.size;
+        let rounded_corners = corner_mask(&raw);
         let outside = crate::visual::draws_outside(style);
         // A clip path's mask takes the view's own layer, so the children
         // clip in the content view.
@@ -763,7 +891,9 @@ impl Decor {
         if shared.is_some_and(|r| r > 0.0 && (w == 0.0 || r >= half)) {
             self.sized = true;
         }
-        set_corners(&layer, r, corners, raw.continuous);
+        // What the layer shows so far, for the shapes that take over from it.
+        let before = from.map(|_| presented(&layer));
+        set_corners(&layer, r, rounded_corners, raw.continuous);
 
         // A scroll view's sublayers scroll with its content: viewport-fixed
         // decorations go into back / front overlays that `NshScrollView` keeps
@@ -806,9 +936,11 @@ impl Decor {
             (true, None) => {
                 let f = CAShapeLayer::new();
                 f.setZPosition(BEHIND);
+                f.setFillColor(before.as_ref().and_then(|l| l.backgroundColor()).as_deref());
                 fill_paint.insertSublayer_atIndex(&f, 0);
                 self.fill = Some(f);
                 layer.setBackgroundColor(None);
+                layer.removeAnimationForKey(ns_string!("backgroundColor"));
             }
             (false, Some(f)) => {
                 f.removeFromSuperlayer();
@@ -819,9 +951,16 @@ impl Decor {
         if let Some(f) = &self.fill {
             crate::visual::ensure_parent(&fill_paint, f);
             f.setFrame(local);
-            f.setPath(Some(&rounded(local, radii)));
+            corners.shape(f, |r| rounded(local, r));
+            crate::interaction::animate_in(
+                TransitionProps::COLORS,
+                f,
+                ns_string!("fillColor"),
+                || f.setFillColor(cg_color(background).as_deref()),
+            );
+        } else {
+            self.set_background(view, background);
         }
-        self.set_background(view, background);
 
         // Border: a stroke behind the children or for odd corners, else the
         // layer's own (on the content view when there is one, so the
@@ -832,6 +971,12 @@ impl Decor {
             (true, None) => {
                 let s = CAShapeLayer::new();
                 s.setFillColor(None);
+                if from.is_some() {
+                    let own = self.content.as_ref().map(|c| presented(&c.layer()));
+                    let own = own.as_ref().or(before.as_ref());
+                    s.setLineWidth(own.map_or(0.0, |l| l.borderWidth()));
+                    s.setStrokeColor(own.and_then(|l| l.borderColor()).as_deref());
+                }
                 border_paint.addSublayer(&s);
                 self.stroke = Some(s);
             }
@@ -851,19 +996,26 @@ impl Decor {
             });
             let half = (bw / 2.0) as CGFloat;
             s.setFrame(local);
-            s.setPath(Some(&rounded(
-                inset(local, half),
-                radii.inset(px(bw / 2.0)),
-            )));
-            s.setLineWidth(bw as CGFloat);
-            s.setStrokeColor(cg_color(bc).as_deref());
+            corners.shape(s, |r| rounded(inset(local, half), r.inset(px(bw / 2.0))));
+            crate::interaction::animate_in(
+                TransitionProps::SHAPE,
+                s,
+                ns_string!("lineWidth"),
+                || s.setLineWidth(bw as CGFloat),
+            );
+            crate::interaction::animate_in(
+                TransitionProps::COLORS,
+                s,
+                ns_string!("strokeColor"),
+                || s.setStrokeColor(cg_color(bc).as_deref()),
+            );
             border_parts::set_dashes(s, borders.style, bw as CGFloat);
         }
         self.set_ring(
             border_paint.as_ref(),
             ring.then_some(borders),
             local,
-            radii,
+            &corners,
             border_behind,
         );
         let ca_border = border && !stroke;
@@ -880,18 +1032,20 @@ impl Decor {
                 layer.setBorderWidth(0.0);
                 c.setFrame(local);
                 let cl = c.layer();
-                crate::interaction::animate_geometry(&cl, ns_string!("cornerRadius"), || {
-                    set_corners(&cl, r, corners, raw.continuous);
-                });
                 match shared {
                     Some(_) => {
+                        let key = ns_string!("cornerRadius");
+                        crate::interaction::animate_geometry(&cl, key, || {
+                            set_corners(&cl, r, rounded_corners, raw.continuous);
+                        });
                         cl.setMasksToBounds(true);
                         // SAFETY: clearing the mask.
                         unsafe { cl.setMask(None) };
                     }
                     None => {
+                        square(&cl);
                         cl.setMasksToBounds(false);
-                        let m = shape_mask(&mut self.mask, local, radii);
+                        let m = shape_mask(&mut self.mask, local, &corners);
                         // SAFETY: a mask layer owned by this decoration.
                         unsafe { cl.setMask(Some(&m)) };
                     }
@@ -909,7 +1063,7 @@ impl Decor {
                 kind == Kind::Scroll || (style.overflow_hidden && shared.is_some() && !glass);
             layer.setMasksToBounds(clips);
             if mask {
-                let m = shape_mask(&mut self.mask, local, radii);
+                let m = shape_mask(&mut self.mask, local, &corners);
                 // SAFETY: a mask layer owned by this decoration.
                 unsafe { layer.setMask(Some(&m)) };
             } else if let Some(prev) = self.mask.take()
@@ -930,13 +1084,14 @@ impl Decor {
             image.setFrame(local);
             // In the same transaction as the image layer's frame.
             self.fit_contents();
-            set_corners(image, r, corners, raw.continuous);
             if shared.is_some() {
+                set_corners(image, r, rounded_corners, raw.continuous);
                 // SAFETY: clearing the mask.
                 unsafe { image.setMask(None) };
                 self.image_mask = None;
             } else {
-                let m = shape_mask(&mut self.image_mask, local, radii);
+                square(image);
+                let m = shape_mask(&mut self.image_mask, local, &corners);
                 // SAFETY: a mask layer owned by this decoration.
                 unsafe { image.setMask(Some(&m)) };
             }
@@ -961,7 +1116,7 @@ impl Decor {
             self.glass.as_deref(),
             style,
             local,
-            radii,
+            corners,
             self.back_overlay.as_deref(),
             self.front_overlay.as_deref(),
             kind,
@@ -976,6 +1131,9 @@ impl Decor {
                 backdrop.as_deref(),
             );
         }
+        if self.shaped {
+            crate::interaction::leave_out(TransitionProps::SHAPE);
+        }
     }
 
     /// Draws borders with differing sides: solid ones as the ring between
@@ -987,7 +1145,7 @@ impl Decor {
         layer: &CALayer,
         borders: Option<&Borders>,
         local: CGRect,
-        radii: CornerRadii,
+        corners: &Corners,
         behind: bool,
     ) {
         let Some(b) = borders else {
@@ -1006,7 +1164,6 @@ impl Decor {
             }
             self.stroked = !solid;
         }
-        let ring = solid.then(|| outline::ring(local, radii, widths));
         let mut used = 0;
         for (i, &color) in b.colors.iter().enumerate() {
             // The solid sides of one color share the layer of the first: no
@@ -1032,8 +1189,8 @@ impl Decor {
             r.setZPosition(if behind { BORDER_BEHIND } else { IN_FRONT });
             r.setFrame(local);
             let paint = cg_color(color);
-            if let Some(ring) = &ring {
-                r.setPath(Some(ring));
+            if solid {
+                corners.shape(r, |radii| outline::ring(local, radii, widths));
                 r.setFillColor(paint.as_deref());
                 if b.colors.iter().all(|&c| c == color) {
                     // SAFETY: clearing the mask.
@@ -1043,7 +1200,7 @@ impl Decor {
                     border_parts::set_mask(r, local, &parts_path(w, h, widths, sides));
                 }
             } else {
-                border_parts::stroke_side(r, local, radii, b, i);
+                border_parts::stroke_side(r, local, corners.radii, b, i);
                 r.setStrokeColor(paint.as_deref());
             }
         }
@@ -1200,15 +1357,23 @@ fn sized_keys() -> [&'static NSString; 7] {
 }
 
 /// What `layer` shows for `key`: a running animation's value, else the
-/// model's (`None`: a key the layer does not have).
-fn shown(layer: &CALayer, key: &NSString) -> Option<Retained<AnyObject>> {
+/// model's (`None`: a key the layer does not have). A layer that has had no
+/// frame yet has no presentation copy: it will show where an animation that has
+/// not begun does.
+pub(crate) fn shown(layer: &CALayer, key: &NSString) -> Option<Retained<AnyObject>> {
     // SAFETY: a plain getter.
-    let running = unsafe { layer.animationForKey(key) }.is_some();
+    let Some(running) = (unsafe { layer.animationForKey(key) }) else {
+        return crate::interaction::value(layer, key);
+    };
     // SAFETY: the presentation copy is only read.
-    let presented = running
-        .then(|| unsafe { layer.presentationLayer() })
-        .flatten();
-    crate::interaction::value(presented.as_deref().unwrap_or(layer), key)
+    if let Some(presented) = unsafe { layer.presentationLayer() } {
+        return crate::interaction::value(&presented, key);
+    }
+    let running = running.downcast::<CABasicAnimation>().ok();
+    let waits = |a: &CABasicAnimation| a.beginTime() == 0.0 || a.beginTime() > CACurrentMediaTime();
+    let begins = running.filter(|a| !a.isAdditive() && waits(a));
+    let begins = begins.and_then(|a| a.fromValue());
+    begins.or_else(|| crate::interaction::value(layer, key))
 }
 
 /// The animation UIKit just gave `layer`'s frame: its timing is what the
@@ -1333,7 +1498,12 @@ pub(crate) fn clip_to_box(
             None => {
                 set_corners(layer, 0.0, corner_mask(&raw), raw.continuous);
                 layer.setMasksToBounds(false);
-                let shape = shape_mask(mask, local, raw.fit(size(px(w), px(h))));
+                let corners = Corners {
+                    radii: raw.fit(size(px(w), px(h))),
+                    reshape: false,
+                    from: None,
+                };
+                let shape = shape_mask(mask, local, &corners);
                 // SAFETY: a mask layer owned by the caller's `mask`.
                 unsafe { layer.setMask(Some(&shape)) };
             }
@@ -1344,12 +1514,19 @@ pub(crate) fn clip_to_box(
 fn shape_mask(
     slot: &mut Option<Retained<CAShapeLayer>>,
     rect: CGRect,
-    radii: CornerRadii,
+    corners: &Corners,
 ) -> Retained<CAShapeLayer> {
     let mask = slot.get_or_insert_with(CAShapeLayer::new).clone();
     mask.setFrame(rect);
-    mask.setPath(Some(&rounded(rect, radii)));
+    corners.shape(&mask, |r| rounded(rect, r));
     mask
+}
+
+/// What `layer` shows now, mid-animation included: its model before it is on
+/// screen.
+fn presented(layer: &CALayer) -> Retained<CALayer> {
+    // SAFETY: the presentation copy is only read.
+    unsafe { layer.presentationLayer() }.unwrap_or_else(|| layer.retain())
 }
 
 /// The corners a shared radius applies to (UIKit layers are y-down: min Y is
@@ -1503,6 +1680,13 @@ pub(crate) fn set_corners(layer: &CALayer, r: CGFloat, corners: CACornerMask, co
     });
 }
 
+/// Leaves the corners of `layer` to a shape that draws or masks it, at once:
+/// its own on their way would cut into that.
+pub(crate) fn square(layer: &CALayer) {
+    quiet(|| layer.setCornerRadius(0.0));
+    layer.removeAnimationForKey(ns_string!("cornerRadius"));
+}
+
 fn ui_color(color: Color) -> Option<Retained<UIColor>> {
     if color.is_transparent() {
         return None;
@@ -1523,10 +1707,9 @@ mod tests {
     use nsh_core::{BoxShadow, Effects, Style, StyleValue};
     use nsh_platform_apple::canvas_image::bitmap_context;
     use objc2_core_graphics::{CGBitmapContextGetData, CGPath};
-    use objc2_quartz_core::CACurrentMediaTime;
 
     use super::*;
-    use crate::test_tree::TestTree;
+    use crate::test_tree::{Alone, TestTree};
 
     #[test]
     fn scroll_masks_stay_in_the_viewport() {
@@ -2278,6 +2461,325 @@ mod tests {
                     );
                 }
                 CATransaction::flush();
+            }
+        }
+    }
+
+    /// A style with `radii` (top left, top right, bottom right, bottom left).
+    fn rounded_style(radii: [f32; 4], background: Color) -> ViewStyle {
+        let [a, b, c, d] = radii.map(|r| Some(px(r)));
+        ViewStyle {
+            background_color: background,
+            corner_radius: nsh_core::geometry::Corners {
+                top_left: a,
+                top_right: b,
+                bottom_right: c,
+                bottom_left: d,
+            },
+            ..ViewStyle::default()
+        }
+    }
+
+    /// Restyles `view` in a transition that begins after `delay` milliseconds
+    /// and is so long that it is under way for the whole test.
+    fn restyle(
+        decor: &mut Decor,
+        view: &UIView,
+        kind: Kind,
+        style: &ViewStyle,
+        delay: f32,
+        mtm: MainThreadMarker,
+    ) {
+        let mut t = nsh_core::Transition::default();
+        t.duration = 100_000.0;
+        t.delay = delay;
+        crate::interaction::transition(view, &t, || {
+            decor.apply_animated(view, kind, style, style.background_color, || {}, mtm);
+        });
+    }
+
+    /// Where the running animation of `layer`'s `key` begins and ends.
+    fn ends_of(layer: &CALayer, key: &NSString) -> Option<[Retained<AnyObject>; 2]> {
+        // SAFETY: a plain getter.
+        let a = unsafe { layer.animationForKey(key) }?;
+        let a = a.downcast::<CABasicAnimation>().ok()?;
+        Some([a.fromValue()?, a.toValue()?])
+    }
+
+    /// Whether the shape `layer` goes from one outline to the other.
+    fn goes(layer: &CAShapeLayer, from: &CGPath, to: &CGPath) -> bool {
+        let object = |p: &CGPath| {
+            // SAFETY: a path is an Objective-C object.
+            unsafe { Retained::retain(std::ptr::from_ref(p).cast_mut().cast::<AnyObject>()) }
+                .expect("a path")
+        };
+        let (from, to) = crate::interaction::between(object(from), object(to));
+        let path = crate::spring::foundation;
+        ends_of(layer, ns_string!("path"))
+            .is_some_and(|[a, b]| path(&a) == path(&from) && path(&b) == path(&to))
+    }
+
+    /// One radius on all corners or on some is the layer's own, and its
+    /// `maskedCorners` change at once. So shapes show a transition that
+    /// changes which corners are round, or that goes from or to corners of
+    /// different radii, and the layer draws its own again once they are there.
+    #[test]
+    fn corners_that_change_move_in_a_transition() {
+        // SAFETY: the views live on this test thread alone, in no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let local = CGRect::new(CGPoint::ZERO, CGSize::new(200.0, 100.0));
+        let (top, all, bottom, none) = (
+            [20.0, 20.0, 0.0, 0.0],
+            [20.0; 4],
+            [0.0, 0.0, 20.0, 20.0],
+            [0.0; 4],
+        );
+        let (odd, other) = ([30.0, 30.0, 10.0, 10.0], [10.0, 10.0, 30.0, 30.0]);
+        for (from, to, by_shapes) in [
+            (top, all, true),
+            (top, bottom, true),
+            (top, none, true),
+            (odd, other, true),
+            (odd, all, true),
+            (all, odd, true),
+            (none, odd, true),
+            (none, top, false),
+            (all, none, false),
+        ] {
+            for (kind, clips) in [
+                (Kind::View, false),
+                (Kind::View, true),
+                (Kind::Image, false),
+            ] {
+                let case = format!("{from:?} to {to:?}, clips {clips}");
+                let view = UIView::new(mtm);
+                let tree = TestTree::new();
+                tree.hold(&view.layer());
+                view.setBounds(local);
+                let style = |radii| ViewStyle {
+                    overflow_hidden: clips,
+                    ..rounded_style(radii, Color::BLACK)
+                };
+                let (old, new) = (style(from), style(to));
+                let mut decor = match kind {
+                    Kind::Image => Decor::for_image(),
+                    _ => Decor::default(),
+                };
+                decor.apply(&view, kind, &old, Color::BLACK, mtm);
+                CATransaction::flush();
+                let _alone = Alone::new();
+                restyle(&mut decor, &view, kind, &new, 0.0, mtm);
+
+                let radius = ends_of(&view.layer(), ns_string!("cornerRadius"));
+                assert_eq!(radius.is_some(), !by_shapes, "{case}: the layer's own");
+                let shapes: Vec<_> = decor.shapes().collect();
+                let count = match (by_shapes, kind == Kind::Image || clips) {
+                    (false, _) => 0,
+                    (true, false) => 1,
+                    (true, true) => 2,
+                };
+                assert_eq!(shapes.len(), count, "{case}");
+                let outline = |radii| rounded(local, style(radii).radii());
+                for shape in &shapes {
+                    assert!(goes(shape, &outline(from), &outline(to)), "{case}");
+                }
+
+                // There, the layer draws one radius itself.
+                for shape in shapes {
+                    shape.removeAllAnimations();
+                }
+                decor.apply(&view, kind, &new, Color::BLACK, mtm);
+                if to != odd && to != other {
+                    assert_eq!(decor.shapes().count(), 0, "{case}: no shapes at rest");
+                    assert_eq!(layer_radii(&view.layer()), new.radii(), "{case}");
+                }
+            }
+        }
+    }
+
+    /// Another change on the way starts from the outline that shows then, and
+    /// the shapes stay until it has arrived.
+    #[test]
+    fn corners_on_their_way_turn_around() {
+        // SAFETY: the view lives on this test thread alone, in no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let (top, all) = ([20.0, 20.0, 0.0, 0.0], [20.0; 4]);
+        let local = CGRect::new(CGPoint::ZERO, CGSize::new(200.0, 100.0));
+        let view = UIView::new(mtm);
+        let tree = TestTree::new();
+        tree.hold(&view.layer());
+        view.setBounds(local);
+        let [top, all] = [top, all].map(|radii| rounded_style(radii, Color::BLACK));
+        let mut decor = Decor::default();
+        decor.apply(&view, Kind::View, &top, Color::BLACK, mtm);
+        CATransaction::flush();
+        let _alone = Alone::new();
+        restyle(&mut decor, &view, Kind::View, &all, 0.0, mtm);
+        let fill = decor.fill.clone().expect("a shape");
+        restyle(&mut decor, &view, Kind::View, &top, 0.0, mtm);
+        // The end of the first transition.
+        decor.apply(&view, Kind::View, &top, Color::BLACK, mtm);
+        assert_eq!(decor.fill.as_ref(), Some(&fill), "the same shape");
+        // It had not left the outline it began at, so it stays there.
+        let outline = |style: &ViewStyle| rounded(local, style.radii());
+        let path = fill.path().expect("a path");
+        assert!(CGPath::equal_to_path(Some(&path), Some(&outline(&top))));
+
+        // Under way, the shapes stay as it ends.
+        restyle(&mut decor, &view, Kind::View, &all, 0.0, mtm);
+        decor.apply(&view, Kind::View, &all, Color::BLACK, mtm);
+        assert!(decor.fill.is_some());
+        assert!(goes(&fill, &outline(&top), &outline(&all)));
+    }
+
+    /// Until a transition's delay has passed, its shapes show what it starts
+    /// from, a resize in between included.
+    #[test]
+    fn corners_wait_for_the_delay_of_their_transition() {
+        // SAFETY: the view lives on this test thread alone, in no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let sized = |height| CGRect::new(CGPoint::ZERO, CGSize::new(200.0, height));
+        let view = UIView::new(mtm);
+        let tree = TestTree::new();
+        tree.hold(&view.layer());
+        view.setBounds(sized(100.0));
+        let (red, blue) = (Color(0xff00_00ff), Color(0x0000_ffff));
+        let (top, all) = ([20.0, 20.0, 0.0, 0.0], [20.0; 4]);
+        let (old, new) = (rounded_style(top, red), rounded_style(all, blue));
+        let mut decor = Decor::default();
+        decor.apply(&view, Kind::View, &old, red, mtm);
+        CATransaction::flush();
+        let _alone = Alone::new();
+        restyle(&mut decor, &view, Kind::View, &new, 50_000.0, mtm);
+        let fill = decor.fill.clone().expect("a shape");
+        for key in ["path", "fillColor"] {
+            // SAFETY: a plain getter.
+            let a = unsafe { fill.animationForKey(&NSString::from_str(key)) };
+            let a = a.unwrap_or_else(|| panic!("{key} moves"));
+            assert!(a.beginTime() > CACurrentMediaTime(), "{key} waits");
+            // SAFETY: an immutable Core Animation constant.
+            let backwards = unsafe { objc2_quartz_core::kCAFillModeBackwards };
+            assert_eq!(&*a.fillMode(), backwards, "{key} shows its start");
+        }
+
+        view.setBounds(sized(300.0));
+        let key = ns_string!("bounds.size");
+        let resize = CABasicAnimation::animationWithKeyPath(Some(key));
+        resize.setDuration(50_000.0);
+        view.layer().addAnimation_forKey(&resize, Some(key));
+        decor.apply_along(&view, Kind::View, &new, blue, mtm);
+        let outline = |r, radii| rounded(r, rounded_style(radii, blue).radii());
+        let (from, to) = (outline(sized(100.0), top), outline(sized(300.0), all));
+        assert!(goes(&fill, &from, &to));
+    }
+
+    /// The shapes that take over from the layer's own corners start with its
+    /// colors and its border too, so those don't jump either.
+    #[test]
+    fn colors_move_on_when_shapes_draw_the_corners() {
+        // SAFETY: the view lives on this test thread alone, in no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let view = UIView::new(mtm);
+        let tree = TestTree::new();
+        tree.hold(&view.layer());
+        view.setBounds(CGRect::new(CGPoint::ZERO, CGSize::new(200.0, 100.0)));
+        let style = |radii, background, width, color| {
+            let mut style = ViewStyle {
+                overflow_hidden: true,
+                ..rounded_style(radii, background)
+            };
+            style.borders.widths = nsh_core::geometry::Edges::all(px(width));
+            style.borders.colors = [color; 4];
+            style
+        };
+        let (red, blue) = (Color(0xff00_00ff), Color(0x0000_ffff));
+        let old = style([20.0, 20.0, 0.0, 0.0], red, 2.0, blue);
+        let new = style([20.0; 4], blue, 6.0, red);
+        let mut decor = Decor::default();
+        decor.apply(&view, Kind::View, &old, red, mtm);
+        CATransaction::flush();
+        let _alone = Alone::new();
+        restyle(&mut decor, &view, Kind::View, &new, 0.0, mtm);
+
+        let layer = view.layer();
+        for key in ["cornerRadius", "borderWidth", "backgroundColor"] {
+            let own = ends_of(&layer, &NSString::from_str(key));
+            assert!(own.is_none(), "{key} is the shapes' now");
+        }
+        let color = |c| {
+            let c = cg_color(c).expect("a color");
+            // SAFETY: a color is an Objective-C object.
+            unsafe { Retained::retain(Retained::as_ptr(&c).cast_mut().cast::<AnyObject>()) }
+                .expect("a color")
+        };
+        let (fill, stroke) = (decor.fill.as_ref().unwrap(), decor.stroke.as_ref().unwrap());
+        let number = |n| {
+            Retained::into_super(Retained::into_super(Retained::into_super(
+                NSNumber::new_f64(n),
+            )))
+        };
+        for (shape, key, from, to) in [
+            (fill, ns_string!("fillColor"), color(red), color(blue)),
+            (stroke, ns_string!("strokeColor"), color(blue), color(red)),
+            (stroke, ns_string!("lineWidth"), number(2.0), number(6.0)),
+        ] {
+            let [a, b] = ends_of(shape, key).unwrap_or_else(|| panic!("{key} moves"));
+            let same = crate::spring::foundation;
+            assert!(same(&a) == same(&from) && same(&b) == same(&to), "{key}");
+        }
+    }
+
+    /// Corners on their way go on along with a resize that is animated, and
+    /// arrive with one that isn't: a shape on its way would show the old size.
+    #[test]
+    fn corners_on_their_way_keep_to_the_size_of_their_box() {
+        // SAFETY: the view lives on this test thread alone, in no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let sized = |height| CGRect::new(CGPoint::ZERO, CGSize::new(200.0, height));
+        let (top, all) = ([20.0, 20.0, 0.0, 0.0], [20.0; 4]);
+        for animated in [true, false] {
+            // Shapes that have had no frame yet, and ones that are on screen.
+            for shown in [false, true] {
+                let case = format!("animated {animated}, shown {shown}");
+                let view = UIView::new(mtm);
+                let tree = TestTree::new();
+                tree.hold(&view.layer());
+                view.setBounds(sized(100.0));
+                let new = rounded_style(all, Color::BLACK);
+                let mut decor = Decor::default();
+                let old = rounded_style(top, Color::BLACK);
+                decor.apply(&view, Kind::View, &old, Color::BLACK, mtm);
+                CATransaction::flush();
+                if shown {
+                    let other = rounded_style([0.0, 0.0, 20.0, 20.0], Color::BLACK);
+                    restyle(&mut decor, &view, Kind::View, &other, 0.0, mtm);
+                    CATransaction::flush();
+                }
+                let _alone = Alone::new();
+                restyle(&mut decor, &view, Kind::View, &new, 0.0, mtm);
+
+                view.setBounds(sized(300.0));
+                if !animated {
+                    decor.apply(&view, Kind::View, &new, Color::BLACK, mtm);
+                    assert_eq!(decor.shapes().count(), 0, "{case}");
+                    assert_eq!(layer_radii(&view.layer()), new.radii(), "{case}");
+                    continue;
+                }
+                let key = ns_string!("bounds.size");
+                let resize = CABasicAnimation::animationWithKeyPath(Some(key));
+                resize.setDuration(50_000.0);
+                view.layer().addAnimation_forKey(&resize, Some(key));
+                decor.apply_along(&view, Kind::View, &new, Color::BLACK, mtm);
+                let fill = decor.fill.as_ref().expect("a shape");
+                let path = ns_string!("path");
+                let [from, to] = ends_of(fill, path).expect("still on its way");
+                assert_eq!(size_of(&from, path).height, 100.0, "{case}");
+                assert_eq!(size_of(&to, path).height, 300.0, "{case}");
+                if !shown {
+                    let outline = |r, radii| rounded(r, rounded_style(radii, Color::BLACK).radii());
+                    let (from, to) = (outline(sized(100.0), top), outline(sized(300.0), all));
+                    assert!(goes(fill, &from, &to), "{case}");
+                }
             }
         }
     }

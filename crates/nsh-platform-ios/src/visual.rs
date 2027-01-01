@@ -38,7 +38,7 @@ use objc2_ui_kit::{
     UIViewPropertyAnimator, UIVisualEffect, UIVisualEffectView,
 };
 
-use crate::decor::{Kind, cg_color, inset, rounded};
+use crate::decor::{Corners, Kind, cg_color, inset, rounded};
 
 /// Shadows sit below the background and the children.
 const SHADOW_Z: CGFloat = -2048.0;
@@ -549,6 +549,12 @@ pub(crate) fn filter_opacity(style: &ViewStyle) -> f32 {
 }
 
 impl Visual {
+    /// The shapes that draw the gradients' corners.
+    pub(crate) fn gradient_masks(&self) -> impl Iterator<Item = Retained<CAShapeLayer>> {
+        let masks = self.gradients.iter().filter_map(|g| g.mask());
+        masks.filter_map(|m| m.downcast().ok())
+    }
+
     /// The backdrop blur's view: a subview of the view itself, below its
     /// background, which stays there when the children move into a view of
     /// their own.
@@ -567,13 +573,14 @@ impl Visual {
         glass: Option<&UIView>,
         style: &ViewStyle,
         local: CGRect,
-        radii: CornerRadii,
+        corners: Corners,
         back: Option<&CALayer>,
         front: Option<&CALayer>,
         kind: Kind,
         mtm: MainThreadMarker,
     ) {
         let layer = view.layer();
+        let radii = corners.radii;
         let paint = glass.map_or_else(|| layer.clone(), |g| g.layer());
         // On a scroll view, viewport-fixed overlays replace the scrolling
         // `paint` / `layer` for the layers they hold (see `Decor`).
@@ -603,7 +610,7 @@ impl Visual {
         } else {
             effects.map_or(&[][..], |e| &e.background_images[..])
         };
-        self.set_gradients(back_paint, gradients, local, radii);
+        self.set_gradients(back_paint, gradients, local, &corners);
         self.set_outline(front_layer, style, local, radii);
         let brightness = filter_brightness(style);
         self.set_veil(front_layer, brightness, local, radii);
@@ -762,23 +769,23 @@ impl Visual {
         layer: &CALayer,
         gradients: &[Gradient],
         local: CGRect,
-        radii: CornerRadii,
+        corners: &Corners,
     ) {
         resize(&mut self.gradients, gradients.len(), layer, || {
             let g = CAGradientLayer::new();
             g.setZPosition(GRADIENT_Z);
             g
         });
-        let shared = radii.shared().map(|r| r.0);
+        let radii = corners.radii;
         // CSS order is top first.
         for (g, gradient) in self.gradients.iter().zip(gradients.iter().rev()) {
             ensure_parent(layer, g);
             g.setFrame(local);
-            match shared {
+            match corners.shared() {
                 Some(r) => {
                     crate::decor::set_corners(
                         g,
-                        r as CGFloat,
+                        r,
                         crate::decor::corner_mask(&radii),
                         radii.continuous,
                     );
@@ -787,11 +794,11 @@ impl Visual {
                     unsafe { g.setMask(None) };
                 }
                 None => {
-                    g.setCornerRadius(0.0);
+                    crate::decor::square(g);
                     g.setMasksToBounds(false);
                     let mask = mask_layer(g);
                     mask.setFrame(local);
-                    mask.setPath(Some(&rounded(local, radii)));
+                    corners.shape(&mask, |r| rounded(local, r));
                 }
             }
             shape_gradient(g, gradient, local.size);

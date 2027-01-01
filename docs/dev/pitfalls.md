@@ -370,6 +370,10 @@ Things that were found the hard way. Read the section of the area you change bef
   animating radius they jump to the new shape and the shadow's edge detaches from the background for the whole transition.
   Set them through `interaction::animate_geometry`, which animates from the presented (mid-animation) value; quiet
   decoration updates still apply at once.
+- **`maskedCorners` does not animate**: a layer's `cornerRadius` is one number, so a transition from round top corners
+  to four round ones, or between corners of different radii, would change which corners are round at once. Shapes draw
+  such corners on their way (`Decor::reshape`), starting from what the layer shows, and the layer's own come back when
+  the transaction's completion block says they have arrived.
 - **Core Animation always draws `border` above sublayers**, while CSS borders are below children: non-clipping views use a stroke layer below
   the children; when clipping both look the same, so the layer's own border is used.
 - **A UIScrollView's sublayers and `layer.mask` scroll with its content** (`bounds.origin` is the scroll offset): scroll views avoid

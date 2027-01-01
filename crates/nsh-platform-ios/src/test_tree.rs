@@ -55,3 +55,28 @@ impl TestTree {
         CATransaction::flush();
     }
 }
+
+/// Keeps the other threads from committing until it is dropped: a layer that is
+/// put in the tree and animated in one transaction is in none to them until
+/// that is committed, so they would drop its animations.
+///
+/// What this thread changes is committed after that, as a commit waits for
+/// those of the other threads, which wait for the lock. So don't flush before.
+pub(crate) struct Alone;
+
+impl Alone {
+    pub(crate) fn new() -> Self {
+        CATransaction::begin();
+        // SAFETY: a recursive lock, released on this thread as the test ends.
+        unsafe { CATransaction::lock() };
+        Self
+    }
+}
+
+impl Drop for Alone {
+    fn drop(&mut self) {
+        // SAFETY: the lock `new` took.
+        unsafe { CATransaction::unlock() };
+        CATransaction::commit();
+    }
+}
