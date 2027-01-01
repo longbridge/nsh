@@ -2292,10 +2292,24 @@ pub trait Interactive: Element {
         )
     }
 
-    /// A mouse button was released over it (or an element inside it): which
-    /// button (`button`), where, and with the modifier keys. The primary
-    /// button's release also reports [`Self::on_press_up`] (the DOM's
-    /// `mouseup`).
+    /// A mouse button went down over it (or an element inside it): which
+    /// button (`button`), where, and with the modifier keys, before the
+    /// [`Self::on_press_down`] or [`Self::on_context_menu`] of the same
+    /// press (the DOM's `mousedown`). The element then hears that button's
+    /// [`Self::on_mouse_up`] wherever it is released, outside the element
+    /// and the window too (macOS, Windows, Linux, GPUI, Web and TUI).
+    fn on_mouse_down<M>(self, listener: impl IntoListener<MouseEvent, M>) -> Self {
+        self.on(
+            EventKind::MouseDown,
+            events::typed(listener.into_listener(), events::mouse),
+        )
+    }
+
+    /// A mouse button was released over it (or an element inside it), or
+    /// anywhere after [`Self::on_mouse_down`] told the element of its press:
+    /// which button (`button`), where, and with the modifier keys. The
+    /// primary button's release also reports [`Self::on_press_up`] (the
+    /// DOM's `mouseup`).
     fn on_mouse_up<M>(self, listener: impl IntoListener<MouseEvent, M>) -> Self {
         self.on(
             EventKind::MouseUp,
@@ -2475,7 +2489,13 @@ pub trait Interactive: Element {
         )
     }
 
-    /// Its frame changed (relative to its parent).
+    /// Its frame changed (relative to its parent). Its edges are on whole
+    /// device pixels, so at a fractional pixel ratio its size can change by
+    /// a pixel when only its position did.
+    ///
+    /// A listener whose changes keep bringing its view back to the same
+    /// frames is stopped after about 4,000 rounds of layout, with a warning:
+    /// it does not hear the last one.
     fn on_layout<M>(self, listener: impl IntoListener<Bounds<Points>, M>) -> Self {
         self.on(
             EventKind::Layout,
@@ -4190,6 +4210,13 @@ pub trait ComponentBuilder: Element {
     fn on_mouse_move<M>(self, listener: impl IntoListener<MouseEvent, M>) -> Self {
         let listener = events::typed(listener.into_listener(), events::mouse);
         self.__listen(EventKind::MouseMove, listener)
+    }
+
+    /// A mouse button went down over its root or an element inside it:
+    /// which, where, as [`Interactive::on_mouse_down`].
+    fn on_mouse_down<M>(self, listener: impl IntoListener<MouseEvent, M>) -> Self {
+        let listener = events::typed(listener.into_listener(), events::mouse);
+        self.__listen(EventKind::MouseDown, listener)
     }
 
     /// A mouse button was released over its root or an element inside
