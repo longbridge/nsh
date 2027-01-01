@@ -528,7 +528,7 @@ impl<M: TextEngine> Core<M> {
         };
         let hidden = hidden || self.layout.displays_none(layout);
         let ratio = self.frame_ratio();
-        if !hidden && self.frames_stand(key, layout, origin, ratio) {
+        if !hidden && self.frames_stand(key, layout, &origin, ratio) {
             let node = &mut self.nodes[key as usize];
             node.culled = true;
             node.emitted = Some((origin, ratio));
