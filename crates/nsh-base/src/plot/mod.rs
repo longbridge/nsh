@@ -301,8 +301,9 @@ pub struct PlotProps {
     pub cross_line_style: Prop<Style>,
     /// The Tailwind classes of the hover's dots (`TooltipState::dots`): one
     /// view per `Line` and `Area`, centered on its point at the row under
-    /// the pointer (its size, color and border the app's). A mark's
-    /// `hoverDotClass` replaces it for that mark's dot.
+    /// the pointer (its size, color and border the app's), none at a row it
+    /// has no value in. A mark's `hoverDotClass` replaces it for that mark's
+    /// dot.
     pub dot_class: Prop<Option<SharedString>>,
     /// The style of the hover's dots, over `dotClass`; a mark's
     /// `hoverDotStyle` replaces it for that mark's dot.
@@ -1276,9 +1277,17 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
         if !across {
             marks.with_untracked(|all| {
                 for mark in all {
-                    if let Some(p) = mark.near(at) {
+                    let Some(p) = mark.at(index, at) else {
+                        continue;
+                    };
+                    // From a row without a value, where it was hidden, the
+                    // dot takes the point at once.
+                    if was.is_some_and(|was| mark.at(was, at).is_some()) {
                         to(mark.dot_x, p.x.0);
                         to(mark.dot_y, p.y.0);
+                    } else {
+                        mark.dot_x.set(p.x.0);
+                        mark.dot_y.set(p.y.0);
                     }
                 }
             });
@@ -1324,7 +1333,7 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
         cross.x.set(at);
         marks.with_untracked(|all| {
             for mark in all {
-                if let Some(p) = mark.near(at) {
+                if let Some(p) = mark.at(index, at) {
                     mark.dot_x.set(p.x.0);
                     mark.dot_y.set(p.y.0);
                 }
@@ -1386,7 +1395,7 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
         match hover_axis.get_untracked() {
             Axis::X => {
                 let y = marks
-                    .with_untracked(|all| all.iter().find_map(|m| m.near(at)))
+                    .with_untracked(|all| all.iter().find_map(|m| m.at(i, at)))
                     .map_or(size.height.0 / 2.0, |p| p.y.0);
                 place.pointer_at(y);
             }
@@ -1630,7 +1639,18 @@ pub fn Plot(props: PlotProps, cx: Scope<PlotEvent>) -> impl IntoElement {
                             move || own.is_some_and(|o| has_dots() || o.is_set()),
                             move || {
                                 let (x, y) = (x_tween.shown(&m.dot_x), y_tween.shown(&m.dot_y));
-                                dot_anchor(&x, &y, &fade).child(
+                                // Hidden at a row the series has no value
+                                // in; as it was while the hover fades out.
+                                let on = animated_value(1.0);
+                                let placed = computed(move || {
+                                    hovered.get().map(|row| m.at(row, 0.0).is_some())
+                                });
+                                effect(move || {
+                                    if let Some(placed) = placed.get() {
+                                        on.set(f32::from(placed));
+                                    }
+                                });
+                                dot_anchor(&x, &y, &fade.mul(&on)).child(
                                     view()
                                         .flex_none()
                                         .app_class(move || {

@@ -27,16 +27,42 @@ pub(super) struct Mark {
     pub(super) extent: Memo<Option<[f64; 2]>>,
     pub(super) value_axis: Memo<Axis>,
     pub(super) points: Memo<Arc<[Point<Points>]>>,
-    /// Spatial index over `points` by x for O(log N) hover lookups; `None`
+    /// Finds the point of a hovered row among `points` in O(log N); `None`
     /// for marks without series points (bars, rules, dots, radial lines).
-    pub(super) points_index: Option<Memo<PointIndex>>,
+    pub(super) points_index: Option<Memo<RowPoints>>,
     pub(super) dot_x: AnimatedValue,
     pub(super) dot_y: AnimatedValue,
     pub(super) dot: Option<HoverDot>,
 }
 
+/// Where a series' point at a row of the plot is found.
+#[derive(Clone, PartialEq)]
+pub(super) enum RowPoints {
+    /// A series of the plot's rows: by the row, those without a point (a
+    /// value missing) in `gaps`, in order.
+    Plot {
+        points: Arc<[Point<Points>]>,
+        gaps: Arc<[u32]>,
+    },
+    /// A series of rows of its own: the point nearest along the x axis.
+    Own(PointIndex),
+}
+
+impl RowPoints {
+    /// The point at the plot's `row`, which is at `x` along the x axis.
+    fn at(&self, row: u32, x: f32) -> Option<Point<Points>> {
+        match self {
+            Self::Plot { points, gaps } => {
+                let skipped = gaps.binary_search(&row).err()?;
+                points.get(row as usize - skipped).copied()
+            }
+            Self::Own(points) => points.near(x),
+        }
+    }
+}
+
 /// Spatial index over a series' points along the x axis, so hover lookups
-/// (`Mark::near`) run in O(log N) instead of scanning all N points on every
+/// (`Mark::at`) run in O(log N) instead of scanning all N points on every
 /// pointer move while keeping identical first-index tie-breaking.
 #[derive(Clone, PartialEq)]
 pub(super) enum PointIndex {
@@ -176,14 +202,15 @@ impl PartialEq for Mark {
 }
 
 impl Mark {
-    /// Its point nearest to `x` along the x axis (`TooltipState::dots`: one
-    /// per series at the hovered row; a series of rows of its own takes
-    /// its row nearest to the plot's).
-    pub(super) fn near(&self, x: f32) -> Option<Point<Points>> {
+    /// Its point at the plot's `row`, which is at `x` along the x axis
+    /// (`TooltipState::dots`: one per series at the hovered row), none where
+    /// it has no value there; a series of rows of its own takes its row
+    /// nearest to the plot's.
+    pub(super) fn at(&self, row: u32, x: f32) -> Option<Point<Points>> {
         self.points_index
             .as_ref()?
             .try_get()
-            .and_then(|index| index.near(x))
+            .and_then(|points| points.at(row, x))
     }
 }
 
@@ -301,15 +328,20 @@ pub(super) struct Series {
     pub(super) lows: Memo<Arc<[Point<Points>]>>,
     pub(super) ys: Memo<Option<Arc<[f64]>>>,
     low_values: Memo<Option<Arc<[f64]>>>,
+    /// The plot's rows it has no point at, in order; `None` with rows of
+    /// its own.
+    gaps: Memo<Option<Arc<[u32]>>>,
     /// The y scale it is placed on.
     pub(super) scale: Prop<ValueScale>,
 }
 
-/// A series' edges: its points, and its bottom edge's for a band.
+/// A series' edges: its points, and its bottom edge's for a band; and the
+/// rows it has none at.
 #[derive(Clone, Default, PartialEq)]
 struct Edges {
     top: Arc<[Point<Points>]>,
     bottom: Arc<[Point<Points>]>,
+    gaps: Arc<[u32]>,
 }
 
 impl Series {
@@ -352,12 +384,15 @@ impl Series {
             }
             let mut top = Vec::with_capacity(ys.len());
             let mut bottom = Vec::with_capacity(lows.as_ref().map_or(0, |_| ys.len()));
+            let mut gaps = Vec::new();
             for (i, (&x, &v)) in xs.iter().zip(ys.iter()).enumerate() {
                 let Some(y) = y_map.tick(v).filter(|_| x.is_finite()) else {
+                    gaps.push(i as u32);
                     continue;
                 };
                 if let Some(lows) = &lows {
                     let Some(y0) = lows.get(i).and_then(|&v| y_map.tick(v)) else {
+                        gaps.push(i as u32);
                         continue;
                     };
                     bottom.push(point(px(x), px(y0)));
@@ -367,15 +402,21 @@ impl Series {
             Edges {
                 top: top.into(),
                 bottom: bottom.into(),
+                gaps: gaps.into(),
             }
         });
         let points = computed(move || edges.with(|e| e.top.clone()));
         let lows = computed(move || edges.with(|e| e.bottom.clone()));
+        let gaps = computed(move || {
+            let own = data.with(Option::is_some);
+            (!own).then(|| edges.with(|e| e.gaps.clone()))
+        });
         Self {
             points,
             lows,
             ys,
             low_values,
+            gaps,
             scale,
         }
     }
@@ -410,8 +451,14 @@ impl Series {
             let lows = lows.as_deref().unwrap_or_default();
             extent(values.iter().chain(lows).copied().chain(also()))
         });
-        let points = self.points;
-        let points_index = computed(move || PointIndex::from_points(points.get()));
+        let (points, gaps) = (self.points, self.gaps);
+        let points_index = computed(move || match gaps.get() {
+            Some(gaps) => RowPoints::Plot {
+                points: points.get(),
+                gaps,
+            },
+            None => RowPoints::Own(PointIndex::from_points(points.get())),
+        });
         let (dot_x, dot_y) = (animated_value(0.0), animated_value(0.0));
         let scale = self.scale;
         let value_axis = computed(move || Axis::from(scale.get()));
@@ -434,7 +481,41 @@ mod tests {
 
     use nsh_core::prelude::*;
 
-    use super::{PointIndex, scan_near};
+    use super::{PointIndex, RowPoints, scan_near};
+
+    #[test]
+    fn a_series_has_a_point_only_at_the_rows_with_a_value() {
+        // Rows 10 points apart, without a value in rows 2, 5 and 6.
+        let points: Arc<[Point<Points>]> = [0.0, 1.0, 3.0, 4.0]
+            .iter()
+            .map(|&row| point(px(row * 10.0), px(row)))
+            .collect();
+        let y = |series: &RowPoints, row: u32| {
+            let found = series.at(row, row as f32 * 10.0);
+            found.map(|p| p.y.0)
+        };
+        let of_plot = RowPoints::Plot {
+            points: points.clone(),
+            gaps: Arc::from([2, 5, 6]),
+        };
+        assert_eq!(
+            [0, 1, 2, 3, 4, 5, 6, 7].map(|row| y(&of_plot, row)),
+            [
+                Some(0.0),
+                Some(1.0),
+                None,
+                Some(3.0),
+                Some(4.0),
+                None,
+                None,
+                None
+            ]
+        );
+        // Rows of its own are at other places than the plot's: the nearest.
+        let own = RowPoints::Own(PointIndex::from_points(points));
+        assert_eq!(y(&own, 2), Some(1.0));
+        assert_eq!(y(&own, 6), Some(4.0));
+    }
 
     #[test]
     fn point_index_matches_linear_scan_across_orderings_and_ties() {
