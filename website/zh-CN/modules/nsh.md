@@ -2703,7 +2703,7 @@ UrlScheme.on("change", ({ url }) => tab.set(tabOf(url)));
 
 两个原语负责出声，各管一类音频。`Sound` 是短音效（点击、提示、告警）：一次解码进内存，之后可以播放任意多次、彼此叠加，调用后一帧之内开始发声——提前加载，在事件处理里播放。`AudioPlayer` 播放长音频（语音消息、音乐、录音），边播边从源读取，具备播放器的状态：位置、时长、暂停、跳转、速率和循环。macOS 和 iOS 用 AVFoundation 播放（音效用 `AVAudioEngine`，播放器用 `AVPlayer`；iOS 上音频会话为 `ambient`，与其他应用的声音混音并遵循静音开关），Windows 用 XAudio2 和 Media Foundation，Android 用 `SoundPool` 和 `MediaPlayer`，Linux 的音效用 GStreamer、播放器用 GTK 的媒体流（播放器的速率保持为 1），Web 用 Web Audio API 和音频元素（页面上用户第一次操作之后才出声）。在平台可能不出声的地方先检查 `Sound.available()`；那里 `load` 和 `play()` 以 `"unavailable"` 失败。Rust 代码调用 `nsh_core::prelude` 的 `load_sound` 和 `audio_player`；TSX 从 `nsh` 导入 `Sound` 和 `AudioPlayer`。
 
-在 Android 上，拔下耳机或蓝牙耳机断开时播放器会暂停：`state` 变为 `"paused"`，调用 `play()` 继续播放。播放器在播放期间持有音频焦点：其他应用暂时拿走焦点时（来电、导航提示）它暂停，焦点回来后继续播放。Android 拒绝给予焦点时（例如通话期间），调用 `play()` 后它保持 `"paused"`，返回的 Promise 等到播放器真正播放时才完成。应用在后台时，Android 15 会拒绝所有没有前台服务的应用，这时 `play()` 仍会播放，播放列表可以接着放下一首。
+在 Android 上，拔下耳机或蓝牙耳机断开时播放器会暂停：`state` 变为 `"paused"`，调用 `play()` 继续播放。播放器在播放期间持有音频焦点：其他应用暂时拿走焦点时（来电、导航提示）它暂停，焦点回来后继续播放；如果这期间拔下了耳机，则保持暂停。Android 拒绝给予焦点时（例如通话期间），调用 `play()` 后它保持 `"paused"`，返回的 Promise 等到播放器真正播放时才完成。应用在后台时，Android 15 会拒绝所有没有前台服务的应用，这时 `play()` 仍会播放，播放列表可以接着放下一首。
 
 ```tsx tabs
 import { AudioPlayer, Sound } from "nsh";
@@ -3436,7 +3436,7 @@ iOS 与 macOS 一致（`mod` 是 Command），Android 与 Windows、Linux 一致
 | 平台 | 保留 |
 |---|---|
 | macOS、iOS | Cmd+Q（退出）、Cmd+H（隐藏）、Option+Cmd+H（隐藏其他）、Cmd+M（最小化）、Ctrl+Cmd+F（全屏） |
-| Linux、Windows、Android | Ctrl+Q（退出）、Alt+F4（关闭）、F11（全屏） |
+| Linux、Windows、Android | Ctrl+Q（在 Linux 上退出）、Alt+F4（关闭）、F11（全屏） |
 | Web | 无（浏览器保留它自己的按键） |
 
 ### 输入时

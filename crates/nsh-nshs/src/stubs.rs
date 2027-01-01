@@ -57,8 +57,21 @@ fn reexported_names(line: &str) -> Option<impl Iterator<Item = String> + '_> {
     }))
 }
 
+/// The names a one-line `import { … }` (or `import type { … }`) statement
+/// `line` gives the module.
+pub(crate) fn imported_names(line: &str) -> Vec<String> {
+    let names = (line.strip_prefix("import "))
+        .and_then(|rest| rest.split_once('{'))
+        .and_then(|(_, rest)| rest.split_once('}'));
+    let names = names.map_or("", |(names, _)| names).split(',');
+    names
+        .filter_map(|name| name.split_whitespace().next_back())
+        .map(str::to_owned)
+        .collect()
+}
+
 /// The name a top-level `export` statement starting `line` declares.
-fn declared_name(line: &str) -> Option<String> {
+pub(crate) fn declared_name(line: &str) -> Option<String> {
     let mut rest = line.strip_prefix("export ")?;
     for word in ["declare ", "default ", "abstract ", "async "] {
         rest = rest.strip_prefix(word).unwrap_or(rest);

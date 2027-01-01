@@ -4,18 +4,25 @@
 //! its family name (the engine loads it, `App::take_fonts`).
 //!
 //! An import of any file with `?url` is its URL, as its text. The URL is the
-//! file's path from the app's root: the files are not shipped, the engine
+//! file's path from the app's root, or `@<package>/` and its path in the
+//! nshm outside that root it is in: the files are not shipped, the engine
 //! reads them where they are.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const IMAGES: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "heic", "svg"];
 const MEDIA: &[&str] = &["wav", "m4a", "aac", "mp3", "mp4", "mov", "m4v", "webm"];
 const FONTS: &[&str] = &["ttf", "otf", "woff", "woff2"];
 
-/// The module of asset `path` of the app whose root is `root`, its URL
-/// beginning with `prefix`; `None` for other files.
-pub(crate) fn module(root: &Path, prefix: &str, path: &str) -> Option<String> {
+/// The module of asset `path` of the app whose root is `root` and whose nshm
+/// are in `nshm` (`resolve::Settings::nshm`), its URL beginning with
+/// `prefix`; `None` for other files.
+pub(crate) fn module(
+    root: &Path,
+    nshm: &[(String, PathBuf)],
+    prefix: &str,
+    path: &str,
+) -> Option<String> {
     // (Of the file's name with the extension a module's has.)
     let named = path.strip_suffix(".ts").unwrap_or(path);
     let (path, by_url) = match named.strip_suffix("?url") {
@@ -29,14 +36,18 @@ pub(crate) fn module(root: &Path, prefix: &str, path: &str) -> Option<String> {
     let ext = (file.extension().and_then(|e| e.to_str()))
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let rel = file
-        .strip_prefix(root)
-        .unwrap_or(file)
+    let (package, rel) = match file.strip_prefix(root) {
+        Ok(rel) => (String::new(), rel),
+        Err(_) => (nshm.iter())
+            .find_map(|(name, dir)| Some((format!("@{name}/"), file.strip_prefix(dir).ok()?)))
+            .unwrap_or((String::new(), file)),
+    };
+    let rel = rel
         .components()
         .map(|c| c.as_os_str().to_string_lossy().into_owned())
         .collect::<Vec<_>>()
         .join("/");
-    let url = format!("asset:/{prefix}{rel}");
+    let url = format!("asset:/{prefix}{package}{rel}");
     if by_url {
         return Some(url_module(&url));
     }
@@ -108,8 +119,12 @@ mod tests {
     #[test]
     fn modules() {
         let root = Path::new("/app");
-        let m = module(root, "", "/app/sounds/tap.wav").unwrap();
+        let nshm = [("acme-ui".to_owned(), PathBuf::from("/home/nshms/ui/1.0.0"))];
+        let m = module(root, &nshm, "", "/app/sounds/tap.wav").unwrap();
         assert!(m.contains("\"asset:/sounds/tap.wav\""), "{m}");
-        assert!(module(root, "", "/app/a.ts").is_none());
+        assert!(module(root, &nshm, "", "/app/a.ts").is_none());
+        // An nshm's, as the bundler names it.
+        let m = module(root, &nshm, "", "/home/nshms/ui/1.0.0/src/tap.wav").unwrap();
+        assert!(m.contains("\"asset:/@acme-ui/src/tap.wav\""), "{m}");
     }
 }

@@ -160,6 +160,16 @@ impl Field {
         self.report(id, control, inserted.is_some());
     }
 
+    /// `insertText`: `text` in place of the selection, as the user's edit.
+    /// Whether anything changed, for the app to be told.
+    pub(crate) fn replace(&mut self, config: &InputConfig, text: &str) -> bool {
+        if !config.editable {
+            return false;
+        }
+        self.goal_column = None;
+        self.model.insert(text, config.max_length).is_some()
+    }
+
     pub(crate) fn paste(
         &mut self,
         config: &InputConfig,
