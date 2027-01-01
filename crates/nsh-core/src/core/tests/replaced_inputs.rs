@@ -78,10 +78,14 @@ fn a_late_edit_goes_to_the_input_in_its_place() {
         Some("1234")
     );
 
-    // Once the new one has the focus, nothing is typed in the old one.
-    let mut c = replaced("1", auto());
-    c.set_states(3, FOCUSED);
-    assert_eq!(late(&mut c, "12"), None);
+    // Once the focus is elsewhere, nothing is typed in the old one.
+    for to in [3, 7] {
+        let mut c = replaced("1", auto());
+        make(&mut c, 7, ROOT_ID, Vec::new());
+        c.commit();
+        c.set_states(to, FOCUSED);
+        assert_eq!(late(&mut c, "12"), None);
+    }
 }
 
 #[test]
@@ -94,6 +98,24 @@ fn a_late_edit_is_made_on_the_new_inputs_own_text() {
     // Nothing of another field's text comes with an edit over all of it.
     let mut c = replaced("name", auto(""));
     assert_eq!(late(&mut c, "n"), None);
+
+    // Nor does what is taken out of it take anything out of the new one.
+    for (old, new, text) in [
+        ("1", "hello", ""),
+        ("ab", "abcd", "a"),
+        ("name", "hi", "nam"),
+    ] {
+        let mut c = replaced(old, auto(new));
+        assert_eq!(late(&mut c, text), None, "{old} {new}");
+        // A key after it is typed.
+        let text = format!("{text}x");
+        assert_eq!(late(&mut c, &text), Some(format!("{new}x")));
+    }
+    // What was typed ahead is taken out again, no more.
+    let mut c = replaced("name", auto("city "));
+    assert_eq!(late(&mut c, "name2").as_deref(), Some("city 2"));
+    assert_eq!(late(&mut c, "name").as_deref(), Some("city "));
+    assert_eq!(late(&mut c, "nam"), None);
 
     let short = vec![value("12"), Prop::AutoFocus(true), Prop::MaxLength(Some(3))];
     let mut c = replaced("12", short);
@@ -155,6 +177,22 @@ fn a_late_edit_is_of_the_text_the_old_input_shows() {
     c.commit().unwrap();
     let edit = c.replaced_input_changed(2, "helloxy", count(1, 3));
     assert_eq!(edit.map(|(_, text, _)| text).as_deref(), Some("xy"));
+}
+
+#[test]
+fn a_late_edit_of_a_text_not_known_is_dropped() {
+    // Too long to keep, and cleared as it is replaced.
+    let long = "a".repeat(20_000);
+    let mut c = focused(&long);
+    c.apply(Op::SetProp {
+        id: 2,
+        prop: value(""),
+    })
+    .unwrap();
+    c.apply(Op::Release { id: 2 }).unwrap();
+    make(&mut c, 3, ROOT_ID, vec![value(""), Prop::AutoFocus(true)]);
+    c.commit().unwrap();
+    assert_eq!(late(&mut c, &format!("{long}x")), None);
 }
 
 #[test]

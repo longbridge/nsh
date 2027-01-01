@@ -722,9 +722,10 @@ impl<M: TextEngine> Core<M> {
         let id = self.nodes[key as usize].id;
         if focused {
             self.focus = (key != self.root).then_some((key, id));
+            // Nothing is typed any more in an input the app replaced.
+            self.replacements.clear();
             if self.nodes[key as usize].kind == Kind::Input {
                 self.focus_window = self.window_of(key);
-                self.replacement_focused(id);
             }
             self.focus_visible = self.focus_shows(key);
             // The focus a dialog gave its first control as it opened: no

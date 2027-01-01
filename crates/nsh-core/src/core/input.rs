@@ -123,6 +123,8 @@ pub(super) struct Replacement {
     shows: Vec<(u32, String)>,
     /// What the app held for it.
     value: String,
+    /// What was typed at the end of the new input, when that is another field.
+    ahead: String,
     /// A password: no other field takes it.
     secret: bool,
     /// An input method composed in it: what that ends with was meant for it.
@@ -263,6 +265,32 @@ fn rebase(base: &str, edited: &str, value: &str, max: Option<u32>) -> Option<Str
     Some([head, typed, tail].concat())
 }
 
+/// The edit that made `old` into `text`, made at the end of `value`, another
+/// field's text, of which `ahead` was typed the same way before: text typed
+/// in, or a part of `ahead` taken out. `None` for any other edit: it was of
+/// the text in the old field.
+fn type_ahead(
+    old: &str,
+    text: &str,
+    value: &str,
+    ahead: &mut String,
+    max: Option<u32>,
+) -> Option<String> {
+    let (start, end, typed_end) = difference(old, text);
+    let (out, typed) = (&old[start..end], &text[start..typed_end]);
+    if !out.is_empty() && !(value.ends_with(ahead.as_str()) && ahead.ends_with(out)) {
+        return None;
+    }
+    let head = &value[..value.len() - out.len()];
+    let typed = match max {
+        Some(max) => clip_chars(typed, (max as usize).saturating_sub(char_len(head))),
+        None => typed,
+    };
+    ahead.truncate(ahead.len() - out.len());
+    ahead.push_str(typed);
+    Some([head, typed].concat())
+}
+
 impl<M: TextEngine> Core<M> {
     /// A paste into input `id` (`onPaste`): its files larger than the
     /// input's `pasteMaxSize` go to [`crate::PasteEvent::too_large`],
@@ -363,16 +391,21 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         let secret = c.secure || c.visible_password();
+        let unsent = input.typed.as_ref().is_some_and(|typed| typed.unsent);
         input.value_sent();
         let value = std::mem::take(&mut input.value);
-        let replaced = input.typed.take().map(|typed| typed.replaced);
-        let mut shows: Vec<_> = (replaced.into_iter().flatten())
+        let typed = input.typed.take().unwrap_or_default();
+        let composing = input.composing.is_some() || typed.composing;
+        let mut shows: Vec<_> = (typed.replaced.into_iter())
             .map(|r| (r.serial, r.text))
             .collect();
         if shows.iter().all(|(serial, _)| *serial != input.serial) {
+            // What the platform shows was not kept.
+            if unsent {
+                return;
+            }
             shows.push((input.serial, value.clone()));
         }
-        let composing = input.composing.is_some();
         if self.replacements.len() == REPLACEMENTS {
             self.replacements.remove(0);
         }
@@ -380,6 +413,7 @@ impl<M: TextEngine> Core<M> {
             old: id,
             shows,
             value,
+            ahead: String::new(),
             secret,
             composing,
             window,
@@ -424,15 +458,10 @@ impl<M: TextEngine> Core<M> {
         self.replacements = replacements;
     }
 
-    /// Input `id` has the focus: nothing is typed any more in those it took
-    /// the place of.
-    pub(super) fn replacement_focused(&mut self, id: NodeId) {
-        self.replacements.retain(|r| r.new != Some(id));
-    }
-
     /// An edit left `text` in input `id`, which the app had replaced with a
     /// new one that takes the focus: the edit is made in the new one, as if
-    /// it had the focus already. Its id, its text and the count of its edits;
+    /// it had the focus already, with the caret at the end if its text is
+    /// another. Its id, its text and the count of its edits;
     /// `None` when `id` was not replaced, or nothing was typed.
     #[doc(hidden)]
     pub fn replaced_input_changed(
@@ -470,8 +499,10 @@ impl<M: TextEngine> Core<M> {
             None
         } else if old == input.value {
             Some(whole())
+        } else if same {
+            rebase(&old, text, &input.value, max).or_else(|| Some(whole()))
         } else {
-            rebase(&old, text, &input.value, max).or_else(|| same.then(whole))
+            type_ahead(&old, text, &input.value, &mut replaced.ahead, max)
         }?;
         if moved == input.value {
             return None;
