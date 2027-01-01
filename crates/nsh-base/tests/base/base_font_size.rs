@@ -2,8 +2,11 @@
 //! app runs: a `TextView`'s text follows it, and what is in points, code and
 //! what the app reads of its window keep their size.
 
+use std::sync::{Arc, Mutex};
+
 use nsh_base::{editor, text_view};
 use nsh_core::{
+    MountItem,
     element::{pixel_ratio, window},
     platform::{Idiom, Os},
     prelude::*,
@@ -128,17 +131,35 @@ fn pictures_in_a_line_follow_a_change() {
     config.environment.os = Os::MacOs;
     config.environment.idiom = Idiom::Desktop;
     let mut app = Headless::start(config).unwrap();
+    let transforms = Arc::new(Mutex::new(std::collections::HashMap::new()));
+    let into = transforms.clone();
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            if let MountItem::ViewStyle { id, style } = item {
+                into.lock().unwrap().insert(*id, style.transform);
+            }
+        }
+    });
     app.first_render().unwrap();
     app.wait_for("label:cell").unwrap();
-    let moved = |app: &Headless, alt: &str| {
-        let style = app.screen().view_style(&format!("label:{alt}"));
-        format!("{:?}", style.unwrap().unwrap().transform)
+    let down = |app: &Headless, alt: &str| {
+        let id = app.screen().id(&format!("label:{alt}")).unwrap();
+        let [moved] = transforms.lock().unwrap()[&id].ops()[..] else {
+            panic!("{alt} has one step");
+        };
+        moved.value
     };
     let pictures = ["line", "item", "cell"];
-    let before = pictures.map(|alt| moved(&app, alt));
+    let before = pictures.map(|alt| down(&app, alt));
     app.press("id:larger").unwrap();
-    app.settle().unwrap();
+    app.settle();
+    // Half its height, which stays, less a part of the letters' size.
     for (alt, before) in pictures.into_iter().zip(before) {
-        assert_ne!(moved(&app, alt), before, "{alt}");
+        let after = down(&app, alt);
+        let letters = (6.0 - before) * 1.25;
+        assert!(
+            (6.0 - after - letters).abs() < 0.01,
+            "{alt}: {before} {after}"
+        );
     }
 }
