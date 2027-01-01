@@ -30,6 +30,9 @@ use nsh_platform_linux::{
 
 const CASE: &str = "NSH_LINUX_HOST_EXIT_CASE";
 
+/// What a case prints, with the reason, where no page can be shown.
+const NO_PAGE: &str = "no page: ";
+
 static UNDER_WAY: AtomicBool = AtomicBool::new(false);
 static IMAGE: OnceLock<String> = OnceLock::new();
 #[cfg(feature = "webview")]
@@ -120,6 +123,9 @@ fn LoadingImage() -> impl IntoElement {
     view().child(image(IMAGE.get().unwrap().clone()).w(px(64.0)).h(px(64.0)))
 }
 
+/// A page whose request stays unanswered. Where WebKitGTK cannot show one (a
+/// system that denies its sandbox the user namespaces it needs, as Ubuntu
+/// 24.04 does), the host exits with the placeholder instead.
 #[cfg(feature = "webview")]
 #[component]
 fn WaitingPage() -> impl IntoElement {
@@ -129,6 +135,10 @@ fn WaitingPage() -> impl IntoElement {
     )
     .url_scheme("app-assets", |request| {
         *REQUEST.lock().unwrap() = Some(request);
+        UNDER_WAY.store(true, Ordering::SeqCst);
+    })
+    .on_unavailable(|why: &str| {
+        println!("{NO_PAGE}{why}");
         UNDER_WAY.store(true, Ordering::SeqCst);
     })
     .w(px(300.0))
@@ -263,6 +273,10 @@ fn a_host_with_its_view_in_a_thread_local_exits_normally() {
         let stdout = String::from_utf8_lossy(&output.stdout);
         if stdout.contains("no display: skipped") {
             return;
+        }
+        if let Some((_, why)) = stdout.split_once(NO_PAGE) {
+            let why = why.lines().next().unwrap_or_default();
+            eprintln!("host_exit: {case} ran without a page: {why}");
         }
         let dropped = stdout.contains("dropped");
         if !dropped || !output.status.success() {
