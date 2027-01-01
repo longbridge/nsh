@@ -91,7 +91,7 @@ fn a_key_typed_right_after_a_shortcut_that_sends_goes_into_the_next_message() {
     app.press_keys(&["mod+enter", "t"]).expect("pressed");
     assert_eq!(app.screen().texts()[0], r#"sent: ["one"]"#);
     let held = app.screen().input_field_text("id:box").unwrap();
-    assert_eq!(held.as_deref(), Some("t"));
+    assert_eq!(held, Some("t"));
 }
 
 #[test]
