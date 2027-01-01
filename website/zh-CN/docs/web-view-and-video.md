@@ -103,7 +103,7 @@ pub fn App() -> impl IntoElement {
 |---|---|---|
 | `onLoadStart` | `WebViewNavigation` | 页面开始加载。 |
 | `onLoad` | `WebViewNavigation` | 页面加载完成。 |
-| `onError` | `{ message, code? }` | 加载失败、平台无法显示网页视图（`code` 为 `"ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"`），或页面的进程结束（`code` 为 `"ERR_NSH_WEBVIEW_TERMINATED"`）；均见下文。 |
+| `onError` | `{ message, code?, url? }` | 加载失败、跳转被拒绝（`code` 为 `"ERR_ACCESS_DENIED"`，目标地址在 `url` 里）、平台无法显示网页视图（`code` 为 `"ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"`），或页面的进程结束（`code` 为 `"ERR_NSH_WEBVIEW_TERMINATED"`）；后两种见下文。 |
 | `onNavigationStateChange` | `WebViewNavigation` | URL、标题、加载状态或历史改变。 |
 | `onMessage` | `{ data: string }` | 页面发来消息（见下文）。 |
 

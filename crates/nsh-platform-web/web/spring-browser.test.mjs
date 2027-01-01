@@ -262,3 +262,24 @@ test('an outline transition from no outline starts at 0px transparent, not 3px t
   }
   assert.deepEqual(fadeOut, ['1px', 'rgba(0, 100, 255, 0.5)'], 'fade out midpoint');
 });
+
+test('a style that drops its transition shows its values at once', { skip: !chromium }, async () => {
+  const t = (names) => `transition-property:${names};transition-duration:200ms;transition-timing-function:linear;`;
+  const style = (opacity, names) => `opacity:${opacity};${names ? t(names) : ''}`;
+  const edge = (color, names) => `border:2px solid ${color};${names ? t(names) : ''}`;
+  const shown = await film(`
+    p.apply([
+      ['css', 'from', '${style(0, 'opacity')}'], ['css', 'to', '${style(1, 'opacity')}'], ['css', 'end', '${style(1)}'],
+      ['css', 'bfrom', '${edge('rgb(0, 0, 0)', 'border-color')}'], ['css', 'bto', '${edge('rgb(200, 0, 0)', 'border-color')}'],
+      ['css', 'bend', '${edge('rgb(200, 0, 0)')}'],
+      ['c', 2, 'view'], ['i', 1, 2, null], ['f', 2, 0, 0, 100, 50], ['s', 2, 'from', 'bfrom', null, null]]);
+    const el = p.view(2);
+    const read = () => [+getComputedStyle(el).opacity, getComputedStyle(el._border).borderTopColor];
+    read();
+    p.apply([['s', 2, 'to', 'bto', null, null]]);
+    for (const a of document.getAnimations()) { a.pause(); a.currentTime = 100; }
+    const halfway = read();
+    p.apply([['s', 2, 'end', 'bend', null, null]]);
+    return [halfway, read(), document.getAnimations().length];`);
+  assert.deepEqual(shown, [[0.5, 'rgb(100, 0, 0)'], [1, 'rgb(200, 0, 0)'], 0]);
+});

@@ -507,6 +507,7 @@ pub const HOST_PROPS: &[&str] = &[
     "onMouseEnter",
     "onMouseMove",
     "onMouseLeave",
+    "onMouseDown",
     "onMouseUp",
     "onContextMenu",
     "onFocusIn",

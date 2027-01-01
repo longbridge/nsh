@@ -4,6 +4,7 @@
 //! hosts and runners built for it.
 
 mod android;
+mod apk_version;
 mod app_assets;
 mod app_extensions;
 mod apple;
