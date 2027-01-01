@@ -29,7 +29,10 @@ use nsh_core::{
 
 pub use self::model::{ColorChannel, ColorFormat, ColorSpace};
 use self::model::{Model, Spec, parse, resolve, segments, spec};
-use crate::keys::{bind_while, bind_while_directed};
+use crate::{
+    keys::{bind_while, bind_while_directed},
+    slider::focus_by_track,
+};
 
 /// The most straight gradients a slider's track is drawn with
 /// ([`model::segments`]).
@@ -487,7 +490,9 @@ pub fn ColorArea(props: ColorAreaProps, _cx: Scope<NoEvent>) -> impl IntoElement
                 s
             }
         })
-        .pointer_events(PointerEvents::None)
+        // The area takes its presses. Not `None`: what the pointer cannot
+        // reach at all is no stop of the focus on Windows and Linux.
+        .pointer_events(PointerEvents::BoxNone)
         .disabled(disabled)
         .accessible(true)
         .role(AccessibilityRole::Adjustable)
@@ -547,6 +552,7 @@ pub fn ColorArea(props: ColorAreaProps, _cx: Scope<NoEvent>) -> impl IntoElement
                 active.changed = true;
                 drag.replace(Some(active));
             }
+            focus_by_track(thumb_ref);
         })
         .on_responder_move(move |e: &ResponderEvent| {
             if untracked(disabled) {
@@ -1005,7 +1011,12 @@ pub fn ColorSlider(props: ColorSliderProps, _cx: Scope<NoEvent>) -> impl IntoEle
             }
         }))
         .keep_touches(true)
-        .on_responder_grant(move |e: &ResponderEvent| ctl.press_track(e))
+        .on_responder_grant(move |e: &ResponderEvent| {
+            ctl.press_track(e);
+            if !untracked(|| ctl.disabled()) {
+                focus_by_track(focus_ref);
+            }
+        })
         .on_responder_move(move |e: &ResponderEvent| ctl.drag_to(ctl.offset(e)))
         .on_responder_release(move |_: &ResponderEvent| ctl.release())
         .on_responder_terminate(move |_: &ResponderEvent| ctl.release())
