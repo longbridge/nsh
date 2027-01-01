@@ -17,7 +17,8 @@ import android.view.View;
  * into a render node (display lists only), rendered once by a
  * {@link HardwareRenderer} into an {@link ImageReader} the CPU reads, and its
  * premultiplied RGBA rows go to libnsh while the image is held. One per view
- * and input, its reader kept while the size stays.
+ * and input, its reader kept while the size stays and its renderer until
+ * {@link #release}.
  */
 @TargetApi(29)
 final class Pictures {
@@ -41,6 +42,25 @@ final class Pictures {
     private ImageReader reader;
     private int width, height;
 
+    /** Sizes up to this fit every GPU that runs API 29 or later. */
+    private static final int ALWAYS_FITS = 4096;
+
+    /**
+     * Whether `width` × `height` px are more than the GPU's largest texture holds. Such a picture must not be taken: a
+     * WebView drawn into it cannot make its surface and ends the process, and no shader could read it anyway. Asks for
+     * the limit only where it matters: HWUI ends the process when asked before the first window has its surface.
+     */
+    static boolean tooLarge(int width, int height) {
+        if (width <= ALWAYS_FITS && height <= ALWAYS_FITS) return false;
+        RenderNode probe = new RenderNode("nsh-limits");
+        Canvas canvas = probe.beginRecording(1, 1);
+        try {
+            return width > canvas.getMaximumBitmapWidth() || height > canvas.getMaximumBitmapHeight();
+        } finally {
+            probe.endRecording();
+        }
+    }
+
     /** `drawing` at `width` × `height` px, handed to `sink`; false where it could not be taken. */
     boolean take(int width, int height, Drawing drawing, Sink sink) {
         if (width <= 0 || height <= 0) return false;
@@ -53,13 +73,18 @@ final class Pictures {
         }
         try {
             if (reader == null || this.width != width || this.height != height) {
-                release();
+                ImageReader old = reader;
                 reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2,
                         HardwareBuffer.USAGE_CPU_READ_OFTEN | HardwareBuffer.USAGE_GPU_COLOR_OUTPUT);
-                renderer = new HardwareRenderer();
-                renderer.setOpaque(false);
+                // The renderer stays: destroying it here would drop the display lists of the views just recorded
+                // that no window draws (an effect's children), and the picture would be empty.
+                if (renderer == null) {
+                    renderer = new HardwareRenderer();
+                    renderer.setOpaque(false);
+                    renderer.setContentRoot(node);
+                }
                 renderer.setSurface(reader.getSurface());
-                renderer.setContentRoot(node);
+                if (old != null) old.close();
                 this.width = width;
                 this.height = height;
             }

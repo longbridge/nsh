@@ -39,10 +39,11 @@ pub(super) fn serves(
     access.allows_webviews() && crate::web_resource::served_scheme(url, schemes).is_some()
 }
 
-/// The message for a refused URL.
+/// The message for a refused URL, which is logged too.
 pub(super) fn not_granted(what: &str, uri: &str, capability: &str) -> String {
     let advice = crate::access::grant_advice(uri, capability);
-    format!("{what} {uri} is not granted: {advice}")
+    let shown = crate::access::shown_url(uri);
+    format!("{what} {shown} is not granted: {advice}")
 }
 
 /// The message for a web view source that is a script and not a page

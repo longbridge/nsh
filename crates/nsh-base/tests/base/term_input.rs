@@ -418,3 +418,71 @@ fn control_brackets_and_backslash_send_one_byte_each() {
     app.press_key("ctrl+]").unwrap();
     assert_sent(&mut app, &["l", "\x1b", "\x1c", "\x1d"]);
 }
+
+/// Returns typed before the input's emptying after the first one landed:
+/// each emptying is its own, not a Delete for the program.
+#[test]
+fn lines_typed_faster_than_the_input_empties_send_no_backspace() {
+    let mut app = start("$ abc");
+    let mut sink = Sink::of(&app);
+    app.type_text("label:Shell", "").unwrap();
+    // Typed in the platform's field ahead of the terminal's commands.
+    sink.change(&mut app, "a");
+    app.engine().control().dispatch_event(
+        sink.id,
+        EventKind::SubmitEditing,
+        EventPayload::Text {
+            text: "a".to_owned(),
+            count: sink.count,
+        },
+    );
+    sink.change(&mut app, "ab");
+    app.engine().control().dispatch_event(
+        sink.id,
+        EventKind::SubmitEditing,
+        EventPayload::Text {
+            text: "ab".to_owned(),
+            count: sink.count,
+        },
+    );
+    sink.change(&mut app, "abc");
+    // The emptyings land, in order.
+    sink.change(&mut app, "bc");
+    sink.change(&mut app, "");
+    assert_sent(&mut app, &["a", "\r", "b", "\r", "c"]);
+    // Deletes and typing afterwards are the program's again.
+    sink.change(&mut app, "d");
+    sink.change(&mut app, "");
+    assert_sent(&mut app, &["a", "\r", "b", "\r", "c", "d", "\u{7f}"]);
+}
+
+/// A composing field leaves its text as it is on `insertText`: that
+/// emptying never lands, and must not be matched against a later one.
+#[test]
+fn an_emptying_refused_while_composing_repeats_no_letter() {
+    let mut app = start("$ abc");
+    let mut sink = Sink::of(&app);
+    let submit = |app: &mut Headless, sink: &Sink| {
+        app.engine().control().dispatch_event(
+            sink.id,
+            EventKind::SubmitEditing,
+            EventPayload::Text {
+                text: String::new(),
+                count: sink.count,
+            },
+        );
+        app.wait(Duration::from_millis(20)).unwrap();
+    };
+    sink.change(&mut app, "ls");
+    submit(&mut app, &sink);
+    // A composition starts before the emptying lands: the field refuses it.
+    sink.compose(&mut app, true, "n");
+    sink.compose(&mut app, false, "");
+    sink.change(&mut app, "ls你");
+    submit(&mut app, &sink);
+    // Typed before the second emptying lands, which then takes all but it.
+    sink.change(&mut app, "ls你x");
+    sink.change(&mut app, "x");
+    sink.change(&mut app, "xy");
+    assert_sent(&mut app, &["ls", "\r", "你", "\r", "x", "y"]);
+}
