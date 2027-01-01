@@ -184,57 +184,74 @@ fn a_new_workspace_starts_from_the_lock_of_a_path_nshm() {
     fs::remove_dir_all(dir).unwrap();
 }
 
-#[test]
-fn a_seeded_lock_cargo_cannot_resolve_is_not_used() {
-    use std::fs;
-
-    use crate::nshm::git;
-
-    if git(None, &["--version"]).is_err() {
-        return;
-    }
-    let dir = std::env::temp_dir().join(format!("nsh-unresolvable-lock-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    // A registry in a directory, so that Cargo needs no network: `dep` in
-    // two versions, and `user` that the app's crate takes.
-    let registry = dir.join("registry");
-    for (name, version, deps) in [
-        ("dep", "1.5.1", ""),
-        ("dep", "1.5.2", ""),
-        ("user", "1.0.0", "dep = \"1.0\"\n"),
-    ] {
-        let package = registry.join(format!("{name}-{version}"));
+/// Writes a registry in the directory `dir/registry`, so that Cargo needs no
+/// network, which the crates below `dir/app` take crates.io's from: each
+/// crate's name, version and dependencies.
+fn local_registry(dir: &Path, crates: &[(&str, &str, &str)]) {
+    for (name, version, deps) in crates {
+        let package = dir.join(format!("registry/{name}-{version}"));
         write_crate(&package, name, "", deps);
-        let manifest = fs::read_to_string(package.join("Cargo.toml")).unwrap();
-        fs::write(
+        let manifest = std::fs::read_to_string(package.join("Cargo.toml")).unwrap();
+        std::fs::write(
             package.join("Cargo.toml"),
             manifest.replace("0.1.0", version),
         )
         .unwrap();
-        fs::write(package.join(".cargo-checksum.json"), r#"{"files":{}}"#).unwrap();
+        std::fs::write(package.join(".cargo-checksum.json"), r#"{"files":{}}"#).unwrap();
     }
-    // A nightly nsh takes its crates from Git. Cargo then keeps the locked
-    // crates of the registry; for new crates of the registry it moves them.
-    let nsh = |name: &str, dep: &str| {
-        let repo = dir.join(name);
-        write_crate(&repo, "kit", "", &format!("dep = \"{dep}\"\n"));
-        git(Some(&repo), &["init", "-q", "-b", "main"]).unwrap();
-        git(Some(&repo), &["add", "."]).unwrap();
-        let commit = ["commit", "-q", "-m", "kit"];
-        let author = ["-c", "user.name=nsh", "-c", "user.email=nsh@example.com"];
-        git(Some(&repo), &[&author[..], &commit[..]].concat()).unwrap();
-        let path = repo.display().to_string().replace('\\', "/");
-        format!("file:///{}", path.trim_start_matches('/'))
-    };
-
-    let app = dir.join("app");
-    write_crate(&app.join("ext"), "ext", "", "user = \"1\"\n");
-    fs::create_dir_all(app.join(".cargo")).unwrap();
-    fs::write(
-        app.join(".cargo/config.toml"),
+    std::fs::create_dir_all(dir.join("app/.cargo")).unwrap();
+    std::fs::write(
+        dir.join("app/.cargo/config.toml"),
         "[source.crates-io]\nreplace-with = \"local\"\n\n[source.local]\ndirectory = \"../registry\"\n",
     )
     .unwrap();
+}
+
+/// Commits the crate `kit` with the dependencies `deps` to the repository
+/// `repo`, as nsh's crates are to a nightly's. Its URL and the commit.
+fn commit_kit(repo: &Path, deps: &str) -> (String, String) {
+    use crate::nshm::git;
+
+    write_crate(repo, "kit", "", deps);
+    git(Some(repo), &["init", "-q", "-b", "main"]).unwrap();
+    git(Some(repo), &["add", "."]).unwrap();
+    let commit = ["commit", "-q", "-m", "kit"];
+    let author = ["-c", "user.name=nsh", "-c", "user.email=nsh@example.com"];
+    git(Some(repo), &[&author[..], &commit[..]].concat()).unwrap();
+    let path = repo.display().to_string().replace('\\', "/");
+    (
+        format!("file:///{}", path.trim_start_matches('/')),
+        git(Some(repo), &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_owned(),
+    )
+}
+
+#[test]
+fn a_seeded_lock_cargo_cannot_resolve_is_not_used() {
+    use std::fs;
+
+    if crate::nshm::git(None, &["--version"]).is_err() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("nsh-unresolvable-lock-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    // `dep` in two versions, and `user` that the app's crate takes.
+    local_registry(
+        &dir,
+        &[
+            ("dep", "1.5.1", ""),
+            ("dep", "1.5.2", ""),
+            ("user", "1.0.0", "dep = \"1.0\"\n"),
+        ],
+    );
+    // A nightly nsh takes its crates from Git. Cargo then keeps the locked
+    // crates of the registry; for new crates of the registry it moves them.
+    let nsh = |name: &str, dep: &str| commit_kit(&dir.join(name), &format!("dep = \"{dep}\"\n")).0;
+
+    let app = dir.join("app");
+    write_crate(&app.join("ext"), "ext", "", "user = \"1\"\n");
     let source = "source = \"registry+https://github.com/rust-lang/crates.io-index\"";
     let pinned = format!(
         "version = 4\n\n[[package]]\nname = \"dep\"\nversion = \"1.5.1\"\n{source}\n\n\
@@ -282,6 +299,85 @@ fn a_seeded_lock_cargo_cannot_resolve_is_not_used() {
     let resolved = fs::read_to_string(&lock).unwrap();
     assert!(resolved.contains("version = \"1.5.2\""), "{resolved}");
     assert!(!built.lock_is_the_apps(&workspace), "{resolved}");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_lock_another_nightly_left_starts_over_only_where_cargo_cannot_resolve_it() {
+    use std::fs;
+
+    if crate::nshm::git(None, &["--version"]).is_err() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("nsh-nightly-lock-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    // `dep` and `user`, which takes it, are nsh's only; `own` is the app's.
+    local_registry(
+        &dir,
+        &[
+            ("dep", "1.5.1", ""),
+            ("dep", "1.5.2", ""),
+            ("user", "1.0.0", "dep = \"1.0\"\n"),
+            ("own", "1.0.0", ""),
+            ("own", "1.0.1", ""),
+        ],
+    );
+    let ext = dir.join("app/ext");
+    write_crate(&ext, "ext", "", "own = \"1\"\n");
+    let source = "source = \"registry+https://github.com/rust-lang/crates.io-index\"";
+    fs::write(
+        ext.join("Cargo.lock"),
+        format!(
+            "version = 4\n\n[[package]]\nname = \"ext\"\nversion = \"0.1.0\"\n\
+             dependencies = [\n \"own\",\n]\n\n\
+             [[package]]\nname = \"own\"\nversion = \"1.0.0\"\n{source}\n"
+        ),
+    )
+    .unwrap();
+    let mut app = self::app(&dir.join("app"), &[("ext", ext.clone())], None);
+    let ws = dir.join("app/workspace");
+    app.workspace = ws.clone();
+    app.lock_root = Some(ext.clone());
+    super::seed_lock(&ws, &ext).unwrap();
+    // A build with the nightly whose crates ask for `dep`: what it locks.
+    let mut build = |dep: &str| {
+        let deps = format!("dep = \"{dep}\"\nuser = \"1\"\n");
+        let (url, rev) = commit_kit(&dir.join("nsh"), &deps);
+        app.nsh = Nsh::Nightly(rev.clone().leak());
+        let deps = format!(
+            "ext = {{ path = \"../ext\" }}\nkit = {{ git = \"{url}\", rev = \"{rev}\" }}\n{}\n\n\
+             [workspace]\n",
+            app.hack_dependency().replace("../hack", "hack"),
+        );
+        write_crate(&ws, &app.bin("describe"), "", &deps);
+        app.write_hack_placeholder(&ws).unwrap();
+        app.share_nsh(&ws).unwrap();
+        let built = super::cargo_command()
+            .args(["update", "--workspace", "--manifest-path"])
+            .arg(ws.join("Cargo.toml"))
+            .current_dir(&ws)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&built.stderr).into_owned();
+        assert!(built.status.success(), "{said}");
+        // What `unify_features` makes of that lock.
+        let locked = fs::read_to_string(ws.join("Cargo.lock")).unwrap();
+        let of = |name: &str| {
+            let entry = format!("name = \"{name}\"\nversion = \"");
+            let version = locked.split(&entry).nth(1).unwrap();
+            version.split('"').next().unwrap().to_owned()
+        };
+        let hack = format!("\n[dependencies]\ndep = \"{}\"\n", of("dep"));
+        app.write_hack(&ws, "key", &hack).unwrap();
+        (of("dep"), of("own"))
+    };
+    let is = |dep: &str, own: &str| (dep.to_owned(), own.to_owned());
+    assert_eq!(build("1.5"), is("1.5.2", "1.0.0"));
+    // Older than what is locked, as `user` takes it too: the workspace
+    // starts from the app's lock again.
+    assert_eq!(build("=1.5.1"), is("1.5.1", "1.0.0"));
+    // What is locked goes with the next: nothing moves.
+    assert_eq!(build("1.5"), is("1.5.1", "1.0.0"));
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -2517,6 +2613,7 @@ fn app(dir: &Path, crates: &[(&str, PathBuf)], root: Option<RootConfig>) -> Rust
     RustApp {
         dir: dir.to_owned(),
         workspace: dir.join(".nsh/rust"),
+        lock_root: None,
         nsh: Nsh::Source(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")),
         watched: crates.iter().map(|c| c.dir.clone()).collect(),
         watch_ignored: Vec::new(),

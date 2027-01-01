@@ -327,16 +327,30 @@ incremental = false
     /// release its generated crates ask crates.io for.
     pub(super) fn share_nsh(&self, ws: &Path) -> anyhow::Result<()> {
         let names = || -> Vec<&str> { NSH_CRATES.iter().chain(OWN_NSHM).copied().collect() };
+        // Cargo moves the versions a lock pins to what nsh's crates ask for
+        // when these are new to the lock, from crates.io or a checkout. From
+        // Git, or from crates.io at the version a nightly had, it does not,
+        // and every later build would fail with such a lock. One another nsh
+        // left goes then, and the workspace starts over as a new one.
+        if self.lock_is_another_nshs(ws)
+            && settle_lock(ws)?.is_some()
+            && ws == self.workspace
+            && let Some(root) = &self.lock_root
+        {
+            // Cargo has written one in its place, as it does in a dry run too
+            // where there is none.
+            let _ = fs::remove_file(ws.join("Cargo.lock"));
+            seed_lock(ws, root)?;
+        }
         if self.nsh.source().is_some() || self.nightly_patched() {
             let mut left = crate::nsh_lock::follow_patches(ws, &names());
-            // Cargo moves what the app pins to what nsh's crates ask for
-            // when they are new to the lock, from crates.io or a checkout.
-            // From Git it does not, and every later build would fail with
-            // such a lock.
             if matches!(self.nsh, Nsh::Nightly(_) | Nsh::Git { .. })
                 && self.lock_is_the_apps(ws)
-                && settle_lock(ws)?
+                && let Some(reason) = settle_lock(ws)?
             {
+                ui::warn(format_args!(
+                    "the versions in the Cargo.lock of the app's crates do not go with nsh's crates, so this build does not start from them: {reason} Run `cargo update` for those crates to move them.",
+                ));
                 left = crate::nsh_lock::follow_patches(ws, &names());
             }
             crate::nsh_lock::warn_unpatched(&left, VERSION);
@@ -362,6 +376,22 @@ incremental = false
         ws == self.workspace
             && fs::read_to_string(ws.join("Cargo.lock"))
                 .is_ok_and(|lock| !lock.lines().any(|line| line == own))
+    }
+
+    /// Whether another nsh resolved the lock of the generated workspace
+    /// `ws`: it has no `nsh-core` of this nightly's commit, or of this
+    /// release. What a checkout asks for Cargo follows by itself.
+    pub(super) fn lock_is_another_nshs(&self, ws: &Path) -> bool {
+        let Ok(lock) = fs::read_to_string(ws.join("Cargo.lock")) else {
+            return false;
+        };
+        let own = match &self.nsh {
+            Nsh::Nightly(rev) => lock.contains(&format!("#{rev}\"")),
+            Nsh::Registry => crate::nsh_lock::registry_packages(&lock, &["nsh-core"])
+                .contains(&format!("nsh-core@{VERSION}")),
+            Nsh::Source(_) | Nsh::Git { .. } => true,
+        };
+        !own && !self.lock_is_the_apps(ws)
     }
 
     /// Whether the workspace sends crates.io's nsh to a nightly's commit:

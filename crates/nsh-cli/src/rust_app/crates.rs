@@ -718,6 +718,7 @@ pub(crate) fn runner_only(entry: &Path) -> anyhow::Result<RustApp> {
     let app = RustApp {
         dir: dir.to_owned(),
         workspace: dir.join(".nsh/rust"),
+        lock_root: None,
         nsh,
         crates: Vec::new(),
         watched,
@@ -753,6 +754,7 @@ pub(crate) fn for_crate(
     let app = RustApp {
         dir: dir.to_owned(),
         workspace: dir.join(".nsh/rust-describe"),
+        lock_root: None,
         nsh,
         crates,
         watched,
@@ -889,9 +891,10 @@ pub(crate) fn of(
     } else {
         None
     };
-    let app = RustApp {
+    let mut app = RustApp {
         dir: dir.to_owned(),
         workspace,
+        lock_root: None,
         nsh,
         crates,
         watched,
@@ -910,14 +913,18 @@ pub(crate) fn of(
     // Seed before write_workspace invokes Cargo for patches and feature
     // unification. If staging or publishing fails, Cargo can still resolve
     // the workspace from scratch.
-    if !retargeted && !app.workspace.join("Cargo.lock").exists() {
+    let locked = app.workspace.join("Cargo.lock").exists();
+    if !retargeted && (!locked || app.lock_is_another_nshs(&app.workspace)) {
         let root = match rust {
             Some(_) => Ok(app_root),
             None => path_nshm_root(&app.crates, installed.as_deref()),
         };
-        let seeded = root.and_then(|root| match root {
-            Some(root) => Ok(seed_lock(&app.workspace, &root)?),
-            None => Ok(()),
+        let seeded = root.and_then(|root| {
+            app.lock_root = root;
+            match &app.lock_root {
+                Some(root) => Ok(seed_lock(&app.workspace, root)?),
+                None => Ok(()),
+            }
         });
         if let Err(error) = seeded {
             ui::debug(format!(
@@ -2657,15 +2664,14 @@ pub(super) fn seed_lock(workspace: &Path, root: &Path) -> std::io::Result<()> {
     result
 }
 
-/// Resolve `workspace` without its lock when Cargo cannot with it, for a
-/// lock [`seed_lock`] copied from the app's: one of nsh's crates asks for
-/// another version of a crate than the app pins. The build then takes the
-/// versions it would without the app's lock, and says so. `true` when it
-/// dropped the lock.
+/// Drop the lock of `workspace` when Cargo cannot resolve the workspace with
+/// it but can without, for a lock this nsh has not resolved: one of nsh's
+/// crates asks for another version of a crate than is locked. Gives Cargo's
+/// reason when it dropped the lock.
 ///
 /// The lock stays when Cargo cannot resolve the workspace without it either
 /// (no network, a wrong manifest): the build reports the reason.
-pub(super) fn settle_lock(workspace: &Path) -> anyhow::Result<bool> {
+pub(super) fn settle_lock(workspace: &Path) -> anyhow::Result<Option<String>> {
     let resolve = || {
         cargo_command()
             .args(["update", "--workspace", "--dry-run", "--manifest-path"])
@@ -2677,7 +2683,7 @@ pub(super) fn settle_lock(workspace: &Path) -> anyhow::Result<bool> {
     };
     let output = resolve()?;
     if output.status.success() {
-        return Ok(false);
+        return Ok(None);
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
     ui::debug(stderr.trim());
@@ -2686,14 +2692,11 @@ pub(super) fn settle_lock(workspace: &Path) -> anyhow::Result<bool> {
     fs::remove_file(&lock)?;
     if !resolve()?.status.success() {
         fs::write(&lock, copy)?;
-        return Ok(false);
+        return Ok(None);
     }
     let reason = stderr
         .lines()
         .find_map(|line| line.strip_prefix("error: "))
         .unwrap_or("Cargo cannot resolve them.");
-    ui::warn(format_args!(
-        "the versions in the Cargo.lock of the app's crates do not go with nsh's crates, so this build does not start from them: {reason} Run `cargo update` for those crates to move them.",
-    ));
-    Ok(true)
+    Ok(Some(reason.to_owned()))
 }
