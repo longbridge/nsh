@@ -4224,6 +4224,9 @@ fn svg_context_paints_beside_many_patterns_are_not_counted_exactly() {
     let (line, arrow) = (many("class='l'"), many("marker-end='url(#m)'"));
     let (hatch, filled) = (many("class='h'"), many("fill='url(#p)'"));
     let group = |attributes: &str, body: &str| format!("<g {attributes}>{body}</g>");
+    let titled = |attributes: &str| {
+        format!("<path {attributes} d='M1 1h9'><title>a</title></path>").repeat(4000)
+    };
     for body in [
         format!("{line}{hatch}"),
         format!("{line}{filled}"),
@@ -4239,10 +4242,32 @@ fn svg_context_paints_beside_many_patterns_are_not_counted_exactly() {
         ),
         // These name no pattern.
         format!("{line}{}", many("class='l' fill='url(#none)'")),
+        // What is in these does not have the other.
+        format!("{line}{}", titled("class='h'")),
+        format!("{line}{}", titled("fill='url(#p)'")),
+        format!("{arrow}{}", titled("style='fill:url(#p)'")),
+        format!("{}{hatch}", titled("class='l'")),
+        format!("{line}{}", group("class='h'", &many("class='c'"))),
+        format!("{hatch}{}", group("class='l'", &many("class='c'"))),
+        format!("{line}{}", group("class='c h'", &titled("class='h'"))),
+        format!("{line}{}", group("class='h'", &group("class='c'", &filled))),
+        format!(
+            "{}{}",
+            group("marker-end='url(#m)'", &many("class='c'")),
+            group("class='c'", &hatch)
+        ),
+        format!("{line}{hatch}<text class='h' y='9'>a</text>"),
+        format!("{line}{hatch}<defs><path id='g' class='l' d='M1 1h9'/></defs><use href='#g'/>"),
     ] {
         let doc = format!("{head}{body}");
         assert_eq!(ran("", &doc), Ok(0), "{}", &body[..60]);
     }
+    // A rule looks at what is around an element, but none of these is in one of them.
+    let doc = format!(
+        "{head}{}{line}<defs class='c'><path id='g' d='M1 1h9'/></defs><use href='#g'/>",
+        group("class='k'", &many(""))
+    );
+    assert_eq!(ran(".k path{fill:url(#p)}", &doc), Ok(0));
     let all = format!("{line}{hatch}");
     for (rules, more) in [
         ("", "<path class='l h' d='M1 1h9'/>".to_owned()),
@@ -4260,6 +4285,45 @@ fn svg_context_paints_beside_many_patterns_are_not_counted_exactly() {
             "<path style='marker:url(#m);fill:url(#p)' d='M1 1h9'/>".to_owned(),
         ),
         ("", group("class='h'", "<path class='l' d='M1 1h9'/>")),
+        (
+            "",
+            group("class='h'", &group("class='c'", "<path class='l' d='M1 1h9'/>")),
+        ),
+        // Of the same class as the element before it.
+        (
+            "",
+            format!(
+                "<path class='l' d='M1 1h9'/>{}",
+                group("fill='url(#p)'", "<path class='l' d='M1 1h9'/>")
+            ),
+        ),
+        (
+            "",
+            "<g class='c' x:class='h' xmlns:x='x'><path class='l' d='M1 1h9'/></g>".to_owned(),
+        ),
+        (
+            "",
+            "<use class='h' x:class='c' href='#g' xmlns:x='x'/><defs><path id='g' class='l' d='M1 1h9'/></defs>"
+                .to_owned(),
+        ),
+        (
+            "",
+            group(
+                "class='h'",
+                "<path d='M1 1h9'><title>a</title></path><use href='#d'/>",
+            ),
+        ),
+        // What is in it may have been read before it.
+        (
+            "",
+            "<defs><g id='g' class='h'><path id='i' class='l' d='M1 1h9'/></g></defs><use href='#i'/><use href='#i'/><use href='#g'/>"
+                .to_owned(),
+        ),
+        (
+            "",
+            "<defs><g id='g' fill='url(#p)'><path id='i' class='l' d='M1 1h9'/></g></defs><use href='#i'/><use href='#i'/><use href='#g'/>"
+                .to_owned(),
+        ),
         // Which of them is the class is not looked at.
         (
             "",
