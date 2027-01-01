@@ -293,7 +293,7 @@ fn values_written_alike_in_rem_are_kept_once() {
         (PropertyValue::Rem(a), PropertyValue::Rem(b)) => std::rc::Rc::ptr_eq(a, b),
         other => panic!("{other:?}"),
     };
-    let clip = "inset(calc(1rem + 4px))";
+    let clip = "polygon(0 0, 1rem 0, 1rem 4px)";
     let others = [
         (StyleKey::BoxShadow, "0 1px 1rem red"),
         (StyleKey::TextShadow, "0 1px 1rem red, 0 0 1px red"),
@@ -301,7 +301,7 @@ fn values_written_alike_in_rem_are_kept_once() {
             StyleKey::BackgroundImage,
             "linear-gradient(red 1rem, blue 2rem)",
         ),
-        (StyleKey::ClipPath, "inset(calc(2rem + 4px))"),
+        (StyleKey::ClipPath, "polygon(0 0, 2rem 0, 1rem 4px)"),
     ];
     let first = kept(StyleKey::ClipPath, clip);
     let firsts = others.map(|(key, text)| kept(key, text));
@@ -316,12 +316,15 @@ fn values_written_alike_in_rem_are_kept_once() {
     assert_ne!(first, firsts[3]);
     // Many others in between: made again, and equal.
     for n in 0..40 {
-        kept(StyleKey::ClipPath, &format!("inset(calc({n}rem + 1px))"));
+        kept(
+            StyleKey::ClipPath,
+            &format!("polygon(0 0, {n}rem 0, 1px 1px)"),
+        );
     }
     let again = kept(StyleKey::ClipPath, clip);
     assert!(!shared(&first, &again));
     assert_eq!(first, again);
-    let points = kept(StyleKey::ClipPath, "inset(calc(16px + 4px))");
+    let points = kept(StyleKey::ClipPath, "polygon(0 0, 16px 0, 1px 4px)");
     assert!(!points.reads_rem());
 }
 
@@ -365,6 +368,11 @@ fn lengths_marked_as_rem_are_those_written_so() {
         (K::Filter, "drop-shadow(-1rem #1e1e16 16px)"),
         (K::BackdropFilter, "drop-shadow(1rem 16px 2px) blur(2px)"),
         (K::ClipPath, "inset(calc(1px + 50%) 1rem)"),
+        (K::ClipPath, "inset(calc(1rem + 4px) 2rem)"),
+        (
+            K::ClipPath,
+            "inset(1rem calc((50% - 1rem) * 2) 16px calc(8px - 1rem / 2))",
+        ),
         (K::ClipPath, "inset(1px 2px 3px 1rem round 1px 1rem)"),
         (K::TextShadow, "0 1px 1rem #ff0000"),
         (K::TextShadow, "#ff0000 16px -1rem"),
@@ -374,7 +382,7 @@ fn lengths_marked_as_rem_are_those_written_so() {
     ];
     // Kept with their text: a number of theirs is no length of the value.
     let written = [
-        (K::ClipPath, "inset(calc(1rem + 4px) 2rem)"),
+        (K::ClipPath, "inset(calc(1rem + 4px) 2rem round 1rem)"),
         (K::ClipPath, "polygon(0 0, 1rem 0, 1rem 16px)"),
         (K::TextShadow, "0 1px 1rem #ff0000, 0 1px 4px #00ff00"),
         (K::MarginTop, "calc(1rem + env(unknown, 1px))"),
@@ -394,6 +402,7 @@ fn lengths_marked_as_rem_are_those_written_so() {
             value,
             V::TransformRems(..)
                 | V::InsetRems(..)
+                | V::InsetSums(..)
                 | V::FilterRems(..)
                 | V::TextShadowRems(..)
                 | V::EnvRems(..)

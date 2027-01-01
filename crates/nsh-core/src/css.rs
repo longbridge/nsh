@@ -1421,22 +1421,31 @@ pub(crate) fn position(w: &[&str]) -> Option<(f32, f32)> {
 }
 
 /// A `clip-path` shape (CSS Shapes'): `inset()` or `polygon()`, and which
-/// of an `inset()`'s [`inset_lengths`] are in `rem` (the first is bit 0;
-/// none where its text has to tell, for a `calc()` with one).
-pub(crate) fn clip_path(s: &str) -> Option<(ClipPath, u8)> {
+/// lengths of an `inset()` are in `rem`.
+pub(crate) fn clip_path(s: &str) -> Option<(ClipPath, InsetRems)> {
     let s = s.trim();
     let args = |name: &str| s.strip_prefix(name)?.strip_suffix(')');
     if let Some(args) = args("inset(") {
         return clip_inset(args).map(|(inset, rems)| (ClipPath::Inset(inset), rems));
     }
-    clip_polygon(args("polygon(")?).map(|polygon| (polygon, 0))
+    clip_polygon(args("polygon(")?).map(|polygon| (polygon, InsetRems::Marked(0)))
+}
+
+/// Which lengths of an `inset()` are in `rem`.
+pub(crate) enum InsetRems {
+    /// Those with a bit, the first bit 0, as [`inset_lengths`]. None for a
+    /// `calc()` with one beside radii: the value's text tells.
+    Marked(u8),
+    /// For a `calc()` that adds one to others: how much of each edge's
+    /// length is, in points.
+    Parts(crate::geometry::Edges<Points>),
 }
 
 /// `inset()`'s arguments: one to four lengths or percentages for the edges,
 /// as `margin` takes them, then optionally `round` and one to four radii, as
 /// `border-radius` takes them (in points: no percentages, no `/` for
 /// elliptical corners). With which lengths are in `rem` ([`clip_path`]).
-fn clip_inset(args: &str) -> Option<(ClipInset, u8)> {
+fn clip_inset(args: &str) -> Option<(ClipInset, InsetRems)> {
     let words = words(args);
     let round = words.iter().position(|w| *w == "round");
     let (edges, radii) = match round {
@@ -1448,16 +1457,18 @@ fn clip_inset(args: &str) -> Option<(ClipInset, u8)> {
     let edges = sides_of(edges, |w| {
         if w.starts_with("calc(") {
             mixed |= mentions_rem(w);
-            return linear_length(w).map(|length| (length, false));
         }
-        match w.strip_suffix('%') {
-            Some(p) => number(p).map(|p| ((Points::ZERO, percentage(p / 100.0)), false)),
-            None => length_unit(w).map(|(l, rem)| ((px(l), percentage(0.0)), rem)),
-        }
+        linear_length(w)
     })?;
     let bits = |rems: [bool; 4]| (0..4).fold(0, |bits, i| bits | u8::from(rems[i]) << i);
-    let mut rems = bits(edges.map(|(_, rem)| rem));
-    let edges = crate::geometry::Edges::from(edges.map(|(length, _)| length));
+    let edges = crate::geometry::Edges::from(edges);
+    if mixed && radii.is_none() {
+        let mut clip = ClipInset::new();
+        clip.offsets = edges.map(|e| e.0);
+        clip.fractions = edges.map(|e| e.1);
+        return Some((clip, InsetRems::Parts(edges.map(|e| px(e.2)))));
+    }
+    let mut rems = bits([edges.top, edges.right, edges.bottom, edges.left].map(|e| e.2 != 0.0));
     let mut clip = ClipInset::new();
     clip.offsets = edges.map(|e| e.0);
     clip.fractions = edges.map(|e| e.1);
@@ -1474,7 +1485,7 @@ fn clip_inset(args: &str) -> Option<(ClipInset, u8)> {
             bottom_left,
         });
     }
-    Some((clip, if mixed { 0 } else { rems }))
+    Some((clip, InsetRems::Marked(if mixed { 0 } else { rems })))
 }
 
 /// `polygon()`'s arguments: optionally a fill rule, then the points, each
@@ -1510,22 +1521,23 @@ fn clip_polygon(args: &str) -> Option<ClipPath> {
 }
 
 /// A length or a percentage, or a `calc()` that adds the two up: the length
-/// and the fraction it comes to.
-fn linear_length(s: &str) -> Option<(Points, Percentage)> {
+/// and the fraction it comes to, and how much of the length is in `rem` (in
+/// points).
+fn linear_length(s: &str) -> Option<(Points, Percentage, f32)> {
     if s.starts_with("calc(") {
         let mut calc = Calc { rest: s, depth: 0 };
         return match calc.value()? {
-            CalcValue::Length(length, fraction)
+            CalcValue::Length(length, fraction, rem)
                 if calc.rest.is_empty() && length.is_finite() && fraction.is_finite() =>
             {
-                Some((px(length), percentage(fraction)))
+                Some((px(length), percentage(fraction), rem))
             }
             _ => None,
         };
     }
-    match length_or_percent(s)? {
-        DefiniteLength::Absolute(l) => Some((l.to_points(REM_SIZE), percentage(0.0))),
-        DefiniteLength::Fraction(f) => Some((Points::ZERO, f)),
+    match s.trim().strip_suffix('%') {
+        Some(p) => number(p).map(|p| (Points::ZERO, percentage(p / 100.0), 0.0)),
+        None => length_unit(s).map(|(l, rem)| (px(l), percentage(0.0), if rem { l } else { 0.0 })),
     }
 }
 
@@ -1533,8 +1545,9 @@ fn linear_length(s: &str) -> Option<(Points, Percentage)> {
 #[derive(Clone, Copy)]
 enum CalcValue {
     Number(f32),
-    /// Points, and a fraction of what percentages are of.
-    Length(f32, f32),
+    /// Points, a fraction of what percentages are of, and the points that
+    /// are in `rem`.
+    Length(f32, f32, f32),
 }
 
 /// Reads a `calc()` of lengths and percentages, as CSS does: `+` and `-` have
@@ -1565,7 +1578,9 @@ impl Calc<'_> {
             self.rest = after;
             sum = match (sum, self.product()?) {
                 (Number(a), Number(b)) => Number(a + sign * b),
-                (Length(a, b), Length(c, d)) => Length(a + sign * c, b + sign * d),
+                (Length(a, b, r), Length(c, d, s)) => {
+                    Length(a + sign * c, b + sign * d, r + sign * s)
+                }
                 _ => return None,
             };
         }
@@ -1585,10 +1600,12 @@ impl Calc<'_> {
             product = match (product, self.value()?) {
                 (_, Number(0.0)) if divides => return None,
                 (Number(a), Number(b)) if divides => Number(a / b),
-                (Length(a, b), Number(n)) if divides => Length(a / n, b / n),
+                (Length(a, b, r), Number(n)) if divides => Length(a / n, b / n, r / n),
                 _ if divides => return None,
                 (Number(a), Number(b)) => Number(a * b),
-                (Length(a, b), Number(n)) | (Number(n), Length(a, b)) => Length(a * n, b * n),
+                (Length(a, b, r), Number(n)) | (Number(n), Length(a, b, r)) => {
+                    Length(a * n, b * n, r * n)
+                }
                 (Length(..), Length(..)) => return None,
             };
         }
@@ -1615,8 +1632,8 @@ impl Calc<'_> {
         if let Some(n) = number(word) {
             return Some(CalcValue::Number(n));
         }
-        let (length, fraction) = linear_length(word)?;
-        Some(CalcValue::Length(length.0, fraction.0))
+        let (length, fraction, rem) = linear_length(word)?;
+        Some(CalcValue::Length(length.0, fraction.0, rem))
     }
 }
 
