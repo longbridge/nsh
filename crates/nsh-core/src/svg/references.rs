@@ -162,6 +162,7 @@ pub(super) struct Link {
 }
 
 /// What the stylesheets of a document may name.
+#[derive(Clone, Copy)]
 pub(super) enum Styled {
     /// No resource.
     Nothing,
@@ -506,7 +507,7 @@ pub(super) struct References<'a, 'input> {
     /// Whether it is a clip path, a mask or a filter.
     inherits_group: bool,
     /// Whether there is a `<use>`, once it was read.
-    has_uses: bool,
+    pub(super) has_uses: bool,
     /// Whether there is a `<tref>`, once it was read.
     pub(super) has_trefs: bool,
     /// Whether there is an `<feImage>` of an element, once it was read.
@@ -876,6 +877,65 @@ impl<'a, 'input> References<'a, 'input> {
             selectors: rules,
             left,
         }
+    }
+
+    /// Whether a resource has an element that `is_sought`. A resource in another is not
+    /// looked through again.
+    pub(super) fn any_in_resources(&self, is_sought: impl Fn(Node<'_, '_>) -> bool) -> bool {
+        let mut end = 0;
+        self.resources.iter().any(|of| {
+            let start = of.node.id().get_usize();
+            let within = start < end;
+            end = end.max(start + of.node.descendants().len());
+            !within && of.node.descendants().any(&is_sought)
+        })
+    }
+
+    /// Whether a pattern may be the paint around an element: that of a `<use>` or of a shape
+    /// with a marker, which may inherit it. No rule may name a resource.
+    pub(super) fn may_pattern_be_around(&self) -> bool {
+        let is_server = |value: &str| value.contains('(') && value.contains('#');
+        self.doc.descendants().filter(Node::is_element).any(|node| {
+            let (mut is_painted, mut has_marker) = (false, false);
+            for attribute in node.attributes() {
+                let value = attribute.value();
+                match attribute.name() {
+                    "fill" | "stroke" => is_painted |= is_server(value),
+                    "style" => {
+                        is_painted |= is_server(value);
+                        has_marker |= value.contains("marker");
+                    }
+                    name => has_marker |= name.starts_with("marker-"),
+                }
+            }
+            // Others have what these have.
+            let is_inherited = || {
+                node.tag_name().name() == "use" || node.children().any(|child| child.is_element())
+            };
+            is_painted && has_marker || (is_painted || has_marker) && is_inherited()
+        })
+    }
+
+    /// Whether an element with a class may be a pattern, in one or around one.
+    pub(super) fn may_pattern_have_class(&self) -> bool {
+        let (mut end, mut last) = (0, None);
+        // As in `is_outside`.
+        let mut left = 4 * self.doc.descendants().len() + 64;
+        let mut may_have_class = |node: Node<'_, '_>| {
+            left = left.saturating_sub(1 + node.attributes().len());
+            left == 0 || node.attributes().any(|it| it.name() == "class")
+        };
+        let mut patterns = (self.resources.iter()).filter(|it| it.kind == ResourceKind::Pattern);
+        patterns.any(|of| {
+            let parent = of.node.parent();
+            let is_same = std::mem::replace(&mut last, parent) == parent;
+            let start = of.node.id().get_usize();
+            let within = start < end;
+            end = end.max(start + of.node.descendants().len());
+            !within && of.node.descendants().any(&mut may_have_class)
+                || !is_same
+                    && parent.is_some_and(|parent| parent.ancestors().any(&mut may_have_class))
+        })
     }
 
     /// Whether no element with a class is a resource, in one or around one. Then no rule
@@ -3746,7 +3806,7 @@ mod tests {
                 "</g>".repeat(500)
             );
             assert_eq!(
-                check_text(&xml(&doc).unwrap(), None),
+                check_text(&xml(&doc).unwrap(), None, false),
                 Err(Error::TooManyNodes),
                 "{}",
                 &content[..20]
@@ -3760,7 +3820,7 @@ mod tests {
             images.replace("feImage", "tref"),
         );
         assert_eq!(
-            check_text(&xml(&doc).unwrap(), None),
+            check_text(&xml(&doc).unwrap(), None, false),
             Err(Error::TooManyNodes)
         );
     }

@@ -870,7 +870,7 @@ fn svg_safety_text_reference_fan_out_is_bounded() {
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><defs><rect id="g0" width="1" height="1"/>{groups}</defs><use href="#g8"/></svg>"##
     );
     let tree = xml(&doc).unwrap();
-    assert_eq!(check_text(&tree, None), Err(Error::TooManyNodes));
+    assert_eq!(check_text(&tree, None, false), Err(Error::TooManyNodes));
     assert_eq!(size(doc.as_bytes()), Err(Error::TooManyNodes));
 }
 
@@ -1191,7 +1191,7 @@ fn svg_safety_radii_of_a_side_that_was_missing_are_bounded() {
                 r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="a 0 0 1 {height}" width="9"><marker id="m"><path d="M0 0h1"/></marker><ellipse rx="9" ry="{radius}" marker-mid="url(#m)"/></svg>"#
             )
         };
-        let drawn = |height| parse_drawing(&doc(height), None).map(|_| ());
+        let drawn = |height| parse_drawing(&doc(height), None, Nesting::default()).map(|_| ());
         assert_eq!(drawn("1e30"), Err(Error::TooManyNodes), "{radius}");
         assert_eq!(drawn("2"), Ok(()), "{radius}");
     }
@@ -1382,7 +1382,7 @@ fn svg_safety_text_only_in_a_clip_path_asks_for_fonts() {
     // load the font database; otherwise the clip path comes out empty.
     let doc = r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><defs><clipPath id="c"><text x="0" y="9">SALE</text></clipPath></defs><rect width="10" height="10" clip-path="url(#c)"/></svg>"#;
     let tree = xml(doc).unwrap();
-    assert_eq!(check_text(&tree, None), Ok(true));
+    assert_eq!(check_text(&tree, None, false), Ok(true));
 }
 
 #[test]
@@ -2298,7 +2298,7 @@ fn svg_safety_whitespace_is_not_a_visited_node() {
     let doc =
         format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10">{paths}</svg>"#);
     let tree = xml(&doc).unwrap();
-    assert_eq!(check_text(&tree, None), Ok(false));
+    assert_eq!(check_text(&tree, None, false), Ok(false));
 }
 
 const OPEN: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="10" height="10">"#;
@@ -2310,7 +2310,7 @@ fn obb_clip(text: &str) -> String {
 }
 
 fn check(doc: &str) -> Result<bool, Error> {
-    check_text(&xml(doc).unwrap(), None)
+    check_text(&xml(doc).unwrap(), None, false)
 }
 
 #[test]
@@ -3477,7 +3477,11 @@ fn svg_text_is_counted_once_where_few_elements_have_a_resource() {
         let text = format!(r#"<svg xmlns="http://www.w3.org/2000/svg">{body}</svg>"#);
         let runs = exact::RUNS.get();
         let start = &body[..body.len().min(90)];
-        assert_eq!(check_text(&xml(&text).unwrap(), None), Ok(false), "{start}");
+        assert_eq!(
+            check_text(&xml(&text).unwrap(), None, false),
+            Ok(false),
+            "{start}"
+        );
         assert_eq!(exact::RUNS.get(), runs, "{start}");
     }
     // Each of these has the mask, which is too much.
@@ -3496,7 +3500,7 @@ fn svg_text_is_counted_once_where_few_elements_have_a_resource() {
         ),
     ] {
         let text = format!(r#"<svg xmlns="http://www.w3.org/2000/svg">{body}</svg>"#);
-        let result = check_text(&xml(&text).unwrap(), None);
+        let result = check_text(&xml(&text).unwrap(), None, false);
         assert_eq!(result, Err(Error::TooManyNodes), "{}", &body[..90]);
     }
 }
@@ -3515,7 +3519,7 @@ fn svg_text_of_nested_resources_by_class_is_counted_once() {
     let count = |body: String| {
         let text = format!(r#"<svg xmlns="http://www.w3.org/2000/svg">{body}</svg>"#);
         let runs = exact::RUNS.get();
-        let result = check_text(&xml(&text).unwrap(), None);
+        let result = check_text(&xml(&text).unwrap(), None, false);
         (result, exact::RUNS.get() - runs)
     };
     let one = r#"<path class="k" d="M0 0h9v9z"/>"#;
@@ -3630,7 +3634,7 @@ fn svg_rules_that_lead_into_their_own_resource_are_counted_once() {
             r#"<svg xmlns="http://www.w3.org/2000/svg"><style>{sheet}</style>{inside}{body}</svg>"#
         );
         let runs = exact::RUNS.get();
-        let result = check_text(&xml(&text).unwrap(), None);
+        let result = check_text(&xml(&text).unwrap(), None, false);
         (result, exact::RUNS.get() - runs)
     };
     let uses = r##"<use href="#t"/>"##.repeat(12);
@@ -3711,7 +3715,7 @@ fn svg_text_of_tiny_documents_is_not_walked() {
             let tiny = is_tiny(&doc);
             seen[usize::from(tiny)] += 1;
             if tiny {
-                let walked = walk_text(&doc, &sheets, references);
+                let walked = walk_text(&doc, &sheets, references, None);
                 assert!(matches!(walked, Ok(false)), "{deep} {inner} {wide}");
             }
         }
@@ -3737,5 +3741,211 @@ fn svg_utf8_is_told_wherever_it_is() {
                 assert_eq!(is_utf8(&bytes), expected, "{before} {middle:?} {after}");
             }
         }
+    }
+}
+
+/// A document for [`svg_safety_copies_of_a_context_paint_are_counted`]: `{m}` is a marker
+/// of `n` paths and a line with it at `n` vertices, `{g}` `n` copies of a group of `n` paths.
+fn context_paints(n: usize, server: &str, body: &str) -> String {
+    let paths = "<path d='M0 0h9v9z'/>".repeat(n);
+    let server = match server {
+        "pattern" => format!(
+            "<pattern id='p' width='9' height='9' patternUnits='userSpaceOnUse' fill='#fff'>{paths}</pattern>"
+        ),
+        tag => {
+            let stop = |at: usize| format!("<stop offset='{}'/>", at as f32 / n as f32);
+            let stops: String = (0..n).map(stop).collect();
+            format!("<{tag} id='p'>{stops}</{tag}>")
+        }
+    };
+    let line = format!("M1 1{}", "h1v1".repeat(n.div_ceil(2)));
+    let uses = |paint: &str| format!("<use href='#g' {paint}/>").repeat(n);
+    let body = body
+        .replace("{paths}", &paths)
+        .replace("{line}", &line)
+        .replace("{uses}", &uses(""))
+        .replace("{painted}", &uses("fill='url(#p)'"))
+        .replace("{passed}", &uses("fill='context-fill'"))
+        .replace("<marker ", "<marker markerWidth='9' markerHeight='9' ");
+    format!(r#"<svg xmlns="{SVG_NS}" width="32" height="32">{server}{body}</svg>"#)
+}
+
+/// usvg makes a copy of a pattern or a gradient for each element that has it as the
+/// `context-fill` or `context-stroke` of what is around. They count before it does.
+#[test]
+fn svg_safety_copies_of_a_context_paint_are_counted() {
+    let counted = |doc: &str| {
+        guarded(doc.as_bytes(), |checked, _| {
+            check_text(&checked.doc, checked.css.as_ref(), checked.nesting.context)
+        })
+    };
+    for body in [
+        // At each vertex, on the elements or inherited.
+        "<marker id='m'><g fill='context-fill'>{paths}</g></marker><path d='{line}' fill='url(#p)' marker-mid='url(#m)'/>",
+        "<marker id='m' stroke='context-stroke' fill='none'>{paths}</marker><path d='{line}' stroke='url(#p)' marker-mid='url(#m)'/>",
+        "<marker id='m'><g style='fill:none; stroke: context-fill '>{paths}</g></marker><g fill='url(#p)' marker-mid='url(#m)'><path d='{line}'/></g>",
+        // From a stylesheet, by class or for what a resource draws.
+        "<style>.a{fill:context-fill}.b{fill:url(#p);marker-mid:url(#m)}</style><marker id='m'><g class='a'>{paths}</g></marker><path d='{line}' class='b'/>",
+        "<style>marker path{fill:context-fill}</style><marker id='m'>{paths}</marker><path d='{line}' fill='url(#p)' marker-mid='url(#m)'/>",
+        // For each copy.
+        "<defs><g id='g' fill='context-fill'>{paths}</g></defs>{painted}",
+        "<defs><g id='g' fill='context-fill'>{paths}</g></defs><g fill='url(#p)'>{uses}</g>",
+        "<symbol id='g' fill='none' stroke='context-fill'>{paths}</symbol>{painted}",
+        // In each other.
+        "<defs><g id='g' fill='context-fill'>{paths}</g><g id='h'>{passed}</g></defs><use href='#h' fill='url(#p)'/>",
+        "<defs><g id='g' fill='context-fill'>{paths}</g></defs><marker id='m'><use href='#g' fill='context-fill'/></marker><path d='{line}' fill='url(#p)' marker-mid='url(#m)'/>",
+        "<defs><g id='g'><path d='{line}' fill='context-fill' marker-mid='url(#m)'/></g></defs><marker id='m' fill='context-fill'>{paths}</marker><use href='#g' fill='url(#p)'/>",
+        "<marker id='n' fill='context-fill'>{paths}</marker><marker id='m'><path d='{line}' fill='context-fill' marker-mid='url(#n)'/></marker><path d='M1 1h9' fill='url(#p)' marker-end='url(#m)'/>",
+        "<mask id='k' fill='context-fill'>{paths}</mask><defs><g id='g'><path d='M0 0h9v9z' mask='url(#k)'/></g></defs>{painted}",
+    ] {
+        for (server, few, many) in [("pattern", 40, 110), ("linearGradient", 110, 300)] {
+            let paints = |n| counted(&context_paints(n, server, body));
+            assert_eq!(paints(few), Ok(false), "{server} {body}");
+            assert_eq!(paints(many), Err(Error::TooManyNodes), "{server} {body}");
+            // It is the copies that count.
+            let colors = body.replace("context-fill", "red");
+            let colors = context_paints(many, server, &colors.replace("context-stroke", "red"));
+            assert_eq!(counted(&colors), Ok(false), "{server} {body}");
+        }
+        let doc = context_paints(110, "pattern", body);
+        assert_eq!(size(doc.as_bytes()), Err(Error::TooManyNodes), "{body}");
+        assert_eq!(rasterize(doc.as_bytes(), 32), Err(Error::TooManyNodes));
+        assert_eq!(super::drawing(&doc).err(), Some(Error::TooManyNodes));
+        let doc = context_paints(4, "pattern", body);
+        let drawn = rasterize(doc.as_bytes(), 32).unwrap();
+        assert!(drawn.pixels.iter().any(|&byte| byte != 0), "{body}");
+    }
+}
+
+/// A fill and a stroke are a copy each.
+#[test]
+fn svg_safety_both_context_paints_of_an_element_are_counted() {
+    for (paints, n, expected) in [
+        ("fill='context-fill'", 90, Ok(false)),
+        (
+            "fill='context-fill' stroke='context-fill'",
+            90,
+            Err(Error::TooManyNodes),
+        ),
+        ("fill='context-fill' stroke='context-stroke'", 90, Ok(false)),
+    ] {
+        let body = format!("<defs><g id='g' {paints}>{{paths}}</g></defs>{{painted}}");
+        let doc = context_paints(n, "pattern", &body);
+        assert_eq!(size(doc.as_bytes()).map(|_| false), expected, "{paints}");
+    }
+}
+
+/// The spans of a text have a copy each, and its decorations.
+#[test]
+fn svg_safety_context_paints_of_text_are_counted() {
+    let doc = |n: usize, paint: &str| {
+        let texts = format!("<text fill='{paint}'>ab</text>").repeat(n);
+        context_paints(
+            n,
+            "pattern",
+            &format!("<defs><g id='g'>{texts}</g></defs>{{painted}}"),
+        )
+    };
+    let counted = |doc: &str| {
+        guarded(doc.as_bytes(), |checked, _| {
+            check_text(&checked.doc, checked.css.as_ref(), checked.nesting.context)
+        })
+    };
+    assert_eq!(counted(&doc(20, "context-fill")), Ok(true));
+    assert_eq!(counted(&doc(60, "context-fill")), Err(Error::TooManyNodes));
+    assert_eq!(counted(&doc(60, "red")), Ok(true));
+}
+
+/// A character in a copied pattern may be a glyph and three lines.
+#[test]
+fn svg_safety_text_in_copies_of_a_context_paint_is_counted() {
+    let doc = |n: usize| {
+        let places: String = (0..100).map(|at| format!("{at} ")).collect();
+        let text = format!(
+            "<pattern id='t' width='9' height='9' patternUnits='userSpaceOnUse'><text x='{places}' text-decoration='underline overline line-through'>{}</text></pattern>",
+            "a".repeat(100)
+        );
+        let body = "<defs><g id='g' fill='context-fill'>{paths}</g></defs>{painted}";
+        context_paints(n, "pattern", &(text + body)).replace("fill='url(#p)'", "fill='url(#t)'")
+    };
+    assert!(size(doc(20).as_bytes()).is_ok());
+    assert_eq!(size(doc(40).as_bytes()), Err(Error::TooManyNodes));
+}
+
+/// Nothing overflows where rules and vertices that are not known multiply.
+#[test]
+fn svg_context_paints_with_markers_from_rules_do_not_overflow() {
+    let markers: String = (0..30)
+        .map(|at| format!("<marker id='m{at}'><circle r='50%' fill='context-stroke'/></marker>"))
+        .collect();
+    let body = format!(
+        "<style>.a{{marker-mid:url(#m0)}}</style>{markers}<path class='a' d='M1 1h9v9' stroke='red'/><path d='M1 1h9v9' stroke='red' marker-mid='url(#m1)'/>"
+    );
+    assert!(size(context_paints(3, "pattern", &body).as_bytes()).is_ok());
+}
+
+/// Few elements have few copies, whatever they are of: only many of them are counted
+/// once more.
+#[test]
+fn svg_context_paints_are_only_counted_where_they_may_be_large() {
+    let arrow = "<marker id='m'><path d='M0 0L4 2L0 4z' fill='context-stroke'/></marker><path d='M1 1h9' stroke='red' marker-end='url(#m)'/>";
+    for (n, server, body, runs) in [
+        (30, "pattern", arrow.to_owned(), 0),
+        (30, "linearGradient", arrow.to_owned(), 0),
+        (30, "pattern", arrow.repeat(400), 0),
+        // What no `<use>` and no shape with a marker has is the paint around none.
+        (
+            300,
+            "pattern",
+            arrow.repeat(900) + "<path d='M0 0h9v9z' fill='url(#p)'/>",
+            0,
+        ),
+        (
+            300,
+            "pattern",
+            arrow.repeat(900) + "<path d='M1 1h9' stroke='url(#p)' marker-end='url(#m)'/>",
+            1,
+        ),
+        (
+            300,
+            "pattern",
+            arrow.repeat(900) + "<path d='M1 1h9' style='stroke:url(#p);marker:url(#m)'/>",
+            1,
+        ),
+        (
+            300,
+            "pattern",
+            arrow.repeat(900) + "<g stroke='url(#p)'><path d='M1 1h9' marker-end='url(#m)'/></g>",
+            1,
+        ),
+        (
+            300,
+            "pattern",
+            arrow.repeat(900) + "<g marker-end='url(#m)'><path d='M1 1h9' stroke='url(#p)'/></g>",
+            1,
+        ),
+        (
+            300,
+            "pattern",
+            arrow.repeat(900)
+                + "<defs><path id='g' d='M1 1h9'/></defs><use href='#g' fill='url(#p)'/>",
+            1,
+        ),
+        (300, "linearGradient", arrow.repeat(900), 0),
+        (
+            300,
+            "pattern",
+            arrow.repeat(900).replace("context-stroke", "red"),
+            0,
+        ),
+    ] {
+        let doc = context_paints(n, server, &body);
+        // It may be on a thread of its own, which counts its own.
+        let ran = guarded(doc.as_bytes(), |checked, _| {
+            let before = exact::RUNS.get();
+            check_text(&checked.doc, checked.css.as_ref(), checked.nesting.context)?;
+            Ok(exact::RUNS.get() - before)
+        });
+        assert_eq!(ran, Ok(runs), "{n} {server} {}", &body[body.len() - 80..]);
     }
 }

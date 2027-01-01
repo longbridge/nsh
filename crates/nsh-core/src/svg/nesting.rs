@@ -49,7 +49,7 @@ const MAX_LINKS: usize = 1 << 19;
 const MAX_NESTED: u64 = super::MAX_DEPTH as u64 + 2;
 
 /// The deepest `doc` may nest.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Nesting {
     /// The levels.
     pub(super) levels: u64,
@@ -58,6 +58,8 @@ pub(super) struct Nesting {
     pub(super) cyclic: bool,
     /// Whether a `<use>` copies an element, of which usvg may make any number.
     pub(super) uses: bool,
+    /// Whether an element may have the paint of what is around (`context-fill`).
+    pub(super) context: bool,
 }
 
 impl Nesting {
@@ -755,6 +757,7 @@ impl<'a> Graph<'a> {
                 levels: root.levels,
                 cyclic: false,
                 uses: self.uses,
+                context: self.context,
             };
         }
         let into = |longest: &[u64], elements: &mut dyn Iterator<Item = usize>| {
@@ -801,6 +804,7 @@ impl<'a> Graph<'a> {
             levels,
             cyclic,
             uses: self.uses,
+            context: self.context,
         }
     }
 

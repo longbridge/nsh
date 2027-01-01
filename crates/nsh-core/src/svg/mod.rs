@@ -291,14 +291,6 @@ fn guarded<T: Send>(
     bytes: &[u8],
     f: impl FnOnce(Checked<'_>, &str) -> Result<T, Error> + Send,
 ) -> Result<T, Error> {
-    guarded_nesting(bytes, |checked, text, _| f(checked, text))
-}
-
-/// [`guarded`], with how deep the document nests.
-fn guarded_nesting<T: Send>(
-    bytes: &[u8],
-    f: impl FnOnce(Checked<'_>, &str, Nesting) -> Result<T, Error> + Send,
-) -> Result<T, Error> {
     // Nothing `f` touches outlives it, so a half-done parse or drawing is
     // never seen again.
     fn caught<T>(f: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
@@ -307,20 +299,25 @@ fn guarded_nesting<T: Send>(
     caught(|| {
         let text = &*text_of(bytes)?;
         let (mut checked, has_sheets) = checked(text)?;
-        let nesting = Nesting::of(&checked.doc, has_sheets)
+        checked.nesting = Nesting::of(&checked.doc, has_sheets)
             .filter(|nesting| nesting.levels <= MAX_LEVELS)
             .ok_or(Error::TooManyNodes)?;
         // A short document has few styles, but a `<use>` may copy them many times.
-        if nesting.uses && limits::is_short(text) {
+        if checked.nesting.uses && limits::is_short(text) {
             (checked.css, _) = limits::check_css(&checked.doc)?;
         }
+        let nesting = checked.nesting;
         #[cfg(not(target_arch = "wasm32"))]
         if nesting.cyclic || nesting.levels > MAX_INLINE_LEVELS {
             return std::thread::scope(|scope| {
                 std::thread::Builder::new()
                     .name("nsh-svg".into())
                     .stack_size(MIN_DEEP_STACK + nesting.levels as usize * LEVEL_STACK)
-                    .spawn_scoped(scope, || caught(|| f(checked, text, nesting)))
+                    .spawn_scoped(scope, || {
+                        // It is not held here a second time.
+                        let text = checked.doc.input_text();
+                        caught(|| f(checked, text))
+                    })
                     .map_err(|error| {
                         log::warn!("svg: no thread to draw a deeply nested document: {error}");
                         Error::TooManyNodes
@@ -329,7 +326,7 @@ fn guarded_nesting<T: Send>(
                     .unwrap_or(Err(Error::Panicked))
             });
         }
-        f(checked, text, nesting)
+        f(checked, text)
     })
 }
 
@@ -447,7 +444,7 @@ fn resolvers<'a>() -> usvg::Resolvers<'a> {
 /// Parses the SVG `checked`, whose text is `text`, loading the system fonts
 /// only when the document actually lays out text.
 fn parse(checked: Checked<'_>, text: &str) -> Result<usvg::Tree, Error> {
-    let has_text = check_drawn(&checked.doc, checked.css.as_ref())?;
+    let has_text = check_drawn(&checked.doc, checked.css.as_ref(), checked.nesting.context)?;
     let fonts = fonts::DocumentFonts::new(&FONTS);
     let mut resolvers = resolvers();
     // Loading the system fonts maps every font file; a document with no text
@@ -460,11 +457,11 @@ fn parse(checked: Checked<'_>, text: &str) -> Result<usvg::Tree, Error> {
 
 /// Parses an SVG for a canvas drawing, which drops text, without loading the
 /// system fonts. `text` is one that [`guarded`] checked, but for an attribute,
-/// and `css` what that read.
-fn parse_drawing(text: &str, css: Option<CssRead>) -> Result<usvg::Tree, Error> {
+/// and `css` and `nesting` what that read.
+fn parse_drawing(text: &str, css: Option<CssRead>, nesting: Nesting) -> Result<usvg::Tree, Error> {
     let doc = xml_checked(text)?;
-    check_drawn(&doc, css.as_ref())?;
-    let checked = Checked { doc, css };
+    check_drawn(&doc, css.as_ref(), nesting.context)?;
+    let checked = Checked { doc, css, nesting };
     parse_tree(checked, text, &usvg::Options::default(), &resolvers())
 }
 
@@ -510,14 +507,15 @@ fn parse_with(
     resolvers: &usvg::Resolvers<'_>,
 ) -> Result<usvg::Tree, Error> {
     let text = &*text_of(bytes)?;
-    let (checked, _) = checked(text)?;
-    check_text(&checked.doc, checked.css.as_ref())?;
+    let (mut checked, _) = checked(text)?;
+    checked.nesting.context = text.contains("context-");
+    check_text(&checked.doc, checked.css.as_ref(), checked.nesting.context)?;
     parse_tree(checked, text, options, resolvers)
 }
 
 /// Converts a checked document, completing a one-sided root first.
 fn parse_tree(
-    Checked { doc, css }: Checked<'_>,
+    Checked { doc, css, nesting }: Checked<'_>,
     text: &str,
     options: &usvg::Options,
     resolvers: &usvg::Resolvers<'_>,
@@ -541,8 +539,8 @@ fn parse_tree(
     // A percentage may be of the side that was missing. It can be written as an entity.
     let has = |byte| arcs::find::<0>(completed.as_bytes(), byte).is_some();
     match has(b'%') || has(b'&') {
-        true => check_drawn(&doc, css.as_ref())?,
-        false => check_text(&doc, css.as_ref())?,
+        true => check_drawn(&doc, css.as_ref(), nesting.context)?,
+        false => check_text(&doc, css.as_ref(), nesting.context)?,
     };
     convert(&doc, options, resolvers)
 }
@@ -570,32 +568,44 @@ fn parse_tree(
 /// ([`References`]), not at each visit, and every step of the walk counts
 /// against [`MAX_STEPS`], so its time is bounded whatever the document says.
 ///
-/// `css` is what [`checked`] read of the stylesheets, if anything.
+/// `css` is what [`checked`] read of the stylesheets, if anything, and `context`
+/// [`Nesting::context`].
 ///
 /// The walk adds up more than usvg may lay out, but does not look for what only
 /// the place an element is drawn at, or a stylesheet, tells. With resources, a
 /// document that has such, or for which it adds up too much, is counted once
 /// more by [`exact`]. So is one whose texts take too long to lay out if none of
-/// their characters has a position, which begins a new chunk: see [`spans`].
-fn check_text(doc: &roxmltree::Document<'_>, css: Option<&CssRead>) -> Result<bool, Error> {
+/// their characters has a position, which begins a new chunk: see [`spans`]. And so is
+/// one where copies of a paint may take more than the elements that have them, which this
+/// walk does not count.
+fn check_text(
+    doc: &roxmltree::Document<'_>,
+    css: Option<&CssRead>,
+    context: bool,
+) -> Result<bool, Error> {
     let mut sheets = matching::Sheets::default();
     let references = References::of(doc, &mut sheets, None);
-    check_references(doc, css, &sheets, references)
+    check_references(doc, css, context, &sheets, references)
 }
 
 /// [`check_text`] for a document that usvg makes the curves of: it has no arc of
 /// a large radius either.
-fn check_drawn(doc: &roxmltree::Document<'_>, css: Option<&CssRead>) -> Result<bool, Error> {
+fn check_drawn(
+    doc: &roxmltree::Document<'_>,
+    css: Option<&CssRead>,
+    context: bool,
+) -> Result<bool, Error> {
     let mut sheets = matching::Sheets::default();
     let mut arcs = arcs::Arcs::default();
     let references = References::of(doc, &mut sheets, Some(&mut arcs));
     arcs.check(doc)?;
-    check_references(doc, css, &sheets, references)
+    check_references(doc, css, context, &sheets, references)
 }
 
 fn check_references<'a, 'input>(
     doc: &'a roxmltree::Document<'input>,
     css: Option<&CssRead>,
+    context: bool,
     sheets: &matching::Sheets<'a, 'input>,
     mut references: References<'a, 'input>,
 ) -> Result<bool, Error> {
@@ -606,15 +616,23 @@ fn check_references<'a, 'input>(
         Some(true) if sheets.styles.is_empty() && is_tiny(doc) => return Ok(false),
         _ => {}
     }
-    walk_text(doc, sheets, references)
+    let copied = context.then(|| exact::most_stops(doc).div_ceil(exact::STOPS));
+    walk_text(doc, sheets, references, copied)
 }
 
-/// Goes through what is drawn, with each reference to it.
+/// Goes through what is drawn, with each reference to it. `copied` is how many elements
+/// take as much as a copy of a gradient, if elements may have copies of the paints around
+/// them.
 fn walk_text<'a, 'input>(
     doc: &'a roxmltree::Document<'input>,
     sheets: &matching::Sheets<'a, 'input>,
     references: References<'a, 'input>,
+    copied: Option<u32>,
 ) -> Result<bool, Error> {
+    let count_exactly = || match copied {
+        Some(gradient) => exact::check_context(doc, gradient),
+        None => exact::check_text(doc),
+    };
     let mut scan = TextScan::of(references);
     scan.has_styles = !sheets.styles.is_empty();
     scan.style = sheets
@@ -624,12 +642,15 @@ fn walk_text<'a, 'input>(
         .filter(|_| sheets.styles.len() == 1);
     let references = &mut scan.references;
     if references.resources.is_empty() {
-        let total = scan.document(doc)?;
-        if u64::from(total.layout) <= MAX_LAYOUT {
-            return Ok(total.layout > 0);
+        scan.total = scan.document(doc)?;
+        let layout = u64::from(scan.total.layout);
+        if layout <= MAX_LAYOUT
+            && copied.is_none_or(|it| scan.has_few_copies(sheets, Styled::Nothing, it))
+        {
+            return Ok(layout > 0);
         }
         drop(scan);
-        return exact::check_text(doc);
+        return count_exactly();
     }
     let styled = if sheets.styles.is_empty() {
         Styled::Nothing
@@ -638,11 +659,13 @@ fn walk_text<'a, 'input>(
     };
     if !matches!(styled, Styled::Unknown)
         && let Some(result) = scan.bound(doc, sheets, styled)
+        && (result.is_err()
+            || copied.is_none_or(|gradient| scan.has_few_copies(sheets, styled, gradient)))
     {
         return result;
     }
     drop(scan);
-    exact::check_text(doc)
+    count_exactly()
 }
 
 /// Whether `doc` has no more nodes, and none nested deeper, than [`check_text`]
@@ -941,6 +964,14 @@ impl Drawn {
         }
     }
 
+    fn most(self, other: Self) -> Self {
+        Self {
+            elements: self.elements.max(other.elements),
+            paints: self.paints.max(other.paints),
+            markers: self.markers.max(other.markers),
+        }
+    }
+
     /// And `times` the other.
     fn with(self, other: Self, times: u64) -> Self {
         let add = |all: u64, more: u64| all.saturating_add(more.saturating_mul(times));
@@ -991,6 +1022,12 @@ impl Added {
 
 struct TextScan<'a, 'input> {
     references: References<'a, 'input>,
+    /// What [`Self::bound`] counted without rules, and what they add: if each is for all
+    /// elements, or for those that it may be for.
+    total: Expansion,
+    added: Added,
+    /// What is made with the latter, if no rule is for what a resource draws.
+    made: Option<u64>,
     /// Whether a resource that is converted counts as an element of what it
     /// draws, as rules may name others for it.
     counts_resources: bool,
@@ -1023,6 +1060,9 @@ impl<'a, 'input> TextScan<'a, 'input> {
     fn of(references: References<'a, 'input>) -> Self {
         Self {
             references,
+            total: Expansion::default(),
+            added: Added::default(),
+            made: None,
             counts_resources: false,
             has_middle: false,
             visiting: Vec::new(),
@@ -1067,6 +1107,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
                 return is_final.then_some(Err(error));
             }
         };
+        self.total = total;
         // This may be told only after the cycle.
         if self.has_cycle && !self.can_have_cycle() {
             return None;
@@ -1141,6 +1182,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
                 rounds = told;
             }
             let (added, once) = self.added(&total, count, rounds);
+            self.added = added;
             // All that is made counts as made again too.
             let made = most(rounds, total.again.into(), added.again);
             if is_little(rounds, added, made) {
@@ -1187,7 +1229,120 @@ impl<'a, 'input> TextScan<'a, 'input> {
             return None;
         }
         let made = most(rounds, made, added.made);
+        if self.made.is_some() {
+            (self.added, self.made) = (added, Some(made));
+        }
         is_little(rounds, added, made).then_some(Ok(has_text))
+    }
+
+    /// Whether the copies that usvg makes of fills and strokes, for the elements that have
+    /// one as `context-fill` or `context-stroke`, are so few that a document may have as
+    /// many elements, if all elements that [`Self::bound`] counted have one. A copy of a
+    /// gradient takes as much as `gradient` elements. `false` if that is not known.
+    fn has_few_copies(
+        &mut self,
+        sheets: &matching::Sheets<'a, 'input>,
+        styled: Styled,
+        gradient: u32,
+    ) -> bool {
+        let count = match styled {
+            Styled::Drawn { count, .. } => count,
+            _ => 0,
+        };
+        let rounds = self.references.rounds(false);
+        // A pattern is converted once, and a copy shares the patterns in it.
+        let mut loads = Loads::default();
+        if count > 0 {
+            loads = self.loads(rounds);
+            loads[ResourceKind::Pattern as usize] = Load::default();
+        }
+        let mut markers = Loads::default();
+        let marker = ResourceKind::Marker as usize;
+        markers[marker] = loads[marker];
+        let limit = exact::MAX_REPEATED;
+        let all_of = |added: Added| added.again.saturating_add(added.layouts);
+        // What the patterns that rules name make, and the most that one takes and draws: each
+        // counts once, for all of them.
+        let mut own = 0u64;
+        let mut draws = Drawn::default();
+        let mut plain = u64::from(gradient);
+        let mut most_drawn = Drawn::default();
+        for index in 0..self.references.resources.len() {
+            let Resource { kind, named, .. } = self.references.resources[index];
+            if kind != ResourceKind::Pattern {
+                continue;
+            }
+            let Ok(body) = self.resource_body(index, 0) else {
+                return false;
+            };
+            // `with_layout` has four for each character at least.
+            let more = (exact::CHAR_ELEMENTS - 4) * u64::from(body.chars);
+            let takes = (u64::from(body.with_layout()) + more).max(1);
+            plain = plain.max(takes);
+            if count == 0 {
+                continue;
+            }
+            let drawn = self.drawn(&body, Some(index), rounds);
+            most_drawn = most_drawn.most(drawn);
+            if named > 0 {
+                own = own.saturating_add(takes);
+                draws = draws.with(drawn, 1);
+            }
+        }
+        if plain == 0 {
+            return true;
+        }
+        if self.has_cycle || !self.references.is_sure() {
+            return false;
+        }
+        let total = self.total;
+        let drawn = self.drawn(&total, None, rounds);
+        // With what rules add to it, and to the largest pattern.
+        let added_to = |drawn: Drawn, loads: &Loads| {
+            let drawn = Drawn::default().with(drawn, rounds.all);
+            all_of(Self::spread(drawn, Added::default(), loads, count, limit))
+        };
+        let kept = added_to(drawn.with(draws, 1), &loads).saturating_add(own);
+        let grown = added_to(most_drawn, &markers).saturating_add(plain);
+        let added = self.added;
+        let most = |own: u32, more: u64| {
+            let own = u64::from(own).saturating_mul(rounds.all);
+            own.saturating_add(more)
+        };
+        // Text has such a paint in a copy or in a resource only.
+        let has_copies = self.references.has_uses || self.references.has_images;
+        let is_text = |it: roxmltree::Node<'_, '_>| matches!(it.tag_name().name(), "text" | "tref");
+        let may_have_text = total.layout > 0 || added.layouts > 0;
+        let has_text = may_have_text && (has_copies || self.references.any_in_resources(is_text));
+        // An element has a fill and a stroke, and a piece of text more. There may be one for
+        // each character, which counts as four elements where it is made again.
+        let (each, chars) = match has_text {
+            true => (
+                2 * exact::SPAN_PAINTS,
+                most(total.chars, 0).saturating_mul(2),
+            ),
+            false => (2, 0),
+        };
+        let made = self.made.unwrap_or_else(|| most(total.made, kept));
+        let made = made.saturating_add(chars);
+        let again = most(total.again, all_of(added)).saturating_add(chars);
+        let are_few = |copied: u64| {
+            // And the element itself.
+            let of = copied.saturating_add(1).saturating_mul(each);
+            made.saturating_mul(of) <= layers::MAX_VISITS.into()
+                && again.saturating_mul(of) <= limit
+        };
+        if are_few(if self.made.is_some() { plain } else { grown }) {
+            return true;
+        }
+        if count == 0 {
+            return are_few(gradient.into()) && !self.references.may_pattern_be_around();
+        }
+        if has_copies || !are_few(plain) || self.references.may_pattern_have_class() {
+            return false;
+        }
+        let texts: Vec<_> = sheets.styles.iter().map(|&it| style_text(it)).collect();
+        self.references.rules(&texts).are_for_classes()
     }
 
     /// Whether what is in a cycle of one resource may be counted by this walk. It is
@@ -1303,6 +1458,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
             draws = draws.with(added.add_load(load), 1);
         }
         if nested == 0 {
+            self.made = Some(0);
             return (added, has_text);
         }
         let mut drawn = self.drawn(total, None, rounds);
@@ -2070,6 +2226,8 @@ struct Checked<'a> {
     doc: roxmltree::Document<'a>,
     /// What was read of its stylesheets to tell, if that was needed.
     css: Option<CssRead>,
+    /// How deep it nests, once [`guarded`] has looked.
+    nesting: Nesting,
 }
 
 /// Parses the document's XML. What simplecss would take for its styles is
@@ -2087,7 +2245,8 @@ fn checked(text: &str) -> Result<(Checked<'_>, bool), Error> {
         true => (None, true),
         false => limits::check_css(&doc)?,
     };
-    Ok((Checked { doc, css }, has_sheets))
+    let nesting = Nesting::default();
+    Ok((Checked { doc, css, nesting }, has_sheets))
 }
 
 #[cfg(test)]
@@ -2244,17 +2403,21 @@ fn points(size: usvg::Size) -> Size<Points> {
 /// the `viewBox`'s aspect ratio), else the `viewBox`'s size. An SVG with
 /// neither a size nor a `viewBox` reaches as far as what it draws.
 pub fn size(bytes: &[u8]) -> Result<Size<Points>, Error> {
-    guarded_nesting(bytes, |checked, text, nesting| {
-        let Some(root) = root_alone(&checked.doc, text, nesting) else {
+    guarded(bytes, |checked, text| {
+        let Some(root) = root_alone(&checked.doc, text, checked.nesting) else {
             return Ok(points(parse(checked, text)?.size()));
         };
         // What is too much to draw has no size either, but for a large arc: usvg
         // makes no curves of it here, and to look for one takes longer than this.
-        check_text(&checked.doc, checked.css.as_ref())?;
+        check_text(&checked.doc, checked.css.as_ref(), checked.nesting.context)?;
         // Not held beside the next one, which has no stylesheet.
         drop(checked);
         let doc = xml_checked(&root)?;
-        let checked = Checked { doc, css: None };
+        let checked = Checked {
+            doc,
+            css: None,
+            nesting: Nesting::default(),
+        };
         let tree = parse_tree(checked, &root, &usvg::Options::default(), &resolvers())?;
         Ok(points(tree.size()))
     })

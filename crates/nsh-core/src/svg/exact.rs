@@ -41,18 +41,46 @@ thread_local! {
 ///
 /// The walk passes down the values an element may inherit where it is drawn.
 pub(super) fn check_text(doc: &Document<'_>) -> Result<bool, Error> {
+    check(doc, None)
+}
+
+/// [`check_text`] for a document with paints that are those of what is around
+/// (`context-fill` and `context-stroke`): each is a copy of that, which counts too, and one
+/// of a gradient as `gradient` elements.
+pub(super) fn check_context(doc: &Document<'_>, gradient: u32) -> Result<bool, Error> {
+    check(doc, Some(gradient))
+}
+
+fn check(doc: &Document<'_>, gradient: Option<u32>) -> Result<bool, Error> {
     #[cfg(test)]
     RUNS.set(RUNS.get() + 1);
-    let (result, may_be_less) = count(doc, false);
+    let (result, may_be_less) = count(doc, false, gradient);
     if result.is_err() && may_be_less {
-        return count(doc, true).0;
+        return count(doc, true, gradient).0;
     }
     result
 }
 
+/// How many stops of a gradient take the memory of an element. A gradient takes that too, if
+/// it has few.
+pub(super) const STOPS: u32 = 16;
+
+/// The stops of the gradient that has the most.
+pub(super) fn most_stops(doc: &Document<'_>) -> u32 {
+    let is_gradient =
+        |node: &Node<'_, '_>| matches!(node.tag_name().name(), "linearGradient" | "radialGradient");
+    let stops = |node: Node<'_, '_>| {
+        let children = node.children();
+        children.filter(|it| it.tag_name().name() == "stop").count() as u32
+    };
+    let gradients = doc.descendants().filter(is_gradient);
+    gradients.map(stops).max().unwrap_or_default()
+}
+
 /// [`check_text`], going by the positions of characters only if `by_chunk`. Also
-/// whether that may lay out less.
-fn count(doc: &Document<'_>, by_chunk: bool) -> (Result<bool, Error>, bool) {
+/// whether that may lay out less. `gradient` is what a copy of a gradient counts, if
+/// the copies that `context-fill` and `context-stroke` make count.
+fn count(doc: &Document<'_>, by_chunk: bool, gradient: Option<u32>) -> (Result<bool, Error>, bool) {
     // `<use>` and `<tref>` resolve an id to the first element that carries it.
     let mut ids: HashMap<&str, Node<'_, '_>> = HashMap::new();
     for node in doc.descendants().filter(Node::is_element) {
@@ -60,7 +88,7 @@ fn count(doc: &Document<'_>, by_chunk: bool) -> (Result<bool, Error>, bool) {
             ids.entry(id).or_insert(node);
         }
     }
-    let references = References::of(doc, &ids);
+    let references = References::of(doc, &ids, gradient.is_some());
     let resources = references.resources.len();
     let mut scan = TextScan {
         references,
@@ -77,6 +105,7 @@ fn count(doc: &Document<'_>, by_chunk: bool) -> (Result<bool, Error>, bool) {
         visits: 0,
         steps: 0,
         by_chunk,
+        gradient: gradient.unwrap_or_default().into(),
         may_be_less: false,
         layout_memo: HashMap::new(),
         may_hide: None,
@@ -99,14 +128,25 @@ pub(super) const MAX_REPEATED: u64 = 16 << 20;
 struct Expansion {
     chars: usize,
     /// The text nodes of a part of a `<text>`.
-    pieces: u64,
+    pieces: u32,
     /// What laying out its texts takes: see [`spans::layout`].
     layout: u64,
     /// See [`MAX_REPEATED`].
     repeated: u64,
     nodes: u64,
+    /// How many copies it takes of the fill and the stroke of what is around: a `<use>`
+    /// or the shape that a marker is on.
+    asks: [u32; 2],
     has_text: bool,
 }
+
+/// How many elements take as much as a character in a copy of a pattern: it may be a glyph
+/// with three lines, in a span of its own.
+pub(super) const CHAR_ELEMENTS: u64 = 8;
+
+/// How many copies of a paint usvg makes for a span of text: of the span as it was
+/// read, laid out and outlined, and of three decorations of each.
+pub(super) const SPAN_PAINTS: u64 = 12;
 
 impl Expansion {
     fn add(&mut self, other: Expansion) -> Result<(), Error> {
@@ -115,8 +155,17 @@ impl Expansion {
         self.layout = self.layout.saturating_add(other.layout);
         self.repeated = self.repeated.saturating_add(other.repeated);
         self.nodes = self.nodes.saturating_add(other.nodes);
+        if other.asks != [0; 2] {
+            self.ask(other.asks);
+        }
         self.has_text |= other.has_text;
         self.check()
+    }
+
+    fn ask(&mut self, asks: [u32; 2]) {
+        for (all, more) in self.asks.iter_mut().zip(asks) {
+            *all = all.saturating_add(more);
+        }
     }
 
     fn check(&self) -> Result<(), Error> {
@@ -151,11 +200,18 @@ impl Expansion {
             layout: self.layout.saturating_mul(times),
             repeated: self.repeated.saturating_mul(times),
             nodes: self.nodes.saturating_mul(times),
+            asks: self
+                .asks
+                .map(|asks| saturated(times.saturating_mul(asks.into()))),
             has_text: self.has_text,
         };
         scaled.check()?;
         Ok(scaled)
     }
+}
+
+fn saturated(count: u64) -> u32 {
+    count.min(u32::MAX.into()) as u32
 }
 
 /// A referenced element, as what it is expanded and what it sees of the values
@@ -205,6 +261,8 @@ struct TextScan<'a, 'input> {
     /// less if it does not.
     by_chunk: bool,
     may_be_less: bool,
+    /// What a copy of a gradient counts.
+    gradient: u64,
     /// What [`spans::layout`] says of a `<text>`, wherever it is drawn.
     layout_memo: HashMap<NodeId, u64>,
     /// What [`spans::may_hide`] says of the document, once a text needs it.
@@ -341,13 +399,13 @@ impl<'a, 'input> TextScan<'a, 'input> {
         if !in_text {
             return Ok(Expansion::default());
         }
-        let mut out = Expansion::default();
-        out.add(Expansion {
+        let out = Expansion {
             chars: node.text().unwrap_or_default().chars().count(),
             pieces: 1,
             has_text: true,
             ..Expansion::default()
-        })?;
+        };
+        out.check()?;
         Ok(out)
     }
 
@@ -367,10 +425,10 @@ impl<'a, 'input> TextScan<'a, 'input> {
             out.add(self.expand(child, own, true, false, depth + 1)?)?;
         }
         out.add(Expansion {
-            layout: self.layout(node, out.pieces, out.chars as u64)?,
+            layout: self.layout(node, out.pieces.into(), out.chars as u64)?,
             ..Expansion::default()
         })?;
-        out.add(self.references(node, own, out.pieces, depth)?)?;
+        out.add(self.references(node, own, &out, depth)?)?;
         out.pieces = 0;
         Ok(out)
     }
@@ -419,7 +477,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
             ..Expansion::default()
         };
         let own = self.references.context(node, around)?;
-        out.add(self.references(node, own, 1, depth)?)?;
+        out.add(self.references(node, own, &out, depth)?)?;
         Ok(out)
     }
 
@@ -441,7 +499,14 @@ impl<'a, 'input> TextScan<'a, 'input> {
             nodes: 1,
             ..Expansion::default()
         })?;
-        out.add(self.references(node, own, out.pieces, depth)?)?;
+        let references = self.references(node, own, &out, depth)?;
+        // Its clip path, mask and filters may have its paints too. Its pattern has those
+        // of what is around, which `references` asks for.
+        let mut asks = Expansion::default();
+        asks.ask(std::mem::take(&mut out.asks));
+        asks.ask(references.asks);
+        out.add(references)?;
+        out.add(self.copies(own, asks.asks, depth)?)?;
         Ok(out)
     }
 
@@ -460,21 +525,59 @@ impl<'a, 'input> TextScan<'a, 'input> {
         for child in node.children() {
             out.add(self.expand(child, own, in_text, false, depth + 1)?)?;
         }
-        out.add(self.references(node, own, out.pieces, depth)?)?;
+        out.add(self.references(node, own, &out, depth)?)?;
+        Ok(out)
+    }
+
+    /// What the copies take that are asked for of the fill and the stroke of an element
+    /// with the values `own`. If such a paint is that of what is around in turn, it asks
+    /// for as many of that.
+    fn copies(&mut self, own: Context, asks: [u32; 2], depth: u32) -> Result<Expansion, Error> {
+        let mut out = Expansion::default();
+        for (property, times) in [Property::Fill, Property::Stroke].into_iter().zip(asks) {
+            if times == 0 {
+                continue;
+            }
+            for link in self.references.named(own, property) {
+                self.step()?;
+                let nodes = match self.references.links[link] {
+                    CONTEXT_FILL => {
+                        out.ask([times, 0]);
+                        continue;
+                    }
+                    CONTEXT_STROKE => {
+                        out.ask([0, times]);
+                        continue;
+                    }
+                    GRADIENT => self.gradient,
+                    pattern => {
+                        let body = self.resource_body(pattern as usize, depth + 4)?;
+                        // And its root.
+                        let chars = CHAR_ELEMENTS.saturating_mul(body.chars as u64);
+                        body.nodes.saturating_add(1 + chars)
+                    }
+                };
+                out.add(Expansion {
+                    nodes: nodes.saturating_mul(times.into()),
+                    ..Expansion::default()
+                })?;
+            }
+        }
         Ok(out)
     }
 
     /// The text a node with the values `own` draws besides its children: a clip
     /// path, mask, filter, pattern or marker it names or inherits, and an
-    /// `<feImage>` it embeds. `pieces` are the text nodes in a part of a
-    /// `<text>`.
+    /// `<feImage>` it embeds. `held` is what it holds, with the text nodes in a
+    /// part of a `<text>`.
     fn references(
         &mut self,
         node: Node<'a, 'input>,
         own: Context,
-        pieces: u64,
+        held: &Expansion,
         depth: u32,
     ) -> Result<Expansion, Error> {
+        let pieces = u64::from(held.pieces);
         let mut out = Expansion::default();
         if node.tag_name().name() == "feImage"
             && let Some(&Some(embedded)) = self.references.targets.get(&node.id())
@@ -486,6 +589,8 @@ impl<'a, 'input> TextScan<'a, 'input> {
         if own == Context::default() {
             return Ok(out);
         }
+        // What markers ask for.
+        let mut asks = Expansion::default();
         for property in Property::ALL {
             let links = self.references.named(own, property);
             if links.is_empty() {
@@ -509,8 +614,30 @@ impl<'a, 'input> TextScan<'a, 'input> {
             }
             for link in links {
                 self.step()?;
-                out.add(self.resource_use(link, times, depth)?)?;
+                let asked = match self.references.links[link] {
+                    CONTEXT_FILL => 0,
+                    CONTEXT_STROKE => 1,
+                    GRADIENT => continue,
+                    _ => {
+                        let mut used = self.resource_use(link, times, depth)?;
+                        if property.kind() == ResourceKind::Marker {
+                            asks.ask(std::mem::take(&mut used.asks));
+                        }
+                        out.add(used)?;
+                        continue;
+                    }
+                };
+                // That of a `<use>` is for what it copies.
+                let times = match pieces {
+                    0 => is_shape(node).into(),
+                    // Each character may be a span.
+                    _ => SPAN_PAINTS.saturating_mul(pieces + held.chars as u64),
+                };
+                out.asks[asked] = out.asks[asked].saturating_add(saturated(times));
             }
+        }
+        if asks.asks != [0; 2] {
+            out.add(self.copies(own, asks.asks, depth)?)?;
         }
         Ok(out)
     }
@@ -539,6 +666,11 @@ impl<'a, 'input> TextScan<'a, 'input> {
                 0
             },
             repeated: again.saturating_mul(body.again()),
+            // Which of the elements it was converted for first is not known here.
+            asks: match first {
+                true => [0; 2],
+                false => body.asks,
+            },
             ..Expansion::default()
         })?;
         Ok(out)
@@ -569,7 +701,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
             // A clip path can name another clip path in `clip-path`, and a
             // mask another mask in `mask`; usvg converts the linked resource
             // too.
-            body.add(scan.references(node, own, 0, depth)?)?;
+            body.add(scan.references(node, own, &Expansion::default(), depth)?)?;
             scan.within = outer;
             Ok(body)
         })?;
@@ -667,6 +799,12 @@ struct Resource<'a, 'input> {
     /// The resource of the same kind its `href` names, whose content it takes.
     href: Option<u32>,
 }
+
+/// In [`References::links`], the fill of what is around, its stroke, and a paint that is
+/// no pattern of the document.
+const CONTEXT_FILL: u32 = u32::MAX;
+const CONTEXT_STROKE: u32 = u32::MAX - 1;
+const GRADIENT: u32 = u32::MAX - 2;
 
 /// The value of a property.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -798,6 +936,12 @@ struct References<'a, 'input> {
     written: Vec<(Context, Context)>,
     contexts: Contexts,
     contexts_as_written: usize,
+    /// Whether the values of `context-fill` and `context-stroke` are read, and what they
+    /// may be.
+    has_context: bool,
+    /// The span of each paint then, so that elements with the same one have the same
+    /// context.
+    paints: HashMap<u32, Span>,
 }
 
 /// The most contexts that elements get in copies only. A copy differs from what
@@ -881,8 +1025,15 @@ impl<'a, 'input> References<'a, 'input> {
     /// Reads `doc`. `first` has the first element of each id, which is the one
     /// `<use>` and `<tref>` take. Every other reference takes the last that
     /// usvg reads.
-    fn of(doc: &'a Document<'input>, first: &HashMap<&'a str, Node<'a, 'input>>) -> Self {
-        let mut this = Self::default();
+    fn of(
+        doc: &'a Document<'input>,
+        first: &HashMap<&'a str, Node<'a, 'input>>,
+        has_context: bool,
+    ) -> Self {
+        let mut this = Self {
+            has_context,
+            ..Self::default()
+        };
         let named = |node: Node<'_, '_>| {
             let tag = node.tag_name().name();
             tag == "feImage" || ResourceKind::of(tag).is_some()
@@ -905,8 +1056,10 @@ impl<'a, 'input> References<'a, 'input> {
                 .collect(),
             kinds: resources
                 .iter()
-                .fold(0, |kinds, &(_, kind, _)| kinds | 1 << kind as u8),
+                .fold(0, |kinds, &(_, kind, _)| kinds | 1 << kind as u8)
+                | u8::from(has_context) << ResourceKind::Pattern as u8,
         };
+        let is_plain = resources.is_empty() && !has_context;
         this.resources = resources
             .iter()
             .map(|&(_, kind, node)| Resource {
@@ -916,7 +1069,7 @@ impl<'a, 'input> References<'a, 'input> {
                 href: href(node, node.tag_name().name()).and_then(|id| names.get(id, kind)),
             })
             .collect();
-        let styles = if resources.is_empty() {
+        let styles = if is_plain {
             Vec::new()
         } else {
             style_texts(doc)
@@ -934,7 +1087,7 @@ impl<'a, 'input> References<'a, 'input> {
             {
                 this.targets.insert(node.id(), elements.get(id).copied());
             }
-            if resources.is_empty() {
+            if is_plain {
                 continue;
             }
             this.read(node, &rules, &names);
@@ -1091,6 +1244,10 @@ impl<'a, 'input> References<'a, 'input> {
         if text == "inherit" {
             return None;
         }
+        if self.has_context && matches!(property, Property::Fill | Property::Stroke) {
+            let links = self.paint(text, names);
+            return Some(Value { links, important });
+        }
         let start = self.links.len();
         let mut link = |id| self.links.extend(names.get(id, property.kind()));
         // A `filter` value is a list: `url(#a) url(#b)` converts and lays out
@@ -1103,6 +1260,23 @@ impl<'a, 'input> References<'a, 'input> {
         Some(Value {
             links: Span::since(start, &self.links),
             important,
+        })
+    }
+
+    /// The paint `text` is, if copies of it may take memory.
+    fn paint(&mut self, text: &str, names: &Names<'_>) -> Span {
+        let paint = match text.trim() {
+            "context-fill" => CONTEXT_FILL,
+            "context-stroke" => CONTEXT_STROKE,
+            text => match func_iri(text) {
+                Some(id) => names.get(id, ResourceKind::Pattern).unwrap_or(GRADIENT),
+                None => return Span::default(),
+            },
+        };
+        *self.paints.entry(paint).or_insert_with(|| {
+            let start = self.links.len();
+            self.links.push(paint);
+            Span::since(start, &self.links)
         })
     }
 
@@ -1372,7 +1546,7 @@ mod tests {
                 first.entry(id).or_insert(node);
             }
         }
-        f(&References::of(&doc, &first))
+        f(&References::of(&doc, &first, false))
     }
 
     /// The ids that the element with the id `x` refers to, or inherits.
