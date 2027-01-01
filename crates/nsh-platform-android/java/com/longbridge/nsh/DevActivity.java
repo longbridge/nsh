@@ -46,6 +46,7 @@ public final class DevActivity extends Activity {
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         if (AppTask.leavesToFirst(this)) return;
+        setIntent(AppTask.opened(getIntent()));
         edgeToEdge(this);
         // Made again for a configuration change (as AppActivity): the app keeps running.
         Object last = getLastNonConfigurationInstance();
@@ -125,8 +126,9 @@ public final class DevActivity extends Activity {
     protected void onNewIntent(android.content.Intent intent) {
         super.onNewIntent(intent);
         if (view != null) {
-            view.handleNotificationIntent(intent);
-            view.handleUrlSchemeIntent(intent);
+            android.content.Intent opened = AppTask.opened(intent);
+            view.handleNotificationIntent(opened);
+            view.handleUrlSchemeIntent(opened);
         }
     }
 

@@ -1,6 +1,7 @@
 package com.longbridge.nsh;
 
 import android.app.Activity;
+import android.app.ActivityManager;
 import android.app.Application;
 import android.content.ClipData;
 import android.content.Intent;
@@ -30,9 +31,25 @@ public final class RecentsProbe extends Application implements Application.Activ
     private int shares;
     /** The views this process made, each of which runs the app. */
     private int apps;
+    /** The activity made last that runs the app. */
+    private Activity app;
 
     /** Another app's page that opens above the app's activity, such as a sign-in. */
     public static final class Page extends Activity {}
+
+    /** Finishes the app's activity and opens its task again, as the user does from Recents. */
+    public static final class Again extends Activity {
+        @Override protected void onCreate(Bundle state) {
+            super.onCreate(state);
+            Activity app = ((RecentsProbe) getApplication()).app;
+            for (ActivityManager.AppTask task : getSystemService(ActivityManager.class).getAppTasks()) {
+                if (task.getTaskInfo().id != app.getTaskId()) continue;
+                app.finish();
+                task.moveToFront();
+            }
+            finish();
+        }
+    }
 
     /** Another app's activity ({@code SenderManifest.xml}), which passes on what it gets, with the flags it is told. */
     public static final class Sender extends Activity {
@@ -97,6 +114,7 @@ public final class RecentsProbe extends Application implements Application.Activ
         content.setOnHierarchyChangeListener(new ViewGroup.OnHierarchyChangeListener() {
             @Override public void onChildViewAdded(View parent, View child) {
                 apps++;
+                app = activity;
                 ((NshView) child).mounter().sends = what -> {
                     if (what.equals("event 1 " + Native.SHARE_TEXT)) shares++;
                     if (!what.equals("event 1 " + Native.URL_SCHEME)) return;

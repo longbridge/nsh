@@ -35,7 +35,8 @@ public final class AppActivity extends Activity {
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         if (AppTask.leavesToFirst(this)) return;
-        Intent intent = getIntent();
+        Intent intent = AppTask.opened(getIntent());
+        setIntent(intent);
         DevActivity.edgeToEdge(this);
         // Made again for a configuration change it does not take as it runs (an overlay changing its resources, such as
         // the navigation mode or the wallpaper's colors): the app keeps running, its views, dialogs and state as they
@@ -91,7 +92,7 @@ public final class AppActivity extends Activity {
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
-        if (view != null) handleIntent(intent, true);
+        if (view != null) handleIntent(AppTask.opened(intent), true);
     }
 
     private void handleIntent(Intent intent, boolean firstDelivery) {

@@ -53,7 +53,6 @@ adb = [SDK / "platform-tools" / "adb"]
 if os.environ.get("ANDROID_SERIAL"):
     adb += ["-s", os.environ["ANDROID_SERIAL"]]
 PACKAGE, SENDER = "com.longbridge.nsh.recentschecks", "com.longbridge.nsh.recentssender"
-FROM_RECENTS = 0x00100000  # Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY
 NEW_TASK, SINGLE_TOP, CLEAR_TOP, NEW_DOCUMENT = 0x10000000, 0x20000000, 0x04000000, 0x00080000
 SHEET = NEW_DOCUMENT | 0x08000000  # The system's share sheet adds this and FLAG_ACTIVITY_MULTIPLE_TASK.
 
@@ -156,22 +155,33 @@ def below_a_page(name, activity):
 for name in ["test", "sender"]:
     run(*adb, "install", "-r", "-t", OUT / f"{name}.apk")
 try:
-    for activity, other in [("AppActivity", "DevActivity"), ("DevActivity", "AppActivity")]:
+    # `opener` takes the links and shares for the activity.
+    for activity, other, opener in [("AppActivity", "DevActivity", "OpenActivity"),
+                                    ("DevActivity", "AppActivity", "OpenDevActivity")]:
         shell("pm", "enable", f"{PACKAGE}/com.longbridge.nsh.{activity}")
         shell("pm", "disable", f"{PACKAGE}/com.longbridge.nsh.{other}")
         # What each opens, and the count of the probe's log it adds one to.
-        for what, (count, intent) in {"press": ("presses", [*LAUNCH, *PRESS]), "link": ("links", LINK)}.items():
+        for what, (count, opened, intent) in {
+            "press": ("presses", activity, [*LAUNCH, *PRESS]),
+            "link": ("links", opener, LINK),
+        }.items():
             shell("am", "force-stop", PACKAGE)
-            check(f"{activity} started by a {what}", start(activity, intent), count, 1)
+            check(f"{activity} started by a {what}", start(opened, intent), count, 1)
             kill()
             check(f"{activity} started by a {what}, opened again after its process was killed", start(activity),
                   count, 0, restored=True)
             kill()
-            check(f"{activity} opened by a {what} after its process was killed",
-                  start(activity, intent, NEW_TASK | SINGLE_TOP), count, 1, restored=True)
+            start(opened, intent, NEW_TASK | SINGLE_TOP)
+            # The system makes the activity again first, and may hand it the link only once it shows.
+            name = f"{activity} opened by a {what} after its process was killed"
+            wait(name, lambda: re.search(rf"{count}=1 .*restored=true", said()))
+            print(f"PASS {name}")
             shell("am", "force-stop", PACKAGE)
-            check(f"{activity} started by a {what} and finished, opened again from Recents",
-                  start(activity, intent, NEW_TASK | FROM_RECENTS), count, 0)
+            start(opened, intent)
+            name = f"{activity} started by a {what} and finished, opened again from Recents"
+            result = start("RecentsProbe$Again")
+            check(name, result, "apps", 2)
+            check(name, result, count, 1)
         button = ["--es", "com.longbridge.nsh.NOTIFICATION_ACTION", "yes"]
         for what, intent in {
             "no mark": UNMARKED,
@@ -182,35 +192,40 @@ try:
             check(f"{activity} started by a notification's intent with {what}", start(activity, [*LAUNCH, *intent]),
                   "presses", 0)
         for what, starts in {
-            "its icon": [LAUNCH],
-            "its icon and opened by a link": [LAUNCH, LINK],
-            "nsh run": [[]],  # It names the activity and nothing else, so the icon's intent is another one.
+            "its icon": [(activity, LAUNCH)],
+            "its icon and opened by a link": [(activity, LAUNCH), (opener, LINK)],
+            "nsh run": [(activity, [])],  # It names the activity and nothing else: the icon's intent is another one.
         }.items():
             shell("am", "force-stop", PACKAGE)
-            for intent in starts:
-                start(activity, intent)
+            for opened, intent in starts:
+                start(opened, intent)
             below_a_page(f"{activity} started by {what}", activity)
-        # The task keeps the link as its intent. Without `CLEAR_TOP`, which Chrome adds, the system would only bring the
-        # task back as it is.
-        shell("am", "force-stop", PACKAGE)
-        start(activity, LINK)
-        start("RecentsProbe$Page")
-        home()
-        name = f"{activity} started by a link and below a page, opened by the same link"
-        result = start(activity, LINK, NEW_TASK | CLEAR_TOP)
-        check(name, result, "shown", activity)
-        check(name, result, "links", 2)
+        # For the intent that started a task the system only brings that back as it is, unless there is `CLEAR_TOP`.
+        for browser, flags in {"Firefox": NEW_TASK, "Chrome": NEW_TASK | CLEAR_TOP}.items():
+            shell("am", "force-stop", PACKAGE)
+            start(opener, LINK, flags)
+            start("RecentsProbe$Page")
+            home()
+            name = f"{activity} started by a link and below a page, opened by the same link as {browser} does"
+            result = start(opener, LINK, flags)
+            check(name, result, "shown", activity)
+            check(name, result, "links", 2)
+            check(name, result, "apps", 1)
         ways = {
-            "a link": ("links", lambda: start(activity, LINK)),
-            "a link for a document's task": ("links", lambda: start(activity, LINK, NEW_TASK | NEW_DOCUMENT)),
-            "a link in another app's task": ("links", lambda: send(activity, LINK)),
+            "a link": ("links", lambda: start(opener, LINK)),
+            "a link for a document's task": ("links", lambda: start(opener, LINK, NEW_TASK | NEW_DOCUMENT)),
+            "a link in another app's task": ("links", lambda: send(opener, LINK)),
             "a link in the task of an app that finishes":
-                ("links", lambda: send(activity, LINK, 0, "--ez", "finishes", "true")),
+                ("links", lambda: send(opener, LINK, 0, "--ez", "finishes", "true")),
+            "a link that names it": ("links", lambda: start(activity, LINK)),
+            "a link that names it, for a document's task":
+                ("links", lambda: start(activity, LINK, NEW_TASK | NEW_DOCUMENT)),
+            "a link that names it, in another app's task": ("links", lambda: send(activity, LINK)),
             "a press": ("presses", lambda: start(activity, [*LAUNCH, *PRESS], NEW_TASK | SINGLE_TOP | CLEAR_TOP)),
             "a press with an SDK's intent": ("presses", lambda: start(activity, PRESS)),
         }
         if activity == "AppActivity":  # `nsh run` takes no shares.
-            ways["a share"] = ("shares", lambda: send(activity, TEXT, SHEET))
+            ways["a share"] = ("shares", lambda: send(opener, TEXT, SHEET))
         for what, (count, opens) in ways.items():
             for below in [True, False]:
                 shell("am", "force-stop", PACKAGE)
@@ -231,7 +246,7 @@ try:
         shell("am", "force-stop", SENDER)
         shell("am", "start", "-W", "-f", hex(NEW_TASK), "-n", f"'{SENDER}/com.longbridge.nsh.RecentsProbe$Page'")
         name = f"{activity} started by a link, with another app's task of its affinity open"
-        result = start(activity, LINK)
+        result = start(opener, LINK)
         check(name, result, "shown", activity)
         check(name, result, "links", 1)
         check(name, result, "apps", 1)
@@ -247,19 +262,22 @@ try:
                     if below:
                         start(activity)
                         start("RecentsProbe$Page")
-                    result = send(activity, PICTURE, 0, *more)
+                    result = send(opener, PICTURE, 0, *more)
                     name = f"{activity} {'below a page, opened' if below else 'started'} by {what}"
                     check(name, result, "shown", activity)
                     check(name, result, "apps", 1)
                     check(name, ({"crashes": crashes()}, False), "crashes", 0)
             # Its sender lets only the activity it opens read the file.
-            for what, more in {"a shared file": [], "a shared file in the clip alone": ["--ez", "clip", "true"]}.items():
+            for what, more in {
+                "a shared file": [],
+                "a shared file in the clip alone": ["--ez", "clip", "true"],
+            }.items():
                 for below in [False, True]:
                     shell("am", "force-stop", PACKAGE)
                     if below:
                         start(activity)
                         start("RecentsProbe$Page")
-                    send(activity, PICTURE, 0, *more)
+                    send(opener, PICTURE, 0, *more)
                     name = f"the app{' below a page' if below else ''} reads {what}"
                     wait(name, lambda: "nsh-recents: link" in said())
                     print(f"PASS {name}")
