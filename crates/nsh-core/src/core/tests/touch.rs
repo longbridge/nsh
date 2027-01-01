@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     TouchEvent, TouchPhase, TouchPoint,
-    element::{ClaimRequest, ResponderEvent, TouchClaim},
+    element::{ClaimRequest, PanEvent, ResponderEvent, TouchClaim, touches_taken_inside},
     prelude::*,
 };
 
@@ -97,7 +97,12 @@ fn commands(batch: &MountBatch) -> Vec<(NodeId, Command)> {
 fn mount_pad(keep: bool) -> (Core<FakeEngine>, NodeId, NodeId) {
     let mut c = core();
     c.mount_root(&crate::element::Root::new::<Pad>(move || PadProps { keep }));
-    let batch = c.commit().unwrap();
+    let [outer, inner] = two_listening(&c.commit().unwrap());
+    (c, outer, inner)
+}
+
+/// The two views of `batch` that listen to touches, the outer one first.
+fn two_listening(batch: &MountBatch) -> [NodeId; 2] {
     let listening: Vec<NodeId> = batch
         .items
         .iter()
@@ -109,7 +114,7 @@ fn mount_pad(keep: bool) -> (Core<FakeEngine>, NodeId, NodeId) {
     let [outer, inner] = listening[..] else {
         panic!("two listening views: {listening:?}");
     };
-    (c, outer, inner)
+    [outer, inner]
 }
 
 thread_local! {
@@ -364,6 +369,78 @@ fn js_and_component_responders_share_the_native_block() {
         commands(&c.commit().unwrap()),
         [(ROOT_ID, Command::ClearJsResponder)]
     );
+}
+
+/// A view that takes the touches once they are past 50 points, with one in
+/// it that listens too.
+#[component]
+fn Around() -> impl IntoElement {
+    let log = signal(Vec::<String>::new());
+    let note = move |what| log.update(|l| l.push(format!("{what} {}", touches_taken_inside())));
+    view()
+        .claim_touches(TouchClaim::on_move().ask(move |r: &ClaimRequest| {
+            note("asked");
+            if r.event.gesture.delta.x > px(50.0) {
+                r.claim();
+            }
+        }))
+        .on_responder_move(move |_: &ResponderEvent| note("moved"))
+        .child(
+            view()
+                .on_touch(|_: &TouchEvent| {})
+                .on_pan_end(|_: &PanEvent| {}),
+        )
+        .child(text(move || log.with(|l| l.join("|"))))
+}
+
+#[test]
+fn a_view_hears_that_one_in_it_has_the_touches() {
+    let mut c = core();
+    c.mount_root(&crate::element::Root::new::<Around>(|| ()));
+    let [outer, inner] = two_listening(&c.commit().unwrap());
+    let path = [inner, outer];
+    let start = touch(TouchPhase::Start, &path, 0.0, 0.0);
+    c.component_event(ROOT_ID, EventKind::Touch, &start);
+    // (JS's responder, where the finger goes, and what the outer view heard.)
+    for (js, x, heard) in [
+        (None, 10.0, "asked false"),
+        (Some(inner), 20.0, "asked true"),
+        // JS's listeners on the component's own view.
+        (Some(outer), 30.0, "asked false"),
+        (Some(inner), 80.0, "asked true|moved true"),
+        (Some(inner), 90.0, "moved true"),
+        (None, 100.0, "moved false"),
+    ] {
+        let (id, command) = match js {
+            Some(id) => (id, Command::SetJsResponder { block: true }),
+            None => (ROOT_ID, Command::ClearJsResponder),
+        };
+        apply(&mut c, vec![Op::Command { id, command }]);
+        assert!(moved_to(&mut c, &path, x).ends_with(heard), "at {x}");
+    }
+    // A pan of the inner view, and one of the outer view itself.
+    for (view, event, heard) in [
+        (inner, EventKind::PanStart, "moved true"),
+        (inner, EventKind::PanEnd, "moved false"),
+        (outer, EventKind::PanStart, "moved false"),
+    ] {
+        c.component_event(view, event, &EventPayload::None);
+        assert!(moved_to(&mut c, &path, 110.0).ends_with(heard), "{event:?}");
+    }
+    // A pan that reported no end is over with the next press.
+    c.component_event(inner, EventKind::PanStart, &EventPayload::None);
+    let up = touch(TouchPhase::End, &path, 110.0, 0.0);
+    for event in [&up, &start] {
+        c.component_event(ROOT_ID, EventKind::Touch, event);
+    }
+    assert!(moved_to(&mut c, &path, 10.0).ends_with("asked false"));
+}
+
+/// Moves the finger on `path` to `x`: what the log says then.
+fn moved_to(c: &mut Core<FakeEngine>, path: &[NodeId], x: f32) -> String {
+    let moved = touch(TouchPhase::Move, path, x, x.into());
+    c.component_event(ROOT_ID, EventKind::Touch, &moved);
+    log(&c.commit().unwrap()).unwrap()
 }
 
 /// A view scrubbed sideways: it waits for the platform's pan (its

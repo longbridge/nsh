@@ -1989,7 +1989,7 @@ impl<M: TextEngine> Core<M> {
                 }
                 node.set_rare(x, |r| &mut r.gestures.pan_x);
                 node.set_rare(y, |r| &mut r.gestures.pan_y);
-                flags |= dirty::PAN;
+                flags |= dirty::PAN | dirty::EVENTS;
             }
             Prop::PanEnabled(enabled) => {
                 if (node.prop_bits & prop_bit::PAN_DISABLED == 0) != enabled {

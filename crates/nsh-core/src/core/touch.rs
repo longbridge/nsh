@@ -124,8 +124,12 @@ impl<M: TextEngine> Core<M> {
             .count();
         let state = &mut self.components.touch;
         match phase {
-            // The gesture starts with the first finger.
-            TouchPhase::Start if down == 1 => state.gesture = PanGesture::begin(touch),
+            // The gesture starts with the first finger. (A pan whose view was
+            // disabled under it reported no end.)
+            TouchPhase::Start if down == 1 => {
+                state.gesture = PanGesture::begin(touch);
+                state.down.retain(|(_, of)| *of != EventKind::PanStart);
+            }
             TouchPhase::Start | TouchPhase::Move => state.gesture.update(touch),
             TouchPhase::End | TouchPhase::Cancel => {}
         }
@@ -353,8 +357,7 @@ impl<M: TextEngine> Core<M> {
                 None => return Some(claim.block_native),
                 Some(ask) => {
                     let request = ClaimRequest::new(event);
-                    let _window = self.event_window(id);
-                    self.run_listener(host, ask, &request);
+                    self.run_touch_listener((id, host), ask, &request);
                     if request.claimed() {
                         return Some(claim.block_native);
                     }
@@ -399,9 +402,34 @@ impl<M: TextEngine> Core<M> {
             return;
         };
         if let Some(listener) = pick(&el) {
-            let _window = self.event_window(id);
-            self.run_listener(host, listener, &event);
+            self.run_touch_listener((id, host), listener, &event);
         }
+    }
+
+    /// Runs a listener of node `id`'s responder part, which may ask whether a
+    /// view inside it has the touches too ([`crate::element::touches_taken_inside`]).
+    fn run_touch_listener<E: 'static>(
+        &mut self,
+        (id, host): (NodeId, NodeId),
+        listener: &Listener<E>,
+        event: &E,
+    ) {
+        let touch = &self.components.touch;
+        let pans = touch
+            .down
+            .iter()
+            .filter(|(_, of)| *of == EventKind::PanStart);
+        let js = touch.pressed[Side::Js as usize];
+        let inside = pans.map(|(view, _)| *view).chain(js).any(|view| {
+            match (self.key(id), self.key(view)) {
+                (Ok(around), Ok(key)) => around != key && self.is_ancestor(around, key),
+                _ => false,
+            }
+        });
+        let _window = self.event_window(id);
+        self.components.executor.touches_inside.set(inside);
+        self.run_listener(host, listener, event);
+        self.components.executor.touches_inside.set(false);
     }
 
     /// A drag and drop takes the gesture (`drag.rs`): the components'

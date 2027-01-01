@@ -59,6 +59,43 @@ fn pan_permission_filters_native_values_and_events_without_losing_them() {
 }
 
 #[test]
+fn a_pan_is_reported_from_its_start_to_its_end_whoever_listens() {
+    let mut c = core();
+    let mut ops = Vec::new();
+    for id in 2..5 {
+        let tag = Tag::View;
+        ops.push(Op::Create { id, tag });
+        ops.push(Op::Insert {
+            parent: ROOT_ID,
+            child: id,
+            before: None,
+        });
+    }
+    // One listens to the end, one only has a value that follows it.
+    let (event, enabled) = (EventKind::PanEnd, true);
+    ops.push(Op::Listen {
+        id: 2,
+        event,
+        enabled,
+    });
+    let prop = Prop::PanValues(Some(7), None);
+    ops.push(Op::SetProp { id: 3, prop });
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    let reported: Vec<NodeId> = batch
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            MountItem::Events { id, events } => Some((*id, *events)),
+            _ => None,
+        })
+        .filter(|(_, e)| e.contains(EventKind::PanStart) && e.contains(EventKind::PanEnd))
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(reported, [2, 3]);
+}
+
+#[test]
 fn native_components_get_their_name_props_and_size() {
     let mut c = core();
     let prop = |name: &str, value: Option<crate::JsonValue>| Op::SetProp {

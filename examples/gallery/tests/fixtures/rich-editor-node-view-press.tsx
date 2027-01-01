@@ -1,10 +1,11 @@
-import { mount, signal, Text, View } from "nsh";
+import { mount, PanResponder, signal, Text, View } from "nsh";
 import { Window } from "nsh/desktop";
 import { Button, RichEditor, StarterKit, createRichEditor, defineExtension, type RichNodeViewProps } from "nsh/base";
 
 // Node views pressed on their own area and on a button inside them: an
 // inline stock tag (at 5) and a block card (at 11), neither with a press
-// handler of its own around the whole view.
+// handler of its own around the whole view. The card has two handles that
+// drag something of the app's, one by a responder and one by a pan.
 const pressed = signal("none");
 
 function Tag(props: RichNodeViewProps) {
@@ -19,12 +20,22 @@ function Tag(props: RichNodeViewProps) {
 }
 
 function Card(props: RichNodeViewProps) {
+  const handle = PanResponder.create({
+    onStartShouldSetPanResponder: () => true,
+    onPanResponderRelease: (_, { dy }) => pressed.set(`responder, moved by ${Math.round(dy)}`),
+  });
   return (
     <View class="p-3 gap-2">
       <Text>{`Card ${props.node.attrs.id}${props.selected ? " selected" : ""}`}</Text>
       <Button testID="card-button" onPress={() => pressed.set("card button")}>
         <Text>Open</Text>
       </Button>
+      <View testID="card-responder" class="h-5 w-10" {...handle.panHandlers} />
+      <View
+        testID="card-pan"
+        class="h-5 w-10"
+        onPanEnd={({ translation }) => pressed.set(`pan, moved by ${Math.round(translation.y)}`)}
+      />
     </View>
   );
 }

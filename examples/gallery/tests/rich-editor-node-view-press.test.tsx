@@ -1,7 +1,7 @@
 // Presses on node views (`addNodeView`): one on a view's own area selects
 // its node, inline views (on their text, where the text engine placed
 // them) as block ones; a button inside a view keeps its press, and the
-// selection stays where it was.
+// selection stays where it was; a handle inside a view has its drag to itself.
 import { expect, open, test } from "nsh/test";
 
 const openEditor = async () => {
@@ -40,3 +40,15 @@ test("a button inside a view keeps its press", async () => {
   expect(app.shows("text:selection: text 16")).toBe(true);
   expect(app.shows("text:Tag AAPL selected")).toBe(false);
 });
+
+for (const handle of ["responder", "pan"]) {
+  test(`a handle inside a view has its drag to itself (${handle})`, async () => {
+    const app = await open("./fixtures/rich-editor-node-view-press.tsx", { platform: "macos" });
+    await app.waitFor("text:Card 42");
+    // To below the last paragraph.
+    await app.drag(`id:card-${handle}`, { x: 0, y: 120 });
+    await app.waitFor(`text:pressed: ${handle}, moved by 120`);
+    // The press selected the card, which is where it was.
+    expect(app.shows("text:selection: node 11")).toBe(true);
+  });
+}

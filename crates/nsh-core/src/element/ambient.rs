@@ -2294,6 +2294,16 @@ pub fn render_round() -> u64 {
     executor().rounds.get()
 }
 
+/// Whether a view inside the element whose touch claim is asked, or whose
+/// responder listener runs, follows the touches too: as JS's responder, which
+/// JS's views negotiate apart from the components, or by a pan of its own
+/// that began. An element that an app's views are in (`nsh_base::RichEditor`,
+/// its node views) leaves the drag to them by this.
+#[doc(hidden)]
+pub fn touches_taken_inside() -> bool {
+    executor().touches_inside.get()
+}
+
 /// Runs blocking `f` on the runtime's blocking threads (in a task: await
 /// its result; `tokio::task::spawn_blocking`), starting at once, whether
 /// called from a task, a render, an effect or a handler. `f` reads the

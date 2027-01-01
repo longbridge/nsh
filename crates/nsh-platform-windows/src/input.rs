@@ -385,8 +385,9 @@ pub(crate) struct Input {
     raw: RefCell<Vec<(Key, Item, u8)>>,
     /// Native gesture values by view.
     gestures: RefCell<FxHashMap<NodeId, (NshView, GestureValues)>>,
-    /// The JS responder blocks native scrolling and pans.
-    js_block: Cell<bool>,
+    /// The view of the JS responder that keeps the native scroll views and
+    /// pans around it from starting.
+    js_block: RefCell<Option<NshView>>,
     /// Where the mouse or pen last was, with the root id of the window it was
     /// in: keyboard scrolling and modifier-only `onMouseMove` updates only
     /// apply when the receiving window matches that root.
@@ -743,7 +744,7 @@ pub(crate) fn reset(surface: &Surface) {
     input.hover_item_key.set(Key::Mouse);
     input.raw.borrow_mut().clear();
     input.gestures.borrow_mut().clear();
-    input.js_block.set(false);
+    input.js_block.take();
     input.last.set(None);
     input.last_key.set(Key::Mouse);
     input.last_pen.set(None);
@@ -1295,7 +1296,8 @@ pub(crate) fn batch_applied(surface: &Rc<Surface>) {
 pub(crate) fn command(surface: &Rc<Surface>, responder: Option<&NshView>, command: &Command) {
     match command {
         Command::SetJsResponder { block } => {
-            surface.input.js_block.set(*block);
+            let blocking = responder.filter(|_| *block);
+            surface.input.js_block.replace(blocking.cloned());
             let mut pointers = std::mem::take(&mut *surface.input.pointers.borrow_mut());
             for p in &mut pointers {
                 // A responder inside the view the press selects in (a scroll
@@ -1327,7 +1329,10 @@ pub(crate) fn command(surface: &Rc<Surface>, responder: Option<&NshView>, comman
                     cancel_press(surface, p);
                     release_pressed(surface, p);
                 }
-                if *block && let Mode::Pan(view) = &p.mode {
+                if let Some(responder) = blocking
+                    && let Mode::Pan(view) = &p.mode
+                    && !holds(responder, view)
+                {
                     let view = view.clone();
                     pan_end(surface, &view, p, false, false);
                     p.mode = Mode::Free;
@@ -1337,7 +1342,7 @@ pub(crate) fn command(surface: &Rc<Surface>, responder: Option<&NshView>, comman
             pointers.append(&mut current);
             *current = pointers;
         }
-        Command::ClearJsResponder => surface.input.js_block.set(false),
+        Command::ClearJsResponder => drop(surface.input.js_block.take()),
         _ => {}
     }
 }
@@ -2940,7 +2945,7 @@ fn down(
     if let Some(view) = thumb {
         let input = &surface.input;
         if input.pointers.borrow().is_empty() {
-            input.js_block.set(false);
+            input.js_block.take();
         }
         let id = input.next_id.get();
         input.next_id.set(id.wrapping_add(1));
@@ -3055,7 +3060,7 @@ fn down(
     let selects = matches!(item, Some(Item::Text(_) | Item::Area(..)));
     let input = &surface.input;
     if input.pointers.borrow().is_empty() {
-        input.js_block.set(false);
+        input.js_block.take();
     }
     let views = chain(&hit.view);
     // The gate follows the first pointer only, as on the other platforms.
@@ -3262,10 +3267,15 @@ fn motion(surface: &Rc<Surface>, key: Key, x: f32, y: f32, time: f64) {
         if !input::waits(&p.candidates, p.gate.as_ref(), Points(tx), Points(ty)) {
             p.mode = Mode::Free;
         }
-        let started = if surface.input.js_block.get() {
-            None
-        } else {
-            input::startable(&p.candidates, p.gate.as_ref(), Points(tx), Points(ty)).cloned()
+        let started = {
+            let blocking = surface.input.js_block.borrow();
+            let free = match &*blocking {
+                Some(responder) => {
+                    input::in_responder(&p.candidates, |view| holds(responder, view))
+                }
+                None => &p.candidates,
+            };
+            input::startable(free, p.gate.as_ref(), Points(tx), Points(ty)).cloned()
         };
         match started {
             Some((view, Candidate::Pan { .. })) => {

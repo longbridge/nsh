@@ -5210,6 +5210,21 @@ impl Rv {
         }
     }
 
+    /// A view in the content took the touches of the press (a handle in an
+    /// app's node view): the drag is that view's. What the press selected
+    /// stays, and the drag it began here ends with nothing changed. A block
+    /// the app carries ([`Self::drag_block`]) is its view's drag, and goes on.
+    pub(crate) fn leave_press(&self) {
+        let carried = |drag: &Drag| drag.moving.as_ref().is_some_and(|m| m.source.is_some());
+        if self.drag.borrow().as_ref().is_some_and(carried) {
+            return;
+        }
+        self.drag.borrow_mut().take();
+        self.table_gesture.borrow_mut().take();
+        self.table_release();
+        self.release();
+    }
+
     /// Widens a selection across sibling blocks to cover them whole.
     fn snap_to_blocks(&self) {
         let state = self.session.state();

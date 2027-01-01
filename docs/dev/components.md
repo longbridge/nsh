@@ -1218,7 +1218,10 @@ handlers (captures from the outermost in, then from the finger outwards; with a 
 `keep_touches` refuses to hand over), and the responder's listeners get the events with the gesture. Claims without
 `ask` are decided from the element, running no component code. The event goes on to JS for its own nodes; each side
 negotiates its own responder, and the core sends both sides' `SetJsResponder` / `ClearJsResponder` (the one that
-blocked last wins while both do, and the other's block comes back when it lets go).
+blocked last wins while both do, and the other's block comes back when it lets go). Both can have the touches at once,
+so a component that an app's views are in asks `touches_taken_inside` in its claims and its responder's listeners, and
+leaves the drag to a view in it that JS made the responder or whose own pan began (`RichEditor`, for a handle in a node
+view). The core knows the pans by their events: a view that pans mounts `PanStart` and `PanEnd` whatever it listens to.
 
 ## Native components of the embedder
 
