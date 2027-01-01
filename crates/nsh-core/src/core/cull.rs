@@ -771,8 +771,8 @@ impl<M: TextEngine> Core<M> {
         stack.push((scope, 0.0f32, 0.0f32, 0.0f32, 0.0f32, None));
         let mut settle_candidates: rustc_hash::FxHashMap<Key, bool> = Default::default();
         let mut walked_columns: Vec<WalkedColumn> = Vec::new();
-        let mut all_made = std::mem::take(&mut self.cull_all_made);
-        all_made.clear();
+        // Parents to look at after the walk.
+        let mut all_made: Vec<Key> = Vec::new();
         // `ex`, `ey`: how far the transforms between the scroll view and
         // `parent` may move what it holds; each child's rectangle is
         // widened by them and its own (`Core::reach_of`).
@@ -981,7 +981,6 @@ impl<M: TextEngine> Core<M> {
         if !all_made.is_empty() {
             self.hold_none(&all_made);
         }
-        self.cull_all_made = all_made;
         for (candidate, ok) in settle_candidates {
             if ok
                 && self

@@ -2492,8 +2492,6 @@ pub struct Core<M: TextEngine> {
     /// last gone through ([`Core::hold_none`]). A hint, checked when it is
     /// read: neither has to be there any more.
     cull_witness: rustc_hash::FxHashMap<Key, Key>,
-    /// Parents to look at after the walk, kept for its room.
-    cull_all_made: Vec<Key>,
     /// [`Core::sync_culled`] is making views: those it makes it notes in
     /// its columns itself.
     cull_walking: bool,

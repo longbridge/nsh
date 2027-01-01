@@ -94,7 +94,6 @@ impl<M: TextEngine> Core<M> {
             cull_settled_reclaim_epoch: u64::MAX,
             cull_settled_holders: Vec::new(),
             cull_witness: Default::default(),
-            cull_all_made: Vec::new(),
             cull_walking: false,
             columns: rustc_hash::FxHashMap::default(),
             hit_epoch: 0,
