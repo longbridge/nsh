@@ -4,6 +4,20 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+In-place `each` placeholder replacement (`nsh-core` `core/{classes,style,tree}.rs`, 2027-01-01, Linux x86-64,
+release without LTO, 16 codegen units, one pinned CPU). Medians of 12 runs per build, rotating the order
+of `799e35712`, `7d57ad1ee` and the revision sharing the row's restyle. Replacing 40 of 200 settled rows
+with `odd:` and `space-y-2` takes `position_work` from 8,000 to 0. In `bench_each_placeholder_replace`,
+replacing ten of 50 rows with `odd:`, `rtl:`, `group-data-open:` and `@xs:` takes 59.96 → 62.99 → 43.61 µs
+per commit (842,335 → 816,682 → 638,230 user-space instructions). The last two builds resolve the row's
+classes four times and once respectively after creation. For ten of 2,000 rows with `odd:` and spacing,
+the times are 430 → 387 → 389 µs, or 481 → 398 → 393 µs with a container query. One plain row among
+2,000 takes 300 → 301 → 302 µs. One `odd:` row on an even place needs the restyle the baseline skipped,
+about 4,900 additional instructions (2.03% at 50 rows, 0.06% at 2,000). A row whose place changes nothing
+its classes read (`odd:` on an odd place, `last:` at the end) is not restyled and costs no more than the
+baseline. Debug counter trace, one run each on `7d57ad1ee` and this revision, 872 → 701 µs per commit,
+both 50 ops, 50 mount items and 15 nodes.
+
 Terminal layout (`nsh-core` `terminal_layout.rs`, Linux x86-64, release without LTO, 16 codegen units,
 against `433395111`). Nine alternating pairs on one CPU. The terminal now walks icon layers and label groups
 once per query and asks each parent once for both edges. Grid placement reuses the track sizes for cumulative
