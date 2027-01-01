@@ -10280,6 +10280,7 @@ impl<M: TextEngine> Core<M> {
         let Some(pending) = self.updater_relaunch_pending.take() else {
             return false;
         };
+        self.deferred_updater_relaunches.clear();
         #[cfg(all(
             feature = "updater",
             any(
@@ -10317,6 +10318,7 @@ impl<M: TextEngine> Core<M> {
     /// disturbing an existing `installOnQuit()` exit hook.
     pub(super) fn clear_updater_relaunch(&mut self) {
         self.updater_relaunch_pending = None;
+        self.deferred_updater_relaunches.clear();
         #[cfg(all(
             feature = "updater",
             any(
@@ -10354,6 +10356,92 @@ impl<M: TextEngine> Core<M> {
         {
             *self.components.executor.updater_relaunch_key.borrow_mut() = None;
         }
+    }
+
+    /// Settles deferred `promptForUpdate()` relaunch / re-ask actions during
+    /// `Core::commit_items()` once any buffered JS ops for the turn have been
+    /// applied.
+    pub(super) fn flush_deferred_updater_relaunches(&mut self) {
+        let deferred = std::mem::take(&mut self.deferred_updater_relaunches);
+        #[cfg(all(
+            feature = "updater",
+            any(
+                all(target_os = "linux", not(target_env = "ohos")),
+                target_os = "macos",
+                windows
+            )
+        ))]
+        for item in deferred {
+            match item {
+                super::DeferredUpdaterRelaunch::Prompt {
+                    epoch,
+                    key,
+                    at_exit,
+                } => {
+                    if epoch != self.components.executor.updater_relaunch_epoch.get() {
+                        // Superseded while staging (Cmd+Q / Ctrl+Q, quit,
+                        // cancel, prompt close, or Install on Quit): drop
+                        // staged copy.
+                        continue;
+                    }
+                    if self.access.allows_application()
+                        && !self.components.executor.quit_requests.borrow().is_empty()
+                    {
+                        self.updater_relaunch_pending =
+                            Some(super::PendingUpdaterRelaunch { epoch, at_exit });
+                        *self.components.executor.updater_relaunch_key.borrow_mut() =
+                            Some((epoch, key));
+                        self.quit_requested();
+                    } else {
+                        self.clear_updater_relaunch();
+                        crate::restart::set_at_exit(Some(at_exit));
+                        self.updater_restart = !self.access.allows_application();
+                        let _ = self.apply_op(Op::Command {
+                            id: crate::ROOT_ID,
+                            command: Command::Desktop(Box::new(
+                                crate::desktop::DesktopCommand::Restart,
+                            )),
+                        });
+                    }
+                }
+                super::DeferredUpdaterRelaunch::Reask(epoch) => {
+                    if epoch != self.components.executor.updater_relaunch_epoch.get() {
+                        continue;
+                    }
+                    if !self
+                        .updater_relaunch_pending
+                        .as_ref()
+                        .is_some_and(|pending| pending.epoch == epoch)
+                    {
+                        continue;
+                    }
+                    if self.access.allows_application()
+                        && !self.components.executor.quit_requests.borrow().is_empty()
+                    {
+                        self.quit_requested();
+                    } else if let Some(pending) = self.updater_relaunch_pending.take() {
+                        self.clear_updater_relaunch();
+                        crate::restart::set_at_exit(Some(pending.at_exit));
+                        self.updater_restart = !self.access.allows_application();
+                        let _ = self.apply_op(Op::Command {
+                            id: crate::ROOT_ID,
+                            command: Command::Desktop(Box::new(
+                                crate::desktop::DesktopCommand::Restart,
+                            )),
+                        });
+                    }
+                }
+            }
+        }
+        #[cfg(not(all(
+            feature = "updater",
+            any(
+                all(target_os = "linux", not(target_env = "ohos")),
+                target_os = "macos",
+                windows
+            )
+        )))]
+        drop(deferred);
     }
 
     fn apply_action(&mut self, action: Action) {
@@ -10395,29 +10483,14 @@ impl<M: TextEngine> Core<M> {
                 at_exit,
             } => {
                 if epoch != self.components.executor.updater_relaunch_epoch.get() {
-                    // Superseded while staging (Cmd+Q / Ctrl+Q, quit, cancel,
-                    // prompt close, or Install on Quit): drop staged copy.
                     return;
                 }
-                if self.access.allows_application()
-                    && !self.components.executor.quit_requests.borrow().is_empty()
-                {
-                    self.updater_relaunch_pending =
-                        Some(super::PendingUpdaterRelaunch { epoch, at_exit });
-                    *self.components.executor.updater_relaunch_key.borrow_mut() =
-                        Some((epoch, key));
-                    self.quit_requested();
-                } else {
-                    self.clear_updater_relaunch();
-                    crate::restart::set_at_exit(Some(at_exit));
-                    self.updater_restart = !self.access.allows_application();
-                    let _ = self.apply_op(Op::Command {
-                        id: crate::ROOT_ID,
-                        command: Command::Desktop(Box::new(
-                            crate::desktop::DesktopCommand::Restart,
-                        )),
+                self.deferred_updater_relaunches
+                    .push(super::DeferredUpdaterRelaunch::Prompt {
+                        epoch,
+                        key,
+                        at_exit,
                     });
-                }
             }
             #[cfg(all(
                 feature = "updater",
@@ -10431,28 +10504,8 @@ impl<M: TextEngine> Core<M> {
                 if epoch != self.components.executor.updater_relaunch_epoch.get() {
                     return;
                 }
-                if !self
-                    .updater_relaunch_pending
-                    .as_ref()
-                    .is_some_and(|pending| pending.epoch == epoch)
-                {
-                    return;
-                }
-                if self.access.allows_application()
-                    && !self.components.executor.quit_requests.borrow().is_empty()
-                {
-                    self.quit_requested();
-                } else if let Some(pending) = self.updater_relaunch_pending.take() {
-                    self.clear_updater_relaunch();
-                    crate::restart::set_at_exit(Some(pending.at_exit));
-                    self.updater_restart = !self.access.allows_application();
-                    let _ = self.apply_op(Op::Command {
-                        id: crate::ROOT_ID,
-                        command: Command::Desktop(Box::new(
-                            crate::desktop::DesktopCommand::Restart,
-                        )),
-                    });
-                }
+                self.deferred_updater_relaunches
+                    .push(super::DeferredUpdaterRelaunch::Reask(epoch));
             }
             #[cfg(all(
                 feature = "updater",
@@ -10467,19 +10520,23 @@ impl<M: TextEngine> Core<M> {
                 // epoch to `cancel_epoch` synchronously; drop only work armed
                 // before that cancellation so a newer request in the same turn
                 // stays intact.
+                let is_older = |epoch: u64| epoch.wrapping_sub(cancel_epoch) > (u64::MAX / 2);
                 if self
                     .updater_relaunch_pending
                     .as_ref()
-                    .is_some_and(|pending| {
-                        pending.epoch.wrapping_sub(cancel_epoch) > (u64::MAX / 2)
-                    })
+                    .is_some_and(|pending| is_older(pending.epoch))
                 {
                     self.updater_relaunch_pending = None;
                 }
+                self.deferred_updater_relaunches.retain(|item| match item {
+                    super::DeferredUpdaterRelaunch::Prompt { epoch, .. }
+                    | super::DeferredUpdaterRelaunch::Reask(epoch) => !is_older(*epoch),
+                });
                 let mut key = self.components.executor.updater_relaunch_key.borrow_mut();
-                if key.as_ref().is_some_and(|(armed_epoch, _)| {
-                    armed_epoch.wrapping_sub(cancel_epoch) > (u64::MAX / 2)
-                }) {
+                if key
+                    .as_ref()
+                    .is_some_and(|(armed_epoch, _)| is_older(*armed_epoch))
+                {
                     *key = None;
                 }
             }

@@ -3285,10 +3285,10 @@ mod native {
             // prompt): drop the newly staged copy cleanly.
             return Ok(());
         }
-        if !crate::element::desktop::asks_quit_on_request() {
-            crate::restart::set_at_exit(Some(at_exit));
-            return restart_app().await;
-        }
+        // Always route through `Core`'s FIFO action queue (and `commit_items()`
+        // settlement) so a same-turn `dispose(); quit();` or buffered JS
+        // `Application.quit()` / `cancelQuitRequest()` runs before this
+        // relaunch is armed or converted into a direct restart.
         crate::element::desktop::relaunch_for_updater_prompt(epoch, key, at_exit);
         Ok(())
     }
@@ -3708,6 +3708,8 @@ mod native {
                     "listener_second_press_reuses_staged_and_quit_restarts",
                     "listener_quit_during_restage_keeps_held_update",
                     "listener_cmd_q_during_staging_cancels_relaunch",
+                    "listener_same_turn_dispose_and_quit_during_staging_does_not_restart",
+                    "listener_same_turn_dispose_and_quit_during_restage_keeps_held_update",
                     "listener_prompt_close_cancels_relaunch",
                     "listener_cancel_preserves_prior_install_on_quit",
                     "listener_failed_install_on_quit_still_cancels_relaunch",
@@ -3793,6 +3795,7 @@ mod native {
             };
 
             type Trigger = Rc<dyn Fn()>;
+            type SignalTrigger = Rc<dyn Fn(tokio::sync::oneshot::Receiver<()>)>;
 
             #[derive(Default)]
             struct HarnessState {
@@ -3810,6 +3813,8 @@ mod native {
                 trigger_cancel_quit_request: RefCell<Option<Trigger>>,
                 trigger_imperative: RefCell<Option<Trigger>>,
                 trigger_app_quit: RefCell<Option<Trigger>>,
+                trigger_dispose_and_quit_on_signal: RefCell<Option<SignalTrigger>>,
+                listener_owner: RefCell<Option<crate::element::Owner>>,
                 prompt_window: RefCell<Option<crate::element::desktop::WindowRef>>,
             }
 
@@ -3839,12 +3844,15 @@ mod native {
                         if state.listen {
                             let heard = state.heard.clone();
                             let approve = state.approve_on_request.clone();
-                            on_quit_request(move || {
-                                heard.set(heard.get() + 1);
-                                if approve.get() {
-                                    quit();
-                                }
+                            let (listener_owner, ()) = crate::element::create_root(move || {
+                                on_quit_request(move || {
+                                    heard.set(heard.get() + 1);
+                                    if approve.get() {
+                                        quit();
+                                    }
+                                });
                             });
+                            *state.listener_owner.borrow_mut() = Some(listener_owner);
                         }
                         let owner = crate::element::Owner::current();
                         {
@@ -3942,6 +3950,21 @@ mod native {
                         *state.trigger_app_quit.borrow_mut() = Some(Rc::new(move || {
                             owner.run(quit);
                         }));
+                        *state.trigger_dispose_and_quit_on_signal.borrow_mut() =
+                            Some(Rc::new(move |go: tokio::sync::oneshot::Receiver<()>| {
+                                owner.run(|| {
+                                    spawn(async move {
+                                        let _ = go.await;
+                                        let listener_owner = STATE.with(|slot| {
+                                            slot.borrow().as_ref().and_then(|(s, _, _, _)| {
+                                                s.listener_owner.borrow_mut().take()
+                                            })
+                                        });
+                                        listener_owner.expect("listener registered").dispose();
+                                        quit();
+                                    });
+                                });
+                            }));
                     });
                     view()
                 }
@@ -4256,6 +4279,128 @@ mod native {
                     crate::restart::run_at_exit();
                     assert_eq!(std::fs::read(&exe).unwrap(), b"1.0.0");
                     assert!(archive_v2.exists());
+                }
+                "listener_same_turn_dispose_and_quit_during_staging_does_not_restart" => {
+                    // Pause inside `stage_for_quit` BEFORE staging ends.
+                    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+                    let (release_tx, release_rx) = std::sync::mpsc::channel();
+                    *sys.locals.get::<StagePause>().0.borrow_mut() = Some((entered_tx, release_rx));
+
+                    call(&mut core, |s| s.trigger.borrow().clone());
+                    let cmds = pump_until(&mut core, |_| entered_rx.try_recv().is_ok());
+                    assert!(cmds.is_empty(), "{cmds:?}");
+                    assert_eq!(heard.get(), 0);
+
+                    // Spawn a task that will execute `dispose(); quit();` on
+                    // the exact same `run_component_tasks()` turn as
+                    // `install_for_prompt` resuming from `stage_for_quit`.
+                    let (dispose_tx, dispose_rx) = tokio::sync::oneshot::channel();
+                    STATE.with(|slot| {
+                        let slot = slot.borrow();
+                        let state = &slot.as_ref().unwrap().0;
+                        let f = state
+                            .trigger_dispose_and_quit_on_signal
+                            .borrow()
+                            .clone()
+                            .unwrap();
+                        *state.pending_action.borrow_mut() = Some(Box::new(move || f(dispose_rx)));
+                    });
+                    core.reopened();
+                    core.run_component_tasks();
+
+                    // Wake the `dispose(); quit();` task FIRST, then release
+                    // `stage_for_quit` SECOND so `poll_ready()` polls both in
+                    // one batch BEFORE `apply_actions()` runs `Quit`.
+                    let (woken_tx, woken_rx) = std::sync::mpsc::channel();
+                    core.set_task_notify(Arc::new(move || {
+                        let _ = woken_tx.send(());
+                    }));
+                    dispose_tx.send(()).unwrap();
+                    woken_rx
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .expect("dispose+quit task woke executor");
+                    release_tx.send(()).unwrap();
+                    woken_rx
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .expect("staging task woke executor");
+
+                    let cmds = pump_until(&mut core, |_| done.borrow().is_some());
+                    assert_eq!(done.borrow_mut().take(), Some(Ok(())));
+                    assert_eq!(heard.get(), 0);
+                    assert!(
+                        cmds.contains(&DesktopCommand::Quit)
+                            && !cmds.contains(&DesktopCommand::Restart),
+                        "same-turn dispose()+quit() must stay a plain Quit: {cmds:?}"
+                    );
+                    crate::restart::run_at_exit();
+                    assert_eq!(std::fs::read(&exe).unwrap(), b"1.0.0");
+                }
+                "listener_same_turn_dispose_and_quit_during_restage_keeps_held_update" => {
+                    // First press stages v2.0.0 and holds it on Core.
+                    call(&mut core, |s| s.trigger.borrow().clone());
+                    let cmds = pump_until(&mut core, |_| done.borrow().is_some());
+                    assert_eq!(done.borrow_mut().take(), Some(Ok(())));
+                    assert_eq!(heard.get(), 1);
+                    assert!(cmds.is_empty(), "{cmds:?}");
+
+                    // Start re-staging v3.0.0 and pause inside `stage_for_quit`.
+                    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+                    let (release_tx, release_rx) = std::sync::mpsc::channel();
+                    *sys.locals.get::<StagePause>().0.borrow_mut() = Some((entered_tx, release_rx));
+                    call(&mut core, |s| s.trigger_v3.borrow().clone());
+                    let cmds = pump_until(&mut core, |_| entered_rx.try_recv().is_ok());
+                    assert!(cmds.is_empty(), "{cmds:?}");
+
+                    // Spawn a task that unsubscribes and approves v2.0.0 via
+                    // `dispose(); quit();` in the SAME `run_component_tasks()`
+                    // turn that v3.0.0 staging finishes.
+                    let (dispose_tx, dispose_rx) = tokio::sync::oneshot::channel();
+                    STATE.with(|slot| {
+                        let slot = slot.borrow();
+                        let state = &slot.as_ref().unwrap().0;
+                        let f = state
+                            .trigger_dispose_and_quit_on_signal
+                            .borrow()
+                            .clone()
+                            .unwrap();
+                        *state.pending_action.borrow_mut() = Some(Box::new(move || f(dispose_rx)));
+                    });
+                    core.reopened();
+                    core.run_component_tasks();
+
+                    let (woken_tx, woken_rx) = std::sync::mpsc::channel();
+                    core.set_task_notify(Arc::new(move || {
+                        let _ = woken_tx.send(());
+                    }));
+                    dispose_tx.send(()).unwrap();
+                    woken_rx
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .expect("dispose+quit task woke executor");
+                    release_tx.send(()).unwrap();
+                    woken_rx
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .expect("v3 staging task woke executor");
+
+                    let cmds = pump_until(&mut core, |_| done_v3.borrow().is_some());
+                    assert_eq!(done_v3.borrow_mut().take(), Some(Ok(())));
+                    assert_eq!(heard.get(), 1);
+                    assert_eq!(
+                        cmds.iter()
+                            .filter(|c| **c == DesktopCommand::Restart)
+                            .count(),
+                        1,
+                        "same-turn dispose()+quit() approves v2 once without extra Restart: {cmds:?}"
+                    );
+                    assert!(
+                        !cmds.contains(&DesktopCommand::Quit),
+                        "approving v2 must convert Quit to Restart: {cmds:?}"
+                    );
+                    crate::restart::run_at_exit();
+                    assert_eq!(
+                        std::fs::read(&exe).unwrap(),
+                        b"2.0.0",
+                        "AT_EXIT must install approved v2.0.0, not unapproved v3.0.0"
+                    );
                 }
                 "listener_prompt_close_cancels_relaunch" => {
                     // Open the prompt's built-in window through `prompt::present`,

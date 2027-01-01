@@ -60,6 +60,7 @@ impl<M: TextEngine> Core<M> {
             default_quit_mode: crate::desktop::QuitMode::Explicit,
             updater_restart: false,
             updater_relaunch_pending: None,
+            deferred_updater_relaunches: Vec::new(),
             main_window_options: None,
             launch_defaults_applied: false,
             launch_window: None,

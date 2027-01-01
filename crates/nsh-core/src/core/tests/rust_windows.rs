@@ -2081,6 +2081,145 @@ fn updater_prompt_relaunch_without_application_capability_restarts_directly() {
     assert_eq!(ran.load(Ordering::SeqCst), 1);
 }
 
+#[cfg(all(
+    feature = "updater",
+    any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
+        windows
+    )
+))]
+#[test]
+fn updater_prompt_relaunch_respects_buffered_ops_applied_before_commit() {
+    if run_isolated_at_exit_test(
+        "NSH_TEST_UPDATER_PROMPT_BUFFERED_OPS",
+        "core::tests::rust_windows::updater_prompt_relaunch_respects_buffered_ops_applied_before_commit",
+    ) {
+        return;
+    }
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use crate::{
+        Command, Op, ROOT_ID,
+        element::desktop::{
+            UpdaterRelaunchKey, on_quit_request, reask_updater_prompt_relaunch,
+            relaunch_for_updater_prompt, updater_relaunch_epoch,
+        },
+    };
+
+    let ran = Arc::new(AtomicUsize::new(0));
+    let work = || {
+        let ran = ran.clone();
+        Box::new(move || {
+            ran.fetch_add(1, Ordering::SeqCst);
+        }) as Box<dyn FnOnce() + Send>
+    };
+    let key = || UpdaterRelaunchKey {
+        version: "2.0.0".into(),
+        archive_path: std::path::PathBuf::from("v2.zip"),
+        archive_sha256: Some("abc".into()),
+    };
+
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::Linux,
+        ..Default::default()
+    });
+    c.mount_root(&Root::of::<Empty>());
+    let _ = c.commit();
+
+    let heard = Rc::new(Cell::new(0usize));
+    let _owner = {
+        let _entered = c.components.runtime.enter();
+        let heard = heard.clone();
+        let (owner, ()) = crate::element::create_root(move || {
+            on_quit_request(move || heard.set(heard.get() + 1));
+        });
+        owner
+    };
+    let _ = c.commit();
+
+    // 1. Mirrors `Driver::turn()` -> `State::commit()`: staging completes
+    // during `run_component_tasks()`, then a buffered JS `Application.quit()`
+    // op from the same turn is applied BEFORE `Core::commit()`. The buffered
+    // quit must remain a plain Quit and supersede the newly finished staging.
+    {
+        let _entered = c.components.runtime.enter();
+        relaunch_for_updater_prompt(updater_relaunch_epoch(), key(), work());
+    }
+    c.run_component_tasks();
+    assert_eq!(
+        heard.get(),
+        0,
+        "relaunch must wait for commit so buffered JS ops apply first"
+    );
+    assert!(c.updater_relaunch_pending.is_none());
+    c.apply_op(Op::Command {
+        id: ROOT_ID,
+        command: Command::Desktop(Box::new(DesktopCommand::Quit)),
+    })
+    .unwrap();
+    let cmds = c.commit().map(|b| app_commands(&b)).unwrap_or_default();
+    assert_eq!(cmds, [DesktopCommand::Quit]);
+    assert_eq!(heard.get(), 0);
+    assert!(c.updater_relaunch_pending.is_none());
+    crate::restart::run_at_exit();
+    assert_eq!(ran.load(Ordering::SeqCst), 0);
+
+    // 2. Symmetric case: a buffered JS `Application.cancelQuitRequest()` op
+    // applied between `run_component_tasks()` and `commit()` cancels the
+    // newly finished staging cleanly without firing `quitRequest`.
+    {
+        let _entered = c.components.runtime.enter();
+        relaunch_for_updater_prompt(updater_relaunch_epoch(), key(), work());
+    }
+    c.run_component_tasks();
+    c.apply_op(Op::Command {
+        id: ROOT_ID,
+        command: Command::Desktop(Box::new(DesktopCommand::CancelQuitRequest)),
+    })
+    .unwrap();
+    let cmds = c.commit().map(|b| app_commands(&b)).unwrap_or_default();
+    assert_eq!(cmds, [DesktopCommand::CancelQuitRequest]);
+    assert_eq!(heard.get(), 0);
+    assert!(c.updater_relaunch_pending.is_none());
+
+    // 3. When a staged copy IS already pending and a second press queues
+    // `ReaskUpdaterPromptRelaunch` during `run_component_tasks()`, a buffered
+    // JS `Application.quit()` applied before `commit()` approves the held copy
+    // and suppresses the redundant re-ask.
+    {
+        let _entered = c.components.runtime.enter();
+        relaunch_for_updater_prompt(updater_relaunch_epoch(), key(), work());
+    }
+    let _ = c.commit();
+    assert_eq!(heard.get(), 1);
+    assert!(c.updater_relaunch_pending.is_some());
+    {
+        let _entered = c.components.runtime.enter();
+        assert!(reask_updater_prompt_relaunch(&key()));
+    }
+    c.run_component_tasks();
+    c.apply_op(Op::Command {
+        id: ROOT_ID,
+        command: Command::Desktop(Box::new(DesktopCommand::Quit)),
+    })
+    .unwrap();
+    let cmds = c.commit().map(|b| app_commands(&b)).unwrap_or_default();
+    assert_eq!(cmds, [DesktopCommand::Restart]);
+    assert_eq!(
+        heard.get(),
+        1,
+        "buffered quit must suppress redundant re-ask"
+    );
+    assert!(c.updater_relaunch_pending.is_none());
+    crate::restart::run_at_exit();
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
+}
+
 /// Rust sets the mode as TSX does (`set_quit_mode`), and the last
 /// window's close follows it.
 #[test]
