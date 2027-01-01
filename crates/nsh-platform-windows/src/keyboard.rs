@@ -2181,23 +2181,23 @@ mod tests {
         }
     }
 
-    /// The IME messages the thread's IME window gets while `run` runs: the
-    /// message and its parameters. `None` without input methods in the session.
+    /// The parameters of each `WM_IME_SETCONTEXT` the thread's IME window gets
+    /// while `run` runs. `None` without input methods in the session.
     fn heard_by_ime_window(
         hwnd: windows::Win32::Foundation::HWND,
         run: impl FnOnce(),
-    ) -> Option<Vec<(u32, usize, isize)>> {
+    ) -> Option<Vec<(usize, isize)>> {
         use windows::Win32::{
             Foundation::{HWND, LPARAM, LRESULT, WPARAM},
             UI::{
                 Input::Ime::ImmGetDefaultIMEWnd,
                 Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
-                WindowsAndMessaging::{WM_IME_NOTIFY, WM_IME_SETCONTEXT},
+                WindowsAndMessaging::WM_IME_SETCONTEXT,
             },
         };
 
         thread_local! {
-            static HEARD: std::cell::RefCell<Vec<(u32, usize, isize)>> =
+            static HEARD: std::cell::RefCell<Vec<(usize, isize)>> =
                 const { std::cell::RefCell::new(Vec::new()) };
         }
         unsafe extern "system" fn hear(
@@ -2208,8 +2208,8 @@ mod tests {
             _id: usize,
             _data: usize,
         ) -> LRESULT {
-            if matches!(msg, WM_IME_SETCONTEXT | WM_IME_NOTIFY) {
-                HEARD.with_borrow_mut(|heard| heard.push((msg, wparam.0, lparam.0)));
+            if msg == WM_IME_SETCONTEXT {
+                HEARD.with_borrow_mut(|heard| heard.push((wparam.0, lparam.0)));
             }
             // SAFETY: the subclass passes its own message on.
             unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
@@ -2266,24 +2266,18 @@ mod tests {
             return;
         };
         let flags = (ISC_SHOWUIALL & !ISC_SHOWUICOMPOSITIONWINDOW) as isize;
-        assert_eq!(
-            heard,
-            [(WM_IME_SETCONTEXT, 1, flags), (WM_IME_SETCONTEXT, 0, flags)]
-        );
+        assert_eq!(heard, [(1, flags), (0, flags)]);
     }
 
-    /// #9664: so does a field, also with the notifications about candidates.
-    /// Each message gets there once, whether or not RichEdit took it too.
+    /// #9664: so does a field, once whether or not RichEdit says it handled
+    /// the message. (The RichEdit of Windows 11 25H2 never does.)
     #[test]
     fn a_field_leaves_the_ime_window_to_the_system() {
         use windows::Win32::{
-            Foundation::{LPARAM, WPARAM},
+            Foundation::{LPARAM, LRESULT, WPARAM},
             UI::{
-                Input::Ime::{
-                    IMN_CHANGECANDIDATE, IMN_CLOSECANDIDATE, IMN_OPENCANDIDATE, ISC_SHOWUIALL,
-                    ISC_SHOWUICOMPOSITIONWINDOW,
-                },
-                WindowsAndMessaging::{WM_IME_NOTIFY, WM_IME_SETCONTEXT},
+                Input::Ime::{ISC_SHOWUIALL, ISC_SHOWUICOMPOSITIONWINDOW},
+                WindowsAndMessaging::WM_IME_SETCONTEXT,
             },
         };
 
@@ -2312,30 +2306,23 @@ mod tests {
         crate::text_input::focus(&field);
         let hwnd = surface.hwnd();
         assert!(crate::text_input::focused_in(surface, ROOT_ID).is_some());
-        let flags = (ISC_SHOWUIALL & !ISC_SHOWUICOMPOSITIONWINDOW) as isize;
-        let sent = [
-            (WM_IME_SETCONTEXT, 1, ISC_SHOWUIALL as isize),
-            (WM_IME_NOTIFY, IMN_OPENCANDIDATE as usize, 1),
-            (WM_IME_NOTIFY, IMN_CHANGECANDIDATE as usize, 1),
-            (WM_IME_NOTIFY, IMN_CLOSECANDIDATE as usize, 1),
-            (WM_IME_SETCONTEXT, 0, ISC_SHOWUIALL as isize),
-        ];
+        let all = LPARAM(ISC_SHOWUIALL as isize);
         let Some(heard) = heard_by_ime_window(hwnd, || {
-            for (msg, wparam, lparam) in sent {
-                let _ = crate::text_input::ime(surface, hwnd, msg, WPARAM(wparam), LPARAM(lparam));
+            let _ = crate::text_input::ime(surface, hwnd, WM_IME_SETCONTEXT, WPARAM(1), all);
+            for handled in [false, true] {
+                let _ = crate::richedit::answer_ime(
+                    hwnd,
+                    WM_IME_SETCONTEXT,
+                    WPARAM(0),
+                    all,
+                    (LRESULT(0), handled),
+                );
             }
         }) else {
             return;
         };
-        let expected = sent.map(|(msg, wparam, lparam)| {
-            let lparam = if msg == WM_IME_SETCONTEXT {
-                flags
-            } else {
-                lparam
-            };
-            (msg, wparam, lparam)
-        });
-        assert_eq!(heard, expected);
+        let flags = (ISC_SHOWUIALL & !ISC_SHOWUICOMPOSITIONWINDOW) as isize;
+        assert_eq!(heard, [(1, flags), (0, all.0), (0, all.0)]);
     }
 
     /// A focusable view that listens with `onTextInput` holds an input
