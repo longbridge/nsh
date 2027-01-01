@@ -1855,10 +1855,11 @@ pub trait Accessible: Element {
         self
     }
 
-    /// The list's orientation for screen readers (ARIA's
-    /// `aria-orientation`, reported on the web): `"horizontal"` or
-    /// `"vertical"`, for a tab list or toolbar laid out along that axis;
-    /// `None` has none.
+    /// The axis it runs along (TS: `accessibilityOrientation`; ARIA's
+    /// `aria-orientation`), for a slider, a splitter, a tab list or a
+    /// toolbar; `None` has none. Android keeps the system's back gesture off
+    /// an enabled slider that is horizontal and off a splitter that is
+    /// vertical, so that they can be dragged from the edge of the screen.
     fn accessibility_orientation(mut self, orientation: impl IntoReactive<Option<Axis>>) -> Self {
         self.node().bind_attr(orientation, |a, orientation| {
             super::host::set_in(

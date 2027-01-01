@@ -462,8 +462,7 @@ struct View {
     level: Option<u32>,
     /// Its `accessibilityDescription`.
     description: Option<Arc<str>>,
-    /// The orientation it reports to assistive technologies (a tab list's),
-    /// ARIA's `aria-orientation`.
+    /// Its `accessibilityOrientation`.
     orientation: Option<nsh_core::geometry::Axis>,
     /// The view its `accessibilityActiveDescendant` names.
     active_descendant: Option<NodeId>,
@@ -3348,8 +3347,9 @@ impl Screen {
     }
 
     /// The orientation the view `selector` names reports to assistive
-    /// technologies (a tab list's, ARIA's `aria-orientation`); `None` for a
-    /// view without one. An error when none or several match.
+    /// technologies (its `accessibilityOrientation`, ARIA's
+    /// `aria-orientation`); `None` for a view without one. An error when
+    /// none or several match.
     pub fn accessibility_orientation(
         &self,
         selector: &str,
