@@ -1513,16 +1513,13 @@ impl WebHosts {
     /// `http` or `https`.
     pub fn allows(&self, url: &str) -> bool {
         let raw = blob_origin(url).unwrap_or(url);
-        let stripped = whatwg_stripped(url);
-        let normalized = match blob_origin(&stripped) {
-            Some(inner) => whatwg_stripped(inner),
-            None => stripped,
-        };
-        let scheme = normalized
-            .split_once(':')
-            .map(|(s, _)| s.to_ascii_lowercase());
-        if !matches!(scheme.as_deref(), Some("http" | "https")) {
-            return true;
+        let plain =
+            starts_with_ignoring_case(raw, "http:") || starts_with_ignoring_case(raw, "https:");
+        if !plain {
+            let page = after_scheme(url, "blob").unwrap_or(url);
+            if after_scheme(page, "http").is_none() && after_scheme(page, "https").is_none() {
+                return true;
+            }
         }
         match read_url(raw) {
             Ok(parts) => self.0.iter().any(|h| h.matches(&parts.host)),
@@ -1558,6 +1555,25 @@ fn default_port(scheme: &str) -> u16 {
         "https" => 443,
         _ => 0,
     }
+}
+
+/// What follows `scheme:` in `url`, as WHATWG's parser reads it (see
+/// [`whatwg_stripped`]). It looks no further than the scheme.
+fn after_scheme<'a>(url: &'a str, scheme: &str) -> Option<&'a str> {
+    let url = url.trim_start_matches(|c: char| c <= ' ');
+    let mut want = scheme.bytes().chain(std::iter::once(b':')).peekable();
+    for (i, b) in url.bytes().enumerate() {
+        if matches!(b, b'\t' | b'\n' | b'\r') {
+            continue;
+        }
+        if want.next()? != b.to_ascii_lowercase() {
+            return None;
+        }
+        if want.peek().is_none() {
+            return Some(&url[i + 1..]);
+        }
+    }
+    None
 }
 
 /// The origin a `blob:` URL embeds (`blob:<origin>/<id>`, as
@@ -4248,6 +4264,7 @@ mod tests {
         }
         assert!(hosts.allows("about:blank"));
         assert!(hosts.allows("mailto:test@example.com"));
+        assert!(hosts.allows("data:text/html,\n<p>hello</p>"));
         // Bad patterns do not read; the written form reads back.
         assert!(WebHosts::parse(&["http://127.0.0.1"]).is_err());
         let text = hosts.to_string();
