@@ -1242,3 +1242,126 @@ fn a_child_released_as_it_leaves_leaves_no_work_for_later_commits() {
     assert!(within(&c, 2).contains(&"kid-6".into()));
     assert!(!within(&c, 2).contains(&"kid-4".into()));
 }
+
+thread_local! {
+    static GATE: Cell<Option<Signal<bool>>> = const { Cell::new(None) };
+}
+
+/// Its children one by one, each as `show` makes it, the one with id 6 only
+/// while [`GATE`] is open.
+fn gated_by(children: Children, show: fn(Child) -> AnyElement) -> impl IntoElement {
+    let gate = signal(false);
+    GATE.with(|s| s.set(Some(gate)));
+    view()
+        .test_id("row")
+        .children_each(children, move |child, _| {
+            let gated = format!("{child:?}").contains("Js(6,");
+            when(move || !gated || gate.get(), move || show(child))
+        })
+        .child(view().test_id("tail"))
+}
+
+#[component]
+fn Gated(props: GroupProps) -> impl IntoElement {
+    gated_by(props.children, IntoElement::into_element)
+}
+
+/// The same, each in a view of its own.
+#[component]
+fn GatedWraps(props: GroupProps) -> impl IntoElement {
+    gated_by(props.children, |child| view().child(child).into_element())
+}
+
+/// The same, each in a component of its own.
+#[component]
+fn GatedShells(props: GroupProps) -> impl IntoElement {
+    gated_by(props.children, |child| shell().child(child).into_element())
+}
+
+/// Passes its children on one by one to a [`Gated`].
+#[component]
+fn EachToGated(props: GroupProps) -> impl IntoElement {
+    gated().children_each(props.children, |child, _| child)
+}
+
+/// Passes its children on one by one to a [`GatedWraps`].
+#[component]
+fn EachToGatedWraps(props: GroupProps) -> impl IntoElement {
+    gated_wraps().children_each(props.children, |child, _| child)
+}
+
+/// Passes its children on one by one to a [`GatedShells`].
+#[component]
+fn EachToGatedShells(props: GroupProps) -> impl IntoElement {
+    gated_shells().children_each(props.children, |child, _| child)
+}
+
+/// Passes its children on one by one, twice, to a [`Gated`].
+#[component]
+fn EachToEachToGated(props: GroupProps) -> impl IntoElement {
+    each_to_gated().children_each(props.children, |child, _| child)
+}
+
+/// The gate opens in the commit the child behind it leaves in, for no
+/// parent or for a view of the app's, with and without another child out
+/// and back.
+fn stays_gone_as_the_gate_opens<C: Component>(wrong: &mut Wrong) {
+    let name = std::any::type_name::<C>().rsplit("::").next().unwrap();
+    let insert = |parent, child, before| Op::Insert {
+        parent,
+        child,
+        before,
+    };
+    for (another_moves, to_the_app) in [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let mut c = mount_js::<C>(&[4, 6, 8]);
+        let mut ops = vec![
+            Op::Create {
+                id: 50,
+                tag: Tag::View,
+            },
+            insert(ROOT_ID, 50, None),
+            js_removes(6),
+        ];
+        if to_the_app {
+            ops.push(insert(50, 6, None));
+        }
+        if another_moves {
+            ops.extend([js_removes(8), insert(2, 8, Some(4))]);
+        }
+        apply(&mut c, ops);
+        let kids = if another_moves {
+            ["kid-8", "kid-4"]
+        } else {
+            ["kid-4", "kid-8"]
+        };
+        let there: &[&str] = if to_the_app { &["kid-6"] } else { &[] };
+        // (The second finds what the first left behind.)
+        for commit in 1..=2 {
+            write(&mut c, || GATE.with(Cell::get).unwrap().set(true));
+            let mut got = within(&c, 2);
+            got.retain(|id| id != "row");
+            let app = within(&c, 50);
+            if got != [kids[0], kids[1], "tail"] || app != there {
+                wrong.0.push(format!(
+                    "{name}, another moves: {another_moves}, to the app: {to_the_app}, \
+                     commit {commit}\n  got      {got:?}, the app's {app:?}\n  \
+                     expected {kids:?}, the app's {there:?}"
+                ));
+            }
+        }
+    }
+}
+
+/// The nested component has the child until the region that passed it on
+/// runs: its own region, run before, showed it, and there it stayed.
+#[test]
+fn a_child_that_left_is_not_shown_by_a_region_of_a_nested_component() {
+    let mut wrong = Wrong::default();
+    stays_gone_as_the_gate_opens::<Gated>(&mut wrong);
+    stays_gone_as_the_gate_opens::<EachToGated>(&mut wrong);
+    stays_gone_as_the_gate_opens::<EachToGatedWraps>(&mut wrong);
+    stays_gone_as_the_gate_opens::<EachToGatedShells>(&mut wrong);
+    stays_gone_as_the_gate_opens::<EachToEachToGated>(&mut wrong);
+    wrong.finish();
+}
