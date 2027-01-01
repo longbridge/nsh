@@ -1315,7 +1315,7 @@ impl<M: TextEngine> Core<M> {
             self.layout.remove(spacer);
         }
         if node.kind == Kind::Text {
-            self.remove_attachment_block(key);
+            self.attachment_blocks.retain(|&k| k != key);
         }
         if let Some(root) = node.root.as_ref() {
             self.resized_roots.retain(|&k| k != key);

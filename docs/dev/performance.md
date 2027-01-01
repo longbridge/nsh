@@ -4,25 +4,23 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
-HTML copy sweep, attachment-block index, reactive cleanup tokens & source dedup, and sticky lookups
-(`nsh-core` `text.rs`, `core/{text,mount,tree,list,sticky}.rs`, `reactive.rs`, `element/reactive.rs`,
-`nsh-js`, `nsh-platform-web`, 2026-12-31, Linux x86-64, release without LTO, against `f01b33e8d`):
-`copied_html` pre-indexes link hrefs and sweeps `each_shown` monotonically; `attachment_block_index` removes
-linear scans from `ensure_created` and release; `Cleanups<C>` assigns removal tokens with tombstones and a
-lazy hash index above 16 entries (with `on_cleanup_token`/`remove_cleanup_token`); `Graph::track` deduplicates
-alternating reads via a cold-split `active_source_sets` set above 16 sources (keeping `Node` unchanged and
-guarding `recycle_source_set` on empty); `ListState::active_sticky` binary-searches; and `update_sticky_views`
-sorts ranges once and groups in lockstep. Medians of five alternating pairs:
+HTML copy sweep and sticky lookups (`nsh-core` `text.rs`, `core/{list,sticky}.rs`, 2027-01-01, Linux x86-64,
+release without LTO, against `a05513ece`): `copied_html` pre-indexes link hrefs and sweeps `each_shown`
+monotonically; `ListState::active_sticky_index` hoists `blocks().body`, searches exponentially from the start
+(`1, 2, 4, ...`) so near-top scrolling stays fast while deep offsets are O(log k), and gives
+`update_window_for_turn` the previous sticky index in O(1); `update_sticky_views` sorts ranges once, walks in
+lockstep, and reuses `scroll.view_sticky` without per-scroller allocations when unchanged. Medians of five
+alternating pairs:
 
 | Case | Before | After | Speedup |
 |---|---:|---:|---:|
-| `copied_html(400 links)` | 7975.8 µs | 55.2 µs | 144× |
-| `active_sticky_20k` | 680498.3 µs | 2218.1 µs | 307× |
-| `update_sticky_views_300x4_x20` | 7476.5 µs | 734.2 µs | 10.2× |
-| `attachment_blocks(1500)` `mount` / `remove` | 4760.9 / 831.3 µs | 4623.5 / 532.9 µs | 1.03× / 1.56× |
-| `cleanup_token(2000 add+remove front)` | 242.6 µs | 65.5 µs | 3.70× |
-| `track(100x50 alternating)` | 55.4 µs (5,000 edges) | 48.9 µs (100 edges) | 1.13× |
-| `bench_reactive_updates` (control, 1 / 32 / 1024 obs) | 81 / 1364 / 42989 ns | 76 / 1278 / 40231 ns | 1.07× |
+| `copied_html(400 links)` | 8036.3 µs | 55.7 µs | 144× |
+| `copied_html(small)` | 0.227 µs | 0.119 µs | 1.91× |
+| `active_sticky_20k` | 728704.3 µs | 1547.9 µs | 471× |
+| `top_every20_x20k` (row 0, 2,000 headers) | 4978.8 µs | 4723.4 µs | 1.05× |
+| `top_every1_x20k` (row 0, 2,000 headers) | 4702.7 µs | 4633.6 µs | 1.01× |
+| `end_every1_x20k` (end, 2,000 headers) | 146390.2 µs | 5744.4 µs | 25.5× |
+| `update_sticky_views_300x4_x20` | 7598.8 µs | 618.0 µs | 12.3× |
 
 Reuse plain views in render props and `DataTable` custom cells (`nsh-js` `{animated,components,dom,host,reactive,touch}.rs`,
 2026-12-31, Mac mini arm64, a real window, release build, against `1800740c2`). A cell that returns a string writes into the

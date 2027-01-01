@@ -3722,7 +3722,18 @@ mod tests {
             assert!(!s.is_empty());
         }
         let us = t0.elapsed().as_secs_f64() * 1e6 / 10.0;
-        println!("text: copied_html(400 links) {us:.1} us");
+
+        let mut small = AttributedText::default();
+        small.push("Hello, ", plain);
+        small.push("world!", bold);
+        let small_len = small.len_utf16();
+        let t1 = Instant::now();
+        for _ in 0..10_000 {
+            let (s, _) = std::hint::black_box(small.copied_html(0..small_len));
+            assert!(!s.is_empty());
+        }
+        let small_us = t1.elapsed().as_secs_f64() * 1e6 / 10_000.0;
+        println!("text: copied_html(400 links) {us:.1} us | copied_html(small) {small_us:.3} us");
     }
 
     #[test]

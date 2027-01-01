@@ -1375,7 +1375,9 @@ pub(crate) fn cleanup_count(owner: Owner) -> usize {
 /// once what it undoes ended by itself (a task that finished).
 pub(crate) struct RemovableCleanup {
     owner: Owner,
-    token: u32,
+    /// The address of the boxed cleanup in the owner's list, which tells it
+    /// from the others: unique while `pending` holds, as the box lives.
+    key: *const (),
     pending: Rc<Cell<bool>>,
 }
 
@@ -1400,11 +1402,12 @@ pub(crate) fn removable_cleanup(f: impl FnOnce() + 'static) -> Option<RemovableC
         drop(marker);
         f();
     });
+    let key = (&*f as *const dyn FnOnce()).cast::<()>();
     let owner = Owner::current();
-    match graph().on_cleanup_token(f) {
-        Ok(token) => Some(RemovableCleanup {
+    match graph().on_cleanup(f) {
+        Ok(()) => Some(RemovableCleanup {
             owner,
-            token,
+            key,
             pending,
         }),
         Err(f) => {
@@ -1424,7 +1427,10 @@ impl RemovableCleanup {
             return;
         }
         let Some(h) = self.owner.0 else { return };
-        let removed = graph().remove_cleanup_token(h.id, self.token);
+        let key = self.key;
+        let removed = graph().remove_cleanup(h.id, |c| {
+            std::ptr::eq((&**c as *const dyn FnOnce()).cast::<()>(), key)
+        });
         // Dropped outside the graph's borrow: what it holds may reach it.
         drop(removed);
     }

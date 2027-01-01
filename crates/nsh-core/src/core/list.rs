@@ -3499,15 +3499,40 @@ impl ListState {
 
     /// The sticky item currently pinned to the viewport's start (or its
     /// sticky offset from it): the last one that starts before that.
+    #[cfg(test)]
     pub(super) fn active_sticky(&self) -> Option<u32> {
+        self.active_sticky_index().map(|i| self.sticky[i])
+    }
+
+    /// Position in [`Self::sticky`] of the currently pinned sticky item.
+    /// Searches exponentially from the start (1, 2, 4, ...) so scrolling near
+    /// the top stops after one or two checks while deep offsets stay O(log k).
+    fn active_sticky_index(&self) -> Option<usize> {
         if !self.sticky_enabled() {
             return None;
         }
         let at = self.natural_offset() + self.sticky_offset;
-        let idx = self
-            .sticky
-            .partition_point(|&s| s < self.count && !(self.item_at(s) > at));
-        idx.checked_sub(1).map(|i| self.sticky[i])
+        let body = self.blocks().body;
+        // `sticky_enabled()` guarantees `self.columns == 1`, so `row_of(s) == s`.
+        let reached = |s: u32| {
+            s < self.count
+                && (body + self.row_prefix(s) as f32).partial_cmp(&at)
+                    != Some(std::cmp::Ordering::Greater)
+        };
+        if !reached(self.sticky[0]) {
+            return None;
+        }
+        let mut lo = 0usize;
+        let mut hi = 1usize;
+        while let Some(&s) = self.sticky.get(hi)
+            && reached(s)
+        {
+            lo = hi;
+            hi <<= 1;
+        }
+        let end = hi.min(self.sticky.len());
+        let offset = self.sticky[lo + 1..end].partition_point(|&s| reached(s));
+        Some(lo + offset)
     }
 
     /// Sticky items need one column and a list that is not inverted (as in
@@ -3595,14 +3620,11 @@ impl ListState {
         let at = self.natural_offset();
         let (start, end) = self.item_window(at);
         let range = self.items_in(start, end);
-        let sticky = self.active_sticky();
+        let sticky_idx = self.active_sticky_index();
+        let sticky = sticky_idx.map(|i| self.sticky[i]);
         // And the one before it: scrolled back, it shows at once, pushed by
         // the pinned one, before a round of binding could render it.
-        let before = sticky.and_then(|s| {
-            self.sticky[..self.sticky.partition_point(|&p| p < s)]
-                .last()
-                .copied()
-        });
+        let before = sticky_idx.and_then(|i| i.checked_sub(1).map(|prev| self.sticky[prev]));
         let mut kept = std::mem::take(&mut self.kept);
         let kept_len = kept.len();
         // The row a scroll went to is kept rendered too until it is

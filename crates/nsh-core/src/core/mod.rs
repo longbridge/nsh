@@ -2431,7 +2431,6 @@ pub struct Core<M: TextEngine> {
     /// Text blocks with attachments (checked for attachments laid out
     /// again).
     attachment_blocks: Vec<Key>,
-    attachment_block_index: rustc_hash::FxHashMap<Key, usize>,
     /// Live list nodes.
     lists: Vec<Key>,
     /// The lists in their parent's viewport (`viewport="parent"`), outer

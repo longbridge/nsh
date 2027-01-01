@@ -1150,41 +1150,23 @@ impl<M: TextEngine> Core<M> {
                 self.mount.push(MountItem::Remove { id });
             }
         }
-        let has = !keys.is_empty();
+        let (has, had) = (!keys.is_empty(), !old.is_empty());
         let mut ids = old;
         ids.clear();
         if created {
             ids.extend(keys.iter().map(|&a| self.nodes[a as usize].id));
         }
         self.nodes[key as usize].set_rare(ids, |r| &mut r.attached);
-        if has {
-            self.add_attachment_block(key);
-        } else {
-            self.remove_attachment_block(key);
+        let blocks = &mut self.attachment_blocks;
+        if !has {
+            if let Some(at) = blocks.iter().position(|&k| k == key) {
+                blocks.remove(at);
+            }
+        } else if !had && !blocks.contains(&key) {
+            // One that had views is among them.
+            blocks.push(key);
         }
         unplaced
-    }
-
-    #[inline]
-    pub(super) fn has_attachment_block(&self, key: Key) -> bool {
-        self.attachment_block_index.contains_key(&key)
-    }
-
-    pub(super) fn add_attachment_block(&mut self, key: Key) {
-        if !self.attachment_block_index.contains_key(&key) {
-            self.attachment_block_index
-                .insert(key, self.attachment_blocks.len());
-            self.attachment_blocks.push(key);
-        }
-    }
-
-    pub(super) fn remove_attachment_block(&mut self, key: Key) {
-        if let Some(i) = self.attachment_block_index.remove(&key) {
-            self.attachment_blocks.swap_remove(i);
-            if let Some(&moved) = self.attachment_blocks.get(i) {
-                self.attachment_block_index.insert(moved, i);
-            }
-        }
     }
 
     /// The width that a maximum of its own leaves the content box of text

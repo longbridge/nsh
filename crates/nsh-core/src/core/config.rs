@@ -42,7 +42,6 @@ impl<M: TextEngine> Core<M> {
             phase_clock: PhaseClock::default(),
             pending_text: Vec::new(),
             attachment_blocks: Vec::new(),
-            attachment_block_index: Default::default(),
             max_nodes: usize::MAX,
             fold_runs: true,
             access: Arc::default(),

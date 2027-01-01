@@ -7789,7 +7789,7 @@ fn standalone_commit_does_not_rearm_sight_until_on_idle_binds() {
 }
 
 #[test]
-fn active_sticky_binary_search_and_sticky_views_grouping_match_reference() {
+fn active_sticky_exponential_search_and_sticky_views_grouping_match_reference() {
     let ref_active = |l: &ListState, sticky_offset: f32| -> Option<u32> {
         if !l.sticky_enabled() {
             return None;
@@ -7813,7 +7813,18 @@ fn active_sticky_binary_search_and_sticky_views_grouping_match_reference() {
     for sticky_offset in [0.0f32, 20.0, 50.0] {
         l.set_sticky_offset(sticky_offset);
         for off in [
-            -10.0f32, 0.0, 1.0, 149.9, 150.0, 150.1, 350.0, 749.9, 750.0, 999.0, 2000.0,
+            -10.0f32,
+            0.0,
+            1.0,
+            149.9,
+            150.0,
+            150.1,
+            350.0,
+            749.9,
+            750.0,
+            999.0,
+            2000.0,
+            f32::NAN,
         ] {
             l.offset = off;
             assert_eq!(
@@ -7823,8 +7834,59 @@ fn active_sticky_binary_search_and_sticky_views_grouping_match_reference() {
             );
         }
     }
+
+    // Power-of-two lengths and boundaries around exponential steps (1, 2, 4, ...).
+    l.set_sticky_offset(0.0);
+    for len in [0u32, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64] {
+        l.set_count(len.saturating_mul(2).max(1));
+        l.sticky = (0..len).map(|i| i * 2).collect();
+        for probe in 0..=len + 1 {
+            l.offset = (probe as f32) * 100.0 - 0.5;
+            assert_eq!(
+                l.active_sticky(),
+                ref_active(&l, 0.0),
+                "len={len} probe={probe} (just before)"
+            );
+            l.offset = (probe as f32) * 100.0;
+            assert_eq!(
+                l.active_sticky(),
+                ref_active(&l, 0.0),
+                "len={len} probe={probe} (exact)"
+            );
+        }
+    }
+    l.sticky = vec![5, 10];
+    l.set_count(20);
+    l.offset = 0.0;
+    assert_eq!(l.active_sticky(), None);
+    l.sticky = vec![20, 25];
+    l.offset = 10_000.0;
+    assert_eq!(l.active_sticky(), None);
     l.sticky.clear();
     assert_eq!(l.active_sticky(), None);
+
+    // `update_window` keeps both the active sticky item and the one before it.
+    let mut wl = ListState::new();
+    wl.set_estimated(50.0);
+    wl.viewport = 200.0;
+    wl.set_count(100);
+    wl.set_sticky(vec![0, 10, 20, 50]);
+    wl.offset = 2500.0; // active = 50, before = 20
+    let mut binds = Vec::new();
+    wl.update_window(&mut binds);
+    let bound: Vec<u32> = binds.iter().map(|&(_, idx)| idx).collect();
+    assert!(bound.contains(&50), "active sticky row should be bound");
+    // Scroll back slightly past row 50 after row 20 was previously bound: both
+    // active (50) and previous sticky (20) are kept when already slotted.
+    wl.offset = 1000.0;
+    binds.clear();
+    wl.update_window(&mut binds);
+    assert_eq!(wl.active_sticky(), Some(20));
+    wl.offset = 2500.0;
+    binds.clear();
+    wl.update_window(&mut binds);
+    assert!(wl.slots.iter().any(|s| s.index == Some(20)));
+    assert!(wl.slots.iter().any(|s| s.index == Some(50)));
 
     let mut c = core();
     let mut ops = Vec::new();
@@ -7888,6 +7950,11 @@ fn active_sticky_binary_search_and_sticky_views_grouping_match_reference() {
         assert_eq!(cells, sorted);
     }
 
+    // Re-running with unchanged layout keeps `sticky_views` empty.
+    c.sticky_views.clear();
+    c.update_sticky_views(true);
+    assert!(c.sticky_views.is_empty());
+
     // Removing all sticky children from one scroller drops it from sticky_scrollers.
     apply(
         &mut c,
@@ -7930,6 +7997,50 @@ fn bench_sticky_active_and_views() {
     }
     let active_us = t0.elapsed().as_secs_f64() * 1e6;
     black_box(sum);
+
+    // Near-top vs end scroll steps with 2,000 headers.
+    let mut l_every20 = ListState::new();
+    l_every20.set_estimated(20.0);
+    l_every20.viewport = 600.0;
+    l_every20.set_count(40_000);
+    l_every20.sticky = (0..2_000u32).map(|i| i * 20).collect();
+    let mut binds = Vec::new();
+    l_every20.offset = 0.0;
+    l_every20.update_window(&mut binds);
+    let t_top20 = Instant::now();
+    for i in 0..20_000u32 {
+        l_every20.offset = (i % 2) as f32;
+        binds.clear();
+        black_box(l_every20.update_window(&mut binds));
+    }
+    let top20_us = t_top20.elapsed().as_secs_f64() * 1e6;
+
+    let mut l_every1 = ListState::new();
+    l_every1.set_estimated(20.0);
+    l_every1.viewport = 600.0;
+    l_every1.set_count(2_000);
+    l_every1.sticky = (0..2_000u32).collect();
+    l_every1.offset = 0.0;
+    binds.clear();
+    l_every1.update_window(&mut binds);
+    let t_top1 = Instant::now();
+    for i in 0..20_000u32 {
+        l_every1.offset = (i % 2) as f32;
+        binds.clear();
+        black_box(l_every1.update_window(&mut binds));
+    }
+    let top1_us = t_top1.elapsed().as_secs_f64() * 1e6;
+
+    l_every1.offset = 39_000.0;
+    binds.clear();
+    l_every1.update_window(&mut binds);
+    let t_end1 = Instant::now();
+    for i in 0..20_000u32 {
+        l_every1.offset = 39_000.0 + (i % 2) as f32;
+        binds.clear();
+        black_box(l_every1.update_window(&mut binds));
+    }
+    let end1_us = t_end1.elapsed().as_secs_f64() * 1e6;
 
     let mut c = core();
     let mut ops = Vec::new();
@@ -7985,7 +8096,7 @@ fn bench_sticky_active_and_views() {
     black_box(c.sticky_scrollers.len());
 
     eprintln!(
-        "bench_sticky_active_and_views: active_sticky_20k={active_us:.1}us update_sticky_views_300x4_x20={views_us:.1}us"
+        "bench_sticky_active_and_views: active_sticky_20k={active_us:.1}us top_every20_x20k={top20_us:.1}us top_every1_x20k={top1_us:.1}us end_every1_x20k={end1_us:.1}us update_sticky_views_300x4_x20={views_us:.1}us"
     );
 }
 

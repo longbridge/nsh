@@ -126,10 +126,10 @@ impl Runtime {
     pub(super) fn on_cleanup(self: &Rc<Self>, f: Box<dyn FnOnce()>) -> Box<dyn FnOnce()> {
         let callback = Rc::new(RefCell::new(Some(f)));
         let owner = self.owner();
-        let token = unsafe { self.host().graph() }
-            .on_cleanup_token(Cleanup::Rust(callback.clone()))
-            .ok();
-        if token.is_none() {
+        if unsafe { self.host().graph() }
+            .on_cleanup(Cleanup::Rust(callback.clone()))
+            .is_err()
+        {
             self.outside.borrow_mut().push(callback.clone());
         }
         let runtime = Rc::downgrade(self);
@@ -137,18 +137,14 @@ impl Runtime {
             let removed = runtime.upgrade().and_then(|runtime| {
                 // Unowned ones wait for the app's end: released, they go
                 // now (a handler listening and stopping again and again).
-                match token {
-                    Some(token) => {
-                        unsafe { runtime.host().graph() }.remove_cleanup_token(owner, token)
-                    }
-                    None => {
-                        runtime
-                            .outside
-                            .borrow_mut()
-                            .retain(|other| !Rc::ptr_eq(&callback, other));
-                        None
-                    }
-                }
+                runtime
+                    .outside
+                    .borrow_mut()
+                    .retain(|other| !Rc::ptr_eq(&callback, other));
+                unsafe { runtime.host().graph() }.remove_cleanup(
+                    owner,
+                    |cleanup| matches!(cleanup,Cleanup::Rust(other) if Rc::ptr_eq(&callback,other)),
+                )
             });
             let f = callback.borrow_mut().take();
             drop((removed, f));

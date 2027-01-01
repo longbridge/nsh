@@ -65,8 +65,16 @@ impl<M: TextEngine> Core<M> {
             }
         }
         ranges.extend(self.scrollbar_ranges());
+        if ranges.is_empty() && self.sticky_scrollers.is_empty() {
+            return;
+        }
         ranges.sort_by_key(|&(view, ref r)| (view, r.cell));
-        let mut views: Vec<Key> = ranges.iter().map(|r| r.0).collect();
+        let mut views: Vec<Key> = Vec::with_capacity(self.sticky_scrollers.len());
+        for &(view, _) in &ranges {
+            if views.last() != Some(&view) {
+                views.push(view);
+            }
+        }
         views.extend_from_slice(&self.sticky_scrollers);
         views.sort_unstable();
         views.dedup();
@@ -80,7 +88,7 @@ impl<M: TextEngine> Core<M> {
             while cursor < ranges.len() && ranges[cursor].0 == view {
                 cursor += 1;
             }
-            let set: Vec<StickyRange> = ranges[start..cursor].iter().map(|r| r.1).collect();
+            let group = &ranges[start..cursor];
             let Some(scroll) = self
                 .nodes
                 .get_mut(view as usize)
@@ -88,11 +96,18 @@ impl<M: TextEngine> Core<M> {
             else {
                 continue;
             };
-            if !set.is_empty() {
+            if !group.is_empty() {
                 scrollers.push(view);
             }
-            if scroll.view_sticky != set {
-                scroll.view_sticky = set;
+            let unchanged = scroll.view_sticky.len() == group.len()
+                && scroll
+                    .view_sticky
+                    .iter()
+                    .zip(group)
+                    .all(|(a, (_, b))| a == b);
+            if !unchanged {
+                scroll.view_sticky.clear();
+                scroll.view_sticky.extend(group.iter().map(|r| r.1));
                 self.sticky_views.push(view);
             }
         }

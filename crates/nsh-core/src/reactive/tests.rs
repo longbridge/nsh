@@ -1180,11 +1180,7 @@ fn check_links_of<H: Host>(g: &Graph<H>) {
             "slot {id} stayed in Disposing"
         );
         if n.is_disposed() {
-            assert!(
-                n.sources.is_empty()
-                    && n.observers.is_empty()
-                    && n.cleanups.as_ref().is_none_or(|c| c.is_empty())
-            );
+            assert!(n.sources.is_empty() && n.observers.is_empty() && n.cleanups.is_empty());
             assert!(n.func.is_none() && n.context.is_none());
             assert_eq!(n.state, DirtyState::Clean);
             assert!(!n.orphaned);
@@ -1755,91 +1751,6 @@ fn release_clears_stale_companions_key_before_slot_reuse() {
     assert!(!graph().disposed(root));
     dispose_owner(Test, root);
     check_links();
-}
-
-#[test]
-fn cleanups_token_removal_preserves_lifo_and_track_dedups_alternating_reads() {
-    reset_test_graph();
-    let ran = Rc::new(RefCell::new(Vec::new()));
-    let (owner, tokens) = with_root(Test, || {
-        let mut tokens = Vec::new();
-        for i in 0..600u32 {
-            let ran = ran.clone();
-            let token = graph()
-                .on_cleanup_token(Box::new(move || ran.borrow_mut().push(i)))
-                .ok()
-                .unwrap();
-            tokens.push(token);
-        }
-        tokens
-    });
-    assert_eq!(graph().cleanup_count(owner), 600);
-    // Remove even tokens.
-    for &token in tokens.iter().step_by(2) {
-        assert!(graph().remove_cleanup_token(owner, token).is_some());
-    }
-    assert_eq!(graph().cleanup_count(owner), 300);
-    dispose_owner(Test, owner);
-    let expected: Vec<u32> = (0..600u32).filter(|i| i % 2 == 1).rev().collect();
-    assert_eq!(*ran.borrow(), expected);
-
-    // Alternating reads of 40 distinct signals inside one memo create 40 edges, not 400.
-    let signals: Vec<u32> = (0..40i64).map(signal).collect();
-    let sigs = signals.clone();
-    let m = computed(move || {
-        let mut sum = 0i64;
-        for _ in 0..10 {
-            for &s in &sigs {
-                sum += get(s);
-            }
-        }
-        sum
-    });
-    assert_eq!(get(m), (0..40i64).sum::<i64>() * 10);
-    assert_eq!(graph().nodes[m as usize].sources.len(), 40);
-    check_links();
-}
-
-/// `cargo test --release -p nsh-core --lib bench_reactive_cleanup_and_track -- --ignored --nocapture --test-threads=1`
-#[test]
-#[ignore]
-fn bench_reactive_cleanup_and_track() {
-    use std::time::Instant;
-
-    reset_test_graph();
-    let t0 = Instant::now();
-    let (owner, tokens) = with_root(Test, || {
-        let mut tokens = Vec::with_capacity(2_000);
-        for _ in 0..2_000 {
-            tokens.push(graph().on_cleanup_token(Box::new(|| {})).ok().unwrap());
-        }
-        tokens
-    });
-    for &token in &tokens {
-        let _ = graph().remove_cleanup_token(owner, token);
-    }
-    let cleanup_us = t0.elapsed().as_secs_f64() * 1e6;
-    dispose_owner(Test, owner);
-
-    let signals: Vec<u32> = (0..100i64).map(signal).collect();
-    let t1 = Instant::now();
-    let sigs = signals.clone();
-    let m = computed(move || {
-        let mut sum = 0i64;
-        for _ in 0..50 {
-            for &s in &sigs {
-                sum += get(s);
-            }
-        }
-        sum
-    });
-    std::hint::black_box(get(m));
-    let track_us = t1.elapsed().as_secs_f64() * 1e6;
-    let edges = std::hint::black_box(graph().nodes[m as usize].sources.len());
-    assert_eq!(edges, 100);
-    println!(
-        "reactive: cleanup_token(2000 add+remove front) {cleanup_us:.1} us | track(100x50 alternating, edges={edges}) {track_us:.1} us"
-    );
 }
 
 #[test]

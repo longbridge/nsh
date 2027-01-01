@@ -1373,29 +1373,21 @@ impl JsHost for CallHost<'_> {
         if crate::reactive::has_owner(cx) {
             // SAFETY: no other reference to the graph is held here.
             let owner = unsafe { crate::reactive::graph(cx) }.owner();
-            // SAFETY: duplicates the callback for the reactive owner.
-            let owned = unsafe { qjs::JS_DupValue(cx, cleanup.raw()) };
-            let token = match unsafe { crate::reactive::graph(cx) }.on_cleanup_token(owned) {
-                Ok(token) => Some(token),
-                Err(owned) => {
-                    // SAFETY: owner did not accept it; free the duplicate.
-                    unsafe { qjs::JS_FreeValue(cx, owned) };
-                    None
-                }
-            };
+            let mut callback = cleanup.raw();
+            // SAFETY: one borrowed callback; the owner duplicates it.
+            let result = unsafe { crate::reactive::on_cleanup(cx, UNDEFINED, 1, &mut callback) };
+            // SAFETY: on_cleanup's owned result.
+            unsafe { qjs::JS_FreeValue(cx, result) };
             drop(cleanup);
             Box::new(move || {
                 if !alive.get() {
                     return;
                 }
-                let Some(token) = token else {
-                    return;
-                };
                 // SAFETY: the function lives, and so does its VM; a release
                 // (outside JS, or a `Stop` JS calls) holds no other
                 // reference to the graph.
-                let removed =
-                    unsafe { crate::reactive::graph(cx) }.remove_cleanup_token(owner, token);
+                let removed = unsafe { crate::reactive::graph(cx) }
+                    .remove_cleanup(owner, |c| js::same(*c, raw));
                 if let Some(removed) = removed {
                     // SAFETY: the owner's reference, taken back.
                     unsafe { qjs::JS_FreeValue(cx, removed) };
