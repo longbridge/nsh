@@ -6,10 +6,11 @@
 //! context each element is a block of the model, or a container whose
 //! children are read in block context (a `<div>`, a `<section>`, an unknown
 //! element holding blocks), and runs of inline content between blocks
-//! become paragraphs. In inline context elements are inline content, and
-//! blocks met there (`<span><p>…</p></span>`) are their content on lines of
-//! their own. Whitespace collapses as a browser collapses it, except in
-//! `<pre>`.
+//! become paragraphs. A link or formatting around blocks (a card's `<a>`)
+//! goes around the content of each. In inline context elements are inline
+//! content, and blocks met there (`<span><p>…</p></span>`) are their content
+//! on lines of their own. Whitespace collapses as a browser collapses it,
+//! except in `<pre>`.
 
 use std::{collections::BTreeMap, mem, rc::Rc};
 
@@ -357,6 +358,9 @@ struct Reader<'p> {
     slugger: Slugger,
     /// A task item's checkbox, read as its state rather than as content.
     checkbox: Option<Handle>,
+    /// The links and formatting around the block being read, outermost
+    /// first.
+    around: Vec<Handle>,
 }
 
 /// Blocks being read, and the run of inline content after the last one.
@@ -372,6 +376,7 @@ impl<'p> Reader<'p> {
             parser,
             slugger: Slugger::default(),
             checkbox: None,
+            around: Vec::new(),
         }
     }
 
@@ -519,15 +524,21 @@ impl<'p> Reader<'p> {
             }
             _ if BLOCKS.contains(&name) || (depth < MAX_DEPTH && contains_block(node, depth)) => {
                 // A container: its children are blocks among the others,
-                // aligned as it says (`<p align="center">`, `<center>`).
+                // aligned as it says (`<p align="center">`, `<center>`), and
+                // their content in it if it is a link or formatting.
                 self.flush(flow);
                 let start = flow.blocks.len();
+                let around = self.around.len();
+                if formatted(node, Vec::new).is_some() && !is_bold_off(node) {
+                    self.around.push(node.clone());
+                }
                 if depth < MAX_DEPTH {
                     for child in children(node) {
                         self.block_node(&child, flow, depth + 1);
                     }
                 }
                 self.flush(flow);
+                self.around.truncate(around);
                 let align = match name {
                     "center" => ColumnAlign::Center,
                     _ => element_align(node),
@@ -740,28 +751,19 @@ impl<'p> Reader<'p> {
         }
         if let Some(ext) = self.extension(name) {
             let mut custom = self.custom(node, ext);
+            // What is around the block goes around the node, not in it.
+            let around = mem::take(&mut self.around);
             custom.content = self.inline_content(node, depth);
+            self.around = around;
             out.push(Inline::Custom(custom));
+            return;
+        }
+        if let Some(inline) = formatted(node, || self.inline_vec(node, depth)) {
+            out.push(inline);
             return;
         }
         let inline = match name {
             "br" => Inline::Break,
-            "strong" | "b" => Inline::Strong {
-                content: self.inline_vec(node, depth),
-            },
-            "em" | "i" | "cite" | "dfn" | "var" => Inline::Emphasis {
-                content: self.inline_vec(node, depth),
-            },
-            "del" | "s" | "strike" => Inline::Strikethrough {
-                content: self.inline_vec(node, depth),
-            },
-            "u" | "ins" => Inline::Underline {
-                content: self.inline_vec(node, depth),
-            },
-            "mark" => Inline::Highlight {
-                content: self.inline_vec(node, depth),
-                color: mark_color(node),
-            },
             "span" | "font" => match text_color(node) {
                 Some(color) => Inline::TextStyle {
                     content: self.inline_vec(node, depth),
@@ -773,35 +775,12 @@ impl<'p> Reader<'p> {
                     return;
                 }
             },
-            "sup" => Inline::Superscript {
-                content: self.inline_vec(node, depth),
-            },
-            "small" => Inline::Small {
-                content: self.inline_vec(node, depth),
-            },
-            "sub" => Inline::Subscript {
-                content: self.inline_vec(node, depth),
-            },
             "code" | "tt" | "samp" => Inline::Code {
                 code: collapsed(&text_content(node)),
             },
             "kbd" => Inline::Keyboard {
                 text: collapsed(&text_content(node)).trim().to_owned(),
             },
-            "a" => {
-                let content = self.inline_vec(node, depth);
-                match attr(node, "href").filter(|h| !h.trim().is_empty()) {
-                    Some(url) => Inline::Link {
-                        url: url.trim().to_owned(),
-                        title: attr(node, "title"),
-                        content,
-                    },
-                    None => {
-                        out.extend(content);
-                        return;
-                    }
-                }
-            }
             "img" => match attr(node, "src").filter(|s| !s.trim().is_empty()) {
                 Some(src) => {
                     let (width, height) = image_size(node);
@@ -862,8 +841,8 @@ impl<'p> Reader<'p> {
     }
 
     /// Inline content `inlines` as a block holds it: whitespace collapsed,
-    /// line breaks at its ends dropped (a browser shows none), the pattern
-    /// extensions applied.
+    /// line breaks at its ends dropped (a browser shows none), in the links
+    /// and formatting around the block, the pattern extensions applied.
     fn finish(&self, inlines: Vec<Inline>) -> Vec<Inline> {
         let mut ws = Whitespace {
             pending: false,
@@ -878,6 +857,17 @@ impl<'p> Reader<'p> {
             .take_while(|i| matches!(i, Inline::Break))
             .count();
         inlines.drain(..leading);
+        if !inlines.is_empty() {
+            for node in self.around.iter().rev() {
+                // A link holds no link: the block's own stay.
+                if element_name(node) == Some("a") && super::document::has_links(&inlines) {
+                    continue;
+                }
+                if let Some(inline) = formatted(node, || mem::take(&mut inlines)) {
+                    inlines = vec![inline];
+                }
+            }
+        }
         let inlines = apply_patterns(&self.parser.extensions, inlines);
         super::common::without_links_and_images(&self.parser.options, inlines)
     }
@@ -1318,6 +1308,40 @@ fn image_size(node: &Handle) -> (Option<ImageLength>, Option<ImageLength>) {
             .or_else(|| style(node, name, ImageLength::parse))
     };
     (length("width"), length("height"))
+}
+
+/// The link or formatting that element `node` puts around its `content`;
+/// none for another element, whose content is not asked for.
+fn formatted(node: &Handle, content: impl FnOnce() -> Vec<Inline>) -> Option<Inline> {
+    Some(match element_name(node)? {
+        "strong" | "b" => Inline::Strong { content: content() },
+        "em" | "i" | "cite" | "dfn" | "var" => Inline::Emphasis { content: content() },
+        "del" | "s" | "strike" => Inline::Strikethrough { content: content() },
+        "u" | "ins" => Inline::Underline { content: content() },
+        "mark" => Inline::Highlight {
+            content: content(),
+            color: mark_color(node),
+        },
+        "sup" => Inline::Superscript { content: content() },
+        "small" => Inline::Small { content: content() },
+        "sub" => Inline::Subscript { content: content() },
+        "a" => Inline::Link {
+            url: attr(node, "href")
+                .map(|h| h.trim().to_owned())
+                .filter(|h| !h.is_empty())?,
+            title: attr(node, "title"),
+            content: content(),
+        },
+        _ => return None,
+    })
+}
+
+/// Whether `node` is a `<b style="font-weight:normal">`, which Google Docs
+/// puts around all that is copied from it.
+fn is_bold_off(node: &Handle) -> bool {
+    let normal = |value: &str| Some(value.eq_ignore_ascii_case("normal") || value == "400");
+    matches!(element_name(node), Some("strong" | "b"))
+        && style(node, "font-weight", normal) == Some(true)
 }
 
 /// The background `<mark>` `node` asks for, as a CSS color: its `color`

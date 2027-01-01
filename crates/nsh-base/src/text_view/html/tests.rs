@@ -916,6 +916,83 @@ fn images_in_text_and_links() {
     );
 }
 
+/// An element around blocks is around the content of each, as a browser
+/// shows it: a card's link, a struck price.
+#[test]
+fn links_and_formatting_around_blocks_are_around_their_content() {
+    let link = |url: &str, content: Vec<Inline>| Inline::Link {
+        url: url.into(),
+        title: None,
+        content,
+    };
+    assert_eq!(
+        doc(concat!(
+            "<a href=\"/post\">\n<h3>Title</h3>\n<pre>code</pre><hr>",
+            "<blockquote>Quote</blockquote>\n <p>Teaser </p>more\n</a> <p>After</p>"
+        )),
+        [
+            Block::Heading {
+                level: 3,
+                content: vec![link("/post", vec![t("Title")])],
+                anchor: Some("title".into()),
+                align: ColumnAlign::None
+            },
+            Block::CodeBlock(CodeBlock::new(None, "code")),
+            Block::Rule,
+            Block::Blockquote {
+                children: vec![p(vec![link("/post", vec![t("Quote")])])],
+                alert: None
+            },
+            p(vec![link("/post", vec![t("Teaser")])]),
+            p(vec![link("/post", vec![t("more")])]),
+            p(vec![t("After")]),
+        ]
+    );
+    // Nested as they are; Google Docs puts what it copies in a `<b>` that
+    // is not bold.
+    assert_eq!(
+        doc(concat!(
+            "<b style=\"font-weight:normal;\"><p>Price</p><del><b><ul><li>old <i>10</i></li></ul></b></del>",
+            "<p>new</p></b>"
+        )),
+        [
+            p(vec![t("Price")]),
+            Block::List {
+                ordered: false,
+                start: 1,
+                loose: false,
+                items: vec![ListItem::new(vec![p(vec![Inline::Strikethrough {
+                    content: vec![Inline::Strong {
+                        content: vec![
+                            t("old "),
+                            Inline::Emphasis {
+                                content: vec![t("10")]
+                            }
+                        ]
+                    }]
+                }])])],
+            },
+            p(vec![t("new")]),
+        ]
+    );
+    // A link holds no link: a cell with its own keeps it.
+    let blocks = doc(concat!(
+        "<a href=\"/all\"><table><tr><td>All</td><td></td>",
+        "<td>by <a href=\"/ann\">Ann</a></td></tr></table></a>"
+    ));
+    let [Block::Table(table)] = &blocks[..] else {
+        panic!("{blocks:?}");
+    };
+    assert_eq!(
+        table.rows,
+        [vec![
+            TableCell::new(vec![link("/all", vec![t("All")])]),
+            cell(""),
+            TableCell::new(vec![t("by "), link("/ann", vec![t("Ann")])]),
+        ]]
+    );
+}
+
 #[test]
 fn mark_colors() {
     // gpui-kit's `test_mark`: `color` first, then the style's background.
