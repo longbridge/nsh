@@ -3006,6 +3006,9 @@ pub enum PropertyValue {
     /// [`PropertyValue::EnvLength`] with its length in `rem`, in points at
     /// the default base font size.
     EnvRems(Points, EnvVar),
+    /// [`PropertyValue::GridTemplate`] whose lengths are all in `rem`, at the
+    /// default base font size.
+    GridRems(GridTemplateValue),
     /// The property's default (`null`).
     Default,
     /// `borderStyle`, `outlineStyle`: the style and whether it hides the
@@ -3185,6 +3188,7 @@ impl std::hash::Hash for PropertyValue {
                 (s.color, s.offset_x, s.offset_y, s.radius, named, rems).hash(state)
             }
             V::EnvRems(p, var) => (p, discriminant(var)).hash(state),
+            V::GridRems(t) => t.0.0.len().hash(state),
             V::TransformOrigin(o) => (o.x, o.y, o.z).hash(state),
             V::FontWeight(w) => w.hash(state),
             V::LineHeight(l) => {
@@ -3458,6 +3462,10 @@ impl PropertyValue {
             PropertyValue::EnvRems(p, var) => {
                 Some(Ok(PropertyValue::EnvLength(*p * (rem / REM_SIZE), *var)))
             }
+            PropertyValue::GridRems(t) => Some(Ok(PropertyValue::grid_template(grid::scaled(
+                &t.0,
+                rem / REM_SIZE,
+            )))),
             _ => None,
         }
     }
@@ -3475,6 +3483,7 @@ impl PropertyValue {
                 | PropertyValue::FilterRems(..)
                 | PropertyValue::TextShadowRems(..)
                 | PropertyValue::EnvRems(..)
+                | PropertyValue::GridRems(_)
                 | PropertyValue::LineHeight(LineHeight::Rems(_))
         )
     }
@@ -4303,11 +4312,17 @@ fn grid_value<T>(
     }
 }
 
-fn grid_template(v: StyleValue<'_>) -> Result<grid::Template, StyleError> {
-    match keyword(v)? {
-        None => Ok((Vec::new(), Vec::new())),
-        Some(s) => grid::template(s).ok_or(StyleError::InvalidValue),
-    }
+#[inline(never)]
+fn grid_template(v: StyleValue<'_>) -> Result<PropertyValue, StyleError> {
+    let (template, rems) = match keyword(v)? {
+        None => Default::default(),
+        Some(s) => grid::template_rems(s).ok_or(StyleError::InvalidValue)?,
+    };
+    let template = GridTemplateValue(Rc::new(template));
+    Ok(match rems {
+        true => PropertyValue::GridRems(template),
+        false => PropertyValue::GridTemplate(template),
+    })
 }
 
 fn grid_placement(v: StyleValue<'_>) -> Result<taffy::GridPlacement<String>, StyleError> {
@@ -4972,9 +4987,7 @@ impl StyleKey {
             }),
 
             // Grid
-            K::GridTemplateColumns | K::GridTemplateRows => {
-                PropertyValue::GridTemplate(GridTemplateValue(Rc::new(grid_template(value)?)))
-            }
+            K::GridTemplateColumns | K::GridTemplateRows => grid_template(value)?,
             K::GridAutoColumns | K::GridAutoRows => {
                 PropertyValue::GridTracks(grid_value(value, grid::auto_tracks)?.into())
             }
@@ -5373,6 +5386,7 @@ impl Style {
                 self.apply_value(key, &V::TextShadow(Some((*shadow, *named))))
             }
             V::EnvRems(p, var) => self.apply_value(key, &V::EnvLength(*p, *var)),
+            V::GridRems(t) => self.apply_value(key, &V::GridTemplate(t.clone())),
             V::Deferred(text, probe) => {
                 self.apply_value(key, probe)?;
                 self.pending.current_values.push((key, text.clone()));
@@ -5410,6 +5424,7 @@ impl Style {
                 | V::FilterRems(..)
                 | V::TextShadowRems(..)
                 | V::EnvRems(..)
+                | V::GridRems(_)
                 | V::Default
         ) {
             if !matches!(value, V::Default) {

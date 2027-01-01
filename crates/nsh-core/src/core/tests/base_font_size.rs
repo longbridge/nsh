@@ -380,6 +380,14 @@ fn lengths_marked_as_rem_are_those_written_so() {
         (K::MarginTop, "calc(0.5rem + env(safe-area-inset-top))"),
         (K::MarginLeft, "calc(env(safe-area-inset-left) + -1rem)"),
         (K::Padding, "calc(env(safe-area-inset-bottom) + 1REM)"),
+        (
+            K::GridTemplateColumns,
+            "minmax(10rem, 24fr) minmax(4rem, 4fr)",
+        ),
+        (
+            K::GridTemplateRows,
+            "[a] 1rem [b] repeat(2, [c] minmax(0, 2rem) 0px) fit-content(3rem) 50% auto",
+        ),
     ];
     // Kept with their text: a number of theirs is no length of the value.
     let written = [
@@ -388,6 +396,8 @@ fn lengths_marked_as_rem_are_those_written_so() {
         (K::TextShadow, "0 1px 1rem #ff0000, 0 1px 4px #00ff00"),
         (K::MarginTop, "calc(1rem + env(unknown, 1px))"),
         (K::MarginTop, "env(unknown, 1rem)"),
+        (K::GridTemplateColumns, "1rem 16px"),
+        (K::GridTemplateColumns, "repeat(2, 1rem minmax(4px, 1fr))"),
     ];
     // More than there are bits for.
     let many = |one: &str| [one; 33].join(" ");
@@ -407,6 +417,7 @@ fn lengths_marked_as_rem_are_those_written_so() {
                 | V::FilterRems(..)
                 | V::TextShadowRems(..)
                 | V::EnvRems(..)
+                | V::GridRems(_)
         );
         assert_eq!(kind, marks, "{text}");
         for size in [16.0, 20.0, 32.0] {
@@ -433,7 +444,11 @@ fn lengths_marked_as_rem_are_those_written_so() {
         value.at_rem(K::ClipPath, px(16.0)).unwrap().unwrap(),
         K::ClipPath.parse_at(text, px(16.0)).unwrap()
     );
-    for (key, text) in [(K::Transform, "translateX(16px)"), (K::Filter, "blur(2px)")] {
+    for (key, text) in [
+        (K::Transform, "translateX(16px)"),
+        (K::Filter, "blur(2px)"),
+        (K::GridTemplateColumns, "16px 1fr"),
+    ] {
         assert!(!kept(key, text).reads_rem(), "{text}");
     }
 }
