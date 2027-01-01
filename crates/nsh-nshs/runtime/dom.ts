@@ -728,7 +728,9 @@ export function hold(node: any): void {
 export function gone(node: ViewNode): boolean {
   const own = node.owner;
   if (own === null || !own.disposed) return false;
-  for (let at = node.parent; at !== null; at = at.parent) {
+  // (From `node` itself: the root's owner is the first component that listened
+  // to it, and the root outlives that.)
+  for (let at: ViewNode | null = node; at !== null; at = at.parent) {
     const owner = at.owner;
     if (at === rootNode || (owner !== null && !owner.disposed)) return false;
   }
