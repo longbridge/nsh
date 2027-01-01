@@ -877,6 +877,11 @@ fn a_percentage_beside_a_view_that_widens_its_text_is_of_the_wider_text() {
         ops.extend(labelled(30, labels[1]));
         ops.extend(classes(step));
         ops.extend([insert(1000, TEXT), insert(ROOT_ID, 1000)]);
+        // What keeps a text in a row from all of its maximum.
+        ops.extend(create(1001, Tag::View, "w-[60px] shrink-0"));
+        if around.starts_with("flex-row") {
+            ops.push(insert(1000, 1001));
+        }
         apply(&mut c, ops);
         let batch = settled(&mut c);
         (c, batch)
@@ -903,6 +908,19 @@ fn a_percentage_beside_a_view_that_widens_its_text_is_of_the_wider_text() {
             ["px-2", "my-1", "my-1"],
             ["max-w-[90px] px-3", "border-2", "w-1/2"],
             [several, "hello world"],
+        ),
+        // So it is where the text cannot take its maximum.
+        (
+            "flex-row w-[220px]",
+            ["max-w-full min-w-0 shrink", "max-w-[40px]", ""],
+            ["max-w-full min-w-0 shrink", "", "w-1/2"],
+            [LABELS[4], "hi"],
+        ),
+        (
+            "items-start w-[130px]",
+            ["max-w-[200px]", "max-w-[40px]", ""],
+            ["max-w-[200px]", "", "w-1/2"],
+            [LABELS[4], "hi"],
         ),
         // Neither is: it is of what both leave the text.
         (

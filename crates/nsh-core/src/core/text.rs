@@ -1062,7 +1062,7 @@ impl<M: TextEngine> Core<M> {
                 let text = grows.map(|l| (key, l));
                 // Beside one the text gets wider with, a percentage is of the
                 // width it then has: until it is laid out, as in a new text.
-                let own = grew && fit && self.layout.inline_box(layout).takes_share;
+                let own = grew && fit && self.takes_share_of_text(a, layout);
                 let within = width.filter(|_| !own);
                 let mut laid = self.layout_attachment(a, layout, within, text, f32::NAN);
                 let (mut wider, mut room) = (laid.grown.is_some(), laid.grown.flatten());
@@ -1218,12 +1218,69 @@ impl<M: TextEngine> Core<M> {
         true
     }
 
+    /// Whether attachment `key`, or the view it only wraps, has a percentage of
+    /// the width of its text, as [`Self::layout_attachment`] takes it.
+    fn takes_share_of_text(&self, key: Key, layout: LayoutId) -> bool {
+        self.layout.inline_box(layout).takes_share
+            || self
+                .attachment_content(key)
+                .and_then(|content| self.nodes[content as usize].layout)
+                .is_some_and(|content| self.layout.has_shares(content))
+    }
+
     /// Whether one of `keys`, the attachments of a text, has a percentage of the
     /// text's width.
     fn takes_shares(&self, keys: &[Key]) -> bool {
         keys.iter().any(|&a| {
             let layout = self.nodes[a as usize].layout.expect("attachment layout");
-            self.layout.inline_box(layout).takes_share
+            self.takes_share_of_text(a, layout)
+        })
+    }
+
+    /// The width that the maximum of text `layout` leaves its content box, if it
+    /// is sure that nothing else keeps a longer text from it: it is on its own
+    /// in the width of a column that is no less, and ends on a pixel.
+    #[inline(never)]
+    fn filled_maximum(&self, layout: LayoutId) -> Option<f32> {
+        let tree = &self.layout;
+        let parent = tree.parent(layout)?;
+        let style = tree.style(parent);
+        if style.display != taffy::Display::Flex
+            || !matches!(
+                style.flex_direction,
+                taffy::FlexDirection::Column | taffy::FlexDirection::ColumnReverse
+            )
+        {
+            return None;
+        }
+        let limit = self.content_limit(layout);
+        let laid = tree.unrounded_layout(layout);
+        let takes = limit
+            + laid.padding.horizontal_axis_sum()
+            + laid.border.horizontal_axis_sum()
+            + laid.margin.horizontal_axis_sum();
+        let around = tree.unrounded_layout(parent);
+        let room = around.size.width
+            - around.border.horizontal_axis_sum()
+            - around.padding.horizontal_axis_sum()
+            - around.scrollbar_size.width;
+        (takes <= room && ceil_to_pixel(Points(limit), self.measure_cache.pixel_ratio()).0 == limit)
+            .then_some(limit)
+    }
+
+    /// Whether the attachments of text block `key` fit in `width`, the one it
+    /// got: what is around it may have left it that, or they did.
+    #[inline(never)]
+    fn cut_views_fit(&self, key: Key, width: f32) -> bool {
+        self.nodes[key as usize].rare().attached.iter().all(|&id| {
+            let layout = self
+                .key(id)
+                .ok()
+                .and_then(|a| self.nodes[a as usize].layout);
+            layout.is_none_or(|layout| {
+                let laid = self.layout.unrounded_layout(layout);
+                laid.size.width + laid.margin.horizontal_axis_sum() <= width
+            })
         })
     }
 
@@ -1294,14 +1351,16 @@ impl<M: TextEngine> Core<M> {
             cx.cut = Cut::Around;
             let widest = std::mem::replace(&mut cx.attachments_need, f32::INFINITY);
             if widest.is_nan() {
-                // One is cut, without which the text is as wide as its maximum
-                // lets it be: the percentages of the others are of that.
-                let limit = self.content_limit(l);
-                width = if limit.is_finite() {
-                    limit.max(width)
-                } else {
-                    width
-                };
+                // One is cut, and the text as wide as that leaves it: the
+                // percentages of the others are of what it would be without.
+                if let Some(limit) = self.filled_maximum(l) {
+                    width = limit.max(width);
+                } else if self.cut_views_fit(key, width) {
+                    self.text_cx(l).attachment_width = f32::NAN;
+                    if self.widen_attachments(key, l) {
+                        return true;
+                    }
+                }
             } else if widest <= width {
                 if cx.attachments_fit {
                     cx.attachment_width = width;
