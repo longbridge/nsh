@@ -90,6 +90,7 @@ mod nesting;
 mod references;
 mod root;
 mod sniff;
+mod stack;
 #[cfg(test)]
 mod tests;
 
@@ -261,8 +262,8 @@ pub fn sniff(bytes: &[u8]) -> bool {
 
 /// The most levels ([`Nesting`]) of a document converted and drawn on the
 /// thread that asks, which may have the 512 KiB stack of a GCD worker. A level
-/// takes at most 3.5 KiB, and 6.7 KiB in a debug build (a nested `<svg>`); an
-/// image in the last one 70 KiB more.
+/// takes at most 3.5 KiB, and 6.7 KiB in a debug build (a nested `<svg>`), but
+/// for resvg's own recursion, which has the stack it takes ([`stack`]).
 const MAX_INLINE_LEVELS: u64 = 48;
 
 /// The most levels of a document drawn at all.
@@ -2111,16 +2112,16 @@ fn draw(tree: &usvg::Tree, longest: f32, max_side: u32) -> Result<Raster, Error>
         width as f32 / size.width(),
         height as f32 / size.height(),
     );
-    let layers = layers::peak(tree, transform, (width, height)).ok_or(Error::TooManyNodes)?;
-    if layers > f64::from(MAX_LAYER_PIXELS) {
+    let peak = layers::peak(tree, transform, (width, height)).ok_or(Error::TooManyNodes)?;
+    if peak.pixels > f64::from(MAX_LAYER_PIXELS) {
         return Err(Error::OverBudget {
-            pixels: layers as u64,
+            pixels: peak.pixels as u64,
         });
     }
     // `None` only for a zero side or rows past `i32::MAX` bytes, which
     // `raster_size` never gives.
     let mut pixmap = tiny_skia::Pixmap::new(width, height).ok_or(Error::NoPixels)?;
-    resvg::render(tree, transform, &mut pixmap.as_mut());
+    stack::render(tree, peak.stack, transform, &mut pixmap.as_mut())?;
     Ok(Raster {
         width,
         height,

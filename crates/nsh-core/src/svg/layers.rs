@@ -23,9 +23,13 @@
 //! and rounds sizes up. A nested SVG image is refused by the parser's
 //! resolver (it would hide its tree from this estimate), so it counts as
 //! over budget if one ever reaches the walker.
+//!
+//! The same walk adds up the stack that resvg's calls take ([`super::stack`]).
 
 use filtra::types::{Primitive, TransferFunction};
 use resvg::{tiny_skia::Transform, usvg};
+
+use super::stack;
 
 /// The most nodes the estimate visits, usvg's limit on a document's
 /// elements: a drawing that visits more (shared patterns, masks and clip
@@ -33,17 +37,40 @@ use resvg::{tiny_skia::Transform, usvg};
 /// time the estimate takes.
 pub(super) const MAX_VISITS: u32 = 1_000_000;
 
-/// The pixels resvg holds at most at once, beside the canvas, to draw
-/// `tree` with `transform` into a canvas of `size` pixels; `None` when the
-/// drawing visits more than [`MAX_VISITS`] nodes.
-pub(super) fn peak(tree: &usvg::Tree, transform: Transform, size: (u32, u32)) -> Option<f64> {
+/// The stack of the calls that draw what a pattern, a mask or an `feImage` holds.
+const PART_NODES: usize = stack::PART + stack::NODES;
+
+/// The stack of the calls that draw the children of a clip path, or of a group
+/// in one.
+const CLIPPED: usize = 2 * stack::PART;
+
+/// What resvg takes at most at once to draw a tree.
+pub(super) struct Peak {
+    /// The pixels, beside the canvas.
+    pub(super) pixels: f64,
+    /// The bytes of stack.
+    pub(super) stack: usize,
+}
+
+/// What resvg takes to draw `tree` with `transform` into a canvas of `size`
+/// pixels; `None` when the drawing visits more than [`MAX_VISITS`] nodes.
+pub(super) fn peak(tree: &usvg::Tree, transform: Transform, size: (u32, u32)) -> Option<Peak> {
     let size = (f64::from(size.0), f64::from(size.1));
     let clamp = Clamp {
         filtered: (5.0 * size.0, 5.0 * size.1),
         plain: size,
     };
     // resvg draws the root's children, not the root as a group.
-    Walk { visits: 0 }.nodes(tree.root(), transform, clamp)
+    let mut walk = Walk {
+        visits: 0,
+        stack: stack::LEAF,
+        most: 0,
+    };
+    let pixels = walk.nodes(tree.root(), &transform, &clamp, stack::NODES)?;
+    Some(Peak {
+        pixels,
+        stack: walk.most,
+    })
 }
 
 /// The largest a layer gets each way, in pixels (the sizes of resvg's
@@ -92,11 +119,17 @@ fn extent((w, h): (f64, f64), ts: Transform) -> (f64, f64) {
 /// The walk over a tree, counting the nodes it visits.
 struct Walk {
     visits: u32,
+    /// The stack of the calls of resvg around what is visited.
+    stack: usize,
+    /// The most there was.
+    most: usize,
 }
 
 impl Walk {
-    fn visit(&mut self) -> Option<()> {
-        self.charge(1)
+    /// Goes into a call of resvg that takes `stack` bytes.
+    fn enter(&mut self, stack: usize) {
+        self.stack += stack;
+        self.most = self.most.max(self.stack);
     }
 
     /// Counts work as slow as visiting `nodes` nodes.
@@ -107,10 +140,18 @@ impl Walk {
     }
 
     /// The children of `parent`, drawn one after another.
-    fn nodes(&mut self, parent: &usvg::Group, ts: Transform, clamp: Clamp) -> Option<f64> {
+    /// The calls that draw them take `stack` bytes.
+    fn nodes(
+        &mut self,
+        parent: &usvg::Group,
+        ts: &Transform,
+        clamp: &Clamp,
+        stack: usize,
+    ) -> Option<f64> {
+        self.enter(stack);
         let mut peak = 0.0f64;
+        self.charge(parent.children().len())?;
         for node in parent.children() {
-            self.visit()?;
             let cost = match node {
                 usvg::Node::Group(group) => self.group(group, ts, clamp)?,
                 usvg::Node::Path(path) => self.paints(path, ts, clamp)?,
@@ -119,6 +160,7 @@ impl Walk {
             };
             peak = peak.max(cost);
         }
+        self.stack -= stack;
         Some(peak)
     }
 
@@ -126,6 +168,7 @@ impl Walk {
     /// document is refused by the resolver; should one reach here, it is
     /// over budget (its own tree and layers were never walked).
     fn image(&mut self, image: &usvg::Image) -> Option<f64> {
+        self.most = self.most.max(self.stack + stack::IMAGE);
         let area = match image.kind() {
             usvg::ImageKind::SVG(_) => f64::MAX,
             // resvg decodes a GIF's first frame at the frame's own size, which
@@ -141,44 +184,55 @@ impl Walk {
 
     /// A group: its layer when it is isolated, beside its children and then
     /// its filters, clip path and mask, one after another.
-    fn group(&mut self, group: &usvg::Group, ts: Transform, clamp: Clamp) -> Option<f64> {
+    fn group(&mut self, group: &usvg::Group, ts: &Transform, clamp: &Clamp) -> Option<f64> {
         let ts = ts.pre_concat(group.transform());
         if !group.should_isolate() {
-            return self.nodes(group, ts, clamp);
+            return self.nodes(group, &ts, clamp, stack::NODES);
+        }
+        self.layer(group, &ts, clamp)
+    }
+
+    /// An isolated group, drawn with `ts`. Not a part of [`Self::group`], so
+    /// that the calls of the groups that are not isolated stay small.
+    #[inline(never)]
+    fn layer(&mut self, group: &usvg::Group, ts: &Transform, clamp: &Clamp) -> Option<f64> {
+        if group.filters().is_empty() {
+            return self.isolated(group, ts, clamp, clamp.plain);
         }
         // A group with filters is drawn scaled only: resvg takes the rotation
         // and skew that remain out of the transform, and out of the limits.
-        let filtered = !group.filters().is_empty();
-        let (ts, clamp) = if filtered {
-            let (sx, sy) = (ts.sx.hypot(ts.ky), ts.kx.hypot(ts.sy));
-            let rest =
-                Transform::from_row(ts.sx / sx, ts.ky / sx, ts.kx / sy, ts.sy / sy, 0.0, 0.0);
-            let Some(back) = rest.invert() else {
-                return Some(0.0);
-            };
-            (back.pre_concat(ts), clamp.transform(back))
-        } else {
-            (ts, clamp)
+        let (sx, sy) = (ts.sx.hypot(ts.ky), ts.kx.hypot(ts.sy));
+        let rest = Transform::from_row(ts.sx / sx, ts.ky / sx, ts.kx / sy, ts.sy / sy, 0.0, 0.0);
+        let Some(back) = rest.invert() else {
+            return Some(0.0);
         };
+        let clamp = clamp.transform(back);
+        self.isolated(group, &back.pre_concat(*ts), &clamp, clamp.filtered)
+    }
+
+    /// The layer of a group, at most `limit`, that is drawn with `ts`.
+    #[inline(always)]
+    fn isolated(
+        &mut self,
+        group: &usvg::Group,
+        ts: &Transform,
+        clamp: &Clamp,
+        limit: (f64, f64),
+    ) -> Option<f64> {
         // resvg draws nothing of a group without a box.
         let Some(bbox) = group.layer_bounding_box() else {
             return Some(0.0);
         };
-        let (w, h) = extent((f64::from(bbox.width()), f64::from(bbox.height())), ts);
-        let limit = if filtered {
-            clamp.filtered
-        } else {
-            clamp.plain
-        };
+        let (w, h) = extent((f64::from(bbox.width()), f64::from(bbox.height())), *ts);
         let size = ((w.ceil() + 4.0).min(limit.0), (h.ceil() + 4.0).min(limit.1));
-        let clamp = Clamp {
+        let clamp = &Clamp {
             plain: size,
-            ..clamp
+            ..*clamp
         };
         let layer = size.0 * size.1;
-        let mut after = self.nodes(group, ts, clamp)?;
+        let mut after = self.nodes(group, ts, clamp, stack::NODES)?;
         for filter in group.filters() {
-            after = after.max(self.filter(filter, ts, size)?);
+            after = after.max(self.filter(filter, *ts, size)?);
         }
         if let Some(clip) = group.clip_path() {
             after = after.max(self.clip(clip, ts, layer, clamp)?);
@@ -263,7 +317,7 @@ impl Walk {
                         plain: size,
                     };
                     let ts = Transform::from_scale(sx, sy);
-                    content = content.max(self.nodes(root, ts, clamp)?);
+                    content = content.max(self.nodes(root, &ts, &clamp, PART_NODES)?);
                 }
                 Primitive::GaussianBlur(b) => {
                     scratch = scratch.max(blur(b.std_dev_x, b.std_dev_y));
@@ -293,13 +347,18 @@ impl Walk {
     fn clip(
         &mut self,
         clip: &usvg::ClipPath,
-        ts: Transform,
+        ts: &Transform,
         layer: f64,
-        clamp: Clamp,
+        clamp: &Clamp,
     ) -> Option<f64> {
-        let children = self.clipped(clip.root(), ts.pre_concat(clip.transform()), layer, clamp)?;
+        let children = self.clipped(clip.root(), &ts.pre_concat(clip.transform()), layer, clamp)?;
         let nested = match clip.clip_path() {
-            Some(clip) => self.clip(clip, ts, layer, clamp)?,
+            Some(clip) => {
+                self.stack += stack::PART;
+                let nested = self.clip(clip, ts, layer, clamp)?;
+                self.stack -= stack::PART;
+                nested
+            }
             None => 0.0,
         };
         Some(1.25 * layer + children.max(nested))
@@ -310,19 +369,20 @@ impl Walk {
     fn clipped(
         &mut self,
         parent: &usvg::Group,
-        ts: Transform,
+        ts: &Transform,
         layer: f64,
-        clamp: Clamp,
+        clamp: &Clamp,
     ) -> Option<f64> {
+        self.enter(CLIPPED);
         let mut peak = 0.0f64;
+        self.charge(parent.children().len())?;
         for node in parent.children() {
-            self.visit()?;
             let cost = match node {
                 usvg::Node::Group(group) => {
                     let ts = ts.pre_concat(group.transform());
-                    let children = self.clipped(group, ts, layer, clamp)?;
+                    let children = self.clipped(group, &ts, layer, clamp)?;
                     match group.clip_path() {
-                        Some(clip) => layer + children.max(self.clip(clip, ts, layer, clamp)?),
+                        Some(clip) => layer + children.max(self.clip(clip, &ts, layer, clamp)?),
                         None => children,
                     }
                 }
@@ -332,19 +392,31 @@ impl Walk {
             };
             peak = peak.max(cost);
         }
+        self.stack -= CLIPPED;
         Some(peak)
     }
 
     /// A mask on a layer: a layer-sized pixmap, beside an alpha mask while
     /// its content draws into it, then its own mask, then the mask made of
     /// it.
-    fn mask(&mut self, mask: &usvg::Mask, ts: Transform, layer: f64, clamp: Clamp) -> Option<f64> {
+    fn mask(
+        &mut self,
+        mask: &usvg::Mask,
+        ts: &Transform,
+        layer: f64,
+        clamp: &Clamp,
+    ) -> Option<f64> {
         if !mask.root().has_children() {
             return Some(0.0);
         }
-        let content = self.nodes(mask.root(), ts, clamp)?;
+        let content = self.nodes(mask.root(), ts, clamp, PART_NODES)?;
         let nested = match mask.mask() {
-            Some(mask) => self.mask(mask, ts, layer, clamp)?,
+            Some(mask) => {
+                self.stack += stack::PART;
+                let nested = self.mask(mask, ts, layer, clamp)?;
+                self.stack -= stack::PART;
+                nested
+            }
             None => 0.0,
         };
         Some(1.25 * layer + content.max(nested))
@@ -353,7 +425,7 @@ impl Walk {
     /// A path's fill and stroke: a pattern draws its content into a tile of
     /// its own, the pattern's box at the path's scale, and a gradient copies
     /// its stops.
-    fn paints(&mut self, path: &usvg::Path, ts: Transform, clamp: Clamp) -> Option<f64> {
+    fn paints(&mut self, path: &usvg::Path, ts: &Transform, clamp: &Clamp) -> Option<f64> {
         let fill = path.fill().map(|fill| fill.paint());
         let stroke = path.stroke().map(|stroke| stroke.paint());
         let mut peak = 0.0f64;
@@ -382,9 +454,9 @@ impl Walk {
             let tile = size.0 * size.1;
             let clamp = Clamp {
                 plain: size,
-                ..clamp
+                ..*clamp
             };
-            let content = self.nodes(pattern.root(), ts, clamp)?;
+            let content = self.nodes(pattern.root(), &ts, &clamp, PART_NODES)?;
             peak = peak.max(tile + content);
         }
         Some(peak)
