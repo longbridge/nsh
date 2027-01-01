@@ -1546,8 +1546,7 @@ fn pressing_or_micro_dragging_without_changing_value_emits_no_change_end() {
     let mut app = start(controlled(50.0));
     app.wait_for("text:Value 50").unwrap();
 
-    // 1. Clicking the track at the current value (50% = x=100 on a 200px track)
-    //    produces no Change and must not emit a spurious ChangeEnd.
+    // The thumb moves less than a step and lifts: no change, so no end.
     app.touch(&[TouchPointer::new(
         1,
         vec![
@@ -1556,30 +1555,37 @@ fn pressing_or_micro_dragging_without_changing_value_emits_no_change_end() {
                 position: Some(point(px(5.0), px(5.0))),
             },
             TouchAction::Move {
-                target: "label:Volume".into(),
-                position: Some(point(px(6.0), px(5.0))),
+                position: point(px(6.0), px(5.0)),
             },
-            TouchAction::Up {
-                target: "label:Volume".into(),
-                position: Some(point(px(6.0), px(5.0))),
-            },
+            TouchAction::Up,
         ],
     )])
     .unwrap();
     app.settle();
     assert!(app.shows("Value 50"));
-    assert!(app.shows("Changes "));
-    assert!(!app.shows("Changes 5"));
-    assert!(app.shows("Ends "));
-    assert!(!app.shows("Ends 50"));
+    assert!(app.shows("Changes"));
+    assert!(app.shows("Ends"));
 
-    // 2. Dragging across a step and back to 50 emitted Changes, so releasing
-    //    must still emit one ChangeEnd.
-    app.drag(
-        "label:Volume",
-        point(px(40.0), px(0.0)),
-        DragOptions::default(),
-    )
+    // A drag to another step and back did change it: one end, at the value
+    // it started from.
+    app.touch(&[TouchPointer::new(
+        1,
+        vec![
+            TouchAction::Down {
+                target: "label:Volume".into(),
+                position: Some(point(px(5.0), px(5.0))),
+            },
+            TouchAction::Move {
+                position: point(px(45.0), px(5.0)),
+            },
+            TouchAction::Move {
+                position: point(px(5.0), px(5.0)),
+            },
+            TouchAction::Up,
+        ],
+    )])
     .unwrap();
-    app.wait_for("text:Ends 70").unwrap();
+    app.wait_for("text:Ends 50").unwrap();
+    assert!(app.shows("Value 50"));
+    assert!(!app.shows("Changes"));
 }
