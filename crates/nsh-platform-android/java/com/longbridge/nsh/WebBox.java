@@ -355,10 +355,7 @@ final class WebBox extends WidgetBox {
      * {@code scrollable} turned back on undoes it.
      */
     private void applyNoScroll(WebView view) {
-        if (scrollable) return;
-        // A document that has run it keeps to it by itself.
-        view.evaluateJavascript("if ((document[Symbol.for('nsh.noScroll')] || { scrolls: true }).scrolls) "
-                + Native.scrollScript(false), null);
+        if (!scrollable) view.evaluateJavascript(Native.scrollScript(false), null);
     }
 
     /** Lets captures sample the page without replaying its functor at another viewport size ({@link WebLayer}). */

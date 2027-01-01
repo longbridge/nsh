@@ -123,6 +123,10 @@ pub fn reply(id: u64, result: Result<JsonValue, String>) -> EventPayload {
 /// is parsed, and when its style sheets have loaded. It doesn't follow later
 /// changes.
 ///
+/// A host may run it again at any time. A page that was told the same before
+/// does nothing, unless it has come further without hearing of it: with its
+/// scripts off a page calls no listener.
+///
 /// Chromium goes through the whole page when a sheet comes, goes or changes. So
 /// there is one, whose rules fit most pages and stay as they are: a look turns
 /// them by an attribute of the two elements. They weigh nine ids, so their
@@ -155,8 +159,11 @@ pub fn scroll_script(scrolls: bool) -> String {
 const SCROLL_SCRIPT: &str = r"function (scrolls) {
   // By a symbol, as a form of the page may have any name.
   const key = Symbol.for('nsh.noScroll');
-  const hold = document[key] = document[key] || { sides: [] };
+  const hold = document[key] = document[key] || { scrolls: true, sides: [] };
+  // It looks once in each state, by itself or, without scripts of its own, as the host runs this.
+  if (hold.scrolls === scrolls && (scrolls || hold.state === document.readyState)) return;
   hold.scrolls = scrolls;
+  hold.state = document.readyState;
   const most = ':not(#no\\ id)'.repeat(9);
   const rules = `
     html${most}:not([nsh-overflow]) { overflow: hidden !important; }
@@ -202,6 +209,7 @@ const SCROLL_SCRIPT: &str = r"function (scrolls) {
   };
   const look = () => {
     const root = document.documentElement, body = document.body;
+    hold.state = document.readyState;
     for (const [style, side, value] of hold.sides.splice(0)) {
       if (style.getPropertyValue(side) === value) style.removeProperty(side);
     }
