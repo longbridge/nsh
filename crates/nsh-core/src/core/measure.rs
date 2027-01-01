@@ -346,10 +346,28 @@ pub(super) struct Pin {
     pub(super) key: Key,
     cell: NodeId,
     view: Key,
-    transformed: bool,
+    translation: PinTranslation,
     /// A scroll view between the previous pin (or anchor) and this one
     /// may change the scale, even if it is at 1 when we walk the path.
     crosses_scroll: bool,
+}
+
+/// Only a percentage needs the view's current size at each placement.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PinTranslation {
+    None,
+    Fixed(f32, f32),
+    Fraction,
+    Unknown,
+}
+
+impl Pin {
+    /// A shift in the anchor's own points until its style changes.
+    pub(super) fn fixed(&self) -> bool {
+        !self.crosses_scroll
+            && self.view == NO_KEY
+            && matches!(self.translation, PinTranslation::Fixed(..))
+    }
 }
 
 impl std::ops::Deref for Nodes {
@@ -1358,12 +1376,23 @@ impl<M: TextEngine> Core<M> {
                 NO_KEY
             };
             let transformed = !node.view_style.transform.ops().is_empty();
-            let pin = (transformed || sticky || view != NO_KEY).then(|| Pin {
-                key,
-                cell: node.id,
-                view,
-                transformed,
-                crosses_scroll: std::mem::take(&mut crosses_scroll),
+            let pin = (transformed || sticky || view != NO_KEY).then(|| {
+                let translation = if !transformed {
+                    PinTranslation::None
+                } else if node.view_style.transform.has_fractions() {
+                    PinTranslation::Fraction
+                } else if let Some((x, y)) = self.translation_of(node) {
+                    PinTranslation::Fixed(x, y)
+                } else {
+                    PinTranslation::Unknown
+                };
+                Pin {
+                    key,
+                    cell: node.id,
+                    view,
+                    translation,
+                    crosses_scroll: std::mem::take(&mut crosses_scroll),
+                }
             });
             f(key, pin);
             if last {
@@ -1373,20 +1402,21 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// A transform was added or removed. Changes to its values need no
-    /// new walk: placement reads them from the views on the path.
-    pub(super) fn anchor_transform_changed(&mut self, key: Key) {
-        if self.nodes[key as usize]
-            .view_style
-            .transform
-            .ops()
-            .is_empty()
-        {
-            self.overlay_state.transformed -= 1;
-        } else {
-            self.overlay_state.transformed += 1;
+    /// A changed translation or animation needs a fresh pin. Only adding
+    /// or removing the transform changes the count and the cull column.
+    #[inline]
+    pub(super) fn transform_changed(&mut self, key: Key, had: bool, has: bool) {
+        if had != has {
+            if has {
+                self.overlay_state.transformed += 1;
+            } else {
+                self.overlay_state.transformed -= 1;
+            }
+            self.invalidate_parent_column(key);
         }
-        self.anchor_path_changed(key);
+        if self.overlay_state.shown != 0 {
+            self.anchor_path_changed(key);
+        }
     }
 
     /// Something about `key` changed that says what is around an anchor in it
@@ -1394,10 +1424,7 @@ impl<M: TextEngine> Core<M> {
     /// Overlays look again if it is on the way up from one of their anchors,
     /// and nothing is kept once none is shown.
     pub(super) fn anchor_path_changed(&mut self, key: Key) {
-        let paths = self.anchor_paths.get_mut();
-        if !paths.is_empty()
-            && (self.overlay_state.shown_overlays.is_empty() || paths.contains(key))
-        {
+        if self.anchor_paths.get_mut().contains(key) {
             self.forget_anchor_paths();
         }
     }
@@ -1429,14 +1456,22 @@ impl<M: TextEngine> Core<M> {
             }
             let mut scale_for_pin =
                 || *scale.get_or_insert_with(|| self.page_origin(pin.key).scale);
-            if pin.transformed
-                && let Some(by) = translation
-            {
-                let node = &self.nodes[pin.key as usize];
-                translation = self.translation_of(node).map(|(x, y)| {
-                    let scale = scale_for_pin();
-                    by + point(Points(x * scale), Points(y * scale))
-                });
+            if let Some(by) = &mut translation {
+                let distance = match pin.translation {
+                    PinTranslation::Fixed(x, y) => Some((x, y)),
+                    PinTranslation::Fraction => self.translation_of(&self.nodes[pin.key as usize]),
+                    PinTranslation::Unknown => None,
+                    PinTranslation::None => Some((0.0, 0.0)),
+                };
+                if let Some((x, y)) = distance {
+                    if (x, y) != (0.0, 0.0) {
+                        let scale = scale_for_pin();
+                        by.x += Points(x * scale);
+                        by.y += Points(y * scale);
+                    }
+                } else {
+                    translation = None;
+                }
             }
             if pin.view != NO_KEY
                 && let Some(view) = self.nodes.get(pin.view as usize)

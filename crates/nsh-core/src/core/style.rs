@@ -393,6 +393,7 @@ impl<M: TextEngine> Core<M> {
             !text_same && passed_color(node, &node.text_style) != passed_color(node, text.get());
         let rare = node.rare();
         let animation_changed = rare.animated != animated;
+        let has_animation = !animated.is_empty();
         let paint_changed = !opt_rc_eq(rare.paint.as_ref(), paint.as_ref());
         let z_changed = node.z_index != z_index;
         // An attachment's place in its line is part of its block's text,
@@ -406,25 +407,37 @@ impl<M: TextEngine> Core<M> {
         let color_transition_changed = !view_same
             && text.get().color.is_some()
             && color_transition(&node.view_style) != color_transition(new_view);
-        let transform_plain_changed = !view_same
-            && node.view_style.transform.ops().is_empty() != new_view.transform.ops().is_empty();
+        let transform_change = if !view_same || animation_changed {
+            let old = &node.view_style.transform;
+            let new = &new_view.transform;
+            let had = !old.ops().is_empty();
+            let has = !new.ops().is_empty();
+            (had != has || has && (animation_changed || old != new)).then_some((had, has))
+        } else {
+            None
+        };
         let hidden_changed = !view_same && node.view_style.hidden != new_view.hidden;
         view.install(&mut node.view_style);
-        text.install(&mut node.text_style);
+        // A transform-only change usually leaves both text styles at the
+        // shared default. Installing it again would compare it twice.
+        if !text_same || node.text_style.0.is_some() {
+            text.install(&mut node.text_style);
+        }
         if paint_changed {
             node.set_rare(paint, |r| &mut r.paint);
         }
-        node.set_rare(animated, |r| &mut r.animated);
+        if animation_changed {
+            node.set_rare(animated, |r| &mut r.animated);
+        }
         node.z_index = z_index;
         node.set_rare(vertical_align, |r| &mut r.vertical_align);
         if hidden_changed {
             self.selected_texts_changed(key);
         }
-        if transform_plain_changed {
-            self.anchor_transform_changed(key);
-            self.invalidate_parent_column(key);
-        }
         if !view_same || animation_changed {
+            if let Some((had, has)) = transform_change {
+                self.transform_changed(key, had, has);
+            }
             self.sync_reclaim_self(key);
         }
         // Its fill, border and corners (`terminal_layout::Role`).
@@ -512,15 +525,14 @@ impl<M: TextEngine> Core<M> {
         self.sticky_changed |=
             animation_changed && self.nodes[key as usize].rare().sticky.is_some();
         let parent = self.nodes[key as usize].parent;
-        let in_perspective = parent != NO_KEY
-            && self.nodes[parent as usize]
-                .rare()
-                .child_perspective
-                .is_some();
         if animation_changed
             || view_changed
-                && in_perspective
-                && !self.nodes[key as usize].rare().animated.is_empty()
+                && has_animation
+                && parent != NO_KEY
+                && self.nodes[parent as usize]
+                    .rare()
+                    .child_perspective
+                    .is_some()
         {
             // Its animated steps move with its parent's perspective.
             flags |= dirty::ANIMATION;

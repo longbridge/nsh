@@ -197,6 +197,9 @@ struct Held {
     /// How far they held it when that was last worked out: what a layout goes
     /// by, whose own sticky ranges come after it ([`Core::place_overlays`]).
     shift: Point<Points>,
+    /// When all pins are fixed, the scales and axis that gave `shift`.
+    /// A content anchor has no measured scale and always recomputes it.
+    fixed_at: Option<([Option<f32>; 2], bool)>,
 }
 
 /// At least one [`Pin`], mostly just that: only more take a list.
@@ -842,13 +845,22 @@ impl<M: TextEngine> Core<M> {
         self.needs_layout = true;
     }
 
+    fn overlay_hidden(&mut self, key: Key) {
+        self.overlay_state.shown -= 1;
+        self.overlay_state.shown_overlays.retain(|&k| k != key);
+        // Forget once here so changes to individual views only need to
+        // check their own bit in the paths.
+        if self.overlay_state.shown == 0 && !self.anchor_paths.get_mut().is_empty() {
+            self.forget_anchor_paths();
+        }
+    }
+
     /// Overlay `key` is released: forgets it in O(1) via back-indexes and
     /// drops its wrapper (its own layout node is gone already).
     pub(super) fn overlay_released(&mut self, key: Key, state: &OverlayState) {
         let shown = state.host.is_some();
         if shown {
-            self.overlay_state.shown -= 1;
-            self.overlay_state.shown_overlays.retain(|&k| k != key);
+            self.overlay_hidden(key);
             self.dirty_overlay_watch();
         }
         let slot = state.overlay_slot as usize;
@@ -1391,10 +1403,7 @@ impl<M: TextEngine> Core<M> {
                     self.overlay_state.shown += 1;
                     self.overlay_state.shown_overlays.push(key);
                 }
-                (true, false) => {
-                    self.overlay_state.shown -= 1;
-                    self.overlay_state.shown_overlays.retain(|&k| k != key);
-                }
+                (true, false) => self.overlay_hidden(key),
                 (true, true) => {
                     self.overlay_state.shown_overlays.retain(|&k| k != key);
                     self.overlay_state.shown_overlays.push(key);
@@ -3061,7 +3070,7 @@ impl<M: TextEngine> Core<M> {
         Some((size, root.insets))
     }
 
-    /// The room overlay `key` shown in `host` keeps to beside its anchor:
+    /// The room an overlay shown in `host` keeps to beside its anchor:
     /// the root view's safe area less the overlay's `margin`, or the area
     /// the platform shows the root view's overlays in
     /// ([`Core::set_overlay_area`]). In the surface's root view it also
@@ -3072,13 +3081,18 @@ impl<M: TextEngine> Core<M> {
     /// above it. That height is measured over the surface's root view, so
     /// a modal's root view keeps to its own insets; the platform's area
     /// leaves the keyboard out already.
-    fn overlay_area(&self, key: Key, host: NodeId) -> Option<Bounds<Points>> {
-        let m = self.overlay_margin(key)?;
+    fn overlay_area(
+        &self,
+        state: &OverlayState,
+        host: NodeId,
+        room: Option<OverlayRoom>,
+    ) -> Option<Bounds<Points>> {
+        let m = self.overlay_margin(state);
         // Shown beyond the root view (the web's `overlays: "viewport"`, a
         // desktop's popup windows): the platform's area, its safe area
         // already left out. One the platform places itself is placed as if
         // nothing were in the way.
-        match self.overlay_room(host) {
+        match room {
             Some(OverlayRoom::Area(area)) => return Some(inset(area, [m, m, m, m])),
             Some(OverlayRoom::PlacedByPlatform(_)) => {
                 let far = PLACED_BY_PLATFORM_REACH;
@@ -3165,18 +3179,17 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// The distance overlay `key` keeps from the edges of its room.
-    fn overlay_margin(&self, key: Key) -> Option<f32> {
-        let state = self.overlay(key)?;
+    /// The distance an overlay keeps from the edges of its room.
+    fn overlay_margin(&self, state: &OverlayState) -> f32 {
         // In a terminal the Cell of the frame around the box keeps it off
         // the edge already: the app's margin would add a blank column.
-        Some(if state.margin_set {
+        if state.margin_set {
             state.config.margin.0
         } else if self.layout.grid().is_some() {
             0.0
         } else {
             self.snap_to_window_margin.0
-        })
+        }
     }
 
     /// The room root view `host`'s platform shows its anchored overlays
@@ -3199,12 +3212,12 @@ impl<M: TextEngine> Core<M> {
         host: NodeId,
         anchor: Option<Bounds<Points>>,
     ) -> Option<Size<Points>> {
+        let state = self.overlay(key)?;
         match self.overlay_room(host) {
             Some(OverlayRoom::PlacedByPlatform(room)) => {
-                let m = self.overlay_margin(key)?;
+                let m = self.overlay_margin(state);
                 let room = inset(rect(0.0, 0.0, room.width.0, room.height.0), [m, m, m, m]).size;
                 // Less beside the anchor the platform placed it against.
-                let state = self.overlay(key)?;
                 let anchor = anchor.or(state.native_anchor.map(|a| a.bounds));
                 Some(match state.platform_placed.as_deref() {
                     Some(last) if Some(last.anchor) == anchor => Size {
@@ -3214,7 +3227,7 @@ impl<M: TextEngine> Core<M> {
                     _ => room,
                 })
             }
-            _ => self.overlay_area(key, host).map(|area| area.size),
+            room => self.overlay_area(state, host, room).map(|area| area.size),
         }
     }
 
@@ -3281,6 +3294,7 @@ impl<M: TextEngine> Core<M> {
     /// it is laid out, or `None` when there are none.
     /// `around` is the anchor and the view a `Beside` takes its
     /// edges from ([`NO_ID`] for none).
+    #[inline]
     fn anchor_shift(
         &self,
         state: &OverlayState,
@@ -3295,6 +3309,15 @@ impl<M: TextEngine> Core<M> {
             held = self.look_up_held(held, around);
         }
         let mut held = held?;
+        if let Some(last) = &mut held.fixed_at {
+            let at = (scales, placement.is_horizontal());
+            if scales[0].is_some() && *last == at {
+                let shift = held.shift;
+                state.anchor_held.0.set(Some(held));
+                return Some(shift);
+            }
+            *last = at;
+        }
         let (n, e) = held.pins();
         let n = self.pinned_shift(n, scales[0]).unwrap_or_default();
         let shift = if around[1] == NO_ID {
@@ -3333,10 +3356,16 @@ impl<M: TextEngine> Core<M> {
                 });
             }
         }
+        let may_stick = may_stick?;
+        // With several translations, keep the result of adding them at
+        // their actual scale. Summing before scaling would round differently.
+        let fixed =
+            matches!(may_stick, Pins::More(_)) && may_stick.as_slice().iter().all(Pin::fixed);
         let found = Held {
-            may_stick: may_stick?,
+            may_stick,
             edges,
             shift: Point::default(),
+            fixed_at: fixed.then(Default::default),
         };
         Some(match held {
             Some(mut held) => {
@@ -3480,6 +3509,7 @@ impl<M: TextEngine> Core<M> {
         };
         // A sticky view has no range before the end of its first layout.
         let sticks = self.pinning_scrolls > 0 || !self.sticky_nodes.is_empty();
+        let room = self.overlay_room(host);
         let mut held = false;
         if (sticks || self.overlay_state.transformed != 0)
             && around[0] != NO_ID
@@ -3507,7 +3537,7 @@ impl<M: TextEngine> Core<M> {
                         && node.frame.size == frame.size
                         && state.native_anchor.is_some_and(|at| stays(at.bounds))
                         && state.placed_for.rtl == node.rtl
-                        && self.overlay_area(key, host) == Some(state.placed_for.area)
+                        && self.overlay_area(state, host, room) == Some(state.placed_for.area)
                     {
                         return node.frame.origin;
                     }
@@ -3542,7 +3572,7 @@ impl<M: TextEngine> Core<M> {
             self.set_native_overlay_anchor(key, own);
             return origin;
         };
-        let Some(area) = self.overlay_area(key, host) else {
+        let Some(area) = self.overlay_area(state, host, room) else {
             return frame.origin;
         };
         let rows = match (resolved_anchor, self.layout.grid()) {
@@ -3650,7 +3680,7 @@ impl<M: TextEngine> Core<M> {
                     },
                     None => config,
                 };
-                let rtl = self.nodes[key as usize].rtl;
+                let rtl = placed_for.rtl;
                 let horizontal = config.placement.is_horizontal();
                 match (
                     locked_side,
@@ -3695,7 +3725,7 @@ impl<M: TextEngine> Core<M> {
         // origin between two pixels (a context menu at the pointer, a
         // popup centred on a trigger of odd width) would have the window
         // resample the whole overlay, its text included, and draw it soft.
-        let ratio = self.pixel_ratio();
+        let ratio = placed_for.ratio;
         let placed = Placed {
             origin: point(
                 Points(super::round((placed.origin.x + ring.width).0, ratio)),
@@ -3707,7 +3737,7 @@ impl<M: TextEngine> Core<M> {
         // Placed by the platform: where it said it went while its anchor
         // and size are those it was placed for, told the room it was laid
         // out in.
-        let placed = match self.overlay_room(host) {
+        let placed = match room {
             Some(OverlayRoom::PlacedByPlatform(_)) => {
                 let room = self
                     .overlay_layout_room(key, host, Some(anchor))

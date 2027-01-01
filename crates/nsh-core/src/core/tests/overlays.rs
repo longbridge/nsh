@@ -2351,6 +2351,63 @@ fn an_open_overlay_follows_translations_added_changed_and_removed() {
 }
 
 #[test]
+fn an_overlay_refreshes_a_fixed_translation_when_its_animation_binding_changes() {
+    use crate::{overlay::OverlayAnchor, transform::TransformKind};
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &[]);
+    add(&mut c, 4, Tag::View, 2, &at(20.0, 6.0, 48.0, 24.0));
+    apply(
+        &mut c,
+        vec![
+            class_op(4, "translate-x-1"),
+            Op::Animation(AnimationOp::CreateValue {
+                node: 7,
+                value: 8.0,
+            }),
+        ],
+    );
+    popup_below(&mut c, OverlayAnchor::Node(4));
+    // While the parent is animated the whole translation is unknown,
+    // including the four points on the trigger itself.
+    for (distance, animated, x) in [
+        (8.0, false, 32.0),
+        (8.0, true, 20.0),
+        (8.0, false, 32.0),
+        (12.0, false, 36.0),
+    ] {
+        let mut style = Box::<Style>::default();
+        style
+            .view
+            .transform
+            .push(TransformKind::TranslateX, distance);
+        if animated {
+            style.animated.push((AnimationProp::Transform(0), 7));
+        }
+        c.apply(Op::SetStyle {
+            id: 2,
+            style,
+            patch: StylePatch::default(),
+        })
+        .unwrap();
+        c.commit();
+        assert_eq!(shown_at(&c, 90).origin, point(px(x), px(30.0)));
+    }
+}
+
+#[test]
+fn an_overlay_resolves_a_percentage_again_when_the_anchor_resizes() {
+    use crate::overlay::OverlayAnchor;
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &at(20.0, 0.0, 40.0, 20.0));
+    apply(&mut c, vec![class_op(2, "translate-x-1/2")]);
+    popup_below(&mut c, OverlayAnchor::Node(2));
+    assert_eq!(shown_at(&c, 90).origin, point(px(40.0), px(20.0)));
+    apply(&mut c, vec![style_op(2, &at(20.0, 0.0, 80.0, 20.0))]);
+    c.commit();
+    assert_eq!(shown_at(&c, 90).origin, point(px(60.0), px(20.0)));
+}
+
+#[test]
 fn an_open_overlay_follows_a_translation_bound_to_a_signal() {
     use crate::{element::Root, overlay::OverlayAnchor, prelude::*};
 
@@ -2372,6 +2429,44 @@ fn an_open_overlay_follows_a_translation_bound_to_a_signal() {
         assert!(c.component_event(id, EventKind::Press, &EventPayload::None));
         c.commit();
         assert_eq!(shown_at(&c, 90).origin, point(px(x), px(20.0)));
+    }
+}
+
+#[test]
+fn a_beside_anchor_reuses_fixed_shifts_only_at_the_same_zoom_and_axis() {
+    use crate::overlay::{OverlayAnchor, Placement};
+    let anchor = OverlayAnchor::Beside { node: 4, edges: 6 };
+    let mut c = beside_a_zoomed_anchor(1.0, anchor, |c| {
+        add(c, 6, Tag::View, 2, &at(20.0, 30.0, 48.0, 24.0));
+        add(c, 4, Tag::View, 6, &at(0.0, 0.0, 48.0, 24.0));
+        apply(
+            c,
+            vec![
+                class_op(6, "translate-x-2 translate-y-1"),
+                class_op(4, "translate-x-1 translate-y-3"),
+            ],
+        );
+    });
+    // In content points, the trigger starts at (32, 46) and its wrapper
+    // at (28, 34). Switching sides swaps which view gives each coordinate.
+    for zoom in [1.0, 2.0, 0.5] {
+        c.set_zoom(2, zoom);
+        for (side, x, y) in [
+            (Placement::Bottom, 32.0, 34.0),
+            (Placement::Right, 28.0, 46.0),
+            (Placement::Bottom, 32.0, 34.0),
+        ] {
+            apply(
+                &mut c,
+                vec![overlay_prop(8, crate::OverlayProp::Placement(side))],
+            );
+            c.commit();
+            let placed = c.overlay(c.key(8).unwrap()).unwrap().native_anchor.unwrap();
+            assert_eq!(
+                placed.bounds,
+                rect(30.0 + x * zoom, 50.0 + y * zoom, 48.0 * zoom, 24.0 * zoom)
+            );
+        }
     }
 }
 
@@ -2462,6 +2557,9 @@ fn an_overlay_combines_translations_with_a_sticky_shift() {
     // by 12, both before and after the heading sticks.
     assert_eq!(popup_after_scroll(&mut c, 2, 0.0, 0.0), (32.0, 166.0));
     assert_eq!(popup_after_scroll(&mut c, 2, 0.0, 300.0), (32.0, 76.0));
+    // Both paths go through the same sticky heading.
+    apply(&mut c, vec![class_op(6, "translate-x-3 translate-y-1")]);
+    assert_eq!(popup_after_scroll(&mut c, 2, 0.0, 301.0), (36.0, 68.0));
 }
 
 #[test]
@@ -2836,6 +2934,7 @@ fn what_was_around_an_anchor_is_forgotten_once_no_overlay_is_shown() {
     let (parent, child, before) = (ROOT_ID, 90, None);
     apply(&mut c, vec![Op::Remove { parent, child }]);
     c.commit();
+    assert!(c.anchor_paths.borrow().is_empty());
     // The last transformed view goes while the overlay is closed.
     assert_eq!(c.overlay_state.transformed, 1);
     apply(&mut c, vec![Op::Release { id: 12 }]);
@@ -2848,6 +2947,24 @@ fn what_was_around_an_anchor_is_forgotten_once_no_overlay_is_shown() {
     };
     apply(&mut c, vec![insert]);
     assert_eq!(popup_after_scroll(&mut c, 2, 0.0, 110.0), (20.0, 64.0));
+
+    // A fixed translation on the anchor can change while it is hidden.
+    apply(&mut c, vec![class_op(8, "translate-x-1")]);
+    c.commit();
+    assert_eq!(shown_at(&c, 90).origin.x, px(24.0));
+    apply(&mut c, vec![Op::Remove { parent, child }]);
+    c.commit();
+    apply(&mut c, vec![class_op(8, "translate-x-2")]);
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent,
+            child,
+            before,
+        }],
+    );
+    c.commit();
+    assert_eq!(shown_at(&c, 90).origin.x, px(28.0));
 }
 
 #[test]
@@ -3715,7 +3832,7 @@ fn bench_steps(name: &str, c: &mut Core<FakeEngine>, step: impl Fn(&mut Core<Fak
 #[test]
 #[ignore]
 fn bench_overlay_anchor_translations() {
-    use StyleValue::Number;
+    use StyleValue::{Number, Str};
 
     use crate::overlay::OverlayAnchor;
 
@@ -3735,10 +3852,12 @@ fn bench_overlay_anchor_translations() {
         std::hint::black_box(c.commit());
     });
 
-    for (case, depth, translated) in [
-        ("elsewhere", 1, 0),
-        ("one translation", 1, 1),
-        ("five translations", 20, 5),
+    for (case, depth, translated, beside) in [
+        ("elsewhere", 1, 0, false),
+        ("one translation", 1, 1, false),
+        ("five translations", 20, 5, false),
+        ("twenty translations", 20, 20, false),
+        ("twenty translations, beside", 20, 20, true),
     ] {
         let mut c = core();
         add(
@@ -3767,15 +3886,25 @@ fn bench_overlay_anchor_translations() {
         );
         add(&mut c, 82, Tag::View, 2, &[("height", Number(2000.0))]);
         add(&mut c, 96, Tag::View, ROOT_ID, &[]);
-        if translated == 0 {
-            apply(&mut c, vec![class_op(96, "translate-x-2")]);
-        }
-        popup_below(&mut c, OverlayAnchor::Node(80));
+        let anchor = if beside {
+            OverlayAnchor::Beside {
+                node: 80,
+                edges: parent,
+            }
+        } else {
+            OverlayAnchor::Node(80)
+        };
+        popup_below(&mut c, anchor);
         let first = popup_after_scroll(&mut c, 2, 0.0, 100.0);
         let next = popup_after_scroll(&mut c, 2, 0.0, 101.0);
-        assert_eq!(next.1, first.1 - 1.0);
+        assert_eq!(next, (first.0, first.1 - 1.0));
+        if translated == 0 {
+            bench_steps("plain", &mut c, scroll);
+            apply(&mut c, vec![class_op(96, "translate-x-2")]);
+            assert_eq!(popup_after_scroll(&mut c, 2, 0.0, 100.0), first);
+        }
         bench_steps(case, &mut c, scroll);
-        if depth == 20 {
+        if translated == 5 {
             bench_steps("five translations, layout", &mut c, |c, i| {
                 apply(
                     c,
@@ -3785,6 +3914,32 @@ fn bench_overlay_anchor_translations() {
             });
         }
     }
+
+    // Alternate adding and removing a transform, one commit per step.
+    let toggle = |c: &mut Core<FakeEngine>, i: u32| {
+        let op = if i.is_multiple_of(2) {
+            style_op(4, &[("transform", Str("translateX(8px)"))])
+        } else {
+            style_op(4, &[])
+        };
+        c.apply(op).unwrap();
+        std::hint::black_box(c.commit());
+    };
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &at(0.0, 0.0, 40.0, 20.0));
+    add(&mut c, 4, Tag::View, ROOT_ID, &[]);
+    c.commit();
+    bench_steps("toggle, no popup", &mut c, toggle);
+    popup_below(&mut c, OverlayAnchor::Node(2));
+    let before = shown_at(&c, 90);
+    let key = c.key(4).unwrap();
+    for i in 0..2 {
+        toggle(&mut c, i);
+        let transform = &c.nodes[key as usize].view_style.transform;
+        assert_eq!(transform.ops().is_empty(), i == 1);
+        assert_eq!(shown_at(&c, 90), before);
+    }
+    bench_steps("toggle elsewhere", &mut c, toggle);
 }
 
 /// What one step of a list's scroll costs with a popup open.
