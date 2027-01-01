@@ -3293,7 +3293,9 @@ fn caret(rv: Rv) -> impl IntoElement {
         // over two, wider or narrower as it moves (gpui-kit's fix).
         let snap = nsh_core::element::round_to_nearest_pixel;
         let width = snap(px(CARET_WIDTH)).max(px(1.0 / nsh_core::element::pixel_ratio().max(1.0)));
-        let left = cursor_start(b.origin.x, width, rv.viewport.get().width);
+        // Untracked: a new width lays the lines out again, which builds the caret
+        // again; a new height alone must not.
+        let left = cursor_start(b.origin.x, width, rv.viewport.get_untracked().width);
         Some(part(
             rect(Bounds::new(
                 Point::new(snap(left), snap(b.origin.y)),
