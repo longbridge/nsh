@@ -25,7 +25,7 @@ import {
 } from "native:nsh";
 import { AnimatedValue } from "nsh:animated";
 import { list } from "nsh:list";
-import { Redraw } from "nsh:redraw";
+import { Redraw, mayRedraw } from "nsh:redraw";
 import { Elements, Text, ViewNode, awaitReply, blobOf, crossed, element, followProps, inEventOf, insert, insertBefore, named, nodeOf, prop, remove, renderRows, replies, setTextsOf, spread, takesElement } from "nsh:dom";
 import {
   Cell,
@@ -337,7 +337,7 @@ class ComponentHost {
 /** Shows `f(value)` in `holder`; the function returned shows another. */
 function renderedEach(holder: ViewNode, f: any, value: any, spread: boolean): (f: any, value: any, spread: boolean) => void {
   const shown = new Cell<RenderCall>({ f, value, spread }, null, true);
-  // (Made for the second value: most holders never get one.)
+  // (Made for the second value, if at all.)
   let redraw: Redraw | null = null;
   const place = insert(
     holder,
@@ -353,7 +353,7 @@ function renderedEach(holder: ViewNode, f: any, value: any, spread: boolean): (f
     ),
   );
   return (f: any, value: any, spread: boolean): void => {
-    if (redraw === null) redraw = new Redraw(place);
+    if (redraw === null && mayRedraw(place)) redraw = new Redraw(place);
     write<RenderCall>(shown, { f, value, spread });
   };
 }

@@ -32,6 +32,15 @@ const CHANCES = 8;
 /** How many of them nodes that cannot be used take. */
 const HELD_TAKES = 4;
 
+/** Whether what `place` shows may be used again, by a look at its root: most
+ * of what may not (a text alone, which changes in place as it is, what the
+ * user presses) pays for no more. */
+export function mayRedraw(place: Shown): boolean {
+  if (place.nodes.length !== 1) return false;
+  const root = place.nodes[0];
+  return (root.tag === "view" || root.tag === "text") && root.handlers === null && root.kept === null;
+}
+
 /** The nodes drawn for a value. */
 class Drawn {
   root: ViewNode;
