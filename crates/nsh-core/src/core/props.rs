@@ -1966,8 +1966,13 @@ impl<M: TextEngine> Core<M> {
                         self.cull_dirty = true;
                     }
                 }
-                node.set_rare([x, y], |r| &mut r.mouse);
-                node.events.set_mouse_values(x.is_some() || y.is_some());
+                let bound = x.is_some() || y.is_some();
+                if bound {
+                    self.mouse_values.insert(id, [x, y]);
+                } else {
+                    self.mouse_values.remove(&id);
+                }
+                node.events.set_mouse_values(bound);
                 flags |= dirty::MOUSE | dirty::EVENTS;
             }
             Prop::PanValues(x, y) => {

@@ -1261,8 +1261,6 @@ struct Rare {
     /// It stands clear of the software keyboard: `env(keyboard-inset-height)`
     /// reads 0 in it and in its subtree (`Prop::ClearsKeyboard`).
     clears_keyboard: bool,
-    /// Animated values driven by the local mouse position.
-    mouse: [Option<crate::animation::NodeId>; 2],
     /// Animated values driven by gestures on the view.
     gestures: GestureValues,
     /// The area descendants cover outside the bounds, as last mounted
@@ -1350,7 +1348,6 @@ impl Default for Rare {
             key_parent: None,
             copy_text: None,
             clears_keyboard: false,
-            mouse: [None; 2],
             gestures: GestureValues::default(),
             overflow: None,
             elevation: Points::ZERO,
@@ -2505,6 +2502,10 @@ pub struct Core<M: TextEngine> {
     /// transform may move a view culling looks at
     /// (`animation/reach.rs`).
     reach: crate::animation::Reach,
+    /// The animated values the mouse position in a view drives
+    /// ([`Prop::MouseValues`]), of the few views that bind any
+    /// ([`crate::EventMask::mouse_values`]): nodes keep no room for them.
+    mouse_values: rustc_hash::FxHashMap<NodeId, [Option<crate::animation::NodeId>; 2]>,
     /// Views out of sight spread over turns (`pace.rs`).
     pace: pace::Pace,
     /// Lists' rows under this turn's layout animation (`list_motion.rs`).

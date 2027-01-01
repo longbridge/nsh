@@ -1275,6 +1275,9 @@ impl<M: TextEngine> Core<M> {
         if node.rare().parent_corners {
             self.parent_cornered.remove(&id);
         }
+        if node.events.mouse_values() {
+            self.mouse_values.remove(&id);
+        }
         if node.class_props.as_ref().and_then(|c| c.pointer_events)
             == Some(crate::props::PointerEvents::None)
         {

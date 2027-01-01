@@ -958,6 +958,16 @@ fn binding_mouse_values_makes_a_culled_row_before_the_first_move() {
     let made = created_in(&c.commit().unwrap());
     assert!(made.contains(&30));
     assert!(!made.contains(&32));
+    // What the view bound goes with the binding, and with the view.
+    let bind = |y| Op::SetProp {
+        id: 2,
+        prop: Prop::MouseValues(None, y),
+    };
+    assert_eq!(c.mouse_values[&2], [None, Some(110)]);
+    apply(&mut c, vec![bind(None)]);
+    assert!(c.mouse_values.is_empty());
+    apply(&mut c, vec![bind(Some(110)), Op::Release { id: 2 }]);
+    assert!(c.mouse_values.is_empty());
 }
 
 #[test]
