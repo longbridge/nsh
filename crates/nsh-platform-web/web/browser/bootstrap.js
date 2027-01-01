@@ -4501,9 +4501,10 @@
 				"onNativeEvent",
 				true
 			]);
-			if (spec.events.some((name) => handler(name) in props)) {
-				write(316, [node, true]);
-				reactive.cleanup(() => write(316, [node, false]));
+			const heard = spec.events.reduce((bits, name, at) => handler(name) in props ? bits | 1 << Math.min(at, 15) : bits, 0);
+			if (heard) {
+				write(316, [node, heard]);
+				reactive.cleanup(() => write(316, [node, 0]));
 			}
 			const disposeRender = (entry) => {
 				write(306, [node, entry.holder]);
