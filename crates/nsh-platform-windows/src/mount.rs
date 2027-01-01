@@ -420,6 +420,7 @@ impl Mounter {
                 crate::file_drop::deleted(surface, *id);
                 if let Some(view) = self.views.remove(*id) {
                     self.content_changed = true;
+                    crate::input::deleted(surface, view.state().watched.get());
                     if let Some(focused) = crate::input::removed(surface, &view) {
                         self.unfocused.push((focused, false));
                     }

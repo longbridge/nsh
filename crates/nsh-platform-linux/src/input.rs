@@ -75,7 +75,7 @@ use nsh_core::{
     scroll::wheel_glide::Notches,
     tailwind::state::{HOVERED, PRESSED},
 };
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 
 use crate::{surface::Surface, view::NshView};
 
@@ -118,6 +118,41 @@ struct WindowPress {
     x: f32,
     y: f32,
     view: NshView,
+}
+
+/// The view's hover matters ([`hoverable`]).
+const WATCHES_HOVER: u8 = 1;
+/// It listens to `onMouseMove` or binds the mouse position.
+const WATCHES_MOVES: u8 = 2;
+
+/// How many views the mouse is followed for. Each view keeps what it is
+/// counted for (`ViewState::watched`), so a change or a deletion looks up no
+/// table, and what is kept does not grow with the views an app ever made.
+#[derive(Default)]
+pub(crate) struct Watching {
+    /// Views with [`WATCHES_HOVER`].
+    hover: Cell<usize>,
+    /// Views with [`WATCHES_MOVES`].
+    moves: Cell<usize>,
+}
+
+impl Watching {
+    /// A view counted for `was` is from now on for `now`.
+    fn change(&self, was: u8, now: u8) {
+        let count = |views: &Cell<usize>, bit: u8| {
+            let with = views.get() + usize::from(now & bit != 0);
+            views.set(with - usize::from(was & bit != 0));
+        };
+        count(&self.hover, WATCHES_HOVER);
+        count(&self.moves, WATCHES_MOVES);
+    }
+
+    /// Counts nothing (the app stopped). Its views are gone but for `root`.
+    fn reset(&self, root: &NshView) {
+        root.state().watched.set(0);
+        self.hover.set(0);
+        self.moves.set(0);
+    }
 }
 
 /// Pointer state of one surface.
@@ -163,12 +198,9 @@ pub(crate) struct Input {
     /// scale it was at (GDK's is the gesture's own, from 1).
     pinch_listener: RefCell<WheelLatch<NshView>>,
     pinch_scale: std::cell::Cell<f32>,
-    /// Views that track `HOVERED` or listen to `onMouseEnter` /
-    /// `onMouseLeave` / `onMouseMove` (hover is only tested while there
+    /// The views the mouse is followed for (hover is only tested while there
     /// are).
-    hover_tracked: RefCell<FxHashSet<NodeId>>,
-    /// Views listening to `onMouseMove` or binding the mouse position.
-    mouse_tracked: RefCell<FxHashSet<NodeId>>,
+    watching: Watching,
     /// Views that are hovered now.
     hovered: RefCell<Vec<NshView>>,
     /// The link of a text the mouse is over, with its text view
@@ -426,8 +458,7 @@ pub(crate) fn reset(surface: &Surface) {
     input.latch.borrow_mut().take();
     input.wheel_listener.borrow_mut().clear();
     input.pinch_listener.borrow_mut().clear();
-    input.hover_tracked.borrow_mut().clear();
-    input.mouse_tracked.borrow_mut().clear();
+    input.watching.reset(&surface.root);
     input.hovered.borrow_mut().clear();
     input.link_hovered.borrow_mut().take();
     input.last_state.set(None);
@@ -462,25 +493,34 @@ fn hoverable(view: &NshView) -> bool {
 /// Whether the mouse over `view` is followed, by its styles and listeners;
 /// returns the listeners, read once for the caller too.
 fn update_hover_tracking(surface: &Surface, view: &NshView) -> nsh_core::EventMask {
-    let (id, events) = {
-        let state = view.state();
-        (state.id, state.events)
+    let (events, was, now) = {
+        let s = view.state();
+        let mut now = 0;
+        if input::hoverable(s.tracked, s.events) {
+            now |= WATCHES_HOVER;
+        }
+        if s.events.contains(EventKind::MouseMove) || s.events.mouse_values() {
+            now |= WATCHES_MOVES;
+        }
+        (s.events, s.watched.replace(now), now)
     };
-    if events.contains(EventKind::MouseMove) || events.mouse_values() {
-        surface.input.mouse_tracked.borrow_mut().insert(id);
-    } else {
-        surface.input.mouse_tracked.borrow_mut().remove(&id);
+    if was != now {
+        surface.input.watching.change(was, now);
     }
-    let mut tracked = surface.input.hover_tracked.borrow_mut();
-    if hoverable(view) {
-        tracked.insert(id);
-    } else {
-        tracked.remove(&id);
+    if now & WATCHES_HOVER == 0 {
         // Not hovered as far as anyone knows: picked again if hovering it
         // matters again under the pointer.
         surface.input.hovered.borrow_mut().retain(|v| v != view);
     }
     events
+}
+
+/// A view counted for `watched` is deleted. One that is only removed stays
+/// counted: it can come back, and the core does not repeat its events.
+pub(crate) fn deleted(surface: &Surface, watched: u8) {
+    if watched != 0 {
+        surface.input.watching.change(watched, 0);
+    }
 }
 
 /// Sets or clears interaction state `bit` of `view` and reports the
@@ -3623,7 +3663,7 @@ fn hover(surface: &Rc<Surface>, x: f32, y: f32, hit: Option<Hit>) {
             let (lx, ly) = local(surface, v, x, y);
             crate::scroll::grabs_thumb(v, lx, ly)
         });
-    if !input.hover_tracked.borrow().is_empty() || !input.hovered.borrow().is_empty() {
+    if input.watching.hover.get() != 0 || !input.hovered.borrow().is_empty() {
         let views = views.into_iter().filter(hoverable).collect();
         if set_hovered(surface, views, x, y) {
             surface.write_animations();
@@ -3868,7 +3908,7 @@ fn mouse_moved(surface: &Rc<Surface>, x: f32, y: f32, state: gdk::ModifierType, 
             tell_mouse(surface, view, EventKind::MouseMove, x, y, state);
         }
     }
-    if surface.input.mouse_tracked.borrow().is_empty() {
+    if surface.input.watching.moves.get() == 0 {
         return;
     }
     let hovered = input.hovered.borrow().clone();
@@ -5115,6 +5155,82 @@ mod tests {
         for button in [MouseButton::Left, MouseButton::Middle, MouseButton::Right] {
             assert_eq!(held_button(button_mask(button)), Some(button));
         }
+    }
+
+    #[test]
+    fn views_are_counted_for_the_mouse_until_they_are_deleted() {
+        use nsh_core::{EventMask, MountItem};
+
+        use crate::gtk_test::{apply, run, surface};
+
+        run(|| {
+            let surface = surface();
+            let counts = || {
+                let watching = &surface.input.watching;
+                (watching.hover.get(), watching.moves.get())
+            };
+            let create = |id| MountItem::Create {
+                id,
+                kind: ViewKind::View,
+            };
+            let insert = |id| MountItem::Insert {
+                parent: ROOT_ID,
+                child: id,
+                before: None,
+            };
+            let track = |id, states| MountItem::TrackStates { id, states };
+            let events = |id, kinds: &[EventKind], bound| {
+                let mut events = EventMask::default();
+                for &kind in kinds {
+                    events.set(kind, true);
+                }
+                events.set_mouse_values(bound);
+                MountItem::Events { id, events }
+            };
+            apply(
+                &surface,
+                &[
+                    create(2),
+                    create(4),
+                    create(6),
+                    create(8),
+                    track(2, HOVERED),
+                    events(4, &[EventKind::MouseMove], false),
+                    events(6, &[], true),
+                    insert(2),
+                    insert(4),
+                    insert(6),
+                    insert(8),
+                ],
+            );
+            assert_eq!(counts(), (3, 2));
+            // Said again, it is the same view.
+            apply(&surface, &[track(2, HOVERED), track(4, HOVERED)]);
+            assert_eq!(counts(), (3, 2));
+            // One reason fewer, and none.
+            apply(&surface, &[events(4, &[], false)]);
+            assert_eq!(counts(), (3, 1));
+            apply(&surface, &[track(4, 0)]);
+            assert_eq!(counts(), (2, 1));
+            // A removed view can come back, and nothing repeats its events.
+            apply(&surface, &[MountItem::Remove { id: 6 }]);
+            assert_eq!(counts(), (2, 1));
+            apply(&surface, &[insert(6)]);
+            assert_eq!(counts(), (2, 1));
+            let delete = |id| MountItem::Delete { id };
+            apply(&surface, &[delete(8), delete(6), delete(4)]);
+            assert_eq!(counts(), (1, 0));
+            apply(&surface, &[delete(2)]);
+            assert_eq!(counts(), (0, 0));
+
+            // The root view outlives the app: the next one starts at none.
+            apply(&surface, &[track(ROOT_ID, HOVERED)]);
+            assert_eq!(counts(), (1, 0));
+            super::reset(&surface);
+            assert_eq!(counts(), (0, 0));
+            apply(&surface, &[track(ROOT_ID, HOVERED)]);
+            assert_eq!(counts(), (1, 0));
+        });
     }
 
     #[test]

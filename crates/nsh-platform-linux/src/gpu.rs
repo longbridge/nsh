@@ -157,9 +157,6 @@ pub(crate) fn resized(surface: &Rc<Surface>, view: &NshView) {
 
 /// `view` was deleted: its renderer goes.
 pub(crate) fn deleted(surface: &Rc<Surface>, view: &NshView) {
-    if view.state().gpu.is_none() {
-        return;
-    }
     let mut gpu = surface.gpu.borrow_mut();
     gpu.shown
         .retain(|w| w.upgrade().is_some_and(|v| v != *view));

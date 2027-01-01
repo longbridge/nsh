@@ -250,6 +250,8 @@ pub(crate) struct ViewState {
     pub(crate) tracked: u16,
     /// Current interaction states (pressed, hovered, focused).
     pub(crate) states: u16,
+    /// What of the mouse it is counted for ([`crate::input::Watching`]).
+    pub(crate) watched: std::cell::Cell<u8>,
     /// Extra translation (sticky list cells, screen transitions).
     pub(crate) shift: (f32, f32),
     /// Extra opacity (press feedback, screen and modal transitions).
@@ -303,6 +305,7 @@ impl ViewState {
             props: Box::default(),
             tracked: 0,
             states: 0,
+            watched: Default::default(),
             shift: (0.0, 0.0),
             fade: 1.0,
             concealed: false,

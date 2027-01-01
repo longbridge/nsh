@@ -273,9 +273,14 @@ impl Mounter {
             }
             MountItem::Delete { id } => {
                 if let Some(view) = self.views.remove(*id) {
-                    if view.kind() == ViewKind::Scroll {
+                    let (kind, watched) = {
+                        let s = view.state();
+                        (s.kind, s.watched.get())
+                    };
+                    if kind == ViewKind::Scroll {
                         surface.moved_bars.borrow_mut().deleted(*id);
                     }
+                    crate::input::deleted(surface, watched);
                     crate::input::removed(surface, &view);
                     crate::key_focus::detached(surface, &view);
                     crate::text_input::removing(surface, &view);

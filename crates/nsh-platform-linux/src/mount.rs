@@ -287,15 +287,22 @@ impl Mounter {
                 crate::file_drop::deleted(surface, *id);
                 crate::navigation::deleted(surface, *id);
                 if let Some(view) = self.views.remove(id) {
-                    if view.kind() == ViewKind::Scroll {
+                    let (kind, watched, has_gpu) = {
+                        let s = view.state();
+                        (s.kind, s.watched.get(), s.gpu.is_some())
+                    };
+                    if kind == ViewKind::Scroll {
                         surface.moved_bars.borrow_mut().deleted(*id);
                     }
+                    crate::input::deleted(surface, watched);
                     crate::selectable_view::touched(surface, &view);
                     crate::input::removed(surface, &view);
                     crate::keyboard::ime_view_removed(surface, &view);
                     crate::native::deleted(surface, &view);
                     crate::shader::deleted(surface, &view);
-                    crate::gpu::deleted(surface, &view);
+                    if has_gpu {
+                        crate::gpu::deleted(surface, &view);
+                    }
                     let measured = view.is_measured();
                     // A removal animation detaches the view when it ends.
                     // One in a view that animates out leaves with it.
