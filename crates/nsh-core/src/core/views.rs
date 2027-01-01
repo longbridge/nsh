@@ -541,18 +541,35 @@ impl<M: TextEngine> Core<M> {
         id
     }
 
-    /// Sets what region `region`'s nodes go before. Whether what is last in
-    /// it has to follow ([`Self::follow_anchor`]).
-    fn set_region_anchor(&mut self, region: u32, anchor: Anchor) -> bool {
-        match self.components.regions.get_mut(&region) {
-            Some(state) if state.anchor != anchor => {
-                state.anchor = anchor;
-                state.children.last().is_some_and(|e| {
-                    // (A node is what goes before it.)
-                    !matches!(e.part, Part::Node | Part::Component(_) | Part::JsChild)
-                })
+    /// Sets what the nodes of region `region` of `inst`'s view go before. What
+    /// is last in it goes before that as well: a region, and what is last in
+    /// that one, or the JS children. Returns the region in which something
+    /// else has to follow ([`Self::follow_anchor`]).
+    fn set_region_anchor(
+        &mut self,
+        mut region: u32,
+        anchor: Anchor,
+        inst: &mut Instance,
+    ) -> Option<u32> {
+        loop {
+            let state = self.components.regions.get_mut(&region)?;
+            if state.anchor == anchor {
+                return None;
             }
-            _ => false,
+            state.anchor = anchor;
+            let last = state.children.last()?;
+            region = match last.part {
+                Part::Region(last) => last,
+                Part::Children => {
+                    if inst.children_are_at(last) {
+                        inst.children_at.go_before(anchor);
+                    }
+                    return None;
+                }
+                Part::Filled(_) | Part::Fill(_) | Part::Tooltip => return Some(region),
+                // (A node is what goes before it.)
+                _ => return None,
+            };
         }
     }
 
@@ -571,8 +588,8 @@ impl<M: TextEngine> Core<M> {
             let after = self.anchor_after(&children[i + 1..], host, inst, end);
             match e.part {
                 Part::Region(inner) => {
-                    if self.set_region_anchor(inner, after) {
-                        self.follow_anchor(inner, host, inst);
+                    if let Some(region) = self.set_region_anchor(inner, after, inst) {
+                        self.follow_anchor(region, host, inst);
                     }
                     break;
                 }
@@ -646,14 +663,10 @@ impl<M: TextEngine> Core<M> {
     #[cold]
     #[inline(never)]
     fn placed_with_children(&self, region: u32) -> Vec<NodeId> {
-        match self.components.regions.get(&region) {
-            Some(state) => self.rows_with_children(&state.children, state.host),
-            None => Vec::new(),
-        }
-    }
-
-    /// [`Self::placed_with_children`], of `rows` of the view of `host`.
-    fn rows_with_children(&self, rows: &[Expanded], host: NodeId) -> Vec<NodeId> {
+        let Some(state) = self.components.regions.get(&region) else {
+            return Vec::new();
+        };
+        let (rows, host) = (&state.children, state.host);
         let Some(inst) = self.components.instances.get(&host) else {
             return Vec::new();
         };
@@ -678,41 +691,58 @@ impl<M: TextEngine> Core<M> {
         nodes
     }
 
-    /// What follows the first `stay` rows of `region`, which stayed, when
-    /// those end right before `before`: only it is to be placed. (The JS
-    /// children in one of them may be many, and are not looked at.)
+    /// Whether the first `stay` rows of `region`, which stayed, end right
+    /// before `before`: then `nodes` (0 for the JS children) keeps only what
+    /// follows them, which is all there is to place. (The children may be
+    /// many, and are not looked at.)
     #[cold]
     #[inline(never)]
-    fn added_after_children(
+    fn keep_added(
         &self,
         region: u32,
         stay: usize,
         before: Option<NodeId>,
-    ) -> Option<Vec<NodeId>> {
-        let state = self.components.regions.get(&region)?;
-        let (rows, added) = state.children.split_at(stay);
-        let mut nodes = Vec::new();
-        for e in rows.iter().rev() {
-            self.add_placed(std::slice::from_ref(e), &mut nodes);
-            if !nodes.is_empty() {
-                break;
-            }
+        nodes: &mut Vec<NodeId>,
+    ) -> bool {
+        let Some(state) = self.components.regions.get(&region) else {
+            return false;
+        };
+        let mut kept = nodes.len();
+        for e in &state.children[stay..] {
+            kept -= match e.part {
+                Part::Children | Part::Filled(_) => return false,
+                Part::Region(_) | Part::Fill(_) => {
+                    let placed = self.placed(e);
+                    if placed.contains(&0) {
+                        return false;
+                    }
+                    placed.len()
+                }
+                _ => 1,
+            };
         }
-        let last = match nodes.pop()? {
+        let last = match kept.checked_sub(1).map(|at| nodes[at]) {
             // (Without any, what goes before them may be out of place.)
-            0 => {
-                let inst = self.components.instances.get(&state.host)?;
-                inst.js_children.iter().next_back().copied()?
+            Some(0) => {
+                let inst = self.components.instances.get(&state.host);
+                inst.and_then(|inst| inst.js_children.iter().next_back().copied())
             }
             last => last,
         };
-        let children = &self.nodes[self.key(state.parent).ok()? as usize].children;
-        let end = match before {
-            Some(id) => super::position_from_ends(children, &self.key(id).ok()?)?.0,
-            None => children.len(),
+        let there = || {
+            let children = &self.nodes[self.key(state.parent).ok()? as usize].children;
+            let end = match before {
+                Some(id) => super::position_from_ends(children, &self.key(id).ok()?)?.0,
+                None => children.len(),
+            };
+            let there = children[end.checked_sub(1)?];
+            Some(self.nodes[there as usize].id)
         };
-        let there = children[end.checked_sub(1)?];
-        (self.nodes[there as usize].id == last).then(|| self.rows_with_children(added, state.host))
+        if last.is_none() || last != there() {
+            return false;
+        }
+        nodes.drain(..kept);
+        true
     }
 
     /// The first node region `region` puts in its parent now, if any,
@@ -822,7 +852,7 @@ impl<M: TextEngine> Core<M> {
         for (i, e) in out.iter().enumerate() {
             if let Part::Region(region) = e.part {
                 let anchor = self.anchor_after(&out[i + 1..], host, inst, end);
-                if self.set_region_anchor(region, anchor) {
+                if let Some(region) = self.set_region_anchor(region, anchor, inst) {
                     self.follow_anchor(region, host, inst);
                 }
             }
@@ -1285,18 +1315,17 @@ impl<M: TextEngine> Core<M> {
         // (Resolved with the host's instance back: a region after this one
         // may hold its JS children.)
         let mut before = self.anchor_node(state.anchor, host);
-        let mut added = None;
+        let mut added = false;
         if with_children {
             if !nested {
                 if let Ok(key) = self.key(parent) {
                     self.flush_detached_node(key);
                 }
-                added = self.added_after_children(region, stay, before);
+                added = self.keep_added(region, stay, before, &mut nodes);
             }
-            nodes = match &mut added {
-                Some(added) => std::mem::take(added),
-                None => self.placed_with_children(region),
-            };
+            if !added {
+                nodes = self.placed_with_children(region);
+            }
         }
         if nested {
             self.place_in_nested(parent, &nodes, before);
@@ -1336,7 +1365,7 @@ impl<M: TextEngine> Core<M> {
         // would go before the one placed last and move every node placed
         // so far: n rows moved n²/2 children.
         // (Not those added after rows that stay, which go as below.)
-        if added.is_none()
+        if !added
             && nodes.iter().all(|&id| {
                 self.key(id)
                     .is_ok_and(|k| self.nodes[k as usize].parent == NO_KEY)
@@ -1620,9 +1649,9 @@ impl<M: TextEngine> Core<M> {
                 Part::Region(prev_region) => {
                     let prev = self.components.regions.get(&prev_region);
                     if prev.is_some_and(|prev| prev.anchor == Anchor::Node(old_id))
-                        && self.set_region_anchor(prev_region, new_anchor)
+                        && let Some(region) = self.set_region_anchor(prev_region, new_anchor, inst)
                     {
-                        self.follow_anchor(prev_region, host, inst);
+                        self.follow_anchor(region, host, inst);
                     }
                     break;
                 }

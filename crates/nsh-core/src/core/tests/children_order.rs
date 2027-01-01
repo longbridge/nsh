@@ -1868,7 +1868,7 @@ fn Folds(props: LazyGroupProps) -> impl IntoElement {
     let pages = signal(0);
     PAGES.with(|s| s.set(Some(pages)));
     view().test_id("row").child(when(
-        move || pages.get() % 2 == 0,
+        move || pages.get().is_multiple_of(2),
         move || view().children_each(props.children.get(), |child, _| child),
     ))
 }
