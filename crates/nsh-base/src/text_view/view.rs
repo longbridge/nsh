@@ -30,7 +30,7 @@ use crate::{
     link_hint::{HintAt, link_hint},
     menu_button::{MenuButtonItem, desktop_items},
     terminal::is_terminal,
-    theme::theme,
+    theme::{Theme, theme},
 };
 
 /// The props of [`TextView`].
@@ -411,6 +411,9 @@ pub(super) struct RowsShown {
     /// The texts holding each search match the view draws, by the match's
     /// place: what `revealRange` brings into view.
     found: std::cell::RefCell<std::collections::HashMap<u32, ElementRef>>,
+    /// The style of the code blocks' actions, and the theme it was made
+    /// with. One for them all: a document can have hundreds.
+    action_style: std::cell::RefCell<Option<(std::sync::Arc<Theme>, StyleRefinement)>>,
     roots: std::cell::RefCell<std::collections::HashMap<usize, ElementRef>>,
     /// iOS and Android: a block shown so far has a link (only blocks that
     /// changed are looked into).
@@ -629,6 +632,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
         props,
         os,
         found: Default::default(),
+        action_style: Default::default(),
         roots: Default::default(),
         links: Default::default(),
     });
@@ -2334,6 +2338,33 @@ impl Cx {
             .into_element()
     }
 
+    /// The style of the button around a code block's action.
+    fn code_action_style(&self) -> StyleRefinement {
+        let theme = theme();
+        let mut made = self.rows.action_style.borrow_mut();
+        if let Some((of, style)) = &*made
+            && std::sync::Arc::ptr_eq(of, &theme)
+        {
+            return style.clone();
+        }
+        let hovered = theme.foreground.opacity(0.08);
+        let pressed = theme.foreground.opacity(0.14);
+        let ring = theme.ring;
+        let style = view()
+            .min_w(px(24.0))
+            .h(px(24.0))
+            .px(px(5.0))
+            .rounded(px(6.0))
+            .items_center()
+            .justify_center()
+            .hover(|s| s.bg(hovered))
+            .active(|s| s.bg(pressed))
+            .focus_visible(|s| s.outline(px(2.0)).outline_color(ring))
+            .style()
+            .clone();
+        made.insert((theme, style)).1.clone()
+    }
+
     /// A code block's action: a ghost button (its background shows while
     /// hovered or pressed) around the action's icon.
     fn code_action(
@@ -2360,24 +2391,14 @@ impl Cx {
                 .into_element()
         };
         let id = action.id.clone();
-        let hovered = theme().foreground.opacity(0.08);
-        let pressed = theme().foreground.opacity(0.14);
-        let ring = theme().ring;
         // The button looks 24 x 24; its press area reaches the
         // accessibility floor around it: 44 points on touch, 28 for a
         // pointer. Slop never takes a press from a neighbor's frame.
         let slop = px(if is_desktop() { 2.0 } else { 10.0 });
-        view()
-            .min_w(px(24.0))
-            .h(px(24.0))
-            .px(px(5.0))
-            .rounded(px(6.0))
+        let mut button = view();
+        *button.style() = self.code_action_style();
+        button
             .hit_slop(Edges::all(slop))
-            .items_center()
-            .justify_center()
-            .hover(|s| s.bg(hovered))
-            .active(|s| s.bg(pressed))
-            .focus_visible(|s| s.outline(px(2.0)).outline_color(ring))
             .role(AccessibilityRole::Button)
             .label(label)
             .on_press(move || {

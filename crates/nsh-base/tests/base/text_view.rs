@@ -193,6 +193,52 @@ fn code_block_actions_show_while_the_keyboard_is_on_them() {
     assert_eq!(shown(), (1, true, false));
 }
 
+/// Two code blocks with an action, and a theme with a ring of its own once
+/// pressed.
+#[component]
+fn ThemedActions() -> impl IntoElement {
+    view()
+        .child(
+            text_view()
+                .markdown("```\none\n```\n\n```\ntwo\n```")
+                .code_block_actions(vec![nsh_base::TextViewCodeAction::new("run").with_label("Run")]),
+        )
+        .child(view().child(text("Theme")).on_press(|| {
+            let json = r##"{ "cssVars": { "light": { "ring": "#ff0000" }, "dark": { "ring": "#ff0000" } } }"##;
+            nsh_core::element::set_tokens(nsh_base::tokens_of(Some(json)).unwrap());
+        }))
+}
+
+#[test]
+fn code_block_actions_take_a_new_theme() {
+    let rings: Arc<Mutex<Vec<Color>>> = Arc::default();
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<ThemedActions>());
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).unwrap();
+    let log = rings.clone();
+    app.observe(move |_: &str, batch: &nsh_core::MountBatch| {
+        for item in &batch.items {
+            if let MountItem::ViewStyle { style, .. } = item
+                && style.outline.width > px(0.0)
+            {
+                log.lock().unwrap().push(style.outline.color);
+            }
+        }
+    });
+    app.wait_for("two").unwrap();
+    let red = Color(0xff00_00ff);
+    app.press_key("tab").unwrap();
+    assert!(!rings.lock().unwrap().is_empty());
+    assert!(!rings.lock().unwrap().contains(&red));
+    app.press("Theme").unwrap();
+    rings.lock().unwrap().clear();
+    app.press_key("tab").unwrap();
+    app.press_key("tab").unwrap();
+    assert!(!rings.lock().unwrap().is_empty());
+    assert!(rings.lock().unwrap().iter().all(|&c| c == red));
+}
+
 #[test]
 fn code_content_that_does_not_spell_the_code_is_ignored() {
     let mut app = Headless::start(EngineConfig::new(
