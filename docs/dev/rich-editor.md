@@ -331,10 +331,12 @@ marks (origin `Input`). A change that deletes and types at once (autocorrect, a 
 of the text it deletes when the caret's textblock reads that text there (`sink_replace`), as ProseMirror applies a DOM
 text change: `handle_text_input` with its range, else `insert_text` over it, which keeps the replaced text's marks
 (`marks_across`), the caret after the new text. Replayed as Backspaces and typing, a bold word corrected whole would
-take the marks before it. iOS says what a correction replaces (`onKeyPress`'s `key`, the new text, with `start` and
-`end`), and a text that bears that out is read against the text the sink was set to (`is_replacement`): a correction
-at its start can share nothing with it ("i" to "I"), and read from the texts alone, as typed into the text the
-platform reported before the sink was set, would go in after the word ("iI"). UIKit reports the caret after the new
+take the marks before it. What the two texts end with before the caret stays, with its marks: iOS corrects a word also as
+a tap further along the line moves the caret, in the text the sink is set to for the new caret. iOS says what a
+correction replaces (`onKeyPress`'s `key`, the new text, with `start` and `end`), and a text that bears that out is read
+against the text the sink was set to (`is_replacement`): a correction at its start can share nothing with it ("i" to
+"I"), and read from the texts alone, as typed into the text the platform reported before the sink was set, would go in
+after the word ("iI"). UIKit reports the caret after the new
 text before that text, which the engine can take a turn later: the editor does not follow it (`sink_selection`), as
 for a correction that shortens the word it falls inside the old word, and the change read there would leave the caret
 before the word's end ("helllo" to "hell|o"). The caret of an announced edit is skipped only until the edit's text, the
