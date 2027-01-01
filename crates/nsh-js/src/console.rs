@@ -80,8 +80,12 @@ pub(crate) fn format_value(value: &Value<'_>, out: &mut String) -> Result<()> {
 /// How many bytes `value` stands for when they are a large file's.
 #[cfg(not(target_arch = "wasm32"))]
 fn file_length(value: &Value<'_>) -> Option<u64> {
-    let pieces = crate::web::file_bytes::pieces(value.ctx().as_raw().as_ptr(), value.as_raw());
-    pieces.map(|pieces| pieces.len())
+    let cx = value.ctx().as_raw().as_ptr();
+    // A context without a host has no such bytes.
+    if crate::state::state(cx).is_null() {
+        return None;
+    }
+    crate::web::file_bytes::pieces(cx, value.as_raw()).map(|pieces| pieces.len())
 }
 
 fn push_coerced(value: &Value<'_>, out: &mut String) -> Result<()> {
