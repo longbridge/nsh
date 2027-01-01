@@ -39,6 +39,7 @@ use super::{
     buffer::{Bias, Buffer, Change, LineSpan, map_offset},
     diagnostics::{self, Mark},
     fold::FoldRange,
+    fold_set::{self, LineChange},
     line_break::{self, text_break},
     state::Font,
     types::RowLayout,
@@ -637,9 +638,16 @@ impl DisplayMap {
         self.build_tops();
     }
 
+    /// What `changes` (the edit `buffer` just took) replaced, by lines:
+    /// asked before [`Self::edited`], while the rows are still of the text
+    /// before it.
+    pub(crate) fn line_changes(&self, buffer: &Buffer, changes: &[Change]) -> Vec<LineChange> {
+        fold_set::line_changes(&self.rope, buffer, changes)
+    }
+
     /// Lays out again only the lines of `span` (`LineSpan` from the
-    /// buffer), shifting the rows after it; folds whose lines changed are
-    /// dropped (their lines show again), those after the span shifted.
+    /// buffer), shifting the rows after it; folds the edit cut into are
+    /// dropped (their lines show again), the others keep to their lines.
     /// `changes` are the edit's.
     pub(crate) fn edited(&mut self, buffer: &Buffer, span: LineSpan, changes: &[Change]) {
         let rope = buffer.rope();
@@ -661,9 +669,12 @@ impl DisplayMap {
         let delta = new_count as isize - old_count as isize;
 
         // The old lines `a..b` are laid out again: the span's, and the
-        // whole of every fold it touches.
+        // whole of every fold it touches. The span covers all there is
+        // between the first change and the last, so such a fold stays when
+        // none of them cut into its text.
         let (mut a, mut b) = (first, first + old_count);
         let mut folds = Vec::with_capacity(self.folds.len());
+        let mut lines = None;
         for fold in &self.folds {
             if fold.end < first {
                 folds.push(*fold);
@@ -675,12 +686,14 @@ impl DisplayMap {
             } else {
                 a = a.min(fold.start);
                 b = b.max(fold.end + 1);
+                let lines = lines.get_or_insert_with(|| self.line_changes(buffer, changes));
+                folds.extend(fold_set::edited(*fold, lines));
             }
         }
         self.folds = folds;
 
-        // Neither `a` nor `b` is hidden: folds kept end before the span or
-        // start after it, and folds do not overlap.
+        // Neither `a` nor `b` is hidden: a fold touching the span is in
+        // `a..b` whole, and folds do not overlap.
         let mut r0 = self.line_rows[a];
         let mut r1 = if b < old_lines {
             self.line_rows[b]
@@ -700,6 +713,8 @@ impl DisplayMap {
                 laid
             }
             None => {
+                let kept = self.folds.partition_point(|f| f.start < a)
+                    ..self.folds.partition_point(|f| f.start < new_b);
                 let mut laid = Laid::default();
                 layout_lines(
                     &self.fonts,
@@ -707,7 +722,7 @@ impl DisplayMap {
                     rope,
                     a..new_b,
                     buffer.line_start(a),
-                    &[],
+                    &self.folds[kept],
                     r0,
                     &mut laid,
                     &mut self.scratch,
@@ -2732,13 +2747,12 @@ mod tests {
     }
 
     fn edit(buffer: &mut Buffer, map: &mut DisplayMap, range: Range<usize>, text: &str) {
+        edit_all(buffer, map, vec![(range, text.to_string())]);
+    }
+
+    fn edit_all(buffer: &mut Buffer, map: &mut DisplayMap, edits: Vec<(Range<usize>, String)>) {
         let selections = Selections::default();
-        let changes = buffer.edit(
-            vec![(range, text.to_string())],
-            &selections,
-            &selections,
-            EditKind::Other,
-        );
+        let changes = buffer.edit(edits, &selections, &selections, EditKind::Other);
         let span = buffer.last_line_span().expect("a span");
         map.edited(buffer, span, &changes);
     }
@@ -3433,6 +3447,130 @@ mod tests {
         edit(&mut buffer, &mut map, start..end, "");
         assert_eq!(map.folds(), &[]);
         assert_same_as_rebuilt(&map, &buffer);
+    }
+
+    #[test]
+    fn edits_around_folds_keep_them() {
+        let text = "l0\nl1\nl2\nl3\nl4\nl5\nl6";
+        for wrap in [None, Some(50.0)] {
+            let start = || {
+                let buffer = Buffer::new(text);
+                let map = map(&buffer, wrap, vec![fold(1, 2), fold(4, 5)]);
+                (buffer, map)
+            };
+            // Typing and line breaks on lines 0, 3 and 6, the folds between
+            // them, and taking them back.
+            for (typed, folds) in [
+                ("words", [fold(1, 2), fold(4, 5)]),
+                ("\n", [fold(2, 3), fold(6, 7)]),
+            ] {
+                let (mut buffer, mut map) = start();
+                let edits = [0, 3, 6].map(|line| {
+                    let at = buffer.line_end(line);
+                    (at..at, typed.to_string())
+                });
+                edit_all(&mut buffer, &mut map, edits.to_vec());
+                assert_eq!(map.folds(), &folds);
+                assert_same_as_rebuilt(&map, &buffer);
+                let (changes, _) = buffer.undo().expect("a step");
+                let span = buffer.last_line_span().expect("a span");
+                map.edited(&buffer, span, &changes);
+                assert_eq!(map.folds(), &[fold(1, 2), fold(4, 5)]);
+                assert_same_as_rebuilt(&map, &buffer);
+            }
+            // The line above a fold deleted, and one put there.
+            let (mut buffer, mut map) = start();
+            edit(&mut buffer, &mut map, 0..3, "");
+            assert_eq!(map.folds(), &[fold(0, 1), fold(3, 4)]);
+            assert_same_as_rebuilt(&map, &buffer);
+            edit(&mut buffer, &mut map, 0..0, "l0\n");
+            assert_eq!(map.folds(), &[fold(1, 2), fold(4, 5)]);
+            assert_same_as_rebuilt(&map, &buffer);
+            // The line below the last fold deleted, with the break before it.
+            let (from, to) = (buffer.line_end(5), buffer.len());
+            edit(&mut buffer, &mut map, from..to, "");
+            assert_eq!(map.folds(), &[fold(1, 2), fold(4, 5)]);
+            assert_same_as_rebuilt(&map, &buffer);
+            // Edits on both sides of the first fold and in the second one.
+            let (mut buffer, mut map) = start();
+            let edits = [0, 3, 5].map(|line| {
+                let at = buffer.line_end(line);
+                (at..at, "x".to_string())
+            });
+            edit_all(&mut buffer, &mut map, edits.to_vec());
+            assert_eq!(map.folds(), &[fold(1, 2)]);
+            assert_same_as_rebuilt(&map, &buffer);
+        }
+    }
+
+    #[test]
+    fn random_edits_around_folds_lay_out_what_a_rebuild_does() {
+        let pool = ["", "x", "\n", "a b c d\ne", "new\n", "\nnew", "\n\n"];
+        let mut seed = 0x9e37_79b9_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as usize
+        };
+        let (mut kept, mut dropped) = (0, 0);
+        for wrap in [None, Some(50.0)] {
+            for _ in 0..300 {
+                let lines = next() % 14 + 2;
+                let text: Vec<&str> = (0..lines)
+                    .map(|_| ["", "ab", "two words", "中文"][next() % 4])
+                    .collect();
+                let mut buffer = Buffer::new(&text.join("\n"));
+                let mut folds = Vec::new();
+                let mut line = next() % 3;
+                while line + 1 < lines {
+                    let end = (line + 1 + next() % 3).min(lines - 1);
+                    folds.push(fold(line, end));
+                    line = end + 1 + next() % 3;
+                }
+                let mut map = map(&buffer, wrap, folds);
+                for _ in 0..4 {
+                    let len = buffer.len();
+                    let mut edits = Vec::new();
+                    let mut at = 0;
+                    for _ in 0..next() % 3 + 1 {
+                        let from = buffer.clip((at + next() % 12).min(len));
+                        let to = buffer
+                            .clip((from + next() % 9 * (next() % 2)).min(len))
+                            .max(from);
+                        edits.push((from..to, pool[next() % pool.len()].to_string()));
+                        at = to + 1;
+                    }
+                    let texts = |buffer: &Buffer, map: &DisplayMap| -> Vec<String> {
+                        map.folds()
+                            .iter()
+                            .map(|f| {
+                                buffer.slice(buffer.line_start(f.start)..buffer.line_end(f.end))
+                            })
+                            .collect()
+                    };
+                    let before = texts(&buffer, &map);
+                    let selections = Selections::default();
+                    let changes = buffer.edit(edits, &selections, &selections, EditKind::Other);
+                    if changes.is_empty() {
+                        continue;
+                    }
+                    let span = buffer.last_line_span().expect("a span");
+                    map.edited(&buffer, span, &changes);
+                    assert_same_as_rebuilt(&map, &buffer);
+                    // The folds left are on the text they were on.
+                    let after = texts(&buffer, &map);
+                    let mut rest = before.iter();
+                    assert!(after.iter().all(|text| rest.any(|was| was == text)));
+                    kept += after.len();
+                    dropped += before.len() - after.len();
+                }
+            }
+        }
+        assert!(
+            kept > 100 && dropped > 100,
+            "{kept} kept, {dropped} dropped"
+        );
     }
 
     #[test]
