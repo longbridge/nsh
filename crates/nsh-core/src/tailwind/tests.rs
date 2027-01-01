@@ -1063,6 +1063,25 @@ fn cursors_keep_their_shapes() {
     use crate::style::StyleValue;
 
     for (name, expected) in [
+        ("auto", Cursor::Auto),
+        ("default", Cursor::Default),
+        ("none", Cursor::None),
+        ("context-menu", Cursor::ContextMenu),
+        ("pointer", Cursor::Pointer),
+        ("wait", Cursor::Wait),
+        ("progress", Cursor::Progress),
+        ("help", Cursor::Help),
+        ("cell", Cursor::Cell),
+        ("crosshair", Cursor::Crosshair),
+        ("alias", Cursor::Alias),
+        ("copy", Cursor::Copy),
+        ("no-drop", Cursor::NoDrop),
+        ("not-allowed", Cursor::NotAllowed),
+        ("grab", Cursor::Grab),
+        ("grabbing", Cursor::Grabbing),
+        ("all-scroll", Cursor::AllScroll),
+        ("zoom-in", Cursor::ZoomIn),
+        ("zoom-out", Cursor::ZoomOut),
         ("nwse-resize", Cursor::NwseResize),
         ("nw-resize", Cursor::NwResize),
         ("se-resize", Cursor::SeResize),
@@ -1094,6 +1113,7 @@ fn cursors_keep_their_shapes() {
             expected,
             "arbitrary {name}"
         );
+        assert_eq!(expected.name(), name);
         assert_eq!(Cursor::parse(expected.name()), Some(expected));
     }
 }
@@ -2320,7 +2340,7 @@ fn placeholder_and_props() {
         Some(crate::props::PointerEvents::None)
     );
     assert_eq!(
-        style.pending.object_fit,
+        style.pending.image_fit.object_fit,
         Some(crate::ops::ResizeMode::Contain)
     );
     assert_eq!(props.selectable, Some(false));
@@ -2329,6 +2349,7 @@ fn placeholder_and_props() {
         styled_with(c, ClassEnvironment::default(), (390.0, 844.0), 0)
             .0
             .pending
+            .image_fit
             .object_fit
     };
     assert_eq!(resize("object-none"), Some(crate::ops::ResizeMode::Center));
@@ -3052,7 +3073,7 @@ fn object_positions() {
         0,
     );
     assert_eq!(
-        style.pending.object_fit,
+        style.pending.image_fit.object_fit,
         Some(crate::ops::ResizeMode::Cover)
     );
     assert_eq!(style.view.object_position, at("object-top"));

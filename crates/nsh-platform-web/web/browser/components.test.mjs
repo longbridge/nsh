@@ -18,14 +18,21 @@ test("TSX event handlers mark the component as listened and clear it on cleanup"
   let next = 1;
   const dom = { rt: { element: () => ({ id: next++ }), prop() {} } };
   const components = createComponents((op, args) => calls.push([op, args]), {}, reactive, dom, () => {});
-  const spec = { name: "Slider", id: 0, props: [], events: ["change"], methods: [], hostProps: [] };
+  const events = ["change", "changeEnd", ...Array.from({ length: 20 }, (_, i) => `later${i}`)];
+  const spec = { name: "Slider", id: 0, props: [], events, methods: [], hostProps: [] };
   const Slider = components.make(spec, () => {});
   const listened = () => calls.filter(([op]) => op === 316).map(([, [node, on]]) => [node.id, on]);
 
   const node = Slider({ onChange() {} });
-  assert.deepEqual(listened(), [[node.id, true]]);
+  assert.deepEqual(listened(), [[node.id, 1]]);
   for (const fn of cleanups) fn();
-  assert.deepEqual(listened(), [[node.id, true], [node.id, false]]);
+  assert.deepEqual(listened(), [[node.id, 1], [node.id, 0]]);
+
+  // A bit per event; those past the last bit share it. One given as
+  // `undefined` may become a function later, so it counts.
+  calls.length = 0;
+  const other = Slider({ onChangeEnd: undefined, onLater18() {} });
+  assert.deepEqual(listened(), [[other.id, 2 ** 15 + 2]]);
 
   calls.length = 0;
   Slider({});
@@ -157,6 +164,51 @@ test("each write of a component wakes the engine", () => {
   for (const fn of cleanups) fn();
   assert.deepEqual(log, [316, "wake"]);
 });
+
+// The core measures a list cell once the content JS renders for it arrives: a
+// function that throws has to answer too, with nothing.
+for (const held of [false, true]) {
+  test(`a ${held ? "held" : "prop's"} render function that throws leaves an empty holder until its next value`, () => {
+    const values = { nodes: new Map() };
+    const removed = [], disposed = [];
+    let next = 2, roots = 0;
+    const invoke = (op, args) => { if (op === 306) removed.push(args[1]); };
+    const reactive = {
+      getOwner: () => null, cleanup() {}, renderEffect: fn => fn(), computed: fn => fn, untracked: fn => fn(),
+      runWithOwner: (_, fn) => fn(), protect: fn => fn(),
+      signal: value => Object.assign(() => value, { set: next => { value = next; } }),
+      root: fn => { const id = ++roots; return fn(() => disposed.push(id)); },
+    };
+    const rt = {
+      element: tag => {
+        const node = { id: next++, tag, children: [] };
+        values.nodes.set(node.id, new WeakRef(node));
+        return node;
+      },
+      prop: (node, name, value) => { node[name] = value; },
+      insert: (node, value) => node.children.push(value),
+      append: (node, child) => node.children.push(child),
+    };
+    const components = createComponents(invoke, values, reactive, { rt }, () => {});
+    const draw = held ? props => label(props.label) : value => label(value.label);
+    const label = text => { if (text === "boom") throw new Error("cannot draw"); return text; };
+    const spec = { name: "Cards", id: 0, props: [], events: [], methods: [], hostProps: [] };
+    const host = components.make(spec, () => {})({ renderItem: draw });
+    const render = text => components.render(host.id, "renderItem", "a", { label: text }, false, false, held ? draw : undefined, false);
+
+    assert.throws(() => render("boom"), /cannot draw/);
+    const [empty] = host.children;
+    assert.deepEqual([host.children.length, empty.componentRender, empty.children], [1, "renderItem\x1fa", []]);
+    assert.deepEqual(disposed, [1]);
+
+    render("Apple");
+    const drawn = host.children.at(-1);
+    assert.deepEqual([removed, drawn.componentRender, drawn.children], [[empty], "renderItem\x1fa", ["Apple"]]);
+
+    components.unrender(host.id, "renderItem", "a");
+    assert.deepEqual(removed, [empty, drawn]);
+  });
+}
 
 function listHarness() {
   const values = { nodeIds: new WeakMap(), nodes: new Map(), signals: new Set(), memos: new Set() };

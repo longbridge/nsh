@@ -414,6 +414,32 @@ const { version, build, development } = appInfo();
 export const About = () => <Text>{`${version} (${build})${development ? " · dev" : ""}`}</Text>;
 ```
 
+## runtimeInfo
+
+```ts
+function runtimeInfo(): RuntimeInfo;
+
+interface RuntimeInfo {
+  version: string;
+  engine: "quickjs" | "nshs" | "browser" | null;
+  engineVersion: string | null;
+}
+```
+
+The runtime that runs the app: `version` is NSH's, `engine` the JS engine that runs the app's code and `engineVersion`
+that engine's own version, `null` in browsers. It reports what runs the app now, whichever command built or started it,
+so it is worth a line in bug reports and logs. A later release may add engines: give a `switch` a `default`.
+`engine` is `"nshs"` for an app run with [`--nshs`](../docs/nshs.md). Rust: `runtime_info()`, whose `engine` is `None`
+in an app written in Rust only.
+
+```tsx
+import { runtimeInfo } from "nsh";
+
+const { version, engine, engineVersion } = runtimeInfo();
+
+console.log(`NSH ${version}, ${engine} ${engineVersion ?? ""}`);
+```
+
 ## View, Text, Scroll, Overlay
 
 ```ts
@@ -460,7 +486,8 @@ renders (`cx.insets()` in Rust), the values of the `safe-area-inset-*` variables
 `reservedRegions()` lists the parts of the surface the device reserves inside the safe area
 (`reserved_regions()` in Rust), as a reactive `readonly ReservedRegion[]`. Each region has a `kind`,
 `"division"` where the display divides (a fold) or `"occlusion"` where something covers it (a camera), and
-`bounds` in the surface's points, including the margin interactive content keeps from it. The list is empty
+`bounds` in the surface's points: on iOS with the margin interactive content keeps from it, on Android the fold as
+the host gives it, without a margin. The list is empty
 where the platform reports none. See
 [Reserved regions](../docs/device-and-environment.md#reserved-regions).
 
@@ -2047,7 +2074,7 @@ order, or `[]`: the same URLs a [file drop](../elements/view.md#desktop-file-dro
 Parse a URL to get its path. On iOS and Android, which put a file's contents on the clipboard rather than its path (on
 Android as `content:` URIs, the image `writeImage` put there among them), the URLs are of copies in the app's temporary
 or cache directory. On iOS a picture, such as a photo copied in Photos, is an image rather than a file: read it with
-[`Clipboard.readImage`](#clipboard-readimage).
+[`Clipboard.readImage`](#clipboardreadimage).
 
 ```tsx tabs
 const files = await Clipboard.readFiles();
@@ -2343,6 +2370,25 @@ Rust code calls `request_notification_permission`, `show_notification`, `close_n
 shows while the app is in front as it does behind it. Showing another with the same `id` replaces it, and
 `Notifications.close(id)` removes it.
 
+`subtitle` is a line between the title and the text, such as a message's subject: the title says who, the subtitle what
+about, and the text how it begins.
+
+```tsx
+await Notifications.show({ id: "chat:42", title: "Ada", subtitle: "Dinner tonight", body: "Are you coming?" });
+```
+
+```rust
+show_notification(Notification::new("chat:42", "Ada", "Are you coming?").subtitle("Dinner tonight")).await;
+```
+
+| Platform | Where the subtitle shows |
+| --- | --- |
+| macOS, iOS | The system's own line for it, under the title |
+| Android | The first line of the text. In bold up to Android 14; later versions show the text in one style |
+| Windows | A line of its own, in the style of the text |
+| Linux | The first line of the text, in bold where the notification daemon reads markup (its `body-markup` capability) |
+| Web | The first line of the text |
+
 `silent: true` shows it without a sound or vibration, as the web's `Notification` does; by default it plays the
 system's sound. Apple platforms show it with no sound, Android in a group that does not alert (no sound, vibration or
 pop-up banner), Windows with a silent toast, Linux with the daemon's `suppress-sound` hint, and the web passes `silent`
@@ -2353,8 +2399,8 @@ await Notifications.show({ id: "sync", title: "Synced", body: "12 new photos", s
 ```
 
 `sound` plays a sound the app ships instead of the system's default, so the user tells the app's notifications apart
-(a new customer message, say); `silent: true` wins over it. Name a bundled asset, by its path or an imported sound.
-`nsh package` copies the app's sounds where the system plays them from: Apple platforms play `.caf`, `.aiff` and `.wav`
+(a new customer message, say); `silent: true` wins over it. Name a bundled asset, by its path or an imported sound;
+a path that leaves the app's assets rejects with a `RangeError`. `nsh package` copies the app's sounds where the system plays them from: Apple platforms play `.caf`, `.aiff` and `.wav`
 files of at most 30 s from `Library/Sounds`, found by file name, so give each sound its own file name; Android plays
 `.ogg`, `.mp3` and `.wav` raw resources, one notification channel per sound, whose sound the user can change in the
 system's settings; Linux passes the file to the daemon (`sound-file`). Windows (an unpackaged app), the web, and a
@@ -2545,9 +2591,21 @@ video player so system transport controls show the matching play or pause button
 
 ### MediaSession.setActionHandler
 
-`MediaSession.setActionHandler(action, handler)` registers or clears (`null`) the callback for `"play"`, `"pause"` or
-`"stop"`. Registering another handler for the same action replaces the previous one. Clearing every handler alongside
-`metadata = null` and `playbackState = "none"` releases the platform media session.
+`MediaSession.setActionHandler(action, handler)` registers or clears (`null`) the callback for `"play"`, `"pause"`,
+`"stop"`, `"nexttrack"` or `"previoustrack"`. Registering another handler for the same action replaces the previous
+one. Clearing every handler alongside `metadata = null` and `playbackState = "none"` releases the platform media session.
+
+The app decides what “previous” does and when each track control is available. Update both handlers when
+the queue or current track changes. For example, pass `null` for next at the end of the queue.
+
+```tsx
+MediaSession.setActionHandler("nexttrack", hasNext ? playNext : null);
+MediaSession.setActionHandler("previoustrack", hasPrevious ? playPrevious : null);
+```
+
+Rust uses `MediaSessionAction::NextTrack` and `MediaSessionAction::PreviousTrack` with the same handler functions.
+On Android, the compact notification shows previous, play or pause, and next when all three are available.
+Stop remains available in the expanded notification if registered.
 
 ## UrlScheme
 
@@ -2827,7 +2885,11 @@ and `play()` fail with `"unavailable"`. Rust code calls `load_sound` and `audio_
 imports `Sound` and `AudioPlayer` from `nsh`.
 
 On Android a player pauses when the headphones are unplugged or a Bluetooth headset disconnects: its `state` becomes
-`"paused"`, and `play()` goes on.
+`"paused"`, and `play()` goes on. It holds the audio focus while it plays: when another app takes it for a while (a
+call, a navigation prompt) the player pauses, and plays on once the focus comes back. Where Android refuses it the
+focus, as during a call, `play()` leaves it `"paused"`, and its promise waits until the player plays. In the
+background, where Android 15 refuses the focus to every app without a foreground service, `play()` still plays, so a
+playlist goes on to its next track.
 
 ```tsx tabs
 import { AudioPlayer, Sound } from "nsh";
@@ -3469,7 +3531,7 @@ keymap.label(keymap.keystrokesFor("workspace::Search")[0]); // show an action's 
 - **Built-in contexts.** The default tables cover every built-in component: `Editor` (and `Editor && completing`), `TextField`, `RichEditor`, `Slider`, `NumberInput`, `TimeField`, `Tabs`, `Select`, `Combobox`, `Listbox`, `Tree`, `DataTable`, `Calendar`, `EmojiPicker`, `Menu`, `MenuBar`, `CommandPalette`, and `Dialog`, `Popover`, `Sheet`, `Tooltip` (Escape is `overlay::Dismiss`, so it can be unbound per context). Each platform keeps its own conventions: macOS uses Command and arrow combinations (`cmd+left` for line start, `ctrl+cmd+e` for rename) and no function keys; Windows and Linux use `home`, `ctrl+home`, `f2` and `f12`.
 - **Overrides.** Tables load in order. The same keystroke in the same context, loaded later, rebinds it; `null` unbinds it.
 - **Contexts.** A section's `context` is a predicate tested against the key contexts of the focused element and its ancestors, innermost first: a name (`Editor`), `!`, `&&`, `||`, `key == value`, `key != value` and parentheses. The innermost context with a binding of the keystroke decides, even when it unbinds it; bindings without a context belong to the root and come last.
-- **Reading keys.** `keymap.keystrokesFor(name)` returns the keystrokes that run the action at the root, in the order they were bound (the defaults, the tables loaded and `bind` calls), written as `ActionEvent.keystroke` writes them (`"cmd+shift+k"`), or an empty array; pass one to `keymap.label` to show it in a menu or hint.
+- **Reading keys.** `keymap.keystrokesFor(name)` returns the keystrokes that run the action at the root, in the order they were bound (the defaults, the tables loaded and `bind` calls), written as `ActionEvent.keystroke` writes them (`"shift+cmd+k"`), or an empty array; pass one to `keymap.label` to show it in a menu or hint.
 - **Arguments.** An action is its name or `[name, args]`; the handler gets `{ action, args, keystroke }`.
 
 > [!NOTE]
@@ -3579,6 +3641,8 @@ Use `mod` for an app's own shortcuts: it is the key each platform's apps use for
 The key is a letter, digit or punctuation key, written as the character it types on a US keyboard without Shift (`k`, `1`, `,`, `/`, `[`; `"shift+/"` for `?`, `"shift+k"` for Shift+K), or a name: `plus` (the `=` / `+` key, also written `=`), `minus` (also `-`), `space`, `enter` (`return`), `escape` (`esc`), `tab`, `backspace`, `delete` (`del`), `insert`, the arrows `up`, `down`, `left`, `right` (`arrowup`, …), `home`, `end`, `pageup`, `pagedown`, `f1` to `f24`. Case does not matter: `"Mod+Shift+K"` is `"mod+shift+k"`, and a capital letter is the same key, not Shift (`"mod+K"` is `"mod+k"`). Lowercase is the recommended style, which these pages use. `"mod-k"` and `"mod++"` are errors whose messages give the right spelling. Menu shortcuts in `nsh/desktop` take the same keystrokes.
 
 Shortcuts work with any keyboard layout: on a Cyrillic or Greek layout, `mod+k` is the key that types K on a US layout, as menu shortcuts are.
+
+On iPhone and iPad, Command-period is Escape, for keyboards without that key. It fires the bindings on `escape`, and none on `mod+.`.
 
 `bind` throws a `TypeError` that says what is wrong with an invalid keystroke (`keymap.bind: invalid keystroke "cmd+kk": unknown key "kk"`), and refuses the keystrokes the system keeps for itself, so an app can never break them:
 

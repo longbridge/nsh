@@ -7,17 +7,17 @@
 //! `"rust"`) builds the release runner with them: its `main` calls
 //! `nsh_platform_linux::set_ui_sets` and then [`main`]. A Rust app
 //! (`nsh.json` `"root"`) calls [`run_rust`] with its root instead, built
-//! without the feature `js`: the runner then links no QuickJS.
+//! without the features `js` and `nshs`: the runner then links no VM.
 
 /// Runs the release runner (until its window closes).
-#[cfg(all(target_os = "linux", feature = "js"))]
+#[cfg(all(target_os = "linux", any(feature = "js", feature = "nshs")))]
 pub fn main() -> std::process::ExitCode {
-    use nsh_platform_linux::{AppSource, AssetBase, Bundle};
+    use nsh_platform_linux::{AppSource, AssetBase, Bundle, run_app};
 
     let Some((dir, mut options)) = setup(None) else {
         return std::process::ExitCode::FAILURE;
     };
-    // SAFETY: the bytecode is a resource of this app's own package.
+    // SAFETY: the code is a resource of this app's own package.
     let bundle = match unsafe { Bundle::read_trusted(&dir.join("bundle.nshc")) } {
         Ok(bundle) => bundle,
         Err(err) => {
@@ -38,7 +38,7 @@ pub fn main() -> std::process::ExitCode {
         1 => AssetBase::Directory(dirs.remove(0)),
         _ => AssetBase::Directories(dirs),
     });
-    run(AppSource::Bundle(launch.bundle), options)
+    run_app(AppSource::Bundle(launch.bundle), options).into()
 }
 
 /// Runs the Rust app whose root is `root` (until its window closes), with
@@ -48,7 +48,7 @@ pub fn run_rust(root: nsh_platform_linux::Root) -> std::process::ExitCode {
     let Some((_, options)) = setup(development_dir()) else {
         return std::process::ExitCode::FAILURE;
     };
-    run(nsh_platform_linux::AppSource::Rust(root), options)
+    nsh_platform_linux::run_app(nsh_platform_linux::AppSource::Rust(root), options).into()
 }
 
 /// The `nsh` directory `nsh run` of a Rust app names (`NSH_APP_DIR`), as it
@@ -167,27 +167,16 @@ fn install_logger(
     logging.development = development;
     logging.directory = nsh_engine::logging::log_directory(app_id, data_dir, log_dir);
     logging.output = Some(Box::new(|r: &log::Record<'_>| {
-        eprintln!("{} {}: {}", r.level(), r.target(), r.args());
+        use std::io::{Write as _, stderr};
+        // A log reader can go away while the app is running. eprintln! would panic.
+        let _ = writeln!(stderr(), "{} {}: {}", r.level(), r.target(), r.args());
     }));
     nsh_engine::logging::install(logging);
 }
 
-#[cfg(target_os = "linux")]
-fn run(
-    source: nsh_platform_linux::AppSource,
-    options: nsh_platform_linux::AppOptions,
-) -> std::process::ExitCode {
-    if nsh_platform_linux::run_app(source, options)
-        == nsh_platform_linux::gtk4::glib::ExitCode::SUCCESS
-    {
-        std::process::ExitCode::SUCCESS
-    } else {
-        std::process::ExitCode::FAILURE
-    }
-}
-
-/// Built without the feature `js`: runs Rust apps only ([`run_rust`]).
-#[cfg(all(target_os = "linux", not(feature = "js")))]
+/// Built without the features `js` and `nshs`: runs Rust apps only
+/// ([`run_rust`]).
+#[cfg(all(target_os = "linux", not(any(feature = "js", feature = "nshs"))))]
 pub fn main() -> std::process::ExitCode {
     eprintln!("this runner was built without the feature `js`: it runs Rust apps (run_rust)");
     std::process::ExitCode::FAILURE
@@ -198,4 +187,30 @@ pub fn main() -> std::process::ExitCode {
 pub fn main() -> std::process::ExitCode {
     eprintln!("nsh-linux-app is the executable of packaged Linux apps; build it on Linux");
     std::process::ExitCode::FAILURE
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn logging_survives_a_closed_pipe() {
+    use std::process::Command;
+
+    // Give only the child a process-wide logger and a redirected stderr.
+    const CHILD: &str = "NSH_LOG_PIPE_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        install_logger(false, "test", None, Some("/dev/null".as_ref()));
+        log::warn!(target: "app", "still running");
+        return;
+    }
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    child
+        .args(["--exact", "logging_survives_a_closed_pipe", "--nocapture"])
+        .env(CHILD, "1")
+        .env("RUST_LOG", "warn");
+    let output = child.output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stderr, b"WARN app: still running\n");
+
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    assert!(child.stderr(writer).output().unwrap().status.success());
 }

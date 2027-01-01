@@ -4,7 +4,7 @@
 use std::{
     borrow::Cow,
     cell::{Cell, RefCell},
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     ops::Range,
     rc::Rc,
     sync::Arc,
@@ -310,8 +310,8 @@ pub(crate) struct State {
     /// The code each column of `rows` shows, for selections: made when a
     /// column first asks after the rows changed ([`State::document`]).
     documents: [Option<SelectionDocument>; 3],
-    /// Whether the texts are a patch's (only its hunks' lines).
-    pub(crate) patch: bool,
+    /// The patch the model was built from, or `None` for two texts.
+    patch: Option<SharedString>,
     pub(crate) font: Font,
     /// The width of a column.
     pub(crate) column: Points,
@@ -391,7 +391,7 @@ impl State {
             rows: Vec::new(),
             documents: Default::default(),
             expansions: Expansions::default(),
-            patch: false,
+            patch: None,
             font,
             column,
             syntax: Syntax::Plain,
@@ -425,14 +425,14 @@ impl State {
 
     /// Updates the texts and model when either text or the comparison changes.
     fn set_texts(&mut self, old: &str, new: &str, ignore_whitespace: bool) -> bool {
-        if !self.patch
+        if self.patch.is_none()
             && self.ignore_whitespace == ignore_whitespace
             && &*self.old.text == old
             && &*self.new.text == new
         {
             return false;
         }
-        if self.patch {
+        if self.patch.take().is_some() {
             for side in [&mut self.old, &mut self.new] {
                 side.highlighter = None;
                 side.numbers.clear();
@@ -443,7 +443,6 @@ impl State {
         self.new.replace_text(new);
         self.model = DiffModel::compute_with(old, new, ignore_whitespace);
         self.ignore_whitespace = ignore_whitespace;
-        self.patch = false;
         self.expansions.clear();
         self.inline.clear();
         self.pairs.clear();
@@ -452,8 +451,22 @@ impl State {
         true
     }
 
-    /// Shows a patch's files, joined.
-    fn set_patch(&mut self, joined: Joined, ignore_whitespace: bool) {
+    /// Whether the patch's model and its highlighting changed, respectively.
+    fn set_patch(
+        &mut self,
+        patch: SharedString,
+        language: Option<&str>,
+        ignore_whitespace: bool,
+    ) -> (bool, bool) {
+        if self.patch.as_ref() == Some(&patch) && self.ignore_whitespace == ignore_whitespace {
+            let name = language.or_else(|| self.files.path(0)).unwrap_or("");
+            let mut changed = self.set_syntax(languages::resolve(name).1);
+            changed |=
+                self.files
+                    .set_language(language, &mut self.old.segments, &mut self.new.segments);
+            return (false, changed);
+        }
+        self.files.forget_ids();
         let Joined {
             old,
             new,
@@ -461,8 +474,10 @@ impl State {
             model,
             segments,
             sections,
-            ..
-        } = joined;
+            path,
+        } = files::join(&patch, language, ignore_whitespace);
+        let name = language.or(path.as_deref()).unwrap_or("");
+        let syntax_changed = self.set_syntax(languages::resolve(name).1);
         self.model = model;
         for (side, text, numbers, mut segments) in [
             (&mut self.old, old, numbers.0, segments.0),
@@ -478,12 +493,13 @@ impl State {
             side.segments = segments;
         }
         self.ignore_whitespace = ignore_whitespace;
-        self.patch = true;
+        self.patch = Some(patch);
         self.expansions.clear();
         self.inline.clear();
         self.pairs.clear();
         self.files.set(sections);
         self.resolve_decorations();
+        (true, syntax_changed)
     }
 
     /// Sets the app's decorations: whether any changed.
@@ -761,15 +777,16 @@ impl State {
             return (line < side.lines()).then_some(line);
         }
         let path = path?;
-        let (_, lines) = self
-            .files
+        // A series of patches can touch the same path more than once.
+        self.files
             .lines(which, side.lines())
-            .find(|(p, _)| *p == path)?;
-        file_runs(side, lines).find_map(|(at, first, count)| {
-            (first..first + count)
-                .contains(&line)
-                .then(|| at + (line - first))
-        })
+            .filter(|(p, _)| *p == path)
+            .flat_map(|(_, lines)| file_runs(side, lines))
+            .find_map(|(at, first, count)| {
+                (first..first + count)
+                    .contains(&line)
+                    .then(|| at + (line - first))
+            })
     }
 
     /// Expands the unchanged lines collapsed around line `line` of
@@ -1660,8 +1677,11 @@ pub(crate) struct Dv {
     pub(crate) hover_keys: Rc<RefCell<Vec<(usize, super::review::HoverPart)>>>,
     /// The sides' horizontal scroll views (split): old, new.
     pub(crate) hscroll: [ElementRef; 2],
-    /// Where the sides scrolled to last, horizontally.
+    /// Where the text scrolled to last, horizontally, in either layout.
     pub(crate) hscroll_x: Rc<Cell<Points>>,
+    /// Where each side was scrolled to follow the other, and has not
+    /// reported yet, oldest first.
+    pub(crate) hscroll_told: Rc<RefCell<[VecDeque<Points>; 2]>>,
     /// The last navigation, while the view stays where it went.
     pub(crate) nav: Rc<Cell<Option<super::review::Nav>>>,
     /// Counts the times the aim waited for the rows to be quiet: the wait
@@ -1714,6 +1734,7 @@ impl Dv {
             hover_keys: Rc::default(),
             hscroll: [element_ref(), element_ref()],
             hscroll_x: Rc::default(),
+            hscroll_told: Rc::default(),
             nav: Rc::default(),
             aim_quiet: Rc::default(),
             rows_window: Default::default(),
@@ -1799,17 +1820,7 @@ impl Dv {
                 let mut st = dv.st.borrow_mut();
                 let (model_changed, syntax_changed) = match (old, new, patch_text) {
                     (None, None, Some(text)) => {
-                        st.files.forget_ids();
-                        let joined = files::join(
-                            &text,
-                            language.as_ref().map(|l| l.as_str()),
-                            ignore_whitespace,
-                        );
-                        let name = language.map(|l| l.to_string()).or(joined.path.clone());
-                        let syntax_changed =
-                            st.set_syntax(languages::resolve(name.as_deref().unwrap_or("")).1);
-                        st.set_patch(joined, ignore_whitespace);
-                        (true, syntax_changed)
+                        st.set_patch(text, language.as_deref(), ignore_whitespace)
                     }
                     (old, new, _) => {
                         let name = language.as_ref().map_or("", |l| l.as_str());
@@ -2029,7 +2040,7 @@ impl Dv {
     /// Shows `change`'s texts at once (the app sets them as the props
     /// after `onChange`, which changes nothing then) and reports them.
     fn changed(&self, change: DiffChange) {
-        if self.st.borrow().patch {
+        if self.st.borrow().patch.is_some() {
             // A patch's texts are excerpts: there is nothing to revert in.
             return;
         }
@@ -2533,12 +2544,11 @@ mod tests {
         let mut state = rust_diff("old\n", "new\n");
         assert!(state.old.rope.get().is_some());
         assert!(state.new.rope.get().is_some());
-        let joined = files::join(
-            "--- a/main.rs\n+++ b/main.rs\n@@ -1 +1 @@\n-old\n+new\n",
+        state.set_patch(
+            "--- a/main.rs\n+++ b/main.rs\n@@ -1 +1 @@\n-old\n+new\n".into(),
             Some("rs"),
             false,
         );
-        state.set_patch(joined, false);
         assert!(state.old.rope.get().is_none());
         assert!(state.new.rope.get().is_none());
     }
@@ -2889,7 +2899,7 @@ mod tests {
             model,
             rows: Vec::new(),
             expansions: Expansions::default(),
-            patch: false,
+            patch: None,
             font: Font {
                 family: "monospace".into(),
                 size: px(12.0),

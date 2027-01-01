@@ -162,7 +162,7 @@ tap id:notify
 expect Permission: unavailable unavailable
 expect Closed: undefined
 expect Refused: RangeError RangeError RangeError
-expect Shown: false false false false
+expect Shown: false false false false false
 covers [nsh] Notifications
 # mod-media-session
 tap id:case-mod-media-session
@@ -181,6 +181,12 @@ expect Version: 1.2.3 build 7
 expect Development: false
 expect Early: 1.2.3
 covers [nsh] appInfo
+# mod-runtime-info
+tap id:case-mod-runtime-info
+expect Version: true
+expect Engine: string true
+expect Early: true
+covers [nsh] runtimeInfo
 # mod-url-scheme
 tap id:case-mod-url-scheme
 # the domain claims `compat` and a web link: no link opened it, and the
@@ -382,6 +388,13 @@ expect Haptics: not called
 tap id:play
 expect Haptics: done, loud refused: TypeError
 covers [nsh/mobile] Haptics
+# mod-orientations
+tap id:case-mod-orientations
+# every name goes through and [] gives them back; one it does not know throws.
+expect Orientations: not called
+tap id:set
+expect Orientations: done, sideways refused: TypeError
+covers [nsh/mobile] setSupportedOrientations
 # mod-storage
 tap id:case-mod-storage
 # a key set twice keeps its last value, and a missing key reads null.

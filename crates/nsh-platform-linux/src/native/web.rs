@@ -38,10 +38,10 @@
 //! are user scripts of the top frame (at the document's start and end);
 //! `javaScriptEnabled` is WebKit's `enable-javascript-markup` (the page's
 //! own scripts; injected ones still run, as with WebKit on Apple
-//! platforms); `scrollable: false` is a user style sheet hiding the
-//! top document's overflow (inner scrollable elements still scroll, as
-//! with iOS's scroll view), and wheels over such a page go to the scroll
-//! views around it; `allowsBackForwardNavigationGestures` is
+//! platforms); `scrollable: false` is a script that hides the top
+//! document's overflow ([`webview::scroll_script`]; inner scrollable
+//! elements still scroll, as with iOS's scroll view), and wheels over such
+//! a page go to the scroll views around it; `allowsBackForwardNavigationGestures` is
 //! `enable-back-forward-navigation-gestures` (touchpad swipes); the user
 //! agent is WebKit's `user-agent` setting. Pages follow the app's color
 //! scheme (`prefers-color-scheme`) through GTK's settings, which the
@@ -136,9 +136,6 @@ fn handler_name() -> Result<&'static str, String> {
     name.as_deref().map_err(Clone::clone)
 }
 
-/// `scrollable: false`: the top document does not scroll.
-const NO_SCROLL: &str = "html, body { overflow: hidden !important; }";
-
 /// What loads a page into its web view.
 type PendingLoad = Box<dyn FnOnce(&WebView)>;
 
@@ -180,6 +177,8 @@ pub(super) struct Shared {
     pending: RefCell<Option<PendingLoad>>,
     /// The first page is still pending: no web process runs yet.
     unstarted: Cell<bool>,
+    /// `scrollable`, once it changed while a page was there.
+    scrolls: Cell<Option<bool>>,
 }
 
 impl Shared {
@@ -331,6 +330,7 @@ impl WebHost {
             evaluations: std::cell::OnceCell::new(),
             pending: RefCell::default(),
             unstarted: Cell::new(false),
+            scrolls: Cell::new(None),
         });
         let content = UserContentManager::new()?;
         let handler = handler_name()?;
@@ -457,12 +457,19 @@ impl WebHost {
         let scripts_changed = first
             || p.injected_js != old.injected_js
             || p.injected_js_before != old.injected_js_before;
-        if scripts_changed {
+        let scrolls_changed = first || p.scrollable != old.scrollable;
+        if scripts_changed || scrolls_changed {
             self.content.remove_all_scripts();
             let add = |source: &str, time| self.content.add_script(source, time);
             // It has a name: the host was made with it.
             if let Ok(handler) = handler_name() {
                 add(&bridge(handler), UserScriptInjectionTime::Start);
+            }
+            if !p.scrollable {
+                add(
+                    &webview::scroll_script(false),
+                    UserScriptInjectionTime::Start,
+                );
             }
             if let Some(js) = &p.injected_js_before {
                 add(js, UserScriptInjectionTime::Start);
@@ -471,13 +478,17 @@ impl WebHost {
                 add(js, UserScriptInjectionTime::End);
             }
         }
-        if first || p.scrollable != old.scrollable {
-            self.content.remove_all_style_sheets();
+        if scrolls_changed {
             if p.scrollable {
                 web.remove_css_class(UNSCROLLABLE);
             } else {
-                self.content.add_style_sheet(NO_SCROLL);
                 web.add_css_class(UNSCROLLABLE);
+            }
+            // The page that is there; before the first one a script would
+            // start the web process too early ([`WebHost::load`]).
+            if web.uri().is_some() {
+                web.evaluate_javascript(&webview::scroll_script(p.scrollable), |_| {});
+                self.shared.scrolls.set(Some(p.scrollable));
             }
         }
         if let Some(settings) = web.settings() {
@@ -673,7 +684,8 @@ fn decide_policy(web: &WebView, shared: &Rc<Shared>) -> glib::SignalHandlerId {
                 return false;
             }
             decision.ignore();
-            log::warn!(target: "js", "web view navigation to {url} is not granted");
+            let shown = nsh_core::access::shown_url(&url);
+            log::warn!(target: "js", "web view navigation to {shown} is not granted");
             let message = format!("navigation to {url} is not granted");
             shared.emit(EventKind::Error, || {
                 EventPayload::Map(vec![
@@ -794,6 +806,18 @@ fn load_changed(web: &WebView, shared: &Rc<Shared>) -> glib::SignalHandlerId {
             shared.emit(EventKind::NavigationStateChange, || {
                 navigation_state(web, true)
             });
+        }
+        // WebKit may take the page from the history as it was: it runs no
+        // script then, and has not heard of a change made meanwhile. Any
+        // other page has: it does not look at its styles again.
+        LoadEvent::Committed => {
+            if let Some(scrolls) = shared.scrolls.get() {
+                let script = webview::scroll_script(scrolls);
+                web.evaluate_javascript(
+                    &format!("if ((document.nshNoScroll?.scrolls ?? true) !== {scrolls}) {script}"),
+                    |_| {},
+                );
+            }
         }
         // A failed navigation finishes too: it was reported as an error.
         LoadEvent::Finished if !shared.failed.get() => {
@@ -1230,20 +1254,43 @@ fn history_key(key: gdk::Key, modifiers: gdk::ModifierType) -> Option<History> {
     }
 }
 
-/// Goes `way` in the page's history, or back in the app when the page
-/// has none: whether something took it.
+/// Goes `way` in the page's history, or back in the page's window when the
+/// page has none: whether something took it.
 fn go(web: &WebView, surface: &std::rc::Weak<Surface>, way: History) -> bool {
     match way {
         History::Back if web.can_go_back() => web.go_back(),
         History::Forward if web.can_go_forward() => web.go_forward(),
         History::Back => {
-            return surface
-                .upgrade()
-                .is_some_and(|s| crate::navigation::go_back(&s));
+            let view = web
+                .ancestor(NshView::static_type())
+                .and_downcast::<NshView>();
+            return surface.upgrade().zip(view).is_some_and(|(surface, view)| {
+                let window = crate::window::root_of(&surface, &view).id();
+                crate::navigation::go_back_in(&surface, window)
+            });
         }
         History::Forward => return false,
     }
     true
+}
+
+/// Navigates `widget` (`WebKitWebView`) back or forward in its own history when
+/// it can move that way.
+#[cfg(feature = "dev")]
+pub(crate) fn navigate_history(widget: &gtk::Widget, forward: bool) -> bool {
+    let Some(web) = widget.downcast_ref::<WebView>() else {
+        return false;
+    };
+    if forward {
+        if web.can_go_forward() {
+            web.go_forward();
+            return true;
+        }
+    } else if web.can_go_back() {
+        web.go_back();
+        return true;
+    }
+    false
 }
 
 /// History keys and mouse buttons over the page, before WebKit sees them
@@ -1399,9 +1446,13 @@ fn shared_session(
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Write};
+
+    use nsh_core::{MountItem, NativeProps, ROOT_ID, ViewKind};
     use nsh_engine::Capabilities;
 
     use super::*;
+    use crate::native::Host;
 
     #[test]
     fn escapes_js_strings() {
@@ -1504,6 +1555,246 @@ mod tests {
             assert_eq!(heard.len(), 1, "{heard:?}");
             assert!(heard[0].starts_with("bridge undefined [] "), "{heard:?}");
             assert!(!heard[0].contains(handler), "{heard:?}");
+        });
+    }
+
+    /// What `script` gives in the page, as text. It may fail while another
+    /// page takes the place of the one there.
+    fn ask(web: &WebView, script: &str) -> Option<String> {
+        let told = Rc::new(RefCell::new(None));
+        let answer = told.clone();
+        web.evaluate_javascript(script, move |result| {
+            let result = result.inspect_err(|err| eprintln!("{err}"));
+            *answer.borrow_mut() = Some(result.ok().flatten());
+        });
+        assert!(crate::gtk_test::wait_until(|| told.borrow().is_some()));
+        told.take().flatten()
+    }
+
+    /// `scrollable: false` keeps only the user from scrolling a page: its
+    /// scripts read the sizes and scroll what they do without it.
+    #[test]
+    fn a_page_the_user_cannot_scroll_keeps_its_size() {
+        const READ: &str = "(() => {\
+             const { documentElement: root, body } = document;\
+             const told = [];\
+             for (const scroller of [window, body]) {\
+             scroller.scrollTo(30, 40);\
+             told.push(scrollX, scrollY, body.scrollLeft, body.scrollTop);\
+             scroller.scrollTo(0, 0); }\
+             return [inline, root.scrollWidth, root.scrollHeight, body.scrollWidth, ...told].join(' '); })()";
+        const STYLES: &str = "[document.documentElement, document.body].filter(Boolean)\
+             .map((element) => getComputedStyle(element).overflow).join(', ')";
+        // In any order: what the page sets while it is held goes to the end.
+        const OWN: &str = "[document.documentElement, document.body]\
+             .map((element) => element.style.cssText.split(/; */).sort().join('; ')).join(', ')";
+        crate::gtk_test::run(|| {
+            if let Err(err) = UserContentManager::new() {
+                eprintln!("{err}: skipped");
+                return;
+            }
+            let session = NetworkSession::new_ephemeral().unwrap();
+            let show = |scrolls: bool, page: &str| {
+                let content = UserContentManager::new().unwrap();
+                if !scrolls {
+                    let script = webview::scroll_script(false);
+                    content.add_script(&script, UserScriptInjectionTime::Start);
+                }
+                let web = WebView::new(&session, &content).unwrap();
+                if page.starts_with("data:") {
+                    web.load_uri(page);
+                } else {
+                    web.load_html(page, None);
+                }
+                web
+            };
+            let open = |scrolls: bool, page: &str| {
+                let web = show(scrolls, page);
+                let loaded = Rc::new(Cell::new(false));
+                web.connect_load_changed({
+                    let loaded = loaded.clone();
+                    move |_, event| loaded.set(event == LoadEvent::Finished)
+                });
+                assert!(crate::gtk_test::wait_until(|| loaded.get()));
+                web
+            };
+            // While it loads too, as one that waits for a script at its end.
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = server.local_addr().unwrap();
+            let page =
+                format!("<!doctype html><p>Text</p><script src='http://{address}'></script>");
+            let web = show(false, &page);
+            let state = "document.querySelector('p') && document.readyState";
+            assert!(crate::gtk_test::wait_until(
+                || ask(&web, state).as_deref() == Some("loading")
+            ));
+            assert_eq!(ask(&web, STYLES).as_deref(), Some("hidden, visible"));
+
+            // A document without a body, and one that sets what the script does.
+            for (page, held) in [
+                (
+                    "data:image/svg+xml,\
+                     <svg xmlns='http://www.w3.org/2000/svg' width='3000' height='4000'/>",
+                    "hidden",
+                ),
+                (
+                    "<!doctype html><html style='overflow-block: hidden'><p>Text</p>",
+                    "hidden, visible",
+                ),
+            ] {
+                let (free, fixed) = (open(true, page), open(false, page));
+                assert_eq!(ask(&fixed, STYLES).as_deref(), Some(held), "{page}");
+                for web in [&free, &fixed] {
+                    let set = "document.documentElement.style.overflowInline = 'scroll'";
+                    web.evaluate_javascript(set, |_| {});
+                }
+                fixed.evaluate_javascript(&webview::scroll_script(true), |_| {});
+                assert_eq!(ask(&fixed, STYLES), ask(&free, STYLES), "{page}");
+            }
+
+            for (style, held) in [
+                ("", "hidden, visible"),
+                ("body { overflow: auto }", "hidden, visible"),
+                ("html body { overflow: auto !important }", "hidden, visible"),
+                ("html { overflow-y: scroll }", "hidden, visible"),
+                ("html, body { overflow: auto }", "hidden, hidden"),
+                ("html, body { overflow-x: hidden }", "hidden, hidden"),
+                ("body { overflow: auto; contain: layout }", "hidden, hidden"),
+                // An `!important` that comes before those in the script's sheet.
+                (
+                    "@layer { html { overflow: auto !important } }",
+                    "hidden, visible",
+                ),
+                (
+                    "</style><html style='overflow: auto !important'>",
+                    "hidden, visible",
+                ),
+                (
+                    "</style><html style='--shown: auto; overflow: var(--shown)'>",
+                    "hidden, visible",
+                ),
+                (
+                    "html { overflow: hidden }</style><body style='overflow: auto'>",
+                    "hidden, hidden",
+                ),
+            ] {
+                let page = format!(
+                    "<!doctype html><style>html, body {{ height: 100%; margin: 0 }} {style}</style>\
+                     <div style='width: 3000px; height: 4000px'></div>\
+                     <script>var inline = document.documentElement.scrollWidth</script>"
+                );
+                let (free, fixed) = (open(true, &page), open(false, &page));
+                assert_eq!(ask(&fixed, STYLES).as_deref(), Some(held), "{style}");
+                assert_eq!(ask(&fixed, READ), ask(&free, READ), "{style}");
+                // The page can take the sheet away and set styles of its own.
+                // Turned back on, it has those again.
+                for set in [
+                    "",
+                    "document.documentElement.style.overflowX = 'clip'",
+                    // A dialog that puts back what it found.
+                    "for (const { style } of [document.documentElement, document.body]) {\
+                     const own = style.overflow; style.overflow = 'hidden'; style.overflow = own; }",
+                    "document.documentElement.style.overflow = 'auto'",
+                    "document.documentElement.style.setProperty('overflow-y', 'auto', 'important')",
+                ] {
+                    fixed.evaluate_javascript(&webview::scroll_script(false), |_| {});
+                    let held = ask(&fixed, STYLES);
+                    for web in [&free, &fixed] {
+                        let script = format!("document.adoptedStyleSheets = []; {set}");
+                        web.evaluate_javascript(&script, |_| {});
+                    }
+                    if !set.contains("important") {
+                        assert_eq!(ask(&fixed, STYLES), held, "{style}: {set}");
+                    }
+                    // The script looks at the page more than once.
+                    for scrolls in [false, true] {
+                        fixed.evaluate_javascript(&webview::scroll_script(scrolls), |_| {});
+                    }
+                    assert_eq!(ask(&fixed, STYLES), ask(&free, STYLES), "{style}: {set}");
+                    assert_eq!(ask(&fixed, OWN), ask(&free, OWN), "{style}: {set}");
+                }
+            }
+        });
+    }
+
+    /// WebKit keeps a page the user leaves as it is, with its scripts, for
+    /// when they come back.
+    #[test]
+    fn a_page_from_the_history_follows_scrollable() {
+        crate::gtk_test::run(|| {
+            if let Err(err) = UserContentManager::new() {
+                eprintln!("{err}: skipped");
+                return;
+            }
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = server.local_addr().unwrap();
+            std::thread::spawn(move || {
+                for client in server.incoming().flatten() {
+                    let _ = (&client).read(&mut [0; 4096]);
+                    let page = "<!doctype html><p>Text</p>";
+                    let _ = write!(
+                        &client,
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\n\
+                         content-length: {}\r\nconnection: close\r\n\r\n{page}",
+                        page.len()
+                    );
+                }
+            });
+            let surface = crate::gtk_test::surface();
+            let set = |scrollable| {
+                let source = WebSource::Uri(format!("http://{address}/first").into());
+                let props = NativeProps::WebView(Box::new(WebProps {
+                    source,
+                    scrollable,
+                    ..Default::default()
+                }));
+                crate::gtk_test::apply(&surface, &[MountItem::NativeProps { id: 2, props }]);
+            };
+            let made = [
+                MountItem::Create {
+                    id: 2,
+                    kind: ViewKind::WebView,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 2,
+                    frame: crate::gtk_test::frame(0.0, 0.0, 100.0, 100.0),
+                },
+            ];
+            crate::gtk_test::apply(&surface, &made);
+            set(false);
+            let window = crate::gtk_test::show(&surface);
+            let web = match surface.native.hosts.borrow().get(&2) {
+                Some(Host::Web(Some(host))) => host.web.clone(),
+                _ => panic!("no web view"),
+            };
+            // Which page, whether it was left and came back, and its style.
+            let state = "[location.pathname, window.left, document.readyState,\
+                 getComputedStyle(document.documentElement).overflow].join(' ')";
+            let shows = |what: &str| {
+                let mut last = None;
+                let shown = crate::gtk_test::wait_until(|| {
+                    last = ask(&web, state);
+                    last.as_deref() == Some(what)
+                });
+                assert!(shown, "{last:?} is not {what:?}");
+                web.evaluate_javascript("window.left = 'left'", |_| {});
+            };
+            shows("/first  complete hidden");
+            web.load_uri(&format!("http://{address}/second"));
+            shows("/second  complete hidden");
+            set(true);
+            shows("/second left complete visible");
+            web.go_back();
+            shows("/first left complete visible");
+            set(false);
+            web.go_forward();
+            shows("/second left complete hidden");
+            window.destroy();
         });
     }
 

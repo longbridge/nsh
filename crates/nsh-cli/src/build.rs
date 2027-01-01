@@ -345,6 +345,7 @@ pub(crate) fn native_use(entry: &Path) -> Result<nsh_bundler::NativeUse, BuildEr
         validate_output: false,
         translations_apart: false,
         extension: None,
+        checker: crate::nshs::checker(),
     })?;
     Ok(bundle.native_use)
 }
@@ -385,6 +386,7 @@ fn compile_with(
         validate_output: skip_bytecode,
         translations_apart,
         extension: None,
+        checker: crate::nshs::checker(),
     })?;
     let mut chunk_native_use = std::mem::take(&mut bundle.chunk_native_use);
     // Web packages execute JS source natively in the browser and never ship QuickJS bytecode.
@@ -583,8 +585,9 @@ pub(crate) fn build(entry: &Path, out: &Path, release: bool, split: bool) -> any
         ));
     } else {
         ui::done(format!(
-            "built {} into {} {}",
+            "built {}{} into {} {}",
             ui::path(entry),
+            crate::nshs::built_note(),
             ui::path(out),
             built.summary(&assets)
         ));

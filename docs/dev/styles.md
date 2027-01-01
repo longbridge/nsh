@@ -236,10 +236,16 @@
   does.
 - **Line heights**: unitless values inherit as multipliers. Percentages and `em` resolve against the element's
   font size before inheritance, so descendants inherit a computed length (`TextStyle::line_height_em`).
-- **`cursor`** keeps every resize keyword in the core, as CSS draws them: `col-resize` / `row-resize` are a
-  divider's (arrows on both sides of a bar), `ew-resize` / `ns-resize` / `nwse-resize` / `nesw-resize` an edge's or
-  corner's both ways (no bar), `n-resize` … `sw-resize` one edge or corner moving outward (#4535). The web and GTK
-  take the CSS names. AppKit uses its frame resize cursors for the edges and corners on macOS 15 and later (macOS 14:
+- **`cursor`** keeps every CSS keyword in the core. The web and GTK use `Cursor::name` directly, except that
+  `auto` inherits. Android uses its pointer icons for `context-menu`, `alias`, `copy` and `cell`. AppKit and GPUI
+  have the first three and show the arrow for `cell`. Windows adds a menu, shortcut or plus badge to the user's
+  arrow (`cursor.rs`), keeping its hot spot, and draws a thick plus for `cell`, with its hot spot in the center.
+  UIKit keeps the system pointer.
+  Where the platform shares a shape, `all-scroll` uses `move`'s and `no-drop` uses `not-allowed`'s.
+  For resizing, `col-resize` / `row-resize` are a divider's (arrows on both sides of a bar),
+  `ew-resize` / `ns-resize` / `nwse-resize` / `nesw-resize` an edge's or corner's both ways (no bar),
+  `n-resize` … `sw-resize` one edge or corner moving outward (#4535).
+  AppKit uses its frame resize cursors for the edges and corners on macOS 15 and later (macOS 14:
   the barred, single-arrow or open-hand cursors it has); GPUI its column, row, single-arrow and double-arrow
   styles (its diagonals are double arrows); Windows and Android, which have only double arrows, their axis's.
   iPad and Mac Catalyst use UIKit's pointer effects. The terminal treats every horizontal or vertical resize
@@ -247,6 +253,10 @@
   Windows, where its style shows the upright one) and the web have one, UIKit's beam takes the horizontal axis, and
   Windows, whose system cursors lack it, turns the user's own I-beam a quarter turn, from the image and at the size
   Windows shows it for the window's DPI and the user's pointer settings (`cursor.rs`), again when any changes.
+  `zoom-in` / `zoom-out` are a magnifier: GTK, Android, the web and AppKit (macOS 15 and later) have one, and Windows,
+  whose schemes have nothing like it, draws one at the same size (`cursor.rs`, black with a white edge). GPUI and
+  macOS 14 show the arrow. Windows draws the open and closed hands for `grab` and `grabbing` at that same size,
+  with a common hot spot on the palm. If creation fails they fall back to the pointing hand and four arrows.
 - **`pointerEvents`** (the style key and the `pointer-events-*` classes) inherits `none` as CSS's `pointer-events`;
   `box-none` and `box-only`, React Native's, apply to the view alone (the views in it inherit `auto`): a view that is
   `none` by its own value or the nearest one above mounts `box-none` when a view inside it that sets another value is a
@@ -390,13 +400,17 @@
   backdrop blur (API 31+) a `RenderNode` recorded (through a `Picture`, again only after something behind changed) with what lies behind the view (`Backdrop.java`: each
   ancestor's background and the siblings drawn before the next ancestor, never the view itself; in a modal's dialog
   window, first the app and the dialogs under it, drawn into a picture; at the size where the
-  blur's deviation is 4 px, nothing off screen) and blurred by a `RenderEffect`, drawn stretched and clipped under the
+  blur's deviation is 4 px, nothing off screen), blurred and its colors filtered by a `RenderEffect`, drawn stretched and clipped under the
   view's background; box shadows are drawn once into small bitmaps and stretched in slices (`Decor.drawCachedShadow`).
-  WebViews sampled by a backdrop share a hardware layer so their functor renders at the page's size, not the smaller
-  filter layer's viewport. The layer is released when no backdrop samples the page; ordinary WebViews keep no extra layer.
+  A WebView that a backdrop samples is drawn once, into a layer the window and the backdrops show (`WebLayer.java`): its
+  functor paints for the place and size it is drawn at, so a page drawn into both would paint for one, then for the other,
+  and never come to rest. The layer holds the whole page, so a scroll view moves the page without drawing it again. Of a
+  page longer than the GPU's largest texture it holds what the window shows and a quarter window more on every side. It
+  follows that page in the pre-draw, and again after each step of a scroll view, which comes later in the frame
+  (`Backdrop.moved`). It goes when no backdrop samples the page; ordinary WebViews keep no extra layer.
   Known limits: iOS has no CSS filters on views (only `opacity`, `brightness` ≤ 1 and `drop-shadow`; images take every color filter
   and `blur`, applied while decoding); iOS texts draw no gradients or inset shadows; Android has no backdrop blur, `blur` or
-  `drop-shadow` before API 31; Linux and GPUI draw no backdrop filter, GPUI no `blur()` or `mixBlendMode`; iOS, macOS and Android draw one `drop-shadow()`,
+  `drop-shadow` before API 31; iOS and macOS take only the blur of a `backdropFilter`, Linux and GPUI draw no backdrop filter, GPUI no `blur()` or `mixBlendMode`; iOS, macOS and Android draw one `drop-shadow()`,
   the widest of the chain's (the last of equals; the web, Linux, Windows and GPUI draw every layer a class or
   style gives); a text shadow is one layer everywhere (`text-shadow-*` keep the theme's widest); a text's `color`
   transitions (`transition-colors`) on every backend when the whole text is one color before and after (a text of
@@ -668,7 +682,7 @@ gpui-kit's `Colorize` methods are inherent methods of `Hsla` (no trait to import
 ## Android differences
 
 - **Android differences**: shadows need a background (no content shadows, e.g. text with a transparent background); odd corner
-  radii clip by path before API 33, and continuous corners clip their children through a layer (pitfalls); pull to refresh is our own (stretch overscroll stays native); `contentInset` is padding and
+  radii clip by path before API 33, and continuous corners clip their children through a layer (pitfalls); a native component's view is clipped to its box like any Android child unless the element sets `overflow: "visible"` (`.overflow_visible()`); pull to refresh is our own (stretch overscroll stays native); `contentInset` is padding and
   `decelerationRate` only shapes snapping glides.
 
 ### Android glass

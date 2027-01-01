@@ -25,6 +25,7 @@ Rust 应用在自己的目录里运行，TSX 应用写明入口：
 nsh run --target ios                                  # Rust 应用
 nsh run --target ios --device "iPhone 16 Pro"
 nsh run App.tsx --target ios                          # TSX 应用
+nsh run --target ios --silent                         # 模拟器窗口留在你正在用的应用后面
 ```
 
 `nsh` 会使用已启动的模拟器，或者启动最新的 iPhone。对 Rust 应用，它用你的 crate 构建应用自己的 runner 并安装，在终端显示日志；
@@ -267,6 +268,8 @@ final class EmbedController: UIViewController {
     override var preferredStatusBarUpdateAnimation: UIStatusBarAnimation {
         NshAppView.preferredStatusBarUpdateAnimation
     }
+    // 设置了 `systemBarsHidden` 的页面或对话框也会隐藏主屏幕指示条。
+    override var prefersHomeIndicatorAutoHidden: Bool { NshAppView.prefersHomeIndicatorAutoHidden }
 
     // 由显示中的页面决定方向（`supportedOrientations`）。
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
@@ -311,7 +314,8 @@ final class EmbedController: UIViewController {
 | `handle(_ name: String, _ handler:)` | 在主线程处理应用对 `name` 的调用（`host.call`）和投递（`host.post`）：`{ data, reply in … }`，或一个 `async throws` 函数 `{ data in … }`，其结果即调用的回答。 |
 | `removeHandler(_ name: String)` | 移除 `name` 的处理函数：应用对它的调用随即失败。 |
 | `static preferredStatusBarStyle`、`prefersStatusBarHidden`、`preferredStatusBarUpdateAnimation` | 正在运行的应用请求的状态栏设置（其页面和对话框的 `statusBar`、`nsh.json` 的默认值）：在宿主视图控制器的对应重写中返回它们。 |
-| `static supportedInterfaceOrientations` | 显示中的页面请求的方向（`NavPage` 的 `supportedOrientations`）：在宿主视图控制器的对应重写中返回它，为 `nil` 时返回控制器自己的。 |
+| `static prefersHomeIndicatorAutoHidden` | 正在运行的应用当前的页面或对话框是否隐藏了系统栏（[`systemBarsHidden`](../modules/nsh-base.md#system-bars)）：在宿主视图控制器的对应重写中返回它，否则主屏幕指示条一直显示。 |
+| `static supportedInterfaceOrientations` | 显示中的页面（`NavPage` 的 `supportedOrientations`）或应用（`setSupportedOrientations`）请求的方向：在宿主视图控制器的对应重写中返回它，为 `nil` 时返回控制器自己的。 |
 
 > [!IMPORTANT]
 > `bundle.nshc`（字节码）只能从应用包内部加载。QuickJS 不校验字节码，其他来源的字节码可能破坏内存：对于应用包之外的文件，请加载
@@ -535,7 +539,8 @@ try app.loadBundle(at: bundledURL)
 - **线程。** `NshAppView` 隔离在 main actor 上。`NshTrust`、`NshPackage` 和 `NshComponentContext` 是线程安全的。JS
   引擎运行在自己的线程上；主线程从不等待它。
 - **状态栏。** 嵌入应用的页面和对话框（`statusBar`）会改变 `NshAppView.preferredStatusBarStyle` 等属性的返回值；宿主视图控制器必须像上面的示例那样转发它们。
-- **方向。** 页面的 `supportedOrientations` 会改变 `NshAppView.supportedInterfaceOrientations` 的返回值；宿主视图控制器像上面的示例那样转发它，屏幕按其控制器允许的方向转动。应用停止后，其页面请求的方向随之失效，重新使用控制器自己的方向。
+  `prefersHomeIndicatorAutoHidden` 也要转发，`systemBarsHidden` 才能隐藏主屏幕指示条。应用停止后，这些设置随之失效。
+- **方向。** 页面的 `supportedOrientations` 和应用的 `setSupportedOrientations` 会改变 `NshAppView.supportedInterfaceOrientations` 的返回值；宿主视图控制器像上面的示例那样转发它，屏幕按其控制器允许的方向转动。应用停止后，应用及其页面请求的方向随之失效，重新使用控制器自己的方向。
 - **安全区域。** 应用照常在 Rust 中使用 `safe_area()`，在 TSX 中在内边距里使用
   `env(safe-area-inset-*)` 或 [`nsh`](../modules/nsh.md#safe-area-and-keyboard) 的 `safeAreaInsets()`。放在你自己标题栏下方的 `NshAppView` 拿到的是适用于它自身的 insets，而不是整个窗口的。
 - **Mac Catalyst。** 同一个 framework 也可用于 Catalyst 应用。

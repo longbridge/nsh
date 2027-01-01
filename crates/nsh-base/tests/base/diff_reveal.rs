@@ -435,6 +435,30 @@ fn a_patch_s_line_counts_in_its_file() {
 }
 
 #[test]
+fn reveal_looks_in_later_patches_of_the_same_file() {
+    let mut props = two_files();
+    props.patch = props.patch.map(|p| p.replace("a.txt", "b.txt"));
+    let mut app = start(HarnessProps {
+        calls: vec![
+            reveal(DiffSide::New, 102, nearest().path("b.txt")),
+            reveal(DiffSide::Old, 2, at(ScrollAlignment::Start).path("b.txt")),
+            reveal(DiffSide::Old, 50, nearest().path("b.txt")),
+        ],
+        ..props
+    });
+    see(&mut app, "Scrolled 0 800");
+    app.press("id:toggle-b").unwrap();
+    see(&mut app, "Toggled b.txt true");
+    app.press("id:call-0").unwrap();
+    see(&mut app, "Toggled b.txt false");
+    wait_scrolled(&mut app, 740.0 - 400.0);
+    see(&mut app, "b103");
+    app.press("id:call-1").unwrap();
+    wait_scrolled(&mut app, 80.0);
+    stays(&mut app, 2);
+}
+
+#[test]
 fn a_patch_s_collapsed_file_expands() {
     let mut app = start(HarnessProps {
         calls: vec![reveal(

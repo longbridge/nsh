@@ -2823,7 +2823,7 @@ impl App {
     /// `id:<key>` or its label: it presses it, or opens its menu.
     /// `options.button` presses with the mouse's middle, back or forward
     /// button instead: the view and those around it listening hear
-    /// `onMouseUp` with that `button`, followed by `onAuxClick` unless back
+    /// `onMouseDown` and `onMouseUp` with that `button`, followed by `onAuxClick` unless back
     /// navigation consumed `"back"`, and no `onPress` (the back button goes
     /// back too, as in browsers). Desktops and the web, headless and on
     /// Windows for now; elsewhere it rejects (`ERR_NSH_TEST_UNSUPPORTED`).
@@ -2962,8 +2962,8 @@ impl App {
     }
 
     /// The mouse's secondary button over the middle of what `selector`
-    /// names: it, or the nearest view around it listening, hears
-    /// `onContextMenu`, whose handler shows a menu (`Menu.popup`: read it
+    /// names: `onMouseDown` (`"right"`), then it, or the nearest view around
+    /// it listening, hears `onContextMenu`, whose handler shows a menu (`Menu.popup`: read it
     /// with `menu()`), followed by `onMouseUp` (`"right"`) and, when
     /// unconsumed by `onContextMenu`, `onAuxClick`. Desktops and the web
     /// only: a phone has no mouse.
@@ -3253,11 +3253,13 @@ impl App {
     }
 
     /// Goes back as the user does (a header's back button, swiping a sheet
-    /// down; in a sheet showing a pushed page, its header's back button):
-    /// the innermost stack of the newest modal (else of the screen)
-    /// pops its top screen, or asks it when it prevents going back; without
-    /// one, the newest modal asks to close. Rejects (`ERR_NSH_TEST_NO_BACK`)
-    /// when there is nothing to go back from.
+    /// down; in a sheet showing a pushed page, its header's back button),
+    /// on the desktops in the window with the keyboard focus. A menu,
+    /// popover or other overlay open in front that listens to `onCancel`
+    /// takes it first. Otherwise the innermost stack of the newest modal
+    /// (else of the screen) pops its top screen, or asks it when it
+    /// prevents going back; without one, the newest modal asks to close.
+    /// Rejects (`ERR_NSH_TEST_NO_BACK`) when there is nothing to go back from.
     pub async fn back(this: Instance<Self>) -> Result<(), JsError> {
         step(&this, |app| app.back()).await
     }

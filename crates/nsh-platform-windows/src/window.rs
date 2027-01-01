@@ -118,7 +118,8 @@ pub(crate) const WM_NSH_SHADER_READY: u32 = WM_APP + 15;
 /// composes ([`Ticker`]): frames resume within this once it does.
 const COMPOSITION_RETRY: std::time::Duration = std::time::Duration::from_millis(100);
 
-const CLASS: PCWSTR = w!("NshWindow");
+pub(crate) const CLASS: PCWSTR = w!("NshWindow");
+pub(crate) const HOST_CLASS: PCWSTR = w!("NshHost");
 const DISPATCH_CLASS: PCWSTR = w!("NshDispatcher");
 
 /// What a window's `GWLP_USERDATA` points to.
@@ -191,9 +192,9 @@ thread_local! {
     static CREATING: RefCell<Option<Rc<WindowData>>> = const { RefCell::new(None) };
 }
 
-/// Runs `create`, which makes one window of [`CLASS`], with `data` as that
-/// window's. The window releases its ref in `WM_NCDESTROY`; when no window
-/// took it, it is released here.
+/// Runs `create`, which makes one window of [`CLASS`] or [`HOST_CLASS`],
+/// with `data` as that window's. The window releases its ref in
+/// `WM_NCDESTROY`; when no window took it, it is released here.
 fn create_with(
     data: Rc<WindowData>,
     create: impl FnOnce() -> windows::core::Result<HWND>,
@@ -237,17 +238,29 @@ fn register_classes() {
     // SAFETY: the class structures are valid for the calls; the window
     // procedures live for the program.
     unsafe {
+        let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
+        let icon = LoadIconW(Some(hinstance), PCWSTR(1 as _)).unwrap_or_default();
         let class = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(window_proc),
             hInstance: hinstance,
-            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hCursor: cursor,
             lpszClassName: CLASS,
-            hIcon: LoadIconW(Some(hinstance), PCWSTR(1 as _)).unwrap_or_default(),
+            hIcon: icon,
             ..Default::default()
         };
         RegisterClassExW(&class);
+        let host = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(window_proc),
+            hInstance: hinstance,
+            hCursor: cursor,
+            lpszClassName: HOST_CLASS,
+            hIcon: icon,
+            ..Default::default()
+        };
+        RegisterClassExW(&host);
         let dispatch = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(dispatch_proc),
@@ -404,6 +417,58 @@ pub(crate) fn create(
         }
     }
     sync_size(surface, hwnd);
+    Ok(hwnd)
+}
+
+/// Makes the hidden top-level host window of a standalone app that never
+/// shows its main window: class [`HOST_CLASS`], empty title, `0x0`, no
+/// redirection-bitmap override and no DirectComposition target. Staying a
+/// real top-level window keeps system broadcasts, single-instance
+/// forwarding, tray icons, global shortcuts and the message loop working.
+pub(crate) fn create_host(surface: &Rc<Surface>) -> windows::core::Result<HWND> {
+    register_classes();
+    let data = Rc::new(WindowData {
+        surface: Rc::downgrade(surface),
+        top_level: true,
+        tracking: Cell::new(crate::chrome::Tracking::default()),
+        buttons: Cell::new(0),
+        last_press: Cell::new(None),
+        surrogate: Cell::new(None),
+        sys_char: Cell::new(false),
+        extents: Cell::new(None),
+        margins: Cell::new(None),
+        windowed: Cell::new(None),
+        windowed_style: Cell::new(0),
+        held_mode: Cell::new(None),
+        held_placement: Cell::new(None),
+        held_content_size: Cell::new((None, None)),
+        shell: crate::shell::Shell::new(nsh_core::desktop::WindowKind::Normal),
+        root: Cell::new(None),
+        window: None,
+        presence: Cell::new(None),
+    });
+    // SAFETY: `HOST_CLASS` is registered and the empty title is a static literal.
+    let hwnd = create_with(data, || unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            HOST_CLASS,
+            w!(""),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(instance()),
+            None,
+        )
+    })?;
+    surface.set_hwnd(hwnd);
+    if let Some(window) = self::data(hwnd) {
+        window.presence.set(Some(crate::presence::watch(hwnd)));
+    }
+    OPEN.with(|o| o.set(o.get() + 1));
     Ok(hwnd)
 }
 
@@ -1425,10 +1490,10 @@ pub(crate) fn modifiers() -> Modifiers {
 }
 
 /// The [`WindowData`] of `hwnd`, when it is one of this thread's windows of
-/// [`CLASS`]: callers pass windows they did not make too (the foreground
-/// window, which may be another app's), whose `GWLP_USERDATA` is theirs, not a
-/// `WindowData`. Returning `None` off the window's creating UI thread is
-/// required because `Rc<WindowData>` is `!Send`/`!Sync`.
+/// [`CLASS`] or [`HOST_CLASS`]: callers pass windows they did not make too
+/// (the foreground window, which may be another app's), whose `GWLP_USERDATA`
+/// is theirs, not a `WindowData`. Returning `None` off the window's creating
+/// UI thread is required because `Rc<WindowData>` is `!Send`/`!Sync`.
 fn data(hwnd: HWND) -> Option<Rc<WindowData>> {
     use windows::Win32::{
         System::Threading::{GetCurrentProcessId, GetCurrentThreadId},
@@ -1446,9 +1511,10 @@ fn data(hwnd: HWND) -> Option<Rc<WindowData>> {
     if !ours {
         return None;
     }
-    // SAFETY: a window of `CLASS` on this thread: the `Rc<WindowData>` raw
-    // pointer was stored by `WM_NCCREATE` and is cleared before `WM_NCDESTROY`
-    // drops the window's own ref, so cloning it here is sound.
+    // SAFETY: a window of `CLASS` or `HOST_CLASS` on this thread: the
+    // `Rc<WindowData>` raw pointer was stored by `WM_NCCREATE` and is cleared
+    // before `WM_NCDESTROY` drops the window's own ref, so cloning it here is
+    // sound.
     unsafe {
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowData;
         if ptr.is_null() {
@@ -1819,13 +1885,20 @@ fn handle(
     // its host's root window through `root_proc`.
     if data.top_level || data.window.is_some() || hwnd == surface.hwnd() {
         match msg {
-            // The host's root window moved, or a press on its frame.
-            WM_NSH_ROOT => crate::popup::window_moved(surface),
+            // The host's root window moved, or a press on its frame. The
+            // touch keyboard covers it as it now does.
+            WM_NSH_ROOT => {
+                crate::popup::window_moved(surface);
+                crate::touch_keyboard::window_moved(surface);
+            }
             WM_NSH_ROOT_PRESS => crate::popup::press_beyond(surface, hwnd),
             // It moved, was shown or hidden: they follow it, and their room
             // its display. (A new scale is taken once the message is
             // handled: `window_proc`.)
-            WM_WINDOWPOSCHANGED => crate::popup::window_moved(surface),
+            WM_WINDOWPOSCHANGED => {
+                crate::popup::window_moved(surface);
+                crate::touch_keyboard::window_moved(surface);
+            }
             // The user drags or sizes it: the room is told once it settles
             // (a press on its frame closed its overlays already).
             WM_ENTERSIZEMOVE => crate::popup::size_move(surface, true),
@@ -1951,6 +2024,12 @@ fn handle(
         }
         // `WM_UAHDRAWMENU`, `WM_UAHDRAWMENUITEM`: the menu bar.
         0x0091 | 0x0092 => return crate::chrome::draw_menu_bar(surface, hwnd, msg, lparam),
+        // The bar's menus (`wparam` is 0; a context menu's is 1).
+        WM_ENTERMENULOOP | WM_EXITMENULOOP
+            if wparam.0 == 0 && (data.top_level || data.window.is_some()) =>
+        {
+            crate::chrome::menu_loop(surface, hwnd, msg == WM_ENTERMENULOOP);
+        }
         WM_COMMAND if (wparam.0 >> 16) & 0xFFFF == 0 && lparam.0 == 0 => {
             crate::chrome::menu_command(surface, hwnd, (wparam.0 & 0xFFFF) as u16);
             return Some(LRESULT(0));
@@ -2016,6 +2095,20 @@ fn handle(
             // synchronous `WM_WINDOWPOSCHANGED` bounds reports, without
             // reporting the pre-resize rectangle at the new scale first.
             crate::window_state::refresh_displays(surface);
+            if data.window.is_none() && surface.hidden_host.get() {
+                let dpi_y = ((wparam.0 >> 16) & 0xFFFF) as u32;
+                let dpi_x = (wparam.0 & 0xFFFF) as u32;
+                let new_dpi = if dpi_y > 0 { dpi_y } else { dpi_x };
+                let scale = if new_dpi > 0 {
+                    new_dpi as f32 / 96.0
+                } else {
+                    dpi(hwnd) as f32 / 96.0
+                };
+                let size = surface.root.state().frame.size;
+                surface.assume_host_window(size, scale);
+                crate::tray::refresh(hwnd);
+                return Some(LRESULT(0));
+            }
             // In full screen it keeps covering its monitor.
             if !is_full_screen(hwnd) && !crate::window_state::placing(hwnd) {
                 // SAFETY: `lparam` is the suggested window rectangle.
@@ -2384,6 +2477,10 @@ fn window_api(
         WM_GETMINMAXINFO => {
             // SAFETY: `lparam` is the window's MINMAXINFO.
             let info = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
+            if main && surface.hidden_host.get() {
+                info.ptMinTrackSize = POINT { x: 0, y: 0 };
+                return Some(Some(LRESULT(0)));
+            }
             let attrs = shell.attrs();
             let scale = dpi(hwnd) as f32 / 96.0;
             let extra = track_frame(hwnd, &attrs);
@@ -2921,6 +3018,9 @@ fn touch_or_pen(
         info.ButtonChangeType.0,
         barrel,
     )?;
+    if step.kind == PointerKind::Down {
+        crate::touch_keyboard::touched(surface);
+    }
     if let Some(sample) = sample {
         crate::input::set_pen_sample(pointer, Some(sample));
     }
@@ -3745,9 +3845,48 @@ pub(crate) fn refresh_cursor(surface: &Rc<Surface>) {
     }
 }
 
+/// A native component went with cursors of its own ([`crate::native`]): the
+/// window shows what is under a resting mouse now, as [`refresh_cursor`]
+/// does, or as the batch being applied ends (what the mouse is over may be
+/// half made then).
+pub(crate) fn cursor_set_now(surface: &Rc<Surface>) {
+    if surface.mounter.try_borrow_mut().is_ok() {
+        refresh_cursor(surface);
+    } else {
+        crate::input::cursor_changed(surface);
+    }
+}
+
+/// Makes sure the cursor this thread shows is not `old`, a native
+/// component's own (0: none), which its component may destroy as this
+/// returns (`DestroyCursor` fails on the cursor shown, and it would show a
+/// destroyed handle). Nothing when the window showed another already.
+/// Else `instead` takes its place: the handle the component set in its
+/// stead (shown where `old` was, over the component), or with 0 (the
+/// component goes) an arrow until the window shows what is under the
+/// mouse. Whether it took `old`'s place.
+pub(crate) fn release_cursor(old: isize, instead: isize) -> bool {
+    if old == 0 || old == instead {
+        return false;
+    }
+    // SAFETY: plain calls on this thread's cursor; `instead` is a handle its
+    // component keeps alive, the arrow a shared system cursor.
+    unsafe {
+        if GetCursor().0 as isize != old {
+            return false;
+        }
+        if instead != 0 {
+            SetCursor(Some(HCURSOR(instead as *mut _)));
+        } else if let Ok(arrow) = LoadCursorW(None, IDC_ARROW) {
+            SetCursor(Some(arrow));
+        }
+    }
+    true
+}
+
 /// Sets the cursor shown over the window.
 pub(crate) fn set_cursor(hwnd: HWND, cursor: crate::input::Cursor) {
-    use crate::input::Cursor;
+    use crate::{cursor::Made, input::Cursor};
     let id = match cursor {
         Cursor::Hidden => {
             // SAFETY: plain call; no cursor is shown over the window.
@@ -3755,17 +3894,32 @@ pub(crate) fn set_cursor(hwnd: HWND, cursor: crate::input::Cursor) {
             return;
         }
         Cursor::Native(handle) => {
-            // SAFETY: a cursor handle WebView2 gave (system cursors and its
-            // own stay valid while it shows them).
+            // SAFETY: a cursor handle WebView2 gave, or a native component
+            // set (`ComponentContext::set_cursor`); both keep it alive while
+            // it is theirs, and `SetCursor` only fails on one that is gone.
             unsafe { SetCursor(Some(HCURSOR(handle as *mut _))) };
             return;
         }
-        Cursor::Arrow => IDC_ARROW,
-        Cursor::Hand => IDC_HAND,
-        Cursor::VerticalText if crate::cursor::set_vertical_text(dpi(hwnd)) => return,
+        Cursor::ZoomIn if crate::cursor::set(Made::ZoomIn, dpi(hwnd)) => return,
+        Cursor::ZoomOut if crate::cursor::set(Made::ZoomOut, dpi(hwnd)) => return,
+        Cursor::Copy if crate::cursor::set(Made::Copy, dpi(hwnd)) => return,
+        Cursor::Alias if crate::cursor::set(Made::Alias, dpi(hwnd)) => return,
+        Cursor::ContextMenu if crate::cursor::set(Made::ContextMenu, dpi(hwnd)) => return,
+        Cursor::Cell if crate::cursor::set(Made::Cell, dpi(hwnd)) => return,
+        Cursor::Arrow
+        | Cursor::ZoomIn
+        | Cursor::ZoomOut
+        | Cursor::Copy
+        | Cursor::Alias
+        | Cursor::ContextMenu
+        | Cursor::Cell => IDC_ARROW,
+        Cursor::Grab if crate::cursor::set(Made::Grab, dpi(hwnd)) => return,
+        Cursor::Grabbing if crate::cursor::set(Made::Grabbing, dpi(hwnd)) => return,
+        Cursor::Hand | Cursor::Grab => IDC_HAND,
+        Cursor::VerticalText if crate::cursor::set(Made::VerticalText, dpi(hwnd)) => return,
         Cursor::Text | Cursor::VerticalText => IDC_IBEAM,
         Cursor::Crosshair => IDC_CROSS,
-        Cursor::Move => IDC_SIZEALL,
+        Cursor::Move | Cursor::Grabbing => IDC_SIZEALL,
         Cursor::NotAllowed => IDC_NO,
         Cursor::ResizeEw => IDC_SIZEWE,
         Cursor::ResizeNs => IDC_SIZENS,

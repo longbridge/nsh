@@ -48,6 +48,7 @@ mod image;
 mod input;
 mod keyboard;
 mod keymap;
+mod links;
 mod login_item;
 mod mount;
 mod native;
@@ -65,10 +66,14 @@ mod shader;
 mod sight;
 // Shared with iOS.
 use nsh_platform_apple::{audio, media_session, notifications};
+#[cfg(feature = "nshs")]
+mod nshs;
 mod surface;
 #[cfg(feature = "dev")]
 mod synth;
 mod system;
+#[cfg(test)]
+mod test_appkit;
 mod text;
 mod text_input;
 mod transition;
@@ -89,10 +94,12 @@ pub use objc2;
 pub use objc2_app_kit;
 pub use objc2_foundation;
 
-#[cfg(feature = "js")]
+#[cfg(any(feature = "js", feature = "nshs"))]
 pub use crate::app::host_profile;
 #[cfg(feature = "dev")]
 pub use crate::app::set_root;
+#[cfg(feature = "nshs")]
+pub use crate::nshs::nshs_app;
 pub use crate::{
     app::{
         ActivationPolicy, AppOptions, AppSource, AppView, WindowDisplay, quit_app, run_app,

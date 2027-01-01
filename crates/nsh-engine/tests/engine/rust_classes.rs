@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crossbeam_channel::Receiver;
 use nsh_core::{ApproxTextEngine, MountBatch, MountItem, Size, element::Registry, prelude::*};
-use nsh_engine::{Bundle, Engine, EngineConfig, Environment};
+use nsh_engine::{Engine, EngineConfig, Environment, MountSink};
 
 use crate::ChannelSink;
 
@@ -506,6 +506,20 @@ pub(crate) fn start_with(
     ui_sets: Vec<Registry>,
     capabilities: Option<&str>,
 ) -> (Engine, Receiver<MountBatch>) {
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let engine = start_to(app, ui_sets, capabilities, ChannelSink(tx));
+    crate::wait_until(|| !rx.is_empty());
+    (engine, rx)
+}
+
+/// [`start_with`], handing what the engine sends to `sink`; it does not wait
+/// for the first batch.
+pub(crate) fn start_to(
+    app: &str,
+    ui_sets: Vec<Registry>,
+    capabilities: Option<&str>,
+    sink: impl MountSink,
+) -> Engine {
     static APPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!(
         "nsh-classes-{}-{}",
@@ -515,7 +529,7 @@ pub(crate) fn start_with(
     std::fs::create_dir_all(&dir).unwrap();
     let entry = dir.join("App.tsx");
     std::fs::write(&entry, app).unwrap();
-    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+    let bundle = crate::vm::bundle(&nsh_bundler::BundleOptions {
         entry,
         minify: false,
         split: false,
@@ -525,11 +539,10 @@ pub(crate) fn start_with(
     .unwrap();
     let described: Vec<_> = ui_sets.iter().map(Into::into).collect();
     let bytecode = nsh_js::compile_bytecode_with(&bundle.code, false, &described).unwrap();
-    let (tx, rx) = crossbeam_channel::unbounded();
     let config = EngineConfig {
         // SAFETY: compiled just now by this runtime.
         app: nsh_engine::App::Js(
-            unsafe { Bundle::bytecode(bytecode) }
+            unsafe { crate::vm::bytecode(bytecode) }
                 .with_capabilities_json(capabilities)
                 .unwrap(),
         ),
@@ -560,14 +573,13 @@ pub(crate) fn start_with(
         login_item: None,
         data_dir: None,
     };
-    let engine = Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap();
-    crate::wait_until(|| !rx.is_empty());
-    (engine, rx)
+    Engine::start(config, || ApproxTextEngine, sink).unwrap()
 }
 
-/// The last text shown once one starts with `prefix` (or after 5 s).
+/// The last text shown once one starts with `prefix`, or after 30 s: a debug
+/// build on a busy machine can take over 5 s to compress what the zlib test does.
 pub(crate) fn shown(rx: &Receiver<MountBatch>, prefix: &str) -> String {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
     let mut last = String::new();
     while let Ok(batch) = rx.recv_deadline(deadline) {
         for item in &batch.items {
@@ -586,7 +598,7 @@ const ASYNC: &str = r#"import { mount, signal, Text } from "nsh";
 import { Counter } from "test/classes";
 
 const shown = signal("waiting");
-const msg = async (p) => { try { await p; return "resolved"; } catch (e) { return e.message; } };
+const msg = async (p: any) => { try { await p; return "resolved"; } catch (e) { return e.message; } };
 setTimeout(async () => {
   const lines = [];
   const c = new Counter(1);
@@ -606,13 +618,13 @@ setTimeout(async () => {
   const later = gone.addLater(1, 10);
   gone.dispose();
   lines.push(await msg(later));
-  lines.push(await msg(Counter.prototype.addLater.call({}, 1, 1)));
-  const steps = [];
+  lines.push(await msg((Counter.prototype as any).addLater.call({}, 1, 1)));
+  const steps: number[] = [];
   const answer = await c.fetch((p) => { steps.push(p); return `at ${p}`; });
   lines.push(`${steps.join(",")} ${answer}`);
-  lines.push(await c.fetch(async (p) => { await null; return `later ${p}`; }));
+  lines.push(await c.fetch((async (p: number) => { await null; return `later ${p}`; }) as any));
   lines.push(await msg(c.fetch((p) => { if (p === 1) throw new Error("refused"); return ""; })));
-  lines.push(await msg(c.fetch(async () => { throw new Error("rejected"); })));
+  lines.push(await msg(c.fetch((async () => { throw new Error("rejected"); }) as any)));
   lines.push(await msg(c.misuse(() => {})));
   shown.set(`done ${lines.join("|")}`);
 }, 0);
@@ -622,13 +634,26 @@ mount(() => <Text>{shown()}</Text>);
 
 #[test]
 fn async_members_run_as_tasks_and_resolve_with_their_results() {
-    let (_engine, rx) = start(ASYNC, vec![registry()]);
+    // (nshs's methods have no `call`: none runs on another object.)
+    const FOREIGN: &str =
+        "lines.push(await msg((Counter.prototype as any).addLater.call({}, 1, 1)));";
+    assert!(ASYNC.contains(FOREIGN));
+    let (source, foreign) = match crate::vm::nshs() {
+        true => (ASYNC.replace(FOREIGN, ""), ""),
+        false => (
+            ASYNC.to_owned(),
+            "Counter.addLater: Illegal invocation: not a Counter|",
+        ),
+    };
+    let (_engine, rx) = start(&source, vec![registry()]);
     assert_eq!(
         shown(&rx, "done"),
-        "done 1|3|no, at 3|boom|true 6|9|true 5|11|Counter is disposed|\
-         Counter.addLater: Illegal invocation: not a Counter|0.5,1 at 1|later 1|refused|rejected|\
-         `Callback::call` runs the function inside a synchronous call from JS; elsewhere (in a \
-         task) use `post` or `call_async`"
+        format!(
+            "done 1|3|no, at 3|boom|true 6|9|true 5|11|Counter is disposed|\
+             {foreign}0.5,1 at 1|later 1|refused|rejected|\
+             `Callback::call` runs the function inside a synchronous call from JS; elsewhere (in \
+             a task) use `post` or `call_async`"
+        )
     );
 }
 
@@ -643,13 +668,13 @@ setTimeout(async () => {
   lines.push(await Tools.ask((q) => `answer to ${q}`));
   lines.push(String(await Tools.countOf(new Counter(7))));
   // Posts arrive in program order: the op's before the call's after it.
-  const heard = [];
+  const heard: any[] = [];
   Tools.postOp((w) => heard.push(w));
   Tools.postSync((w) => heard.push(w));
   await new Promise((r) => setTimeout(r, 20));
   lines.push(heard.join(","));
   // A panic in an op rejects it; the engine goes on.
-  const msg = async (p) => { try { return String(await p); } catch (e) { return e.message; } };
+  const msg = async (p: any) => { try { return String(await p); } catch (e) { return e.message; } };
   lines.push(await msg(Tools.explode()));
   lines.push((await msg(Tools.callInOp(() => 1))).split(";")[0]);
   shown.set(`done ${lines.join("|")}`);
@@ -672,23 +697,23 @@ const SYSTEM: &str = r#"import { mount, signal, Text } from "nsh";
 import { Emitter, Sys } from "test/classes";
 
 const shown = signal("waiting");
-const msg = (f) => { try { return String(f()); } catch (e) { return `${e.constructor.name}: ${e.message}`; } };
-const settled = async (p) => { try { return String(await p); } catch (e) { return `${e.constructor.name}: ${e.message}`; } };
+const msg = (f: () => unknown) => { try { return String(f()); } catch (e) { return `${e.constructor.name}: ${e.message}`; } };
+const settled = async (p: any) => { try { return String(await p); } catch (e) { return `${e.constructor.name}: ${e.message}`; } };
 setTimeout(async () => {
   const lines = [];
   const bytes = Sys.reversed(new Uint8Array([1, 2, 255]));
   lines.push(`${bytes instanceof Uint8Array} ${[...bytes]}`);
-  lines.push(msg(() => Sys.reversed([1, 2])));
+  lines.push(msg(() => Sys.reversed([1, 2] as any)));
   lines.push(`${Sys.mayConnect(4000)} ${Sys.mayConnect(4001)}`);
   lines.push(`${Sys.take(2, true)} ${Sys.take(2, false)} ${msg(() => Sys.take(1, false))}`);
   let thrown = "no";
-  let refused;
+  let refused: any;
   try { refused = Sys.later(-1); } catch { thrown = "yes"; }
   lines.push(`thrown ${thrown} ${await settled(refused)}`);
   lines.push(await settled(Sys.later(21)));
   lines.push(await settled(Sys.later(0)));
   const e = new Emitter();
-  const heard = [];
+  const heard: any[] = [];
   e.on((t) => heard.push(`a ${t}`));
   e.on((t) => heard.push(`b ${t}`));
   await e.emitLater("hi", 5);
@@ -708,11 +733,17 @@ fn calls_take_bytes_the_vms_system_and_start_tasks_that_reject_what_they_refuse(
         vec![registry()],
         Some(r#"{"network":{"sockets":["127.0.0.1:4000"]}}"#),
     );
+    let refused = match crate::vm::nshs() {
+        true => "cannot convert an array to `Uint8Array`",
+        false => "Sys.reversed: `bytes`: expected a Uint8Array, got an array",
+    };
     assert_eq!(
         shown(&rx, "done"),
-        "done true 255,2,1|TypeError: Sys.reversed: `bytes`: expected a Uint8Array, got an array|\
-         true false|1 2 RangeError: at most 1|thrown no RangeError: -1 is negative|42|Error: zero|\
-         a hi,b hi|null"
+        format!(
+            "done true 255,2,1|TypeError: {refused}|\
+             true false|1 2 RangeError: at most 1|thrown no RangeError: -1 is negative|42|Error: zero|\
+             a hi,b hi|null"
+        )
     );
 }
 
@@ -720,8 +751,8 @@ const ORDER: &str = r#"import { mount, signal, Text } from "nsh";
 import { Tools } from "test/classes";
 
 const shown = signal("waiting");
-const heard = [];
-const hear = (w) => heard.push(w);
+const heard: any[] = [];
+const hear = (w: string) => heard.push(w);
 // The task posts at 40 ms, while the timer at 30 ms is still busy after
 // posting in a synchronous call: the call posted first runs first.
 Tools.postLater(hear, 40);
@@ -739,20 +770,20 @@ const VOID: &str = r#"import { mount, signal, Text } from "nsh";
 import { Tools } from "test/classes";
 
 const shown = signal("waiting");
-const msg = (f) => { try { return String(f()); } catch (e) { return `threw ${e.name}: ${e.message}`; } };
+const msg = (f: () => unknown) => { try { return String(f()); } catch (e) { return `threw ${e.name}: ${e.message}`; } };
 setTimeout(async () => {
   const lines = [];
   // An op returning nothing is a plain call: `undefined`, run in order
   // with the ops before it once the turn ends; a wrong argument throws.
   const first = Tools.mark("a");
-  lines.push(`${first} ${msg(() => Tools.mark(1))} ${Tools.marks().join(",") || "none"}`);
+  lines.push(`${first} ${msg(() => Tools.mark(1 as any))} ${Tools.marks().join(",") || "none"}`);
   // An op returning `Result<(), E>` is a promise: resolved once it ran
   // (after the ones before it), rejected with an `Err`.
   const fine = Tools.markOrFail("b");
   lines.push(`${fine instanceof Promise} ${await fine} ${Tools.marks().join(",")}`);
   try { await Tools.markOrFail("no"); lines.push("resolved"); } catch (e) { lines.push(`${e.name}: ${e.message}`); }
   // A task returning nothing is a promise, resolved when it ends.
-  const heard = [];
+  const heard: any[] = [];
   const later = Tools.postLater((w) => heard.push(w), 5);
   lines.push(`${later instanceof Promise} ${await later} ${heard.join(",") || "none"}`);
   shown.set(`done ${lines.join("|")}`);
@@ -788,10 +819,16 @@ fn an_op_failing_unawaited_logs_an_unhandled_rejection() {
 fn ops_returning_nothing_are_plain_calls_and_others_promises() {
     let (_engine, rx) = start(VOID, vec![registry()]);
     // A task's posts reach JS before its result.
+    let refused = match crate::vm::nshs() {
+        true => "cannot convert a number to `string`",
+        false => "Tools.mark: `word`: expected a string, got 1",
+    };
     assert_eq!(
         shown(&rx, "done"),
-        "done undefined threw TypeError: Tools.mark: `word`: expected a string, got 1 none|\
-         true undefined a,b|Error: refused \"no\"|true undefined task"
+        format!(
+            "done undefined threw TypeError: {refused} none|\
+             true undefined a,b|Error: refused \"no\"|true undefined task"
+        )
     );
 }
 
@@ -806,7 +843,7 @@ import { Dial, Gauge, Ints } from "test/classes";
 
 const shown = signal("waiting");
 const level = signal(1);
-const msg = async (f) => {
+const msg = async (f: () => unknown) => {
   try { return String(await f()); } catch (e) { return `${e.name}: ${e.message}`; }
 };
 setTimeout(async () => {
@@ -922,7 +959,7 @@ const FRAGILE: &str = r#"import { mount, signal, Text } from "nsh";
 import { Fragile } from "test/classes";
 
 const shown = signal("waiting");
-const v = signal(undefined);
+const v = signal<any>(undefined);
 setTimeout(() => {
   try { v.set(2); shown.set("done set"); } catch (e) { shown.set(`done ${e.name}: ${e.message}`); }
 }, 0);
@@ -1029,18 +1066,18 @@ import { Counter } from "test/classes";
 import { Counter as OtherCounter } from "test/other";
 
 const shown = signal("waiting");
-const msg = async (p) => { try { return String(await p); } catch (e) { return e.message; } };
+const msg = async (p: any) => { try { return String(await p); } catch (e) { return e.message; } };
 setTimeout(async () => {
   const lines = [];
   // Data is data, whatever it looks like; only an instance is one.
   lines.push(JSON.stringify(await Counter.echo({ $instance: 1, h: 2 })));
   const target = new Counter(1), item = new Counter(5);
   const forged = [];
-  for (let i = 1; i < 40; i++) forged.push(msg(target.absorb({ $instance: i })));
+  for (let i = 1; i < 40; i++) forged.push(msg((async () => target.absorb({ $instance: i } as any))()));
   const real = target.absorb(item);
   const results = await Promise.all(forged);
-  const refused = "Counter.absorb: `other`: expected a Counter, got an object";
-  lines.push(`${results.every((r) => r === refused)} ${await real}`);
+  const refused = /(expected a Counter, got an object|cannot convert an object to `Counter`)$/;
+  lines.push(`${results.every((r) => refused.test(r))} ${await real}`);
   // Two sets' classes of one name are called apart.
   lines.push(`${await Counter.set()} ${await OtherCounter.set()}`);
   shown.set(`done ${lines.join("|")}`);
@@ -1195,7 +1232,7 @@ const ANIMATED_BRIDGE: &str = r#"import { mount, signal, Text, View, createAnima
 import { Meter, AnimatedTools } from "test/animated";
 
 const shown = signal("waiting");
-const bound = signal(null);
+const bound = signal<any>(null);
 
 setTimeout(async () => {
   try {
@@ -1209,12 +1246,12 @@ setTimeout(async () => {
 
   // Derived AnimatedNode and forged plain objects are rejected.
   let derivedErr = "none";
-  try { new Meter(a.mul(2)); } catch (e) { derivedErr = `${e.name}:${e.message}`; }
-  lines.push(`derived=${derivedErr.includes("TypeError:") && derivedErr.includes("expected an AnimatedValue")}`);
+  try { new Meter(a.mul(2) as any); } catch (e) { derivedErr = `${e.name}:${e.message}`; }
+  lines.push(`derived=${derivedErr.includes("TypeError:") && /expected an AnimatedValue|cannot convert/.test(derivedErr)}`);
 
   let forgedErr = "none";
-  try { new Meter({ __av: 2, set() {} }); } catch (e) { forgedErr = `${e.name}:${e.message}`; }
-  lines.push(`forged=${forgedErr.includes("TypeError:") && forgedErr.includes("expected an AnimatedValue")}`);
+  try { new Meter({ __av: 2, set() {} } as any); } catch (e) { forgedErr = `${e.name}:${e.message}`; }
+  lines.push(`forged=${forgedErr.includes("TypeError:") && /expected an AnimatedValue|cannot convert/.test(forgedErr)}`);
 
   // Calling set() inside a sync class method on a JS-created AnimatedRef throws.
   let syncErr = "none";

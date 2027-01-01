@@ -3656,6 +3656,7 @@ mod audio;
 struct WordsEngine {
     greedy: bool,
     measures: Cell<u32>,
+    layouts: Rc<Cell<u32>>,
 }
 
 impl TextEngine for WordsEngine {
@@ -3692,6 +3693,7 @@ impl TextEngine for WordsEngine {
     }
 
     fn layout(&self, _: &String, _: Size<Points>) -> TextLayout {
+        self.layouts.set(self.layouts.get() + 1);
         TextLayout(Arc::new(()))
     }
 }
@@ -4114,15 +4116,22 @@ mod component_host;
 
 mod host_children;
 
+mod children_order;
+
 mod each_placeholder;
+
+mod culled_moves;
 
 mod canvas_draw;
 
 mod drag;
 
 mod drag_escape;
+mod drawn_items;
 
 mod ui_scale;
+
+mod window_scheme;
 
 // Structural variants share positions without changing immediate restyling.
 mod positional_regressions;
@@ -5474,7 +5483,7 @@ fn pinned_at_end() -> (Core<FakeEngine>, NodeId) {
 
 mod lazy_rows_reading_their_position;
 
-fn desktop_keys(c: &mut Core<FakeEngine>, reduce_motion: bool) {
+fn desktop_keys<M: TextEngine>(c: &mut Core<M>, reduce_motion: bool) {
     c.set_environment(crate::element::Environment {
         os: crate::platform::Os::Linux,
         reduce_motion,
@@ -5621,8 +5630,11 @@ mod events;
 mod focus;
 mod hero_links;
 mod images;
+mod inline_margins;
+mod inline_widths;
 mod inputs;
 mod layout;
+mod layout_flex_fraction;
 mod lists;
 mod misc;
 mod overlays;

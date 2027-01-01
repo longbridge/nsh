@@ -118,7 +118,7 @@ pub(crate) fn ui_sets() -> Vec<nsh_core::element::Registry> {
 /// (`nsh_engine::updates::launch`) or verifying one
 /// (`nsh_engine::load_package`) passes it, so a package needing a Rust
 /// nshm or a runtime part this build lacks is refused before it runs.
-#[cfg(feature = "js")]
+#[cfg(any(feature = "js", feature = "nshs"))]
 pub fn host_profile() -> nsh_engine::package::HostProfile {
     nsh_engine::host_profile(&ui_sets())
 }
@@ -1261,7 +1261,18 @@ pub(crate) fn close_main_window(key: u64) -> bool {
 /// With an intercepted system quit pending, runs the engine's cleanup
 /// first, then approves AppKit's process termination instead of returning.
 pub fn quit_app() {
-    dispatch2::DispatchQueue::main().exec_async(|| {
+    exit_app(false);
+}
+
+/// Quits the standalone runner as [`quit_app`] does, and starts the app
+/// again once this process has exited ([`nsh_core::restart`]), unless the
+/// system is already quitting. With no standalone runner this has no effect.
+pub(crate) fn restart_app() {
+    exit_app(true);
+}
+
+fn exit_app(restart: bool) {
+    dispatch2::DispatchQueue::main().exec_async(move || {
         if RUNNING.with(|running| running.borrow().is_some())
             && let Some(mtm) = MainThreadMarker::new()
         {
@@ -1276,22 +1287,9 @@ pub fn quit_app() {
                 stop_running();
                 app.replyToApplicationShouldTerminate(true);
             } else {
+                RESTART.set(restart);
                 finish_running(&app);
             }
-        }
-    });
-}
-
-/// Quits the standalone runner as [`quit_app`] does, and starts the app
-/// again once this process has exited ([`nsh_core::restart`]). With no
-/// standalone runner this has no effect.
-pub(crate) fn restart_app() {
-    dispatch2::DispatchQueue::main().exec_async(|| {
-        if RUNNING.with(|running| running.borrow().is_some())
-            && let Some(mtm) = MainThreadMarker::new()
-        {
-            RESTART.set(true);
-            finish_running(&NSApplication::sharedApplication(mtm));
         }
     });
 }

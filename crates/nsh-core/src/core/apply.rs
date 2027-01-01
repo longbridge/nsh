@@ -356,8 +356,8 @@ impl<M: TextEngine> Core<M> {
                 }
                 result
             }
-            Op::SetListened { host, listened } => {
-                self.components.runtime.set_listened(host, listened);
+            Op::SetListened { host, events } => {
+                self.set_heard_by_js(host, events);
                 Ok(())
             }
             Op::Listen { id, event, enabled } => {
@@ -618,6 +618,13 @@ impl<M: TextEngine> Core<M> {
                         .and_then(|l| l.outer)
                         .map_or(key, |outer| outer.view);
                     self.cancel_key_edge(view);
+                }
+                let node = &mut self.nodes[key as usize];
+                if matches!(
+                    node.kind,
+                    Kind::WebView | Kind::Video | Kind::Native | Kind::GpuView
+                ) {
+                    node.prop_bits |= super::prop_bit::BEYOND_PROPS;
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 if self.hold_seek(key, &command) {

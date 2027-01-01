@@ -25,6 +25,11 @@ fn test_run(filter: Option<&str>) -> TestRun {
     }
 }
 
+/// Whether test files and apps run on nshs (`nsh_testing::compiler`).
+fn nshs() -> bool {
+    cfg!(feature = "nshs") && std::env::var_os("NSH_TEST_VM").is_some_and(|vm| vm == "nshs")
+}
+
 #[test]
 fn a_test_file_runs_its_tests_in_order_with_what_they_set_up() {
     let mut reported = Vec::new();
@@ -52,7 +57,9 @@ fn a_test_file_runs_its_tests_in_order_with_what_they_set_up() {
     // Where it failed, in the test file.
     let stack = failure.stack.as_deref().unwrap();
     assert!(
-        stack.contains("(tests/testing/todo/App.test.tsx:30:23)"),
+        // (nshs: where the call begins, not its method's name.)
+        stack.contains("(tests/testing/todo/App.test.tsx:30:23)")
+            || stack.contains("(tests/testing/todo/App.test.tsx:30:3)"),
         "{stack}"
     );
     assert_eq!(
@@ -217,6 +224,11 @@ fn selectors_find_one_view_and_steps_act_on_it() {
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
     assert_eq!(results.len(), 11);
+    if !nshs() {
+        let results = run_file(&run, &dir.join("Thrown.test.tsx"), &mut |_| {}).unwrap();
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(|r| r.failure.is_none()), "{results:#?}");
+    }
 }
 
 #[test]
@@ -640,7 +652,7 @@ fn a_focused_view_is_clear_of_the_content_inset() {
     let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 7);
+    assert_eq!(results.len(), 10);
 }
 
 #[test]
@@ -767,6 +779,17 @@ fn a_view_removed_under_the_pointer_or_with_the_focus_hears_no_more() {
     assert_eq!(results.len(), 2);
 }
 
+/// The file `nsh test` runs on the web too (`.github/workflows/rust-app.yml`):
+/// there the wheel that scrolls a target into view takes the mouse with it.
+#[test]
+fn a_press_at_either_end_of_a_list_reaches_the_button_its_hovered_row_shows() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/hover-at-end");
+    let results = run_file(&test_run(None), &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 8);
+}
+
 #[test]
 fn a_removed_item_whose_ref_the_app_keeps_leaves_its_group_and_menu() {
     let run = TestRun {
@@ -778,7 +801,7 @@ fn a_removed_item_whose_ref_the_app_keeps_leaves_its_group_and_menu() {
     let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 4);
+    assert_eq!(results.len(), 11);
 }
 
 #[test]
@@ -999,6 +1022,9 @@ fn the_page_s_host_answers_the_apps_tests_open() {
     };
     assert_eq!(run(Some("host.js"), "Host.test.tsx"), 13);
     assert_eq!(run(None, "NoHost.test.tsx"), 5);
+    if !nshs() {
+        assert_eq!(run(None, "Thrown.test.tsx"), 1);
+    }
     assert_eq!(run(Some("none.js"), "Broken.test.tsx"), 1);
 }
 
@@ -1241,10 +1267,15 @@ fn the_app_hears_reopens_and_its_last_window_closing() {
 #[test]
 fn menu_shortcuts_choose_the_application_menu_s_items() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/menus");
-    let results = run_file(&test_run(None), &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 3);
+    assert_eq!(results.len(), 4);
 }
 
 #[test]
@@ -1519,9 +1550,11 @@ fn input_targets_report_document_values_and_do_not_edit_covering_fields() {
 
 mod component_order;
 mod controlled_input;
+mod data_table_reuse;
 mod drag;
 mod drag_escape;
 mod list_reclaim;
+mod pagination_children;
 mod region_twice;
 mod scroll_ownership;
 mod scrollbar;
@@ -1670,7 +1703,7 @@ fn a_test_presses_with_the_middle_and_side_buttons() {
     let results = run_file(&test_run(None), &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 8);
+    assert_eq!(results.len(), 9);
 }
 
 #[test]
@@ -2009,7 +2042,7 @@ fn desktop_back_dismisses_overlays_before_stacks_and_dialogs() {
     let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 24);
+    assert_eq!(results.len(), 32);
 }
 
 #[test]
@@ -2100,4 +2133,436 @@ test("an imported helper outside the app gets a valid file URL", () => {
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
     assert_eq!(results.len(), 1);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WaitClockMode {
+    System,
+    Manual,
+    ManualPaused,
+}
+
+impl WaitClockMode {
+    const ALL: [Self; 3] = [Self::System, Self::Manual, Self::ManualPaused];
+}
+
+fn start_wait_app(bundle: nsh_engine::Bundle, mode: WaitClockMode) -> nsh_testing::Headless {
+    use std::time::SystemTime;
+
+    use nsh_core::time::Clock;
+    use nsh_engine::EngineConfig;
+    use nsh_testing::Headless;
+
+    let mut config = EngineConfig::new(bundle);
+    config.clock = match mode {
+        WaitClockMode::System => Clock::default(),
+        WaitClockMode::Manual | WaitClockMode::ManualPaused => {
+            Clock::manual(SystemTime::UNIX_EPOCH)
+        }
+    };
+    let mut app = Headless::start(config).unwrap();
+    // Drain and settle the initial mount batch so idle polling is not masked by startup rendering.
+    app.first_render().unwrap();
+    if mode == WaitClockMode::ManualPaused {
+        app.pause_clock().unwrap();
+    }
+    app
+}
+
+fn idle_wait_bundle() -> nsh_engine::Bundle {
+    nsh_engine::Bundle::source(
+        "import { mount, Text } from 'nsh';\n\
+         import { component } from 'nsh:rt';\n\
+         mount(() => component(Text, { children: 'idle' }));"
+            .to_owned(),
+    )
+}
+
+fn assert_wait_clock(
+    app: &nsh_testing::Headless,
+    mode: WaitClockMode,
+    before: nsh_core::time::Instant,
+    expected_manual_delta: std::time::Duration,
+) {
+    match mode {
+        WaitClockMode::System => {}
+        WaitClockMode::Manual => {
+            assert_eq!(
+                app.clock().now().saturating_duration_since(before),
+                expected_manual_delta,
+                "{mode:?}"
+            );
+        }
+        WaitClockMode::ManualPaused => {
+            assert_eq!(app.clock().now(), before, "{mode:?}");
+        }
+    }
+}
+
+#[test]
+fn wait_until_returns_early_on_idle_screen_across_clocks() {
+    use std::{
+        cell::Cell,
+        sync::OnceLock,
+        time::{Duration, Instant},
+    };
+
+    let timeout = Duration::from_secs(5);
+    let ready_after = Duration::from_millis(300);
+
+    for mode in WaitClockMode::ALL {
+        let mut app = start_wait_app(idle_wait_bundle(), mode);
+        let clock_before = app.clock().now();
+        let clock = app.clock().clone();
+        let applied_before = app.applied();
+        let real_wait_started = OnceLock::new();
+        let checks = Cell::new(0usize);
+        let started = Instant::now();
+        app.wait_until("idle flip", timeout, |_| {
+            // Let an unpaused manual clock finish advancing to `timeout` before starting the
+            // real-time timer so slow Phase 1 frame steps on loaded runners still exercise Phase 2.
+            if mode == WaitClockMode::Manual && clock.now() < clock_before + timeout {
+                return false;
+            }
+            let start = *real_wait_started.get_or_init(Instant::now);
+            checks.set(checks.get() + 1);
+            start.elapsed() >= ready_after
+        })
+        .unwrap();
+        let elapsed = started.elapsed();
+        let real_wait_elapsed = real_wait_started.get().unwrap().elapsed();
+        assert!(
+            real_wait_elapsed >= Duration::from_millis(250),
+            "{mode:?}: real-time wait returned too early: {real_wait_elapsed:?}"
+        );
+        assert!(
+            real_wait_elapsed < Duration::from_secs(1),
+            "{mode:?}: real-time phase waited too long: {real_wait_elapsed:?}"
+        );
+        assert!(
+            elapsed < timeout,
+            "{mode:?}: waited full timeout on idle screen: {elapsed:?}"
+        );
+        assert!(
+            checks.get() >= 2,
+            "{mode:?}: expected periodic rechecks during real-time wait, got {}",
+            checks.get()
+        );
+        assert_eq!(app.applied(), applied_before, "{mode:?}");
+        assert_wait_clock(&app, mode, clock_before, timeout);
+    }
+}
+
+#[test]
+fn wait_until_preserves_final_check_at_deadline_across_clocks() {
+    use std::time::{Duration, Instant};
+
+    let timeout = Duration::from_millis(120);
+
+    for mode in WaitClockMode::ALL {
+        let mut app = start_wait_app(idle_wait_bundle(), mode);
+        let clock_before = app.clock().now();
+        let clock = app.clock().clone();
+        let started = Instant::now();
+        app.wait_until("at deadline", timeout, |_| {
+            let clock_ready =
+                mode != WaitClockMode::Manual || clock.now() >= clock_before + timeout;
+            clock_ready && started.elapsed() >= timeout
+        })
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert!(elapsed >= timeout, "{mode:?}: {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2), "{mode:?}: {elapsed:?}");
+        assert_wait_clock(&app, mode, clock_before, timeout);
+    }
+}
+
+#[test]
+fn wait_until_handles_sub_50ms_timeout_across_clocks() {
+    use std::time::{Duration, Instant};
+
+    let timeout = Duration::from_millis(20);
+
+    for mode in WaitClockMode::ALL {
+        let mut app = start_wait_app(idle_wait_bundle(), mode);
+        let clock_before = app.clock().now();
+        let clock = app.clock().clone();
+        let started = Instant::now();
+        app.wait_until("sub-50ms deadline", timeout, |_| {
+            let clock_ready =
+                mode != WaitClockMode::Manual || clock.now() >= clock_before + timeout;
+            clock_ready && started.elapsed() >= timeout
+        })
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert!(elapsed >= timeout, "{mode:?}: {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(1), "{mode:?}: {elapsed:?}");
+        assert_wait_clock(&app, mode, clock_before, timeout);
+
+        let clock_before = app.clock().now();
+        let started = Instant::now();
+        let err = app
+            .wait_until("sub-50ms miss", timeout, |_| false)
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            err.contains("sub-50ms miss never happened in 20 ms"),
+            "{mode:?}: {err}"
+        );
+        assert!(elapsed >= timeout, "{mode:?}: {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(1), "{mode:?}: {elapsed:?}");
+        assert_wait_clock(&app, mode, clock_before, timeout);
+    }
+}
+
+#[test]
+fn wait_until_times_out_promptly_across_clocks() {
+    use std::time::{Duration, Instant};
+
+    let timeout = Duration::from_millis(150);
+
+    for mode in WaitClockMode::ALL {
+        let mut app = start_wait_app(idle_wait_bundle(), mode);
+        let clock_before = app.clock().now();
+        let started = Instant::now();
+        let err = app
+            .wait_until("missing condition", timeout, |_| false)
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            err.contains("missing condition never happened in 150 ms"),
+            "{mode:?}: {err}"
+        );
+        assert!(err.contains("on screen: [\"idle\"]"), "{mode:?}: {err}");
+        assert!(elapsed >= timeout, "{mode:?}: {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2), "{mode:?}: {elapsed:?}");
+        assert_wait_clock(&app, mode, clock_before, timeout);
+    }
+}
+
+#[test]
+fn wait_until_handles_zero_and_max_durations_across_clocks() {
+    use std::time::{Duration, Instant};
+
+    for mode in WaitClockMode::ALL {
+        let mut app = start_wait_app(idle_wait_bundle(), mode);
+        let clock_before = app.clock().now();
+
+        let started = Instant::now();
+        app.wait_until("zero hit", Duration::ZERO, |_| true)
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1), "{mode:?}");
+        assert_wait_clock(&app, mode, clock_before, Duration::ZERO);
+
+        let started = Instant::now();
+        let err = app
+            .wait_until("zero miss", Duration::ZERO, |_| false)
+            .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(1), "{mode:?}");
+        assert!(
+            err.contains("zero miss never happened in 0 ms"),
+            "{mode:?}: {err}"
+        );
+        assert_wait_clock(&app, mode, clock_before, Duration::ZERO);
+
+        let started = Instant::now();
+        let err = app
+            .wait_until("max timeout", Duration::MAX, |_| false)
+            .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(1), "{mode:?}");
+        assert!(!err.is_empty(), "{mode:?}");
+        assert_wait_clock(&app, mode, clock_before, Duration::ZERO);
+    }
+}
+
+#[test]
+fn wait_until_handles_continuous_request_animation_frame_on_system_clock() {
+    use std::time::{Duration, Instant};
+
+    let bundle = nsh_engine::Bundle::source(
+        "import { mount, signal, Text } from 'nsh';\n\
+         import { component } from 'nsh:rt';\n\
+         const frame = signal(0);\n\
+         const tick = () => {\n\
+           frame.set(frame() + 1);\n\
+           requestAnimationFrame(tick);\n\
+         };\n\
+         requestAnimationFrame(tick);\n\
+         mount(() => component(Text, { get children() { return `frame:${frame()}`; } }));"
+            .to_owned(),
+    );
+    let mut app = start_wait_app(bundle, WaitClockMode::System);
+
+    let applied_before = app.applied();
+    let timeout = Duration::from_millis(200);
+    let started = Instant::now();
+    let err = app
+        .wait_until("continuous frame miss", timeout, |_| false)
+        .unwrap_err();
+    let elapsed = started.elapsed();
+    assert!(
+        err.contains("continuous frame miss never happened in 200 ms"),
+        "{err}"
+    );
+    assert!(elapsed >= timeout, "{elapsed:?}");
+    assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    assert!(app.applied() > applied_before);
+
+    let current_frame = |screen: &nsh_testing::Screen| -> u64 {
+        screen
+            .texts()
+            .into_iter()
+            .find_map(|t| t.strip_prefix("frame:"))
+            .and_then(|n| n.parse::<u64>().ok())
+            .expect("frame counter on screen")
+    };
+
+    app.catch_up();
+    let base_frame = current_frame(app.screen());
+    let applied_before = app.applied();
+    let started = Instant::now();
+    app.wait_until("continuous frame hit", Duration::from_secs(2), |s| {
+        current_frame(s) >= base_frame + 4
+    })
+    .unwrap();
+    let elapsed = started.elapsed();
+    assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+    assert!(app.applied() > applied_before);
+}
+
+#[test]
+fn wait_until_and_wait_for_do_not_stall_on_native_animation_or_idle_screen() {
+    use std::{
+        cell::Cell,
+        sync::OnceLock,
+        time::{Duration, Instant},
+    };
+
+    let bundle = nsh_engine::Bundle::source(
+        "import { createMotion, mount, Text, View } from 'nsh';\n\
+         import { component } from 'nsh:rt';\n\
+         const spinner = createMotion({});\n\
+         void spinner.play('spin', { duration: 900 });\n\
+         mount(() => component(View, {\n\
+           style: { flex: 1 },\n\
+           get children() {\n\
+             return [\n\
+               component(View, { style: { width: 18, height: 18, ...spinner.style } }),\n\
+               component(Text, { children: 'spinning' }),\n\
+             ];\n\
+           },\n\
+         }));"
+            .to_owned(),
+    );
+    let mut app = start_wait_app(bundle, WaitClockMode::System);
+    let applied_before = app.applied();
+    let checks = Cell::new(0usize);
+    let real_wait_started = OnceLock::new();
+    let started = Instant::now();
+    app.wait_until("native anim flip", Duration::from_secs(5), |_| {
+        let start = *real_wait_started.get_or_init(Instant::now);
+        checks.set(checks.get() + 1);
+        start.elapsed() >= Duration::from_millis(250)
+    })
+    .unwrap();
+    let elapsed = started.elapsed();
+    assert!(elapsed >= Duration::from_millis(200), "{elapsed:?}");
+    assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    assert!(checks.get() >= 2, "checks: {}", checks.get());
+    assert_eq!(app.applied(), applied_before);
+
+    let short = Duration::from_millis(120);
+    let started = Instant::now();
+    let err = app.wait_for_within("never-shown", short).unwrap_err();
+    let elapsed = started.elapsed();
+    assert!(
+        err.contains("`never-shown` showing never happened in 120 ms"),
+        "{err}"
+    );
+    assert!(elapsed >= short, "{elapsed:?}");
+    assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+
+    let started = Instant::now();
+    let err = app.wait_for_gone("spinning", short).unwrap_err();
+    let elapsed = started.elapsed();
+    assert!(
+        err.contains("`spinning` gone never happened in 120 ms"),
+        "{err}"
+    );
+    assert!(elapsed >= short, "{elapsed:?}");
+    assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+}
+
+#[test]
+fn wait_until_fails_immediately_on_exit_and_js_error() {
+    use std::{
+        cell::Cell,
+        time::{Duration, Instant},
+    };
+
+    let trigger_on_second_poll = |bundle: nsh_engine::Bundle, what: &str| {
+        let mut app = start_wait_app(bundle, WaitClockMode::System);
+        let host = app.host().clone();
+        let checks = Cell::new(0usize);
+        let started = Instant::now();
+        let err = app
+            .wait_until(what, Duration::from_secs(5), |_| {
+                let count = checks.get() + 1;
+                checks.set(count);
+                // Trigger synchronously after the first PAUSED_LOOK timeout so exit/error arrives
+                // mid-wait without thread-sleep scheduling races.
+                if count == 2 {
+                    host.send("trigger", nsh_core::JsonValue::Null).unwrap();
+                }
+                false
+            })
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(checks.get() >= 2, "{what}: checks={}", checks.get());
+        (err, elapsed)
+    };
+
+    let exit_bundle = nsh_engine::Bundle::source(
+        "import { host, mount, Text } from 'nsh';\n\
+         import { component } from 'nsh:rt';\n\
+         import process from 'process';\n\
+         host.on('trigger', () => process.exit(0));\n\
+         mount(() => component(Text, { children: 'idle' }));"
+            .to_owned(),
+    )
+    .with_capabilities_json(Some(r#"{"host":true,"process":{"exit":true}}"#))
+    .unwrap();
+    let (err, elapsed) = trigger_on_second_poll(exit_bundle, "after exit");
+    assert!(
+        err.contains("after exit never happened: the app left"),
+        "{err}"
+    );
+    assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+
+    let error_bundle = nsh_engine::Bundle::source(
+        "import { host, mount, Text } from 'nsh';\n\
+         import { component } from 'nsh:rt';\n\
+         host.on('trigger', () => { throw new Error('boom during wait'); });\n\
+         mount(() => component(Text, { children: 'idle' }));"
+            .to_owned(),
+    )
+    .with_capabilities_json(Some(r#"{"host":true}"#))
+    .unwrap();
+    let (err, elapsed) = trigger_on_second_poll(error_bundle, "after error");
+    assert!(err.contains("boom during wait"), "{err}");
+    assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+}
+
+#[test]
+fn back_goes_back_in_the_focused_window() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/back-window");
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 15);
 }

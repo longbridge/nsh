@@ -22,7 +22,7 @@
 //! size, do not make later batches wait, nor do endless animations that
 //! asked for a lower frame rate ([`Surface::defers_batches`]).
 //!
-//! The one exception to "the main thread never waits for JS": when the
+//! There are two exceptions to "the main thread never waits for JS". When the
 //! window resizes the root ([`Surface::resized`]) or a window of the
 //! app's own resizes its root ([`crate::window::resized`]), the main
 //! thread waits for the engine's layout at the new size, at most
@@ -36,7 +36,9 @@
 //! again until it catches up, so a slow app resizes as before, a frame or
 //! more behind; meanwhile each step applies, without waiting, what the
 //! engine finished since the last one, or an animated resize would show
-//! the size of the step that missed until it ended (#4353).
+//! the size of the step that missed until it ended (#4353). The other is an
+//! input method that asks where an editor's caret is right after a scroll
+//! ([`Surface::catch_up`]), with the same limit.
 
 use std::{
     cell::{Cell, RefCell},
@@ -89,6 +91,9 @@ enum Message {
     Run(MainThreadTask),
     /// A multiline edit's layout has arrived, even if the box stayed the same size.
     RevealCaret(NodeId, u32),
+    /// The engine handled what was sent before this ([`Surface::catch_up`]),
+    /// the count of such questions.
+    CaughtUp(u64),
     /// Texts painted again out of sparse atlases once the batches kept
     /// quiet ([`crate::text::compact_rasters`]).
     Moved(crate::text::Rasters),
@@ -520,9 +525,15 @@ pub(crate) struct Surface {
     /// The deadline the timer scheduled waits for
     /// ([`Surface::keep_deadline`]).
     keeper: Cell<Option<f64>>,
-    /// The engine missed the deadline of a resize ([`RESIZE_WAIT`]): later
-    /// resizes do not wait until it reports one done.
-    resize_late: Cell<bool>,
+    /// The engine missed the deadline of a resize or of
+    /// [`Surface::catch_up`] ([`RESIZE_WAIT`]): later ones do not wait until
+    /// it reports one done.
+    engine_late: Cell<bool>,
+    /// The questions of [`Surface::catch_up`] so far.
+    caught_up: Cell<u64>,
+    /// When a scroll view last reported another offset
+    /// ([`crate::scroll::real_now`]).
+    pub(crate) scrolled_at: Cell<f64>,
     /// The move count ([`crate::sight::moves`]) the last revisit started
     /// at: frames revisit only when it moved ([`Surface::tick`]).
     revisited: Cell<u64>,
@@ -530,6 +541,13 @@ pub(crate) struct Surface {
     /// [`crate::text_input::sync`]: it follows them every frame, as nothing
     /// else tells it they moved ([`Surface::tick`]).
     pub(crate) inputs_lifted: Cell<bool>,
+    /// The inputs mounted, and those deleted that still animate out: what
+    /// [`crate::text_input::sync`] places.
+    pub(crate) inputs: RefCell<Vec<NshView>>,
+    /// Inputs in no window, such as those in the overlays of a hidden page.
+    /// A sync has seen them and has nothing to do for them until
+    /// [`Surface::recall_inputs`].
+    pub(crate) inputs_aside: RefCell<Vec<NshView>>,
     /// Animated values were written to an input or a view that holds one
     /// since the last tick, by an animation or from a gesture's event (pan,
     /// pinch): they can put a transform above the input.
@@ -542,10 +560,23 @@ pub(crate) struct Surface {
     pub(crate) animation_writes: Cell<usize>,
     #[cfg(test)]
     pub(crate) input_syncs: Cell<usize>,
+    /// How many times [`Surface::revisit`] ran.
+    #[cfg(test)]
+    revisits: Cell<usize>,
     /// Views resized since the last pass ([`Surface::draw_when_shown`]).
     resized: RefCell<Vec<NshView>>,
-    /// The background set under the root ([`crate::system`]).
+    /// The background set under the root ([`crate::system`]): the app's, which
+    /// the windows that follow its color scheme show too.
     pub(crate) background: Cell<Option<nsh_core::Color>>,
+    /// The background behind the main window's root: [`Self::background`],
+    /// or its own color scheme's where it has one and the app does not fill
+    /// it ([`crate::system::background_of`]).
+    pub(crate) main_background: Cell<Option<nsh_core::Color>>,
+    /// The color scheme of each window that has its own
+    /// (`WindowAttributes::color_scheme`), by its root node: what AppKit
+    /// draws it, its popups and its background in ([`crate::window`]).
+    pub(crate) window_schemes:
+        RefCell<rustc_hash::FxHashMap<NodeId, nsh_core::platform::ColorScheme>>,
     /// The surface fills the standalone runner's window ([`crate::run_app`]),
     /// not a view of a host app.
     pub(crate) standalone: Cell<bool>,
@@ -689,17 +720,25 @@ impl Surface {
             applying: Cell::new(false),
             drain_after_apply: Cell::new(false),
             keeper: Cell::new(None),
-            resize_late: Cell::new(false),
+            engine_late: Cell::new(false),
+            caught_up: Cell::new(0),
+            scrolled_at: Cell::new(f64::NEG_INFINITY),
             revisited: Cell::new(0),
             inputs_lifted: Cell::new(true),
+            inputs: RefCell::default(),
+            inputs_aside: RefCell::default(),
             values_written: Cell::new(false),
             calls_leaving_inputs: Cell::new(0),
             #[cfg(test)]
             animation_writes: Cell::new(0),
             #[cfg(test)]
             input_syncs: Cell::new(0),
+            #[cfg(test)]
+            revisits: Cell::new(0),
             resized: RefCell::default(),
             background: Cell::new(None),
+            main_background: Cell::new(None),
+            window_schemes: RefCell::default(),
             standalone: Cell::new(false),
             keep_size: Cell::new(false),
             popups: Default::default(),
@@ -873,6 +912,15 @@ impl Surface {
         }
     }
 
+    /// An input entered a window, got into another parent or was deleted: the
+    /// next [`crate::text_input::sync`] looks at those set aside again.
+    pub(crate) fn recall_inputs(&self) {
+        let mut aside = self.inputs_aside.borrow_mut();
+        if !aside.is_empty() {
+            self.inputs.borrow_mut().append(&mut aside);
+        }
+    }
+
     /// Stops the app and removes its views.
     pub(crate) fn stop(&self) {
         // The confirmation and policy belong to the engine being replaced,
@@ -885,6 +933,8 @@ impl Surface {
         self.rx.borrow_mut().take();
         self.outbox.borrow_mut().take();
         self.mounter.borrow_mut().clear();
+        drop(std::mem::take(&mut *self.inputs.borrow_mut()));
+        drop(std::mem::take(&mut *self.inputs_aside.borrow_mut()));
         self.native.clear();
         crate::system::clear(self);
         self.media_session.clear();
@@ -902,7 +952,7 @@ impl Surface {
         self.chrome.remove_menu(self.mtm);
         self.js_frame.set(false);
         self.queued.borrow_mut().clear();
-        self.resize_late.set(false);
+        self.engine_late.set(false);
         self.frame_callbacks.borrow_mut().clear();
         self.removals.clear();
         self.background_frames.set(0);
@@ -1041,6 +1091,26 @@ impl Surface {
     /// batches are being applied or the windows are borrowed: a resize
     /// from there would apply batches inside them.
     pub(crate) fn await_layout(self: &Rc<Self>, id: NodeId, size: Size<Points>) {
+        self.await_message(|m| matches!(m, Message::Resized(i, s) if *i == id && *s == size));
+    }
+
+    /// Waits for the engine to handle what was sent to it so far and applies
+    /// what came of it, as [`Surface::await_layout`] does for a size: for an
+    /// input method, which asks just once where an input is
+    /// (`text_input::catch_up`).
+    pub(crate) fn catch_up(self: &Rc<Self>) {
+        let Some(outbox) = self.outbox.borrow().clone() else {
+            return;
+        };
+        let count = self.caught_up.get() + 1;
+        self.caught_up.set(count);
+        self.control(|c| c.flush(move |_| outbox.send(Message::CaughtUp(count))));
+        self.await_message(|m| matches!(m, Message::CaughtUp(c) if *c == count));
+    }
+
+    /// Applies what the engine sends until `is_last` holds of a message, at
+    /// most [`RESIZE_WAIT`].
+    fn await_message(self: &Rc<Self>, is_last: impl Fn(&Message) -> bool) {
         if self.mounter.try_borrow_mut().is_err() || self.windows.try_borrow_mut().is_err() {
             return;
         }
@@ -1054,7 +1124,7 @@ impl Surface {
         // the last step is applied now: in AppKit's animated resizes the
         // main queue does not drain, and a missed deadline left the content
         // at that step's size until the animation ended (#4353).
-        let late = self.resize_late.get();
+        let late = self.engine_late.get();
         let deadline = Instant::now() + RESIZE_WAIT;
         let monitor = self.perf.borrow().clone();
         let mut applied = false;
@@ -1079,22 +1149,23 @@ impl Surface {
                     let Some(message) = message else {
                         break;
                     };
-                    done = matches!(message, Message::Resized(i, s) if i == id && s == size);
+                    done = is_last(&message);
                     applied |= self.handle(message, monitor.as_deref());
                 }
-                // Only the layout at this size catches the engine up: one
-                // of an earlier step, applied above, does not.
+                // Only the message waited for catches the engine up: the
+                // layout of an earlier step, applied above, does not.
                 if !done {
-                    self.resize_late.set(true);
+                    self.engine_late.set(true);
                 }
                 // The new size changes what can be seen even when the
                 // layout at it sends nothing (a static tree in a root that
                 // grew): views put off at the old size may show now, and an
                 // idle surface has no frame to revisit them at (#6957).
-                if applied || self.needs_revisit() {
-                    if applied {
-                        self.write_animations();
-                    }
+                if applied {
+                    self.write_animations();
+                    self.revisit_after_batch();
+                    crate::text_input::sync(self);
+                } else if self.needs_revisit() {
                     self.revisit();
                     crate::text_input::sync(self);
                 }
@@ -1177,7 +1248,7 @@ impl Surface {
             }
             if applied {
                 self.write_animations();
-                self.revisit();
+                self.revisit_after_batch();
             }
         });
         if let (Some(monitor), Some(start)) = (monitor, start) {
@@ -1225,9 +1296,10 @@ impl Surface {
                 }
             }
             Message::Resized(id, size) => {
-                self.resize_late.set(false);
+                self.engine_late.set(false);
                 crate::window::laid_out(self, id, size);
             }
+            Message::CaughtUp(_) => self.engine_late.set(false),
             // A module's main-thread function: this surface is current
             // while it runs (`crate::native_view`, `crate::presenting_view`).
             Message::Run(task) => crate::presenting::run_for(Rc::downgrade(self), || task.run()),
@@ -1275,6 +1347,12 @@ impl Surface {
         false
     }
 
+    /// A nested AppKit run loop can run a queued block before the batch
+    /// that queued it has finished mounting the view tree.
+    pub(crate) fn applying_batch(&self) -> bool {
+        self.applying.get()
+    }
+
     fn apply(self: &Rc<Self>, batch: &MountBatch) {
         self.applying.set(true);
         self.apply_batch(batch);
@@ -1309,6 +1387,7 @@ impl Surface {
             *at = Some(now);
         }
         crate::access::prepare(batch);
+        let outer = crate::image::begin_batch();
         self.mounter.borrow_mut().begin_batch(&batch.items);
         for item in &batch.items {
             self.anim.borrow_mut().apply(item);
@@ -1320,6 +1399,7 @@ impl Surface {
             }
         }
         self.mounter.borrow_mut().end_batch(self);
+        crate::image::batch_applied(outer);
         crate::scroll::pin_moved_bars(self);
         self.anim.borrow().invalidate_visibility();
         if was_suppressed && self.anim_wants_frames() {
@@ -1518,7 +1598,8 @@ impl Surface {
     /// forever, which no test step waits for), the platform's own (scroll
     /// glides, zooms; not a scroll indicator's fade, after which nothing
     /// changes) or a view's transitions (not its keyframes repeating
-    /// forever); or batches wait for the next frame.
+    /// forever); or batches wait for the next frame, or a shader or a GPU
+    /// view for its picture.
     #[cfg(feature = "dev")]
     pub(crate) fn animating(&self) -> bool {
         self.anim.borrow().finishing()
@@ -1526,6 +1607,8 @@ impl Surface {
             || self.size_waiting()
             || !self.queued.borrow().is_empty()
             || self.native.hosted_content_loading()
+            || crate::shader::picture_due(self)
+            || crate::gpu_view::picture_due(self)
     }
 
     /// Only a configured test session owns a private clipboard.
@@ -2146,12 +2229,13 @@ impl Surface {
             self.js_frame_grace.set(2);
             self.control(|c| c.frame());
         }
-        // A batch changes more than moves count (clips, deletions); else
-        // only a move can show a view put off. A transform counts only
+        // Only a move can show a view put off. A transform counts only
         // when its subtree has deferred drawing or placement, so an
         // endless animation elsewhere does not force a pass every frame.
         let moved = self.needs_revisit();
-        if applied || moved {
+        if applied {
+            self.revisit_after_batch();
+        } else if moved {
             self.revisit();
         }
         // A pad hosted above its input's transforms takes the place those
@@ -2164,7 +2248,11 @@ impl Surface {
         // inputs ([`Self::leaves_inputs`]) (T-H0195).
         let written = self.values_written.replace(false);
         if applied || called || moved || written || self.inputs_lifted.get() {
-            crate::text_input::sync(self);
+            // Synchronous sets, gestures and the final driver sample need
+            // exact native geometry even if there is no following frame.
+            let sampling =
+                changed && written && !applied && !finished && self.anim.borrow().animating();
+            crate::text_input::sync_frame(self, sampling);
         }
     }
 
@@ -2222,9 +2310,28 @@ impl Surface {
         }
     }
 
+    /// [`Self::revisit`] after a batch, unless it moved, showed or uncovered
+    /// nothing that waits: a chat's reply growing in sight would look at
+    /// every row put off above it with each word (#9076). What the batch
+    /// itself put off was decided as it ended ([`Mounter::end_batch`]).
+    fn revisit_after_batch(&self) {
+        let waits = self.needs_revisit()
+            || (self.mounter.try_borrow()).is_ok_and(|mounter| mounter.has_unplaced());
+        #[cfg(test)]
+        assert!(
+            waits || !self.mounter.borrow().misses_a_pass(),
+            "a batch showed a view put off and told nobody"
+        );
+        if waits {
+            self.revisit();
+        }
+    }
+
     /// Draws views whose drawing changed out of sight and that show now
     /// ([`Mounter::draw_when_shown`]); after anything that moves views.
     pub(crate) fn revisit(&self) {
+        #[cfg(test)]
+        self.revisits.set(self.revisits.get() + 1);
         // Taken before the pass: a move during it is revisited next frame.
         let moves = crate::sight::moves();
         if let Ok(mounter) = self.mounter.try_borrow() {
@@ -2376,7 +2483,6 @@ mod tests {
     use std::{
         cell::Cell,
         rc::Rc,
-        sync::{Mutex, MutexGuard},
         time::{Duration, Instant},
     };
 
@@ -2387,26 +2493,185 @@ mod tests {
         geometry::Points,
     };
     use nsh_engine::{Environment, perf::PerfMonitor};
-    use objc2::MainThreadMarker;
 
     use super::{
         NodeId, NshView, Surface, frame_rate_range, keeper_runs_frame, keeper_wait, vsync_at,
     };
-
-    /// Detached AppKit views share class/object state across unit tests.
-    fn detached_views_lock() -> MutexGuard<'static, ()> {
-        static DETACHED_VIEWS: Mutex<()> = Mutex::new(());
-        DETACHED_VIEWS
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
+    use crate::test_appkit::lock as detached_views_lock;
 
     fn detached_surface() -> Rc<Surface> {
-        // SAFETY: the marker is used only for a detached hierarchy: the test
-        // opens no window, starts no application or event monitor, and keeps
-        // every view on this thread.
-        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let mtm = crate::test_appkit::marker();
         Surface::detached_for_tests(mtm, Environment::default())
+    }
+
+    /// Its root as though in a window of 100 by 100 points.
+    fn in_a_window(surface: &Surface) {
+        use objc2_foundation::{NSPoint, NSRect, NSSize};
+        let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(100.0, 100.0));
+        surface.root.ns().setFrame(frame);
+        surface.root.set_test_top_shown(true);
+    }
+
+    /// A still shader for view 10, `blue` in its colour.
+    fn still_shader(blue: &str) -> MountItem {
+        use nsh_core::shader::{Shader, ShaderLayer};
+        let source = format!("fn shade(uv: vec2f) -> vec4f {{ return vec4f(uv, {blue}, 1.0); }}");
+        let shader = Shader::compile(&source).expect("a shader");
+        let layer = ShaderLayer::new(shader, &[], &mut Vec::new());
+        MountItem::Shader {
+            id: 10,
+            layer: Some(std::sync::Arc::new(layer)),
+        }
+    }
+
+    /// Mounts view 10, 40 points wide and high, with `item`.
+    fn mount_in_sight(surface: &Rc<Surface>, item: MountItem) {
+        let side = Points(40.0);
+        let items = vec![
+            MountItem::Create {
+                id: 10,
+                kind: ViewKind::View,
+            },
+            MountItem::Insert {
+                parent: nsh_core::ROOT_ID,
+                child: 10,
+                before: None,
+            },
+            MountItem::Frame {
+                id: 10,
+                frame: Bounds::new(Point::default(), nsh_core::Size::new(side, side)),
+            },
+            item,
+        ];
+        surface.apply(&MountBatch { items });
+        assert!(surface.mounter.borrow().views[&10].shown());
+    }
+
+    /// Without a GPU device a shader's picture never comes: none is due
+    /// once the device was looked for.
+    #[test]
+    fn a_shader_has_no_picture_due_without_a_device() {
+        let _appkit = crate::test_appkit::lock();
+        let surface = detached_surface();
+        in_a_window(&surface);
+        mount_in_sight(&surface, still_shader("0.0"));
+        assert!(crate::shader::picture_due(&surface), "the device opens");
+        assert!(!crate::shader::open_for_tests(&surface, false));
+        assert!(!crate::shader::picture_due(&surface));
+    }
+
+    /// A still shader's picture is due until its frame shows, whatever it
+    /// waits for (the device, its pipeline, the GPU), and not out of sight.
+    #[test]
+    fn a_shader_has_a_picture_due_until_its_frame_shows() {
+        let _appkit = crate::test_appkit::lock();
+        let surface = detached_surface();
+        in_a_window(&surface);
+        let due = || {
+            let due = crate::shader::picture_due(&surface);
+            #[cfg(feature = "dev")]
+            assert!(!due || surface.animating(), "a test step waits for it");
+            due
+        };
+        assert!(!due(), "no shader");
+        mount_in_sight(&surface, still_shader("0.0"));
+        assert!(due(), "the device opens");
+        if !crate::shader::open_for_tests(&surface, true) {
+            eprintln!("no GPU: skipped");
+            return;
+        }
+        assert!(due(), "its pass is queued");
+        crate::shader::pass(&surface);
+        assert!(due(), "its pipeline compiles");
+        surface.root.set_test_top_shown(false);
+        assert!(!due(), "out of sight");
+        surface.root.set_test_top_shown(true);
+        assert!(due(), "in sight again");
+        let shows = || {
+            let start = Instant::now();
+            while due() {
+                assert!(start.elapsed() < Duration::from_secs(10), "no frame");
+                std::thread::sleep(Duration::from_millis(2));
+                crate::shader::pass(&surface);
+            }
+        };
+        shows();
+        assert!(surface.frame_callbacks.borrow().is_empty(), "off the link");
+        let view = surface.mounter.borrow().views[&10].clone();
+        let layer = view.ns().layer().expect("a layer");
+        // SAFETY: getters, on the thread that owns the layers.
+        let shown = unsafe {
+            layer
+                .sublayers()
+                .is_some_and(|l| l.iter().any(|l| l.contents().is_some()))
+        };
+        assert!(shown, "its frame shows");
+        let apply = |items| surface.apply(&MountBatch { items });
+        apply(vec![still_shader("1.0")]);
+        assert!(due(), "another shader");
+        shows();
+        apply(vec![still_shader("0.5")]);
+        assert!(due());
+        apply(vec![MountItem::Delete { id: 10 }]);
+        crate::shader::pass(&surface);
+        assert!(!due(), "deleted");
+    }
+
+    /// A GPU view's picture is due while the render thread draws it, off
+    /// the display link too, and not once it shows.
+    #[cfg(feature = "shader")]
+    #[test]
+    fn a_gpu_view_has_a_picture_due_while_the_render_thread_draws() {
+        let _appkit = crate::test_appkit::lock();
+        use std::sync::mpsc::{Receiver, channel};
+        struct Held(Receiver<()>, std::sync::mpsc::Sender<()>);
+        impl nsh_gpu::GpuRenderer for Held {
+            fn render(&mut self, _: &mut nsh_gpu::GpuFrame<'_>) {
+                let _ = self.1.send(());
+                let _ = self.0.recv();
+            }
+        }
+        let surface = detached_surface();
+        in_a_window(&surface);
+        if !crate::shader::open_for_tests(&surface, true) {
+            eprintln!("no GPU: skipped");
+            return;
+        }
+        let due = || {
+            let due = crate::gpu_view::picture_due(&surface);
+            #[cfg(feature = "dev")]
+            assert!(!due || surface.animating(), "a test step waits for it");
+            due
+        };
+        assert!(!due(), "no GPU view");
+        let ((release, held), (tell, drawing)) = (channel(), channel());
+        let held = std::sync::Mutex::new(Some(Held(held, tell)));
+        let source = nsh_gpu::renderer_source(move || {
+            let mut held = held.lock().unwrap_or_else(|e| e.into_inner());
+            held.take().expect("made once")
+        });
+        let item = MountItem::GpuView {
+            id: 10,
+            source: Some(source),
+        };
+        mount_in_sight(&surface, item);
+        assert!(due(), "its pass is queued");
+        let held = surface.gpu.borrow_mut();
+        assert!(due(), "asked while a pass holds the views");
+        drop(held);
+        crate::gpu_view::pass_for_tests(&surface);
+        drawing
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the render thread draws");
+        assert!(surface.frame_callbacks.borrow().is_empty(), "off the link");
+        assert!(due(), "the render thread draws it");
+        release.send(()).unwrap();
+        let start = Instant::now();
+        while due() {
+            assert!(start.elapsed() < Duration::from_secs(10), "no frame");
+            std::thread::sleep(Duration::from_millis(2));
+            crate::gpu_view::pass_for_tests(&surface);
+        }
     }
 
     /// A view that only says its direction (`MountItem::Directions`) stays a
@@ -2434,6 +2699,78 @@ mod tests {
             surface.apply(&MountBatch { items });
             assert_eq!(view.state().directions.right_to_left(), rtl);
             assert!(view.is_leaf_layer());
+        }
+    }
+
+    /// The content of a scroll view shows from a whole pixel, and a stuck
+    /// header stays at the viewport's top with it at every offset, while the
+    /// offset shows as a layer transform, once it is committed, and as the
+    /// view changes size at rest.
+    #[test]
+    fn a_stuck_header_stays_at_the_top_between_pixels() {
+        use nsh_core::{Size, StickyCell};
+        let _guard = detached_views_lock();
+        let surface = detached_surface();
+        let mut items = Vec::new();
+        // The header is laid out off the pixels, 30.3 points down.
+        for (id, kind, parent, y, h) in [
+            (100, ViewKind::Scroll, nsh_core::ROOT_ID, 0.0, 300.0),
+            (101, ViewKind::View, 100, 0.0, 2000.0),
+            (102, ViewKind::View, 100, 30.3, 40.0),
+        ] {
+            items.push(MountItem::Create { id, kind });
+            items.push(MountItem::Insert {
+                parent,
+                child: id,
+                before: None,
+            });
+            items.push(MountItem::Frame {
+                id,
+                frame: Bounds::new(
+                    Point::new(Points(0.0), Points(y)),
+                    Size::new(Points(300.0), Points(h)),
+                ),
+            });
+        }
+        items.push(MountItem::ScrollContent {
+            id: 100,
+            size: Size::new(Points(300.0), Points(2000.0)),
+        });
+        let mut header = StickyCell::default();
+        (header.cell, header.start, header.end) = (102, Points(30.3), Points(1000.0));
+        items.push(MountItem::StickyCells {
+            id: 100,
+            cells: vec![header],
+        });
+        surface.apply(&MountBatch { items });
+        let (scroll, header) = {
+            let views = &surface.mounter.borrow().views;
+            (views[&100].clone(), views[&102].clone())
+        };
+        // Where the header's top shows in the viewport.
+        let top = || {
+            let container = scroll.container_view().unwrap();
+            let moved = container.layer().unwrap().sublayerTransform().m42;
+            header.layer_origin().y - container.bounds().origin.y + moved
+        };
+        for tenth in 0..=20 {
+            let y = 100.0 + tenth as f32 / 10.0 + if tenth % 2 == 0 { 0.05 } else { 0.0 };
+            let command = nsh_core::Command::ScrollTo {
+                x: Points(0.0),
+                y: Points(y),
+                animated: false,
+            };
+            crate::scroll::command(&surface, &scroll, &command);
+            assert!(top().abs() < 1e-3, "at {y}: {}", top());
+            scroll.commit_bounds();
+            assert!(top().abs() < 1e-3, "at {y}, committed: {}", top());
+            let frame = Bounds::new(
+                Point::new(Points(0.0), Points(0.0)),
+                Size::new(Points(300.0), Points(280.0 - tenth as f32)),
+            );
+            let items = vec![MountItem::Frame { id: 100, frame }];
+            surface.apply(&MountBatch { items });
+            assert!(top().abs() < 1e-3, "at {y}, resized: {}", top());
         }
     }
 
@@ -2504,6 +2841,397 @@ mod tests {
             surface.apply(&MountBatch { items });
             assert_eq!(fading.state().shift.0, -200.0, "{others} others, fading");
         }
+    }
+
+    fn at(x: f32, y: f32, w: f32, h: f32) -> Bounds<Points> {
+        Bounds::new(
+            Point::new(Points(x), Points(y)),
+            nsh_core::Size::new(Points(w), Points(h)),
+        )
+    }
+
+    fn mount(id: NodeId, kind: ViewKind, parent: NodeId, frame: Bounds<Points>) -> [MountItem; 3] {
+        [
+            MountItem::Create { id, kind },
+            MountItem::Frame { id, frame },
+            MountItem::Insert {
+                parent,
+                child: id,
+                before: None,
+            },
+        ]
+    }
+
+    fn written(id: NodeId, words: &str) -> MountItem {
+        use nsh_core::TextEngine as _;
+        let mut text = nsh_core::AttributedText::default();
+        text.push(words, nsh_core::ResolvedTextStyle::default());
+        let text = std::sync::Arc::new(text);
+        let engine = crate::text::CoreTextEngine::default();
+        let prepared = engine.prepare(&text);
+        let size = engine.measure(&prepared, Some(Points(200.0)));
+        MountItem::Text {
+            id,
+            layout: engine.layout(&prepared, size),
+            text,
+            content: Bounds::new(Point::default(), size),
+        }
+    }
+
+    fn styled(id: NodeId, change: impl FnOnce(&mut ViewStyle)) -> MountItem {
+        let mut style = Box::<ViewStyle>::default();
+        change(&mut style);
+        MountItem::ViewStyle { id, style }
+    }
+
+    /// A surface of 300 by 200 that counts as shown.
+    fn shown_surface() -> Rc<Surface> {
+        let surface = detached_surface();
+        surface.root.set_test_top_shown(true);
+        surface.root.ns().setFrame(objc2_foundation::NSRect::new(
+            objc2_foundation::NSPoint::new(0.0, 0.0),
+            objc2_foundation::NSSize::new(300.0, 200.0),
+        ));
+        surface.root.state_mut().frame = at(0.0, 0.0, 300.0, 200.0);
+        surface.root.place();
+        surface
+    }
+
+    /// Applies `items` and looks at what was put off as [`Surface::drain`]
+    /// does; how many passes over it that took.
+    fn settle(surface: &Rc<Surface>, items: Vec<MountItem>) -> usize {
+        let before = surface.revisits.get();
+        surface.apply(&MountBatch { items });
+        surface.revisit_after_batch();
+        surface.revisits.get() - before
+    }
+
+    /// A list (10) of a tall view (11) with a text every 40 points (100 and
+    /// on), over a box of 100 by 20 (20) that clips a text under it (21).
+    fn list_with_texts() -> Rc<Surface> {
+        let surface = shown_surface();
+        let mut items = Vec::new();
+        let list = at(0.0, 0.0, 300.0, 100.0);
+        items.extend(mount(10, ViewKind::Scroll, nsh_core::ROOT_ID, list));
+        items.extend(mount(11, ViewKind::View, 10, at(0.0, 0.0, 300.0, 2000.0)));
+        for i in 0..50 {
+            let row = at(0.0, 40.0 * i as f32, 200.0, 30.0);
+            items.extend(mount(100 + i, ViewKind::Text, 11, row));
+            items.push(written(100 + i, "A row"));
+        }
+        let corner = at(0.0, 120.0, 100.0, 20.0);
+        items.extend(mount(20, ViewKind::View, nsh_core::ROOT_ID, corner));
+        items.push(styled(20, |s| s.overflow_hidden = true));
+        items.extend(mount(21, ViewKind::Text, 20, at(0.0, 40.0, 90.0, 20.0)));
+        items.push(written(21, "Under the box"));
+        settle(&surface, items);
+        // As in a window: a view with no layer cannot tell a new transform.
+        for id in [10, 11, 20] {
+            let view = surface.mounter.borrow().views[&id].clone();
+            view.ns().setWantsLayer(true);
+        }
+        surface
+    }
+
+    fn put_off(surface: &Surface, id: NodeId) -> bool {
+        surface.mounter.borrow().views[&id].is_stale()
+    }
+
+    /// A batch that changes what is in sight, or makes the list longer, does
+    /// not look at the rows put off again.
+    #[test]
+    fn a_batch_that_shows_nothing_put_off_makes_no_pass() {
+        let _guard = detached_views_lock();
+        let surface = list_with_texts();
+        assert!(!put_off(&surface, 100) && put_off(&surface, 110));
+        let frame = |id, frame| MountItem::Frame { id, frame };
+        let content = |h| MountItem::ScrollContent {
+            id: 10,
+            size: nsh_core::Size::new(Points(300.0), Points(h)),
+        };
+        for (what, items) in [
+            ("a word", vec![written(100, "Another word")]),
+            ("a size", vec![frame(100, at(0.0, 0.0, 201.0, 30.0))]),
+            ("a color", vec![styled(100, |s| s.opacity = 0.5)]),
+            (
+                "a longer list",
+                vec![frame(11, at(0.0, 0.0, 300.0, 2040.0)), content(2040.0)],
+            ),
+            ("a row put off", vec![written(110, "Still out of sight")]),
+        ] {
+            assert_eq!(settle(&surface, items), 0, "{what}");
+        }
+        assert!(put_off(&surface, 110));
+    }
+
+    /// Whatever brings a view put off into sight in a batch has it drawn, a
+    /// box that clips no longer and a deletion included.
+    #[test]
+    fn a_batch_draws_the_views_it_brings_into_sight() {
+        let _guard = detached_views_lock();
+        let frame = |id, frame| MountItem::Frame { id, frame };
+        let insert = |parent, child| MountItem::Insert {
+            parent,
+            child,
+            before: None,
+        };
+        let plain = |id| styled(id, |_| {});
+        let hide = |id| styled(id, |s| s.hidden = true);
+        for (what, first, then, shows) in [
+            ("a box that clips no longer", vec![], vec![plain(20)], 21),
+            (
+                "a taller box that clips",
+                vec![],
+                vec![frame(20, at(0.0, 120.0, 100.0, 80.0))],
+                21,
+            ),
+            (
+                "a taller list",
+                vec![],
+                vec![frame(10, at(0.0, 0.0, 300.0, 200.0))],
+                103,
+            ),
+            (
+                "content moved up",
+                vec![],
+                vec![frame(11, at(0.0, -400.0, 300.0, 2000.0))],
+                111,
+            ),
+            (
+                "a row moved up",
+                vec![],
+                vec![frame(110, at(0.0, 10.0, 200.0, 30.0))],
+                110,
+            ),
+            (
+                "a row that grows into sight",
+                vec![frame(110, at(0.0, -40.0, 200.0, 30.0))],
+                vec![frame(110, at(0.0, -40.0, 200.0, 90.0))],
+                110,
+            ),
+            (
+                "a transform",
+                vec![],
+                vec![styled(110, |s| {
+                    s.transform
+                        .push(nsh_core::TransformKind::TranslateY, -400.0);
+                })],
+                110,
+            ),
+            (
+                "scrolled",
+                vec![],
+                vec![MountItem::ScrollBy {
+                    id: 10,
+                    dx: Points(0.0),
+                    dy: Points(400.0),
+                }],
+                111,
+            ),
+            (
+                "content shown again",
+                vec![hide(11), written(100, "Hidden")],
+                vec![plain(11)],
+                100,
+            ),
+            (
+                "a row shown again",
+                vec![hide(100), written(100, "Hidden")],
+                vec![plain(100)],
+                100,
+            ),
+            (
+                "the same place in another view",
+                vec![frame(110, at(0.0, 40.0, 90.0, 20.0)), insert(20, 110)],
+                vec![insert(11, 110)],
+                110,
+            ),
+        ] {
+            let surface = list_with_texts();
+            settle(&surface, first);
+            assert!(put_off(&surface, shows), "{what}: in sight before");
+            settle(&surface, then);
+            assert!(!put_off(&surface, shows), "{what}: stays blank");
+        }
+        let surface = list_with_texts();
+        settle(&surface, vec![MountItem::Delete { id: 110 }]);
+        assert!(!surface.mounter.borrow().misses_a_pass());
+    }
+
+    /// A shared element's move clips what it holds to its moving frame: what
+    /// lies outside shows as the move ends, in a view that only grew in place.
+    #[test]
+    fn what_a_move_clipped_shows_as_it_ends() {
+        let _guard = detached_views_lock();
+        let surface = list_with_texts();
+        settle(&surface, vec![styled(20, |_| {})]);
+        assert!(!put_off(&surface, 21));
+        let grow = LayoutAnimation {
+            update: Some(LayoutTransition::new(LayoutCurve::Linear, 100.0)),
+            ..LayoutAnimation::default()
+        };
+        let items = vec![
+            MountItem::LayoutAnimation(grow),
+            MountItem::FrameContent {
+                id: 20,
+                resize: nsh_core::SharedResize::Clip,
+                size: nsh_core::Size::new(Points(100.0), Points(30.0)),
+            },
+            MountItem::Frame {
+                id: 20,
+                frame: at(0.0, 120.0, 100.0, 30.0),
+            },
+            written(21, "Under the moving box"),
+        ];
+        settle(&surface, items);
+        assert!(put_off(&surface, 21), "the move does not clip");
+        let now = objc2_quartz_core::CACurrentMediaTime();
+        for ms in [10.0, 50.0, 200.0, 300.0] {
+            surface.frame(now + ms / 1000.0, 0.05, true);
+        }
+        assert!(surface.mounter.borrow().views[&20].state().live.is_none());
+        assert!(!put_off(&surface, 21), "stays blank after the move");
+    }
+
+    /// Batches of anything: [`Surface::revisit_after_batch`] looks at every
+    /// view put off after each it makes no pass for, and fails if one shows.
+    #[test]
+    fn random_batches_leave_nothing_in_sight_undrawn() {
+        let _guard = detached_views_lock();
+        let mut seed = 0x9076_u64;
+        let mut roll = move |n: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 16) as u32 % n
+        };
+        let (mut none, mut some) = (0, 0);
+        for _ in 0..40 {
+            let surface = list_with_texts();
+            let mut items = Vec::new();
+            // Boxes in the list, half of them with a view of AppKit's.
+            for id in 30..36 {
+                let y = 40.0 * roll(20) as f32;
+                items.extend(mount(id, ViewKind::View, 11, at(0.0, y, 250.0, 60.0)));
+                if id % 2 == 0 {
+                    let mut events = nsh_core::EventMask::default();
+                    events.set(nsh_core::EventKind::Press, true);
+                    items.push(MountItem::Events { id, events });
+                }
+            }
+            settle(&surface, items);
+            for _ in 0..60 {
+                let mut items = Vec::new();
+                for _ in 0..1 + roll(3) {
+                    let row = 100 + roll(50);
+                    let holder = [11, 20, 30, 31, 32, 33, 34, 35][roll(8) as usize];
+                    let any = if roll(2) == 0 { row } else { holder };
+                    let old = surface.mounter.borrow().views[&any].state().frame;
+                    items.push(match roll(9) {
+                        0 => written(row, ["One", "Two", "Three"][roll(3) as usize]),
+                        1 => MountItem::Frame {
+                            id: any,
+                            frame: Bounds::new(
+                                old.origin,
+                                nsh_core::Size::new(Points(200.0), Points(10.0 * roll(20) as f32)),
+                            ),
+                        },
+                        2 => MountItem::Frame {
+                            id: any,
+                            frame: Bounds::new(
+                                Point::new(Points(0.0), Points(10.0 * roll(60) as f32 - 200.0)),
+                                old.size,
+                            ),
+                        },
+                        3 => styled(any, |s| s.hidden = roll(2) == 0),
+                        4 => styled(holder, |s| s.overflow_hidden = roll(2) == 0),
+                        5 => {
+                            let y = 20.0 * roll(20) as f32 - 200.0;
+                            styled(any, |s| {
+                                s.transform.push(nsh_core::TransformKind::TranslateY, y);
+                            })
+                        }
+                        6 => MountItem::Insert {
+                            parent: holder,
+                            child: row,
+                            before: None,
+                        },
+                        7 => MountItem::ScrollBy {
+                            id: 10,
+                            dx: Points(0.0),
+                            dy: Points(10.0 * roll(40) as f32 - 200.0),
+                        },
+                        _ => MountItem::Frame {
+                            id: 10,
+                            frame: at(0.0, 0.0, 300.0, 40.0 + 10.0 * roll(16) as f32),
+                        },
+                    });
+                }
+                match settle(&surface, items) {
+                    0 => none += 1,
+                    _ => some += 1,
+                }
+                assert!(!surface.mounter.borrow().misses_a_pass());
+            }
+        }
+        assert!(
+            none > 200 && some > 200,
+            "{none} without a pass, {some} with"
+        );
+    }
+
+    /// The sync reads the inputs alone, lets go of the deleted ones, and
+    /// leaves one out of the tree as it is.
+    #[test]
+    fn the_input_sync_follows_the_inputs_mounted() {
+        let _guard = detached_views_lock();
+        let surface = detached_surface();
+        let mut items = Vec::new();
+        for id in 10..14 {
+            let frame = at(0.0, 0.0, 100.0, 20.0);
+            items.extend(mount(id, ViewKind::Input, nsh_core::ROOT_ID, frame));
+        }
+        // Made, not put in the tree yet.
+        items.push(MountItem::Create {
+            id: 14,
+            kind: ViewKind::Input,
+        });
+        surface.apply(&MountBatch { items });
+        let mounted = || {
+            let (inputs, aside) = (surface.inputs.borrow(), surface.inputs_aside.borrow());
+            let mut ids: Vec<_> = inputs.iter().chain(&*aside).map(NshView::id).collect();
+            ids.sort_unstable();
+            ids
+        };
+        crate::text_input::sync(&surface);
+        assert_eq!(mounted(), [10, 11, 12, 13, 14]);
+        // In no window, none is asked again until something happens to one.
+        assert!(surface.inputs.borrow().is_empty());
+        let items = [13, 10].map(|id| MountItem::Delete { id }).to_vec();
+        surface.apply(&MountBatch { items });
+        crate::text_input::sync(&surface);
+        assert_eq!(mounted(), [11, 12, 14]);
+        let input = |id| {
+            let view = surface.mounter.borrow().views[&id].clone();
+            let input = view.state().input.clone();
+            input.expect("an input")
+        };
+        assert!(crate::text_input::pad_hidden(&input(11)));
+        assert!(!crate::text_input::pad_hidden(&input(14)));
+        surface.apply(&MountBatch {
+            items: vec![MountItem::Insert {
+                parent: nsh_core::ROOT_ID,
+                child: 14,
+                before: None,
+            }],
+        });
+        crate::text_input::sync(&surface);
+        assert!(crate::text_input::pad_hidden(&input(14)));
+        assert!(surface.inputs.borrow().is_empty());
+        crate::text_input::entered(&input(11));
+        assert_eq!(surface.inputs.borrow().len(), 3);
+        surface.stop();
+        assert!(mounted().is_empty());
     }
 
     fn hide_bound_view(surface: &Rc<Surface>) {
@@ -2831,6 +3559,42 @@ mod tests {
                 .expect("mounted")
         });
         (surface, views)
+    }
+
+    /// A deleted view keeps nothing of being measured in a popup, and the
+    /// views it was in are measured again without it, whichever of them stay
+    /// and whether it is gone at once or animates out.
+    #[test]
+    fn a_popup_does_not_count_what_was_deleted_in_it() {
+        use nsh_core::overlay::room;
+        let _guard = detached_views_lock();
+        for ids in [&[12][..], &[11, 12], &[12, 11]] {
+            for fades in [false, true] {
+                let case = format!("{ids:?}, fades {fades}");
+                let (surface, views) = panel_to_remove();
+                let [panel, card, dot] = &views;
+                dot.state_mut().frame.origin.x = Points(50.0);
+                assert_eq!(room::drawn(panel).rest.right, Points(70.0), "{case}");
+                assert!(views.iter().all(|v| v.measured().is_kept()), "{case}");
+                let start = objc2_quartz_core::CACurrentMediaTime();
+                let mut batch = deletes(ids);
+                if fades {
+                    batch.items.splice(0..0, fade_out(&ids[..1]).items);
+                }
+                surface.apply(&batch);
+                assert!(!dot.measured().is_kept(), "{case}");
+                assert!(!panel.measured().is_kept(), "{case}");
+                if fades {
+                    for n in 1..=30 {
+                        // As a batch does while it is open.
+                        room::drawn(panel);
+                        surface.frame(start + f64::from(n) / 60.0, 1.0 / 60.0, true);
+                    }
+                }
+                assert_eq!(room::drawn(panel).rest.right, Points(20.0), "{case}");
+                assert_eq!(card.has_parent(), ids.len() == 1, "{case}");
+            }
+        }
     }
 
     fn fade_out(ids: &[NodeId]) -> MountBatch {

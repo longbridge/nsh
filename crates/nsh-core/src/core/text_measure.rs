@@ -469,9 +469,10 @@ pub(super) fn shares_layout<M: TextEngine>(
 }
 
 /// Commits text block `key`'s final layout `layout` of `text` in its
-/// `content` box: kept in its context as what it was laid out as, its
-/// lines reported to its `TextLayout` listener when `report`, its
-/// attachment views queued to be placed after the flush, and mounted.
+/// `content` box, its lines typeset in `width`: kept in its context as what
+/// it was laid out as, its lines reported to its `TextLayout` listener when
+/// `report`, its attachment views queued to be placed after the flush, and
+/// mounted.
 ///
 /// A free function over the core's fields it writes, borrowed apart from
 /// its layout tree, which holds `cx`.
@@ -490,6 +491,7 @@ pub(super) fn commit_text<M: TextEngine>(
     key: Key,
     id: NodeId,
     content: Bounds<Points>,
+    width: Points,
     text: Arc<AttributedText>,
     layout: TextLayout,
     report: bool,
@@ -497,6 +499,7 @@ pub(super) fn commit_text<M: TextEngine>(
 ) {
     cx.laid_out = Some(LaidText {
         content,
+        width,
         layout: layout.clone(),
         text: text.clone(),
         shared,
@@ -1298,14 +1301,13 @@ pub(super) fn text_baseline<M: TextEngine>(
         cx.mark_estimated(cache.commit_seq);
         return estimated_baseline(engine, cache, &cx.text);
     }
-    if let Some((w, baseline)) = cx.baseline
-        && w == width
-    {
-        return baseline;
+    let (asked, known) = cx.baseline;
+    if asked == width {
+        return (!known.0.is_nan()).then_some(known);
     }
     let prepared = prepared_of(engine, cache, cx);
     let baseline = engine.first_baseline(&prepared, Points(width));
-    cx.baseline = Some((width, baseline));
+    cx.baseline = (width, baseline.unwrap_or(NO_BASELINE.1));
     baseline
 }
 
@@ -1349,14 +1351,18 @@ pub(super) fn measure_leaf_size<M: TextEngine>(
     // wider than its maximum width: Taffy leaves the maximum out of the
     // content size it asks for a flex basis, and a row sized by its items
     // grew past a clamped text (#6322), as a column did past an input.
+    let edges = style
+        .padding
+        .resolve_or_zero(input.parent_size.width, |_, _| 0.0)
+        + style
+            .border
+            .resolve_or_zero(input.parent_size.width, |_, _| 0.0);
     let text_max_width = match &cx {
         Some(LeafContext::Text(cx)) if cx.field.is_none() => {
             let parent = input.parent_size;
             let max: Option<f32> = style.max_size.width.maybe_resolve(parent.width, |_, _| 0.0);
             max.map(|max| {
-                let inset = (style.padding.resolve_or_zero(parent.width, |_, _| 0.0)
-                    + style.border.resolve_or_zero(parent.width, |_, _| 0.0))
-                .horizontal_axis_sum();
+                let inset = edges.horizontal_axis_sum();
                 match style.box_sizing {
                     taffy::BoxSizing::BorderBox => (max - inset).max(0.0),
                     taffy::BoxSizing::ContentBox => max,
@@ -1371,10 +1377,7 @@ pub(super) fn measure_leaf_size<M: TextEngine>(
     // content box: a text measured as wide as its border box wraps fewer
     // lines than it is laid out in, and the platforms cut the rest.
     let inset = {
-        let parent = input.parent_size.width;
-        let mut inset = (style.padding.resolve_or_zero(parent, |_, _| 0.0)
-            + style.border.resolve_or_zero(parent, |_, _| 0.0))
-        .sum_axes();
+        let mut inset = edges.sum_axes();
         // Scroll bars' gutters, as Taffy reserves them.
         if style.overflow.y == taffy::Overflow::Scroll {
             inset.width += style.scrollbar_width;
@@ -1758,6 +1761,9 @@ pub(super) fn measure_text<M: TextEngine>(
         let size = match cache.get(cx.layout_hash, typed) {
             Some(size) => {
                 cache.hits += 1;
+                if typed.is_none() {
+                    cx.whole = size.width.0;
+                }
                 size
             }
             None => {
@@ -1781,6 +1787,9 @@ pub(super) fn measure_text<M: TextEngine>(
     let size = match cache.get(cx.layout_hash, typed) {
         Some(size) => {
             cache.hits += 1;
+            if typed.is_none() {
+                cx.whole = size.width.0;
+            }
             size
         }
         None => {
@@ -1828,10 +1837,11 @@ pub(super) fn measure_text<M: TextEngine>(
                 Some(found) => found,
                 None => {
                     measures += 1;
-                    (
-                        max_width.unwrap_or(f32::INFINITY),
-                        on_pixels(engine.measure(prepared, typed)),
-                    )
+                    let size = engine.measure(prepared, typed);
+                    if typed.is_none() {
+                        cx.whole = size.width.0;
+                    }
+                    (max_width.unwrap_or(f32::INFINITY), on_pixels(size))
                 }
             };
             cache.measures += measures;

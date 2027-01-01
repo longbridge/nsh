@@ -23,8 +23,8 @@ use jni::{
 use nsh_core::{
     EventKind, EventPayload, ImageData, MountBatch, MountItem, NodeId, PayloadValue, Points, Size,
     canvas::render::RenderFailure,
-    geometry::{DevicePixels, point, px, size},
-    platform::{Network, NetworkKind},
+    geometry::{Bounds, DevicePixels, point, px, size},
+    platform::{Network, NetworkKind, ReservedRegion, ReservedRegionKind, ReservedRegions},
 };
 use nsh_engine::{
     App, AppError, AppErrorKind, Assets, Bundle, ColorScheme, DatePattern, Edges, Engine,
@@ -675,7 +675,7 @@ impl MountSink for Sink {
         });
     }
 
-    #[cfg(feature = "js")]
+    #[cfg(any(feature = "js", feature = "nshs"))]
     fn installed_extension_assets(&self, dirs: &[std::path::PathBuf]) {
         with_env(|env| {
             let dirs: Vec<_> = dirs.iter().map(|dir| dir.as_path()).collect();
@@ -1622,7 +1622,10 @@ extern "system" fn Java_com_longbridge_nsh_Native_load(
     let mut bundle = if bytecode != 0 {
         // SAFETY: Java passes bytecode only from the APK's own (signed)
         // assets (`NshView.loadAssetBundle`).
-        unsafe { Bundle::bytecode(code) }
+        match unsafe { Bundle::compiled(code) } {
+            Ok(bundle) => bundle,
+            Err(err) => return log::error!("cannot load the bundle: {err}"),
+        }
     } else {
         // A file from outside the APK (`NshView.loadBundleFile`): it has no
         // updater configuration, whatever its assets hold.
@@ -1646,14 +1649,14 @@ extern "system" fn Java_com_longbridge_nsh_Native_load(
     {
         bundle = with_app_json(bundle, &String::from(app));
     }
-    #[cfg_attr(not(feature = "js"), allow(unused_mut))]
+    #[cfg_attr(not(any(feature = "js", feature = "nshs")), allow(unused_mut))]
     let mut bundle = match bundle.with_capabilities_json(declared.as_deref()) {
         Ok(bundle) => bundle,
         Err(err) => return log::error!("cannot load the bundle: {err}"),
     };
     // A packaged app (`AppActivity`) runs a newer signed package of its code
     // it downloaded instead, and its extensions beside either.
-    #[cfg(feature = "js")]
+    #[cfg(any(feature = "js", feature = "nshs"))]
     if bytecode != 0 && !updater.is_null() {
         // The updates are the running app's until its engine stops: its
         // trial ends with it, and its package's files may go.
@@ -1673,7 +1676,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_load(
             });
         }
     }
-    #[cfg(not(feature = "js"))]
+    #[cfg(not(any(feature = "js", feature = "nshs")))]
     let _ = (updater, extensions, dir);
     host.load(bundle);
 }
@@ -1759,8 +1762,10 @@ extern "system" fn Java_com_longbridge_nsh_Native_resize(
 /// app state (0 resumed, 1 paused, 2 stopped), 24-hour time (1), the
 /// default network's kind (`NetworkState.java`: 0 unknown, 1 none, 2 Wi-Fi,
 /// 3 cellular, 4 wired, 5 other), metered (1), Data Saver on it (1), UI
-/// scale, the size text of each of `NshView.CURVE_SIZES` is drawn at (0: the
-/// font scale times its size).
+/// scale, where a fold that divides the display crosses the view
+/// (`NshView.setWindowFold`: `x, y, width, height`, or zeros), the size text
+/// of each of `NshView.CURVE_SIZES` is drawn at (0: the font scale times its
+/// size).
 /// `locale`: `Locale.getDefault()`'s language tag; `regional`: the format
 /// locale's, with Android 14's regional preferences as its extension;
 /// `short_date`: `DateFormat.getDateFormat`'s pattern, or empty; `accent`: the dynamic colors' primary in light and in dark (ARGB), null
@@ -1781,7 +1786,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_environment(
 ) {
     // SAFETY: Java passes its live handle.
     let host = unsafe { host(handle) };
-    let mut v = [0f32; 19 + 9];
+    let mut v = [0f32; 23 + 9];
     if env.get_float_array_region(&values, 0, &mut v).is_err() {
         return;
     }
@@ -1795,7 +1800,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_environment(
     environment.keyboard_height = Points(v[4]);
     environment.keyboard_duration = v[5];
     environment.font_scale = v[6];
-    environment.font_curve = (v[19] > 0.0).then(|| std::array::from_fn(|i| Points(v[19 + i])));
+    environment.font_curve = (v[23] > 0.0).then(|| std::array::from_fn(|i| Points(v[23 + i])));
     environment.rtl = v[7] != 0.0;
     environment.reduce_motion = v[8] != 0.0;
     environment.pixel_ratio = v[9];
@@ -1830,6 +1835,16 @@ extern "system" fn Java_com_longbridge_nsh_Native_environment(
     .constrained(v[17] != 0.0);
     // `NshView.setUiScale` (the engine holds it to its range).
     environment.ui_scale = v[18];
+    // `NshView.setWindowFold`, where it crosses the view.
+    environment.reserved_regions = ReservedRegions::new((v[21] > 0.0).then(|| {
+        ReservedRegion::new(
+            ReservedRegionKind::Division,
+            Bounds {
+                origin: point(Points(v[19]), Points(v[20])),
+                size: size(Points(v[21]), Points(v[22])),
+            },
+        )
+    }));
     if let Ok(tag) = env.get_string(&locale) {
         environment.locale = Locale::parse(&String::from(tag)).unwrap_or_default();
     }
@@ -2738,6 +2753,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_downloadOffer(
     url: JString<'_>,
     filename: JString<'_>,
     mime_type: JString<'_>,
+    bytes: jlong,
     source: JString<'_>,
 ) {
     use nsh_core::webview::{self, DownloadOffer, WebDownloadSource};
@@ -2751,6 +2767,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_downloadOffer(
     };
     let source = match java_string(&mut env, &source).as_deref() {
         Some("request") => WebDownloadSource::Request,
+        Some("page") => WebDownloadSource::Page,
         _ => WebDownloadSource::None,
     };
     let offer = DownloadOffer {
@@ -2758,9 +2775,8 @@ extern "system" fn Java_com_longbridge_nsh_Native_downloadOffer(
         url,
         filename: java_string(&mut env, &filename).unwrap_or_default(),
         mime_type: java_string(&mut env, &mime_type),
-        // Not the WebView's length: maybe a compressed one, and the core
-        // holds the file to a declared size.
-        bytes: None,
+        // -1 when nothing says.
+        bytes: u64::try_from(bytes).ok(),
         // The listener does not say how the page asked.
         method: None,
         source,
@@ -3260,6 +3276,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_tick(
     let host = unsafe { host(handle) };
     let mut anim_updates = Vec::new();
     let mut refusals = Vec::new();
+    let mut ended = Vec::new();
     let mut gpu_events = Vec::new();
     let out = {
         let mut ui = host.ui.lock().expect("ui");
@@ -3288,7 +3305,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_tick(
             } else {
                 vec![0.0]
             };
-            let shading = ui.shaders.render(host.view.as_obj(), &mut refusals);
+            let shading = (ui.shaders).render(host.view.as_obj(), &mut refusals, &mut ended);
             out[0] = if ui.animating() || shading { 1.0 } else { 0.0 };
             out
         };
@@ -3299,6 +3316,9 @@ extern "system" fn Java_com_longbridge_nsh_Native_tick(
         }
         out
     };
+    for key in ended {
+        crate::shader::tell_ended(host.view.as_obj(), key);
+    }
     if !gpu_events.is_empty()
         && let Some(control) = host.control()
     {
@@ -3455,7 +3475,8 @@ fn direct_bytes<'a>(env: &JNIEnv<'_>, buffer: &'a JObject<'_>) -> &'a [u8] {
 
 /// Shader view `id`'s picture of `input` (0 content, 1 backdrop, 2 from,
 /// 3 to): `height` rows of `width` premultiplied RGBA pixels in `pixels`,
-/// `stride` bytes apart (null: none). Whether frames should come.
+/// `stride` bytes apart (null: not taken, too large for the GPU). Whether
+/// frames should come.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 extern "system" fn Java_com_longbridge_nsh_Native_shaderInput(
@@ -3480,8 +3501,9 @@ extern "system" fn Java_com_longbridge_nsh_Native_shaderInput(
         height.max(0) as u32,
         stride.max(0) as u32,
     );
-    let picture =
-        crate::shader::picture_fits(bytes.len(), w, h, stride).then_some((bytes, w, h, stride));
+    // One not taken goes on with its size: the renderer refuses it and says why.
+    let picture = (pixels.is_null() || crate::shader::picture_fits(bytes.len(), w, h, stride))
+        .then_some((bytes, w, h, stride));
     let mut ui = host.ui.lock().expect("ui");
     ui.shaders.input(id as u32, input, picture);
     ui.shaders.wants_frame().into()
@@ -3553,6 +3575,28 @@ extern "system" fn Java_com_longbridge_nsh_Native_navTransition(
         reduce_motion,
     );
     runs.into()
+}
+
+/// Java let go of these pages and dialogs, which may have gone through their
+/// `transitionShader`s after the app deleted them: nothing asks for them any
+/// more.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_navShadersGone(
+    env: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+    pages: JIntArray<'_>,
+) {
+    // SAFETY: Java passes its live handle.
+    let host = unsafe { host(handle) };
+    let mut ids = vec![0; env.get_array_length(&pages).unwrap_or(0) as usize];
+    if env.get_int_array_region(&pages, 0, &mut ids).is_err() {
+        return;
+    }
+    let mut ui = host.ui.lock().expect("ui");
+    for id in ids {
+        ui.shaders.set_nav(id as u32, None);
+    }
 }
 
 /// The page or dialog transition over view `key` ends at once (a change

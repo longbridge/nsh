@@ -32,8 +32,10 @@ use nsh_engine::perf::{PerfMonitor, PerfSnapshot, ProcessSampler, Stat};
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained, sel,
 };
-use objc2_foundation::{NSObject, NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes};
+use objc2_foundation::{NSObject, NSObjectProtocol};
 use objc2_quartz_core::CADisplayLink;
+
+use crate::animation::Link;
 
 /// How often a line is logged.
 const PERIOD: Duration = Duration::from_secs(1);
@@ -70,7 +72,7 @@ struct Phases {
 pub(crate) struct Fps {
     pub(crate) monitor: Arc<PerfMonitor>,
     sampler: RefCell<ProcessSampler>,
-    link: Retained<CADisplayLink>,
+    link: Link,
     phases: RefCell<Phases>,
     logged: Cell<Instant>,
 }
@@ -81,14 +83,9 @@ impl Fps {
         let target = mtm.alloc::<LinkTarget>().set_ivars(RefCell::default());
         // SAFETY: NSObject's initializer.
         let target: Retained<LinkTarget> = unsafe { msg_send![super(target), init] };
-        // SAFETY: `refresh:` is implemented by `LinkTarget`, which the link
-        // retains until it is invalidated (`Drop`).
-        let link =
-            unsafe { CADisplayLink::displayLinkWithTarget_selector(&target, sel!(refresh:)) };
-        crate::animation::full_rate(&link);
-        // SAFETY: the main run loop and standard modes; common modes keep it
-        // running while a scroll view tracks.
-        unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
+        // SAFETY: `refresh:` is implemented by `LinkTarget`.
+        let link = unsafe { Link::new(&target, sel!(refresh:)) };
+        link.set_running(true);
         let fps = Rc::new(Fps {
             monitor: Arc::new(PerfMonitor::new()),
             sampler: RefCell::new(ProcessSampler::new()),
@@ -119,6 +116,12 @@ impl Fps {
         self.phases.borrow_mut().scroll.push(cost);
     }
 
+    /// Its link rests while the scene is in the background
+    /// ([`Link::suspend`]).
+    pub(crate) fn suspend(&self, suspended: bool) {
+        self.link.suspend(suspended);
+    }
+
     fn refresh(&self, link: &CADisplayLink) {
         let now = Instant::now();
         let period = (link.targetTimestamp() - link.timestamp()).max(0.0);
@@ -135,12 +138,6 @@ impl Fps {
             stat(&mut phases.scroll),
         ];
         log::info!(target: nsh_engine::perf::LOG_TARGET, "{}", line(&self.monitor.snapshot(), &phases));
-    }
-}
-
-impl Drop for Fps {
-    fn drop(&mut self) {
-        self.link.invalidate();
     }
 }
 

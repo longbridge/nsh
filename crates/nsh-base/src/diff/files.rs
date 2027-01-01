@@ -463,6 +463,33 @@ impl Files {
         !self.sections.is_empty()
     }
 
+    /// Changes the syntax of each hunk in place, keeping parsers whose
+    /// language still matches. A file can have no segments on either side.
+    pub(super) fn set_language(
+        &self,
+        language: Option<&str>,
+        old: &mut [Segment],
+        new: &mut [Segment],
+    ) -> bool {
+        let mut changed = false;
+        let mut old = old.iter_mut().rev().peekable();
+        let mut new = new.iter_mut().rev().peekable();
+        // From the end, a file's first line is enough to identify its segments.
+        for section in self.sections.iter().rev() {
+            let syntax = languages::resolve(language.unwrap_or(&section.file.path)).1;
+            for (segments, start) in [(&mut old, section.old_at), (&mut new, section.new_at)] {
+                while let Some(segment) = segments.next_if(|s| s.first >= start) {
+                    if !segment.syntax.same(&syntax) {
+                        segment.syntax = syntax.clone();
+                        segment.highlighter = None;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
+    }
+
     /// The index of the file line `line` of `side`'s joined text belongs
     /// to; `None` for two texts. A file with no lines on a side starts where
     /// the next one does, so the last file that starts at or before `line`
@@ -684,6 +711,11 @@ impl Files {
             .partition_point(|f| f.header_at <= gap)
             .checked_sub(1)?;
         Some((self.id(index)?, gap - self.sections[index].header_at))
+    }
+
+    /// Whether a file may be collapsed, so that its changes have no rows.
+    pub(super) fn any_collapsed(&self) -> bool {
+        !self.collapsed.is_empty()
     }
 
     /// The path of the collapsed file hunk `index` belongs to.
@@ -1160,7 +1192,18 @@ rename to e
         let rows = files.rows(&joined.old, &joined.new, Layout::Unified, false);
         assert_eq!(&rows[..2], &[Row::File { file: 0 }, Row::File { file: 1 }]);
         assert_eq!(rows.len(), 7);
+        // Changes 0 and 1 are hidden: they anchor nothing and are skipped.
+        let step = |at, by| crate::diff::review::step_hunk(&rows, &files, at, by, 3);
+        assert_eq!([step(1, 0), step(1, 1)], [None, None]);
+        assert_eq!([step(2, -1), step(2, 0), step(2, 1)], [Some(2); 3]);
         assert_eq!(files.set_collapsed("missing", None), None);
+        files.set_collapsed("a.rs", Some(false));
+        files.set_collapsed("c.txt", Some(true));
+        let rows = files.rows(&joined.old, &joined.new, Layout::Unified, false);
+        let step = |at, by| crate::diff::review::step_hunk(&rows, &files, at, by, 3);
+        assert_eq!([step(0, -1), step(0, 1)], [Some(1); 2]);
+        assert_eq!([step(1, -1), step(1, 1)], [Some(0); 2]);
+        assert_eq!(step(2, 1), None);
     }
 
     #[test]

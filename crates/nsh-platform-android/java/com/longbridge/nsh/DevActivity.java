@@ -70,6 +70,8 @@ public final class DevActivity extends Activity {
         } else {
             view = new NshView(new android.content.MutableContextWrapper(this), trace);
         }
+        // The platform test agent's own components (reserved names) for `nsh test` sessions.
+        if (getIntent().getBooleanExtra("testSession", false)) TestAgent.registerComponents(view);
         // An app on its own, not a module embedded in another app: no limits.
         view.useStandaloneLimits();
         view.ownSystemBars();

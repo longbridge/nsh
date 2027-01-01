@@ -23,8 +23,8 @@ import {{ RichEditor }} from "nsh/base";
 import fs from "fs/promises";
 const enabled = signal(false);
 const result = signal("ready");
-const read = path => fs.stat(path).then(s => s.isFile(), e => e.code);
-const receive = async ({{ paste }}) => {{
+const read = (path: string) => fs.stat(path).then(s => s.isFile(), e => e.code);
+const receive = async ({{ paste }}: {{ paste: any }}) => {{
   result.set("done " + (paste.uris[0] === {selected_url:?}) + " " +
     (await read({selected:?})) + " " + (await read({other:?})));
 }};
@@ -109,7 +109,7 @@ fn only_a_successfully_converted_paste_grants_its_native_urls() {
 import {{ PasteProbe }} from "test/paste";
 import fs from "fs/promises";
 const result = signal("ready");
-const read = path => fs.stat(path).then(s => s.isFile(), e => e.code);
+const read = (path: string) => fs.stat(path).then(s => s.isFile(), e => e.code);
 mount(() => <View>
   <PasteProbe onInvalid={{() => result.set("unexpected")}}
     onDelivered={{async ({{ text }}) => result.set("done " + await read(text) + " " + await read({second:?}))}} />
@@ -154,12 +154,12 @@ import {{ Editor }} from "nsh/base";
 import fs from "fs/promises";
 const enabled = signal(false);
 const result = signal("ready");
-const read = path => fs.stat(path).then(s => s.isFile(), e => e.code);
-const receive = async (e) => {{
+const read = (path: string) => fs.stat(path).then(s => s.isFile(), e => e.code);
+const receive = async (e: any) => {{
   const fileInfo = e.files.length === 1
     ? `${{e.files[0] instanceof File}}:${{e.files[0].name}}:${{e.files[0].type}}:${{await e.files[0].text()}}`
     : "none";
-  const overInfo = e.tooLarge.map(f => `${{f.name}}:${{f.type}}:${{f.size}}`).join(",");
+  const overInfo = e.tooLarge.map((f: any) => `${{f.name}}:${{f.type}}:${{f.size}}`).join(",");
   result.set("done " + (e.uris[0] === {selected_url:?}) + " " +
     (await read({selected:?})) + " " + (await read({other:?})) + " " +
     e.text + "|" + e.html + "|" + fileInfo + "|" + overInfo);
@@ -251,5 +251,6 @@ mount(() => <View>
         EventKind::Paste,
         EventPayload::Paste(Box::new(PasteEvent::new("bc"))),
     );
-    assert_eq!(shown(&rx, "change:bca"), "paste:bc|change:bca bca");
+    let inserted = "paste:bc|change:bca bca";
+    assert_eq!(shown(&rx, inserted), inserted);
 }

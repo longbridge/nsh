@@ -155,18 +155,24 @@ its image.
 ## Memory pressure and idle
 
 - On pressure, drop every unleased L4 entry and all of L3:
-  iOS `didReceiveMemoryWarning` (and `NSCache` already), macOS
+  iOS `didReceiveMemoryWarning` (an `NSCache` does nothing on it by itself), macOS
   `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`, Android `onTrimMemory`, Windows
   `CreateMemoryResourceNotification`, Linux: the cgroup PSI `memory.pressure`
   trigger when available, else nothing.
 - When the app goes to the background (mobile) or all its windows are hidden
   (desktop): trim unleased entries.
+- When one window of several closes (macOS): rest the unleased entries only
+  closed windows showed, so they leave the footprint, but show again without a decode unless
+  the system took them back.
 
 Done so far: Linux trims the budget when the app is in the background, macOS
 trims the budget and marks idle text-raster surfaces volatile in the background
 and also clears L3 on `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`, iOS trims the
 budget and each surface's decoded `NSCache` in the background and also clears
-L3 and its prefetched bytes on `didReceiveMemoryWarning`, Windows trims its
+L3 and its prefetched bytes on `didReceiveMemoryWarning` (the `NSCache` of the
+prefetched bytes empties itself in the background: an image prefetched and not
+shown yet then loads as one never prefetched, through the disk cache), Windows
+trims its
 GPU copies while its windows are hidden; Android lets go of its own image,
 shadow and icon caches and of the shared budget on `onTrimMemory` (in the
 background, and under pressure while it shows) and `onLowMemory`, until its

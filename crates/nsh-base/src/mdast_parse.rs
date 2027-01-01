@@ -41,6 +41,24 @@ fn is_in_pattern(c: char) -> bool {
     regex.is_match(c.encode_utf8(&mut [0; 4]))
 }
 
+/// Whether the text after an `&` starts a CommonMark character reference.
+pub(crate) fn starts_character_reference(rest: &str) -> bool {
+    // The longest name has 31 bytes. Bound the search even for a URL
+    // with many query parameters and no semicolon.
+    let Some(end) = rest.bytes().take(32).position(|b| b == b';') else {
+        return false;
+    };
+    match &rest.as_bytes()[..end] {
+        [b'#', b'x' | b'X', digits @ ..] => {
+            (1..=6).contains(&digits.len()) && digits.iter().all(u8::is_ascii_hexdigit)
+        }
+        [b'#', digits @ ..] => {
+            (1..=7).contains(&digits.len()) && digits.iter().all(u8::is_ascii_digit)
+        }
+        _ => html5ever::data::NAMED_ENTITIES.contains_key(&rest[..=end]),
+    }
+}
+
 /// `text` parsed by `markdown-rs`, without three of its faults:
 ///
 /// - A list item ends the fenced code, the math or the HTML left open in it.
@@ -71,9 +89,83 @@ fn read(text: &str, options: &ParseOptions) -> Result<Node, String> {
     // Nothing the parser changes outlives a panic.
     let parse = std::panic::AssertUnwindSafe(|| markdown::to_mdast(text, options));
     match std::panic::catch_unwind(parse) {
-        Ok(read) => read.map_err(|error| error.to_string()),
+        Ok(Ok(mut root)) => {
+            // Without a tab, no line of a paragraph has one to strip.
+            if text.contains('\t') {
+                strip_indent_tabs(&mut root, text);
+            }
+            Ok(root)
+        }
+        Ok(Err(error)) => Err(error.to_string()),
         Err(_) => Err("the parser failed on this text".to_owned()),
     }
+}
+
+/// Takes the tabs that indent a line of a paragraph or heading out of its
+/// texts, as CommonMark does: `markdown-rs` 1.0.0 keeps one that a list item,
+/// quote or footnote takes only some columns of (`- a\n\tb`), and any after it.
+fn strip_indent_tabs(root: &mut Node, source: &str) {
+    // Each node, and whether its first child starts a line.
+    let mut stack = vec![(root, false)];
+    while let Some((node, mut starts_line)) = stack.pop() {
+        starts_line |= matches!(node, Node::Paragraph(_) | Node::Heading(_));
+        for child in node.children_mut().into_iter().flatten() {
+            let after_break = matches!(child, Node::Break(_));
+            match child {
+                Node::Text(text) => strip_text_tabs(text, starts_line, source),
+                // A paragraph's first emphasis or link starts its line too.
+                _ => stack.push((child, starts_line)),
+            }
+            starts_line = after_break;
+        }
+    }
+}
+
+/// [`strip_indent_tabs`] for one text, whose first line starts a line of the
+/// source when `starts_line`.
+fn strip_text_tabs(text: &mut markdown::mdast::Text, starts_line: bool, source: &str) {
+    // Most texts are a line without an indentation.
+    if !text.value.contains(['\t', '\n']) && !text.value.starts_with(' ') {
+        return;
+    }
+    let Some(position) = &mut text.position else {
+        return;
+    };
+    let Some((before, source)) = source
+        .get(..position.end.offset)
+        .and_then(|s| s.split_at_checked(position.start.offset))
+    else {
+        return;
+    };
+    // The parser may start a text past the tab it keeps a space of.
+    let tab_before = before[before.trim_end_matches([' ', '\t']).len()..].contains('\t');
+    // A line break written as a reference leaves no lines to tell apart.
+    if source.split('\n').count() != text.value.split('\n').count() {
+        return;
+    }
+    let mut value = String::with_capacity(text.value.len());
+    let lines = text.value.split_inclusive('\n').zip(source.split('\n'));
+    for (i, (line, written)) in lines.enumerate() {
+        let content = line.trim_start_matches([' ', '\t']);
+        let indent = &line[..line.len() - content.len()];
+        let rest = written.trim_start_matches([' ', '\t', '>']);
+        // What the parser leaves of a tab or after one; a tab written as a
+        // reference (`&#9;`) is text.
+        let tabbed = written[..written.len() - rest.len()].contains('\t') || (i == 0 && tab_before);
+        let reference = rest.starts_with("&#") || rest.starts_with("&Tab;");
+        if (i == 0 && !starts_line) || indent.is_empty() || !tabbed || reference {
+            value.push_str(line);
+            continue;
+        }
+        value.push_str(content);
+        // As where the parser strips: a text starts after the indentation.
+        if i == 0 {
+            let len = source.len() - source.trim_start_matches([' ', '\t']).len();
+            position.start.offset += len;
+            position.start.column += len;
+        }
+    }
+    text.value = value;
 }
 
 /// `text` read in parts that start at `starts` (and at its start), as one tree.
@@ -1387,5 +1479,64 @@ mod tests {
     #[test]
     fn a_text_the_parser_fails_on_is_an_error() {
         assert!(to_mdast("- | a |\n  | --- |\n- <", options()).is_err());
+    }
+
+    /// The text of each paragraph and setext heading of `text`.
+    fn paragraphs(text: &str) -> Vec<String> {
+        let root = to_mdast(text, options()).unwrap();
+        let mut out = Vec::new();
+        let mut stack = vec![&root];
+        while let Some(node) = stack.pop() {
+            match node {
+                Node::Paragraph(_) | Node::Heading(_) => {
+                    out.push(crate::mdast_tree::plain_text(std::slice::from_ref(node)));
+                }
+                _ => stack.extend(node.children().into_iter().flatten().rev()),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_tab_that_indents_a_line_of_a_paragraph_is_not_its_text() {
+        for (text, read) in [
+            ("- a\n\tb", &["a\nb"][..]),
+            ("- a\n \tb\n\t\t c", &["a\nb\nc"]),
+            ("- a\n\n\t c", &["a", "c"]),
+            ("- a\n\n\t &#32;c", &["a", " c"]),
+            ("10. a\n\n\t c\n\t d", &["a", "c\nd"]),
+            ("> a\n> \t b", &["a\nb"]),
+            ("- [ ] a\n\tb", &["a\nb"]),
+            ("- > a\n\t> \tb", &["a\nb"]),
+            ("> a\n>\tb", &["a\nb"]),
+            ("> - a\r\n> \tb", &["a\r\nb"]),
+            ("- a\n\n\tb *c*\n\td", &["a", "b c\nd"]),
+            ("1. a\n\n\t**b\n\tc**", &["a", "b\nc"]),
+            ("- a\n\n\t*b*", &["a", "b"]),
+            ("- a\\\n\tb", &["ab"]),
+            ("- a\n\n\tb\n\t===", &["a", "b"]),
+            ("[^1]: a\n\n\tb\n\t\tc", &["a", "b\nc"]),
+            ("- a\n\t&amp; b\n\t&copy;", &["a\n& b\n©"]),
+            // Written as a reference, a tab is text.
+            ("- a\n\n\t&#9;b", &["a", "\tb"]),
+            ("- a\n&Tab;b", &["a\n\tb"]),
+            // Past the start of a line, too.
+            ("- *a*\tb", &["a\tb"]),
+            ("a\t\tb", &["a\t\tb"]),
+        ] {
+            assert_eq!(paragraphs(text), read, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_stripped_tab_is_before_its_texts_position() {
+        let root = to_mdast("- a\n\n\tbc", options()).unwrap();
+        let item = &root.children().unwrap()[0].children().unwrap()[0];
+        let paragraph = &item.children().unwrap()[1];
+        let Node::Text(text) = &paragraph.children().unwrap()[0] else {
+            panic!("{paragraph:?}");
+        };
+        let position = text.position.as_ref().unwrap();
+        assert_eq!((position.start.offset, position.end.offset), (6, 8));
     }
 }

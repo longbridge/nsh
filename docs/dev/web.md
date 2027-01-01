@@ -198,6 +198,21 @@ failed assertion's message, which a panic's abort would otherwise lose:
 CARGO_TARGET_WASM32_WASIP1_RUNNER="node $PWD/.github/ci/wasi-test.mjs" cargo test -p nsh-platform-web --target wasm32-wasip1 --lib -- --nocapture
 ```
 
+## nshs
+
+`nsh run | build | package --nshs --target web` type-checks the app with nshs before
+bundling it; the browser's engine still runs it, so there is no other runtime and no other `Player`. An app may then use
+what nshs's language adds to TypeScript (`{ [K in keyof point as …]: … }` as a value, `new Promise<T>()` with
+`fulfill` / `fail`, `reflect`): `nsh_nshs::check` gives back the modules that do as TypeScript with the same lines, and
+the bundler takes those in place of the files (`nsh_bundler::Checker`, `src/checked.rs`). They import a small module,
+`nshs/runtime`. Everything after that (JSX, tree shaking, chunks, hot reload) is the same; an app without any of it
+gives the same output as without `--nshs`.
+
+- The declarations are those the app has on the native nshs VM (`crates/nsh-nshs`), the UI sets' from the CLI's own
+  (`ui_sets()`), so an app is accepted or refused alike on both.
+- The dev server watches the files of types only, too. A type error shows as a build error and goes when it is fixed.
+- The checks nshs makes at run time are not there: a converted `any`, `JSON.parse<T>`, an index out of range.
+
 ## The CLI's web target
 
 `crates/nsh-cli/src/web.rs`. The CLI finds the runtimes as it finds the others (`runtime::web`, `WebKind::Browser` /
@@ -295,9 +310,9 @@ build to the same file) and takes `nsh.js` from the crate.
   animation runs (its `animating` answer adds the finite motion nsh.js drives itself, `Player.pageMoving`: an animated
   scroll, a glide, momentum or a snap, a zoom or a pull, a field's smooth scroll, a dialog's frames before it comes in,
   a shader transition, a finite CSS or Web Animations animation; never what a person holds or the app's own frame
-  loops), `testPage` what only the DOM knows (`getBoundingClientRect` in CSS pixels, the viewport, an input's value,
-  where a dialog's button is, where a text's characters are: each run knows its first character's offset). The input
-  itself is the browser's trusted input, sent by the CLI.
+  loops), `testPage` what only the DOM knows (`getBoundingClientRect` in CSS pixels, how far a scroll view can still
+  scroll, the viewport, an input's value, where a dialog's button is, where a text's characters are: each run knows
+  its first character's offset). The input itself is the browser's trusted input, sent by the CLI.
 
 ### Runtimes linked for each app
 
@@ -346,6 +361,14 @@ side module when only a lazy chunk imports named or default exports from it. `So
 module when the entry imports either from `nsh`, when any chunk takes `nsh` whole or uses a computed `import(name)`,
 or when the app imports one of its own Rust UI sets; split into a side module when only a lazy chunk imports them by
 name; and left out otherwise.
+
+Named actions (`nsh_core::actions`: the action keymap, its JSON and context parsers and the default tables of macOS and
+Windows) sit behind `nsh_feature_keymap`. `browser/keymap.js` keeps the `onAction` handlers and asks Rust for the rest
+through operations 452 to 456. The gate is linked when the code reads more of `keymap` than `bind` and `label`
+(`web::uses_actions`, from `NativeUse::members`), takes `nsh` whole or uses a computed `import(name)`, so an app with
+only `keymap.bind("mod+k", handler)` does not carry the tables. `keymap.bind("mod+k", "app::Search")` alone does not
+link it either, as nothing in such an app can handle the action; once any chunk uses actions, every chunk that imports
+`keymap` needs the gate, since it may bind what that chunk handles.
 
 Image header inspection (`imagesize`, `nsh_feature_imagesize`) is a gate the same way: linked when the entry uses images,
 pickers, or file drop, split as a side module when only a lazy chunk does, and left out otherwise; every other runtime
@@ -781,8 +804,9 @@ measured against it frame by frame (`requestAnimationFrame` samplers of computed
   wheel's glide whose frames stopped ends where it was going (`scrollSmoothly`, then `onScrollEnd`). Browsers
   throttle a hidden page's timers (to about once a second, and less after minutes), which these ends can come as
   late as. Touch momentum, zoom and pull animations, which only input starts, go on when frames come back.
-- **Style transitions** are CSS transitions of the properties `TransitionProps` names (outline included); the
-  border overlay gets its own for border colors, widths and radii, since it draws the border. A text drawn in one
+- **Style transitions** are CSS transitions of the properties `TransitionProps` names (outline included), none for a
+  style without one, which ends one that runs; the border overlay gets its own for border colors, widths and radii,
+  since it draws the border. A text drawn in one
   color (`AttributedText::uniform_color`) has it on its element (`setTextColor`) and its runs' classes leave it out,
   so the runs `op_t` makes again inherit it and a change is a CSS transition of the element's `color`
   (`transition-colors`), from the color on screen; a text of several colors keeps them in its runs and changes at
@@ -1138,7 +1162,8 @@ browsers' touches into what phones report:
   `-selected`, `-checked`, `-busy`, `-expanded`, `-value*`, `-live`, `-hidden`, the hint as `aria-description`);
   `Command::Announce` writes into a polite live region and clears it 7 s later (`ANNOUNCE_CLEAR`), so the message
   does not stay in the accessibility tree; `Command::AccessibilityFocus` focuses the view.
-- **Going back** (`back`) is decided from what is mounted, as on Android and the desktops: a stack inside the newest
+- **Going back** (`back`) is decided from what is mounted, as on Android and the desktops: an overlay open in the newest
+  dialog hears it first (the dialog's `onBackPress`, which the core listens to meanwhile), else a stack inside the
   dialog pops, else the dialog gets the close attempt (`onCancel`, reason `"cancel"`) and closes natively when
   `closeOnEscape` (the default), reporting `onOpenChange({ open: false, reason: "cancel" })` and `onClose`; without a dialog the root's
   `onBackPress` hears it when the app listens, else the innermost stack's top page gets `onBackPress` when it listens
@@ -1219,7 +1244,8 @@ browsers' touches into what phones report:
   of the app's, or an overlay listening to `onCancel`) the app has one entry more, always the top one (pages and
   dialogs that come meanwhile go under it, with the address shown), so the browser's back reaches it
   as Android's back button does instead of leaving the page (a back none of them takes, with nothing to go back, lets
-  the browser go on, and the entry waits until the app listens again); entries the app takes away itself are gone back over with
+  the browser go on, and the entry waits until the app listens again); a dialog has one more above its own while an
+  overlay in it hears the back button (`backDepth`), so it keeps its own when the overlay takes a back; entries the app takes away itself are gone back over with
   `history.go`, whose `popstate` is ignored, and a back the app refuses gets its entry again; a new `run` goes back
   to the first entry. Those steps (`stepHistory`) wait while the page is leaving for another document, since a
   traversal asked for after that navigation started cancels it (a host page sends the page elsewhere as the app closes

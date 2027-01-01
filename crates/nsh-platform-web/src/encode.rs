@@ -760,8 +760,18 @@ pub(crate) fn view_css(s: &ViewStyle) -> (String, Option<String>) {
         let _ = write!(css, "box-shadow:{};", shadows.join(","));
     }
     let o = s.transform_origin;
-    if o.x != relative(0.5) || o.y != relative(0.5) {
-        let _ = write!(css, "transform-origin:{} {};", origin(o.x), origin(o.y));
+    if o.x != relative(0.5) || o.y != relative(0.5) || o.z.0 != 0.0 {
+        if o.z.0 != 0.0 {
+            let _ = write!(
+                css,
+                "transform-origin:{} {} {}px;",
+                origin(o.x),
+                origin(o.y),
+                o.z.0
+            );
+        } else {
+            let _ = write!(css, "transform-origin:{} {};", origin(o.x), origin(o.y));
+        }
     }
     if s.backface_hidden {
         css.push_str("backface-visibility:hidden;");
@@ -812,6 +822,9 @@ pub(crate) fn view_css(s: &ViewStyle) -> (String, Option<String>) {
         }
         if p.has(TransitionProps::FILTER) {
             props.push("filter");
+        }
+        if p.has(TransitionProps::MASK) {
+            props.extend(["mask-image", "-webkit-mask-image"]);
         }
         let easing = match t.spring {
             // It times itself: its progress over the time it settles in.
@@ -1114,6 +1127,9 @@ fn props_json(p: &ViewProps) -> String {
     if let Some(o) = a.orientation {
         let _ = write!(s, ",\"orientation\":{}", json_str(enum_name(&o)));
     }
+    if p.disabled {
+        s.push_str(",\"viewDisabled\":true");
+    }
     if a.state.disabled {
         s.push_str(",\"disabled\":true");
     }
@@ -1134,6 +1150,9 @@ fn props_json(p: &ViewProps) -> String {
     }
     if a.state.invalid {
         s.push_str(",\"invalid\":true");
+    }
+    if a.state.required {
+        s.push_str(",\"required\":true");
     }
     if let Some(p) = a.state.pressed {
         let _ = write!(s, ",\"pressed\":{}", json_str(&kebab(&format!("{p:?}"))));
@@ -2290,7 +2309,7 @@ fn encode_command(out: &mut Out, id: u32, command: &Command) {
                     .num(*request)
                     .str(&notification.id)
                     .str(&notification.title)
-                    .str(&notification.body)
+                    .str(&notification.text())
                     .bool(notification.silent)
                     .opt_str(image_uri(&notification.icon))
                     .end(),
@@ -2460,9 +2479,12 @@ fn encode_command(out: &mut Out, id: u32, command: &Command) {
                 .str(format.mime())
                 .end();
         }
-        // A browser's bars are the browser's; the browser's own developer
-        // tools measure the page.
-        Command::StatusBar(_) | Command::PerfMonitor(_) | Command::PerfMonitorMode(_) => {}
+        // A browser's bars are the browser's, and it turns no screen for a
+        // page; the browser's own developer tools measure the page.
+        Command::StatusBar(_)
+        | Command::Orientations(_)
+        | Command::PerfMonitor(_)
+        | Command::PerfMonitorMode(_) => {}
         // The app's design tokens, for the platform's own controls (Linux's
         // menus, iOS's and Android's alerts). The page has none that take
         // them: the app's views already have them resolved in the core, and
@@ -2541,6 +2563,8 @@ pub(crate) fn encode_media_session(
                 .bool(actions.play)
                 .bool(actions.pause)
                 .bool(actions.stop)
+                .bool(actions.next_track)
+                .bool(actions.previous_track)
                 .end();
         }
         _ => {}
@@ -3132,6 +3156,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn transform_origin_preserves_depth() {
+        let mut style = nsh_core::Style::default();
+        style
+            .set(
+                "transformOrigin",
+                nsh_core::StyleValue::Str("50% 50% -120px"),
+            )
+            .unwrap();
+        let (css, _) = view_css(&style.view);
+        assert!(css.contains("transform-origin:50% 50% -120px;"), "{css}");
+
+        let mut flat = nsh_core::Style::default();
+        flat.set("transformOrigin", nsh_core::StyleValue::Str("0% 100%"))
+            .unwrap();
+        let (css, _) = view_css(&flat.view);
+        assert!(css.contains("transform-origin:0% 100%;"), "{css}");
+    }
+
+    #[test]
+    fn mask_transition_encodes_mask_image_properties() {
+        let mut style = nsh_core::Style::default();
+        style
+            .set("transitionProperty", nsh_core::StyleValue::Str("mask"))
+            .unwrap();
+        let (css, _) = view_css(&style.view);
+        assert!(
+            css.contains("transition-property:mask-image,-webkit-mask-image;"),
+            "{css}"
+        );
+    }
+
     fn commands(id: u32, command: DesktopCommand) -> String {
         let mut out = Out::new();
         encode_command(&mut out, id, &Command::Desktop(Box::new(command)));
@@ -3488,5 +3544,23 @@ mod tests {
         encode(&mut out, &colored(3, (1, 2, 3)));
         page.apply(out);
         assert_eq!(page.defined, 2 * first, "the class is defined again");
+    }
+
+    #[test]
+    fn props_json_separates_view_disabled_from_accessibility_state_disabled() {
+        let mut announced = ViewProps::default();
+        announced.accessibility.state.disabled = true;
+        let announced_json = props_json(&announced);
+        assert!(announced_json.contains("\"disabled\":true"));
+        assert!(!announced_json.contains("\"viewDisabled\":true"));
+
+        let mut real = ViewProps {
+            disabled: true,
+            ..Default::default()
+        };
+        real.accessibility.state.disabled = true;
+        let real_json = props_json(&real);
+        assert!(real_json.contains("\"disabled\":true"));
+        assert!(real_json.contains("\"viewDisabled\":true"));
     }
 }

@@ -346,6 +346,35 @@ fn open_brackets(line: &str) -> i32 {
     depth
 }
 
+/// Whether the table `table` is `[dependencies.<package>]`, TOML's other
+/// way to write a dependency.
+fn is_dependency_table(table: &str, package: &str) -> bool {
+    table
+        .strip_prefix("dependencies.")
+        .is_some_and(|name| unquote_string(name).map_or(name, |(_, s)| s) == package)
+}
+
+/// The `[dependencies.<package>]` table of the manifest `text`, written as
+/// the line `[dependencies]` would have, when it has one.
+fn dependency_table(text: &str, package: &str) -> Option<String> {
+    let mut inside = false;
+    let mut fields: Option<Vec<String>> = None;
+    for (t, _) in entries(text) {
+        if let Some(name) = table_name(&t) {
+            inside = is_dependency_table(name, package);
+            if inside {
+                fields.get_or_insert_default();
+            }
+        } else if inside
+            && !t.is_empty()
+            && let Some(fields) = &mut fields
+        {
+            fields.push(t);
+        }
+    }
+    fields.map(|f| format!("{package} = {{ {} }}", f.join(", ")))
+}
+
 /// The manifest `text` depending on `package` as `dependency` says, or
 /// `None` when it does already; an error when it takes `package` from
 /// elsewhere.
@@ -359,21 +388,26 @@ pub(crate) fn with_dependency(
     let mut features = dependency.features.clone();
     let mut default_features = true;
     let mut table = String::new();
-    for (t, _) in entries(text) {
-        let t = t.as_str();
-        if let Some(name) = table_name(t) {
+    let lines = entries(text).into_iter().filter_map(|(t, _)| {
+        if let Some(name) = table_name(&t) {
             table = name.to_owned();
         }
-        if table == "dependencies"
-            && t.split(['=', ' ']).next() == Some(package)
-            && dependency.same_place(t)
-        {
-            for feature in toml_strings(t, "features") {
+        (table == "dependencies" && t.split(['=', ' ']).next() == Some(package)).then_some(t)
+    });
+    let own_table = dependency_table(text, package);
+    if let Some(t) = &own_table
+        && !dependency.same_place(t)
+    {
+        bail!("Cargo.toml: [dependencies] already has {package} from elsewhere: `{t}`");
+    }
+    for t in lines.chain(own_table) {
+        if dependency.same_place(&t) {
+            for feature in toml_strings(&t, "features") {
                 if !features.contains(&feature) {
                     features.push(feature);
                 }
             }
-            if toml_value(t, "default-features") == Some("false") {
+            if toml_value(&t, "default-features") == Some("false") {
                 default_features = false;
             }
         }
@@ -398,6 +432,11 @@ pub(crate) fn with_dependency(
             }
             bail!("Cargo.toml: [dependencies] already has {package} from elsewhere: `{t}`");
         }
+        // Its own table: the line says it now. Comments and blank lines
+        // stay, as they may introduce the next table.
+        if is_dependency_table(&table, package) && !t.is_empty() {
+            continue;
+        }
         out.extend(lines.iter().map(|l| (*l).to_owned()));
         if table_name(t) == Some("dependencies") && !found {
             out.push(line.clone());
@@ -414,7 +453,7 @@ pub(crate) fn with_dependency(
 }
 
 /// The manifest `text` without `package` in its `[dependencies]`, or
-/// `None` when it has no such line.
+/// `None` when it has no such line or `[dependencies.<package>]` table.
 pub(crate) fn without_dependency(text: &str, package: &str) -> Option<String> {
     let mut table = String::new();
     let mut found = false;
@@ -423,7 +462,9 @@ pub(crate) fn without_dependency(text: &str, package: &str) -> Option<String> {
         if let Some(name) = table_name(&t) {
             table = name.to_owned();
         }
-        if table == "dependencies" && t.split(['=', ' ']).next() == Some(package) {
+        if (table == "dependencies" && t.split(['=', ' ']).next() == Some(package))
+            || (is_dependency_table(&table, package) && !t.is_empty())
+        {
             found = true;
             continue;
         }
@@ -436,7 +477,8 @@ pub(crate) fn without_dependency(text: &str, package: &str) -> Option<String> {
 /// crates) that `version` does not meet raised to `version`'s
 /// `major.minor`, in every dependency table (`[dependencies]`,
 /// `[target.'…'.dependencies]`, `[workspace.dependencies]`, dev and build),
-/// written as a string or an inline table's `version`; with what changed as
+/// written as a string, an inline table's `version` or that of the crate's
+/// own table (`[dependencies.nsh-core]`); with what changed as
 /// `name old -> new`. `None` when nothing needs raising. A crate taken by
 /// path or Git without a version is left as it is.
 pub(crate) fn with_nsh_raised(
@@ -452,8 +494,17 @@ pub(crate) fn with_nsh_raised(
         if let Some(name) = table_name(&t) {
             table = name.to_owned();
         }
-        let in_deps = table.ends_with("dependencies");
-        let key = t.split(['=', ' ']).next().unwrap_or("");
+        let mut in_deps = table.ends_with("dependencies");
+        let mut key = t.split(['=', ' ']).next().unwrap_or("");
+        // A dependency's own table (`[dependencies.nsh-core]`) names the
+        // crate in its header.
+        if key == "version"
+            && let Some((parent, name)) = table.rsplit_once('.')
+            && parent.ends_with("dependencies")
+        {
+            key = unquote_string(name).map_or(name, |(_, s)| s);
+            in_deps = true;
+        }
         let req = if !in_deps || !crates.contains(&key) {
             None
         } else if let Some(v) = t.split_once('=').map(|(_, v)| v.trim()) {
@@ -781,6 +832,21 @@ mod tests {
     }
 
     #[test]
+    fn a_dependency_written_as_its_own_table_is_raised() {
+        let version = semver::Version::new(0, 9, 0);
+        let text = "[dependencies.nsh-core]\nversion = \"0.8\" # pinned\nfeatures = [\"a\"]\n\n[target.'cfg(unix)'.dependencies.\"nsh-base\"]\nversion='0.8'\n\n[dependencies.nsh-js]\npath = \"../js\"\n\n[dependencies.nsh-icon]\nversion = \"0.2\"\n\n[package.metadata.nsh-core]\nversion = \"0.8\"\n";
+        let crates = &["nsh-core", "nsh-base", "nsh-js"];
+        let (new, raised) = with_nsh_raised(text, crates, &version).unwrap();
+        assert_eq!(
+            new,
+            text.replacen("\"0.8\" # pinned", "\"0.9\" # pinned", 1)
+                .replace("'0.8'", "'0.9'")
+        );
+        assert_eq!(raised, ["nsh-core 0.8 -> 0.9", "nsh-base 0.8 -> 0.9"]);
+        assert!(with_nsh_raised(&new, crates, &version).is_none());
+    }
+
+    #[test]
     fn workspace_dependencies_are_raised() {
         let version = semver::Version::new(0, 9, 1);
         let text = "[workspace]\nmembers = [\"a\"]\n\n[workspace.dependencies]\nnsh-core = { version = \"0.8\",\n  default-features = false }\n";
@@ -789,6 +855,34 @@ mod tests {
             new.contains("nsh-core = { version = \"0.9\",\n  default-features = false }"),
             "{new}"
         );
+    }
+
+    #[test]
+    fn a_dependency_written_as_its_own_table_is_the_same_one() {
+        let manifest = "[dependencies]\nnsh-core = \"0.6\"\n\n[dependencies.acme-ui]\nversion = \"1.0.0\"\ndefault-features = false\nfeatures = [\n    \"push\",\n]\n\n# For tests.\n[dev-dependencies]\nacme-ui = \"1\"\n";
+        let camera = Dependency {
+            place: Place::Crate {
+                version: "1.0.0".into(),
+            },
+            features: vec!["camera".into()],
+        };
+        // One declaration, not a second beside the table, which Cargo refuses.
+        let new = with_dependency(manifest, "acme-ui", &camera)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            new,
+            "[dependencies]\nacme-ui = { version = \"1.0.0\", default-features = false, features = [\"camera\", \"push\"] }\nnsh-core = \"0.6\"\n\n\n# For tests.\n[dev-dependencies]\nacme-ui = \"1\"\n"
+        );
+        // Taken from elsewhere: an error, as for a line.
+        let path = "[dependencies.\"acme-ui\"]\npath = \"../ui\"\n";
+        assert!(with_dependency(path, "acme-ui", &camera).is_err());
+        // Removing takes the whole table, and no other crate's.
+        assert_eq!(
+            without_dependency(manifest, "acme-ui").unwrap(),
+            "[dependencies]\nnsh-core = \"0.6\"\n\n\n# For tests.\n[dev-dependencies]\nacme-ui = \"1\"\n"
+        );
+        assert_eq!(without_dependency(manifest, "acme"), None);
     }
 
     #[test]

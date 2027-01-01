@@ -357,6 +357,8 @@ pub(crate) struct Surface {
     /// Keyboard focus of custom views, and their raw key events
     /// ([`crate::keyboard`]).
     pub(crate) keyboard: crate::keyboard::Keyboard,
+    /// The touch keyboard over its window ([`crate::touch_keyboard`]).
+    pub(crate) touch_keyboard: crate::touch_keyboard::TouchKeyboard,
     /// Native file-drop destinations.
     pub(crate) file_drop: crate::file_drop::State,
     engine: RefCell<Option<Engine>>,
@@ -573,6 +575,14 @@ pub(crate) struct Surface {
     /// A top-level window that has not shown yet: its first show paints it
     /// before DWM composites it ([`crate::app::show_main`]).
     pub(crate) main_unshown: Cell<bool>,
+    /// The surface's window is a hidden standalone app host (`NshHost`) that
+    /// never shows; the app opens visible windows with `<Window>`.
+    pub(crate) hidden_host: Cell<bool>,
+    /// The app's title ([`AppOptions::title`](crate::AppOptions::title),
+    /// updated when the main window's title changes), kept here so a hidden
+    /// host can keep an empty Win32 title while `<Window>` and the tray read
+    /// it.
+    pub(crate) title: RefCell<String>,
     /// The surface is the standalone app's ([`crate::app::run_app`]'s
     /// view), not one embedded in another app, which keeps its lifecycle.
     pub(crate) standalone: Cell<bool>,
@@ -641,6 +651,7 @@ impl Surface {
             nav: RefCell::default(),
             input: Default::default(),
             keyboard: Default::default(),
+            touch_keyboard: Default::default(),
             file_drop: Default::default(),
             engine: RefCell::new(None),
             control: RefCell::new(None),
@@ -732,6 +743,8 @@ impl Surface {
             input_root: RefCell::default(),
             chrome: Default::default(),
             main_unshown: Cell::new(true),
+            hidden_host: Cell::new(false),
+            title: RefCell::new(String::new()),
             standalone: Cell::new(false),
             display: Cell::new(None),
             keep_size: Cell::new(false),
@@ -1455,6 +1468,34 @@ impl Surface {
         // otherwise do on every step.
         self.environment.set(env);
         self.control(|c| c.set_environment(env));
+    }
+
+    /// Seeds the logical size and scale of a hidden standalone host window
+    /// (`0x0`, never shown) before the engine starts, so `windowSize()` and
+    /// `pixelRatio()` reflect the launch defaults until the app opens a
+    /// `<Window>`.
+    pub(crate) fn assume_host_window(&self, size: Size<Points>, scale: f32) {
+        let scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        let width = if size.width.0.is_finite() {
+            size.width.0.max(0.0)
+        } else {
+            0.0
+        };
+        let height = if size.height.0.is_finite() {
+            size.height.0.max(0.0)
+        } else {
+            0.0
+        };
+        self.scale.set(scale);
+        {
+            let mut s = self.root.state_mut();
+            s.frame.size = Size::new(Points(width), Points(height));
+        }
+        self.window_environment();
     }
 
     /// The window's client area is `pixels` big at `scale` pixels per point.
@@ -4214,6 +4255,40 @@ mod tests {
         let info = cursor_info();
         assert_ne!(info.flags.0 & CURSOR_SHOWING.0, 0);
         assert_ne!(info.hCursor, upright, "vertical text kept the I-beam");
+
+        // The magnifiers, grab hands, badged arrows and cell cursor have distinct handles of their own.
+        let system = [IDC_ARROW, IDC_HAND, IDC_CROSS, IDC_SIZEALL].map(|id| {
+            // SAFETY: loads a shared system cursor.
+            unsafe { LoadCursorW(None, id) }.unwrap()
+        });
+        let custom = |cursor| {
+            apply_cursor(&surface, cursor);
+            let info = cursor_info();
+            assert_eq!((info.ptScreenPos.x, info.ptScreenPos.y), (at.x, at.y));
+            assert_ne!(info.flags.0 & CURSOR_SHOWING.0, 0);
+            assert!(
+                !system.contains(&info.hCursor),
+                "{cursor:?} shows a system cursor"
+            );
+            info.hCursor
+        };
+        let made = [
+            Cursor::ZoomIn,
+            Cursor::ZoomOut,
+            Cursor::Grab,
+            Cursor::Grabbing,
+            Cursor::Copy,
+            Cursor::Alias,
+            Cursor::ContextMenu,
+            Cursor::Cell,
+        ]
+        .map(custom);
+        for (i, handle) in made.iter().enumerate() {
+            assert!(!made[..i].contains(handle));
+        }
+        assert_eq!(custom(Cursor::Grab), made[2]);
+        apply_cursor(&surface, Cursor::Default);
+        assert_eq!(cursor_info().hCursor, system[0]);
     }
 
     /// The opacity the animator has written into view `id`.
@@ -6042,7 +6117,9 @@ mod tests {
                     Point::new(Points(0.0), Points(0.0)),
                     Size::new(Points(w), Points(h)),
                 );
-                s.image = Some(crate::image::ImageState::loaded_for_test(64, 64.0));
+                s.image = Some(Box::new(crate::image::ImageState::loaded_for_test(
+                    64, 64.0,
+                )));
             }
 
             // Show and paint -> uploads the 64x64 image GPU bitmap into `BITMAPS`.
@@ -6078,7 +6155,7 @@ mod tests {
                 img.state()
                     .image
                     .as_ref()
-                    .is_some_and(crate::image::ImageState::has_picture_for_test),
+                    .is_some_and(|i| i.has_picture_for_test()),
                 "hiding window must preserve decoded CPU picture on the view"
             );
 

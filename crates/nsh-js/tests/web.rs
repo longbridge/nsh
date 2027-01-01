@@ -2407,6 +2407,24 @@ fn date_time_format_truncates_a_fractional_time_value() {
 }
 
 #[test]
+fn date_time_format_pads_the_minute_before_seconds() {
+    let host = Host::new().unwrap();
+    let out = run(
+        &host,
+        r#"
+        const fmt = new Intl.DateTimeFormat("en", {
+            timeZone: "UTC",
+            minute: "numeric",
+            second: "numeric",
+        });
+        const { minute, second } = fmt.resolvedOptions();
+        globalThis.out = [fmt.format(245000), minute, second];
+        "#,
+    );
+    assert_eq!(out, r#"["04:05","2-digit","2-digit"]"#);
+}
+
+#[test]
 #[ignore]
 fn bench_first_web_global() {
     let n = 50;
@@ -2586,6 +2604,42 @@ fn multipart_form_data_validates_rfc_2046_delimiter_boundaries() {
     assert_eq!(
         out,
         r#"["a\r\n--abc-extra\r\n--abc--extra\r\nb","a\r\n--abc-extra\r\n--abc--extra\r\nb","ok",true,true]"#
+    );
+}
+
+#[test]
+fn numeric_dates_have_the_languages_zeros() {
+    let host = Host::new().unwrap();
+    let out = run(
+        &host,
+        r#"
+        const d = new Date(Date.UTC(2026, 2, 5));
+        const digits = (tag, options) => {
+            const o = new Intl.DateTimeFormat(tag, options).resolvedOptions();
+            return [o.month, o.day];
+        };
+        globalThis.out = [
+            d.toLocaleDateString("en-GB", { timeZone: "UTC" }),
+            d.toLocaleDateString("en-CA", { timeZone: "UTC" }),
+            d.toLocaleDateString("en-US", { timeZone: "UTC" }),
+            digits("en-GB"),
+            digits("en-US"),
+            digits("en-GB", { day: "numeric" }),
+            ...["en-MX", "en-CN", "en-PR", "en-GU", "en-BR"].map((tag) => digits(tag).join()),
+            ...["en-AU", "en-SG", "en-GB"].map((tag) =>
+                digits(tag, { year: "2-digit", month: "numeric", day: "numeric" }).join()),
+            ...["en-AU", "en-SG", "en-GB"].map((tag) =>
+                d.toLocaleDateString(tag, { dateStyle: "short", timeZone: "UTC" })),
+        ];
+        "#,
+    );
+    assert_eq!(
+        out,
+        concat!(
+            r#"["05/03/2026","2026-03-05","3/5/2026",["2-digit","2-digit"],["numeric","numeric"],[null,"numeric"],"#,
+            r#""numeric,numeric","numeric,numeric","numeric,numeric","numeric,numeric","numeric,numeric","#,
+            r#""numeric,numeric","numeric,numeric","2-digit,2-digit","5/3/26","5/3/26","05/03/2026"]"#
+        )
     );
 }
 

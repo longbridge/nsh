@@ -496,8 +496,9 @@ impl<M: TextEngine> Core<M> {
             && !hosts.allows(url)
         {
             return Some(format!(
-                "the download {url} is not granted: the web view's `allowNavigation` does not \
-                 name its host"
+                "the download from {} is not granted: the web view's `allowNavigation` does not \
+                 name its host",
+                crate::access::shown_url(url)
             ));
         }
         let granted = self.access.is_unrestricted()
@@ -505,7 +506,7 @@ impl<M: TextEngine> Core<M> {
                 .access
                 .allows_webview_with(url, props.and_then(|p| p.allow_origin.as_ref()))
             || key.is_some_and(|key| self.serves_web_url(key, url));
-        (!granted).then(|| super::not_granted("the download", url, "webview.hosts"))
+        (!granted).then(|| super::not_granted("the download from", url, "webview.hosts"))
     }
 
     /// Whether the platform's web views serve URL schemes: Android's and
@@ -1545,6 +1546,10 @@ impl<M: TextEngine> Core<M> {
             self.set_status_bar(key, setting);
             return Ok(());
         }
+        if let Prop::Screen(ScreenProp::SystemBarsHidden(hidden)) = prop {
+            self.set_system_bars_hidden(key, hidden);
+            return Ok(());
+        }
         if let Prop::Screen(ScreenProp::Orientations(bits)) = prop {
             self.set_page_orientations(key, bits);
             return Ok(());
@@ -1836,6 +1841,11 @@ impl<M: TextEngine> Core<M> {
                     list.loads_at_start = loads_at_start;
                     list.unrequest(&take_queued_binds(&mut self.list_binds, node.id));
                     list.reorder(&diff);
+                }
+            }
+            Prop::ListTyped(typed) => {
+                if let Some(list) = node.list.as_mut() {
+                    list.set_typed(typed);
                 }
             }
             Prop::Columns(columns) => {
@@ -2196,6 +2206,13 @@ impl<M: TextEngine> Core<M> {
                     self.needs_layout = true;
                 }
             }
+            Prop::IntrinsicFlexFraction(value) => {
+                if let Some(layout) = node.layout
+                    && self.layout.set_flex_fraction(layout, value)
+                {
+                    self.needs_layout = true;
+                }
+            }
             Prop::BackdropMaterial(value) => {
                 if node.rare().backdrop_material != value {
                     node.set_rare(value, |r| &mut r.backdrop_material);
@@ -2402,12 +2419,12 @@ impl<M: TextEngine> Core<M> {
                     node.props.is_some() && matches!(prop, AccessibilityProp::Label(_));
                 let props = node.props.get_or_insert_default();
                 let a = &mut props.accessibility;
-                let before = a.clone();
-                match prop {
-                    AccessibilityProp::Accessible(v) => a.accessible = v,
-                    AccessibilityProp::Label(v) => a.label = v,
-                    AccessibilityProp::Hint(v) => a.hint = v,
-                    AccessibilityProp::Description(v) => a.description = v,
+                let before = classes::accessibility_states(&a.state);
+                let changed = match prop {
+                    AccessibilityProp::Accessible(v) => put(&mut a.accessible, v),
+                    AccessibilityProp::Label(v) => put(&mut a.label, v),
+                    AccessibilityProp::Hint(v) => put(&mut a.hint, v),
+                    AccessibilityProp::Description(v) => put(&mut a.description, v),
                     AccessibilityProp::Role(v) => {
                         let summary = crate::AccessibilityRole::Summary;
                         if (a.role == summary) != (v == summary)
@@ -2417,27 +2434,27 @@ impl<M: TextEngine> Core<M> {
                             self.layout.mark_dirty(layout);
                             self.needs_layout = true;
                         }
-                        a.role = v;
+                        put(&mut a.role, v)
                     }
-                    AccessibilityProp::State(v) => a.state = v,
-                    AccessibilityProp::Value(v) => a.value = v,
-                    AccessibilityProp::Hidden(v) => a.hidden = v,
+                    AccessibilityProp::State(v) => put(&mut a.state, v),
+                    AccessibilityProp::Value(v) => put(&mut a.value, v),
+                    AccessibilityProp::Hidden(v) => put(&mut a.hidden, v),
                     AccessibilityProp::Important(accessible, hidden) => {
-                        a.accessible = accessible;
-                        a.hidden = hidden;
+                        // Both, whatever the first says.
+                        put(&mut a.accessible, accessible) | put(&mut a.hidden, hidden)
                     }
-                    AccessibilityProp::LiveRegion(v) => a.live_region = v,
-                    AccessibilityProp::Actions(v) => a.actions = v,
-                    AccessibilityProp::Level(v) => a.level = v,
-                    AccessibilityProp::Orientation(v) => a.orientation = v,
+                    AccessibilityProp::LiveRegion(v) => put(&mut a.live_region, v),
+                    AccessibilityProp::Actions(v) => put(&mut a.actions, v),
+                    AccessibilityProp::Level(v) => put(&mut a.level, v),
+                    AccessibilityProp::Orientation(v) => put(&mut a.orientation, v),
                     // Set as relations, above.
                     AccessibilityProp::ActiveDescendant(_)
                     | AccessibilityProp::Controls(_)
-                    | AccessibilityProp::DescribedBy(_) => {}
-                }
+                    | AccessibilityProp::DescribedBy(_) => false,
+                };
                 let states = classes::accessibility_states(&a.state);
-                let states_changed = states != classes::accessibility_states(&before.state);
-                if *a != before {
+                let states_changed = states != before;
+                if changed {
                     flags |= if label_only {
                         dirty::LABEL
                     } else {
@@ -2528,7 +2545,9 @@ impl<M: TextEngine> Core<M> {
                             }
                         }
                         // Taken by `set_prop`.
-                        ScreenProp::StatusBar(_) | ScreenProp::Orientations(_) => {}
+                        ScreenProp::StatusBar(_)
+                        | ScreenProp::SystemBarsHidden(_)
+                        | ScreenProp::Orientations(_) => {}
                     }
                     // Header changes move the content.
                     root.laid_out = None;
@@ -2689,8 +2708,15 @@ impl<M: TextEngine> Core<M> {
                 if let Some(root) = node.root.as_mut()
                     && root.slot != slot
                 {
+                    let changes_boundary = node.kind == Kind::HeaderItem
+                        && (root.slot == HeaderSlot::Header) != (slot == HeaderSlot::Header);
                     root.slot = slot;
                     let parent = node.parent;
+                    if changes_boundary && !self.native_header() {
+                        // A drawn header shares its screen's ancestors.
+                        // A slot change can cross that boundary without layout.
+                        self.forget_anchor_paths();
+                    }
                     if parent != NO_KEY {
                         self.mark(parent, dirty::SCREEN);
                     }
@@ -3012,4 +3038,13 @@ impl<M: TextEngine> Core<M> {
         }
         Ok(())
     }
+}
+
+/// Sets `slot` to `value`; whether that changes it.
+fn put<T: PartialEq>(slot: &mut T, value: T) -> bool {
+    let changed = *slot != value;
+    if changed {
+        *slot = value;
+    }
+    changed
 }

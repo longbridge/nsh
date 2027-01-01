@@ -279,6 +279,8 @@ impl NativeLine {
 pub(crate) struct AccessibleText {
     units: Vec<u16>,
     continuations: OnceLock<Vec<u64>>,
+    // A field can change its paragraph direction without changing its text.
+    directions: [OnceLock<Vec<std::ops::Range<u32>>>; 2],
 }
 
 impl AccessibleText {
@@ -287,6 +289,44 @@ impl AccessibleText {
             units,
             ..Self::default()
         }
+    }
+
+    /// Logical runs with a uniform direction for single-line UIA geometry.
+    /// The common left-to-right case needs no run table.
+    pub(crate) fn direction_runs(&self, rtl: bool) -> &[std::ops::Range<u32>] {
+        use unicode_bidi::{BidiClass, Level, utf16::ParagraphBidiInfo};
+        self.directions[usize::from(rtl)].get_or_init(|| {
+            if !rtl
+                && !char::decode_utf16(self.units.iter().copied())
+                    .flatten()
+                    .any(|c| {
+                        c >= '\u{590}'
+                            && matches!(
+                                unicode_bidi::bidi_class(c),
+                                BidiClass::R
+                                    | BidiClass::AL
+                                    | BidiClass::AN
+                                    | BidiClass::RLE
+                                    | BidiClass::RLO
+                                    | BidiClass::RLI
+                            )
+                    })
+            {
+                return Vec::new();
+            }
+            let base = if rtl { Level::rtl() } else { Level::ltr() };
+            let info = ParagraphBidiInfo::new(&self.units, Some(base));
+            let mut runs = Vec::new();
+            let mut start = 0;
+            for (i, pair) in info.levels.windows(2).enumerate() {
+                if pair[0] != pair[1] {
+                    runs.push(start..i as u32 + 1);
+                    start = i as u32 + 1;
+                }
+            }
+            runs.push(start..self.units.len() as u32);
+            runs
+        })
     }
 
     /// Set a bit at each UTF-16 offset inside a cluster. ASCII fields
@@ -392,12 +432,17 @@ pub(crate) struct InputState {
     /// The composition as last reported (`onCompositionChange`): its text
     /// while one is in progress.
     composed: RefCell<Option<String>>,
+    /// NSH is telling the IME to finish or drop the composition
+    /// ([`notify_composition`]): only what comes of it is reported.
+    ending: Cell<bool>,
     /// A value from JS (text, count) that arrived while the IME composed,
     /// applied when the composition ends: replacing the text under a
     /// composition would drop it without the IME knowing.
     pending: RefCell<Option<(String, u32)>>,
     /// Changes RichEdit reports are the field's own (a JS value).
     programmatic: Cell<bool>,
+    /// A user edit since the last value set by the app may have left a typing format.
+    edited: Cell<bool>,
     /// The text left after a typed edit undid RichEdit's automatic spelling
     /// correction. While automatic corrections are disabled for this config
     /// (`checks_spelling(Os::Windows) && auto_correct` false, including
@@ -586,8 +631,10 @@ impl InputState {
                 reported_caret: Cell::new(Bounds::default()),
                 composing: Cell::new(None),
                 composed: RefCell::new(None),
+                ending: Cell::new(false),
                 pending: RefCell::new(None),
                 programmatic: Cell::new(false),
+                edited: Cell::new(false),
                 undone_spelling: RefCell::new(None),
                 anim_color: Cell::new(None),
                 window_background: Cell::new(None),
@@ -866,10 +913,6 @@ impl InputState {
             s.font_weight,
             s.italic,
         );
-        let locale_name = config
-            .locale
-            .map(|locale| HSTRING::from(locale.as_str()))
-            .unwrap_or_default();
         // SAFETY: COM calls with valid strings and live objects.
         let format = unsafe {
             crate::gfx::dwrite()
@@ -884,7 +927,7 @@ impl InputState {
                     },
                     DWRITE_FONT_STRETCH_NORMAL,
                     s.font_size.0.max(1.0),
-                    &locale_name,
+                    &crate::text::locale_name(config.locale),
                 )
                 .ok()?
         };
@@ -936,6 +979,7 @@ impl InputState {
                 DWRITE_WORD_WRAPPING_NO_WRAP
             });
             let _ = layout.SetTextAlignment(align);
+            crate::text::set_han_language(&layout, text, self.config.borrow().locale);
             Some(layout)
         }
     }
@@ -1172,6 +1216,69 @@ impl InputState {
         });
     }
 
+    /// The insertion point of a focused multiline field, when it can be the
+    /// line being typed: no selection, no active composition.
+    fn typing_position(&self, e: &Editor) -> Option<u32> {
+        if !self.focused.get() || !self.multiline() || self.is_composing() {
+            return None;
+        }
+        let client = e.props().client;
+        if client.left >= client.right || client.top >= client.bottom {
+            return None;
+        }
+        let (start, end) = e.raw_selection();
+        (start == end).then_some(end)
+    }
+
+    /// Before a step that makes the field shorter: the typing position it has
+    /// to keep in view and, when the width stays, how far that has to scroll.
+    /// The text is laid out here already, and only the height changes then, so
+    /// there is nothing to ask again after the step.
+    fn typing_before_resize(&self, e: &Editor, new: RECT) -> Option<(u32, Option<i32>)> {
+        let old = e.props().client;
+        let now = new.bottom - new.top;
+        if now >= old.bottom - old.top {
+            return None;
+        }
+        let at = self.typing_position(e)?;
+        let pitch = line_pitch(&self.config.borrow().style) * self.scale.get();
+        let same_width = old.right - old.left == new.right - new.left;
+        if same_width && e.is_before_row(at, e.first_row() + rows_in(now, pitch)) {
+            return None;
+        }
+        if !is_near_view(e, at, pitch) {
+            return None;
+        }
+        let y = line_in_view(e, at)?;
+        if !same_width {
+            return Some((at, None));
+        }
+        let line = (pitch.ceil() as i32).max(1);
+        let dy = (y - old.top) - (now - line).max(0);
+        (dy > 0).then_some((at, Some(dy)))
+    }
+
+    /// Before new line metrics: the typing position if it is in view, its
+    /// lines `pitch` pixels apart by now.
+    fn typing_before_metrics(&self, e: &Editor, pitch: f32) -> Option<u32> {
+        let at = self.typing_position(e)?;
+        let shown = is_near_view(e, at, pitch)
+            && (is_shown_whole(e, at, pitch) || line_in_view(e, at).is_some());
+        shown.then_some(at)
+    }
+
+    fn keep_typing_line_in_view(&self, e: &Editor, at: u32) {
+        let pitch = line_pitch(&self.config.borrow().style) * self.scale.get();
+        if is_shown_whole(e, at, pitch) {
+            return;
+        }
+        let client = e.props().client;
+        let line = (pitch.ceil() as i32).max(1);
+        let last = client.bottom.saturating_sub(line).max(client.top);
+        let y = e.position(at).y;
+        scroll_down_by(e, y.saturating_sub(y.clamp(client.top, last)));
+    }
+
     /// Tells RichEdit its client rectangle and transform if either changed, and
     /// whether the text wraps, which changes as the field becomes narrow or
     /// stops being narrow.
@@ -1219,15 +1326,23 @@ impl InputState {
             // changed (its lines kept the width they were first laid out
             // at until it next drew).
             let size = |r: RECT| (r.right - r.left, r.bottom - r.top);
-            let resized = if size(old) != size(client) {
+            let before = size(old);
+            let after = size(client);
+            let resized = if before != after {
                 TXTBIT_EXTENTCHANGE
             } else {
                 0
             };
+            let typing = self.typing_before_resize(e, client);
             if old != RECT::default() {
                 e.shift_caret(client.left - old.left, client.top - old.top);
             }
             e.update(|p| p.client = client, TXTBIT_CLIENTRECTCHANGE | resized);
+            match typing {
+                Some((_, Some(dy))) => scroll_down_by(e, dy),
+                Some((at, None)) => self.keep_typing_line_in_view(e, at),
+                None => {}
+            }
         } else if transform_changed {
             // The client rectangle stayed put (e.g. a zoom around the field's
             // origin), but client-to-screen mapping changed for TSF/IME.
@@ -1403,16 +1518,12 @@ impl InputState {
         }
         let runs = {
             let config = self.config.borrow();
-            let locale = config
-                .locale
-                .map(|l| l.as_str().to_owned())
-                .unwrap_or_default();
             crate::text::fallback_faces(
                 text,
                 resolved,
                 config.style.font_weight,
                 config.style.italic,
-                &locale,
+                config.locale,
             )
         };
         let len = text.len() as u32;
@@ -1601,6 +1712,7 @@ impl InputState {
         let bits = self.bits();
         let target_lcid = locale_to_lcid(config.locale);
         let composing = self.is_composing();
+        let old = (self.edited.get() && !composing).then(|| e.props().char_format);
         // Keep the previously published LCID while an IME composition is
         // active so neither TXTBIT_CHARFORMATCHANGE nor EM_SETCHARFORMAT
         // publishes a new locale until the composition settles.
@@ -1637,6 +1749,18 @@ impl InputState {
         if shrink_client.is_some() {
             notify |= TXTBIT_CLIENTRECTCHANGE | TXTBIT_EXTENTCHANGE;
         }
+        let height = (style.font_size.0 * s * twips).round() as i32;
+        let line = if config.multiline {
+            line_pitch(style)
+        } else {
+            self.font_line().height
+        };
+        let spacing = (line * s * twips).round() as i32;
+        let old_spacing = e.props().para_format.dyLineSpacing;
+        let resizing = e.props().char_format.Base.yHeight != height || old_spacing != spacing;
+        let typing = resizing
+            .then(|| self.typing_before_metrics(e, old_spacing as f32 / twips))
+            .flatten();
         e.update(
             |p| {
                 let cf = &mut p.char_format;
@@ -1658,7 +1782,7 @@ impl InputState {
                     | CFM_COLOR
                     | CFM_SPACING
                     | CFM_LCID;
-                cf.Base.yHeight = (style.font_size.0 * s * twips).round() as i32;
+                cf.Base.yHeight = height;
                 // The weight alone: with CFM_BOLD in the mask too, RichEdit
                 // takes the bold effect over wWeight, and no CFE_BOLD meant
                 // every weight drew at 400 (#4715).
@@ -1693,13 +1817,8 @@ impl InputState {
                 // own is taller for some fonts (Maple Mono NF CN), which put
                 // the text and the caret below the center, cut off at the
                 // bottom, while the placeholder drawn here stayed centered.
-                let line = if config.multiline {
-                    line_pitch(style)
-                } else {
-                    self.font_line().height
-                };
                 pf.bLineSpacingRule = 4;
-                pf.dyLineSpacing = (line * s * twips).round() as i32;
+                pf.dyLineSpacing = spacing;
                 p.bits = bits;
                 if let Some(client) = shrink_client {
                     p.client = client;
@@ -1735,6 +1854,21 @@ impl InputState {
             self.applied_lcid.set(target_lcid);
             self.pending_inserted.set(None);
         }
+        if let Some(old) = old {
+            let new = e.props().char_format;
+            let sized = new.wWeight != old.wWeight || new.sSpacing != old.sSpacing;
+            if sized || new.Base != old.Base {
+                e.typing_format_stale();
+                // The caret of an empty text has the size of its typing format.
+                // The color shows in the next text only: it waits for that, or
+                // an animated one would be set on every frame.
+                let mut base = old.Base;
+                base.crTextColor = new.Base.crTextColor;
+                if self.focused.get() && (sized || new.Base != base) {
+                    e.settle_typing_format();
+                }
+            }
+        }
         let mut options = latin_font_option(resolved);
         self.dual_font.set(options != 0);
         if spell {
@@ -1748,6 +1882,9 @@ impl InputState {
         self.clear_fallback_faces();
         let text = Self::editor_units(e);
         self.apply_fallback_faces_to(e, resolved, &text, had_fallback);
+        if let Some(at) = typing {
+            self.keep_typing_line_in_view(e, at);
+        }
     }
 
     /// The selection's background and text RichEdit draws with
@@ -2147,7 +2284,10 @@ impl Hosted for InputState {
             let (x, y, cw, ch) = self.caret_rect_on(e);
             // On whole pixels, so that the caret stays sharp.
             let snap = |v: f32| (v * cx.scale).round() / cx.scale;
-            let tint = config.caret_color.unwrap_or(color);
+            let tint = config
+                .caret_color
+                .unwrap_or(color)
+                .with_alpha(e.caret_opacity());
             // SAFETY: as above.
             unsafe {
                 cx.dc.FillRectangle(
@@ -2299,7 +2439,6 @@ fn metrics(layout: &IDWriteTextLayout) -> DWRITE_TEXT_METRICS {
 /// typed ASCII runs under `IMF_DUALFONT`, while leaving existing runs' bound
 /// charsets intact on `SCF_ALL`.
 fn apply_lcid_to(e: &Editor, lcid: u32) {
-    const SCF_NOKBUPDATE: usize = 0x0020;
     let mut def = CHARFORMAT2W::default();
     def.Base.cbSize = size_of::<CHARFORMAT2W>() as u32;
     def.Base.dwMask = CFM_LCID | CFM_CHARSET;
@@ -2312,10 +2451,14 @@ fn apply_lcid_to(e: &Editor, lcid: u32) {
     let def_ptr = &def as *const CHARFORMAT2W as isize;
     let all_ptr = &all as *const CHARFORMAT2W as isize;
     e.without_undo(|| {
-        e.send(EM_SETCHARFORMAT, SCF_ALL as usize | SCF_NOKBUPDATE, all_ptr);
         e.send(
             EM_SETCHARFORMAT,
-            SCF_DEFAULT as usize | SCF_NOKBUPDATE,
+            SCF_ALL as usize | richedit::SCF_NOKBUPDATE,
+            all_ptr,
+        );
+        e.send(
+            EM_SETCHARFORMAT,
+            SCF_DEFAULT as usize | richedit::SCF_NOKBUPDATE,
             def_ptr,
         );
     });
@@ -2466,6 +2609,50 @@ fn indicator_thumb(
         thick,
         thumb,
     ))
+}
+
+/// How many lines `pitch` pixels apart fit whole in `height` pixels, however
+/// RichEdit rounds them.
+fn rows_in(height: i32, pitch: f32) -> i32 {
+    height.max(0) / (pitch.ceil() as i32).max(1)
+}
+
+/// Whether the display line of `at` surely shows whole, asked by line numbers
+/// alone: measuring in a line ([`Editor::position`]) costs several times that.
+fn is_shown_whole(e: &Editor, at: u32, pitch: f32) -> bool {
+    // First: after a change it lays out the lines the others answer from.
+    let Some(row) = e.line_at(at) else {
+        return false;
+    };
+    let below = row as i32 - e.first_row();
+    let client = e.props().client;
+    // The view's top can cut the first line.
+    (below > 0 || (below == 0 && e.scroll_pos().y <= 0))
+        && below < rows_in(client.bottom - client.top, pitch)
+}
+
+/// Whether `at` is above, in or just below the view. Farther down RichEdit
+/// would lay out every line on the way to say where it is.
+fn is_near_view(e: &Editor, at: u32, pitch: f32) -> bool {
+    let client = e.props().client;
+    let rows = (client.bottom - client.top) / (pitch as i32).max(1) + 2;
+    e.is_before_row(at, e.first_row() + rows)
+}
+
+/// The top of the display line of `at`, if that is in view.
+fn line_in_view(e: &Editor, at: u32) -> Option<i32> {
+    let client = e.props().client;
+    let y = e.position(at).y;
+    (client.top..client.bottom).contains(&y).then_some(y)
+}
+
+fn scroll_down_by(e: &Editor, dy: i32) {
+    if dy != 0 {
+        let mut scroll = e.scroll_pos();
+        scroll.y = scroll.y.saturating_add(dy).max(0);
+        e.set_scroll_pos(scroll);
+        e.mark_visual_dirty();
+    }
 }
 
 /// The distance between lines of several lines in `style`, as the core
@@ -3162,6 +3349,7 @@ fn set_focus(surface: &Rc<Surface>, view: Option<&NshView>) {
             input.with_editor(|e| e.set_focus(true));
             input.wake_caret();
         }
+        input.with_editor(Editor::settle_typing_format);
         crate::input::set_state(surface, view, state::FOCUSED, true);
         send(surface, view, EventKind::Focus, || EventPayload::None);
         // The scroll views around bring the field into view.
@@ -3433,6 +3621,13 @@ fn notify_composition(surface: &Surface, view: &NshView, action: NOTIFY_IME_INDE
     if hwnd.is_invalid() {
         return;
     }
+    // The IME can change the text once more as it finishes (Microsoft Pinyin
+    // makes "nihao" of "ni'hao", then commits it). Reported, that reads as a
+    // composition the user goes on with, or starts after the app's change.
+    let input = input_of(view);
+    if let Some(input) = &input {
+        input.ending.set(true);
+    }
     let dispatch_end = notify_ime_hwnd(hwnd, action);
     #[cfg(test)]
     if dispatch_end && let Some(surface_rc) = Surface::by_key(surface.key()) {
@@ -3447,6 +3642,13 @@ fn notify_composition(surface: &Surface, view: &NshView, action: NOTIFY_IME_INDE
         );
     }
     let _ = dispatch_end;
+    if let Some(input) = &input {
+        input.ending.set(false);
+        if input.is_composing() {
+            // It goes on.
+            report_composition(surface, view, input);
+        }
+    }
 }
 
 /// Ends the composition the test agent opened in the focused field, as the
@@ -3924,6 +4126,9 @@ fn caret_bounds(view: &NshView, input: &InputState) -> Bounds<Points> {
 /// reported (and JS listens).
 fn report_composition(surface: &Surface, view: &NshView, input: &InputState) {
     let now = input.composed_text();
+    if now.is_some() && input.ending.get() {
+        return;
+    }
     if *input.composed.borrow() != now {
         input.composed.replace(now.clone());
         // The core measures what the input shows meanwhile (RichEdit's text
@@ -3933,10 +4138,16 @@ fn report_composition(surface: &Surface, view: &NshView, input: &InputState) {
         let id = view.id();
         surface.control(|c| c.input_composing(id, shown));
         send(surface, view, EventKind::CompositionChange, || {
-            EventPayload::Map(vec![
+            let mut fields = vec![
                 ("composing", PayloadValue::Bool(now.is_some())),
                 ("text", PayloadValue::Str(now.unwrap_or_default())),
-            ])
+            ];
+            // Where in the text reported without it (`report_text`): the
+            // rich editor's sink can still hold an older one than it set.
+            if let Some((before, _)) = input.composing.get() {
+                fields.push(("at", PayloadValue::Number(f64::from(before))));
+            }
+            EventPayload::Map(fields)
         });
     }
 }
@@ -4052,6 +4263,9 @@ fn process(surface: &Surface, view: &NshView, input: &InputState) -> bool {
         } else {
             changed |= report_text(surface, view, input, &mut read);
         }
+    }
+    if changed && !input.programmatic.get() {
+        input.edited.set(true);
     }
     if !input.is_composing() {
         // What the app did with the text it got may have changed it.
@@ -4572,10 +4786,11 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
     }
 }
 
-/// `Input`.
-pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig) {
+/// `Input`. True when a new input asks for the focus (`autoFocus`), which
+/// it takes once its batch is applied ([`auto_focus`]).
+pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig) -> bool {
     let Some(input) = input_of(view) else {
-        return;
+        return false;
     };
     let (font_changed, editable_changed, secure_changed) = {
         let old = input.config.borrow();
@@ -4619,20 +4834,17 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
         update_ime(surface);
     }
     let first = !input.configured.replace(true);
-    if first && config.auto_focus {
-        auto_focus(surface, view);
-    }
     place(view, &input);
     // A built-in bar (newly) taking the indicator's place hears where the
     // text is now.
     input.reported_scroll.set(None);
     input.report_scroll();
     view.changed();
+    first && config.auto_focus
 }
 
-/// Focuses the field once it is on screen (the batch that made it may
-/// insert it after configuring it).
-fn auto_focus(surface: &Rc<Surface>, view: &NshView) {
+/// Focuses the field once it is on screen (a later batch may insert it).
+pub(crate) fn auto_focus(surface: &Rc<Surface>, view: &NshView) {
     if view.attached() {
         return focus_selecting(surface, view);
     }
@@ -4709,6 +4921,7 @@ fn set_value(view: &NshView, input: &InputState, text: &str, count: u32) {
     input.record_retries.set(0);
     input.invalidate_native_line();
     input.programmatic.set(true);
+    input.edited.set(false);
     // The app's value is never cut to `maxLength`, as on every platform.
     input.with_editor(|e| e.set_text(text));
     // `TxSetText` resets every run's face to the default format.
@@ -6411,6 +6624,15 @@ mod tests {
         ])
     }
 
+    /// `text` composed `at` this place of the text reported without it.
+    fn composed_payload(text: &str, at: u32) -> EventPayload {
+        let EventPayload::Map(mut fields) = composition_payload(true, text) else {
+            unreachable!()
+        };
+        fields.push(("at", PayloadValue::Number(f64::from(at))));
+        EventPayload::Map(fields)
+    }
+
     #[test]
     fn an_input_asks_richedit_for_notes_while_composing() {
         let surface = Surface::new(Default::default());
@@ -6462,11 +6684,7 @@ mod tests {
         process(&surface, &view, &input);
         assert_eq!(
             surface.take_events(),
-            vec![(
-                id,
-                EventKind::CompositionChange,
-                composition_payload(true, "n")
-            )]
+            vec![(id, EventKind::CompositionChange, composed_payload("n", 0))]
         );
         assert_eq!(input.count.get(), 0);
 
@@ -6474,11 +6692,7 @@ mod tests {
         process(&surface, &view, &input);
         assert_eq!(
             surface.take_events(),
-            vec![(
-                id,
-                EventKind::CompositionChange,
-                composition_payload(true, "ni")
-            )]
+            vec![(id, EventKind::CompositionChange, composed_payload("ni", 0))]
         );
         assert_eq!(input.count.get(), 0);
 
@@ -6516,11 +6730,7 @@ mod tests {
         process(&surface, &view, &input);
         assert_eq!(
             surface.take_events(),
-            vec![(
-                id,
-                EventKind::CompositionChange,
-                composition_payload(true, "n")
-            )]
+            vec![(id, EventKind::CompositionChange, composed_payload("n", 1))]
         );
         assert_eq!(input.count.get(), 1);
 
@@ -6553,11 +6763,7 @@ mod tests {
         process(&surface, &view, &input);
         assert_eq!(
             surface.take_events(),
-            vec![(
-                id,
-                EventKind::CompositionChange,
-                composition_payload(true, "x")
-            )]
+            vec![(id, EventKind::CompositionChange, composed_payload("x", 2))]
         );
 
         input.send(EM_SETSEL, 2, 3);
@@ -6573,6 +6779,39 @@ mod tests {
             )]
         );
         assert_eq!(input.count.get(), 2);
+
+        // Told to finish, the IME changes the text once more (Microsoft
+        // Pinyin, "ni'hao" to "nihao"): only the commit is reported.
+        input.with_editor(Editor::start_composition);
+        replace_selection(&input, "i'a");
+        process(&surface, &view, &input);
+        surface.take_events();
+        input.ending.set(true);
+        input.send(EM_SETSEL, 2, 5);
+        replace_selection(&input, "ia");
+        process(&surface, &view, &input);
+        assert_eq!(surface.take_events(), vec![]);
+        input.with_editor(Editor::end_composition);
+        process(&surface, &view, &input);
+        input.ending.set(false);
+        assert_eq!(
+            surface.take_events(),
+            vec![
+                (
+                    id,
+                    EventKind::ChangeText,
+                    EventPayload::Text {
+                        text: "a你ia".into(),
+                        count: 3,
+                    },
+                ),
+                (
+                    id,
+                    EventKind::CompositionChange,
+                    composition_payload(false, "")
+                ),
+            ]
+        );
     }
 
     #[test]
@@ -6621,11 +6860,7 @@ mod tests {
         process(&surface, &view, &input);
         assert_eq!(
             surface.take_events(),
-            vec![(
-                id,
-                EventKind::CompositionChange,
-                composition_payload(true, "n")
-            )]
+            vec![(id, EventKind::CompositionChange, composed_payload("n", 1))]
         );
 
         // One coalesced batch: commit "你", end the first composition, start
@@ -6654,11 +6889,7 @@ mod tests {
                     EventKind::CompositionChange,
                     composition_payload(false, "")
                 ),
-                (
-                    id,
-                    EventKind::CompositionChange,
-                    composition_payload(true, "h")
-                ),
+                (id, EventKind::CompositionChange, composed_payload("h", 2)),
             ]
         );
 
@@ -6845,6 +7076,75 @@ mod tests {
         assert_eq!(line_count(&input), wide);
     }
 
+    #[test]
+    fn a_shorter_field_keeps_the_typing_line_in_view() {
+        let surface = Surface::new(Default::default());
+        let (view, input) = multiline(&surface, 20.0, (300.0, 120.0));
+        focus(&view);
+        replace_selection(&input, "one\ntwo\nthree\nfour\nfive\nsix");
+        process(&surface, &view, &input);
+        let end = input.selection().1;
+        let visible = || {
+            let client = input.client();
+            (client.top..client.bottom).contains(&editor(&input).position(end).y)
+        };
+        assert!(visible());
+        resize(&view, (300.0, 40.0));
+        assert!(visible());
+        scroll_to(&view, Points(0.0));
+        assert!(!visible());
+        resize(&view, (300.0, 60.0));
+        assert!(!visible());
+        resize(&view, (300.0, 40.0));
+        assert_eq!(scrolled(&input), 0);
+        destroyed(&surface);
+    }
+
+    #[test]
+    fn larger_text_keeps_the_typing_line_in_view_in_an_inactive_window() {
+        let surface = Surface::new(Default::default());
+        let (view, input) = multiline(&surface, 20.0, (300.0, 120.0));
+        focus(&view);
+        replace_selection(&input, "one\ntwo\nthree\nfour\nfive\nsix");
+        process(&surface, &view, &input);
+        window_focus(&surface, false);
+        let end = input.selection().1;
+        let client = input.client();
+        assert!((client.top..client.bottom).contains(&editor(&input).position(end).y));
+        let mut cfg = input.config.borrow().clone();
+        cfg.style.font_size = Points(24.0);
+        cfg.style.line_height = Points(30.0);
+        config(&surface, &view, &cfg);
+        assert!((client.top..client.bottom).contains(&editor(&input).position(end).y));
+        destroyed(&surface);
+    }
+
+    /// A caret the field still has room for stays where it is, and one below a
+    /// first line that shows only in part moves up by just what it lacks.
+    #[test]
+    fn a_shorter_field_scrolls_only_as_far_as_the_typing_line_needs() {
+        let surface = Surface::new(Default::default());
+        let (view, input) = multiline(&surface, 20.0, (300.0, 120.0));
+        focus(&view);
+        replace_selection(&input, "one\ntwo\nthree\nfour\nfive\nsix");
+        process(&surface, &view, &input);
+        // On the second line, which every step below has room for.
+        assert!(editor(&input).try_set_selection(5, 5));
+        process(&surface, &view, &input);
+        for height in [100.0, 60.0, 40.0] {
+            resize(&view, (300.0, height));
+            assert_eq!(scrolled(&input), 0, "{height}");
+        }
+        // The first line is cut by half: two whole lines do not fit below it.
+        resize(&view, (300.0, 60.0));
+        scroll_to(&view, Points(10.0));
+        assert!(editor(&input).try_set_selection(10, 10));
+        process(&surface, &view, &input);
+        resize(&view, (300.0, 40.0));
+        assert_eq!(scrolled(&input), 20);
+        destroyed(&surface);
+    }
+
     /// A composer that grows a line as its text wraps: RichEdit scrolled its
     /// one line to the caret on the second, and once the field is two lines
     /// tall it shows both, from the first, with nothing blank below.
@@ -6863,6 +7163,26 @@ mod tests {
         assert_eq!(e.position(0).y, input.client().top);
         assert_eq!(input.text_scroll(), Some((0, 0)));
         destroyed(&surface);
+    }
+
+    #[test]
+    fn a_field_grown_to_fit_fractional_lines_starts_at_the_top() {
+        for (pitch, scale) in [(20.25, 1.0), (20.25, 1.25), (20.25, 1.5)] {
+            let surface = Surface::new(Default::default());
+            let (view, input) = multiline(&surface, pitch, (300.0, pitch));
+            surface.resized((1200, 900), scale);
+            input.follow(&view);
+            focus_editor(&input);
+            replace_selection(&input, WRAPPING);
+            process(&surface, &view, &input);
+            let e = editor(&input);
+            assert!(scrolled(&input) > 0);
+            let height = e.vscroll().1 as f32 / scale;
+            resize(&view, (300.0, height));
+            assert_eq!(scrolled(&input), 0, "pitch {pitch} at {scale}x");
+            assert_eq!(e.position(0).y, input.client().top);
+            destroyed(&surface);
+        }
     }
 
     /// A press on the second of the lines the field shows puts the caret
@@ -8600,6 +8920,12 @@ mod tests {
         use windows::Win32::UI::Controls::RichEdit::{
             CHARFORMAT2W, EM_GETCHARFORMAT, SCF_SELECTION,
         };
+        if run_in_own_process(
+            "NSH_TYPED_CHINESE_ALONE",
+            "text_input::tests::typed_chinese_gets_a_font_with_its_glyphs",
+        ) {
+            return;
+        }
         let surface = Surface::new(Default::default());
         let apply = |items: &[MountItem]| {
             let mut m = surface.mounter.borrow_mut();
@@ -8651,7 +8977,7 @@ mod tests {
         // insertion, then the edit processed (which gives characters the
         // field's font lacks their fallback face). The same character: each
         // one falls back on its own, as Text draws it, so another Han
-        // character may get another face (on an en-US system, 诊 falls back
+        // character may get another face (for a Japanese user, 诊 falls back
         // to Microsoft JhengHei UI and 信 to Yu Gothic UI).
         input.send(EM_SETSEL, 3, 3);
         replace_selection(&input, "诊");
@@ -8737,6 +9063,103 @@ mod tests {
             command: Command::SetSelection { start: 1, end: 1 },
         }]);
         assert_eq!(input.selection(), (1, 1));
+        // The focus map outlives the test: it must not hold the view.
+        blur_all(&surface);
+    }
+
+    /// `autoFocus` waits for the batch: the value comes after the
+    /// configuration, and is what `selectTextOnFocus` selects.
+    #[test]
+    fn auto_focus_selects_the_value_its_batch_brings() {
+        use nsh_core::{Command, MountItem};
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        let field = |id, select_text_on_focus| {
+            [
+                MountItem::Create {
+                    id,
+                    kind: nsh_core::ViewKind::Input,
+                },
+                MountItem::Insert {
+                    parent: nsh_core::ROOT_ID,
+                    child: id,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id,
+                    frame: crate::geom::rect(0.0, 0.0, 160.0, 40.0),
+                },
+                MountItem::Input {
+                    id,
+                    config: Box::new(InputConfig {
+                        auto_focus: true,
+                        select_text_on_focus,
+                        ..Default::default()
+                    }),
+                },
+                MountItem::InputValue {
+                    id,
+                    text: "PRESET".into(),
+                    count: 0,
+                },
+            ]
+        };
+        let apply = |items: &[MountItem]| {
+            let mut m = surface.mounter.borrow_mut();
+            m.begin_batch();
+            for item in items {
+                m.apply(&surface, item);
+            }
+            m.end_batch(&surface);
+        };
+        let input = |id| input_of(&surface.mounter.borrow().views.get(id).unwrap()).unwrap();
+        let focus = || focused(&surface).map(|view| view.id());
+
+        apply(&field(30, true));
+        assert_eq!(focus(), Some(30));
+        assert_eq!(input(30).selection(), (0, 6));
+        char_input(&surface, "f");
+        assert_eq!(input(30).text(), "f", "typing replaces the value");
+
+        apply(&field(31, false));
+        assert_eq!(focus(), Some(31));
+        assert_eq!(input(31).selection(), (6, 6));
+
+        // What the app asks for in the same batch wins.
+        let mut items = field(32, true).to_vec();
+        items.push(MountItem::Command {
+            id: 32,
+            command: Command::SetSelection { start: 1, end: 2 },
+        });
+        apply(&items);
+        assert_eq!(focus(), Some(32));
+        assert_eq!(input(32).selection(), (1, 2));
+        let mut items = field(33, true).to_vec();
+        items.push(MountItem::Command {
+            id: 30,
+            command: Command::Focus,
+        });
+        apply(&items);
+        assert_eq!(focus(), Some(30));
+
+        // A modal the batch presents after it takes the focus, and gives it
+        // back.
+        let mut items = field(34, true).to_vec();
+        items.extend([
+            MountItem::Create {
+                id: 40,
+                kind: nsh_core::ViewKind::Modal,
+            },
+            MountItem::Insert {
+                parent: nsh_core::ROOT_ID,
+                child: 40,
+                before: None,
+            },
+        ]);
+        apply(&items);
+        assert_eq!(focus(), None);
+        apply(&[MountItem::Remove { id: 40 }, MountItem::Delete { id: 40 }]);
+        assert_eq!(focus(), Some(34));
         // The focus map outlives the test: it must not hold the view.
         blur_all(&surface);
     }
@@ -8962,6 +9385,37 @@ mod tests {
         );
         draw_once();
         assert_eq!(input.record_count.get(), after_focus + 3);
+    }
+
+    #[test]
+    fn a_composed_syllable_shows_through_the_caret_that_covers_it() {
+        let size = (400, 120);
+        let Ok(mut frame) = crate::render::TestFrameHarness::new(size, 1.0) else {
+            return;
+        };
+        let surface = Surface::new(Default::default());
+        surface.resized(size, 1.0);
+        let (view, input, mut cfg) = make_input_with_family(&surface, 303, "Segoe UI", "M");
+        cfg.style.color = Color(0xff00_00ff);
+        cfg.caret_color = Some(Color(0x0000_ffff));
+        config(&surface, &view, &cfg);
+        view.state_mut().frame = crate::geom::rect(0.0, 0.0, 340.0, 100.0);
+        view.insert_before(&surface.root, None);
+        focus(&view);
+        set_selection(&view, 0, 0);
+        frame.draw_whole(&surface).expect("layout");
+        editor(&input).start_composition();
+        editor(&input).set_caret_width(24);
+        frame.draw_whole(&surface).expect("paint");
+        let pixels = frame.read_all().expect("pixels");
+        let (pixels, _) = pixels.as_chunks::<4>();
+        // The letter's red, darker for the blue caret over it.
+        assert!(
+            pixels
+                .iter()
+                .any(|[blue, _, red, _]| red > blue && *red < 255)
+        );
+        blur(&view);
     }
 
     #[test]
@@ -9748,7 +10202,7 @@ mod tests {
             assert_eq!(resolved.has_cjk(), !latin, "{family}");
             let chinese: Vec<u16> = "你好".encode_utf16().collect();
             let has_fallback =
-                !crate::text::fallback_faces(&chinese, &resolved, 400, false, "").is_empty();
+                !crate::text::fallback_faces(&chinese, &resolved, 400, false, None).is_empty();
             for start in ["", "ab", "测试 12"] {
                 if !latin && start != "测试 12" {
                     // A run without Chinese still moves to Microsoft YaHei.
@@ -9808,7 +10262,7 @@ mod tests {
             &resolved,
             config.style.font_weight,
             config.style.italic,
-            locale.as_str(),
+            Some(locale),
         );
         for at in 0..units.len() as u32 {
             let face = runs
@@ -10000,7 +10454,8 @@ mod tests {
         cfg.style.font_family = Some(nsh_core::FontFamily::new("Consolas"));
         cfg.style.font_size = Points(14.0);
         cfg.style.color = Color::BLACK;
-        config(&surface, &view, &cfg);
+        assert!(config(&surface, &view, &cfg));
+        auto_focus(&surface, &view);
         const HEIGHT: f32 = 20.0;
         content(&view, crate::geom::rect(10.0, 4.0, 269.0, HEIGHT));
         char_input(&surface, "dummy-api-key");
@@ -10989,7 +11444,73 @@ mod tests {
         destroyed(&surface);
     }
 
-    fn selection_face_at(input: &InputState, pos: usize) -> String {
+    #[test]
+    fn an_emptied_input_types_in_its_new_style() {
+        let surface = Surface::new(Default::default());
+        let (view, input) = multiline(&surface, 32.0, (360.0, 120.0));
+        let mut cfg = input.config.borrow().clone();
+        cfg.locale = Some(nsh_core::platform::Locale::EN_US);
+        cfg.style.color = Color(0xf5f3_ffff);
+        config(&surface, &view, &cfg);
+        focus(&view);
+        char_input(&surface, "a");
+        send_key(&input, VK_BACK.0, Modifiers::default());
+        process(&surface, &view, &input);
+        assert_eq!(input.text(), "");
+
+        cfg.style.color = Color(0x1b1a_2bff);
+        cfg.style.font_size = Points(24.0);
+        cfg.style.font_weight = 700;
+        let count = input.count.get();
+        config(&surface, &view, &cfg);
+        assert!(!editor(&input).has_notes());
+        process(&surface, &view, &input);
+        assert_eq!(input.count.get(), count);
+        char_input(&surface, "b");
+        assert_eq!(input.text(), "b");
+        let typed = selection_format_at(&input, 0);
+        let expected = editor(&input).props().char_format;
+        assert_eq!(typed.Base.crTextColor, colorref(cfg.style.color));
+        assert_eq!(typed.Base.yHeight, expected.Base.yHeight);
+        assert_eq!(typed.wWeight, cfg.style.font_weight);
+        destroyed(&surface);
+    }
+
+    #[test]
+    fn an_emptied_input_takes_an_animated_or_unfocused_style_before_the_next_text() {
+        for unfocused in [false, true] {
+            let surface = Surface::new(Default::default());
+            let (view, input) = multiline(&surface, 32.0, (360.0, 120.0));
+            let mut cfg = input.config.borrow().clone();
+            cfg.style.color = Color(0xf5f3_ffff);
+            config(&surface, &view, &cfg);
+            focus(&view);
+            char_input(&surface, "a");
+            send_key(&input, VK_BACK.0, Modifiers::default());
+            process(&surface, &view, &input);
+
+            let last = Color(0x4400_04ff);
+            if unfocused {
+                blur(&view);
+                cfg.style.color = last;
+                config(&surface, &view, &cfg);
+                focus(&view);
+            } else {
+                for i in 0..5 {
+                    input.anim_color.set(Some(Color(0x4400_00ff + (i << 8))));
+                    input.apply_formats();
+                }
+            }
+            char_input(&surface, "b");
+            assert_eq!(
+                selection_format_at(&input, 0).Base.crTextColor,
+                colorref(last)
+            );
+            destroyed(&surface);
+        }
+    }
+
+    fn selection_format_at(input: &InputState, pos: usize) -> CHARFORMAT2W {
         use windows::Win32::UI::Controls::RichEdit::{
             CHARFORMAT2W, EM_GETCHARFORMAT, SCF_SELECTION,
         };
@@ -11001,7 +11522,11 @@ mod tests {
             SCF_SELECTION as usize,
             &mut cf as *mut _ as isize,
         );
-        let face = &cf.Base.szFaceName;
+        cf
+    }
+
+    fn selection_face_at(input: &InputState, pos: usize) -> String {
+        let face = &selection_format_at(input, pos).Base.szFaceName;
         let len = face.iter().position(|&u| u == 0).unwrap_or(face.len());
         String::from_utf16_lossy(&face[..len])
     }
@@ -11121,6 +11646,12 @@ mod tests {
 
     #[test]
     fn draw_reapplies_fallback_faces_on_font_reload_mode_switch_and_scale_change() {
+        if run_in_own_process(
+            "NSH_DRAW_FALLBACK_FACES_ALONE",
+            "text_input::tests::draw_reapplies_fallback_faces_on_font_reload_mode_switch_and_scale_change",
+        ) {
+            return;
+        }
         let _fonts = crate::text::hold_fonts();
         let surface = Surface::new(Default::default());
         surface.resized((400, 200), 1.0);
@@ -11191,6 +11722,12 @@ mod tests {
 
     #[test]
     fn format_reload_during_composition_defers_and_reapplies_fallback_faces_on_end() {
+        if run_in_own_process(
+            "NSH_RELOAD_FALLBACK_FACES_ALONE",
+            "text_input::tests::format_reload_during_composition_defers_and_reapplies_fallback_faces_on_end",
+        ) {
+            return;
+        }
         let _fonts = crate::text::hold_fonts();
         let surface = Surface::new(Default::default());
         surface.resized((400, 200), 1.0);
@@ -12593,7 +13130,8 @@ mod tests {
 
     /// Runs `test` in its own process when `env` is unset, returning `true` if
     /// the caller should return early. `msftedit.dll` can drop undo records when
-    /// editors on several `cargo test` threads run concurrently.
+    /// editors on several `cargo test` threads run concurrently, and ignore a
+    /// face they first use at once.
     fn run_in_own_process(env: &str, test: &str) -> bool {
         if std::env::var_os(env).is_some() {
             return false;
@@ -12668,7 +13206,7 @@ mod tests {
                 Some(&(
                     id,
                     EventKind::CompositionChange,
-                    composition_payload(true, "nihao"),
+                    composed_payload("nihao", 0),
                 )),
                 "multiline={multiline}"
             );
@@ -12968,11 +13506,7 @@ mod tests {
                     EventKind::CompositionChange,
                     composition_payload(false, ""),
                 ),
-                (
-                    id,
-                    EventKind::CompositionChange,
-                    composition_payload(true, "h"),
-                ),
+                (id, EventKind::CompositionChange, composed_payload("h", 2)),
             ]
         );
 

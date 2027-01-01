@@ -42,6 +42,44 @@ pub fn may_capture(page: &AnyObject, frame: &AnyObject, allows: impl Fn(&str) ->
     allowed
 }
 
+/// Who a dialog of a page is from ([`asker`]).
+pub(crate) enum Asker {
+    /// A web page or frame of this origin (`https://example.com`).
+    Web(String),
+    /// The app's own page: inline HTML, a file, a scheme the app serves.
+    App,
+}
+
+/// Who `frame` (a `WKFrameInfo`) is, to name its dialog by. `None` for a
+/// frame without an origin (a sandboxed `data:` one): what it asks would
+/// pass for the page's or the app's.
+pub(crate) fn asker(frame: &AnyObject) -> Option<Asker> {
+    // SAFETY: WebKit's documented WKFrameInfo and NSURLRequest getters.
+    let (main, own, url) = unsafe {
+        let own: Retained<AnyObject> = msg_send![frame, securityOrigin];
+        let request: Option<Retained<AnyObject>> = msg_send![frame, request];
+        let url: Option<Retained<AnyObject>> = request.and_then(|r| msg_send![&*r, URL]);
+        let url: Option<Retained<NSString>> = url.and_then(|u| msg_send![&*u, absoluteString]);
+        let main: bool = msg_send![frame, isMainFrame];
+        (main, origin(&own), url.map(|u| u.to_string()))
+    };
+    // A sandboxed frame has no origin of its own, but its page's URL.
+    own.as_deref()
+        .and_then(web_origin)
+        .or_else(|| web_origin(url.as_deref()?))
+        .map(Asker::Web)
+        .or_else(|| (main || own.is_some()).then_some(Asker::App))
+}
+
+/// `scheme://host[:port]` of an `http:` or `https:` URL.
+fn web_origin(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let host = rest.split(['/', '?', '#']).next()?;
+    // Without a user name, which can look like the host.
+    let host = host.rsplit('@').next()?;
+    (matches!(scheme, "http" | "https") && !host.is_empty()).then(|| format!("{scheme}://{host}"))
+}
+
 /// `scheme://host[:port]` of a `WKSecurityOrigin`; `None` for an opaque one
 /// (a sandboxed frame's).
 fn origin(origin: &AnyObject) -> Option<String> {
@@ -61,4 +99,25 @@ fn origin(origin: &AnyObject) -> Option<String> {
         format!(":{port}")
     };
     (!scheme.is_empty()).then(|| format!("{scheme}://{host}{port}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::web_origin;
+
+    #[test]
+    fn only_a_web_page_has_an_origin_to_show() {
+        for (url, origin) in [
+            ("https://example.com", Some("https://example.com")),
+            ("http://localhost:80/a?b#c", Some("http://localhost:80")),
+            ("https://example.com?b", Some("https://example.com")),
+            ("https://bank.com@evil.com/", Some("https://evil.com")),
+            ("about:srcdoc", None),
+            ("data:text/html,https://bank.com", None),
+            ("file:///a/b", None),
+            ("app://host/a", None),
+        ] {
+            assert_eq!(web_origin(url).as_deref(), origin, "{url}");
+        }
+    }
 }

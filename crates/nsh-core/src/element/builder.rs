@@ -422,25 +422,32 @@ impl Attrs {
         }
     }
 
+    /// The rare attributes of `self` and of `old`: `empty`, made when it is
+    /// needed, for the one without.
+    #[inline]
+    pub(crate) fn rare_pair<'a>(
+        &'a self,
+        old: &'a Attrs,
+        empty: &'a std::cell::OnceCell<RareAttrs>,
+    ) -> (&'a RareAttrs, &'a RareAttrs) {
+        let of = |attrs: &'a Attrs| match &attrs.rare {
+            Some(rare) => &**rare,
+            None => empty.get_or_init(RareAttrs::default),
+        };
+        (of(self), of(old))
+    }
+
     /// The props of the fields that differ from `old`, in a fixed order.
     pub(crate) fn changes(&self, old: &Attrs, out: &mut Vec<Prop>) {
         use AccessibilityProp as A;
         if self.disabled != old.disabled {
             out.push(Prop::Native(NativeProp::Disabled(self.disabled)));
         }
-        let check_rare = self.rare.is_some() || old.rare.is_some();
-        let default_rare;
-        let (sr, or) = if check_rare {
-            default_rare = RareAttrs::default();
-            (
-                self.rare.as_deref().unwrap_or(&default_rare),
-                old.rare.as_deref().unwrap_or(&default_rare),
-            )
-        } else {
-            default_rare = RareAttrs::default();
-            (&default_rare, &default_rare)
-        };
-        if check_rare && sr.accessible != or.accessible {
+        let empty = std::cell::OnceCell::new();
+        let rare = (self.rare.is_some() || old.rare.is_some()).then(|| self.rare_pair(old, &empty));
+        if let Some((sr, or)) = rare
+            && sr.accessible != or.accessible
+        {
             out.push(Prop::Accessibility(A::Accessible(sr.accessible)));
         }
         if self.label != old.label {
@@ -448,12 +455,16 @@ impl Attrs {
                 self.label.as_ref().map(SharedString::to_arc),
             )));
         }
-        if check_rare && sr.hint != or.hint {
+        if let Some((sr, or)) = rare
+            && sr.hint != or.hint
+        {
             out.push(Prop::Accessibility(A::Hint(
                 sr.hint.as_ref().map(SharedString::to_arc),
             )));
         }
-        if check_rare && sr.description != or.description {
+        if let Some((sr, or)) = rare
+            && sr.description != or.description
+        {
             out.push(Prop::Accessibility(A::Description(
                 sr.description.as_ref().map(SharedString::to_arc),
             )));
@@ -464,13 +475,15 @@ impl Attrs {
         if self.state != old.state {
             out.push(Prop::Accessibility(A::State(self.state)));
         }
-        if check_rare && sr.value != or.value {
+        if let Some((sr, or)) = rare
+            && sr.value != or.value
+        {
             out.push(Prop::Accessibility(A::Value(sr.value.clone())));
         }
         if self.pointer_events != old.pointer_events {
             out.push(Prop::PointerEvents(self.pointer_events));
         }
-        if check_rare {
+        if let Some((sr, or)) = rare {
             if sr.src != or.src {
                 out.push(Prop::Source(sr.src.as_ref().map(|src| ImageSource {
                     uri: src.uri.to_arc(),
@@ -562,6 +575,8 @@ pub(crate) struct ComponentEl {
     pub(crate) props: Box<dyn AnyProps>,
     /// The handlers of its events in the view that has it, in order.
     pub(crate) on_event: Vec<Listener<dyn Any>>,
+    /// The events they hear, a bit each ([`super::component::event_bit`]).
+    pub(crate) heard: u16,
     /// Made by its registered type, not by `make` and `spec`
     /// ([`ComponentElement::by_name`]): the code of the component is only
     /// what registers it (a web runtime's side module). Its type
@@ -581,6 +596,7 @@ impl Clone for ComponentEl {
             spec: self.spec,
             props: self.props.clone_box(),
             on_event: self.on_event.clone(),
+            heard: self.heard,
             by_name: self.by_name,
             caller: self.caller,
         }
@@ -755,8 +771,9 @@ pub(crate) enum ElKind {
     /// children, placed as they are where the nested view places the slot.
     Fill(&'static str),
     /// What a view gives a nested component as its root's tooltip
-    /// ([`ComponentElement::tooltip`]): its one child, an element of that
-    /// view, which the root's node shows as a `tooltip` prop's.
+    /// ([`ComponentElement::tooltip`]), or a slot as its element's: its one
+    /// child, an element of that view, which the root's node (the slot's
+    /// target) shows as a `tooltip` prop's.
     Tooltip,
     /// Where the nested view places what a view filled slot `name` with
     /// (no node of its own).
@@ -2069,9 +2086,9 @@ fn give_host(node: &mut ElNode, set: impl FnOnce(GivenHost) -> GivenHost) {
     *node = set(GivenHost(taken)).0;
 }
 
-/// Gives component element `node` `tooltip` for its root (in place of one
-/// given before): the element as [`Interactive::tooltip`] makes it for a
-/// view, out of the component's content.
+/// Gives component element `node` `tooltip` for its root, or a slot's for
+/// the element in it (in place of one given before): the element as
+/// [`Interactive::tooltip`] makes it for a view, out of the content.
 fn give_tooltip(node: &mut ElNode, tooltip: impl IntoTooltip) {
     let mut given = ElNode::new(Tag::View);
     given.kind = ElKind::Tooltip;
@@ -2275,10 +2292,24 @@ pub trait Interactive: Element {
         )
     }
 
-    /// A mouse button was released over it (or an element inside it): which
-    /// button (`button`), where, and with the modifier keys. The primary
-    /// button's release also reports [`Self::on_press_up`] (the DOM's
-    /// `mouseup`).
+    /// A mouse button went down over it (or an element inside it): which
+    /// button (`button`), where, and with the modifier keys, before the
+    /// [`Self::on_press_down`] or [`Self::on_context_menu`] of the same
+    /// press (the DOM's `mousedown`). The element then hears that button's
+    /// [`Self::on_mouse_up`] wherever it is released, outside the element
+    /// and the window too (macOS, Windows, Linux, GPUI, Web and TUI).
+    fn on_mouse_down<M>(self, listener: impl IntoListener<MouseEvent, M>) -> Self {
+        self.on(
+            EventKind::MouseDown,
+            events::typed(listener.into_listener(), events::mouse),
+        )
+    }
+
+    /// A mouse button was released over it (or an element inside it), or
+    /// anywhere after [`Self::on_mouse_down`] told the element of its press:
+    /// which button (`button`), where, and with the modifier keys. The
+    /// primary button's release also reports [`Self::on_press_up`] (the
+    /// DOM's `mouseup`).
     fn on_mouse_up<M>(self, listener: impl IntoListener<MouseEvent, M>) -> Self {
         self.on(
             EventKind::MouseUp,
@@ -2375,7 +2406,8 @@ pub trait Interactive: Element {
     /// The secondary button was pressed over it (a right click,
     /// Control-click on Apple platforms): where, to open a menu at
     /// (`page_x`, `page_y`). The nearest element that listens hears it;
-    /// a text input or selectable text nearer shows its own menu instead.
+    /// a text input, a web page or selectable text nearer shows its own
+    /// menu instead.
     fn on_context_menu<M>(self, listener: impl IntoListener<ContextMenuEvent, M>) -> Self {
         self.on(
             EventKind::ContextMenu,
@@ -2457,7 +2489,13 @@ pub trait Interactive: Element {
         )
     }
 
-    /// Its frame changed (relative to its parent).
+    /// Its frame changed (relative to its parent). Its edges are on whole
+    /// device pixels, so at a fractional pixel ratio its size can change by
+    /// a pixel when only its position did.
+    ///
+    /// A listener whose changes keep bringing its view back to the same
+    /// frames is stopped after about 4,000 rounds of layout, with a warning:
+    /// it does not hear the last one.
     fn on_layout<M>(self, listener: impl IntoListener<Bounds<Points>, M>) -> Self {
         self.on(
             EventKind::Layout,
@@ -2760,6 +2798,17 @@ pub trait Interactive: Element {
     #[doc(hidden)]
     fn own_box(mut self) -> Self {
         super::host::set(self.node(), Prop::OwnBox(true));
+        self
+    }
+
+    /// Where its content gives the view's size along its flex direction, its
+    /// items share it by the largest flex fraction any of them needs (CSS
+    /// Flexbox's intrinsic main size), rather than by what each needs: items
+    /// sharing it equally (`flex_1`) are each as wide as the widest. For
+    /// components whose rows are columns of equal width.
+    #[doc(hidden)]
+    fn intrinsic_flex_fraction(mut self) -> Self {
+        super::host::set(self.node(), Prop::IntrinsicFlexFraction(true));
         self
     }
 
@@ -3276,7 +3325,14 @@ impl View {
         self
     }
 }
-impl Interactive for SlotElement {}
+impl Interactive for SlotElement {
+    /// Goes to the app's element in the slot, as what else the slot's
+    /// element is given does: the slot's children stay the app's.
+    fn tooltip(mut self, tooltip: impl IntoTooltip) -> Self {
+        give_tooltip(self.node(), tooltip);
+        self
+    }
+}
 impl Interactive for Text {}
 impl Interactive for Image {}
 
@@ -3717,9 +3773,10 @@ impl<C: Component> ComponentElement<C> {
         node.kind = ElKind::Component(ComponentEl {
             name: super::component::name_of::<C>(),
             make: super::component::make_instance::<C>,
-            spec: ComponentSpec::of::<C>,
+            spec: || ComponentSpec::of::<C>(super::TsTypes::left_out()),
             props: Box::new(props),
             on_event: Vec::new(),
+            heard: 0,
             by_name: None,
             caller: super::Owner::current_or_detached(),
         });
@@ -3753,6 +3810,7 @@ impl<C: Component> ComponentElement<C> {
             spec: super::component::missing_spec,
             props: Box::new(props),
             on_event: Vec::new(),
+            heard: 0,
             by_name: Some(super::component::component_type_id::<C>),
             caller: super::Owner::current_or_detached(),
         });
@@ -3860,9 +3918,14 @@ impl<C: Component> ComponentElement<C> {
     /// `#[component]`'s constructor makes has a listener method per event
     /// instead (`.on_press(..)`: [`ComponentBuilder`]); this stays for
     /// components implemented by hand.
-    pub fn on_event<M>(mut self, listener: impl IntoListener<C::Event, M>) -> Self {
-        let listener = listener.into_listener();
+    pub fn on_event<M>(self, listener: impl IntoListener<C::Event, M>) -> Self {
+        self.hear(u16::MAX, listener.into_listener())
+    }
+
+    /// Adds `listener`, which hears `events` (a bit each).
+    fn hear(mut self, events: u16, listener: Listener<C::Event>) -> Self {
         if let ElKind::Component(c) = &mut self.node.kind {
+            c.heard |= events;
             c.on_event.push(listener.wrap(|inner, event: &dyn Any| {
                 if let Some(event) = event.downcast_ref::<C::Event>() {
                     inner(event);
@@ -3872,21 +3935,23 @@ impl<C: Component> ComponentElement<C> {
         self
     }
 
-    /// Handles the events `pick` picks, with the data it gives: the listener
-    /// method of one event (`on_press`) that `#[derive(Event)]` generates
-    /// calls it.
+    /// Handles the events `pick` picks, the variant at `index` of the event
+    /// type's spec, with the data it gives: the listener method of one event
+    /// (`on_press`) that `#[derive(Event)]` generates calls it.
     #[doc(hidden)]
     pub fn __on_variant<T: ?Sized + 'static, M>(
         self,
+        index: usize,
         pick: fn(&C::Event) -> Option<&T>,
         listener: impl IntoListener<T, M>,
     ) -> Self {
         let listener = listener.into_listener();
-        self.on_event(listener.wrap(move |inner, event: &C::Event| {
+        let picked = listener.wrap(move |inner, event: &C::Event| {
             if let Some(data) = pick(event) {
                 inner(data);
             }
-        }))
+        });
+        self.hear(super::component::event_bit(index), picked)
     }
 }
 
@@ -4145,6 +4210,13 @@ pub trait ComponentBuilder: Element {
     fn on_mouse_move<M>(self, listener: impl IntoListener<MouseEvent, M>) -> Self {
         let listener = events::typed(listener.into_listener(), events::mouse);
         self.__listen(EventKind::MouseMove, listener)
+    }
+
+    /// A mouse button went down over its root or an element inside it:
+    /// which, where, as [`Interactive::on_mouse_down`].
+    fn on_mouse_down<M>(self, listener: impl IntoListener<MouseEvent, M>) -> Self {
+        let listener = events::typed(listener.into_listener(), events::mouse);
+        self.__listen(EventKind::MouseDown, listener)
     }
 
     /// A mouse button was released over its root or an element inside

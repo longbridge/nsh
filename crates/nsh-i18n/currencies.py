@@ -52,8 +52,14 @@ REGION = {
 # Regions with currencies of their own and nothing else in `regions`:
 # tags CLDR gives another parent than the language file's (`en-MX`
 # takes `en`, not `en-001`), or whose own currency the language's
-# table writes as a code (`en-SG`'s `$`, `zh-SG`'s).
-EXTRA_REGIONS = {"en": ["MX", "SG"], "zh": ["SG"]}
+# table writes as a code (`zh-SG`'s `$`), or whose dollar is not
+# the one of the region it is otherwise written as (`es-PR`'s `$`, not
+# `es-419`'s `USD`: `region_data` in `nsh-js`'s `locale.rs`).
+EXTRA_REGIONS = {
+    "en": ["MX"],
+    "es": ["CU", "DO", "PR", "SV"],
+    "zh": ["SG"],
+}
 
 
 def symbols(cldr: Path, locale: str) -> dict:

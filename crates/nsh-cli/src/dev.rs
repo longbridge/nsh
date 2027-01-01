@@ -46,6 +46,8 @@ pub(crate) struct DevSession {
     hot: std::cell::RefCell<Option<nsh_bundler::HotBundle>>,
     /// Persistent incremental hot bundler reused across edits.
     hot_bundler: std::cell::RefCell<Option<nsh_bundler::HotBundler>>,
+    /// The app as nshs compiles it, for hosts built with it.
+    nshs: std::cell::RefCell<crate::nshs::DevApp>,
     /// Cached `(code, source_map)` of the last `hot.script()` so unchanged
     /// rebuilds skip re-joining all modules and source maps.
     last_script: std::cell::RefCell<Option<(String, Option<String>)>>,
@@ -226,6 +228,7 @@ impl DevSession {
             devices,
             hot: Default::default(),
             hot_bundler: Default::default(),
+            nshs: Default::default(),
             last_script: Default::default(),
             watch_files: Default::default(),
             builds: Cell::new(0),
@@ -372,6 +375,9 @@ impl DevSession {
         }
         self.watch_imports(&mut watcher, &mut imported_dirs)?;
         let mut changes = Changes::default();
+        if rust.as_ref().is_some_and(|app| app.edited_in_build()) {
+            changes.rust(Instant::now());
+        }
         loop {
             if ui::stop_requested() || stop()? {
                 return Ok(());
@@ -490,8 +496,9 @@ impl DevSession {
         // Its spinner ends with the build's line ([`Self::published`],
         // [`Self::failed`]), or here.
         self.building.replace(Some(ui::Step::start(format!(
-            "building {}",
-            ui::path(&self.entry)
+            "building {}{}",
+            ui::path(&self.entry),
+            crate::nshs::built_note()
         ))));
         self.build(changed_paths);
         self.building.take();
@@ -512,7 +519,15 @@ impl DevSession {
                 .or_else(|| crate::package::app_id(&self.entry).ok())
         };
         if self.release {
-            match build::compile_with_id(&self.entry, true, self.app_id.as_deref()) {
+            let built = build::compile_with_id(&self.entry, true, self.app_id.as_deref()).and_then(
+                |mut built| {
+                    if crate::nshs::packages_apps() {
+                        built.bytecode = self.nshs_code()?;
+                    }
+                    Ok(built)
+                },
+            );
+            match built {
                 Ok(built) => {
                     self.note_web_view(built.native_use.as_ref().is_none_or(|u| u.web_view));
                     self.watch_files.replace(
@@ -555,7 +570,10 @@ impl DevSession {
             let bundler = match slot.as_mut() {
                 Some(b) => b,
                 None => {
-                    let b = nsh_bundler::HotBundler::new(&self.entry, &crate::ui_sets())?;
+                    let mut b = nsh_bundler::HotBundler::new(&self.entry, &crate::ui_sets())?;
+                    if let Some(checker) = crate::nshs::checker() {
+                        b = b.with_checker(checker);
+                    }
                     slot.insert(b)
                 }
             };
@@ -601,7 +619,22 @@ impl DevSession {
                         .collect(),
                 );
                 self.serve_assets(&built);
+                // nshs's code comes of the sources, types included, not of
+                // the script: the server keeps none for the next build.
+                let mut nshs = None;
+                if crate::nshs::packages_apps() {
+                    self.server.forget_compiled();
+                    let restart = hot_patch.is_none();
+                    match (self.nshs.borrow_mut()).build(&self.entry, restart) {
+                        Ok(build) => nshs = Some(build),
+                        Err(err) => return self.failed(build::BuildError::other(err)),
+                    }
+                }
                 let patch = match hot_patch {
+                    _ if nshs.is_some() => {
+                        let update = nshs.as_mut().and_then(|b| b.update.take());
+                        update.map(|code| (code, None))
+                    }
                     Some(nsh_bundler::HotPatch::Update { code, source_map }) => {
                         Some((code, source_map))
                     }
@@ -627,7 +660,13 @@ impl DevSession {
                     },
                     patch,
                     built.ui_sets,
-                    |script| build::hot_bytecode(script).inspect(|b| bytecode = b.len()),
+                    |script| {
+                        match nshs {
+                            Some(build) => Ok(build.code),
+                            None => build::hot_bytecode(script),
+                        }
+                        .inspect(|b| bytecode = b.len())
+                    },
                 );
                 // Hosts may run its update even when its bytecode did not
                 // compile: the next update is computed from it.
@@ -643,6 +682,11 @@ impl DevSession {
             }
             Err(err) => self.failed(err),
         }
+    }
+
+    /// The app as nshs compiles it, for hosts built with it.
+    fn nshs_code(&self) -> Result<Vec<u8>, build::BuildError> {
+        crate::nshs::package(&self.entry, None).map_err(build::BuildError::other)
     }
 
     /// Builds the session's extensions for the API the app offers and
@@ -681,8 +725,7 @@ impl DevSession {
         let kept = || {
             // The build has already read the manifest; this only keeps the
             // host's earlier webview decision in step with it when it can.
-            crate::package::read_config(&self.entry)
-                .is_ok_and(|c| c.features.iter().any(|f| f == "webview"))
+            crate::package::read_config(&self.entry).is_ok_and(|c| c.features.keeps("webview"))
         };
         crate::rust_app::set_dev_bundle_web_view(bundle || kept());
     }
@@ -702,7 +745,7 @@ impl DevSession {
     fn published(&self, summary: String) {
         self.building.take();
         self.build_failed.set(false);
-        let entry = ui::path(&self.entry);
+        let entry = format!("{}{}", ui::path(&self.entry), crate::nshs::built_note());
         let builds = self.builds.get();
         self.builds.set(builds + 1);
         if builds == 0 {
@@ -768,10 +811,16 @@ impl Devices {
 
     fn on_event(&self, event: ClientEvent) {
         match event {
-            ClientEvent::Connected { device, build } => {
+            ClientEvent::Connected {
+                device,
+                build,
+                compiled_versions,
+            } => {
                 self.starting().take();
                 let build = build.map_or(String::new(), |b| format!(", build {b}"));
-                ui::event(format!("{device} connected{build}"));
+                let engine = crate::nshs::engine_of(&compiled_versions)
+                    .map_or(String::new(), |engine| format!(", {engine}"));
+                ui::event(format!("{device} connected{build}{engine}"));
                 self.connected().push(device);
             }
             ClientEvent::CannotRun {
@@ -873,7 +922,7 @@ fn start_server(
         anyhow::bail!("development session is stopping");
     }
     let addr = SocketAddr::from((host, port));
-    let (bytecode, assets) = (nsh_js::BYTECODE_VERSION, Some(assets_root.to_path_buf()));
+    let (bytecode, assets) = (crate::nshs::code_version(), Some(assets_root.to_path_buf()));
     let on_event = move |event| devices.on_event(event);
     match host_token {
         Some(token) => DevServer::start_with_host_token(addr, bytecode, assets, token, on_event),

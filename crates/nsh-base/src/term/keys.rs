@@ -1,5 +1,7 @@
 //! What the keys with no text and pastes send, as xterm sends them.
 
+use std::sync::OnceLock;
+
 use super::TerminalModes;
 
 /// The bytes of a bound key.
@@ -10,12 +12,12 @@ pub(super) enum KeyBytes {
     /// An arrow, Home or End: `ESC [ x`, or `ESC O x` in application
     /// cursor mode.
     Cursor(char),
-    /// An arrow, Home or End with modifiers: `ESC [ 1 ; m x` (xterm's
-    /// modifier parameter `m`, in every cursor mode).
+    /// An arrow, Home, End or F1–F4 with modifiers: `ESC [ 1 ; m x`
+    /// (xterm's modifier parameter `m`, in every cursor mode).
     ModCursor(char, u8),
-    /// Delete, Page Up or Page Down with modifiers: `ESC [ n ; m ~`.
+    /// Delete, Page Up, Page Down or F5–F12 with modifiers: `ESC [ n ; m ~`.
     ModTilde(u8, u8),
-    /// Alt with a letter: the letter after `ESC` (Meta).
+    /// Alt with a letter or punctuation: it after `ESC` (Meta).
     Meta(char),
 }
 
@@ -55,6 +57,11 @@ const CTRL_PUNCTUATION: [(&str, &str); 4] = [
     ("ctrl+/", "\x1f"),
 ];
 
+/// The punctuation a US keyboard types without Shift: `Alt+.` is a shell's
+/// last argument. Digits are not here: on Windows, Alt with the keypad's
+/// types a character by its code.
+const PUNCTUATION: &str = "`-=[]\\;',./";
+
 /// The function keys as xterm sends them: F1–F4 as `ESC O P`–`S`, the
 /// rest as `ESC [ n ~`.
 const FUNCTION_KEYS: [(&str, &str); 12] = [
@@ -87,9 +94,10 @@ const MODIFIERS: [(&str, u8); 7] = [
 /// Every bound key and what it sends. `apple`: Control is free of the
 /// app's shortcuts (Command is theirs), and Command's line editing keys
 /// send what macOS terminals send ([`APPLE_LINE_EDITING`]); Option types
-/// characters, so Option with a letter is not Meta. Elsewhere Ctrl+Q and
-/// F11 stay the system's, Ctrl+Shift+C / V are the clipboard's, as in
-/// terminals, and Alt with a letter sends it after `ESC`.
+/// characters, so Option with a letter is not Meta. Elsewhere Ctrl+Q,
+/// Alt+F4 and F11 stay the system's, Shift+F10 opens the context menu,
+/// Ctrl+Shift+C / V are the clipboard's, as in terminals, and Alt with a
+/// letter or [`PUNCTUATION`] sends it after `ESC`.
 pub(super) fn bindings(apple: bool) -> Vec<(String, KeyBytes)> {
     use KeyBytes::*;
     let mut out: Vec<(String, KeyBytes)> = [
@@ -145,7 +153,30 @@ pub(super) fn bindings(apple: bool) -> Vec<(String, KeyBytes)> {
             }
             out.push((format!("{prefix}{key}"), ModCursor(c, m)));
         }
-        for (key, n) in [("delete", 3), ("pageup", 5), ("pagedown", 6)] {
+        for (key, c) in [("f1", 'P'), ("f2", 'Q'), ("f3", 'R'), ("f4", 'S')] {
+            // Alt+F4 closes the window.
+            if !apple && prefix == "alt+" && key == "f4" {
+                continue;
+            }
+            out.push((format!("{prefix}{key}"), ModCursor(c, m)));
+        }
+        for (key, n) in [
+            ("delete", 3),
+            ("pageup", 5),
+            ("pagedown", 6),
+            ("f5", 15),
+            ("f6", 17),
+            ("f7", 18),
+            ("f8", 19),
+            ("f9", 20),
+            ("f10", 21),
+            ("f11", 23),
+            ("f12", 24),
+        ] {
+            // Shift+F10 opens the context menu, and F11 is the system's.
+            if !apple && (key == "f11" || (prefix == "shift+" && key == "f10")) {
+                continue;
+            }
             out.push((format!("{prefix}{key}"), ModTilde(n, m)));
         }
     }
@@ -156,9 +187,17 @@ pub(super) fn bindings(apple: bool) -> Vec<(String, KeyBytes)> {
                 .map(|&(keys, bytes)| (keys.to_owned(), Fixed(bytes))),
         );
     } else {
-        out.extend(('a'..='z').map(|c| (format!("alt+{c}"), Meta(c))));
+        let keys = ('a'..='z').chain(PUNCTUATION.chars());
+        out.extend(keys.map(|c| (format!("alt+{c}"), Meta(c))));
     }
     out
+}
+
+/// [`bindings`], made once: a terminal binds them each time it takes the
+/// focus.
+pub(super) fn shared_bindings(apple: bool) -> &'static [(String, KeyBytes)] {
+    static BINDINGS: [OnceLock<Vec<(String, KeyBytes)>>; 2] = [const { OnceLock::new() }; 2];
+    BINDINGS[usize::from(apple)].get_or_init(|| bindings(apple))
 }
 
 /// Bracketed paste's markers (mode 2004): the program reads what is
@@ -287,17 +326,41 @@ mod tests {
         assert_eq!(sends(false, "ctrl+pageup").as_deref(), Some("\x1b[5;5~"));
         assert_eq!(sends(false, "alt+left").as_deref(), Some("\x1bb"));
         assert_eq!(sends(false, "alt+b").as_deref(), Some("\x1bb"));
-        assert_eq!(
-            sends(true, "alt+b"),
-            None,
-            "Option types on Apple platforms"
-        );
+        // A shell's last argument, and its deletion of blanks.
+        assert_eq!(sends(false, "alt+.").as_deref(), Some("\x1b."));
+        assert_eq!(sends(false, "alt+\\").as_deref(), Some("\x1b\\"));
+        assert_eq!(sends(false, "alt+1"), None, "Alt codes on Windows");
+        for keys in ["alt+b", "alt+."] {
+            assert_eq!(sends(true, keys), None, "Option types on Apple platforms");
+        }
         // The modifier parameter holds in application cursor mode.
         let app = TerminalModes {
             application_cursor: true,
             ..Default::default()
         };
         assert_eq!(KeyBytes::ModCursor('D', 5).encode(app), "\x1b[1;5D");
+    }
+
+    #[test]
+    fn modified_function_keys_send_what_xterm_sends() {
+        let sends = |apple: bool, keys: &str| {
+            bindings(apple)
+                .into_iter()
+                .find(|(k, _)| k == keys)
+                .map(|(_, bytes)| bytes.encode(TerminalModes::default()))
+        };
+        assert_eq!(sends(false, "shift+f1").as_deref(), Some("\x1b[1;2P"));
+        assert_eq!(sends(false, "ctrl+f3").as_deref(), Some("\x1b[1;5R"));
+        assert_eq!(sends(false, "shift+f5").as_deref(), Some("\x1b[15;2~"));
+        assert_eq!(sends(true, "alt+f4").as_deref(), Some("\x1b[1;3S"));
+        assert_eq!(
+            sends(true, "ctrl+shift+alt+f12").as_deref(),
+            Some("\x1b[24;8~")
+        );
+        assert_eq!(sends(false, "alt+f4"), None, "Alt+F4 closes the window");
+        assert_eq!(sends(false, "shift+f10"), None, "Shift+F10 opens the menu");
+        assert_eq!(sends(true, "shift+f10").as_deref(), Some("\x1b[21;2~"));
+        assert_eq!(sends(false, "shift+f11"), None, "F11 stays the system's");
     }
 
     #[test]
