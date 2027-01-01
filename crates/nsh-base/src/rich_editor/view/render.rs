@@ -446,6 +446,7 @@ fn content(rv: Rv) -> impl IntoElement {
             true => {
                 end.held_press.forget();
                 end.cancel_table_press();
+                end.cancel_move();
                 end.release()
             }
             false => end.end_sweep(),

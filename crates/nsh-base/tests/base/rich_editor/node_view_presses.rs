@@ -11,7 +11,10 @@ use nsh_base::rich_editor::{
     state::{EditorState, EditorStateConfig},
     view::{EditorSession, NodeView, NodeViewCx, NodeViews, rich_editor},
 };
-use nsh_core::{platform::Os, prelude::*};
+use nsh_core::{
+    EventKind, EventPayload, PointerType, ROOT_ID, TouchEvent, TouchPhase, TouchPoint,
+    platform::Os, prelude::*,
+};
 use nsh_engine::EngineConfig;
 use nsh_testing::{DragOptions, Headless};
 use serde_json::json;
@@ -223,4 +226,46 @@ fn a_drag_of_a_selected_inline_view_moves_it() {
     app.wait(std::time::Duration::from_millis(600)).unwrap();
     drag_chip(&mut app, 150.0);
     see(&mut app, "abcd\u{fffc}");
+}
+
+/// The system cancels the touches, also as a scroll view in a node view
+/// scrolls with the finger.
+#[test]
+fn a_cancelled_drag_moves_nothing() {
+    let mut app = start();
+    let at = on_chip(&mut app);
+    app.press_at("text:/^ab/", at).unwrap();
+    see(&mut app, "Sel node 3-4");
+    app.wait(std::time::Duration::from_millis(600)).unwrap();
+    let by = Point::new(px(150.0), px(0.0));
+    app.drag_and_hold("id:chip", by, DragOptions::default())
+        .unwrap();
+    let cancelled = TouchEvent {
+        phase: TouchPhase::Cancel,
+        timestamp: 1000.0,
+        points: vec![TouchPoint {
+            id: 1,
+            target: ROOT_ID,
+            path: Vec::new(),
+            page: by,
+            location: by,
+            changed: true,
+            pointer_type: PointerType::Mouse,
+            pressure: 0.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            coalesced: Vec::new(),
+            eraser: false,
+            barrel: false,
+        }],
+        modifiers: Default::default(),
+        activated: None,
+    };
+    let touch = EventPayload::Touch(Box::new(cancelled));
+    app.engine()
+        .control()
+        .dispatch_event(ROOT_ID, EventKind::Touch, touch);
+    app.wait(std::time::Duration::from_millis(100)).unwrap();
+    see(&mut app, "ab\u{fffc}cd");
+    see(&mut app, "Sel node 3-4");
 }

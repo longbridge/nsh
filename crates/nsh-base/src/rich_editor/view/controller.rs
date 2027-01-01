@@ -5210,6 +5210,16 @@ impl Rv {
         }
     }
 
+    /// The press was taken away: the system cancels it, or a scroll view in an
+    /// app's node view scrolls with the finger. What it would move stays where
+    /// it is at the [`Self::release`] that follows.
+    pub(crate) fn cancel_move(&self) {
+        let own = |drag: &Drag| drag.moving.as_ref().is_some_and(|m| m.source.is_none());
+        if self.drag.borrow().as_ref().is_some_and(own) {
+            self.drag.borrow_mut().take();
+        }
+    }
+
     /// Once a view in the content has the touches of the press (a handle in
     /// an app's node view), the drag is that view's: what the press selected
     /// stays, and the drag it began here ends with nothing changed. A block
