@@ -12,9 +12,11 @@ replacing ten of 50 rows with `odd:`, `rtl:`, `group-data-open:` and `@xs:` take
 per commit (842,335 → 816,682 → 638,230 user-space instructions). The last two builds resolve the row's
 classes four times and once respectively after creation. For ten of 2,000 rows with `odd:` and spacing,
 the times are 430 → 387 → 389 µs, or 481 → 398 → 393 µs with a container query. One plain row among
-2,000 takes 300 → 301 → 302 µs. One `odd:` row without spacing needs the restyle the baseline skipped,
-about 4,900 additional instructions (2.03% at 50 rows, 0.06% at 2,000). Debug counter trace, one run
-each on `7d57ad1ee` and this revision, 872 → 701 µs per commit, both 50 ops, 50 mount items and 15 nodes.
+2,000 takes 300 → 301 → 302 µs. One `odd:` row on an even place needs the restyle the baseline skipped,
+about 4,900 additional instructions (2.03% at 50 rows, 0.06% at 2,000). A row whose place changes nothing
+its classes read (`odd:` on an odd place, `last:` at the end) is not restyled and costs no more than the
+baseline. Debug counter trace, one run each on `7d57ad1ee` and this revision, 872 → 701 µs per commit,
+both 50 ops, 50 mount items and 15 nodes.
 
 Reuse plain views in render props and `DataTable` custom cells (`nsh-js` `{animated,components,dom,host,reactive,touch}.rs`,
 2026-12-31, Mac mini arm64, a real window, release build, against `1800740c2`). A cell that returns a string writes into the

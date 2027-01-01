@@ -839,16 +839,34 @@ const COMBINED: &str = "odd:opacity-50 group-data-open:w-16 @xs:p-2 rtl:pb-4";
 /// should be available to any restyle caused by joining the parent.
 #[test]
 fn settled_swaps_share_the_arrival_restyle() {
-    for (parent, class, rtl, rows, expected) in [
-        ("@container w-full", "odd:opacity-50 @xs:w-16", false, 50, 1),
-        ("group", "odd:opacity-50 group-data-open:w-16", false, 50, 1),
-        ("", "odd:opacity-50 rtl:w-16", true, 50, 1),
-        ("@container group w-full", COMBINED, true, 50, 1),
-        ("@container group w-full", COMBINED, false, 50, 1),
-        ("", "odd:opacity-50", false, 1, 0),
-        ("", "last:opacity-50", false, 1, 0),
-        ("", "odd:opacity-50", false, 50, 1),
-        ("", "odd:opacity-50", true, 50, 1),
+    for (parent, class, rtl, rows, slot, expected) in [
+        (
+            "@container w-full",
+            "odd:opacity-50 @xs:w-16",
+            false,
+            50,
+            1,
+            1,
+        ),
+        (
+            "group",
+            "odd:opacity-50 group-data-open:w-16",
+            false,
+            50,
+            1,
+            1,
+        ),
+        ("", "odd:opacity-50 rtl:w-16", true, 50, 1, 1),
+        ("@container group w-full", COMBINED, true, 50, 1, 1),
+        ("@container group w-full", COMBINED, false, 50, 1, 1),
+        ("", "odd:opacity-50", false, 1, 0, 0),
+        ("", "last:opacity-50", false, 1, 0, 0),
+        ("", "odd:opacity-50", false, 50, 1, 1),
+        ("", "odd:opacity-50", true, 50, 1, 1),
+        // Out of the tree it was styled as an only child: odd, first and
+        // last. What its classes read of that still holds here.
+        ("", "odd:opacity-50", false, 50, 2, 0),
+        ("", "last:opacity-50", false, 50, 49, 0),
     ] {
         let mut c = core();
         c.set_viewport(size_pt(640.0, 480.0));
@@ -858,7 +876,6 @@ fn settled_swaps_share_the_arrival_restyle() {
             c.insert(2, id, None).unwrap();
         }
         while c.commit().is_some() {}
-        let slot = usize::from(rows > 1);
         make_row(&mut c, 100, class);
         c.components.position_work.set(0);
         let before = c.work_counts();
@@ -867,12 +884,15 @@ fn settled_swaps_share_the_arrival_restyle() {
         let work = c.work_counts().since(before);
         let row = &c.nodes[c.key(100).unwrap() as usize];
         let count = work.style_cache_hits + work.style_cache_misses;
-        assert_eq!(count, expected, "{parent} {class} rtl={rtl} rows={rows}");
+        assert_eq!(
+            count, expected,
+            "{parent} {class} rtl={rtl} rows={rows} slot={slot}"
+        );
         assert_eq!(
             row.position_used,
             Core::<FakeEngine>::position_at(slot, rows as usize)
         );
-        assert_eq!(row.view_style.opacity, if rows == 1 { 0.5 } else { 1.0 });
+        assert_eq!(row.view_style.opacity, if slot == 1 { 1.0 } else { 0.5 });
         assert_eq!(c.components.position_work.get(), 0);
         if class.contains("w-16") {
             assert_eq!(row.frame.size.width, px(64.0));
@@ -916,6 +936,32 @@ fn restyled_replacement_still_updates_its_descendants() {
     );
     assert_eq!(node(22).frame.size.width, px(32.0));
     assert_eq!(node(23).frame.size.width, px(48.0));
+}
+
+/// A menu's component draws nothing and is no sibling to space from: once it
+/// takes the last place, the row before it is the last.
+#[test]
+fn a_menu_replacing_the_last_row_takes_the_margin_before_it() {
+    let mut c = core();
+    view_with_classes(&mut c, 2, "space-y-2");
+    make_row(&mut c, 10, "");
+    placeholder(&mut c, 11, "");
+    for id in [10, 11] {
+        c.insert(2, id, None).unwrap();
+    }
+    while c.commit().is_some() {}
+    let spaced = |c: &Core<FakeEngine>| c.nodes[c.key(10).unwrap() as usize].spaced();
+    assert!(spaced(&c));
+    c.create(12, Tag::Native).unwrap();
+    c.set_prop(
+        12,
+        crate::ops::Prop::Component(crate::platform::CONTEXT_MENU_COMPONENT.into()),
+    )
+    .unwrap();
+    assert!(!c.is_element_child(c.key(12).unwrap()));
+    swap_row(&mut c, 1, 11, 12);
+    while c.commit().is_some() {}
+    assert!(!spaced(&c));
 }
 
 #[test]

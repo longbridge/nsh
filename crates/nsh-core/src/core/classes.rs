@@ -2020,7 +2020,8 @@ impl<M: TextEngine> Core<M> {
 
     /// `key` joined its parent (`linked`) or is about to leave it: the
     /// group readers in it count in the nodes around it, or no longer.
-    pub(super) fn group_readers_linked(&mut self, key: Key, linked: bool) {
+    /// Returns whether there are any.
+    pub(super) fn group_readers_linked(&mut self, key: Key, linked: bool) -> bool {
         let node = &self.nodes[key as usize];
         // Counts wrap like the other subtree counts (`subtree_overlays`):
         // a node holds fewer than `i32::MAX` of anything.
@@ -2030,6 +2031,7 @@ impl<M: TextEngine> Core<M> {
         if n != 0 {
             self.count_group_readers(key, if linked { n } else { n.wrapping_neg() });
         }
+        n != 0
     }
 
     /// Adds `delta` to the group readers counted inside each node around
@@ -2329,11 +2331,17 @@ impl<M: TextEngine> Core<M> {
                 let bits = Self::position_at(pos, state.element_count);
                 let node = &mut self.nodes[new as usize];
                 let was = std::mem::replace(&mut node.position_used, bits);
-                // Out of the tree it was styled as an only child.
-                let only = was == 0
-                    && bits == Self::position_at(0, 1)
-                    && !node.positional.has(Positional::PASS);
-                if was == bits || only {
+                // Out of the tree it was styled as an only child: a row made
+                // for its placeholder was in no list before. Many look the
+                // same here: an odd one with `odd:`, the last with `last:`.
+                let was = if was == 0 {
+                    Self::position_at(0, 1)
+                } else {
+                    was
+                };
+                if !node.positional.has(Positional::PASS)
+                    && node.classes.as_ref().is_some_and(|c| c.same_at(was, bits))
+                {
                     return None;
                 }
                 return Some(bits);
