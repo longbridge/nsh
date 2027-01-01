@@ -602,16 +602,19 @@ pub(crate) enum Splitter {
 fn icon_layer(tree: &impl Tree, node: NodeId) -> bool {
     let role = tree.role(node);
     let style = tree.style(node);
+    let icon = left_out(style, LeftOut::IfIcon);
     let filled = ((role.interactive && role.fill.0 & 0xff == 0xff)
         || role.animated_fill
         || (round(style, role, None) && outlined(role, style)))
-        && !left_out(style, LeftOut::IfIcon);
+        && !icon;
     !role.control
         && !role.root
         && !role.scroll
         && !filled
         && style.flex_grow <= 0.0
-        && (hollow(tree, node) || (left_out(style, LeftOut::IfIcon) && backing(tree, node)))
+        // A backing also covers the all-hidden case. Trying both would
+        // visit the same subtree twice at every nested icon layer.
+        && if icon { backing(tree, node) } else { hollow(tree, node) }
 }
 
 /// Whether `node` is what an icon shows on: its content in flow left out,
@@ -1297,9 +1300,12 @@ fn reach(
     let keeps = |p: i32| if of_bands { 0 } else { p };
     // Picks one side's pair out of a box's (horizontal, vertical) insets.
     type Pick = fn(((i32, i32), (i32, i32))) -> (i32, i32);
-    let side = |margin: fn(&Style) -> LengthPercentageAuto,
-                inset: fn(&Insets) -> (i32, i32),
-                pick: Pick| {
+    // Only the immediate parent can recurse. Both sides read the same
+    // pair, so ask for it once, and only if a side needs it.
+    let mut parent_reach = None;
+    let mut side = |margin: fn(&Style) -> LengthPercentageAuto,
+                    inset: fn(&Insets) -> (i32, i32),
+                    pick: Pick| {
         // No margin of its own: that is the app's spacing.
         if lpa(margin(tree.style(node)), parent_w).is_some_and(|m| m.abs() > EPSILON) {
             return (0, 0);
@@ -1348,7 +1354,7 @@ fn reach(
             if p > 0
                 && child == node
                 && (band || role.control || of_bands)
-                && pick(reach(tree, grid, parent, None)).0 > 0
+                && pick(*parent_reach.get_or_insert_with(|| reach(tree, grid, parent, None))).0 > 0
             {
                 return (p, keeps(p));
             }
@@ -2371,12 +2377,12 @@ struct Item {
     /// for a box that is no text): kept while anything else can give.
     floor: i32,
     /// The icon controls shown as their labels ([`Kind::labelled`]) it
-    /// is, or a row of (a toolbar's group, [`labels_held`]); 0 for
+    /// is, or a row of (a toolbar's group, [`label_group`]); 0 for
     /// anything else. They give their columns before anything else but
     /// the gaps: down to three a label (cut short), then out.
     labels: i32,
     /// Its labels' first words and a column between them
-    /// ([`labels_short`]): its labels give down to this before they are
+    /// ([`label_group`]): its labels give down to this before they are
     /// cut to three columns.
     short: i32,
     /// A negative margin pulls it over its sibling (stacked avatars): in a
@@ -2586,56 +2592,40 @@ fn controls_group(tree: &impl Tree, flow: &[(u32, NodeId)]) -> bool {
     any
 }
 
-/// How many icon controls shown as their labels `node` is (1), or holds
-/// and nothing else, in a row or one wrapper deep (a toolbar's group, a
-/// button in its tooltip's view): they give their columns as one. 0 for
-/// anything else.
-fn labels_held(tree: &impl Tree, node: NodeId) -> i32 {
-    if kind(tree, node).labelled {
-        return 1;
+/// The number of icon labels in a row or wrapper and the columns their
+/// first words take, one column apart. Only all-label groups shrink as a unit.
+fn label_group(tree: &impl Tree, node: NodeId, k: Kind) -> (i32, i32) {
+    if k.labelled {
+        return (1, i32::from(label_cols(tree, node).1));
     }
     let role = tree.role(node);
     if role.control || role.text || role.scroll || tree.measures(node) {
-        return 0;
+        return (0, 0);
+    }
+    let mut labels = 0;
+    let mut short = 0;
+    for i in 0..tree.child_count(node) {
+        let child = tree.child(node, i);
+        if hidden(tree, child) || tree.style(child).position.is_out_of_flow() {
+            continue;
+        }
+        let (count, cols) = label_group(tree, child, kind(tree, child));
+        if count == 0 {
+            return (0, 0);
+        }
+        short += cols + i32::from(labels > 0);
+        labels += count;
     }
     let s = tree.style(node);
     let row = matches!(
         s.flex_direction,
         FlexDirection::Row | FlexDirection::RowReverse
     ) && s.display == Display::Flex;
-    let mut n = 0;
-    for i in 0..tree.child_count(node) {
-        let child = tree.child(node, i);
-        if hidden(tree, child) || tree.style(child).position.is_out_of_flow() {
-            continue;
-        }
-        match labels_held(tree, child) {
-            0 => return 0,
-            c => n += c,
-        }
+    if labels > 1 && !row {
+        (0, 0)
+    } else {
+        (labels, short)
     }
-    if n > 1 && !row { 0 } else { n }
-}
-
-/// The columns `node`'s labels ([`labels_held`]) take showing only their
-/// first words, a column between two: what they give down to first.
-fn labels_short(tree: &impl Tree, node: NodeId) -> i32 {
-    if kind(tree, node).labelled {
-        return i32::from(label_cols(tree, node).1);
-    }
-    let mut cols = 0;
-    let mut n = 0;
-    for i in 0..tree.child_count(node) {
-        let child = tree.child(node, i);
-        if hidden(tree, child) || tree.style(child).position.is_out_of_flow() {
-            continue;
-        }
-        if labels_held(tree, child) > 0 {
-            cols += labels_short(tree, child);
-            n += 1;
-        }
-    }
-    cols + (n - 1).max(0)
 }
 
 /// The longest words of `node`'s children ([`min_content_cols`]): the
@@ -2741,6 +2731,7 @@ fn arrange_flex(
                 };
                 a || b
             };
+            let (labels, short) = label_group(tree, node, k);
             let (min_main, min_cross) = limits(style.min_size);
             let (max_main, max_cross) = limits(style.max_size);
             Item {
@@ -2757,8 +2748,8 @@ fn arrange_flex(
                 stretches: a == Align::Stretch && cross_auto && !cross_auto_margin,
                 content: !k.empty || tree.role(node).splitter != Splitter::No,
                 floor: 0,
-                labels: labels_held(tree, node),
-                short: labels_short(tree, node),
+                labels,
+                short,
                 control: tree.role(node).control,
                 filled: surface(tree.role(node), tree.backdrop(node).unwrap_or(grid.page))
                     .is_some(),
@@ -3716,29 +3707,27 @@ fn arrange_grid(
     let places = grid_places(tree, flow, cols);
     // A track's width is its items' of one column; an item over several
     // takes theirs and the gaps between.
-    let mut widths: Vec<i32> = vec![0; cols];
-    for (c, track) in tracks.iter().enumerate() {
-        widths[c] = match *track {
+    let mut widths: Vec<i32> = tracks
+        .iter()
+        .map(|t| match *t {
             Track::Length(n) => n,
-            _ => flow
-                .iter()
-                .zip(&places)
-                .filter(|(_, p)| p.1 == c && p.3 == 1)
-                .map(|(&(_, node), _)| {
-                    measure(
-                        tree,
-                        grid,
-                        node,
-                        true,
-                        (None, None),
-                        (area.room.0, None),
-                        parent,
-                    )
-                    .0
-                })
-                .max()
-                .unwrap_or(0),
-        };
+            _ => 0,
+        })
+        .collect();
+    for (&(_, node), &(_, c, _, cs)) in flow.iter().zip(&places) {
+        if cs == 1 && !matches!(tracks[c], Track::Length(_)) {
+            let w = measure(
+                tree,
+                grid,
+                node,
+                true,
+                (None, None),
+                (area.room.0, None),
+                parent,
+            )
+            .0;
+            widths[c] = widths[c].max(w);
+        }
     }
     let weight: f32 = tracks
         .iter()
@@ -3777,10 +3766,21 @@ fn arrange_grid(
             }
         }
     }
-    let span = |sizes: &[i32], at: usize, n: usize, gap: i32| {
-        sizes[at..at + n].iter().sum::<i32>() + gap * (n as i32 - 1)
+    // Once the tracks are sized, reuse their storage for cumulative ends.
+    // Starts and spans then take constant time, even near the end of a grid.
+    let accumulate = |sizes: &mut [i32]| {
+        let mut end = 0;
+        for size in sizes {
+            end += *size;
+            *size = end;
+        }
+        end
     };
-    let total_w = widths.iter().sum::<i32>() + col_gap * (cols as i32 - 1).max(0);
+    let start = |ends: &[i32], at: usize| if at == 0 { 0 } else { ends[at - 1] };
+    let span = |ends: &[i32], at: usize, n: usize, gap: i32| {
+        ends[at + n - 1] - start(ends, at) + gap * (n as i32 - 1)
+    };
+    let total_w = accumulate(&mut widths) + col_gap * (cols as i32 - 1).max(0);
     let rows = places.iter().map(|p| p.0 + p.2).max().unwrap_or(0);
     let mut heights: Vec<i32> = vec![0; rows];
     let mut item_h = Vec::with_capacity(flow.len());
@@ -3805,7 +3805,7 @@ fn arrange_grid(
     // short of it.
     for (&h, &(r, _, rs, _)) in item_h.iter().zip(&places) {
         if rs > 1 {
-            let have = span(&heights, r, rs, row_gap);
+            let have = heights[r..r + rs].iter().sum::<i32>() + row_gap * (rs as i32 - 1);
             if h > have {
                 heights[r + rs - 1] += h - have;
             }
@@ -3826,9 +3826,8 @@ fn arrange_grid(
             }
         }
     }
+    let total_h = accumulate(&mut heights) + row_gap * (rows as i32 - 1).max(0);
     if perform {
-        let start =
-            |sizes: &[i32], at: usize, gap: i32| sizes[..at].iter().sum::<i32>() + gap * at as i32;
         for (&(order, node), &(r, c, rs, cs)) in flow.iter().zip(&places) {
             place(
                 tree,
@@ -3836,8 +3835,8 @@ fn arrange_grid(
                 order,
                 node,
                 (
-                    origin.0 + start(&widths, c, col_gap),
-                    origin.1 + start(&heights, r, row_gap),
+                    origin.0 + start(&widths, c) + col_gap * c as i32,
+                    origin.1 + start(&heights, r) + row_gap * r as i32,
                 ),
                 Cells {
                     w: span(&widths, c, cs, col_gap),
@@ -3847,7 +3846,6 @@ fn arrange_grid(
             );
         }
     }
-    let total_h = heights.iter().sum::<i32>() + row_gap * (rows as i32 - 1).max(0);
     Cells {
         w: total_w,
         h: total_h,

@@ -393,8 +393,8 @@ thread_local! {
 /// Lets go of the baked shadows (the app went to the background): they
 /// are baked again when next drawn.
 pub(crate) fn clear_caches() {
-    SHADOWS.with_borrow_mut(VecDeque::clear);
-    SEEN.with_borrow_mut(VecDeque::clear);
+    let _ = SHADOWS.try_with(|s| s.borrow_mut().clear());
+    let _ = SEEN.try_with(|s| s.borrow_mut().clear());
 }
 
 /// A shadow's immutable render inputs, in widget-local coordinates.

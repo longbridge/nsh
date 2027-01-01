@@ -6,6 +6,7 @@
 
 mod accessibility;
 mod bidi_caret;
+mod caret_edges;
 mod code_highlight;
 mod commands;
 mod composition;
