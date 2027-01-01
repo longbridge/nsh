@@ -61,6 +61,10 @@ pub(crate) fn format_value(value: &Value<'_>, out: &mut String) -> Result<()> {
                 name.as_deref().unwrap_or("(anonymous)")
             ));
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        Type::Object if let Some(len) = file_length(value) => {
+            out.push_str(&format!("[Uint8Array of {len} bytes in a file]"));
+        }
         Type::Object | Type::Array => {
             // Cycles or exotic values make JSON fail: fall back to toString.
             match caught(cx, cx.json_stringify(value.clone()))?.flatten() {
@@ -71,6 +75,17 @@ pub(crate) fn format_value(value: &Value<'_>, out: &mut String) -> Result<()> {
         _ => push_coerced(value, out)?,
     }
     Ok(())
+}
+
+/// How many bytes `value` stands for when they are a large file's.
+#[cfg(not(target_arch = "wasm32"))]
+fn file_length(value: &Value<'_>) -> Option<u64> {
+    let cx = value.ctx().as_raw().as_ptr();
+    // A context without a host has no such bytes.
+    if crate::state::state(cx).is_null() {
+        return None;
+    }
+    crate::web::file_bytes::pieces(cx, value.as_raw()).map(|pieces| pieces.len())
 }
 
 fn push_coerced(value: &Value<'_>, out: &mut String) -> Result<()> {

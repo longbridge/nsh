@@ -21,10 +21,19 @@ use crate::{
     },
 };
 
-/// The largest file `readFile` returns.
+/// The largest file `readFile` reads into memory: the largest one it returns
+/// as text, and in a browser.
 const MAX_READ: usize = 64 * 1024 * 1024;
-/// The most data one `writeFile` writes: what `readFile` returns, so an app
-/// can read back every file it writes.
+/// The largest file `readFile` returns as bytes, past [`MAX_READ`] still in
+/// the file: what a `Uint8Array` can be long, and an index QuickJS keeps
+/// without a string.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_FILE: usize = i32::MAX as usize;
+/// The files a VM's large arrays, and what was made of them, keep open.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_OPEN: usize = 64;
+/// The most data one `writeFile` writes from memory: what `readFile` returns
+/// as text too, so an app can read back every file it writes.
 const MAX_WRITE: usize = MAX_READ;
 /// Operations one VM may have outstanding.
 const MAX_PENDING: usize = 1024;
@@ -69,8 +78,10 @@ pub(crate) struct Fs;
 
 #[module(flat, default)]
 impl Fs {
-    /// Reads at most 64 MiB. Omitted encoding returns Uint8Array. A runtime
-    /// holds at most 64 MiB of file data in flight. Like every function
+    /// Reads at most 64 MiB as text. Omitted encoding returns Uint8Array, of
+    /// at most 2 GiB (64 MiB in a browser): past 64 MiB the bytes stay in the
+    /// file and are read as they are used, for which the file must not change,
+    /// and `slice` gives the ones to have in memory. A runtime holds at most 64 MiB of file data in flight. Like every function
     /// here, it fails with an `Error & { code?: string; syscall?: string;
     /// path?: string }` (`error.code === "ENOENT"`).
     #[overload(fn(path: String) -> Vec<u8>)]
@@ -85,16 +96,18 @@ impl Fs {
         let text = encoding.is_some();
         Ok(Later::new(async move {
             let _pending = pending;
-            grant.read(&sys.quotas, text).await
+            grant.read(&sys, text).await
         }))
     }
 
     /// Writes a string as UTF-8, bytes, or the chunks of an async iterable
     /// (a `fetch` response's `body`) as they come, replacing an existing
     /// regular file. A string, a buffer and each chunk are at most 64 MiB;
-    /// the chunks together have no limit, but in a browser 64 MiB. What a
-    /// failed iterable gave before it failed stays in the file, as in Node;
-    /// in a browser the file is left empty.
+    /// the chunks together have no limit, but in a browser 64 MiB. A part of
+    /// a larger file that `readFile` returned, whole or as a chunk, is copied
+    /// from that file and has no limit. What a failed iterable gave before it
+    /// failed stays in the file, as in Node; in a browser the file is left
+    /// empty.
     pub(crate) fn write_file(
         path: String,
         data: WriteData,
@@ -111,6 +124,14 @@ impl Fs {
                         chunks.stop();
                     }
                     written
+                }));
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            WriteData::Whole(FileData::Pieces(pieces)) => {
+                let pending = pending(&sys)?;
+                return Ok(Later::new(async move {
+                    let _pending = pending;
+                    grant.write_pieces(pieces).await
                 }));
             }
             WriteData::Whole(data) => data.into_bytes(grant.name())?,
@@ -258,10 +279,15 @@ impl JsValue for Encoding {
 }
 
 /// A file's contents: UTF-8 text or bytes.
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FileData {
     Text(String),
     Bytes(Vec<u8>),
+    /// Parts of a large file that `readFile` returned, to write.
+    #[cfg(not(target_arch = "wasm32"))]
+    Pieces(crate::pieces::Pieces),
+    /// A large file, read as JS uses its bytes.
+    #[cfg(not(target_arch = "wasm32"))]
+    Large(LargeFile),
     /// Bytes past what one `writeFile` writes, left uncopied: their length.
     TooLong(usize),
 }
@@ -274,6 +300,11 @@ impl FileData {
             FileData::Bytes(bytes) if bytes.len() <= MAX_WRITE => return Ok(bytes),
             FileData::Text(text) => text.len(),
             FileData::Bytes(bytes) => bytes.len(),
+            #[cfg(not(target_arch = "wasm32"))]
+            FileData::Pieces(pieces) => pieces.len() as usize,
+            // Only `readFile` makes one.
+            #[cfg(not(target_arch = "wasm32"))]
+            FileData::Large(file) => file.file.len() as usize,
             FileData::TooLong(len) => len,
         };
         Err(too_long(name, len))
@@ -305,7 +336,6 @@ fn streamed_exceeded(name: &str) -> JsError {
 }
 
 /// What `writeFile` writes: all of it, or an async iterable's chunks.
-#[derive(Debug)]
 pub(crate) enum WriteData {
     Whole(FileData),
     Chunks(Chunks),
@@ -348,6 +378,14 @@ impl JsValue for WriteData {
 #[derive(Debug)]
 pub(crate) struct Chunks(Callback<bool, Step>);
 
+/// A chunk to write.
+enum Chunk {
+    Bytes(Vec<u8>),
+    /// Parts of large files, which are not in memory.
+    #[cfg(not(target_arch = "wasm32"))]
+    Pieces(crate::pieces::Pieces),
+}
+
 /// One result of the iterator.
 enum Step {
     Done,
@@ -383,9 +421,17 @@ impl crate::element::CallbackRet for Step {
 impl Chunks {
     /// The next chunk to write to `name` (`None`: that was all), and what
     /// it holds of the budget; or what the iterable failed with.
-    async fn next(&self, name: &str, quotas: &Quotas) -> Result<Option<(Vec<u8>, Held)>, JsError> {
+    async fn next(
+        &self,
+        name: &str,
+        quotas: &Quotas,
+    ) -> Result<Option<(Chunk, Option<Held>)>, JsError> {
         let bytes = match self.0.call_async_traced(false).await {
             Ok(Step::Done) => return Ok(None),
+            #[cfg(not(target_arch = "wasm32"))]
+            Ok(Step::Chunk(FileData::Pieces(pieces))) => {
+                return Ok(Some((Chunk::Pieces(pieces), None)));
+            }
             Ok(Step::Chunk(data)) => data.into_bytes(name)?,
             Ok(Step::Wrong(e)) => return Err(JsError::Type(format!("writeFile chunk: {}", e.0))),
             Err(e) => return Err(rethrown(e)),
@@ -393,7 +439,7 @@ impl Chunks {
         let held = quotas
             .reserve(STREAMED, bytes.len(), MAX_STREAMED)
             .ok_or_else(|| streamed_exceeded(name))?;
-        Ok(Some((bytes, held)))
+        Ok(Some((Chunk::Bytes(bytes), Some(held))))
     }
 
     /// Ends an iteration nobody goes on with, as leaving a `for await` does:
@@ -421,6 +467,31 @@ fn rethrown(e: Exception) -> JsError {
     }
 }
 
+/// A large file `readFile` returns.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct LargeFile {
+    file: std::sync::Arc<crate::pieces::SourceFile>,
+    quotas: Quotas,
+}
+
+/// Whether the app's JS engine has bytes that are read as they are used. nshs
+/// has not.
+#[cfg(not(target_arch = "wasm32"))]
+fn reads_as_used() -> bool {
+    use crate::runtime::runtime_info::{JsEngine, RuntimeInfo};
+    crate::element::engine_context::<RuntimeInfo>()
+        .is_none_or(|info| info.engine != Some(JsEngine::Nshs))
+}
+
+/// A VM's files open for [`LargeFile`]s: as many clones of it, each dropped
+/// with its file, on whichever thread that is.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct OpenFiles(std::sync::Arc<()>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl crate::element::Local for OpenFiles {}
+
 impl JsValue for FileData {
     fn ts_type(_types: &mut TsTypes) -> String {
         "string | Uint8Array".into()
@@ -429,6 +500,10 @@ impl JsValue for FileData {
     fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
         if let Some(text) = value.as_string() {
             return Ok(FileData::Text(text));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(pieces) = value.as_pieces() {
+            return Ok(FileData::Pieces(pieces));
         }
         // Measured before the copy: a buffer far past the limit is refused
         // without one.
@@ -448,6 +523,13 @@ impl JsValue for FileData {
         match self {
             FileData::Text(text) => text.to_js(host),
             FileData::Bytes(bytes) => bytes.to_js(host),
+            #[cfg(not(target_arch = "wasm32"))]
+            FileData::Large(LargeFile { file, quotas }) => Ok(JsOwned::new(
+                host,
+                host.new_file_bytes(file.clone(), quotas)?,
+            )),
+            #[cfg(not(target_arch = "wasm32"))]
+            FileData::Pieces(_) => Err(PropError("parts of a file are only written".into())),
             FileData::TooLong(_) => Err(PropError("file data past the write limit".into())),
         }
     }
@@ -2002,11 +2084,12 @@ impl Grant {
         .with("path", self.path.as_str())
     }
 
-    async fn read(self, quotas: &Quotas, text: bool) -> Result<Holding<FileData>, JsError> {
+    async fn read(self, sys: &System, text: bool) -> Result<Holding<FileData>, JsError> {
+        let quotas = &sys.quotas;
         let name = self.name.clone();
-        let too_big = move |len: usize| {
+        let too_big = move |len: usize, limit: usize| {
             JsError::Error(format!(
-                "`{name}` is {len} bytes, over the {MAX_READ}-byte limit for fs.readFile; read it in pieces or keep it out of the script"
+                "`{name}` is {len} bytes, over the {limit}-byte limit for fs.readFile; read it in pieces or keep it out of the script"
             ))
             .with_code("ERR_FS_FILE_TOO_LARGE")
         };
@@ -2024,7 +2107,40 @@ impl Grant {
         .await?;
         let size = usize::try_from(size).unwrap_or(usize::MAX);
         if size > MAX_READ {
-            return Err(too_big(size));
+            let limit = if text || !reads_as_used() {
+                MAX_READ
+            } else {
+                MAX_FILE
+            };
+            if size > limit {
+                return Err(too_big(size, limit));
+            }
+            let place = sys.locals.get::<OpenFiles>().0.clone();
+            // Besides this one and the VM's own.
+            if std::sync::Arc::strong_count(&place) - 2 >= MAX_OPEN {
+                return Err(JsError::Error(format!(
+                    "cannot read `{}`: {MAX_OPEN} files past {MAX_READ} bytes are in use at once",
+                    grant.name
+                ))
+                .with_code(codes::QUOTA_EXCEEDED));
+            }
+            let file = blocking(move || {
+                crate::pieces::SourceFile::new(file.into_std(), grant.name.clone(), place)
+                    .map_err(|e| grant.error("read", "fstat", e))
+            })
+            .await?;
+            // It may have grown since it was opened.
+            let len = usize::try_from(file.len()).unwrap_or(usize::MAX);
+            if len > MAX_FILE {
+                return Err(too_big(len, MAX_FILE));
+            }
+            return Ok(Holding {
+                value: FileData::Large(LargeFile {
+                    file: std::sync::Arc::new(file),
+                    quotas: quotas.clone(),
+                }),
+                _held: Vec::new(),
+            });
         }
         let mut held = vec![
             quotas
@@ -2058,7 +2174,7 @@ impl Grant {
                 break;
             }
             if bytes.len() > MAX_READ {
-                return Err(too_big(bytes.len()));
+                return Err(too_big(bytes.len(), MAX_READ));
             }
             let chunk = GROWTH.min(MAX_READ + 1 - reserved);
             held.push(
@@ -2069,27 +2185,24 @@ impl Grant {
             reserved += chunk;
         }
         if bytes.len() > MAX_READ {
-            return Err(too_big(bytes.len()));
+            return Err(too_big(bytes.len(), MAX_READ));
         }
+        let len = bytes.len();
         let value = if text {
             let decoder = grant.clone();
             // Valid UTF-8 keeps its length, and so what it holds of the
             // budget.
-            blocking(move || {
-                String::from_utf8(bytes).map(FileData::Text).map_err(|e| {
+            let text = blocking(move || {
+                String::from_utf8(bytes).map_err(|e| {
                     JsError::Error(format!("cannot decode `{}` as UTF-8: {e}", decoder.name))
                         .with_code("EILSEQ")
                         .with("path", decoder.path.as_str())
                 })
             })
-            .await?
+            .await?;
+            FileData::Text(text)
         } else {
             FileData::Bytes(bytes)
-        };
-        let len = match &value {
-            FileData::Text(text) => text.len(),
-            FileData::Bytes(bytes) => bytes.len(),
-            FileData::TooLong(len) => *len,
         };
         drop(held);
         // At most what was held a moment ago: it fits.
@@ -2122,21 +2235,84 @@ impl Grant {
             let file = self
                 .open(true)
                 .and_then(|(dir, relative)| confined::open_file(&dir, &relative, true))
-                .map_err(|e| self.error("write", "open", e))?;
+                .map_err(|e| self.error("write", "open", e))?
+                .into_std();
             file.set_len(0)
                 .map_err(|e| self.error("write", "ftruncate", e))?;
             Ok((std::sync::Arc::new(self), file))
         })
         .await?;
-        while let Some((bytes, _held)) = chunks.next(&grant.name, quotas).await? {
+        while let Some((chunk, _held)) = chunks.next(&grant.name, quotas).await? {
             let writer = grant.clone();
             file = blocking(move || {
                 use std::io::Write;
-                file.write_all(&bytes)
-                    .map_err(|e| writer.error("write", "write", e))?;
+                match chunk {
+                    Chunk::Bytes(bytes) => file
+                        .write_all(&bytes)
+                        .map_err(|e| writer.error("write", "write", e))?,
+                    Chunk::Pieces(pieces) => writer.copy(&pieces, &mut file, |_| Ok(()))?,
+                }
                 Ok(file)
             })
             .await?;
+        }
+        Ok(())
+    }
+
+    /// Writes parts of large files, a part at a time.
+    async fn write_pieces(self, pieces: crate::pieces::Pieces) -> Result<(), JsError> {
+        blocking(move || {
+            let file = self
+                .open(true)
+                .and_then(|(dir, relative)| confined::open_file(&dir, &relative, true))
+                .map_err(|e| self.error("write", "open", e))?;
+            let mut file = file.into_std();
+            // Emptying it would lose the bytes there are to write.
+            if pieces
+                .are_in(&file)
+                .map_err(|e| self.error("write", "fstat", e))?
+            {
+                return Err(JsError::Error(format!(
+                    "cannot write `{}`: the bytes to write are parts of this very file",
+                    self.name
+                ))
+                .with_code("EBUSY")
+                .with("syscall", "open")
+                .with("path", self.path.as_str()));
+            }
+            self.copy(&pieces, &mut file, |file| {
+                file.set_len(0)
+                    .map_err(|e| self.error("write", "ftruncate", e))
+            })
+        })
+        .await
+    }
+
+    /// Copies `pieces` to where `file` is, a part at a time. `first` runs once
+    /// the first part is read: a source that changed leaves the file as it is.
+    fn copy(
+        &self,
+        pieces: &crate::pieces::Pieces,
+        file: &mut std::fs::File,
+        first: impl FnOnce(&std::fs::File) -> Result<(), JsError>,
+    ) -> Result<(), JsError> {
+        use std::io::{Read, Write};
+        let mut reader = pieces.reader();
+        let mut part = vec![0; crate::pieces::PART.min(pieces.len() as usize)];
+        let mut next = |part: &mut [u8]| {
+            reader.read(part).map_err(|e| {
+                JsError::Error(format!("cannot write `{}`: {e}", self.name))
+                    .with_code(crate::pieces::error_code(&e))
+                    .with("syscall", "read")
+                    .with("path", self.path.as_str())
+            })
+        };
+        let mut read = next(&mut part)?;
+        first(file)?;
+        while read > 0 {
+            file.write_all(&part[..read])
+                .map_err(|e| self.error("write", "write", e))?;
+            read = next(&mut part)?;
         }
         Ok(())
     }
@@ -2357,7 +2533,8 @@ impl VirtualGrant {
             .with("path", self.path.as_str())
     }
 
-    async fn read(self, quotas: &Quotas, text: bool) -> Result<Holding<FileData>, JsError> {
+    async fn read(self, sys: &System, text: bool) -> Result<Holding<FileData>, JsError> {
+        let quotas = &sys.quotas;
         use crate::filesystem::{FileOperation as O, FileResponse as R};
         // Reserve before the host allocates file bytes, including concurrent reads.
         let held = quotas
@@ -2420,7 +2597,7 @@ impl VirtualGrant {
         let mut held = Vec::new();
         self.run(crate::filesystem::FileOperation::Write(Vec::new()), "write")
             .await?;
-        while let Some((bytes, _)) = chunks.next(self.name(), quotas).await? {
+        while let Some((Chunk::Bytes(bytes), _)) = chunks.next(self.name(), quotas).await? {
             if all.len() + bytes.len() > MAX_WRITE {
                 return Err(too_long(self.name(), all.len() + bytes.len()));
             }
@@ -4169,7 +4346,7 @@ pub(crate) mod tests {
         use std::{future::Future, pin::Pin, sync::Arc};
 
         use crate::{
-            element::{JsError, Quotas},
+            element::{JsError, System},
             filesystem::*,
         };
         struct Fake;
@@ -4199,16 +4376,17 @@ pub(crate) mod tests {
                 relative: "note.txt".into(),
                 path: "${dataDir}/note.txt".into(),
             };
-            let quotas = Quotas::default();
-            let value = make().read(&quotas, true).await.unwrap();
-            assert_eq!(value.value, super::FileData::Text("hello".into()));
+            let sys = System::default();
+            let quotas = &sys.quotas;
+            let value = make().read(&sys, true).await.unwrap();
+            assert!(matches!(&value.value, super::FileData::Text(text) if text == "hello"));
             assert_eq!(quotas.held(super::IN_FLIGHT), 5);
             drop(value);
             assert_eq!(quotas.held(super::IN_FLIGHT), 0);
             let held = quotas
                 .reserve(super::IN_FLIGHT, 1, super::MAX_IN_FLIGHT)
                 .unwrap();
-            assert!(make().read(&quotas, false).await.is_err());
+            assert!(make().read(&sys, false).await.is_err());
             drop(held);
             let error = make().stat(false).await.unwrap_err();
             assert_eq!(error.code(), Some("ENOENT"));
@@ -4376,6 +4554,23 @@ pub(crate) mod tests {
     }
 
     use crate::element::{Registry, declarations};
+
+    /// On nshs a file past 64 MiB stays an error, with the same `code`.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn nshs_has_no_bytes_that_are_read_as_they_are_used() {
+        use crate::{
+            element::EngineContext,
+            runtime::{JsEngine, RuntimeInfo},
+        };
+        let on = |engine| {
+            let info = RuntimeInfo::js(engine, None);
+            let _entered = EngineContext::default().with(info).enter();
+            super::reads_as_used()
+        };
+        assert!(on(JsEngine::QuickJs));
+        assert!(!on(JsEngine::Nshs));
+    }
 
     #[test]
     fn the_declarations_keep_node_s_overloads_and_shapes() {

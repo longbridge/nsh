@@ -23,7 +23,7 @@
 const app = JSON.parse(document.getElementById("nsh-app").textContent);
 const url = (path) => new URL(path, document.baseURI).href;
 for (const key of ["wasm", "glue", "code", "host"]) if (app[key]) app[key] = url(app[key]);
-for (const urls of [app.assets, app.data, app.chunks, app.imports]) for (const key in urls) urls[key] = url(urls[key]);
+for (const urls of [app.assets, app.data, app.chunks, app.imports, app.locales]) for (const key in urls) urls[key] = url(urls[key]);
 for (const name in app.sides) app.sides[name].url = url(app.sides[name].url);
 const status = document.getElementById("status");
 const fonts = new Map();
@@ -77,17 +77,119 @@ const loadFont = (font) => {
   return loads.get(font);
 };
 
+// The app's translations, a file per language (`app.locales`): the one its
+// first texts are in, the browser's, is there before it starts, another one is
+// fetched when the app first needs it (`browser/i18n.js`). The language
+// `setLocale` chose lasts while the app runs. It is remembered only to
+// download it early on the next visit, for an app that saved it and chooses it
+// again as it starts, while the browser's languages stay the same: the app may
+// have chosen it from them.
+const localeKey = `nsh-locale:${app.id}`;
+const tables = {};
+const loadLocale = async (tag) => (await get(app.locales[tag])).json();
+// `tag`, or the longest shorter tag of it, that has a file.
+const fileOf = (tag) => {
+  for (; tag; tag = tag.includes("-") ? tag.slice(0, tag.lastIndexOf("-")) : "") if (Object.hasOwn(app.locales, tag)) return tag;
+};
+// The language the address names, for which many an app looks there: its
+// first directory (`/de/`), or `?lang=de` or `?locale=de`. Other parts are not
+// languages, though `/orders?id=42` has the tag of Indonesian.
+function namedLocale() {
+  const { pathname, search } = location;
+  const from = app.base ? new URL(app.base, document.baseURI).pathname : "/";
+  const query = new URLSearchParams(search);
+  return [query.get("lang"), query.get("locale"), pathname.startsWith(from) ? pathname.slice(from.length).split("/")[0] : ""]
+    .find((tag) => tag && Object.hasOwn(app.locales, tag));
+}
+// The language the app starts in, as `t` finds it, and the one it may choose
+// as it starts.
+function firstLocales() {
+  // As the runtime reads them (`localeSettings`).
+  const languages = navigator.languages?.length ? navigator.languages : [navigator.language ?? "en"];
+  let chosen = null;
+  try {
+    const [tag, before] = (localStorage.getItem(localeKey) ?? "").split(" ");
+    if (before === String(navigator.languages)) chosen = tag;
+  } catch { /* Storage is off. */ }
+  const shown = languages.map(fileOf).find(Boolean) ?? fileOf("en");
+  // `zh-CN` is `zh-Hans`, which many an app chooses.
+  const next = namedLocale() ?? fileOf(chosen) ?? languages.map((tag) => {
+    try { return fileOf(tag) ?? fileOf(new Intl.Locale(tag).maximize().toString()); } catch { /* Not a tag. */ }
+  }).find(Boolean);
+  return { shown, next };
+}
+// The file of the language the app may choose, until it asks for it.
+const early = new Map();
+// An app that chooses a language as it starts, whose file is on its way, shows
+// once it is here (or fails), not first in the browser's language. It is
+// transparent until then, not hidden, so that a field can take the focus.
+const root = document.getElementById("app");
+const pending = new Set();
+let starting = true;
+let awaited, limit, shows, showing;
+function show() {
+  awaited = undefined;
+  root.style.opacity = "";
+  shows?.();
+}
+function hideFor(file) {
+  awaited = file;
+  root.style.opacity = "0";
+  showing = new Promise((resolve) => { shows = resolve; });
+  // One that never comes must not keep the app from showing: 3 seconds in all.
+  limit ??= setTimeout(() => { starting = false; show(); }, 3000);
+}
+const locales = app.locales && {
+  tables,
+  load: (tag) => {
+    const table = early.get(tag) ?? loadLocale(tag);
+    early.delete(tag);
+    pending.add(tag);
+    // One step later than the runtime, which queues the drawing of the texts as
+    // they come: the app shows in a task after that one.
+    table.catch(() => {}).then(() => {
+      pending.delete(tag);
+      setTimeout(() => { if (awaited === tag) show(); });
+    });
+    return table;
+  },
+  // Called once the file of the language is asked for.
+  chosen: (tag) => {
+    try {
+      if (tag === null) localStorage.removeItem(localeKey);
+      else localStorage.setItem(localeKey, `${tag} ${navigator.languages}`);
+    } catch { /* Storage is off: the next visit downloads it once it is chosen. */ }
+    if (!starting && !awaited) return;
+    const file = tag === null ? undefined : fileOf(tag) ?? fileOf("en");
+    if (file === awaited) return;
+    show();
+    if (pending.has(file)) hideFor(file);
+  },
+};
+
 try {
+  // The app does not start without the texts it shows, but does not wait for
+  // those of a language it may choose.
+  const { shown, next } = locales ? firstLocales() : {};
+  const texts = shown && loadLocale(shown).then((table) => { tables[shown] = table; });
+  texts?.catch(() => {});
+  if (next && next !== shown) {
+    const table = loadLocale(next);
+    early.set(next, table);
+    // One that failed is asked for again once the app chooses it.
+    table.then((texts) => { tables[next] = texts; }, () => early.delete(next));
+  }
   const { createPlayer } = await import(url(app.runtime));
   let host;
   const [loaded, hostModule] = await Promise.all([
-    createPlayer(document.getElementById("app"), {
+    createPlayer(root, {
       wasm: take(app.wasm),
       glue: app.glue,
       host: app.host ? { call: (name, args) => host.call(name, args), post: (name, args) => (host.post ?? host.call).call(host, name, args), openUrl: (url) => host.openUrl?.(url) } : undefined,
       assets: app.assets,
       data: app.data,
       sides: app.sides,
+      locales,
       // A side module the head's script requested (the entry's).
       prefetched: (url) => (requested.has(url) ? take(url) : undefined),
       // nsh.json `web.history`; without it the player's default.
@@ -107,6 +209,7 @@ try {
       },
     }),
     app.host ? import(app.host) : null,
+    texts,
     ...app.fonts.map(loadFont),
     // The fonts of the chunks the entry imports statically.
     ...(app.entryChunks ?? []).flatMap(id => (app.chunkFonts[id] ?? []).map(loadFont)),
@@ -134,8 +237,13 @@ try {
   await entrySides;
   if (app.rust) player.runRust();
   else await player.runModule(app.code, { ...app, capabilities: app.capabilities ?? "", appId: app.id, params });
+  // A language chosen from here on leaves the app on screen.
+  starting = false;
+  while (awaited) await showing;
   if (status.className !== "failed") status.hidden = true;
   player.preloadSides(app.sides);
 } catch (err) {
+  starting = false;
+  show();
   fail("This app could not be loaded.", String(err?.message ?? err));
 }

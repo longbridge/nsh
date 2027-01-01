@@ -6513,6 +6513,7 @@ impl Net {
                         script.fetch_refused(id, &refused.message, &refused.url);
                     }
                 }
+                FetchOp::Read(pieces) => self.read(who, pieces),
                 FetchOp::Send(chunk) => {
                     if let Some(i) = self.inflight.get_mut(&who) {
                         i.task.send(chunk);
@@ -6621,6 +6622,49 @@ impl Net {
                 reading: false,
             },
         );
+    }
+
+    /// Reads `pieces` for `who`, reported as a response's body, on the
+    /// runtime's blocking pool (in WebAssembly, which has no threads, here).
+    fn read(&mut self, who: Requester, pieces: nsh_core::pieces::Pieces) {
+        self.hops += 1;
+        let hop = self.hops;
+        let tx = self.tx.clone();
+        let notify = self.notify.clone();
+        let read = move || {
+            let mut bytes = Vec::new();
+            let read = std::io::Read::read_to_end(&mut pieces.reader(), &mut bytes);
+            let events = match read {
+                Ok(_) => vec![FetchEvent::Data(bytes), FetchEvent::End],
+                Err(e) => {
+                    let code = nsh_core::pieces::error_code(&e);
+                    vec![FetchEvent::Failed(format!("{code} {e}"))]
+                }
+            };
+            for event in events {
+                let _ = tx.send(Message::Fetch(who, hop, Box::new(event)));
+            }
+            notify.wake();
+        };
+        self.track(
+            who,
+            Inflight {
+                task: Box::new(AssetTask),
+                hop,
+                followed: None,
+                cookies: true,
+                asset: None,
+                reading: true,
+            },
+        );
+        #[cfg(not(target_arch = "wasm32"))]
+        drop(
+            self.runtime
+                .get_or_insert_with(shared_runtime)
+                .spawn_blocking(read),
+        );
+        #[cfg(target_arch = "wasm32")]
+        read();
     }
 
     /// Answers `who`'s request of a bundled file (an `asset:/` URL) from
