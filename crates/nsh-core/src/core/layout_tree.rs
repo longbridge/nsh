@@ -237,6 +237,25 @@ impl<C> LayoutNode<C> {
     }
 
     /// Clears its cached layouts, and so what they were computed from.
+    /// It gets style `new`, and takes a share of the width around it in that or
+    /// `took` one in its own: what is asked of it later where that is the width of
+    /// a line of text ([`LayoutTree::same_widths`], [`LayoutTree::took_share`]).
+    #[inline(never)]
+    fn note_share(&mut self, took: bool, new: &Style) {
+        if self.parent.get().is_some() {
+            return;
+        }
+        let laid_out = !self.cache.is_empty();
+        if took && laid_out {
+            self.marks |= mark::TOOK_SHARE;
+        }
+        if (laid_out || self.marks & mark::SAME_WIDTHS != 0) && keeps_widths(&self.style, new) {
+            self.marks |= mark::SAME_WIDTHS;
+        } else {
+            self.marks &= !mark::SAME_WIDTHS;
+        }
+    }
+
     fn clear_cache(&mut self) {
         self.cache.clear();
         self.asks_parent = false;
@@ -882,21 +901,10 @@ impl<C> LayoutTree<C> {
         if n.holder {
             n.unstyled = new_unstyled;
         }
-        let took = n.reads_parent.width == ReadsWidth::Share && !n.cache.is_empty();
-        n.reads_parent = reads_parent(&style);
+        let took = std::mem::replace(&mut n.reads_parent, reads_parent(&style));
         self.ratios |= style.aspect_ratio.is_some();
-        if took && n.parent.get().is_none() {
-            n.marks |= mark::TOOK_SHARE;
-        }
-        // Asked only of a view in a line of text that takes a share of it
-        // ([`Self::same_widths`]).
-        if n.reads_parent.width == ReadsWidth::Share && n.parent.get().is_none() {
-            let laid_out = !n.cache.is_empty() || n.marks & mark::SAME_WIDTHS != 0;
-            if laid_out && keeps_widths(&n.style, &style) {
-                n.marks |= mark::SAME_WIDTHS;
-            } else {
-                n.marks &= !mark::SAME_WIDTHS;
-            }
+        if took.width == ReadsWidth::Share || n.reads_parent.width == ReadsWidth::Share {
+            n.note_share(took.width == ReadsWidth::Share, &style);
         }
         n.style = style;
         n.clear_cache();
@@ -908,7 +916,8 @@ impl<C> LayoutTree<C> {
             }
         }
         if let Some(parent) = self.nodes[key(node)].parent.get() {
-            self.mark_dirty(parent);
+            // They are stale with it.
+            self.clear_caches(parent);
         }
     }
 
@@ -971,8 +980,9 @@ impl<C> LayoutTree<C> {
                 self.sync_aligned(child);
             }
         }
-        self.mark_dirty(parent);
+        // And those above it with it.
         self.mark_stale(child);
+        self.clear_caches(parent);
     }
 
     /// Replaces `old_child` at `index` in `parent` with detached `new_child`
@@ -1094,7 +1104,11 @@ impl<C> LayoutTree<C> {
     /// included, which is queued to be laid out again on its own.
     pub(crate) fn mark_dirty(&mut self, node: NodeId) {
         self.mark_stale(node);
-        self.nodes[key(node)].marks &= !mark::SAME_WIDTHS;
+        self.clear_caches(node);
+    }
+
+    /// [`Self::mark_dirty`] of a `node` that is stale already, as are all above it.
+    fn clear_caches(&mut self, node: NodeId) {
         let mut at = Some(node);
         while let Some(node) = at {
             self.nodes[key(node)].clear_cache();
@@ -1106,7 +1120,11 @@ impl<C> LayoutTree<C> {
                 }
                 return;
             }
-            at = self.nodes[key(node)].parent.get();
+            let n = &mut self.nodes[key(node)];
+            at = n.parent.get();
+            if at.is_none() {
+                n.marks &= !mark::SAME_WIDTHS;
+            }
         }
     }
 
