@@ -429,7 +429,7 @@ impl<M: TextEngine> Core<M> {
         // Its fill, border and corners (`terminal_layout::Role`).
         self.sync_grid_role(key);
         if overflow_clip_changed {
-            self.hit_epoch += 1;
+            self.invalidate_hit_columns_up(key);
         }
         if clip_changed {
             self.mark(key, dirty::TEXT_BUILD);

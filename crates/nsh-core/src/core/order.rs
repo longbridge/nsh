@@ -533,12 +533,12 @@ impl<M: TextEngine> Core<M> {
     /// Keeps `key`'s parent's [`Rare::ranked_children`] in sync with `key`'s
     /// current [`Node::stack_rank`].
     pub(super) fn sync_rank(&mut self, key: Key, hint_pos: Option<usize>) {
-        self.hit_epoch += 1;
         let node = &self.nodes[key as usize];
         let parent = node.parent;
         if parent == NO_KEY {
             return;
         }
+        self.invalidate_hit_column(parent);
         let ranked = node.stack_rank() != (0, false);
         let created = node.created;
         if self.track_tree_order
@@ -591,7 +591,7 @@ impl<M: TextEngine> Core<M> {
         if rare.ranked_children.is_empty() {
             return;
         }
-        self.hit_epoch += 1;
+        self.invalidate_hit_column(parent);
         let Some(rare) = self.nodes[parent as usize].rare.as_deref_mut() else {
             return;
         };

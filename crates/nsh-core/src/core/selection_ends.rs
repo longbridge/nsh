@@ -286,8 +286,11 @@ impl<M: TextEngine> Core<M> {
         }
         // A long column culling looked at.
         if let Some(super::cull::Column::Stacked {
-            horizontal: false, ..
+            horizontal: false,
+            special,
+            ..
         }) = self.columns.get(&key)
+            && special.is_empty()
         {
             return ChildOrder::Mount;
         }

@@ -781,7 +781,6 @@ impl<M: TextEngine> Core<M> {
         let node = &mut self.nodes[key as usize];
         node.fixed_view = true;
         self.invalidate_parent_column(key);
-        self.hit_epoch += 1;
         let node = &mut self.nodes[key as usize];
         node.root = Some(Box::default());
         let layout = node.layout.expect("a view has a layout");
@@ -824,7 +823,6 @@ impl<M: TextEngine> Core<M> {
         let node = &mut self.nodes[key as usize];
         node.fixed_view = false;
         self.invalidate_parent_column(key);
-        self.hit_epoch += 1;
         let node = &mut self.nodes[key as usize];
         node.root = None;
         if let Some(base) = node.rare().base_layout.as_deref() {

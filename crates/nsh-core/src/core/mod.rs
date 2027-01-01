@@ -2476,12 +2476,15 @@ pub struct Core<M: TextEngine> {
     /// `cull_epoch` bump (hover/press/focus state or overlay creation).
     reclaim_epoch: u64,
     /// Off-screen unreclaimable containers whose reclaimable descendants have
-    /// already been reclaimed under `(cull_settled_epoch, cull_settled_reclaim_epoch,
-    /// cull_settled_holders)`: skipped on subsequent scroll frames (`cull.rs`).
+    /// already been reclaimed under `(cull_settled_reclaim_epoch,
+    /// cull_settled_holders)`: invalidated locally along ancestors (`cull.rs`).
     cull_settled: rustc_hash::FxHashSet<Key>,
-    cull_settled_epoch: u64,
     cull_settled_reclaim_epoch: u64,
     cull_settled_holders: Vec<Key>,
+    /// Last parent passed to [`Core::invalidate_column`] since any cull/hit
+    /// cache insert or reparent, avoiding repeated ancestor walks on a batch
+    /// of sibling frame updates.
+    last_column_invalidated: std::cell::Cell<Key>,
     /// [`Core::sync_culled`] is making views: those it makes it notes in
     /// its columns itself.
     cull_walking: bool,

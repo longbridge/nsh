@@ -1638,6 +1638,7 @@ impl<M: TextEngine> Core<M> {
                 {
                     scroll.horizontal = horizontal;
                     self.columns.clear();
+                    self.last_column_invalidated.set(NO_KEY);
                     flags |= dirty::SCROLL;
                     let rtl = node.rtl;
                     if rtl {
@@ -1653,6 +1654,7 @@ impl<M: TextEngine> Core<M> {
                         list.set_horizontal(horizontal);
                     }
                     let children = node.children.clone();
+                    self.invalidate_hit_column(key);
                     self.sync_layout_style(key);
                     for child in children {
                         self.sync_layout_style(child);
