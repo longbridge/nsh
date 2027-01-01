@@ -155,7 +155,11 @@ pub(crate) fn register(app_id: &str, name: &str, schemes: &[String], mime_types:
     // `nsh run` started it: with arguments (a TSX app's host), or naming the
     // app's directory (a Rust app's runner).
     let development = !args.is_empty() || std::env::var_os("NSH_APP_DIR").is_some();
-    let mounted = nsh_core::restart::app_image().and_then(|_| std::env::current_exe().ok());
+    // As the app starts, the program differs from the executable only in an
+    // AppImage.
+    let mounted = std::env::current_exe()
+        .ok()
+        .filter(|running| *running != exe);
     let env = DesktopEnv {
         user_data_dir: &user_data_dir,
         system_dirs: &system_dirs,
@@ -358,7 +362,8 @@ fn adjacent_icon(exe: &Path, app_id: &str) -> Option<String> {
 
 /// Copies the icon beside `exe`, in an AppImage's mount, to the user's icon
 /// theme, where the entry finds it by name once the mount is gone. Whether it
-/// is there.
+/// is there. Only as the entry is written: a new version at the AppImage's
+/// path keeps the icon of the one before.
 fn keep_icon(exe: &Path, app_id: &str, user_data_dir: &Path) -> bool {
     let Some(icon) = adjacent_icon(exe, app_id) else {
         return false;

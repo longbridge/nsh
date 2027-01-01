@@ -54,8 +54,8 @@ pub(crate) fn set_program(path: PathBuf) {
 
 /// The program the app runs from: the one [`remember_program`] took before
 /// something replaced the app on disk, else this process' executable, or the
-/// AppImage it is in ([`app_image`]). What a restart starts, and what the
-/// desktops' login items start at login.
+/// AppImage it is in. What a restart starts, and what the desktops' login
+/// items start at login.
 pub fn program_path() -> io::Result<PathBuf> {
     match PROGRAM.lock().unwrap_or_else(|e| e.into_inner()).clone() {
         Some(exe) => Ok(exe),
@@ -76,7 +76,7 @@ fn started_program() -> io::Result<PathBuf> {
 /// in a temporary directory for as long as the app runs, so a path in there
 /// starts nothing once the app has quit; the AppImage itself does.
 #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
-pub fn app_image() -> Option<PathBuf> {
+fn app_image() -> Option<PathBuf> {
     image_around(
         &std::env::current_exe().ok()?,
         &std::env::var_os("APPIMAGE")?,
