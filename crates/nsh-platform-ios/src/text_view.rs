@@ -1094,10 +1094,11 @@ impl TextView {
         if let Some(shadow) = self.ivars().text.borrow().as_ref().and_then(|t| t.shadow) {
             let (r, g, b, a) = shadow.color.to_f64();
             let color = UIColor::colorWithRed_green_blue_alpha(r, g, b, a);
-            // The context is flipped: a positive offset must still go down.
+            // UIKit's drawing contexts and a layer's take shadows in the
+            // view's own space (points, y down), whatever the transform.
             CGContext::set_shadow_with_color(
                 c,
-                CGSize::new(shadow.offset_x.0 as CGFloat, -shadow.offset_y.0 as CGFloat),
+                CGSize::new(shadow.offset_x.0 as CGFloat, shadow.offset_y.0 as CGFloat),
                 shadow.radius.0 as CGFloat,
                 // SAFETY: a plain getter.
                 Some(&*unsafe { color.CGColor() }),
@@ -1224,6 +1225,96 @@ mod tests {
                 unsafe { msg_send![&*drawer, actionForLayer: &*layer, forKey: &*name] };
             let action = action.expect("not the default animation");
             assert_eq!(action.class().name(), c"NSNull", "{key}");
+        }
+    }
+
+    /// `textShadow` falls under the glyphs by its offset, drawn by the view
+    /// and by the layer of a line past its box.
+    #[test]
+    fn a_shadow_falls_below_its_text() {
+        use nsh_core::{Points as P, TextEngine as _};
+        use nsh_platform_apple::canvas_image::bitmap_context;
+        use objc2_core_graphics::CGBitmapContextGetData;
+
+        const SIDE: usize = 100;
+        let engine = crate::text::CoreTextEngine::default();
+        for overflows in [false, true] {
+            // Red glyphs in the middle of the view, a blue shadow 24 points
+            // under them.
+            let mut text = AttributedText {
+                shadow: Some(nsh_core::TextShadow {
+                    color: nsh_core::Color(0x0000_ffff),
+                    offset_x: P(0.0),
+                    offset_y: P(24.0),
+                    radius: P(0.0),
+                }),
+                ..AttributedText::default()
+            };
+            text.push(
+                "MMM",
+                nsh_core::ResolvedTextStyle {
+                    font_size: P(20.0),
+                    line_height: P(28.0),
+                    color: nsh_core::Color(0xff00_00ff),
+                    ..nsh_core::ResolvedTextStyle::default()
+                },
+            );
+            let text = Arc::new(text);
+            let prepared = engine.prepare(&text);
+            let size = engine.measure(&prepared, None);
+            let layout = engine.layout(&prepared, size);
+            // SAFETY: the view is made, used and dropped on this thread
+            // alone, in no window.
+            let mtm = unsafe { MainThreadMarker::new_unchecked() };
+            let view = TextView::new(mtm);
+            let frame = CGRect::new(CGPoint::ZERO, CGSize::new(SIDE as CGFloat, SIDE as CGFloat));
+            view.setFrame(frame);
+            let content = Bounds::new(nsh_core::Point::new(P(0.0), P(30.0)), size);
+            view.set_layout(text, layout, content);
+            // The view's own layer, or one as `sync_overflow` makes (which
+            // asks for the main thread).
+            let drawer = OverflowDrawer::new(&view, mtm);
+            let layer = if overflows {
+                let layer = CALayer::new();
+                layer.setFrame(frame);
+                layer.setDelegate(Some(ProtocolObject::from_ref(&*drawer)));
+                layer.setNeedsDisplay();
+                layer
+            } else {
+                view.layer()
+            };
+            layer.setContentsScale(2.0);
+            // Into its backing store, as on screen.
+            layer.displayIfNeeded();
+
+            let cx = bitmap_context(SIDE, SIDE).unwrap();
+            layer.renderInContext(&cx);
+            // SAFETY: the live bitmap has `SIDE` tightly packed rows of BGRA.
+            let pixels = unsafe {
+                std::slice::from_raw_parts(
+                    CGBitmapContextGetData(Some(&cx)).cast::<u8>(),
+                    SIDE * SIDE * 4,
+                )
+            };
+            // The mean y of a color (the bitmap's first row is the view's
+            // bottom).
+            let mean = |channel: usize| {
+                let (mut sum, mut n) = (0.0, 0.0);
+                for (i, px) in pixels.as_chunks::<4>().0.iter().enumerate() {
+                    if px[channel] > 128 {
+                        sum += (SIDE - 1 - i / SIDE) as f64;
+                        n += 1.0;
+                    }
+                }
+                assert!(n > 0.0, "nothing of channel {channel}");
+                sum / n
+            };
+            let (glyphs, shadow) = (mean(2), mean(0));
+            assert!((30.0..58.0).contains(&glyphs), "{glyphs}");
+            assert!(
+                (shadow - glyphs - 24.0).abs() < 1.0,
+                "overflows {overflows}: glyphs at {glyphs}, shadow at {shadow}"
+            );
         }
     }
 }

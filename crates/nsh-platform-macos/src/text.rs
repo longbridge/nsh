@@ -38,7 +38,8 @@ use objc2_app_kit::{
 };
 use objc2_core_foundation::{
     CFArray, CFAttributedString, CFBoolean, CFDictionary, CFIndex, CFMutableAttributedString,
-    CFNumber, CFRange, CFRetained, CFString, CFType, CFURL, CGFloat, CGPoint, CGRect, CGSize,
+    CFNumber, CFRange, CFRetained, CFString, CFType, CFURL, CGAffineTransform, CGFloat, CGPoint,
+    CGRect, CGSize,
 };
 use objc2_core_graphics::{CGColor, CGContext, CGMutablePath, CGPath};
 use objc2_core_text::{
@@ -3245,8 +3246,14 @@ pub(crate) static DRAW_COUNT: std::sync::atomic::AtomicUsize =
 /// Draws a text view's text (in its content layer's `drawLayer:inContext:`;
 /// the context is y down). `layer` is that layer's size, which says whether
 /// the picture holds all of the text; the context's clip does not, as a
-/// redraw of a few recolored lines ([`damage`]) clips to them.
-pub(crate) fn draw(cx: &CGContext, state: &crate::view::ViewState, layer: CGSize) {
+/// redraw of a few recolored lines ([`damage`]) clips to them. `base` takes
+/// the view's space to the context's base space ([`paint`]).
+pub(crate) fn draw(
+    cx: &CGContext,
+    state: &crate::view::ViewState,
+    layer: CGSize,
+    base: CGAffineTransform,
+) {
     #[cfg(test)]
     DRAW_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let Some(drawn) = &state.text else { return };
@@ -3278,7 +3285,7 @@ pub(crate) fn draw(cx: &CGContext, state: &crate::view::ViewState, layer: CGSize
             size,
         );
     }
-    paint(cx, &drawn.text, text, drawn.content, selected, color);
+    paint(cx, &drawn.text, text, drawn.content, selected, color, base);
 }
 
 /// `backgroundClip: "text"`: paints the view's background (a box of
@@ -3570,8 +3577,10 @@ fn cut(content: nsh_core::Bounds<nsh_core::Points>, layer: CGSize) -> bool {
 /// Paints `text` laid out as `layout` in its box `content` (the context is
 /// y down, in points): its span backgrounds, the `selected` characters'
 /// highlight and the glyphs, in `color` over the spans' own when one is
-/// given. Main-thread state stays out of it, so a text can be painted off
-/// the main thread ([`raster`]).
+/// given. `base` takes the context's space to its base space, in which Core
+/// Graphics takes the shadow's offset and blur (no transform reaches them).
+/// Main-thread state stays out of it, so a text can be painted off the main
+/// thread ([`raster`]).
 fn paint(
     cx: &CGContext,
     attributed: &AttributedText,
@@ -3579,8 +3588,8 @@ fn paint(
     content: nsh_core::Bounds<nsh_core::Points>,
     selected: Option<(u32, u32)>,
     color: Option<Color>,
+    base: CGAffineTransform,
 ) {
-    use objc2_core_foundation::CGAffineTransform;
     let c = Some(cx);
     CGContext::save_g_state(c);
     if attributed.has_backgrounds() {
@@ -3615,12 +3624,14 @@ fn paint(
     );
     CGContext::scale_ctm(c, 1.0, -1.0);
     if let Some(shadow) = attributed.shadow {
-        // Shadow offsets are in the layer's base space, which is y up under
-        // AppKit's flipped context: a positive offset must still go down.
+        // `base` scales and flips, never turns.
         CGContext::set_shadow_with_color(
             c,
-            CGSize::new(shadow.offset_x.0 as CGFloat, -shadow.offset_y.0 as CGFloat),
-            shadow.radius.0 as CGFloat,
+            CGSize::new(
+                base.a * shadow.offset_x.0 as CGFloat,
+                base.d * shadow.offset_y.0 as CGFloat,
+            ),
+            base.a * shadow.radius.0 as CGFloat,
             Some(&cg_color(shadow.color)),
         );
     }
@@ -6549,7 +6560,15 @@ mod tests {
             },
         );
         let content = nsh_core::Bounds::new(nsh_core::Point::default(), size);
-        super::paint(&cx, text, laid, content, None, None);
+        super::paint(
+            &cx,
+            text,
+            laid,
+            content,
+            None,
+            None,
+            super::raster::pixel_space(scale),
+        );
         let stride = CGBitmapContextGetBytesPerRow(c);
         // SAFETY: the context's `stride * ph` bytes, which it keeps.
         let pixels = unsafe {
@@ -7011,7 +7030,17 @@ mod tests {
                 .flat_map(|y| (0..w).map(move |x| pixels[y * stride + x * 4 + 3]))
                 .collect()
         };
-        let glyphs = alpha(&|cx| super::paint(cx, &text, layout, content, None, None));
+        let glyphs = alpha(&|cx| {
+            super::paint(
+                cx,
+                &text,
+                layout,
+                content,
+                None,
+                None,
+                super::raster::pixel_space(1.0),
+            )
+        });
         let clipped = alpha(&|cx| {
             let size = CGSize::new(w as CGFloat, h as CGFloat);
             super::paint_clipped_background(cx, &text, layout, content, RED, &[], size);
@@ -7438,7 +7467,12 @@ mod tests {
                 let part = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(w as CGFloat, dirty));
                 CGContext::clip_to_rect(Some(&cx), part);
             }
-            super::draw(&cx, &state, CGSize::new(w as CGFloat, h as CGFloat));
+            super::draw(
+                &cx,
+                &state,
+                CGSize::new(w as CGFloat, h as CGFloat),
+                super::raster::pixel_space(1.0),
+            );
             state.text.as_ref().unwrap().cut.get()
         };
 
@@ -11501,6 +11535,96 @@ mod selection_layer_tests {
         assert!(
             blue,
             "selection tint must paint over inline span background"
+        );
+    }
+
+    /// `textShadow` falls below the glyphs in the picture a text is mounted
+    /// with (painted off the main thread) and in the one Core Animation
+    /// draws after a change, by the same offset.
+    #[test]
+    fn a_shadow_stays_in_place_when_the_text_draws_again() {
+        let _lock = lock_detached();
+        let engine = CoreTextEngine::default();
+        let surface = mounted_surface(300.0, 200.0);
+        // Red glyphs in the middle of the view, a blue shadow 24 points under
+        // them.
+        let mut text = AttributedText {
+            shadow: Some(nsh_core::TextShadow {
+                color: Color::rgba(0, 0, 255, 255),
+                offset_x: Points(0.0),
+                offset_y: Points(24.0),
+                radius: Points(0.0),
+            }),
+            ..AttributedText::default()
+        };
+        text.push(
+            "MMMMM",
+            ResolvedTextStyle {
+                font_size: Points(20.0),
+                line_height: Points(28.0),
+                color: Color::rgba(255, 0, 0, 255),
+                ..ResolvedTextStyle::default()
+            },
+        );
+        let text = Arc::new(text);
+        let prepared = engine.prepare(&text);
+        let size = engine.measure(&prepared, Some(Points(200.0)));
+        let layout = engine.layout(&prepared, size);
+        let batch = MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id: 10,
+                    kind: ViewKind::Text,
+                },
+                frame_item(10, 0.0, 0.0, 200.0, 80.0),
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 10,
+                    before: None,
+                },
+                MountItem::Text {
+                    id: 10,
+                    text,
+                    layout,
+                    content: Bounds::new(Point::new(Points(0.0), Points(24.0)), size),
+                },
+            ],
+        };
+        submit(&surface, &batch, &mut raster::State::default());
+        let view = surface.mounter.borrow().views.get(&10).unwrap().clone();
+        let layer = view.shown_layer().expect("a content layer");
+
+        // The mean y of the glyphs and of the shadow (the picture's first row
+        // is the layer's bottom).
+        let places = || {
+            let (w, h, bgra) = render_bgra(&layer);
+            let mean = |channel: usize| {
+                let (mut sum, mut n) = (0.0, 0.0);
+                for (i, px) in bgra.as_chunks::<4>().0.iter().enumerate() {
+                    if px[channel] > 200 {
+                        sum += (h - 1 - i / w) as f64;
+                        n += 1.0;
+                    }
+                }
+                assert!(n > 0.0, "nothing of channel {channel}");
+                sum / n
+            };
+            (mean(2), mean(0))
+        };
+        assert_ne!(layer.contentsRect(), UNIT_RECT, "painted off-thread");
+        let (glyphs, shadow) = places();
+        assert!(
+            (shadow - glyphs - 24.0).abs() < 1.0,
+            "off-thread: {glyphs} {shadow}"
+        );
+
+        layer.setNeedsDisplay();
+        layer.displayIfNeeded();
+        assert_eq!(layer.contentsRect(), UNIT_RECT, "drawn by Core Animation");
+        let (glyphs, shadow) = places();
+        assert!(
+            (shadow - glyphs - 24.0).abs() < 1.0,
+            "redrawn: {glyphs} {shadow}"
         );
     }
 

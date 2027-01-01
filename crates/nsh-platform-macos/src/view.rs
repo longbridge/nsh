@@ -1243,7 +1243,7 @@ define_class!(
             if part == crate::canvas::LayerPart::Suffix {
                 CGContext::translate_ctm(c, -frame.origin.x, -frame.origin.y);
             } else {
-                crate::text::draw(cx, &state, layer.bounds().size);
+                crate::text::draw(cx, &state, layer.bounds().size, base);
                 if state.text.is_none() && (frame.origin.x != 0.0 || frame.origin.y != 0.0) {
                     CGContext::translate_ctm(c, -frame.origin.x, -frame.origin.y);
                 }
