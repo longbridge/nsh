@@ -432,10 +432,12 @@ impl<M: TextEngine> Core<M> {
             self.inherited_text_indent(key)
                 .map(|indent| indent * multiplier),
         );
-        let mut attached = Vec::new();
+        let mut attached = std::mem::take(&mut self.attached_keys);
         self.attachments_of(key, &mut attached);
         let unplaced = self.update_attachments(key, &attached);
         let in_line = self.attachments_in_line(&attached);
+        attached.clear();
+        self.attached_keys = attached;
         let mut parts = TextAttachments {
             alignments: crate::AttachmentAlignments::default(),
             spacers: Vec::new(),
@@ -1018,7 +1020,8 @@ impl<M: TextEngine> Core<M> {
     fn lay_out_attachments(&mut self, key: Key, keys: &[Key]) -> bool {
         let block = &self.nodes[key as usize];
         let (block_id, created, block_layout) = (block.id, block.created, block.layout);
-        let hidden = created && self.displays_none(key);
+        // Looked up where one is laid out: it depends on all around the text.
+        let mut hidden = None;
         // The width it had with them, and whether they fitted in theirs.
         let (mut had_width, mut had_fit) = (f32::NAN, false);
         let (mut width, had_need) = block_layout.map_or((None, f32::INFINITY), |l| {
@@ -1054,7 +1057,8 @@ impl<M: TextEngine> Core<M> {
         // Whether other views are in it than before, or in another order.
         let mut others = old.len() != keys.len();
         for (i, &a) in keys.iter().enumerate() {
-            let id = self.nodes[a as usize].id;
+            let node = &self.nodes[a as usize];
+            let (id, layout) = (node.id, node.layout.expect("attachment layout"));
             let there = old.get(i) == Some(&id);
             let new = !there && !old.contains(&id);
             others |= !there;
@@ -1067,7 +1071,6 @@ impl<M: TextEngine> Core<M> {
                 });
                 unplaced = true;
             }
-            let layout = self.nodes[a as usize].layout.expect("attachment layout");
             let dirty = self.layout.dirty(layout);
             if dirty {
                 let before = self.layout.unrounded_layout(layout).margin;
@@ -1133,6 +1136,7 @@ impl<M: TextEngine> Core<M> {
             }
             if created && (dirty || new) {
                 // Its own frame follows the text; its subtree's now.
+                let hidden = *hidden.get_or_insert_with(|| self.displays_none(key));
                 self.emit_attachment_frames(a, hidden);
             }
         }
@@ -1146,6 +1150,7 @@ impl<M: TextEngine> Core<M> {
                 cx.attachments_fit = fit;
                 // One that is hidden is not laid out now: what is around it may
                 // be another by the time it shows.
+                let hidden = hidden.unwrap_or(false);
                 if let Some(room) = width.filter(|&w| !hidden || !stay || had_need <= w) {
                     // Those that stay are as they would be in it, if it is no
                     // less than they need. Else all are fitted again.
@@ -1211,10 +1216,10 @@ impl<M: TextEngine> Core<M> {
         unplaced
     }
 
-    /// Forgets what cut `keys`, the attachments of text block `key`, its own
-    /// width or maximum, if its style has neither any longer and it is as wide
-    /// as its content: all are laid out again at their own widths, as those of
-    /// a new text. Returns false if it has one, or its width from outside.
+    /// Forgets what cut `keys`, the attachments of text block `key` whose style
+    /// has no maximum any longer, if that has no width either and the text is as
+    /// wide as its content: all are laid out again at their own widths, as those
+    /// of a new text. Returns false if its width is its own, or from outside.
     #[inline(never)]
     fn forget_lost_limit(&mut self, key: Key, layout: LayoutId, keys: &[Key]) -> bool {
         let style = self.layout.style(layout);

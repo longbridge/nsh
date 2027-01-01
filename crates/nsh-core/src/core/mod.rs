@@ -2541,6 +2541,9 @@ pub struct Core<M: TextEngine> {
     /// another width from attachments sized by its width. Each has
     /// [`prop_bit::FITTED`].
     attachments_fitted: Vec<Key>,
+    /// The attachments of the text that [`Core::rebuild_text`] builds, empty
+    /// between two: its room is used again by the next one.
+    attached_keys: Vec<Key>,
     /// The `@container` views, with the content width their descendants'
     /// `@md:` classes were last resolved at (`Core::sync_containers`).
     containers: Vec<classes::Container>,
