@@ -6,9 +6,8 @@
 //! Transport futures are owned by QuickJS and disappear with the VM.
 use std::{cell::Cell, rc::Rc};
 
-use nsh_core::__websocket::{futures_util, rustls, rustls_platform_verifier, tokio_tungstenite};
-
 use futures_util::{FutureExt, SinkExt, StreamExt};
+use nsh_core::__websocket::{futures_util, rustls, rustls_platform_verifier, tokio_tungstenite};
 use rquickjs::{Ctx, Exception, Function, Object, Result, Value, function::Func};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::{

@@ -2969,28 +2969,22 @@ fn down(
         _ => {
             if let Some(target) = crate::keyboard::focus_target(surface, &hit.view) {
                 crate::keyboard::focus_pointer(surface, &target);
-            } else {
-                // A press on no stop (blank space, a plain text, a disabled
-                // control) leaves the focus on the view or link that has it:
-                // a window of Win32's gets the focus only when it asks for
-                // it (`SetFocus`), and a dialog's background or a static
-                // text does not.
-                let window = crate::app_window::window_of(surface, &hit.view);
-                if matches!(item, Some(Item::Text(_) | Item::Area(..))) {
-                    // A text to select takes it, as a read-only edit control
-                    // does: the view would keep Ctrl+C and the arrows
-                    // (#6664). A field keeps it, so Ctrl+C copies the
-                    // selection around a chat's composer
-                    // (copy-selection-windows.test.tsx).
-                    crate::keyboard::blur_window(surface, window);
-                } else if let Some(field) = crate::text_input::focused(surface)
-                    && crate::app_window::window_of(surface, &field) == window
-                {
-                    // It ends the editing of the field of its window (#3846):
-                    // the app's keys then reach the app.
-                    crate::text_input::blur(&field);
-                }
+            } else if matches!(item, Some(Item::Text(_) | Item::Area(..))) {
+                // A text to select takes the focus from a view or a link, as
+                // a read-only edit control does: the view would keep Ctrl+C
+                // and the arrows (#6664). A field keeps it, so Ctrl+C copies
+                // the selection around a chat's composer
+                // (copy-selection-windows.test.tsx).
+                crate::keyboard::blur_window(
+                    surface,
+                    crate::app_window::window_of(surface, &hit.view),
+                );
             }
+            // A press on no stop (blank space, a plain text, a disabled
+            // control) leaves the focus on the view, link or field that has
+            // it: a window of Win32's gets the focus only when it asks for it
+            // (`SetFocus`), and a dialog's background or a static text does
+            // not.
         }
     }
     let native = matches!(item, Some(Item::Hosted(..) | Item::Input(_)));
@@ -5589,10 +5583,11 @@ mod tests {
         assert_eq!(pressed(60.0), None);
     }
 
-    /// A click on blank space (no stop of the keyboard focus) blurs the
-    /// field that has the focus; a click on the field keeps it.
+    /// A click on blank space (no stop of the keyboard focus) leaves the
+    /// field that has the focus editing, as a click on the field does; one on
+    /// a stop takes it.
     #[test]
-    fn a_click_on_blank_space_blurs_the_field() {
+    fn a_click_leaves_the_field_editing_unless_it_is_on_a_stop() {
         let surface = Surface::new(nsh_core::platform::Environment::default());
         surface.root.state_mut().frame = rect(0.0, 0.0, 400.0, 400.0);
         let field = view(
@@ -5667,6 +5662,15 @@ mod tests {
         click(350.0, 20.0);
         assert_eq!(crate::text_input::focused(&surface), Some(field.clone()));
         click(200.0, 200.0);
+        assert_eq!(crate::text_input::focused(&surface), Some(field.clone()));
+        let stop = view(
+            &surface.root,
+            8,
+            ViewKind::View,
+            rect(0.0, 50.0, 100.0, 40.0),
+        );
+        stop.state_mut().events.set(EventKind::Press, true);
+        click(10.0, 60.0);
         assert_eq!(crate::text_input::focused(&surface), None);
     }
 

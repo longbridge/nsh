@@ -25,8 +25,9 @@ pub struct NumberInputProps {
     /// The value at first while `value` is not set (default none: an
     /// empty field).
     pub default_value: Prop<Option<f64>>,
-    /// The smallest value (default none). Steps stop at it; a typed value
-    /// below it is held to it when the field is left or Enter is pressed.
+    /// The smallest value (default none). Steps stop at it; for a typed
+    /// number below it `onChange` reports it, and the field shows it once it
+    /// is left or Enter is pressed.
     pub min: Prop<Option<f64>>,
     /// The largest value (default none); one below `min` is `min`. As
     /// `min`, from above.
@@ -275,7 +276,11 @@ impl Ctl {
         // The field keeps the user's decimal separator; the number reads a
         // comma as the point.
         self.show(typed, numeric::ascii_number_text(typed));
-        self.report(n);
+        // Held to the range at once, while the text stays as typed until it
+        // is committed: a press on the app's own Save button need not take
+        // the focus from the field, so the app may read the value before.
+        let (min, max) = untracked(|| self.bounds());
+        self.report(n.map(|n| numeric::clamp_to(n, min, max)));
     }
 
     /// The field, whose text the user just made `typed`, shows `text`. The
@@ -305,7 +310,10 @@ impl Ctl {
             return;
         };
         let n = numeric::parse_number(&numeric::normalize_number_text(&next));
-        if self.controlled.get() {
+        // A text typed out of range steps onto the bound, which the app may
+        // hold already: its value does not change, so the field follows here.
+        let shown = self.value.get_untracked().is_some() && self.value.get_untracked() == n;
+        if self.controlled.get() && !shown {
             if let Some(n) = n {
                 self.pending.replace(Some((n, next)));
             }

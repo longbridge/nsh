@@ -429,7 +429,9 @@ On macOS, the web and Android, `focus()` and `blur()` on the ref of a view that 
 
 On macOS and Windows, `focus()` on a [`WebView`](./web-view-and-video.md)'s ref gives its page the keyboard, and the user types on where the page's caret was (after an app's dialog over the page closes); `blur()` takes it back.
 
-`dismiss_keyboard()` in Rust and `Keyboard.dismiss()` from `nsh` in TSX unfocus whichever input has focus:
+On macOS, Windows and Linux a click moves the focus as the system's own windows do. A click on blank space, a plain text or a disabled control leaves the input editing. So does a click on a button on macOS, where controls take no focus from the mouse; on Windows and Linux the button takes the focus. A click on another input or on a `focusable` view moves the focus there. In a browser a click outside the input ends its editing, as on a web page.
+
+Do not rely on `onBlur` alone to save what was typed: keep the value from `onChange`. Where a click should end the editing, such as a list whose rows have keyboard shortcuts of their own, end it in the row's press. `dismiss_keyboard()` in Rust and `Keyboard.dismiss()` from `nsh` in TSX unfocus whichever input has focus:
 
 ```tsx tabs
 import { View, Keyboard } from "nsh";

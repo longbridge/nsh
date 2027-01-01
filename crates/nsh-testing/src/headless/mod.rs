@@ -3248,8 +3248,12 @@ impl Headless {
         let desktop = self.environment.idiom == nsh_core::platform::Idiom::Desktop;
         let window = self.screen.focus_window(view);
         let focus = self.screen.focus_in(window);
-        if desktop && self.environment.os == Os::Windows {
-            self.move_focus_in(window, self.screen.windows_press_focus(view, page_position));
+        if desktop && matches!(self.environment.os, Os::MacOs | Os::Windows | Os::Linux) {
+            let controls = self.environment.os != Os::MacOs;
+            let next = self
+                .screen
+                .desktop_press_focus(view, page_position, controls);
+            self.move_focus_in(window, next);
         } else if self.environment.idiom == nsh_core::platform::Idiom::Terminal
             && let Some(stop) = self.screen.stop_around(view)
         {
@@ -3260,8 +3264,8 @@ impl Headless {
                 && !self.screen.keeps_focus(view))
         {
             // A pointer's press takes the keyboard focus off the view Tab
-            // gave it to, and on the desktops off a field it is outside of
-            // (unless pressed in a `focusable={false}` view).
+            // gave it to, and in a desktop's browser off a field it is
+            // outside of (unless pressed in a `focusable={false}` view).
             self.move_focus_in(window, None);
         }
         let now = self.clock.now();

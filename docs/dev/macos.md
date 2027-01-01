@@ -724,7 +724,7 @@ and released while editing stays with the field. Keys pressed before the app lau
 was in front, have no transition to report.
 
 A press on a view the app made `focusable={true}` moves the keyboard focus there (innermost such view under the point,
-as the other desktops' widgets do on a press); a field that edits gives it up, as any click outside it makes it do. `focus()`
+as the other desktops' widgets do on a press); a field that edits gives it up. `focus()`
 and `blur()` on a view's ref, Tab / Shift+Tab and accessibility focus take the existing paths (`input::focus_control`,
 `text_input::tab`). A focused custom view's `resignFirstResponder` reports `onBlur` and clears the `focus:` state as
 before.
@@ -1208,12 +1208,11 @@ A left press moves the keyboard focus to the innermost `focusable={true}` view
 under it (`input::down`, `explicitly_focusable`), as the other desktops'
 widgets are focused on a press. A press on
 anything else (the page, a plain text, a disabled control, a control) leaves the
-focus on the view or link that has it: an `NSWindow` moves its first responder
-only to a view under the press that accepts it. A press on a text to select takes
+focus on the view, link or field that has it: an `NSWindow` moves its first
+responder only to a view under the press that accepts it. A press on a text to select takes
 the focus from a view (the root takes it), as a selectable `NSTextField` does, so
 the copy shortcut and the arrows act on the selection. Where NSH differs from
-AppKit: a press outside a field that edits ends the editing (the root takes the
-focus) unless it starts a text selection, so a list's keys reach the app and Cmd+C
+AppKit: a press that starts a text selection leaves a field editing, so Cmd+C
 copies around a chat's composer; one outside a `ShortcutInput` ends its recording
 unless it is on a control; and one in the strip of a hidden title bar takes the
 focus from a view. The root refuses AppKit's own first-responder move during any

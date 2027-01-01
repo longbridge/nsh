@@ -4995,9 +4995,17 @@ impl Screen {
         })
     }
 
-    /// On Windows the stop under the pointer takes the focus before
-    /// PressDown. It may be inside the view that hears the press.
-    pub(crate) fn windows_press_focus(&self, view: NodeId, at: Point<Points>) -> Option<NodeId> {
+    /// What has the focus after a press at `at` on a desktop, before
+    /// PressDown. On Windows and Linux the stop under the pointer takes it,
+    /// which may be inside the view that hears the press; on macOS only a
+    /// `focusable` view not around a control. A press on anything else
+    /// leaves it where it is, in a field too.
+    pub(crate) fn desktop_press_focus(
+        &self,
+        view: NodeId,
+        at: Point<Points>,
+        controls: bool,
+    ) -> Option<NodeId> {
         let hit = self.hit_pointer_for(view, at);
         // A press can still reach a scrolled-out target. Never focus an
         // unrelated view at its laid-out center.
@@ -5011,13 +5019,14 @@ impl Screen {
         }
         self.window_chain(hit)
             .into_iter()
+            .take_while(|&id| controls || !self.hears(id, EventKind::Press))
             .find(|&id| {
                 self.span(id).is_none()
                     && self.is_tab_stop(id)
                     && !self.in_hidden_view(id)
                     && self.receives_pointer(id)
             })
-            .or(focus.view)
+            .or(focus.current())
     }
 
     /// Whether `id` or a view it is in is `focusable={false}`: a press

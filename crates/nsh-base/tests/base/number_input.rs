@@ -369,9 +369,15 @@ fn leaving_the_field_holds_a_typed_value_to_the_range() {
     props.min = Some(10.0);
     props.max = Some(100.0);
     let mut app = start(props);
-    // Out of range while typing (1 is on the way to 15): reported as typed.
-    app.type_text("label:Quantity", "1000").unwrap();
-    app.wait_for("text:Changes 1, 10, 100, 1000").unwrap();
+    // Out of range while typing (1 is on the way to 15): the text stays as
+    // typed, and the app hears the number held to the range, which it may
+    // read before the field is left (a press on a Save button that takes no
+    // focus).
+    app.type_text("label:Quantity", "1").unwrap();
+    app.wait_for("text:Value 10").unwrap();
+    assert_eq!(field(&app), "1");
+    app.type_text("label:Quantity", "000").unwrap();
+    app.wait_for("text:Changes 10, 100").unwrap();
     assert_eq!(field(&app), "1000");
     app.press_key("tab").unwrap();
     app.wait_for("text:Value 100").unwrap();
@@ -381,7 +387,24 @@ fn leaving_the_field_holds_a_typed_value_to_the_range() {
     app.press_key("tab").unwrap();
     app.wait_for("text:Value 10").unwrap();
     assert_eq!(field(&app), "10");
-    assert!(app.shows("Changes 1, 10, 100, 1000, 100, none, 5, 10"));
+    assert!(app.shows("Changes 10, 100, none, 10"));
+}
+
+#[test]
+fn a_step_from_a_text_out_of_range_shows_the_bound_the_app_holds() {
+    let mut props = controlled(None);
+    props.min = Some(10.0);
+    props.max = Some(100.0);
+    let mut app = start(props);
+    app.type_text("label:Quantity", "1").unwrap();
+    app.wait_for("text:Value 10").unwrap();
+    app.press_key("up").unwrap();
+    app.idle(std::time::Duration::from_millis(50)).unwrap();
+    assert_eq!(field(&app), "10");
+    app.press_key("up").unwrap();
+    app.wait_for("text:Value 11").unwrap();
+    assert_eq!(field(&app), "11");
+    assert!(app.shows("Changes 10, 11"));
 }
 
 #[test]

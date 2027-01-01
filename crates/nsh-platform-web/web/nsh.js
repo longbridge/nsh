@@ -18453,7 +18453,7 @@ class Player {
   }
 
   /** A click moves no keyboard focus to what it presses and selects
-   * nothing, as in native apps, but ends a field's editing; fields, selectable text and hosted
+   * nothing, as in native apps, but ends a field's editing, as on a page; fields, selectable text and hosted
    * pages and videos take it as usual. A touch moves the focus as the
    * browser does (a tap outside a field leaves it, and the keyboard
    * closes), unless its own press put the focus in a field (an editor's
@@ -18499,9 +18499,8 @@ class Player {
     }
     if (this.lastPointer === "touch" && !(this.pressFocus && this.pressFocus === document.activeElement)) return;
     e.preventDefault();
-    // A click anywhere else ends a field's editing, as on the desktops and
-    // on a web page: a list's keys then reach the list, not the field. A
-    // click in a `focusable={false}` view (a completion list, a format
+    // A click anywhere else ends a field's editing, as on a web page (the
+    // desktops leave it editing, as their own windows do). A click in a `focusable={false}` view (a completion list, a format
     // toolbar) keeps it.
     const focus = document.activeElement;
     const view = this.viewOf(e.target);

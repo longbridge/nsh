@@ -2,9 +2,10 @@
 //! keyboard focus only: a field editing elsewhere (a dialog's field that
 //! took the focus as it opened) keeps editing, whether the blurred view had
 //! the focus before or never had it. `dismiss_keyboard()` still ends any
-//! editing. A click outside the field ends its editing: on blank space,
-//! on a view that takes presses (which still hears the press) and on a
-//! `focusable` view (which takes the focus). A field disabled as it edits
+//! editing. A click outside the field leaves it editing, as AppKit's own
+//! controls do: on blank space and on a view that takes presses (which still
+//! hears the press); one on a `focusable` view gives that the focus. A field
+//! disabled as it edits
 //! stops editing (#7828). Read from a real `AppView` in a window.
 //!
 //! `NSH_BLUR_FOCUS_CHECK_ONLY=1` runs this check alone.
@@ -283,35 +284,39 @@ pub(super) fn run() {
     });
 
     let root_responder = window.firstResponder().expect("root after explicit blur");
-    // A click on blank space ends the field's editing.
+    // A click on blank space leaves the field editing.
     act(&app, 2);
     until(&app, "the field took no focus", || {
         focused_in(&window, &field)
+    });
+    until(&app, "the field heard no focus", || {
+        events().last().is_some_and(|e| e == "focus field")
     });
     click(&app, &window, &root, 380.0, 10.0);
-    until(
-        &app,
-        "a click on blank space left the field editing",
-        || !focused_in(&window, &field),
+    pump(&app, 60);
+    assert!(
+        focused_in(&window, &field),
+        "a click on blank space ended the field's editing: {:?}",
+        events()
     );
-    until(&app, "the field heard no blur", || {
-        events().last().is_some_and(|e| e == "blur field")
-    });
 
-    // A click on a view that takes presses ends it too, and the view
-    // hears its press.
+    // So does a click on a view that takes presses, which hears its press.
     let row = find(&root, "row").unwrap();
-    act(&app, 2);
-    until(&app, "the field took no focus", || {
-        focused_in(&window, &field)
-    });
     click(&app, &window, &row, 10.0, 10.0);
-    until(&app, "a click on a row left the field editing", || {
-        !focused_in(&window, &field)
-    });
     until(&app, "the row heard no press", || {
         ROW_PRESSES.load(Ordering::SeqCst) == 1
     });
+    assert!(
+        focused_in(&window, &field),
+        "a click on a row ended the field's editing: {:?}",
+        events()
+    );
+    assert_eq!(
+        events().last().map(String::as_str),
+        Some("focus field"),
+        "the field heard a blur: {:?}",
+        events()
+    );
 
     // A click on a `focusable` view gives it the focus from the field.
     act(&app, 2);
@@ -364,6 +369,6 @@ pub(super) fn run() {
     surface.stop();
     window.close();
     println!(
-        "blur_focus: a view's blur leaves another field editing; dismiss_keyboard, a click outside and `disabled` end it"
+        "blur_focus: a view's blur leaves another field editing; dismiss_keyboard, a click on a focusable view and `disabled` end it, a click on the page does not"
     );
 }
