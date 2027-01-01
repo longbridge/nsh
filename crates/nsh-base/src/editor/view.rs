@@ -707,7 +707,8 @@ fn visible_rows(ed: Ed) -> Memo<Vec<(usize, usize)>> {
         let st = ed.st.borrow();
         let count = st.display.row_count();
         // A row asks the platform where its text is or not for as long as
-        // its slot is there: odd slots do.
+        // its slot is there: odd slots do. One that no longer has to goes on
+        // asking: typing would make its views again with every other key.
         let placing = st.display.places(rows.clone());
         let places =
             |row: usize| usize::from(placing.get(row - rows.start).copied().unwrap_or(false));
@@ -716,7 +717,7 @@ fn visible_rows(ed: Ed) -> Memo<Vec<(usize, usize)>> {
         // The slot of each of `rows` that had one.
         let mut kept = vec![None; rows.len()];
         for &(slot, row) in last.iter() {
-            if rows.contains(&row) && slot % 2 == places(row) {
+            if rows.contains(&row) && slot % 2 >= places(row) {
                 kept[row - rows.start] = Some(slot);
             } else {
                 free[slot % 2].push((slot, row));
@@ -1053,7 +1054,7 @@ fn rows_box(ed: Ed, layer: Layer) -> impl IntoElement {
         .child(match_rects(ed.clone()))
         .child(selection_rects(ed.clone()))
         .child(bracket_rects(ed.clone()))
-        .child(rows(ed.clone()))
+        .child(row_texts(ed.clone()))
         .child(whitespace_marks(ed.clone()))
         .child(diagnostic_marks(ed.clone()))
         .child(super::definition::link_marks(ed.clone()))
@@ -1284,6 +1285,33 @@ fn bracket_rects(ed: Ed) -> impl IntoElement {
     })
 }
 
+/// The texts of the rows in view. Where lines wrap, what a row draws past
+/// its room is cut off: it is not to make the text scroll sideways.
+fn row_texts(ed: Ed) -> AnyElement {
+    if !ed.props.soft_wrap.get_untracked() {
+        return rows(ed).into_element();
+    }
+    // A glyph can hang out of its room a little.
+    let (left, right) = (px(4.0), px(1.0));
+    view()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left(-left)
+        .right(-right)
+        .overflow_hidden()
+        .child(
+            view()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(left)
+                .right(right)
+                .child(rows(ed)),
+        )
+        .into_element()
+}
+
 /// The rows of text in view.
 fn rows(ed: Ed) -> impl IntoElement {
     let list = visible_rows(ed.clone());
@@ -1406,10 +1434,9 @@ fn row_view(ed: Ed, slot: ReadSignal<(usize, usize)>) -> impl IntoElement {
             .top_0()
             .left(move || Length::from(indent()))
             // A row is one line: a text the platform draws a little wider
-            // than measured is cut where the content ends, never wrapped
-            // over the next row.
-            .number_of_lines(1u32)
-            .text_overflow(nsh_core::EllipsizeMode::Clip)
+            // than measured goes on past the content's end. Wrapped and cut
+            // to one line, it would lose its last word.
+            .whitespace_nowrap()
             // Only a folded row's text takes presses (its placeholder
             // unfolds): over the hit tree, any other row's glyphs would keep
             // presses and drags on them from the rows' box below.

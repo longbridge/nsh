@@ -1262,13 +1262,23 @@ impl DisplayMap {
     fn row_text_of(&self, rope: &Rope, row: usize) -> RowText {
         let range = drawn_range(&self.fonts, rope, &self.row(row).range);
         let source = slice_text(rope, range.clone());
+        let (mut swaps, mut labels) = (Vec::new(), Vec::new());
+        let include_end = range.end == self.row(row).range.end && self.row_is_last_of_line(row);
+        let units = units(&source, range.start, &self.fonts.replaced, include_end);
+        // Most rows are drawn as they are: a row in view asks this with
+        // every edit of it, and telling its characters apart takes long.
+        if units.replaced.is_empty() && !source.contains('\t') {
+            return RowText {
+                text: source,
+                range,
+                swaps,
+                labels,
+            };
+        }
         let mut text = String::with_capacity(source.len());
-        let mut swaps = Vec::new();
-        let mut labels = Vec::new();
         let mut faced = self.fonts.from(range.start);
         let mut x = 0.0;
-        let include_end = range.end == self.row(row).range.end && self.row_is_last_of_line(row);
-        for (at, unit, label) in units(&source, range.start, &self.fonts.replaced, include_end) {
+        for (at, unit, label) in units {
             let buffer_range = range.start + at..range.start + at + unit.len();
             if let Some(label) = label {
                 if !buffer_range.is_empty() {
@@ -1536,7 +1546,7 @@ impl DisplayMap {
         if end > start
             && let Some(x) = self.placed(rope, index, |placed, shown| placed.x(shown, end))
         {
-            return Points(row.indent.0 + x);
+            return Points(row.indent.0 + x.min(self.room_of(row)));
         }
         if end - start > LONG_ROW
             && let Some(x) = self.x_in_long_row(rope, index, drawn, end)
@@ -1588,8 +1598,8 @@ impl DisplayMap {
     /// Which of the display rows `rows` ask the platform where their text
     /// is ([`Self::place_row`]), from the first on; empty when none does. A
     /// row of ASCII and ideographs alone does not: its characters are where
-    /// their widths put them. Kept until the rows change: a scroll asks with
-    /// every step.
+    /// their widths put them, unless the two are side by side. Kept until the
+    /// rows change: a scroll asks with every step.
     pub(crate) fn places(&self, rows: Range<usize>) -> Rc<[bool]> {
         let mut kept = self.places.borrow_mut();
         match &*kept {
@@ -1617,10 +1627,8 @@ impl DisplayMap {
         // the rows, and may be many.
         let all = first.range.start..last.range.end;
         if all.len() > MAX_SCAN {
-            let places = |row: &Row| {
-                let text = self.rope.byte_slice(drawn(row));
-                text.chunks().any(has_spaced)
-            };
+            let places =
+                |row: &Row| has_spaced(&std::borrow::Cow::from(self.rope.byte_slice(drawn(row))));
             return shown.iter().map(places).collect();
         }
         let text = slice_text(&self.rope, all.clone());
@@ -1662,6 +1670,13 @@ impl DisplayMap {
         read(placed, text.as_ref()?)
     }
 
+    /// How wide the text of a wrapped row can be: what it draws past that is
+    /// cut off, and a caret there stands at the edge.
+    fn room_of(&self, row: &Row) -> f32 {
+        self.wrap_width
+            .map_or(f32::INFINITY, |width| width.0 - row.indent.0)
+    }
+
     /// [`Self::offset_at`] in the platform's layout of the row: the edges
     /// of its characters rise from left to right.
     fn offset_at_placed(
@@ -1683,11 +1698,13 @@ impl DisplayMap {
             .is_some_and(|next| next.line == row.line && !next.first);
         starts.push(start + text.len());
         let mut lost = false;
-        let mut x = |at: usize| {
-            placed.x(shown, at).unwrap_or_else(|| {
+        let room = self.room_of(row);
+        let mut x = |at: usize| match placed.x(shown, at) {
+            Some(x) => x.min(room),
+            None => {
                 lost = true;
                 0.0
-            })
+            }
         };
         // The first character whose middle is right of `target`.
         let units = starts.len() - 1;
@@ -1827,8 +1844,8 @@ pub(crate) struct Whitespace {
     pub(crate) tab: bool,
 }
 
-/// Whether the platform may draw `c` closer to its neighbors, or apart from
-/// them, than its own width says: every character but ASCII, kana and
+/// Whether the platform may draw `c` closer to any neighbor, or apart from
+/// it, than its own width says: every character but ASCII, kana and
 /// ideographs.
 fn is_spaced(c: char) -> bool {
     !(c.is_ascii()
@@ -1836,14 +1853,29 @@ fn is_spaced(c: char) -> bool {
             | '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{20000}'..='\u{3134f}'))
 }
 
-/// Whether any character of `text` [`is_spaced`]: every row in view is asked
-/// with every edit.
+/// Whether any character of `text` [`is_spaced`], or a kana or an ideograph
+/// has ASCII beside it, which a platform may draw apart (`用NSH写`): every
+/// row in view is asked with every edit.
 fn has_spaced(text: &str) -> bool {
     let bytes = text.as_bytes();
     let mut at = 0;
+    // The character before: ASCII other than white space, and not ASCII.
+    let (mut ascii, mut wide) = (false, false);
     while let Some(&byte) = bytes.get(at) {
+        if byte < 0x80 {
+            ascii = byte > b' ';
+            if ascii && wide {
+                return true;
+            }
+            wide = false;
+            at += 1;
+            continue;
+        }
+        if ascii {
+            return true;
+        }
+        wide = true;
         at += match byte {
-            0..0x80 => 1,
             // U+5000 to U+9FFF, ideographs all of them.
             0xe5..=0xe9 => 3,
             _ => match text[at..].chars().next() {
@@ -3984,8 +4016,12 @@ mod tests {
     #[test]
     fn rows_with_spaced_characters_ask_the_platform() {
         for c in (0..=char::MAX as u32).filter_map(char::from_u32) {
-            assert_eq!(has_spaced(&format!("a中{c}")), is_spaced(c), "{c:?}");
+            let beside = c.is_ascii() && c > ' ';
+            let asks = is_spaced(c) || beside;
+            assert_eq!(has_spaced(&format!("a 中{c}")), asks, "{c:?}");
+            assert_eq!(has_spaced(&format!("{c}中 a")), asks, "{c:?}");
         }
+        assert!(!has_spaced("// 读取 JSON\t配置 ok"));
         let mut buffer = Buffer::new("let x = 1;\n中文\nかな\n中，文\ncafé");
         let mut map = map(&buffer, None, vec![]);
         assert_eq!(*map.places(0..5), [false, false, false, true, true]);

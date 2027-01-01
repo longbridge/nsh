@@ -25,6 +25,7 @@ struct EditorCaretProps {
     font_family: Option<String>,
     font_size: f32,
     soft_wrap: bool,
+    width: f32,
 }
 
 #[component]
@@ -40,7 +41,7 @@ fn EditorCaretHarness(props: EditorCaretProps) -> impl IntoElement {
     }
     view()
         .test_id("editor")
-        .w(px(1200.0))
+        .w(px(props.width))
         .h(px(120.0))
         .child(ed)
 }
@@ -67,13 +68,19 @@ fn coretext_advance(text: &str, font_family: Option<&str>, font_size: f32, local
 }
 
 fn caret_x(app: &Headless) -> f32 {
+    caret_at(app).0
+}
+
+/// The middle of the caret across, and its top.
+fn caret_at(app: &Headless) -> (f32, f32) {
     let caret = app
         .screen()
         .layout_nodes()
         .into_iter()
         .find(|n| (n.bounds.size.width.0 - 2.0).abs() < 0.01 && n.bounds.size.height.0 >= 10.0)
         .expect("a visible 2pt caret bar");
-    caret.bounds.origin.x.0 + caret.bounds.size.width.0 / 2.0
+    let (origin, size) = (caret.bounds.origin, caret.bounds.size);
+    (origin.x.0 + size.width.0 / 2.0, origin.y.0)
 }
 
 fn editor_end_caret(
@@ -92,6 +99,7 @@ fn editor_end_caret(
                 font_family: fam_owned.clone(),
                 font_size,
                 soft_wrap: false,
+                width: 1200.0,
             },
         ))
     };
@@ -109,6 +117,10 @@ fn editor_end_caret(
 
 /// An editor of `text` in an app in Chinese, 1200 pt wide.
 fn open_in_chinese(text: &str, soft_wrap: bool) -> Headless {
+    open_in_chinese_at(text, soft_wrap, 1200.0)
+}
+
+fn open_in_chinese_at(text: &str, soft_wrap: bool, width: f32) -> Headless {
     let text = text.to_owned();
     let mut config = EngineConfig {
         viewport: Size::new(px(1200.0), px(160.0)),
@@ -118,6 +130,7 @@ fn open_in_chinese(text: &str, soft_wrap: bool) -> Headless {
                 font_family: None,
                 font_size: 13.0,
                 soft_wrap,
+                width,
             },
         ))
     };
@@ -162,7 +175,7 @@ fn drawn_xs(text: &str) -> Vec<f32> {
 }
 
 /// Lines whose marks CoreText spaces by what is around them, in Chinese.
-const SPACED: [&str; 8] = [
+const SPACED: [&str; 10] = [
     "// 调用 API，返回 JSON（见文档）。",
     "中文，API 中文，再来 API，结束。",
     "打开文件，3 个参数：path、mode、flag。",
@@ -171,6 +184,9 @@ const SPACED: [&str; 8] = [
     "let s = \"你好，world！\"; // 打招呼，再见。",
     "a，b？c。d",
     "（（测试））。ID",
+    // Chinese and Latin side by side, which CoreText draws apart.
+    "我们使用NSH写App，调用API返回JSON。",
+    "共3个平台和12个用例在Linux上运行",
 ];
 
 #[test]
@@ -276,6 +292,66 @@ fn a_tab_and_a_wrap_keep_carets_on_the_drawn_row() {
 }
 
 #[test]
+fn a_row_wider_than_measured_keeps_its_last_word() {
+    // The widths place rows to a fraction of a point, and leave out the
+    // space CoreText puts between Chinese and Latin: at some widths a row is
+    // drawn wider than its room.
+    let lines = [
+        "// 用户点击「保存」后，应用会写入配置（见文档）；不要重试，否则会丢失数据。",
+        "我们使用NSH写App时，调用API返回JSON，再用Rust处理path和mode参数，共3个平台。",
+    ];
+    for (line, width) in lines
+        .into_iter()
+        .flat_map(|l| (300..330).map(move |w| (l, w)))
+    {
+        let app = open_in_chinese_at(line, true, width as f32);
+        for node in app.screen().layout_nodes() {
+            // It is not wrapped again, and does not scroll sideways.
+            if let Some(text) = node.text {
+                let (row, width) = (&text.text.text, text.content.size.width.0);
+                let drawn = *drawn_xs(row).last().unwrap();
+                assert!(drawn <= width + 0.1, "{row:?} is {drawn} in {width}");
+            }
+            if let Some(content) = node.scroll.and_then(|s| s.content_size) {
+                let room = node.bounds.size.width.0 + 1.0;
+                assert!(content.width.0 <= room, "{content:?} in {room}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_caret_at_the_end_of_a_full_row_stays_there_up_and_down() {
+    // The first line is one row drawn wider than its room, which the spaces
+    // between Chinese and Latin take it over.
+    let line = "我们使用NSH写App调用API返回JSON并解析";
+    let drawn = *drawn_xs(line).last().unwrap();
+    let mut wider = 0;
+    for width in drawn as i32..drawn as i32 + 80 {
+        let mut app = open_in_chinese_at(&format!("{line}\n{line}"), true, width as f32);
+        app.type_text("id:editor", "").unwrap();
+        app.press_key("cmd+down").unwrap();
+        let rows = app.screen().layout_nodes().into_iter();
+        if !rows.filter_map(|n| n.text).any(|t| t.text.text == line) {
+            // It wraps.
+            continue;
+        }
+        app.press_key("cmd+left").unwrap();
+        let start = caret_x(&app);
+        app.press_key("cmd+right").unwrap();
+        let end = caret_at(&app);
+        wider += i32::from(end.0 - start < drawn - 1.0);
+        app.press_key("up").unwrap();
+        let (x, y) = caret_at(&app);
+        assert_eq!(x, end.0, "at {width}, text {drawn}");
+        assert!(y < end.1);
+        app.press_key("down").unwrap();
+        assert_eq!(caret_at(&app), end, "at {width}, text {drawn}");
+    }
+    assert!(wider > 0, "no row was drawn wider than its room");
+}
+
+#[test]
 fn editor_caret_matches_coretext_advance_in_english_locale() {
     let en = Locale::parse("en").unwrap();
     let samples = [
@@ -322,6 +398,7 @@ fn editor_caret_updates_when_app_locale_changes_at_runtime() {
                 font_family: None,
                 font_size: 13.0,
                 soft_wrap: false,
+                width: 1200.0,
             },
         ))
     };
