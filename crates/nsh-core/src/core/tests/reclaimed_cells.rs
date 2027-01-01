@@ -91,6 +91,69 @@ fn eight_rows(parent: bool, first: f32, at: f32) -> (Core<FakeEngine>, NodeId, V
     (c, id, cells)
 }
 
+#[test]
+fn a_row_moves_as_the_window_leaves_it_behind() {
+    let mut c = core();
+    estimated_list(&mut c);
+    let cells = rows(&mut c, 2, 8);
+    c.commit();
+    let last = cells[7];
+    assert_eq!(c.measure(last).unwrap().page.y, px(700.0));
+
+    apply(&mut c, vec![height(2, 200.0), height(cells[0], 140.0)]);
+    let batch = c.commit().unwrap();
+    assert!(!bound_items(&c, 2).contains(&7));
+    assert_eq!(c.measure(last).unwrap().page.y, px(740.0));
+    assert_eq!(frame_of(&batch, last).unwrap().origin.y, px(740.0));
+}
+
+#[test]
+fn a_row_left_below_the_window_moves_with_the_rows_above_it() {
+    let (mut c, id, cells) = eight_rows(false, 100.0, 0.0);
+    assert!(!bound_items(&c, id).contains(&7));
+    let last = cells[7];
+    assert_eq!(c.measure(last).unwrap().page.y, px(700.0));
+    for h in [140.0, 100.0] {
+        c.apply(height(cells[0], h)).unwrap();
+        let batch = c.commit().unwrap();
+        assert_eq!(
+            frame_of(&batch, last).map(|f| f.origin.y),
+            Some(px(600.0 + h))
+        );
+        assert_eq!(c.measure(last).unwrap().page.y, px(600.0 + h));
+    }
+}
+
+/// The cell of a row that went takes the next one, which is recorded at the
+/// size it had in a cell since gone, and needs no new layout for it.
+#[test]
+fn a_cell_left_behind_that_takes_another_row_is_measured_for_it() {
+    let mut c = core();
+    estimated_list(&mut c);
+    c.apply(height(2, 1600.0)).unwrap();
+    let cells = rows(&mut c, 2, 16);
+    c.apply(height(cells[15], 120.0)).unwrap();
+    c.commit();
+    c.apply(height(2, 200.0)).unwrap();
+    c.commit();
+    let node = &c.nodes[c.key(cells[14]).unwrap() as usize];
+    assert!(node.left_behind && !node.relaid);
+    c.apply(Op::Remove {
+        parent: 2,
+        child: cells[15],
+    })
+    .unwrap();
+    c.apply(Op::SetProp {
+        id: 2,
+        prop: Prop::Splice(14, 1, 0),
+    })
+    .unwrap();
+    c.commit();
+    c.commit();
+    let list = c.nodes[c.key(2).unwrap() as usize].list.as_ref().unwrap();
+    assert_eq!(list.content_len(), 1500.0);
+}
+
 fn past_first(parent: bool, new: f32) -> (Core<FakeEngine>, NodeId, Vec<NodeId>) {
     let (mut c, id, cells) = eight_rows(parent, 100.0, 500.0);
     assert!(!bound_items(&c, id).contains(&0));
