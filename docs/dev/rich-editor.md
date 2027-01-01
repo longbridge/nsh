@@ -512,7 +512,8 @@ cell. Up and Down on a cell's first or last visual line go to the cell above or 
 cell, the keymaps' `arrow` leaves the table); Tab and Shift-Tab are the `table` extension's keys. Over the content,
 `controls` draws the tables' handles while the document can be edited: on desktops a 6-point band on each column's
 right border and each row's bottom border (`resizable`; the last column's when `lastColumnResizable`; a press anywhere
-on a band resizes, including the half of the last column's or row's band past the table's edge), the column- or
+on a band resizes, including the half of the last column's or row's band past the table's edge, and leaves the focus
+and the selection where they are), the column- or
 row-resize cursor, its line (`tableResizeHandle`, the theme's `primary`) on hover and while dragged; a drag previews
 the new size in the grid's tracks and commits `setColumnWidth` / `setRowHeight` once on release (at least
 `cellMinWidth`, rows 16 points). The current cell gets a column grip on the table's top border and a row grip
