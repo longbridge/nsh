@@ -335,7 +335,7 @@ final class WebBox extends WidgetBox {
     private void applyNoScroll(WebView view) {
         if (scrollable) return;
         // A document that has run it keeps to it by itself.
-        view.evaluateJavascript("if (!document.nshNoScroll || document.nshNoScroll.scrolls) "
+        view.evaluateJavascript("if ((document[Symbol.for('nsh.noScroll')] || { scrolls: true }).scrolls) "
                 + Native.scrollScript(false), null);
     }
 

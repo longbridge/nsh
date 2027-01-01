@@ -6,14 +6,17 @@ const PAGES = {
   "body scrolls": "html, body { height: 100% } body { overflow-x: hidden }",
   "both scroll": "html, body { height: 100%; overflow: auto }",
   "html scrolls": "html { overflow-y: scroll }",
+  "own sheets": "",
 };
 
-const page = (style: string) => `<!doctype html>
+const page = (name: string, style: string) => `<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <style>body { margin: 0 } ${style}</style>
 <div style="width: 800px; height: 900px"></div>
 <script>
 const { documentElement: root, body } = document;
+// This one replaces the style sheets that scripts have given the document.
+if (${name === "own sheets"}) addEventListener("load", () => { document.adoptedStyleSheets = []; });
 addEventListener("load", () => nsh.postMessage(root.scrollWidth + " × " + root.scrollHeight));
 addEventListener("touchend", () => setTimeout(() =>
   nsh.postMessage(root.scrollTop || body.scrollTop ? "scrolled" : "stayed"), 500));
@@ -27,7 +30,7 @@ mount(() => {
         <>
           <View testID={name} style={{ width: 200, height: 80 }}>
             <WebView
-              html={page(style)}
+              html={page(name, style)}
               scrollable={false}
               onMessage={({ data }) => told.set({ ...told(), [name]: data })}
               style={{ flex: 1 }}

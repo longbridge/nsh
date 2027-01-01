@@ -123,90 +123,125 @@ pub fn reply(id: u64, result: Result<JsonValue, String>) -> EventPayload {
 /// is parsed, and when its style sheets have loaded. It doesn't follow later
 /// changes.
 ///
-/// Two things hold the page, as it can undo either. A constructed sheet works
-/// while the page loads, whatever its content security policy. Its rules weigh
-/// nine ids, so their `!important` comes before those in the page's sheets; it
-/// is an id with a space, which no element may have. The `style` attributes of
-/// both elements come before a layer of the page's own as well, and stay when
-/// the page sets `adoptedStyleSheets` anew. They get `overflow-inline` and
-/// `overflow-block`, which hardly any page sets there itself: what a page reads
-/// and writes as `overflow` stays its own. Engines older than Chromium 135 and
-/// Safari 26 do not know the two, and have the sheet. The attributes wait for
-/// the parser: it drops one of a late `<html>` or `<body>` tag that the element
-/// has already. An `!important` that a script of the page sets there after the
-/// last look lets the user scroll.
-///
 /// Chromium goes through the whole page when a sheet comes, goes or changes. So
-/// the sheet is there before the page, with the rules that fit most pages, and
-/// a look takes them off the two elements by an attribute.
+/// there is one, whose rules fit most pages and stay as they are: a look turns
+/// them by an attribute of the two elements. They weigh nine ids, so their
+/// `!important` comes before those in the page's sheets; it is an id with a
+/// space, which no element may have.
+///
+/// A constructed sheet has the rules, as no policy of the page refuses it. But a
+/// page can drop it, by setting its `adoptedStyleSheets` anew. So once the page
+/// is parsed, the `style` attributes of both elements hold it too; these also
+/// come before a layer of the page's own. They get `overflow-inline` and
+/// `overflow-block`, which hardly any page sets there itself: what a page reads
+/// and writes as `overflow` stays its own. They wait for the parser: it drops an
+/// attribute of a late `<html>` or `<body>` tag that the element has already. An
+/// `!important` that a script of the page sets there after the last look lets
+/// the user scroll.
+///
+/// Engines older than Chromium 135 and Safari 26 do not know these two. There a
+/// `<style>` element has the rules, which such a page leaves alone, and the
+/// constructed sheet only if the page's policy refuses the element. It is an SVG
+/// one, which styles the whole page too: Chromium gives an HTML `<style>` a
+/// `load` event, in a task of its own that the page's `load` waits for.
 ///
 /// Android 8 came with Chromium 58: the script keeps to the syntax it knows, and
-/// the rules are in no cascade layer. Before Chromium 73 they are in a `<style>`
-/// element, which the page's content security policy can refuse.
+/// the rules are in no cascade layer.
 #[doc(hidden)]
 pub fn scroll_script(scrolls: bool) -> String {
     format!("({SCROLL_SCRIPT})({scrolls});")
 }
 
 const SCROLL_SCRIPT: &str = r"function (scrolls) {
-  const hold = document.nshNoScroll = document.nshNoScroll || {
-    sheet: document.adoptedStyleSheets ? new CSSStyleSheet() : document.createElement('style'),
-    rules: '',
-    sides: [],
-  };
+  // By a symbol, as a form of the page may have any name.
+  const key = Symbol.for('nsh.noScroll');
+  const hold = document[key] = document[key] || { sides: [] };
   hold.scrolls = scrolls;
-  const most = ':not(#no\\ id)'.repeat(9) + ':not([nsh-look])';
-  // The rules for a page whose body is to have these two.
-  const sheet = (x, y) => {
-    const { sheet } = hold;
-    const rules = hold.scrolls ? '' : `
-      html${most} { overflow: hidden !important; }
-      body${most} { overflow-x: ${x} !important; overflow-y: ${y} !important; }`;
-    if (sheet.replaceSync) {
-      if (rules !== hold.rules) sheet.replaceSync(rules);
-      const sheets = document.adoptedStyleSheets;
-      if (!sheets.includes(sheet)) document.adoptedStyleSheets = [...sheets, sheet];
-    } else {
-      if (rules !== hold.rules) sheet.textContent = rules;
-      if (document.body && !sheet.isConnected) document.documentElement.appendChild(sheet);
+  const most = ':not(#no\\ id)'.repeat(9);
+  const rules = `
+    html${most}:not([nsh-overflow]) { overflow: hidden !important; }
+    body${most}:not([nsh-overflow]) { overflow: visible !important; }
+    body${most}[nsh-overflow=hidden] { overflow: hidden !important; }`;
+  const put = (logical) => {
+    if (!logical && !hold.sheet) {
+      if (!hold.element) {
+        // The page's `load` would wait for that of an HTML one.
+        hold.element = document.createElementNS('http://www.w3.org/2000/svg', 'style');
+        hold.element.textContent = rules;
+      }
+      const element = hold.element;
+      if (!element.isConnected) document.documentElement.appendChild(element);
+      if (element.sheet || !document.adoptedStyleSheets) return;
+      // The page's policy refuses it, or it is no `<style>` in a document of another kind.
+      element.remove();
     }
-    hold.rules = rules;
+    if (!hold.sheet) {
+      hold.sheet = new CSSStyleSheet();
+      hold.sheet.replaceSync(rules);
+    }
+    const sheets = document.adoptedStyleSheets;
+    if (!sheets.includes(hold.sheet)) document.adoptedStyleSheets = [...sheets, hold.sheet];
+  };
+  const take = () => {
+    const { element, sheet } = hold;
+    if (element) element.remove();
+    if (sheet) document.adoptedStyleSheets = document.adoptedStyleSheets.filter((other) => other !== sheet);
+    if (document.body) document.body.removeAttribute('nsh-overflow');
   };
   const set = (element, side, value) => {
-    const style = element && element.style;
+    const style = element.style;
     // One that the page sets stays: the sheet holds it.
-    if (!style || style.getPropertyValue(side)) return;
+    if (style.getPropertyValue(side)) return;
     style.setProperty(side, value, 'important');
     hold.sides.push([style, side, value]);
   };
+  // The style that an element has without the rules.
+  const own = (element) => {
+    element.setAttribute('nsh-overflow', 'own');
+    return getComputedStyle(element);
+  };
   const look = () => {
-    const root = document.documentElement, body = document.body, both = [root, body].filter(Boolean);
-    // First the page as it is without this.
-    for (const element of both) element.setAttribute('nsh-look', '');
+    const root = document.documentElement, body = document.body;
     for (const [style, side, value] of hold.sides.splice(0)) {
       if (style.getPropertyValue(side) === value) style.removeProperty(side);
     }
-    const styles = both.map((element) => getComputedStyle(element));
-    const taken = !body || styles[0].overflow === 'visible'
-      && styles.every(({ contain, containerType = 'normal', contentVisibility = 'visible' }) =>
-        contain === 'none' && containerType === 'normal' && contentVisibility === 'visible');
-    const [x, y, inline, block] = ['overflowX', 'overflowY', 'overflowInline', 'overflowBlock']
-      .map((side) => taken ? 'visible' : (styles[1][side] || '').replace(/auto|scroll/, 'hidden'));
-    sheet(x, y);
-    if (!hold.scrolls && document.readyState !== 'loading') {
+    if (hold.scrolls) return take();
+    // Whether the engine knows `overflow-inline` and `overflow-block`.
+    const logical = 'overflowInline' in (root.style || {});
+    put(logical);
+    let [x, y, inline, block] = ['visible', 'visible', 'visible', 'visible'];
+    if (body) {
+      const styles = [own(body)];
+      if (styles[0].overflow !== 'visible') {
+        styles.push(own(root));
+        // Whether the viewport takes the body's.
+        const taken = styles[1].overflow === 'visible'
+          && styles.every(({ contain, containerType = 'normal', contentVisibility = 'visible' }) =>
+            contain === 'none' && containerType === 'normal' && contentVisibility === 'visible');
+        if (!taken) {
+          [x, y, inline, block] = ['overflowX', 'overflowY', 'overflowInline', 'overflowBlock']
+            .map((side) => (styles[0][side] || '').replace(/auto|scroll/, 'hidden'));
+        }
+        root.removeAttribute('nsh-overflow');
+      }
+      // Without the attribute it gets `visible`; with `clip` it keeps its own.
+      if (x === 'hidden') body.setAttribute('nsh-overflow', 'hidden');
+      else if (x === 'visible' && y === 'visible') body.removeAttribute('nsh-overflow');
+    }
+    if (logical && document.readyState !== 'loading') {
       set(root, 'overflow-inline', 'hidden');
       set(root, 'overflow-block', 'hidden');
-      set(body, 'overflow-inline', inline);
-      set(body, 'overflow-block', block);
+      if (body) {
+        set(body, 'overflow-inline', inline);
+        set(body, 'overflow-block', block);
+      }
     }
-    for (const element of both) element.removeAttribute('nsh-look');
   };
   // One listener, though the script runs at each change of `scrollable`.
   document.removeEventListener('readystatechange', hold.look);
   document.addEventListener('readystatechange', hold.look = look);
   // A document of another kind than HTML may have no body.
   if (document.body || document.readyState !== 'loading') return look();
-  sheet('visible', 'visible');
   // The body is a child of the root: to watch all that the parser adds costs much more.
   const wait = (_, observer) => {
     if (!document.body) return observer.observe(document.documentElement || document, { childList: true });

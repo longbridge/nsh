@@ -8,6 +8,7 @@ const SIZES = {
   // This page's body is a box of its own in a browser too.
   "both scroll": "200 × 80",
   "html scrolls": "800 × 900",
+  "own sheets": "800 × 900",
 };
 
 test("a page the user cannot scroll keeps its size and stays where it is", async () => {

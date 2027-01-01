@@ -1172,20 +1172,20 @@ script looks at the page's own styles when its body appears, before that is draw
 document is parsed, and when its style sheets have loaded. In a page without scripts on Windows
 the host runs it again on `DOMContentLoaded` and once the page has loaded.
 
-The script holds the page in two ways, since the page can undo either. The rules are in a constructed
-style sheet, which works while the page loads and which no content security policy refuses, as it can
-a `<style>` element. They weigh nine ids, so they go before the `!important` ones in the page's own
-sheets; a WebView on Android can be too old for cascade layers. Chromium goes through the whole page
-when a sheet comes, goes or changes. So this one is there before the page, with the rules that fit
-most pages, and a look takes them off the two elements by an attribute (`nsh-look`). Once the document
-is parsed, the `style` attributes of `html` and `body` get the same values: these go before a layer of
-the page's own as well, and stay when the page sets `document.adoptedStyleSheets` anew. There they are
+The rules are in one style sheet and never change, as Chromium goes through the whole page when a
+sheet comes, goes or changes. They fit most pages; for the others a look turns them by an attribute of
+the two elements (`nsh-overflow`). They weigh nine ids, so they go before the `!important` ones in the
+page's own sheets; a WebView on Android can be too old for cascade layers. It is a constructed sheet,
+which no content security policy refuses, as it can a `<style>` element. But a page can drop it, by
+setting `document.adoptedStyleSheets` anew. So once the document is parsed, the `style` attributes of
+`html` and `body` get the same values, which also go before a layer of the page's own. There they are
 `overflow-inline` and `overflow-block`: what a page reads and writes as `overflow` stays its own, so a
 dialog that puts back what it found does no harm, and the script only takes the two away when the user
 may scroll again. One of the two that the page sets there itself is left as it is. Engines older than
-Chromium 135 and Safari 26 do not know the two, and only the style sheet holds a page there. Before
-Chromium 73 the rules are in a `<style>` element. An `overflow` that a script of the page sets with
-`!important` once the page has loaded lets the user scroll.
+Chromium 135 and Safari 26 do not know the two. There the rules are in a `<style>` element, and in the
+constructed sheet only if the page's policy refuses that. It is an SVG `<style>`, as the page's `load`
+waits for the `load` event of an HTML one in Chromium. An `overflow` that a script of the page sets
+with `!important` once the page has loaded lets the user scroll.
 
 Inside an app scroll view, a drag the page does not use is that scroll view's, as WebKit
 leaves it to an enclosing `UIScrollView` on iOS. Android's `WebBox` keeps enclosing scroll
