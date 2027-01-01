@@ -2518,10 +2518,13 @@ fn press(
         }
     } else if !native {
         crate::text_input::flush_in(event_root(surface).upcast_ref());
+        // A text to select takes the focus from a stop, not a control or a
+        // link in it.
         if selects
-            && !views
-                .iter()
-                .any(|v| v.state().props.focusable == Some(false))
+            && !views.iter().any(|v| {
+                crate::key_focus::is_stop(v) || v.state().props.focusable == Some(false)
+            })
+            && !on_link(&hit.view, local(surface, &hit.view, x, y))
         {
             crate::key_focus::leave_for_text(&hit.view);
         }
@@ -3034,23 +3037,28 @@ pub(crate) fn press_keeps_selection(root: &NshView, x: f32, y: f32) -> bool {
     })
 }
 
+/// Whether a pressable link of the text `target` is at `(x, y)` (its
+/// coordinates).
+fn on_link(target: &NshView, (x, y): (f32, f32)) -> bool {
+    let s = target.state();
+    s.text
+        .as_ref()
+        .filter(|text| !text.text.links.is_empty())
+        .and_then(|text| text.text.link_at(crate::text::char_at(&s, x, y)?))
+        .is_some_and(|link| has_press(link.events))
+}
+
 /// Whether a press at `(x, y)` (its coordinates) on `target` leaves the text
 /// selected elsewhere selected: it is on a link or a control
 /// ([`nsh_core::input::keeps_selection`]) and selects no text itself.
-fn keeps_selection(target: &NshView, (x, y): (f32, f32)) -> bool {
+fn keeps_selection(target: &NshView, at: (f32, f32)) -> bool {
+    if crate::text::selectable(&target.state())
+        || crate::selectable_view::area_of(target).is_some()
     {
-        let s = target.state();
-        if crate::text::selectable(&s) || crate::selectable_view::area_of(target).is_some() {
-            return false;
-        }
-        let link = s
-            .text
-            .as_ref()
-            .filter(|text| !text.text.links.is_empty())
-            .and_then(|text| text.text.link_at(crate::text::char_at(&s, x, y)?));
-        if link.is_some_and(|l| has_press(l.events)) {
-            return true;
-        }
+        return false;
+    }
+    if on_link(target, at) {
+        return true;
     }
     nsh_core::input::keeps_selection(chain(target).iter().map(|v| {
         let s = v.state();

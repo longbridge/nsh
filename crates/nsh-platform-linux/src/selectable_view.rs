@@ -1321,7 +1321,12 @@ The allow list is saved with one click. The Worker checks every address before i
         view()
             .flex_1()
             .items_start()
-            .child(view().selectable(true).child(text("alpha beta gamma")))
+            .child(
+                view()
+                    .selectable(true)
+                    .child(text("alpha beta gamma"))
+                    .child(view().on_press(|| {}).child(text("Copy"))),
+            )
             .child(text("delta epsilon").selectable(true))
             .child(view().on_press(|| {}).child(text("Reply")))
             .child(
@@ -1414,7 +1419,10 @@ The allow list is saved with one click. The Worker checks every address before i
             click("Reply");
             assert!(has_selection(&surface, &quote));
             // A click that selects nothing takes the focus from a stop too.
+            // One on a control among the texts leaves it.
             click("Editor");
+            assert!(GtkWindowExt::focus(&window).is_some());
+            click("Copy");
             assert!(GtkWindowExt::focus(&window).is_some());
             click("alpha beta gamma");
             assert!(GtkWindowExt::focus(&window).is_none());

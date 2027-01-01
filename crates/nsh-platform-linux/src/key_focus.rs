@@ -662,9 +662,9 @@ pub(crate) fn may_focus(view: &NshView) -> bool {
             .all(|view| !skips_subtree(&view))
 }
 
-/// A press starts on the text to select `hit`: a stop elsewhere that has the
-/// focus gives it up, as to a selectable `GtkLabel`, and the selection takes
-/// it once there is one. A field keeps it.
+/// A press starts on the text to select `hit`, in no stop: the stop that has
+/// the focus gives it up, as to a selectable `GtkLabel`, and the selection
+/// takes it once there is one. A field keeps it.
 pub(crate) fn leave_for_text(hit: &NshView) {
     let Some(focus) = hit
         .root()
@@ -673,7 +673,7 @@ pub(crate) fn leave_for_text(hit: &NshView) {
     else {
         return;
     };
-    if focus.state().states & state::FOCUSED != 0 && focus != *hit && !hit.is_ancestor(&focus) {
+    if focus.state().states & state::FOCUSED != 0 {
         blur(&focus);
     }
 }
