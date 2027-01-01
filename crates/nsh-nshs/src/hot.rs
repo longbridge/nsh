@@ -124,9 +124,9 @@ pub(crate) struct Sources {
     imports: Arc<resolve::Settings>,
 }
 
-/// The text of module `name` of app `root` now.
-fn read(root: &Path, prefix: &str, name: &str) -> Option<String> {
-    if let Some(text) = assets::module(root, prefix, name) {
+/// The text of module `name` of app `root`, whose nshm are in `nshm`, now.
+fn read(root: &Path, nshm: &[(String, PathBuf)], prefix: &str, name: &str) -> Option<String> {
+    if let Some(text) = assets::module(root, nshm, prefix, name) {
         return Some(text);
     }
     (Path::new(name).is_absolute())
@@ -221,8 +221,8 @@ impl Sources {
         })))
     }
 
-    /// The texts of the modules, of app `root`.
-    pub(crate) fn files(&self, root: PathBuf) -> FileModules {
+    /// The texts of the modules, of app `root`, whose nshm are in `nshm`.
+    pub(crate) fn files(&self, root: PathBuf, nshm: Vec<(String, PathBuf)>) -> FileModules {
         let (versions, types) = (self.versions.clone(), self.types.clone());
         let prefix = self.prefix.clone();
         FileModules(Some(Arc::new(move |name: &str| {
@@ -233,7 +233,7 @@ impl Sources {
             if let Some(types) = &types {
                 return types.get(name).cloned();
             }
-            let text = read(&root, &prefix, name)?;
+            let text = read(&root, &nshm, &prefix, name)?;
             let version = Version {
                 text: text.clone(),
                 ..Version::default()
@@ -611,7 +611,7 @@ impl Builder {
         let root = manifest.dir.clone();
         let now: BTreeMap<&String, String> = (before.current.iter())
             .filter_map(|(name, &n)| {
-                let text = read(&root, "", name)?;
+                let text = read(&root, &manifest.resolve.nshm, "", name)?;
                 let was = &before.versions.get(&versioned(name, n))?.text;
                 (text != *was).then_some((name, text))
             })

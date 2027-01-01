@@ -143,6 +143,7 @@ expect Listed: a.txt,drafts
 expect Entries: a.txt:file,drafts:dir
 expect Renamed: false true
 expect Removed: 0
+expect Streamed: chunks of a stream
 expect Missing: ENOENT
 # Outside the granted root, and what the app did not declare: refused,
 # with the capability the call needs.
@@ -402,6 +403,18 @@ touch move 40 70
 touch move 40 200
 touch end
 expect Log: press enter top bottom drop:7 enter top leave
+# Touch coordinates are relative to the source. At page y = 280 the
+# translated parent puts the target at x = 80..140, not 0..60.
+touch start id:press 10 10
+touch move 14 10
+touch move 30 260
+nostyle id:moved backgroundColor
+touch move 110 260
+style id:moved backgroundColor #ff0000ff
+# Both events measure from the displayed top left at (80, 260).
+expect Log: press enter top bottom drop:7 enter top leave over:30,20
+touch end
+expect Log: press enter top bottom drop:7 enter top leave over:30,20 moved:30,20
 covers [props] dragValue
 covers [props] dragPreview
 covers [props] canDrop

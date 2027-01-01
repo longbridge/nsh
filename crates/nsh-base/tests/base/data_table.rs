@@ -5423,3 +5423,118 @@ fn sort_buttons_say_their_column_and_direction_and_handles_nothing() {
     let moved = moved.map(|(label, value)| (label.to_owned(), value.to_owned()));
     assert_eq!(said(&app, AccessibilityRole::Button), moved);
 }
+
+#[component]
+fn RangeAutoScrollTable() -> impl IntoElement {
+    let offset = signal(px(0.0));
+    let table = component_ref::<nsh_base::DataTable>();
+    on_key("f8", move |_| {
+        if let Some(api) = table.api::<DataTableApi>() {
+            api.scroll_to_offset(point(px(0.0), px(0.0)), None);
+        }
+    });
+    let names: Vec<String> = (0..80).map(|i| format!("r{i}")).collect();
+    view()
+        .child(
+            data_table()
+                .component_ref(&table)
+                .w(px(200.0))
+                .h(px(160.0))
+                .cell_selectable(true)
+                .cell_range_selectable(true)
+                .columns(vec![column("name"), column("value")])
+                .data(
+                    DataTableRows::new(names.len())
+                        .texts("name", names.iter().map(String::as_str))
+                        .texts("value", (0..80).map(|i| format!("v{i}"))),
+                )
+                .on_scroll(move |at: &nsh_base::DataTableEvent| {
+                    if let nsh_base::DataTableEvent::Scroll(at, ..) = at {
+                        offset.set(at.y);
+                    }
+                }),
+        )
+        .child(text(move || format!("ScrollY {:.2}", offset.get().0)))
+}
+
+#[test]
+fn ending_a_range_drag_cancels_its_auto_scroll_interval() {
+    use nsh_testing::DragOptions;
+
+    let mut app = desktop(EngineConfig {
+        clock: nsh_engine::Clock::manual(std::time::SystemTime::now()),
+        ..EngineConfig::new(nsh_testing::windowed_root::<RangeAutoScrollTable>())
+    });
+    app.pause_clock().unwrap();
+    app.wait_for("r0").unwrap();
+
+    let scroll_y = |app: &Headless| -> f32 {
+        app.screen()
+            .texts()
+            .into_iter()
+            .find_map(|s| s.strip_prefix("ScrollY "))
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+
+    let advance_period = |app: &mut Headless| {
+        for _ in 0..4 {
+            app.run_for(Duration::from_millis(4)).unwrap();
+        }
+    };
+
+    // First edge drag: measure one 16 ms auto-scroll period.
+    app.drag_and_hold(
+        "role:rowgroup",
+        point(px(0.0), px(20.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    let before_first = scroll_y(&app);
+    advance_period(&mut app);
+    let first_step = scroll_y(&app) - before_first;
+    assert!(
+        first_step > 0.5,
+        "edge drag should auto-scroll: {first_step}"
+    );
+    app.drop_held().unwrap();
+
+    // Repeat two more edge drags at staggered phases; each release must cancel
+    // its 16 ms interval instead of leaving it ticking alongside later drags.
+    for _ in 0..2 {
+        app.press_key("f8").unwrap();
+        app.settle();
+        app.run_for(Duration::from_millis(4)).unwrap();
+        app.drag_and_hold(
+            "role:rowgroup",
+            point(px(0.0), px(20.0)),
+            DragOptions::default(),
+        )
+        .unwrap();
+        advance_period(&mut app);
+        app.drop_held().unwrap();
+    }
+
+    // Back at the top: a single 16 ms window during a new edge drag must advance
+    // at the same single-interval rate rather than multiple times from leaked
+    // intervals firing at staggered phases.
+    app.press_key("f8").unwrap();
+    app.settle();
+    app.run_for(Duration::from_millis(4)).unwrap();
+    assert_eq!(scroll_y(&app), 0.0);
+    app.drag_and_hold(
+        "role:rowgroup",
+        point(px(0.0), px(20.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    let before_later = scroll_y(&app);
+    advance_period(&mut app);
+    let later_step = scroll_y(&app) - before_later;
+    app.drop_held().unwrap();
+    assert!(
+        (later_step - first_step).abs() < 1.0,
+        "leaked intervals compounded auto-scroll step: first={first_step}, later={later_step}"
+    );
+}
