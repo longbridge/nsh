@@ -4904,7 +4904,9 @@ fn a_nightly_builds_the_apps_compiler_with_nshs() {
         if has {
             let cargo = std::fs::read_to_string(compiler).unwrap();
             assert!(
-                cargo.lines().any(|line| line.starts_with("nsh-nshs = ") && line.contains(rev)),
+                cargo
+                    .lines()
+                    .any(|line| line.starts_with("nsh-nshs = ") && line.contains(rev)),
                 "{cargo}"
             );
         }
