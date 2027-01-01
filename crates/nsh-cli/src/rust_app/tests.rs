@@ -4281,42 +4281,56 @@ fn a_release_runner_asks_cargo_once_whether_it_runs_tsx() {
         "[package]\nname = \"nsh-engine\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[features]\njs-core = []\n",
     );
     write("engine/src/lib.rs", "");
-    write("rust-macos/src/main.rs", "fn main() {}\n");
+    write(
+        "rust-macos/src/main.rs",
+        "fn main() { print!(\"{}\", cfg!(feature = \"app-parts\")) }\n",
+    );
     let runner = |features: &str| {
         write(
             "rust-macos/Cargo.toml",
             &format!(
                 "[package]\nname = {:?}\nversion = \"0.0.0\"\nedition = \"2024\"\n\n\
-                 [dependencies]\nnsh-engine = {{ path = \"../engine\", features = [{features}] }}\n",
+                 [features]\napp-parts = []\n\n[dependencies]\nnsh-engine = {{ path = \"../engine\", features = [{features}] }}\n",
                 app.bin("rust-macos")
             ),
         );
     };
-    let triples = ["aarch64-apple-darwin", "x86_64-apple-darwin"];
-    let record = |triple: &str| {
-        app.workspace
-            .join(".built")
-            .join(format!("rust-macos-tsx-{triple}"))
+    // How often it ran Cargo or looked for a build, and what it built.
+    let build = || {
+        // Each as by a new `nsh`.
+        super::clear_session_builds();
+        let asked = std::cell::Cell::new(0);
+        let package = app.bin("rust-macos");
+        let build = super::Build {
+            workspace: &app.workspace,
+            package: &package,
+            triple: None,
+            release: true,
+            profile: None,
+            extra: &[],
+            artifact: &format!("{package}{}", std::env::consts::EXE_SUFFIX),
+            what: "the runner",
+        };
+        let path = app
+            .build_release_runner("rust-macos", None, &build, || {
+                asked.set(asked.get() + 1);
+                Ok(super::cargo_command())
+            })
+            .unwrap();
+        let printed = std::process::Command::new(path).output().unwrap().stdout;
+        (asked.get(), String::from_utf8(printed).unwrap())
     };
-    let args: [&str; 0] = [];
-    let leaves_out = |triple: &str| app.leaves_components_out("rust-macos", &args, Some(triple));
+    let (without, whole) = ("true".to_owned(), "false".to_owned());
     runner("");
-    for triple in triples {
-        assert!(leaves_out(triple));
-    }
-    // Each target's answer is kept: another one there is what it says.
-    for triple in triples {
-        let kept = std::fs::read_to_string(record(triple)).unwrap();
-        let other = kept.replace(" false", " true");
-        assert_ne!(kept, other);
-        std::fs::write(record(triple), other).unwrap();
-        assert!(!leaves_out(triple), "asked again for {triple}");
-    }
+    assert_eq!(build(), (1, without.clone()));
+    // Again: the build there is.
+    assert_eq!(build(), (1, without.clone()));
     // The app's crates turn TSX on, and off again.
     runner("\"js-core\"");
-    assert!(!leaves_out(triples[0]));
+    assert_eq!(build(), (2, whole.clone()));
+    assert_eq!(build(), (1, whole));
     runner("");
-    assert!(leaves_out(triples[0]));
+    assert_eq!(build(), (2, without));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

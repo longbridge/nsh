@@ -178,11 +178,19 @@ impl RustApp {
         Ok(())
     }
 
-    pub(super) fn build_with(
+    pub(super) fn build_with(&self, cmd: Command, build: &Build<'_>) -> anyhow::Result<PathBuf> {
+        self.find_or_build(cmd, build, true)?
+            .context("Cargo was not run")
+    }
+
+    /// [`Self::build_with`], which without `run` does not run Cargo: the
+    /// binary of an earlier build, if that is still right.
+    fn find_or_build(
         &self,
         mut cmd: Command,
         build: &Build<'_>,
-    ) -> anyhow::Result<PathBuf> {
+        run: bool,
+    ) -> anyhow::Result<Option<PathBuf>> {
         let Build {
             workspace,
             package,
@@ -258,7 +266,7 @@ impl RustApp {
                 "{what}: built already in this session ({})",
                 ui::path(&cached)
             ));
-            return Ok(cached);
+            return Ok(Some(cached));
         }
         // Built once with what cannot change since: nothing to ask Cargo.
         let once = BuiltOnce::of(workspace, package, &cmd);
@@ -268,7 +276,10 @@ impl RustApp {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(session_key, path.clone());
-            return Ok(path);
+            return Ok(Some(path));
+        }
+        if !run {
+            return Ok(None);
         }
         let profile_dir = |mut path: PathBuf, triple: Option<&str>| {
             if let Some(triple) = triple {
@@ -385,7 +396,7 @@ impl RustApp {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(session_key, path.clone());
-        Ok(path)
+        Ok(Some(path))
     }
 
     /// The development host (`runner` false) or release runner of the app,
@@ -635,25 +646,27 @@ impl RustApp {
             crate::runtime::other_triple(platform, triple)
         );
         let package = self.bin(dir);
-        let mut features = self.rust_runner_args(platform, release);
-        if release && self.leaves_components_out(dir, &features, triple.or(platform.triple())) {
-            features.extend(["--features".into(), APP_PARTS_FEATURE.into()]);
+        let features = self.rust_runner_args(platform, release);
+        let args: Vec<&str> = features.iter().map(String::as_str).collect();
+        if release {
+            let target = triple.or(platform.triple());
+            let build = Build {
+                workspace: &self.workspace,
+                package: &package,
+                triple,
+                release,
+                profile: Some(RUNNER_PROFILE),
+                extra: &args,
+                artifact: &format!("{package}{}", crate::runtime::exe_suffix(triple)),
+                what: &what,
+            };
+            let built = self.build_release_runner(dir, target, &build, || Ok(cargo_command()))?;
+            self.note_left_out(&package, &features, target);
+            return Ok(built);
         }
         let build = |features: &[String]| {
             let args: Vec<&str> = features.iter().map(String::as_str).collect();
-            let built = self.build_profiled(
-                &self.workspace,
-                &package,
-                triple,
-                release,
-                release.then_some(RUNNER_PROFILE),
-                &args,
-                &what,
-            )?;
-            if release {
-                self.note_left_out(&package, features, triple.or(platform.triple()));
-            }
-            Ok(built)
+            self.build(&self.workspace, &package, triple, release, &args, &what)
         };
         let link = StaticLink {
             workspace: &self.workspace,
@@ -696,53 +709,62 @@ impl RustApp {
         features
     }
 
+    /// [`Self::build_with`] of a Rust app's release runner `dir`, with
+    /// `cargo` to run: without the components its crates' sets register
+    /// ([`APP_PARTS_FEATURE`]) where it [leaves them
+    /// out](Self::leaves_components_out).
+    ///
+    /// Which of the two it built last is kept (`<ws>/.built/<dir>-parts…`,
+    /// one per target): while that build is still right, as when the same
+    /// app is packaged again, Cargo is asked nothing.
+    pub(super) fn build_release_runner(
+        &self,
+        dir: &str,
+        target: Option<&str>,
+        build: &Build<'_>,
+        cargo: impl Fn() -> anyhow::Result<Command>,
+    ) -> anyhow::Result<PathBuf> {
+        let mut parted = build.extra.to_vec();
+        parted.extend(["--features", APP_PARTS_FEATURE]);
+        let build = |leaves_out: bool| Build {
+            extra: if leaves_out { &parted } else { build.extra },
+            ..*build
+        };
+        let suffix = target.map(|t| format!("-{t}")).unwrap_or_default();
+        let record = self
+            .workspace
+            .join(".built")
+            .join(format!("{dir}-parts{suffix}"));
+        if let Ok(kept) = fs::read_to_string(&record)
+            && let Ok(leaves_out) = kept.parse()
+            && let Some(path) = self.find_or_build(cargo()?, &build(leaves_out), false)?
+        {
+            return Ok(path);
+        }
+        let leaves_out = self.leaves_components_out(dir, build(false).extra, target);
+        let path = self.build_with(cargo()?, &build(leaves_out))?;
+        // Not written, the next build asks again.
+        if fs::create_dir_all(self.workspace.join(".built")).is_ok() {
+            let _ = write(&record, &leaves_out.to_string());
+        }
+        Ok(path)
+    }
+
     /// Whether a Rust app's release runner `dir`, built with `args`, leaves
     /// out the components its crates' sets register ([`app_part_fns`]). Not
     /// when a crate of the app turns the platform's `js` or `nshs` on to
     /// show TSX screens, which import them by name, nor when Cargo cannot
     /// say.
-    ///
-    /// The answer is kept, one per target (`<ws>/.built/<dir>-tsx…`), with
-    /// a fingerprint of all it depends on, so packaging the same app again
-    /// asks Cargo nothing.
-    pub(super) fn leaves_components_out(
+    fn leaves_components_out(
         &self,
         dir: &str,
         args: &[impl AsRef<std::ffi::OsStr>],
         triple: Option<&str>,
     ) -> bool {
-        if !self.crates.iter().any(|krate| only_registers(&krate.dir)) {
-            return false;
-        }
-        let package = self.bin(dir);
-        let cmd = self.runner_tree_command(&package, args, triple);
-        let target = triple.map(|t| format!("-{t}")).unwrap_or_default();
-        let record = self
-            .workspace
-            .join(".built")
-            .join(format!("{dir}-tsx{target}"));
-        let answer = |tsx: bool| {
-            let once = BuiltOnce::of(&self.workspace, &package, &cmd)?;
-            Some(format!("{} {tsx}", once.fingerprint))
-        };
-        if let Ok(kept) = fs::read_to_string(&record)
-            && let Some((_, tsx)) = kept.rsplit_once(' ')
-            && let Ok(tsx) = tsx.parse()
-            && answer(tsx).as_ref() == Some(&kept)
-        {
-            return !tsx;
-        }
-        let Some(tree) = self.runner_tree(&package, args, triple) else {
-            return false;
-        };
-        let tsx = runs_tsx(&tree);
-        // Not written, the next build asks again.
-        if let Some(answer) = answer(tsx)
-            && fs::create_dir_all(self.workspace.join(".built")).is_ok()
-        {
-            let _ = write(&record, &answer);
-        }
-        !tsx
+        self.crates.iter().any(|krate| only_registers(&krate.dir))
+            && self
+                .runner_tree(&self.bin(dir), args, triple)
+                .is_some_and(|tree| !runs_tsx(&tree))
     }
 
     /// Whether a Rust app's Windows release runner, built already, links
@@ -766,7 +788,16 @@ impl RustApp {
         args: &[impl AsRef<std::ffi::OsStr>],
         triple: Option<&str>,
     ) -> Option<String> {
-        match self.runner_tree_command(package, args, triple).output() {
+        let mut cmd = cargo_command();
+        cmd.args(["tree", "-e", "normal", "--prefix", "none"])
+            .args(["-f", "{p}|{f}", "-p", package])
+            .args(args)
+            .arg("--manifest-path")
+            .arg(self.workspace.join("Cargo.toml"));
+        if let Some(triple) = triple {
+            cmd.args(["--target", triple]);
+        }
+        match cmd.output() {
             Ok(output) if output.status.success() => {
                 Some(String::from_utf8_lossy(&output.stdout).into_owned())
             }
@@ -782,24 +813,6 @@ impl RustApp {
                 None
             }
         }
-    }
-
-    fn runner_tree_command(
-        &self,
-        package: &str,
-        args: &[impl AsRef<std::ffi::OsStr>],
-        triple: Option<&str>,
-    ) -> Command {
-        let mut cmd = cargo_command();
-        cmd.args(["tree", "-e", "normal", "--prefix", "none"])
-            .args(["-f", "{p}|{f}", "-p", package])
-            .args(args)
-            .arg("--manifest-path")
-            .arg(self.workspace.join("Cargo.toml"));
-        if let Some(triple) = triple {
-            cmd.args(["--target", triple]);
-        }
-        cmd
     }
 
     /// Says what the release runner `package`, built already, goes without
@@ -917,13 +930,7 @@ impl RustApp {
             } else {
                 Vec::new()
             };
-            let mut trimmed: Vec<&str> = trimmed.iter().map(String::as_str).collect();
-            if rust
-                && android_lib_profile(dev, development).is_some()
-                && self.leaves_components_out("rust-android", &trimmed, Some(triple))
-            {
-                trimmed.extend(["--features", APP_PARTS_FEATURE]);
-            }
+            let trimmed: Vec<&str> = trimmed.iter().map(String::as_str).collect();
             let features: &[&str] = if dev && !rust {
                 // Apps run on either VM, where nshs has the ABI.
                 match self.nsh.has_nshs() && crate::android::has_nshs(&abi) {
@@ -961,16 +968,24 @@ impl RustApp {
                 artifact: &artifact,
                 what: &what,
             };
-            let mut cargo = sdk.ndk_cargo(triple)?;
-            // The runner profile strips, but `symbols/<abi>` below keeps the
-            // symbol table for crash reports: the APK's copy is stripped here.
-            cargo.env("CARGO_PROFILE_RUNNER_STRIP", "false");
-            if build.profile == Some(RUNNER_PROFILE) {
-                // Only here: a development session's link would pay for it on
-                // every edit (`templates/android_build.rs`).
-                cargo.env("NSH_FOLD_IDENTICAL_CODE", "1");
-            }
-            let lib = self.build_with(cargo, &build)?;
+            let packaged = build.profile == Some(RUNNER_PROFILE);
+            let cargo = || {
+                let mut cargo = sdk.ndk_cargo(triple)?;
+                // The runner profile strips, but `symbols/<abi>` below keeps the
+                // symbol table for crash reports: the APK's copy is stripped here.
+                cargo.env("CARGO_PROFILE_RUNNER_STRIP", "false");
+                if packaged {
+                    // Only here: a development session's link would pay for it on
+                    // every edit (`templates/android_build.rs`).
+                    cargo.env("NSH_FOLD_IDENTICAL_CODE", "1");
+                }
+                anyhow::Ok(cargo)
+            };
+            let lib = if rust && packaged {
+                self.build_release_runner("rust-android", Some(triple), &build, cargo)?
+            } else {
+                self.build_with(cargo()?, &build)?
+            };
             if !dev && abi_index == 0 {
                 self.note_left_out(&package, features, Some(triple));
             }
