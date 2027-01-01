@@ -36,7 +36,7 @@ nsh run --nshs
 |---|---|
 | `nsh run`、`nsh dev` | 在 nshs 上运行应用。 |
 | `nsh test` | 在 nshs 上运行测试文件和它们打开的应用。 |
-| `nsh package` | 打包时使用以 nshs 代替 QuickJS 的 runner。需要 NSH 源码目录来构建这个 runner。 |
+| `nsh package` | 打包时使用以 nshs 代替 QuickJS 的 runner。自带 Rust crate 的应用要用 nightly（`nsh upgrade nightly`），其他应用需要 NSH 源码目录来构建这个 runner。 |
 | `nsh publish` | 为用 `--nshs` 打包的应用发布更新或扩展。 |
 | `nsh build` | 先用 nshs 检查应用的类型，产物仍是 JavaScript bundle。 |
 

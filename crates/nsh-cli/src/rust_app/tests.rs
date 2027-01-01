@@ -4884,6 +4884,36 @@ fn a_nightly_patches_the_app_crates_crates_io_nsh() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A nightly has nshs as a checkout does: `nsh package --nshs` finds the
+/// app's compiler in the workspace, from the nightly's commit. A release's
+/// crates have none.
+#[test]
+fn a_nightly_builds_the_apps_compiler_with_nshs() {
+    let dir = std::env::temp_dir().join(format!("nsh-rust-nightly-nshs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let rev = "0123456789abcdef0123456789abcdef01234567";
+    for (nsh, has) in [(Nsh::Nightly(rev), true), (Nsh::Registry, false)] {
+        let mut app = app(&dir, &[("app-native", dir.join("native"))], None);
+        app.nsh = nsh;
+        let _ = std::fs::remove_dir_all(&app.workspace);
+        app.write_workspace().unwrap();
+        let manifest = std::fs::read_to_string(app.workspace.join("Cargo.toml")).unwrap();
+        assert_eq!(manifest.contains("\"compile-nshs\""), has, "{manifest}");
+        let compiler = app.workspace.join("compile-nshs/Cargo.toml");
+        assert_eq!(compiler.is_file(), has);
+        if has {
+            let cargo = std::fs::read_to_string(compiler).unwrap();
+            assert!(
+                cargo
+                    .lines()
+                    .any(|line| line.starts_with("nsh-nshs = ") && line.contains(rev)),
+                "{cargo}"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A Git dependency whose library is named apart from its package
 /// (`nsh-platform-android`'s is `nsh`) is found by its package, not
 /// taken for one from crates.io beside the others from Git.
