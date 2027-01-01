@@ -23,6 +23,7 @@ use nsh_core::prelude::*;
 use super::document::{
     Alert, Block, ColumnAlign, Document, Image, ImageLength, Inline, ListItem, Table, TableCell,
 };
+use crate::mdast_parse::starts_character_reference;
 
 /// The form [`TextViewApi::selected_text`](super::TextViewApi::selected_text)
 /// gives the selection in.
@@ -1489,11 +1490,12 @@ fn escape_line_start(out: &mut String, from: usize) {
 
 fn escape_markdown(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
+    for (i, c) in text.char_indices() {
         if matches!(
             c,
             '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '#' | '~' | '|' | '$'
-        ) {
+        ) || (c == '&' && starts_character_reference(&text[i + 1..]))
+        {
             out.push('\\');
         }
         out.push(c);
@@ -2064,6 +2066,21 @@ mod tests {
         // A cell of a table row is no marker.
         assert_eq!(without_list_markers("1\t2"), "1\t2");
         assert_eq!(without_list_markers("1.5\tx"), "1.5\tx");
+    }
+
+    #[test]
+    fn copied_character_references_stay_text() {
+        let md = "Write \\&nbsp; or &amp;lt; at AT&T & Co;";
+        assert_eq!(
+            sel(
+                md,
+                "rite &nbsp; or &lt; at AT&T & Co;",
+                TextSelectionFormat::Markdown
+            ),
+            "rite \\&nbsp; or \\&lt; at AT&T & Co;"
+        );
+        let source = Parser::new().html("<p>&amp;lt;b&amp;gt;</p>");
+        assert_eq!(doc(&to_markdown(&source)).plain_text(), "&lt;b&gt;");
     }
 
     #[test]

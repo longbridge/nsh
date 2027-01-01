@@ -253,8 +253,9 @@
   premultiplied bitmap.
   A buffer is never in memory when it is set, so a view given a new one shows the one before it until the new one is
   ready, then swaps with no fade; every other change of source clears the view first. When buffers come faster than
-  they load, the first load under way still ends and shows, so a live picture keeps moving. Windows and Linux do
-  this; Android keeps the shown buffer too.
+  they load, the first load under way still ends and shows, so a live picture keeps moving. macOS, iOS,
+  Windows and Linux do this; Android keeps the shown buffer too. macOS writes the next buffer of the same size into
+  the surface that just left the screen (`Spares` in `image.rs`), which waits up to a second, volatile.
   A filter reads a `CGImage`, so pictures with a blur or a color matrix skip the surface: they decode to those two
   images in a cache of their own (`filter_sources`, the same budget), and only the filtered copy is made.
   iOS makes those two images always (`nsh_platform_apple::rgba`), at the buffer's own size. Android copies the
@@ -391,7 +392,12 @@
   and a marker once per vertex), and it is nested at most 1024 elements deep: usvg lays out and outlines every glyph
   while parsing, before the layer estimate runs. The count visits an element at each place it is drawn, so what an
   element refers to is read from its attributes at the first visits only and then kept (`svg/references.rs`), and the
-  steps are limited too (`MAX_STEPS`): do not read attributes or look at ancestors at each visit.
+  steps are limited too (`MAX_STEPS`): do not read attributes or look at ancestors at each visit. The count must never
+  be less than what usvg lays out. `references.rs` adds up what is at most drawn, with the most that a rule of a
+  stylesheet may name for each element, and if that is too much for the elements with a class, an id, a tag or an
+  attribute that the rule asks for. Where that is over a limit or cannot be told, `svg/exact.rs` counts again with
+  the values and rules of each element, which takes as long as the first count did, or longer. Both read attributes, stylesheets and ids as usvg 0.51 does: compare them with it when usvg is upgraded
+  (nsh-docs has how to check that with random documents).
   usvg and resvg recurse into nested elements and references, and a
   stack overflow ends the process, so `svg/nesting.rs` first bounds how deep: over 48 levels a document is drawn on a
   thread with a stack for them (GCD workers have 512 KiB), over 32 Ki it is refused. The bound may count too much but

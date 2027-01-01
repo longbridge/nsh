@@ -94,6 +94,19 @@ pub(crate) fn payload(kind: EventKind, value: serde_json::Value) -> Option<Event
         }
         // `{ position, pagePosition, modifiers, button }`, as handlers get
         // it.
+        EventKind::MouseDown => {
+            let (position, page_position, modifiers) = pointer_at(&value);
+            let button = value.get("button").and_then(|v| v.as_str())?;
+            EventPayload::Mouse(with_pointer(
+                nsh_core::MouseEvent::pressed(
+                    position,
+                    page_position,
+                    modifiers,
+                    mouse_button(button)?,
+                ),
+                &value,
+            ))
+        }
         EventKind::MouseUp => {
             let (position, page_position, modifiers) = pointer_at(&value);
             EventPayload::Mouse(with_pointer(

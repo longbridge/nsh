@@ -1432,6 +1432,14 @@ fn render_component(
         .map(|e| e.name)
         .collect();
     let handles_events = !handled.is_empty();
+    let heard = spec
+        .events
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| handled.contains(&e.name))
+        .fold(0, |bits, (at, _)| {
+            bits | nsh_core::element::__private::event_bit(at)
+        });
     // SAFETY: a new array of the values the props' effect sent last.
     let sent = Owned(cx, unsafe { qjs::JS_NewArray(cx) });
     if handles_events {
@@ -1456,7 +1464,7 @@ fn render_component(
             .borrow_mut()
             .push(nsh_core::Op::SetListened {
                 host: id,
-                listened: true,
+                events: heard,
             });
         let mut cdata = [qjs::JS_NewFloat64(id as f64)];
         // SAFETY: the function keeps a dup of `cdata`; the owner takes it.
@@ -2504,7 +2512,7 @@ unsafe extern "C" fn forget_handled(
     if let Ok(mut ops) = crate::dom::shared(ctx).ops.try_borrow_mut() {
         ops.push(nsh_core::Op::SetListened {
             host: id as nsh_core::NodeId,
-            listened: false,
+            events: 0,
         });
     }
     UNDEFINED
