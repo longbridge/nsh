@@ -15,7 +15,6 @@ use markdown::Constructs;
 use super::{
     autolink,
     cjk::{Places, Runs, escaped},
-    container::{fence_closes, fence_opens},
 };
 
 /// What a text may have, of what the parser looks for.
@@ -34,7 +33,7 @@ pub(super) struct Found {
 impl Found {
     /// Of a text that nothing is known of.
     #[cfg(test)]
-    const ANYTHING: Self = Self {
+    pub(super) const ANYTHING: Self = Self {
         tables: true,
         urls: true,
         starts: u128::MAX,
@@ -60,19 +59,31 @@ impl Found {
 }
 
 /// Walks over `text`, which is parsed with `constructs`, and whose bare URLs end
-/// where CJK text starts if `urls`.
-pub(super) fn walk(text: &str, urls: bool, constructs: &Constructs) -> (Places, Found) {
+/// where CJK text starts if `urls`. Goes over `verbatim`, the blocks that the
+/// parser takes as they are (`verbatim.rs`).
+pub(super) fn walk(
+    text: &str,
+    verbatim: &[Range<usize>],
+    urls: bool,
+    constructs: &Constructs,
+) -> (Places, Found) {
     let bytes = text.as_bytes();
     // The parser takes no byte order mark for text.
     let body = text.strip_prefix('\u{feff}').unwrap_or(text);
     let c = constructs;
     let links = c.label_start_image && c.label_start_link && c.label_end;
     let skips = c.code_fenced && c.code_text && links;
+    // Everything goes beside a CJK character or a curly quotation mark: from
+    // U+1100 on, whose first byte is this one.
+    let has_any = |part: &[u8]| part.iter().fold(0, |max, &b| b.max(max)) >= 0xE1;
+    let (parts, rest) = bytes.as_chunks::<64>();
     let mut walk = Walk {
         text,
+        verbatim,
         urls: urls && c.gfm_autolink_literal,
         skips,
         tables: c.gfm_table,
+        cjk: parts.iter().any(|part| has_any(part)) || has_any(rest),
         places: Places::new(),
         found: Found {
             tables: false,
@@ -86,8 +97,6 @@ pub(super) fn walk(text: &str, urls: bool, constructs: &Constructs) -> (Places, 
         tag: None,
         sure: skips,
         ticks: false,
-        // Front matter may hold a fence.
-        fences: skips && !body.starts_with("---") && !body.starts_with("+++"),
         paragraph: false,
         table: false,
         head: None,
@@ -96,11 +105,7 @@ pub(super) fn walk(text: &str, urls: bool, constructs: &Constructs) -> (Places, 
     while let Some(stop) = next_stop(bytes, at) {
         at = walk.stop(stop);
     }
-    // Everything goes beside a CJK character or a curly quotation mark: from
-    // U+1100 on, whose first byte is this one.
-    let has_any = |part: &[u8]| part.iter().fold(0, |max, &b| b.max(max)) >= 0xE1;
-    let (parts, rest) = bytes.as_chunks::<64>();
-    if !walk.places.is_empty() && !parts.iter().any(|part| has_any(part)) && !has_any(rest) {
+    if !walk.cjk {
         walk.places = Places::new();
     }
     (walk.places, walk.found)
@@ -115,12 +120,16 @@ enum Label {
 
 struct Walk<'a> {
     text: &'a str,
+    /// The blocks that it goes over, from the next one on.
+    verbatim: &'a [Range<usize>],
     urls: bool,
     /// Whether it skips code and links. A plugin can turn off either, which then
     /// is text.
     skips: bool,
     /// Whether the parser looks for tables, which a plugin can turn off too.
     tables: bool,
+    /// Whether the text has a character that anything goes beside.
+    cjk: bool,
     places: Places,
     found: Found,
     runs: Runs,
@@ -140,9 +149,6 @@ struct Walk<'a> {
     sure: bool,
     /// Whether a backtick came that may start code where that is not `sure`.
     ticks: bool,
-    /// Whether a line that starts with a code fence starts fenced code. That is
-    /// not certain after HTML, math or code whose end the walk does not look for.
-    fences: bool,
     /// Whether the line before may start a paragraph that ends a list item or a
     /// quote.
     paragraph: bool,
@@ -178,15 +184,14 @@ impl Walk<'_> {
                 self.table = self.tables;
                 self.found.tables = true;
             }
-            b'<' | b'$' | b'{' => self.fences = false,
-            b'`' | b'~' if indent == 0 && self.fences => {
-                if let Some(end) = fenced_code_end(self.text, at) {
-                    self.start_block();
-                    return end;
-                }
-            }
-            b'`' | b'~' => self.fences &= !line.starts_with(&[first; 3]),
             _ => {}
+        }
+        if let Some((block, rest)) = self.verbatim.split_first()
+            && block.start == at
+        {
+            self.verbatim = rest;
+            self.start_block();
+            return block.end;
         }
         self.runs.start_line(self.text, &mut self.places);
         at
@@ -336,6 +341,9 @@ impl Walk<'_> {
     /// may have at byte `at`, behind the `(`. Returns where to go on.
     fn resource(&mut self, at: usize, label: Label) -> usize {
         let bytes = self.text.as_bytes();
+        if !self.sure && !self.cjk {
+            return at;
+        }
         let len = resource_len(&bytes[at..]);
         let Some(len) = len.filter(|len| !bytes[at..at + len].contains(&b'|') || !self.in_row(at))
         else {
@@ -426,7 +434,7 @@ fn is_line_end(b: u8) -> bool {
 }
 
 /// How many blanks `line` starts with.
-fn blanks(line: &[u8]) -> usize {
+pub(super) fn blanks(line: &[u8]) -> usize {
     line.iter().take_while(|&&b| is_blank(b)).count()
 }
 
@@ -481,7 +489,7 @@ fn closed(rest: &[u8], mut at: usize, close: u8) -> Option<usize> {
 
 /// How long the marker of a list item is that `line`, without its indentation,
 /// starts with, if it does.
-fn item_marker(line: &[u8]) -> Option<usize> {
+pub(super) fn item_marker(line: &[u8]) -> Option<usize> {
     let len = match line.first()? {
         b'-' | b'+' | b'*' => 1,
         b'0'..=b'9' => {
@@ -497,7 +505,7 @@ fn item_marker(line: &[u8]) -> Option<usize> {
 
 /// How long the marker of a footnote's text is that `line` starts with, if it
 /// does: `[^label]:`.
-fn footnote_marker(line: &[u8]) -> Option<usize> {
+pub(super) fn footnote_marker(line: &[u8]) -> Option<usize> {
     if !line.starts_with(b"[^") {
         return None;
     }
@@ -543,34 +551,12 @@ pub(super) fn is_delimiter_row(rest: &[u8]) -> bool {
     dash && other
 }
 
-/// Where the fenced code that starts with the line at byte `at` of `text` ends:
-/// at the end of the line that closes it, or of the text.
-fn fenced_code_end(text: &str, at: usize) -> Option<usize> {
-    let bytes = text.as_bytes();
-    let line_end = |at: usize| {
-        let len = bytes[at..].iter().position(|&b| is_line_end(b));
-        len.map_or(bytes.len(), |len| at + len)
-    };
-    let mut end = line_end(at);
-    let (fence, len) = fence_opens(&text[at..end])?;
-    while let Some(next) = find(&bytes[end..], fence) {
-        let next = end + next;
-        let start = bytes[..next].iter().rposition(|&b| is_line_end(b))? + 1;
-        end = line_end(next);
-        if fence_closes(&text[start..end], fence, len) {
-            return Some(end);
-        }
-    }
-    Some(bytes.len())
-}
-
-/// Where `byte` comes first in `bytes`.
-fn find(bytes: &[u8], byte: u8) -> Option<usize> {
+/// Whether `byte`, one of ASCII, is in `text`.
+pub(super) fn has(text: &str, byte: u8) -> bool {
     // In parts, which compiles to vector instructions.
-    let has = |part: &[u8; 64]| part.iter().fold(0, |found, &b| found | u8::from(b == byte)) != 0;
-    let parts = bytes.as_chunks::<64>().0;
-    let start = 64 * parts.iter().position(has).unwrap_or(parts.len());
-    Some(start + bytes[start..].iter().position(|&b| b == byte)?)
+    let in_part = |part: &[u8]| part.iter().fold(false, |has, &b| has | (b == byte));
+    let (parts, rest) = text.as_bytes().as_chunks::<64>();
+    parts.iter().any(|part| in_part(part)) || in_part(rest)
 }
 
 /// The bytes that [`Walk::stop`] takes.
@@ -611,18 +597,25 @@ fn next_stop(bytes: &[u8], at: usize) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{super::github, Constructs, Found, walk};
+    use super::{
+        super::{github, verbatim::verbatim},
+        Constructs, Found,
+    };
+
+    fn found(text: &str, constructs: &Constructs) -> Found {
+        super::walk(text, &verbatim(text, constructs), true, constructs).1
+    }
 
     #[test]
     fn what_a_text_may_have() {
         let constructs = github().constructs;
         let check = |text: &str, tables, urls, starts: &str| {
-            let found = Found {
+            let expected = Found {
                 tables,
                 urls,
                 starts: starts.bytes().fold(0, |starts, b| starts | 1 << b),
             };
-            assert_eq!(walk(text, true, &constructs).1, found, "{text:?}");
+            assert_eq!(found(text, &constructs), expected, "{text:?}");
         };
         check("中文 **重点** `代码` [文](/b) # > - 1. |", false, false, "");
         check("  # 中\n> 1. - [ ] 文", false, false, "#>1-[");
@@ -717,20 +710,20 @@ mod tests {
                     .wrapping_add(1_442_695_040_888_963_407);
                 text.push_str(PIECES[(seed >> 33) as usize % PIECES.len()]);
             }
-            let found = walk(&text, true, &github().constructs).1;
+            let has = found(&text, &github().constructs);
             let expected = read(&text, Found::ANYTHING);
-            assert_eq!(read(&text, found), expected, "{text:?}");
+            assert_eq!(read(&text, has), expected, "{text:?}");
             // As a plugin may have it.
             let plain: fn(&mut Constructs) = match text.len() % 3 {
                 0 => |c| c.code_fenced = false,
                 1 => |c| c.code_text = false,
                 _ => |c| c.label_start_link = false,
             };
-            let found_plain = walk(&text, true, &options(plain).constructs).1;
+            let found_plain = found(&text, &options(plain).constructs);
             let expected_plain = read_with(plain, &text, Found::ANYTHING);
             let read_plain = read_with(plain, &text, found_plain);
             assert_eq!(read_plain, expected_plain, "{text:?}");
-            if !found.tables {
+            if !has.tables {
                 left_out += 1;
             } else if !expected.contains("<table>") && read(&text, no_tables) != expected {
                 faults += 1;

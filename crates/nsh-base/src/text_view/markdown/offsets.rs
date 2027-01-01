@@ -4,7 +4,7 @@
 //! without the characters inserted, its positions offsets in that text. So
 //! nothing inserted shows to plugins, which slice the source by positions.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, ops::Range};
 
 use markdown::{
     Constructs,
@@ -23,15 +23,17 @@ const INSERTED: [char; 2] = [cjk::MARK, autolink::END];
 
 /// Markdown `text` as the parser is given it with `constructs`, with what makes
 /// it read text beside CJK characters as this module says: marks beside emphasis
-/// (`cjk.rs`) and, with `urls`, the ends of bare URLs (`autolink.rs`). And what
-/// the parser need not look for in it.
+/// (`cjk.rs`) and, with `urls`, the ends of bare URLs (`autolink.rs`), but not in
+/// the blocks `verbatim` (`verbatim.rs`). And what the parser need not look for
+/// in it.
 pub(super) fn beside_cjk_text<'t>(
     text: &'t str,
+    verbatim: &[Range<usize>],
     urls: bool,
     constructs: &Constructs,
 ) -> (Cow<'t, str>, Inserted, Found) {
     let mut inserted = Inserted::default();
-    let (places, found) = walk(text, urls, constructs);
+    let (places, found) = walk(text, verbatim, urls, constructs);
     if places.is_empty() {
         return (Cow::Borrowed(text), inserted, found);
     }
@@ -260,7 +262,7 @@ pub(super) mod tests {
     /// `expected`, and that these come out of the text again.
     #[track_caller]
     pub(in super::super) fn check_inserted(input: &str, expected: &str, inserted: char) {
-        let (text, places, _) = beside_cjk_text(input, true, &github().constructs);
+        let (text, places, _) = beside_cjk_text(input, &[], true, &github().constructs);
         assert_eq!(
             text,
             expected.replace('|', inserted.encode_utf8(&mut [0; 4]))

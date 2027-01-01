@@ -140,7 +140,7 @@ const WWW: &str = "www.";
 
 /// Whether the parser starts a bare URL with a prefix of `prefix` bytes after
 /// `before`: a protocol not after a letter, `www.` at the start of a word.
-fn may_start(before: &[u8], prefix: usize) -> bool {
+pub(super) fn may_start(before: &[u8], prefix: usize) -> bool {
     match before.last() {
         Some(b) if prefix == WWW.len() => matches!(
             b,
@@ -286,7 +286,7 @@ mod tests {
     #[test]
     fn urls_end_with_their_table_cell() {
         let constructs = github().constructs;
-        let prepared = |text: &str| beside_cjk_text(text, true, &constructs).0.into_owned();
+        let prepared = |text: &str| beside_cjk_text(text, &[], true, &constructs).0.into_owned();
         for text in [
             "|https://a.dev@|重点，|\n|---|---|",
             "> |a|b|\r\n> |---|:-:|\r\n> |https://a.dev@|重点，|",

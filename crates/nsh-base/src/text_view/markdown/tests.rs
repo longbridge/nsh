@@ -2271,6 +2271,19 @@ fn prose_dollars_found_before_parsing_read_as_when_parsed_again() {
         "**$7**",
         "%",
         "}",
+        "\nb",
+        "\n    b",
+        " https://a.b/$c ",
+        "\n\n[a]: /$b",
+        "[$a]: ",
+        "<!-- $a -->",
+        "<a href=\"$b\">",
+        "\n- ",
+        "\n```\n",
+        "\n<div>\n",
+        "$$d$$",
+        "<a, ](/u>",
+        "<a b=\"\" c=\"",
     ];
     let mut parser = Parser::default();
     let read = |parser: &Parser, text: &str, parsed: bool| {
@@ -2342,6 +2355,17 @@ fn prose_dollars_cost_no_further_parse() {
         "It costs $5 and $10 now, $20 later, or $30 with $x$ and $y$.",
         "Wrapped $HOME/bin\nand $MY_VAR/$OTHER_VAR of it.",
         "- Wrapped $HOME/bin\n  and $MY_VAR/$OTHER_VAR of it.",
+        // One definition has the whole text read at once.
+        "Set \"$FOO\" *to* \"$BAR\" as [a] says.\n\n[a]: /u\n\nIt costs $5 or $10.",
+        "Python has `if a[b]:` but \"$FOO\" *or* \"$BAR\" not.",
+        "So $$x$$ is \"$FOO\" *or* \"$BAR\" now.",
+        "Wrapped `a\nb` and \"$FOO\" *or* \"$BAR\" now.",
+        "> Wrapped `a\n> b` and \"$FOO\" *or* \"$BAR\" now.",
+        "- Wrapped $a +\n  b$ and \"$FOO\" *or* \"$BAR\" now.",
+        "Get https://a.dev/$ID with \"$FOO\" *or* \"$BAR\" now.",
+        "Get [x](/a/$ID) with \"$FOO\" *or* \"$BAR\" now.",
+        "Get <!-- $ID --> or <a href=\"/$ID\">x</a> with \"$FOO\" *or* \"$BAR\" now.",
+        "1. Run:\n\n   ~~~sh\n   echo $HOME `$USER\n   ~~~\n\n2. Set \"$FOO\" *or* \"$BAR\" now.",
     ] {
         PARSED_BYTES.with(|b| b.set(0));
         blocks(text);

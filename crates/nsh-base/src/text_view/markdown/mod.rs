@@ -28,19 +28,21 @@ mod prose_math;
 mod streaming;
 #[cfg(test)]
 mod tests;
+mod verbatim;
 mod walk;
 
-use std::{borrow::Cow, collections::HashMap};
+use std::{borrow::Cow, collections::HashMap, ops::Range};
 
 use markdown::{
-    ParseOptions,
+    Constructs, ParseOptions,
     mdast::{self, AlignKind, AttributeContent, AttributeValue, Node},
 };
 
 pub use self::incremental::MarkdownStream;
 use self::{
     container::Segment,
-    prose_math::{StandIns, prose_math},
+    prose_math::{Put, StandIns, prose_math, reads},
+    verbatim::verbatim,
     walk::Found,
 };
 pub(crate) use self::{
@@ -193,22 +195,46 @@ fn parse_trees<'s>(
 fn tree<'s>(parser: &Parser, text: &'s str, first: bool) -> Tree<'s> {
     let mdx = parser.options.mdx;
     let constructs = options(parser, first, mdx).constructs;
-    let (put, no_prose_left) = if !parser.options.math {
-        (None, true)
+    let (mut root, right) = read(parser, text, first, &constructs, true);
+    if !right {
+        (root, _) = read(parser, text, first, &constructs, false);
+    }
+    Tree { source: text, root }
+}
+
+/// The tree of [`tree`], parsed with `constructs`. And whether it reads what the
+/// stand-ins for prose `$` take for granted, which is nothing without `guesses`.
+fn read(
+    parser: &Parser,
+    text: &str,
+    first: bool,
+    constructs: &Constructs,
+    guesses: bool,
+) -> (Mdast, bool) {
+    let mdx = parser.options.mdx;
+    let verbatim = verbatim(text, constructs);
+    let put = if !parser.options.math {
+        Put::default()
     } else if parses_prose_again() {
-        (None, false)
+        Put {
+            prose_left: true,
+            ..Put::default()
+        }
     } else {
-        StandIns::put(text, &constructs, mdx)
+        StandIns::put(text, &verbatim, constructs, mdx, guesses)
     };
-    let (given, stand_ins) = match put {
+    let (given, stand_ins) = match put.text {
         Some((text, stand_ins)) => (Cow::Owned(text), Some(stand_ins)),
         None => (Cow::Borrowed(text), None),
     };
     // MDX has no autolink literals.
-    let (mut source, mut inserted, found) = offsets::beside_cjk_text(&given, !mdx, &constructs);
+    let (mut source, mut inserted, found) =
+        offsets::beside_cjk_text(&given, &verbatim, !mdx, constructs);
+    // Before the parser takes its memory.
+    drop(verbatim);
     let strip = !inserted.is_empty();
     let mut root = Mdast(parse_tree(parser, &source, first, found));
-    if !no_prose_left {
+    if put.prose_left {
         // The other pairs of `$` that are prose: their opening `$` escaped, the text
         // is read again, as a whole (emphasis may span the pair); a
         // closing `$` may pair with a later one, so again until none is.
@@ -261,7 +287,8 @@ fn tree<'s>(parser: &Parser, text: &'s str, first: bool) -> Tree<'s> {
     if let Some(stand_ins) = stand_ins {
         stand_ins.take(&mut root);
     }
-    Tree { source: text, root }
+    let right = put.taken.is_empty() || reads(&mut root, &put.taken);
+    (root, right)
 }
 
 /// Whether a test wants all prose `$` found in the tree.
@@ -279,7 +306,14 @@ fn parses_prose_again() -> bool {
 #[cfg(feature = "rich-editor")]
 pub(crate) fn read_tree(text: &str) -> Result<Mdast, String> {
     let mut options = github();
-    let (source, inserted, found) = offsets::beside_cjk_text(text, true, &options.constructs);
+    let (source, inserted, found) = {
+        let verbatim = if text.contains('\r') {
+            Vec::new()
+        } else {
+            verbatim(text, &options.constructs)
+        };
+        offsets::beside_cjk_text(text, &verbatim, true, &options.constructs)
+    };
     found.limit(&mut options.constructs);
     let mut root = Mdast(to_mdast(&source, options)?);
     if !inserted.is_empty() {
@@ -297,7 +331,7 @@ fn github() -> ParseOptions {
 }
 
 /// The ranges of the Markdown parts of `segments`, in order.
-fn markdown_ranges(segments: &[Segment], out: &mut Vec<std::ops::Range<usize>>) {
+fn markdown_ranges(segments: &[Segment], out: &mut Vec<Range<usize>>) {
     for segment in segments {
         match segment {
             Segment::Markdown(range) => out.push(range.clone()),
