@@ -1504,6 +1504,17 @@ frame below:id:overview 0 26 3 16
 tap id:activity
 expect Presses: 2
 expect Showing: activity
+# A press going down and ending, as the platform reports them: the app's
+# own press feedback, which selects nothing.
+listens id:overview onPressDown
+listens id:overview onPressUp
+expect Downs: 0, ups: 0
+event id:overview onPressDown
+expect Downs: 1, ups: 0
+event id:overview onPressUp
+expect Downs: 1, ups: 1
+expect Presses: 2
+expect Showing: activity
 # `disabled`: dimmed for screen readers, `group-disabled:` on the marker
 # (10 wide), presses do nothing; `accessibilityLabel` names it.
 prop id:billing accessibilityLabel Billing section
@@ -1526,6 +1537,8 @@ covers [props] disabled
 covers [props] accessibilityLabel
 covers [props] accessibilityDescription
 covers [events] onPress
+covers [events] onPressDown
+covers [events] onPressUp
 
 # base-tabs-orientation
 tap id:case-base-tabs-orientation

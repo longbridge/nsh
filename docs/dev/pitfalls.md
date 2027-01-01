@@ -1149,7 +1149,9 @@ Things that were found the hard way. Read the section of the area you change bef
   (`NshView`, `AppFocus.watch`), and a loss is decided once the reports of a hand-off have settled
   (`WindowFocus.SETTLE_MS`; a gain at once), so they never make the app inactive. A new focus-taking window of NSH's needs
   `AppFocus.watch`; windows NSH does not make (an embedding app's dialog, a WebView's native picker) count as other
-  windows. `tests/lifecycle-focus/run.py` checks the shade, an alert and a menu on a device or emulator.
+  windows. A view whose context leads to no activity (in a service's window, as a custom keyboard's) follows its window's
+  visibility instead, and needs no focus to be active when the window never takes it (`FLAG_NOT_FOCUSABLE`).
+  `tests/lifecycle-focus/run.py` checks the shade, an alert, a menu and such a view on a device or emulator.
 - **Android, an alert's first key**: Android focuses an `AlertDialog`'s positive button (NSH's last action) whatever
   its role, so a remote's first OK confirmed a destructive last action. It does so as the alert's window takes focus
   with keys, and on the first key after touches (in touch mode no button has focus until then).
@@ -1403,7 +1405,8 @@ Things that were found the hard way. Read the section of the area you change bef
   for each track, so `VideoBox` releases it at the first; a view's `keepScreenOn` still set as its activity comes back to the front can
   stick to the window (`handleResumeActivity` hands the view root its own attributes back), so `VideoBox` clears it while the window is
   hidden; a player plays on in the background, so `VideoBox` pauses it as the activity stops (`NshView.stopped`), unless its
-  `audioSession` says it is to be heard there; `WebView` JavaScript bridge calls arrive on a binder thread (post to the UI thread).
+  `audioSession` says it is to be heard there; Android can refuse the audio focus (in a call, and from Android 15 to an app in the
+  background), so `VideoBox` asks for it before `start` (`play`), checked by `tests/video-focus/run.py`; `WebView` JavaScript bridge calls arrive on a binder thread (post to the UI thread).
 - **Android, native component views clip to their box**: ordinary boxes do not clip their children, so a view whose
   `onDraw` calls `Canvas.drawColor` would fill the window, not its own bounds. A registered component's `ComponentBox`
   clips its view to the box bounds like any Android parent unless the element's explicit `overflow: "visible"`
@@ -1685,9 +1688,9 @@ Things that were found the hard way. Read the section of the area you change bef
 
 - **AppKit offers a window's root the keyboard focus on every press, before the press reaches a view**: `hitTest:`
   answers with the root and the root accepts it (a hidden title bar's drag region needs that), so the focused control
-  lost the focus to a press on itself. The root refuses it while a press on a control is on its way
-  (`input::press_keeps_focus`), and only then: the press stays `NSApp.currentEvent` afterwards, when AppKit asks again
-  to work out the drag region. `tests/host/PressFocus.test.tsx` checks it.
+  lost the focus to a press on itself or on the page. The root refuses it while a press that selects no text is on its
+  way (`input::press_keeps_focus`), and only then: the press stays `NSApp.currentEvent` afterwards, when AppKit asks
+  again to work out the drag region. `tests/host/PressFocus.test.tsx` checks it.
 
 - **From macOS 27 AppKit decides whether a menu item shows its image, and typically hides it**: `setImage:` alone
   shows nothing, SF Symbols included. `NSMenuItem.preferredImageVisibility` `.visible` asks for it (the SDK's

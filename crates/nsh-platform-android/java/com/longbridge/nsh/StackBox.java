@@ -546,7 +546,7 @@ final class StackBox extends FrameLayout implements Node {
         if (flight != null) flight.draw(canvas);
     }
 
-    /** The heroes flying now (tests): null when none. */
+    /** The heroes flying now, null when none. */
     HeroFlight flight() {
         return flight;
     }

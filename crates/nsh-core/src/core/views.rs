@@ -1799,14 +1799,20 @@ impl<M: TextEngine> Core<M> {
     /// host in this commit and is not where that view has it: out of the
     /// tree, in a view of the app's or in another component. Nothing goes
     /// before it.
+    #[inline]
     fn is_out(&self, id: NodeId, host: NodeId) -> bool {
-        let left = &self.components.left_each;
-        if left.is_empty() {
-            return false;
-        }
         // (All are back: asked of every child, so the node first.)
+        !self.components.left_each.is_empty()
+            && (self.components.child_away || self.is_detached(id))
+            && self.is_out_of(id, host)
+    }
+
+    /// [`Self::is_out`], of a child that may be.
+    #[inline(never)]
+    fn is_out_of(&self, id: NodeId, host: NodeId) -> bool {
+        let left = &self.components.left_each;
         if !self.components.child_away {
-            return self.is_detached(id) && left.contains_key(&id);
+            return left.contains_key(&id);
         }
         // (One that joined another component is as new there, though out of
         // the tree until its region puts it in.)
