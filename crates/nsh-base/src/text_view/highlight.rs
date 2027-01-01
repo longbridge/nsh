@@ -212,7 +212,7 @@ mod syntect_highlighter {
 
     use super::{SharedTokens, spans};
     use crate::{
-        syntax::{Parse, find_syntax, loaded, plain, scope_token, syntaxes},
+        syntax::{Parse, find_syntax, loaded, parse_line, plain, scope_token, syntaxes},
         text_view::CodeBlock,
     };
 
@@ -575,7 +575,7 @@ mod syntect_highlighter {
                 // A line syntect cannot parse keeps the scopes it started
                 // with; the next line starts over from them.
                 let Parse { state, scopes } = &mut self.parse;
-                if let Ok(operations) = state.parse_line(line, set) {
+                if let Some(operations) = parse_line(state, line, set) {
                     let mut cursor = 0;
                     for (index, operation) in operations {
                         let range = offset + cursor..offset + index;

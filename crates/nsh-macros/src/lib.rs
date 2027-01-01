@@ -828,7 +828,7 @@ fn props(input: DeriveInput) -> syn::Result<TokenStream2> {
                 specs.push(quote! {
                     #ui::PropSpec {
                         name: #js,
-                        ts: #ui::ts_of::<#ty>()(types),
+                        ts: types.text(#ui::ts_of::<#ty>()),
                         optional: #optional,
                         doc: #field_doc,
                         kind: #ui::PropKind::Value,
@@ -843,7 +843,7 @@ fn props(input: DeriveInput) -> syn::Result<TokenStream2> {
                 specs.push(quote! {
                     #ui::PropSpec {
                         name: #js,
-                        ts: if #ui::DECLARATIONS {
+                        ts: if types.wanted() {
                             ::std::format!("({}) => JSX.Element", #ui::render_params_of::<#t>()(types))
                         } else {
                             ::std::string::String::new()
@@ -868,7 +868,7 @@ fn props(input: DeriveInput) -> syn::Result<TokenStream2> {
                 specs.push(quote! {
                     #ui::PropSpec {
                         name: #js,
-                        ts: if #ui::DECLARATIONS {
+                        ts: if types.wanted() {
                             ::std::string::String::from("JSX.Element")
                         } else {
                             ::std::string::String::new()
@@ -914,7 +914,7 @@ fn props(input: DeriveInput) -> syn::Result<TokenStream2> {
                 specs.push(quote! {
                     #ui::PropSpec {
                         name: "children",
-                        ts: if #ui::DECLARATIONS {
+                        ts: if types.wanted() {
                             ::std::string::String::from("JSX.Element")
                         } else {
                             ::std::string::String::new()
@@ -1257,6 +1257,35 @@ fn event(input: DeriveInput) -> syn::Result<TokenStream2> {
     let mut specs = Vec::new();
     let mut name_arms = Vec::new();
     let mut data_arms = Vec::new();
+    let variants = data.variants.iter().map(|v| &v.ident);
+    let index_arms = variants
+        .enumerate()
+        .map(|(i, ident)| quote!(Self::#ident { .. } => #i));
+    // `const`: a reference to one lives as long as the program whatever its
+    // type, one with a `Drop` of its own too.
+    let units = data
+        .variants
+        .iter()
+        .filter(|v| matches!(v.fields, Fields::Unit));
+    let constants: Vec<_> = units
+        .map(|v| {
+            let ident = &v.ident;
+            quote!(Self::#ident => #ui::__private::Queued::constant(|| const { &Self::#ident }))
+        })
+        .collect();
+    let queued = (!constants.is_empty()).then(|| {
+        let others = (constants.len() < data.variants.len())
+            .then(|| quote!(_ => #ui::__private::Queued::new(self),));
+        quote! {
+            #[inline]
+            fn __queued(self) -> #ui::__private::Queued {
+                match self {
+                    #(#constants,)*
+                    #others
+                }
+            }
+        }
+    });
     // The listener methods: (variant docs, method, data type, pick arm).
     let mut listeners = Vec::new();
     for v in &data.variants {
@@ -1289,7 +1318,7 @@ fn event(input: DeriveInput) -> syn::Result<TokenStream2> {
                 #ui::EventSpec {
                     name: #js,
                     arg: "event",
-                    data: if #ui::DECLARATIONS {
+                    data: if types.wanted() {
                         let fields: ::std::vec::Vec<::std::string::String> = ::std::vec![
                             #(::std::format!("{}: {}", #keys, <#tys as #ui::JsValue>::ts_type(types))),*
                         ];
@@ -1344,7 +1373,7 @@ fn event(input: DeriveInput) -> syn::Result<TokenStream2> {
                     #ui::EventSpec {
                         name: #js,
                         arg: #arg,
-                        data: if #ui::DECLARATIONS {
+                        data: if types.wanted() {
                             ::std::string::String::from("void")
                         } else {
                             ::std::string::String::new()
@@ -1365,7 +1394,7 @@ fn event(input: DeriveInput) -> syn::Result<TokenStream2> {
             Fields::Unnamed(f) if f.unnamed.len() == 1 && arg == "event" => {
                 let ty = &f.unnamed[0].ty;
                 specs.push(quote! {
-                    #ui::EventSpec { name: #js, arg: "event", data: #ui::ts_of::<#ty>()(types), doc: #doc }
+                    #ui::EventSpec { name: #js, arg: "event", data: types.text(#ui::ts_of::<#ty>()), doc: #doc }
                 });
                 name_arms.push(quote!(Self::#ident(..) => #js));
                 data_arms.push(quote!(Self::#ident(v) => #ui::JsValue::to_js(v, host)));
@@ -1384,7 +1413,7 @@ fn event(input: DeriveInput) -> syn::Result<TokenStream2> {
                     #ui::EventSpec {
                         name: #js,
                         arg: "event",
-                        data: if #ui::DECLARATIONS {
+                        data: if types.wanted() {
                             ::std::format!("{{ {}: {} }}", #key, <#ty as #ui::JsValue>::ts_type(types))
                         } else {
                             ::std::string::String::new()
@@ -1425,7 +1454,7 @@ fn event(input: DeriveInput) -> syn::Result<TokenStream2> {
                     #ui::EventSpec {
                         name: #js,
                         arg: #arg,
-                        data: if #ui::DECLARATIONS {
+                        data: if types.wanted() {
                             let fields: ::std::vec::Vec<::std::string::String> = ::std::vec![
                                 #(::std::format!("{}: {}", #keys, <#tys as #ui::JsValue>::ts_type(types))),*
                             ];
@@ -1489,7 +1518,7 @@ fn event(input: DeriveInput) -> syn::Result<TokenStream2> {
                     self,
                     listener: impl #ui::IntoListener<<$event as #ui::__private::EventVariant<#i>>::Data, M>,
                 ) -> Self {
-                    Self(self.0.__on_variant(<$event as #ui::__private::EventVariant<#i>>::pick, listener))
+                    Self(self.0.__on_variant(#i, <$event as #ui::__private::EventVariant<#i>>::pick, listener))
                 }
             }
         });
@@ -1533,6 +1562,14 @@ fn event(input: DeriveInput) -> syn::Result<TokenStream2> {
                     #(#data_arms,)*
                 }
             }
+
+            fn __index(&self) -> ::core::option::Option<usize> {
+                ::core::option::Option::Some(match self {
+                    #(#index_arms,)*
+                })
+            }
+
+            #queued
         }
     })
 }

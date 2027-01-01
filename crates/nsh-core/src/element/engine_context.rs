@@ -111,6 +111,27 @@ pub fn engine_context<T: Send + Sync + 'static>() -> Option<Arc<T>> {
     CURRENT.with(|current| current.borrow().as_ref()?.get::<T>())
 }
 
+/// The host owns the surface ([`EngineContext::with_inline_root`]).
+struct InlineRoot;
+
+impl EngineContext {
+    /// Marks the context of an engine whose app mounts a plain root on the
+    /// host's surface instead of opening an implicit desktop window. Explicit
+    /// windows and the platform environment are unchanged.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_inline_root(self) -> Self {
+        self.with(InlineRoot)
+    }
+}
+
+/// Whether this engine's app mounts a plain root on the host's surface
+/// ([`EngineContext::with_inline_root`]).
+#[doc(hidden)]
+pub fn inline_root() -> bool {
+    engine_context::<InlineRoot>().is_some()
+}
+
 /// The engine's context on this thread, which `blocking` enters on the
 /// thread it runs its work on; `None` without one.
 #[cfg(not(target_arch = "wasm32"))]

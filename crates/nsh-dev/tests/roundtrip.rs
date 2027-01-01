@@ -112,7 +112,7 @@ fn bundles_errors_and_logs_round_trip() {
     }
     // The server reports the host with the build it sent first.
     match client_rx.recv_timeout(TIMEOUT).unwrap() {
-        ClientEvent::Connected { device, build } => {
+        ClientEvent::Connected { device, build, .. } => {
             assert_eq!((device.as_str(), build), ("test-device", Some(1)))
         }
         other => panic!("{other:?}"),
@@ -395,7 +395,7 @@ fn a_host_without_the_apps_ui_set_is_told_it_cannot_run_it() {
     }
     // Connected without a build, then why.
     match client_rx.recv_timeout(TIMEOUT).unwrap() {
-        ClientEvent::Connected { device, build } => {
+        ClientEvent::Connected { device, build, .. } => {
             assert_eq!((device.as_str(), build), ("Android Emulator", None))
         }
         other => panic!("{other:?}"),
@@ -476,7 +476,7 @@ fn a_host_without_the_apps_ui_set_is_told_it_cannot_run_it() {
         DevEvent::Bundle { version: 4, .. }
     ));
     match client_rx.recv_timeout(TIMEOUT).unwrap() {
-        ClientEvent::Connected { device, build } => {
+        ClientEvent::Connected { device, build, .. } => {
             assert_eq!((device.as_str(), build), ("iOS Simulator", Some(4)))
         }
         other => panic!("{other:?}"),
@@ -1738,6 +1738,47 @@ fn a_server_that_drops_each_session_at_once_is_retried_with_backoff() {
     let sessions = accepted.load(std::sync::atomic::Ordering::Relaxed);
     // 100 ms apart that would be ~30; backing off it is a handful.
     assert!((1..=8).contains(&sessions), "{sessions} sessions in 3 s");
+}
+
+/// A host with two engines takes the compiled apps of either.
+#[test]
+fn a_host_gets_the_compiled_app_of_any_engine_it_has() {
+    for (published, format) in [
+        ("bc-1", BundleFormat::Bytecode),
+        ("nshs-1", BundleFormat::Bytecode),
+        ("nshs-2", BundleFormat::Source),
+    ] {
+        let (event_tx, events) = mpsc::channel();
+        let server = DevServer::start(
+            "127.0.0.1:0".parse().unwrap(),
+            published,
+            None,
+            move |event| {
+                let _ = event_tx.send(event);
+            },
+        )
+        .unwrap();
+        publish(&server, 1, None);
+        let mut info = host("mac", "bc-1");
+        info.compiled_versions = vec!["bc-1".into(), "nshs-1".into()];
+        let (tx, rx) = mpsc::channel();
+        let url = format!("ws://{}{WS_PATH}", server.local_addr());
+        let _client = DevClient::start(url, info, move |e| {
+            let _ = tx.send(e);
+        })
+        .unwrap();
+        assert!(
+            matches!(next_non_status(&rx), DevEvent::Bundle { format: actual, .. } if actual == format),
+            "{published}"
+        );
+        // The server's owner hears which engines the host has.
+        match events.recv_timeout(TIMEOUT).unwrap() {
+            ClientEvent::Connected {
+                compiled_versions, ..
+            } => assert_eq!(compiled_versions, ["bc-1", "nshs-1"]),
+            other => panic!("{other:?}"),
+        }
+    }
 }
 
 #[test]

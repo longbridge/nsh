@@ -259,7 +259,29 @@ fn keys_holding_a_nul_render_and_go_as_others() {
 /// its old one, and nothing of them is left.
 fn renders_each_key_and_lets_it_go(app: &str) {
     let (_engine, rx) = crate::rust_classes::start(app, vec![registry()]);
-    let batches = until_text(&rx, "end");
+    let mut batches = until_text(&rx, "end");
+    // (nshs lets the views go when it collects them, a moment later.)
+    let live = |batches: &[MountBatch]| {
+        let mut live = HashSet::new();
+        for item in batches.iter().flat_map(|b| &b.items) {
+            match item {
+                MountItem::Text { id, .. } => {
+                    live.insert(*id);
+                }
+                MountItem::Delete { id } => {
+                    live.remove(id);
+                }
+                _ => {}
+            }
+        }
+        live.len()
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while live(&batches) > 1
+        && let Ok(batch) = rx.recv_deadline(deadline)
+    {
+        batches.push(batch);
+    }
     let items = || batches.iter().flat_map(|b| &b.items);
     let texts: Vec<&str> = items()
         .filter_map(|i| match i {
@@ -362,6 +384,79 @@ fn a_lists_rows_drawn_by_the_app_show_in_a_view_sized_by_them() {
     assert!(
         scroll >= rows,
         "the scroll view: {scroll}, the rows: {rows}"
+    );
+}
+
+const REUSE_APP: &str = r#"import { cleanup, mount, signal, Text, View } from "nsh";
+import { Shelf } from "test/renders";
+
+const items = signal(["a:First"]);
+let cleaned = 0;
+let nextLocal = 0;
+
+// One after the other: both would be due at once after a slow start.
+setTimeout(() => {
+  items.set(["a:Second"]);
+  setTimeout(() => items.set(["a:Third"]), 120);
+}, 120);
+
+mount(() => (
+  <Shelf
+    items={items()}
+    renderItem={(label) => {
+      const local = signal(0);
+      if (label === "First") local.set(99);
+      const seenLocal = local();
+      const id = ++nextLocal;
+      cleanup(() => {
+        cleaned += 1;
+      });
+      return (
+        <View class="p-1">
+          <Text>{`${label} c=${cleaned} l=${seenLocal} n=${id}`}</Text>
+        </View>
+      );
+    }}
+  />
+));
+"#;
+
+#[test]
+fn updating_a_render_slot_reuses_its_plain_views_and_disposes_previous_roots() {
+    let (_engine, rx) = crate::rust_classes::start(REUSE_APP, vec![registry()]);
+    let first = until_text(&rx, "First c=0 l=99 n=1");
+    assert!(
+        first.iter().flat_map(|b| &b.items).any(
+            |i| matches!(i, MountItem::Text { text, .. } if text.text == "First c=0 l=99 n=1")
+        )
+    );
+
+    // Render #2 arms prop tracking (so it creates tracked views and deletes
+    // the untracked Render #1 views) after running Render #1's cleanup.
+    let second = until_text(&rx, "Second c=1 l=0 n=2");
+    assert!(
+        second.iter().flat_map(|b| &b.items).any(
+            |i| matches!(i, MountItem::Text { text, .. } if text.text == "Second c=1 l=0 n=2")
+        ),
+        "second render should run after first cleanup with fresh signal state"
+    );
+
+    // Render #3 recycles Render #2's tracked plain views with 0 Create/Delete.
+    let third = until_text(&rx, "Third c=2 l=0 n=3");
+    let items: Vec<_> = third.iter().flat_map(|b| &b.items).collect();
+    assert!(
+        items
+            .iter()
+            .any(|i| matches!(i, MountItem::Text { text, .. } if text.text == "Third c=2 l=0 n=3")),
+        "third render should run after second cleanup with fresh signal state: {items:?}"
+    );
+    assert!(
+        !items.iter().any(|i| matches!(i, MountItem::Create { .. })),
+        "re-rendering a tracked key of the same shape must not create views: {items:?}"
+    );
+    assert!(
+        !items.iter().any(|i| matches!(i, MountItem::Delete { .. })),
+        "re-rendering a tracked key of the same shape must not delete views: {items:?}"
     );
 }
 
@@ -563,4 +658,68 @@ fn an_error_boundary_around_the_component_replaces_it() {
         assert_eq!(shown.top("caught"), Some(0.0));
         assert_eq!(shown.rows(), [None; 3]);
     }
+}
+
+/// A row that already rendered plain content and then throws on a later
+/// update (both on Render #2 arming and Render #3+ recycling) leaves its
+/// holder in the host, empty, is re-measured without the old content, and
+/// starts a fresh pass on the next value.
+#[test]
+fn a_row_whose_later_render_throws_empties_its_holder_and_recovers() {
+    let app = r#"import { mount, signal, Text } from "nsh";
+import { Cards } from "test/renders";
+
+const items = signal(["a:Apple", "b:B1", "c:Cherry"]);
+setTimeout(() => items.set(["a:Apple", "b:B2", "c:Cherry"]), 200);
+setTimeout(() => items.set(["a:Apple", "b:B3", "c:Cherry"]), 400);
+setTimeout(() => items.set(["a:Apple", "b:boom", "c:Cherry"]), 600);
+setTimeout(() => items.set(["a:Apple", "b:Banana", "c:Cherry"]), 1100);
+
+function Draw(props: { label: string }) {
+  if (props.label === "boom") throw new Error("cannot draw");
+  return <Text>{props.label}</Text>;
+}
+
+mount(() => <Cards items={items()} renderItem={(label) => <Draw label={label} />} />);
+"#;
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let (errors_tx, errors) = crossbeam_channel::unbounded();
+    let _engine =
+        crate::rust_classes::start_to(app, vec![registry()], None, ReportingSink(tx, errors_tx));
+    crate::wait_until(|| !rx.is_empty());
+
+    let mut shown = Shown::default();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut saw_thrown_layout = false;
+    while std::time::Instant::now() < deadline {
+        match rx.recv_timeout(Duration::from_millis(250)) {
+            Ok(batch) => {
+                shown.apply(&batch);
+                let c_empty = 80.0 + LINE + 80.0;
+                if shown.top("B3").is_none()
+                    && shown.top("B2").is_none()
+                    && shown.top("B1").is_none()
+                    && shown.top("Banana").is_none()
+                    && shown.rows() == [Some(0.0), Some(80.0 + LINE), Some(c_empty)]
+                {
+                    saw_thrown_layout = true;
+                }
+                if shown.top("Banana").is_some() {
+                    break;
+                }
+            }
+            Err(_) if shown.top("Banana").is_some() => break,
+            Err(_) => {}
+        }
+    }
+    let reported: Vec<String> = errors.try_iter().collect();
+    assert_eq!(reported.len(), 1, "{reported:?}");
+    assert!(reported[0].contains("cannot draw"), "{reported:?}");
+    assert!(
+        saw_thrown_layout,
+        "expected row b to collapse to empty holder height after throw"
+    );
+    let c_drawn = 80.0 + LINE + 80.0 + LINE;
+    assert_eq!(shown.top("Banana"), Some(80.0 + LINE + 80.0));
+    assert_eq!(shown.rows(), [Some(0.0), Some(80.0 + LINE), Some(c_drawn)]);
 }

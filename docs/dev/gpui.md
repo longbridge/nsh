@@ -489,7 +489,8 @@ where a user's press would (`events::takes_focus`).
   missing from the offscreen screenshots of macOS and Windows. On Linux they need X11 (a Wayland window shows a placeholder,
   logged once) and may need `WEBKIT_DISABLE_DMABUF_RENDERER=1`; on macOS and Windows clipping ancestors do not cut
   them. `baseUrl` for HTML, `scrollable` and `allowsBackForwardNavigationGestures` are not supported; failed
-  loads report no `onError` on macOS and Windows.
+  loads report no `onError` on macOS and Windows. A page's `alert()`, `confirm()` and `prompt()` show nothing on macOS
+  (wry has no delegate methods for them).
 - **Overlays past an embedded surface** (`beyond.rs`) are drawn in a layer of their own, outside the root view's
   pass: the root view's opacity and color filter do not reach them, a web view or other native component inside one
   stays where the surface would put it, and a text field's input method candidates are placed against the surface's
@@ -571,7 +572,9 @@ reported per window, moves and resizes once they settle. `pointerEvents: "box-no
 (`input::pointer_rects`) where the system takes an input shape; `window/box_none.rs` lets the pointer through
 elsewhere on each desktop. A host's window an embedded surface draws in is left as it is. A hidden title bar gets the main window's drawn controls
 on Windows and Linux. Views with `windowDrag`, `windowControl` and `windowResize` act as the title bar, the system's
-buttons and the frame's edges.
+buttons and the frame's edges. `colorScheme` has no call here: the core resolves the window's
+content in it (its classes, `dark()`, the theme), while its frame, title bar and what GPUI draws itself keep the
+appearance GPUI gives the window.
 
 Window and display rectangles mean what they do on the other desktop backends: points from the primary display's
 top left corner. GPUI measures them from each display's own corner on macOS, so `window/screen.rs` converts what is

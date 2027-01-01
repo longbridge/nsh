@@ -213,24 +213,23 @@ pub fn styled_face(
 /// values, and an axis the face lacks is ignored. A static face retains the
 /// platform's trait-based matching.
 fn with_axes(font: &mut CFRetained<CTFont>, wanted: &[([u8; 4], f32)]) {
-    use objc2_core_foundation::CFNumber;
     use objc2_core_text::{
-        kCTFontVariationAxisIdentifierKey, kCTFontVariationAxisMaximumValueKey,
-        kCTFontVariationAxisMinimumValueKey,
+        kCTFontVariationAttribute, kCTFontVariationAxisIdentifierKey,
+        kCTFontVariationAxisMaximumValueKey, kCTFontVariationAxisMinimumValueKey,
     };
     if wanted.is_empty() {
         return;
     }
     // SAFETY: CoreText returns an array of axis dictionaries with string
-    // keys and numeric identifiers and bounds. The descriptor copies change
-    // only the specified axes; size and matrix remain those of the font.
+    // keys and numeric identifiers and bounds. The descriptor has only the
+    // specified axes; size and matrix remain those of the font.
     unsafe {
         let Some(axes) = font.variation_axes() else {
             return;
         };
         let axes: &objc2_core_foundation::CFArray<CFDictionary<CFString, CFType>> =
             axes.cast_unchecked();
-        let mut descriptor = None;
+        let mut set = Vec::new();
         for axis in axes.iter() {
             let number = |key: &CFString| axis.get(key)?.downcast::<CFNumber>().ok();
             let Some(id) = number(kCTFontVariationAxisIdentifierKey) else {
@@ -249,12 +248,23 @@ fn with_axes(font: &mut CFRetained<CTFont>, wanted: &[([u8; 4], f32)]) {
             ) else {
                 continue;
             };
-            let from = descriptor.take().unwrap_or_else(|| font.font_descriptor());
-            descriptor = Some(from.copy_with_variation(&id, CGFloat::from(value).clamp(min, max)));
+            let value = CFNumber::new_cgfloat(CGFloat::from(value).clamp(min, max));
+            set.push((id, value));
         }
-        if let Some(descriptor) = descriptor {
-            *font = font.copy_with_attributes(0.0, std::ptr::null(), Some(&descriptor));
+        if set.is_empty() {
+            return;
         }
+        let (ids, values): (Vec<&CFNumber>, Vec<&CFNumber>) =
+            set.iter().map(|(id, value)| (&**id, &**value)).unzip();
+        let variation = CFDictionary::from_slices(&ids, &values);
+        let attributes = CFDictionary::<CFString, CFType>::from_slices(
+            &[kCTFontVariationAttribute],
+            &[variation.as_ref()],
+        );
+        // Not a copy of the font's own descriptor: with a system font's,
+        // CoreText puts `opsz` back to the one of the font's size.
+        let descriptor = CTFontDescriptor::with_attributes(attributes.as_opaque());
+        *font = font.copy_with_attributes(0.0, std::ptr::null(), Some(&descriptor));
     }
 }
 
@@ -1464,11 +1474,11 @@ impl RunFonts {
         if self.len != len {
             return false;
         }
-        for i in 0..usize::from(len) {
-            let Some(cached) = self.fonts[i].as_deref() else {
+        for (font, &ptr) in self.fonts.iter().zip(ptrs).take(usize::from(len)) {
+            let Some(cached) = font.as_deref() else {
                 return false;
             };
-            if !std::ptr::eq(cached, ptrs[i]) {
+            if !std::ptr::eq(cached, ptr) {
                 return false;
             }
         }
@@ -3425,6 +3435,50 @@ mod tests {
         }
     }
 
+    /// The system font has an optical size of its own for each font size,
+    /// which `opsz` replaces; its weight and the CJK it falls back to stay.
+    #[test]
+    fn the_optical_size_of_a_system_font_can_be_set() {
+        let set = |size, font_weight, axes| {
+            let style = ResolvedTextStyle {
+                font_weight,
+                font_variation_settings: nsh_core::FontVariationSettings::parse(axes).unwrap(),
+                ..Default::default()
+            };
+            let font = system_font_size_weight(size, font_weight);
+            styled_face(font, FamilyName::System, &style, false)
+        };
+        let bounds = |text, font: &CTFont| {
+            let (attr, _) = set_in(text, font);
+            let (mut ascent, mut descent, mut leading) = (0.0, 0.0, 0.0);
+            // SAFETY: a valid line and out-pointers.
+            let width = unsafe {
+                CTLine::with_attributed_string(&attr).typographic_bounds(
+                    &mut ascent,
+                    &mut descent,
+                    &mut leading,
+                )
+            };
+            (width, ascent, descent)
+        };
+        for weight in [400, 500, 550, 900] {
+            let normal = set(16.0, weight, "normal");
+            let display = set(16.0, weight, "'opsz' 28");
+            // Larger optical sizes are set tighter.
+            let (wide, tight) = (bounds("Optical", &normal).0, bounds("Optical", &display).0);
+            assert!(tight < wide - 1.0, "weight {weight}: {tight} {wide}");
+            assert_eq!(weight_coordinate(&display), weight_coordinate(&normal));
+            assert_eq!(bounds("中文", &display), bounds("中文", &normal));
+        }
+        // A smaller one than the font size's, and beside a weight.
+        let (normal, text) = (set(40.0, 400, "normal"), set(40.0, 400, "'opsz' 17"));
+        assert!(bounds("Optical", &text).0 > bounds("Optical", &normal).0 + 1.0);
+        let both = set(16.0, 400, "'opsz' 28, 'wght' 900");
+        assert_eq!(weight_coordinate(&both), 900.0);
+        let heavy = set(16.0, 400, "'wght' 900");
+        assert!(bounds("Optical", &both).0 < bounds("Optical", &heavy).0 - 1.0);
+    }
+
     /// Only a conservative no-growth result is allowed on the fast path:
     /// compare it with the actual token for fonts that have the ellipsis,
     /// fonts that need to fall back, and language / italic attributes.
@@ -4343,6 +4397,27 @@ mod tests {
     }
 
     #[test]
+    fn run_fonts_match_only_the_active_pointers_in_order() {
+        let small = system_font_size_weight(14.0, 400);
+        let large = system_font_size_weight(28.0, 400);
+        let mut ptrs = [std::ptr::null(); MAX_CACHED_RUN_FONTS];
+        ptrs[0] = &*small as *const CTFont;
+        ptrs[1] = &*large as *const CTFont;
+
+        let mut cached = RunFonts::default();
+        cached.fonts[0] = Some(small);
+        cached.len = 1;
+        assert!(cached.matches(&ptrs, 1));
+        assert!(!cached.matches(&ptrs, 2));
+
+        cached.fonts[1] = Some(large);
+        cached.len = 2;
+        assert!(cached.matches(&ptrs, 2));
+        ptrs.swap(0, 1);
+        assert!(!cached.matches(&ptrs, 2));
+    }
+
+    #[test]
     fn truncation_growth_cache_hits_across_widths_with_matching_result() {
         use objc2_core_text::CTLineTruncationType;
 
@@ -4758,28 +4833,28 @@ mod tests {
         }
     }
 
-    /// The system font's italic face falls back to upright PingFang for
-    /// CJK: those runs lean, the face's own runs keep their shapes.
+    /// The system font's italic face falls back to upright fonts for CJK:
+    /// those runs lean, the face's own runs keep their shapes. Which fonts
+    /// follows the user's languages: with Korean before Chinese, `体` is in
+    /// another font than the characters around it, a run of its own.
     #[test]
     fn cjk_in_the_system_italic_leans() {
         let font = italic(&system_font());
         let (string, range) = set_in("Italic 斜体中文 ABC", &font);
-        assert!(
-            typeset(&string)
-                .iter()
-                .any(|(text, c, _)| text == "斜体中文" && *c == 0.0),
-            "upright before"
-        );
-        slant_fallbacks(&string, range, &font);
-        let runs = typeset(&string);
-        for &(ref text, c, face) in &runs {
-            if text.contains('斜') {
-                assert!(!face && (c - lean()).abs() < 1e-9, "{runs:?}");
-            } else {
-                assert!(face && c == 0.0, "{runs:?}");
+        // The text of the runs that are not in an italic face, each of which
+        // has the shear `c`.
+        let fallbacks = |c: CGFloat| {
+            let runs = typeset(&string);
+            for (_, shear, face) in &runs {
+                let expected = if *face { 0.0 } else { c };
+                assert!((shear - expected).abs() < 1e-9, "{runs:?}, not {c}");
             }
-        }
-        assert!(runs.iter().any(|(text, ..)| text == "斜体中文"), "{runs:?}");
+            let fallbacks = runs.into_iter().filter(|(_, _, face)| !face);
+            fallbacks.map(|(text, ..)| text).collect::<String>()
+        };
+        assert_eq!(fallbacks(0.0), "斜体中文", "upright before");
+        slant_fallbacks(&string, range, &font);
+        assert_eq!(fallbacks(lean()), "斜体中文");
     }
 
     /// The fonts CoreText falls back to from a leaning font lean with it
