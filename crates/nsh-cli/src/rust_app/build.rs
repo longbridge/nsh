@@ -742,10 +742,15 @@ impl RustApp {
             return Ok(path);
         }
         let leaves_out = self.leaves_components_out(dir, build(false).extra, target);
-        let path = self.build_with(cargo()?, &build(leaves_out))?;
-        // Not written, the next build asks again.
-        if fs::create_dir_all(self.workspace.join(".built")).is_ok() {
-            let _ = write(&record, &leaves_out.to_string());
+        let path = self.build_with(cargo()?, &build(leaves_out.unwrap_or(false)))?;
+        // Without a record, the next build asks again.
+        match leaves_out {
+            Some(leaves_out) if fs::create_dir_all(self.workspace.join(".built")).is_ok() => {
+                let _ = write(&record, &leaves_out.to_string());
+            }
+            _ => {
+                let _ = fs::remove_file(&record);
+            }
         }
         Ok(path)
     }
@@ -753,18 +758,19 @@ impl RustApp {
     /// Whether a Rust app's release runner `dir`, built with `args`, leaves
     /// out the components its crates' sets register ([`app_part_fns`]). Not
     /// when a crate of the app turns the platform's `js` or `nshs` on to
-    /// show TSX screens, which import them by name, nor when Cargo cannot
+    /// show TSX screens, which import them by name. None when Cargo cannot
     /// say.
     fn leaves_components_out(
         &self,
         dir: &str,
         args: &[impl AsRef<std::ffi::OsStr>],
         triple: Option<&str>,
-    ) -> bool {
-        self.crates.iter().any(|krate| only_registers(&krate.dir))
-            && self
-                .runner_tree(&self.bin(dir), args, triple)
-                .is_some_and(|tree| !runs_tsx(&tree))
+    ) -> Option<bool> {
+        if !self.crates.iter().any(|krate| only_registers(&krate.dir)) {
+            return Some(false);
+        }
+        let tree = self.runner_tree(&self.bin(dir), args, triple)?;
+        Some(!runs_tsx(&tree))
     }
 
     /// Whether a Rust app's Windows release runner, built already, links

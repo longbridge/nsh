@@ -4116,8 +4116,7 @@ fn a_release_runner_s_sets_link_no_component_they_leave_out() {
         )
         .unwrap();
     }
-    let crates: Vec<&AppCrate> = app.crates.iter().collect();
-    let generated = super::app_part_fns("", &crates);
+    let generated = super::app_part_fns("", &super::part_crates(&app.crates));
     // What `#[native_module]` makes of each: with a setup, with components
     // only, the same in a crate that also exports another's, not split, and
     // split but linked whole, as its function may read the registry.
@@ -4256,7 +4255,7 @@ fn the_registry_s_methods_are_those_the_macro_splits_at() {
 
 #[test]
 fn a_release_runner_asks_cargo_once_whether_it_runs_tsx() {
-    let dir = std::env::temp_dir().join(format!("nsh-rust-tsx-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("nsh-rust-parts-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let app = app(&dir, &[("app-native", dir.join("native"))], None);
     let write = |file: &str, text: &str| {
@@ -4296,7 +4295,7 @@ fn a_release_runner_asks_cargo_once_whether_it_runs_tsx() {
         );
     };
     // How often it ran Cargo or looked for a build, and what it built.
-    let build = || {
+    let build_with = |extra: &[&str]| {
         // Each as by a new `nsh`.
         super::clear_session_builds();
         let asked = std::cell::Cell::new(0);
@@ -4307,7 +4306,7 @@ fn a_release_runner_asks_cargo_once_whether_it_runs_tsx() {
             triple: None,
             release: true,
             profile: None,
-            extra: &[],
+            extra,
             artifact: &format!("{package}{}", std::env::consts::EXE_SUFFIX),
             what: "the runner",
         };
@@ -4320,6 +4319,7 @@ fn a_release_runner_asks_cargo_once_whether_it_runs_tsx() {
         let printed = std::process::Command::new(path).output().unwrap().stdout;
         (asked.get(), String::from_utf8(printed).unwrap())
     };
+    let build = || build_with(&[]);
     let (without, whole) = ("true".to_owned(), "false".to_owned());
     runner("");
     assert_eq!(build(), (1, without.clone()));
@@ -4330,7 +4330,12 @@ fn a_release_runner_asks_cargo_once_whether_it_runs_tsx() {
     assert_eq!(build(), (2, whole.clone()));
     assert_eq!(build(), (1, whole));
     runner("");
-    assert_eq!(build(), (2, without));
+    assert_eq!(build(), (2, without.clone()));
+    // `cargo tree` has no `--bins`: whole when it cannot say, which is not
+    // kept as its answer.
+    assert_eq!(build_with(&["--bins"]).1, "false");
+    assert!(!app.workspace.join(".built/rust-macos-parts").exists());
+    assert_eq!(build(), (1, without));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
