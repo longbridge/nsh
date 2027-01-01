@@ -105,6 +105,14 @@ pub mod gates {
     }
 }
 
+/// Lets a page highlight code: no app imports this. A published runtime keeps
+/// it, with syntect, in a side module the page loads with the syntaxes.
+#[cfg(all(feature = "highlight", target_arch = "wasm32"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn nsh_feature_syntaxes() {
+    crate::syntax::install();
+}
+
 /// `EmojiPicker`'s emoji (`emoji_picker/emoji.tsv`): the native runtimes
 /// embed them; `nsh` publishes them next to a web runtime, which fetches
 /// them for its first picker.

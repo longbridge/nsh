@@ -735,6 +735,9 @@ fn side_entry(side: &prune::split::Side, url: &str) -> serde_json::Value {
 const TEXT_VIEW_GATE: &str = "nsh_part_text_view";
 /// The gate of `TextView`'s formula typesetter; no chunk names it.
 const MATH_GATE: &str = "nsh_feature_math";
+/// The gate of the code highlighter (syntect), which the page loads with the
+/// syntaxes for the first code; no chunk names it.
+const SYNTAXES_GATE: &str = "nsh_feature_syntaxes";
 /// The KaTeX fonts of the typesetter, which the page fetches with its code.
 const MATH_FONTS_FILE: &str = "nsh-math.bin";
 /// The gate of `EmojiPicker`.
@@ -748,6 +751,16 @@ const EMOJI_GATE: &str = "nsh_part_emoji_picker";
 /// (naga) loads when the app first shows one.
 fn rust_on_demand(name: &str) -> bool {
     name.starts_with("nsh_part_") || name == SHADER_GATE
+}
+
+/// Whether what gate `name` links may highlight code: the parts of `nsh/base`
+/// that do, and the app's own UI sets, whose Rust code may make their
+/// components.
+fn may_show_code(name: &str) -> bool {
+    matches!(
+        name,
+        TEXT_VIEW_GATE | "nsh_part_editor" | "nsh_part_diff" | "nsh_part_rich_editor"
+    ) || name.starts_with(UI_SET_GATE)
 }
 
 /// The gates of the parts of a Rust app's own UI sets (`app_sets`, as its
@@ -1642,8 +1655,18 @@ impl GatePlan {
         let mut set: BTreeSet<&str> = self.chunks.values().flatten().map(String::as_str).collect();
         // `TextView`'s formulas: asked for by the first one, wherever the
         // view is.
-        if set.contains(TEXT_VIEW_GATE) || self.main.iter().any(|g| g == TEXT_VIEW_GATE) {
+        let linked = |name: fn(&str) -> bool| {
+            let main = self.main.iter().map(String::as_str);
+            main.chain(set.iter().copied()).any(name)
+        };
+        let formulas = linked(|gate| gate == TEXT_VIEW_GATE);
+        let code = linked(may_show_code);
+        if formulas {
             set.insert(MATH_GATE);
+        }
+        // The code highlighter: asked for by the first code.
+        if code {
+            set.insert(SYNTAXES_GATE);
         }
         // The WOFF decoder: asked for by the first font that needs it.
         if self.woff_later && !self.main.iter().any(|g| g == WOFF_GATE) {
@@ -5302,6 +5325,7 @@ mod tests {
             [
                 "nsh_feature_imagesize",
                 "nsh_feature_math",
+                "nsh_feature_syntaxes",
                 "nsh_part_editor",
                 "nsh_part_switch",
                 "nsh_part_text_view",
@@ -5329,6 +5353,21 @@ mod tests {
         );
         built.entry_native_use = None;
         assert!(GatePlan::of(&built).chunks.is_empty());
+    }
+
+    #[test]
+    fn the_code_highlighter_loads_later_for_what_may_show_code() {
+        let plan = |main: &str| GatePlan {
+            main: vec![main.to_owned()],
+            ..GatePlan::of(&crate::build::rust_root())
+        };
+        let has = |main: &str| plan(main).lazy().contains(&SYNTAXES_GATE);
+        for part in ["text_view", "editor", "diff", "rich_editor"] {
+            assert!(has(&format!("nsh_part_{part}")), "{part}");
+        }
+        // Its Rust code may make a `TextView`, which the plan cannot see.
+        assert!(has(&ui_set_gate("app/chat")));
+        assert!(!has("nsh_part_button"));
     }
 
     #[test]

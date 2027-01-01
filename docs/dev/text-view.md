@@ -230,6 +230,8 @@ millisecond more. So the engine thread parses only what is cheap:
   `nsh package --target web` publishes it as `nsh-syntaxes.<digest>.bin` and names it in the page's `data`). The
   first block with a language asks for it (`syntax::load_async`, `nsh_core::runtime_data`), the page fetches it once
   and every block waiting is highlighted when it arrives. A page that cannot serve it keeps code plain (one warning).
+  syntect comes with it: what reads the syntaxes and parses code is behind the gate `nsh_feature_syntaxes`
+  (`syntax.rs`, `gated`, as where a link kit may leave it out), which a published app has in a side module.
 - In a streaming view a top-level code block whose tokens the built-in highlighter has at once keeps its frame
   (actions, scroll view) while its code arrives (`Cx::streaming_code`), as a streaming table keeps its grid. Its code
   is still one text, whose spans are three runs made again on their own (`highlight::CodeParts`): its lines in whole
