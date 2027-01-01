@@ -198,6 +198,21 @@ failed assertion's message, which a panic's abort would otherwise lose:
 CARGO_TARGET_WASM32_WASIP1_RUNNER="node $PWD/.github/ci/wasi-test.mjs" cargo test -p nsh-platform-web --target wasm32-wasip1 --lib -- --nocapture
 ```
 
+## nshs
+
+`nsh run | build | package --nshs --target web` type-checks the app with nshs before
+bundling it; the browser's engine still runs it, so there is no other runtime and no other `Player`. An app may then use
+what nshs's language adds to TypeScript (`{ [K in keyof point as …]: … }` as a value, `new Promise<T>()` with
+`fulfill` / `fail`, `reflect`): `nsh_nshs::check` gives back the modules that do as TypeScript with the same lines, and
+the bundler takes those in place of the files (`nsh_bundler::Checker`, `src/checked.rs`). They import a small module,
+`nshs/runtime`. Everything after that (JSX, tree shaking, chunks, hot reload) is the same; an app without any of it
+gives the same output as without `--nshs`.
+
+- The declarations are those the app has on the native nshs VM (`crates/nsh-nshs`), the UI sets' from the CLI's own
+  (`ui_sets()`), so an app is accepted or refused alike on both.
+- The dev server watches the files of types only, too. A type error shows as a build error and goes when it is fixed.
+- The checks nshs makes at run time are not there: a converted `any`, `JSON.parse<T>`, an index out of range.
+
 ## The CLI's web target
 
 `crates/nsh-cli/src/web.rs`. The CLI finds the runtimes as it finds the others (`runtime::web`, `WebKind::Browser` /

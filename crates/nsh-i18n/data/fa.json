@@ -38,6 +38,7 @@
     "weekdayFirst": true,
     "weekdaySep": " ",
     "dateTimeSep": "، ",
+    "dateTimeAt": " ساعت ",
     "names": {
       "months": [
         "ژانویه",

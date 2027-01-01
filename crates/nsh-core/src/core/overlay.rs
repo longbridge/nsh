@@ -93,8 +93,8 @@ pub(super) mod watch {
     /// The pointer coming and going, for all of a text that can be cut
     /// (`cut_text.rs`).
     pub(in crate::core) const CUT: u8 = 8;
-    /// The back button, for a dialog's root view an overlay hearing it is
-    /// shown in: the platform sends it there instead of closing the dialog.
+    /// The back button, for the root view (a window's, a dialog's) an
+    /// overlay hearing it is shown in: the platform sends it there first.
     pub(in crate::core) const BACK: u8 = 16;
 }
 
@@ -415,12 +415,10 @@ pub(super) struct Overlays {
     /// ([`Core::under_dialog`]), in id order: Escape is bound in each
     /// ([`escape_binding`]).
     pub(super) cancel: Vec<NodeId>,
-    /// The root views (the surface's, a dialog's) of the main window
-    /// ([`crate::ROOT_ID`]) one of those is shown in that hears the back
-    /// button too (it is not `OverlayProp::EscapeOnly`): each listens to
-    /// it, and gets it while it is the one in front. Back goes to the main
-    /// window only: the mobile surfaces have no other, and the desktops go
-    /// back in a window of the app's own without the root's `onBackPress`.
+    /// The root views (a window's, a dialog's) one of those is shown in
+    /// that hears the back button too (it is not `OverlayProp::EscapeOnly`):
+    /// each listens to it, and gets it while it is the one in front in its
+    /// window.
     pub(super) back: Vec<(Key, NodeId)>,
     /// The window whose top overlay listening to `onCancel` the keyboard
     /// focus is inside, on a view whose `captureKeys` (or an enabled
@@ -1580,8 +1578,7 @@ impl<M: TextEngine> Core<M> {
                     if !cancel.contains(&window) {
                         cancel.push(window);
                     }
-                    if window == crate::ROOT_ID
-                        && !state.escape_only
+                    if !state.escape_only
                         && let Ok(k) = self.key(host)
                     {
                         back.push((k, host));
@@ -2790,7 +2787,7 @@ impl<M: TextEngine> Core<M> {
     /// The top shown overlay of window `root` (its root node) listening
     /// to `onCancel`, not on its way out (`OverlayProp::Closing`), that no
     /// dialog is shown above ([`Self::under_dialog`]); for `back`, of the
-    /// root view `root` (the surface's or a dialog's), and not one that
+    /// root view `root` (a window's or a dialog's), and not one that
     /// hears only Escape (`OverlayProp::EscapeOnly`). The windows share one
     /// stack of shown overlays: those of the others are skipped.
     pub(super) fn top_cancel_overlay(&self, root: NodeId, back: bool) -> Option<Key> {
@@ -2846,9 +2843,9 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Escape pressed in window `root` (its root node), or the back button
-    /// when `back`, which the root view in front `root` heard (the
-    /// surface's, [`crate::ROOT_ID`], or a dialog's): `onCancel` of its top
-    /// overlay listening to it; whether one took it.
+    /// when `back`, which the root view in front `root` heard (a window's
+    /// or a dialog's): `onCancel` of its top overlay listening to it;
+    /// whether one took it.
     pub(super) fn overlay_cancel(&mut self, root: NodeId, back: bool) -> bool {
         let Some(key) = self.top_cancel_overlay(root, back) else {
             return false;

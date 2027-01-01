@@ -109,7 +109,7 @@ Events:
 |---|---|---|
 | `onLoadStart` | `WebViewNavigation` | A page started loading. |
 | `onLoad` | `WebViewNavigation` | A page finished loading. |
-| `onError` | `{ message, code? }` | Loading failed, the platform shows no web view (`code` `"ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"`), or the page's process ended (`code` `"ERR_NSH_WEBVIEW_TERMINATED"`); both below. |
+| `onError` | `{ message, code?, url? }` | Loading failed, a navigation was refused (`code` `"ERR_ACCESS_DENIED"`, its address in `url`), the platform shows no web view (`code` `"ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"`), or the page's process ended (`code` `"ERR_NSH_WEBVIEW_TERMINATED"`); the last two are below. |
 | `onNavigationStateChange` | `WebViewNavigation` | The URL, title, loading state or history changed. |
 | `onMessage` | `{ data: string }` | The page posted a message (below). |
 
@@ -396,7 +396,9 @@ serves several schemes gives them to the web views it shows first. A failed requ
 image's `error` event; `fetch` resolves with a response that is not `ok`), and a page loaded from HTML without a base
 URL can load the scheme's images but cannot `fetch` it or read it with `XMLHttpRequest`, since WebView2 lets no
 request with an `Origin` header through from that page's opaque origin; give such a page a base URL when its scripts
-read the scheme.
+read the scheme. HTML of more than about 1.5 MB without a base URL has an origin of its own there, and storage with it,
+both new each time the app loads the HTML: only the same page finds what it stored, after a reload. That stays on disk
+unless the web view is `incognito`. Shorter HTML has neither, so set a base URL when a page's scripts need them.
 
 ### Pages the app ships
 

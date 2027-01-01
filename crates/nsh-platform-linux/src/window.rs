@@ -1586,6 +1586,9 @@ fn set_attributes(surface: &Rc<Surface>, id: NodeId, diff: &WindowAttributes) {
     if let Some(view) = &view {
         apply(surface, &window, view.upcast_ref(), &full, diff);
     }
+    if diff.color_scheme.is_some() {
+        apply_scheme(surface, id);
+    }
     if diff.title_bar.is_some()
         || diff.frame.is_some()
         || diff.minimizable.is_some()
@@ -1616,7 +1619,8 @@ fn apply_scheme(surface: &Surface, id: NodeId) {
     else {
         return;
     };
-    let (add, remove) = if main_dark(surface) {
+    let dark = window_dark(surface, id);
+    let (add, remove) = if dark {
         ("nsh-dark", "nsh-light")
     } else {
         ("nsh-light", "nsh-dark")
@@ -1629,8 +1633,28 @@ fn apply_scheme(surface: &Surface, id: NodeId) {
         .get(&id)
         .and_then(|w| w.controls.clone());
     if let Some((start, end)) = controls {
-        controls_scheme(&start.controls(), main_dark(surface));
-        controls_scheme(&end.controls(), main_dark(surface));
+        controls_scheme(&start.controls(), dark);
+        controls_scheme(&end.controls(), dark);
+    }
+    // Its pages' backgrounds and the indicators shown in it.
+    if let Ok(nav) = surface.nav.try_borrow() {
+        nav.refresh_background(surface);
+    }
+    crate::scroll::scheme_changed(surface, &root);
+}
+
+/// Whether window `id` (its root node) shows dark: its own color scheme
+/// (`colorScheme`), else the app's. GTK's own drawing (its theme's header
+/// bar, dialogs and popovers) follows one scheme for the whole display.
+pub(crate) fn window_dark(surface: &Surface, id: NodeId) -> bool {
+    let own = surface
+        .windows
+        .borrow()
+        .get(&id)
+        .and_then(|w| w.attributes.color_scheme.flatten());
+    match own {
+        Some(scheme) => scheme == nsh_core::platform::ColorScheme::Dark,
+        None => crate::system::dark(surface),
     }
 }
 
@@ -1668,9 +1692,38 @@ fn hides_glyphs(controls: &gtk::WindowControls) -> bool {
     hidden
 }
 
-/// Whether the app's content is dark (its appearance).
+/// Whether the main window's content is dark: its own color scheme
+/// (`colorScheme`), else the app's.
 pub(crate) fn main_dark(surface: &Surface) -> bool {
-    crate::system::dark(surface)
+    let own = surface
+        .main_window
+        .borrow()
+        .attributes
+        .color_scheme
+        .flatten();
+    match own {
+        Some(scheme) => scheme == nsh_core::platform::ColorScheme::Dark,
+        None => crate::system::dark(surface),
+    }
+}
+
+/// Whether the content of the window `view` is in is dark: the main
+/// window's ([`main_dark`]) while no window of the app's own has a color
+/// scheme of its own, else its window's.
+pub(crate) fn view_dark(surface: &Surface, view: &NshView) -> bool {
+    match try_root_id(surface, view).filter(|_| own_schemes(surface)) {
+        Some(id) if id != ROOT_ID => window_dark(surface, id),
+        _ => main_dark(surface),
+    }
+}
+
+/// Whether a window of the app's own has a color scheme of its own.
+pub(crate) fn own_schemes(surface: &Surface) -> bool {
+    surface.windows.try_borrow().is_ok_and(|windows| {
+        windows
+            .values()
+            .any(|w| w.attributes.color_scheme.flatten().is_some())
+    })
 }
 
 /// The app's appearance changed: every window of its own follows.
@@ -1853,7 +1906,7 @@ fn update_header(surface: &Rc<Surface>, id: NodeId) {
         let controls = existing.unwrap_or_else(|| {
             let make = |pack: gtk::PackType, align: gtk::Align| {
                 let bar = ControlsBar::for_hidden_bar(pack, align);
-                controls_scheme(&bar.controls(), main_dark(surface));
+                controls_scheme(&bar.controls(), window_dark(surface, id));
                 overlay.add_overlay(&bar);
                 bar
             };
@@ -1865,7 +1918,7 @@ fn update_header(surface: &Rc<Surface>, id: NodeId) {
         for bar in [&controls.0, &controls.1] {
             let wc = bar.controls();
             wc.set_decoration_layout(Some(&layout));
-            controls_scheme(&wc, main_dark(surface));
+            controls_scheme(&wc, window_dark(surface, id));
         }
         place_controls(&window, &controls, title_bar);
         // Re-check theme artwork and re-measure once styled: the buttons'
@@ -1875,7 +1928,7 @@ fn update_header(surface: &Rc<Surface>, id: NodeId) {
         glib::idle_add_local_once(move || {
             let (window, controls) = again;
             if let Some(surface) = weak.upgrade() {
-                let dark = main_dark(&surface);
+                let dark = window_dark(&surface, id);
                 controls_scheme(&controls.0.controls(), dark);
                 controls_scheme(&controls.1.controls(), dark);
             }
@@ -3396,6 +3449,10 @@ pub(crate) fn main_attributes(surface: &Rc<Surface>, diff: &WindowAttributes) {
         window.set_title(Some(&crate::text::sanitize_nul(title)));
     }
     apply(surface, &window, surface.root.upcast_ref(), &full, diff);
+    if diff.color_scheme.is_some() {
+        // The main window's content, its controls and its menu bar.
+        crate::system::environment_applied(surface);
+    }
     if diff.pointer_events.is_some() {
         pass_pointer(surface, ROOT_ID);
     }

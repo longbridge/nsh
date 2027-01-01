@@ -362,6 +362,16 @@ impl ViewState {
         self.natives.get_or_insert_with(Box::default)
     }
 
+    /// Stop tracking the native without detaching it from its window.
+    pub(crate) fn untrack_native(&mut self, view: &NSView) {
+        if let Some(natives) = self.natives.as_deref_mut() {
+            natives.retain(|n| &*n.view != view);
+            if natives.is_empty() {
+                self.natives = None;
+            }
+        }
+    }
+
     /// Its descendant overflow bounds (`MountItem::Overflow`).
     pub(crate) fn overflow(&self) -> Option<Bounds<Points>> {
         self.overflow.as_deref().copied()
@@ -2069,10 +2079,11 @@ define_class!(
         fn set_frame_size(&self, size: CGSize) {
             // SAFETY: NSView's own resize.
             unsafe { msg_send![super(self), setFrameSize: size] }
-            // The root resized by its window or host (the rest also moves
-            // in [`NshView::place`]). One never in a hierarchy shows nothing
-            // by its own frame ([`NshView::clear_for_reuse`]).
-            if self.ivars().backed.get() {
+            // The root resized by its window or host. In a parent the frame
+            // that counts is the one [`NshView::place`] wrote, which tells
+            // its moves ([`NshView::sight_frame`]). One never in a hierarchy
+            // shows nothing by its own frame ([`NshView::clear_for_reuse`]).
+            if self.ivars().backed.get() && !self.ivars().parent_id.get().inside {
                 crate::sight::moved();
             }
             if let Some(surface) = self.surface() {
@@ -2587,6 +2598,11 @@ define_class!(
             // surface's root still hears it.
             if self.window().is_none() && !self.ivars().has_surface() {
                 return;
+            }
+            if let Ok(s) = self.ivars().state.try_borrow()
+                && let Some(input) = &s.input
+            {
+                crate::text_input::entered(input);
             }
             NshView(self.retain()).set_layer_geometry();
             NshView(self.retain()).rescale();
@@ -4095,8 +4111,8 @@ impl NshView {
     fn size_container(&self) {
         if let Some(c) = &*self.ivars().container.borrow() {
             let f = self.state().frame;
-            let origin = crate::scroll::bounds_origin(self);
-            let zoom = CGFloat::from(crate::scroll::zoom(self));
+            let (origin, zoom) = crate::scroll::snapped_origin(self);
+            let zoom = CGFloat::from(zoom);
             let frame = ns_rect(0.0, 0.0, f.size.width.0, f.size.height.0);
             c.setFrame(frame);
             c.setBounds(NSRect::new(
@@ -4111,31 +4127,27 @@ impl NshView {
         crate::scroll::update_fade(self);
     }
 
-    /// The origin of the container's bounds as AppKit has it: the last
-    /// committed scroll offset, possibly stale while the offset shows as
-    /// a layer transform.
-    pub(crate) fn container_bounds_origin(&self) -> (f32, f32) {
-        self.container_view().map_or((0.0, 0.0), |c| {
-            let o = c.bounds().origin;
-            (o.x as f32, o.y as f32)
-        })
-    }
-
-    /// Shows the scroll offset by translating the container layer's
-    /// sublayers `(dx, dy)` points: the pixels move without view geometry
-    /// changing, so AppKit walks no descendant geometry (`setBoundsOrigin`
-    /// invalidates every descendant's window geometry — focus, tracking
-    /// areas, cursor rects — each scroll step, which is the scroll jank).
+    /// Shows the content from `(x, y)`, snapped to the backing pixels, by
+    /// translating the container layer's sublayers from the committed
+    /// origin: the pixels move without view geometry changing, so AppKit
+    /// walks no descendant geometry (`setBoundsOrigin` invalidates every
+    /// descendant's window geometry — focus, tracking areas, cursor rects —
+    /// each scroll step, which is the scroll jank).
     /// [`NshView::commit_bounds`] syncs the views once it settles.
-    pub(crate) fn set_layer_scroll(&self, dx: f32, dy: f32) {
-        let Some(layer) = self.container_view().and_then(|c| c.layer()) else {
+    pub(crate) fn set_layer_scroll(&self, x: f32, y: f32) {
+        let Some(container) = self.container_view() else {
+            return;
+        };
+        let Some(layer) = container.layer() else {
             return;
         };
         let scale = self.backing_scale().max(1.0);
+        let committed = container.bounds().origin;
         let mut t = IDENTITY;
-        t.m41 = snap_to_scale(dx, scale);
-        t.m42 = snap_to_scale(dy, scale);
+        t.m41 = committed.x - snap_to_scale(x, scale);
+        t.m42 = committed.y - snap_to_scale(y, scale);
         layer.setSublayerTransform(t);
+        crate::scroll::snapped_to(self, scale);
     }
 
     /// Commits the scroll offset to the container's bounds origin (and the
@@ -4145,10 +4157,11 @@ impl NshView {
     /// they are there. The origin is snapped to the backing pixels, as the
     /// live transform is ([`NshView::set_layer_scroll`]): a content point
     /// is `zoom` points on screen.
-    pub(crate) fn commit_bounds(&self, x: f32, y: f32) {
+    pub(crate) fn commit_bounds(&self) {
         let c = self.ensure_container();
+        let ((x, y), zoom) = crate::scroll::origin_and_zoom(self);
         // In AppKit's floats: unzoomed, the bounds' size is the frame's.
-        let zoom = CGFloat::from(crate::scroll::zoom(self));
+        let zoom = CGFloat::from(zoom);
         let grid = self.backing_scale().max(1.0) * zoom;
         let size = c.frame().size;
         let bounds = NSRect::new(
@@ -4161,7 +4174,7 @@ impl NshView {
         if let Some(layer) = c.layer() {
             layer.setSublayerTransform(IDENTITY);
         }
-        crate::scroll::place_shifted(self);
+        crate::scroll::place_shifted(self, grid);
         // A fading-edge mask stays over the viewport the bounds moved to.
         crate::scroll::update_fade(self);
     }
@@ -5361,6 +5374,9 @@ impl NshView {
         };
         if layer.sublayerTransform() != t {
             layer.setSublayerTransform(t);
+            if self.has_waiting() {
+                crate::sight::moved();
+            }
         }
     }
 
@@ -5428,11 +5444,17 @@ impl NshView {
         views: Option<&FxHashMap<NodeId, NshView>>,
     ) {
         let rect = self.placed_rect_in(parent);
-        self.ivars().layer_shifted.set(false);
+        // It showed at its shift until now, whatever its frame says.
+        if self.ivars().layer_shifted.replace(false) && self.has_waiting() {
+            crate::sight::moved();
+        }
         let leaf = self.is_leaf_layer();
-        let root = !leaf && {
+        let (root, inputs) = if leaf {
+            (false, false)
+        } else {
             let s = self.state();
-            s.id == ROOT_ID && self.ivars().has_surface()
+            let root = s.id == ROOT_ID && self.ivars().has_surface();
+            (root, s.input_count != 0)
         };
         let window_root = !leaf && self.ivars().has_window();
         let current = if root || window_root {
@@ -5450,7 +5472,9 @@ impl NshView {
                 self.ns().setFrame(rect);
             }
             self.ivars().ns_frame.set(rect);
-            crate::sight::moved();
+            if inputs || self.reveals(current, rect) {
+                crate::sight::moved();
+            }
             if !leaf {
                 self.size_container();
                 crate::native::resized(self);
@@ -5480,6 +5504,18 @@ impl NshView {
             }
         }
         self.place_layer(shows);
+    }
+
+    /// Whether its frame going from `from` to `to` can bring into sight what
+    /// waits in it. A new size alone moves nothing inside: it shows more of
+    /// the view itself, or of what the view clips. The content of a list
+    /// that grows at its end uncovers none of the rows above.
+    fn reveals(&self, from: NSRect, to: NSRect) -> bool {
+        self.has_waiting()
+            && (from.origin != to.origin || self.is_stale() || self.ivars().unplaced.get() || {
+                let s = self.state();
+                s.clips() || s.live.is_some() || self.has_glass_content()
+            })
     }
 
     /// Shows its shift (a sticky cell's) by its layer's position alone,
@@ -6921,6 +6957,19 @@ impl NshView {
         view.setFrame(container_frame(self, rect));
     }
 
+    /// Move an already raised pad without changing its stacking order.
+    pub(crate) fn place_raised(&self, view: &NSView, rect: Bounds<Points>) {
+        if let Some(n) = self
+            .state_mut()
+            .natives_mut()
+            .iter_mut()
+            .find(|n| &*n.view == view)
+        {
+            n.rect = rect;
+        }
+        view.setFrame(container_frame(self, rect));
+    }
+
     /// Where a native raised directly above `anchor`, one of its children,
     /// lives: the node's container, or for an overlay of this root view
     /// moved into a panel of its own (`crate::popup`), the panel's host,
@@ -6994,15 +7043,7 @@ impl NshView {
 
     /// Stops hosting `view`.
     pub(crate) fn remove_native(&self, view: &NSView) {
-        {
-            let mut s = self.state_mut();
-            if let Some(natives) = s.natives.as_deref_mut() {
-                natives.retain(|n| &*n.view != view);
-                if natives.is_empty() {
-                    s.natives = None;
-                }
-            }
-        }
+        self.state_mut().untrack_native(view);
         if self.hosts(view) {
             view.removeFromSuperview();
         }
@@ -7015,12 +7056,7 @@ impl NshView {
     pub(crate) fn forget_native(&self, view: &NSView) -> bool {
         let forgotten = match self.0.ivars().state.try_borrow_mut() {
             Ok(mut s) => {
-                if let Some(natives) = s.natives.as_deref_mut() {
-                    natives.retain(|n| &*n.view != view);
-                    if natives.is_empty() {
-                        s.natives = None;
-                    }
-                }
+                s.untrack_native(view);
                 true
             }
             Err(_) => false,
@@ -7103,7 +7139,11 @@ impl NshView {
         if self.ivars().ns_hidden.get() == hidden && self.ns().isHidden() == hidden {
             return;
         }
-        // `viewDidHide` / `viewDidUnhide` tell `sight` it moved.
+        // `viewDidHide` / `viewDidUnhide` tell `sight` it moved, but not of
+        // a view AppKit has in no window, nor of a leaf.
+        if self.has_waiting() {
+            crate::sight::moved();
+        }
         self.ivars().ns_hidden.set(hidden);
         self.ns().setHidden(hidden);
         if !hidden {
@@ -7341,7 +7381,7 @@ impl crate::sight::Tree for Views {
 
 /// Rounds a scroll offset in points to the display's physical backing grid so
 /// stacked cell fills stay pixel-aligned while scrolling and once committed.
-fn snap_to_scale(offset: f32, scale: CGFloat) -> CGFloat {
+pub(crate) fn snap_to_scale(offset: f32, scale: CGFloat) -> CGFloat {
     let scale = scale.max(1.0);
     (offset as CGFloat * scale).round() / scale
 }
@@ -7399,15 +7439,9 @@ mod tests {
     }
 
     #[test]
-    fn scroll_offsets_snap_to_backing_pixels_consistently_across_commit() {
+    fn scroll_offsets_snap_to_backing_pixels() {
         assert_eq!(snap_to_scale(-14.37, 2.0), -14.5);
         assert_eq!(snap_to_scale(14.37, 2.0), 14.5);
-        // Live delta (`committed - origin`) plus committed origin stays identical
-        // to the snapped target when `commit_bounds` drops the transform.
-        let committed = snap_to_scale(10.12, 2.0);
-        let target: f32 = 24.37;
-        let live_dx = snap_to_scale(committed as f32 - target, 2.0);
-        assert_eq!(committed - live_dx, snap_to_scale(target, 2.0));
     }
 
     #[test]

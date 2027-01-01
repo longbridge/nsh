@@ -23,11 +23,17 @@ final class Skew {
 
     /** The transform of {@code view} in its parent, its skew included; not to be changed. */
     static Matrix matrix(View view) {
-        float skew = of(view);
-        if (skew == 0) return view.getMatrix();
-        Matrix matrix = new Matrix(view.getMatrix());
-        matrix.preSkew(skew, 0, view.getPivotX(), view.getPivotY());
+        if (of(view) == 0) return view.getMatrix();
+        Matrix matrix = new Matrix();
+        preConcat(view, matrix);
         return matrix;
+    }
+
+    /** Preconcats {@code to} with the transform of {@code view} in its parent, its skew included. */
+    static void preConcat(View view, Matrix to) {
+        to.preConcat(view.getMatrix());
+        float skew = of(view);
+        if (skew != 0) to.preSkew(skew, 0, view.getPivotX(), view.getPivotY());
     }
 
     /**

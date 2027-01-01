@@ -32,7 +32,7 @@
 use super::{
     Core, Key, Kind, NO_KEY, ScrollState, dirty,
     list::{Outer, PendingScroll, StickyRange, ignored, push_pending, replay},
-    prop_bit, scroll_axis_range,
+    prop_bit, scroll_axis_range, scroll_to_offset,
 };
 use crate::{
     ListViewport,
@@ -188,6 +188,11 @@ impl Asked {
             Some((to, _)) => clamp_bounds(to + self.by, bounds),
             None => at + self.by,
         }
+    }
+
+    /// Whether it goes to an offset, not only by some.
+    pub(super) fn is_absolute(&self) -> bool {
+        self.to.is_some()
     }
 
     /// Where `at` shows once the instant asked scroll is applied: an
@@ -920,6 +925,37 @@ impl<M: TextEngine> Core<M> {
         };
         issue(state, scroll);
         if !state.dependents.is_empty() {
+            self.dependents_dirty(key);
+        }
+        if self.drag.is_active() {
+            self.bump_drag_geo();
+        }
+    }
+
+    /// Notes a `ScrollTo` of scroll view `key` as it is mounted. The view
+    /// goes where that puts it, not back to an edge, unless a key asked for
+    /// one since.
+    #[inline]
+    pub(super) fn scroll_sent(&mut self, key: Key, at: (f32, f32), animated: bool) {
+        let node = &mut self.nodes[key as usize];
+        let ends = node.events.contains(EventKind::ScrollEnd);
+        let Some(scroll) = node.scroll.as_deref_mut() else {
+            return;
+        };
+        if scroll.asked.is_none() || scroll.key_target().is_none() {
+            scroll.edge = None;
+        }
+        let offset = if scroll.horizontal { at.0 } else { at.1 };
+        let issued = scroll.issued.wrapping_add(1);
+        scroll.issued = issued;
+        scroll.target = Some((issued, scroll_to_offset(scroll, at)));
+        scroll.landing = ends.then(|| Box::new(Landing::new(issued, offset)));
+        let dependents = !scroll.dependents.is_empty();
+        if dependents || !scroll.pending.is_empty() {
+            let to = PendingScroll::To { offset, animated };
+            push_pending(&mut scroll.pending, issued, to);
+        }
+        if dependents {
             self.dependents_dirty(key);
         }
         if self.drag.is_active() {

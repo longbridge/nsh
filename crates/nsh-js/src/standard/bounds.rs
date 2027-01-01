@@ -291,6 +291,17 @@ fn range<'js>(array: &Object<'js>) -> Result<View<'js>> {
     })
 }
 
+/// A number of [`copy`] that is no integer from 0, `None` for `undefined`: as
+/// if omitted. Not inlined: few calls have one.
+#[cold]
+#[inline(never)]
+fn other_number<'js>(cx: &Ctx<'js>, value: Value<'js>) -> Result<Option<usize>> {
+    if value.is_undefined() {
+        return Ok(None);
+    }
+    usize::from_js(cx, value).map(Some)
+}
+
 /// `buffer.copy(target[, targetStart[, sourceStart[, sourceEnd]]])`. In
 /// place of LLRT's, which may not copy within one buffer.
 fn copy<'js>(
@@ -314,7 +325,13 @@ fn copy<'js>(
     }
     let mut given = [None; 3];
     for (i, number) in numbers.0.into_iter().enumerate() {
-        let number = usize::from_js(&cx, number)?;
+        let number = match number.as_int() {
+            Some(n) if n >= 0 => n as usize,
+            _ => match other_number(&cx, number)? {
+                Some(n) => n,
+                None => continue,
+            },
+        };
         if let Some(slot) = given.get_mut(i) {
             *slot = Some(number);
         }
@@ -672,6 +689,8 @@ mod tests {
               [() => letters().copy(letters(), 7), '0'],
               [() => letters().copy(letters(), 0, 4, 2), '0'],
               [() => letters().copy(letters(), 0, 7), 'RangeError:undefined'],
+              [() => { const b = letters(); return [b.copy(b, undefined, 2, undefined), b]; }, '4,cdefef'],
+              [() => { const b = letters(); return [b.copy(b, 2, undefined, 4), b]; }, '4,ababcd'],
               [() => Buffer.prototype.copy.length, '1'],
             ",
         );

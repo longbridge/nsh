@@ -347,7 +347,7 @@ fn android_runtimes(root: &Path, out: &Path, named: bool) -> anyhow::Result<()> 
     }
     let abis: Vec<String> = android::ABIS.iter().map(|a| a.to_string()).collect();
     for (dev, name) in [(false, "release"), (true, "dev")] {
-        let built = android::build(true, dev, &abis, false, !dev, None)?;
+        let built = android::build(true, dev, false, &abis, false, !dev, None)?;
         let dest = out.join("runtime/android").join(name);
         copy(&built.join("classes.dex"), &dest.join("classes.dex"))?;
         for abi in &abis {

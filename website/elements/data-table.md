@@ -234,8 +234,8 @@ Style the range with `selectionFill` and `selectionOutline`. The table uses `row
 
 ## Keyboard
 
-Pressing the table, or reaching it with Tab (macOS, the web), gives it the keyboard until another press, the focus
-moving elsewhere or `blur()`; `focus()` gives it from the app. The table is one stop of Tab: when cells select, Tab moves
+Pressing the table, or reaching it with Tab (macOS, the web), gives it the keyboard until the focus moves
+elsewhere or `blur()`; `focus()` gives it from the app. The table is one stop of Tab: when cells select, Tab moves
 through them and leaves the table after the last one (Shift+Tab before the first); otherwise Tab moves on out of the
 table. Escape gives the keyboard and the focus back. Its columns' resize handles take the pointer only, in a terminal too, where a handle shows its line while the pointer is on it and a title's sort is one glyph (`▲`, `▼`, `↕` unsorted).
 
@@ -416,7 +416,9 @@ cells in view only, with a `DataTableCell`: `row`, `column`, `key`, `text` (the 
 The app looks up its own data by `row`: a cell in view is drawn again when any field of its row changes, those no
 column shows included. The views it draws take presses and the pointer as views outside the table do:
 `onPress`, `hover:` classes, `onMouseEnter` / `onMouseMove` / `onMouseLeave`, and with `classes.row` set to `"group"`
-the `group-hover:` classes of the row under the pointer. `renderHeaderCell` draws a title across its cell, told a `DataTableHeaderCell`:
+the `group-hover:` classes of the row under the pointer. What the views hold themselves (the text typed in an `Input`,
+the focus) goes with its row once that is a few rows out of view: keep what must last in the app's data, by `row`.
+`renderHeaderCell` draws a title across its cell, told a `DataTableHeaderCell`:
 `column`, `key`, `title`, `sort` (the direction, or none) and `selected`.
 
 ```tsx
@@ -441,6 +443,9 @@ own. In Rust, set `column.render_cell = Some(Renderer::new(|cell: &DataTableCell
 A view with `onPress` in a cell (a copy button) gets the presses on it, and the table then neither selects the row nor
 reports `onRowPress`; a press elsewhere in the cell selects as usual. While the pointer is down on it, its `active:`
 classes apply, and the `group-active:` classes in it; they end when a scroll or a range selection takes the pointer.
+
+When a [scroll view](./scroll.md#zooming) zooms the table, the button takes presses and hovers where you see it.
+At 2× zoom, pressing 10 points from its left edge gives `position.x = 5`. `pagePosition` stays in root view points.
 
 `fontFamily` and `fontSize` (default `14`) set the font of the cells, which the table also measures texts in to fit
 columns. Where a column's `cellClass`, `positiveClass`, `negativeClass` or the `cellClasses` change how the text looks
