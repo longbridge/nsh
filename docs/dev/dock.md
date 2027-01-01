@@ -162,7 +162,7 @@ dock keeps its tree and its size, and reopening restores both.
 The area never exceeds its bounds: its root clips and takes no minimum size from its content, a dock shows at its
 `size` clamped to what the area leaves it (at most the area minus the center's 100 points, as `gpui-base` clamps),
 the docks shrink with the rest when even that does not fit, and the splits' minimum sizes yield when the area is
-smaller than their sum. Every handle (split and dock edge) is `splitter`, labeled by `handleAccessibilityLabel`. By default the bottom
+smaller than their sum. Every handle (split and dock edge) is `splitter`, labeled by `handleAccessibilityLabel`. A dock edge exposes its size and the limits from `DockSizing`. Screen reader steps change the size by 10 points without triggering drag-to-close. The edge shares the panel divider's desktop Tab and arrow bindings. Arrows move the edge in screen coordinates, so the trailing and bottom docks grow on a move towards the start. By default the bottom
 dock sits beneath the center's column, between the left and right docks, as in `gpui-base`; `bottomDockSpan`
 (`BottomDockSpan`, `gpui-base`'s `DockArea::set_bottom_dock_span`) puts it beneath one side dock as well, or both
 (`dock_area.rs` `regions`: a row of the regions above it in its column). It is a prop, not part of the layout or the
