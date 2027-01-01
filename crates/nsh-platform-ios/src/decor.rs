@@ -1246,35 +1246,79 @@ pub(crate) fn size_animation(layer: &CALayer) -> Option<Retained<CABasicAnimatio
     newest_animation(layer, |key| key.hasPrefix(ns_string!("bounds.size")))
 }
 
-/// How many seconds later than its begin time says `surface`, the animation of
-/// the size of `layer`, runs at `now`, by the size it shows. `None`: that
-/// does not tell, as at its very start, with another one beside it or of a
-/// spring.
-pub(crate) fn runs_late_by(layer: &CALayer, surface: &CABasicAnimation, now: f64) -> Option<f64> {
-    let keys = layer.animationKeys()?.to_vec();
-    let sizes = |key: &Retained<NSString>| key.hasPrefix(ns_string!("bounds.size"));
-    if !surface.isAdditive()
-        || surface.downcast_ref::<CASpringAnimation>().is_some()
-        || keys.iter().filter(|key| sizes(key)).count() != 1
-    {
-        return None;
+/// What the probe moves, in points: the blur of a shadow, by less than shows.
+const PROBE: f64 = 0.01;
+
+fn probe_key() -> &'static NSString {
+    ns_string!("nshProbe")
+}
+
+/// What the running probe of `layer` starts from.
+pub(crate) fn probe(layer: &CALayer) -> Option<f64> {
+    // SAFETY: a plain getter.
+    let probe = unsafe { layer.animationForKey(probe_key()) }?;
+    let from = probe.downcast::<CABasicAnimation>().ok()?.fromValue()?;
+    Some(from.downcast::<NSNumber>().ok()?.as_f64())
+}
+
+pub(crate) fn remove_probe(layer: &CALayer) {
+    layer.removeAnimationForKey(probe_key());
+}
+
+/// Whether a probe can tell how `surface`, the animation of the size of
+/// `layer`, runs: not with another one beside it, or of a spring.
+pub(crate) fn can_probe(layer: &CALayer, surface: &CABasicAnimation) -> bool {
+    let keys = layer.animationKeys().map(|keys| keys.to_vec());
+    let sizes = |key: &&Retained<NSString>| key.hasPrefix(ns_string!("bounds.size"));
+    surface.isAdditive()
+        && surface.downcast_ref::<CASpringAnimation>().is_none()
+        && keys.iter().flatten().filter(sizes).count() == 1
+}
+
+/// Runs a copy of `surface`, the animation of the size of `layer`, from
+/// `begin` on beside it, for [`probe_ahead`] to compare the two.
+pub(crate) fn add_probe(layer: &CALayer, surface: &CABasicAnimation, begin: f64) {
+    // SAFETY: CAAnimation conforms to NSCopying; the copy is ours.
+    let probe: Retained<CABasicAnimation> = unsafe { msg_send![surface, copy] };
+    probe.setKeyPath(Some(ns_string!("shadowRadius")));
+    probe.setBeginTime(begin);
+    // The other way than the one it replaces, which may still show.
+    let from = self::probe(layer).map_or(PROBE, |from| -from);
+    // SAFETY: numbers for a radius; UIKit's delegate is told of its own.
+    unsafe {
+        probe.setFromValue(Some(&NSNumber::new_f64(from)));
+        probe.setToValue(Some(&NSNumber::new_f64(0.0)));
+        probe.setDelegate(None);
     }
+    layer.addAnimation_forKey(&probe, Some(probe_key()));
+}
+
+/// How many seconds the probe of `layer` is ahead of `surface`. Both are read
+/// from one copy of what the layer shows: no clock says for when that is. And
+/// how far `surface` is there, from 0 to 1, to tell one copy from the next.
+/// `None` while either is at one of its ends, where it does not tell.
+pub(crate) fn probe_ahead(layer: &CALayer, surface: &CABasicAnimation) -> Option<(f64, f64)> {
+    let start = self::probe(layer)?;
     let from = surface.fromValue()?.downcast::<NSValue>().ok()?;
     let from = from.get_size()?;
     // SAFETY: the presentation copy is only read.
-    let shown = unsafe { layer.presentationLayer() }?.bounds().size;
-    let to = layer.bounds().size;
+    let shown = unsafe { layer.presentationLayer() }?;
+    let (size, to) = (shown.bounds().size, layer.bounds().size);
     let (from, left) = if from.width.abs() > from.height.abs() {
-        (from.width, shown.width - to.width)
+        (from.width, size.width - to.width)
     } else {
-        (from.height, shown.height - to.height)
+        (from.height, size.height - to.height)
     };
-    let done = 1.0 - left / from;
-    if from.abs() < 1.0 || !(0.0005..0.9995).contains(&done) {
-        return None;
-    }
     let [p1, p2] = control_points(&*surface.timingFunction()?);
-    Some((now - surface.beginTime() - time_of(done, p1, p2) * surface.duration()).clamp(0.0, 0.1))
+    let time = |left: f64| {
+        let done = 1.0 - left;
+        (0.0005..0.9995)
+            .contains(&done)
+            .then(|| time_of(done, p1, p2))
+    };
+    let probe = time((shown.shadowRadius() - layer.shadowRadius()) / start)?;
+    let at = time(left / from)?;
+    Some(((probe - at) * surface.duration(), at))
 }
 
 /// The two control points of `curve` between its ends.
@@ -1646,6 +1690,35 @@ mod tests {
         let curve = CAMediaTimingFunction::functionWithControlPoints(0.42, 0.0, 0.58, 1.0);
         let points = control_points(&curve).map(|p| p.map(|v| v as f32));
         assert_eq!(points, [[0.42, 0.0], [0.58, 1.0]]);
+    }
+
+    #[test]
+    fn a_probe_tells_itself_from_the_one_before() {
+        let layer = CALayer::new();
+        let resize = |key: &NSString| {
+            let animation = CABasicAnimation::animationWithKeyPath(Some(ns_string!("bounds.size")));
+            animation.setAdditive(true);
+            layer.addAnimation_forKey(&animation, Some(key));
+            animation
+        };
+        let surface = resize(ns_string!("bounds.size"));
+        assert_eq!(probe(&layer), None);
+        assert!(can_probe(&layer, &surface));
+        add_probe(&layer, &surface, 1.0);
+        assert_eq!(probe(&layer), Some(PROBE));
+        add_probe(&layer, &surface, 2.0);
+        assert_eq!(probe(&layer), Some(-PROBE));
+        // Not one of the animations of the size itself.
+        let newest = size_animation(&layer).and_then(|a| a.keyPath());
+        assert_eq!(newest.as_deref(), Some(ns_string!("bounds.size")));
+        remove_probe(&layer);
+        assert_eq!(probe(&layer), None);
+
+        let spring = CASpringAnimation::animationWithKeyPath(Some(ns_string!("bounds.size")));
+        spring.setAdditive(true);
+        assert!(!can_probe(&layer, &spring), "a spring has no curve");
+        resize(ns_string!("bounds.size-2"));
+        assert!(!can_probe(&layer, &surface), "two sizes show as one");
     }
 
     #[test]

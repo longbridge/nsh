@@ -524,16 +524,19 @@ struct SurfaceResize {
     batches: u32,
     /// The moves of the current batch: of a position, and of a size.
     moves: Option<[SurfaceMove; 2]>,
-    /// How much later than it says the surface's animation runs
-    /// ([`crate::decor::runs_late_by`]).
+    /// How much later than it says the surface's animation runs, in seconds.
     late_by: f64,
-    /// The layers and keys of the moves added since the animation was
-    /// committed and before `late_by` is certain.
-    unsettled: RefCell<Vec<(Retained<CALayer>, Retained<NSString>)>>,
-    /// Set once `late_by` is certain.
-    certain: bool,
-    /// Runs from the first batch after the commit until then.
+    /// How many frames in a row have shown `late_by` to be right.
+    steady: u8,
+    /// How far the surface was in the last of them.
+    seen: f64,
+    /// Runs until `late_by` is certain ([`Mounter::surface_frame`]).
     link: Option<crate::animation::Link>,
+    /// The layers and keys of the moves that may still need another start:
+    /// those of batches after the animation was committed, while `link` runs.
+    unsettled: RefCell<Vec<(Retained<CALayer>, Retained<NSString>)>>,
+    /// Whether those of the current batch do.
+    late: bool,
 }
 
 /// A move along with the surface, which each layer gets a copy of.
@@ -556,6 +559,7 @@ impl SurfaceResize {
             0.0 => 0.0,
             begin => begin + self.late_by,
         };
+        self.late = begin != 0.0 && self.link.is_some();
         let ends = [
             ("position", NSValue::new(CGPoint::ZERO)),
             ("bounds.size", NSValue::new(CGSize::ZERO)),
@@ -583,28 +587,52 @@ impl SurfaceResize {
 
     /// Core Animation may start an animation some milliseconds after the begin
     /// time it keeps, and decides that in the first frames. What is committed
-    /// together starts together; the moves of a later batch are told here.
-    fn settle(&mut self, root: &CALayer, surface: &CABasicAnimation, now: f64) {
+    /// together starts together; the moves of a later batch are told here,
+    /// after a probe that was late too. True once the start is certain.
+    fn settle(&mut self, root: &CALayer, surface: &CABasicAnimation, now: f64) -> bool {
+        /// Frames in step that make it certain.
+        const STEADY: u8 = 3;
         let begin = surface.beginTime();
-        if let Some(late_by) = crate::decor::runs_late_by(root, surface, now)
-            && (late_by - self.late_by).abs() > 0.001
-        {
-            self.late_by = late_by;
-            for (layer, key) in self.unsettled.borrow().iter() {
-                // SAFETY: a plain getter.
-                let Some(running) = (unsafe { layer.animationForKey(key) }) else {
-                    continue;
-                };
-                // SAFETY: CAAnimation conforms to NSCopying; the copy is ours.
-                let moved: Retained<CAAnimation> = unsafe { objc2::msg_send![&running, copy] };
-                crate::decor::dated_back(&moved, begin + late_by, now);
-                layer.addAnimation_forKey(&moved, Some(key));
-            }
+        if begin == 0.0 {
+            return false;
         }
+        if !crate::decor::can_probe(root, surface) {
+            // A spring, or one turn over another, is followed as it says.
+            return true;
+        }
+        if crate::decor::probe(root).is_none() {
+            crate::decor::add_probe(root, surface, begin + self.late_by);
+            return false;
+        }
+        let Some((ahead, at)) = crate::decor::probe_ahead(root, surface) else {
+            return now - begin > surface.duration();
+        };
+        if ahead.abs() < 0.0005 {
+            // Two frames may read the same copy.
+            if at != self.seen {
+                self.steady += 1;
+            }
+            self.seen = at;
+            return self.steady == STEADY;
+        }
+        self.steady = 0;
+        self.late_by += ahead;
+        let begin = begin + self.late_by;
+        crate::decor::add_probe(root, surface, begin);
+        for (layer, key) in self.unsettled.borrow().iter() {
+            // SAFETY: a plain getter.
+            let Some(running) = (unsafe { layer.animationForKey(key) }) else {
+                continue;
+            };
+            // SAFETY: CAAnimation conforms to NSCopying; the copy is ours.
+            let moved: Retained<CAAnimation> = unsafe { objc2::msg_send![&running, copy] };
+            crate::decor::dated_back(&moved, begin, now);
+            layer.addAnimation_forKey(&moved, Some(key));
+        }
+        false
     }
 
     fn settled(&mut self) {
-        self.certain = true;
         self.link = None;
         self.unsettled.take();
     }
@@ -678,7 +706,7 @@ impl SurfaceResize {
             // SAFETY: a point for a position, a size for a size.
             unsafe { m.animation.setFromValue(Some(off)) };
             layer.addAnimation_forKey(&m.animation, Some(&m.key));
-            if self.link.is_some() {
+            if self.late {
                 let added = (layer.clone(), m.key.clone());
                 self.unsettled.borrow_mut().push(added);
             }
@@ -1818,18 +1846,26 @@ impl Mounter {
     /// little later, outside that animation: until it ends, they move along
     /// with it.
     pub(crate) fn resizes(&mut self, from: CGSize) {
-        let to = self
-            .ui_view(nsh_core::ROOT_ID)
-            .map_or(from, |root| root.bounds().size);
+        let root = self.ui_view(nsh_core::ROOT_ID);
+        let to = root.as_ref().map_or(from, |root| root.bounds().size);
+        if let Some(root) = root {
+            // Of a turn before this one.
+            crate::decor::remove_probe(&root.layer());
+        }
+        // SAFETY: the target answers it, taking the link.
+        let link = unsafe { crate::animation::Link::new(&self.target, sel!(surfaceFrame:)) };
+        link.set_running(true);
         self.resizing = Some(Box::new(SurfaceResize {
             reach: CGSize::new(from.width.max(to.width), from.height.max(to.height)),
             // The moves of a turn before this one may still run.
             batches: self.resizing.as_ref().map_or(0, |resize| resize.batches),
             moves: None,
             late_by: 0.0,
+            steady: 0,
+            seen: 0.0,
+            link: Some(link),
             unsettled: RefCell::default(),
-            certain: false,
-            link: None,
+            late: false,
         }));
     }
 
@@ -1848,40 +1884,29 @@ impl Mounter {
         };
         let now = layer.convertTime_fromLayer(objc2_quartz_core::CACurrentMediaTime(), None);
         let begin = surface.beginTime();
-        // Later batches leave it to the link, which reads what shows now.
-        if begin != 0.0 && !resize.certain && resize.link.is_none() {
-            resize.settle(&layer, &surface, now);
-            // SAFETY: the target answers it, taking the link.
-            let link = unsafe { crate::animation::Link::new(&self.target, sel!(surfaceFrame:)) };
-            link.set_running(true);
-            resize.link = Some(link);
-        }
         if begin == 0.0 || now - begin - resize.late_by < surface.duration() {
             resize.next_batch(&surface, now);
             self.resizing = Some(resize);
         }
     }
 
-    /// The display link of moves whose start is not certain yet. What the
-    /// surface shows is up to date here; within a batch it is as old as the
-    /// turn of the run loop.
+    /// The display link of a resize whose start is not certain yet
+    /// ([`SurfaceResize::settle`]).
     pub(crate) fn surface_frame(&mut self) {
-        /// More than the first frames take, in seconds.
-        const CERTAIN: f64 = 0.05;
         let root = self.ui_view(nsh_core::ROOT_ID).map(|root| root.layer());
         let Some(resize) = self.resizing.as_deref_mut() else {
             return;
         };
-        if let Some(root) = root
-            && let Some(surface) = crate::decor::size_animation(&root)
+        let Some(root) = root else {
+            return resize.settled();
+        };
+        let now = root.convertTime_fromLayer(objc2_quartz_core::CACurrentMediaTime(), None);
+        if crate::decor::size_animation(&root)
+            .is_none_or(|surface| resize.settle(&root, &surface, now))
         {
-            let now = root.convertTime_fromLayer(objc2_quartz_core::CACurrentMediaTime(), None);
-            resize.settle(&root, &surface, now);
-            if now - surface.beginTime() <= CERTAIN {
-                return;
-            }
+            crate::decor::remove_probe(&root);
+            resize.settled();
         }
-        resize.settled();
     }
 
     /// Whether a new frame of view `id` moves along with the surface's
