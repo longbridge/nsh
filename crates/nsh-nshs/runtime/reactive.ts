@@ -363,12 +363,13 @@ export function caughtFor(from: Owner | null, error: Error): boolean {
   return true;
 }
 
-/** What the running computation ran threw `error`, and it goes on without:
- * what that made goes, and `error` where the computation's own would. */
+/** What the current owner ran threw `error`, and it goes on without: what
+ * that made goes, and `error` where a computation's own would. */
 export function failed(error: Error): void {
   const c = owner;
-  if (c !== null) clean(c);
+  // (Before what its cleanups throw.)
   if (!caughtFor(c, error) && uncaught === null) uncaught = error;
+  if (c !== null) clean(c);
 }
 
 /** Runs `fn` in a batch, for a listener made under `from`: what it (or an

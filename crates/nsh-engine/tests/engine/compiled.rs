@@ -2875,24 +2875,26 @@ fn values_too_long_or_nested_in_themselves_are_refused_when_decoded() {
 }
 
 const COMPUTED_THAT_THREW: &str = r#"
-import { computed, mount, signal, Text, View } from "nsh";
+import { computed, linkedSignal, mount, signal, Text, View } from "nsh";
 
 const missing = signal(true);
 const open = signal(false);
 function Part() {
-  const value = computed(() => {
+  const read = () => {
     if (missing()) throw new Error("nothing to show yet");
     return "shown";
-  });
-  return <Text>{`value ${value()}`}</Text>;
+  };
+  const value = computed(read);
+  const linked = linkedSignal(read);
+  return <Text>{`value ${value()} ${linked()}`}</Text>;
 }
 setTimeout(() => open.set(true), 0);
 setTimeout(() => missing.set(false), 50);
 mount(() => <View><If when={open()}><Part /></If></View>);
 "#;
 
-/// What reads a `computed` whose first run threw follows it once it gives
-/// a value.
+/// What reads a `computed` or a `linkedSignal` whose first run threw follows
+/// it once it gives a value.
 #[test]
 fn a_computed_whose_first_run_threw_is_followed() {
     let (_engine, rx) = start_app(COMPUTED_THAT_THREW);
@@ -2900,7 +2902,7 @@ fn a_computed_whose_first_run_threw_is_followed() {
     let mut shown = Vec::new();
     while let Ok(batch) = rx.recv_deadline(deadline) {
         shown.extend(texts(&batch));
-        if shown.iter().any(|t| t == "value shown") {
+        if shown.iter().any(|t| t == "value shown shown") {
             return;
         }
     }

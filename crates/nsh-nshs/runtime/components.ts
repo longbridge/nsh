@@ -315,13 +315,13 @@ class ComponentHost {
         let update: ((f: any, value: any, spread: boolean) => void) | null = null;
         try {
           update = once ? renderedOnce(holder, f, value) : renderedEach(holder, f, value, spread);
-        } finally {
-          // (Empty when `f` threw: the core does not measure the row the
-          // holder is for before it is there.)
-          if (update === null) dispose();
-          insertBefore(this.node, holder, null);
-          this.renders.set(slot, new Rendered(holder, dispose, inline, update));
+        } catch (e) {
+          failed(e);
         }
+        // (Empty when `f` threw: the core does not measure the row the
+        // holder is for before it is there.)
+        insertBefore(this.node, holder, null);
+        this.renders.set(slot, new Rendered(holder, dispose, inline, update));
       });
     });
   }
