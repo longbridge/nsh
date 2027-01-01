@@ -851,11 +851,11 @@ view reads: `cellMinWidth`, `resizable`, `lastColumnResizable`, `fullWidth`), `t
   `js/tables.rs`.
 - Formats: Markdown reads GFM pipe tables (the first row as header cells, short rows filled) and HTML blocks
   starting with `<table` (through `DomParser`); it writes a pipe table when the table has a header row of header cells
-  only, no merged cells and one paragraph of text per cell (with no line feed before its end and no carriage return in
-  code), and the table's HTML on one line otherwise, which reads back as it was (tables are not among
-  `MarkdownFormat::losses`). As in a details summary, character references preserve line breaks in the HTML, including
-  blank lines in code blocks. Plain text writes a row as a line of
-  tab-separated cells.
+  only, no merged cells and one paragraph of text per cell. Character references for LF and CR keep soft breaks
+  within the row. A code span reads references literally, so a line ending inside one requires HTML.
+  The writer emits other tables as one line of HTML. As in a details summary, character references keep line
+  breaks in preformatted text, including blank lines in code blocks. `MarkdownFormat::losses` omits table nodes
+  in both formats. Plain text writes each row as a line of tab-separated cells.
 
 Not ported yet: pasting cells into tables (prosemirror-tables' `clipCells` / `insertCells`; pasting into a cell
 selection replaces the cells' content through the `replace` hook). Column resizing is the view's (above), not a

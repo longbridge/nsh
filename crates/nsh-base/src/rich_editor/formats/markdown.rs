@@ -34,10 +34,9 @@
 //!
 //! Tables (the schema's types with table roles, `tables::table_role`)
 //! read from GFM pipe tables, the first row as header cells, and from
-//! HTML `<table>` blocks. A table GFM can express (a header row of header
-//! cells, no merged cells, each cell one paragraph without a line feed
-//! before its end) is written as a pipe table; any other is written as
-//! its HTML, which reads back as it was.
+//! HTML `<table>` blocks. A pipe table needs a header row, no merged cells
+//! and one paragraph of text per cell. Character references keep soft
+//! breaks in the row. A line ending inside a code span requires HTML.
 //!
 //! Collapsible details blocks (`details` with `detailsSummary`,
 //! `detailsContent` and `open`, `rich_editor::details`) read from paired
@@ -1731,15 +1730,22 @@ impl Writer<'_> {
                 }
                 let mut text = self.inline(paragraph.content(), None);
                 // Two single-byte searches avoid decoding every character in a long cell.
-                if text.contains('\n') {
+                let has_lf = text.contains('\n');
+                let has_cr = text.contains('\r');
+                // A code span reads references literally. A break elsewhere
+                // in the same cell can still use a reference.
+                if (has_lf || has_cr)
+                    && paragraph.content().children().iter().any(|run| {
+                        run.marks().iter().any(|m| m.ty.name() == self.names.code)
+                            && run.text().is_some_and(|s| s.contains(['\r', '\n']))
+                    })
+                {
                     return None;
                 }
-                // A carriage return would end the row. A reference keeps it,
-                // but not in a code span, which reads it as text.
-                if text.contains('\r') {
-                    if text.contains('`') {
-                        return None;
-                    }
+                if has_lf {
+                    text = text.replace('\n', LINE_FEED_REFERENCE);
+                }
+                if has_cr {
                     text = text.replace('\r', "&#13;");
                 }
                 if i == 0 {
@@ -4634,7 +4640,23 @@ mod tests {
     }
 
     #[test]
-    fn a_carriage_return_in_a_cell_does_not_split_the_table() {
+    fn pipe_tables_keep_soft_breaks_in_header_and_body_cells() {
+        let md = concat!(
+            "| **one&#10;two** | H |\n",
+            "| --- | --- |\n",
+            "| a&#13;&#10;b | 1  2 |\n",
+            "| `x\\|y` a&#10;b | c&#10;&#10;d |\n",
+        );
+        let (doc, out) = round_trip_in(crate::rich_editor::tables::test_util::schema(), md);
+        let table = doc.child(0);
+        assert_eq!(table.child(0).child(0).text_content(), "one\ntwo");
+        assert_eq!(table.child(1).child(0).text_content(), "a\r\nb");
+        assert_eq!(table.child(1).child(1).text_content(), "1  2");
+        assert_eq!(out, md);
+    }
+
+    #[test]
+    fn line_endings_in_a_cell_do_not_split_the_table() {
         use crate::rich_editor::tables::test_util::{schema, table, td, tr};
         let f = MarkdownFormat::default();
         let schema = schema();
@@ -4643,7 +4665,8 @@ mod tests {
             ("a\rb\n", vec![], "| a&#13;b&#10; | H |\n"),
             ("a\rb", vec![], "| a&#13;b | H |\n"),
             // A code span reads a reference as text, so the table is HTML.
-            ("a\rb", vec![code], "<table"),
+            ("a\rb", vec![code.clone()], "<table"),
+            ("a\nb", vec![code], "<table"),
         ] {
             let row = |children: Vec<Node>, last: &str| {
                 let cell = |children: Vec<Node>| {

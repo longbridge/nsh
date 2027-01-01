@@ -1082,9 +1082,11 @@ The commands, each a helper of `nsh/base`:
   `setRowHeight({ row, height })` size them (`null` sizes them to their content). These take `table`, the position
   before a table, to act on a table other than the selection's.
 
-Tables read from and write to HTML (`<table>` with `<th>` / `<td>`, `colspan`, `rowspan` and `data-colwidth`) and
-Markdown: a table with a header row whose cells are each one paragraph is a GFM pipe table, and any other table is
-written as its HTML. Code blocks in cells keep their line breaks when you save and reopen the Markdown.
+RichEditor reads and writes tables in HTML (`<table>` with `<th>` / `<td>`, `colspan`, `rowspan` and `data-colwidth`)
+and Markdown. In Markdown, a GFM pipe table keeps soft breaks in cell text when you save and reopen it.
+RichEditor uses this format for tables with a header row, no merged cells and one paragraph of text per cell.
+It writes other tables as HTML, including tables with a line break inside inline code.
+Code blocks in cells keep their line breaks.
 In plain text a row is a line of its cells separated by tabs.
 
 ## Accessibility
