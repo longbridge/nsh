@@ -2896,9 +2896,9 @@ struct UnhintedCopies {
 }
 
 impl UnhintedCopies {
-    /// More than the fonts an app draws with at a time. An animated font size
-    /// makes one every frame, which goes again by itself.
-    const MOST: usize = 32;
+    /// More than the fonts an app draws with at a time, and than the sizes of a
+    /// font size animation that plays again and again.
+    const MOST: usize = 128;
 
     fn keep(&mut self, font: &pango::Font) {
         match self.recent.iter().rposition(|(of, _)| of == font) {
@@ -3002,10 +3002,53 @@ pub(crate) struct DrawnText {
     /// The glyphs in opaque colors, the mask of `backgroundClip: "text"`,
     /// built on first draw.
     mask: OnceCell<Option<gsk::RenderNode>>,
+    /// Where it was last in a frame, which every draw asks for.
+    placed: Cell<Placed>,
     /// Selection geometry reused across redraws, including selectable views.
     selection_rects: RefCell<Vec<Bounds<Points>>>,
     /// The selection of selectable text, kept across new content.
     selection: Option<Rc<Selection>>,
+}
+
+/// What a text's lines have to do with the frame of its view: it changes only
+/// with that frame.
+#[derive(Clone, Copy)]
+struct Placed {
+    /// The top of the text in the frame, and the frame's height.
+    frame: (f32, f32),
+    /// [`layout_vertical_overflow`].
+    overflow: (f32, f32),
+    /// [`edge_lines`].
+    edges: (f32, f32),
+}
+
+impl Default for Placed {
+    fn default() -> Self {
+        Self {
+            frame: (f32::NAN, f32::NAN),
+            overflow: (0.0, 0.0),
+            edges: (f32::INFINITY, f32::INFINITY),
+        }
+    }
+}
+
+impl DrawnText {
+    /// Its [`Placed`] in a frame `height` tall.
+    #[inline]
+    fn placed(&self, layout: &LinuxLayout, height: f32) -> Placed {
+        let top = self.content.origin.y.0;
+        let placed = self.placed.get();
+        if placed.frame == (top, height) {
+            return placed;
+        }
+        let placed = Placed {
+            frame: (top, height),
+            overflow: layout_vertical_overflow(&self.text, layout, top, height),
+            edges: edge_lines(&self.text, layout, top, height),
+        };
+        self.placed.set(placed);
+        placed
+    }
 }
 
 /// A text view's new content.
@@ -3042,6 +3085,7 @@ pub(crate) fn set(
         roomy: OnceCell::new(),
         shadowed: OnceCell::new(),
         mask: OnceCell::new(),
+        placed: Cell::default(),
         selection_rects: RefCell::new(Vec::new()),
         selection,
     });
@@ -3074,7 +3118,7 @@ pub(crate) fn overflow(state: &ViewState) -> (f32, f32, f32) {
         return (0.0, 0.0, 0.0);
     };
     let (origin, size) = (drawn.content.origin, state.frame.size);
-    let (above, below) = layout_vertical_overflow(&drawn.text, layout, origin.y.0, size.height.0);
+    let (above, below) = drawn.placed(layout, size.height.0).overflow;
     let beside = layout_icon_overflow(layout, origin.x.0, size.width.0);
     (above.ceil(), below.ceil(), beside)
 }
@@ -3107,32 +3151,50 @@ pub(crate) fn background_overflow(state: &ViewState) -> (f32, f32, f32) {
 pub(crate) fn clip_room(state: &ViewState) -> Option<(f32, f32)> {
     let drawn = state.text.as_ref()?;
     let layout = drawn.layout.downcast::<LinuxLayout>()?;
-    let (first, last) = (layout.lines.first()?, layout.lines.last()?);
-    let (y, height) = (drawn.content.origin.y.0, state.frame.size.height.0);
-    let above = y + first.info.y.0;
-    let below = height - (y + last.info.y.0 + last.info.height.0);
-    if above < -1.0 || below < -1.0 || (above >= 1.0 && below >= 1.0) {
-        return None;
-    }
+    let (above, below) = drawn.placed(layout, state.frame.size.height.0).edges;
     // Glyphs are about as tall as their font size: from a quarter more on, a line
     // holds what hinting adds. The room goes on to half more, where the clip then
     // holds the whole text node and GSK can drop it. Continuous corners are drawn
     // in pieces, which it would only make larger.
-    let size = (drawn.text.spans.iter()).fold(0.0, |most: f32, s| most.max(s.style.font_size.0));
     let most = if state.style.continuous_corners {
         1.25
     } else {
         1.5
     };
-    let tight = |line: &Line| line.info.height.0 < size * most;
-    let borders = state.borders();
-    let widths = borders.widths.to_array();
-    let room = |gap: f32, line: &Line, side: usize| {
-        let free = gap < 1.0 && tight(line) && widths[side].0 <= 0.0;
+    if above >= most && below >= most {
+        return None;
+    }
+    let widths = state.style.borders.widths.to_array();
+    let room = |line: f32, side: usize| {
+        let free = line < most && widths[side].0 <= 0.0;
         if free { HINTED_INK } else { 0.0 }
     };
-    let (above, below) = (room(above, first, 0), room(below, last, 2));
-    ((above > 0.0 || below > 0.0) && !drawn.text.has_backgrounds()).then_some((above, below))
+    let (above, below) = (room(above, 0), room(below, 2));
+    (above > 0.0 || below > 0.0).then_some((above, below))
+}
+
+/// How many times as high as the largest font size the lines at the top and the
+/// bottom edge of a frame are, for [`clip_room`]: infinite for none there, and for
+/// a text that shows something other than glyphs past the frame.
+fn edge_lines(text: &AttributedText, layout: &LinuxLayout, top: f32, height: f32) -> (f32, f32) {
+    let none = (f32::INFINITY, f32::INFINITY);
+    let (Some(first), Some(last)) = (layout.lines.first(), layout.lines.last()) else {
+        return none;
+    };
+    let above = top + first.info.y.0;
+    let below = height - (top + last.info.y.0 + last.info.height.0);
+    if above < -1.0 || below < -1.0 || (above >= 1.0 && below >= 1.0) || text.has_backgrounds() {
+        return none;
+    }
+    let size = (text.spans.iter()).fold(0.0, |most: f32, s| most.max(s.style.font_size.0));
+    let edge = |gap: f32, line: &Line| {
+        if gap < 1.0 && size > 0.0 {
+            line.info.height.0 / size
+        } else {
+            f32::INFINITY
+        }
+    };
+    (edge(above, first), edge(below, last))
 }
 
 /// No less than the most of [`overflow`], for a view that may be skipped.
@@ -3144,8 +3206,7 @@ pub(crate) fn most_overflow(state: &ViewState) -> f32 {
     let Some(layout) = drawn.layout.downcast::<LinuxLayout>() else {
         return 0.0;
     };
-    let (top, height) = (drawn.content.origin.y.0, state.frame.size.height.0);
-    let (above, below) = layout_vertical_overflow(&drawn.text, layout, top, height);
+    let (above, below) = drawn.placed(layout, state.frame.size.height.0).overflow;
     above.max(below).max(layout.icon_overhang).ceil()
 }
 
@@ -3161,30 +3222,36 @@ fn layout_vertical_overflow(
     top: f32,
     height: f32,
 ) -> (f32, f32) {
-    let (mut above, mut below) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
-    let (mut first, mut last) = (None, 0);
-    for (i, line) in layout.lines.iter().enumerate() {
-        // Only of lines whose box or baseline is in the frame: a box too
-        // short for its text still cuts the lines past it. The box counts too
-        // because a `lineHeight` well under the font's puts the baseline at
-        // its bottom, which rounding to pixels leaves outside the frame: up
-        // to a point, so a box may pass the frame by as much.
+    // Only of lines whose box or baseline is in the frame: a box too
+    // short for its text still cuts the lines past it. The box counts too
+    // because a `lineHeight` well under the font's puts the baseline at
+    // its bottom, which rounding to pixels leaves outside the frame: up
+    // to a point, so a box may pass the frame by as much.
+    let shows = |line: &Line| {
         let (y, baseline) = (top + line.info.y.0, top + line.baseline);
         let boxed = y >= -1.0 && y + line.info.height.0 <= height + 1.0;
-        if !boxed && !(0.0..=height).contains(&baseline) {
+        boxed || (0.0..=height).contains(&baseline)
+    };
+    let (mut above, mut below) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+    let mut cuts = false;
+    for line in &layout.lines {
+        if !shows(line) {
+            cuts = true;
             continue;
         }
-        first = first.or(Some(i));
-        last = i;
+        let baseline = top + line.baseline;
         for run in &layout.runs[line.runs.clone()] {
             above = above.max(run.font.extents.0 - baseline);
             below = below.max(baseline + run.font.extents.1 - height);
         }
     }
     // No room for hinting towards a line that is cut: it would show there.
-    let room = |cut: bool| if cut { 0.0 } else { HINTED_INK };
-    above = (above + room(first != Some(0))).max(0.0);
-    below = (below + room(last + 1 < layout.lines.len())).max(0.0);
+    let room = |end: Option<&Line>| {
+        let cut = cuts && !end.is_some_and(shows);
+        if cut { 0.0 } else { HINTED_INK }
+    };
+    above = (above + room(layout.lines.first())).max(0.0);
+    below = (below + room(layout.lines.last())).max(0.0);
     let underlined = || text.spans.iter().filter(|s| s.style.decoration.underline);
     if underlined().next().is_some() {
         // The font's line: its bottom below the baseline, a point more for
@@ -3483,7 +3550,7 @@ fn build(
     // GSK looks up what it measures a hinted font with whenever the font changes.
     // In a text that goes back and forth between fonts (regular and bold), that is
     // at every run: its nodes are made font by font, in `text_nodes`.
-    let same = |a: &Run, b: &Run| Arc::ptr_eq(&a.font.desc, &b.font.desc);
+    let same = |a: &Run, b: &Run| a.font.desc == b.font.desc;
     let changes = layout.runs.windows(2).filter(|w| !same(&w[0], &w[1]));
     let changes = changes.take(3).count();
     // Whether a font comes again after another one.
@@ -3514,7 +3581,7 @@ fn build(
     }
     let mut pieces = Vec::new();
     for (index, run) in layout.runs.iter().enumerate() {
-        let known = (fonts.iter()).position(|f| Arc::ptr_eq(f.desc, &run.font.desc));
+        let known = (fonts.iter()).position(|f| *f.desc == run.font.desc);
         let font_index = known.unwrap_or_else(|| {
             let font = main_font(&run.font.desc);
             let map = font.as_ref().filter(|_| changes > 1);
@@ -6672,7 +6739,7 @@ mod tests {
         MAIN_FONTS.with_borrow_mut(|fonts| *fonts = None);
         let kept = || MAIN_FONTS.with_borrow(|f| f.as_ref().unwrap().unhinted.recent.len());
         let desc = |size: usize| Arc::from(format!("sans-serif {size}px"));
-        for size in 10..110 {
+        for size in 10..210 {
             main_font(&desc(size)).expect("a font");
             main_font(&desc(10)).expect("a font");
         }
