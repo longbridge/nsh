@@ -1034,7 +1034,7 @@ impl<M: TextEngine> Core<M> {
         let mut cut_from = f32::NAN;
         // The text's own maximum cuts one, and whether all are as wide as they
         // would be without it.
-        let (mut limited, mut fit) = (false, true);
+        let (mut limited, mut fit, mut grew) = (false, true, false);
         // Whether other views are in it than before, or in another order.
         let mut others = old.len() != keys.len();
         for (i, &a) in keys.iter().enumerate() {
@@ -1060,8 +1060,13 @@ impl<M: TextEngine> Core<M> {
                 // up to its own maximum.
                 let grows = block_layout.filter(|_| width.is_some_and(|w| had_need <= w));
                 let text = grows.map(|l| (key, l));
-                let mut laid = self.layout_attachment(a, layout, width, text, f32::NAN);
+                // Beside one the text gets wider with, a percentage is of the
+                // width it then has: until it is laid out, as in a new text.
+                let own = grew && fit && self.layout.inline_box(layout).takes_share;
+                let within = width.filter(|_| !own);
+                let mut laid = self.layout_attachment(a, layout, within, text, f32::NAN);
                 let (mut wider, mut room) = (laid.grown.is_some(), laid.grown.flatten());
+                grew |= wider;
                 if room.is_some() && laid.needs.is_infinite() {
                     let l = self.layout.unrounded_layout(layout);
                     laid.needs = l.size.width + l.margin.horizontal_axis_sum();
@@ -1120,7 +1125,9 @@ impl<M: TextEngine> Core<M> {
             }
             if limited {
                 cx.attachments_fit = fit;
-                if let Some(room) = width {
+                // One that is hidden is not laid out now: what is around it may
+                // be another by the time it shows.
+                if let Some(room) = width.filter(|&w| !hidden || !stay || had_need <= w) {
                     // Those that stay are as they would be in it, if it is no
                     // less than they need. Else all are fitted again.
                     let need = match stay {
@@ -1129,6 +1136,11 @@ impl<M: TextEngine> Core<M> {
                         }
                         true => need.max(had_need),
                         false => need,
+                    };
+                    let need = if !fit && self.takes_shares(keys) {
+                        f32::NAN
+                    } else {
+                        need
                     };
                     let cx = self.text_cx(l);
                     (cx.cut, cx.attachments_need) = (Cut::Widened, need);
@@ -1181,13 +1193,16 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Forgets what cut `keys`, the attachments of text block `key`, its own
-    /// width or maximum, if its style has neither any longer: all are laid out
-    /// again at their own widths, as those of a new text. Returns false if it
-    /// has one.
+    /// width or maximum, if its style has neither any longer and it is as wide
+    /// as its content: all are laid out again at their own widths, as those of
+    /// a new text. Returns false if it has one, or its width from outside.
     #[inline(never)]
     fn forget_lost_limit(&mut self, key: Key, layout: LayoutId, keys: &[Key]) -> bool {
         let style = self.layout.style(layout);
-        if !style.max_size.width.is_auto() || !style.size.width.is_auto() {
+        if !style.max_size.width.is_auto()
+            || !style.size.width.is_auto()
+            || !self.layout.width_from_content(layout)
+        {
             return false;
         }
         for &a in keys {
@@ -1201,6 +1216,15 @@ impl<M: TextEngine> Core<M> {
         cx.laid_out = None;
         self.mark(key, dirty::TEXT_MOUNT);
         true
+    }
+
+    /// Whether one of `keys`, the attachments of a text, has a percentage of the
+    /// text's width.
+    fn takes_shares(&self, keys: &[Key]) -> bool {
+        keys.iter().any(|&a| {
+            let layout = self.nodes[a as usize].layout.expect("attachment layout");
+            self.layout.inline_box(layout).takes_share
+        })
     }
 
     /// The width of the widest of `keys`, the attachments of a text whose
@@ -1250,7 +1274,7 @@ impl<M: TextEngine> Core<M> {
     /// its final layout with them, in another round of this commit. Kept out of
     /// `flush_text`, which all texts go through: few have views in them.
     #[inline(never)]
-    pub(super) fn fit_attachments(&mut self, key: Key, width: f32) -> bool {
+    pub(super) fn fit_attachments(&mut self, key: Key, mut width: f32) -> bool {
         let Some(l) = self.nodes[key as usize].layout else {
             return false;
         };
@@ -1269,7 +1293,16 @@ impl<M: TextEngine> Core<M> {
         if cx.cut == Cut::Widened {
             cx.cut = Cut::Around;
             let widest = std::mem::replace(&mut cx.attachments_need, f32::INFINITY);
-            if widest <= width {
+            if widest.is_nan() {
+                // One is cut, without which the text is as wide as its maximum
+                // lets it be: the percentages of the others are of that.
+                let limit = self.content_limit(l);
+                width = if limit.is_finite() {
+                    limit.max(width)
+                } else {
+                    width
+                };
+            } else if widest <= width {
                 if cx.attachments_fit {
                     cx.attachment_width = width;
                 } else {

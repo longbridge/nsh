@@ -861,6 +861,125 @@ fn a_view_that_changes_with_its_text_takes_the_room_there_is() {
     }
 }
 
+/// A view whose width gets a percentage of the text's takes it of the width that
+/// the text has with the view beside it, which changes in the same commit.
+#[test]
+fn a_percentage_beside_a_view_that_widens_its_text_is_of_the_wider_text() {
+    // The classes of the text and of both views.
+    type Step = [&'static str; 3];
+    let shown = |around: &str, step: &Step, labels: [&str; 2]| {
+        let mut c = Core::new(LongestLine, size_pt(320.0, 480.0));
+        let mut ops = Vec::new();
+        ops.extend(create(1000, Tag::View, around));
+        ops.extend(create(TEXT, Tag::Text, ""));
+        ops.extend(labelled(20, labels[0]));
+        ops.extend([raw(50, " after"), insert(TEXT, 50)]);
+        ops.extend(labelled(30, labels[1]));
+        ops.extend(classes(step));
+        ops.extend([insert(1000, TEXT), insert(ROOT_ID, 1000)]);
+        apply(&mut c, ops);
+        let batch = settled(&mut c);
+        (c, batch)
+    };
+    fn classes(step: &Step) -> [Op; 3] {
+        let text = format!("text-[10px] {}", step[0]);
+        [
+            class_op(TEXT, &text),
+            class_op(20, step[1]),
+            class_op(30, step[2]),
+        ]
+    }
+    let several = "a label on several lines";
+    for (around, was, now, labels) in [
+        // One is cut: it is of all that the text may take.
+        (
+            "items-center w-[110px]",
+            ["max-w-full px-[10%]", "", "max-w-full"],
+            ["max-w-full", "px-8 mx-1", "w-1/2"],
+            ["hello world", "hello"],
+        ),
+        (
+            "items-start w-[130px]",
+            ["px-2", "my-1", "my-1"],
+            ["max-w-[90px] px-3", "border-2", "w-1/2"],
+            [several, "hello world"],
+        ),
+        // Neither is: it is of what both leave the text.
+        (
+            "items-start w-[130px] border-2",
+            ["max-w-[80px] px-2 box-content", "max-w-[80px]", ""],
+            ["max-w-full border-2", "px-2", "w-1/2"],
+            ["hello world and more", "hello world and more"],
+        ),
+        (
+            "items-start w-[90px] px-2",
+            ["absolute max-w-full px-3", "border-2", ""],
+            ["absolute max-w-full", "mr-3 -ml-1", "w-1/2"],
+            ["hello world", "hi"],
+        ),
+    ] {
+        let (mut c, mut sent) = shown(around, &was, labels);
+        apply(&mut c, classes(&now).into());
+        sent.items.extend(settled(&mut c).items);
+        let (_, fresh) = shown(around, &now, labels);
+        for id in [TEXT, 20, 22, 30, 32] {
+            let what = format!("{around:?} {now:?} {id}");
+            assert_eq!(frame(&sent, id), frame(&fresh, id), "{what}");
+        }
+    }
+}
+
+/// A text that got less room while it was hidden does not lay out its view in
+/// that once it shows without the maximum that was of it.
+#[test]
+fn a_view_that_changes_in_a_hidden_text_is_not_cut_once_it_shows() {
+    let long = LABELS[4];
+    let shown = |text: &str, view: &str, label: &str, both: bool| {
+        let mut c = Core::new(LongestLine, size_pt(320.0, 480.0));
+        let mut ops = Vec::new();
+        ops.extend(create(1000, Tag::View, "items-end w-[160px]"));
+        ops.extend(create(TEXT, Tag::Text, &format!("text-[10px] {text}")));
+        ops.extend(labelled(20, label));
+        ops.push(class_op(20, view));
+        if both {
+            ops.extend(labelled(30, "a label on several lines"));
+        }
+        ops.extend([insert(1000, TEXT), insert(ROOT_ID, 1000)]);
+        apply(&mut c, ops);
+        let batch = settled(&mut c);
+        (c, batch)
+    };
+    let (mut c, mut sent) = shown("absolute max-w-full", "mr-3 -ml-1", "a", true);
+    for ops in [
+        vec![class_op(TEXT, "text-[10px] absolute max-w-full hidden")],
+        vec![class_op(1000, "items-end w-[50px]")],
+        vec![Op::SetText {
+            id: 24,
+            text: long.into(),
+        }],
+        vec![
+            class_op(TEXT, "text-[10px] line-clamp-1 hidden"),
+            Op::Remove {
+                parent: TEXT,
+                child: 30,
+            },
+        ],
+        vec![
+            class_op(TEXT, "text-[10px] line-clamp-1"),
+            class_op(20, "px-8 mx-1"),
+        ],
+    ] {
+        apply(&mut c, ops);
+        sent.items.extend(settled(&mut c).items);
+    }
+    let (mut fresh, mut want) = shown("line-clamp-1", "px-8 mx-1", long, false);
+    apply(&mut fresh, vec![class_op(1000, "items-end w-[50px]")]);
+    want.items.extend(settled(&mut fresh).items);
+    for id in [TEXT, 20, 22] {
+        assert_eq!(frame(&sent, id), frame(&want, id), "{id}");
+    }
+}
+
 /// A label that grows while the box around its text does is cut by what a view
 /// beside the text leaves it, not by all of that box.
 #[test]
