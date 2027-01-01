@@ -801,7 +801,7 @@ fn a_removed_item_whose_ref_the_app_keeps_leaves_its_group_and_menu() {
     let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 11);
+    assert_eq!(results.len(), 12);
 }
 
 #[test]
