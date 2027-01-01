@@ -428,7 +428,7 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// The view `item` of the batch gives the keyboard focus to.
-    fn focused_by(&self, item: &MountItem) -> Option<Key> {
+    pub(super) fn focused_by(&self, item: &MountItem) -> Option<Key> {
         match item {
             MountItem::Command {
                 id,

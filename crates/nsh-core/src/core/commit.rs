@@ -171,6 +171,9 @@ impl<M: TextEngine> Core<M> {
             self.send_zoom_sources();
         }
         self.ready_focused();
+        if !self.replacements.is_empty() {
+            self.pair_replaced_inputs();
+        }
         if std::mem::take(&mut self.disabled_focus) {
             self.blur_disabled_input();
         }
