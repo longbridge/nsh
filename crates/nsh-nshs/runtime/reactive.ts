@@ -412,6 +412,9 @@ function settleRound(): void {
     flush();
   }
   if (edits.length > 0) rewrite();
+  // (Or the last views made would be kept until others are.)
+  made = null;
+  held = null;
   const e = uncaught;
   if (e !== null) {
     uncaught = null;
