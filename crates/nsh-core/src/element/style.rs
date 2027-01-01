@@ -806,10 +806,6 @@ impl Declaration {
 struct Entries(Option<Rc<Vec<(Variant, Declaration)>>>);
 
 impl Entries {
-    fn with_capacity(capacity: usize) -> Self {
-        Self(Some(Rc::new(Vec::with_capacity(capacity))))
-    }
-
     fn as_slice(&self) -> &[(Variant, Declaration)] {
         self.0.as_deref().map_or(&[], Vec::as_slice)
     }
@@ -838,10 +834,6 @@ impl Entries {
         } else {
             entries.push(entry);
         }
-    }
-
-    fn extend_from_slice(&mut self, entries: &[(Variant, Declaration)]) {
-        self.vec().extend_from_slice(entries);
     }
 
     fn vec(&mut self) -> &mut Vec<(Variant, Declaration)> {
@@ -887,7 +879,7 @@ fn push_before_given(entries: &mut Vec<(Variant, Declaration)>, entry: (Variant,
 }
 
 /// A declaration of the old style that changed ([`StyleRefinement::paint_only_patch`]).
-/// Inline, as [`changed_new`]: each is called from three places there, and
+/// Inline, as [`changed_new`]: each is called from two places there, and
 /// out of line each call costs more than its work.
 #[inline(always)]
 fn changed_old(
@@ -1057,7 +1049,40 @@ clip_path_handles!(ClipInset: Reactive, Signal, Memo, ReadSignal, Prop);
 
 /// A bound part of a style: it adds its declarations to a style, reading
 /// the signals it binds (run again when they change).
-pub(crate) type BoundStyle = Rc<dyn Fn(&mut StyleRefinement)>;
+pub(crate) type BoundStyle = Rc<dyn BoundPart>;
+
+/// What a [`BoundStyle`] does.
+pub(crate) trait BoundPart {
+    /// Adds its declarations to `style`.
+    fn run(&self, style: &mut StyleRefinement);
+
+    /// Whether they are a style prop's ([`Variant::given`]). Answered by
+    /// its type: the parts are in a list per element, and this takes no
+    /// room in it.
+    fn given(&self) -> bool;
+}
+
+/// A [`BoundPart`] of the element's own, or of a style prop (`GIVEN`).
+struct Bound<F, const GIVEN: bool>(F);
+
+impl<F: Fn(&mut StyleRefinement), const GIVEN: bool> BoundPart for Bound<F, GIVEN> {
+    fn run(&self, style: &mut StyleRefinement) {
+        (self.0)(style)
+    }
+
+    fn given(&self) -> bool {
+        GIVEN
+    }
+}
+
+/// `f` as a bound part, a style prop's when `given`.
+fn bound_part(given: bool, f: impl Fn(&mut StyleRefinement) + 'static) -> BoundStyle {
+    if given {
+        Rc::new(Bound::<_, true>(f))
+    } else {
+        Rc::new(Bound::<_, false>(f))
+    }
+}
 
 /// An element's styles, in order (later declarations win). Built by the
 /// [`Styled`] methods; `.active(|s| …)` and the like hand a fresh one to
@@ -1158,13 +1183,42 @@ impl StyleRefinement {
     ) {
         match value.into_reactive() {
             Reactive::Static(v) => apply(self, v),
-            Reactive::Bound(f) => self.bound.push(Rc::new(move |s| apply(s, f()))),
+            Reactive::Bound(f) => {
+                let part = move |s: &mut StyleRefinement| apply(s, f());
+                self.add_bound(Rc::new(Bound::<_, false>(part)))
+            }
         }
     }
 
     /// Adds a bound part.
     pub(crate) fn bind(&mut self, part: impl Fn(&mut StyleRefinement) + 'static) {
-        self.bound.push(Rc::new(part));
+        self.add_bound(Rc::new(Bound::<_, false>(part)));
+    }
+
+    /// Adds a bound part applying in `variant`: a style prop's when the
+    /// variant is.
+    pub(crate) fn bind_as(
+        &mut self,
+        variant: Variant,
+        part: impl Fn(&mut StyleRefinement) + 'static,
+    ) {
+        self.add_bound(bound_part(variant.given(), part));
+    }
+
+    /// Adds `part`, the element's own before a style prop's, as their
+    /// declarations are ([`Entries::push`]): they resolve in the order the
+    /// declarations go in.
+    fn add_bound(&mut self, part: BoundStyle) {
+        if !part.given() && self.bound.last().is_some_and(|p| p.given()) {
+            let at = self
+                .bound
+                .iter()
+                .rposition(|p| !p.given())
+                .map_or(0, |at| at + 1);
+            self.bound.insert(at, part);
+        } else {
+            self.bound.push(part);
+        }
     }
 
     /// Whether it has bound parts.
@@ -1182,29 +1236,44 @@ impl StyleRefinement {
     }
 
     /// The style now: the static declarations, then the bound parts' (read
-    /// in the running computation, which subscribes to them). An element's
-    /// own bound declarations go in before a style prop's static ones
-    /// ([`Entries::push`]).
+    /// in the running computation, which subscribes to them), in the order
+    /// they win in: the element's own static and bound declarations, then a
+    /// style prop's static and bound ones.
     pub(crate) fn resolved(&self) -> StyleRefinement {
         // Without bound parts it is the static part, shared. With them, a
         // copy with room for one declaration a part, the usual count: a
         // style is kept as long as its element.
-        let entries = if self.bound.is_empty() {
-            self.entries.clone()
-        } else {
-            let mut entries = Entries::with_capacity(self.entries.len() + self.bound.len());
-            entries.extend_from_slice(&self.entries);
-            entries
-        };
+        if self.bound.is_empty() {
+            return StyleRefinement {
+                entries: self.entries.clone(),
+                names: self.names.clone(),
+                bound: Vec::new(),
+            };
+        }
+        // Copied before it is shared: no copy-on-write check for it. A bound
+        // declaration of the element's own goes in before a style prop's
+        // static ones ([`Entries::push`]); a style prop's bound parts are last
+        // ([`Self::add_bound`]).
+        let mut entries = Vec::with_capacity(self.entries.len() + self.bound.len());
+        entries.extend_from_slice(self.entries.as_slice());
         let mut out = StyleRefinement {
-            entries,
+            entries: Entries(Some(Rc::new(entries))),
             names: self.names.clone(),
             bound: Vec::new(),
         };
         for part in &self.bound {
-            part(&mut out);
+            part.run(&mut out);
         }
         out
+    }
+
+    /// `f`'s declarations while hovered: what an element's `hover` adds,
+    /// for a style of its own.
+    #[cfg(test)]
+    pub(crate) fn hovered(f: impl FnOnce(StyleRefinement) -> StyleRefinement) -> StyleRefinement {
+        let mut style = StyleRefinement::default();
+        style.extend_as(Variant::HOVER, f(StyleRefinement::default()));
+        style
     }
 
     /// Whether it holds the same declarations as `other`, not a copy.
@@ -1306,9 +1375,10 @@ impl StyleRefinement {
         // its index is only valid in `self.names`.
         let group = (variant.group != 0).then(|| self.names[variant.group as usize - 1]);
         for part in other.bound {
-            self.bound.push(Rc::new(move |s| {
+            let given = variant.given() || part.given();
+            self.add_bound(bound_part(given, move |s| {
                 let mut inner = StyleRefinement::default();
-                part(&mut inner);
+                part.run(&mut inner);
                 let mut variant = variant;
                 if let Some(name) = group {
                     variant.group = s.name(name);
@@ -1388,21 +1458,10 @@ impl StyleRefinement {
         // A gradient the same in both after the prefix.
         let mut gradient = false;
         if a.len() == b.len() {
-            // They differ at `prefix`, in both.
-            changed_old(
-                &b[prefix],
-                &mut old_bg,
-                &mut old_opacity,
-                &mut touched_transform,
-            )?;
-            changed_new(
-                &a[prefix],
-                &mut new_bg,
-                &mut new_opacity,
-                &mut touched_transform,
-            )?;
-            for (x, y) in a[prefix + 1..].iter().zip(&b[prefix + 1..]) {
-                if x != y {
+            // They differ at `prefix`, in both: not compared again. One place
+            // for each check, which then stays inline.
+            for (i, (x, y)) in a[prefix..].iter().zip(&b[prefix..]).enumerate() {
+                if i == 0 || x != y {
                     changed_old(y, &mut old_bg, &mut old_opacity, &mut touched_transform)?;
                     changed_new(x, &mut new_bg, &mut new_opacity, &mut touched_transform)?;
                     continue;
@@ -5369,7 +5428,7 @@ mod tests {
                 ..Default::default()
             };
             for part in &refinement.bound {
-                part(&mut resolved);
+                part.run(&mut resolved);
             }
             let (_, last) = resolved.entries.into_vec().pop()?;
             match last {
@@ -6679,5 +6738,52 @@ mod tests {
                 break;
             }
         }
+    }
+
+    #[test]
+    fn bound_parts_keep_the_order_their_declarations_win_in() {
+        // What each bound part declares: whether a style prop's, and which.
+        let height = |i: u8| s().h(px(f32::from(i))).entries[0].1.clone();
+        let parts = |style: &StyleRefinement| {
+            (style.bound.iter())
+                .map(|part| {
+                    let mut out = s();
+                    part.run(&mut out);
+                    let [(v, d)] = out.entries.as_slice() else {
+                        panic!("one declaration a part");
+                    };
+                    assert_eq!(
+                        part.given(),
+                        v.given(),
+                        "the part's mark is its declaration's"
+                    );
+                    (v.given(), (0..6).find(|&i| *d == height(i)).unwrap())
+                })
+                .collect::<Vec<_>>()
+        };
+        let bound = |i: u8| s().h(move || px(f32::from(i)));
+        let mut style = s().w(px(8.0));
+        // Added in turns: the element's own, and a style prop's as `extend_as`
+        // adds one, as a bound part style binds one (`bind_as`) and inside a
+        // state of the element's own.
+        style.extend_as(Variant::default(), bound(0));
+        style.extend_as(Variant::GIVEN, bound(1));
+        style.extend_as(Variant::default(), bound(2));
+        style.bind_as(Variant::GIVEN, |out| {
+            out.extend_as(Variant::GIVEN, s().h(px(3.0)))
+        });
+        let mut given = s();
+        given.extend_as(Variant::GIVEN, bound(4));
+        style.extend_as(Variant::HOVER, given);
+        style.extend_as(Variant::default(), bound(5));
+        let own = [(false, 0), (false, 2), (false, 5)];
+        let prop = [(true, 1), (true, 3), (true, 4)];
+        assert_eq!(parts(&style), [own, prop].concat());
+        // Resolved in that order, after the element's own static declarations.
+        let resolved = style.resolved();
+        let ids: Vec<_> = (resolved.entries.iter().skip(1))
+            .map(|(v, d)| (v.given(), (0..6).find(|&i| *d == height(i)).unwrap()))
+            .collect();
+        assert_eq!(ids, [own, prop].concat());
     }
 }

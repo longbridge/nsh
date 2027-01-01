@@ -1670,7 +1670,15 @@ fn declared<S: crate::element::Styled>(s: S, kind: usize, n: usize) -> S {
 
 /// [`declared`], bound to `value` (plus `at`).
 fn bound<S: crate::element::Styled>(s: S, kind: usize, value: Signal<u32>, at: usize) -> S {
-    let n = move || value.get() as usize + at;
+    bound_to(s, kind, move || value.get() as usize + at)
+}
+
+/// [`declared`], bound to what `n` reads.
+fn bound_to<S: crate::element::Styled>(
+    s: S,
+    kind: usize,
+    n: impl Fn() -> usize + Copy + 'static,
+) -> S {
     let colors = [rgb(0xff0000), rgb(0x00ff00), rgb(0x0000ff), rgb(0x123456)];
     match kind {
         0 => s.bg(move || colors[n() % 4]),
@@ -1859,6 +1867,125 @@ fn a_part_styles_and_the_elements_own_bound_paint_changed_in_one_commit_draw_wha
                         drawn_parts(&fresh, fresh_top),
                         "part style {prop_kind} at {p}, own {own_kind} at {o}, own first \
                          {own_first}, part style's set first {prop_set_first}, dark {dark}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+thread_local! {
+    /// [`SharedValue`]: the element's own kind of paint and the part
+    /// style's ([`declared`]), whether the element's own is given first,
+    /// and the values of the signal both read and of the one that makes
+    /// one of them fail.
+    static SHARED: Cell<(usize, usize, bool, u32, u8)> = const { Cell::new((0, 0, false, 0, 0)) };
+    /// How many times [`SharedValue`]'s styles failed.
+    static FAILED: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Fails (panics) when `fail` reads `which`.
+fn fail_at(fail: Signal<u32>, which: u32) {
+    if fail.get() == which {
+        FAILED.with(|c| c.set(c.get() + 1));
+        panic!("a bound style failed");
+    }
+}
+
+/// A part whose own bound paint and part style read one signal (the first
+/// in [`VALUES`]). The second fails one of them: 1 the element's own, 2
+/// the part style, before it reads the first. At 2 mod 3 the part style
+/// is taken away; at 3 mod 4 the element's own stops reading the signal.
+#[component]
+fn SharedValue() -> impl IntoElement {
+    use crate::element::{Style, StyleRefinement};
+    let (own_kind, prop_kind, own_first, n, f) = SHARED.with(Cell::get);
+    let (value, fail) = (signal(n), signal(u32::from(f)));
+    VALUES.with(|v| *v.borrow_mut() = vec![value, fail]);
+    let given = move || {
+        fail_at(fail, 2);
+        match value.get() as usize {
+            n if n % 3 == 2 => Style::default(),
+            n => Style::from(declared(StyleRefinement::default(), prop_kind, n)),
+        }
+    };
+    let own = move || {
+        fail_at(fail, 1);
+        match value.get_untracked() % 4 {
+            3 => 3,
+            _ => value.get() as usize,
+        }
+    };
+    let part = view().w(px(5.0));
+    let part = if own_first {
+        bound_to(part, own_kind, own).state_inline_style(given)
+    } else {
+        bound_to(part.state_inline_style(given), own_kind, own)
+    };
+    view().child(part)
+}
+
+/// The element's own bound paint resolves before a part style's, whichever
+/// was given first: one reading a signal the other reads, failing before
+/// it reads it, or no longer reading it draws what a fresh mount draws once
+/// nothing fails.
+#[test]
+fn bound_styles_reading_one_signal_draw_what_a_fresh_mount_draws_after_one_fails() {
+    // The signal's value and which one fails, step by step.
+    let steps: [(u32, u8); 13] = [
+        (1, 0),
+        (2, 0),
+        (3, 1),
+        (4, 1),
+        (5, 0),
+        (6, 2),
+        (7, 2),
+        (8, 0),
+        (11, 0),
+        (12, 1),
+        (12, 0),
+        (14, 2),
+        (15, 0),
+    ];
+    let kinds = [0, 1, 2, 3, 4, 14];
+    for own_kind in kinds {
+        for prop_kind in kinds {
+            for own_first in [false, true] {
+                SHARED.with(|c| c.set((own_kind, prop_kind, own_first, 0, 0)));
+                let (mut c, top) = mount_in::<SharedValue>(false);
+                let [value, fail] = VALUES.with(|v| v.borrow().clone()).try_into().unwrap();
+                let mut failing = 0;
+                for (n, f) in steps {
+                    let before = FAILED.with(Cell::get);
+                    {
+                        // Which fails first: each set runs what reads it.
+                        let _entered = c.components.runtime.enter();
+                        fail.set(u32::from(f));
+                        value.set(n);
+                    }
+                    let _ = c.commit();
+                    // Failing from this step on. While it fails, whether a
+                    // new value runs the style again depends on what ran
+                    // before the failure.
+                    let failed = FAILED.with(Cell::get) > before;
+                    let case = format!(
+                        "own {own_kind}, part style {prop_kind}, own first {own_first}, at {n}"
+                    );
+                    if f == 0 {
+                        assert!(!failed, "{case}");
+                    } else if failing == 0 {
+                        assert!(failed, "{case}");
+                    }
+                    failing = f;
+                    if f != 0 {
+                        continue;
+                    }
+                    SHARED.with(|c| c.set((own_kind, prop_kind, own_first, n, 0)));
+                    let (fresh, fresh_top) = mount_in::<SharedValue>(false);
+                    assert_eq!(
+                        drawn_parts(&c, top),
+                        drawn_parts(&fresh, fresh_top),
+                        "own {own_kind}, part style {prop_kind}, own first {own_first}, at {n}"
                     );
                 }
             }
@@ -2311,4 +2438,286 @@ fn a_part_styles_rules_are_taken_again_only_where_nothing_of_theirs_changed() {
         heights,
         [20.0, 24.0, 24.0, 24.0, 26.0, 26.0, 30.0, 30.0, 30.0]
     );
+}
+
+/// A declaration of a [`PrecedencePart`]: where it comes from (0 the
+/// element's own static, 1 its own bound, 2 its own `hover`, 3 its own
+/// `group-hover`, 4 to 7 the same of a part style), the property (a
+/// height, an opacity, a background) and its value.
+#[derive(Clone, Copy, Debug)]
+struct Given {
+    from: u8,
+    property: u8,
+    n: u32,
+}
+
+/// A part of [`PrecedenceParts`]: its declarations, its classes (a variant:
+/// none, `hover:`, `group-hover:`, `dark:`, `!`; a property; a value) and
+/// when it has them: always, at an odd value of its second signal, never.
+#[derive(Clone, Debug)]
+struct PrecedencePart {
+    given: Vec<Given>,
+    classes: Vec<(u8, u8, u32)>,
+    classes_when: u8,
+}
+
+thread_local! {
+    /// [`PrecedenceParts`]' parts.
+    static PRECEDENCE: std::cell::RefCell<Vec<PrecedencePart>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// The signals of the parts [`PrecedenceParts`] made last: the bound
+    /// values, the classes.
+    static PRECEDENCE_SIGNALS: std::cell::RefCell<Vec<(Signal<u32>, Signal<u32>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+const PRECEDENCE_COLORS: [u32; 8] = [
+    0x110000, 0x220000, 0x330000, 0x440000, 0x550000, 0x660000, 0x770000, 0x880000,
+];
+
+/// `s` with `property` at `n`.
+fn precedence_set<S: crate::element::Styled>(s: S, property: u8, n: u32) -> S {
+    match property {
+        0 => s.h(px(10.0 + (n % 8) as f32)),
+        1 => s.opacity(0.125 * (n % 8) as f32),
+        _ => s.bg(rgb(PRECEDENCE_COLORS[(n % 8) as usize])),
+    }
+}
+
+/// `s` with `property` at `n` plus `value`, bound to it.
+fn precedence_bound<S: crate::element::Styled>(
+    s: S,
+    property: u8,
+    n: u32,
+    value: Signal<u32>,
+) -> S {
+    match property {
+        0 => s.h(move || px(10.0 + ((n + value.get()) % 8) as f32)),
+        1 => s.opacity(move || 0.125 * ((n + value.get()) % 8) as f32),
+        _ => s.bg(move || rgb(PRECEDENCE_COLORS[((n + value.get()) % 8) as usize])),
+    }
+}
+
+/// The class string of `classes`.
+fn precedence_classes(classes: &[(u8, u8, u32)]) -> String {
+    let classes = classes.iter().map(|&(variant, property, n)| {
+        let n = (n % 8) as usize;
+        let utility = match property {
+            0 => format!("h-[{}px]", 10 + n),
+            1 => format!("opacity-[{}]", 0.125 * n as f32),
+            _ => format!("bg-[#{:06x}]", PRECEDENCE_COLORS[n]),
+        };
+        let prefix = ["", "hover:", "group-hover:", "dark:", ""][variant as usize];
+        let important = if variant == 4 { "!" } else { "" };
+        format!("{prefix}{utility}{important}")
+    });
+    classes.collect::<Vec<_>>().join(" ")
+}
+
+/// Whether a part has its classes at the value `v` of its second signal.
+fn precedence_classes_on(when: u8, v: u32) -> bool {
+    match when {
+        0 => true,
+        1 => v & 1 == 1,
+        _ => false,
+    }
+}
+
+/// Parts of random declarations, part styles and classes in a group.
+#[component]
+fn PrecedenceParts() -> impl IntoElement {
+    use crate::element::{Style, StyleRefinement};
+    let parts = PRECEDENCE.with(|p| p.borrow().clone());
+    let mut group = view().app_class(Some(SharedString::from("group")));
+    let mut signals = Vec::new();
+    for part in parts {
+        let (value, classes_at) = (signal(0u32), signal(0u32));
+        signals.push((value, classes_at));
+        let mut element = view().w(px(5.0));
+        for &Given { from, property, n } in &part.given {
+            let s = StyleRefinement::default;
+            element = match from {
+                0 => precedence_set(element, property, n),
+                1 => precedence_bound(element, property, n, value),
+                2 => element.hover(move |s| precedence_set(s, property, n)),
+                3 => element.group_hover(move |s| precedence_set(s, property, n)),
+                4 => element.inline_style(Style::from(precedence_set(s(), property, n))),
+                5 => element.inline_style(move || {
+                    Style::from(precedence_set(s(), property, n + value.get()))
+                }),
+                6 => element.inline_style(Style::from(StyleRefinement::hovered(move |s| {
+                    precedence_set(s, property, n)
+                }))),
+                _ => element.inline_style(Style::from(
+                    s().group_hover(move |s| precedence_set(s, property, n)),
+                )),
+            };
+        }
+        let (classes, when) = (
+            SharedString::from(precedence_classes(&part.classes)),
+            part.classes_when,
+        );
+        let classes =
+            move || precedence_classes_on(when, classes_at.get()).then(|| classes.clone());
+        group = group.child(element.app_class(classes));
+    }
+    PRECEDENCE_SIGNALS.with(|s| *s.borrow_mut() = signals);
+    group
+}
+
+/// What `part` draws of `property`, told from the order of precedence
+/// alone: a variant over none (`group-hover:`, `hover:`, `dark:` in turn,
+/// `!` over all), and in each, the element's own, its classes, its part
+/// style; static, then bound; the later over the earlier. `v` is the
+/// values of its signals.
+fn precedence_winner(
+    part: &PrecedencePart,
+    property: u8,
+    v: [u32; 2],
+    hover: bool,
+    group: bool,
+    dark: bool,
+) -> Option<u32> {
+    let mut best: Option<((u8, u8, u8, usize), u32)> = None;
+    let mut take = |rank, n| {
+        if best.is_none_or(|(r, _)| rank >= r) {
+            best = Some((rank, n));
+        }
+    };
+    let given = part.given.iter().enumerate();
+    for (i, g) in given.filter(|(_, g)| g.property == property) {
+        let bound = matches!(g.from, 1 | 5);
+        let n = if bound { g.n + v[0] } else { g.n };
+        match g.from {
+            0 | 1 => take((0, 0, u8::from(bound), i), n),
+            4 | 5 => take((0, 2, u8::from(bound), i), n),
+            3 if group => take((1, 0, 0, i), n),
+            7 if group => take((1, 2, 0, i), n),
+            2 if hover => take((2, 0, 0, i), n),
+            6 if hover => take((2, 2, 0, i), n),
+            _ => {}
+        }
+    }
+    if precedence_classes_on(part.classes_when, v[1]) {
+        let classes = part.classes.iter().enumerate();
+        for (i, &(variant, _, n)) in classes.filter(|(_, c)| c.1 == property) {
+            match variant {
+                0 => take((0, 1, 0, i), n),
+                2 if group => take((1, 1, 0, i), n),
+                1 if hover => take((2, 1, 0, i), n),
+                3 if dark => take((3, 1, 0, i), n),
+                4 => take((9, 0, 0, i), n),
+                _ => {}
+            }
+        }
+    }
+    best.map(|(_, n)| n % 8)
+}
+
+/// What each part draws is what the order of precedence gives, through
+/// hover, a group's hover, bound values and classes coming and going: not
+/// only what a fresh mount draws.
+#[test]
+fn bound_and_part_styles_draw_what_the_order_of_precedence_gives() {
+    use crate::tailwind::state::HOVERED;
+    let mut checked = 0;
+    for seed in 0..200u64 {
+        let mut random = (seed + 77).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut below = move |n: u32| {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            ((random >> 20) % u64::from(n)) as u32
+        };
+        let parts: Vec<PrecedencePart> = (0..6)
+            .map(|_| PrecedencePart {
+                given: (0..1 + below(6))
+                    .map(|_| Given {
+                        from: below(8) as u8,
+                        property: below(3) as u8,
+                        n: below(8),
+                    })
+                    .collect(),
+                // One class of a property and variant: two would go by
+                // Tailwind's own order.
+                classes: {
+                    let mut classes = Vec::new();
+                    for v in 0..5u8 {
+                        for p in 0..3u8 {
+                            if below(5) == 0 {
+                                classes.push((v, p, below(8)));
+                            }
+                        }
+                    }
+                    classes
+                },
+                classes_when: below(3) as u8,
+            })
+            .collect();
+        PRECEDENCE.with(|p| *p.borrow_mut() = parts.clone());
+        let dark = seed % 3 == 0;
+        let (mut c, top) = mount_in::<PrecedenceParts>(dark);
+        let signals = PRECEDENCE_SIGNALS.with(|s| s.borrow().clone());
+        let kids = c.nodes[top as usize].children.to_vec();
+        let (mut at, mut hover, mut group) = (vec![[0u32; 2]; 6], [false; 6], false);
+        for step in 0..14 {
+            if step > 0 {
+                match below(5) {
+                    0 => {
+                        let i = below(6) as usize;
+                        hover[i] = !hover[i];
+                    }
+                    1 => group = !group,
+                    _ => {
+                        let _entered = c.components.runtime.enter();
+                        for (i, (value, classes_at)) in signals.iter().enumerate() {
+                            if below(2) == 0 {
+                                at[i][0] += 1 + below(3);
+                                value.set(at[i][0]);
+                            }
+                            if below(4) == 0 {
+                                at[i][1] += 1;
+                                classes_at.set(at[i][1]);
+                            }
+                        }
+                    }
+                }
+                // The states again after the commit, as a platform tells
+                // them once a view tracks them.
+                for _ in 0..2 {
+                    for (i, &k) in kids.iter().enumerate() {
+                        let states = if hover[i] { HOVERED } else { 0 };
+                        c.set_states(c.nodes[k as usize].id, states);
+                    }
+                    let states = if group { HOVERED } else { 0 };
+                    c.set_states(c.nodes[top as usize].id, states);
+                    let _ = c.commit();
+                }
+            }
+            for (i, part) in parts.iter().enumerate() {
+                let node = &c.nodes[kids[i] as usize];
+                for property in 0..3u8 {
+                    let want = precedence_winner(part, property, at[i], hover[i], group, dark);
+                    let drawn = match property {
+                        0 => node.frame.size.height.0 == want.map_or(0.0, |w| 10.0 + w as f32),
+                        1 => node.view_style.opacity == want.map_or(1.0, |w| 0.125 * w as f32),
+                        _ => {
+                            let color = want.map_or(Color::TRANSPARENT, |w| {
+                                Color::from(rgb(PRECEDENCE_COLORS[w as usize]))
+                            });
+                            node.view_style.background_color == color
+                        }
+                    };
+                    assert!(
+                        drawn,
+                        "seed {seed}, step {step}, part {i}, property {property}: want {want:?}, \
+                         at {:?}, hover {}, group {group}, dark {dark}: {part:?}",
+                        at[i], hover[i]
+                    );
+                    checked += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(checked, 200 * 14 * 6 * 3);
 }
