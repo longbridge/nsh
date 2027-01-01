@@ -964,7 +964,7 @@ fn a_share_of_a_text_changes_with_the_room_of_it() {
     type Step = (f32, &'static str, &'static str, &'static str);
     let long = LABELS[4];
     let label = "hello world and more";
-    let sequences: [&[Step]; 12] = [
+    let sequences: [&[Step]; 13] = [
         &[
             (160.0, "", "w-1/2", "world"),
             (160.0, "max-w-[60px] px-1", "w-1/2", label),
@@ -1022,6 +1022,12 @@ fn a_share_of_a_text_changes_with_the_room_of_it() {
             (160.0, "", "w-full", "hello"),
             (100.0, "", "w-full py-1", "hello"),
             (100.0, "max-w-full", "w-1/2", long),
+        ],
+        // Less than a pixel narrower, and that ends its box on another.
+        &[
+            (180.0, "max-w-1/3", "w-1/2", long),
+            (178.0, "max-w-1/3", "w-full", long),
+            (178.0, "max-w-1/3", "w-full py-1", long),
         ],
     ];
     for around in ["items-start", "flex-row", "self-start"] {
@@ -1109,4 +1115,41 @@ fn a_view_that_is_left_alone_takes_its_share_anew() {
         frames(&sent)
     };
     assert_eq!(shown(true), shown(false));
+}
+
+/// So does one whose text a maximum cuts, and it follows the window after.
+#[test]
+fn a_view_that_is_left_alone_in_a_cut_text_follows_the_window() {
+    let mounted = |width, view| {
+        paragraph_in(
+            width,
+            LongestLine,
+            "items-start",
+            "max-w-1/2",
+            "",
+            view,
+            LABELS[4],
+        )
+    };
+    let (mut c, mut sent) = mounted(200.0, "w-1/2");
+    let mut ops = Vec::new();
+    ops.extend(create(20, Tag::View, "w-1/2"));
+    ops.extend(create(21, Tag::Text, "text-[10px]"));
+    ops.extend([raw(22, LABELS[4]), insert(21, 22), insert(20, 21)]);
+    ops.push(insert(TEXT, 20));
+    apply(&mut c, ops);
+    while c.commit().is_some() {}
+    let remove = Op::Remove {
+        parent: TEXT,
+        child: 20,
+    };
+    apply(&mut c, vec![remove, class_op(VIEW, "w-1/2 py-1")]);
+    while let Some(next) = c.commit() {
+        sent.items.extend(next.items);
+    }
+    c.set_viewport(size_pt(160.0, 480.0));
+    while let Some(next) = c.commit() {
+        sent.items.extend(next.items);
+    }
+    assert_eq!(frames(&sent), frames(&mounted(160.0, "w-1/2 py-1").1));
 }

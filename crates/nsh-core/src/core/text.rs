@@ -370,11 +370,12 @@ impl<M: TextEngine> Core<M> {
     /// Rebuilds the attributed text of a block. Returns true if it changed.
     ///
     /// Only layout-relevant changes invalidate measurement and layout; a
-    /// color change keeps both and just needs a new final layout. `views` where
-    /// only views in it changed: the rest of its text stands.
-    pub(super) fn rebuild_text(&mut self, key: Key, views: bool) -> bool {
+    /// color change keeps both and just needs a new final layout. Where
+    /// only views in it did by what `flags` its node was marked with, the rest of
+    /// its text stands.
+    pub(super) fn rebuild_text(&mut self, key: Key, flags: u32) -> bool {
         let mut moved = false;
-        if views {
+        if flags & dirty::TEXT_BUILD == 0 {
             match self.rebuild_views(key) {
                 Ok(changed) => return changed,
                 Err(unplaced) => moved = unplaced,
@@ -532,7 +533,7 @@ impl<M: TextEngine> Core<M> {
             cx.metadata_changed = true;
             return true;
         }
-        self.take_text(key, layout, Arc::new(text), alignments, options);
+        self.take_text(key, layout, Arc::new(text), Some(alignments), options);
         true
     }
 
@@ -553,7 +554,7 @@ impl<M: TextEngine> Core<M> {
             return Err(false);
         }
         let unplaced = self.update_attachments(key, &attached, true);
-        let mut built = None;
+        let (mut built, mut aligned) = (None, false);
         for (i, &a) in attached.iter().enumerate() {
             let l = self.nodes[a as usize].layout.expect("attachment layout");
             let (size, margin) = self.attachment_box(l);
@@ -567,6 +568,13 @@ impl<M: TextEngine> Core<M> {
             let align = self.attachment_align(&in_line);
             let copies = self.attachment_copy_text(&in_line).is_some();
             let cx = self.text_cx(layout);
+            // To be built whole. Those of it that were set are not its own yet.
+            let whole = |cx: &mut TextContext<M::Prepared>| {
+                if aligned {
+                    cx.alignments = Default::default();
+                }
+                Err(unplaced)
+            };
             let was = cx.text.attachments[i];
             // Another alignment or copied text, or one that depends on the font.
             if copies
@@ -575,7 +583,7 @@ impl<M: TextEngine> Core<M> {
                 || cx.alignments.get(was.index) != align
                 || cx.alignments.shift(was.index) != Points::ZERO
             {
-                return Err(unplaced);
+                return whole(self.text_cx(layout));
             }
             let had = cx.alignments.baseline(was.index);
             let baseline = if align == VerticalAlign::Baseline {
@@ -588,51 +596,56 @@ impl<M: TextEngine> Core<M> {
             if baseline.is_some() != had.is_some()
                 || baseline.is_some() && (margin.top < 0.0 || margin.bottom < 0.0)
             {
-                return Err(unplaced);
+                return whole(self.text_cx(layout));
             }
             if (was.width, was.height) == (width, height) && baseline == had {
                 continue;
             }
             let cx = self.text_cx(layout);
-            let (text, alignments) = built
-                .get_or_insert_with(|| (AttributedText::clone(&cx.text), cx.alignments.clone()));
+            let text = built.get_or_insert_with(|| AttributedText::clone(&cx.text));
             (text.attachments[i].width, text.attachments[i].height) = (width, height);
             if baseline.is_some() {
-                alignments.set_baseline(was.index, baseline);
+                cx.alignments.set_baseline(was.index, baseline);
+                aligned = true;
             }
         }
         let cx = self.text_cx(layout);
-        let Some((text, alignments)) = built else {
+        let Some(text) = built else {
             if unplaced {
                 cx.laid_out = None;
             }
             return Ok(unplaced);
         };
         let options = cx.options;
-        self.take_text(key, layout, Arc::new(text), alignments, options);
+        self.take_text(key, layout, Arc::new(text), None, options);
         Ok(true)
     }
 
     /// Makes `text` that of block `key`, which has another: it is typeset and
-    /// laid out again.
+    /// laid out again. `alignments` are `None` where it has them already, and is
+    /// known to be laid out otherwise, as a view in it has another size.
     #[inline(always)]
     fn take_text(
         &mut self,
         key: Key,
         layout: LayoutId,
         text: Arc<AttributedText>,
-        alignments: crate::AttachmentAlignments,
+        alignments: Option<crate::AttachmentAlignments>,
         options: crate::TextOptions,
     ) {
         let merge_paint_spans = self.text_engine.shapes_across_paint_spans();
         let cx = self.text_cx(layout);
         cx.metadata_changed = false;
         let can_overflow = cx.text.no_wrap || text.no_wrap;
-        let same_layout = cx.text.layout_eq_for(&text, merge_paint_spans)
-            && cx.alignments == alignments
-            && cx.options == options;
+        let same_layout = alignments.as_ref().is_some_and(|alignments| {
+            cx.text.layout_eq_for(&text, merge_paint_spans)
+                && cx.alignments == *alignments
+                && cx.options == options
+        });
         let old_options = cx.options;
-        cx.alignments = alignments;
+        if let Some(alignments) = alignments {
+            cx.alignments = alignments;
+        }
         cx.options = options;
         cx.text = text;
         // Platform typesetting state embeds colors too (unless it draws
@@ -666,8 +679,9 @@ impl<M: TextEngine> Core<M> {
             // A text that measures as before leaves every layout standing:
             // only the text is mounted again. Attachments are placed by its
             // final layout, laid out again with the rest.
-            let attachments =
-                !cx.alignments.is_empty() || !self.nodes[key as usize].rare().attached.is_empty();
+            let aligned = !cx.alignments.is_empty();
+            let rare = self.nodes[key as usize].rare.as_deref();
+            let attachments = aligned || rare.is_some_and(|r| !r.attached.is_empty());
             // A text sized by its style never resizes its box, unless
             // `no_wrap` changes (or stays set) and alters its scrollable
             // overflow past the box.
@@ -1152,7 +1166,8 @@ impl<M: TextEngine> Core<M> {
             let dirty = self.layout.dirty(layout);
             if dirty {
                 cut_from = f32::NAN;
-                let before = self.layout.unrounded_layout(layout).margin;
+                let before = self.layout.unrounded_layout(layout);
+                let (before, was_wide) = (before.margin, before.size.width);
                 let (mut in_none, mut settles, mut settles_as) = (None, false, Cut::Settles);
                 let took = self.layout.took_share(layout);
                 let shares = width.is_some() && (took || self.takes_share(a, layout));
@@ -1178,10 +1193,7 @@ impl<M: TextEngine> Core<M> {
                             laid.insert(none).cut_from
                         });
                         if width.is_some_and(|w| {
-                            settles
-                                && w < had
-                                && w < cut_from
-                                && self.is_limit(self.own_limit(l), w)
+                            settles && w < had && w < cut_from && self.was_limit(l, w)
                         }) {
                             // The text's maximum cut it, and does: it is as wide.
                             settles_as = Cut::Told;
@@ -1260,9 +1272,22 @@ impl<M: TextEngine> Core<M> {
                 if settles && let Some(l) = block_layout {
                     let fits = !self.is_squeezed(layout, &laid)
                         && !(laid.takes_share && width.is_some_and(|w| is_cut(cut_from, w)));
+                    let now = self.layout.unrounded_layout(layout);
+                    let as_wide = now.size.width == was_wide && now.margin == before;
                     let cx = self.text_cx(l);
-                    (cx.cut, cx.attachments_fit) = (settles_as, fits);
-                    settled = true;
+                    // Cut by the text's own maximum as it was, and as wide: all
+                    // that is known of that stands.
+                    let stands = same_text
+                        && !fits
+                        && as_wide
+                        && cx.cut == Cut::Own
+                        && cx.cut_share
+                        && !cx.attached_width.is_nan()
+                        && width == Some(cx.attachment_width);
+                    if !stands {
+                        (cx.cut, cx.attachments_fit) = (settles_as, fits);
+                        settled = true;
+                    }
                 }
                 if fits_later {
                     // Its frames go out once it is fitted to the text.
@@ -1431,9 +1456,10 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Whether `width`, what a text's views were laid out in, is the most that
-    /// the text may be, which is `limit`: to the pixel, as its box ends on one.
+    /// the text may be, which is `limit`: that to the nearest pixel, as its box
+    /// ends on one.
     fn is_limit(&self, limit: f32, width: f32) -> bool {
-        (limit - width).abs() * self.measure_cache.pixel_ratio() < 1.0
+        (limit - width).abs() * self.measure_cache.pixel_ratio() <= 0.5
     }
 
     /// Whether text `layout` is a view and nothing else.
@@ -1450,6 +1476,19 @@ impl<M: TextEngine> Core<M> {
             return f32::INFINITY;
         }
         self.content_limit(layout)
+    }
+
+    /// [`Self::is_limit`] of text `layout`, whose own maximum is taken as it was
+    /// when it was found to cut its view: one that is another by now is seen once
+    /// the text is laid out ([`Self::queue_if_wider`]).
+    fn was_limit(&mut self, layout: LayoutId, width: f32) -> bool {
+        let cx = self.text_cx(layout);
+        let limit = if cx.cut == Cut::Own {
+            cx.attachments_need
+        } else {
+            self.own_limit(layout)
+        };
+        self.is_limit(limit, width)
     }
 
     /// What the last layout of `parent`, the column that text `text` is in, leaves
@@ -1684,6 +1723,8 @@ impl<M: TextEngine> Core<M> {
             if !fit {
                 self.find_cut(key, l, share && count == 1);
             }
+        } else {
+            cx.cut_share = share && count == 1;
         }
         resized = resized || moved && self.baselines_moved(key, l);
         if resized {
@@ -1958,7 +1999,8 @@ impl<M: TextEngine> Core<M> {
         // was: but for a view that takes a share of it, which takes less of less.
         let more = limit > had;
         if cx.cut == Cut::Widens
-            || more == (limit > cx.attachment_width) && (more || self.takes_less(layout, had))
+            || more == (limit > cx.attachment_width)
+                && (more || cx.cut_share && self.takes_less(layout, had))
         {
             let cx = self.text_cx(layout);
             (cx.cut, cx.attachments_need) = (Cut::Widens, limit);
@@ -1975,7 +2017,7 @@ impl<M: TextEngine> Core<M> {
     fn takes_less(&mut self, layout: LayoutId, had: f32) -> bool {
         let cx = self.text_cx(layout);
         let limit = cx.attachments_need;
-        limit < had && limit < cx.attachment_width && cx.attached_width <= limit && cx.cut_share
+        limit < had && limit < cx.attachment_width && cx.attached_width <= limit
     }
 
     /// The width to lay out the attachments of text `layout` in from now on,
@@ -2090,7 +2132,11 @@ impl<M: TextEngine> Core<M> {
         let known = if !takes_share {
             cut_from
         } else if inline_share && width.is_some_and(|w| cut_from >= w) {
-            cut_from - self.margins_in_none(layout)
+            if margins.is_some() {
+                cut_from - self.margins_in_none(layout)
+            } else {
+                cut_from
+            }
         } else {
             f32::NAN
         };

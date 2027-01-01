@@ -127,7 +127,7 @@ impl<M: TextEngine> Core<M> {
         if let Some(k) = key
             && self.nodes[k as usize].layout.is_some()
             && self.nodes[k as usize].dirty & super::dirty::TEXT_BUILD != 0
-            && self.rebuild_text(k, false)
+            && self.rebuild_text(k, super::dirty::TEXT_BUILD)
         {
             self.mark(k, super::dirty::TEXT_MOUNT);
         }

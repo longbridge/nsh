@@ -601,7 +601,7 @@ impl<M: TextEngine> Core<M> {
             let mut flags = std::mem::take(&mut node.dirty);
             node.queued = false;
             if flags & (dirty::TEXT_BUILD | dirty::TEXT_VIEWS) != 0 && node.layout.is_some() {
-                if self.rebuild_text(key, flags & dirty::TEXT_BUILD == 0) {
+                if self.rebuild_text(key, flags) {
                     flags |= dirty::TEXT_MOUNT;
                 }
                 // Whether it shows characters (`terminal_layout::Role`).

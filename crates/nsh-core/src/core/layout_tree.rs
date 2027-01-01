@@ -1102,28 +1102,39 @@ impl<C> LayoutTree<C> {
     /// the root (never stopping at a node whose cache is already empty: see
     /// the module's docs), or up to the first boundary on the way, `node`
     /// included, which is queued to be laid out again on its own.
+    #[inline(never)]
     pub(crate) fn mark_dirty(&mut self, node: NodeId) {
-        self.mark_stale(node);
-        self.clear_caches(node);
+        self.clear_up(node, true);
     }
 
     /// [`Self::mark_dirty`] of a `node` that is stale already, as are all above it.
     fn clear_caches(&mut self, node: NodeId) {
+        self.clear_up(node, false);
+    }
+
+    /// Clears the caches from `node` up to the boundary it is in, which is queued,
+    /// and makes all above it `stale` on the way.
+    #[inline(always)]
+    fn clear_up(&mut self, node: NodeId, stale: bool) {
         let mut at = Some(node);
         while let Some(node) = at {
-            self.nodes[key(node)].clear_cache();
+            let n = &mut self.nodes[key(node)];
+            n.clear_cache();
+            n.stale |= stale;
+            at = n.parent.get();
+            if at.is_none() {
+                n.marks &= !mark::SAME_WIDTHS;
+            }
             if self.is_boundary(node) {
                 let n = &mut self.nodes[key(node)];
                 if !n.queued {
                     n.queued = true;
                     self.dirty_boundaries.push(node);
                 }
+                if stale && let Some(parent) = at {
+                    self.mark_stale(parent);
+                }
                 return;
-            }
-            let n = &mut self.nodes[key(node)];
-            at = n.parent.get();
-            if at.is_none() {
-                n.marks &= !mark::SAME_WIDTHS;
             }
         }
     }
