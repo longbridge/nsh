@@ -3230,6 +3230,17 @@ pub(crate) fn show_moved(
     show_raster(view, layer)
 }
 
+/// Gives `view`, out of sight, the picture of its text to show when it
+/// comes in sight.
+pub(crate) fn keep_ahead(view: &crate::view::NshView, raster: raster::Raster) {
+    if view.is_stale()
+        && let Some(drawn) = &view.state().text
+        && raster.shows(&drawn.text, &drawn.layout)
+    {
+        drawn.raster.set(Some(raster));
+    }
+}
+
 /// Drops the picture of `view`'s text painted off the main thread: it is
 /// out of sight, and is drawn when it shows.
 pub(crate) fn drop_raster(view: &crate::view::NshView) {
