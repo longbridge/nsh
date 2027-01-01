@@ -564,6 +564,8 @@ let held: Views | null = null;
 export function madeHere(): Owner | null {
   if (owner === null) return null;
   if (made !== null && made.owner === owner && !made.disposed) return made;
+  // (Only a computation runs again: what another owner made is gone with it.)
+  if (!(owner instanceof Computation)) return owner;
   made = new Views(owner);
   if (owner.owned === null) owner.owned = [made];
   else owner.owned.push(made);
@@ -672,6 +674,17 @@ export function untracked<T>(fn: () => T): T {
   listener = null;
   try {
     return fn();
+  } finally {
+    listener = prev;
+  }
+}
+
+/** `fn(value)`, untracked, without a function made for it. */
+export function giveUntracked(fn: any, value: any): void {
+  const prev = listener;
+  listener = null;
+  try {
+    fn(value);
   } finally {
     listener = prev;
   }

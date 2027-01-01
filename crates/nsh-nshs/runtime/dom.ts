@@ -18,7 +18,7 @@ import {
   setForget,
   Held,
 } from "native:nsh";
-import { Computation, Owner, answered, currentOwner, edited, heldHere, madeHere, memo, rebound, renderEffect, runWithOwner, textEffect, untracked } from "nsh-reactive";
+import { Computation, Owner, answered, currentOwner, edited, giveUntracked, heldHere, madeHere, memo, rebound, renderEffect, runWithOwner, textEffect, untracked } from "nsh-reactive";
 import { platformApplies } from "native:nsh-desktop";
 import { MenuFunctions, forgetMenus, setMenuProp } from "nsh:menus";
 import { forgetTouches, isTouchHandler, setPanGated, touchHandlerChanged, terminateRemoved, touchRemoved, touchesFollowed } from "nsh:touch";
@@ -932,10 +932,9 @@ const special: Set<string> = new Set<string>([
 export function giveRef(target: any, node: any): boolean {
   if (typeof target !== "function") return false;
   hold(node);
-  untracked((): void => {
-    if (typeof target.set === "function" && typeof target.update === "function") target.set(node);
-    else target(node);
-  });
+  if (typeof target.set === "function" && typeof target.update === "function") {
+    untracked((): void => target.set(node));
+  } else giveUntracked(target, node);
   return true;
 }
 

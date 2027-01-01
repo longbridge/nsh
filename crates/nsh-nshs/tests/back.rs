@@ -58,26 +58,27 @@ fn a_press_no_listener_handles_goes_back() {
 /// root's events are not that component's.
 #[test]
 fn presses_arrive_after_the_first_listener_is_gone() {
-    const APP: &str = r#"import { mount, onCleanup, signal, Text, View } from "nsh";
+    const APP: &str = r#"import { mount, signal, Text, View } from "nsh";
 import { BackHandler } from "nsh/mobile";
 
 const first = signal(true);
 const heard = signal("none");
 
 function First() {
-  onCleanup(BackHandler.on("press", () => {
+  const off = BackHandler.on("press", () => {
     heard.set("first");
+    off();
     first.set(false);
     return true;
-  }));
+  });
   return <View />;
 }
 
 function Second() {
-  onCleanup(BackHandler.on("press", () => {
+  BackHandler.on("press", () => {
     heard.set("second");
     return true;
-  }));
+  });
   return <View />;
 }
 
