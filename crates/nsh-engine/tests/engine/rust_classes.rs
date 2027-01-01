@@ -576,9 +576,10 @@ pub(crate) fn start_to(
     Engine::start(config, || ApproxTextEngine, sink).unwrap()
 }
 
-/// The last text shown once one starts with `prefix` (or after 5 s).
+/// The last text shown once one starts with `prefix`, or after 30 s: a debug
+/// build on a busy machine can take over 5 s to compress what the zlib test does.
 pub(crate) fn shown(rx: &Receiver<MountBatch>, prefix: &str) -> String {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
     let mut last = String::new();
     while let Ok(batch) = rx.recv_deadline(deadline) {
         for item in &batch.items {

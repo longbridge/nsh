@@ -251,5 +251,6 @@ mount(() => <View>
         EventKind::Paste,
         EventPayload::Paste(Box::new(PasteEvent::new("bc"))),
     );
-    assert_eq!(shown(&rx, "change:bca"), "paste:bc|change:bca bca");
+    let inserted = "paste:bc|change:bca bca";
+    assert_eq!(shown(&rx, inserted), inserted);
 }
