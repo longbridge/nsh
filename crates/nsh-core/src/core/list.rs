@@ -6256,18 +6256,41 @@ mod tests {
         assert_eq!(l.offset, 0.0);
     }
 
+    /// Sizes add up with other rounding in the search for a row than in the
+    /// place of an item.
+    #[test]
+    fn the_first_row_from_an_offset_is_the_one_placed_there() {
+        for (estimated, gap, top) in [(207.2, 0.0, 153.6), (33.3, 0.1, 0.1), (20.7, 1.3, 7.7)] {
+            let mut l = ListState::new();
+            l.set_count(4000);
+            l.set_estimated(estimated);
+            l.content.row_gap = crate::geometry::px(gap);
+            l.content.padding.top = crate::geometry::px(top);
+            for i in (0..90).chain(3000..3090) {
+                l.measured(i, estimated * 0.7);
+            }
+            for row in 1..3999 {
+                let y = l.item_at(row);
+                assert_eq!(l.first_from(y.next_down()), row, "before {y}");
+                assert_eq!(l.first_from(y), row, "at {y}");
+                assert_eq!(l.first_from(y.next_up()), row + 1, "past {y}");
+            }
+        }
+    }
+
     /// The waiting cell nearest the viewport comes next, the side ahead first,
     /// wherever the offset is when the cells are asked for: a scroll moves it
     /// before the window follows. One always comes while any waits.
     #[test]
     fn paced_cells_come_nearest_first_at_any_offset() {
-        for (estimated, gap) in [(207.2, 0.0), (33.3, 0.1), (20.0, -25.0)] {
+        for (estimated, gap, top) in [(207.2, 0.0, 153.6), (33.3, 0.1, 0.1), (20.0, -25.0, 0.0)] {
             for n in 0..2000u32 {
                 let mut l = ListState::new();
                 l.paced = true;
                 l.set_count(4000);
                 l.set_estimated(estimated);
                 l.content.row_gap = crate::geometry::px(gap);
+                l.content.padding.top = crate::geometry::px(top);
                 l.viewport = 600.0;
                 l.offset = 9_000.0;
                 let mut binds = Vec::new();
