@@ -343,6 +343,7 @@ fn lengths_marked_as_rem_are_those_written_so() {
             K::Transform,
             "translateX(1e1rem) translateX(+1rem) translateX(12pt)",
         ),
+        (K::Transform, "translate(1rem\u{a0}, 1rem)"),
         (K::Translate, "1rem"),
         (K::Translate, "16px 1rem"),
         (K::Translate, "50% 1rem"),

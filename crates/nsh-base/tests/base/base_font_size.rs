@@ -106,9 +106,10 @@ const DOT: &str = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAA
 fn Pictures() -> impl IntoElement {
     let picture =
         |alt: &str| format!("<img alt=\"{alt}\" src=\"{DOT}\" width=\"12\" height=\"12\">");
-    let [line, item, cell] = ["line", "item", "cell"].map(picture);
-    let markdown =
-        format!("Before {line} after\n\n- An item {item}\n\n| Head |\n| --- |\n| {cell} |\n");
+    let [line, item, cell, inside] = ["line", "item", "cell", "inside"].map(picture);
+    let markdown = format!(
+        "Before {line} after\n\n- An item {item}\n\n| Head |\n| --- |\n| {cell} |\n\n<details open>\n<summary>More</summary>\n\nInside {inside} it\n\n</details>\n"
+    );
     view()
         .child(
             view()
@@ -131,35 +132,33 @@ fn pictures_in_a_line_follow_a_change() {
     config.environment.os = Os::MacOs;
     config.environment.idiom = Idiom::Desktop;
     let mut app = Headless::start(config).unwrap();
-    let transforms = Arc::new(Mutex::new(std::collections::HashMap::new()));
-    let into = transforms.clone();
+    let moved = Arc::new(Mutex::new(std::collections::BTreeMap::new()));
+    let into = moved.clone();
     app.observe(move |_, batch| {
         for item in &batch.items {
-            if let MountItem::ViewStyle { id, style } = item {
-                into.lock().unwrap().insert(*id, style.transform);
+            if let MountItem::ViewStyle { id, style } = item
+                && let [down] = style.transform.ops()
+            {
+                into.lock().unwrap().insert(*id, down.value);
             }
         }
     });
     app.first_render().unwrap();
     app.wait_for("label:cell").unwrap();
-    let down = |app: &Headless, alt: &str| {
-        let id = app.screen().id(&format!("label:{alt}")).unwrap();
-        let [moved] = transforms.lock().unwrap()[&id].ops()[..] else {
-            panic!("{alt} has one step");
-        };
-        moved.value
+    // The four pictures: nothing else is moved.
+    let pictures = || -> Vec<f32> {
+        let moved = std::mem::take(&mut *moved.lock().unwrap());
+        moved.into_values().collect()
     };
-    let pictures = ["line", "item", "cell"];
-    let before = pictures.map(|alt| down(&app, alt));
+    let before = pictures();
+    assert_eq!(before.len(), 4, "{before:?}");
     app.press("id:larger").unwrap();
     app.settle();
+    let after = pictures();
+    assert_eq!(after.len(), 4, "{after:?}");
     // Half its height, which stays, less a part of the letters' size.
-    for (alt, before) in pictures.into_iter().zip(before) {
-        let after = down(&app, alt);
+    for (before, after) in before.into_iter().zip(after) {
         let letters = (6.0 - before) * 1.25;
-        assert!(
-            (6.0 - after - letters).abs() < 0.01,
-            "{alt}: {before} {after}"
-        );
+        assert!((6.0 - after - letters).abs() < 0.01, "{before} {after}");
     }
 }

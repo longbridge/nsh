@@ -207,6 +207,8 @@ impl Iterator for Numbers<'_> {
         if start > 0 && (b[start - 1].is_ascii_alphanumeric() || b[start - 1] == b'#') {
             return Some(None);
         }
+        // Trimmed as `length` does, of spaces that are not ASCII too.
+        let word = word.trim();
         Some(Some((strip_unit(word, "rem").is_some(), length(word))))
     }
 }
