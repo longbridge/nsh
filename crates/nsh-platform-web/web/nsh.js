@@ -532,6 +532,9 @@ const KEYFRAMES = `
   -webkit-tap-highlight-color: transparent; -webkit-touch-callout: none;
   touch-action: none; }
 .nsh-root * { box-sizing: border-box; }
+/* A style without a transition ends one that runs, as on the native backends: under CSS's initial \`all\` it would go
+   on. */
+.nsh-v, .nsh-border, .nsh-inset { transition-property: none; }
 .nsh-v { position: absolute; margin: 0; padding: 0; min-width: 0; min-height: 0; outline: 0 solid transparent; }
 /* Views drawn as document elements (headings, links, \`web={{ element }}\`) look as a view does: none of
    the browser's margins, fonts, colors, underlines or list markers. */

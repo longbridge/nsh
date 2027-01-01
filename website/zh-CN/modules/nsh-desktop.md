@@ -223,7 +223,7 @@ let Some(doc) = open_window(
 macOS 使用 `NSScreenSaverWindowLevel`（1000）。Windows 上的置顶效果与 `"aboveDock"` 相同。
 `"overlay"` 默认使用 `"aboveDock"`，点击会穿透。要让浮层接收点击，请设置 `pointerEvents: "auto"`。
 
-平台的窗口没有的属性会被保留，在那里不起作用：Linux Wayland 上由合成器放置窗口和安排层叠，而在 X11 上位置、层级和 `taskbar` 通过 EWMH 提示请求。
+平台的窗口没有的属性会被保留，在那里不起作用：Linux Wayland 上由合成器放置窗口和安排层叠，而在 X11 上位置、层级和 `taskbar` 通过 EWMH 提示请求。因此在 Wayland 上，`level` 不能让窗口保持在其他应用之上。`focusable: false` 在 Linux 上不起作用，Wayland 和 X11 都一样：点按这个窗口，可能会拿走用户正在输入的应用的键盘焦点。
 
 ### 窗口的配色方案
 

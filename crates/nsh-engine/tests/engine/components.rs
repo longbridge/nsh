@@ -128,6 +128,60 @@ fn text_ids(batch: &MountBatch, wanted: &str) -> Option<u32> {
     })
 }
 
+/// Two timers of one turn: the row goes to the other group, and back.
+const THERE_AND_BACK: &str = r#"import { mount, signal, Text, View } from "nsh";
+import { Group } from "test/ui";
+
+const away = signal(false);
+const back = signal(false);
+setTimeout(() => away.set(true), 30);
+setTimeout(() => {
+  away.set(false);
+  back.set(true);
+}, 30);
+
+function App() {
+  // Made once: the same view in either group.
+  const row = <Text>row</Text>;
+  return (
+    <View>
+      <Group>
+        <If when={!away()}>{row}</If>
+        <Text>first</Text>
+      </Group>
+      <Group>
+        <If when={away()}>{row}</If>
+        <Text>second</Text>
+      </Group>
+      <Text>{back() ? "back" : "there"}</Text>
+    </View>
+  );
+}
+
+mount(App);
+"#;
+
+/// Each row of a `Group` is in a view of its own, which stays with its row:
+/// the row that left and came back between two commits is still in it.
+#[test]
+fn a_row_put_back_before_the_next_commit_stays() {
+    let (_engine, rx) = start(THERE_AND_BACK);
+    let (mut row, mut placed, mut back) = (None, false, false);
+    while !back {
+        let batch = rx.recv_timeout(Duration::from_secs(5)).expect("a frame");
+        row = row.or_else(|| text_ids(&batch, "row"));
+        back = text_ids(&batch, "back").is_some();
+        for item in &batch.items {
+            match item {
+                MountItem::Insert { child, .. } if Some(*child) == row => placed = true,
+                MountItem::Remove { id } if Some(*id) == row => placed = false,
+                _ => {}
+            }
+        }
+    }
+    assert!(row.is_some() && placed, "the row is in no view");
+}
+
 const INSET: &str = r#"import { mount, signal, Text } from "nsh";
 import { ListView } from "test/ui";
 

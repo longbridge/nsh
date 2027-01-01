@@ -225,6 +225,7 @@ impl Reach {
             .filter(|s| s.0.is_finite() && s.1.is_finite())
     }
 
+    #[inline]
     fn span(&self, node: NodeId, depth: u32) -> Option<Span> {
         if depth > MAX_DEPTH {
             return None;
@@ -233,6 +234,15 @@ impl Reach {
             Def::Value {
                 own, offset, free, ..
             } => (!*free).then_some((own.0 + offset.0, own.1 + offset.1)),
+            derived => self.span_of_derived(derived, depth),
+        }
+    }
+
+    /// [`Reach::span`] of a node that others give its value.
+    #[inline(never)]
+    fn span_of_derived(&self, def: &Def, depth: u32) -> Option<Span> {
+        match def {
+            Def::Value { .. } => None,
             Def::Interpolate {
                 input,
                 first,

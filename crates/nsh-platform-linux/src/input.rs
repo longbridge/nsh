@@ -1444,7 +1444,8 @@ pub(crate) fn open_edit_menu(
     )));
     popover.connect_closed(|menu| {
         let menu = menu.clone();
-        INPUT_EDIT_MENU.with(|m| {
+        // Gone already if the thread ends with the menu open.
+        let _ = INPUT_EDIT_MENU.try_with(|m| {
             let mut m = m.borrow_mut();
             if m.as_ref() == Some(&menu) {
                 *m = None;
@@ -1460,11 +1461,13 @@ pub(crate) fn open_edit_menu(
 /// opened: GTK makes the menu's item the window's focus widget, which is
 /// not the input losing the focus (a `GtkText` treats its own menu so too).
 pub(crate) fn in_edit_menu(focus: &gtk::Widget) -> bool {
-    INPUT_EDIT_MENU.with(|m| {
-        m.borrow()
-            .as_ref()
-            .is_some_and(|menu| focus.is_ancestor(menu))
-    })
+    INPUT_EDIT_MENU
+        .try_with(|m| {
+            m.borrow()
+                .as_ref()
+                .is_some_and(|menu| focus.is_ancestor(menu))
+        })
+        .unwrap_or(false)
 }
 
 /// Closes the edit menu an input opened (`Command::CloseEditMenu`).
@@ -2483,9 +2486,15 @@ fn press(
     // (`text.rs`) rather than pan.
     let selects =
         area.is_some() || (!touch && !native && crate::text::selectable(&hit.view.state()));
-    // A press outside a field ends its editing, as on the other desktops:
-    // a list's keys then reach the list, not the field. A press that starts
+    // A press gives the focus to the stop it is on (the view or its nearest
+    // focusable ancestor), as GTK's buttons, scales and lists take it
+    // (`focus-on-click`). One on no stop (blank space, a plain text, a
+    // disabled control) leaves it on the view that has it, as a `GtkWindow`
+    // moves it only for a widget that grabs it, but ends the editing of a
+    // field (#3846): the app's keys then reach the app. A press that starts
     // a text selection keeps the field (Ctrl+C copies around a composer).
+    // One that keeps a selection for the control it is on (`keeps`) gives
+    // the control no focus while there is one: it would end the selection.
     if !native
         && !selects
         && !views.iter().any(|v| {
@@ -2493,9 +2502,37 @@ fn press(
             state.kind == ViewKind::Input || state.props.focusable == Some(false)
         })
     {
-        crate::text_input::blur_in(event_root(surface).upcast_ref());
+        let stop = views
+            .iter()
+            .find(|v| crate::key_focus::is_stop(v))
+            .filter(|v| crate::key_focus::may_focus(v));
+        match stop {
+            Some(stop) if !(keeps && crate::selectable_view::selects_in_window(surface, stop)) => {
+                let focus = || stop.root().and_then(|root| root.focus());
+                let before = focus();
+                crate::text_input::flush_in(event_root(surface).upcast_ref());
+                crate::scroll::in_place(|| crate::key_focus::focus(stop));
+                // GTK may refuse it (a page under a modal).
+                if focus() == before {
+                    crate::text_input::blur_in(event_root(surface).upcast_ref());
+                }
+            }
+            _ => crate::text_input::blur_in(event_root(surface).upcast_ref()),
+        }
     } else if !native {
         crate::text_input::flush_in(event_root(surface).upcast_ref());
+        // A text to select takes the focus from a stop, not a control (one
+        // that is disabled too) or a link in it.
+        if selects
+            && !views.iter().any(|v| {
+                crate::key_focus::is_stop(v)
+                    || crate::key_focus::skips_subtree(v)
+                    || v.state().props.focusable == Some(false)
+            })
+            && !on_link(&hit.view, local(surface, &hit.view, x, y))
+        {
+            crate::key_focus::leave_for_text(&hit.view);
+        }
         // A press in an input's padding or border misses its hosted GTK
         // editor (`native` is false); focus the editor so clicking anywhere
         // inside the field's box edits it, as on the other desktops.
@@ -3005,23 +3042,28 @@ pub(crate) fn press_keeps_selection(root: &NshView, x: f32, y: f32) -> bool {
     })
 }
 
+/// Whether a pressable link of the text `target` is at `(x, y)` (its
+/// coordinates).
+fn on_link(target: &NshView, (x, y): (f32, f32)) -> bool {
+    let s = target.state();
+    s.text
+        .as_ref()
+        .filter(|text| !text.text.links.is_empty())
+        .and_then(|text| text.text.link_at(crate::text::char_at(&s, x, y)?))
+        .is_some_and(|link| has_press(link.events))
+}
+
 /// Whether a press at `(x, y)` (its coordinates) on `target` leaves the text
 /// selected elsewhere selected: it is on a link or a control
 /// ([`nsh_core::input::keeps_selection`]) and selects no text itself.
-fn keeps_selection(target: &NshView, (x, y): (f32, f32)) -> bool {
+fn keeps_selection(target: &NshView, at: (f32, f32)) -> bool {
+    if crate::text::selectable(&target.state())
+        || crate::selectable_view::area_of(target).is_some()
     {
-        let s = target.state();
-        if crate::text::selectable(&s) || crate::selectable_view::area_of(target).is_some() {
-            return false;
-        }
-        let link = s
-            .text
-            .as_ref()
-            .filter(|text| !text.text.links.is_empty())
-            .and_then(|text| text.text.link_at(crate::text::char_at(&s, x, y)?));
-        if link.is_some_and(|l| has_press(l.events)) {
-            return true;
-        }
+        return false;
+    }
+    if on_link(target, at) {
+        return true;
     }
     nsh_core::input::keeps_selection(chain(target).iter().map(|v| {
         let s = v.state();

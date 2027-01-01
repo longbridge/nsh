@@ -76,8 +76,14 @@ impl<M: TextEngine> Core<M> {
             // Put back, or moved: maybe to another window.
             self.smooth_stale |= self.smooth_windows;
             let created = node.created;
-            if node.prop_bits & prop_bit::WAITS_APART != 0 {
-                self.rejoin_paced(key);
+            let bits = node.prop_bits;
+            if bits & (prop_bit::WAITS_APART | prop_bit::HOLDS_CULLED) != 0 {
+                if bits & prop_bit::WAITS_APART != 0 {
+                    self.rejoin_paced(key);
+                }
+                if bits & prop_bit::HOLDS_CULLED != 0 {
+                    self.culled_moved(key);
+                }
             }
             return created;
         }
@@ -89,6 +95,8 @@ impl<M: TextEngine> Core<M> {
             node.reclaim_nodes as i32,
         );
         node.created = true;
+        // What it holds is held back again below.
+        node.prop_bits &= !prop_bit::HOLDS_CULLED;
         self.pace.made += 1;
         if !self.cull_walking {
             self.cull_epoch += 1;
@@ -110,6 +118,7 @@ impl<M: TextEngine> Core<M> {
         let culled_frame = std::mem::take(&mut node.culled)
             .then_some(node.frame)
             .filter(|f| !f.origin.x.0.is_nan());
+        let follows = node.rare().follow.is_some();
         self.tree_order_changed |= self.track_tree_order;
         self.tab_places_stale = true;
         if node.kind == Kind::Modal {
@@ -123,7 +132,7 @@ impl<M: TextEngine> Core<M> {
         // `laid_follower` of it, so `place_follower` has nothing to place:
         // lay it out again, which does.
         if culled_frame.is_some()
-            && self.nodes[key as usize].rare().follow.is_some()
+            && follows
             && let Some(layout) = self.nodes[key as usize].layout
         {
             self.layout.mark_dirty(layout);
@@ -152,7 +161,7 @@ impl<M: TextEngine> Core<M> {
         let keep_emitted = culled_frame.is_some()
             && node.emitted.is_some()
             && !matches!(kind, Kind::Input | Kind::Scroll)
-            && node.rare().follow.is_none()
+            && !follows
             && self.layout.grid().is_none();
         let mut flags = self.mount_state_inner(key, keep_emitted);
         let node = &mut self.nodes[key as usize];
