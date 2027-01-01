@@ -1512,12 +1512,19 @@ impl WebHosts {
     /// Whether `url` stays within these hosts: true for a URL that is not
     /// `http` or `https`.
     pub fn allows(&self, url: &str) -> bool {
-        let url = blob_origin(url).unwrap_or(url);
-        let scheme = url.split_once(':').map(|(s, _)| s.to_ascii_lowercase());
+        let raw = blob_origin(url).unwrap_or(url);
+        let stripped = whatwg_stripped(url);
+        let normalized = match blob_origin(&stripped) {
+            Some(inner) => whatwg_stripped(inner),
+            None => stripped,
+        };
+        let scheme = normalized
+            .split_once(':')
+            .map(|(s, _)| s.to_ascii_lowercase());
         if !matches!(scheme.as_deref(), Some("http" | "https")) {
             return true;
         }
-        match read_url(url) {
+        match read_url(raw) {
             Ok(parts) => self.0.iter().any(|h| h.matches(&parts.host)),
             Err(Unread::Ambiguous(_)) => self.0.iter().any(HostPattern::is_any),
             Err(Unread::NotUrl) => false,
@@ -4224,6 +4231,23 @@ mod tests {
         // An empty list refuses every web page.
         let none = WebHosts::default();
         assert!(!access.allows_webview_in("https://example.com/", None, Some(&none)));
+        // WHATWG whitespace and control characters around or inside the scheme
+        // cannot bypass `WebHosts::allows` as a non-HTTP scheme.
+        for bypass in [
+            " https://example.com/",
+            "\x01https://example.com/",
+            "ht\ttps://example.com/",
+            "https\n://example.com/",
+            "blob: https://example.com/1234",
+            " blob:https://example.com/1234",
+            "bl\tob:https://example.com/1234",
+            "http://127.0.0.1\t.evil.test/",
+        ] {
+            assert!(!hosts.allows(bypass), "{bypass:?} must be refused");
+            assert!(!none.allows(bypass), "{bypass:?} must be refused");
+        }
+        assert!(hosts.allows("about:blank"));
+        assert!(hosts.allows("mailto:test@example.com"));
         // Bad patterns do not read; the written form reads back.
         assert!(WebHosts::parse(&["http://127.0.0.1"]).is_err());
         let text = hosts.to_string();
