@@ -17,10 +17,11 @@ use objc2_foundation::{
     ns_string,
 };
 use objc2_ui_kit::{
-    UIApplication, UIApplicationDelegate, UIColor, UICommand, UIInterfaceOrientationMask,
-    UIMenuBuilder, UIResponder, UIScene, UISceneConfiguration, UISceneConnectionOptions,
-    UISceneDelegate, UISceneSession, UIUserInterfaceStyle, UIView, UIViewController, UIWindow,
-    UIWindowScene, UIWindowSceneDelegate, UIWindowSceneSessionRoleApplication,
+    UIApplication, UIApplicationDelegate, UIApplicationState, UIColor, UICommand,
+    UIInterfaceOrientationMask, UIMenuBuilder, UIResponder, UIScene, UISceneConfiguration,
+    UISceneConnectionOptions, UISceneDelegate, UISceneSession, UIUserInterfaceStyle, UIView,
+    UIViewController, UIWindow, UIWindowScene, UIWindowSceneDelegate,
+    UIWindowSceneSessionRoleApplication,
 };
 
 use crate::{image::AssetBase, surface::SurfaceOptions, view::AppView};
@@ -428,7 +429,18 @@ fn connect(mtm: MainThreadMarker, scene: &UIWindowScene) {
         #[cfg(feature = "dev")]
         AppSource::DevServer(url) => view.connect_dev_server(url),
     }
-    APP.with(|app| *app.borrow_mut() = Some(AppState { window, view }));
+    APP.with(|app| {
+        *app.borrow_mut() = Some(AppState {
+            window: window.clone(),
+            view,
+        });
+    });
+    // The engine starts with the first layout. An app the system starts in
+    // the background (a notification's action, a silent push) gets that one
+    // only for the snapshot taken as it is suspended, too late for its work.
+    if UIApplication::sharedApplication(mtm).applicationState() == UIApplicationState::Background {
+        window.layoutIfNeeded();
+    }
 }
 
 /// Mac Catalyst: hides the window's title and toolbar, so the title bar is

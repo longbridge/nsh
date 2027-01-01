@@ -1178,7 +1178,8 @@ public class NshView extends FrameLayout {
     private int lifecycle;
     /**
      * The activity's state: 0 resumed, 1 paused or started again, 2 stopped. Resumed until the activity says
-     * otherwise.
+     * otherwise. Without an activity (a view in a service's window, such as a custom keyboard's), its window's: 0
+     * shown, 2 hidden or on a display that is off ({@link #windowState}).
      */
     private int activityLifecycle;
     /** The videos, which hear when the activity stops and starts again ({@link VideoBox#stoppedChanged}). */
@@ -1463,7 +1464,11 @@ public class NshView extends FrameLayout {
 
     /** The view's activity reported `state` (`lifecycle()`'s values). */
     private void activityState(Activity activity, int state) {
-        if (activity != activity(getContext())) return;
+        if (activity == activity(getContext())) hostState(state);
+    }
+
+    /** What shows the view, its activity or a service's window, went to `state` ({@link #activityLifecycle}). */
+    private void hostState(int state) {
         boolean wasStopped = stopped();
         activityLifecycle = state;
         if (stopped() != wasStopped) {
@@ -1475,6 +1480,35 @@ public class NshView extends FrameLayout {
         }
         updateLifecycle();
     }
+
+    /**
+     * Without an activity, no one says when the app is in use: the window does. It stays visible while the device
+     * sleeps, where an activity is stopped, so its display must be on too; an always-on display dozes instead of
+     * turning off.
+     */
+    private void windowState(boolean shown) {
+        android.view.Display display = getDisplay();
+        int state = display == null ? android.view.Display.STATE_UNKNOWN : display.getState();
+        boolean off = state == android.view.Display.STATE_OFF || state == android.view.Display.STATE_DOZE
+                || state == android.view.Display.STATE_DOZE_SUSPEND;
+        hostState(shown && !off ? 0 : 2);
+    }
+
+    /** The display turned on or off, heard while attached without an activity ({@link #windowState}). */
+    private final android.hardware.display.DisplayManager.DisplayListener displayChanged =
+            new android.hardware.display.DisplayManager.DisplayListener() {
+        @Override
+        public void onDisplayAdded(int id) {}
+
+        @Override
+        public void onDisplayRemoved(int id) {}
+
+        @Override
+        public void onDisplayChanged(int id) {
+            android.view.Display display = getDisplay();
+            if (display != null && display.getDisplayId() == id) windowState(getWindowVisibility() == VISIBLE);
+        }
+    };
 
     /** How long after its first draw a window that opens takes the focus, at most (ms). */
     private static final long FIRST_FOCUS_MS = 1000;
@@ -1514,12 +1548,23 @@ public class NshView extends FrameLayout {
 
     /** `lifecycle()` from the activity's state and the app's windows' focus. */
     private void updateLifecycle() {
-        int next = WindowFocus.lifecycle(activityLifecycle, AppFocus.FOCUS.has());
+        int next = WindowFocus.lifecycle(activityLifecycle, AppFocus.FOCUS.has() || usedWithoutFocus());
         if (next == lifecycle) return;
         lifecycle = next;
         // Out of the background: the next stay there trims the caches again.
         if (next != 2) Caches.shown();
         publishEnvironment(getRootWindowInsets());
+    }
+
+    /**
+     * Whether the view is in use without the focus: in a service's window that never takes it, as a keyboard's
+     * leaves it to the app being typed into.
+     */
+    private boolean usedWithoutFocus() {
+        if (activity(getContext()) != null) return false;
+        android.view.ViewGroup.LayoutParams params = getRootView().getLayoutParams();
+        return params instanceof WindowManager.LayoutParams
+                && (((WindowManager.LayoutParams) params).flags & WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) != 0;
     }
 
     /**
@@ -1750,6 +1795,11 @@ public class NshView extends FrameLayout {
             // What the activity did while the view was detached.
             Integer state = lifecycles.state(activity);
             if (state != null) activityState(activity, state);
+        } else {
+            getContext().getSystemService(android.hardware.display.DisplayManager.class)
+                    .registerDisplayListener(displayChanged, null);
+            // A window hidden from the start reports no visibility.
+            windowState(getWindowVisibility() == VISIBLE);
         }
         AppFocus.FOCUS.listen(appFocusChanged);
         if (hasWindowFocus()) {
@@ -1794,6 +1844,9 @@ public class NshView extends FrameLayout {
         AppFocus.FOCUS.set(this, false);
         network.views.remove(this);
         getContext().unregisterReceiver(timeChanged);
+        // Not registered with an activity: nothing to take back then.
+        getContext().getSystemService(android.hardware.display.DisplayManager.class)
+                .unregisterDisplayListener(displayChanged);
     }
 
     /** `BackHandler.exitApp()`: what the back button does without the app. */
@@ -1907,6 +1960,7 @@ public class NshView extends FrameLayout {
     protected void onWindowVisibilityChanged(int visibility) {
         super.onWindowVisibilityChanged(visibility);
         windowShown = visibility == VISIBLE;
+        if (activity(getContext()) == null) windowState(windowShown);
         if (!windowShown) return;
         if (framesParked) {
             framesParked = false;

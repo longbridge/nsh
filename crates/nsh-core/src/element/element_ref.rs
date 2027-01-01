@@ -31,6 +31,7 @@ use crate::{
     Command, EditAction, EventKind, EventPayload, JsonValue, LayoutAnimation, LayoutTransition,
     ListScrollPosition, Measurement, MouseEvent, NodeId, WheelEvent,
     geometry::{Bounds, Percentage, Point, Points},
+    ops::Prop,
 };
 
 /// An element of a view: made with [`super::element_ref`], put on
@@ -647,6 +648,16 @@ impl ElementRef {
     /// this way once the app allows it (or what the app made of it).
     pub fn insert_text(&self, text: impl Into<String>) {
         self.send(Command::InsertText(text.into()));
+    }
+
+    /// For an editor's sink: whether a touch elsewhere has the keyboard make
+    /// the correction it has pending, before a press acts (iOS; yes until
+    /// set). Not a prop to bind: what is bound to a sink is read again at
+    /// every key, and this changes seldom.
+    #[doc(hidden)]
+    pub fn __correct_on_press(&self, on: bool) {
+        let prop = Prop::CorrectOnPress(on);
+        self.reach(|node, executor| executor.act(Action::SetProp(node, prop)));
     }
 
     /// Ends the input method's composition in an input as the user's

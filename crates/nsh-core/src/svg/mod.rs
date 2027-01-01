@@ -973,6 +973,15 @@ impl Drawn {
         }
     }
 
+    /// The least of each, where both are bounds.
+    fn least(self, other: Self) -> Self {
+        Self {
+            elements: self.elements.min(other.elements),
+            paints: self.paints.min(other.paints),
+            markers: self.markers.min(other.markers),
+        }
+    }
+
     /// And `times` the other.
     fn with(self, other: Self, times: u64) -> Self {
         let add = |all: u64, more: u64| all.saturating_add(more.saturating_mul(times));
@@ -1416,7 +1425,10 @@ impl<'a, 'input> TextScan<'a, 'input> {
         rounds: Rounds,
     ) -> (Added, bool) {
         self.is_matched = true;
-        let (names, nested) = self.references.reach(rules, sheets, total.nodes);
+        let has_copies = !sheets.uses.is_empty() || self.references.has_images;
+        // Then what has no class, and is in nothing that has one, draws nothing by a rule.
+        let by_class = !has_copies && rules.are_few() && rules.are_for_classes();
+        let (names, nested, is_inside) = self.references.reach(rules, sheets, total.nodes);
         let is_own = names.iter().any(|name| name.reach == Reach::Resource);
         // The most elements that have one of these in what holds no resource: the
         // document, or a resource that draws each once.
@@ -1427,7 +1439,6 @@ impl<'a, 'input> TextScan<'a, 'input> {
             *few = few.saturating_add(name.matched.elements.into());
         }
         let few = few.into_iter().max().unwrap_or_default();
-        let has_copies = !sheets.uses.is_empty() || self.references.has_images;
         let few_inside = if has_copies { u64::MAX } else { few };
         // The most that rules for what resources draw name, and what those for
         // others add, by kind.
@@ -1444,6 +1455,8 @@ impl<'a, 'input> TextScan<'a, 'input> {
         };
         let all = Drawn::default().with(all, rounds.all);
         let mut last = (u32::MAX, Load::default(), false);
+        // How much is looked at for classes: an arrow head has a few nodes.
+        let mut left = 4096;
         // A rule, and what its filters add up to: a value can name several.
         let mut filters = (u32::MAX, Load::default());
         for name in names.iter().filter(|name| name.reach >= Reach::Outside) {
@@ -1454,8 +1467,11 @@ impl<'a, 'input> TextScan<'a, 'input> {
             let index = name.resource as usize;
             let kind = self.references.resources[index].kind;
             if last.0 != name.resource {
-                let (load, may_have_text) =
+                let (mut load, may_have_text) =
                     self.load(index, kind, is_own, Some(few_inside), rounds);
+                if nested > 0 && by_class && self.draws_no_class(index, &mut left) {
+                    load.draws = Drawn::default();
+                }
                 last = (name.resource, load, may_have_text);
             }
             let (_, load, may_have_text) = last;
@@ -1498,6 +1514,15 @@ impl<'a, 'input> TextScan<'a, 'input> {
         }
         self.reached = Some(Box::new((loads, nested)));
         let mut drawn = self.drawn(total, None, rounds);
+        if is_inside && !has_copies {
+            // The shapes are those that no resource draws.
+            let inside = Expansion {
+                again: total.again.saturating_sub(total.shapes),
+                chars: total.chars,
+                ..Expansion::default()
+            };
+            drawn = drawn.least(self.drawn(&inside, None, rounds));
+        }
         if total.again == total.nodes {
             drawn.elements = drawn.elements.min(few);
         }
@@ -1508,6 +1533,16 @@ impl<'a, 'input> TextScan<'a, 'input> {
         added = Self::spread(next, added, &loads, nested - 1, limit);
         added = Self::spread(draws, added, &loads, nested, limit);
         (added, has_text)
+    }
+
+    /// Whether all that the resource at `index` draws is written in it, and no class is
+    /// there or around it. It is known already.
+    fn draws_no_class(&mut self, index: usize, left: &mut usize) -> bool {
+        let body = self.resource_body(index, 0);
+        // It holds no other resource: that counts as an element too.
+        body.is_ok_and(|body| u64::from(body.again) == u64::from(body.nodes) + 1)
+            && self.references.linked(index).is_none()
+            && self.references.has_no_class(index, left)
     }
 
     /// Adds what the `drawn` may have of `loads`, and what those draw, for so
