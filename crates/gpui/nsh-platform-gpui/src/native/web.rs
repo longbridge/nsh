@@ -725,7 +725,8 @@ mod imp {
                 {
                     return true;
                 }
-                log::warn!(target: "js", "web view navigation to {url} is not granted");
+                let shown = nsh_core::access::shown_url(&url);
+                log::warn!(target: "js", "web view navigation to {shown} is not granted");
                 let message = format!("navigation to {url} is not granted");
                 emitter.emit(EventKind::Error, || {
                     EventPayload::Map(vec![
