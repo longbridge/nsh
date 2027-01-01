@@ -1821,6 +1821,69 @@ test("stopping a player releases GPU canvases and ignores queued observer callba
   assert.equal(disconnected, 4);
 });
 
+test("stopping the app pauses videos, clears progress timers, and drops leftPlaying", (t) => {
+  const { document, setInterval, clearInterval, cancelAnimationFrame } = globalThis;
+  t.after(() => Object.assign(globalThis, { document, setInterval, clearInterval, cancelAnimationFrame }));
+  globalThis.cancelAnimationFrame = () => {};
+  const intervals = new Set();
+  let nextInterval = 1;
+  globalThis.setInterval = () => {
+    const id = nextInterval++;
+    intervals.add(id);
+    return id;
+  };
+  globalThis.clearInterval = (id) => {
+    intervals.delete(id);
+  };
+  let paused = 0, loaded = 0;
+  globalThis.document = {
+    createElement: (tag) => {
+      const el = fakeElement(tag);
+      if (tag === "video") {
+        el.pause = () => { paused++; };
+        el.load = () => { loaded++; };
+      }
+      return el;
+    },
+  };
+  const { player, sent } = fakePlayer();
+  player.views = new Map();
+  player.op_c(["c", 2, "video"]);
+  const el = player.views.get(2);
+  const video = el._video;
+  el._events.add("onProgress");
+  el._paused = false;
+  video.isConnected = false;
+  video.setAttribute("src", "https://example.com/clip.mp4");
+  el._progressTimer = globalThis.setInterval(() => {}, 250);
+  (player.leftPlaying ??= new Set()).add(el);
+  assert.equal(intervals.size, 1);
+  assert.equal(player.videoViews?.has(el), true);
+
+  player.stop();
+  assert.equal(intervals.size, 0, "progress interval cleared on stop");
+  assert.equal(el._progressTimer, 0);
+  assert.equal(el._video, null);
+  assert.equal(paused, 1, "video paused on stop");
+  assert.equal(video.getAttribute("src"), null, "video src attribute removed on stop");
+  assert.equal(loaded, 1, "video load() called to release media buffer");
+  assert.equal(player.videoViews?.size, 0);
+  assert.equal(player.leftPlaying?.size, 0);
+
+  // A queued async `pause` / `playing` event firing after stop() must not emit
+  // stale events, restart intervals, or re-add the dropped video to leftPlaying.
+  for (const [type, fn] of video.listeners) {
+    if (type === "pause" || type === "playing") fn();
+  }
+  assert.equal(events(sent).length, 0);
+  assert.equal(intervals.size, 0);
+  assert.equal(player.leftPlaying?.size, 0);
+
+  // Calling stop() twice is idempotent.
+  player.stop();
+  assert.equal(paused, 1);
+});
+
 test("events sent after the app stopped wait for the next app", () => {
   // `stop` cancels the frame it asked for; node has no frames.
   globalThis.cancelAnimationFrame ??= () => {};
