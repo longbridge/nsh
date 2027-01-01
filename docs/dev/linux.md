@@ -267,7 +267,7 @@ bubble back up. What NSH adds:
   key-down, once per press: their auto-repeats in the same window are consumed until the release, even when the
   press moved the focus. A press gives the focus to the stop it is on, as GTK's buttons, scales and lists take it
   (`focus-on-click`); one on blank space, a plain text or a disabled control leaves it on the view or field that has it,
-  as a `GtkWindow` does.
+  as a `GtkWindow` does, unless the field is in an overlay and the press beside it (`beside_popup_of`).
 
 `onKeyPress` reports what UIKit's does: the typed text (`"Enter"` for a line break), `"Backspace"` for a deletion (in
 an empty input too), and `"Escape"`, as on macOS. Pasted and undone text, and the deletion of a selection typed over,

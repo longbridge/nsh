@@ -2215,6 +2215,18 @@ fn blur_field_for_selection(surface: &Rc<Surface>, hit: &NshView) {
     }
 }
 
+/// Whether `field` is in a popup and a press on `views` (innermost first)
+/// beside it: that ends the editing, as the press usually closes the popup,
+/// and a field that goes with it hears no blur.
+fn beside_popup_of(field: &NshView, views: &[NshView]) -> bool {
+    std::iter::successors(Some(field.clone()), NshView::parent_view)
+        .find(|view| {
+            let state = view.state();
+            state.props.beyond_root || state.props.tab_after.is_some()
+        })
+        .is_some_and(|popup| !views.contains(&popup))
+}
+
 fn down(
     surface: &Rc<Surface>,
     key: Key,
@@ -2333,6 +2345,13 @@ fn down(
         // A press moves the focus only to a `focusable` view; anywhere else
         // (a button, a row, blank space) it leaves the focused field editing,
         // as on the other desktops.
+        if !touch
+            && !selects
+            && let Some(field) = crate::text_input::focused(surface)
+            && beside_popup_of(&field, &views)
+        {
+            crate::text_input::blur_all(surface);
+        }
         if let Some(target) = views
             .iter()
             .find(|view| view.state().props.focusable == Some(true))

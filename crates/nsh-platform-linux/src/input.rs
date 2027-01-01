@@ -2359,6 +2359,18 @@ fn put(surface: &Surface, p: Pointer) {
     surface.input.pointers.borrow_mut().push(p);
 }
 
+/// Whether `field` is in a popup and a press on `views` (innermost first)
+/// beside it: that ends the editing, as the press usually closes the popup,
+/// and a field that goes with it hears no blur.
+fn beside_popup_of(field: &NshView, views: &[NshView]) -> bool {
+    std::iter::successors(Some(field.clone()), NshView::parent_view)
+        .find(|view| {
+            let state = view.state();
+            state.props.beyond_root || state.props.tab_after.is_some()
+        })
+        .is_some_and(|popup| !views.contains(&popup))
+}
+
 fn down(surface: &Rc<Surface>, key: Key, x: f32, y: f32, time: f64, modifiers: gdk::ModifierType) {
     // A release we never saw (the window lost the grab).
     if let Some(stale) = take(surface, key) {
@@ -2449,6 +2461,11 @@ fn down(surface: &Rc<Surface>, key: Key, x: f32, y: f32, time: f64, modifiers: g
             && !(keeps && crate::key_focus::in_selection(stop))
         {
             crate::scroll::in_place(|| crate::key_focus::focus(stop));
+        } else if stop.is_none()
+            && let Some(field) = crate::text_input::focused_in(event_root(surface).upcast_ref())
+            && beside_popup_of(&field, &views)
+        {
+            crate::text_input::blur_in(event_root(surface).upcast_ref());
         }
     } else if !native {
         // A press in an input's padding or border misses its hosted GTK

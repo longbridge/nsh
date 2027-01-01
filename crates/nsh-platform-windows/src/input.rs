@@ -2839,6 +2839,18 @@ fn put(surface: &Surface, p: Pointer) {
     surface.input.pointers.borrow_mut().push(p);
 }
 
+/// Whether `field` is in a popup and a press on `views` (innermost first)
+/// beside it: that ends the editing, as the press usually closes the popup,
+/// and a field that goes with it hears no blur.
+fn beside_popup_of(field: &NshView, views: &[NshView]) -> bool {
+    std::iter::successors(Some(field.clone()), NshView::parent_view)
+        .find(|view| {
+            let state = view.state();
+            state.props.beyond_root || state.props.tab_after.is_some()
+        })
+        .is_some_and(|popup| !views.contains(&popup))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn down(
     surface: &Rc<Surface>,
@@ -2979,6 +2991,10 @@ fn down(
                     surface,
                     crate::app_window::window_of(surface, &hit.view),
                 );
+            } else if let Some(field) = crate::text_input::focused(surface)
+                && beside_popup_of(&field, &chain(&hit.view))
+            {
+                crate::text_input::blur(&field);
             }
             // A press on no stop (blank space, a plain text, a disabled
             // control) leaves the focus on the view, link or field that has
