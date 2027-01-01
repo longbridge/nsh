@@ -10,7 +10,7 @@
 // The handlers of a page's and a dialog's native events are this module's:
 // they keep the stack in step and call the app's props (`onDismiss`,
 // `onBackPress`, `onOpen`, `onClose`, `onCancel`, `onOpenChange`).
-import { ViewNode, bindProp, each, element, insert, prop } from "nsh:rt";
+import { ViewNode, bindProp, claim, each, element, insert, prop } from "nsh:rt";
 import {
   Cell,
   Computation,
@@ -379,6 +379,7 @@ function withInsets(insets: Insets, children: () => any): Accessor<any> {
  * element's props type declares. */
 function spreadExcept(node: ViewNode, props: any, skip: string[]): void {
   const sent: Set<string> = new Set<string>();
+  claim(node);
   renderEffect((): void => {
     for (const k in props) {
       if (skip.indexOf(k) >= 0) continue;

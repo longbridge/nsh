@@ -80,6 +80,8 @@ export class ViewNode implements InputRef, ScrollRef, ListRef, NativeComponentRe
   /** The owner they were made under: what they throw goes to its error
    * boundary. */
   owner: Owner | null = null;
+  /** The run of `owner` it was made in ([`Owner.runs`]), or [`GIVEN`]. */
+  run: number = 0;
   /** The functions of its menus, by prop. */
   menus: Map<string, MenuFunctions[]> | null = null;
   /** The props its platform props (`ios={{ … }}`) set, by platform. */
@@ -714,6 +716,35 @@ setForget((ids: number[]): void => {
   }
 });
 
+/** [`ViewNode.run`] of a node a `ref` was given: the app may hold it after
+ * what made it is gone. */
+const GIVEN = -1;
+
+/** `node` belongs to the running owner, unless it has one: called by what
+ * made it, not by an effect that sets its props (whose next run leaves the
+ * node as it is). */
+export function claim(node: ViewNode): void {
+  if (node.owner !== null) return;
+  const owner = currentOwner();
+  node.owner = owner;
+  if (owner !== null && node.run !== GIVEN) node.run = owner.runs;
+}
+
+/** The app may hold `node` from now on: it got it by a `ref`. */
+export function hold(node: any): void {
+  if (node instanceof ViewNode) node.run = GIVEN;
+}
+
+/** Whether `node` left the tree for good: what made it is gone (disposed, or
+ * run again) and no `ref` was given it. nsh-js frees such a node at once, so
+ * nothing hears its late events (the blur of its removal, the press that
+ * removed it); here it is there until it is collected. */
+export function gone(node: ViewNode): boolean {
+  const owner = node.owner;
+  if (owner === null || node.run === GIVEN || (node.run === owner.runs && !owner.disposed)) return false;
+  return !isAncestor(rootNode, node);
+}
+
 function isHandler(name: string): boolean {
   if (name.length < 3 || !name.startsWith("on")) return false;
   const c = name.charCodeAt(2);
@@ -750,8 +781,8 @@ export function setHandler(node: ViewNode, name: string, value: any): void {
     else last.next = at.next;
   } else {
     if (!has) return;
-    if (node.owner === null) {
-      node.owner = currentOwner();
+    if (node.handlers === null) {
+      claim(node);
       if (node !== rootNode) crossed(node);
     }
     node.handlers = new Handler(name, value, node.handlers);
@@ -894,6 +925,7 @@ const special: Set<string> = new Set<string>([
  * untracked; `false` when it is neither. */
 export function giveRef(target: any, node: any): boolean {
   if (typeof target !== "function") return false;
+  hold(node);
   untracked((): void => {
     if (typeof target.set === "function" && typeof target.update === "function") target.set(node);
     else target(node);
@@ -967,6 +999,7 @@ export function bindProp(node: ViewNode, name: string, get: () => any, made?: bo
     new InputText(node).follow(get);
     return;
   }
+  claim(node);
   if (made === true) {
     renderEffect((): void => prop(node, name, get()));
     return;
@@ -1084,6 +1117,7 @@ export function spread(node: ViewNode, source: any, skip?: any): void {
   // unset. (An `undefined` never sent is left out: a props object has every
   // property its type declares, which would reset and warn of each.)
   let sent: Map<string, any> = new Map<string, any>();
+  claim(node);
   renderEffect((): void => {
     const s: any = typeof source === "function" ? source() : source;
     if (followed && s !== undefined && s !== null) followProps(s);

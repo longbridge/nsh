@@ -13,7 +13,7 @@ import {
   templateText,
 } from "native:nsh";
 import { Cell, Failure, Owner, batch, boundaryKey, currentOwner, dispose, guarded, memo, onCleanup, provide, recover, root, runWithOwner, sharesReads, track, untracked, write } from "nsh-reactive";
-import { ViewNode, dropPlaceholder, giveRef, growing, live, newIds, ownOutput, placeholder, placed } from "nsh:dom";
+import { ViewNode, dropPlaceholder, giveRef, growing, hold, live, newIds, ownOutput, placeholder, placed } from "nsh:dom";
 import type { JSX } from "nsh:types";
 
 export * from "nsh:dom";
@@ -475,6 +475,7 @@ export function ref<T>(target: any, node: T, name?: string): boolean {
         "a signal nor a function: declare it with `let`, or give a signal or a function",
     );
   }
+  hold(node);
   return false;
 }
 

@@ -33,6 +33,9 @@ export class Owner {
   cleanups: Cleanup[] | null = null;
   context: Map<object, unknown> | null = null;
   disposed: boolean = false;
+  /** How often it ran (computations only): what an earlier run made is gone
+   * from the app, unless something else holds it. */
+  runs: number = 0;
   /** `CLEAN`, `PENDING` or `STALE` (computations only). */
   state: number = CLEAN;
   constructor(owner: Owner | null) {
@@ -525,6 +528,7 @@ export function run(c: Computation): void {
   c.lastRead = null;
   if (c.owned !== null || c.cleanups !== null) clean(c);
   c.state = CLEAN;
+  c.runs++;
   const prevListener = listener;
   const prevOwner = owner;
   listener = c;

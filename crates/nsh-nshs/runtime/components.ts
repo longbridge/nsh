@@ -25,7 +25,7 @@ import {
 } from "native:nsh";
 import { AnimatedValue } from "nsh:animated";
 import { list } from "nsh:list";
-import { Elements, Text, ViewNode, awaitReply, blobOf, crossed, element, followProps, inEventOf, insert, insertBefore, nodeOf, prop, remove, renderRows, replies, setTextsOf, spread, takesElement } from "nsh:dom";
+import { Elements, Text, ViewNode, awaitReply, blobOf, claim, crossed, element, followProps, hold, inEventOf, insert, insertBefore, nodeOf, prop, remove, renderRows, replies, setTextsOf, spread, takesElement } from "nsh:dom";
 import {
   Cell,
   Computation,
@@ -515,6 +515,7 @@ export function rustComponent(name: string, props: any, makeRef?: (node: ViewNod
   const own = spec.own;
   const prev = host.sent;
   const elements = new Elements(node);
+  claim(node);
   renderEffect((): void => {
     // (What one update writes, the component sees at once.)
     // (A prop whose conversion fails holds back no other: its error comes
@@ -553,6 +554,7 @@ export function rustComponent(name: string, props: any, makeRef?: (node: ViewNod
     // the set's module makes when the declarations name its type.)
     const methods: any[] = spec.methods;
     const target: any = methods.length === 0 ? node : makeRef !== undefined ? makeRef(node) : { node: node };
+    hold(node);
     untracked((): void => {
       // (Read, then called: a merged props object's `ref` is a property,
       // not a method.)
