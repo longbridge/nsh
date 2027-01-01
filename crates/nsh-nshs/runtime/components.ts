@@ -488,12 +488,14 @@ export function rustComponent(name: string, props: any, makeRef?: (node: ViewNod
     if (anchor === undefined) anchor = holder;
   }
   const events = spec.events;
-  let handles = false;
-  for (const e of events) {
-    if (given.has(handlerName(e))) handles = true;
+  // The events the app handles, a bit each (`event_bit`).
+  let heard = 0;
+  for (let i = 0; i < events.length; i++) {
+    if (given.has(handlerName(events[i]))) heard |= 1 << Math.min(i, 15);
   }
-  // (The core tells other Rust components too that the app listens.)
-  if (handles) setListened(node.id, true);
+  const handles = heard !== 0;
+  // (The core tells other Rust components too what the app listens to.)
+  if (handles) setListened(node.id, heard);
   const takesChildren: boolean = spec.children && given.has("children");
   const lazy: boolean = spec.lazy && takesChildren;
   // (Any may be asked to render: with a function in a prop's data, a table
@@ -506,7 +508,7 @@ export function rustComponent(name: string, props: any, makeRef?: (node: ViewNod
   onCleanup((): void => {
     componentHosts.delete(node);
     host.dispose();
-    if (handles) setListened(node.id, false);
+    if (handles) setListened(node.id, 0);
   });
   // One effect reads every prop and sends those that changed.
   const keys = spec.keys;
@@ -688,6 +690,43 @@ function invoke(v: any, name: string, args: any[]): any {
   }
 }
 
+/** The function that iterates async iterable `v` for Rust
+ * (`JsHost::chunk_puller`), `null` when it is none: given `false`, a promise
+ * of the next result, the iteration beginning with the first; given `true`,
+ * it ends one that began and is not over. */
+function chunksOf(v: any): any {
+  if (typeof v !== "object" || v === null) return null;
+  const own: any = v[Symbol.asyncIterator];
+  if (own === undefined || own === null) return null;
+  let iterator: any = null;
+  let started = false;
+  return async (end: any): Promise<any> => {
+    if (end) {
+      const left: any = iterator;
+      iterator = null;
+      try {
+        if (left !== null && typeof left.return === "function") await left.return();
+      } catch (e) {
+        // The app is told why it ended.
+      }
+      return undefined;
+    }
+    if (!started) {
+      started = true;
+      iterator = v[Symbol.asyncIterator]();
+    }
+    try {
+      const result: any = await iterator.next();
+      // (No result at all is Rust's to refuse, and then to end.)
+      if (result?.done) iterator = null;
+      return result;
+    } catch (e) {
+      iterator = null;
+      throw e;
+    }
+  };
+}
+
 setMakers({
   bytes: (): any => new Uint8Array(__adoptBytes(takeBytes())),
   date: (ms: number): any => new Date(ms),
@@ -739,7 +778,11 @@ setMakers({
     for (const x of v) out.push(x);
     return out;
   },
+  chunks: chunksOf,
   invoke: invoke,
+  // A promise of what a test's stand-in answers, for an export that gives
+  // its value at once.
+  answer: (call: number): any => awaitReply<any>(call),
   // Tells Rust how promise `p` settles, as `id`.
   settle: (p: any, id: number): void => {
     const promise: Promise<any> = p;

@@ -3539,7 +3539,7 @@ pub(crate) mod tests {
         surface: &Rc<Surface>,
         label: &str,
         role: nsh_core::desktop::MenuRole,
-        shortcut: nsh_core::desktop::Shortcut,
+        shortcut: impl Into<Option<nsh_core::desktop::Shortcut>>,
     ) {
         use nsh_core::{
             desktop::{MenuAction, MenuItem},
@@ -3548,7 +3548,7 @@ pub(crate) mod tests {
         let item = MenuItem::Action(MenuAction {
             id: 0,
             label: String::new(),
-            shortcut: Some(shortcut),
+            shortcut: shortcut.into(),
             enabled: true,
             checked: None,
             role: Some(role),
@@ -3789,6 +3789,52 @@ pub(crate) mod tests {
         );
         assert!(!close_posted(second));
         assert!(!close_posted(host), "not the hidden host");
+
+        close_all(surface);
+        // SAFETY: the test app host window.
+        let _ = unsafe { DestroyWindow(app.hwnd()) };
+    }
+
+    /// With Quit in the application menu, Alt+F4 still closes the window it
+    /// is pressed in, here a dialog.
+    #[test]
+    #[cfg(feature = "dev")]
+    fn alt_f4_closes_its_window_and_does_not_choose_quit() {
+        use nsh_core::desktop::{CloseReason, MenuRole, WindowEvent};
+        use windows::Win32::UI::WindowsAndMessaging::DispatchMessageW;
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        open_test_window(surface, 2, None);
+        open_test_window(surface, 3, Some(2));
+        let quit = MenuRole::Quit;
+        set_menu(surface, "File", quit, quit.shortcut(false));
+        surface.record_events();
+        {
+            let _root = enter(surface, 3).unwrap();
+            let alt = crate::input::Modifiers {
+                alt: true,
+                ..Default::default()
+            };
+            crate::synth::press(surface, 0x73, alt);
+        }
+        let mut msg = MSG::default();
+        // SAFETY: this thread's own queue, with a local out value.
+        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+            // SAFETY: the message just taken out.
+            unsafe { DispatchMessageW(&msg) };
+        }
+        let presses: Vec<_> = surface
+            .take_events()
+            .into_iter()
+            .filter_map(|(id, _, payload)| match payload {
+                EventPayload::Window(event) => match *event {
+                    WindowEvent::ClosePress { reason } => Some((id, reason)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(presses, [(3, CloseReason::Shortcut)]);
 
         close_all(surface);
         // SAFETY: the test app host window.

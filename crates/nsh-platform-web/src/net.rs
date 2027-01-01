@@ -39,6 +39,8 @@ impl Network for WebNetwork {
             HttpBody::Empty => (&[][..], ffi::BODY_EMPTY),
             HttpBody::Bytes(bytes) => (&bytes[..], ffi::BODY_BYTES),
             HttpBody::Shared(bytes) => (&bytes[..], ffi::BODY_BYTES),
+            // Only files off the web are read in pieces.
+            HttpBody::Pieces(_) => (&[][..], ffi::BODY_EMPTY),
             HttpBody::Stream => (&[][..], ffi::BODY_STREAM),
         };
         ffi::fetch_start(

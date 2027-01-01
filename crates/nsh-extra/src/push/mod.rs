@@ -159,6 +159,11 @@ pub struct RemoteNotification {
     /// What the push service sent (on iOS the `aps` dictionary included,
     /// on Android the data its SDK gave) as JSON.
     pub payload: JsonValue,
+    /// The button the user pressed on it, by the identifier it was
+    /// registered with; `None` for the notification itself.
+    pub action: Option<String>,
+    /// What the user typed into the pressed button, for one that takes text.
+    pub text: Option<String>,
 }
 
 impl RemoteNotification {
@@ -168,6 +173,8 @@ impl RemoteNotification {
             id: id.into(),
             thread_id: thread_id.into(),
             payload,
+            action: None,
+            text: None,
         }
     }
 
@@ -185,6 +192,8 @@ impl RemoteNotification {
             id: String::new(),
             thread_id,
             payload,
+            action: None,
+            text: None,
         }
     }
 }
@@ -1132,7 +1141,8 @@ impl Push {
     /// differs from the last one of this run (the first included).
     /// `notification`: a notification arrived while the app is in front;
     /// it shows as `setForegroundPresentation` says. `press`: the user
-    /// pressed a notification (the app comes to the front); presses that
+    /// pressed a notification, or one of its buttons (`action`, on iOS;
+    /// one may leave the app in the background); presses that
     /// came while nothing listened, the one that launched the app
     /// included, go to the next listener (at most 16). `background`: a
     /// delivery woke the app or reached it in front (on iOS one with
@@ -1149,7 +1159,7 @@ impl Push {
     /// when the `notifications` capability is not granted.
     #[overload(fn(event: PushTokenEvent, #[args(token)] listener: Callback<PushToken>) -> Stop)]
     #[overload(fn(event: PushNotificationEvent, #[args(notification)] listener: Callback<PushNotification>) -> Stop)]
-    #[overload(fn(event: PushPressEvent, #[args(press)] listener: Callback<PushNotification>) -> Stop)]
+    #[overload(fn(event: PushPressEvent, #[args(press)] listener: Callback<PushPress>) -> Stop)]
     #[overload(fn(event: PushBackgroundEvent, #[args(background)] listener: Callback<PushBackground, BackgroundReturn>) -> Stop)]
     pub(crate) fn on(
         event: PushEventName,
@@ -1293,8 +1303,7 @@ impl From<&DeviceToken> for PushToken {
     }
 }
 
-/// A notification that arrived in front or was pressed (the
-/// `notification` and `press` events).
+/// A notification that arrived in front (the `notification` event).
 #[derive(Debug, Clone, Default, PartialEq, JsObject)]
 pub(crate) struct PushNotification {
     /// Its request's identifier, which `Notifications.close` removes it
@@ -1312,6 +1321,37 @@ impl From<RemoteNotification> for PushNotification {
             id: n.id,
             thread_id: n.thread_id,
             payload: n.payload,
+        }
+    }
+}
+
+/// A press of a notification or of one of its buttons (the `press` event).
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub(crate) struct PushPress {
+    /// Its request's identifier, which `Notifications.close` removes it
+    /// by.
+    id: String,
+    /// The thread it is grouped in, `""` for none.
+    thread_id: String,
+    /// What the push service sent (on iOS the `aps` object included).
+    payload: JsonValue,
+    /// The pressed button's identifier, or `null` for the notification itself.
+    #[prop(nullable)]
+    action: Option<String>,
+    /// What the user typed into the pressed button, or `null` for one that
+    /// takes no text.
+    #[prop(nullable)]
+    text: Option<String>,
+}
+
+impl From<RemoteNotification> for PushPress {
+    fn from(n: RemoteNotification) -> Self {
+        Self {
+            id: n.id,
+            thread_id: n.thread_id,
+            payload: n.payload,
+            action: n.action,
+            text: n.text,
         }
     }
 }
@@ -1339,15 +1379,17 @@ impl From<RemoteNotification> for PushBackground {
 pub(crate) enum Payload {
     Token(PushToken),
     Notification(PushNotification),
+    Press(PushPress),
     Background(PushBackground),
 }
 
 impl JsValue for Payload {
     fn ts_type(types: &mut TsTypes) -> String {
         format!(
-            "{} | {} | {}",
+            "{} | {} | {} | {}",
             <PushToken as JsValue>::ts_type(types),
             <PushNotification as JsValue>::ts_type(types),
+            <PushPress as JsValue>::ts_type(types),
             <PushBackground as JsValue>::ts_type(types)
         )
     }
@@ -1360,6 +1402,7 @@ impl JsValue for Payload {
         match self {
             Self::Token(token) => token.to_js(host),
             Self::Notification(notification) => notification.to_js(host),
+            Self::Press(press) => press.to_js(host),
             Self::Background(background) => background.to_js(host),
         }
     }
@@ -1489,10 +1532,16 @@ async fn deliver(listeners: Weak<Listeners>) {
                     listener.post(Payload::Token(token.clone()));
                 }
             }
-            Delivery::Notification(n) | Delivery::Press(n) => {
+            Delivery::Notification(n) => {
                 let notification = PushNotification::from(n);
                 for listener in callbacks {
                     listener.post(Payload::Notification(notification.clone()));
+                }
+            }
+            Delivery::Press(n) => {
+                let press = PushPress::from(n);
+                for listener in callbacks {
+                    listener.post(Payload::Press(press.clone()));
                 }
             }
             Delivery::Background(n, completion, at) => {
