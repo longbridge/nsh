@@ -330,7 +330,7 @@ impl<M: TextEngine> Core<M> {
         new.parent = parent;
         let marked = new.positional.has(Positional::PLACEMENT);
         self.note_arrival(parent, marked);
-        self.drag.inserted = true;
+        self.drag_inserted(parent, new_key, NO_KEY);
         // The placeholder's key is freed below: what the parent settled of
         // its children's positions names the row now.
         self.child_replaced_in_place(parent, old_key, new_key);
@@ -579,7 +579,7 @@ impl<M: TextEngine> Core<M> {
             let marked = node.positional.has(Positional::PLACEMENT);
             self.note_arrival(parent, marked);
         }
-        self.drag.inserted = true;
+        self.drag_inserted(parent, child, from);
         self.group_readers_linked(child, true);
         if child_kind == Kind::Overlay {
             // Its logical parent changed: find its keyboard override again.
@@ -754,10 +754,7 @@ impl<M: TextEngine> Core<M> {
             // (`sync_overlays`).
             if parent_created
                 && !self.nodes[child as usize].is_overlay()
-                && !{
-                    let scope = self.cull_scope(parent);
-                    self.hold_back(scope, child)
-                }
+                && !self.hold_back_in(parent, child)
             {
                 // By the nodes' own ids (the ops may name an alias).
                 let id = self.nodes[child as usize].id;

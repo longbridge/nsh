@@ -785,8 +785,9 @@ measured against it frame by frame (`requestAnimationFrame` samplers of computed
   wheel's glide whose frames stopped ends where it was going (`scrollSmoothly`, then `onScrollEnd`). Browsers
   throttle a hidden page's timers (to about once a second, and less after minutes), which these ends can come as
   late as. Touch momentum, zoom and pull animations, which only input starts, go on when frames come back.
-- **Style transitions** are CSS transitions of the properties `TransitionProps` names (outline included); the
-  border overlay gets its own for border colors, widths and radii, since it draws the border. A text drawn in one
+- **Style transitions** are CSS transitions of the properties `TransitionProps` names (outline included), none for a
+  style without one, which ends one that runs; the border overlay gets its own for border colors, widths and radii,
+  since it draws the border. A text drawn in one
   color (`AttributedText::uniform_color`) has it on its element (`setTextColor`) and its runs' classes leave it out,
   so the runs `op_t` makes again inherit it and a change is a CSS transition of the element's `color`
   (`transition-colors`), from the color on screen; a text of several colors keeps them in its runs and changes at
