@@ -761,6 +761,12 @@ impl Expansion {
         Ok(())
     }
 
+    /// Whether what is in a resource may lay out text, where rules may name it: it does, or
+    /// it holds another resource, whose text may be counted where that was found first.
+    fn may_have_text(&self) -> bool {
+        self.has_text || u64::from(self.again) > u64::from(self.nodes) + 1
+    }
+
     /// How much it is `again`, with laying out its text.
     fn with_layout(&self) -> u32 {
         let all = u64::from(self.again) + layout_cost(self.chars as usize);
@@ -1067,16 +1073,18 @@ impl<'a, 'input> TextScan<'a, 'input> {
                 if is_little(added, u64::from(total.again).saturating_add(added.again)) {
                     // It needs fonts only if what is left has text.
                     let mut left = self.references.resources.len();
-                    let mut has_text = total.has_text;
-                    while !has_text && left > 0 {
+                    let mut is_left = total.has_text;
+                    while has_text && !is_left && left > 0 {
                         left -= 1;
-                        has_text = self.references.resources[left].named > 0
-                            && self.resource_body(left, 0).ok()?.has_text;
+                        is_left = self.references.resources[left].named > 0
+                            && self.resource_body(left, 0).ok()?.may_have_text();
                     }
-                    return Some(Ok(has_text));
+                    return Some(Ok(has_text && is_left));
                 }
             }
-            (added, has_text) = self.matched(&total, rules, sheets);
+            let may_have_text;
+            (added, may_have_text) = self.matched(&total, rules, sheets);
+            has_text &= may_have_text;
         } else if count > 0 {
             return None;
         }
@@ -1140,7 +1148,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
             paints: 2 * target.paints,
             markers: self.markers(target.vertices, target.shapes),
         };
-        let mut last = (u32::MAX, Load::default());
+        let mut last = (u32::MAX, Load::default(), false);
         // A rule, and what its filters add up to: a value can name several.
         let mut filters = (u32::MAX, Load::default());
         for name in names.iter().filter(|name| name.reach >= Reach::Outside) {
@@ -1151,9 +1159,10 @@ impl<'a, 'input> TextScan<'a, 'input> {
             let index = name.resource as usize;
             let kind = self.references.resources[index].kind;
             if last.0 != name.resource {
-                last = (name.resource, self.load(index, kind, is_own, Some(few)));
+                let (load, may_have_text) = self.load(index, kind, is_own, Some(few));
+                last = (name.resource, load, may_have_text);
             }
-            let load = last.1;
+            let (_, load, may_have_text) = last;
             let mut in_rule = load;
             if kind == ResourceKind::Filter {
                 if filters.0 == name.rule {
@@ -1163,12 +1172,12 @@ impl<'a, 'input> TextScan<'a, 'input> {
             }
             let kind = kind as usize;
             if name.reach >= Reach::Drawn {
-                has_text |= load.layout > 0;
+                has_text |= may_have_text;
                 loads[kind] = loads[kind].most(in_rule);
                 continue;
             }
             let of = name.matched;
-            has_text |= of.elements > 0 && load.layout > 0;
+            has_text |= of.elements > 0 && may_have_text;
             let of = Drawn {
                 elements: of.elements.into(),
                 // A piece of text has more than an element.
@@ -1251,7 +1260,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
             if named == 0 {
                 continue;
             }
-            let load = self.load(index, kind, true, None);
+            let (load, _) = self.load(index, kind, true, None);
             let most = &mut most[kind as usize];
             *most = match kind {
                 ResourceKind::Filter => most.with(load.times(named.into())),
@@ -1264,11 +1273,17 @@ impl<'a, 'input> TextScan<'a, 'input> {
     /// What the resource at `index` is once more. `is_own` says that a rule may be
     /// for a resource. `few` is the most elements that rules for what resources draw
     /// may be for, if each is drawn once: with it, this looks for what is made each
-    /// time.
-    fn load(&mut self, index: usize, kind: ResourceKind, is_own: bool, few: Option<u64>) -> Load {
+    /// time. Returns too whether it [may have text](Expansion::may_have_text).
+    fn load(
+        &mut self,
+        index: usize,
+        kind: ResourceKind,
+        is_own: bool,
+        few: Option<u64>,
+    ) -> (Load, bool) {
         // It is known, so this does not fail.
         let Ok(body) = self.resource_body(index, 0) else {
-            return Load::default();
+            return Default::default();
         };
         let mut load = Load {
             again: body.again.into(),
@@ -1300,7 +1315,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
                 load.draws.elements = load.draws.elements.min(few);
             }
         }
-        load
+        (load, body.may_have_text())
     }
 
     fn document(&mut self, doc: &'a roxmltree::Document<'input>) -> Result<Expansion, Error> {

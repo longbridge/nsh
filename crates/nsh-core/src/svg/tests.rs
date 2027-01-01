@@ -1119,6 +1119,31 @@ fn svg_safety_inherited_markers_are_bounded() {
 }
 
 #[test]
+fn svg_text_in_a_resource_of_a_rule_that_is_for_nothing_is_found() {
+    // What is counted once is counted where the first of the two markers has it, but
+    // only the second is drawn. Its text needs the fonts.
+    let doc = |rule: &str, kind: &str, content: &str| {
+        format!(
+            r#"{OPEN}<style>{rule}.a{{marker-mid:url(#m)}}</style><{kind} id="p" width="9" height="9">{content}</{kind}><marker id="n"><path d="M0 0h1v1" fill="url(#p)" mask="url(#p)"/></marker><marker id="m"><path d="M0 0h1v1" fill="url(#p)" mask="url(#p)"/></marker><circle r="9" class="a"/></svg>"#
+        )
+    };
+    for rule in [
+        "",
+        // Another takes its place.
+        ".a{marker-mid:url(#n)}",
+        // No element has the class.
+        ".b{marker-mid:url(#n)}",
+    ] {
+        for kind in ["pattern", "mask"] {
+            let text = doc(rule, kind, "<text>ab</text>");
+            assert_eq!(check(&text), Ok(true), "{rule} {kind}");
+            let path = doc(rule, kind, r#"<path d="M0 0h1"/>"#);
+            assert_eq!(check(&path), Ok(false), "{rule} {kind}");
+        }
+    }
+}
+
+#[test]
 fn svg_safety_linked_resources_are_bounded() {
     // A clip path can name another one; usvg converts the linked clip path,
     // including its text, so the walk follows that link too.
