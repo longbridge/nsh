@@ -716,8 +716,8 @@ setForget((ids: number[]): void => {
 
 /** The app may hold `node` from now on, as it got it by a `ref`: also after
  * what made it is gone, so its owner is one nothing disposes. */
-export function hold(node: any): void {
-  if (node instanceof ViewNode) node.owner = heldHere();
+export function hold(node: ViewNode): void {
+  node.owner = heldHere();
 }
 
 /** Whether `node` left the tree for good: what made it is gone (disposed, or
@@ -931,7 +931,6 @@ const special: Set<string> = new Set<string>([
  * untracked; `false` when it is neither. */
 export function giveRef(target: any, node: any): boolean {
   if (typeof target !== "function") return false;
-  hold(node);
   if (typeof target.set === "function" && typeof target.update === "function") {
     untracked((): void => target.set(node));
   } else giveUntracked(target, node);
@@ -942,7 +941,7 @@ export function giveRef(target: any, node: any): boolean {
 function specialProp(node: ViewNode, name: string, value: any): boolean {
   switch (name) {
     case "ref":
-      giveRef(value, node);
+      if (giveRef(value, node)) hold(node);
       return true;
     case "tooltip":
     case "dragPreview":

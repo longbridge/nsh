@@ -468,15 +468,15 @@ export function merge<P extends object, R>(c: (props: P) => R, ...parts: (Partia
  * it cannot be assigned. */
 // (Generic: a component's ref gives what the component does, a `ListRef`.)
 export function ref<T>(target: any, node: T, name?: string): boolean {
-  if (giveRef(target, node)) return true;
-  if (name !== undefined) {
+  const given = giveRef(target, node);
+  if (!given && name !== undefined) {
     throw new TypeError(
       `ref={${name}}: \`${name}\` cannot be assigned (a const or an import) and is neither ` +
         "a signal nor a function: declare it with `let`, or give a signal or a function",
     );
   }
-  hold(node);
-  return false;
+  if (node instanceof ViewNode) hold(node);
+  return given;
 }
 
 /** What JSX has of static parts: an element with its constant props, and the
