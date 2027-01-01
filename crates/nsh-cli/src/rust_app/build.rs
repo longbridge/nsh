@@ -793,20 +793,13 @@ impl RustApp {
             let strings = text.split('"').chain(text.split('\''));
             queue.extend(strings.map(|path| resolve_path(&dir, path)));
         }
-        // Each manifest is read once; None where there is none.
-        let mut texts = std::collections::HashMap::<PathBuf, Option<String>>::new();
+        let mut manifests = Manifests::default();
         let mut seen = std::collections::HashSet::new();
         while let Some(dir) = queue.pop() {
             if !seen.insert(dir.clone()) {
                 continue;
             }
-            let mut read = |dir: &Path| {
-                texts
-                    .entry(dir.to_path_buf())
-                    .or_insert_with(|| fs::read_to_string(dir.join("Cargo.toml")).ok())
-                    .clone()
-            };
-            let Some(text) = read(&dir) else {
+            let Some(text) = manifests.read(&dir) else {
                 continue;
             };
             add(dir.as_os_str().as_encoded_bytes());
@@ -814,12 +807,11 @@ impl RustApp {
             // TOML takes a path in single quotes too. One in double quotes
             // may hold an apostrophe, so both readings are followed.
             let mut paths = toml_paths(&text);
-            paths.extend(toml_paths(&text.replace('\'', "\"")));
+            if text.contains('\'') {
+                paths.extend(toml_paths(&text.replace('\'', "\"")));
+            }
             queue.extend(paths.iter().map(|path| resolve_path(&dir, path)));
-            let root = dir.ancestors().find(|ancestor| {
-                read(ancestor).is_some_and(|text| manifest_declares_workspace(&text))
-            });
-            queue.extend(root.map(Path::to_path_buf));
+            queue.extend(manifests.workspace_root(&dir));
         }
         hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
     }
@@ -1618,11 +1610,12 @@ impl BuiltOnce {
         let mut retargeted_manifests: Vec<PathBuf> = Vec::new();
         let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
         let mut queue = vec![member.clone(), workspace.clone()];
+        let mut manifests = Manifests::default();
         while let Some(dir) = queue.pop() {
             if !seen.insert(dir.clone()) {
                 continue;
             }
-            let Ok(text) = fs::read_to_string(dir.join("Cargo.toml")) else {
+            let Some(text) = manifests.read(&dir) else {
                 continue;
             };
             if dir.starts_with(&retargeted_dir) {
@@ -1651,7 +1644,7 @@ impl BuiltOnce {
             // crate declaring a workspace.
             if !dir.starts_with(&workspace)
                 && !installed.as_deref().is_some_and(|d| dir.starts_with(d))
-                && let Some(root) = owning_workspace_root(&dir)
+                && let Some(root) = manifests.workspace_root(&dir)
             {
                 if !workspace_roots.contains(&root) {
                     workspace_roots.push(root.clone());
@@ -2007,15 +2000,16 @@ impl DescribeCache {
                 }
             }
         }
+        let mut manifests = Manifests::default();
         while let Some(dir) = queue.pop() {
             if !seen.insert(dir.clone()) {
                 continue;
             }
-            let Ok(text) = fs::read_to_string(dir.join("Cargo.toml")) else {
+            let Some(text) = manifests.read(&dir) else {
                 continue;
             };
             if !installed.as_deref().is_some_and(|d| dir.starts_with(d))
-                && let Some(root) = owning_workspace_root(&dir)
+                && let Some(root) = manifests.workspace_root(&dir)
             {
                 if !workspace_roots.contains(&root) {
                     workspace_roots.push(root.clone());
@@ -2377,10 +2371,38 @@ pub(super) fn manifest_declares_workspace(text: &str) -> bool {
 /// a `[package]` of its own) is a workspace root too, and is returned
 /// like any other; nested workspaces resolve to the nearest one.
 pub(super) fn owning_workspace_root(dir: &Path) -> Option<PathBuf> {
-    dir.ancestors().find_map(|ancestor| {
-        let text = fs::read_to_string(ancestor.join("Cargo.toml")).ok()?;
-        manifest_declares_workspace(&text).then_some(ancestor.to_path_buf())
-    })
+    Manifests::default().workspace_root(dir)
+}
+
+/// The `Cargo.toml` of each directory a walk over crates asks for, read
+/// once: most crates of a workspace ask for its root's. None where there is
+/// none. With each, whether it declares a workspace.
+#[derive(Default)]
+struct Manifests(std::collections::HashMap<PathBuf, Option<(std::rc::Rc<str>, bool)>>);
+
+impl Manifests {
+    fn get(&mut self, dir: &Path) -> Option<&(std::rc::Rc<str>, bool)> {
+        if !self.0.contains_key(dir) {
+            let manifest = fs::read_to_string(dir.join("Cargo.toml")).ok();
+            let manifest = manifest.map(|text| {
+                let is_root = manifest_declares_workspace(&text);
+                (text.into(), is_root)
+            });
+            self.0.insert(dir.to_path_buf(), manifest);
+        }
+        self.0.get(dir)?.as_ref()
+    }
+
+    fn read(&mut self, dir: &Path) -> Option<std::rc::Rc<str>> {
+        self.get(dir).map(|(text, _)| text.clone())
+    }
+
+    /// [`owning_workspace_root`].
+    fn workspace_root(&mut self, dir: &Path) -> Option<PathBuf> {
+        dir.ancestors()
+            .find(|ancestor| self.get(ancestor).is_some_and(|(_, is_root)| *is_root))
+            .map(Path::to_path_buf)
+    }
 }
 
 /// Extracts the original crate directory from the header written by
