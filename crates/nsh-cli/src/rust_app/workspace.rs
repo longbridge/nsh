@@ -8,7 +8,11 @@ use super::*;
 /// another `nsh` building the same app, or the Cargo it runs, reads the
 /// former file or the new one, never one cut short.
 pub(crate) fn write(path: &Path, contents: &str) -> anyhow::Result<()> {
-    if fs::read_to_string(path).is_ok_and(|old| old == contents) {
+    write_bytes(path, contents.as_bytes())
+}
+
+fn write_bytes(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
+    if fs::read(path).is_ok_and(|old| old == contents) {
         return Ok(());
     }
     if let Some(dir) = path.parent() {
@@ -29,7 +33,7 @@ pub(super) fn put_in_place(
     renamed: std::io::Result<()>,
     partial: &Path,
     path: &Path,
-    contents: &str,
+    contents: impl AsRef<[u8]>,
 ) -> std::io::Result<()> {
     let Err(err) = renamed else {
         return Ok(());
@@ -247,6 +251,16 @@ incremental = false
             // fat-LTO runner each time (#5362).
             self.write_host(ws, dir, lib, what, !dir.ends_with("-app"))?;
         }
+        // Cargo only passes a package's rustc-link-arg-bins to its own binaries.
+        let host = ws.join("windows-host");
+        write_bytes(
+            &host.join("fallback.res"),
+            &crate::windows::host_manifest_res(),
+        )?;
+        write(
+            &host.join("build.rs"),
+            include_str!("templates/windows_host_build.rs"),
+        )?;
         self.write_web(ws)?;
         // Its features forward to the platform crate's, with no crate's
         // defaults, so `nsh package` can build the release library with
@@ -916,24 +930,24 @@ incremental = false
     /// defaults, or `default-features = false` and a few) are the
     /// runner's; Cargo adds features, so naming any here would keep them
     /// in every package. An app whose crates do not name it gets all but
-    /// `js` ([`rust_app_platform`]).
+    /// `js` ([`rust_app_platform`]) and what `nsh.json` leaves out.
     pub(super) fn rust_platform_keys(&self, platform: &str) -> String {
         if self.declares(platform) {
             ", default-features = false".to_owned()
         } else {
-            rust_app_platform(platform)
+            rust_app_platform(platform, &rust_app_features())
         }
     }
 
     /// The keys of a Rust app's runner's dependency on `nsh-base`: none of
     /// its features when the app's crates depend on it (theirs are the
-    /// runner's, as [`Self::rust_platform_keys`]), else its defaults and
-    /// highlighting.
+    /// runner's, as [`Self::rust_platform_keys`]), else
+    /// [`rust_base_defaults`].
     pub(super) fn rust_base_keys(&self) -> String {
         if self.declares("nsh-base") {
             ", default-features = false".to_owned()
         } else {
-            HIGHLIGHT.to_owned()
+            rust_base_defaults(&rust_app_features()).to_owned()
         }
     }
 

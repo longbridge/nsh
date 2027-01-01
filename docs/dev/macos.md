@@ -137,6 +137,12 @@ them, keeping `:active`, pointer modality, momentum cancellation and
 A press on an input's editor or its pad is the `Input`'s when it listens, after
 the focus AppKit gives the editor, and no view around it hears it
 (`tests/native/input_press.rs`, `NSH_INPUT_PRESS_CHECK_ONLY=1`).
+The same monitor tells the views around a hosted view of its secondary and
+extra buttons (`input::hosted_button`: `onMouseDown`, then `onMouseUp`), only
+while a view listens to `onMouseDown`. A native menu keeps the release of the
+button that opened it, so those views hear it as the menu opens
+(`input::watch_menus`, `tests/native/mouse_down.rs`,
+`NSH_MOUSE_DOWN_CHECK_ONLY=1`).
 AppKit supplies the field editor of a masked input. A primary click on that
 editor goes through the input pad's `track_press`, which forwards the original
 event and observes the release even when the editor consumes it. This keeps
@@ -1209,9 +1215,12 @@ under it (`input::down`, `explicitly_focusable`), as the other desktops'
 widgets are focused on a press. A press on a view that is not `focusable` leaves
 the focus where it is, except that a press outside a field that edits ends the
 editing (the root takes the focus) unless it starts a text selection, as on
-Windows and in browsers: a list's keys then reach the app, not the field. The
-root refuses AppKit's own first-responder move during a press, so `input::down`
-alone decides.
+Windows and in browsers: a list's keys then reach the app, not the field. A
+press on a text to select takes the focus from a view (the root takes it), so
+the copy shortcut and the arrows act on the selection, and one outside a
+`ShortcutInput` ends its recording unless it is on a control. The root refuses
+AppKit's own first-responder move during any other press
+(`input::press_keeps_focus`), so `input::down` alone decides.
 
 Focused stops update the existing `focus:` interaction state and report
 `onFocus` / `onBlur`. On a stop that takes presses (`input::is_key_control`),

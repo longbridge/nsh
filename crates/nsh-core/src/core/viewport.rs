@@ -69,6 +69,7 @@ impl<M: TextEngine> Core<M> {
                     let key = self.key(id).ok()?;
                     let node = &self.nodes[key as usize];
                     (node.created
+                        && node.kind != Kind::Text
                         && node.layout.is_some()
                         && !node.frame.origin.x.0.is_nan()
                         && !self.displays_none(key)
