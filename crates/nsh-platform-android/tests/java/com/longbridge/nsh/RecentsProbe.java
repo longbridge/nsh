@@ -6,6 +6,8 @@ import android.content.ClipData;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Parcel;
+import android.os.Parcelable;
 import android.util.Log;
 import android.view.View;
 import android.view.ViewGroup;
@@ -56,7 +58,13 @@ public final class RecentsProbe extends Application implements Application.Activ
                 }
                 intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
             }
+            if (intent.hasExtra("strange")) intent.putExtra(Intent.EXTRA_STREAM, new Strange());
             startActivity(intent);
+            // Before the activity it opens runs.
+            if (intent.hasExtra("revokes")) {
+                revokeUriPermission(intent.getParcelableExtra(Intent.EXTRA_STREAM),
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            }
             if (intent.hasExtra("finishes")) finish();
         }
     }
@@ -107,4 +115,15 @@ public final class RecentsProbe extends Application implements Application.Activ
     @Override public void onActivityStopped(Activity activity) {}
     @Override public void onActivitySaveInstanceState(Activity activity, Bundle state) {}
     @Override public void onActivityDestroyed(Activity activity) {}
+}
+
+/** A class the app does not have: {@code run.py} packages it with the sender alone. */
+final class Strange implements Parcelable {
+    public static final Creator<Strange> CREATOR = new Creator<Strange>() {
+        @Override public Strange createFromParcel(Parcel parcel) { return new Strange(); }
+        @Override public Strange[] newArray(int size) { return new Strange[size]; }
+    };
+
+    @Override public int describeContents() { return 0; }
+    @Override public void writeToParcel(Parcel parcel, int flags) {}
 }

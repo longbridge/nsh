@@ -30,19 +30,21 @@ def jdk(name):
 
 OUT.mkdir(parents=True, exist_ok=True)
 (OUT / "classes").mkdir(exist_ok=True)
-(OUT / "dex").mkdir(exist_ok=True)
 android_jar = SDK / "platforms" / "android-35" / "android.jar"
 source = Path(__file__).resolve().parent.parent / "java" / "com" / "longbridge" / "nsh" / "RecentsProbe.java"
 run(jdk("javac"), "--release", "17", "-encoding", "UTF-8", "-cp", os.pathsep.join(map(str, [android_jar, RUNTIME / "classes.jar"])), "-d", OUT / "classes", source)
-run(jdk("jar"), "cf", OUT / "tests.jar", "-C", OUT / "classes", ".")
-run(TOOLS / "d8", "--min-api", "26", "--lib", android_jar, "--output", OUT / "dex", RUNTIME / "classes.jar", OUT / "tests.jar")
 key = OUT / "debug.jks"
 if not key.exists():
     run(jdk("keytool"), "-genkeypair", "-keystore", key, "-storepass", "android", "-keypass", "android", "-alias", "androiddebugkey", "-dname", "CN=Android Debug,O=Android,C=US", "-keyalg", "RSA", "-keysize", "2048", "-validity", "3650")
 for name, manifest in [("test", "AndroidManifest.xml"), ("sender", "SenderManifest.xml")]:
+    dex = OUT / name
+    dex.mkdir(exist_ok=True)
+    # The app does not have the sender's class `Strange`.
+    classes = [path for path in (OUT / "classes").rglob("*.class") if name == "sender" or not path.name.startswith("Strange")]
+    run(TOOLS / "d8", "--min-api", "26", "--lib", android_jar, "--output", dex, RUNTIME / "classes.jar", *classes)
     run(TOOLS / "aapt2", "link", "-I", android_jar, "--manifest", Path(__file__).with_name(manifest), "-o", OUT / "unsigned.apk")
     with zipfile.ZipFile(OUT / "unsigned.apk", "a", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as apk:
-        apk.write(OUT / "dex" / "classes.dex", "classes.dex")
+        apk.write(dex / "classes.dex", "classes.dex")
         for library in (RUNTIME / "lib").glob("*/libnsh.so") if name == "test" else []:
             apk.write(library, "lib/" + library.relative_to(RUNTIME / "lib").as_posix())
     run(TOOLS / "zipalign", "-f", "4", OUT / "unsigned.apk", OUT / "aligned.apk")
@@ -86,6 +88,11 @@ PICTURE = ["-a", "android.intent.action.SEND", "-t", "image/png"]  # `RecentsPro
 def said():
     """What the probe logged since the last `start`."""
     return shell("logcat", "-d", "-s", "nsh-recents").rpartition(mark)[2]
+
+
+def crashes():
+    """How often an app crashed since the last `start`. The system may open it again at once, as if nothing happened."""
+    return shell("logcat", "-d", "-s", "nsh-recents", "AndroidRuntime:E").rpartition(mark)[2].count("FATAL EXCEPTION")
 
 
 def start(activity, intent=LAUNCH, flags=NEW_TASK, package=PACKAGE):
@@ -219,7 +226,32 @@ try:
                 home()
                 check(f"{name}, opened by its icon", start(activity), "apps", 1)
             below_a_page(name, activity)
+        # Up to Android 10 the system opens the app in such a task, also when asked for a new one.
+        shell("am", "force-stop", PACKAGE)
+        shell("am", "force-stop", SENDER)
+        shell("am", "start", "-W", "-f", hex(NEW_TASK), "-n", f"'{SENDER}/com.longbridge.nsh.RecentsProbe$Page'")
+        name = f"{activity} started by a link, with another app's task of its affinity open"
+        result = start(activity, LINK)
+        check(name, result, "shown", activity)
+        check(name, result, "links", 1)
+        check(name, result, "apps", 1)
+        shell("am", "force-stop", SENDER)
         if activity == "AppActivity":
+            # The app cannot read these, and still shows.
+            for what, more in {
+                "a file its sender takes back": ["--ez", "revokes", "true"],
+                "a share of a class it does not have": ["--ez", "strange", "true"],
+            }.items():
+                for below in [True, False]:
+                    shell("am", "force-stop", PACKAGE)
+                    if below:
+                        start(activity)
+                        start("RecentsProbe$Page")
+                    result = send(activity, PICTURE, 0, *more)
+                    name = f"{activity} {'below a page, opened' if below else 'started'} by {what}"
+                    check(name, result, "shown", activity)
+                    check(name, result, "apps", 1)
+                    check(name, ({"crashes": crashes()}, False), "crashes", 0)
             # Its sender lets only the activity it opens read the file.
             for what, more in {"a shared file": [], "a shared file in the clip alone": ["--ez", "clip", "true"]}.items():
                 for below in [False, True]:

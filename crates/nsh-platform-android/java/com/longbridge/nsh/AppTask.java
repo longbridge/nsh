@@ -35,21 +35,34 @@ final class AppTask {
         if ((flags & Intent.FLAG_ACTIVITY_NEW_DOCUMENT) == 0) {
             boolean root = activity.isTaskRoot();
             if (root && (flags & Intent.FLAG_ACTIVITY_NEW_TASK) != 0) return false;
+            boolean own = false;
             // Only the app's own tasks.
             for (ActivityManager.AppTask task : activity.getSystemService(ActivityManager.class).getAppTasks()) {
                 ActivityManager.RecentTaskInfo info = task.getTaskInfo();
                 if (info.id != activity.getTaskId()) continue;
+                own = true;
                 // Another activity of the app's own opened it.
                 if (root || !activity.getComponentName().equals(info.baseActivity)) return false;
                 // The icon brings nothing: what is above the first shows again.
                 handsOn = intent.getData() != null || intent.getExtras() != null || intent.getClipData() != null;
             }
+            // Up to Android 10 another app's task may take the app's affinity: a start that asks for a new task comes
+            // here again, so the app runs here.
+            if (!own && (flags & Intent.FLAG_ACTIVITY_NEW_TASK) != 0) return false;
         }
         // Before the start: the system gives an intent to the activity in front, if that is the one it is for.
+        // `finish` reads the extras, which may be of a class the app does not have.
+        activity.setIntent(new Intent());
         activity.finish();
         if (handsOn) {
-            activity.startActivity(new Intent(intent).setFlags((flags & GRANTS) | Intent.FLAG_ACTIVITY_NEW_TASK
-                    | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP));
+            int on = Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP;
+            try {
+                activity.startActivity(new Intent(intent).setFlags((flags & GRANTS) | on));
+            } catch (RuntimeException | StackOverflowError | OutOfMemoryError e) {
+                // Extras of a class the app does not have, or a file whose access the sender took back: the app could
+                // not read them either (ShareReceiver), so it only shows.
+                activity.startActivity(new Intent().setComponent(activity.getComponentName()).setFlags(on));
+            }
         }
         return true;
     }
