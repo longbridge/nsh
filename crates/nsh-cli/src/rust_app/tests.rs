@@ -4255,6 +4255,76 @@ fn the_registry_s_methods_are_those_the_macro_splits_at() {
 }
 
 #[test]
+fn a_release_runner_is_built_without_the_components_unless_it_runs_tsx() {
+    use crate::runtime::Platform;
+    let (platform, os) = match std::env::consts::OS {
+        "macos" => (Platform::MacOs, "macos"),
+        "windows" => (Platform::Windows, "windows"),
+        _ => (Platform::Linux, "linux"),
+    };
+    let dir = std::env::temp_dir().join(format!("nsh-rust-built-parts-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let app = app(&dir, &[("app-native", dir.join("native"))], None);
+    let write = |file: &str, text: &str| {
+        let file = app.workspace.join(file);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    };
+    let package = |name: &str, rest: &str| {
+        format!("[package]\nname = {name:?}\nversion = \"0.0.0\"\nedition = \"2024\"\n\n{rest}")
+    };
+    let (runner, system) = (format!("rust-{os}"), format!("nsh-platform-{os}"));
+    write(
+        "Cargo.toml",
+        &format!(
+            "[workspace]\nresolver = \"3\"\nmembers = [{runner:?}, \"system\", \"engine\"]\n\n\
+             [profile.runner]\ninherits = \"release\"\n"
+        ),
+    );
+    // The features a runner may be built with, of a platform crate with no
+    // code.
+    let features: String = super::rust_app_platform_features(&system)
+        .into_iter()
+        .chain((os != "macos").then_some("webview"))
+        .map(|feature| format!("{feature} = []\n"))
+        .collect();
+    write(
+        "system/Cargo.toml",
+        &package(&system, &format!("[features]\n{features}")),
+    );
+    write("system/src/lib.rs", "");
+    write(
+        "engine/Cargo.toml",
+        &package("nsh-engine", "[features]\njs-core = []\n"),
+    );
+    write("engine/src/lib.rs", "");
+    write(
+        &format!("{runner}/main.rs"),
+        "// __nsh_native_module_split\nfn main() { print!(\"{}\", cfg!(feature = \"app-parts\")) }\n",
+    );
+    let name = app.bin(&runner);
+    let built = |engine: &str| {
+        write(
+            &format!("{runner}/Cargo.toml"),
+            &package(
+                &name,
+                &format!(
+                    "[features]\napp-parts = []\n\n[[bin]]\nname = {name:?}\npath = \"main.rs\"\n\n\
+                     [dependencies]\n{system} = {{ path = \"../system\" }}\n\
+                     nsh-engine = {{ path = \"../engine\", features = [{engine}] }}\n"
+                ),
+            ),
+        );
+        let path = app.rust_runner(platform, true, None).unwrap();
+        let output = std::process::Command::new(path).output().unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert_eq!(built(""), "true");
+    assert_eq!(built("\"js-core\""), "false");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_release_runner_asks_cargo_once_whether_it_runs_tsx() {
     let dir = std::env::temp_dir().join(format!("nsh-rust's-parts-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
