@@ -14,7 +14,9 @@
 //! and below the viewport, at most [`MAX_OVERSCAN`], less once its rows are
 //! laid out and cost many native views ([`ListState::update_cost`]). A round
 //! about to add a burst of rows far taller than the estimate adds as many as
-//! fit at the size of the rows shown ([`ListState::burst_range`]). The core
+//! fit at the size of the rows shown ([`ListState::burst_range`]), and where
+//! rows are far shorter than it, the rows that fill the window at the size of
+//! the measured ones at its edges ([`ListState::short_range`]). The core
 //! asks JS to bind cells with
 //! `__nsh_list(listId, [slot, index, …])`; JS updates a cell's content inside
 //! `batch` and then sets its `cellIndex` to confirm, and only confirmed cells
@@ -453,6 +455,21 @@ const BURST_TALL: f32 = 4.0;
 /// Views, by what the rows shown cost, a round's new rows have to come to
 /// for that: twice what a turn makes before views out of sight wait.
 const BURST_VIEWS: f32 = 2.0 * super::pace::PACE_AFTER as f32;
+/// How many times the rows shown the estimate has to be for new rows to
+/// count at the size of the measured ones next to them
+/// ([`ListState::short_range`]).
+const SHORT: f32 = 1.5;
+/// How many measured rows at an edge that size is the mean of.
+const SHORT_NEAR: usize = 4;
+/// The least size rows count at there: a list whose first rows have no
+/// height yet does not make thousands of cells at once.
+const SHORT_MIN: f32 = 8.0;
+/// A round adds at most this many rows there for each one measured: a few
+/// short rows say little about a whole window of them.
+const SHORT_GROWTH: u32 = 3;
+/// And at most this many on a side that a paced list does not show yet:
+/// each cell it binds looks through all those that wait.
+const SHORT_PACED: u32 = 24;
 /// Default `loadMoreThreshold`, in viewports.
 const END_THRESHOLD: f32 = 1.0;
 /// Default `loadMoreAtStartThreshold`, in viewports.
@@ -3268,16 +3285,19 @@ impl ListState {
         s.placed.replace(index) != Some(index)
     }
 
-    /// Cell `cell` was moved out of sight: it shows no row's place.
-    pub(super) fn unplace(&mut self, cell: u32) {
-        if let Some(s) = self.slots.iter_mut().find(|s| s.cell == cell) {
-            s.placed = None;
-        }
+    /// The cell of `slot` was moved out of sight: it shows no row's place.
+    pub(super) fn unplace(&mut self, slot: usize) {
+        self.slots[slot].placed = None;
     }
 
     pub(super) fn rendered(&mut self, cell: u32, index: u32) {
-        if let Some(slot) = self.slots.iter_mut().find(|s| s.cell == cell) {
-            slot.rendered = Some(index);
+        // The cell asked to show it, as nearly always, or else all of them.
+        let asked = self.by_index.get(&index).map(|&slot| slot as usize);
+        let slot = asked
+            .filter(|&slot| self.slots[slot].cell == cell)
+            .or_else(|| self.slots.iter().position(|s| s.cell == cell));
+        if let Some(slot) = slot {
+            self.slots[slot].rendered = Some(index);
             self.dirty = true;
         }
     }
@@ -3375,6 +3395,100 @@ impl ListState {
         );
         let end = down.saturating_add(1).saturating_mul(cols);
         (up * cols, end.min(self.count) - 1)
+    }
+
+    /// Whether item `index` has a cell that shows it.
+    fn shows(&self, index: u32) -> bool {
+        (self.by_index.get(&index))
+            .is_some_and(|&slot| self.slots[slot as usize].rendered == Some(index))
+    }
+
+    /// What fills the window `start..end` (natural coordinates; the items
+    /// `first..=last` at the estimate), with the viewport at `at`, where rows
+    /// are far shorter than the estimate: that would take the window many
+    /// rounds of a few rows each. Rows past the measured ones count at the
+    /// mean of those next to them, or of all shown if it is larger. Returns
+    /// at least `first..=last`, and for a paced list the rows past the
+    /// measured ones that the span it binds at once reaches.
+    ///
+    /// Nothing measured in the window (a jump) says nothing about its rows:
+    /// the first round counts them at the estimate. Reads only the measured
+    /// rows at either edge, as a list of short rows comes here at every step.
+    #[cold]
+    #[inline(never)]
+    fn short_range(
+        &self,
+        at: f32,
+        (start, end): (f32, f32),
+        (first, last): (u32, u32),
+    ) -> ((u32, u32), Option<(u32, u32)>) {
+        let mut range = (first, last);
+        let mut urgent = None;
+        let mut measured = self.sizes.items.range(first..=last);
+        let Some((&above, &size_above)) = measured.next() else {
+            return (range, None);
+        };
+        let from_above = measured.clone();
+        let (&below, &size_below) = measured.next_back().unwrap_or((&above, &size_above));
+        if (above, below) == range {
+            return (range, None);
+        }
+        // The size rows past an edge count at, by the measured ones from it
+        // on; `None` where those are no shorter than the estimate says.
+        let size_of = |(length, count): (f32, f32)| {
+            let size = (length / count).max(self.shown_size).max(SHORT_MIN);
+            (size * SHORT < self.estimated).then(|| size + self.main_gap())
+        };
+        let add =
+            |(length, count): (f32, f32), (_, &size): (&u32, &f32)| (length + size, count + 1.0);
+        let cols = self.columns;
+        let mut most = ((below - above) / cols + 1).saturating_mul(SHORT_GROWTH);
+        // Without paced cells nothing is urgent: all bind with the window.
+        let (mut show, mut shown) = (f32::INFINITY, f32::NEG_INFINITY);
+        if self.paced {
+            most = most.min(SHORT_PACED);
+            (show, shown) = self.urgent_span(at);
+        }
+        if below < last
+            && let Some(size) = size_of(
+                measured
+                    .rev()
+                    .take(SHORT_NEAR - 1)
+                    .fold((size_below, 1.0), add),
+            )
+        {
+            let row = (below + 1) / cols;
+            let top = self.item_at(row * cols);
+            // A row that starts right at the end is in, as in `items_in`.
+            let rows_to = |y: f32| ((y - top) / size + 1.0).max(0.0) as u32;
+            let through = |rows: u32| {
+                row.saturating_add(rows)
+                    .saturating_mul(cols)
+                    .min(self.count)
+                    - 1
+            };
+            let now = rows_to(shown);
+            range.1 = through(rows_to(end).min(most).max(now)).max(last);
+            if now > 0 {
+                urgent = Some((below + 1, through(now)));
+            }
+        }
+        if above > first
+            && let Some(size) =
+                size_of(from_above.take(SHORT_NEAR - 1).fold((size_above, 1.0), add))
+        {
+            let row = above / cols;
+            let bottom = self.item_at(row * cols);
+            let rows_to = |y: f32| ((bottom - y) / size).ceil().max(0.0) as u32;
+            let now = rows_to(show);
+            let rows = rows_to(start).min(most).max(now);
+            range.0 = (row.saturating_sub(rows) * cols).min(first);
+            if now > 0 {
+                let to = urgent.map_or(above - 1, |(_, to)| to);
+                urgent = Some((row.saturating_sub(now) * cols, to));
+            }
+        }
+        (range, urgent)
     }
 
     /// How far beyond the viewport, on each side, items stay rendered.
@@ -3598,7 +3712,19 @@ impl ListState {
         }
         let at = self.natural_offset();
         let (start, end) = self.item_window(at);
-        let range = self.items_in(start, end);
+        let mut range = self.items_in(start, end);
+        // Rows of a paced list that bind with the window though they lie
+        // out of the viewport at the estimate.
+        let mut urgent = None;
+        if self.shown_size * SHORT < self.estimated
+            && self.shown_size > 0.0
+            && let Some(counted) = range
+            && !(self.shows(counted.1) && self.shows(counted.0))
+        {
+            let (filled, now) = self.short_range(at, (start, end), counted);
+            range = Some(filled);
+            urgent = now;
+        }
         let sticky = self.active_sticky();
         // And the one before it: scrolled back, it shows at once, pushed by
         // the pinned one, before a round of binding could render it.
@@ -3637,7 +3763,6 @@ impl ListState {
         // rows never shown would add many times the rows that fit. A
         // component's list binds what it adds within this commit, so an
         // ordinary step takes them as they come.
-        let mut range = range;
         let mut held = false;
         if self.shown_size > self.estimated * BURST_TALL
             && (self.paced || self.jumped)
@@ -3676,9 +3801,10 @@ impl ListState {
         let stale = (self.free.iter()).any(|&s| self.slots[s as usize].stale);
         let first = self.paced;
         let typed = self.typed;
+        // Returns whether the item is left without a cell.
         let mut bind = |this: &mut Self, i: u32, own: bool| {
             if this.by_index.contains_key(&i) {
-                return;
+                return false;
             }
             let slots = &this.slots;
             let shows = |s: &u32| {
@@ -3694,10 +3820,10 @@ impl ListState {
                 this.slots[slot as usize].pending_type = this.slots[slot as usize].item_type;
                 this.slots[slot as usize].index = Some(i);
                 this.by_index.insert(i, slot);
-                return;
+                return false;
             }
             if own {
-                return;
+                return true;
             }
             let (slot, pending_type) = if typed {
                 let ty = item_type(i);
@@ -3773,6 +3899,7 @@ impl ListState {
             this.slots[slot as usize].index = Some(i);
             this.slots[slot as usize].pending_type = pending_type;
             this.by_index.insert(i, slot);
+            false
         };
         let count = self.count;
         let passes: &[bool] = if self.free.is_empty() {
@@ -3780,12 +3907,15 @@ impl ListState {
         } else {
             &[true, false]
         };
+        // The second pass goes through the items from the first to the last
+        // that the one before left without a cell.
+        let mut left = range.filter(|_| new_items > 0);
         for &own in passes {
-            if new_items > 0
-                && let Some((first, last)) = range
-            {
+            if let Some((first, last)) = left.take() {
                 for i in first..=last {
-                    bind(self, i, own);
+                    if bind(self, i, own) {
+                        left = Some((left.map_or(i, |(first, _)| first), i));
+                    }
                 }
             }
             for s in [before, sticky].into_iter().flatten() {
@@ -3815,6 +3945,7 @@ impl ListState {
                 || before == Some(i)
                 || kept.contains(&i)
                 || self.item_overlaps(i, start, end)
+                || urgent.is_some_and(|(from, to)| (from..=to).contains(&i))
             {
                 self.slots[slot].requested = Some(i);
                 self.slots[slot].item_type = self.slots[slot].pending_type;

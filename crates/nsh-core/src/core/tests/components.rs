@@ -5956,11 +5956,12 @@ fn a_row_that_removes_itself_still_reads_its_memos() {
     }
 }
 
-/// Rows far shorter than estimated.
+/// Rows so much shorter than estimated, and than a round counts short rows
+/// at (`list.rs`, `SHORT_MIN`), that the window takes many rounds to fill.
 #[component]
 fn ShortRows() -> impl IntoElement {
-    list(200, |at| {
-        text(move || format!("row {}", at.index())).h(px(20.0))
+    list(3000, |at| {
+        text(move || format!("row {}", at.index())).h(px(1.0))
     })
     .estimated_item_size(px(230.0))
     .flex_1()
@@ -6003,8 +6004,8 @@ fn virtual_lists_keep_the_binds_a_commit_left_over() {
     assert!(commits > 2, "no commit ran out of rounds");
     let key = c.key(list).unwrap();
     let state = c.nodes[key as usize].list.as_ref().unwrap();
-    let first = 900 / 20;
-    let last = first + (c.nodes[key as usize].frame.size.height.0 / 20.0) as u32;
+    let first = 900;
+    let last = first + c.nodes[key as usize].frame.size.height.0 as u32;
     let missing: Vec<u32> = (first..last)
         .filter(|&n| !state.slots.iter().any(|s| s.rendered == Some(n)))
         .collect();

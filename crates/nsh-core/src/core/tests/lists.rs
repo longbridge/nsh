@@ -7396,6 +7396,121 @@ fn short_rows_below_a_very_tall_one_fill_the_viewport() {
     }
 }
 
+/// The items the cells of `l` show or are to show, in order.
+fn bound(l: &ListState) -> Vec<u32> {
+    let mut items: Vec<u32> = l.slots.iter().filter_map(|s| s.index).collect();
+    items.sort_unstable();
+    items
+}
+
+/// Rows far shorter than the estimate fill what a scroll shows in its first
+/// round, in either direction, and the window in a few. The list ends up with
+/// the items, and the cells, of one whose estimate is right.
+#[test]
+fn rows_far_shorter_than_the_estimate_fill_the_window_in_few_rounds() {
+    for paced in [false, true] {
+        for columns in [1, 3] {
+            for estimated in [50.0, 230.0, 400.0] {
+                let open = |estimated: f32| {
+                    let mut l = tall_list(6000, paced);
+                    l.set_estimated(estimated);
+                    l.set_columns(columns);
+                    // The overscan of a paced list waits for the budget:
+                    // here all of it comes.
+                    for _ in 0..8 {
+                        bind_rounds(&mut l, None, 2, |_| 20.0);
+                        bind_waiting(&mut l, 20.0);
+                    }
+                    l
+                };
+                let (mut l, mut right) = (open(estimated), open(20.0));
+                let case = format!("paced {paced}, {columns} columns, estimated {estimated}");
+                assert_eq!(bound(&l), bound(&right), "{case}");
+                for step in [600.0, 600.0, 40.0, 50.0, -300.0, 20_000.0, -600.0, -600.0] {
+                    let jump = step > 800.0;
+                    // Where the rows before are not measured, the two lists
+                    // have them at other offsets.
+                    let at = if jump {
+                        l.item_at(900 * columns)
+                    } else {
+                        l.offset + step
+                    };
+                    l.reported(at, 0);
+                    let to = if jump {
+                        right.item_at(900 * columns)
+                    } else {
+                        right.offset + step
+                    };
+                    right.reported(to, 0);
+                    let rounds = bind_rounds(&mut l, None, 2, |_| 20.0);
+                    bind_rounds(&mut right, None, 2, |_| 20.0);
+                    let case = format!("{case}, by {step}: {rounds:?}");
+                    assert!(l.viewport_measured(), "{case}");
+                    if !jump {
+                        assert!(rounds.len() <= 2, "{case}");
+                    }
+                    for _ in 0..8 {
+                        bind_waiting(&mut l, 20.0);
+                        bind_rounds(&mut l, None, 2, |_| 20.0);
+                        bind_waiting(&mut right, 20.0);
+                        bind_rounds(&mut right, None, 2, |_| 20.0);
+                    }
+                    assert_eq!(bound(&l), bound(&right), "{case}");
+                }
+                assert!(
+                    l.slots.len() <= right.slots.len() + 4 * columns as usize,
+                    "{case}"
+                );
+            }
+        }
+    }
+}
+
+/// Binds and measures the overscan that waits in a paced list.
+fn bind_waiting(l: &mut ListState, height: f32) {
+    let mut binds = Vec::new();
+    while l.take_paced(100, &mut binds) > 0 {}
+    let mut kept = 0.0;
+    for &(slot, index) in &binds {
+        l.add_slot_cell(CellSlot::Item(slot), 100 + slot);
+        l.rendered(100 + slot, index);
+        l.cell_laid_out(slot, 2);
+        kept += l.measured(index, height);
+    }
+    l.offset += kept;
+    let spliced = l.take_splice_anchor();
+    l.anchor_end(kept + spliced);
+}
+
+/// A jump tells nothing of the rows it goes to: where they are as tall as
+/// estimated, it binds no more than that, whatever the rows before were.
+#[test]
+fn a_jump_from_short_rows_binds_what_the_estimate_says() {
+    for paced in [false, true] {
+        let height = |i| if i < 1000 { 20.0 } else { 100.0 };
+        let mut l = tall_list(4000, paced);
+        l.set_estimated(100.0);
+        bind_rounds(&mut l, None, 2, height);
+        l.reported(l.item_at(2000) + 50.0, 0);
+        let rounds = bind_rounds(&mut l, None, 2, height);
+        let bound = rounds.concat().len();
+        assert!(l.viewport_measured(), "paced {paced}: {rounds:?}");
+        assert!(bound <= 26, "paced {paced}, {bound} rows: {rounds:?}");
+    }
+}
+
+/// A few short rows at the top do not make cells for a window of them.
+#[test]
+fn a_few_short_rows_do_not_bind_a_window_of_them() {
+    let height = |i| if i < 8 { 10.0 } else { 100.0 };
+    let mut l = tall_list(1000, false);
+    l.set_estimated(100.0);
+    l.cost_first = true;
+    let rounds = bind_rounds(&mut l, None, 2, height);
+    assert!(l.viewport_measured(), "{rounds:?}");
+    assert!(l.slots.len() <= 32, "{} cells: {rounds:?}", l.slots.len());
+}
+
 /// A row that only touches the end of the window is no burst: it binds, and
 /// a list at rest has nothing left to update.
 #[test]
