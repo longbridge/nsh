@@ -800,12 +800,6 @@ fn update_hover_tracking(surface: &Surface, view: &NshView) -> nsh_core::EventMa
     events
 }
 
-/// Stop tracking a deleted view. A removal alone may reparent it.
-pub(crate) fn deleted(surface: &Surface, id: NodeId) {
-    surface.input.mouse_tracked.borrow_mut().remove(&id);
-    surface.input.hover_tracked.borrow_mut().remove(&id);
-}
-
 /// `view` was removed or deleted: it and the views in it leave the hover,
 /// active pointer/gesture captures, and the focus at once (a removal
 /// animation keeps them in the tree), with hover/focus states cleared
@@ -9462,12 +9456,6 @@ mod tests {
                 .iter()
                 .all(|(_, kind, _)| *kind != EventKind::MouseMove)
         );
-
-        surface.apply_for_test(&MountBatch {
-            items: vec![MountItem::Delete { id: 2 }],
-        });
-        assert!(surface.input.mouse_tracked.borrow().is_empty());
-        assert!(surface.input.hover_tracked.borrow().is_empty());
     }
 
     #[test]

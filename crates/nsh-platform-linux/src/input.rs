@@ -3714,13 +3714,6 @@ fn abort_removed_transform(surface: &Rc<Surface>, t: &Transform) {
     }
 }
 
-/// Only a deletion ends hover tracking. A removed view can be reinserted
-/// with the same events and tracked states.
-pub(crate) fn deleted(surface: &Surface, id: NodeId) {
-    surface.input.hover_tracked.borrow_mut().remove(&id);
-    surface.input.mouse_tracked.borrow_mut().remove(&id);
-}
-
 /// `view` is removed or deleted: it and the views inside it leave the hover
 /// without an `onMouseLeave`, its gesture and pointer captures end, and the
 /// keyboard focus leaves at once (a removal animation keeps them in the
@@ -3872,9 +3865,7 @@ fn mouse_moved(surface: &Rc<Surface>, x: f32, y: f32, state: gdk::ModifierType, 
             .rest
             .first_move(&input.hovered.borrow(), |v| v.state().events);
         for view in &brought {
-            let button = pressed_button(surface, state);
-            let event = mouse_at(&event_root(surface), view, (x, y), modifiers(state), button);
-            tell_mouse(surface, view.id(), EventKind::MouseMove, event);
+            tell_mouse(surface, view, EventKind::MouseMove, x, y, state);
         }
     }
     if surface.input.mouse_tracked.borrow().is_empty() {
@@ -4159,26 +4150,37 @@ fn mouse_event(
     state: gdk::ModifierType,
     drive: bool,
 ) -> bool {
-    let (id, events) = {
-        let state = view.state();
-        (state.id, state.events)
-    };
-    let listens = events.contains(kind);
-    let bound = drive && events.mouse_values();
-    if !listens && !bound {
-        return false;
-    }
-    let button = pressed_button(surface, state);
-    let event = mouse_at(&event_root(surface), view, (x, y), modifiers(state), button);
-    let wrote = bound && surface.anim.borrow_mut().mouse_moved(id, event.position);
-    if listens {
-        tell_mouse(surface, id, kind, event);
+    let events = view.state().events;
+    let wrote = drive && events.mouse_values() && drive_mouse(surface, view, x, y);
+    if events.contains(kind) {
+        tell_mouse(surface, view, kind, x, y, state);
     }
     wrote
 }
 
-fn tell_mouse(surface: &Surface, id: NodeId, kind: EventKind, mut event: nsh_core::MouseEvent) {
+/// Feeds the mouse values of `view` the position its listeners hear, with
+/// the mouse at `(x, y)` (root coordinates).
+fn drive_mouse(surface: &Surface, view: &NshView, x: f32, y: f32) -> bool {
+    let (x, y) = local_in(&event_root(surface), view, x, y);
+    let id = view.state().id;
+    surface
+        .anim
+        .borrow_mut()
+        .mouse_moved(id, point(Points(x), Points(y)))
+}
+
+fn tell_mouse(
+    surface: &Surface,
+    view: &NshView,
+    kind: EventKind,
+    x: f32,
+    y: f32,
+    state: gdk::ModifierType,
+) {
+    let button = pressed_button(surface, state);
+    let mut event = mouse_at(&event_root(surface), view, (x, y), modifiers(state), button);
     event.at_rest = surface.input.rest.is_at_rest();
+    let id = view.state().id;
     surface.event(id, kind, EventPayload::Mouse(with_pen(event)));
 }
 
@@ -5113,42 +5115,6 @@ mod tests {
         for button in [MouseButton::Left, MouseButton::Middle, MouseButton::Right] {
             assert_eq!(held_button(button_mask(button)), Some(button));
         }
-    }
-
-    #[test]
-    fn mouse_tracking_survives_removal_but_ends_on_delete() {
-        use nsh_core::{EventMask, MountItem};
-
-        use crate::gtk_test::{apply, run, surface};
-
-        run(|| {
-            let surface = surface();
-            let id = 2;
-            let mut events = EventMask::default();
-            events.set_mouse_values(true);
-            apply(
-                &surface,
-                &[
-                    MountItem::Create {
-                        id,
-                        kind: ViewKind::View,
-                    },
-                    MountItem::Events { id, events },
-                    MountItem::Insert {
-                        parent: ROOT_ID,
-                        child: id,
-                        before: None,
-                    },
-                    MountItem::Remove { id },
-                ],
-            );
-            let input = &surface.input;
-            assert!(input.hover_tracked.borrow().contains(&id));
-            assert!(input.mouse_tracked.borrow().contains(&id));
-            apply(&surface, &[MountItem::Delete { id }]);
-            assert!(input.hover_tracked.borrow().is_empty());
-            assert!(input.mouse_tracked.borrow().is_empty());
-        });
     }
 
     #[test]

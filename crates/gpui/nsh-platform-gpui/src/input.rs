@@ -597,12 +597,6 @@ fn update_hover_tracking(surface: &Surface, view: &NshView) -> nsh_core::EventMa
     events
 }
 
-/// Stop tracking a deleted view. A removal alone may reparent it.
-pub(crate) fn deleted(surface: &Surface, id: NodeId) {
-    surface.input.mouse_tracked.borrow_mut().remove(&id);
-    surface.input.hover_tracked.borrow_mut().remove(&id);
-}
-
 /// `Remove` / `Delete` of `view`: it and the views inside it leave the
 /// hover, their `HOVERED` cleared without `onMouseLeave`, as a removed DOM
 /// element hears none. A removed view may outlive its component (a JS
