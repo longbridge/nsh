@@ -81,7 +81,8 @@ pub(crate) fn imports(globals: &[Global], text: &str, module: &mut Module) -> St
 }
 
 /// The `import type`s of the `globals` that `text`, a declaration file or
-/// module the transform does not see, names in its types and does not declare.
+/// module the transform does not see, names in its types and neither declares
+/// nor imports.
 pub fn type_imports(globals: &[Global], text: &str) -> String {
     let mut code = String::with_capacity(text.len());
     let mut rest = text;
@@ -92,7 +93,12 @@ pub fn type_imports(globals: &[Global], text: &str) -> String {
     code.push_str(rest);
     // (Most globals are named nowhere.)
     let words = words_of(&code);
-    let own: HashSet<String> = code.lines().filter_map(stubs::declared_name).collect();
+    let own: HashSet<String> = (code.lines())
+        .flat_map(|line| match stubs::declared_name(line) {
+            Some(name) => vec![name],
+            None => stubs::imported_names(line),
+        })
+        .collect();
     globals
         .iter()
         .filter(|g| !g.export.is_empty() && words.contains(&*g.name))
@@ -251,7 +257,7 @@ mod tests {
     }
 
     #[test]
-    fn what_a_module_declares_is_its_own() {
+    fn what_a_module_declares_or_imports_is_its_own() {
         let globals = [Global::named("Body", "nsh:fetch")];
         let declared = "export const Body: Of = (p: any): Of => f(\"a::Body\", p);";
         assert_eq!(type_imports(&globals, declared), "");
@@ -259,6 +265,9 @@ mod tests {
             type_imports(&globals, "export type Sent = Body | null;"),
             "import type { Body as Body } from \"nsh:fetch\";\n"
         );
+        let imported =
+            "import type { Body } from \"a:decl.d.ts\";\nexport type Sent = Body | null;";
+        assert_eq!(type_imports(&globals, imported), "");
         // (Exporting another module's gives no name to use here.)
         let passed_on = "export type { Body } from \"nsh:fetch\";\nexport type Sent = Body | null;";
         assert!(type_imports(&globals, passed_on).contains("import type"));
