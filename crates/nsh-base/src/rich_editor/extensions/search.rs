@@ -812,6 +812,14 @@ fn selected_match(state: &EditorState, search: &SearchState) -> Option<SearchRes
             .filter(|m| m.from == at && m.to == at)
             .cloned();
     }
+    // A match stays in one textblock. Do not scan a multi-block
+    // selection just to check for an empty match at its end.
+    if !selection
+        .resolved_from()
+        .same_parent(selection.resolved_to())
+    {
+        return None;
+    }
     if search
         .range
         .is_some_and(|(from, to)| selection.from() < from || selection.to() > to)
@@ -1349,6 +1357,18 @@ mod tests {
         assert_eq!((text(&s), selected(&s)), ("!|xx".into(), (4, 6)));
         assert!(run(&mut s, &*replace_next_no_wrap()));
         assert_eq!((text(&s), selected(&s)), ("!|!".into(), (4, 5)));
+    }
+
+    #[test]
+    fn a_selection_across_paragraphs_keeps_the_empty_match_at_its_end() {
+        let mut s = state(&["aa", "bb"], SearchOptions::default());
+        set(&mut s, SearchQuery::new("x*").regexp(true), None);
+        let mut tr = s.tr();
+        tr.set_selection(TextSelection::create(tr.doc(), 1, Some(7)));
+        s = s.apply(tr).unwrap();
+        assert!(!run(&mut s, &*replace_current()));
+        assert!(run(&mut s, &*find_next_no_wrap()));
+        assert_eq!(selected(&s), (7, 7));
     }
 
     #[test]
