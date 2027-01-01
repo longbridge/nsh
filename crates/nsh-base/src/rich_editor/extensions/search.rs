@@ -734,24 +734,43 @@ fn select(state: &EditorState, result: &SearchResult, dispatch: Dispatch<'_>) {
     }
 }
 
-/// Scan from the selection in either direction. The bounds are inclusive,
-/// so the caret itself can match on both passes (for example, at `$`).
-/// Skip only that match, keeping nonempty matches that touch the caret.
+/// The next or previous match, skipping the selection on both passes.
 fn adjacent_match(
     state: &EditorState,
-    query: &SearchQuery,
+    search: &SearchState,
     (from, to): (usize, usize),
     forward: bool,
     wrap: bool,
 ) -> Option<SearchResult> {
     let selection = state.selection();
+    // Continue the plugin's scan. Starting a new one at the match's end
+    // could find its empty remainder (as for `x*` after matching `xx`).
+    if let Some(i) = active_index(&search.matches, selection.from(), selection.to()) {
+        let before = &search.matches[..i];
+        let after = &search.matches[i + 1..];
+        let found = if forward {
+            after.first().or(before.first().filter(|_| wrap))
+        } else {
+            before.last().or(after.last().filter(|_| wrap))
+        };
+        return found.cloned();
+    }
+
+    // Scanning from the cursor can find an overlapping match the plugin
+    // skipped. Its empty remainder must be skipped too, as must the caret
+    // itself. Keep a real empty match next to an unrelated selection.
     let before = (from, selection.from().min(to));
     let after = (selection.to().max(from), to);
     let scan = |(start, end)| {
-        let mut matches = query
+        let mut matches = search
+            .query
             .find_all(state.doc(), start, end)
             .into_iter()
-            .filter(|m| m.from != selection.from() || m.to != selection.to());
+            .filter(|m| {
+                m.from != m.to
+                    || m.from != selection.to()
+                    || (!selection.empty() && selected_match(state, search).is_none())
+            });
         if forward {
             matches.next()
         } else {
@@ -771,7 +790,7 @@ fn find_command(forward: bool, wrap: bool) -> BoxCommand {
         let Some((search, from, to)) = active(state) else {
             return false;
         };
-        let found = adjacent_match(state, &search.query, (from, to), forward, wrap);
+        let found = adjacent_match(state, &search, (from, to), forward, wrap);
         let Some(found) = found else { return false };
         select(state, &found, dispatch);
         true
@@ -824,7 +843,7 @@ fn replace_command(wrap: bool, next: bool) -> BoxCommand {
         // The next match, found in the document before the replacement (as
         // `prosemirror-search`) and mapped through it.
         let after = next
-            .then(|| adjacent_match(state, &search.query, (from, to), true, wrap))
+            .then(|| adjacent_match(state, &search, (from, to), true, wrap))
             .flatten();
         let mut tr = state.tr();
         tr.insert_text(&replacement, Some(found.from), Some(found.to));
@@ -1303,8 +1322,48 @@ mod tests {
         select(&mut s, 3);
         assert!(!run(&mut s, &*replace_current()));
         assert_eq!(text(&s), "xx");
+        assert!(run(&mut s, &*find_prev()));
+        assert_eq!(selected(&s), (1, 3));
+        assert!(!run(&mut s, &*find_next_no_wrap()));
+        assert!(!run(&mut s, &*find_prev()));
         assert!(run(&mut s, &*replace_all()));
         assert_eq!(text(&s), "!");
+    }
+
+    #[test]
+    fn find_and_replace_skip_the_empty_rest_of_a_match() {
+        let mut s = state(&["xx", "xx"], SearchOptions::default());
+        set(
+            &mut s,
+            SearchQuery::new("x*$").regexp(true).replace("!"),
+            None,
+        );
+        assert!(run(&mut s, &*find_next()));
+        assert_eq!(selected(&s), (1, 3));
+        assert!(run(&mut s, &*find_next_no_wrap()));
+        assert_eq!(selected(&s), (5, 7));
+        assert!(!run(&mut s, &*find_next_no_wrap()));
+        assert!(run(&mut s, &*find_next()));
+        assert_eq!(selected(&s), (1, 3));
+        assert!(run(&mut s, &*replace_next_no_wrap()));
+        assert_eq!((text(&s), selected(&s)), ("!|xx".into(), (4, 6)));
+        assert!(run(&mut s, &*replace_next_no_wrap()));
+        assert_eq!((text(&s), selected(&s)), ("!|!".into(), (4, 5)));
+    }
+
+    #[test]
+    fn an_overlapping_match_also_has_no_empty_rest() {
+        let mut s = state(&["xxx"], SearchOptions::default());
+        set(&mut s, SearchQuery::new("xx|$").regexp(true), None);
+        select(&mut s, 2);
+        assert!(run(&mut s, &*find_next()));
+        assert_eq!(selected(&s), (2, 4));
+        assert!(!run(&mut s, &*find_next_no_wrap()));
+
+        // The same selection no longer matches, so its end is eligible.
+        set(&mut s, SearchQuery::new("$").regexp(true), None);
+        assert!(run(&mut s, &*find_next_no_wrap()));
+        assert_eq!(selected(&s), (4, 4));
     }
 
     #[test]
