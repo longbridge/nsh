@@ -1031,6 +1031,14 @@ pub(super) fn min_content_width<M: TextEngine>(
     // that much more room to stay whole.
     let indent = cx.options.indent.unwrap_or(Points::ZERO);
     let text = &cx.text;
+    // Most have none. A grid takes whole Cells for one.
+    let views = !text.attachments.is_empty() && !cache.on_grid();
+    if views && let Some(view) = lone_view(text, 0..text.text.len(), 0) {
+        // No words to find.
+        let width = view + indent;
+        cx.min_content = Some(width);
+        return width;
+    }
     // A text that extends the one walked last (a reply streamed in) goes on
     // from where that walk could stop, its earlier words unchanged.
     let from = match cx.min_content_walk.as_deref() {
@@ -1054,7 +1062,14 @@ pub(super) fn min_content_width<M: TextEngine>(
         let word = text.text[start..end].trim_end_matches([' ', '\t', '\n', '\r', '\u{000c}']);
         let from_utf16 = advance_utf16(&text.text, &mut utf16, start);
         let to = from_utf16 + word.encode_utf16().count() as u32;
-        if from_utf16 < to {
+        if views && let Some(view) = lone_view(text, start..start + word.len(), from_utf16) {
+            let lead = if at.starts_paragraph {
+                indent
+            } else {
+                Points::ZERO
+            };
+            at.width = at.width.max(view + lead);
+        } else if from_utf16 < to {
             let mut part = AttributedText {
                 no_wrap: true,
                 rtl: text.rtl,
@@ -1121,6 +1136,23 @@ pub(super) fn min_content_width<M: TextEngine>(
     }));
     cx.min_content = Some(width);
     width
+}
+
+/// How wide the word at `bytes` of `text` is, which is at `utf16`, where it is
+/// nothing but a view: as wide as that, with nothing to typeset. `None` where it
+/// is another, or its style spaces it out.
+#[inline(never)]
+fn lone_view(text: &AttributedText, bytes: std::ops::Range<usize>, utf16: u32) -> Option<Points> {
+    const VIEW: usize = crate::text::ATTACHMENT_CHAR.len_utf8();
+    if bytes.len() != VIEW {
+        return None;
+    }
+    let view = text.attachments.iter().find(|a| a.index == utf16)?;
+    let spaced = text
+        .spans
+        .iter()
+        .any(|s| s.start <= utf16 && utf16 < s.end && s.style.letter_spacing != Points::ZERO);
+    (!spaced).then_some(view.width)
 }
 
 /// The UTF-16 offset of `byte` in `text`, counted on from `cursor` (a byte
@@ -1670,7 +1702,14 @@ pub(super) fn fit_content_width<M: TextEngine>(
     // Rounded up as a measured width is: in exactly its natural width, a
     // word measured in its line could come out a hair wider and break.
     let longest = ceil_to_pixel(longest, cache.pixel_ratio()).0;
-    available.max(limit.map_or(longest, |limit| longest.min(limit)))
+    let width = available.max(limit.map_or(longest, |limit| longest.min(limit)));
+    if let Some((None, size)) = cx.cache
+        && size.width.0 <= width
+    {
+        // Measured with no limit just now, it is the same in this one.
+        cx.cache = Some((Some(width), size));
+    }
+    width
 }
 
 /// Whether `cx` fits in `available` on the lines it has with no limit, so

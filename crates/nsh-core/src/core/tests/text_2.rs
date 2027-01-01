@@ -3884,3 +3884,43 @@ fn home_on_estimated_text_stays_at_the_start() {
     assert_eq!(scrolled_from(&batch, 0.0), 0.0);
     assert!(created_in(&batch).contains(&10));
 }
+
+/// A word that is nothing but a view is as wide as it: none is typeset to
+/// find that, and a text that is one view is measured once for any room.
+#[test]
+fn a_view_is_as_wide_as_its_word() {
+    fn with_view<P>(before: &str, spacing: f32) -> TextContext<P> {
+        let mut text = AttributedText::default();
+        let style = ResolvedTextStyle {
+            letter_spacing: Points(spacing),
+            ..ResolvedTextStyle::default()
+        };
+        text.push(&format!("{before}\u{fffc}"), style);
+        text.attachments.push(crate::TextAttachment {
+            index: before.len() as u32,
+            width: Points(70.0),
+            height: Points(20.0),
+        });
+        TextContext::new(Arc::new(text))
+    }
+    for (before, spacing, measures) in [("", 0.0, 0), ("ab ", 0.0, 1), ("", 2.0, 1), ("ab", 0.0, 1)]
+    {
+        let engine = HalfEmEngine::default();
+        let mut cx = with_view(before, spacing);
+        let width = min_content_width(&engine, &mut MeasureCache::default(), &mut cx);
+        assert_eq!(engine.measures.get(), measures, "{before:?} {spacing}");
+        assert_eq!(width == Points(70.0), spacing == 0.0);
+    }
+    let engine = crate::ApproxTextEngine;
+    let (mut cache, mut cx) = (MeasureCache::default(), with_view("", 0.0));
+    let whole = measure_text(&engine, &mut cache, &mut cx, None);
+    for room in [30.0, 50.0] {
+        let width = fit_content_width(&engine, &mut cache, &mut cx, room, None);
+        assert_eq!(width, 70.0);
+        assert_eq!(
+            measure_text(&engine, &mut cache, &mut cx, Some(width)),
+            whole
+        );
+    }
+    assert_eq!(cache.measures, 1);
+}

@@ -144,12 +144,11 @@ struct LayoutNode<C> {
     queued: bool,
     /// A holder of the app's JSX ([`LayoutTree::set_holder`]).
     holder: bool,
-    /// Its style is a view's that nothing styles ([`unstyled`]); kept for
-    /// holders only.
-    unstyled: bool,
-    /// What the core marks it as, in bits ([`mark`]): kept in two bytes,
+    /// What is known of its style, in bits ([`note`]): in one byte, as its marks.
+    notes: u8,
+    /// What the core marks it as, in bits ([`mark`]): kept in one byte,
     /// as a node is large and one more field makes it larger.
-    marks: u16,
+    marks: u8,
     /// Its layout, its style or its children changed, or a node's under it
     /// did, since the core last emitted its frame
     /// ([`LayoutTree::mark_stale`]); a stale node's ancestors are stale.
@@ -166,31 +165,38 @@ struct LayoutNode<C> {
     measured: Option<Vec<(LayoutInput, LayoutOutput)>>,
 }
 
+/// What is known of a layout node's style, in bits (`LayoutNode::notes`).
+mod note {
+    /// It is a view's that nothing styles ([`super::unstyled`]); kept for
+    /// holders only.
+    pub(super) const UNSTYLED: u8 = 1;
+    /// Since it was laid out last it only got styles that leave its content
+    /// as wide as it was ([`super::keeps_widths`]), and itself no other child.
+    pub(super) const SAME_WIDTHS: u8 = 2;
+    /// It took a share of the width around it when it was laid out last, and its
+    /// style no longer does ([`super::LayoutTree::took_share`]).
+    pub(super) const TOOK_SHARE: u8 = 4;
+}
+
 /// What the core marks a layout node as, in bits (`LayoutNode::marks`).
 mod mark {
     /// A box of its own even as an unstyled holder of one node
     /// ([`super::LayoutTree::set_boxed`]).
-    pub(super) const BOXED: u16 = 1;
+    pub(super) const BOXED: u8 = 1;
     /// A flex container whose main size from its content is what its items
     /// need to flex by their largest flex fraction
     /// ([`super::LayoutTree::set_flex_fraction`]).
-    pub(super) const FLEX_FRACTION: u16 = 2;
+    pub(super) const FLEX_FRACTION: u8 = 2;
     /// In a terminal, flipped each time a node only becomes a surface or stops
     /// being one. Its layouts are cached by it, so those it had before stand
     /// again once it flips back.
-    pub(super) const OTHER_SURFACE: u16 = 4;
+    pub(super) const OTHER_SURFACE: u8 = 4;
     /// In a terminal, a root that was laid out.
-    pub(super) const ROOT: u16 = 8;
+    pub(super) const ROOT: u8 = 8;
     /// In a terminal, for a node that is in no other one and was, or has one in
     /// it that was: one more than the index of what it left in
-    /// [`super::Colors::taken_out`]. The highest bits, read by shifting.
-    pub(super) const TAKEN_OUT: u16 = 0xf000;
-    /// Since it was laid out last it only got styles that leave its content
-    /// as wide as it was ([`super::keeps_widths`]), and itself no other child.
-    pub(super) const SAME_WIDTHS: u16 = 16;
-    /// It took a share of the width around it when it was laid out last, and its
-    /// style no longer does ([`super::LayoutTree::took_share`]).
-    pub(super) const TOOK_SHARE: u16 = 32;
+    /// [`super::Colors::taken_out`].
+    pub(super) const TAKEN_OUT: u8 = 0xf0;
 }
 
 /// What the layouts of a node that was taken out of the tree read of where it
@@ -268,7 +274,7 @@ impl<C> LayoutNode<C> {
             last: None,
             queued: false,
             holder: false,
-            unstyled: false,
+            notes: 0,
             marks: 0,
             aligned: Aligned::Edges,
             detached_children: false,
@@ -290,6 +296,10 @@ impl<C> LayoutNode<C> {
         self.terminal.get_or_insert_with(Default::default)
     }
 
+    fn set_unstyled(&mut self, unstyled: bool) {
+        self.notes = self.notes & !note::UNSTYLED | u8::from(unstyled) * note::UNSTYLED;
+    }
+
     /// It gets style `new`, and takes a share of the width around it in that or
     /// `took` one in its own: what is asked of it later where that is the width of
     /// a line of text ([`LayoutTree::same_widths`], [`LayoutTree::took_share`]).
@@ -300,12 +310,12 @@ impl<C> LayoutNode<C> {
         }
         let laid_out = !self.cache.is_empty();
         if took && laid_out {
-            self.marks |= mark::TOOK_SHARE;
+            self.notes |= note::TOOK_SHARE;
         }
-        if (laid_out || self.marks & mark::SAME_WIDTHS != 0) && keeps_widths(&self.style, new) {
-            self.marks |= mark::SAME_WIDTHS;
+        if (laid_out || self.notes & note::SAME_WIDTHS != 0) && keeps_widths(&self.style, new) {
+            self.notes |= note::SAME_WIDTHS;
         } else {
-            self.marks &= !mark::SAME_WIDTHS;
+            self.notes &= !note::SAME_WIDTHS;
         }
     }
 
@@ -856,7 +866,7 @@ impl<C> LayoutTree<C> {
         let (other, nodes) = &mut self.colors.taken_out[at];
         *other = left;
         *nodes += 1;
-        *marks |= (at as u16 + 1) << SHIFT;
+        *marks |= (at as u8 + 1) << SHIFT;
         true
     }
 
@@ -1029,7 +1039,7 @@ impl<C> LayoutTree<C> {
             return;
         }
         n.holder = true;
-        n.unstyled = unstyled(&n.style);
+        n.set_unstyled(unstyled(&n.style));
         n.clear_cache();
         if self.baseline_nodes > 0 && self.through(node) {
             self.sync_children_aligned(node);
@@ -1184,7 +1194,10 @@ impl<C> LayoutTree<C> {
     /// out in its place is its one child.
     fn through(&self, node: NodeId) -> bool {
         let n = &self.nodes[key(node)];
-        n.holder && n.unstyled && n.marks & mark::BOXED == 0 && n.children.len() == 1
+        n.holder
+            && n.notes & note::UNSTYLED != 0
+            && n.marks & mark::BOXED == 0
+            && n.children.len() == 1
     }
 
     /// What is laid out in `node`'s place: `node`, or the node the holders
@@ -1294,7 +1307,7 @@ impl<C> LayoutTree<C> {
         }
         let n = &mut self.nodes[key(node)];
         if n.holder {
-            n.unstyled = new_unstyled;
+            n.set_unstyled(new_unstyled);
         }
         let took = std::mem::replace(&mut n.reads_parent, reads_parent(&style));
         self.ratios |= style.aspect_ratio.is_some();
@@ -1532,7 +1545,7 @@ impl<C> LayoutTree<C> {
             n.stale |= stale;
             at = n.parent.get();
             if at.is_none() {
-                n.marks &= !mark::SAME_WIDTHS;
+                n.notes &= !note::SAME_WIDTHS;
             }
             if self.is_boundary(node) {
                 let n = &mut self.nodes[key(node)];
@@ -2022,7 +2035,7 @@ impl<C> LayoutTree<C> {
             c.role = n.role;
             let fill = n.role.fill;
             c.holder = n.holder;
-            c.unstyled = n.unstyled;
+            c.notes = n.notes;
             c.marks = n.marks & !(mark::TAKEN_OUT | mark::ROOT);
             c.aligned = n.aligned;
             // What its parent gave the root: its copy is laid out with it
@@ -2305,8 +2318,8 @@ impl<C> LayoutTree<C> {
     #[inline]
     pub(crate) fn took_share(&mut self, node: NodeId) -> bool {
         let n = &mut self.nodes[key(node)];
-        let took = n.marks & mark::TOOK_SHARE != 0;
-        n.marks &= !mark::TOOK_SHARE;
+        let took = n.notes & note::TOOK_SHARE != 0;
+        n.notes &= !note::TOOK_SHARE;
         took && n.reads_parent.width != ReadsWidth::Share
     }
 
@@ -2332,7 +2345,7 @@ impl<C> LayoutTree<C> {
     /// heights of its own changed, and it holds nothing but texts.
     pub(crate) fn same_widths(&self, node: NodeId) -> bool {
         let n = &self.nodes[key(node)];
-        n.marks & mark::SAME_WIDTHS != 0
+        n.notes & note::SAME_WIDTHS != 0
             && !self.ratios
             && n.children.iter().all(|&child| {
                 let child = &self.nodes[key(child)];
