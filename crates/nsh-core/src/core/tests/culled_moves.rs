@@ -689,3 +689,25 @@ fn a_view_that_waits_twice_is_inserted_once() {
         assert_eq!(inserts.get(&id), Some(&1), "{id}");
     }
 }
+
+/// `prop_bit::CUT_BY_SHARE` is the bit of `OWN_SMOOTH_WHEEL`: a scroll view
+/// that stays as it was is not taken for a text that may get wider.
+#[test]
+fn a_scroll_view_with_its_own_smooth_wheel_is_not_taken_for_a_cut_text() {
+    let mut c = core();
+    let mut ops = scroll_view(2, ROOT_ID);
+    ops.push(Op::SetProp {
+        id: 2,
+        prop: Prop::Scroll(ScrollProp::SmoothWheel(Some(true))),
+    });
+    ops.extend(child_view(4, ROOT_ID, 50.0, &[]));
+    apply(&mut c, ops);
+    settle(&mut c);
+    apply(
+        &mut c,
+        vec![style_op(4, &[("height", StyleValue::Number(80.0))])],
+    );
+    settle(&mut c);
+    let scroll = &c.nodes[c.key(2).unwrap() as usize];
+    assert!(scroll.prop_bits & prop_bit::OWN_SMOOTH_WHEEL != 0);
+}

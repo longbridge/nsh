@@ -46,7 +46,8 @@
 use taffy::Position;
 
 use super::{
-    Core, FrameGeometry, Key, Kind, NO_KEY, Node, Origin, centers_content, prop_bit, scroll_extent,
+    Core, FrameGeometry, Key, Kind, NO_BASELINE, NO_KEY, Node, Origin, centers_content, prop_bit,
+    scroll_extent,
 };
 use crate::{
     Points,
@@ -1356,7 +1357,7 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         cx.cache = None;
-        cx.baseline = None;
+        cx.baseline = NO_BASELINE;
         cx.min_content = None;
         // Measured as estimated for every input the layout asked of it, it
         // leaves every layout standing: a column of many rows is not laid
@@ -1372,7 +1373,7 @@ impl<M: TextEngine> Core<M> {
             // Only an estimate committed in an earlier batch was shown on
             // screen; a brand-new text held back and realized in the same
             // commit must not anchor against Round 1's transient estimate.
-            if estimated_at < commit_seq {
+            if u64::from(estimated_at) < commit_seq {
                 self.resize_settling = true;
             }
         }
