@@ -317,3 +317,63 @@ pub(crate) fn mentions() -> Vec<jsx::Mentioned> {
     });
     files.into_iter().chain([ui_sets::own_natives()]).collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use super::TYPES;
+
+    /// What each exported type of `dts` lists: the fields of an interface or
+    /// an object, the strings of a union of them.
+    fn members(dts: &str) -> BTreeMap<&str, BTreeSet<&str>> {
+        let mut out = BTreeMap::<_, BTreeSet<_>>::new();
+        let mut inside = None;
+        for line in dts.lines() {
+            if let Some(rest) = line.strip_prefix("export interface ") {
+                let name = rest.split([' ', '<']).next().unwrap();
+                out.entry(name).or_default();
+                inside = Some(name);
+            } else if let Some(rest) = line.strip_prefix("export type ") {
+                let name = rest.split([' ', '<']).next().unwrap();
+                let strings = rest.split('"').skip(1).step_by(2);
+                out.entry(name).or_default().extend(strings);
+                inside = rest.ends_with('{').then_some(name);
+            } else if line.starts_with('}') {
+                inside = None;
+            } else if let Some((name, field)) = inside.zip(line.strip_prefix("  ")) {
+                let field = field.split(['?', ':', '(']).next().unwrap();
+                if !field.is_empty() && field.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                    out.entry(name).or_default().insert(field);
+                }
+            }
+        }
+        out
+    }
+
+    /// `runtime/types.ts` is a copy: a prop, an event or a value added to
+    /// the core's tables has to be added there too, or apps that use it do
+    /// not compile.
+    #[test]
+    fn the_types_have_every_prop_and_style_of_the_core() {
+        let core = nsh_core::js::host::declarations() + &nsh_core::js::style::declarations();
+        let mut expected = members(&core);
+        assert!(expected["HostProps"].contains("onMouseDown"));
+        assert!(expected["ViewStyle"].contains("backgroundColor"));
+        expected.insert(
+            "ComponentHostProps",
+            nsh_core::element::HOST_PROPS.iter().copied().collect(),
+        );
+        let ours = members(TYPES);
+        let mut missing = Vec::new();
+        for (name, expected) in expected {
+            match ours.get(name) {
+                None => missing.push(name.to_owned()),
+                Some(ours) => {
+                    missing.extend(expected.difference(ours).map(|m| format!("{name}: {m}")));
+                }
+            }
+        }
+        assert!(missing.is_empty(), "not in runtime/types.ts: {missing:#?}");
+    }
+}
