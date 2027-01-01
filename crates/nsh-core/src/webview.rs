@@ -125,15 +125,16 @@ pub fn reply(id: u64, result: Result<JsonValue, String>) -> EventPayload {
 ///
 /// Two things hold the page, as it can undo either. A constructed sheet works
 /// while the page loads, whatever its content security policy. Its rules weigh
-/// two ids, so their `!important` comes before those in the page's sheets. The
-/// `style` attributes of both elements come before a layer of the page's own as
-/// well, and stay when the page sets `adoptedStyleSheets` anew. They get
-/// `overflow-inline` and `overflow-block`, which hardly any page sets there
-/// itself: what a page reads and writes as `overflow` stays its own. Engines
-/// older than Chromium 135 and Safari 26 do not know the two, and have the
-/// sheet. The attributes wait for the parser: it drops one of a late `<html>`
-/// or `<body>` tag that the element has already. An `!important` that a script
-/// of the page sets there after the last look lets the user scroll.
+/// two ids, so their `!important` comes before those in the page's sheets; it
+/// is an id with a space, which no element may have. The `style` attributes of
+/// both elements come before a layer of the page's own as well, and stay when
+/// the page sets `adoptedStyleSheets` anew. They get `overflow-inline` and
+/// `overflow-block`, which hardly any page sets there itself: what a page reads
+/// and writes as `overflow` stays its own. Engines older than Chromium 135 and
+/// Safari 26 do not know the two, and have the sheet. The attributes wait for
+/// the parser: it drops one of a late `<html>` or `<body>` tag that the element
+/// has already. An `!important` that a script of the page sets there after the
+/// last look lets the user scroll.
 ///
 /// Chromium goes through the whole page when a sheet comes, goes or changes. So
 /// the sheet is there before the page, with the rules that fit most pages, and
@@ -158,8 +159,8 @@ const SCROLL_SCRIPT: &str = r"function (scrolls) {
   const sheet = (x, y) => {
     const { sheet } = hold;
     const rules = hold.scrolls ? '' : `
-      html:not(#nsh):not(#nsh):not([nsh-look]) { overflow: hidden !important; }
-      body:not(#nsh):not(#nsh):not([nsh-look]) { overflow-x: ${x} !important; overflow-y: ${y} !important; }`;
+      html:not(#no\\ id):not(#no\\ id):not([nsh-look]) { overflow: hidden !important; }
+      body:not(#no\\ id):not(#no\\ id):not([nsh-look]) { overflow-x: ${x} !important; overflow-y: ${y} !important; }`;
     if (sheet.replaceSync) {
       if (rules !== hold.rules) sheet.replaceSync(rules);
       const sheets = document.adoptedStyleSheets;
