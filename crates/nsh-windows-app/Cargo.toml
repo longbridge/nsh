@@ -46,9 +46,9 @@ webview = ["nsh-platform-windows/webview"]
 media = ["nsh-platform-windows/media"]
 # WebP images decoded by the runtime (image-webp).
 webp = ["nsh-platform-windows/webp"]
-# Route `zlib`, `crypto`, `shader`, `websocket`, `updater`, and `nsh-extra` through
-# Link Kit aliases so `runner_link` can dead-strip unused modules without recompiling.
-link-gates = ["dep:nsh-js", "nsh-js/link-gates", "nsh-core/websocket-gate", "nsh-core/updater-gate", "nsh-engine/link-gates", "dep:nsh-extra"]
+# Route `zlib`, `crypto`, `shader`, `websocket`, `highlight`, `math`,
+# `updater` and `nsh-extra` through Link Kit aliases so `runner_link` can dead-strip unused modules without recompiling.
+link-gates = ["dep:nsh-js", "nsh-js/link-gates", "nsh-base/link-gates", "nsh-core/websocket-gate", "nsh-core/updater-gate", "nsh-engine/link-gates", "dep:nsh-extra"]
 
 [dependencies]
 log.workspace = true

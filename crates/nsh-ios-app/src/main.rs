@@ -96,6 +96,10 @@ mod feature_gates {
         fn nsh_feature_shader();
         #[cfg(feature = "websocket")]
         fn nsh_feature_websocket();
+        #[cfg(feature = "highlight")]
+        fn nsh_feature_highlight();
+        #[cfg(feature = "math")]
+        fn nsh_feature_math();
         #[cfg(feature = "updater")]
         fn nsh_feature_updater();
     }
@@ -111,6 +115,18 @@ mod feature_gates {
     fn nsh_have_feature_websocket() {
         nsh_core::runtime::install_native_websocket();
         nsh_js::standard_gates::enable_websocket();
+    }
+
+    #[cfg(feature = "highlight")]
+    #[unsafe(no_mangle)]
+    fn nsh_have_feature_highlight() {
+        nsh_base::gates::enable_highlight();
+    }
+
+    #[cfg(feature = "math")]
+    #[unsafe(no_mangle)]
+    fn nsh_have_feature_math() {
+        nsh_base::gates::enable_math();
     }
 
     #[cfg(feature = "updater")]
@@ -129,6 +145,14 @@ mod feature_gates {
         #[cfg(feature = "websocket")]
         unsafe {
             nsh_feature_websocket();
+        }
+        #[cfg(feature = "highlight")]
+        unsafe {
+            nsh_feature_highlight();
+        }
+        #[cfg(feature = "math")]
+        unsafe {
+            nsh_feature_math();
         }
         #[cfg(feature = "updater")]
         unsafe {

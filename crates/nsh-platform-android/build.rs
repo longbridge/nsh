@@ -70,6 +70,8 @@ fn link_gates() {
     for (name, needs) in [
         ("shader", "SHADER"),
         ("websocket", "WEBSOCKET"),
+        ("highlight", "HIGHLIGHT"),
+        ("math", "MATH"),
         ("updater", "UPDATER"),
     ] {
         if feature(needs) {

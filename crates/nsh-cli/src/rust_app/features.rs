@@ -1,6 +1,7 @@
 //! The Cargo features of the runners and hosts an app's Rust builds with.
 
 use super::*;
+use crate::native_features::AppFeatures;
 
 /// Builds this command's development hosts and headless runner optimized
 /// ([`RELEASE_HOSTS`]).
@@ -210,8 +211,9 @@ pub(super) fn runner_features(platform: &str) -> &'static [&'static str] {
 pub(super) fn runner_feature_args(platform: &str) -> Vec<String> {
     // nshs in place of QuickJS, with every part.
     if crate::nshs::packages_apps() {
+        let app = rust_app_features();
         let parts = (runner_features(platform).iter().copied())
-            .filter(|f| !matches!(*f, "js" | "zlib" | "crypto"));
+            .filter(|f| !matches!(*f, "js" | "zlib" | "crypto") && !app.leaves_out(f));
         let features: Vec<&str> = std::iter::once("nshs").chain(parts).collect();
         return vec![
             "--no-default-features".into(),
@@ -333,14 +335,26 @@ pub(super) fn makes_shader(word: &str) -> bool {
         .any(|part| word.contains(part))
 }
 
-/// The features a Rust app's `nsh.json` keeps (`"features"`), which its
-/// package has whatever its code spells ([`rust_runner_features`]).
-pub(super) static RUST_KEPT_FEATURES: std::sync::Mutex<Vec<String>> =
-    std::sync::Mutex::new(Vec::new());
+/// What a Rust app's `nsh.json` `"features"` keeps and leaves out, whatever
+/// its code spells ([`rust_runner_features`]).
+static RUST_APP_FEATURES: std::sync::Mutex<AppFeatures> = std::sync::Mutex::new(AppFeatures {
+    keep: Vec::new(),
+    leave_out: Vec::new(),
+});
 
-/// Makes a Rust app's package keep `features` ([`RUST_KEPT_FEATURES`]).
-pub(crate) fn set_rust_kept_features(features: Vec<String>) {
-    *RUST_KEPT_FEATURES.lock().unwrap_or_else(|e| e.into_inner()) = features;
+/// Makes a Rust app's runner follow `features` ([`RUST_APP_FEATURES`]):
+/// before its workspace is written, which names those it leaves out no
+/// more ([`rust_app_platform`]).
+pub(crate) fn set_rust_app_features(features: AppFeatures) {
+    *RUST_APP_FEATURES.lock().unwrap_or_else(|e| e.into_inner()) = features;
+}
+
+/// What [`set_rust_app_features`] set.
+pub(crate) fn rust_app_features() -> AppFeatures {
+    RUST_APP_FEATURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 /// The cargo arguments that turn a Rust app's runner's (`rust-<platform>`)
@@ -348,8 +362,9 @@ pub(crate) fn set_rust_kept_features(features: Vec<String>) {
 /// (#3961): both `nsh run` (`release` false) and `nsh package` (`release`
 /// true) keep only what `code` says the app's Rust code may need
 /// ([`rust_code_features`]; Linux's `sound` when it may load one,
-/// [`rust_code_use`]) or `nsh.json` keeps ([`set_rust_kept_features`]), plus
-/// Linux's and Windows' `webp`, since an image's format comes from data.
+/// [`rust_code_use`]) or `nsh.json` keeps, plus Linux's and
+/// Windows' `webp`, since an image's format comes from data, and none that
+/// `nsh.json` leaves out ([`set_rust_app_features`]).
 /// Trimming in development as well (matching [`rust_web_features`]) avoids
 /// compiling ~150k LOC of unused optional `nsh-base` parts, `wgpu`/`naga`,
 /// `syntect`/`onig_sys`, and `rustls` on cold `nsh run`, and keeps dev and
@@ -370,17 +385,12 @@ pub(super) fn rust_runner_features(
     };
     let all = rust_app_platform_features(krate);
     let (used, sound) = code();
-    let kept = RUST_KEPT_FEATURES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
+    let app = rust_app_features();
     let kept: Vec<&str> = all
         .into_iter()
         .filter(|f| {
-            used.contains(f)
-                || *f == "sound" && sound
-                || *f == "webp"
-                || kept.iter().any(|k| k == f)
+            let used = used.contains(f) || *f == "sound" && sound || *f == "webp";
+            app.settle(f, used)
         })
         .collect();
     if kept.is_empty() {
@@ -407,21 +417,19 @@ pub(super) const WEB_RUST_FEATURES: &[&str] = &[
 /// (`rust-web`) passes to Cargo, on top of whatever features the app's own
 /// crates turn on: those `code` says the app's Rust code may need
 /// ([`rust_code_features`]) and those `nsh.json` `"features"` keeps
-/// ([`set_rust_kept_features`]).
+/// ([`set_rust_app_features`]). What it leaves out stays: the page downloads
+/// `highlight`'s and `math`'s data only when a view needs it.
 ///
 /// As the native runners ([`rust_runner_features`]), web builds are trimmed in
 /// development too, so a Rust web app that does not use shaders or optional `nsh-base` parts avoids compiling
 /// naga, syntect, and `math`'s C `zstd` library on wasm32.
 pub(super) fn rust_web_features(code: impl FnOnce() -> Vec<&'static str>) -> Vec<String> {
     let used = code();
-    let kept = RUST_KEPT_FEATURES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
+    let app = rust_app_features();
     WEB_RUST_FEATURES
         .iter()
         .copied()
-        .filter(|f| used.contains(f) || kept.iter().any(|k| k == f))
+        .filter(|f| used.contains(f) || app.keeps(f))
         .map(|f| format!("nsh-platform-web/{f}"))
         .collect()
 }

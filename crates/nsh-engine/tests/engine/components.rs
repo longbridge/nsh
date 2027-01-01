@@ -190,6 +190,33 @@ fn rows_know_whether_they_are_last() {
 }
 
 #[test]
+fn a_tabs_handler_that_comes_after_it_is_mounted_is_called() {
+    let (engine, rx) = start(LATE_HANDLER);
+    let first = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first frame");
+    assert!(text_ids(&first, "downs 0").is_some());
+    let listens = |kind| {
+        first.items.iter().find_map(|i| match i {
+            MountItem::Events { id, events } if events.contains(kind) => {
+                Some((*id, events.contains(EventKind::PressUp)))
+            }
+            _ => None,
+        })
+    };
+    let (tab, hears_up) = listens(EventKind::PressDown).expect("the tab");
+    assert!(!hears_up, "it has no handler of a press going up");
+    let (follow, _) = listens(EventKind::LongPress).expect("the switch");
+    let control = engine.control();
+    // No function yet: nothing to call.
+    control.dispatch_event(tab, EventKind::PressDown, EventPayload::None);
+    control.dispatch_event(follow, EventKind::LongPress, EventPayload::None);
+    control.dispatch_event(tab, EventKind::PressDown, EventPayload::None);
+    let next = rx.recv_timeout(Duration::from_secs(5)).expect("the count");
+    assert!(text_ids(&next, "downs 1").is_some(), "{:?}", next.items);
+}
+
+#[test]
 fn a_stateful_component_steps_while_held() {
     a_stateful_component_steps_while_held_on(start(STEPPER));
 }
@@ -2849,6 +2876,21 @@ fn components_place_the_apps_children_and_rows() {
     assert!(!top_border(row0) && top_border(row1));
     assert!(text_ids(&first, "Row 99").is_none());
 }
+
+/// A handler that is `undefined` as the tab is made, and a function later.
+const LATE_HANDLER: &str = r#"import { mount, signal, Text, View } from "nsh";
+import { Tab } from "nsh/base";
+
+const downs = signal(0);
+const follow = signal(false);
+mount(() => (
+  <View>
+    <Tab onPressDown={follow() ? () => downs.update((n) => n + 1) : undefined} />
+    <View onLongPress={() => follow.set(true)} />
+    <Text>{`downs ${downs()}`}</Text>
+  </View>
+));
+"#;
 
 const STEPPER: &str = r#"import { mount, signal, Text, View } from "nsh";
 import { Stepper } from "test/ui";

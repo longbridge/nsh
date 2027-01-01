@@ -2,7 +2,11 @@
 //! worked out from what its bundle imports ([`linked_gates`]): `nsh
 //! package` builds an app's own runner with them (#1878).
 
-use crate::{package::PackageTarget, web::linked_gates};
+use std::{fmt, sync::Mutex};
+
+use serde::{Deserialize, Deserializer, de};
+
+use crate::{package::PackageTarget, ui, web::linked_gates};
 
 /// A runner feature and why it is kept or left out.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -10,6 +14,157 @@ pub(crate) struct Choice {
     pub feature: &'static str,
     pub keep: bool,
     pub why: String,
+}
+
+/// `nsh.json`'s `"features"`: the features a package keeps whatever the app
+/// is seen to use, as a list (`["plot"]`), or each feature with whether it
+/// is kept (`{ "plot": true, "math": false }`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct AppFeatures {
+    pub keep: Vec<String>,
+    /// Those left out though the app may use them, of [`LEAVABLE`] only
+    /// ([`Self::check`]).
+    pub leave_out: Vec<String>,
+}
+
+/// The features an app may leave out of its package: without them code and
+/// formulas show as plain text. Without any other, what needs it fails.
+const LEAVABLE: &[&str] = &["highlight", "math"];
+
+impl AppFeatures {
+    /// Drops what cannot be left out, saying so in `ignored`.
+    pub(crate) fn check(&mut self, ignored: &mut Vec<String>) {
+        self.leave_out.retain(|name| {
+            let can = LEAVABLE.contains(&name.as_str());
+            if !can {
+                ignored.push(format!(
+                    "features.{name}: only `highlight` and `math` can be left out"
+                ));
+            }
+            can
+        });
+    }
+
+    pub(crate) fn keeps(&self, feature: &str) -> bool {
+        self.keep.iter().any(|f| f == feature)
+    }
+
+    /// Says what a runner linked without the parts `linked_out` goes without
+    /// as `nsh.json` asks, and what it has all the same.
+    pub(crate) fn note_left_out(&self, linked_out: &[String]) {
+        ui::debug(format!("left out: {}", linked_out.join(", ")));
+        for feature in &self.leave_out {
+            match linked_out.contains(feature) {
+                true => note_left_out(feature),
+                false => warn_kept(feature, "this runner cannot go without it"),
+            }
+        }
+    }
+
+    /// Warns of what `nsh.json` leaves out and a package made just now has,
+    /// where nothing said so: its runner is a prebuilt one used as it is.
+    pub(crate) fn warn_unsettled(&self) {
+        for feature in &self.leave_out {
+            if !said(feature) {
+                warn_kept(feature, "its runner is the prebuilt one, with every part");
+            }
+        }
+    }
+
+    /// Whether a package has `feature`, which its app is seen to need
+    /// (`used`) or not.
+    pub(crate) fn settle(&self, feature: &str, used: bool) -> bool {
+        (used || self.keeps(feature)) && !self.leaves_out(feature)
+    }
+
+    pub(crate) fn leaves_out(&self, feature: &str) -> bool {
+        self.leave_out.iter().any(|f| f == feature)
+    }
+}
+
+/// The features this command said a package has or goes without: a runner
+/// built for several architectures says it once.
+static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn said(feature: &str) -> bool {
+    SAID.lock().unwrap().iter().any(|f| f == feature)
+}
+
+/// Whether this is the first time the command says what became of `feature`.
+fn say(feature: &str) -> bool {
+    let first = !said(feature);
+    if first {
+        SAID.lock().unwrap().push(feature.to_owned());
+    }
+    first
+}
+
+/// Warns that the package has `feature`, which `nsh.json` leaves out.
+pub(crate) fn warn_kept(feature: &str, why: &str) {
+    if say(feature) {
+        ui::warn(format!(
+            "nsh.json leaves `{feature}` out, but the package has it: {why}"
+        ));
+    }
+}
+
+/// Says that the package shows plain text for `feature`: `nsh run` does not.
+pub(crate) fn note_left_out(feature: &str) {
+    if !say(feature) {
+        return;
+    }
+    let plain = match feature {
+        "math" => "formulas show as their TeX",
+        _ => "code shows without colors",
+    };
+    ui::note(format!(
+        "left out `{feature}`, as nsh.json says: {plain} in the package"
+    ));
+}
+
+/// A list of the features kept.
+impl<const N: usize> From<[&str; N]> for AppFeatures {
+    fn from(keep: [&str; N]) -> Self {
+        Self {
+            keep: keep.map(str::to_owned).into(),
+            leave_out: Vec::new(),
+        }
+    }
+}
+
+// By hand, not an untagged enum: an entry that does not read then fails at
+// its own path, and `nsh.json`'s reader drops it alone, not every feature.
+impl<'de> Deserialize<'de> for AppFeatures {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> de::Visitor<'de> for Visitor {
+            type Value = AppFeatures;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a list of features, or an object of features with true or false")
+            }
+
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<AppFeatures, A::Error> {
+                let mut features = AppFeatures::default();
+                while let Some(name) = seq.next_element()? {
+                    features.keep.push(name);
+                }
+                Ok(features)
+            }
+
+            fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<AppFeatures, A::Error> {
+                let mut features = AppFeatures::default();
+                while let Some((name, keep)) = map.next_entry::<String, bool>()? {
+                    match keep {
+                        true => features.keep.push(name),
+                        false => features.leave_out.push(name),
+                    }
+                }
+                Ok(features)
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
 }
 
 /// The optional runner features and the gates ([`linked_gates`]) that
@@ -80,25 +235,25 @@ pub(crate) struct RustCodeUse {
 }
 
 /// The runner features for an app whose bundle uses `uses` (`None`: not
-/// analyzed, keep everything), plus `keep`, features the app names
-/// itself (dynamic access, or what its own Rust code needs), and those
-/// `rust`, the app's own Rust code, may need.
+/// analyzed, keep everything), plus those `features` keeps (dynamic access,
+/// or what its own Rust code needs) and those `rust`, the app's own Rust
+/// code, may need, without those `features` leaves out.
 pub(crate) fn choose(
     uses: Option<&nsh_bundler::NativeUse>,
-    keep: &[String],
+    features: &AppFeatures,
     rust: RustCodeUse,
 ) -> Vec<Choice> {
-    choose_by(&linked_gates(uses), uses, keep, rust)
+    choose_by(&linked_gates(uses), uses, features, rust)
 }
 
 /// [`choose`] for a bundle that links `gates`.
 fn choose_by(
     gates: &[String],
     uses: Option<&nsh_bundler::NativeUse>,
-    keep: &[String],
+    features: &AppFeatures,
     rust: RustCodeUse,
 ) -> Vec<Choice> {
-    let named = |f: &str| keep.iter().any(|k| k == f);
+    let named = |f: &str| features.keeps(f);
     let mut out = Vec::new();
     for (feature, why) in ALWAYS {
         out.push(Choice {
@@ -108,6 +263,14 @@ fn choose_by(
         });
     }
     for (feature, need) in BY_GATE {
+        if features.leaves_out(feature) {
+            out.push(Choice {
+                feature,
+                keep: false,
+                why: "`nsh.json` leaves it out".into(),
+            });
+            continue;
+        }
         let hit = need.iter().find(|g| gates.iter().any(|x| x == *g));
         // A shader or GPU view made by the app's Rust code needs the shader
         // compiler as one imported from its bundle does.
@@ -318,7 +481,7 @@ const PART_FEATURES: &[&str] = &[
 
 /// Degrading optional features that also have Link Kit gates of their own
 /// (`nsh_feature_*`) without being load-failing `HOST_PARTS`.
-const FEATURE_GATES: &[&str] = &["shader", "websocket", "updater"];
+const FEATURE_GATES: &[&str] = &["shader", "websocket", "highlight", "math", "updater"];
 
 /// Official `nsh-extra` modules that have Link Kit gates (`nsh_part_extra_*`).
 const EXTRA_LINK_MODULES: &[&str] = &["camera", "location", "photos", "push", "share", "speech"];
@@ -353,7 +516,7 @@ const UPDATE_PROMPT_GATE: &str = "nsh_part_text_view";
 /// the app's Rust code `prompt_for_update`.
 pub(crate) fn part_gates(
     uses: Option<&nsh_bundler::NativeUse>,
-    keep: &[String],
+    features: &AppFeatures,
     rust: RustCodeUse,
     target: PackageTarget,
 ) -> Vec<String> {
@@ -373,14 +536,17 @@ pub(crate) fn part_gates(
     if desktop && prompts && !gates.iter().any(|g| g == UPDATE_PROMPT_GATE) {
         gates.push(UPDATE_PROMPT_GATE.to_owned());
     }
-    for choice in choose(uses, keep, rust) {
+    // By the gates so far: the update prompt's window shows its notes with
+    // `highlight` and `math` too.
+    for choice in choose_by(&gates.clone(), uses, features, rust) {
         if !choice.keep
             || (!PART_FEATURES.contains(&choice.feature)
                 && !FEATURE_GATES.contains(&choice.feature))
         {
             continue;
         }
-        if BY_MODULE.iter().any(|(f, _)| *f == choice.feature) {
+        // Those with a gate of their own, not that of what needs them.
+        if ["websocket", "highlight", "math", "updater"].contains(&choice.feature) {
             let gate = format!("nsh_feature_{}", choice.feature);
             if !gates.contains(&gate) {
                 gates.push(gate);
@@ -465,7 +631,7 @@ mod tests {
     fn a_button_app_leaves_the_large_parts_out() {
         let uses = bundle("import { Button } from 'nsh/base'; Button;");
         assert_eq!(
-            kept(&choose(Some(&uses), &[], RustCodeUse::default())),
+            kept(&choose(Some(&uses), &[].into(), RustCodeUse::default())),
             ["js", "net", "svg", "webp"]
         );
     }
@@ -473,11 +639,11 @@ mod tests {
     #[test]
     fn an_import_keeps_its_feature_and_dropping_it_leaves_it_out() {
         let with = bundle("import { Editor } from 'nsh/base'; Editor;");
-        let k = kept(&choose(Some(&with), &[], RustCodeUse::default()));
+        let k = kept(&choose(Some(&with), &[].into(), RustCodeUse::default()));
         assert!(k.contains(&"editor") && k.contains(&"highlight"), "{k:?}");
         let k = kept(&choose(
             Some(&bundle("import { Button } from 'nsh/base'; Button;")),
-            &[],
+            &[].into(),
             RustCodeUse::default(),
         ));
         assert!(!k.contains(&"editor"), "{k:?}");
@@ -487,13 +653,20 @@ mod tests {
     fn a_gpu_view_keeps_the_shader_feature() {
         let by_import =
             bundle("import { gpuView } from 'nsh'; gpuView('app/scene', { props: [] });");
-        assert!(kept(&choose(Some(&by_import), &[], RustCodeUse::default())).contains(&"shader"));
+        assert!(
+            kept(&choose(
+                Some(&by_import),
+                &[].into(),
+                RustCodeUse::default()
+            ))
+            .contains(&"shader")
+        );
         // A view the app's Rust code makes: no import tells.
         let button = bundle("import { Button } from 'nsh/base'; Button;");
         let made = |shader| {
             let c = choose(
                 Some(&button),
-                &[],
+                &[].into(),
                 RustCodeUse {
                     shader,
                     ..Default::default()
@@ -519,7 +692,7 @@ mod tests {
         };
         let gates = crate::web::linked_gates_of(Some(&badge), &[set]);
         let shader = |rust| {
-            choose_by(&gates, Some(&badge), &[], rust)
+            choose_by(&gates, Some(&badge), &[].into(), rust)
                 .into_iter()
                 .find(|c| c.feature == "shader")
                 .unwrap()
@@ -538,14 +711,14 @@ mod tests {
         let button = bundle("import { Button } from 'nsh/base'; Button;");
         let gates = part_gates(
             Some(&button),
-            &[],
+            &[].into(),
             RustCodeUse::default(),
             PackageTarget::Macos,
         );
         assert!(!gates.iter().any(|g| g == "nsh_part_editor"), "{gates:?}");
         let gates = part_gates(
             Some(&button),
-            &["plot".into()],
+            &["plot"].into(),
             RustCodeUse::default(),
             PackageTarget::Macos,
         );
@@ -553,7 +726,7 @@ mod tests {
         let editor = bundle("import { Editor } from 'nsh/base'; Editor;");
         let gates = part_gates(
             Some(&editor),
-            &[],
+            &[].into(),
             RustCodeUse::default(),
             PackageTarget::Macos,
         );
@@ -562,7 +735,7 @@ mod tests {
         let text = bundle("import { TextView } from 'nsh/base'; TextView;");
         let gates = part_gates(
             Some(&text),
-            &[],
+            &[].into(),
             RustCodeUse::default(),
             PackageTarget::Macos,
         );
@@ -572,7 +745,12 @@ mod tests {
     #[test]
     fn the_update_prompt_keeps_its_window() {
         let has_window_on = |target, code: &str| {
-            let gates = part_gates(Some(&bundle(code)), &[], RustCodeUse::default(), target);
+            let gates = part_gates(
+                Some(&bundle(code)),
+                &[].into(),
+                RustCodeUse::default(),
+                target,
+            );
             gates.iter().any(|g| g == "nsh_part_text_view")
         };
         let has_window = |code: &str| has_window_on(PackageTarget::Macos, code);
@@ -600,7 +778,7 @@ mod tests {
             };
             let gates = part_gates(
                 Some(&bundle("import { View } from 'nsh'; View;")),
-                &[],
+                &[].into(),
                 rust,
                 target,
             );
@@ -617,22 +795,65 @@ mod tests {
     fn text_view_keeps_highlight_and_math() {
         let k = kept(&choose(
             Some(&bundle("import { TextView } from 'nsh/base'; TextView;")),
-            &[],
+            &[].into(),
             RustCodeUse::default(),
         ));
         assert!(k.contains(&"highlight") && k.contains(&"math"), "{k:?}");
     }
 
+    /// `nsh.json` leaves `highlight` and `math` out whatever the app shows,
+    /// also when the bundle was not analyzed (#9476).
+    #[test]
+    fn highlight_and_math_are_left_out_when_nsh_json_says_so() {
+        let features: AppFeatures =
+            serde_json::from_str(r#"{ "plot": true, "math": false }"#).unwrap();
+        assert!(features.settle("highlight", true) && features.settle("plot", false));
+        assert!(!features.settle("math", true) && !features.settle("term", false));
+        let view = bundle("import { TextView } from 'nsh/base'; TextView;");
+        for uses in [Some(&view), None] {
+            let k = kept(&choose(uses, &features, RustCodeUse::default()));
+            assert!(k.contains(&"highlight") && k.contains(&"plot"), "{k:?}");
+            assert!(!k.contains(&"math"), "{k:?}");
+        }
+        let gates = |features: &AppFeatures, code| {
+            part_gates(
+                Some(&bundle(code)),
+                features,
+                RustCodeUse::default(),
+                PackageTarget::Macos,
+            )
+        };
+        let has = |gates: &[String], gate: &str| gates.iter().any(|g| g == gate);
+        let view = "import { TextView } from 'nsh/base'; TextView;";
+        let g = gates(&features, view);
+        assert!(has(&g, "nsh_part_text_view"), "{g:?}");
+        assert!(has(&g, "nsh_feature_highlight"), "{g:?}");
+        assert!(!has(&g, "nsh_feature_math"), "{g:?}");
+        // The update prompt's window shows its notes as a `TextView` does.
+        let prompt = "import { promptForUpdate } from 'nsh/updater'; promptForUpdate();";
+        let g = gates(&[].into(), prompt);
+        assert!(has(&g, "nsh_feature_highlight") && has(&g, "nsh_feature_math"));
+        assert!(!has(&gates(&features, prompt), "nsh_feature_math"));
+        // Neither is in an app that shows no text of the kind, and keeping
+        // one brings no part of `nsh/base`.
+        let button = "import { Button } from 'nsh/base'; Button;";
+        let g = gates(&[].into(), button);
+        assert!(!has(&g, "nsh_feature_highlight") && !has(&g, "nsh_feature_math"));
+        let g = gates(&["highlight"].into(), button);
+        assert!(has(&g, "nsh_feature_highlight"));
+        assert!(!has(&g, "nsh_part_text_view") && !has(&g, "nsh_part_editor"));
+    }
+
     #[test]
     fn what_cannot_be_told_keeps_everything() {
         assert!(
-            choose(None, &[], RustCodeUse::default())
+            choose(None, &[].into(), RustCodeUse::default())
                 .iter()
                 .all(|c| c.keep)
         );
         let k = choose(
             Some(&bundle("const m = 'nsh/' + x; import(m);")),
-            &[],
+            &[].into(),
             RustCodeUse::default(),
         );
         assert!(k.iter().all(|c| c.keep), "{k:?}");
@@ -642,9 +863,13 @@ mod tests {
     fn the_global_websocket_keeps_websocket() {
         let uses = bundle("const ws = new WebSocket('wss://example.com'); ws;");
         assert!(uses.global_websocket);
-        assert!(kept(&choose(Some(&uses), &[], RustCodeUse::default())).contains(&"websocket"));
+        assert!(
+            kept(&choose(Some(&uses), &[].into(), RustCodeUse::default())).contains(&"websocket")
+        );
         let uses = bundle("import { Button } from 'nsh/base'; Button;");
-        assert!(!kept(&choose(Some(&uses), &[], RustCodeUse::default())).contains(&"websocket"));
+        assert!(
+            !kept(&choose(Some(&uses), &[].into(), RustCodeUse::default())).contains(&"websocket")
+        );
     }
 
     #[test]
@@ -652,7 +877,7 @@ mod tests {
         let uses = bundle("import { connect } from 'websocket'; connect;");
         let k = kept(&choose(
             Some(&uses),
-            &["plot".into()],
+            &["plot"].into(),
             RustCodeUse::default(),
         ));
         assert!(
@@ -665,19 +890,23 @@ mod tests {
     fn web_view_only_when_something_makes_one() {
         let has = |c: &[Choice]| c.iter().any(|c| c.feature == "webview" && c.keep);
         let plain = bundle("import { Text } from 'nsh'; element('text');");
-        assert!(!has(&choose(Some(&plain), &[], RustCodeUse::default())));
-        assert!(has(&choose(Some(&plain), &[], web_view())));
+        assert!(!has(&choose(
+            Some(&plain),
+            &[].into(),
+            RustCodeUse::default()
+        )));
+        assert!(has(&choose(Some(&plain), &[].into(), web_view())));
         assert!(has(&choose(
             Some(&plain),
-            &["webview".into()],
+            &["webview"].into(),
             RustCodeUse::default()
         )));
         assert!(has(&choose(
             Some(&bundle("element('webview', {});")),
-            &[],
+            &[].into(),
             RustCodeUse::default()
         )));
-        assert!(has(&choose(None, &[], RustCodeUse::default())));
+        assert!(has(&choose(None, &[].into(), RustCodeUse::default())));
     }
 
     #[test]
@@ -687,12 +916,12 @@ mod tests {
         // A button app, as sysmon's: neither GStreamer nor Media Foundation.
         let plain =
             bundle("import { Button } from 'nsh/base'; import { View } from 'nsh'; Button; View;");
-        let c = choose(Some(&plain), &[], none);
+        let c = choose(Some(&plain), &[].into(), none);
         assert!(!has(&c, "sound") && !has(&c, "media"), "{c:?}");
         // `Sound` needs both.
         let c = choose(
             Some(&bundle("import { Sound } from 'nsh'; Sound.load('a.wav');")),
-            &[],
+            &[].into(),
             none,
         );
         assert!(has(&c, "sound") && has(&c, "media"), "{c:?}");
@@ -702,36 +931,36 @@ mod tests {
             "import { Video } from 'nsh'; f(Video);",
             "_$element('video', { src: 'a.mp4' });",
         ] {
-            let c = choose(Some(&bundle(code)), &[], none);
+            let c = choose(Some(&bundle(code)), &[].into(), none);
             assert!(!has(&c, "sound") && has(&c, "media"), "{code}: {c:?}");
         }
         // A namespace used whole may load a sound.
         let c = choose(
             Some(&bundle("import * as n from 'nsh'; use(n);")),
-            &[],
+            &[].into(),
             none,
         );
         assert!(has(&c, "sound") && has(&c, "media"), "{c:?}");
         // What cannot be told, the app's Rust code and `nsh.json` keep them.
         for c in [
-            choose(None, &[], none),
-            choose(Some(&bundle("import(name);")), &[], none),
+            choose(None, &[].into(), none),
+            choose(Some(&bundle("import(name);")), &[].into(), none),
             choose(
                 Some(&plain),
-                &[],
+                &[].into(),
                 RustCodeUse {
                     sound: true,
                     media: true,
                     ..Default::default()
                 },
             ),
-            choose(Some(&plain), &["sound".into(), "media".into()], none),
+            choose(Some(&plain), &["sound", "media"].into(), none),
         ] {
             assert!(has(&c, "sound") && has(&c, "media"), "{c:?}");
         }
         let c = choose(
             Some(&plain),
-            &[],
+            &[].into(),
             RustCodeUse {
                 media: true,
                 ..Default::default()
@@ -745,7 +974,7 @@ mod tests {
         let plain = bundle("import { View } from 'nsh'; use(View);");
         let gates = part_gates(
             Some(&plain),
-            &[],
+            &[].into(),
             RustCodeUse::default(),
             PackageTarget::Macos,
         );
@@ -754,7 +983,7 @@ mod tests {
 
         let kept = part_gates(
             Some(&plain),
-            &["zlib".into(), "crypto".into()],
+            &["zlib", "crypto"].into(),
             RustCodeUse::default(),
             PackageTarget::Ios,
         );
@@ -767,7 +996,7 @@ mod tests {
         let plain = bundle("import { View } from 'nsh'; use(View);");
         let gates = part_gates(
             Some(&plain),
-            &[],
+            &[].into(),
             RustCodeUse::default(),
             PackageTarget::Macos,
         );
@@ -779,7 +1008,7 @@ mod tests {
         let with_ws = bundle("import { connect } from 'websocket'; use(connect);");
         let gates = part_gates(
             Some(&with_ws),
-            &[],
+            &[].into(),
             RustCodeUse::default(),
             PackageTarget::Macos,
         );
@@ -790,7 +1019,7 @@ mod tests {
 
         let explicit_ws = part_gates(
             Some(&plain),
-            &["websocket".into()],
+            &["websocket"].into(),
             RustCodeUse::default(),
             PackageTarget::Macos,
         );
@@ -804,9 +1033,9 @@ mod tests {
         let with_updater =
             bundle("import { promptForUpdate } from 'nsh/updater'; use(promptForUpdate);");
         for (uses, keep, linked) in [
-            (&plain, vec![], false),
-            (&with_updater, vec![], true),
-            (&plain, vec!["updater".to_owned()], true),
+            (&plain, AppFeatures::default(), false),
+            (&with_updater, AppFeatures::default(), true),
+            (&plain, ["updater"].into(), true),
         ] {
             let gates = part_gates(
                 Some(uses),
