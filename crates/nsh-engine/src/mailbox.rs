@@ -200,6 +200,15 @@ mod tests {
 
     use super::*;
 
+    /// Waits up to 20 s. A wait that misses its wake ends at the deadline and
+    /// finds the message then, so only the time tells it.
+    fn receive<T>(rx: &Receiver<T>) -> Result<T, RecvTimeoutError> {
+        let started = Instant::now();
+        let result = rx.recv_deadline(started + Duration::from_secs(20));
+        assert!(started.elapsed() < Duration::from_secs(10), "a lost wake");
+        result
+    }
+
     #[test]
     fn every_message_wakes_the_thread_that_waits() {
         let (tx, rx) = unbounded();
@@ -218,12 +227,10 @@ mod tests {
                 back_tx.send(message).unwrap();
             }
         });
-        // Each waits for the last one's answer, so a lost wake hangs here:
-        // the deadline tells it from a slow machine.
+        // Each waits for the last one's answer, so a lost wake shows here.
         for n in 0..20_000 {
             tx.send(n).unwrap();
-            let back = back_rx.recv_deadline(Instant::now() + Duration::from_secs(20));
-            assert_eq!(back, Ok(n));
+            assert_eq!(receive(&back_rx), Ok(n));
         }
         drop(tx);
         thread.join().unwrap();
@@ -273,5 +280,36 @@ mod tests {
         drop(tx.clone());
         drop(tx);
         assert_eq!(thread.join().unwrap(), Err(RecvError));
+    }
+
+    /// A new queue each round, as only a queue's first wait registers the
+    /// thread.
+    #[test]
+    fn a_first_wait_ends_with_whatever_comes_meanwhile() {
+        let (give, take) = std::sync::mpsc::channel::<Receiver<usize>>();
+        let (back, results) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            for rx in take {
+                back.send(receive(&rx)).unwrap();
+            }
+        });
+        for round in 0..10_000 {
+            let (tx, rx) = unbounded();
+            give.send(rx).unwrap();
+            // Meets the thread at another step of its wait each round.
+            for _ in 0..round % 1_000 {
+                std::hint::spin_loop();
+            }
+            if round % 2 == 0 {
+                tx.send(round).unwrap();
+                assert_eq!(results.recv().unwrap(), Ok(round));
+            } else {
+                drop(tx);
+                let gone = Err(RecvTimeoutError::Disconnected);
+                assert_eq!(results.recv().unwrap(), gone);
+            }
+        }
+        drop(give);
+        thread.join().unwrap();
     }
 }
