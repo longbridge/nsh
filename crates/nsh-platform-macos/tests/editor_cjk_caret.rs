@@ -294,11 +294,12 @@ fn a_tab_and_a_wrap_keep_carets_on_the_drawn_row() {
 #[test]
 fn a_row_wider_than_measured_keeps_its_last_word() {
     // The widths place rows to a fraction of a point, and leave out the
-    // space CoreText puts between Chinese and Latin: at some widths a row is
-    // drawn wider than its room.
+    // space CoreText puts between `ー` and a letter that is not ASCII: at
+    // some widths a row is drawn wider than its room.
     let lines = [
         "// 用户点击「保存」后，应用会写入配置（见文档）；不要重试，否则会丢失数据。",
         "我们使用NSH写App时，调用API返回JSON，再用Rust处理path和mode参数，共3个平台。",
+        "ーéーéーéーéーéーéーéーéーéーéーéーéーéーéーéーéーéーé",
     ];
     for (line, width) in lines
         .into_iter()
@@ -323,8 +324,9 @@ fn a_row_wider_than_measured_keeps_its_last_word() {
 #[test]
 fn a_caret_at_the_end_of_a_full_row_stays_there_up_and_down() {
     // The first line is one row drawn wider than its room, which the spaces
-    // between Chinese and Latin take it over.
-    let line = "我们使用NSH写App调用API返回JSON并解析";
+    // between `ー` and `é` take it over: rows wrap by those beside ASCII
+    // alone.
+    let line = "ーéーéーéーéーéーéーéーéーéーéーéーé";
     let drawn = *drawn_xs(line).last().unwrap();
     let mut wider = 0;
     for width in drawn as i32..drawn as i32 + 80 {
