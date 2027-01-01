@@ -297,7 +297,7 @@ impl<C> LayoutNode<C> {
     }
 
     fn set_unstyled(&mut self, unstyled: bool) {
-        self.notes = self.notes & !note::UNSTYLED | u8::from(unstyled) * note::UNSTYLED;
+        self.notes = (self.notes & !note::UNSTYLED) | (u8::from(unstyled) * note::UNSTYLED);
     }
 
     /// It gets style `new`, and takes a share of the width around it in that or
