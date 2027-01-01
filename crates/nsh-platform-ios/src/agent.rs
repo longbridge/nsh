@@ -1319,9 +1319,18 @@ impl Native for IosNative {
 
     fn answer_dialog(&self, button: Option<&str>) -> Result<(), String> {
         let button = button.map(str::to_owned);
-        let (x, y) = self
-            .on_main(move |_, window| crate::system::dialog_point(window, button.as_deref()))
-            .unwrap_or_else(|| Err("the window is gone".into()))?;
+        // It may wait for what is under it to come up.
+        let since = Instant::now();
+        let (x, y) = loop {
+            let button = button.clone();
+            let found = self
+                .on_main(move |_, window| crate::system::dialog_point(window, button.as_deref()))
+                .ok_or("the window is gone")?;
+            match found {
+                Err(_) if since.elapsed() < SYSTEM_MOVES => std::thread::sleep(FRAME * 4),
+                found => break found?,
+            }
+        };
         self.tap(x, y, TAP);
         Ok(())
     }

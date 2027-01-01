@@ -328,6 +328,7 @@ impl<M: TextEngine> Core<M> {
         self.invalidate_column(parent);
         self.selected_texts_changed(parent);
         self.nodes[parent as usize].children[pos] = new_key;
+        let styled_dark = self.styled_dark(new_key);
         let new = &mut self.nodes[new_key as usize];
         new.parent = parent;
         let marked = new.positional.has(Positional::PLACEMENT);
@@ -366,6 +367,7 @@ impl<M: TextEngine> Core<M> {
         self.outer_moved |= !self.parent_lists.is_empty() && self.may_hold_page_list(new_key);
         self.sticky_changed |= !self.sticky_nodes.is_empty();
         self.update_direction(new_key);
+        self.window_scheme_moved(new_key, styled_dark);
         if self.nodes[parent as usize]
             .rare()
             .child_perspective
@@ -463,6 +465,7 @@ impl<M: TextEngine> Core<M> {
             self.input_bar_moves(child);
             self.note_move(from, parent);
         }
+        let styled_dark = self.styled_dark(child);
         let mut before = before.map(|b| self.key(b)).transpose()?;
         // Appended below the built-in bar, which stays on top.
         if before.is_none()
@@ -666,6 +669,7 @@ impl<M: TextEngine> Core<M> {
         self.outer_moved |= !self.parent_lists.is_empty() && self.may_hold_page_list(child);
         self.sticky_changed |= !self.sticky_nodes.is_empty();
         self.update_direction(child);
+        self.window_scheme_moved(child, styled_dark);
         if self.nodes[parent as usize]
             .rare()
             .child_perspective
@@ -929,6 +933,9 @@ impl<M: TextEngine> Core<M> {
         }
         let was_inline = self.nodes[key as usize].inline;
         self.group_readers_linked(key, false);
+        if !self.window_schemes.is_empty() {
+            self.taking_out(key);
+        }
         self.nodes[key as usize].parent = NO_KEY;
         if child_overlays > 0 {
             self.queue_subtree_overlays(key);
@@ -1261,6 +1268,12 @@ impl<M: TextEngine> Core<M> {
         self.invalidate_parent_column(key);
         self.forget_child_order(key);
         let node = self.nodes.remove(key as usize);
+        // Its children, orphaned below, keep what it kept.
+        let kept_scheme = if self.taken_out_schemes.is_empty() {
+            None
+        } else {
+            self.taken_out_schemes.remove(&key)
+        };
         self.ch_readers -= usize::from(node.reads_ch);
         self.font_sized_readers -= usize::from(node.rare().canvas_font_size.is_some());
         self.left_containers -= usize::from(node.left_container());
@@ -1310,8 +1323,11 @@ impl<M: TextEngine> Core<M> {
         if node.kind == Kind::Text {
             self.attachment_blocks.retain(|&k| k != key);
         }
-        if let Some(slot) = node.root.as_ref().and_then(|r| r.root_slot) {
-            self.remove_root_slot(slot, node.kind == Kind::Modal);
+        if let Some(root) = node.root.as_ref() {
+            self.resized_roots.retain(|&k| k != key);
+            if let Some(slot) = root.root_slot {
+                self.remove_root_slot(slot, node.kind == Kind::Modal);
+            }
         }
         if let Some(state) = node.root.as_ref().and_then(|r| r.overlay.as_deref()) {
             self.overlay_released(key, state);
@@ -1343,6 +1359,9 @@ impl<M: TextEngine> Core<M> {
                 && child.parent == key
             {
                 child.parent = NO_KEY;
+                if let Some(scheme) = kept_scheme {
+                    self.taken_out_schemes.insert(c, scheme);
+                }
                 around_anchor |= self.anchor_paths.get_mut().contains(c);
             }
         }

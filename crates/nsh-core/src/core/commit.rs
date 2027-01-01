@@ -2,15 +2,30 @@
 
 use super::*;
 
+/// For how many items of the next batch there is room ahead at most: what an
+/// app that waits holds on to (memory it does not touch until then).
+const MOST_ITEMS_AHEAD: usize = 2048;
+
 impl<M: TextEngine> Core<M> {
     /// Finishes a turn: rebuilds text, runs layout, updates lists and
     /// returns the mount items, or `None` when nothing changed.
     pub fn commit(&mut self) -> Option<MountBatch> {
+        self.commit_with_item_types(|_, _| 0)
+    }
+
+    /// [`Core::commit`], consulting `item_type(list, index)` for lists with
+    /// typed cell pooling enabled (`itemType`) so recycled cells match
+    /// incoming item types lazily without scanning the full data set.
+    #[doc(hidden)]
+    pub fn commit_with_item_types(
+        &mut self,
+        mut item_type: impl FnMut(NodeId, u32) -> u32,
+    ) -> Option<MountBatch> {
         self.components.committing = true;
         if !self.components.slots_waiting.is_empty() {
             self.settle_slots();
         }
-        let batch = self.commit_items();
+        let batch = self.commit_items(&mut item_type);
         self.components.committing = false;
         // The hosts the children left have rendered: an entry left (a host
         // that made no element for the child) must not spare a later one.
@@ -36,13 +51,16 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// [`Core::commit`] without counting it.
-    pub(super) fn commit_items(&mut self) -> Option<MountBatch> {
+    pub(super) fn commit_items(
+        &mut self,
+        item_type: &mut impl FnMut(NodeId, u32) -> u32,
+    ) -> Option<MountBatch> {
         self.start_laps();
         if !self.components.parted.is_empty() {
             self.release_parted();
         }
         self.measure_cache.commit_seq += 1;
-        self.attachments_fitted.clear();
+        self.forget_fitted();
         self.flush_detached_all();
         // The last round's events were dispatched: a geometry no one took
         // is stale (its node went).
@@ -63,7 +81,7 @@ impl<M: TextEngine> Core<M> {
         }
         self.lap(Phase::Components);
         let mut commit_anchors = Vec::new();
-        self.commit_round(&mut commit_anchors);
+        self.commit_round(&mut commit_anchors, item_type);
         // The components' own lists bind the cells the layout asked for
         // here, and lay out again (JS's lists ask JS, through the engine);
         // a list in its parent's viewport that changed length lays the
@@ -96,7 +114,7 @@ impl<M: TextEngine> Core<M> {
             if settled {
                 break;
             }
-            self.commit_round(&mut commit_anchors);
+            self.commit_round(&mut commit_anchors, item_type);
         }
         // Rounds that never settled stop here. A measure watch still
         // moving its own element (its placing moves it again) takes this
@@ -109,13 +127,19 @@ impl<M: TextEngine> Core<M> {
         }
         // Once the rounds made the views of a hot update.
         if self.hot_focus.is_some() && self.keep_hot_focus() {
-            self.commit_round(&mut commit_anchors);
+            self.commit_round(&mut commit_anchors, item_type);
+        }
+        if commit_anchors.capacity() > 0 {
+            resize_anchor::free(commit_anchors);
+        }
+        if !self.resized_roots.is_empty() || !self.resized_anchors.is_empty() {
+            self.forget_resized_roots();
         }
         // What mounted in the rounds listens already.
         let quit = self.sync_quit_requests();
         self.lap(Phase::Lists);
         if quit {
-            self.commit_round(&mut Vec::new());
+            self.commit_round(&mut Vec::new(), item_type);
         }
         // Commands too can make culled views after layout.
         self.flush_overflow();
@@ -199,6 +223,7 @@ impl<M: TextEngine> Core<M> {
             }
             self.mount.push(MountItem::TreeOrder(order));
         }
+        self.show_new_items();
         self.drop_superseded_keymaps();
         self.end_laps(Phase::Mount);
         if !self.pace.in_turn {
@@ -210,8 +235,14 @@ impl<M: TextEngine> Core<M> {
         } else {
             self.batches += 1;
             self.scale_mount();
+            // While a list scrolls or an animation runs, one batch is about as
+            // long as the one before. Growing each from nothing copies it, and
+            // the system may take back a block outgrown at once, which costs
+            // more than all else the batch does.
+            let room = self.mount.len().next_power_of_two();
+            let next = Vec::with_capacity(room.min(MOST_ITEMS_AHEAD));
             Some(MountBatch {
-                items: std::mem::take(&mut self.mount),
+                items: std::mem::replace(&mut self.mount, next),
             })
         }
     }
@@ -261,7 +292,11 @@ impl<M: TextEngine> Core<M> {
 
     /// One round of a commit: views, layout, lists, commands, into the
     /// mount items.
-    pub(super) fn commit_round(&mut self, commit_anchors: &mut Vec<resize_anchor::ResizeAnchor>) {
+    pub(super) fn commit_round(
+        &mut self,
+        commit_anchors: &mut Vec<resize_anchor::ResizeAnchor>,
+        item_type: &mut impl FnMut(NodeId, u32) -> u32,
+    ) {
         // Pointers components pass on, onto the layout they were over.
         if !self.components.hovers.is_empty() {
             self.pass_hovers();
@@ -358,12 +393,25 @@ impl<M: TextEngine> Core<M> {
         }
         self.lap(Phase::Flush);
         let relayout = self.needs_layout;
+        let mut rescaled = false;
         if relayout {
             self.needs_layout = false;
             self.cull_epoch += 1;
             let settling = std::mem::take(&mut self.resize_settling);
-            if (settling || self.measure_cache.resizing.is_some()) && commit_anchors.is_empty() {
+            // After a change of the UI scale the views are nowhere until they
+            // are laid out: what they showed was noted before.
+            rescaled = self.ui_scaled.kept.is_some();
+            if rescaled {
+                *commit_anchors = self.take_kept_scrolls();
+            } else if (settling || self.measure_cache.resizing.is_some())
+                && commit_anchors.is_empty()
+            {
                 *commit_anchors = self.resize_anchors();
+            }
+            // These are of every scroll view. Otherwise the walks below note
+            // those of resized windows (`Core::anchor_before_frames`).
+            if rescaled || !commit_anchors.is_empty() {
+                self.forget_resized_roots();
             }
             if self.measure_cache.resizing.is_some() {
                 self.mark_near_screen();
@@ -400,8 +448,14 @@ impl<M: TextEngine> Core<M> {
             if !commit_anchors.is_empty() {
                 self.keep_resize_anchors(commit_anchors);
             }
+            if !self.resized_anchors.is_empty() {
+                self.keep_resized_roots();
+            }
             if !self.edge_pinned.is_empty() {
                 self.keep_edge_pins();
+                if rescaled && !self.edge_pinned.is_empty() {
+                    self.take_pinned_scrolls(commit_anchors);
+                }
             }
         }
         self.lap(Phase::Layout);
@@ -415,7 +469,7 @@ impl<M: TextEngine> Core<M> {
             self.sync_culled();
         }
         self.lap(Phase::Cull);
-        self.update_lists(relayout);
+        self.update_lists(relayout, item_type);
         self.lap(Phase::Lists);
         // A list gives the views in a cell their frames as it places the
         // cell, after culling looked: a scroll view made in a cell in this
@@ -460,16 +514,22 @@ impl<M: TextEngine> Core<M> {
         for (id, answer) in std::mem::take(&mut self.components.measures) {
             answer.borrow_mut().deliver(self.measure(id));
         }
-        for (id, answer) in std::mem::take(&mut self.components.scroll_positions) {
-            answer.borrow_mut().deliver(self.list_scroll_position(id));
+        if !self.components.scroll_positions.is_empty() {
+            for (id, answer) in std::mem::take(&mut self.components.scroll_positions) {
+                answer.borrow_mut().deliver(self.list_scroll_position(id));
+            }
         }
         // And their transitions' time, with this commit's styles.
-        for (id, answer) in std::mem::take(&mut self.components.transition_times) {
-            answer.borrow_mut().deliver(self.transition_time(id));
+        if !self.components.transition_times.is_empty() {
+            for (id, answer) in std::mem::take(&mut self.components.transition_times) {
+                answer.borrow_mut().deliver(self.transition_time(id));
+            }
         }
         // And their texts, with this commit's.
-        for (id, answer) in std::mem::take(&mut self.components.text_contents) {
-            answer.borrow_mut().deliver(self.text_content(id));
+        if !self.components.text_contents.is_empty() {
+            for (id, answer) in std::mem::take(&mut self.components.text_contents) {
+                answer.borrow_mut().deliver(self.text_content(id));
+            }
         }
         // Into the scroll commands of the scroll views around, in place,
         // with this commit's layout and the scrolls of the commands before.
@@ -478,7 +538,11 @@ impl<M: TextEngine> Core<M> {
             .iter()
             .any(|(_, c)| matches!(c, Command::Reveal(_)))
         {
-            let mut projected = Vec::new();
+            // The offsets a change of the UI scale keeps go out before them all.
+            let mut projected = match rescaled {
+                true => self.kept_offsets(commit_anchors),
+                false => Vec::new(),
+            };
             for (id, command) in std::mem::take(&mut self.commands) {
                 let commands = match command {
                     Command::Reveal(options) => self.reveal_scrolls(id, options, &projected),
@@ -525,7 +589,9 @@ impl<M: TextEngine> Core<M> {
         // a scroll view again for its axis, which loses a scroll applied
         // before, zooms only within the limits it knows and focuses only
         // what takes the focus. One of them may take it itself (`autoFocus`).
-        if !self.queue.is_empty() && (!self.commands.is_empty() || self.focus_back.is_some()) {
+        if !self.queue.is_empty()
+            && (rescaled || !self.commands.is_empty() || self.focus_back.is_some())
+        {
             self.flush_dirty();
         }
         // A focus given back yields to one moved out of the popup anywhere
@@ -591,6 +657,10 @@ impl<M: TextEngine> Core<M> {
                     }
                 }
             }
+        }
+        // Before the app's own, which win.
+        if rescaled {
+            self.send_kept_scrolls(commit_anchors);
         }
         // On laid out views; dropped for views that were never shown.
         let mut kept = Vec::new();
@@ -824,7 +894,10 @@ impl<M: TextEngine> Core<M> {
                 // so that nsh.json's launch attributes reach the main window
                 // while the app's own sets need `application`. Fitting a
                 // window's content and the standard menus' labels in the
-                // app's language are the core's own follow-ups.
+                // app's language are the core's own follow-ups, and the
+                // updater's restart is NSH's, not the app's: the update is
+                // installed or downloaded by then, and the updater needs no
+                // capability.
                 Command::Desktop(desktop)
                     if !self.access.allows_application()
                         && !desktop.is_core_handled()
@@ -837,7 +910,9 @@ impl<M: TextEngine> Core<M> {
                                     crate::desktop::WindowRequest::SetContentSize { .. }
                                 )
                         )
-                        && (id == crate::ROOT_ID || !desktop.is_window_command()) =>
+                        && (id == crate::ROOT_ID || !desktop.is_window_command())
+                        && !(**desktop == crate::desktop::DesktopCommand::Restart
+                            && std::mem::take(&mut self.updater_restart)) =>
                 {
                     self.deny("the application (its main window, menu, tray, global shortcuts, quitting and restarting) is not granted: add `\"application\": true` to capabilities in nsh.json".into());
                     continue;
@@ -845,7 +920,7 @@ impl<M: TextEngine> Core<M> {
                 _ => {}
             }
             let node = &self.nodes[key as usize];
-            let id = node.id;
+            let (id, kind) = (node.id, node.kind);
             match command {
                 Command::ScrollToEnd { animated } => {
                     let Some((x, y)) = scroll_end_offset(node) else {
@@ -878,47 +953,22 @@ impl<M: TextEngine> Core<M> {
             }
             // Platforms count the scrolls they applied; lists count theirs.
             if let Command::ScrollTo { x, y, animated } = command
-                && self.nodes[key as usize].kind == Kind::Scroll
+                && kind == Kind::Scroll
+                && let Some(scroll) = self.nodes[key as usize].scroll.as_deref()
             {
-                let horizontal = self.nodes[key as usize]
-                    .scroll
-                    .as_ref()
-                    .is_some_and(|s| s.horizontal);
-                let to = if horizontal { x.0 } else { y.0 };
-                // An edge asked after this app command goes out at the end
-                // of this commit. An app command after the key cancelled it.
-                if !self.nodes[key as usize]
-                    .scroll
-                    .as_ref()
-                    .is_some_and(|s| s.key_target().is_some() && s.asked.is_some())
-                {
-                    self.edge_released(key);
-                }
                 // What a `ScrollBy` asked of the view before this command goes
-                // out before it (an edge asked waits for the end of the
-                // commit). A batch without one sends in the order it had.
-                if by_asked.contains(&key)
-                    && !self.nodes[key as usize]
-                        .scroll
-                        .as_ref()
-                        .is_some_and(|s| s.asked.is_some_and(|a| a.key))
+                // out before it, and what the layout asked of a plain one: both
+                // are of where the view was before the command. A batch without
+                // one sends in the order it had. An edge key's goes out at the
+                // end of this commit: a command after the key cancelled it.
+                if let Some(asked) = &scroll.asked
+                    && !asked.key
+                    && scroll.key_target().is_none()
+                    && (scroll.dependents.is_empty() || by_asked.contains(&key))
                 {
                     self.send_outer_scroll(key);
                 }
-                self.scroll_issued(
-                    key,
-                    PendingScroll::To {
-                        offset: to,
-                        animated,
-                    },
-                );
-                let node = &mut self.nodes[key as usize];
-                let ends = node.events.contains(EventKind::ScrollEnd);
-                if let Some(scroll) = node.scroll.as_mut() {
-                    scroll.target = Some((scroll.issued, (x.0, y.0)));
-                    scroll.landing =
-                        ends.then(|| Box::new(parent_viewport::Landing::new(scroll.issued, to)));
-                }
+                self.scroll_sent(key, (x.0, y.0), animated);
             }
             self.mount.push(MountItem::Command { id, command });
         }

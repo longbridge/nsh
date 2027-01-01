@@ -324,10 +324,10 @@ comes first.
 </View>
 ```
 
-On Android, the on-screen keyboard's Backspace and Return arrive as `onKeyDown` and `onKeyUp` with an empty `code`.
-Some keyboards change what they have typed: they turn two spaces into a full stop, or put the accent on a Vietnamese
-vowel. Your view then hears Backspace once for each code point to remove, and the new text as `onTextInput`. NSH asks
-the keyboard not to correct words in such a view.
+On iOS and Android, the on-screen keyboard's Backspace and Return arrive as `onKeyDown` and `onKeyUp` with an empty
+`code`. Some keyboards change what they have typed: they turn two spaces into a full stop, put the accent on a
+Vietnamese vowel or, on iOS, type 한 as ㅎ, 하 and 한. Your view then hears Backspace once for each code point to
+remove, and the new text as `onTextInput`. NSH asks the keyboard not to correct words in such a view.
 
 The Rust API is also exercised by the Linux-desktop headless driver; Rust UI sets can expose app-specific
 components and events to TSX. Input sources differ: a terminal that reports only strokes (legacy terminals) sends

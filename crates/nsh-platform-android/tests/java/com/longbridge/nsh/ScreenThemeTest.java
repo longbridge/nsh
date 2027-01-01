@@ -67,6 +67,13 @@ public final class ScreenThemeTest {
         check("a transparent background stays",
                 ScreenTheme.windowBackground(0x00000000, false) == 0x00000000);
 
+        // How much a page dims under a sliding one follows the page's own color (#9438).
+        check("a light page on a dark system is light", !ScreenTheme.isDarkPage(0xffffffff, true));
+        check("a dark page on a light system is dark", ScreenTheme.isDarkPage(0xff121212, false));
+        check("a page without a color follows the appearance",
+                ScreenTheme.isDarkPage(0, true) && !ScreenTheme.isDarkPage(0, false));
+        check("a translucent page follows the appearance", ScreenTheme.isDarkPage(0x80ffffff, true));
+
         System.out.println("ScreenThemeTest: ok");
     }
 

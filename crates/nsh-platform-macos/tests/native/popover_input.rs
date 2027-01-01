@@ -31,6 +31,10 @@
 //! the one back into its input once the entrance ends. A popover closed in
 //! the middle of an input method's composition leaves no field behind.
 //!
+//! The page around an open popover can be hidden (`display: none`): the
+//! popup leaves its panel, and its field is in no window. Shown again, the
+//! field draws in its box in the panel, at the width it got meanwhile.
+//!
 //! A process started from a terminal may never be the active app
 //! (activation is cooperative), so the key window is checked only when it
 //! is; the focus the panel holds shows in `dismiss_keyboard()` either way.
@@ -117,6 +121,42 @@ fn Translated() -> impl IntoElement {
 #[component]
 fn Entering() -> impl IntoElement {
     page(true)
+}
+
+/// The page around the open popover is hidden, and its field is wider.
+static PAGE_HIDDEN: AtomicBool = AtomicBool::new(false);
+static WIDER: AtomicBool = AtomicBool::new(false);
+
+#[component]
+fn HiddenPage() -> impl IntoElement {
+    let (hidden, wider) = (signal(false), signal(false));
+    set_interval(Duration::from_millis(5), move || {
+        for (shown, next) in [(hidden, &PAGE_HIDDEN), (wider, &WIDER)] {
+            let next = next.load(Ordering::SeqCst);
+            if shown.get_untracked() != next {
+                shown.set(next);
+            }
+        }
+    });
+    view()
+        .size_full()
+        .style_when(move || hidden.get(), |s| s.hidden())
+        .child(
+            popover()
+                .default_open(true)
+                .placement(Placement::Bottom)
+                .trigger(view().w(px(80.0)).h(px(24.0)).child(text("Share")))
+                .child(
+                    view().p(px(12.0)).bg(rgb(0xffffff)).child(
+                        input()
+                            .test_id("field")
+                            .default_value("Prefilled")
+                            .w(px(200.0))
+                            .style_when(move || wider.get(), |s| s.w(px(260.0)))
+                            .h(px(30.0)),
+                    ),
+                ),
+        )
 }
 
 /// Whether the focused popover is open (the page follows it).
@@ -386,6 +426,38 @@ fn check(case: &str, failures: &mut Vec<String>) {
     });
 }
 
+/// Hides the page around the open popover, makes its field wider in no
+/// window, and shows it again.
+fn check_hidden_page(failures: &mut Vec<String>) {
+    for (round, width) in [(1, 260.0), (2, 200.0)] {
+        until("hidden page: the editor", || editor().is_some());
+        PAGE_HIDDEN.store(true, Ordering::SeqCst);
+        until("hidden page: the field goes", || editor().is_none());
+        // Several syncs with the field in no window.
+        pump(200);
+        WIDER.store(width > 200.0, Ordering::SeqCst);
+        pump(200);
+        PAGE_HIDDEN.store(false, Ordering::SeqCst);
+        let placed = || {
+            let (Some(input), Some(field)) = (view_with_id("field"), editor()) else {
+                return false;
+            };
+            let (Some(outer), Some(inner)) = (on_screen(&input), on_screen(&field)) else {
+                return false;
+            };
+            input.window() == field.window()
+                && (outer.size.width - width).abs() < 1.0
+                && (inner.size.width - width).abs() < 10.0
+                && (inner.origin.x - outer.origin.x).abs() < 5.0
+        };
+        if !within(placed) {
+            failures.push(format!(
+                "hidden page, round {round}: the field is not back in its box, {width} wide"
+            ));
+        }
+    }
+}
+
 /// Sends a key to `window` through the application while it is the key
 /// window (as the keyboard does), else to the window itself.
 fn send_key(window: &NSWindow, chars: &str, code: u16, flags: NSEventModifierFlags) {
@@ -613,6 +685,10 @@ pub(super) fn run() {
     surface.load(platform::App::Rust(platform::Root::of::<Entering>()));
     pump(100);
     check("entering popup", &mut failures);
+
+    surface.load(platform::App::Rust(platform::Root::of::<HiddenPage>()));
+    pump(100);
+    check_hidden_page(&mut failures);
 
     for (mode, motion, root) in [
         ("onOpen", Motion::None, platform::Root::of::<Focused>()),

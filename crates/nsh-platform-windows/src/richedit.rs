@@ -48,10 +48,11 @@ use windows::{
         },
         UI::{
             Controls::RichEdit::{
-                CHARFORMAT2W, CHARFORMATW, CHARRANGE, EM_EXGETSEL, EM_EXSETSEL, EM_GETSCROLLPOS,
-                EM_REDO, EM_SETSCROLLPOS, EM_STOPGROUPTYPING, ITextServices2, PARAFORMAT,
-                PARAFORMAT2, TXTBACK_TRANSPARENT, TXTBACKSTYLE, TXTBIT_CLIENTRECTCHANGE,
-                TXTBIT_RICHTEXT, TXTNS_FITTOCONTENT, TXTVIEW_ACTIVE,
+                CFM_CHARSET, CFM_LCID, CHARFORMAT2W, CHARFORMATW, CHARRANGE, EM_EXGETSEL,
+                EM_EXSETSEL, EM_GETSCROLLPOS, EM_REDO, EM_SETCHARFORMAT, EM_SETSCROLLPOS,
+                EM_STOPGROUPTYPING, ITextServices2, PARAFORMAT, PARAFORMAT2, SCF_SELECTION,
+                TXTBACK_TRANSPARENT, TXTBACKSTYLE, TXTBIT_CLIENTRECTCHANGE, TXTBIT_RICHTEXT,
+                TXTNS_FITTOCONTENT, TXTVIEW_ACTIVE,
             },
             Input::Ime::{
                 CFS_POINT, COMPOSITIONFORM, HIMC, ImmGetContext, ImmReleaseContext,
@@ -59,7 +60,7 @@ use windows::{
             },
             WindowsAndMessaging::{
                 HCURSOR, KillTimer, SetTimer, WM_CHAR, WM_IME_CHAR, WM_IME_ENDCOMPOSITION,
-                WM_IME_STARTCOMPOSITION, WM_PASTE, WM_TIMER, WM_UNICHAR,
+                WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_PASTE, WM_TIMER, WM_UNICHAR,
             },
         },
     },
@@ -67,6 +68,9 @@ use windows::{
 };
 
 use crate::{cxx_guard::guarded, geom::Mat4};
+
+/// `EM_SETCHARFORMAT` leaves the keyboard layout as it is.
+pub(crate) const SCF_NOKBUPDATE: usize = 0x0020;
 
 // --- The calls into the services ------------------------------------------------------------
 //
@@ -812,6 +816,9 @@ struct Host {
     /// True when the control's rendered pixels (text, selection, formatting,
     /// scroll, size, or focus) may have changed since the last recording.
     visual_dirty: Cell<bool>,
+    /// The empty text may type in an older format than the default one
+    /// ([`Editor::typing_format_stale`]).
+    typing_format_stale: Cell<bool>,
     /// Cached `text_units().is_empty()`, cleared when text may have changed.
     text_empty: Cell<Option<bool>>,
     /// Monotonic revision bumped whenever the control's text may have changed,
@@ -924,6 +931,7 @@ impl Editor {
             services: Cell::new(std::ptr::null_mut()),
             drawing: Cell::new(false),
             visual_dirty: Cell::new(true),
+            typing_format_stale: Cell::new(false),
             text_empty: Cell::new(Some(true)),
             text_revision: Cell::new(1),
             invalidate,
@@ -1149,7 +1157,7 @@ impl Editor {
     /// Runs `f`, which adjusts RichEdit's internal selection without being a
     /// new user selection change: drops the synchronous `EN_SELCHANGE` it
     /// raises unless a selection change was already noted.
-    fn not_a_selection_note(&self, f: impl FnOnce()) {
+    pub(crate) fn not_a_selection_note(&self, f: impl FnOnce()) {
         let prev_selection = self.host().notes.get().selection;
         f();
         if !prev_selection {
@@ -1422,10 +1430,15 @@ impl Editor {
             );
             host.ime_composing.set(true);
         }
-        let track_insert = matches!(
+        let inserts = matches!(
             msg,
             WM_CHAR | WM_UNICHAR | WM_IME_CHAR | WM_PASTE | EM_REPLACESEL
-        ) && !self.is_composing();
+        );
+        // A key can start a composition that sends no message of its own.
+        if inserts || matches!(msg, WM_KEYDOWN | WM_IME_STARTCOMPOSITION) {
+            self.settle_typing_format();
+        }
+        let track_insert = inserts && !self.is_composing();
         let before = track_insert.then(|| self.raw_selection());
         // S_FALSE (not handled) is a success the binding would hide; a message
         // the services threw out of was not handled.
@@ -1459,6 +1472,32 @@ impl Editor {
             }
         }
         (result, handled)
+    }
+
+    /// The default format changed while the text, when empty, may keep an older
+    /// one for typing: [`Editor::settle_typing_format`] replaces that one before
+    /// the next text goes in.
+    pub(crate) fn typing_format_stale(&self) {
+        self.host().typing_format_stale.set(true);
+    }
+
+    /// Gives an empty text the default format for typing, when it changed since
+    /// ([`Editor::typing_format_stale`]).
+    pub(crate) fn settle_typing_format(&self) {
+        if !self.host().typing_format_stale.replace(false) || self.text_len() != Some(0) {
+            return;
+        }
+        let mut cf = self.props().char_format;
+        cf.Base.dwMask &= !(CFM_LCID | CFM_CHARSET);
+        self.without_undo(|| {
+            self.not_a_selection_note(|| {
+                self.send(
+                    EM_SETCHARFORMAT,
+                    SCF_SELECTION as usize | SCF_NOKBUPDATE,
+                    &cf as *const _ as isize,
+                );
+            });
+        });
     }
 
     /// Whether RichEdit has notifications waiting to be delivered (`NOTES_LATER`).
@@ -1517,6 +1556,22 @@ impl Editor {
     /// The caret the services placed.
     pub(crate) fn caret(&self) -> Caret {
         self.host().caret.get()
+    }
+
+    /// How opaque a field draws the caret: the Korean input method composes
+    /// a syllable under one as wide as the syllable, which must show through.
+    /// (Windows' own fields invert what the caret covers.)
+    pub(crate) fn caret_opacity(&self) -> f32 {
+        let caret = self.caret();
+        let covers_syllable = self.is_composing() && caret.width * 4 > caret.height;
+        if covers_syllable { 0.3 } else { 1.0 }
+    }
+
+    /// Makes the caret `width` wide, as an input method can.
+    #[cfg(test)]
+    pub(crate) fn set_caret_width(&self, width: i32) {
+        let caret = self.caret();
+        self.host().caret.set(Caret { width, ..caret });
     }
 
     pub(crate) fn line_metrics(
@@ -2118,6 +2173,19 @@ impl Editor {
         let (at, handled) = self.send(windows::Win32::UI::Controls::EM_LINEINDEX, line as usize, 0);
         handled.then_some(())?;
         u32::try_from(at.0).ok()
+    }
+
+    /// The first display line in view, whole or cut.
+    pub(crate) fn first_row(&self) -> i32 {
+        let (row, _) = self.send(windows::Win32::UI::Controls::EM_GETFIRSTVISIBLELINE, 0, 0);
+        row.0 as i32
+    }
+
+    /// Whether `at` is on a display line before `row`, counting soft wraps:
+    /// always when the text ends before it.
+    pub(crate) fn is_before_row(&self, at: u32, row: i32) -> bool {
+        self.line_start(row.max(0) as u32)
+            .is_none_or(|start| at < start)
     }
 
     /// A range within one display line, in RichEdit client pixels. Measuring
