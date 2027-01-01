@@ -33,9 +33,9 @@
 //! Tables (the schema's types with table roles, `tables::table_role`)
 //! read from GFM pipe tables, the first row as header cells, and from
 //! HTML `<table>` blocks. A table GFM can express (a header row of header
-//! cells, no merged cells, each cell one paragraph without line breaks)
-//! is written as a pipe table; any other is written as its HTML, which
-//! reads back as it was.
+//! cells, no merged cells, each cell one paragraph without a line feed
+//! before its end) is written as a pipe table; any other is written as
+//! its HTML, which reads back as it was.
 //!
 //! Collapsible details blocks (`details` with `detailsSummary`,
 //! `detailsContent` and `open`, `rich_editor::details`) read from paired
@@ -1695,10 +1695,18 @@ impl Writer<'_> {
                 {
                     return None;
                 }
-                let text = self.inline(paragraph.content(), None);
+                let mut text = self.inline(paragraph.content(), None);
                 // Two single-byte searches avoid decoding every character in a long cell.
-                if text.contains('\n') || text.contains('\r') {
+                if text.contains('\n') {
                     return None;
+                }
+                // A carriage return would end the row. A reference keeps it,
+                // but not in a code span, which reads it as text.
+                if text.contains('\r') {
+                    if text.contains('`') {
+                        return None;
+                    }
+                    text = text.replace('\r', "&#13;");
                 }
                 if i == 0 {
                     aligns.push(
@@ -1793,11 +1801,17 @@ impl Writer<'_> {
         items.join(if tight { "\n" } else { "\n\n" })
     }
 
-    /// A textblock's inline content with its marks.
+    /// A textblock's inline content with its marks. Separate from
+    /// `inline_runs` so that an empty block costs only this test.
+    #[inline]
     fn inline(&self, block: &Fragment, heading_level: Option<u64>) -> String {
-        let Some(last) = block.last_child() else {
-            return String::new();
-        };
+        match block.last_child() {
+            Some(last) => self.inline_runs(block, last, heading_level),
+            None => String::new(),
+        }
+    }
+
+    fn inline_runs(&self, block: &Fragment, last: &Node, heading_level: Option<u64>) -> String {
         let n = self.names;
         let mut out = String::new();
         let break_len = if heading_level.is_none()
@@ -1811,7 +1825,8 @@ impl Writer<'_> {
         let break_extra = break_len * (LINE_FEED_REFERENCE.len() - 1);
         // A single run can reuse its escaped string. For several runs,
         // allow for the final references and paired bold or strike delimiters.
-        if break_len != 0 && block.child_count() > 1 {
+        // Only an unmarked last run grows by its references here.
+        if break_len != 0 && block.child_count() > 1 && last.marks().is_empty() {
             let delimiters = 4 * (block.child_count() - 1);
             out.reserve(block.size() + break_extra + delimiters);
         }
@@ -1988,7 +2003,9 @@ impl Writer<'_> {
                     // A bare www. can become a link once the leading spaces
                     // move outside the opening delimiter. In a label they
                     // can rejoin the URL when the Markdown is read back.
-                    let start = if keep < marks.len() || label_break {
+                    let start = if (keep < marks.len() || label_break)
+                        && text.starts_with(char::is_whitespace)
+                    {
                         text.len()
                             - text
                                 .trim_start_matches(|c| {
@@ -2139,21 +2156,27 @@ impl Writer<'_> {
     /// Close the innermost mark first, inserting the delimiters before any
     /// trailing spaces. Return whether nonblank text ends in those spaces.
     fn close_marks(&self, out: &mut String, marks: &[Mark], next: Option<&Node>) -> bool {
-        // A link's brackets protect its label, unless a following word
-        // needs a space after the outer delimiter for it to close.
-        let mut at = if !out.ends_with(char::is_whitespace) {
-            out.len()
-        } else if marks.last().is_some_and(|m| m.ty.name() == self.names.link)
-            && !next.is_some_and(touches_mark)
+        let mut at = out.len();
+        if matches!(out.as_bytes().last(), Some(b' ' | b'\t')) {
+            at = out.trim_end_matches([' ', '\t']).len();
+        }
+        // Other spaces stay in a link's label, which its brackets protect,
+        // unless a following word needs a space after the outer delimiter
+        // for it to close.
+        if out[..at].ends_with(unicode_space)
+            && marks.last().is_some_and(|m| {
+                let not_link = |m: &Mark| m.ty.name() != self.names.link;
+                not_link(m) || (next.is_some_and(touches_mark) && marks.iter().any(not_link))
+            })
         {
-            out.trim_end_matches([' ', '\t']).len()
-        } else {
-            out.trim_end_matches(|c| self.edge_space(c, marks)).len()
-        };
+            at = out[..at]
+                .trim_end_matches(|c| matches!(c, ' ' | '\t') || unicode_space(c))
+                .len();
+        }
         // A delimiter cannot close against a soft break. Keep the first
         // space after the break inside the mark as a reference.
         if at < out.len()
-            && out[..at].ends_with(['\r', '\n'])
+            && matches!(out.as_bytes()[..at].last(), Some(b'\r' | b'\n'))
             && let Some(c) = out[at..].chars().next().filter(|&c| unicode_space(c))
         {
             let reference = format!("&#{};", u32::from(c));
@@ -2163,7 +2186,11 @@ impl Writer<'_> {
         let trailing_space = at != 0 && at < out.len();
         for mark in marks.iter().rev() {
             let close = self.close(mark);
-            out.insert_str(at, &close);
+            if at == out.len() {
+                out.push_str(&close);
+            } else {
+                out.insert_str(at, &close);
+            }
             at += close.len();
         }
         trailing_space
@@ -2701,24 +2728,31 @@ fn escape(
 /// spans), so a GFM table cell ends only at its own pipes: pipes already
 /// escaped (after an odd run of backslashes) stay as they are.
 fn escape_cell_pipes(text: String) -> String {
-    let mut out = String::new();
-    let mut start = 0;
-    for (i, _) in text.match_indices('|') {
-        let backslashes = text[..i].bytes().rev().take_while(|&c| c == b'\\').count();
-        if backslashes % 2 == 0 {
-            if out.is_empty() {
-                out.reserve(text.len() + 1);
-            }
-            out.push_str(&text[start..i]);
-            out.push('\\');
-            start = i;
-        }
-    }
-    if out.is_empty() {
+    if !text.contains('|') {
         return text;
     }
-    out.push_str(&text[start..]);
-    out
+    let mut escaped = false;
+    let mut is_bare = |c: u8| {
+        let bare = c == b'|' && !escaped;
+        escaped = c == b'\\' && !escaped;
+        bare
+    };
+    // Pipes in plain text are escaped already: keep that text.
+    let Some(first) = text.bytes().position(&mut is_bare) else {
+        return text;
+    };
+    let (before, rest) = text.as_bytes().split_at(first);
+    let pipes = rest.iter().filter(|&&c| c == b'|').count();
+    let mut out = Vec::with_capacity(text.len() + pipes);
+    out.extend_from_slice(before);
+    out.extend_from_slice(b"\\|");
+    for &c in &rest[1..] {
+        if is_bare(c) {
+            out.push(b'\\');
+        }
+        out.push(c);
+    }
+    String::from_utf8(out).expect("a backslash before a pipe keeps UTF-8 valid")
 }
 
 #[cfg(test)]
@@ -4504,23 +4538,62 @@ mod tests {
     }
 
     #[test]
+    fn cell_pipes_are_escaped_once() {
+        for (text, escaped) in [
+            ("ab", "ab"),
+            ("a\\|b", "a\\|b"),
+            ("|", "\\|"),
+            ("\u{4e2d}|\u{6587}||", "\u{4e2d}\\|\u{6587}\\|\\|"),
+            // A backslash that is escaped itself leaves the pipe bare.
+            ("a\\\\|b\\|c|", "a\\\\\\|b\\|c\\|"),
+        ] {
+            assert_eq!(escape_cell_pipes(text.to_string()), escaped);
+        }
+    }
+
+    #[test]
     fn a_carriage_return_in_a_cell_does_not_split_the_table() {
-        use crate::rich_editor::tables::test_util::{doc, schema, table, td, th, tr};
+        use crate::rich_editor::tables::test_util::{schema, table, td, tr};
         let f = MarkdownFormat::default();
-        for (text, escaped) in [("a\rb\n", "a&#13;b&#10;"), ("a\rb", "a&#13;b")] {
-            let source = doc(vec![table(vec![
-                tr(vec![th(text), th("H")]),
-                tr(vec![td("c"), td("d")]),
-            ])]);
+        let schema = schema();
+        let code = schema.mark("code", None).unwrap();
+        for (text, marks, start) in [
+            ("a\rb\n", vec![], "| a&#13;b&#10; | H |\n"),
+            ("a\rb", vec![], "| a&#13;b | H |\n"),
+            // A code span reads a reference as text, so the table is HTML.
+            ("a\rb", vec![code], "<table"),
+        ] {
+            let row = |children: Vec<Node>, last: &str| {
+                let cell = |children: Vec<Node>| {
+                    let para = schema.node("paragraph", None, Fragment::from(children), vec![]);
+                    let para = Fragment::from(vec![para.unwrap()]);
+                    schema.node("tableHeader", None, para, vec![]).unwrap()
+                };
+                tr(vec![cell(children), cell(vec![schema.text(last, vec![])])])
+            };
+            let source = schema
+                .node(
+                    "doc",
+                    None,
+                    Fragment::from(vec![table(vec![
+                        row(vec![schema.text(text, marks.clone())], "H"),
+                        tr(vec![td("c"), td("d")]),
+                    ])]),
+                    vec![],
+                )
+                .unwrap();
             let md = f.serialize(&source).unwrap();
-            assert!(md.starts_with("<table") && md.contains(escaped), "{md:?}");
-            let back = f.parse(&schema(), &md).unwrap();
+            assert!(md.starts_with(start), "{md:?}");
+            let back = f.parse(&schema, &md).unwrap();
             assert_eq!(back.child_count(), 1, "{md:?}");
             let table = back.child(0);
             assert_eq!(table.ty().name(), "table");
             assert_eq!(table.child_count(), 2);
             assert_eq!(table.child(0).child(1).text_content(), "H");
             assert_eq!(table.child(1).child(0).text_content(), "c");
+            if marks.is_empty() {
+                assert_eq!(table.child(0).child(0).text_content(), text);
+            }
         }
     }
 

@@ -850,10 +850,11 @@ view reads: `cellMinWidth`, `resizable`, `lastColumnResizable`, `fullWidth`), `t
   `RichTableCell` (`nsh/base`'s `Table*` names are the `Table` component's) and the command helpers of
   `js/tables.rs`.
 - Formats: Markdown reads GFM pipe tables (the first row as header cells, short rows filled) and HTML blocks
-  starting with `<table` (through `DomParser`); it writes a pipe table when the table has a header row of header
-  cells only, no merged cells and one paragraph of text per cell, and the table's HTML on one line otherwise, which
-  reads back as it was (tables are not among `MarkdownFormat::losses`). As in a details summary, character
-  references preserve line breaks in the HTML, including blank lines in code blocks. Plain text writes a row as a line of
+  starting with `<table` (through `DomParser`); it writes a pipe table when the table has a header row of header cells
+  only, no merged cells and one paragraph of text per cell (with no line feed before its end and no carriage return in
+  code), and the table's HTML on one line otherwise, which reads back as it was (tables are not among
+  `MarkdownFormat::losses`). As in a details summary, character references preserve line breaks in the HTML, including
+  blank lines in code blocks. Plain text writes a row as a line of
   tab-separated cells.
 
 Not ported yet: pasting cells into tables (prosemirror-tables' `clipCells` / `insertCells`; pasting into a cell
