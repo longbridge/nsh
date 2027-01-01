@@ -955,3 +955,119 @@ fn a_share_of_a_text_cut_by_a_maximum_follows_the_window() {
         }
     }
 }
+
+/// A view that takes a share of a text, or begins to, as the text gets room or
+/// before it does.
+#[test]
+fn a_share_of_a_text_changes_with_the_room_of_it() {
+    // The window, the text's style, the view's, and its label.
+    type Step = (f32, &'static str, &'static str, &'static str);
+    let long = LABELS[4];
+    let sequences: [&[Step]; 7] = [
+        &[
+            (100.0, "max-w-full", "", long),
+            (100.0, "max-w-full", "w-full", long),
+            (160.0, "max-w-full", "w-full", long),
+            (90.0, "max-w-full", "w-full", long),
+        ],
+        &[
+            (100.0, "max-w-full", "", long),
+            (160.0, "max-w-full", "w-full", long),
+        ],
+        &[
+            (320.0, "max-w-[60px]", "w-1/2", long),
+            (320.0, "max-w-[90px]", "w-1/2 py-2", long),
+            (320.0, "max-w-[60px]", "w-1/2", long),
+        ],
+        &[
+            (100.0, "max-w-full", "w-full", long),
+            (160.0, "max-w-full", "w-full py-2", long),
+            (120.0, "max-w-full", "w-full", long),
+        ],
+        &[
+            (100.0, "max-w-full", "w-1/2", long),
+            (100.0, "max-w-full", "w-1/2 py-2", long),
+            (160.0, "max-w-full", "w-1/2 py-2", long),
+            (80.0, "max-w-full", "w-1/2 py-2", long),
+        ],
+        &[
+            (100.0, "max-w-full", "mx-[10%]", long),
+            (160.0, "max-w-full", "mx-[10%]", "hello"),
+            (90.0, "max-w-full", "mx-[10%]", long),
+        ],
+        &[
+            (160.0, "", "w-full", "hello"),
+            (100.0, "", "w-full py-1", "hello"),
+            (100.0, "max-w-full", "w-1/2", long),
+        ],
+    ];
+    for around in ["items-start", "flex-row", "self-start"] {
+        for steps in sequences {
+            let mounted = |(width, text, view, label): Step| {
+                paragraph_in(width, LongestLine, around, text, "", view, label)
+            };
+            let (mut c, mut sent) = mounted(steps[0]);
+            for &step in &steps[1..] {
+                let (width, text, view, label) = step;
+                c.set_viewport(size_pt(width, 480.0));
+                apply(
+                    &mut c,
+                    vec![
+                        class_op(TEXT, &format!("text-[10px] {text}")),
+                        class_op(VIEW, view),
+                        Op::SetText {
+                            id: LABEL_TEXT,
+                            text: label.into(),
+                        },
+                    ],
+                );
+                while let Some(next) = c.commit() {
+                    sent.items.extend(next.items);
+                }
+                assert_eq!(
+                    frames(&sent),
+                    frames(&mounted(step).1),
+                    "{around:?} {steps:?} at {step:?}"
+                );
+            }
+        }
+    }
+}
+
+/// The view that stays of two that shared a text takes its share of that alone.
+#[test]
+fn a_view_that_is_left_alone_takes_its_share_anew() {
+    let shown = |two: bool| {
+        let view = if two { "max-w-1/2 py-1" } else { "max-w-1/2" };
+        let (mut c, mut sent) = paragraph_in(
+            160.0,
+            LongestLine,
+            "items-start",
+            "max-w-full",
+            "",
+            view,
+            "hi",
+        );
+        if two {
+            let mut ops = Vec::new();
+            ops.extend(create(20, Tag::View, "max-w-1/2 py-1"));
+            ops.extend(create(21, Tag::Text, "text-[10px]"));
+            ops.extend([raw(22, "hello"), insert(21, 22), insert(20, 21)]);
+            ops.push(insert(TEXT, 20));
+            apply(&mut c, ops);
+            while let Some(next) = c.commit() {
+                sent.items.extend(next.items);
+            }
+            let remove = Op::Remove {
+                parent: TEXT,
+                child: 20,
+            };
+            apply(&mut c, vec![remove, class_op(VIEW, "max-w-1/2")]);
+            while let Some(next) = c.commit() {
+                sent.items.extend(next.items);
+            }
+        }
+        frames(&sent)
+    };
+    assert_eq!(shown(true), shown(false));
+}
