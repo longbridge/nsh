@@ -767,7 +767,9 @@ fn TerminalBetween() -> impl IntoElement {
         .child(stop("Before", focused))
         .child(
             terminal()
-                .on_data(move |data: &SharedString| sent.update(|s| s.push_str(data)))
+                .on_data(move |data: &SharedString| {
+                    sent.update(|s| s.push_str(&data.replace('\r', "|").replace('\u{7f}', "<")));
+                })
                 .h(px(64.0)),
         )
         .child(stop("After", focused))
@@ -787,6 +789,35 @@ fn one_tab_goes_from_the_control_before_a_terminal_into_its_input() {
     assert_eq!(view.handle(key("l")), Handled::Yes);
     assert_eq!(view.handle(key("s")), Handled::Yes);
     draw_until(&mut view, &mut terminal, &rx, "sent ls");
+}
+
+/// The line is out of the input before the next key: that is the
+/// program's as typed, whatever the line was.
+#[test]
+fn the_first_key_after_a_line_reaches_the_terminals_program() {
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(48, 12)).unwrap();
+    view.load(App::Rust(Root::new::<TerminalBetween>(|| ())))
+        .unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "focus none");
+    assert_eq!(tab_until(&mut view, &mut terminal, &rx, "focus Before"), 1);
+    assert_eq!(view.handle(key("Tab")), Handled::Yes);
+    // `l` starts the line before it, `s` ends it and `p` is not in it.
+    let mut sent = String::new();
+    for typed in ["l", "s", "Enter", "l", "s", "Enter", "s", "Enter", "p"] {
+        assert_eq!(view.handle(key(typed)), Handled::Yes);
+        sent.push_str(if typed == "Enter" { "|" } else { typed });
+        draw_until(&mut view, &mut terminal, &rx, &format!("sent {sent}"));
+        // The emptying lands with the next frames.
+        for _ in 0..3 {
+            let _ = rx.recv_timeout(Duration::from_millis(20));
+            view.draw_terminal(&mut terminal).unwrap();
+        }
+    }
+    let row: String = (0..48)
+        .map(|x| terminal.backend().buffer()[(x, 0)].symbol())
+        .collect();
+    assert!(row.trim_end().ends_with("sent ls|ls|s|p"), "{row:?}");
 }
 
 /// A read-only editor reporting its focus and its caret's column.

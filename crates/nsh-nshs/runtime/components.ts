@@ -743,6 +743,9 @@ setMakers({
     return out;
   },
   invoke: invoke,
+  // A promise of what a test's stand-in answers, for an export that gives
+  // its value at once.
+  answer: (call: number): any => awaitReply<any>(call),
   // Tells Rust how promise `p` settles, as `id`.
   settle: (p: any, id: number): void => {
     const promise: Promise<any> = p;
