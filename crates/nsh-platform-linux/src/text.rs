@@ -3486,7 +3486,14 @@ fn build(
     let same = |a: &Run, b: &Run| Arc::ptr_eq(&a.font.desc, &b.font.desc);
     let changes = layout.runs.windows(2).filter(|w| !same(&w[0], &w[1]));
     let changes = changes.take(3).count();
-    let by_font = changes == 3 && gsk_measures_with_copies();
+    // Whether a font comes again after another one.
+    let returns = || {
+        let runs = &layout.runs[..];
+        (2..runs.len()).any(|i| {
+            !same(&runs[i - 1], &runs[i]) && runs[..i - 1].iter().any(|r| same(r, &runs[i]))
+        })
+    };
+    let by_font = changes == 3 && gsk_measures_with_copies() && returns();
     let mut stretches: Vec<Stretch> = Vec::new();
     // The fonts of the text, few.
     let mut fonts: Vec<TextFont> = Vec::with_capacity(1);
