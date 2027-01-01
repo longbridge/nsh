@@ -137,6 +137,12 @@ them, keeping `:active`, pointer modality, momentum cancellation and
 A press on an input's editor or its pad is the `Input`'s when it listens, after
 the focus AppKit gives the editor, and no view around it hears it
 (`tests/native/input_press.rs`, `NSH_INPUT_PRESS_CHECK_ONLY=1`).
+The same monitor tells the views around a hosted view of its secondary and
+extra buttons (`input::hosted_button`: `onMouseDown`, then `onMouseUp`), only
+while a view listens to `onMouseDown`. A native menu keeps the release of the
+button that opened it, so those views hear it as the menu opens
+(`input::watch_menus`, `tests/native/mouse_down.rs`,
+`NSH_MOUSE_DOWN_CHECK_ONLY=1`).
 AppKit supplies the field editor of a masked input. A primary click on that
 editor goes through the input pad's `track_press`, which forwards the original
 event and observes the release even when the editor consumes it. This keeps
