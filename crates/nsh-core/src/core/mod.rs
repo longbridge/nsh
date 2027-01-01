@@ -3026,6 +3026,10 @@ pub struct Core<M: TextEngine> {
     /// (`Action::UpdaterRestart`), which then leaves without the
     /// `application` capability; the app's own restarts need it.
     updater_restart: bool,
+    /// `promptForUpdate()` staged an update and emitted `quitRequest` to the
+    /// app: the next `DesktopCommand::Quit` from the app approves quitting to
+    /// relaunch (`DesktopCommand::Restart`) instead of only quitting.
+    updater_relaunch_pending: bool,
     /// nsh.json's `"window"` launch defaults ([`Core::set_main_window`]):
     /// the first app window inherits them, since the host has no visible
     /// window of its own.

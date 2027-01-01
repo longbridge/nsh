@@ -1616,6 +1616,333 @@ fn only_the_updater_restarts_without_the_application_capability() {
     assert_eq!(restarts(&mut c, &[restart]), 0, "nor one after both");
 }
 
+#[cfg(all(
+    feature = "updater",
+    any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
+        windows
+    )
+))]
+#[test]
+fn updater_prompt_relaunch_respects_quit_request_listeners_and_approvals() {
+    use crate::element::desktop::{
+        asks_quit_on_request, on_quit_request, quit, relaunch_for_updater_prompt,
+    };
+
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::Linux,
+        ..Default::default()
+    });
+    c.mount_root(&Root::of::<Empty>());
+    let _ = c.commit();
+
+    // Without a `quitRequest` listener, `relaunch_for_updater_prompt` restarts directly.
+    {
+        let _entered = c.components.runtime.enter();
+        assert!(!asks_quit_on_request());
+        relaunch_for_updater_prompt();
+    }
+    let direct = c.commit().map(|b| app_commands(&b)).unwrap_or_default();
+    assert_eq!(direct, [DesktopCommand::Restart]);
+
+    // With a `quitRequest` listener that defers quitting: `quitRequest` is
+    // emitted, neither Quit nor Restart is sent yet, and approving later via
+    // `quit()` converts to `Restart`.
+    let heard = Rc::new(Cell::new(0usize));
+    let approve_sync = Rc::new(Cell::new(false));
+    let owner = {
+        let _entered = c.components.runtime.enter();
+        let heard = heard.clone();
+        let approve_sync = approve_sync.clone();
+        let (owner, ()) = crate::element::create_root(move || {
+            on_quit_request(move || {
+                heard.set(heard.get() + 1);
+                if approve_sync.get() {
+                    quit();
+                }
+            });
+        });
+        assert!(asks_quit_on_request());
+        owner
+    };
+    let _ = c.commit();
+
+    {
+        let _entered = c.components.runtime.enter();
+        relaunch_for_updater_prompt();
+    }
+    let deferred = c.commit().map(|b| app_commands(&b)).unwrap_or_default();
+    assert_eq!(heard.get(), 1);
+    assert_eq!(deferred, [], "deferred listener keeps the app running");
+
+    // App approves on a later commit by calling `quit()`: relaunches.
+    {
+        let _entered = c.components.runtime.enter();
+        quit();
+    }
+    let approved = c.commit().map(|b| app_commands(&b)).unwrap_or_default();
+    assert_eq!(approved, [DesktopCommand::Restart]);
+
+    // Approval consumes the pending relaunch: a subsequent plain `quit()` only quits.
+    {
+        let _entered = c.components.runtime.enter();
+        quit();
+    }
+    let plain = c.commit().map(|b| app_commands(&b)).unwrap_or_default();
+    assert_eq!(plain, [DesktopCommand::Quit]);
+
+    // Synchronous approval inside the `quitRequest` listener also relaunches in the same commit.
+    approve_sync.set(true);
+    {
+        let _entered = c.components.runtime.enter();
+        relaunch_for_updater_prompt();
+    }
+    let sync_approved = c.commit().map(|b| app_commands(&b)).unwrap_or_default();
+    assert_eq!(heard.get(), 2);
+    assert_eq!(sync_approved, [DesktopCommand::Restart]);
+
+    // A listener that unsubscribes itself and approves in the same commit still relaunches.
+    approve_sync.set(false);
+    {
+        let _entered = c.components.runtime.enter();
+        relaunch_for_updater_prompt();
+    }
+    let _ = c.commit();
+    assert_eq!(heard.get(), 3);
+    {
+        let _entered = c.components.runtime.enter();
+        owner.dispose();
+        quit();
+    }
+    let unsub_and_approve = c.commit().map(|b| app_commands(&b)).unwrap_or_default();
+    assert!(
+        unsub_and_approve.contains(&DesktopCommand::Restart),
+        "unsubscribing and approving in one commit must relaunch: {unsub_and_approve:?}"
+    );
+    assert!(
+        !unsub_and_approve.contains(&DesktopCommand::Quit),
+        "{unsub_and_approve:?}"
+    );
+}
+
+#[cfg(all(
+    feature = "updater",
+    any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
+        windows
+    )
+))]
+#[test]
+fn updater_prompt_relaunch_does_not_restart_on_cancel_cmd_q_or_last_window_close() {
+    use crate::{
+        desktop::QuitRequestOptions,
+        element::desktop::{
+            cancel_quit_request, cancel_updater_relaunch, on_quit_request, open_window, quit,
+            relaunch_for_updater_prompt, set_quit_mode, set_quit_request_options,
+        },
+    };
+
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::Linux,
+        ..Default::default()
+    });
+    c.mount_root(&Root::of::<Empty>());
+    let _ = c.commit();
+
+    let heard = Rc::new(Cell::new(0usize));
+    let approve_sync = Rc::new(Cell::new(false));
+    let owner = {
+        let _entered = c.components.runtime.enter();
+        let heard = heard.clone();
+        let approve_sync = approve_sync.clone();
+        let (owner, ()) = crate::element::create_root(move || {
+            on_quit_request(move || {
+                heard.set(heard.get() + 1);
+                if approve_sync.get() {
+                    quit();
+                }
+            });
+        });
+        owner
+    };
+    let _ = c.commit();
+
+    // 1. External Cmd+Q / OS logout (`WindowEvent::QuitRequest`) while waiting
+    // clears pending relaunch BEFORE running listeners, so approving quits
+    // without restarting (even synchronously).
+    {
+        let _entered = c.components.runtime.enter();
+        relaunch_for_updater_prompt();
+    }
+    assert_eq!(c.commit().map(|b| app_commands(&b)).unwrap_or_default(), []);
+    approve_sync.set(true);
+    c.component_event(
+        crate::ROOT_ID,
+        EventKind::Window,
+        &EventPayload::Window(Box::new(WindowEvent::QuitRequest)),
+    );
+    let external_quit = c.commit().map(|b| app_commands(&b)).unwrap_or_default();
+    assert_eq!(
+        external_quit,
+        [DesktopCommand::Quit],
+        "Cmd+Q / logout while waiting must quit without restarting"
+    );
+
+    // 2. `cancelQuitRequest()` clears pending relaunch.
+    approve_sync.set(false);
+    {
+        let _entered = c.components.runtime.enter();
+        relaunch_for_updater_prompt();
+    }
+    let _ = c.commit();
+    {
+        let _entered = c.components.runtime.enter();
+        cancel_quit_request();
+    }
+    let _ = c.commit();
+    {
+        let _entered = c.components.runtime.enter();
+        quit();
+    }
+    assert_eq!(
+        c.commit().map(|b| app_commands(&b)).unwrap_or_default(),
+        [DesktopCommand::Quit]
+    );
+
+    // 3. `setQuitRequestOptions(...)` clears pending relaunch.
+    {
+        let _entered = c.components.runtime.enter();
+        relaunch_for_updater_prompt();
+    }
+    let _ = c.commit();
+    {
+        let _entered = c.components.runtime.enter();
+        set_quit_request_options(QuitRequestOptions::default().system(true));
+    }
+    let _ = c.commit();
+    {
+        let _entered = c.components.runtime.enter();
+        quit();
+    }
+    assert_eq!(
+        c.commit().map(|b| app_commands(&b)).unwrap_or_default(),
+        [DesktopCommand::Quit]
+    );
+
+    // 4. `cancel_updater_relaunch()` (closing prompt window or switching to
+    // Install on Quit) clears pending relaunch.
+    {
+        let _entered = c.components.runtime.enter();
+        relaunch_for_updater_prompt();
+    }
+    let _ = c.commit();
+    {
+        let _entered = c.components.runtime.enter();
+        cancel_updater_relaunch();
+    }
+    let _ = c.commit();
+    {
+        let _entered = c.components.runtime.enter();
+        quit();
+    }
+    assert_eq!(
+        c.commit().map(|b| app_commands(&b)).unwrap_or_default(),
+        [DesktopCommand::Quit]
+    );
+
+    // 5. Closing the last window while waiting quits without restarting.
+    let win_ref = {
+        let _entered = c.components.runtime.enter();
+        set_quit_mode(crate::desktop::QuitMode::LastWindowClosed);
+        open_window(window().id("doc").content(|| text("doc"))).unwrap()
+    };
+    let _ = c.commit();
+    {
+        let _entered = c.components.runtime.enter();
+        relaunch_for_updater_prompt();
+    }
+    let _ = c.commit();
+    {
+        let _entered = c.components.runtime.enter();
+        win_ref.close();
+    }
+    let last_window = c.commit().map(|b| app_commands(&b)).unwrap_or_default();
+    assert!(
+        last_window.contains(&DesktopCommand::Quit),
+        "closing the last window quits: {last_window:?}"
+    );
+    assert!(
+        !last_window.contains(&DesktopCommand::Restart),
+        "closing the last window must not restart: {last_window:?}"
+    );
+
+    // 6. Removing the last `quitRequest` listener without approving in that
+    // commit clears pending relaunch.
+    {
+        let _entered = c.components.runtime.enter();
+        relaunch_for_updater_prompt();
+    }
+    let _ = c.commit();
+    {
+        let _entered = c.components.runtime.enter();
+        owner.dispose();
+    }
+    let _ = c.commit();
+    {
+        let _entered = c.components.runtime.enter();
+        quit();
+    }
+    assert_eq!(
+        c.commit().map(|b| app_commands(&b)).unwrap_or_default(),
+        [DesktopCommand::Quit]
+    );
+}
+
+#[cfg(all(
+    feature = "updater",
+    any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
+        windows
+    )
+))]
+#[test]
+fn updater_prompt_relaunch_without_application_capability_restarts_directly() {
+    use crate::element::desktop::{
+        asks_quit_on_request, on_quit_request, relaunch_for_updater_prompt,
+    };
+
+    let mut c = core();
+    c.set_access(std::sync::Arc::new(crate::access::Access {
+        declared: crate::access::Capabilities::from_json(&serde_json::json!({})).unwrap(),
+        granted: None,
+    }));
+    c.mount_root(&Root::of::<Empty>());
+    let _ = c.commit();
+
+    let heard = Rc::new(Cell::new(0usize));
+    let _owner = {
+        let _entered = c.components.runtime.enter();
+        let heard = heard.clone();
+        let (owner, ()) = crate::element::create_root(move || {
+            on_quit_request(move || heard.set(heard.get() + 1));
+        });
+        assert!(
+            !asks_quit_on_request(),
+            "without `application` capability, quitRequest is inactive"
+        );
+        relaunch_for_updater_prompt();
+        owner
+    };
+    let batch = c.commit().map(|b| app_commands(&b)).unwrap_or_default();
+    assert_eq!(heard.get(), 0);
+    assert_eq!(batch, [DesktopCommand::Restart]);
+}
+
 /// Rust sets the mode as TSX does (`set_quit_mode`), and the last
 /// window's close follows it.
 #[test]

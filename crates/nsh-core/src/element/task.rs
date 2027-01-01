@@ -85,6 +85,29 @@ pub(crate) enum Action {
         )
     ))]
     UpdaterRestart,
+    /// `promptForUpdate()` staged an update and asks the app to quit and
+    /// relaunch through its `quitRequest` listeners when any are active and
+    /// permitted, else restarts directly as [`Action::UpdaterRestart`].
+    #[cfg(all(
+        feature = "updater",
+        any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        )
+    ))]
+    UpdaterPromptRelaunch,
+    /// Cancels a pending relaunch requested by `promptForUpdate()`, so a later
+    /// `Application.quit()` quits without restarting.
+    #[cfg(all(
+        feature = "updater",
+        any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        )
+    ))]
+    CancelUpdaterRelaunch,
     /// A listener a ref adds to its element's node, or takes off it
     /// ([`super::ElementRef::listen_mouse_move`]).
     Listen {

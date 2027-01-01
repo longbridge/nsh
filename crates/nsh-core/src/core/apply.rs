@@ -603,8 +603,30 @@ impl<M: TextEngine> Core<M> {
                 self.window_command(id, *desktop, false);
                 Ok(())
             }
-            Op::Command { id, command } => {
+            Op::Command { id, mut command } => {
                 let key = self.key(id)?;
+                if id == crate::ROOT_ID
+                    && let Command::Desktop(desktop) = &mut command
+                {
+                    match **desktop {
+                        crate::desktop::DesktopCommand::Quit
+                            if self.updater_relaunch_pending
+                                && self.access.allows_application() =>
+                        {
+                            self.updater_relaunch_pending = false;
+                            **desktop = crate::desktop::DesktopCommand::Restart;
+                        }
+                        crate::desktop::DesktopCommand::CancelQuitRequest
+                        | crate::desktop::DesktopCommand::SetQuitRequestOptions(_)
+                        | crate::desktop::DesktopCommand::Restart
+                        | crate::desktop::DesktopCommand::PerformMenuRole(
+                            crate::desktop::MenuRole::Quit,
+                        ) => {
+                            self.updater_relaunch_pending = false;
+                        }
+                        _ => {}
+                    }
+                }
                 if matches!(
                     command,
                     Command::ScrollTo { .. }

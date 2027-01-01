@@ -1817,7 +1817,7 @@ pub(super) struct Components {
     /// The app listened to quit requests at the last commit: the platform
     /// was told its quit requests go to the app
     /// ([`crate::desktop::DesktopCommand::SetQuitOnRequest`]).
-    asks_quit: bool,
+    pub(super) asks_quit: bool,
     /// Functions for the platform's main thread, for the engine
     /// ([`Core::take_main_thread_tasks`]).
     main_thread: Vec<crate::main_thread::MainThreadTask>,
@@ -10286,12 +10286,49 @@ impl<M: TextEngine> Core<M> {
                 )
             ))]
             Action::UpdaterRestart => {
+                self.updater_relaunch_pending = false;
                 // Only where the check would take it.
                 self.updater_restart = !self.access.allows_application();
                 let _ = self.apply_op(Op::Command {
                     id: crate::ROOT_ID,
                     command: Command::Desktop(Box::new(crate::desktop::DesktopCommand::Restart)),
                 });
+            }
+            #[cfg(all(
+                feature = "updater",
+                any(
+                    all(target_os = "linux", not(target_env = "ohos")),
+                    target_os = "macos",
+                    windows
+                )
+            ))]
+            Action::UpdaterPromptRelaunch => {
+                if self.access.allows_application()
+                    && !self.components.executor.quit_requests.borrow().is_empty()
+                {
+                    self.updater_relaunch_pending = true;
+                    self.quit_requested();
+                } else {
+                    self.updater_relaunch_pending = false;
+                    self.updater_restart = !self.access.allows_application();
+                    let _ = self.apply_op(Op::Command {
+                        id: crate::ROOT_ID,
+                        command: Command::Desktop(Box::new(
+                            crate::desktop::DesktopCommand::Restart,
+                        )),
+                    });
+                }
+            }
+            #[cfg(all(
+                feature = "updater",
+                any(
+                    all(target_os = "linux", not(target_env = "ohos")),
+                    target_os = "macos",
+                    windows
+                )
+            ))]
+            Action::CancelUpdaterRelaunch => {
+                self.updater_relaunch_pending = false;
             }
             Action::Listen {
                 id,
@@ -11399,15 +11436,18 @@ impl<M: TextEngine> Core<M> {
                         {
                             self.components.runtime.main_close_pressed(*reason);
                         }
-                        // The core's listeners hear it; without them (an
-                        // app whose runtime listens itself, nshs's) it
-                        // goes on to the app.
-                        crate::desktop::WindowEvent::QuitRequest
-                            if id == crate::ROOT_ID
-                                && !self.components.executor.quit_requests.borrow().is_empty() =>
-                        {
-                            self.quit_requested();
-                            return true;
+                        // An external quit request (Cmd+Q, Ctrl+Q, Quit menu,
+                        // OS logout) supersedes any pending updater relaunch:
+                        // approving it quits without restarting. The core's
+                        // listeners hear it; without them (an app whose
+                        // runtime listens itself, nshs's) it goes on to the
+                        // app.
+                        crate::desktop::WindowEvent::QuitRequest if id == crate::ROOT_ID => {
+                            self.updater_relaunch_pending = false;
+                            if !self.components.executor.quit_requests.borrow().is_empty() {
+                                self.quit_requested();
+                                return true;
+                            }
                         }
                         _ => {}
                     }

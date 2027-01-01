@@ -156,13 +156,34 @@ impl UpdatePrompt {
     }
 
     /// Installs the downloaded update and restarts the app into it.
+    ///
+    /// On desktops where a `quitRequest` listener is active, stages the update
+    /// to install on exit without mutating installed files early, emits
+    /// `quitRequest`, and resolves `Ok(())` so the prompt stays usable while
+    /// the app decides whether to quit. Without a `quitRequest` listener,
+    /// installs and restarts directly.
     pub fn install_and_restart(&self) -> impl Future<Output = Result<(), String>> + 'static {
-        self.updating(|sys, update| native::install(sys, Some(update)))
+        self.updating(native::install_for_prompt)
     }
 
     /// Installs the downloaded update as the app quits.
     pub fn install_on_quit(&self) -> impl Future<Output = Result<(), String>> + 'static {
         self.updating(|sys, update| native::install_on_quit(sys, Some(update)))
+    }
+
+    /// Cancels any pending relaunch requested by this prompt (for example when
+    /// the prompt window closes while a `quitRequest` listener has not
+    /// approved quitting).
+    pub fn cancel_relaunch(&self) {
+        #[cfg(all(
+            feature = "updater",
+            any(
+                all(target_os = "linux", not(target_env = "ohos")),
+                target_os = "macos",
+                windows
+            )
+        ))]
+        crate::element::desktop::cancel_updater_relaunch();
     }
 
     /// Runs `work` on the prompt's update, the prompt known meanwhile as the
@@ -185,6 +206,29 @@ impl UpdatePrompt {
     /// app.
     pub fn open_url(&self) -> impl Future<Output = bool> + 'static {
         crate::prelude::open_url(self.url.clone())
+    }
+
+    #[cfg(all(
+        test,
+        feature = "updater",
+        any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        )
+    ))]
+    pub(super) fn for_test(sys: System, version: String, update: Rc<native::Pending>) -> Self {
+        Self {
+            app_name: "App".into(),
+            current_version: "1.0.0".into(),
+            version,
+            notes: None,
+            can_install: true,
+            automatic: false,
+            update: Some(update),
+            sys,
+            url: String::new(),
+        }
     }
 }
 

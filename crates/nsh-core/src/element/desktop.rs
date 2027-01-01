@@ -1503,6 +1503,49 @@ pub(crate) fn restart_for_updater() {
     super::ambient::act(super::task::Action::UpdaterRestart);
 }
 
+/// Whether the app currently listens to `quitRequest` and is allowed to use
+/// `application` quit requests (`promptForUpdate()`).
+#[cfg(all(
+    feature = "updater",
+    any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
+        windows
+    )
+))]
+pub(crate) fn asks_quit_on_request() -> bool {
+    let has_listener = super::ambient::try_executor()
+        .is_some_and(|executor| !executor.quit_requests.borrow().is_empty());
+    has_listener && super::access().is_none_or(|access| access.allows_application())
+}
+
+/// Asks the app to quit and relaunch for `promptForUpdate()` through its
+/// `quitRequest` listeners (or restarts directly if none remain).
+#[cfg(all(
+    feature = "updater",
+    any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
+        windows
+    )
+))]
+pub(crate) fn relaunch_for_updater_prompt() {
+    super::ambient::act_if_running(super::task::Action::UpdaterPromptRelaunch);
+}
+
+/// Cancels any pending relaunch requested by `promptForUpdate()`.
+#[cfg(all(
+    feature = "updater",
+    any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
+        windows
+    )
+))]
+pub(crate) fn cancel_updater_relaunch() {
+    super::ambient::act_if_running(super::task::Action::CancelUpdaterRelaunch);
+}
+
 /// The first launch of this desktop app (TS: `Application.launch()`), in
 /// the same form as [`super::next_second_instance`]. Empty in embedded
 /// views and on other platforms. Treat arguments as untrusted input.

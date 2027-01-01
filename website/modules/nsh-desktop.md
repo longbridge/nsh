@@ -589,8 +589,10 @@ A macOS Dock or Finder reopen, a later launch on Windows and Linux, or a notific
 The application menu's `{ role: "quit" }` item and the platform's quit key (Cmd+Q, Ctrl+Q) quit at once while nothing
 listens to `quitRequest`. An app that asks first (unsaved changes, a running upload) listens to it with
 `Application.on("quitRequest", listener)` (Rust: `on_quit_request`), as AppKit's `applicationShouldTerminate:`: the
-Quit item, the quit key and the Dock's Quit then reach the listener and nothing quits; the app asks, then calls
-`quit()`, which always quits. Once the last listener stops, the Quit item and the key quit at once again. By default,
+Quit item, the quit key, the Dock's Quit and choosing "Install and Relaunch" in
+[`promptForUpdate`](./nsh-updater.md#promptforupdate) then reach the listener and nothing quits; the app asks, then
+calls `quit()`, which always quits (and relaunches when answering `promptForUpdate`). Once the last listener stops,
+the Quit item and the key quit at once again. By default,
 the system ending the app (the user logging out, the machine shutting down) runs the app's cleanup and quits. It
 applies to standalone apps on macOS, Windows and Linux; a GPUI app that owns the window gets the request as
 `CloseRequest::Quit`.

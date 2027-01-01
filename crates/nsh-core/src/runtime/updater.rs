@@ -3147,10 +3147,7 @@ mod native {
         target_os = "macos",
         windows
     ))]
-    pub(super) async fn install_on_quit(
-        sys: System,
-        update: Option<Rc<Pending>>,
-    ) -> Result<(), JsError> {
+    async fn stage_for_quit(sys: System, update: Option<Rc<Pending>>) -> Result<(), JsError> {
         let found = sys.locals.get::<Found>();
         let _operation = begin(&found, Kind::Update).await?;
         if let Some(dir) = updates_dir(&sys, update.as_ref()) {
@@ -3170,6 +3167,22 @@ mod native {
         Ok(())
     }
 
+    #[cfg(any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
+        windows
+    ))]
+    pub(super) async fn install_on_quit(
+        sys: System,
+        update: Option<Rc<Pending>>,
+    ) -> Result<(), JsError> {
+        stage_for_quit(sys, update).await?;
+        // Switching to install-on-quit cancels any pending prompt relaunch so
+        // the next quit swaps without restarting.
+        crate::element::desktop::cancel_updater_relaunch();
+        Ok(())
+    }
+
     #[cfg(not(any(
         all(target_os = "linux", not(target_env = "ohos")),
         target_os = "macos",
@@ -3177,6 +3190,42 @@ mod native {
     )))]
     pub(super) async fn install_on_quit(_: System, _: Option<Rc<Pending>>) -> Result<(), JsError> {
         Err(unavailable())
+    }
+
+    /// `promptForUpdate()`'s Install and Relaunch action: keeps the direct
+    /// [`install`] path when no `quitRequest` listener is active, and
+    /// otherwise stages the update to swap at exit without mutating installed
+    /// files early before asking the app via `quitRequest`.
+    #[cfg(any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
+        windows
+    ))]
+    pub(super) async fn install_for_prompt(
+        sys: System,
+        update: Rc<Pending>,
+    ) -> Result<(), JsError> {
+        if !crate::element::desktop::asks_quit_on_request() {
+            return install(sys, Some(update)).await;
+        }
+        stage_for_quit(sys, Some(update)).await?;
+        if !crate::element::desktop::asks_quit_on_request() {
+            return restart_app().await;
+        }
+        crate::element::desktop::relaunch_for_updater_prompt();
+        Ok(())
+    }
+
+    #[cfg(not(any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
+        windows
+    )))]
+    pub(super) async fn install_for_prompt(
+        sys: System,
+        update: Rc<Pending>,
+    ) -> Result<(), JsError> {
+        install(sys, Some(update)).await
     }
     /// Whether the package this run's code came from is already the
     /// release `offered` or a later one. The app's own version is the one it
@@ -3559,6 +3608,410 @@ mod native {
 
             crate::restart::run_at_exit();
             assert_eq!(std::fs::read(&exe).unwrap(), b"2.0.0");
+        }
+
+        /// End-to-end on-disk staging, swap timing, and `quitRequest` behavior
+        /// of `promptForUpdate()`'s Install and Relaunch (`UpdatePrompt::install_and_restart`)
+        /// vs imperative `installAndRestart()` (`native::install`).
+        #[cfg(any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        ))]
+        #[test]
+        fn prompt_install_and_restart_quit_request_flows() {
+            const CASE_ENV: &str = "NSH_TEST_PROMPT_QUIT_REQUEST_CASE";
+            let Some(case) = std::env::var_os(CASE_ENV) else {
+                let exe = std::env::current_exe().unwrap();
+                for case in [
+                    "no_listener_direct",
+                    "listener_approve_later",
+                    "listener_cmd_q_while_waiting",
+                    "listener_unanswered_retry_and_install_on_quit",
+                    "listener_prompt_close_cancels_relaunch",
+                    "imperative_install_bypasses_quit_request",
+                ] {
+                    let out = std::process::Command::new(&exe)
+                        .args([
+                            "--exact",
+                            "runtime::updater::native::tests::prompt_install_and_restart_quit_request_flows",
+                            "--nocapture",
+                        ])
+                        .env(CASE_ENV, case)
+                        .output()
+                        .unwrap();
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    assert!(
+                        out.status.success() && stdout.contains("1 passed"),
+                        "{case}: stdout={stdout} stderr={}",
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                }
+                return;
+            };
+            let case = case.to_string_lossy();
+
+            use crate::{
+                ApproxTextEngine, Command, Core, EventKind, EventPayload, MountBatch, MountItem,
+                ROOT_ID, Size,
+                desktop::{DesktopCommand, WindowEvent},
+                element::{
+                    Component, IntoElement, NoEvent, Root, Scope,
+                    desktop::{on_quit_request, on_reopen, quit},
+                    spawn, view,
+                },
+                geometry::px,
+            };
+
+            let dir = TempDir::new(&format!("prompt-qr-{case}"));
+            let root = dir.0.join("app");
+            let exe_name = if cfg!(windows) { "App.exe" } else { "App" };
+            let exe = root.join(exe_name);
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(&exe, b"1.0.0").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+
+            let archive_v2 = dir.0.join("v2.zip");
+            write_stored_zip(
+                &archive_v2,
+                &[(&format!("app/{exe_name}"), b"2.0.0", 0o100755)],
+            );
+
+            let installation = nsh_updater::install::Installation::directory(&root, &exe).unwrap();
+            let mut available = Available::default();
+            available.version = "2.0.0".to_owned();
+            let pending = Rc::new(Pending {
+                host: Arc::new(Channels(Default::default())),
+                available,
+                dir: dir.0.clone(),
+                archive: RefCell::new(Some(named(archive_v2.clone()))),
+                installation,
+            });
+            let sys = System::default();
+            *sys.locals.get::<Found>().0.borrow_mut() = Some(pending.clone());
+            let prompt = UpdatePrompt::for_test(sys.clone(), "2.0.0".into(), pending);
+
+            type Trigger = Rc<dyn Fn()>;
+
+            #[derive(Default)]
+            struct HarnessState {
+                listen: bool,
+                heard: Rc<Cell<usize>>,
+                approve_on_request: Rc<Cell<bool>>,
+                done: Rc<RefCell<Option<Result<(), String>>>>,
+                pending_action: RefCell<Option<Box<dyn FnOnce()>>>,
+                trigger: RefCell<Option<Trigger>>,
+                trigger_on_quit: RefCell<Option<Trigger>>,
+                trigger_cancel_relaunch: RefCell<Option<Trigger>>,
+                trigger_imperative: RefCell<Option<Trigger>>,
+                trigger_app_quit: RefCell<Option<Trigger>>,
+            }
+
+            thread_local! {
+                static STATE: RefCell<Option<(HarnessState, UpdatePrompt, System)>> = const { RefCell::new(None) };
+            }
+
+            struct Harness;
+            impl Component for Harness {
+                type Props = ();
+                type Event = NoEvent;
+
+                fn view(_: (), _: Scope<NoEvent>) -> impl IntoElement {
+                    on_reopen(|| {
+                        let work = STATE.with(|slot| {
+                            slot.borrow()
+                                .as_ref()
+                                .and_then(|(s, _, _)| s.pending_action.borrow_mut().take())
+                        });
+                        if let Some(work) = work {
+                            work();
+                        }
+                    });
+                    STATE.with(|slot| {
+                        let slot = slot.borrow();
+                        let (state, prompt, sys) = slot.as_ref().unwrap();
+                        if state.listen {
+                            let heard = state.heard.clone();
+                            let approve = state.approve_on_request.clone();
+                            on_quit_request(move || {
+                                heard.set(heard.get() + 1);
+                                if approve.get() {
+                                    quit();
+                                }
+                            });
+                        }
+                        let owner = crate::element::Owner::current();
+                        {
+                            let prompt = prompt.clone();
+                            let done = state.done.clone();
+                            *state.trigger.borrow_mut() = Some(Rc::new(move || {
+                                *done.borrow_mut() = None;
+                                let done = done.clone();
+                                let fut = prompt.install_and_restart();
+                                owner.run(|| {
+                                    spawn(async move {
+                                        *done.borrow_mut() = Some(fut.await);
+                                    });
+                                });
+                            }));
+                        }
+                        {
+                            let prompt = prompt.clone();
+                            let done = state.done.clone();
+                            *state.trigger_on_quit.borrow_mut() = Some(Rc::new(move || {
+                                *done.borrow_mut() = None;
+                                let done = done.clone();
+                                let fut = prompt.install_on_quit();
+                                owner.run(|| {
+                                    spawn(async move {
+                                        *done.borrow_mut() = Some(fut.await);
+                                    });
+                                });
+                            }));
+                        }
+                        {
+                            let prompt = prompt.clone();
+                            *state.trigger_cancel_relaunch.borrow_mut() =
+                                Some(Rc::new(move || {
+                                    owner.run(|| prompt.cancel_relaunch());
+                                }));
+                        }
+                        {
+                            let sys = sys.clone();
+                            let done = state.done.clone();
+                            *state.trigger_imperative.borrow_mut() = Some(Rc::new(move || {
+                                *done.borrow_mut() = None;
+                                let done = done.clone();
+                                let fut = install(sys.clone(), None);
+                                owner.run(|| {
+                                    spawn(async move {
+                                        *done.borrow_mut() =
+                                            Some(fut.await.map_err(|e| e.message().to_owned()));
+                                    });
+                                });
+                            }));
+                        }
+                        *state.trigger_app_quit.borrow_mut() = Some(Rc::new(move || {
+                            owner.run(quit);
+                        }));
+                    });
+                    view()
+                }
+            }
+
+            let heard = Rc::new(Cell::new(0usize));
+            let approve_on_request = Rc::new(Cell::new(false));
+            let done = Rc::new(RefCell::new(None));
+            let listen = case != "no_listener_direct";
+            STATE.with(|slot| {
+                *slot.borrow_mut() = Some((
+                    HarnessState {
+                        listen,
+                        heard: heard.clone(),
+                        approve_on_request: approve_on_request.clone(),
+                        done: done.clone(),
+                        ..Default::default()
+                    },
+                    prompt,
+                    sys,
+                ));
+            });
+
+            let mut core = Core::new(ApproxTextEngine, Size::new(px(100.0), px(100.0)));
+            core.set_environment(crate::element::Environment {
+                os: crate::platform::Os::Linux,
+                idiom: crate::platform::Idiom::Desktop,
+                ..Default::default()
+            });
+            core.mount_root(&Root::of::<Harness>());
+            let _ = core.commit();
+
+            fn root_commands(batch: Option<MountBatch>) -> Vec<DesktopCommand> {
+                batch
+                    .map(|b| {
+                        b.items
+                            .into_iter()
+                            .filter_map(|item| match item {
+                                MountItem::Command {
+                                    id: ROOT_ID,
+                                    command: Command::Desktop(cmd),
+                                } => Some(*cmd),
+                                _ => None,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            }
+
+            fn pump_until(
+                core: &mut Core<ApproxTextEngine>,
+                mut pred: impl FnMut(&[DesktopCommand]) -> bool,
+            ) -> Vec<DesktopCommand> {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                let mut seen = Vec::new();
+                while std::time::Instant::now() < deadline {
+                    core.run_component_tasks();
+                    seen.extend(root_commands(core.commit()));
+                    if pred(&seen) {
+                        return seen;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                panic!("timed out waiting for condition; commands={seen:?}");
+            }
+
+            let call = |core: &mut Core<ApproxTextEngine>,
+                        which: fn(&HarnessState) -> Option<Trigger>| {
+                STATE.with(|slot| {
+                    let slot = slot.borrow();
+                    let state = &slot.as_ref().unwrap().0;
+                    let f = which(state).unwrap();
+                    *state.pending_action.borrow_mut() = Some(Box::new(move || f()));
+                });
+                core.reopened();
+            };
+
+            match case.as_ref() {
+                "no_listener_direct" => {
+                    call(&mut core, |s| s.trigger.borrow().clone());
+                    let cmds =
+                        pump_until(&mut core, |cmds| cmds.contains(&DesktopCommand::Restart));
+                    assert!(cmds.contains(&DesktopCommand::Restart), "{cmds:?}");
+                    assert_eq!(heard.get(), 0);
+                    assert_eq!(
+                        std::fs::read(&exe).unwrap(),
+                        b"2.0.0",
+                        "direct path replaces files before restarting"
+                    );
+                    assert!(!archive_v2.exists(), "archive removed after direct swap");
+                    assert!(
+                        done.borrow().is_none(),
+                        "direct install_and_restart stays pending while restarting"
+                    );
+                }
+                "listener_approve_later" => {
+                    call(&mut core, |s| s.trigger.borrow().clone());
+                    let cmds = pump_until(&mut core, |_| done.borrow().is_some());
+                    assert_eq!(done.borrow_mut().take(), Some(Ok(())));
+                    assert_eq!(heard.get(), 1, "quitRequest emitted once");
+                    assert!(
+                        !cmds.contains(&DesktopCommand::Quit)
+                            && !cmds.contains(&DesktopCommand::Restart),
+                        "must not quit/restart before app approves: {cmds:?}"
+                    );
+                    assert_eq!(
+                        std::fs::read(&exe).unwrap(),
+                        b"1.0.0",
+                        "installed files must not be swapped before app approves quitting"
+                    );
+                    assert!(archive_v2.exists(), "archive kept until exit swap");
+
+                    // App finishes saving and calls `quit()` -> converts to `Restart`.
+                    call(&mut core, |s| s.trigger_app_quit.borrow().clone());
+                    let cmds = root_commands(core.commit());
+                    assert_eq!(cmds, [DesktopCommand::Restart]);
+                    // Still untouched until exit hook runs.
+                    assert_eq!(std::fs::read(&exe).unwrap(), b"1.0.0");
+
+                    crate::restart::run_at_exit();
+                    assert_eq!(std::fs::read(&exe).unwrap(), b"2.0.0");
+                    assert!(!archive_v2.exists(), "archive removed after exit swap");
+                }
+                "listener_cmd_q_while_waiting" => {
+                    call(&mut core, |s| s.trigger.borrow().clone());
+                    let cmds = pump_until(&mut core, |_| done.borrow().is_some());
+                    assert_eq!(done.borrow_mut().take(), Some(Ok(())));
+                    assert_eq!(heard.get(), 1);
+                    assert!(cmds.is_empty(), "{cmds:?}");
+                    assert_eq!(std::fs::read(&exe).unwrap(), b"1.0.0");
+
+                    // Cmd+Q / OS logout (`WindowEvent::QuitRequest`) arrives while waiting.
+                    approve_on_request.set(true);
+                    core.component_event(
+                        ROOT_ID,
+                        EventKind::Window,
+                        &EventPayload::Window(Box::new(WindowEvent::QuitRequest)),
+                    );
+                    let cmds = root_commands(core.commit());
+                    assert_eq!(heard.get(), 2);
+                    assert_eq!(
+                        cmds,
+                        [DesktopCommand::Quit],
+                        "Cmd+Q while waiting must quit WITHOUT restarting"
+                    );
+
+                    // Staged swap still completes cleanly at exit (as installOnQuit does),
+                    // while no Restart command was emitted.
+                    crate::restart::run_at_exit();
+                    assert_eq!(std::fs::read(&exe).unwrap(), b"2.0.0");
+                }
+                "listener_unanswered_retry_and_install_on_quit" => {
+                    // First click: unanswered listener -> app keeps running, disk untouched.
+                    call(&mut core, |s| s.trigger.borrow().clone());
+                    let cmds = pump_until(&mut core, |_| done.borrow().is_some());
+                    assert_eq!(done.borrow_mut().take(), Some(Ok(())));
+                    assert_eq!(heard.get(), 1);
+                    assert!(cmds.is_empty(), "{cmds:?}");
+                    assert_eq!(std::fs::read(&exe).unwrap(), b"1.0.0");
+
+                    // Retry clicking Install and Relaunch -> succeeds again cleanly.
+                    call(&mut core, |s| s.trigger.borrow().clone());
+                    let cmds = pump_until(&mut core, |_| done.borrow().is_some());
+                    assert_eq!(done.borrow_mut().take(), Some(Ok(())));
+                    assert_eq!(heard.get(), 2);
+                    assert!(cmds.is_empty(), "{cmds:?}");
+                    assert_eq!(std::fs::read(&exe).unwrap(), b"1.0.0");
+
+                    // Switch to Install on Quit -> clears pending relaunch.
+                    call(&mut core, |s| s.trigger_on_quit.borrow().clone());
+                    let cmds = pump_until(&mut core, |_| done.borrow().is_some());
+                    assert_eq!(done.borrow_mut().take(), Some(Ok(())));
+                    assert!(cmds.is_empty(), "{cmds:?}");
+
+                    // Subsequent app `quit()` quits WITHOUT restarting.
+                    call(&mut core, |s| s.trigger_app_quit.borrow().clone());
+                    let cmds = root_commands(core.commit());
+                    assert_eq!(cmds, [DesktopCommand::Quit]);
+                    crate::restart::run_at_exit();
+                    assert_eq!(std::fs::read(&exe).unwrap(), b"2.0.0");
+                }
+                "listener_prompt_close_cancels_relaunch" => {
+                    call(&mut core, |s| s.trigger.borrow().clone());
+                    let cmds = pump_until(&mut core, |_| done.borrow().is_some());
+                    assert_eq!(done.borrow_mut().take(), Some(Ok(())));
+                    assert_eq!(heard.get(), 1);
+                    assert!(cmds.is_empty(), "{cmds:?}");
+                    assert_eq!(std::fs::read(&exe).unwrap(), b"1.0.0");
+
+                    // Closing the prompt window runs `prompt.cancel_relaunch()`.
+                    call(&mut core, |s| s.trigger_cancel_relaunch.borrow().clone());
+                    let _ = core.commit();
+
+                    // A later app `quit()` quits cleanly WITHOUT restarting.
+                    call(&mut core, |s| s.trigger_app_quit.borrow().clone());
+                    let cmds = root_commands(core.commit());
+                    assert_eq!(cmds, [DesktopCommand::Quit]);
+                }
+                "imperative_install_bypasses_quit_request" => {
+                    // Imperative `installAndRestart()` stays out of scope of #9309:
+                    // it still swaps and restarts directly even with a listener.
+                    call(&mut core, |s| s.trigger_imperative.borrow().clone());
+                    let cmds =
+                        pump_until(&mut core, |cmds| cmds.contains(&DesktopCommand::Restart));
+                    assert!(cmds.contains(&DesktopCommand::Restart), "{cmds:?}");
+                    assert_eq!(
+                        heard.get(),
+                        0,
+                        "imperative installAndRestart must not emit quitRequest"
+                    );
+                    assert_eq!(std::fs::read(&exe).unwrap(), b"2.0.0");
+                }
+                other => panic!("unknown case {other}"),
+            }
         }
 
         /// The archive at `path` as a source names it that knows its hash.
@@ -7008,6 +7461,10 @@ mod native {
     }
 
     pub(super) async fn install_on_quit(_: System, _: Option<Rc<Pending>>) -> Result<(), JsError> {
+        Err(unavailable())
+    }
+
+    pub(super) async fn install_for_prompt(_: System, _: Rc<Pending>) -> Result<(), JsError> {
         Err(unavailable())
     }
 
