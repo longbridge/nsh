@@ -36,6 +36,23 @@ enum Width {
     /// The last column, left blank because the wide character printed
     /// there did not fit and wrapped to the next row.
     SpacerHead,
+    /// [`Width::Narrow`] in the last column of a row that goes on in the
+    /// next: the character printed after it wrapped.
+    NarrowWrap,
+    /// [`Width::SpacerTail`] there.
+    TailWrap,
+}
+
+impl Width {
+    /// The right half of a wide character.
+    fn is_tail(self) -> bool {
+        matches!(self, Self::SpacerTail | Self::TailWrap)
+    }
+
+    /// Whether the row it ends goes on in the next.
+    fn wraps(self) -> bool {
+        matches!(self, Self::SpacerHead | Self::NarrowWrap | Self::TailWrap)
+    }
 }
 
 /// What a cell shows: a character, or one with the marks printed on it
@@ -149,7 +166,7 @@ fn blank(cols: usize, style: TerminalStyle) -> Row {
 /// orphaned right half hides the cell's text). An edge at either end of
 /// the row splits nothing.
 fn clear_wide_at(row: &mut [Cell], x: usize) {
-    if x == 0 || row.get(x).is_none_or(|c| c.width != Width::SpacerTail) {
+    if x == 0 || row.get(x).is_none_or(|c| !c.width.is_tail()) {
         return;
     }
     for cell in &mut row[x - 1..=x] {
@@ -158,13 +175,17 @@ fn clear_wide_at(row: &mut [Cell], x: usize) {
     }
 }
 
-/// A wrap's spacer that is no longer in the last column (cells deleted
-/// before it, or the row widened) is a plain blank.
-fn unmark_wrap_spacer(row: &mut [Cell]) {
+/// The cell a row wrapped after is as any other once it is no longer in the
+/// last column (cells deleted before it, or the row widened), a wrap's
+/// spacer a plain blank.
+fn unmark_wrap(row: &mut [Cell]) {
     if let Some(last) = row.last_mut()
-        && last.width == Width::SpacerHead
+        && last.width.wraps()
     {
-        last.width = Width::Narrow;
+        last.width = match last.width.is_tail() {
+            true => Width::SpacerTail,
+            false => Width::Narrow,
+        };
     }
 }
 
@@ -173,19 +194,21 @@ fn unmark_wrap_spacer(row: &mut [Cell]) {
 fn resize_row(row: &mut Row, cols: usize) {
     clear_wide_at(row, cols);
     if cols > row.len() {
-        unmark_wrap_spacer(row);
+        unmark_wrap(row);
     }
     row.resize(cols, Cell::default());
 }
 
-/// Whether every wide character in `row` has both halves, and a wrap's
-/// spacer is in the last column.
+/// Whether every wide character in `row` has both halves, and only its last
+/// column says that it wrapped.
 fn wide_cells_intact(row: &[Cell]) -> bool {
-    row.iter().enumerate().all(|(x, c)| match c.width {
-        Width::Narrow => true,
-        Width::Wide => row.get(x + 1).is_some_and(|t| t.width == Width::SpacerTail),
-        Width::SpacerTail => x > 0 && row[x - 1].width == Width::Wide,
-        Width::SpacerHead => x + 1 == row.len(),
+    row.iter().enumerate().all(|(x, c)| {
+        let whole = match c.width {
+            Width::Wide => row.get(x + 1).is_some_and(|t| t.width.is_tail()),
+            width if width.is_tail() => x > 0 && row[x - 1].width == Width::Wide,
+            _ => true,
+        };
+        whole && (!c.width.wraps() || x + 1 == row.len())
     })
 }
 
@@ -362,11 +385,16 @@ impl TerminalEmulator for VtEmulator {
 
     fn line(&self, index: usize) -> TerminalLine {
         let s = &self.state;
-        let row = match index.checked_sub(s.scrollback.len()) {
-            None => s.scrollback.get(index),
-            Some(i) => s.screen.get(i),
+        let Some(row) = s.row(index) else {
+            return TerminalLine::default();
         };
-        row.map(|row| runs(row, &s.clusters)).unwrap_or_default()
+        // The alternate screen is not what the scrollback goes on with.
+        let first = s.primary.is_some() && index == s.scrollback.len();
+        let before = index.checked_sub(1).filter(|_| !first);
+        TerminalLine {
+            continues: before.and_then(|i| s.row(i)).is_some_and(wraps),
+            ..runs(row, &s.clusters)
+        }
     }
 
     fn cursor(&self) -> Option<TerminalCursor> {
@@ -394,15 +422,23 @@ impl TerminalEmulator for VtEmulator {
     }
 }
 
-/// A row as runs, its trailing default blanks left out.
+/// Whether `row` goes on in the next, its last column full.
+fn wraps(row: &Row) -> bool {
+    row.last().is_some_and(|c| c.width.wraps())
+}
+
+/// A row as runs. Its trailing default blanks are left out, unless it goes
+/// on in the next, where they are between two words; of a wrap's spacer,
+/// which nothing printed, only a background is kept.
 fn runs(row: &Row, clusters: &Clusters) -> TerminalLine {
-    let end = row
-        .iter()
-        .rposition(|c| c.ch != ' '.into() || c.style != TerminalStyle::default())
-        .map_or(0, |i| i + 1);
+    let shows = |c: &Cell| c.ch != ' '.into() || c.style != TerminalStyle::default();
+    let end = match wraps(row) {
+        true => row.len(),
+        false => row.iter().rposition(shows).map_or(0, |i| i + 1),
+    };
     let mut out: Vec<TerminalRun> = Vec::new();
     for cell in &row[..end] {
-        if cell.width == Width::SpacerTail {
+        if cell.width.is_tail() || (cell.width == Width::SpacerHead && !shows(cell)) {
             continue;
         }
         if out.last().is_none_or(|run| run.style != cell.style) {
@@ -493,6 +529,14 @@ impl State {
         self.wrap_pending = false;
     }
 
+    /// Line `index`, of the scrollback or the screen.
+    fn row(&self, index: usize) -> Option<&Row> {
+        match index.checked_sub(self.scrollback.len()) {
+            None => self.scrollback.get(index),
+            Some(y) => self.screen.get(y),
+        }
+    }
+
     /// Checks, in debug builds, that row `y` holds no orphaned half of a
     /// wide character.
     fn check_row(&self, y: usize) {
@@ -514,7 +558,7 @@ impl State {
         };
         let row = &mut self.screen[self.y];
         let x = match x {
-            Some(x) if row[x].width == Width::SpacerTail => x - 1,
+            Some(x) if row[x].width.is_tail() => x - 1,
             Some(x) => x,
             None => return,
         };
@@ -759,6 +803,11 @@ impl Perform for State {
             return;
         }
         if self.wrap_pending && self.auto_wrap {
+            let last = &mut self.screen[self.y][self.x];
+            last.width = match last.width.is_tail() {
+                true => Width::TailWrap,
+                false => Width::NarrowWrap,
+            };
             self.x = 0;
             self.linefeed();
         }
@@ -952,7 +1001,7 @@ impl Perform for State {
                 let row = &mut self.screen[y];
                 clear_wide_at(row, x);
                 clear_wide_at(row, x + n);
-                unmark_wrap_spacer(row);
+                unmark_wrap(row);
                 row[x..].rotate_left(n);
                 row[cols - n..].fill(cell);
                 self.check_row(y);
@@ -1756,6 +1805,64 @@ mod tests {
         // it is a plain blank.
         assert_eq!(after(&mut t, "\x1b[1;1H\x1b[P"), ["b", "中"]);
         assert_eq!(widths(&t, 0), [Width::Narrow; 3]);
+    }
+
+    /// Which of the screen's lines go on from the one before.
+    fn continues(t: &VtEmulator) -> Vec<bool> {
+        let first = t.line_count() - t.state.rows;
+        (first..t.line_count())
+            .map(|i| t.line(i).continues)
+            .collect()
+    }
+
+    #[test]
+    fn a_line_that_wraps_goes_on_in_the_next_row_until_its_end_changes() {
+        for (bytes, goes_on) in [
+            ("", true),
+            // Its start written over, the cursor back on the next row.
+            ("\x1b[1;1Hx\x1b[2;3Hg", true),
+            // Its last cell written over, erased and moved to the left.
+            ("\x1b[1;4Hx", false),
+            ("\x1b[1;3H\x1b[K", false),
+            ("\x1b[1;1H\x1b[@", false),
+            ("\x1b[1;1H\x1b[P", false),
+        ] {
+            let mut t = term(4, 3);
+            t.feed(b"abcdef");
+            after(&mut t, bytes);
+            assert_eq!(continues(&t), [false, goes_on, false], "{bytes:?}");
+        }
+        // A line as wide as the screen ends where the program ends it.
+        let mut t = term(4, 3);
+        t.feed(b"abcd\r\nef");
+        assert_eq!(continues(&t), [false; 3]);
+        // In the scrollback too, which the alternate screen does not go on
+        // from.
+        let mut t = term(4, 1);
+        t.feed(b"abcdef");
+        assert_eq!(continues(&t), [true]);
+        t.feed(b"\x1b[?1049h");
+        assert_eq!(continues(&t), [false]);
+    }
+
+    #[test]
+    fn a_line_that_wraps_keeps_its_last_blanks_and_shows_no_spacer() {
+        for (text, rows, last) in [
+            ("ab  cd", ["ab  ", "cd"], Width::NarrowWrap),
+            ("ab中cd", ["ab中", "cd"], Width::TailWrap),
+            ("a  中", ["a  ", "中"], Width::SpacerHead),
+            // The spacer has a background to draw.
+            ("\x1b[44mabc中", ["abc ", "中"], Width::SpacerHead),
+        ] {
+            let mut t = term(4, 2);
+            assert_eq!(after(&mut t, text), rows);
+            assert_eq!(widths(&t, 0)[3], last, "{text:?}");
+            assert_eq!(continues(&t), [false, true], "{text:?}");
+            // Not the last column any more once the rows widen.
+            t.resize(TerminalSize::new(6, 2));
+            after(&mut t, "");
+            assert_eq!(continues(&t), [false; 2], "{text:?}");
+        }
     }
 
     #[test]
