@@ -8,7 +8,11 @@ use super::*;
 /// another `nsh` building the same app, or the Cargo it runs, reads the
 /// former file or the new one, never one cut short.
 pub(crate) fn write(path: &Path, contents: &str) -> anyhow::Result<()> {
-    if fs::read_to_string(path).is_ok_and(|old| old == contents) {
+    write_bytes(path, contents.as_bytes())
+}
+
+fn write_bytes(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
+    if fs::read(path).is_ok_and(|old| old == contents) {
         return Ok(());
     }
     if let Some(dir) = path.parent() {
@@ -29,7 +33,7 @@ pub(super) fn put_in_place(
     renamed: std::io::Result<()>,
     partial: &Path,
     path: &Path,
-    contents: &str,
+    contents: impl AsRef<[u8]>,
 ) -> std::io::Result<()> {
     let Err(err) = renamed else {
         return Ok(());
@@ -247,6 +251,16 @@ incremental = false
             // fat-LTO runner each time (#5362).
             self.write_host(ws, dir, lib, what, !dir.ends_with("-app"))?;
         }
+        // Cargo only passes a package's rustc-link-arg-bins to its own binaries.
+        let host = ws.join("windows-host");
+        write_bytes(
+            &host.join("fallback.res"),
+            &crate::windows::host_manifest_res(),
+        )?;
+        write(
+            &host.join("build.rs"),
+            include_str!("templates/windows_host_build.rs"),
+        )?;
         self.write_web(ws)?;
         // Its features forward to the platform crate's, with no crate's
         // defaults, so `nsh package` can build the release library with
