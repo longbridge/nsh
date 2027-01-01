@@ -250,6 +250,8 @@ export function computedOrResource<T, A>(
       memo = true;
       if (l !== null) l.loads = false;
       cell.value = value;
+      // (Read already when the runs before this one threw.)
+      if (cell.observers !== null) notify(cell);
       return;
     }
     ran = true;
@@ -285,6 +287,8 @@ export function linkedSignal(fn: () => any, options?: any): any {
     if (first) {
       first = false;
       cell.value = v;
+      // (Read already when the runs before this one threw.)
+      if (cell.observers !== null) notify(cell);
       return;
     }
     write(cell, v);

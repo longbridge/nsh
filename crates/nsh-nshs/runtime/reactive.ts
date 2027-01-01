@@ -363,6 +363,14 @@ export function caughtFor(from: Owner | null, error: Error): boolean {
   return true;
 }
 
+/** What the running computation ran threw `error`, and it goes on without:
+ * what that made goes, and `error` where the computation's own would. */
+export function failed(error: Error): void {
+  const c = owner;
+  if (c !== null) clean(c);
+  if (!caughtFor(c, error) && uncaught === null) uncaught = error;
+}
+
 /** Runs `fn` in a batch, for a listener made under `from`: what it (or an
  * effect of it) throws goes to the error boundary there, if any. */
 export function guarded(from: Owner | null, fn: () => void): void {
@@ -610,6 +618,8 @@ export function memo<T>(
     if (first) {
       first = false;
       cell.value = next;
+      // (Read already when the runs before this one threw.)
+      if (cell.observers !== null) notify(cell);
       return;
     }
     const prev = cell.value as T;
