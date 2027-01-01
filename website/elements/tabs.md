@@ -143,6 +143,11 @@ the typed style methods and `.child(..)` for their content.
 | Event | Rust | Description |
 |---|---|---|
 | `onPress` (`Tab`) | `.on_press(\|_: &()\| ..)` | The tab was pressed: a tap, a click, Space or Return while it has the keyboard focus, or a screen reader's activation; or an arrow key, Home or End of its list moved the keyboard focus to it. It runs before anything changes: the tab shows the `selected` the app passes back. |
+| `onPressDown` (`Tab`) | `.on_press_down(\|_: &()\| ..)` | A press went down on it. An arrow key, Home or End that moves to it reports none. |
+| `onPressUp` (`Tab`) | `.on_press_up(\|_: &()\| ..)` | The press ended: released, moved away or cancelled. |
+
+`onPressDown` and `onPressUp` are for press feedback of your own that the state styles do not express, such as an
+indicator that grows while the selected tab is held.
 
 The selected tab reports its presses too, so the app can act on a second press (scroll its section to the top, say).
 A disabled tab reports nothing.

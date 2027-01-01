@@ -21,6 +21,7 @@ on:
       - "crates/nsh-intl/**"
       - "crates/nsh-js/**"
       - "crates/nsh-macros/**"
+      - "crates/nsh-nshs/**"
       - "crates/nsh-base/**"
       - "crates/nsh-package/**"
       - "crates/nsh-updater/**"

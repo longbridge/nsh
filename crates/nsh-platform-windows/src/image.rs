@@ -60,6 +60,7 @@ use std::{
         Arc, LazyLock, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    thread::LocalKey,
     time::{Duration, Instant},
 };
 
@@ -1181,9 +1182,21 @@ impl Load {
 impl Drop for Load {
     fn drop(&mut self) {
         if self.ticket.is_some() {
-            WAITING.with_borrow_mut(|w| w.remove(&self.ids.0));
-            PROGRESS.with_borrow_mut(|p| p.remove(&self.ids.1));
+            forget(&WAITING, self.ids.0);
+            forget(&PROGRESS, self.ids.1);
         }
+    }
+}
+
+/// Drops callback `id` of `table`, outside the table's borrow: what it holds
+/// may drop another [`Load`]. Never panics, as [`Load`]'s drop must not: a
+/// thread that is ending may have dropped the table and its callbacks
+/// already, and one dropped while the table is borrowed goes from the message
+/// loop.
+fn forget<T: 'static>(table: &'static LocalKey<Waiting<T>>, id: u64) {
+    let callback = table.try_with(|t| t.try_borrow_mut().map(|mut t| t.remove(&id)));
+    if let Ok(Err(_)) = callback {
+        UiThread::current().invoke(move || forget(table, id));
     }
 }
 
@@ -2994,6 +3007,70 @@ mod tests {
     use nsh_core::image::loader::{Location, resolve};
 
     use super::*;
+
+    /// A load under way, as its view holds it, whose callback and progress
+    /// listener own `held`.
+    fn load_holding<H: Clone + 'static>(held: H) -> Load {
+        let listener = next_id();
+        let kept = held.clone();
+        PROGRESS.with_borrow_mut(|p| {
+            p.insert(
+                listener,
+                Rc::new(move |_, _| {
+                    let _ = &kept;
+                }),
+            )
+        });
+        let (id, _) = on_main(move |()| drop(held));
+        Load {
+            ticket: Some(Ticket::done()),
+            ids: (id, listener),
+        }
+    }
+
+    #[test]
+    fn a_load_dropped_as_its_thread_ends_does_not_panic() {
+        /// Gives up its load when the callback that owns it goes.
+        struct Owner(Option<Load>, std::sync::mpsc::Sender<(bool, bool)>);
+        impl Drop for Owner {
+            fn drop(&mut self) {
+                let load = self.0.take();
+                let gone = WAITING.try_with(|_| ()).is_err();
+                // Caught here: a panic while a thread's values are dropped
+                // ends the process.
+                let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(load)));
+                let _ = self.1.send((gone, dropped.is_ok()));
+            }
+        }
+
+        let (send, dropped) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let owner = Owner(Some(load_holding(())), send);
+            // Never called: it goes with the thread's table.
+            let _ = on_main(move |()| drop(owner));
+        })
+        .join()
+        .unwrap();
+        assert_eq!(
+            dropped.recv(),
+            Ok((true, true)),
+            "(the callbacks were gone, the load dropped without a panic)"
+        );
+    }
+
+    #[test]
+    fn a_load_dropped_while_the_callbacks_are_borrowed_is_forgotten_later() {
+        std::thread::spawn(|| {
+            let held = Rc::new(());
+            let load = load_holding(held.clone());
+            assert_eq!(Rc::strong_count(&held), 3);
+            WAITING.with_borrow(|_| PROGRESS.with_borrow(|_| drop(load)));
+            pump_ui_messages();
+            assert_eq!(Rc::strong_count(&held), 1, "a callback was kept");
+        })
+        .join()
+        .unwrap();
+    }
 
     #[test]
     fn deferred_source_change_and_placeholder_epoch_races() {

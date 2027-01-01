@@ -91,6 +91,25 @@ fn text_view(view: &NSView) -> Option<Retained<NSTextView>> {
     view.subviews().iter().find_map(|child| text_view(&child))
 }
 
+/// Waits until `text` stands still. After a gesture `AppKit` lets it glide on,
+/// and its last points come up to about 70 ms apart.
+fn rest(text: &NSTextView) {
+    const STILL: Duration = Duration::from_millis(200);
+    let start = Instant::now();
+    let (mut y, mut since) = (text.visibleRect().origin.y, start);
+    while since.elapsed() < STILL {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "the text still moves 5 s after the gesture (now at {y})"
+        );
+        pump(10);
+        let now = text.visibleRect().origin.y;
+        if now != y {
+            (y, since) = (now, Instant::now());
+        }
+    }
+}
+
 /// A trackpad scroll of `dy` points (content up) in gesture `phase`
 /// (`CGScrollPhase`), stamped `at` seconds, over the window point `AT`.
 fn wheel(window: &NSWindow, dy: i32, phase: i64, at: f64) -> Retained<NSEvent> {
@@ -206,19 +225,36 @@ pub(super) fn run() {
         .find(|w| w.title().to_string() == "Other editor")
         .expect("second window");
     let second = text_view(&other.contentView().unwrap()).expect("second editor");
+    // What is left of the glide back up would move the text off its end.
+    rest(&text);
     // SAFETY: NSResponder actions on the main thread, with no sender.
     unsafe {
         text.scrollToEndOfDocument(None);
         second.scrollToEndOfDocument(None);
     }
     pump(100);
+    let (shown, height) = (text.visibleRect(), text.frame().size.height);
+    assert!(
+        height - (shown.origin.y + shown.size.height) < 0.5,
+        "the text rests at its end (shows to {} of {height})",
+        shown.origin.y + shown.size.height
+    );
     let t = platform::objc2_foundation::NSProcessInfo::processInfo().systemUptime();
     // Direct delivery leaves the first window as the last input root.
     text.scrollWheel(&wheel(&window, 8, 0, t));
     pump(200);
     let first = f32::from_bits(PAGE.load(Ordering::SeqCst));
-    assert!(first > page, "the first step must establish a latch");
-    second.scrollWheel(&wheel(&other, 8, 0, t + 0.016));
+    assert!(first > page, "a step past the text's end scrolls the page");
+    // Back up at once: the text could take it, but the page keeps it.
+    text.scrollWheel(&wheel(&window, -4, 0, t + 0.016));
+    pump(200);
+    let back = f32::from_bits(PAGE.load(Ordering::SeqCst));
+    assert!(
+        back < first,
+        "the steps that follow stay on the page (page {first} -> {back})"
+    );
+    let first = back;
+    second.scrollWheel(&wheel(&other, 8, 0, t + 0.032));
     pump(200);
     assert_eq!(f32::from_bits(PAGE.load(Ordering::SeqCst)), first);
     assert!(
