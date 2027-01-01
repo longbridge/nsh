@@ -91,9 +91,8 @@ focus its content in `onOpen`: it comes once the content is rendered, so refs in
 view `focusable` (or give it a press handler) so it can hold the focus. When the popover closes with the focus inside
 it, by Escape or by the app, the focus goes back to the trigger on the desktops as it starts to go, so a key pressed
 during its exit is the trigger's (on macOS, opened by a pointer, it goes back where it was before the popover opened instead,
-as a press there gives the trigger no focus); a press outside does the same when it lands on
-something that takes no focus, such as blank space, and otherwise leaves the focus where the press put it. A `focus()` of
-a view outside the popover that your app calls in the same turn as it closes the popover also keeps the focus there.
+as a press there gives the trigger no focus); a press outside leaves it where the press put it, and so does a `focus()` of a
+view outside the popover that your app calls in the same turn as it closes the popover.
 
 ```tsx tabs
 let panel!: ViewRef;

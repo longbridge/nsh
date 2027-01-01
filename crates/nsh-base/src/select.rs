@@ -745,14 +745,16 @@ pub fn Select(props: SelectProps, cx: Scope<SelectEvent>) -> impl IntoElement {
             }
             cx.emit(SelectEvent::Close);
         }),
-        // The keyboard goes back to the trigger, unless a press on another
-        // stop, Tab, disabling the select or the app's `onChange` took it
+        // The keyboard goes back to the trigger, unless a press outside,
+        // Tab, disabling the select or the app's `onChange` took it
         // somewhere else.
-        back: Rc::new(move |popup, inside| {
+        back: Rc::new(move |popup| {
             let reason = open.take_closed_by();
             if !props.disabled.get_untracked()
-                && reason != Some(OpenChangeReason::Focus)
-                && (inside || reason != Some(OpenChangeReason::PressOutside))
+                && !matches!(
+                    reason,
+                    Some(OpenChangeReason::PressOutside | OpenChangeReason::Focus)
+                )
             {
                 anchor.focus_back(popup);
             }

@@ -1234,7 +1234,7 @@ pub(crate) struct Hooks {
     pub(crate) shown: Rc<dyn Fn(bool)>,
     /// The desktops: it closed and starts to go; where the keyboard focus
     /// goes from the popup it is given ([`Presence::back`]).
-    pub(crate) back: Rc<dyn Fn(ElementRef, bool)>,
+    pub(crate) back: Rc<dyn Fn(ElementRef)>,
     /// As a popup: the popup was placed (`Overlay::on_position`).
     pub(crate) position: Rc<dyn Fn(&OverlayPosition)>,
 }

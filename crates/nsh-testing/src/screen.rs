@@ -4999,7 +4999,8 @@ impl Screen {
     /// PressDown. On Windows and Linux the stop under the pointer takes it,
     /// which may be inside the view that hears the press; on macOS only a
     /// `focusable` view not around a control. A press on anything else
-    /// leaves it where it is, in a field too.
+    /// leaves it where it is, in a field too, unless the field is in a popup
+    /// and the press beside it.
     pub(crate) fn desktop_press_focus(
         &self,
         view: NodeId,
@@ -5026,7 +5027,17 @@ impl Screen {
                     && !self.in_hidden_view(id)
                     && self.receives_pointer(id)
             })
-            .or(focus.current())
+            .or_else(|| {
+                let popup = self.window_chain(focus.input?).into_iter().find(|id| {
+                    self.nodes
+                        .get(id)
+                        .is_some_and(|v| v.beyond_root || v.tab_after.is_some())
+                });
+                focus
+                    .input
+                    .filter(|_| popup.is_none_or(|popup| self.within(hit, popup)))
+            })
+            .or(focus.view)
     }
 
     /// Whether `id` or a view it is in is `focusable={false}`: a press

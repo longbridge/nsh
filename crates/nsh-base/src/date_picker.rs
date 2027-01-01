@@ -804,13 +804,11 @@ pub fn DatePicker(props: DatePickerProps, cx: Scope<DatePickerEvent>) -> impl In
             }
             cx.emit(DatePickerEvent::Close);
         }),
-        // Back to the trigger, unless a press on another stop, disabling the picker or
+        // Back to the trigger, unless a press outside, disabling the picker or
         // the app's `onChange` took the keyboard somewhere else.
-        back: Rc::new(move |popup, inside| {
+        back: Rc::new(move |popup| {
             let reason = open.take_closed_by();
-            if !props.disabled.get_untracked()
-                && (inside || reason != Some(OpenChangeReason::PressOutside))
-            {
+            if !props.disabled.get_untracked() && reason != Some(OpenChangeReason::PressOutside) {
                 anchor.focus_back(popup);
             }
         }),

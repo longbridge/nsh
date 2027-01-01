@@ -667,17 +667,19 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
             }
             cx.emit(ComboboxEvent::Close);
         }),
-        // Back to the input, unless a press on another stop, Tab, disabling the
+        // Back to the input, unless a press outside, Tab, disabling the
         // combobox or the app's `onChange` took the keyboard somewhere else.
         // Only on the desktops: on a touch screen (a popup there is the
         // app's `presentation`) the focus would bring the software
         // keyboard up and open the list again, as a tap on the input does.
-        back: Rc::new(move |popup, inside| {
+        back: Rc::new(move |popup| {
             let reason = open.take_closed_by();
             if is_desktop()
                 && !props.disabled.get_untracked()
-                && reason != Some(OpenChangeReason::Focus)
-                && (inside || reason != Some(OpenChangeReason::PressOutside))
+                && !matches!(
+                    reason,
+                    Some(OpenChangeReason::PressOutside | OpenChangeReason::Focus)
+                )
             {
                 field.focus_back(popup);
             }

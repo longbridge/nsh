@@ -131,8 +131,12 @@ pub enum PopoverEvent {
 #[component]
 pub fn Popover(props: PopoverProps, cx: Scope<PopoverEvent>) -> impl IntoElement {
     let open = OpenState::new(props.open, props.default_open);
+    // The reason a close keeps says where the keyboard goes: a press
+    // outside put the focus where it pressed.
     let change = move |next: bool, reason: OpenChangeReason| {
-        open.request(next, || cx.emit(PopoverEvent::OpenChange(next, reason)));
+        open.request_for(next, reason, || {
+            cx.emit(PopoverEvent::OpenChange(next, reason))
+        });
     };
     // A press outside or Escape: an attempt, which closes it when allowed
     // (none while it goes).
@@ -164,24 +168,34 @@ pub fn Popover(props: PopoverProps, cx: Scope<PopoverEvent>) -> impl IntoElement
     let desktop = is_desktop();
     // The keyboard focus in the popup as it closes (Escape, a choice in
     // it, the app closing it) goes back to the trigger as it starts to go,
-    // as a select's and a date picker's do, also after a press outside on
-    // what takes no focus (blank space): a field in it hears its blur before
-    // it goes. Not on a touch screen after a finger's press
-    // (`gives_focus_back`). Opened by a pointer, it goes
+    // as a select's and a date picker's do; not after a press outside,
+    // which put the focus where it pressed, nor on a touch screen after a
+    // finger's press (`gives_focus_back`). Opened by a pointer, it goes
     // back where it was instead (`note_focus_origin`).
     crate::popup::note_focus_origin(move || open.get(), anchor);
     presence.focus_back_on_close(
         move || open.get(),
         move |inside| {
-            if inside && crate::popup::gives_focus_back() {
+            if inside
+                && crate::popup::gives_focus_back()
+                && open.take_closed_by() != Some(OpenChangeReason::PressOutside)
+            {
                 anchor.focus_back(presence.popup());
             }
         },
     );
     lifecycle(
         move || presence.mounted(),
-        move || cx.emit(PopoverEvent::Open),
-        move || cx.emit(PopoverEvent::Close),
+        // A reason the focus's return did not read (the focus was not in
+        // the popup as it closed) goes as it opens or is gone.
+        move || {
+            open.take_closed_by();
+            cx.emit(PopoverEvent::Open);
+        },
+        move || {
+            cx.emit(PopoverEvent::Close);
+            open.take_closed_by();
+        },
     );
     // In a toolbar, the trigger is one of its items.
     let around = popup_bar();

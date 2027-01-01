@@ -2290,8 +2290,8 @@ fn surface(
     // The keyboard focus in the popup or sheet as it closes (Escape, an
     // item chosen) goes back to the trigger as the popup starts to go, as
     // a select's does: a key pressed during its exit is the trigger's, not
-    // the item's it was on. Not over a focus a press outside put on what it
-    // pressed or the choice moved elsewhere in the
+    // the item's it was on. Not after a press outside, which put the focus
+    // where it pressed, nor over a focus the choice moved elsewhere in the
     // same turn (an item that starts editing a field), nor from a sheet
     // after a finger's press (`gives_focus_back`).
     // The way a Tab that closed the menu went: forward, or back on
@@ -2316,6 +2316,9 @@ fn surface(
                     return;
                 }
                 if sheet && !crate::popup::gives_focus_back() {
+                    return;
+                }
+                if open.take_closed_by() == Some(OpenChangeReason::PressOutside) {
                     return;
                 }
                 match tab {
@@ -2394,8 +2397,16 @@ fn surface(
                     presence.mounted()
                 }
             },
-            move || opened(MenuEvent::Open),
-            move || closed(MenuEvent::Close),
+            // A reason the focus's return did not read (the focus was not in
+            // the popup as it closed) goes as it opens or is gone.
+            move || {
+                open.take_closed_by();
+                opened(MenuEvent::Open);
+            },
+            move || {
+                closed(MenuEvent::Close);
+                open.take_closed_by();
+            },
         );
     }
     let placed = emit.clone();
@@ -2830,7 +2841,10 @@ pub fn Menu(props: MenuProps, cx: Scope<MenuEvent>) -> impl IntoElement {
             keyed.replace(None);
         }
         why.stamp(reason);
-        open.request(next, || cx.emit(MenuEvent::OpenChange(next, reason)));
+        // The reason a close keeps says where the keyboard goes (`surface`).
+        open.request_for(next, reason, || {
+            cx.emit(MenuEvent::OpenChange(next, reason))
+        });
     });
     let anchor = element_ref();
     let parts = Surface {
@@ -3181,7 +3195,8 @@ pub fn ContextMenu(props: ContextMenuProps, cx: Scope<ContextMenuEvents>) -> imp
                 close_left_open(&me);
             }
             why.stamp(reason);
-            open.request(next, || {
+            // The reason a close keeps says where the keyboard goes (`surface`).
+            open.request_for(next, reason, || {
                 cx.emit(ContextMenuEvents::OpenChange(next, reason))
             });
         }

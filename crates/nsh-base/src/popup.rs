@@ -141,8 +141,8 @@ impl OpenState {
 
     /// [`Self::request`] for `reason`, which a close keeps until the popup
     /// reads it as it goes ([`Self::take_closed_by`]): where the keyboard
-    /// focus goes then depends on what closed it (a press outside may have
-    /// put it where it pressed).
+    /// focus goes then depends on what closed it (a press outside put it
+    /// where it pressed).
     pub(crate) fn request_for(self, open: bool, reason: OpenChangeReason, report: impl FnOnce()) {
         if !open {
             self.closed_by.replace(Some(reason));
@@ -347,21 +347,6 @@ pub(crate) fn gives_focus_back() -> bool {
     is_desktop() || untracked(input_modality) == Some(nsh_core::platform::InputModality::Keyboard)
 }
 
-/// Whether the keyboard focus is inside `surface`, a popup's or a sheet's
-/// part: as it closes after a press outside, only a press on what takes the
-/// focus moved it out. One on blank space leaves it inside, on the desktops
-/// in a field too.
-fn focus_inside(surface: ElementRef) -> Stored<bool> {
-    let inside = stored(false);
-    surface.on_focus_in(move || {
-        inside.replace(true);
-    });
-    surface.on_focus_out(move || {
-        inside.replace(false);
-    });
-    inside
-}
-
 /// [`PopupPresence::focus_back_on_close`] for `surface`, a popup's or a
 /// sheet's part.
 pub(crate) fn focus_back_on_close(
@@ -369,7 +354,13 @@ pub(crate) fn focus_back_on_close(
     open: impl Fn() -> bool + 'static,
     back: impl Fn(bool) + 'static,
 ) {
-    let inside = focus_inside(surface);
+    let inside = stored(false);
+    surface.on_focus_in(move || {
+        inside.replace(true);
+    });
+    surface.on_focus_out(move || {
+        inside.replace(false);
+    });
     let was = stored(false);
     effect(move || {
         let now = open();
@@ -943,9 +934,8 @@ pub(crate) struct Presence {
     /// The desktops: it closed and starts to go (a popup or sheet that
     /// was made); the keyboard focus goes from the surface it is given where the
     /// component puts it (its trigger, unless what closed it took the
-    /// focus elsewhere: [`ElementRef::focus_back`]); told whether it is
-    /// inside that surface.
-    pub(crate) back: Rc<dyn Fn(ElementRef, bool)>,
+    /// focus elsewhere: [`ElementRef::focus_back`]).
+    pub(crate) back: Rc<dyn Fn(ElementRef)>,
     /// As a popup: the popup was placed (`Overlay::on_position`).
     pub(crate) position: Option<OnPosition>,
 }
@@ -1092,15 +1082,13 @@ fn presented(
         let back = presence.back.clone();
         let made = stored(false);
         let from = if sheet { panel } else { popup.popup() };
-        let inside = focus_inside(from);
         effect(move || {
             if open() {
                 if (sheet && motion.shown.get()) || (!sheet && popup.mounted()) {
                     made.replace(true);
                 }
             } else if made.replace(false) && (!sheet || gives_focus_back()) {
-                let inside = inside.get();
-                untracked(|| back(from, inside));
+                untracked(|| back(from));
             }
         });
     }
