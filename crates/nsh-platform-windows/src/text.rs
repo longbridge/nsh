@@ -8384,7 +8384,11 @@ mod tests {
     #[test]
     fn a_font_the_app_names_keeps_its_characters() {
         let gothic = "Segoe UI, 'MS Gothic'";
-        let lacks = |family, weight, c| resolve_family(Some(family), weight, false).han().lack(c);
+        let lacks = |family, weight, c: char| {
+            let family = resolve_family(Some(family), weight, false);
+            let all = std::iter::once((1, family.han()));
+            !han_runs(&[c as u16], Locale::parse("en"), all).is_empty()
+        };
         if lacks(gothic, 400, '我') {
             eprintln!("MS Gothic is not installed: skipped");
             return;

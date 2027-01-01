@@ -8,7 +8,7 @@
 //! app's: some draw a character in several ways, by the language.
 
 use std::{
-    cell::{Cell, OnceCell},
+    cell::{OnceCell, RefCell},
     ops::{Deref, Range},
 };
 
@@ -117,30 +117,58 @@ fn is_selector(c: char) -> bool {
     matches!(c, '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}')
 }
 
-/// What is known of 512 characters, in two bits each.
-type Block = [Cell<u64>; 16];
+/// A Han character that none of the fonts has.
+const LACKED: u64 = 0b01;
+/// Any other character: it keeps the app's language.
+const KEPT: u64 = 0b10;
+/// Of those, a Han character that is known to look the same in the user's.
+const ALIKE: u64 = 0b11;
 
-/// The blocks of a plane, each made for the first of its characters in a text.
-type Plane = [OnceCell<Box<Block>>; 128];
+/// What the characters of texts are to some fonts: one of the three, or not
+/// known yet (0).
+#[derive(Debug)]
+struct Known {
+    /// The block of each 512 characters of the planes with Han characters.
+    /// Those of which none is known have the first, which stays empty.
+    places: [u16; 512],
+    /// Two bits for each of 512 characters.
+    blocks: Vec<[u64; 16]>,
+}
+
+impl Known {
+    #[inline]
+    fn get(&self, c: u32) -> u64 {
+        let at = c as usize;
+        let place = self.places.get(at / 512).copied().unwrap_or_default();
+        self.blocks[usize::from(place)][at / 32 % 16] >> (at % 32 * 2) & 0b11
+    }
+
+    /// Keeps what `c` is, but for emoji: their plane has no Han characters.
+    fn learn(&mut self, c: char, is: u64) {
+        let at = c as usize;
+        if at > 0xFFFF && !is_han(c) {
+            return;
+        }
+        let place = &mut self.places[at / 512];
+        if *place == 0 {
+            *place = self.blocks.len() as u16;
+            self.blocks.push(Default::default());
+        }
+        self.blocks[usize::from(*place)][at / 32 % 16] |= is << (at % 32 * 2);
+    }
+}
 
 /// The fonts an app names for a text, and their Han characters.
 #[derive(Debug)]
 pub(super) struct HanFonts {
     fonts: Vec<IDWriteFont>,
-    /// What each character is to them, by plane: to ask DirectWrite at every
-    /// layout made that of a long text an eighth slower.
-    known: [OnceCell<Box<Plane>>; 4],
+    /// To ask DirectWrite at every layout made that of a long text an eighth
+    /// slower.
+    known: RefCell<Box<Known>>,
     forms: OnceCell<Option<Forms>>,
 }
 
 impl HanFonts {
-    /// A Han character that none of the fonts has.
-    const LACKED: u64 = 0b01;
-    /// Any other character: it keeps the app's language.
-    const KEPT: u64 = 0b10;
-    /// Of those, a Han character that is known to look the same in the user's.
-    const ALIKE: u64 = 0b11;
-
     /// Of the `fonts` of an app's families in the weight and style of a text.
     pub(super) fn new(fonts: &[IDWriteFont]) -> Self {
         let mut all = fonts.to_vec();
@@ -158,9 +186,13 @@ impl HanFonts {
                 }
             }
         }
+        let known = Known {
+            places: [0; 512],
+            blocks: vec![Default::default()],
+        };
         Self {
             fonts: all,
-            known: Default::default(),
+            known: RefCell::new(Box::new(known)),
             forms: OnceCell::new(),
         }
     }
@@ -168,15 +200,16 @@ impl HanFonts {
     /// Adds the Han characters in `span` of `text` that none of the fonts has to
     /// `runs`. Returns the span's end, or that of a Japanese paragraph after it.
     fn add_lacked(&self, text: &[u16], span: Range<u32>, runs: &mut Vec<(u32, u32)>) -> u32 {
+        let known = &mut **self.known.borrow_mut();
         // What is known of a character that is one unit.
-        let known = |at: u32| match text[at as usize] {
-            ..FIRST => Self::KEPT,
-            unit => self.known(unit.into()),
+        let is_at = |known: &Known, at: u32| match text[at as usize] {
+            ..FIRST => KEPT,
+            unit => known.get(unit.into()),
         };
         let mut at = span.start;
         while at < span.end {
-            let (is, mut end) = (known(at), at + 1);
-            let mut lacked = is == Self::LACKED;
+            let (is, mut end) = (is_at(known, at), at + 1);
+            let mut lacked = is == LACKED;
             if is == 0 {
                 let (before, rest) = text.split_at(at as usize);
                 let c = char::decode_utf16(rest.iter().copied()).next();
@@ -193,13 +226,13 @@ impl HanFonts {
                     // One font has a character with its variation selector.
                     runs.last().is_some_and(|last| last.1 == at)
                 } else {
-                    self.lack(c)
+                    self.lack(c, known)
                 };
                 end = at + c.len_utf16() as u32;
             }
             // Most characters are as the one before.
             if lacked {
-                while end < span.end && known(end) == Self::LACKED {
+                while end < span.end && is_at(known, end) == LACKED {
                     end += 1;
                 }
                 match runs.last_mut() {
@@ -207,7 +240,7 @@ impl HanFonts {
                     _ => runs.push((at, end)),
                 }
             } else {
-                while end < span.end && known(end) & Self::KEPT != 0 {
+                while end < span.end && is_at(known, end) & KEPT != 0 {
                     end += 1;
                 }
             }
@@ -217,54 +250,35 @@ impl HanFonts {
     }
 
     /// Whether `c` is a Han character that none of the fonts has.
-    pub(super) fn lack(&self, c: char) -> bool {
-        match self.known(c.into()) {
+    fn lack(&self, c: char, known: &mut Known) -> bool {
+        let code = c.into();
+        match known.get(code) {
             0 => {
-                let code = c.into();
                 let lacked = is_han(c) && !self.fonts.iter().any(|font| font_has_char(font, code));
-                self.learn(c, if lacked { Self::LACKED } else { Self::KEPT });
+                known.learn(c, if lacked { LACKED } else { KEPT });
                 lacked
             }
-            known => known == Self::LACKED,
+            is => is == LACKED,
         }
     }
 
     /// Whether `text` has only Han characters that a font has and draws alike in
     /// the user's language.
     fn alike(&self, text: &[u16]) -> bool {
+        let known = &mut **self.known.borrow_mut();
         char::decode_utf16(text.iter().copied()).all(|c| {
             let c = c.unwrap_or_default();
-            let known = self.known(c.into());
-            if known != Self::KEPT || !is_han(c) {
-                return known == Self::ALIKE;
+            let is = known.get(c.into());
+            if is != KEPT || !is_han(c) {
+                return is == ALIKE;
             }
             let forms = self.forms.get_or_init(|| Forms::new(&self.fonts));
             let alike = forms.as_ref().is_some_and(|forms| forms.alike(c));
             if alike {
-                self.learn(c, Self::ALIKE);
+                known.learn(c, ALIKE);
             }
             alike
         })
-    }
-
-    /// What is known of a character: nothing yet (0), or one of the three.
-    #[inline]
-    fn known(&self, c: u32) -> u64 {
-        let at = c as usize;
-        let plane = self.known.get(at >> 16).and_then(OnceCell::get);
-        let block = plane.and_then(|plane| plane[at / 512 % 128].get());
-        block.map_or(0, |block| block[at / 32 % 16].get() >> (at % 32 * 2) & 0b11)
-    }
-
-    /// Keeps what `c` is, but for emoji: their plane has no Han characters.
-    fn learn(&self, c: char, is: u64) {
-        let at = c as usize;
-        if at > 0xFFFF && !is_han(c) {
-            return;
-        }
-        let plane = self.known[at >> 16].get_or_init(|| Box::new([const { OnceCell::new() }; 128]));
-        let word = &plane[at / 512 % 128].get_or_init(Box::default)[at / 32 % 16];
-        word.set(word.get() | is << (at % 32 * 2));
     }
 }
 
@@ -356,8 +370,8 @@ mod tests {
         let units: Vec<u16> = text.encode_utf16().collect();
         let mut fonts = HanFonts::new(&[]);
         // The app's own fonts have two of the characters, one in several ways.
-        fonts.learn('自', HanFonts::ALIKE);
-        fonts.learn('角', HanFonts::KEPT);
+        fonts.known.get_mut().learn('自', ALIKE);
+        fonts.known.get_mut().learn('角', KEPT);
         fonts.forms = OnceCell::from(None);
         let all = units.len() as u32;
         let in_spans = |ends: &[u32]| {
