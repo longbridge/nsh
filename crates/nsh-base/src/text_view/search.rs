@@ -408,8 +408,8 @@ impl Marker {
     }
 
     /// Marks `inlines`, as `inline_text` counts them. They are rebuilt
-    /// only when a range meets a text or code span right in them, and
-    /// those before it are only counted.
+    /// only when a range meets a text or code span right in them, or to
+    /// leave out an empty text; those before it are only counted.
     fn inlines(&mut self, inlines: &mut Vec<Inline>) {
         let mut len = 0;
         let first = inlines.iter_mut().position(|inline| {
