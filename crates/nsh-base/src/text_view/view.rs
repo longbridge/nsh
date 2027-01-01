@@ -2911,12 +2911,12 @@ impl Cx {
                     .span(content, key)
                     .bg(move || SEARCH_MATCH.opacity(opacity))
                     .rounded(px(2.0));
-                let part = if *current {
-                    Part::CurrentSearchMatch
+                let parts: &[Part] = if *current {
+                    &[Part::SearchMatch, Part::CurrentSearchMatch]
                 } else {
-                    Part::SearchMatch
+                    &[Part::SearchMatch]
                 };
-                self.part(span, part).into_element()
+                self.parts(span, parts).into_element()
             }
             // A span in the document's color, which the app's `textStyle`
             // part can override (a theme's own colors in dark appearance).
