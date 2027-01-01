@@ -321,6 +321,7 @@ pub mod __private {
     pub use super::{
         callback::NamedArgs,
         class::__private::*,
+        component::{Queued, event_bit},
         prop::{set_held, set_plain},
         value::object_field,
     };

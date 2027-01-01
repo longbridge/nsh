@@ -31,6 +31,30 @@ fn wrapping_prefers_spaces_and_keeps_utf16_grapheme_ranges() {
     assert_eq!(lines[1].y, Points(16.0));
 }
 
+/// UAX #14 (LB19): no row ends after an opening quote or starts with a
+/// closing one, as with the brackets of Chinese and Japanese text.
+#[test]
+fn curly_quotes_stay_with_the_text_they_enclose() {
+    let engine = CellTextEngine::default();
+    let rows = |text: &str| {
+        let mut attributed = AttributedText::default();
+        attributed.push(text, Default::default());
+        let prepared = engine.prepare(&attributed);
+        let measured = engine.measure(&prepared, Some(Points(40.0)));
+        engine
+            .lines(&engine.layout(&prepared, measured))
+            .iter()
+            .map(|line| (line.start, line.end))
+            .collect::<Vec<_>>()
+    };
+    // Five Cells a row: 他说 | “你 | 好”。
+    for text in ["他说“你好”。", "他说‘你好’。"] {
+        assert_eq!(rows(text), [(0, 2), (2, 4), (4, 7)], "{text}");
+    }
+    // An apostrophe within a word never was a break.
+    assert_eq!(rows("don’t 好"), [(0, 5), (6, 7)]);
+}
+
 #[test]
 fn line_limit_and_alignment_use_cell_metrics() {
     let engine = CellTextEngine::default();

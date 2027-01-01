@@ -21,10 +21,19 @@ use crate::{
     },
 };
 
-/// The largest file `readFile` returns.
+/// The largest file `readFile` reads into memory: the largest one it returns
+/// as text, and in a browser.
 const MAX_READ: usize = 64 * 1024 * 1024;
-/// The most data one `writeFile` writes: what `readFile` returns, so an app
-/// can read back every file it writes.
+/// The largest file `readFile` returns as bytes, past [`MAX_READ`] still in
+/// the file: what a `Uint8Array` can be long, and an index QuickJS keeps
+/// without a string.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_FILE: usize = i32::MAX as usize;
+/// The files a VM's large arrays, and what was made of them, keep open.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_OPEN: usize = 64;
+/// The most data one `writeFile` writes from memory: what `readFile` returns
+/// as text too, so an app can read back every file it writes.
 const MAX_WRITE: usize = MAX_READ;
 /// Operations one VM may have outstanding.
 const MAX_PENDING: usize = 1024;
@@ -58,8 +67,10 @@ pub(crate) struct Fs;
 
 #[module(flat, default)]
 impl Fs {
-    /// Reads at most 64 MiB. Omitted encoding returns Uint8Array. A runtime
-    /// holds at most 64 MiB of file data in flight. Like every function
+    /// Reads at most 64 MiB as text. Omitted encoding returns Uint8Array, of
+    /// at most 2 GiB (64 MiB in a browser): past 64 MiB the bytes stay in the
+    /// file and are read as they are used, for which the file must not change,
+    /// and `slice` gives the ones to have in memory. A runtime holds at most 64 MiB of file data in flight. Like every function
     /// here, it fails with an `Error & { code?: string; syscall?: string;
     /// path?: string }` (`error.code === "ENOENT"`).
     #[overload(fn(path: String) -> Vec<u8>)]
@@ -74,13 +85,14 @@ impl Fs {
         let text = encoding.is_some();
         Ok(Later::new(async move {
             let _pending = pending;
-            grant.read(&sys.quotas, text).await
+            grant.read(&sys, text).await
         }))
     }
 
     /// Writes UTF-8 or Uint8Array bytes, replacing an existing regular
     /// file; at most 64 MiB, which count toward the file data in flight
-    /// until they are written.
+    /// until they are written. A part of a larger file that `readFile`
+    /// returned is copied from that file and has no such limit.
     pub(crate) fn write_file(
         path: String,
         data: FileData,
@@ -97,6 +109,17 @@ impl Fs {
         let bytes = match data {
             FileData::Text(text) => text.into_bytes(),
             FileData::Bytes(bytes) => bytes,
+            #[cfg(not(target_arch = "wasm32"))]
+            FileData::Pieces(pieces) => {
+                let pending = pending(&sys)?;
+                return Ok(Later::new(async move {
+                    let _pending = pending;
+                    grant.write_pieces(pieces).await
+                }));
+            }
+            // Only `readFile` makes one.
+            #[cfg(not(target_arch = "wasm32"))]
+            FileData::Large(file) => return Err(too_long(file.file.len() as usize)),
             FileData::TooLong(len) => return Err(too_long(len)),
         };
         if bytes.len() > MAX_WRITE {
@@ -250,13 +273,43 @@ impl JsValue for Encoding {
 }
 
 /// A file's contents: UTF-8 text or bytes.
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FileData {
     Text(String),
     Bytes(Vec<u8>),
+    /// Parts of a large file that `readFile` returned, to write.
+    #[cfg(not(target_arch = "wasm32"))]
+    Pieces(crate::pieces::Pieces),
+    /// A large file, read as JS uses its bytes.
+    #[cfg(not(target_arch = "wasm32"))]
+    Large(LargeFile),
     /// Bytes past what one `writeFile` writes, left uncopied: their length.
     TooLong(usize),
 }
+
+/// A large file `readFile` returns.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct LargeFile {
+    file: std::sync::Arc<crate::pieces::SourceFile>,
+    quotas: Quotas,
+}
+
+/// Whether the app's JS engine has bytes that are read as they are used. nshs
+/// has not.
+#[cfg(not(target_arch = "wasm32"))]
+fn reads_as_used() -> bool {
+    use crate::runtime::runtime_info::{JsEngine, RuntimeInfo};
+    crate::element::engine_context::<RuntimeInfo>()
+        .is_none_or(|info| info.engine != Some(JsEngine::Nshs))
+}
+
+/// A VM's files open for [`LargeFile`]s: as many clones of it, each dropped
+/// with its file, on whichever thread that is.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct OpenFiles(std::sync::Arc<()>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl crate::element::Local for OpenFiles {}
 
 impl JsValue for FileData {
     fn ts_type(_types: &mut TsTypes) -> String {
@@ -266,6 +319,10 @@ impl JsValue for FileData {
     fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
         if let Some(text) = value.as_string() {
             return Ok(FileData::Text(text));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(pieces) = value.as_pieces() {
+            return Ok(FileData::Pieces(pieces));
         }
         // Measured before the copy: a buffer far past the limit is refused
         // without one.
@@ -285,6 +342,13 @@ impl JsValue for FileData {
         match self {
             FileData::Text(text) => text.to_js(host),
             FileData::Bytes(bytes) => bytes.to_js(host),
+            #[cfg(not(target_arch = "wasm32"))]
+            FileData::Large(LargeFile { file, quotas }) => Ok(JsOwned::new(
+                host,
+                host.new_file_bytes(file.clone(), quotas)?,
+            )),
+            #[cfg(not(target_arch = "wasm32"))]
+            FileData::Pieces(_) => Err(PropError("parts of a file are only written".into())),
             FileData::TooLong(_) => Err(PropError("file data past the write limit".into())),
         }
     }
@@ -529,7 +593,8 @@ pub(crate) const UPDATES: &str = "updates";
 /// by the text; a link as the last component is itself.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn is_kept(data: &Path, path: &Path, moved: bool) -> bool {
-    Updates::of(data).hold(&unlinked(path), moved)
+    let change = if moved { Change::Moved } else { Change::Made };
+    Updates::of(data).hold(&unlinked(path), change)
 }
 
 /// `path` with its links resolved but the last component, when that is one.
@@ -546,10 +611,43 @@ fn unlinked(path: &Path) -> PathBuf {
 }
 
 /// The places of a data directory's [`UPDATES`]: itself, and when a link is on
-/// the way to it or in its place, every such link and where they lead. Each by
-/// its components, as they are and [`folded`].
+/// the way to it or in its place, every such link and where they lead, there
+/// already or not.
 #[cfg(not(target_arch = "wasm32"))]
-struct Updates(Vec<Vec<(std::ffi::OsString, String)>>);
+struct Updates(Vec<Place>);
+
+/// What an operation does to the entry at its path.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, PartialEq)]
+enum Change {
+    /// Makes or writes it.
+    Made,
+    /// Removes it: a link or a mounted volume, or a directory with nothing in it.
+    Removed,
+    /// Moves it with all that is below, or puts another in its place.
+    Moved,
+}
+
+/// A place of [`Updates`].
+#[cfg(not(target_arch = "wasm32"))]
+struct Place {
+    /// Its components, as they are and [`folded`].
+    parts: Vec<(std::ffi::OsString, String)>,
+    /// Not what is below it: only the entry must stay.
+    alone: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Place {
+    fn new(path: &Path, alone: bool) -> Self {
+        let parts = from_root(path).components();
+        let parts = parts.map(|part| (part.as_os_str().to_owned(), folded(part)));
+        Self {
+            parts: parts.collect(),
+            alone,
+        }
+    }
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Updates {
@@ -560,15 +658,22 @@ impl Updates {
         let updates = resolved(data)
             .unwrap_or_else(|_| lexical(data))
             .join(UPDATES);
-        let target = resolved(&updates).ok().filter(|target| *target != updates);
-        let parts = |path: PathBuf| {
-            path.components()
-                .map(|part| (part.as_os_str().to_owned(), folded(part)))
-                .collect()
+        let (links, end) = links_on(&data.join(UPDATES));
+        let target = match crate::access::canonicalize(&updates) {
+            Ok(target) => Some(target),
+            // What a link leads to may be made while the app runs.
+            Err(_) if !links.is_empty() => match (end.parent(), end.file_name()) {
+                (Some(parent), Some(name)) => {
+                    Some(resolved(parent).map_or_else(|_| end.clone(), |p| p.join(name)))
+                }
+                _ => None,
+            },
+            Err(_) => None,
         };
-        let links = links_on(&data.join(UPDATES));
-        let places = [updates].into_iter().chain(target).chain(links);
-        Self(places.map(parts).collect())
+        let target = target.filter(|target| *target != updates);
+        let places = [updates].into_iter().chain(target);
+        let places = places.map(|path| Place::new(&path, false));
+        Self(places.chain(links).collect())
     }
 
     /// Those of the app of `sys`, found once while it runs, as its [`Roots`]
@@ -582,22 +687,23 @@ impl Updates {
     }
 
     /// Whether `real`, with its links resolved, is there or below, or, when
-    /// `moved`, above.
-    fn hold(&self, real: &Path, moved: bool) -> bool {
+    /// moved, above.
+    fn hold(&self, real: &Path, change: Change) -> bool {
+        let real = from_root(real);
         #[cfg(windows)]
-        if self.hold_mounted(real, moved) {
+        if self.hold_mounted(real, change) {
             return true;
         }
         self.0.iter().any(|kept| {
             let mut parts = real.components();
-            for (name, fold) in kept {
+            for (name, fold) in &kept.parts {
                 match parts.next() {
                     Some(part) if part.as_os_str() == name || folded(part) == *fold => {}
                     Some(_) => return false,
-                    None => return moved,
+                    None => return change == Change::Moved,
                 }
             }
-            true
+            !kept.alone || (change != Change::Made && parts.next().is_none())
         })
     }
 
@@ -607,7 +713,7 @@ impl Updates {
     /// So it is told by the text: a directory `c`, at any depth, and the rest
     /// of the path in it. A short name, which has a `~`, may be any name there.
     #[cfg(windows)]
-    fn hold_mounted(&self, real: &Path, moved: bool) -> bool {
+    fn hold_mounted(&self, real: &Path, change: Change) -> bool {
         use std::path::{Component, Prefix};
         let mut parts = real.components();
         let Some(Component::Prefix(prefix)) = parts.next() else {
@@ -622,7 +728,8 @@ impl Updates {
             .collect();
         self.0.iter().any(|kept| {
             // The drive (`C:`, `\\?\C:`), its root, and the names in it.
-            let [(_, drive), _, kept @ ..] = kept.as_slice() else {
+            let alone = kept.alone;
+            let [(_, drive), _, kept @ ..] = kept.parts.as_slice() else {
                 return false;
             };
             let Some(drive) = drive.strip_suffix(':').and_then(|d| d.chars().last()) else {
@@ -631,7 +738,11 @@ impl Updates {
             names.iter().enumerate().any(|(at, name)| {
                 let below = &names[at + 1..];
                 // Linux does not move the directory a drive is mounted at.
-                let reaches = below.len() >= kept.len() || (moved && !below.is_empty());
+                let reaches = match below.len().cmp(&kept.len()) {
+                    std::cmp::Ordering::Less => change == Change::Moved && !below.is_empty(),
+                    std::cmp::Ordering::Equal => !alone || change != Change::Made,
+                    std::cmp::Ordering::Greater => !alone,
+                };
                 name.chars().eq([drive])
                     && reaches
                     && below
@@ -643,16 +754,52 @@ impl Updates {
     }
 }
 
-/// The links that are followed from the root to `path`, which is absolute, each
-/// in the resolved directory it is in.
+/// `path`, absolute, by the name it has from `/`. macOS has every file below
+/// `/.nofollow` too, and the user's files under the path of their volume;
+/// resolving a path leaves both.
 #[cfg(not(target_arch = "wasm32"))]
-fn links_on(path: &Path) -> Vec<PathBuf> {
+fn from_root(path: &Path) -> &Path {
+    // The letter after the first `/` tells that most paths are plain.
+    #[cfg(target_vendor = "apple")]
+    if !matches!(
+        path.as_os_str().as_encoded_bytes(),
+        [_, b'.' | b'S' | b's', ..]
+    ) {
+        return path;
+    }
+    #[cfg(target_vendor = "apple")]
+    let path = ["/.nofollow", "/System/Volumes/Data"]
+        .iter()
+        .fold(path, |path, root| {
+            use std::os::unix::ffi::OsStrExt;
+
+            let bytes = path.as_os_str().as_bytes();
+            match bytes.split_at_checked(root.len()) {
+                Some((start, rest)) if start.eq_ignore_ascii_case(root.as_bytes()) => match rest {
+                    [] => Path::new("/"),
+                    [b'/', ..] => Path::new(std::ffi::OsStr::from_bytes(rest)),
+                    _ => path,
+                },
+                _ => path,
+            }
+        });
+    path
+}
+
+/// The links that are followed from the root to `path`, which is absolute, each
+/// in the resolved directory it is in, and where they lead to in the end. One
+/// that has the name of where it leads is there alone: with what is below, it
+/// would be all there is. `/home` of macOS is one by [`from_root`], and so is a
+/// folder of Windows that a volume without a drive letter is mounted in.
+#[cfg(not(target_arch = "wasm32"))]
+fn links_on(path: &Path) -> (Vec<Place>, PathBuf) {
     use std::path::Component;
     let reversed = |path: &Path| -> Vec<PathBuf> {
         let parts = path.components().rev();
         parts.map(|part| part.as_os_str().into()).collect()
     };
     let mut links = Vec::new();
+    let mut hops = 0;
     let mut current = PathBuf::new();
     let mut rest = reversed(path);
     while let Some(part) = rest.pop() {
@@ -666,16 +813,44 @@ fn links_on(path: &Path) -> Vec<PathBuf> {
             Some(Component::Normal(_)) => {
                 let next = current.join(&part);
                 match std::fs::read_link(&next) {
-                    Ok(target) if links.len() < MAX_LINK_HOPS => {
+                    Ok(target) if hops < MAX_LINK_HOPS => {
+                        hops += 1;
                         rest.extend(reversed(&target));
-                        links.push(resolved(&current).unwrap_or(current.clone()).join(part));
+                        let folder = resolved(&current).unwrap_or_else(|_| current.clone());
+                        let leads = folder.join(target);
+                        let link = folder.join(part);
+                        // By the text, the disk is not asked: the walk goes on
+                        // there, and has any link it finds by the same name.
+                        let plain = from_root(&leads);
+                        let own = plain.as_os_str() != leads.as_os_str() && plain == link;
+                        #[cfg(windows)]
+                        let own = own || is_mounted_at(&leads, &link);
+                        links.push(Place::new(&link, own));
                     }
                     _ => current = next,
                 }
             }
         }
     }
-    links
+    (links, current)
+}
+
+/// Whether `leads`, where `link` leads, is on a volume that has no name but the
+/// folder `link` it is mounted in: its link names it by an id (`\\?\Volume{…}\`),
+/// and what is on it resolves to a path below the folder.
+#[cfg(windows)]
+fn is_mounted_at(leads: &Path, link: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    let Some(Component::Prefix(prefix)) = leads.components().next() else {
+        return false;
+    };
+    matches!(prefix.kind(), Prefix::Verbatim(_))
+        && crate::access::canonicalize(leads).is_ok_and(|at| {
+            let mut at = at.components().map(folded);
+            link.components()
+                .map(folded)
+                .all(|part| at.next() == Some(part))
+        })
 }
 
 /// [`Updates::kept`] of one VM.
@@ -696,7 +871,21 @@ fn folded(part: std::path::Component<'_>) -> String {
         let name = name.split(':').next().unwrap_or_default();
         return name.trim_end_matches(['.', ' ']).to_owned();
     }
+    #[cfg(windows)]
+    if matches!(part, std::path::Component::Prefix(_)) {
+        return plain_prefix(name);
+    }
     name
+}
+
+/// The prefix `name` (upper case) of a Windows path without its `\\?\`, which
+/// a resolved path keeps when it may not go without: when it is long, say.
+#[cfg(any(windows, test))]
+fn plain_prefix(name: String) -> String {
+    match name.strip_prefix(r"\\?\UNC\") {
+        Some(share) => format!(r"\\{share}"),
+        None => name.strip_prefix(r"\\?\").unwrap_or(&name).to_owned(),
+    }
 }
 
 /// Whether a disk may have an entry under `name` that [`Updates::hold`] does not
@@ -1624,20 +1813,20 @@ impl Grant {
     /// A target outside the root keeps the path as written, so cap-std
     /// still refuses it.
     fn open(&self, follow: bool) -> std::io::Result<(cap_std::fs::Dir, PathBuf)> {
-        self.open_resolving(follow, true, false)
+        self.open_resolving(follow, true, Change::Made)
     }
 
     /// [`open`], leaving a dangling last link for operations such as
     /// `mkdir` that must meet the link itself rather than create its target.
     fn open_without_dangling(&self, follow: bool) -> std::io::Result<(cap_std::fs::Dir, PathBuf)> {
-        self.open_resolving(follow, false, false)
+        self.open_resolving(follow, false, Change::Made)
     }
 
     fn open_resolving(
         &self,
         follow: bool,
         follow_dangling: bool,
-        moved: bool,
+        change: Change,
     ) -> std::io::Result<(cap_std::fs::Dir, PathBuf)> {
         let mut failed = None;
         for (root, relative) in &self.within {
@@ -1648,7 +1837,7 @@ impl Grant {
                     } else {
                         through_links_without_dangling(root, relative, follow)
                     }?;
-                    self.refuse_kept(real, &root.join(&relative), moved)?;
+                    self.refuse_kept(real, &root.join(&relative), change)?;
                     return Ok(confined::enter(dir, relative));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1663,15 +1852,20 @@ impl Grant {
         let Some((root, relative)) = self.within.first().filter(|_| self.write) else {
             return Err(std::io::ErrorKind::NotFound.into());
         };
-        self.refuse_kept(None, &root.join(relative), moved)?;
+        self.refuse_kept(None, &root.join(relative), change)?;
         std::fs::create_dir_all(root)?;
         Ok((confined::open_root(root)?, relative.clone()))
     }
 
     /// Refuses a write to `path`, `real` when that is known, in [`Updates`].
-    fn refuse_kept(&self, real: Option<PathBuf>, path: &Path, moved: bool) -> std::io::Result<()> {
+    fn refuse_kept(
+        &self,
+        real: Option<PathBuf>,
+        path: &Path,
+        change: Change,
+    ) -> std::io::Result<()> {
         match &self.updates {
-            Some(updates) if updates.hold(&real.unwrap_or_else(|| unlinked(path)), moved) => {
+            Some(updates) if updates.hold(&real.unwrap_or_else(|| unlinked(path)), change) => {
                 Err(std::io::Error::other(Kept))
             }
             _ => Ok(()),
@@ -1681,7 +1875,12 @@ impl Grant {
     /// [`Grant::open`] for an entry to move, or to put one in place of: not a
     /// directory that holds what the app is kept from either.
     fn open_moved(&self) -> std::io::Result<(cap_std::fs::Dir, PathBuf)> {
-        self.open_resolving(false, true, true)
+        self.open_resolving(false, true, Change::Moved)
+    }
+
+    /// [`Grant::open`] for an entry to remove, itself when it is a link.
+    fn open_removed(&self) -> std::io::Result<(cap_std::fs::Dir, PathBuf)> {
+        self.open_resolving(false, true, Change::Removed)
     }
 
     /// I/O error `error` of `syscall` as Node's: the message names the
@@ -1704,11 +1903,12 @@ impl Grant {
         .with("path", self.path.as_str())
     }
 
-    async fn read(self, quotas: &Quotas, text: bool) -> Result<Holding<FileData>, JsError> {
+    async fn read(self, sys: &System, text: bool) -> Result<Holding<FileData>, JsError> {
+        let quotas = &sys.quotas;
         let name = self.name.clone();
-        let too_big = move |len: usize| {
+        let too_big = move |len: usize, limit: usize| {
             JsError::Error(format!(
-                "`{name}` is {len} bytes, over the {MAX_READ}-byte limit for fs.readFile; read it in pieces or keep it out of the script"
+                "`{name}` is {len} bytes, over the {limit}-byte limit for fs.readFile; read it in pieces or keep it out of the script"
             ))
             .with_code("ERR_FS_FILE_TOO_LARGE")
         };
@@ -1726,7 +1926,40 @@ impl Grant {
         .await?;
         let size = usize::try_from(size).unwrap_or(usize::MAX);
         if size > MAX_READ {
-            return Err(too_big(size));
+            let limit = if text || !reads_as_used() {
+                MAX_READ
+            } else {
+                MAX_FILE
+            };
+            if size > limit {
+                return Err(too_big(size, limit));
+            }
+            let place = sys.locals.get::<OpenFiles>().0.clone();
+            // Besides this one and the VM's own.
+            if std::sync::Arc::strong_count(&place) - 2 >= MAX_OPEN {
+                return Err(JsError::Error(format!(
+                    "cannot read `{}`: {MAX_OPEN} files past {MAX_READ} bytes are in use at once",
+                    grant.name
+                ))
+                .with_code(codes::QUOTA_EXCEEDED));
+            }
+            let file = blocking(move || {
+                crate::pieces::SourceFile::new(file.into_std(), grant.name.clone(), place)
+                    .map_err(|e| grant.error("read", "fstat", e))
+            })
+            .await?;
+            // It may have grown since it was opened.
+            let len = usize::try_from(file.len()).unwrap_or(usize::MAX);
+            if len > MAX_FILE {
+                return Err(too_big(len, MAX_FILE));
+            }
+            return Ok(Holding {
+                value: FileData::Large(LargeFile {
+                    file: std::sync::Arc::new(file),
+                    quotas: quotas.clone(),
+                }),
+                _held: Vec::new(),
+            });
         }
         let mut held = vec![
             quotas
@@ -1760,7 +1993,7 @@ impl Grant {
                 break;
             }
             if bytes.len() > MAX_READ {
-                return Err(too_big(bytes.len()));
+                return Err(too_big(bytes.len(), MAX_READ));
             }
             let chunk = GROWTH.min(MAX_READ + 1 - reserved);
             held.push(
@@ -1771,27 +2004,24 @@ impl Grant {
             reserved += chunk;
         }
         if bytes.len() > MAX_READ {
-            return Err(too_big(bytes.len()));
+            return Err(too_big(bytes.len(), MAX_READ));
         }
+        let len = bytes.len();
         let value = if text {
             let decoder = grant.clone();
             // Valid UTF-8 keeps its length, and so what it holds of the
             // budget.
-            blocking(move || {
-                String::from_utf8(bytes).map(FileData::Text).map_err(|e| {
+            let text = blocking(move || {
+                String::from_utf8(bytes).map_err(|e| {
                     JsError::Error(format!("cannot decode `{}` as UTF-8: {e}", decoder.name))
                         .with_code("EILSEQ")
                         .with("path", decoder.path.as_str())
                 })
             })
-            .await?
+            .await?;
+            FileData::Text(text)
         } else {
             FileData::Bytes(bytes)
-        };
-        let len = match &value {
-            FileData::Text(text) => text.len(),
-            FileData::Bytes(bytes) => bytes.len(),
-            FileData::TooLong(len) => *len,
         };
         drop(held);
         // At most what was held a moment ago: it fits.
@@ -1813,6 +2043,52 @@ impl Grant {
                 .map_err(|e| self.error("write", "ftruncate", e))?;
             file.write_all(&bytes)
                 .map_err(|e| self.error("write", "write", e))
+        })
+        .await
+    }
+
+    /// Writes parts of large files, a part at a time.
+    async fn write_pieces(self, pieces: crate::pieces::Pieces) -> Result<(), JsError> {
+        blocking(move || {
+            use std::io::{Read, Write};
+            let file = self
+                .open(true)
+                .and_then(|(dir, relative)| confined::open_file(&dir, &relative, true))
+                .map_err(|e| self.error("write", "open", e))?;
+            let mut file = file.into_std();
+            // Emptying it would lose the bytes there are to write.
+            if pieces
+                .are_in(&file)
+                .map_err(|e| self.error("write", "fstat", e))?
+            {
+                return Err(JsError::Error(format!(
+                    "cannot write `{}`: the bytes to write are parts of this very file",
+                    self.name
+                ))
+                .with_code("EBUSY")
+                .with("syscall", "open")
+                .with("path", self.path.as_str()));
+            }
+            let mut reader = pieces.reader();
+            let mut part = vec![0; crate::pieces::PART.min(pieces.len() as usize)];
+            let mut next = |part: &mut [u8]| {
+                reader.read(part).map_err(|e| {
+                    JsError::Error(format!("cannot write `{}`: {e}", self.name))
+                        .with_code(crate::pieces::error_code(&e))
+                        .with("syscall", "read")
+                        .with("path", self.path.as_str())
+                })
+            };
+            // Before the file is emptied: a source that changed leaves it.
+            let mut read = next(&mut part)?;
+            file.set_len(0)
+                .map_err(|e| self.error("write", "ftruncate", e))?;
+            while read > 0 {
+                file.write_all(&part[..read])
+                    .map_err(|e| self.error("write", "write", e))?;
+                read = next(&mut part)?;
+            }
+            Ok(())
         })
         .await
     }
@@ -1880,7 +2156,7 @@ impl Grant {
 
     async fn unlink(self) -> Result<(), JsError> {
         blocking(move || {
-            self.open(false)
+            self.open_removed()
                 .and_then(|(dir, relative)| {
                     #[cfg(windows)]
                     if self.on_share() {
@@ -1895,7 +2171,7 @@ impl Grant {
 
     async fn rmdir(self) -> Result<(), JsError> {
         blocking(move || {
-            self.open(false)
+            self.open_removed()
                 .and_then(|(dir, relative)| {
                     #[cfg(windows)]
                     if self.on_share() {
@@ -2033,7 +2309,8 @@ impl VirtualGrant {
             .with("path", self.path.as_str())
     }
 
-    async fn read(self, quotas: &Quotas, text: bool) -> Result<Holding<FileData>, JsError> {
+    async fn read(self, sys: &System, text: bool) -> Result<Holding<FileData>, JsError> {
+        let quotas = &sys.quotas;
         use crate::filesystem::{FileOperation as O, FileResponse as R};
         // Reserve before the host allocates file bytes, including concurrent reads.
         let held = quotas
@@ -2648,14 +2925,350 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&temp);
     }
 
+    /// A link goes up from where the link before it leads, not from where its
+    /// text says: `s/../data` is not the `data` beside `s`.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_through_another_and_up_is_kept() {
+        let temp = std::env::temp_dir().join(format!("nsh-kept-up-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        std::fs::create_dir_all(temp.join("a")).unwrap();
+        std::fs::create_dir_all(temp.join("real/sub")).unwrap();
+        let temp = std::fs::canonicalize(&temp).unwrap();
+        let data = temp.join("a/data");
+        std::os::unix::fs::symlink(temp.join("real/sub"), temp.join("a/s")).unwrap();
+        std::os::unix::fs::symlink("s/../data", &data).unwrap();
+        // Before there is a directory it leads to, too.
+        for there in [false, true] {
+            if there {
+                std::fs::create_dir_all(temp.join("real/data/updates")).unwrap();
+                std::fs::write(data.join("updates/a.txt"), "a").unwrap();
+            }
+            for link in ["a/data", "a/s"] {
+                for moved in [false, true] {
+                    assert!(super::is_kept(&data, &temp.join(link), moved), "{link}");
+                }
+            }
+            assert!(super::is_kept(&data, &temp.join("real/data"), true));
+            assert!(super::is_kept(
+                &data,
+                &temp.join("real/data/updates/new"),
+                false
+            ));
+            assert!(!super::is_kept(&data, &temp.join("a/mine"), true));
+            assert!(!super::is_kept(&data, &temp.join("real/data/mine"), true));
+        }
+        // One that leads nowhere but to itself.
+        let odd = temp.join("a/loop");
+        std::os::unix::fs::symlink("loop", &odd).unwrap();
+        assert!(super::is_kept(&odd, &odd, false));
+
+        let mut sys = writable_system(&temp);
+        sys.data_dir = Some(data.clone());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let grant = |path: &str| super::grant(&sys, temp.join(path).to_str().unwrap(), true);
+        for link in ["a/data", "a/s"] {
+            let rename = grant(link).unwrap().rename(grant("a/gone").unwrap());
+            let error = runtime.block_on(rename).unwrap_err();
+            assert_eq!(error.code(), Some("ERR_ACCESS_DENIED"), "{link}: {error:?}");
+            let error = runtime.block_on(grant(link).unwrap().unlink()).unwrap_err();
+            assert_eq!(error.code(), Some("ERR_ACCESS_DENIED"), "{link}: {error:?}");
+        }
+        runtime
+            .block_on(write_file(&sys, &data.join("mine"), b"b"))
+            .unwrap();
+        assert_eq!(std::fs::read(data.join("updates/a.txt")).unwrap(), b"a");
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    /// The prefix of a path that Windows has only with `\\?\`.
+    #[test]
+    fn a_long_prefix_is_the_plain_one() {
+        for (long, plain) in [
+            (r"\\?\C:", "C:"),
+            ("C:", "C:"),
+            (r"\\?\UNC\SERVER\SHARE", r"\\SERVER\SHARE"),
+            (r"\\SERVER\SHARE", r"\\SERVER\SHARE"),
+        ] {
+            assert_eq!(super::plain_prefix(long.into()), plain);
+        }
+    }
+
+    /// macOS has the user's files under the path of their volume, and every file
+    /// below `/.nofollow`, too.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_directory_of_updates_is_known_under_other_roots() {
+        let temp = std::env::temp_dir().join(format!("nsh-kept-roots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        std::fs::create_dir_all(temp.join("data/updates")).unwrap();
+        let data = std::fs::canonicalize(temp.join("data")).unwrap();
+        std::fs::write(data.join("updates/a.txt"), "a").unwrap();
+        let mut sys = writable_system(std::path::Path::new("/"));
+        sys.data_dir = Some(data.clone());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        for root in [
+            "/System/Volumes/Data",
+            "/system/volumes/DATA",
+            "/.nofollow",
+            "/.nofollow/System/Volumes/Data",
+        ] {
+            let again = std::path::Path::new(root).join(data.strip_prefix("/").unwrap());
+            if !again.exists() {
+                // Of a disk that tells case apart, or an older macOS.
+                assert_ne!(root, "/System/Volumes/Data");
+                continue;
+            }
+            let kept = |path: &std::path::Path, moved| super::is_kept(&data, path, moved);
+            assert!(kept(&again.join("updates/new"), false), "{root}");
+            assert!(kept(&again, true) && !kept(&again, false), "{root}");
+            assert!(!kept(&again.join("mine"), true), "{root}");
+            // A data directory named that way is the same.
+            assert!(super::is_kept(&again, &data.join("updates"), false));
+
+            let write = |name: &str| runtime.block_on(write_file(&sys, &again.join(name), b"b"));
+            let error = write("updates/a.txt").unwrap_err();
+            assert_eq!(error.code(), Some("ERR_ACCESS_DENIED"), "{error:?}");
+            if !root.starts_with("/.nofollow") {
+                write("mine").unwrap();
+            }
+        }
+        assert_eq!(std::fs::read(data.join("updates/a.txt")).unwrap(), b"a");
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    /// `/home` of macOS is a link to the directory of that name on the volume of
+    /// the user's files. A data directory below it is the app's to write.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_link_to_its_own_name_on_the_volume_keeps_nothing_else() {
+        let volume = std::path::Path::new("/System/Volumes/Data/home");
+        if std::fs::read_link("/home").ok().as_deref() != Some(volume) {
+            return;
+        }
+        for home in [std::path::Path::new("/home"), volume] {
+            let data = home.join("nsh-nobody/data");
+            for again in [std::path::Path::new("/home"), volume] {
+                let again = again.join("nsh-nobody/data");
+                let kept = |name: &str, moved| super::is_kept(&data, &again.join(name), moved);
+                assert!(!kept("mine", false) && !kept("mine", true), "{data:?}");
+                assert!(kept("updates/new", false) && kept("", true), "{data:?}");
+            }
+        }
+        // The link itself is kept when the data directory is named through it.
+        let updates = super::Updates::of(std::path::Path::new("/home/nsh-nobody/data"));
+        for home in [std::path::Path::new("/home"), volume] {
+            assert!(updates.hold(home, super::Change::Removed), "{home:?}");
+        }
+    }
+
+    /// One that leads only to itself by such a name is kept, as others are.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_link_to_itself_by_another_root_is_kept() {
+        let temp = std::env::temp_dir().join(format!("nsh-kept-self-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        std::fs::create_dir_all(&temp).unwrap();
+        let temp = std::fs::canonicalize(&temp).unwrap();
+        for (name, root) in [("a", "/System/Volumes/Data"), ("b", "/.nofollow")] {
+            let link = temp.join(name);
+            std::os::unix::fs::symlink(format!("{root}{}", link.display()), &link).unwrap();
+            assert!(super::is_kept(&link, &link, false), "{root}");
+        }
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    /// Windows keeps the `\\?\` of a path too long to go without.
+    #[cfg(windows)]
+    #[test]
+    fn the_directory_of_updates_is_known_by_a_long_path() {
+        let temp = std::env::temp_dir().join(format!("nsh-kept-long-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        let data = temp.join("data");
+        let long = |name: &str| {
+            let path = data.join(name).join("a".repeat(150)).join("b".repeat(150));
+            std::fs::create_dir_all(&path).unwrap();
+            path
+        };
+        assert!(super::is_kept(&data, &long("updates"), false));
+        assert!(!super::is_kept(&data, &long("mine"), true));
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    /// What a link of the data directory leads to is known before it is there.
+    #[cfg(unix)]
+    #[test]
+    fn where_a_link_leads_is_kept_when_it_is_made_later() {
+        let temp = std::env::temp_dir().join(format!("nsh-kept-later-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        std::fs::create_dir_all(&temp).unwrap();
+        let temp = std::fs::canonicalize(&temp).unwrap();
+        std::os::unix::fs::symlink("real/data", temp.join("data")).unwrap();
+        let mut sys = writable_system(&temp);
+        sys.data_dir = Some(temp.join("data"));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let write = |name: &str| runtime.block_on(write_file(&sys, &temp.join(name), b"a"));
+        // The first write finds the places, for all of the run.
+        write("first").unwrap();
+        std::fs::create_dir_all(temp.join("real/data/updates")).unwrap();
+        for name in ["real/data/updates/a.txt", "data/updates/a.txt"] {
+            let error = write(name).unwrap_err();
+            assert_eq!(error.code(), Some("ERR_ACCESS_DENIED"), "{name}: {error:?}");
+        }
+        for name in ["real/data/mine", "data/mine", "real/mine"] {
+            write(name).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    /// Runs `script` in PowerShell, `$at` being `at`: whether it succeeded.
+    #[cfg(windows)]
+    fn powershell(script: &str, at: &std::path::Path) -> bool {
+        let script = format!(
+            "$ErrorActionPreference='Stop'; $at='{}'; {script}",
+            at.display()
+        );
+        std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", &script])
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    /// A volume that has no drive letter, mounted in a folder: a data directory on
+    /// it is the app's to write, but for its updates, and the folder stays.
+    /// Making one takes an administrator; without, this is skipped.
+    #[cfg(windows)]
+    #[test]
+    fn a_data_directory_on_a_volume_mounted_in_a_folder_is_writable() {
+        /// Detaches the volume however the test ends.
+        struct Disk(std::path::PathBuf);
+        impl Drop for Disk {
+            fn drop(&mut self) {
+                powershell(
+                    r"Dismount-DiskImage -ImagePath $at\disk.vhdx | Out-Null",
+                    &self.0,
+                );
+                let _ = std::fs::remove_dir(self.0.join("Vol"));
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let temp = std::env::temp_dir().join(format!("nsh-kept-volume-{}", std::process::id()));
+        std::fs::create_dir_all(temp.join("Vol")).unwrap();
+        let disk = Disk(crate::access::canonicalize(&temp).unwrap());
+        let temp = disk.0.as_path();
+        let made = powershell(
+            r#"
+            "create vdisk file=`"$at\disk.vhdx`" maximum=64 type=expandable
+            select vdisk file=`"$at\disk.vhdx`"
+            attach vdisk
+            create partition primary
+            format fs=ntfs quick
+            assign mount=`"$at\Vol`"" | Set-Content -Encoding ascii $at\disk.txt
+            diskpart /s $at\disk.txt | Out-Host
+            exit $LASTEXITCODE"#,
+            temp,
+        );
+        if !made {
+            eprintln!("skipped: no volume could be mounted");
+            return;
+        }
+        let volume = std::fs::read_link(temp.join("Vol")).unwrap();
+        assert!(volume.to_str().unwrap().starts_with(r"\\?\Volume{"));
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        // The name of the folder as the disk has it, and as it may be written.
+        for folder in ["Vol", "vol"] {
+            let data = temp.join(folder).join("data");
+            // Before there is a data directory, too.
+            for there in [false, true] {
+                if there {
+                    std::fs::create_dir_all(data.join("updates")).unwrap();
+                }
+                let kept = |path: &std::path::Path, moved| super::is_kept(&data, path, moved);
+                for moved in [false, true] {
+                    assert!(!kept(&data.join("mine"), moved), "{folder} {there}");
+                    assert!(!kept(&temp.join(r"Vol\other"), moved), "{folder} {there}");
+                    assert!(kept(&data.join(r"updates\a"), moved), "{folder} {there}");
+                    assert!(
+                        kept(&volume.join(r"data\updates\a"), moved),
+                        "{folder} {there}"
+                    );
+                }
+                for above in [data.as_path(), &temp.join("Vol"), temp] {
+                    assert!(kept(above, true) && !kept(above, false), "{folder} {there}");
+                }
+            }
+
+            let mut sys = writable_system(temp);
+            sys.data_dir = Some(data.clone());
+            let of =
+                |path: &std::path::Path| super::grant(&sys, path.to_str().unwrap(), true).unwrap();
+            let write = |path: &std::path::Path| runtime.block_on(of(path).write(b"b".to_vec()));
+            let refused = |result: Result<(), super::JsError>| {
+                let error = result.unwrap_err();
+                assert_eq!(
+                    error.code(),
+                    Some("ERR_ACCESS_DENIED"),
+                    "{folder}: {error:?}"
+                );
+            };
+            refused(write(&data.join(r"updates\a.txt")));
+            refused(runtime.block_on(of(&temp.join(folder)).rmdir()));
+            refused(runtime.block_on(of(&temp.join(folder)).rename(of(&temp.join("gone")))));
+            // As the roots of an app are: the data directory itself, which may be
+            // the folder too.
+            for data in [&data, &temp.join(folder)] {
+                let mut sys = writable_system(data);
+                sys.data_dir = Some(data.clone());
+                let of = |path: &std::path::Path| {
+                    super::grant(&sys, path.to_str().unwrap(), true).unwrap()
+                };
+                runtime.block_on(of(data).mkdir(true, None)).unwrap();
+                let mine = of(&data.join("mine")).write(b"b".to_vec());
+                runtime.block_on(mine).unwrap();
+                let updates = of(&data.join(r"updates\a.txt")).write(b"b".to_vec());
+                refused(runtime.block_on(updates));
+            }
+            assert_eq!(std::fs::read(data.join("mine")).unwrap(), b"b");
+
+            // A junction on the volume is a link as any other.
+            let link = temp.join(r"Vol\link");
+            assert!(powershell(
+                r"New-Item -ItemType Junction -Path $at\link -Target $at\data | Out-Null",
+                &temp.join("Vol"),
+            ));
+            for moved in [false, true] {
+                assert!(super::is_kept(&link, &link, moved));
+                assert!(super::is_kept(&link, &data.join("updates"), moved));
+                assert!(!super::is_kept(&link, &data.join("mine"), moved));
+            }
+            std::fs::remove_dir(&link).unwrap();
+            std::fs::remove_dir_all(&data).unwrap();
+        }
+    }
+
     /// A WSL distribution shows the drive too, under a path of its own.
     #[cfg(windows)]
     #[test]
     fn the_directory_of_updates_is_known_through_a_wsl_mount() {
         use std::path::Path;
 
+        use super::Change;
+
         let updates = super::Updates::of(Path::new(r"C:\nsh-no-such\My App"));
-        let kept = |path: &str, moved| updates.hold(Path::new(path), moved);
+        let kept = |path: &str, moved| {
+            let change = if moved { Change::Moved } else { Change::Made };
+            updates.hold(Path::new(path), change)
+        };
         for path in [
             r"\\wsl$\Ubuntu\mnt\c\nsh-no-such\My App\updates",
             r"\\wsl$\Ubuntu\mnt\c\nsh-no-such\My App\updates\a\b",
@@ -3488,7 +4101,7 @@ pub(crate) mod tests {
         use std::{future::Future, pin::Pin, sync::Arc};
 
         use crate::{
-            element::{JsError, Quotas},
+            element::{JsError, System},
             filesystem::*,
         };
         struct Fake;
@@ -3518,16 +4131,17 @@ pub(crate) mod tests {
                 relative: "note.txt".into(),
                 path: "${dataDir}/note.txt".into(),
             };
-            let quotas = Quotas::default();
-            let value = make().read(&quotas, true).await.unwrap();
-            assert_eq!(value.value, super::FileData::Text("hello".into()));
+            let sys = System::default();
+            let quotas = &sys.quotas;
+            let value = make().read(&sys, true).await.unwrap();
+            assert!(matches!(&value.value, super::FileData::Text(text) if text == "hello"));
             assert_eq!(quotas.held(super::IN_FLIGHT), 5);
             drop(value);
             assert_eq!(quotas.held(super::IN_FLIGHT), 0);
             let held = quotas
                 .reserve(super::IN_FLIGHT, 1, super::MAX_IN_FLIGHT)
                 .unwrap();
-            assert!(make().read(&quotas, false).await.is_err());
+            assert!(make().read(&sys, false).await.is_err());
             drop(held);
             let error = make().stat(false).await.unwrap_err();
             assert_eq!(error.code(), Some("ENOENT"));
@@ -3615,6 +4229,23 @@ pub(crate) mod tests {
     }
 
     use crate::element::{Registry, declarations};
+
+    /// On nshs a file past 64 MiB stays an error, with the same `code`.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn nshs_has_no_bytes_that_are_read_as_they_are_used() {
+        use crate::{
+            element::EngineContext,
+            runtime::{JsEngine, RuntimeInfo},
+        };
+        let on = |engine| {
+            let info = RuntimeInfo::js(engine, None);
+            let _entered = EngineContext::default().with(info).enter();
+            super::reads_as_used()
+        };
+        assert!(on(JsEngine::QuickJs));
+        assert!(!on(JsEngine::Nshs));
+    }
 
     #[test]
     fn the_declarations_keep_node_s_overloads_and_shapes() {

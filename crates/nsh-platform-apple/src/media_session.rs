@@ -119,7 +119,10 @@ impl Session {
 }
 
 fn release_center_if_owner(id: u64) {
-    let released = ACTIVE_CENTER.with(|c| {
+    // `try_with`: also as a session drops, which may be as the thread ends
+    // (a host that exits with its view in a thread local), and a panic in a
+    // drop aborts. The system forgets a process's media session with it.
+    let released = ACTIVE_CENTER.try_with(|c| {
         let mut c = c.borrow_mut();
         if c.owner != id {
             return false;
@@ -128,7 +131,7 @@ fn release_center_if_owner(id: u64) {
         remove_targets(&mut c.targets, true);
         true
     });
-    if released {
+    if released.unwrap_or(false) {
         clear_now_playing();
     }
 }

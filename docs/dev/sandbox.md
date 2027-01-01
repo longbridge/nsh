@@ -134,8 +134,10 @@ trusted: every limit and check is enforced in Rust, never in JS.
   carries `code`, `permission` `"network"` and `resource` the request's or the redirect's URL (`access::Refused`,
   `Host::fetch_refused`). A refused source (image, placeholder, video, web view `src` or `html`) shows nothing (a refused `baseUrl` is dropped and
   the HTML loads without it) and
-  reports `onError` with `code` `ERR_ACCESS_DENIED`, as the platforms report a refused navigation. A `javascript:` address
-  is refused as a web view's source and by `load()` for every app, with or without capabilities
+  reports `onError` with `code` `ERR_ACCESS_DENIED`, as the platforms report a refused navigation, whose event also has
+  the whole `url`. The log names the page or the download a web view refuses by its scheme and host only
+  (`access::shown_url`): a link may carry a one-time token, and packaged desktop apps keep the log in a file. A
+  `javascript:` address is refused as a web view's source and by `load()` for every app, with or without capabilities
   (`access::is_script_address`): it is a script, no page. What has no caller
   to answer (the status bar, a canvas image) only logs. Rust components' calls keep their Rust types: the core's
   checks answer them as the system would with nothing there (an empty clipboard, no picked files, `open_url` `false`)
@@ -165,7 +167,9 @@ trusted: every limit and check is enforced in Rust, never in JS.
   root by cap-std where there is an `O_PATH`, else by `confined::enter` (Apple's platforms). A write creates a root
   that does not exist yet, a read finds nothing in it. Operations on links (`lstat`, `readlink`,
   `exists`, `unlink`, `rename`, `rmdir`) act on the last component itself. Files are opened non-blocking and must be regular files. One VM has at most 1024 operations and
-  64 MiB of file data in flight (`nsh_core::runtime::fs`, counted in the VM's `Quotas`). `${dataDir}`, `${pluginDir}`,
+  64 MiB of file data in flight (`nsh_core::runtime::fs`, counted in the VM's `Quotas`). A file past 64 MiB read as
+  bytes stays open instead, checked once when it is opened, at most 64 of them per VM; its bytes are read from that open
+  file, never by its path again, and what a script writes to them stays in memory (64 MiB per VM). `${dataDir}`, `${pluginDir}`,
   `${homeDir}` and `${cacheDir}` are resolved from trusted host configuration; `${cacheDir}` is the
   directory `nsh_core::cache_dir()` reports, and is unconfigured (so grants nothing) where the app keeps no disk cache:
   the web, or disk caching off. On Windows the root `/` stands for every local drive (`access::fs_roots`, expanded

@@ -98,6 +98,10 @@ pub(super) mod watch {
     /// The back button, for the root view (a window's, a dialog's) an
     /// overlay hearing it is shown in: the platform sends it there first.
     pub(in crate::core) const BACK: u8 = 16;
+    /// Nothing an overlay listens to: a scale watch follows the node or an
+    /// element in it ([`crate::core::Core::note_scale_watched`]). Kept here
+    /// as `Node::prop_bits` has no bit left.
+    pub(in crate::core) const SCALE: u8 = 32;
 }
 
 /// How far from its anchor an overlay whose platform places it may go, for
@@ -804,7 +808,7 @@ impl<M: TextEngine> Core<M> {
         self.overlay_made(key, layout);
         self.sync_reclaim_self(key);
         self.sync_layout_style(key);
-        self.uncull_subtree(key);
+        self.uncull_subtree(key, false);
     }
 
     /// Overlay `key`, a view `position: fixed` made one, is a view again:

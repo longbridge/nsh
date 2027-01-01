@@ -79,7 +79,7 @@ effect Hello, Ann en-US
 3 items | 你好，B | en-US.nothing.there
 1,234,567.891 1.234.567,891
 -12,50 €
-Saturday, December 26, 2026, 3:05:09 PM EST
+Saturday, December 26, 2026 at 3:05:09 PM EST
 2026年12月27日星期日 01:35:09 GMT+5:30
 Samstag, 26. Dezember
 month=Dec,literal= ,day=26

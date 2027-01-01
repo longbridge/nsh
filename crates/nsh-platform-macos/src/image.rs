@@ -49,7 +49,8 @@ use std::{
 };
 
 use dispatch2::{
-    DispatchQoS, DispatchQueue, DispatchQueueGlobalPriority, DispatchTime, GlobalQueueIdentifier,
+    DispatchQoS, DispatchQueue, DispatchQueueGlobalPriority, DispatchRetained, DispatchTime,
+    GlobalQueueIdentifier,
 };
 pub use nsh_core::image::loader::AssetBase;
 use nsh_core::{
@@ -509,6 +510,10 @@ struct SurfacePicture {
     _slot: Arc<SurfaceSlot>,
 }
 
+// SAFETY: an IOSurface may be used from any thread; its pixels are written
+// before it is shown, by the thread that alone holds it.
+unsafe impl Send for SurfacePicture {}
+
 impl SurfacePicture {
     fn width(&self) -> usize {
         self.surface.width()
@@ -847,6 +852,103 @@ fn new_iosurface(
     })
 }
 
+/// Surfaces of pixel buffers that made way for the next one of their view
+/// ([`Previous::retire`]), oldest first, each with its number. The next buffer
+/// of the size is written into one, so that a live picture has two surfaces in
+/// turn: filling new memory takes twice as long. Once nothing shows a spare it
+/// is volatile: it does not count as the app's memory, and the system may take
+/// its pixels.
+struct Spares {
+    made: u64,
+    surfaces: Vec<(u64, SurfacePicture)>,
+}
+
+/// At most this many surfaces wait for a next buffer: one for each live
+/// picture on screen at once.
+const MAX_SPARES: usize = 4;
+
+/// How long a surface may still be on screen after its layer has the next
+/// one: a frame at 60 Hz. The window server may hold it for a few.
+const LEAVES_SCREEN: Duration = Duration::from_millis(17);
+
+/// How long a spare waits for a next buffer.
+const SPARE_WAITS: Duration = Duration::from_secs(1);
+
+static SPARES: Mutex<Spares> = Mutex::new(Spares {
+    made: 0,
+    surfaces: Vec::new(),
+});
+
+fn spares() -> std::sync::MutexGuard<'static, Spares> {
+    SPARES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Spares {
+    /// Takes out the first spare that `is` says yes to.
+    fn take(&mut self, is: impl Fn(u64, &SurfacePicture) -> bool) -> Option<SurfacePicture> {
+        let at = self.surfaces.iter().position(|(n, s)| is(*n, s))?;
+        Some(self.surfaces.remove(at).1)
+    }
+}
+
+/// A spare sRGB surface of this size that nothing shows, to write into. One
+/// that still shows is let go of: new memory takes its place, and buffers that
+/// come faster than frames would pile up spares.
+fn take_spare(width: usize, height: usize) -> Option<SurfacePicture> {
+    let fits = |s: &SurfacePicture| {
+        s.width() == width && s.height() == height && s.color_space == SurfaceColorSpace::Srgb
+    };
+    loop {
+        let surface = spares().take(|_, s| fits(s))?;
+        // Whether its pixels are still there does not matter.
+        let nonvolatile = IOSurfacePurgeabilityState::PurgeableNonVolatile;
+        if surface.free() && surface.purgeable(nonvolatile).is_some() {
+            return Some(surface);
+        }
+    }
+}
+
+/// Keeps `surface`, whose layer has the next picture, for a next buffer.
+fn keep_spare(surface: SurfacePicture) {
+    let (number, oldest) = {
+        let mut spares = spares();
+        spares.made += 1;
+        let number = spares.made;
+        spares.surfaces.push((number, surface));
+        let full = spares.surfaces.len() > MAX_SPARES;
+        (number, full.then(|| spares.surfaces.remove(0)))
+    };
+    drop(oldest);
+    rest_spare(number, SPARE_WAITS);
+}
+
+/// Makes spare `number` volatile once nothing shows it, and frees it after
+/// `left`.
+fn rest_spare(number: u64, left: Duration) {
+    let forget = move || {
+        // Not freed under the lock.
+        let spare = spares().take(|n, _| n == number);
+        drop(spare);
+    };
+    let look = move || {
+        let volatile = IOSurfacePurgeabilityState::PurgeableVolatile;
+        let rests = match spares().surfaces.iter().find(|(n, _)| *n == number) {
+            Some((_, s)) => s.free() && s.purgeable(volatile).is_some(),
+            // A next buffer has it.
+            None => return,
+        };
+        let left = left.saturating_sub(LEAVES_SCREEN);
+        if !rests && !left.is_zero() {
+            rest_spare(number, left);
+        } else if after(left, forget).is_err() {
+            forget();
+        }
+    };
+    if after(LEAVES_SCREEN, look).is_err() {
+        forget();
+    }
+}
+
 /// Converts an eligible 8-bit sRGB / Display P3 `CGImage` into a single
 /// `'BGRA'` `IOSurface`. Returns `None` for ineligible formats (>8 bpc,
 /// float/HDR, custom decode arrays, non-sRGB/P3 color spaces) or on allocation
@@ -913,9 +1015,11 @@ fn surface_from_cg_image(image: &CGImage) -> Option<SurfacePicture> {
     Some(picture)
 }
 
-/// Writes sRGB RGBA pixels directly into a fresh `'BGRA'` `IOSurface`,
-/// swizzling `[R, G, B, A]` → `[B, G, R, A]` row-by-row (and premultiplying
-/// when `premultiply` is true) with no intermediate `CGBitmapContext`.
+/// Writes sRGB RGBA pixels directly into a `'BGRA'` `IOSurface`, swizzling
+/// `[R, G, B, A]` → `[B, G, R, A]` row-by-row (and premultiplying when
+/// `premultiply` is true) with no intermediate `CGBitmapContext`. Opaque rows
+/// need no premultiplying; that is found out as they are copied, so that a
+/// large buffer is read once.
 fn rgba_surface(
     width: usize,
     height: usize,
@@ -927,11 +1031,13 @@ fn rgba_surface(
     if rgba.len() < expected {
         return None;
     }
-    let picture = new_iosurface(width, height, SurfaceColorSpace::Srgb)?;
+    let picture = take_spare(width, height)
+        .or_else(|| new_iosurface(width, height, SurfaceColorSpace::Srgb))?;
     let surface = &picture.surface;
-    // SAFETY: `surface` is freshly allocated and exclusively owned by this
-    // thread. Locking for writing grants exclusive access to `height` rows of
-    // `stride >= row_bytes` bytes, and we unlock before returning.
+    // SAFETY: `surface` is freshly allocated, or a spare nothing else holds, so
+    // this thread alone owns it. Locking for writing grants exclusive access to
+    // `height` rows of `stride >= row_bytes` bytes, and we unlock before
+    // returning.
     let wrote = unsafe {
         if surface.lock(IOSurfaceLockOptions::empty(), std::ptr::null_mut()) != 0 {
             return None;
@@ -939,33 +1045,29 @@ fn rgba_surface(
         let stride = surface.bytes_per_row();
         let ok = if stride >= row_bytes {
             let base = surface.base_address().as_ptr().cast::<u8>();
+            let mut opaque = true;
             for (row, src_row) in rgba[..expected].chunks_exact(row_bytes).enumerate() {
                 let dst_row = std::slice::from_raw_parts_mut(base.add(row * stride), row_bytes);
-                if premultiply {
-                    for (dst, src) in dst_row
-                        .as_chunks_mut::<4>()
-                        .0
-                        .iter_mut()
-                        .zip(src_row.as_chunks::<4>().0)
-                    {
-                        let a = u16::from(src[3]);
-                        dst[0] = ((u16::from(src[2]) * a + 127) / 255) as u8;
-                        dst[1] = ((u16::from(src[1]) * a + 127) / 255) as u8;
-                        dst[2] = ((u16::from(src[0]) * a + 127) / 255) as u8;
-                        dst[3] = src[3];
+                let dst_row = dst_row.as_chunks_mut::<4>().0;
+                let src_row = src_row.as_chunks::<4>().0;
+                if opaque {
+                    let mut alpha = u8::MAX;
+                    for (dst, src) in dst_row.iter_mut().zip(src_row) {
+                        *dst = [src[2], src[1], src[0], src[3]];
+                        alpha &= src[3];
                     }
-                } else {
-                    for (dst, src) in dst_row
-                        .as_chunks_mut::<4>()
-                        .0
-                        .iter_mut()
-                        .zip(src_row.as_chunks::<4>().0)
-                    {
-                        dst[0] = src[2];
-                        dst[1] = src[1];
-                        dst[2] = src[0];
-                        dst[3] = src[3];
+                    if !premultiply || alpha == u8::MAX {
+                        continue;
                     }
+                    // The rows from here on are not copied first.
+                    opaque = false;
+                }
+                for (dst, src) in dst_row.iter_mut().zip(src_row) {
+                    let a = u16::from(src[3]);
+                    dst[0] = ((u16::from(src[2]) * a + 127) / 255) as u8;
+                    dst[1] = ((u16::from(src[1]) * a + 127) / 255) as u8;
+                    dst[2] = ((u16::from(src[0]) * a + 127) / 255) as u8;
+                    dst[3] = src[3];
                 }
             }
             true
@@ -1250,6 +1352,9 @@ pub(crate) fn batch_applied(outer: Option<Vec<NshView>>) {
         if let Some(image) = &state.image {
             image.lease.shown_in_window_of(&view);
             image.placeholder_lease.shown_in_window_of(&view);
+            if let Some(previous) = &image.previous {
+                previous._lease.shown_in_window_of(&view);
+            }
         }
     }
 }
@@ -1309,12 +1414,23 @@ fn rest_after(seen: usize) {
     }
 }
 
-/// Runs `f` on a global queue.
-fn in_background(f: impl FnOnce() + Send + 'static) {
+fn background() -> DispatchRetained<DispatchQueue> {
     DispatchQueue::global_queue(GlobalQueueIdentifier::Priority(
         DispatchQueueGlobalPriority::Default,
     ))
-    .exec_async(f);
+}
+
+/// Runs `f` on a global queue.
+fn in_background(f: impl FnOnce() + Send + 'static) {
+    background().exec_async(f);
+}
+
+/// Runs `f` on a global queue, `delay` from now.
+fn after(
+    delay: Duration,
+    f: impl FnOnce() + Send + 'static,
+) -> Result<(), dispatch2::QueueAfterError> {
+    background().after(DispatchTime::NOW.time(delay.as_nanos() as i64), f)
 }
 
 /// Runs `f` on the main queue.
@@ -1384,8 +1500,9 @@ impl Load {
 impl Drop for Load {
     fn drop(&mut self) {
         if self.ticket.is_some() {
-            WAITING.with_borrow_mut(|w| w.remove(&self.ids.0));
-            PROGRESS.with_borrow_mut(|p| p.remove(&self.ids.1));
+            // `try_with`: the view may drop as the thread ends.
+            let _ = WAITING.try_with(|w| w.borrow_mut().remove(&self.ids.0));
+            let _ = PROGRESS.try_with(|p| p.borrow_mut().remove(&self.ids.1));
         }
     }
 }
@@ -1719,14 +1836,13 @@ fn from_rgba(data: &ImageData) -> Result<Picture, String> {
 
     let (width, height, pixels) = data.rgba().ok_or("not an RGBA image")?;
     let natural = Natural::Pixels(width, height);
-    let opaque = rgba::is_opaque(pixels);
     // Opaque pixels go into a surface too, though an image over the
     // buffer itself needs no copy here: Core Animation would convert and
     // copy that image on the main thread, in the commit that shows it.
-    if let Some(surface) = rgba_surface(width as usize, height as usize, pixels, !opaque) {
+    if let Some(surface) = rgba_surface(width as usize, height as usize, pixels, true) {
         return Ok(Picture::still(Frame::Surface(surface), natural));
     }
-    if opaque {
+    if rgba::is_opaque(pixels) {
         let image = rgba::opaque_image(data).ok_or("cannot make a CGImage")?;
         return Ok(Picture::still(Frame::Image(image), natural));
     }
@@ -2024,6 +2140,39 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
         .detach();
 }
 
+/// Whether `source` is a pixel buffer (`ImageSrc::rgba`): each is an image of
+/// its own, never in memory when it is set, and often a frame of a live
+/// picture.
+fn is_pixels(source: Option<&ImageSource>) -> bool {
+    source
+        .and_then(|s| s.data.as_ref())
+        .is_some_and(|d| d.rgba().is_some())
+}
+
+/// A picture an image view shows in place of its source's.
+struct Previous {
+    picture: Picture,
+    _lease: DisplayLease,
+}
+
+impl Previous {
+    /// Its layer has the next picture: lets go of it off the main thread
+    /// (freeing the surface of a 4K picture takes over a millisecond), and
+    /// keeps its surface for the buffer after that.
+    fn retire(self: Box<Self>) {
+        in_background(move || {
+            let surface = match &*self.picture.frames {
+                [Frame::Surface(surface)] => Some(surface.clone()),
+                _ => None,
+            };
+            drop(self);
+            if let Some(surface) = surface {
+                keep_spare(surface);
+            }
+        });
+    }
+}
+
 /// What an image view shows.
 #[derive(Default)]
 pub(crate) struct ImageState {
@@ -2043,6 +2192,12 @@ pub(crate) struct ImageState {
     lease: DisplayLease,
     /// The source's load running (a first one, or a larger size).
     load: Option<Load>,
+    /// The pixel buffer before this one, which the layer shows until this one
+    /// is ready.
+    previous: Option<Box<Previous>>,
+    /// The first load of an earlier pixel buffer, and its generation: when
+    /// buffers come faster than they load, it still gets to its end.
+    earlier: Option<Box<(u64, ImageSource, Load)>>,
     /// Background stat check refreshing a cached unbundled file.
     refresh: Option<Ticket>,
     /// The longest side the last larger size was asked for with (0 after it
@@ -2057,6 +2212,32 @@ pub(crate) struct ImageState {
     waits: bool,
     /// The surface's key ([`Surface::with_key`]).
     surface: u64,
+}
+
+impl ImageState {
+    /// The source changes to `next`: from one pixel buffer to another, what
+    /// shows stays until the new one is ready, and so does the first load
+    /// that would show something newer. Whether the layer keeps its picture.
+    fn keep_pixels(&mut self, next: Option<&ImageSource>) -> bool {
+        if !is_pixels(next) || !is_pixels(self.source.as_ref()) {
+            self.previous = None;
+            self.earlier = None;
+            return false;
+        }
+        if let Some(picture) = self.image.take() {
+            self.previous = Some(Box::new(Previous {
+                picture,
+                _lease: std::mem::take(&mut self.lease),
+            }));
+        } else if self.earlier.is_none()
+            && let (Some(mut source), Some(load)) = (self.source.take(), self.load.take())
+        {
+            // Only its size is read from here on: the app's pixels go now.
+            source.data = None;
+            self.earlier = Some(Box::new((self.generation, source, load)));
+        }
+        self.previous.is_some()
+    }
 }
 
 /// Sets up an image view.
@@ -2086,6 +2267,8 @@ pub(crate) fn set(
         if same_source && same_look {
             false
         } else {
+            let next = source.filter(|_| !same_source);
+            let kept = image.keep_pixels(next);
             image.generation += 1;
             image.placeholder_epoch += 1;
             image.image = None;
@@ -2097,7 +2280,9 @@ pub(crate) fn set(
             image.placeholder_load = None;
             image.source = source.cloned();
             image.pending = image.source.is_some() || image.options.placeholder.is_some();
-            s.decor_mut().set_image(None, 0.0);
+            if !kept {
+                s.decor_mut().set_image(None, 0.0);
+            }
             true
         }
     };
@@ -2271,7 +2456,7 @@ fn want(view: &NshView) -> (Want, Look) {
 /// Requests the view's image (and placeholder) at its current size.
 fn start(surface: &Rc<Surface>, view: &NshView) {
     let (want, look) = want(view);
-    let (generation, epoch, source, placeholder, events, id) = {
+    let (generation, source, events, id) = {
         let mut guard = view.state_mut();
         let s = &mut *guard;
         let (events, id) = (s.events, s.id);
@@ -2279,19 +2464,7 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
             return;
         };
         image.pending = false;
-        let placeholder = image
-            .options
-            .placeholder
-            .clone()
-            .filter(|_| image.image.is_none() && image.placeholder_load.is_none());
-        (
-            image.generation,
-            image.placeholder_epoch,
-            image.source.clone(),
-            placeholder,
-            events,
-            id,
-        )
+        (image.generation, image.source.clone(), events, id)
     };
     let weak = Weak::from_retained(&Retained::from(&**view as &ViewObj));
     if let Some(source) = source {
@@ -2357,15 +2530,27 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
             start_refresh(surface, view, id, generation, look, request, current_source);
         }
     }
-    // The placeholder, until the image shows.
-    let shown = view
-        .state()
-        .image
-        .as_ref()
-        .is_some_and(|i| i.image.is_some());
-    let Some(placeholder) = placeholder.filter(|_| !shown) else {
-        return;
+    start_placeholder(surface, view, want);
+}
+
+/// Requests the view's placeholder, until its image shows (or the pixel
+/// buffer before it does).
+fn start_placeholder(surface: &Surface, view: &NshView, want: Want) {
+    let (epoch, placeholder) = {
+        let s = view.state();
+        let Some(image) = s.image.as_ref() else {
+            return;
+        };
+        let shown = image.image.is_some() || image.previous.is_some();
+        if shown || image.placeholder_load.is_some() {
+            return;
+        }
+        let Some(placeholder) = image.options.placeholder.clone() else {
+            return;
+        };
+        (image.placeholder_epoch, placeholder)
     };
+    let weak = Weak::from_retained(&Retained::from(&**view as &ViewObj));
     let done = move |result: Result<(Picture, DisplayLease), String>| {
         let Some(view) = weak.load().and_then(|v| NshView::from_ns(&v)) else {
             return;
@@ -2375,11 +2560,9 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
                 {
                     let mut guard = view.state_mut();
                     let s = &mut *guard;
-                    let Some(image) = s
-                        .image
-                        .as_mut()
-                        .filter(|i| i.placeholder_epoch == epoch && i.image.is_none())
-                    else {
+                    let Some(image) = s.image.as_mut().filter(|i| {
+                        i.placeholder_epoch == epoch && i.image.is_none() && i.previous.is_none()
+                    }) else {
                         return;
                     };
                     image.placeholder_lease = lease;
@@ -2665,13 +2848,21 @@ fn loaded(
     mut result: Result<(Picture, DisplayLease), String>,
     waited: bool,
 ) {
-    let (events, id) = {
+    let (events, id, previous) = {
         let mut guard = view.state_mut();
         let s = &mut *guard;
         let (events, id) = (s.events, s.id);
-        let Some(image) = s.image.as_mut().filter(|i| i.generation == generation) else {
+        let Some(image) = s.image.as_mut() else {
             return;
         };
+        if image.generation != generation {
+            drop(guard);
+            return loaded_earlier(view, generation, result);
+        }
+        // A buffer replaces the one on screen at once, with no fade.
+        let previous = image.previous.take();
+        let replaces = previous.is_some();
+        image.earlier = None;
         image.load = None;
         match &mut result {
             Ok((picture, lease)) => {
@@ -2683,19 +2874,25 @@ fn loaded(
                 image.placeholder_load = None;
                 let natural = natural(picture.natural, image.source.as_ref());
                 let fade = match image.options.fade_ms {
-                    Some(ms) if waited && ms > 0.0 => ms as f64 / 1000.0,
+                    Some(ms) if waited && !replaces && ms > 0.0 => ms as f64 / 1000.0,
                     _ => 0.0,
                 };
                 quiet(|| s.decor_mut().set_image(Some((&*picture, natural)), fade));
             }
-            // The placeholder (if any) stays.
+            // The placeholder (if any) stays, the buffer before it does not.
             Err(message) => {
                 let uri = image.source.as_ref().map_or("", |s| &*s.uri);
                 log::warn!("image `{uri}` failed: {message}");
+                if replaces {
+                    s.decor_mut().set_image(None, 0.0);
+                }
             }
         }
-        (events, id)
+        (events, id, previous)
     };
+    if previous.is_some() && result.is_err() {
+        start_placeholder(surface, view, want(view).0);
+    }
     view.changed();
     match &result {
         Ok((picture, _)) if events.contains(EventKind::Load) => surface.event(
@@ -2719,6 +2916,45 @@ fn loaded(
     if result.is_ok() {
         resized(surface, view);
     }
+    if let Some(previous) = previous {
+        previous.retire();
+    }
+}
+
+/// The load of an earlier pixel buffer of `view` ended: its picture shows
+/// until the source's is ready.
+fn loaded_earlier(
+    view: &NshView,
+    generation: u64,
+    result: Result<(Picture, DisplayLease), String>,
+) {
+    {
+        let mut guard = view.state_mut();
+        let s = &mut *guard;
+        let Some(image) = s.image.as_mut() else {
+            return;
+        };
+        let Some(earlier) = image.earlier.take_if(|e| e.0 == generation) else {
+            return;
+        };
+        let Ok((picture, lease)) = result else {
+            return;
+        };
+        lease.shown_by(view);
+        let shown = Box::new(Previous {
+            picture: picture.clone(),
+            _lease: lease,
+        });
+        if let Some(older) = image.previous.replace(shown) {
+            older.retire();
+        }
+        // It shows: the placeholder is no longer needed.
+        image.placeholder_lease = DisplayLease::none();
+        image.placeholder_load = None;
+        let natural = natural(picture.natural, Some(&earlier.1));
+        quiet(|| s.decor_mut().set_image(Some((&picture, natural)), 0.0));
+    }
+    view.changed();
 }
 
 /// The images a picture of `windows` would miss, by URI: those [`missing`]
@@ -2903,6 +3139,207 @@ mod tests {
         };
         loaded(&surface, &view, generation, Err("not found".into()), false);
         assert!(missing(&view).is_empty());
+    }
+
+    #[test]
+    fn a_pixel_buffer_goes_into_the_surface_of_one_nothing_shows() {
+        // The spares are the process's: no image view retires one meanwhile,
+        // and no other test uses these sizes.
+        let _appkit = crate::test_appkit::lock();
+        let buffer = |red: u8, width: u32| {
+            let pixels = [red, 0, 0, 255].repeat(width as usize * 3);
+            from_rgba(&pixel_source(width, 3, pixels.into())).unwrap()
+        };
+        let surface = |picture: &Picture| match &*picture.frames {
+            [Frame::Surface(surface)] => surface.clone(),
+            _ => panic!("not in a surface"),
+        };
+        let retire = |picture: Picture| {
+            let spare = surface(&picture);
+            drop(picture);
+            let id = spare.surface.id();
+            keep_spare(spare);
+            id
+        };
+        let id = |picture: &Picture| surface(picture).surface.id();
+
+        let id_1 = retire(buffer(1, 37));
+        // Not one of another size.
+        let other = buffer(2, 38);
+        assert_ne!(id(&other), id_1);
+        let next = buffer(3, 37);
+        assert_eq!(id(&next), id_1);
+        assert_eq!(
+            rgba(&next.cg_image().unwrap()).2,
+            [3, 0, 0, 255].repeat(37 * 3)
+        );
+        // It is out of the spares while it shows.
+        assert_ne!(id(&buffer(4, 37)), id_1);
+
+        // One still held, as a layer or the window server does, keeps its
+        // pixels.
+        let held = surface(&next);
+        assert_eq!(retire(next), id_1);
+        assert_ne!(id(&buffer(5, 37)), id_1);
+        assert_eq!(rgba(&held.to_cg_image().unwrap()).2[0], 3);
+        drop(held);
+
+        // One that rests is written into as well, and does not wait forever.
+        let id_2 = retire(other);
+        std::thread::sleep(LEAVES_SCREEN * 4);
+        let next = buffer(6, 38);
+        assert_eq!(id(&next), id_2);
+        assert_eq!(
+            rgba(&next.cg_image().unwrap()).2,
+            [6, 0, 0, 255].repeat(38 * 3)
+        );
+        retire(next);
+        let waits = || spares().surfaces.iter().any(|(_, s)| s.width() == 38);
+        assert!(waits());
+        let start = Instant::now();
+        while waits() {
+            assert!(start.elapsed() < SPARE_WAITS * 20);
+            std::thread::sleep(LEAVES_SCREEN);
+        }
+    }
+
+    #[test]
+    fn a_pixel_buffer_shows_until_the_next_one_is_ready() {
+        use nsh_core::{MountItem, ViewKind, geometry::px};
+        use nsh_engine::Environment;
+        use objc2_foundation::ns_string;
+
+        let _appkit = crate::test_appkit::lock();
+        let mtm = crate::test_appkit::marker();
+        let surface = Surface::detached_for_tests(mtm, Environment::default());
+        surface.mounter.borrow_mut().apply(
+            &surface,
+            &MountItem::Create {
+                id: 2,
+                kind: ViewKind::Image,
+            },
+        );
+        let view = surface.mounter.borrow().views.get(&2).cloned().unwrap();
+        view.state_mut().frame.size = size(px(16.0), px(16.0));
+
+        // Loads run, but what they call on the main queue never does here:
+        // the test ends them itself. They do put what they made into the
+        // cache, so each buffer is set once.
+        let made = std::cell::Cell::new(0u8);
+        let buffer = || {
+            made.set(made.get() + 1);
+            let data = pixel_source(1, 1, Arc::from([made.get(), 0, 0, 255]));
+            let picture = from_rgba(&data).unwrap();
+            let source = ImageSource {
+                uri: format!("data:image/png;nsh-key=next-{}", made.get()).into(),
+                data: Some(data),
+                ..Default::default()
+            };
+            (source, picture)
+        };
+        let show = |source: Option<&ImageSource>, options: &ImageOptions| {
+            set(&surface, &view, source, ResizeMode::Stretch, options);
+            // An app's surface is found by its key, and starts it in `set`.
+            start(&surface, &view);
+            view.state().image.as_ref().unwrap().generation
+        };
+        // Sets a new buffer; its load and its picture.
+        let next = |options: &ImageOptions| {
+            let (source, picture) = buffer();
+            (show(Some(&source), options), picture)
+        };
+        let plain = ImageOptions::default();
+        let end = |(generation, picture): &(u64, Picture)| {
+            let result = Ok((picture.clone(), DisplayLease::none()));
+            loaded(&surface, &view, *generation, result, true);
+        };
+        let fail = |generation| loaded(&surface, &view, generation, Err("failed".into()), true);
+        // The picture in the view's layer.
+        let shown = || {
+            let s = view.state();
+            // SAFETY: a plain getter.
+            unsafe { s.decor().unwrap().picture_layer().contents() }
+        };
+        let shows = |(_, picture): &(u64, Picture)| {
+            let object = picture.contents_object();
+            shown().is_some_and(|c| std::ptr::eq(&*c, &*object))
+        };
+
+        let first = next(&plain);
+        assert!(shown().is_none());
+        end(&first);
+        assert!(shows(&first));
+
+        // The last buffer stays while the next one loads, which then takes
+        // its place at once.
+        let fades = ImageOptions {
+            fade_ms: Some(10_000.0),
+            ..Default::default()
+        };
+        let second = next(&fades);
+        assert!(shows(&first));
+        end(&second);
+        assert!(shows(&second));
+        {
+            let s = view.state();
+            let layer = s.decor().unwrap().picture_layer();
+            // SAFETY: querying the layer's animations.
+            assert!(unsafe { layer.animationForKey(ns_string!("fade")) }.is_none());
+        }
+
+        // Buffers that come faster than they load: the first of them still
+        // gets to show, whatever came after it, and the others do not.
+        let (a, b, last) = (next(&plain), next(&plain), next(&plain));
+        assert!(shows(&second));
+        end(&b);
+        assert!(shows(&second));
+        end(&a);
+        assert!(shows(&a));
+        end(&last);
+        assert!(shows(&last));
+        end(&a);
+        assert!(shows(&last));
+
+        // One that fails leaves nothing behind.
+        let failed = next(&plain);
+        assert!(shows(&last));
+        fail(failed.0);
+        assert!(shown().is_none());
+
+        // Its placeholder loads only then.
+        let held = || ImageOptions {
+            placeholder: Some(buffer().0),
+            ..Default::default()
+        };
+        let waits = || {
+            view.state()
+                .image
+                .as_ref()
+                .unwrap()
+                .placeholder_load
+                .is_some()
+        };
+        let first = next(&held());
+        assert!(waits());
+        end(&first);
+        let failed = next(&held());
+        assert!(shows(&first) && !waits());
+        fail(failed.0);
+        assert!(shown().is_none() && waits());
+
+        // Any other change of source clears the view, as it always did.
+        let other = ImageSource {
+            uri: "asset:/missing.png".into(),
+            ..Default::default()
+        };
+        for source in [Some(&other), None] {
+            let last = next(&plain);
+            assert!(shown().is_none());
+            end(&last);
+            assert!(shows(&last));
+            show(source, &plain);
+            assert!(shown().is_none());
+        }
     }
 
     /// `bytes` decoded with its longest side `longest` pixels (0: its own).

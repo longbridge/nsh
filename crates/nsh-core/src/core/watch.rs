@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use rustc_hash::FxHashSet;
 
-use super::{Core, Key, NO_KEY, Positional, prop_bit};
+use super::{Core, Key, NO_KEY, Positional, overlay};
 use crate::{
     Measurement, NodeId, TextEngine,
     element::{
@@ -184,9 +184,10 @@ impl<M: TextEngine> Core<M> {
     /// note stays when the watch ends: a later move then looks once more
     /// than it has to.
     pub(super) fn note_scale_watched(&mut self, mut key: Key) {
-        while key != NO_KEY && self.nodes[key as usize].prop_bits & prop_bit::SCALE_WATCHED == 0 {
+        while key != NO_KEY && self.nodes[key as usize].overlay_watched & overlay::watch::SCALE == 0
+        {
             let node = &mut self.nodes[key as usize];
-            node.prop_bits |= prop_bit::SCALE_WATCHED;
+            node.overlay_watched |= overlay::watch::SCALE;
             key = node.parent;
         }
     }

@@ -58,6 +58,7 @@ impl<M: TextEngine> Core<M> {
             // `application.quitMode` before the app runs).
             quit_mode: None,
             default_quit_mode: crate::desktop::QuitMode::Explicit,
+            updater_restart: false,
             main_window_options: None,
             launch_defaults_applied: false,
             launch_window: None,
@@ -92,6 +93,7 @@ impl<M: TextEngine> Core<M> {
             cull_settled_epoch: u64::MAX,
             cull_settled_reclaim_epoch: u64::MAX,
             cull_settled_holders: Vec::new(),
+            cull_witness: Default::default(),
             cull_walking: false,
             columns: rustc_hash::FxHashMap::default(),
             hit_epoch: 0,

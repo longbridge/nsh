@@ -599,9 +599,7 @@ impl DownloadWatch {
             // SAFETY: a WebView2 call on the live operation.
             let _ = unsafe { self.operation.remove_StateChanged(registration) };
         }
-        WATCHES.with(|watches| {
-            watches.borrow_mut().remove(&self.key);
-        });
+        forget_watch(self.key);
         if let Some(page) = self.page.upgrade() {
             page.download_ended(&self.id);
         }
@@ -622,9 +620,7 @@ impl DownloadWatch {
             let _ = unsafe { self.operation.remove_StateChanged(registration) };
         }
         // The caller holds this watch; the registry no longer needs to.
-        WATCHES.with(|watches| {
-            watches.borrow_mut().remove(&self.key);
-        });
+        forget_watch(self.key);
         if let Some(request) = self.cancel_request.take() {
             self.report(
                 EventKind::WebViewReply,
@@ -2060,7 +2056,8 @@ impl WebItem {
                 && (origin == page || self.allows(url.strip_prefix("blob:").unwrap_or(url), false))
         });
         if !allowed {
-            log::warn!(target: "js", "web view {} capture is refused for a frame of {}, which the web view may not show", media.as_str(), frame.url());
+            let shown = nsh_core::access::shown_url(&frame.url());
+            log::warn!(target: "js", "web view {} capture is refused for a frame of {shown}, which the web view may not show", media.as_str());
         }
         allowed
     }
@@ -2132,7 +2129,8 @@ impl WebItem {
         if long_html_path(url).is_some() {
             return;
         }
-        log::warn!(target: "js", "web view navigation to {url} is not granted");
+        let shown = nsh_core::access::shown_url(url);
+        log::warn!(target: "js", "web view navigation to {shown} is not granted");
         let message = format!("navigation to {url} is not granted");
         self.emitter.emit(EventKind::Error, || {
             EventPayload::Map(vec![
@@ -2261,7 +2259,8 @@ impl WebItem {
                 if url.is_empty() {
                     log::warn!(target: "js", "web view download without a URL is not granted");
                 } else {
-                    log::warn!(target: "js", "web view download from {url} is not granted");
+                    let shown = nsh_core::access::shown_url(&url);
+                    log::warn!(target: "js", "web view download from {shown} is not granted");
                 }
                 // SAFETY: WebView2 calls on the live event.
                 unsafe {
@@ -2406,9 +2405,7 @@ impl WebItem {
         if let Err(error) = unsafe { operation.add_StateChanged(&handler, &mut token) } {
             log::warn!("web view: cannot follow a download: {}", error.message());
             self.active_downloads.borrow_mut().remove(id);
-            WATCHES.with(|watches| {
-                watches.borrow_mut().remove(&watch.key);
-            });
+            forget_watch(watch.key);
             return None;
         }
         watch.registration.set(token);
@@ -5766,6 +5763,13 @@ thread_local! {
     static WATCH_KEYS: Cell<u64> = const { Cell::new(1) };
 }
 
+/// Lets the registry's reference to watch `key` go. A page dropped as its
+/// thread ends may find the registry gone already.
+fn forget_watch(key: u64) {
+    let watch = WATCHES.try_with(|watches| watches.borrow_mut().remove(&key));
+    drop(watch);
+}
+
 /// A key no other watch on this thread uses.
 fn next_watch_key() -> u64 {
     WATCH_KEYS.with(|keys| {
@@ -5914,6 +5918,13 @@ fn preferred_color_scheme(dark: bool) -> COREWEBVIEW2_PREFERRED_COLOR_SCHEME {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_download_stopped_as_its_thread_ends_does_not_panic() {
+        assert!(crate::native::runs_after_thread_value(&WATCHES, || {
+            forget_watch(1)
+        }));
+    }
 
     #[test]
     fn escapes_js_strings() {

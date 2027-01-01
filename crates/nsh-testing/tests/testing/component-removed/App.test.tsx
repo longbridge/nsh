@@ -78,6 +78,17 @@ test("items made anew in an open menu take no focus once the keys moved on", asy
   await app.waitFor("Picks: middle first");
 });
 
+test("items that load after a key opened a menu leave the focus in its filter", async () => {
+  const app = await open("./Loading.tsx", { platform: "macos", clock: {} });
+  await app.keyboard.press("tab");
+  await app.keyboard.press("up");
+  await app.type("id:filter", "a");
+  await app.clock!.runFor(600);
+  await app.waitFor("item last");
+  await app.keyboard.press("b");
+  await app.waitFor("Filter: ab");
+});
+
 test("items that load after a menu opened again leave the focus in its filter", async () => {
   const app = await open("./Loading.tsx", { platform: "macos", clock: {} });
   await app.keyboard.press("tab");

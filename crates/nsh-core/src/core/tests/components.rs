@@ -4841,6 +4841,10 @@ fn a_scale_watch_hears_its_element_leave_and_come_to_another_zoom() {
     core.set_zoom(first, 2.0);
     core.set_zoom(second, 3.0);
     assert_eq!(heard(&mut core), [2.0]);
+    // A view with something watched in it listens to no touch for that.
+    let node = &core.nodes[core.key(pane).unwrap() as usize];
+    assert!(node.overlay_watched & crate::core::overlay::watch::SCALE != 0);
+    assert!(!node.mounted_events().contains(EventKind::Touch));
     // Each on its own, so that no other step tells it.
     put(&mut core, pane, None);
     assert_eq!(heard(&mut core), [1.0]);
@@ -7013,6 +7017,70 @@ fn virtual_lists_drop_rows_that_are_gone() {
         }
     }
     assert!(shown.iter().all(|t| !t.starts_with("failed")), "{shown:?}");
+}
+
+thread_local! {
+    /// What a press in [`SelfRemoving`] read of its row's label, and how
+    /// often the label's run reached its end.
+    static LABELS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    static LABEL_RUNS: Cell<u32> = const { Cell::new(0) };
+}
+
+/// A press on a row removes the last row, then reads a memo of its own row:
+/// one that reads the row's position, then another memo of the row.
+#[component]
+fn SelfRemoving() -> impl IntoElement {
+    let rows = signal(vec!["one", "two", "three"]);
+    list(
+        move || rows.with(Vec::len),
+        move |at| {
+            let suffix = computed(move || format!("/{}", rows.with(Vec::len)));
+            let label = computed(move || {
+                let name = rows.with(|r| r.get(at.index()).copied().unwrap_or("gone"));
+                let label = format!("{name}{}", suffix.get());
+                LABEL_RUNS.set(LABEL_RUNS.get() + 1);
+                label
+            });
+            text(move || label.get())
+                .h(px(40.0))
+                .on_press(move |_: &()| {
+                    rows.update(|r| {
+                        r.pop();
+                    });
+                    LABELS.with_borrow_mut(|l| l.push(label.get()));
+                })
+        },
+    )
+    .estimated_item_size(px(40.0))
+    .flex_1()
+}
+
+/// The memo's run lets its own row go. It stops there; where nothing can
+/// stop it (the web), it goes on to its end, and the page with it.
+#[test]
+fn a_row_that_removes_itself_still_reads_its_memos() {
+    for (finishes, runs) in [(false, 2), (true, 3)] {
+        let mut c = core();
+        c.mount_root(&crate::element::Root::new::<SelfRemoving>(|| ()));
+        crate::reactive::FINISHES_RUNS.set(finishes);
+        let batch = c.commit().unwrap();
+        let last = batch
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::Text { id, text, .. } if text.text == "three/3" => Some(*id),
+                _ => None,
+            })
+            .expect("the last row");
+        let before = LABEL_RUNS.get();
+        c.component_event(last, EventKind::Press, &EventPayload::None);
+        // What it was before the row went.
+        assert_eq!(LABELS.take(), ["three/3"]);
+        // The rows that stay, and this one where it is not stopped.
+        assert_eq!(LABEL_RUNS.get() - before, runs);
+        let _ = c.commit();
+        assert!(c.components.runtime.take_failures().is_empty());
+    }
 }
 
 /// Rows far shorter than estimated.

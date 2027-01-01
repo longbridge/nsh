@@ -330,7 +330,7 @@ impl<M: TextEngine> Core<M> {
         new.parent = parent;
         let marked = new.positional.has(Positional::PLACEMENT);
         // The row is new; an element that came into it may not be.
-        let scale_watched = new.prop_bits & prop_bit::SCALE_WATCHED != 0;
+        let scale_watched = new.overlay_watched & overlay::watch::SCALE != 0;
         self.note_arrival(parent, marked);
         if scale_watched {
             self.scale_watched_linked(new_key);
@@ -580,7 +580,7 @@ impl<M: TextEngine> Core<M> {
         let node = &mut self.nodes[child as usize];
         node.parent = parent;
         // Among its siblings it shows at the scale it did.
-        let scale_watched = from != parent && node.prop_bits & prop_bit::SCALE_WATCHED != 0;
+        let scale_watched = from != parent && node.overlay_watched & overlay::watch::SCALE != 0;
         if from == NO_KEY {
             let marked = node.positional.has(Positional::PLACEMENT);
             self.note_arrival(parent, marked);
@@ -762,10 +762,7 @@ impl<M: TextEngine> Core<M> {
             // (`sync_overlays`).
             if parent_created
                 && !self.nodes[child as usize].is_overlay()
-                && !{
-                    let scope = self.cull_scope(parent);
-                    self.hold_back(scope, child)
-                }
+                && !self.hold_back_in(parent, child)
             {
                 // By the nodes' own ids (the ops may name an alias).
                 let id = self.nodes[child as usize].id;
@@ -939,7 +936,7 @@ impl<M: TextEngine> Core<M> {
         let was_inline = self.nodes[key as usize].inline;
         self.group_readers_linked(key, false);
         // Not deferred, it is put back at once, and that says what changed.
-        if can_defer && self.nodes[key as usize].prop_bits & prop_bit::SCALE_WATCHED != 0 {
+        if can_defer && self.nodes[key as usize].overlay_watched & overlay::watch::SCALE != 0 {
             self.scale_watched_moves(key, self.scale_place(key));
         }
         if !self.window_schemes.is_empty() {
@@ -1373,7 +1370,7 @@ impl<M: TextEngine> Core<M> {
                 around_anchor |= self.anchor_paths.get_mut().contains(c);
             }
         }
-        if node.prop_bits & prop_bit::SCALE_WATCHED != 0 {
+        if node.overlay_watched & overlay::watch::SCALE != 0 {
             self.components
                 .executor
                 .watches
@@ -1383,7 +1380,7 @@ impl<M: TextEngine> Core<M> {
             // A child that stays is out of the tree now.
             for &child in &node.children {
                 let watched = self.nodes.get(child as usize);
-                if watched.is_some_and(|n| n.prop_bits & prop_bit::SCALE_WATCHED != 0) {
+                if watched.is_some_and(|n| n.overlay_watched & overlay::watch::SCALE != 0) {
                     self.scale_watched_moves(child, (0, false));
                 }
             }
