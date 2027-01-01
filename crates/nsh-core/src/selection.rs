@@ -2630,14 +2630,14 @@ fn is_combining_mark(c: char) -> bool {
     )
 }
 
-/// The character of `text` that UTF-16 offset `offset` is at or inside, if
-/// it is a CJK ideograph or kana: its byte index and UTF-16 start.
-fn spaceless_at(text: &str, offset: u32) -> Option<(usize, u32)> {
+/// The character of `text` that UTF-16 offset `offset` is at or inside: its
+/// byte index, its UTF-16 start and itself.
+fn char_at(text: &str, offset: u32) -> Option<(usize, u32, char)> {
     let mut start = 0;
     for (at, c) in text.char_indices() {
         let next = start + c.len_utf16() as u32;
         if next > offset {
-            return is_spaceless_script(c).then_some((at, start));
+            return Some((at, start, c));
         }
         start = next;
     }
@@ -2651,7 +2651,10 @@ fn spaceless_at(text: &str, offset: u32) -> Option<(usize, u32)> {
 fn word_range(text: &str, offset: u32, tokens: bool) -> Range<u32> {
     // Chinese or Japanese: the platform's dictionary word there, if any,
     // before the text's characters are listed. No token has such a character.
-    if let Some((at, start)) = spaceless_at(text, offset)
+    let ascii = text.is_ascii();
+    let found = if ascii { None } else { char_at(text, offset) };
+    if let Some((at, start, c)) = found
+        && is_spaceless_script(c)
         && let Some(word) = crate::words::spaceless_word_at(text, at)
     {
         let start = start - utf16_len(&text[word.start..at]);
@@ -2666,8 +2669,12 @@ fn word_range(text: &str, offset: u32, tokens: bool) -> Range<u32> {
             Some((start, c))
         })
         .collect();
-    let len = utf16_len(text);
-    let offset = snap(text, offset.min(len));
+    // Clamped to the text, and out of a surrogate pair.
+    let offset = match found {
+        Some((_, start, _)) => start,
+        None if ascii => offset.min(text.len() as u32),
+        None => utf16_len(text),
+    };
     let after = chars.partition_point(|&(start, _)| start < offset);
     let is_break = |i: usize| matches!(chars.get(i), Some((_, '\n' | '\r')) | None);
     let index = if is_break(after) {
@@ -3718,7 +3725,9 @@ mod tests {
             }
             found.extend([None, None]);
             for (offset, expected) in (0..).zip(found) {
-                assert_eq!(spaceless_at(text, offset), expected, "{text} at {offset}");
+                let at = char_at(text, offset)
+                    .and_then(|(at, start, c)| is_spaceless_script(c).then_some((at, start)));
+                assert_eq!(at, expected, "{text} at {offset}");
                 if let Some((_, start)) = expected {
                     for tokens in [false, true] {
                         let range = word_range(text, offset, tokens);
