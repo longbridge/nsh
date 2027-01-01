@@ -47,6 +47,9 @@
 //!   its view) or when its view goes, if the app's bar is the one shown:
 //!   with several views, the original comes back as the last bar shown
 //!   comes down.
+//!   A menu set again that differs only in its actions' names, state and
+//!   handlers changes those items and makes none ([`MenuShown`]), the
+//!   tray's menu too.
 //! - Context menus track the mouse in a loop of their own, so they are
 //!   shown from the main queue once the batch is applied, never while it
 //!   is.
@@ -189,6 +192,8 @@ pub(crate) struct Chrome {
     menu: RefCell<Option<Retained<NSMenu>>>,
     /// That menu's items, made again with new labels ([`relabel`]).
     menu_items: RefCell<Option<Arc<[MenuItem]>>>,
+    /// What that menu shows, which a next one only changes ([`MenuShown`]).
+    menu_shown: RefCell<Option<MenuShown>>,
     /// The labels the core translates for this surface's language.
     pub(crate) labels: RefCell<MenuLabels>,
     /// The loads of the icons of that menu, given up with it.
@@ -252,6 +257,7 @@ impl Chrome {
     /// would be another app's actions. Calling it again does nothing.
     pub(crate) fn remove_menu(&self, mtm: MainThreadMarker) {
         self.menu_items.take();
+        self.menu_shown.take();
         self.menu_icons.take();
         let Some(bar) = self.menu.take() else {
             return;
@@ -2085,7 +2091,7 @@ fn relabel(surface: &Surface, labels: &MenuLabels) {
             app.mainMenu()
                 .is_some_and(|m| own.as_ref().is_some_and(|own| *own == m))
         };
-        let (bar, windows, loads) = menu_bar(surface, &items);
+        let (bar, windows, loads) = menu_bar(surface, full_menus(surface, &items));
         if shown {
             app.setMainMenu(Some(&bar));
             app.setWindowsMenu(windows.as_deref());
@@ -2207,6 +2213,134 @@ pub(crate) fn icon_image(icon: &crate::image::MenuIcon, side: Points) -> Retaine
     image
 }
 
+/// What [`build_menu`] made besides the menu.
+#[derive(Default)]
+struct Made {
+    /// The items of the menu's and its submenus' actions, in order.
+    actions: Vec<Retained<NSMenuItem>>,
+    /// The loads of the icons, which their owner gives up with the menu.
+    loads: Vec<crate::image::Load>,
+}
+
+/// What a menu bar or the tray's menu shows: its items as they were made,
+/// and the AppKit items of its actions, in order.
+pub(crate) struct MenuShown {
+    items: Vec<MenuItem>,
+    actions: Vec<Retained<NSMenuItem>>,
+}
+
+impl MenuShown {
+    /// Changes the items that differ in `items`, where that is only what
+    /// actions are called, whether they can be chosen and are checked, and
+    /// the ids they report, which are new each time the app sets its menu.
+    /// Otherwise changes nothing and returns false. AppKit looks up the
+    /// system's shortcuts for each item made, so an app that checks one of
+    /// many items would wait for all of them.
+    pub(crate) fn update(&mut self, surface: &Surface, items: &[MenuItem]) -> bool {
+        if !same_menu(&self.items, items) {
+            return false;
+        }
+        let (mut old, mut new) = (Vec::new(), Vec::new());
+        actions(&self.items, &mut old);
+        actions(items, &mut new);
+        for ((old, new), ns) in old.into_iter().zip(new).zip(&self.actions) {
+            let chosen = sel!(menuItemChosen:);
+            let action = selector(new, chosen);
+            if selector(old, chosen) != action {
+                // SAFETY: as in [`build_menu`], which also says why the
+                // target may be unretained.
+                unsafe {
+                    ns.setAction(action);
+                    if action == Some(chosen) {
+                        ns.setTarget(Some(&target(surface)));
+                    } else {
+                        ns.setTarget(None);
+                    }
+                }
+            }
+            if old.label != new.label {
+                let title = title(new, &surface.chrome.labels.borrow());
+                ns.setTitle(&NSString::from_str(&title));
+            }
+            if old.id != new.id {
+                ns.setTag(new.id as isize);
+            }
+            if old.checked != new.checked {
+                ns.setState(new.checked.unwrap_or(false).into());
+            }
+        }
+        self.items = items.to_vec();
+        true
+    }
+}
+
+/// Whether `a` and `b` differ at most in what [`MenuShown::update`] changes.
+/// Not where an item with a role is enabled or disabled: AppKit titles it
+/// while it has the role's action, and the Services menu goes by that.
+fn same_menu(a: &[MenuItem], b: &[MenuItem]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(a, b)| match (a, b) {
+            (MenuItem::Action(a), MenuItem::Action(b)) => {
+                (a.role.is_none() || a.enabled == b.enabled)
+                    && *a
+                        == MenuAction {
+                            id: a.id,
+                            label: a.label.clone(),
+                            enabled: a.enabled,
+                            checked: a.checked,
+                            ..b.clone()
+                        }
+            }
+            (
+                MenuItem::Submenu {
+                    label,
+                    enabled,
+                    items,
+                    icon,
+                    symbol,
+                    subtitle,
+                    inline,
+                },
+                MenuItem::Submenu {
+                    label: label_b,
+                    enabled: enabled_b,
+                    items: items_b,
+                    icon: icon_b,
+                    symbol: symbol_b,
+                    subtitle: subtitle_b,
+                    inline: inline_b,
+                },
+            ) => {
+                (label, enabled, icon, symbol, subtitle, inline)
+                    == (label_b, enabled_b, icon_b, symbol_b, subtitle_b, inline_b)
+                    && same_menu(items, items_b)
+            }
+            (MenuItem::Separator, MenuItem::Separator) => true,
+            _ => false,
+        })
+}
+
+/// The actions of `items` and their submenus, in order.
+fn actions<'a>(items: &'a [MenuItem], out: &mut Vec<&'a MenuAction>) {
+    for item in items {
+        match item {
+            MenuItem::Action(action) => out.push(action),
+            MenuItem::Submenu { items, .. } => actions(items, out),
+            MenuItem::Separator => {}
+        }
+    }
+}
+
+/// What the item of `action` sends: `chosen` when the app is told.
+fn selector(action: &MenuAction, chosen: Sel) -> Option<Sel> {
+    match action.role {
+        _ if !action.enabled => Some(disabled()),
+        Some(role) => Some(role_action(role)),
+        None if action.id != 0 => Some(chosen),
+        None => None,
+    }
+}
+
 #[derive(Clone, Copy)]
 enum MenuDispatch<'a> {
     Surface,
@@ -2221,7 +2355,24 @@ pub(crate) fn menu(
     items: &[MenuItem],
     loads: &mut Vec<crate::image::Load>,
 ) -> Retained<NSMenu> {
-    build_menu(surface, title, items, loads, MenuDispatch::Surface)
+    menu_shown(surface, title, items, loads).0
+}
+
+/// [`menu`], and what it shows, for its next update.
+pub(crate) fn menu_shown(
+    surface: &Surface,
+    title: &str,
+    items: &[MenuItem],
+    loads: &mut Vec<crate::image::Load>,
+) -> (Retained<NSMenu>, MenuShown) {
+    let mut made = Made::default();
+    let menu = build_menu(surface, title, items, &mut made, MenuDispatch::Surface);
+    loads.append(&mut made.loads);
+    let shown = MenuShown {
+        items: items.to_vec(),
+        actions: made.actions,
+    };
+    (menu, shown)
 }
 
 /// A popup or context menu of `items`, titled `title`, whose chosen item
@@ -2235,7 +2386,15 @@ pub(crate) fn popup_menu(
     let target = PopupMenuTarget::alloc(surface.mtm).set_ivars(Cell::new(0));
     // SAFETY: NSObject's initializer.
     let target: Retained<PopupMenuTarget> = unsafe { msg_send![super(target), init] };
-    let menu = build_menu(surface, title, items, loads, MenuDispatch::Popup(&target));
+    let mut made = Made::default();
+    let menu = build_menu(
+        surface,
+        title,
+        items,
+        &mut made,
+        MenuDispatch::Popup(&target),
+    );
+    loads.append(&mut made.loads);
     (menu, target)
 }
 
@@ -2248,7 +2407,7 @@ fn build_menu(
     surface: &Surface,
     title: &str,
     items: &[MenuItem],
-    loads: &mut Vec<crate::image::Load>,
+    made: &mut Made,
     dispatch: MenuDispatch<'_>,
 ) -> Retained<NSMenu> {
     let mtm = surface.mtm;
@@ -2272,12 +2431,7 @@ fn build_menu(
                     .as_ref()
                     .map(key_equivalent)
                     .unwrap_or_else(|| (String::new(), NSEventModifierFlags::empty()));
-                let selector = match action.role {
-                    _ if !action.enabled => Some(disabled()),
-                    Some(role) => Some(role_action(role)),
-                    None if action.id != 0 => Some(chosen_sel),
-                    None => None,
-                };
+                let selector = selector(action, chosen_sel);
                 // SAFETY: the actions are AppKit's standard ones (sent down
                 // the responder chain) or the target's own.
                 let ns = unsafe {
@@ -2318,9 +2472,10 @@ fn build_menu(
                     &ns,
                     action.icon.as_ref(),
                     action.symbol.as_deref(),
-                    loads,
+                    &mut made.loads,
                 );
                 menu.addItem(&ns);
+                made.actions.push(ns);
                 last_separator = false;
             }
             MenuItem::Submenu {
@@ -2334,9 +2489,15 @@ fn build_menu(
             } => {
                 // Inline sections are expanded in the core / nsh-js before
                 // any menu reaches the desktops.
-                let ns = holder(surface, label, *enabled, items, loads, dispatch);
+                let ns = holder(surface, label, *enabled, items, made, dispatch);
                 set_subtitle(&ns, subtitle.as_deref());
-                set_icon(surface, &ns, icon.as_ref(), symbol.as_deref(), loads);
+                set_icon(
+                    surface,
+                    &ns,
+                    icon.as_ref(),
+                    symbol.as_deref(),
+                    &mut made.loads,
+                );
                 menu.addItem(&ns);
                 last_separator = false;
             }
@@ -2361,10 +2522,10 @@ fn holder(
     label: &str,
     enabled: bool,
     items: &[MenuItem],
-    loads: &mut Vec<crate::image::Load>,
+    made: &mut Made,
     dispatch: MenuDispatch<'_>,
 ) -> Retained<NSMenuItem> {
-    let sub = build_menu(surface, label, items, loads, dispatch);
+    let sub = build_menu(surface, label, items, made, dispatch);
     // SAFETY: an item with no action (or one nothing answers, which
     // disables it), holding the submenu.
     let ns = unsafe {
@@ -2403,7 +2564,21 @@ fn set_menu(surface: &Surface, items: Option<Arc<[MenuItem]>>) {
         }
     });
     *surface.chrome.menu_items.borrow_mut() = Some(items.clone());
-    let (bar, windows, loads) = menu_bar(surface, &items);
+    let menus = full_menus(surface, &items);
+    let up = {
+        let own = surface.chrome.menu.borrow();
+        own.is_some() && app.mainMenu() == *own
+    };
+    // The title in the bar is that of an action without a menu around it.
+    let titled = menus.iter().all(|m| !matches!(m, MenuItem::Action(_)));
+    if up
+        && titled
+        && let Some(shown) = surface.chrome.menu_shown.borrow_mut().as_mut()
+        && shown.update(surface, &menus)
+    {
+        return;
+    }
+    let (bar, windows, loads) = menu_bar(surface, menus);
     app.setMainMenu(Some(&bar));
     // AppKit lists the open windows at the end of the Window menu.
     app.setWindowsMenu(windows.as_deref());
@@ -2412,24 +2587,28 @@ fn set_menu(surface: &Surface, items: Option<Arc<[MenuItem]>>) {
     *surface.chrome.menu_icons.borrow_mut() = loads;
 }
 
-/// The app's menu bar of `items`, its Window menu, and the loads of their
-/// icons.
+/// The app's menus (`items`), completed with the standard app, Edit and
+/// Window menus the app left out, titled and with their roles' shortcuts.
+fn full_menus(surface: &Surface, items: &[MenuItem]) -> Vec<MenuItem> {
+    let mut menus = nsh_core::desktop::menu_bar(items, true);
+    surface.chrome.labels.borrow().title_menus(&mut menus);
+    with_role_shortcuts(&mut menus);
+    menus
+}
+
+/// The app's menu bar of `menus` ([`full_menus`]), its Window menu, and the
+/// loads of their icons.
 fn menu_bar(
     surface: &Surface,
-    items: &[MenuItem],
+    menus: Vec<MenuItem>,
 ) -> (
     Retained<NSMenu>,
     Option<Retained<NSMenu>>,
     Vec<crate::image::Load>,
 ) {
-    // The app's menu, completed with the standard app, Edit and Window
-    // menus the app left out.
-    let mut menus = nsh_core::desktop::menu_bar(items, true);
-    surface.chrome.labels.borrow().title_menus(&mut menus);
-    with_role_shortcuts(&mut menus);
     let items = &menus;
     let bar = NSMenu::new(surface.mtm);
-    let mut loads = Vec::new();
+    let mut made = Made::default();
     let window_menu = MenuItem::window_menu(items);
     let mut windows_menu = None;
     for (index, item) in items.iter().enumerate() {
@@ -2453,7 +2632,7 @@ fn menu_bar(
             &label,
             enabled,
             &sub_items,
-            &mut loads,
+            &mut made,
             MenuDispatch::Surface,
         );
         if window_menu == Some(index) {
@@ -2462,7 +2641,11 @@ fn menu_bar(
         bar.addItem(&ns);
     }
     add_services(surface.mtm, &bar);
-    (bar, windows_menu, loads)
+    *surface.chrome.menu_shown.borrow_mut() = Some(MenuShown {
+        items: menus,
+        actions: made.actions,
+    });
+    (bar, windows_menu, made.loads)
 }
 
 /// Gives each role item of `items` that has no shortcut its standard one
