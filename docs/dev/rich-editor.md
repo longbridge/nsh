@@ -278,6 +278,8 @@ A mounted block far from the viewport can have no layout either: the core render
 as it comes near (`unlaid_rect`). Both requests then go to an estimate first, a few times at most, and to the exact
 place once the text is laid out; after a second without a layout the request is dropped, so it cannot move the view later.
 Selection reveal uses the preceding block's end, where a node selection's head can fall.
+An app's node view is rendered in the commit after the one that places its node. A request made in the same turn (an
+image and a paragraph inserted, then `scrollIntoView`) waits for the layout of that commit (`answer_brings_views`).
 
 Input (`controller.rs`): as the code `Editor`, an invisible native input at the caret (the sink) takes typed text
 and input methods. The sink is the editor's one stop of Tab; the content box takes the pointer only

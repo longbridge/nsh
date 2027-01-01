@@ -276,6 +276,42 @@ fn Mention(props: MentionProps) -> impl IntoElement {
     }))
 }
 
+thread_local! {
+    /// What [`Watched`] heard after each answer of the app's.
+    static BROUGHT_VIEWS: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A render whose component waits until the app's answers bring no views.
+#[component]
+fn Watched(props: MentionProps) -> impl IntoElement {
+    fn heard() {
+        let views = crate::element::answer_brings_views();
+        BROUGHT_VIEWS.with(|b| b.borrow_mut().push(views));
+        if views {
+            after_answer(heard);
+        }
+    }
+    after_answer(heard);
+    view().child(dynamic(move || -> Option<Rendered> {
+        let render = props.render_item.get()?;
+        Some(render.render("a", "Ann".to_owned()))
+    }))
+}
+
+/// The app's answer to a render makes its content: a closure after the
+/// answer runs before it is laid out, and can tell.
+#[test]
+fn an_answer_says_that_it_brings_views() {
+    BROUGHT_VIEWS.with(|b| b.borrow_mut().clear());
+    let brought = || BROUGHT_VIEWS.with(|b| b.borrow().clone());
+    let (mut c, _) = core_with_mention::<Watched>(&[]);
+    assert_eq!(brought(), [true]);
+    assert!(asked(&mut c).is_empty());
+    c.commit();
+    assert_eq!(brought(), [true, false]);
+    assert!(!c.has_due_answers());
+}
+
 /// A [`Mention`] in a box of the component's own (as `TextView` places an
 /// image's, which takes its press).
 #[component]

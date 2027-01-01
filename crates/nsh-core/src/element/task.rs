@@ -674,6 +674,9 @@ struct Answers {
     /// Their events went to JS: they run in the next commit, by when JS has
     /// handled them and its ops are applied.
     due: Vec<AfterAnswer>,
+    /// Whether JS was asked for views with the events of those due
+    /// ([`super::answer_brings_views`]).
+    views: bool,
 }
 
 /// A closure of [`super::after_answer`] or [`super::after_render`] and the
@@ -970,13 +973,31 @@ impl Executor {
         self.answers.borrow_mut().waiting.push(answer);
     }
 
-    /// The events emitted so far go to JS: what waited for them is due.
-    pub(crate) fn hand_answers(&self) {
+    /// The events emitted so far, `events`, go to JS: what waited for them
+    /// is due.
+    pub(crate) fn hand_answers(&self, events: &[super::JsEvent]) {
+        use super::JsEvent::{Children, Render, Rows};
         let mut answers = self.answers.borrow_mut();
-        let Answers { waiting, due } = &mut *answers;
+        let Answers {
+            waiting,
+            due,
+            views,
+        } = &mut *answers;
         if !waiting.is_empty() {
             due.append(waiting);
+            *views = events.iter().any(|event| {
+                matches!(
+                    event,
+                    Render { .. } | Rows(_) | Children { wanted: true, .. }
+                )
+            });
         }
+    }
+
+    /// Whether JS was asked for views with the events of the closures
+    /// running ([`super::answer_brings_views`]).
+    pub(crate) fn answer_brings_views(&self) -> bool {
+        self.answers.borrow().views
     }
 
     /// Whether closures wait for the next commit to run.

@@ -2266,6 +2266,16 @@ pub fn after_answer(f: impl FnOnce() + 'static) {
     });
 }
 
+/// In an [`after_answer`] closure: whether the app was asked for views along
+/// with the events the closure waited for (what a [`super::Renderer`]
+/// renders, lazy children, rows). JS has made them by now, and the commit
+/// that is starting lays them out: a closure that reads the layout waits for
+/// the next one.
+#[doc(hidden)]
+pub fn answer_brings_views() -> bool {
+    executor().answer_brings_views()
+}
+
 /// Runs `f`, with no owner, once the components of the commit being made
 /// (the one in progress, else the next) have rendered, before its batch
 /// goes out: after every view the update made or took down, so `f` sees the

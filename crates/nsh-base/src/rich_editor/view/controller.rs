@@ -18,7 +18,7 @@ use std::{
 
 use nsh_core::{
     EventPayload, PayloadValue,
-    element::KeyBindingHandle,
+    element::{KeyBindingHandle, answer_brings_views},
     keymap::{Modifiers, When},
     platform::Os,
     prelude::*,
@@ -5863,7 +5863,14 @@ impl Rv {
                     wait.queued_epoch = 0;
                     rv.scroll_wait.set(wait);
                 }
-                if wait.epoch == target {
+                if wait.epoch != target {
+                    return;
+                }
+                // An app's node view is rendered after the commit that places
+                // it, and moves what is below it as it is laid out.
+                if answer_brings_views() {
+                    rv.schedule_scroll(false);
+                } else {
                     rv.apply_scroll(false);
                 }
             });

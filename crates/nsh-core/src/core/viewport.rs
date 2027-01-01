@@ -546,7 +546,7 @@ impl<M: TextEngine> Core<M> {
         out.append(&mut self.events);
         // The caller hands them to JS before the next commit: what waits for
         // the app's answer to them runs there ([`crate::element::after_answer`]).
-        self.components.executor.hand_answers();
+        self.components.executor.hand_answers(out);
     }
 
     /// Whether the next commit runs closures that waited for the app's
