@@ -1684,12 +1684,13 @@ impl ListState {
         Some((slot.cell, into))
     }
 
-    /// What shows in the row the viewport's start cuts moved by `by` in it
-    /// ([`Self::cut_cell`]): returns how far to scroll, as
-    /// [`Self::measured`] does.
-    pub(super) fn moved_in_row(&mut self, by: f32) -> f32 {
+    /// [`Self::measured`] for the row the viewport's start cuts, in which what
+    /// shows moved by `by` ([`Self::cut_cell`]): that keeps its place, not the
+    /// row's start. Rows measured after it are judged from there.
+    pub(super) fn measured_cut(&mut self, i: u32, size: f32, by: f32) -> f32 {
+        let scroll = self.measured(i, size) + by;
         self.measured_scroll += by;
-        by
+        scroll
     }
 
     /// Scrolls so item `index` starts `from_top` below the viewport's start

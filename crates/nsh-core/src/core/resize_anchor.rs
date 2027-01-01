@@ -133,25 +133,26 @@ impl<M: TextEngine> Core<M> {
         }
         let (cell, into) = node.list.as_ref()?.cut_cell()?;
         let (anchor, _) = self.first_shown(cell, node, into)?;
-        Some(RowAnchor {
+        let at = self.laid_out_y(cell, anchor)?;
+        // At the row's start, it stays where that does.
+        (at != 0.0).then(|| RowAnchor {
             list: key,
             cell,
             anchor,
             id: self.nodes[anchor as usize].id,
-            at: self.laid_out_y(cell, anchor)?,
+            at,
         })
     }
 
-    /// The cell list `key` keeps a view of in place, if it is one of `cells`,
-    /// and how far that view moved in it with this layout.
+    /// Measures the row list `key` keeps a view of in place, if it is one of
+    /// those `ready` to be: returns how far to scroll, as `ListState::measured`
+    /// does.
     #[cold]
     #[inline(never)]
-    pub(super) fn row_anchor_moved(
-        &mut self,
-        key: Key,
-        mut cells: impl Iterator<Item = Key>,
-    ) -> Option<(Key, f32)> {
-        let i = self.row_anchors.iter().position(|a| a.list == key)?;
+    pub(super) fn keep_in_row(&mut self, key: Key, ready: &[Option<lists::CellGeometry>]) -> f32 {
+        let Some(i) = self.row_anchors.iter().position(|a| a.list == key) else {
+            return 0.0;
+        };
         let RowAnchor {
             cell,
             anchor,
@@ -159,20 +160,24 @@ impl<M: TextEngine> Core<M> {
             at,
             ..
         } = self.row_anchors[i];
+        let Some(row) = ready.iter().flatten().find(|row| row.cell == cell) else {
+            return 0.0;
+        };
         // Waiting for its render, the cell is not measured in this round.
-        if self.awaiting_renders.binary_search(&cell).is_ok() || !cells.any(|c| c == cell) {
-            return None;
+        if self.awaiting_renders.binary_search(&cell).is_ok() {
+            return 0.0;
         }
         let y = (self.nodes.get(anchor as usize))
             .filter(|node| node.id == id)
             .and_then(|_| self.laid_out_y(cell, anchor));
         let Some(y) = y else {
             self.row_anchors.swap_remove(i);
-            return None;
+            return 0.0;
         };
         // A later round of the commit goes on from here.
         self.row_anchors[i].at = y;
-        Some((cell, y - at))
+        let list = self.nodes[key as usize].list.as_mut().expect("list");
+        list.measured_cut(row.index, row.size.height, y - at)
     }
 
     /// The app scrolled list `key`: it no longer keeps what it showed.

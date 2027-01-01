@@ -3,9 +3,9 @@
 use super::*;
 
 pub(super) struct CellGeometry {
-    index: u32,
-    cell: Key,
-    size: taffy::Size<f32>,
+    pub(super) index: u32,
+    pub(super) cell: Key,
+    pub(super) size: taffy::Size<f32>,
     main_at: f32,
 }
 
@@ -497,13 +497,8 @@ impl<M: TextEngine> Core<M> {
             }
         }
 
-        // The row the viewport's start cuts keeps its start as it is measured:
-        // what shows in it keeps its place instead (`resize_anchor.rs`).
-        let keeps_in_row = !self.row_anchors.is_empty();
-        let mut in_row = None;
-        if keeps_in_row {
-            let cells = ready.iter().flatten();
-            in_row = self.row_anchor_moved(key, cells.map(|row| row.cell));
+        if !self.row_anchors.is_empty() {
+            anchor += self.keep_in_row(key, &ready);
         }
         let list = self.nodes[key as usize].list.as_mut().expect("list");
         for row in ready.iter().flatten() {
@@ -511,11 +506,6 @@ impl<M: TextEngine> Core<M> {
             // arrives, even when the cell already has a layout.
             if self.awaiting_renders.binary_search(&row.cell).is_err() {
                 anchor += list.measured(row.index, main_of(row.size));
-                if let Some((cell, moved)) = in_row
-                    && cell == row.cell
-                {
-                    anchor += list.moved_in_row(moved);
-                }
             }
         }
 
@@ -744,7 +734,7 @@ impl<M: TextEngine> Core<M> {
             self.commands.push((id, command));
         }
 
-        if keeps_in_row && (outer_to.is_some() || !scrolls_to.is_empty()) {
+        if !self.row_anchors.is_empty() && (outer_to.is_some() || !scrolls_to.is_empty()) {
             self.forget_row_anchor(key);
         }
 

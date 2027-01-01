@@ -8250,3 +8250,200 @@ fn a_list_keeps_what_it_shows_inside_a_tall_row_through_a_resize() {
         assert_eq!(at, 100.0, "{rows} rows, scrolled by the app");
     }
 }
+
+const PARAGRAPH: &str = "aaaaaaaaaa bbbbbbbbbb cccccccccc dddddddddd";
+
+/// The scroll view of `first`, and the text that starts with `start`.
+fn list_and_text(first: &MountBatch, start: &str) -> (NodeId, NodeId) {
+    let mut items = first.items.iter();
+    let list = items.find_map(|item| match item {
+        MountItem::Create {
+            id,
+            kind: ViewKind::Scroll,
+        } => Some(*id),
+        _ => None,
+    });
+    let text = first.items.iter().find_map(|item| match item {
+        MountItem::Text { id, text, .. } if text.text.starts_with(start) => Some(*id),
+        _ => None,
+    });
+    (list.expect("a list"), text.expect("the text"))
+}
+
+/// Commits what is pending, the platform reporting each scroll it applies.
+fn settle_scrolls<M: TextEngine>(
+    c: &mut Core<M>,
+    platform: &mut ScrollingPlatform,
+    list: NodeId,
+    viewport: f32,
+) {
+    for _ in 0..50 {
+        c.set_scroll_offset(list, point(px(0.0), px(platform.y)), platform.applied);
+        let Some(batch) = c.commit() else { return };
+        platform.apply(&batch, list, viewport);
+    }
+    panic!("the list never settled");
+}
+
+fn words_core() -> Core<AnyEngine> {
+    let engine = WordsEngine {
+        greedy: true,
+        ..WordsEngine::default()
+    };
+    let mut c = Core::any(engine, size_pt(200.0, 100.0));
+    c.set_content_culling(false);
+    c
+}
+
+/// So does a list in a modal that changes size on its own.
+#[test]
+fn a_list_keeps_what_it_shows_inside_a_tall_row_when_its_modal_resizes() {
+    use crate::prelude::*;
+
+    #[component]
+    fn Dialog() -> impl IntoElement {
+        view().child(
+            modal().child(
+                list(1, |_| {
+                    view().children(
+                        (0..60).map(|i| text(format!("{i:02} {PARAGRAPH}")).into_element()),
+                    )
+                })
+                .size_full(),
+            ),
+        )
+    }
+
+    let mut c = words_core();
+    c.mount_root(&crate::element::Root::of::<Dialog>());
+    let mut first = c.commit().unwrap();
+    let modal = first.items.iter().find_map(|item| match item {
+        MountItem::Create {
+            id,
+            kind: ViewKind::Modal,
+        } => Some(*id),
+        _ => None,
+    });
+    let modal = modal.unwrap();
+    c.set_root_size(modal, size_pt(200.0, 100.0), Default::default());
+    while let Some(batch) = c.commit() {
+        first.items.extend(batch.items);
+    }
+    let (list, read) = list_and_text(&first, "40");
+    let mut platform = ScrollingPlatform::default();
+    platform.apply(&first, list, 100.0);
+    platform.y = c.measure(read).unwrap().page.y.0 + 5.0;
+    settle_scrolls(&mut c, &mut platform, list, 100.0);
+    let at = c.measure(read).unwrap().page.y;
+    for width in [150.0, 90.0, 60.0, 200.0] {
+        c.set_root_size(modal, size_pt(width, 100.0), Default::default());
+        platform.apply(&c.commit().unwrap(), list, 100.0);
+        settle_scrolls(&mut c, &mut platform, list, 100.0);
+        assert_eq!(c.measure(read).unwrap().page.y, at, "{width} wide");
+    }
+}
+
+/// A list that follows its end stays there; scrolled up into its last row, it
+/// keeps what it shows.
+#[test]
+fn a_list_that_follows_its_end_keeps_its_place_in_a_tall_row() {
+    use crate::prelude::*;
+
+    #[component]
+    fn Chat() -> impl IntoElement {
+        list(3, |at| {
+            let paragraphs = if at.index() == 2 { 60 } else { 2 };
+            view().children(
+                (0..paragraphs).map(|i| text(format!("{i:02} {PARAGRAPH}")).into_element()),
+            )
+        })
+        .follow_end(px(40.0))
+        .size_full()
+    }
+
+    for at_end in [true, false] {
+        for live in [true, false] {
+            let mut c = words_core();
+            c.mount_root(&crate::element::Root::of::<Chat>());
+            let first = c.commit().unwrap();
+            let (list, read) = list_and_text(&first, "40");
+            let mut platform = ScrollingPlatform::default();
+            platform.apply(&first, list, 100.0);
+            settle_scrolls(&mut c, &mut platform, list, 100.0);
+            platform.y = 0.0;
+            settle_scrolls(&mut c, &mut platform, list, 100.0);
+            platform.y = if at_end {
+                platform.content - 100.0
+            } else {
+                c.measure(read).unwrap().page.y.0 + 5.0
+            };
+            settle_scrolls(&mut c, &mut platform, list, 100.0);
+            let at = c.measure(read).unwrap().page.y;
+            for width in [190.0, 150.0, 90.0, 60.0, 150.0, 200.0] {
+                c.set_resizing(live);
+                c.set_viewport(size_pt(width, 100.0));
+                platform.apply(&c.commit().unwrap(), list, 100.0);
+                settle_scrolls(&mut c, &mut platform, list, 100.0);
+                c.set_resizing(false);
+                settle_scrolls(&mut c, &mut platform, list, 100.0);
+                if at_end {
+                    assert_eq!(platform.y, platform.content - 100.0, "{width} wide");
+                } else {
+                    let now = c.measure(read).unwrap().page.y;
+                    assert_eq!(now, at, "{width} wide, live: {live}");
+                }
+            }
+        }
+    }
+}
+
+/// A list virtualized against the list around it scrolls that one by what its
+/// own rows changed: the outer one does not add the same move again.
+#[test]
+fn a_list_in_a_row_of_a_list_keeps_what_shows_through_a_resize_once() {
+    use crate::prelude::*;
+
+    #[component]
+    fn Nested() -> impl IntoElement {
+        list(3, |_| {
+            view().child(text(PARAGRAPH)).child(
+                list(60, |at| {
+                    text(move || format!("{:02} {PARAGRAPH}", at.index()))
+                })
+                .estimated_item_size(px(32.0))
+                .viewport(crate::ListViewport::Parent),
+            )
+        })
+        .estimated_item_size(px(1950.0))
+        .size_full()
+    }
+
+    let mut c = words_core();
+    c.mount_root(&crate::element::Root::of::<Nested>());
+    let first = c.commit().unwrap();
+    let (list, _) = list_and_text(&first, "00");
+    let mut platform = ScrollingPlatform::default();
+    platform.apply(&first, list, 100.0);
+    settle_scrolls(&mut c, &mut platform, list, 100.0);
+    // Down to row 20 of the first inner list, as a reader gets there.
+    let mut seen = first;
+    while platform.y < 32.0 + 20.0 * 32.0 + 5.0 {
+        platform.y += 45.0;
+        c.set_scroll_offset(list, point(px(0.0), px(platform.y)), platform.applied);
+        while let Some(batch) = c.commit() {
+            platform.apply(&batch, list, 100.0);
+            c.set_scroll_offset(list, point(px(0.0), px(platform.y)), platform.applied);
+            seen.items.extend(batch.items);
+        }
+    }
+    seen.items.reverse();
+    let (_, read) = list_and_text(&seen, "20");
+    let at = c.measure(read).unwrap().page.y.0;
+    for width in [190.0, 150.0, 90.0, 60.0, 150.0, 200.0] {
+        c.set_viewport(size_pt(width, 100.0));
+        settle_scrolls(&mut c, &mut platform, list, 100.0);
+        // The inner list keeps its place to a line of the text above it.
+        let moved = c.measure(read).unwrap().page.y.0 - at;
+        assert!(moved.abs() <= 16.0, "{width} wide: moved by {moved}");
+    }
+}
