@@ -127,6 +127,8 @@ pub(crate) fn command(
             );
             changed.insert("CanPlay", false.to_variant());
             changed.insert("CanPause", false.to_variant());
+            changed.insert("CanGoNext", false.to_variant());
+            changed.insert("CanGoPrevious", false.to_variant());
         }
         s.surface = Some(Rc::downgrade(surface));
         s.control = Some(control.clone());
@@ -143,6 +145,8 @@ pub(crate) fn command(
                 s.actions = *actions;
                 changed.insert("CanPlay", s.actions.play.to_variant());
                 changed.insert("CanPause", s.actions.pause.to_variant());
+                changed.insert("CanGoNext", s.actions.next_track.to_variant());
+                changed.insert("CanGoPrevious", s.actions.previous_track.to_variant());
             }
             _ => {}
         }
@@ -291,6 +295,8 @@ fn player_call(method: &str) {
             "Play" if s.actions.play => MediaSessionAction::Play,
             "Pause" if s.actions.pause => MediaSessionAction::Pause,
             "Stop" if s.actions.stop => MediaSessionAction::Stop,
+            "Next" if s.actions.next_track => MediaSessionAction::NextTrack,
+            "Previous" if s.actions.previous_track => MediaSessionAction::PreviousTrack,
             "PlayPause" => s.actions.toggle(s.playback)?,
             _ => return None,
         };
@@ -333,7 +339,9 @@ fn player_property(property: &str) -> glib::Variant {
             "Rate" | "MinimumRate" | "MaximumRate" | "Volume" => 1.0f64.to_variant(),
             "Metadata" => metadata_variant(s.metadata.as_ref()),
             "Position" => 0i64.to_variant(),
-            "CanGoNext" | "CanGoPrevious" | "CanSeek" => false.to_variant(),
+            "CanGoNext" => s.actions.next_track.to_variant(),
+            "CanGoPrevious" => s.actions.previous_track.to_variant(),
+            "CanSeek" => false.to_variant(),
             "CanPlay" => s.actions.play.to_variant(),
             "CanPause" => s.actions.pause.to_variant(),
             "CanControl" => true.to_variant(),
@@ -467,6 +475,23 @@ mod tests {
             "org.mpris.MediaPlayer2._9lives.instance7"
         );
         assert_eq!(bus_name("", 1), "org.mpris.MediaPlayer2.nsh.instance1");
+    }
+
+    #[test]
+    fn track_properties_follow_registered_handlers() {
+        for (next, previous) in [(true, false), (false, true), (false, false)] {
+            STATE.with(|s| {
+                let mut s = s.borrow_mut();
+                s.actions.set(MediaSessionAction::NextTrack, next);
+                s.actions.set(MediaSessionAction::PreviousTrack, previous);
+            });
+            assert_eq!(player_property("CanGoNext").get::<bool>(), Some(next));
+            assert_eq!(
+                player_property("CanGoPrevious").get::<bool>(),
+                Some(previous)
+            );
+            assert_eq!(player_property("CanSeek").get::<bool>(), Some(false));
+        }
     }
 
     #[test]

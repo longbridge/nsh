@@ -3253,10 +3253,11 @@ impl App {
     }
 
     /// Goes back as the user does (a header's back button, swiping a sheet
-    /// down; in a sheet showing a pushed page, its header's back button).
-    /// A menu, popover or other overlay open in front that listens to
-    /// `onCancel` takes it first. Otherwise the innermost stack of the newest
-    /// modal (else of the screen) pops its top screen, or asks it when it
+    /// down; in a sheet showing a pushed page, its header's back button),
+    /// on the desktops in the window with the keyboard focus. A menu,
+    /// popover or other overlay open in front that listens to `onCancel`
+    /// takes it first. Otherwise the innermost stack of the newest modal
+    /// (else of the screen) pops its top screen, or asks it when it
     /// prevents going back; without one, the newest modal asks to close.
     /// Rejects (`ERR_NSH_TEST_NO_BACK`) when there is nothing to go back from.
     pub async fn back(this: Instance<Self>) -> Result<(), JsError> {

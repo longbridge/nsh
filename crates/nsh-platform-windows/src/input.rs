@@ -251,6 +251,12 @@ pub(crate) enum Cursor {
     /// The arrow.
     #[default]
     Arrow,
+    /// The arrow with a plus.
+    Copy,
+    /// The arrow with a shortcut symbol.
+    Alias,
+    /// The arrow with a menu.
+    ContextMenu,
     /// A hand (`cursor: pointer`: links).
     Hand,
     /// An open hand over something that can be dragged.
@@ -263,6 +269,8 @@ pub(crate) enum Cursor {
     VerticalText,
     /// A crosshair.
     Crosshair,
+    /// A thick plus for selecting cells.
+    Cell,
     /// Four arrows.
     Move,
     /// Not allowed.
@@ -1326,7 +1334,11 @@ pub(crate) fn css_cursor(cursor: nsh_core::Cursor) -> Option<Cursor> {
     use nsh_core::Cursor as C;
     Some(match cursor {
         C::Auto => return None,
-        C::Default | C::ContextMenu | C::Alias | C::Copy | C::Cell => Cursor::Arrow,
+        C::Default => Cursor::Arrow,
+        C::Cell => Cursor::Cell,
+        C::ContextMenu => Cursor::ContextMenu,
+        C::Alias => Cursor::Alias,
+        C::Copy => Cursor::Copy,
         C::Pointer => Cursor::Hand,
         C::Text => Cursor::Text,
         C::VerticalText => Cursor::VerticalText,
@@ -6148,9 +6160,11 @@ mod tests {
         use nsh_core::Cursor as C;
         assert_eq!(css_cursor(C::Auto), None);
         assert_eq!(css_cursor(C::Default), Some(Cursor::Arrow));
-        for cursor in [C::ContextMenu, C::Alias, C::Copy, C::Cell] {
-            assert_eq!(css_cursor(cursor), Some(Cursor::Arrow));
-        }
+        assert_eq!(css_cursor(C::ContextMenu), Some(Cursor::ContextMenu));
+        assert_eq!(css_cursor(C::Alias), Some(Cursor::Alias));
+        assert_eq!(css_cursor(C::Copy), Some(Cursor::Copy));
+        assert_eq!(css_cursor(C::Cell), Some(Cursor::Cell));
+        assert_eq!(css_cursor(C::Crosshair), Some(Cursor::Crosshair));
         assert_eq!(css_cursor(C::AllScroll), Some(Cursor::Move));
         assert_eq!(css_cursor(C::NoDrop), Some(Cursor::NotAllowed));
         assert_eq!(css_cursor(C::Pointer), Some(Cursor::Hand));
