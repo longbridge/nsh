@@ -760,1407 +760,303 @@ fn placeholders_of_absolutely_placed_rows_ask_for_their_rows() {
     }
 }
 
+fn placeholder(c: &mut Core<FakeEngine>, id: NodeId, class: &str) {
+    c.apply(Op::Create { id, tag: Tag::View }).unwrap();
+    c.apply(Op::Placeholder { id }).unwrap();
+    if !class.is_empty() {
+        c.apply(class_op(id, class)).unwrap();
+    }
+}
+
+fn make_row(c: &mut Core<FakeEngine>, id: NodeId, class: &str) {
+    c.apply(Op::Create { id, tag: Tag::View }).unwrap();
+    if !class.is_empty() {
+        c.apply(class_op(id, class)).unwrap();
+    }
+    c.apply(style_op(id, &[("height", StyleValue::Number(44.0))]))
+        .unwrap();
+}
+
+fn swap_row(c: &mut Core<FakeEngine>, slot: usize, old: NodeId, new: NodeId) {
+    assert!(c.replace_placeholder_node_in_place(2, old, new, slot, &mut 0));
+}
+
 #[test]
-fn placeholder_replace_defers_spacing_and_guards_overlay_dirties() {
-    use crate::{
-        StyleValue,
-        ops::{Op, Prop, Tag},
-        style::{Style, StylePatch},
-    };
-
-    let make_style_op = |id: NodeId, pairs: &[(&str, StyleValue<'_>)]| {
-        let mut style = Box::<Style>::default();
-        let mut patch = StylePatch::default();
-        for &(k, v) in pairs {
-            patch.set(&mut style, k, v).unwrap();
-        }
-        Op::SetStyle { id, style, patch }
-    };
-
-    let mut c = core();
-    let parent_id: NodeId = 2;
-    let overlay_host_id: NodeId = 3;
-    let overlay_id: NodeId = 4;
-    let count = 200u32;
-
-    // Parent with `space-y-2` (class) and 200 placeholders; unrelated overlay beside it.
-    let mut ops = vec![
-        Op::Create {
-            id: overlay_host_id,
-            tag: Tag::View,
-        },
-        Op::Insert {
-            parent: ROOT_ID,
-            child: overlay_host_id,
-            before: None,
-        },
-        Op::Create {
-            id: overlay_id,
-            tag: Tag::Overlay,
-        },
-        Op::Insert {
-            parent: overlay_host_id,
-            child: overlay_id,
-            before: None,
-        },
-        Op::Create {
-            id: parent_id,
-            tag: Tag::View,
-        },
-        Op::SetProp {
-            id: parent_id,
-            prop: Prop::Class("space-y-2".into()),
-        },
-        Op::Insert {
-            parent: ROOT_ID,
-            child: parent_id,
-            before: None,
-        },
-    ];
-    let mut placeholders = Vec::with_capacity(count as usize);
-    for i in 0..count {
-        let id = 10 + i;
-        placeholders.push(id);
-        ops.push(Op::Create { id, tag: Tag::View });
-        ops.push(Op::Placeholder { id });
-        ops.push(Op::SetProp {
-            id,
-            prop: Prop::Class("odd:opacity-50".into()),
-        });
-        ops.push(Op::Insert {
-            parent: parent_id,
-            child: id,
-            before: None,
-        });
-    }
-    for op in ops {
-        c.apply(op).unwrap();
-    }
-    while c.commit().is_some() {}
-
-    // Clear dirties and check replacing 40 placeholders with plain rows.
-    assert!(!c.overlay_state.hosts_dirty);
-    assert!(!c.overlay_state.listeners_dirty);
-    c.components.position_work.set(0);
-
-    let parent_key = c.key(parent_id).unwrap();
-    for (i, &old_id) in placeholders.iter().take(40).enumerate() {
-        let new_id = 1_000 + i as NodeId;
-        c.apply(Op::Create {
-            id: new_id,
-            tag: Tag::View,
-        })
-        .unwrap();
-        c.apply(Op::SetProp {
-            id: new_id,
-            prop: Prop::Class("odd:opacity-50".into()),
-        })
-        .unwrap();
-        c.apply(make_style_op(
-            new_id,
-            &[("height", StyleValue::Number(44.0))],
-        ))
-        .unwrap();
-        let mut offset = 0usize;
-        assert!(c.replace_placeholder_node_in_place(parent_id, old_id, new_id, i, &mut offset));
-        assert!(
-            !c.overlay_state.hosts_dirty,
-            "plain placeholder replace must not dirty overlay hosts"
-        );
-        assert!(
-            !c.overlay_state.listeners_dirty,
-            "plain placeholder replace must not dirty overlay listeners"
-        );
-        // Spacing must be deferred to `flush_positions`, not computed synchronously per row.
-        assert_eq!(
-            c.components.position_work.get(),
-            0,
-            "replace_placeholder_node_in_place must queue spacing instead of scanning synchronously"
-        );
-        assert!(
-            c.nodes[parent_key as usize]
-                .positional
-                .has(Positional::SPACING)
-        );
-    }
-    while c.commit().is_some() {}
-
-    // After flush_positions, every replaced row has exact `space-y-2` margin and `odd:` opacity.
-    let first_new = c.key(1_000).unwrap();
-    let second_new = c.key(1_001).unwrap();
-    let third_new = c.key(1_002).unwrap();
-    assert_eq!(
-        c.nodes[first_new as usize].frame.origin.y,
-        px(0.0),
-        "first row has no space-y margin"
-    );
-    assert!(
-        c.nodes[first_new as usize].view_style.opacity < 0.6,
-        "first row (CSS 1st / odd child) receives odd:opacity-50"
-    );
-    assert!(
-        (c.nodes[second_new as usize].view_style.opacity - 1.0).abs() < 1e-4,
-        "second row (CSS 2nd / even child) keeps opacity 1.0"
-    );
-    assert!(
-        c.nodes[third_new as usize].view_style.opacity < 0.6,
-        "third row (CSS 3rd / odd child) receives odd:opacity-50"
-    );
-    assert_eq!(
-        c.nodes[second_new as usize].frame.origin.y,
-        px(52.0),
-        "second row receives space-y-2 (8pt) top margin"
-    );
-    assert_eq!(
-        c.nodes[third_new as usize].frame.origin.y,
-        px(104.0),
-        "third row receives space-y-2 (8pt) top margin"
-    );
-    // Settled 1:1 element list updates each replaced row's position in O(1)
-    // without scanning any siblings.
-    assert_eq!(
-        c.components.position_work.get(),
-        0,
-        "settled 1:1 element list must update replaced rows without scanning siblings"
-    );
-    for i in 0..40usize {
-        let k = c.key(1_000 + i as NodeId).unwrap();
-        assert_eq!(
-            c.nodes[k as usize].position_used,
-            Core::<FakeEngine>::position_at(i, count as usize),
-            "replaced row {i} must carry exact position_used"
-        );
-    }
-
-    // Replacing a placeholder with a row holding an overlay AND an unreclaimable Input
-    // must propagate `subtree_overlays`, `unreclaimable_count`, `reclaim_nodes`, and queue the overlay.
-    let parent_before_overlays = c.nodes[parent_key as usize].subtree_overlays;
-    let parent_before_unrec = c.nodes[parent_key as usize].unreclaimable_count;
-    let parent_before_nodes = c.nodes[parent_key as usize].reclaim_nodes;
-    let rich_row_id: NodeId = 2_000;
-    let rich_input_id: NodeId = 2_001;
-    let rich_overlay_id: NodeId = 2_002;
-    for op in [
-        Op::Create {
-            id: rich_row_id,
-            tag: Tag::View,
-        },
-        Op::Create {
-            id: rich_input_id,
-            tag: Tag::Input,
-        },
-        Op::Insert {
-            parent: rich_row_id,
-            child: rich_input_id,
-            before: None,
-        },
-        Op::Create {
-            id: rich_overlay_id,
-            tag: Tag::Overlay,
-        },
-        Op::Insert {
-            parent: rich_row_id,
-            child: rich_overlay_id,
-            before: None,
-        },
+fn settled_swaps_apply_position_and_spacing_without_scanning_siblings() {
+    for (parent, class, width) in [
+        ("space-y-2", "odd:opacity-50", 640.0),
+        (
+            "@container w-full space-y-2",
+            "odd:opacity-50 @md:w-16",
+            64.0,
+        ),
     ] {
-        c.apply(op).unwrap();
-    }
-    let rich_row_key = c.key(rich_row_id).unwrap();
-    let expected_overlay_delta = c.nodes[rich_row_key as usize].subtree_overlays;
-    let expected_unrec_delta = c.nodes[rich_row_key as usize].unreclaimable_count;
-    let expected_nodes_delta = c.nodes[rich_row_key as usize].reclaim_nodes;
-    assert_eq!(expected_overlay_delta, 1);
-    assert!(expected_unrec_delta >= 1);
-
-    let mut offset = 0usize;
-    assert!(c.replace_placeholder_node_in_place(
-        parent_id,
-        placeholders[40],
-        rich_row_id,
-        40,
-        &mut offset
-    ));
-    assert_eq!(
-        c.nodes[parent_key as usize].subtree_overlays,
-        parent_before_overlays + expected_overlay_delta
-    );
-    assert_eq!(
-        c.nodes[parent_key as usize].unreclaimable_count,
-        parent_before_unrec + expected_unrec_delta
-    );
-    assert_eq!(
-        c.nodes[parent_key as usize].reclaim_nodes,
-        parent_before_nodes + expected_nodes_delta - 1
-    );
-    assert!(
-        c.overlay_state
-            .queued
-            .contains(&c.key(rich_overlay_id).unwrap()),
-        "overlay inside replacement row must be queued"
-    );
-    while c.commit().is_some() {}
-    assert!(
-        c.nodes[c.key(rich_overlay_id).unwrap() as usize]
-            .root
-            .as_ref()
-            .and_then(|r| r.overlay.as_deref())
-            .is_some()
-    );
-    // Explicit anchor targeting the replacement row still wakes listeners.
-    let anchor_overlay_id: NodeId = 2_003;
-    let target_ph = placeholders[41];
-    c.apply(Op::Create {
-        id: anchor_overlay_id,
-        tag: Tag::Overlay,
-    })
-    .unwrap();
-    c.apply(Op::SetProp {
-        id: anchor_overlay_id,
-        prop: Prop::Overlay(crate::ops::OverlayProp::Anchor(
-            crate::overlay::OverlayAnchor::Node(target_ph),
-        )),
-    })
-    .unwrap();
-    c.apply(Op::Insert {
-        parent: overlay_host_id,
-        child: anchor_overlay_id,
-        before: None,
-    })
-    .unwrap();
-    while c.commit().is_some() {}
-    let replacement_id: NodeId = 2_004;
-    c.apply(Op::Create {
-        id: replacement_id,
-        tag: Tag::View,
-    })
-    .unwrap();
-    let mut offset = 0usize;
-    assert!(c.replace_placeholder_node_in_place(
-        parent_id,
-        target_ph,
-        replacement_id,
-        41,
-        &mut offset
-    ));
-    assert!(
-        c.overlay_state.listeners_dirty,
-        "replacing an explicit overlay anchor must dirty overlay listeners"
-    );
-    while c.commit().is_some() {}
-}
-
-/// `cargo test --release -p nsh-core --lib bench_each_placeholder_spacing_and_overlays -- --ignored --nocapture --test-threads=1`
-#[test]
-#[ignore]
-fn bench_each_placeholder_spacing_and_overlays() {
-    use crate::{
-        StyleValue,
-        ops::{Op, Prop, Tag},
-        style::{Style, StylePatch},
-    };
-
-    let make_style_op = |id: NodeId, pairs: &[(&str, StyleValue<'_>)]| {
-        let mut style = Box::<Style>::default();
-        let mut patch = StylePatch::default();
-        for &(k, v) in pairs {
-            patch.set(&mut style, k, v).unwrap();
-        }
-        Op::SetStyle { id, style, patch }
-    };
-
-    let rows = 5_000u32;
-    let overlays = 200u32;
-    let materialize = 40usize;
-    let mut samples = Vec::new();
-    for round in 0..7 {
         let mut c = core();
-        let host_id: NodeId = 2;
-        let parent_id: NodeId = 3;
-        c.apply(Op::Create {
-            id: host_id,
-            tag: Tag::View,
-        })
-        .unwrap();
-        c.apply(Op::Insert {
-            parent: ROOT_ID,
-            child: host_id,
-            before: None,
-        })
-        .unwrap();
-        for i in 0..overlays {
-            let oid = 10 + i;
-            c.apply(Op::Create {
-                id: oid,
-                tag: Tag::Overlay,
-            })
-            .unwrap();
-            c.apply(Op::Insert {
-                parent: host_id,
-                child: oid,
-                before: None,
-            })
-            .unwrap();
-        }
-        c.apply(Op::Create {
-            id: parent_id,
-            tag: Tag::View,
-        })
-        .unwrap();
-        c.apply(Op::SetProp {
-            id: parent_id,
-            prop: Prop::Class("space-y-2".into()),
-        })
-        .unwrap();
-        c.apply(Op::Insert {
-            parent: ROOT_ID,
-            child: parent_id,
-            before: None,
-        })
-        .unwrap();
-        for i in 0..rows {
-            let id = 1_000 + i;
-            c.apply(Op::Create { id, tag: Tag::View }).unwrap();
-            c.apply(Op::Placeholder { id }).unwrap();
-            c.apply(Op::SetProp {
-                id,
-                prop: Prop::Class("odd:opacity-50".into()),
-            })
-            .unwrap();
-            c.apply(Op::Insert {
-                parent: parent_id,
-                child: id,
-                before: None,
-            })
-            .unwrap();
+        c.set_viewport(size_pt(640.0, 480.0));
+        view_with_classes(&mut c, 2, parent);
+        apply(&mut c, add_root_node(3, Tag::Overlay));
+        for id in 10..210 {
+            placeholder(&mut c, id, "odd:opacity-50");
+            c.insert(2, id, None).unwrap();
         }
         while c.commit().is_some() {}
-
-        let start = Instant::now();
-        let mut offset = 0usize;
-        for i in 0..materialize {
-            let old_id = 1_000 + i as NodeId;
-            let new_id = 100_000 + i as NodeId;
-            c.apply(Op::Create {
-                id: new_id,
-                tag: Tag::View,
-            })
-            .unwrap();
-            c.apply(Op::SetProp {
-                id: new_id,
-                prop: Prop::Class("odd:opacity-50".into()),
-            })
-            .unwrap();
-            c.apply(make_style_op(
-                new_id,
-                &[("height", StyleValue::Number(44.0))],
-            ))
-            .unwrap();
-            assert!(c.replace_placeholder_node_in_place(parent_id, old_id, new_id, i, &mut offset));
-        }
-        while c.commit().is_some() {}
-        let elapsed = start.elapsed();
-        if round >= 2 {
-            samples.push(elapsed);
-        }
-    }
-    samples.sort_unstable();
-    let median_us = samples[samples.len() / 2].as_secs_f64() * 1e6;
-    println!(
-        "bench_each_placeholder_spacing_and_overlays (5000 rows, 200 overlays, 40 replaces): median {median_us:.1} us (min {:.1} us)",
-        samples[0].as_secs_f64() * 1e6
-    );
-}
-
-#[test]
-fn placeholder_replace_positional_edge_cases() {
-    use crate::{
-        StyleValue,
-        ops::{Op, Prop, Tag},
-        style::{Style, StylePatch},
-    };
-
-    let make_style_op = |id: NodeId, pairs: &[(&str, StyleValue<'_>)]| {
-        let mut style = Box::<Style>::default();
-        let mut patch = StylePatch::default();
-        for &(k, v) in pairs {
-            patch.set(&mut style, k, v).unwrap();
-        }
-        Op::SetStyle { id, style, patch }
-    };
-
-    // 1. Parent starts with non-positional placeholders only; first replaced row
-    //    introduces `odd:`, and the next settled commit updates in O(1) (`position_work == 0`).
-    {
-        let mut c = core();
-        let parent_id: NodeId = 2;
-        c.apply(Op::Create {
-            id: parent_id,
-            tag: Tag::View,
-        })
-        .unwrap();
-        c.apply(Op::SetProp {
-            id: parent_id,
-            prop: Prop::Class("space-y-2".into()),
-        })
-        .unwrap();
-        c.apply(Op::Insert {
-            parent: ROOT_ID,
-            child: parent_id,
-            before: None,
-        })
-        .unwrap();
-        for i in 0..10u32 {
-            let id = 10 + i;
-            c.apply(Op::Create { id, tag: Tag::View }).unwrap();
-            c.apply(Op::Placeholder { id }).unwrap();
-            c.apply(Op::SetProp {
-                id,
-                prop: Prop::Class("h-5".into()),
-            })
-            .unwrap();
-            c.apply(Op::Insert {
-                parent: parent_id,
-                child: id,
-                before: None,
-            })
-            .unwrap();
-        }
-        while c.commit().is_some() {}
-
-        let r0: NodeId = 100;
-        c.apply(Op::Create {
-            id: r0,
-            tag: Tag::View,
-        })
-        .unwrap();
-        c.apply(Op::SetProp {
-            id: r0,
-            prop: Prop::Class("odd:opacity-50".into()),
-        })
-        .unwrap();
-        c.apply(make_style_op(r0, &[("height", StyleValue::Number(20.0))]))
-            .unwrap();
-        let mut off = 0;
-        assert!(c.replace_placeholder_node_in_place(parent_id, 10, r0, 0, &mut off));
-        while c.commit().is_some() {}
-        assert!(c.nodes[c.key(r0).unwrap() as usize].view_style.opacity < 0.6);
-
-        // Now parent is settled with `settled_len == element_count == 10`.
         c.components.position_work.set(0);
-        let r2: NodeId = 102;
-        c.apply(Op::Create {
-            id: r2,
-            tag: Tag::View,
-        })
-        .unwrap();
-        c.apply(Op::SetProp {
-            id: r2,
-            prop: Prop::Class("odd:opacity-50".into()),
-        })
-        .unwrap();
-        c.apply(make_style_op(r2, &[("height", StyleValue::Number(20.0))]))
-            .unwrap();
-        assert!(c.replace_placeholder_node_in_place(parent_id, 12, r2, 2, &mut off));
+        for i in 0..40 {
+            make_row(&mut c, 300 + i, class);
+            swap_row(&mut c, i as usize, 10 + i, 300 + i);
+        }
+        assert!(!c.overlay_state.hosts_dirty && !c.overlay_state.listeners_dirty);
         while c.commit().is_some() {}
         assert_eq!(c.components.position_work.get(), 0);
-        assert!(c.nodes[c.key(r2).unwrap() as usize].view_style.opacity < 0.6);
-        assert_eq!(
-            c.nodes[c.key(r2).unwrap() as usize].frame.origin.y,
-            px(56.0)
-        );
-    }
-
-    // 2. Non-element `RawText` child makes `settled_len != element_count`;
-    //    slot 1 is element index 0 (`first:` + `odd:`).
-    {
-        let mut c = core();
-        let parent_id: NodeId = 2;
-        c.apply(Op::Create {
-            id: parent_id,
-            tag: Tag::View,
-        })
-        .unwrap();
-        c.apply(Op::Insert {
-            parent: ROOT_ID,
-            child: parent_id,
-            before: None,
-        })
-        .unwrap();
-        c.apply(Op::CreateText {
-            id: 10,
-            text: String::new(),
-        })
-        .unwrap();
-        c.apply(Op::Insert {
-            parent: parent_id,
-            child: 10,
-            before: None,
-        })
-        .unwrap();
-        for i in 0..3u32 {
-            let id = 11 + i;
-            c.apply(Op::Create { id, tag: Tag::View }).unwrap();
-            c.apply(Op::Placeholder { id }).unwrap();
-            c.apply(Op::SetProp {
-                id,
-                prop: Prop::Class("first:opacity-50".into()),
-            })
-            .unwrap();
-            c.apply(Op::Insert {
-                parent: parent_id,
-                child: id,
-                before: None,
-            })
-            .unwrap();
+        for i in 0..40 {
+            let row = &c.nodes[c.key(300 + i).unwrap() as usize];
+            assert_eq!(
+                row.position_used,
+                Core::<FakeEngine>::position_at(i as usize, 200)
+            );
+            assert_eq!(row.view_style.opacity, if i % 2 == 0 { 0.5 } else { 1.0 });
+            assert_eq!(row.frame.origin.y, px(i as f32 * 52.0));
+            assert_eq!(row.frame.size.width, px(width));
         }
-        while c.commit().is_some() {}
-
-        let r0: NodeId = 200;
-        c.apply(Op::Create {
-            id: r0,
-            tag: Tag::View,
-        })
-        .unwrap();
-        c.apply(Op::SetProp {
-            id: r0,
-            prop: Prop::Class("first:opacity-50".into()),
-        })
-        .unwrap();
-        let mut off = 0;
-        assert!(c.replace_placeholder_node_in_place(parent_id, 11, r0, 1, &mut off));
-        while c.commit().is_some() {}
-        let k = c.key(r0).unwrap();
-        assert!(
-            c.nodes[k as usize].view_style.opacity < 0.6,
-            "slot 1 after RawText must be element index 0 (first:)"
-        );
-        assert_eq!(
-            c.nodes[k as usize].position_used,
-            Core::<FakeEngine>::position_at(0, 3)
-        );
-    }
-
-    // 3. Same-commit tail append + replace old-last + replace newly-appended tail.
-    {
-        let mut c = core();
-        let parent_id: NodeId = 2;
-        c.apply(Op::Create {
-            id: parent_id,
-            tag: Tag::View,
-        })
-        .unwrap();
-        c.apply(Op::SetProp {
-            id: parent_id,
-            prop: Prop::Class("space-y-2".into()),
-        })
-        .unwrap();
-        c.apply(Op::Insert {
-            parent: ROOT_ID,
-            child: parent_id,
-            before: None,
-        })
-        .unwrap();
-        for i in 0..4u32 {
-            let id = 10 + i;
-            c.apply(Op::Create { id, tag: Tag::View }).unwrap();
-            c.apply(Op::Placeholder { id }).unwrap();
-            c.apply(Op::SetProp {
-                id,
-                prop: Prop::Class("h-5 last:opacity-50".into()),
-            })
-            .unwrap();
-            c.apply(Op::Insert {
-                parent: parent_id,
-                child: id,
-                before: None,
-            })
-            .unwrap();
-        }
-        while c.commit().is_some() {}
-
-        // Append placeholder 14, then replace both old-last (13) and new-last (14) before commit.
-        c.apply(Op::Create {
-            id: 14,
-            tag: Tag::View,
-        })
-        .unwrap();
-        c.apply(Op::Placeholder { id: 14 }).unwrap();
-        c.apply(Op::SetProp {
-            id: 14,
-            prop: Prop::Class("h-5 last:opacity-50".into()),
-        })
-        .unwrap();
-        c.apply(Op::Insert {
-            parent: parent_id,
-            child: 14,
-            before: None,
-        })
-        .unwrap();
-
-        let r3: NodeId = 300;
-        let r4: NodeId = 301;
-        for id in [r3, r4] {
-            c.apply(Op::Create { id, tag: Tag::View }).unwrap();
-            c.apply(Op::SetProp {
-                id,
-                prop: Prop::Class("last:opacity-50".into()),
-            })
-            .unwrap();
-            c.apply(make_style_op(id, &[("height", StyleValue::Number(20.0))]))
-                .unwrap();
-        }
-        let mut off = 0;
-        assert!(c.replace_placeholder_node_in_place(parent_id, 13, r3, 3, &mut off));
-        assert!(c.replace_placeholder_node_in_place(parent_id, 14, r4, 4, &mut off));
-        while c.commit().is_some() {}
-
-        let k3 = c.key(r3).unwrap();
-        let k4 = c.key(r4).unwrap();
-        assert!((c.nodes[k3 as usize].view_style.opacity - 1.0).abs() < 1e-4);
-        assert!(c.nodes[k4 as usize].view_style.opacity < 0.6);
-        assert!(c.nodes[k3 as usize].spaced());
-        assert!(!c.nodes[k4 as usize].spaced());
-        assert_eq!(c.nodes[k3 as usize].frame.origin.y, px(84.0));
-        assert_eq!(c.nodes[k4 as usize].frame.origin.y, px(112.0));
     }
 }
 
-/// Differential check across random lists of placeholders, rows, non-element
-/// `RawText` children, `PassPosition` wrappers, positional classes
-/// (`first:`, `last:`, `odd:`, `even:`, `only:`), and `space-y-*`, comparing
-/// every committed frame against mounting the exact same list from scratch.
 #[test]
-fn placeholder_replace_matches_fresh_mount_across_random_lists() {
-    use crate::{
-        StyleValue,
-        ops::{Op, Prop, Tag},
-        style::{Style, StylePatch},
-    };
+fn replaced_tail_and_appended_row_settle_together() {
+    let mut c = core();
+    view_with_classes(&mut c, 2, "");
+    placeholder(&mut c, 10, "");
+    c.insert(2, 10, None).unwrap();
+    c.commit();
+    // The first positional row must establish the parent's position cache.
+    make_row(&mut c, 11, "only:opacity-50");
+    swap_row(&mut c, 0, 10, 11);
+    c.commit();
+    let opacity =
+        |c: &Core<FakeEngine>, id| c.nodes[c.key(id).unwrap() as usize].view_style.opacity;
+    assert_eq!(opacity(&c, 11), 0.5);
+    placeholder(&mut c, 12, "");
+    c.insert(2, 12, None).unwrap();
+    c.commit();
+    assert_eq!(opacity(&c, 11), 1.0);
+    placeholder(&mut c, 13, "");
+    c.insert(2, 13, None).unwrap();
+    for (slot, old) in [(1, 12), (2, 13)] {
+        make_row(&mut c, old + 10, "last:opacity-50");
+        swap_row(&mut c, slot, old, old + 10);
+    }
+    c.commit();
+    assert_eq!(opacity(&c, 22), 1.0);
+    assert_eq!(opacity(&c, 23), 0.5);
+}
 
-    const CLASSES: &[&str] = &[
-        "",
-        "odd:opacity-50",
-        "even:opacity-50",
-        "first:opacity-50",
-        "last:opacity-50",
-        "only:opacity-50",
-        "first:mt-4 last:mb-4 odd:opacity-50 even:p-1 only:opacity-25",
-    ];
-    const SIZED_PLACEHOLDER_CLASSES: &[&str] = &[
-        "h-5",
-        "h-5 odd:opacity-50",
-        "h-5 even:opacity-50",
-        "h-5 first:opacity-50",
-        "h-5 last:opacity-50",
-        "h-5 only:opacity-50",
-        "h-5 first:mt-4 last:mb-4 odd:opacity-50 even:p-1 only:opacity-25",
-    ];
-    const SPACES: &[&str] = &["", "space-y-2", "space-y-4"];
+#[test]
+fn replacement_registers_its_subtree_and_releases_an_explicit_anchor() {
+    let mut c = core();
+    c.create(2, Tag::View).unwrap();
+    placeholder(&mut c, 3, "");
+    c.insert(2, 3, None).unwrap();
+    make_row(&mut c, 4, "");
+    for (id, tag) in [(5, Tag::Input), (6, Tag::Overlay)] {
+        c.apply(Op::Create { id, tag }).unwrap();
+        c.insert(4, id, None).unwrap();
+    }
+    apply(&mut c, add_root_node(7, Tag::Overlay));
+    c.apply(overlay_prop(
+        7,
+        crate::OverlayProp::Anchor(crate::overlay::OverlayAnchor::Node(3)),
+    ))
+    .unwrap();
+    // Drain creation work. Keep the parent detached so ensure_created cannot
+    // queue the overlay on the replacement's behalf.
+    while c.commit().is_some() {}
+    let overlay = c.key(6).unwrap();
+    assert!(c.overlay_state.queued.is_empty());
+    assert!(!c.overlay_state.listeners_dirty);
+    swap_row(&mut c, 0, 3, 4);
+    assert!(c.overlay_state.listeners_dirty);
+    assert!(c.overlay_state.queued.contains(&overlay));
+    let parent = &c.nodes[c.key(2).unwrap() as usize];
+    assert_eq!(parent.subtree_overlays, 1);
+    assert_eq!(parent.unreclaimable_count, 1);
+    assert_eq!(parent.reclaim_nodes, 3); // The uncreated overlay is opaque.
+    c.insert(ROOT_ID, 2, None).unwrap();
+    let batch = c.commit().unwrap();
+    assert_eq!(c.overlay(overlay).unwrap().host, Some(ROOT_ID));
+    assert!(inserts(&batch).contains(&(ROOT_ID, 6, None)));
+}
 
-    #[derive(Clone)]
-    enum ChildModel {
-        RawText {
-            id: NodeId,
-        },
-        Placeholder {
-            id: NodeId,
-            class: &'static str,
-        },
-        Row {
-            id: NodeId,
-            class: &'static str,
-            height: f32,
-            pass_child: Option<(NodeId, &'static str)>,
-        },
+#[test]
+fn placeholder_edits_match_fresh_mounts() {
+    use crate::ops::Prop;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Row {
+        Text,
+        Pending,
+        Plain,
+        Styled,
+        Wrapper,
+    }
+    use Row::*;
+    const STYLE: &str = "first:mt-4 last:mb-4 odd:opacity-50 even:p-1 only:opacity-25";
+
+    fn create(c: &mut Core<FakeEngine>, id: NodeId, row: Row, fixed: bool) {
+        match row {
+            Text => c
+                .apply(Op::CreateText {
+                    id,
+                    text: String::new(),
+                })
+                .unwrap(),
+            Pending => placeholder(c, id, if fixed { "h-11" } else { "" }),
+            Plain => make_row(c, id, ""),
+            Styled => make_row(c, id, STYLE),
+            Wrapper => {
+                make_row(c, id, "");
+                c.set_prop(id, Prop::PassPosition(true)).unwrap();
+                views_in(c, &[(id + 1, id, STYLE)]);
+            }
+        }
     }
 
-    impl ChildModel {
-        fn id(&self) -> NodeId {
-            match *self {
-                Self::RawText { id } | Self::Placeholder { id, .. } | Self::Row { id, .. } => id,
-            }
-        }
-    }
-
-    struct Rng(u64);
-    impl Rng {
-        fn next(&mut self) -> u64 {
-            let mut x = self.0;
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            self.0 = x;
-            x
-        }
-        fn range(&mut self, n: usize) -> usize {
-            (self.next() as usize) % n
-        }
-    }
-
-    let make_style_op = |id: NodeId, pairs: &[(&str, StyleValue<'_>)]| {
-        let mut style = Box::<Style>::default();
-        let mut patch = StylePatch::default();
-        for &(k, v) in pairs {
-            patch.set(&mut style, k, v).unwrap();
-        }
-        Op::SetStyle { id, style, patch }
+    let mut seed = 0x9461_5eed_u64;
+    let mut pick = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
     };
-
-    let apply_create = |c: &mut Core<FakeEngine>, item: &ChildModel| match *item {
-        ChildModel::RawText { id } => {
-            c.apply(Op::CreateText {
-                id,
-                text: String::new(),
-            })
-            .unwrap();
-        }
-        ChildModel::Placeholder { id, class } => {
-            c.apply(Op::Create { id, tag: Tag::View }).unwrap();
-            c.apply(Op::Placeholder { id }).unwrap();
-            if !class.is_empty() {
-                c.apply(Op::SetProp {
-                    id,
-                    prop: Prop::Class(class.into()),
-                })
-                .unwrap();
+    for list in 0..300 {
+        // Offscreen placeholders keep a stable estimate for frame comparisons.
+        // Visible placeholders can be requested at different stages of an edit.
+        let fixed = list % 2 == 0;
+        let mount = |space: &str| {
+            let mut c = core();
+            if fixed {
+                apply(&mut c, add_root_node(4, Tag::Scroll));
+                views_in(&mut c, &[(5, 4, "h-[2000px]"), (2, 4, space)]);
+            } else {
+                view_with_classes(&mut c, 2, space);
             }
-        }
-        ChildModel::Row {
-            id,
-            class,
-            height,
-            pass_child,
-        } => {
-            c.apply(Op::Create { id, tag: Tag::View }).unwrap();
-            if !class.is_empty() {
-                c.apply(Op::SetProp {
-                    id,
-                    prop: Prop::Class(class.into()),
-                })
-                .unwrap();
-            }
-            c.apply(make_style_op(id, &[("height", StyleValue::Number(height))]))
-                .unwrap();
-            if let Some((child_id, child_class)) = pass_child {
-                c.apply(Op::SetProp {
-                    id,
-                    prop: Prop::PassPosition(true),
-                })
-                .unwrap();
-                c.apply(Op::Create {
-                    id: child_id,
-                    tag: Tag::View,
-                })
-                .unwrap();
-                c.apply(Op::SetProp {
-                    id: child_id,
-                    prop: Prop::Class(child_class.into()),
-                })
-                .unwrap();
-                c.apply(make_style_op(
-                    child_id,
-                    &[("height", StyleValue::Number(10.0))],
-                ))
-                .unwrap();
-                c.apply(Op::Insert {
-                    parent: id,
-                    child: child_id,
-                    before: None,
-                })
-                .unwrap();
-            }
-        }
-    };
-
-    let mut rng = Rng(0x9461_5eed_cafe_beef);
-    let mut frames_checked = 0usize;
-
-    for list_idx in 0..300usize {
-        let mut c = core();
-        let scroll_id: NodeId = 4;
-        let spacer_id: NodeId = 5;
-        let parent_id: NodeId = 2;
-        // Half the lists place `parent` off-screen in a scroll view with
-        // fixed-height placeholders so `frame` matches bit-for-bit; the other
-        // half keep bare placeholders on-screen so `row_asked` / `size_placeholders`
-        // paths are also exercised while checking exact margin/padding/opacity/position.
-        let fixed_frames = list_idx % 2 == 0;
-        let ph_classes = if fixed_frames {
-            SIZED_PLACEHOLDER_CLASSES
-        } else {
-            CLASSES
+            c
         };
-        let mut space = SPACES[rng.range(SPACES.len())];
-        let mount_parent = if fixed_frames {
-            c.apply(Op::Create {
-                id: scroll_id,
-                tag: Tag::Scroll,
-            })
-            .unwrap();
-            c.apply(make_style_op(
-                scroll_id,
-                &[("height", StyleValue::Number(300.0))],
-            ))
-            .unwrap();
-            c.apply(Op::Insert {
-                parent: ROOT_ID,
-                child: scroll_id,
-                before: None,
-            })
-            .unwrap();
-            c.apply(Op::Create {
-                id: spacer_id,
-                tag: Tag::View,
-            })
-            .unwrap();
-            c.apply(make_style_op(
-                spacer_id,
-                &[("height", StyleValue::Number(2000.0))],
-            ))
-            .unwrap();
-            c.apply(Op::Insert {
-                parent: scroll_id,
-                child: spacer_id,
-                before: None,
-            })
-            .unwrap();
-            scroll_id
-        } else {
-            ROOT_ID
-        };
-        c.apply(Op::Create {
-            id: parent_id,
-            tag: Tag::View,
-        })
-        .unwrap();
-        if !space.is_empty() {
-            c.apply(Op::SetProp {
-                id: parent_id,
-                prop: Prop::Class(space.into()),
-            })
-            .unwrap();
-        }
-        c.apply(Op::Insert {
-            parent: mount_parent,
-            child: parent_id,
-            before: None,
-        })
-        .unwrap();
-
-        let mut next_id: NodeId = 10;
-        let mut model: Vec<ChildModel> = Vec::new();
-        let initial_len = rng.range(12);
-        for _ in 0..initial_len {
-            let id = next_id;
-            next_id += 1;
-            let item = match rng.range(6) {
-                0 => ChildModel::RawText { id },
-                1..=3 => ChildModel::Placeholder {
-                    id,
-                    class: ph_classes[rng.range(ph_classes.len())],
-                },
-                _ => {
-                    let pass_child = if rng.range(4) == 0 {
-                        let cid = next_id;
-                        next_id += 1;
-                        Some((cid, CLASSES[1 + rng.range(CLASSES.len() - 1)]))
-                    } else {
-                        None
-                    };
-                    ChildModel::Row {
-                        id,
-                        class: CLASSES[rng.range(CLASSES.len())],
-                        height: if fixed_frames {
-                            20.0
-                        } else {
-                            16.0 + (rng.range(3) as f32) * 8.0
-                        },
-                        pass_child,
+        let mut space = "";
+        let mut c = mount(space);
+        let mut rows: Vec<(NodeId, Row)> = Vec::new();
+        let mut id = 10;
+        for step in 0..16 {
+            for _ in 0..=pick(5) {
+                id += 2;
+                let index = pick(rows.len() + 1);
+                match (pick(8), rows.get(index).copied()) {
+                    (0, _) => {
+                        space = ["", "space-y-2", "space-y-4"][pick(3)];
+                        c.apply(class_op(2, space)).unwrap();
                     }
-                }
-            };
-            apply_create(&mut c, &item);
-            c.apply(Op::Insert {
-                parent: parent_id,
-                child: item.id(),
-                before: None,
-            })
-            .unwrap();
-            model.push(item);
-        }
-        while c.commit().is_some() {}
-
-        for step in 0..16usize {
-            let ops_in_commit = 1 + rng.range(5);
-            let mut offset = 0usize;
-            for _ in 0..ops_in_commit {
-                let action = rng.range(10);
-                match action {
-                    // Replace a placeholder in place (most frequent).
-                    0..=4 => {
-                        let ph_indices: Vec<usize> = model
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(i, m)| {
-                                matches!(m, ChildModel::Placeholder { .. }).then_some(i)
-                            })
-                            .collect();
-                        if !ph_indices.is_empty() {
-                            let idx = ph_indices[rng.range(ph_indices.len())];
-                            let old_id = model[idx].id();
-                            let new_id = next_id;
-                            next_id += 1;
-                            let pass_child = if rng.range(5) == 0 {
-                                let cid = next_id;
-                                next_id += 1;
-                                Some((cid, CLASSES[1 + rng.range(CLASSES.len() - 1)]))
-                            } else {
-                                None
-                            };
-                            let item = ChildModel::Row {
-                                id: new_id,
-                                class: CLASSES[rng.range(CLASSES.len())],
-                                height: if fixed_frames {
-                                    20.0
-                                } else {
-                                    16.0 + (rng.range(3) as f32) * 8.0
-                                },
-                                pass_child,
-                            };
-                            apply_create(&mut c, &item);
-                            assert!(
-                                c.replace_placeholder_node_in_place(
-                                    parent_id,
-                                    old_id,
-                                    new_id,
-                                    idx,
-                                    &mut offset
-                                ),
-                                "list {list_idx} step {step}: expected in-place replace at {idx}"
-                            );
-                            model[idx] = item;
+                    (1, Some((old, row))) => {
+                        rows.remove(index);
+                        c.release(old).unwrap();
+                        if matches!(row, Wrapper) {
+                            c.release(old + 1).unwrap();
                         }
                     }
-                    // Tail append (placeholder or row or raw text).
-                    5..=6 if model.len() < 20 => {
-                        let id = next_id;
-                        next_id += 1;
-                        let item = match rng.range(5) {
-                            0 => ChildModel::RawText { id },
-                            1..=3 => ChildModel::Placeholder {
-                                id,
-                                class: ph_classes[rng.range(ph_classes.len())],
-                            },
-                            _ => ChildModel::Row {
-                                id,
-                                class: CLASSES[rng.range(CLASSES.len())],
-                                height: if fixed_frames {
-                                    20.0
-                                } else {
-                                    16.0 + (rng.range(3) as f32) * 8.0
-                                },
-                                pass_child: None,
-                            },
-                        };
-                        apply_create(&mut c, &item);
-                        c.apply(Op::Insert {
-                            parent: parent_id,
-                            child: item.id(),
-                            before: None,
-                        })
-                        .unwrap();
-                        model.push(item);
+                    (_, Some((old, Pending))) => {
+                        let row = [Plain, Styled, Wrapper][pick(3)];
+                        create(&mut c, id, row, fixed);
+                        swap_row(&mut c, index, old, id);
+                        rows[index] = (id, row);
                     }
-                    // Insert before a random existing child.
-                    7 if !model.is_empty() && model.len() < 20 => {
-                        let idx = rng.range(model.len());
-                        let before_id = model[idx].id();
-                        let id = next_id;
-                        next_id += 1;
-                        let item = if rng.range(2) == 0 {
-                            ChildModel::Placeholder {
-                                id,
-                                class: ph_classes[rng.range(ph_classes.len())],
-                            }
-                        } else {
-                            ChildModel::Row {
-                                id,
-                                class: CLASSES[rng.range(CLASSES.len())],
-                                height: 20.0,
-                                pass_child: None,
-                            }
-                        };
-                        apply_create(&mut c, &item);
-                        c.apply(Op::Insert {
-                            parent: parent_id,
-                            child: item.id(),
-                            before: Some(before_id),
-                        })
-                        .unwrap();
-                        model.insert(idx, item);
+                    _ => {
+                        let row = [Text, Styled, Pending, Pending, Pending][pick(5)];
+                        create(&mut c, id, row, fixed);
+                        c.insert(2, id, rows.get(index).map(|r| r.0)).unwrap();
+                        rows.insert(index, (id, row));
                     }
-                    // Remove a random child.
-                    8 if !model.is_empty() => {
-                        let idx = rng.range(model.len());
-                        let removed = model.remove(idx);
-                        c.apply(Op::Remove {
-                            parent: parent_id,
-                            child: removed.id(),
-                        })
-                        .unwrap();
-                        c.apply(Op::Release { id: removed.id() }).unwrap();
-                        if let ChildModel::Row {
-                            pass_child: Some((cid, _)),
-                            ..
-                        } = removed
-                        {
-                            c.apply(Op::Release { id: cid }).unwrap();
-                        }
-                    }
-                    // Toggle parent's `space-y-*` class.
-                    9 => {
-                        space = SPACES[rng.range(SPACES.len())];
-                        c.apply(Op::SetProp {
-                            id: parent_id,
-                            prop: Prop::Class(space.into()),
-                        })
-                        .unwrap();
-                    }
-                    _ => {}
                 }
             }
             while c.commit().is_some() {}
-
-            // Mount the exact same list fresh and compare every child.
-            let mut fresh = core();
-            let fresh_mount_parent = if fixed_frames {
-                fresh
-                    .apply(Op::Create {
-                        id: scroll_id,
-                        tag: Tag::Scroll,
-                    })
-                    .unwrap();
-                fresh
-                    .apply(make_style_op(
-                        scroll_id,
-                        &[("height", StyleValue::Number(300.0))],
-                    ))
-                    .unwrap();
-                fresh
-                    .apply(Op::Insert {
-                        parent: ROOT_ID,
-                        child: scroll_id,
-                        before: None,
-                    })
-                    .unwrap();
-                fresh
-                    .apply(Op::Create {
-                        id: spacer_id,
-                        tag: Tag::View,
-                    })
-                    .unwrap();
-                fresh
-                    .apply(make_style_op(
-                        spacer_id,
-                        &[("height", StyleValue::Number(2000.0))],
-                    ))
-                    .unwrap();
-                fresh
-                    .apply(Op::Insert {
-                        parent: scroll_id,
-                        child: spacer_id,
-                        before: None,
-                    })
-                    .unwrap();
-                scroll_id
-            } else {
-                ROOT_ID
-            };
-            fresh
-                .apply(Op::Create {
-                    id: parent_id,
-                    tag: Tag::View,
-                })
-                .unwrap();
-            if !space.is_empty() {
-                fresh
-                    .apply(Op::SetProp {
-                        id: parent_id,
-                        prop: Prop::Class(space.into()),
-                    })
-                    .unwrap();
-            }
-            fresh
-                .apply(Op::Insert {
-                    parent: fresh_mount_parent,
-                    child: parent_id,
-                    before: None,
-                })
-                .unwrap();
-            for item in &model {
-                apply_create(&mut fresh, item);
-                fresh
-                    .apply(Op::Insert {
-                        parent: parent_id,
-                        child: item.id(),
-                        before: None,
-                    })
-                    .unwrap();
+            let mut fresh = mount(space);
+            for &(id, row) in &rows {
+                create(&mut fresh, id, row, fixed);
+                fresh.insert(2, id, None).unwrap();
             }
             while fresh.commit().is_some() {}
-
-            frames_checked += 1;
-            let same_bounds = |a: crate::geometry::Bounds<Points>,
-                               b: crate::geometry::Bounds<Points>| {
-                a.origin.x.0.to_bits() == b.origin.x.0.to_bits()
-                    && a.origin.y.0.to_bits() == b.origin.y.0.to_bits()
-                    && a.size.width.0.to_bits() == b.size.width.0.to_bits()
-                    && a.size.height.0.to_bits() == b.size.height.0.to_bits()
-            };
-            let elem_count = model
-                .iter()
-                .filter(|m| !matches!(m, ChildModel::RawText { .. }))
-                .count();
-            let mut elem_idx = 0usize;
-            for (idx, item) in model.iter().enumerate() {
-                let is_elem = !matches!(item, ChildModel::RawText { .. });
-                let my_elem_idx = if is_elem {
-                    let i = elem_idx;
-                    elem_idx += 1;
-                    i
-                } else {
-                    0
-                };
-                let expected_bits = Core::<FakeEngine>::position_at(my_elem_idx, elem_count);
-                let id = item.id();
-                let k = c.key(id).unwrap();
-                let fk = fresh.key(id).unwrap();
-                let n = &c.nodes[k as usize];
-                let fn_ = &fresh.nodes[fk as usize];
-                if let (Some(nl), Some(fnl)) = (n.layout, fn_.layout) {
-                    let ns = c.layout.style(nl);
-                    let fns = fresh.layout.style(fnl);
-                    assert_eq!(
-                        ns.margin, fns.margin,
-                        "list {list_idx} step {step} child {idx} (id {id}): margin mismatch (space={space:?})"
-                    );
-                    assert_eq!(
-                        ns.padding, fns.padding,
-                        "list {list_idx} step {step} child {idx} (id {id}): padding mismatch (space={space:?})"
-                    );
+            for &(id, row) in &rows {
+                if matches!(row, Text) {
+                    continue;
                 }
-                if fixed_frames {
-                    assert!(
-                        same_bounds(n.frame, fn_.frame),
-                        "list {list_idx} step {step} child {idx} (id {id}): frame {:?} != {:?} (space={space:?})",
-                        n.frame,
-                        fn_.frame
-                    );
-                }
-                assert!(
-                    (n.view_style.opacity - fn_.view_style.opacity).abs() < 1e-4,
-                    "list {list_idx} step {step} child {idx} (id {id}): opacity {} != {} (space={space:?})",
-                    n.view_style.opacity,
-                    fn_.view_style.opacity
-                );
-                assert_eq!(
-                    n.spaced(),
-                    fn_.spaced(),
-                    "list {list_idx} step {step} child {idx} (id {id}): spaced mismatch"
-                );
-                let reads_own_pos = n
-                    .classes
-                    .as_ref()
-                    .is_some_and(|cl| cl.deps() & crate::tailwind::deps::POSITION != 0);
-                if reads_own_pos {
+                for key in id..=id + u32::from(matches!(row, Wrapper)) {
+                    let snapshot = |c: &Core<FakeEngine>| {
+                        let n = &c.nodes[c.key(key).unwrap() as usize];
+                        let style = c.layout.style(n.layout.unwrap());
+                        let position = n.classes.as_ref().map(|_| n.position_used);
+                        (
+                            style.margin,
+                            style.padding,
+                            n.spaced(),
+                            n.view_style.opacity,
+                            position,
+                            fixed.then_some(n.frame),
+                        )
+                    };
                     assert_eq!(
-                        n.position_used, expected_bits,
-                        "list {list_idx} step {step} child {idx} (id {id}): position_used mismatch"
-                    );
-                    assert_eq!(
-                        n.position_used, fn_.position_used,
-                        "list {list_idx} step {step} child {idx} (id {id}): position_used vs fresh mismatch"
-                    );
-                } else if n.position_used != 0 {
-                    // A `PassPosition` wrapper without positional classes caches
-                    // its own bits unless a later `space-*` restyle clears them to 0.
-                    assert_eq!(
-                        n.position_used, expected_bits,
-                        "list {list_idx} step {step} child {idx} (id {id}): stale cached position_used"
-                    );
-                }
-                if let ChildModel::Row {
-                    pass_child: Some((cid, _)),
-                    ..
-                } = *item
-                {
-                    let ck = c.key(cid).unwrap();
-                    let fck = fresh.key(cid).unwrap();
-                    let cn = &c.nodes[ck as usize];
-                    let fcn = &fresh.nodes[fck as usize];
-                    assert_eq!(
-                        cn.frame, fcn.frame,
-                        "list {list_idx} step {step} child {idx} pass_child {cid}: frame mismatch"
-                    );
-                    assert!(
-                        (cn.view_style.opacity - fcn.view_style.opacity).abs() < 1e-4,
-                        "list {list_idx} step {step} child {idx} pass_child {cid}: opacity mismatch"
-                    );
-                    assert_eq!(
-                        cn.position_used, fcn.position_used,
-                        "list {list_idx} step {step} child {idx} pass_child {cid}: position_used mismatch"
+                        snapshot(&c),
+                        snapshot(&fresh),
+                        "list {list} step {step} node {key}: {rows:?}"
                     );
                 }
             }
         }
     }
-    assert_eq!(frames_checked, 300 * 16);
 }
 
-/// `cargo test --release -p nsh-core --lib bench_each_placeholder_single_replace -- --ignored --nocapture --test-threads=1`
+/// Run with `cargo test --release -p nsh-core --lib bench_each_placeholder_replace -- --ignored --nocapture`.
 #[test]
 #[ignore]
-fn bench_each_placeholder_single_replace() {
-    use crate::{
-        StyleValue,
-        ops::{Op, Prop, Tag},
-        style::{Style, StylePatch},
-    };
-
-    let make_style_op = |id: NodeId, pairs: &[(&str, StyleValue<'_>)]| {
-        let mut style = Box::<Style>::default();
-        let mut patch = StylePatch::default();
-        for &(k, v) in pairs {
-            patch.set(&mut style, k, v).unwrap();
-        }
-        Op::SetStyle { id, style, patch }
-    };
-
-    let cases: &[(&str, u32, &str, &str, usize, usize)] = &[
-        ("50 rows odd:, 1/commit", 50, "", "odd:opacity-50", 1, 40),
-        (
-            "2000 rows odd:, 1/commit",
-            2_000,
-            "",
-            "odd:opacity-50",
-            1,
-            40,
-        ),
-        (
-            "2000 rows last:, 1/commit",
-            2_000,
-            "",
-            "last:opacity-50",
-            1,
-            40,
-        ),
-        (
-            "2000 rows odd: + space-y-2, 1/commit",
-            2_000,
-            "space-y-2",
-            "odd:opacity-50",
-            1,
-            40,
-        ),
-        (
-            "2000 rows odd: + space-y-2, 10/commit",
-            2_000,
-            "space-y-2",
-            "odd:opacity-50",
-            10,
-            4,
-        ),
-        ("2000 plain rows, 1/commit", 2_000, "", "", 1, 40),
-    ];
-
-    for &(label, rows, parent_class, row_class, per_commit, commits) in cases {
+fn bench_each_placeholder_replace() {
+    let odd = "odd:opacity-50";
+    let responsive = "odd:opacity-50 @md:p-2";
+    for (rows, parent, class, batch, overlays) in [
+        (50, "", odd, 1, 0),
+        (2000, "", odd, 1, 0),
+        (2000, "", "last:opacity-50", 1, 0),
+        (2000, "space-y-2", odd, 1, 0),
+        (2000, "space-y-2", odd, 10, 0),
+        (2000, "", "", 1, 0),
+        (2000, "@container space-y-2", responsive, 10, 0),
+        (5000, "space-y-2", odd, 40, 200),
+    ] {
         let mut samples = Vec::new();
         for round in 0..7 {
             let mut c = core();
-            let parent_id: NodeId = 2;
-            c.apply(Op::Create {
-                id: parent_id,
-                tag: Tag::View,
-            })
-            .unwrap();
-            if !parent_class.is_empty() {
-                c.apply(Op::SetProp {
-                    id: parent_id,
-                    prop: Prop::Class(parent_class.into()),
-                })
-                .unwrap();
+            view_with_classes(&mut c, 2, parent);
+            for id in 10..10 + overlays {
+                apply(&mut c, add_root_node(id, Tag::Overlay));
             }
-            c.apply(Op::Insert {
-                parent: ROOT_ID,
-                child: parent_id,
-                before: None,
-            })
-            .unwrap();
-            for i in 0..rows {
-                let id = 1_000 + i;
-                c.apply(Op::Create { id, tag: Tag::View }).unwrap();
-                c.apply(Op::Placeholder { id }).unwrap();
-                if !row_class.is_empty() {
-                    c.apply(Op::SetProp {
-                        id,
-                        prop: Prop::Class(row_class.into()),
-                    })
-                    .unwrap();
-                }
-                c.apply(Op::Insert {
-                    parent: parent_id,
-                    child: id,
-                    before: None,
-                })
-                .unwrap();
+            for id in 1000..1000 + rows {
+                placeholder(&mut c, id, class);
+                c.insert(2, id, None).unwrap();
             }
             while c.commit().is_some() {}
 
             let start = Instant::now();
-            let mut offset = 0usize;
-            for step in 0..commits {
-                for j in 0..per_commit {
-                    let idx = step * per_commit + j;
-                    let old_id = 1_000 + idx as NodeId;
-                    let new_id = 100_000 + idx as NodeId;
-                    c.apply(Op::Create {
-                        id: new_id,
-                        tag: Tag::View,
-                    })
-                    .unwrap();
-                    if !row_class.is_empty() {
-                        c.apply(Op::SetProp {
-                            id: new_id,
-                            prop: Prop::Class(row_class.into()),
-                        })
-                        .unwrap();
-                    }
-                    c.apply(make_style_op(
-                        new_id,
-                        &[("height", StyleValue::Number(44.0))],
-                    ))
-                    .unwrap();
-                    assert!(c.replace_placeholder_node_in_place(
-                        parent_id,
-                        old_id,
-                        new_id,
-                        idx,
-                        &mut offset
-                    ));
+            for i in 0..40 {
+                make_row(&mut c, 10000 + i, class);
+                swap_row(&mut c, i as usize, 1000 + i, 10000 + i);
+                if (i + 1) % batch == 0 {
+                    while c.commit().is_some() {}
                 }
-                while c.commit().is_some() {}
             }
             let elapsed = start.elapsed();
             if round >= 2 {
-                samples.push(elapsed.as_secs_f64() * 1e6 / commits as f64);
+                samples.push(elapsed / (40 / batch));
             }
         }
-        samples.sort_by(|a, b| a.total_cmp(b));
+        samples.sort_unstable();
         println!(
-            "bench_each_placeholder_single_replace [{label}]: median {:.1} us/commit (min {:.1} us)",
-            samples[samples.len() / 2],
-            samples[0]
+            "{rows} rows, {parent} {class}, {batch}/commit, {overlays} overlays: {:?}/commit",
+            samples[2]
         );
     }
 }

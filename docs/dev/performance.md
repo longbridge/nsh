@@ -4,30 +4,16 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
-In-place `<Each>` placeholder replacement (`nsh-core` `core/{classes,tree}.rs`, 2027-01-01, Linux x86-64, release
-without LTO, `codegen-units = 1`, against `799e35712`). Replacing a placeholder into a settled slot previously kept
-`settled_len == children.len()` without updating the new row's position (skipping positional classes such as `odd:`,
-`first:`, `last:`, and `only:` and leaving `position_used == 0`), called `spacing_changed` synchronously on every
-swap (triggering an O(N) sibling scan per row when `space-*` restyled a row with `position_used == 0`), and dirtied
-all overlay hosts and listeners unconditionally without propagating `subtree_overlays` or reclaim counts. It now
-defers spacing via `queue_spacing`, updates the replaced row's position in O(1) when the parent's settled state maps
-slots 1:1 to element children (`settled_len == element_count`) while keeping that settled state intact, and guards
-overlay dirties and subtree counts to match `insert_with_mode` and `release`. Medians of 11 alternating pairs of
-saved release test binaries:
-
-| Workload | Before (min–max) | After (min–max) | Change (median) |
-|---|---:|---:|---:|
-| `bench_each_placeholder_single_replace` (50 rows `odd:`, 1/commit) | 13.0 µs (12.8–13.2) | 13.4 µs (13.0–13.6) | +3.1% (fixes skipped restyle) |
-| `bench_each_placeholder_single_replace` (2,000 rows `odd:`, 1/commit) | 388.1 µs (382.6–395.2) | 386.9 µs (384.5–398.4) | −0.3% |
-| `bench_each_placeholder_single_replace` (2,000 rows `last:`, 1/commit) | 385.3 µs (382.7–388.1) | 388.4 µs (384.2–411.4) | +0.8% |
-| `bench_each_placeholder_single_replace` (2,000 rows `odd:` + `space-y-2`, 1/commit) | 392.6 µs (386.5–398.3) | 386.6 µs (383.9–394.2) | −1.5% |
-| `bench_each_placeholder_single_replace` (2,000 rows `odd:` + `space-y-2`, 10/commit) | 449.3 µs (443.6–462.4) | 409.2 µs (403.8–419.7) | **−8.9%** |
-| `bench_each_placeholder_single_replace` (2,000 plain rows, 1/commit) | 320.8 µs (318.3–324.6) | 322.4 µs (320.0–334.0) | +0.5% |
-| `bench_each_placeholder_spacing_and_overlays` (5,000 rows, 200 overlays, 40 replaces) | 1,599.7 µs (1,554.9–1,630.2) | 1,126.1 µs (1,109.6–1,215.8) | **−29.6% (1.42×)** |
-| `bench_rust_each_placeholder_materialize` (3,000 rows control) | 17.82 ms (17.2–20.1) | 17.49 ms (17.2–19.5) | −1.8% |
-| `bench_rust_each_placeholder_materialize` (10,000 rows control) | 55.30 ms (54.5–56.6) | 56.45 ms (54.5–64.9) | +2.1% |
-
-In the 200-row unit test with 40 replacements, `position_work` dropped from 8,000 (40 × 200) to **0**.
+In-place `each` placeholder replacement (`nsh-core` `core/{classes,tree}.rs`, 2027-01-01, Linux x86-64,
+release without LTO, one codegen unit, 11 alternating pairs against `799e35712`). Settled element slots
+give rows their positional styles before container queries can rescan siblings. Replacing 40 of 200 rows
+with `odd:` and `space-y-2` takes `position_work` from 8,000 to 0. In `bench_each_placeholder_replace`,
+median time per commit for 2,000 such rows went from 402 to 392 µs for one replacement, 462 to 412 µs
+for ten, and 504 to 423 µs for ten with container queries. With 5,000 rows and 200 unrelated root
+overlays, 40 replacements took 3.42 → 2.94 ms. One plain row of 2,000 took 324 µs both ways. A single
+`odd:` row without spacing now gets its missing restyle (about 4,600 extra user-space instructions at
+both 50 and 2,000 rows). Debug counter trace, one run each, 730 → 763 µs per commit, both 50 ops,
+50 mount items and 15 nodes.
 
 Reuse plain views in render props and `DataTable` custom cells (`nsh-js` `{animated,components,dom,host,reactive,touch}.rs`,
 2026-12-31, Mac mini arm64, a real window, release build, against `1800740c2`). A cell that returns a string writes into the

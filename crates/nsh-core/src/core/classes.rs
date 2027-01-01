@@ -2277,56 +2277,20 @@ impl<M: TextEngine> Core<M> {
                 .is_some_and(|c| c.deps() & deps::POSITION != 0)
     }
 
-    /// `old`, a child of `parent`, gave its slot to `new` in place
-    /// ([`Core::replace_placeholder_node_in_place`]): no child came or went,
-    /// so the positions settled for `parent` hold, with `new` as its last
-    /// element where `old` was. Otherwise `positions_changed` would read
-    /// `old`'s key after the next append, freed by then or another node's.
-    pub(super) fn child_replaced_in_place(&mut self, parent: Key, old: Key, new: Key) {
-        if let Some(state) = self.positional_parents.get_mut(&parent)
-            && state.last_element == old
-        {
-            state.last_element = new;
-        }
-    }
-
-    /// Updates `new_key` in place after it took slot `pos` in `parent`
-    /// ([`Core::replace_placeholder_node_in_place`]).
-    ///
-    /// When `parent` already has settled positional state where every settled
-    /// slot is an element child (`settled_len == element_count`), slot `pos`
-    /// already is the child's element index, so `new_key` can be updated in
-    /// O(1) while keeping `parent`'s settled state instead of dropping it and
-    /// scanning every sibling on flush.
-    pub(super) fn position_replaced_in_place(
-        &mut self,
-        parent: Key,
-        pos: usize,
-        new_key: Key,
-        old_is_element: bool,
-        new_is_element: bool,
-        reads_pos: bool,
-    ) {
-        if reads_pos {
+    /// A plain placeholder gave its slot to `new`. Keep the settled prefix
+    /// when the element indices still hold, including its tail for the next append.
+    pub(super) fn child_replaced_in_place(&mut self, parent: Key, old: Key, new: Key, pos: usize) {
+        let node = &self.nodes[new as usize];
+        let reads = node
+            .classes
+            .as_ref()
+            .is_some_and(|c| c.deps() & deps::POSITION != 0)
+            || (node.positional.has(Positional::PASS) && node.positional.has(Positional::CHILDREN));
+        if reads {
             self.reads_positions(parent);
-        }
-        if !old_is_element || !new_is_element {
-            self.positional_parents.remove(&parent);
-            if self.nodes[parent as usize]
-                .positional
-                .has(Positional::CHILDREN)
-            {
-                self.queue_positions(parent);
-            }
-            return;
-        }
-        if !reads_pos {
-            // A `PassPosition` wrapper without positional children yet has no
-            // `reads_pos`, so drop any stale `position_used` from a prior parent.
-            let node = &mut self.nodes[new_key as usize];
-            if node.positional.has(Positional::PASS) {
-                node.position_used = 0;
-            }
+        } else if node.positional.has(Positional::PASS) {
+            // Children added later must not inherit a previous parent's position.
+            self.nodes[new as usize].position_used = 0;
         }
         if !self.nodes[parent as usize]
             .positional
@@ -2334,38 +2298,24 @@ impl<M: TextEngine> Core<M> {
         {
             return;
         }
-        if self.passes_position(parent) {
-            self.positional_parents.remove(&parent);
-            self.queue_positions(parent);
-            return;
-        }
-        let children_len = self.nodes[parent as usize].children.len();
-        if let Some(state) = self.positional_parents.get(&parent).copied()
-            && state.settled_len <= children_len
+
+        if self.is_element_child(new)
+            && let Some(state) = self.positional_parents.get_mut(&parent)
         {
-            if !reads_pos {
-                if state.settled_len < children_len {
-                    self.queue_positions(parent);
-                }
+            if state.last_element == old {
+                state.last_element = new;
+            }
+            // Appends already queued the unsettled tail and the former last child.
+            if !reads || pos >= state.settled_len {
                 return;
             }
             if state.settled_len == state.element_count {
-                if pos < state.settled_len {
-                    let bits = Self::position_at(pos, state.element_count);
-                    if self.needs_position_update(new_key, bits) {
-                        self.position_moved(new_key, bits);
-                    }
-                }
-                if state.settled_len < children_len {
-                    self.queue_positions(parent);
-                }
-                return;
-            }
-            if pos >= state.settled_len {
-                self.queue_positions(parent);
+                let bits = Self::position_at(pos, state.element_count);
+                self.position_moved(new, bits);
                 return;
             }
         }
+        // A changed element count or a mixed prefix needs a shared pass.
         self.positional_parents.remove(&parent);
         self.queue_positions(parent);
     }
