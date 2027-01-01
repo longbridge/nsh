@@ -41,6 +41,24 @@ fn is_in_pattern(c: char) -> bool {
     regex.is_match(c.encode_utf8(&mut [0; 4]))
 }
 
+/// Whether the text after an `&` starts a CommonMark character reference.
+pub(crate) fn starts_character_reference(rest: &str) -> bool {
+    // The longest name has 31 bytes. Bound the search even for a URL
+    // with many query parameters and no semicolon.
+    let Some(end) = rest.bytes().take(32).position(|b| b == b';') else {
+        return false;
+    };
+    match &rest.as_bytes()[..end] {
+        [b'#', b'x' | b'X', digits @ ..] => {
+            (1..=6).contains(&digits.len()) && digits.iter().all(u8::is_ascii_hexdigit)
+        }
+        [b'#', digits @ ..] => {
+            (1..=7).contains(&digits.len()) && digits.iter().all(u8::is_ascii_digit)
+        }
+        _ => html5ever::data::NAMED_ENTITIES.contains_key(&rest[..=end]),
+    }
+}
+
 /// `text` parsed by `markdown-rs`, without three of its faults:
 ///
 /// - A list item ends the fenced code, the math or the HTML left open in it.

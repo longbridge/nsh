@@ -8,6 +8,8 @@ import android.util.Base64;
 import android.webkit.CookieManager;
 import android.webkit.DownloadListener;
 import android.webkit.URLUtil;
+import android.webkit.ValueCallback;
+import android.webkit.WebView;
 import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.IOException;
@@ -17,6 +19,7 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.file.Files;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -38,8 +41,10 @@ import java.util.concurrent.atomic.AtomicLong;
  * The method of the page's own request is not known (the listener does not say, and a URL cannot tell a POST
  * apart), so the offer gives none, and a form's POST download is fetched with a GET. The offer declares no size:
  * the listener's length is the WebView's response's, maybe compressed, and the core holds the file to a declared
- * size. A {@code data:} URL is decoded here, and a {@code blob:} URL, whose bytes only the page holds, is offered
- * with none ({@code WebDownloadSource::None}): it can only be cancelled.
+ * size. A {@code data:} URL is decoded here. A {@code blob:} URL's bytes only the page holds: it is offered as the
+ * page's ({@code WebDownloadSource::Page}) and read from there ({@link WebPageFiles}), or, where the page does not have
+ * it either (one a frame made, a WebView without {@link WebStartScript}), with no bytes
+ * ({@code WebDownloadSource::None}): it can only be cancelled.
  *
  * <p>Everything but the transfer runs on the UI thread; the transfer runs on a thread of its own and posts back.
  * {@code StartDownload} is answered once the staging file exists (or with why it could not be made), a running
@@ -57,6 +62,8 @@ final class WebDownloads implements DownloadListener {
     private static final int REDIRECTS = 20;
     /** How often progress is told, at most. */
     private static final long PROGRESS_MS = 100;
+    /** A page that does not say within this whether it has a {@code blob:} URL's file has not. */
+    private static final long ASKED_MS = 10_000;
 
     private final Mounter mounter;
     private final int node;
@@ -64,10 +71,14 @@ final class WebDownloads implements DownloadListener {
     private final Handler ui = new Handler(Looper.getMainLooper());
     /** By id, on the UI thread: offered, then running, until they end. */
     private final Map<String, Download> downloads = new HashMap<>();
+    /** What offers a {@code blob:} URL whose page has not said yet whether it has the file. */
+    private final Map<Download, ValueCallback<WebPageFiles.Held>> asking = new HashMap<>();
     private boolean disposed;
+    /** Keeps the files of the web view's pages ({@link WebPageFiles#SCRIPT}); null before the app listens. */
+    private WebStartScript files;
 
     /** What the web view tells its downloads. */
-    interface Delegate {
+    interface Delegate extends WebPageFiles.Page {
         /** Whether the app hears downloads: a listener, or Rust's {@code defer_downloads}. */
         boolean offersDownloads();
 
@@ -80,13 +91,18 @@ final class WebDownloads implements DownloadListener {
 
     private static final class Download {
         final String id, url, userAgent, referrer;
-        /** How the bytes come: 0 a request, 1 a {@code data:} URL, 2 none (a {@code blob:}). */
+        /** How the bytes come: 0 a request, 1 a {@code data:} URL, 2 the page (a {@code blob:}). */
         final int kind;
+        /** The {@code blob:} URL's file the page keeps for this download; null when it keeps none. */
+        WebPageFiles.Held held;
+        /** What the page keeps it as. */
+        final String key = WebPageFiles.key();
         /** The core's requests waiting for this download's writer. */
         String starting, cancelling;
         boolean running;
         volatile boolean cancelled;
         volatile HttpURLConnection connection;
+        volatile WebPageFiles.Stream page;
 
         Download(String id, String url, String userAgent, String referrer, int kind) {
             this.id = id;
@@ -112,10 +128,63 @@ final class WebDownloads implements DownloadListener {
         int kind = "data".equalsIgnoreCase(scheme) ? 1
                 : "http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme) ? 0 : 2;
         String id = "android-" + NEXT.incrementAndGet();
-        downloads.put(id, new Download(id, url, userAgent, referrer(box.pageUrl(), url), kind));
+        Download d = new Download(id, url, userAgent, referrer(box.pageUrl(), url), kind);
         String type = mimeType == null || mimeType.isEmpty() ? null : mimeType;
-        Native.downloadOffer(handle, node, id, url, filename(url, kind, contentDisposition, type), type,
-                kind == 2 ? "none" : "request");
+        String name = filename(url, kind, contentDisposition, type);
+        if (kind != 2) {
+            offer(d, name, type, -1, "request");
+            return;
+        }
+        asking.put(d, file -> {
+            if (file == null) offer(d, name, type, -1, "none");
+            else offer(d, file.name.isEmpty() ? name : file.name, type, file.size, "page");
+        });
+        boolean asked = box.evaluate(WebPageFiles.hold(d.key, url), answer -> {
+            d.held = WebPageFiles.held(answer);
+            // Too late: the app heard that nothing has the file.
+            if (!answered(d, d.held)) {
+                release(d);
+                d.held = null;
+            }
+        });
+        if (asked) ui.postDelayed(() -> answered(d, null), ASKED_MS);
+        else answered(d, null);
+    }
+
+    /** The page has {@code file} for {@code d}, or nothing; false when that was settled before. */
+    private boolean answered(Download d, WebPageFiles.Held file) {
+        ValueCallback<WebPageFiles.Held> offer = asking.remove(d);
+        if (offer != null) offer.onReceiveValue(file);
+        return offer != null;
+    }
+
+    /** Tells the core of {@code d}; {@code bytes} is its size, -1 when nothing says. */
+    private void offer(Download d, String name, String mimeType, long bytes, String source) {
+        long handle = mounter.handle();
+        if (disposed || handle == 0) return;
+        downloads.put(d.id, d);
+        Native.downloadOffer(handle, node, d.id, d.url, name, mimeType, bytes, source);
+    }
+
+    /** {@code web}, new, has no script yet. */
+    void attach() {
+        files = null;
+    }
+
+    /**
+     * Before a page loads, and as the app starts to listen: the pages loaded from now on keep their files, and the page
+     * {@code shown} those it makes from now on.
+     */
+    void listen(WebView web, boolean shown) {
+        if (files != null || disposed || !box.offersDownloads()) return;
+        files = WebStartScript.add(web, WebPageFiles.SCRIPT);
+        if (files != null && shown) box.evaluate(WebPageFiles.SCRIPT, null);
+    }
+
+    /** The page's process ended: it has no file, and what still reads from it fails. */
+    void pageGone() {
+        for (Download d : new ArrayList<>(asking.keySet())) answered(d, null);
+        for (Download d : downloads.values()) if (d.page != null) d.page.gone();
     }
 
     /**
@@ -137,8 +206,8 @@ final class WebDownloads implements DownloadListener {
         Download d = downloads.get(id);
         if (d == null) {
             reply(request, "there is no download " + id);
-        } else if (d.kind == 2) {
-            reply(request, "the page holds this download's bytes: it can only be cancelled");
+        } else if (d.kind == 2 && d.held == null) {
+            reply(request, "only the page holds this download's bytes: it can only be cancelled");
         } else if (d.running || d.starting != null) {
             reply(request, "the download " + id + " already started");
         } else {
@@ -154,6 +223,7 @@ final class WebDownloads implements DownloadListener {
         if (d == null || !d.running) {
             // Offered only, or already over: nothing writes.
             downloads.remove(id);
+            if (d != null) release(d);
             reply(request, null);
             return;
         }
@@ -168,11 +238,13 @@ final class WebDownloads implements DownloadListener {
      */
     void dispose() {
         disposed = true;
+        asking.clear();
         for (Download d : downloads.values()) stop(d);
     }
 
     private static void stop(Download d) {
         d.cancelled = true;
+        if (d.page != null) d.page.gone();
         HttpURLConnection connection = d.connection;
         if (connection != null) {
             // Unblocks a read waiting for the network.
@@ -194,7 +266,7 @@ final class WebDownloads implements DownloadListener {
         ui.post(() -> started(d));
         long written = 0;
         String code = null, failure = null;
-        try (OutputStream file = out; InputStream in = d.kind == 1 ? data(d.url) : open(d)) {
+        try (OutputStream file = out; InputStream in = open(d)) {
             byte[] buffer = new byte[64 * 1024];
             long told = 0;
             for (int n; !d.cancelled && (n = in.read(buffer)) != -1; ) {
@@ -233,8 +305,23 @@ final class WebDownloads implements DownloadListener {
         }
     }
 
-    /** The response body of {@code d}'s request, after its redirects. */
+    /** {@code d}'s bytes. */
     private InputStream open(Download d) throws IOException {
+        if (d.kind == 1) return data(d.url);
+        if (d.kind == 0) return request(d);
+        d.page = new WebPageFiles.Stream(d.key, d.held.size, box, ui);
+        // Cancelled before there was a stream to tell.
+        if (d.cancelled) d.page.gone();
+        return d.page;
+    }
+
+    /** The page lets go of the file it keeps for {@code d}. */
+    private void release(Download d) {
+        if (d.held != null) box.evaluate(WebPageFiles.drop(d.key), null);
+    }
+
+    /** The response body of {@code d}'s request, after its redirects. */
+    private InputStream request(Download d) throws IOException {
         String url = d.url;
         CookieManager cookies = CookieManager.getInstance();
         for (int hop = 0; hop <= REDIRECTS && !d.cancelled; hop++) {
@@ -345,6 +432,7 @@ final class WebDownloads implements DownloadListener {
     private void ended(Download d, boolean finished, long bytes, String code, String failure, boolean notStarted) {
         downloads.remove(d.id);
         d.running = false;
+        if (!finished) release(d);
         if (notStarted && d.starting != null) {
             String request = d.starting;
             d.starting = null;
