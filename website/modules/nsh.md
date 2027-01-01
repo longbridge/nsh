@@ -2667,7 +2667,7 @@ can claim `mailto` ([Email links](#email-links)).
 | --- | --- |
 | macOS | `CFBundleURLTypes` in the app's `Info.plist`; the system opens the app, or hands the link to the one that runs |
 | iOS, Mac Catalyst | `CFBundleURLTypes` in the app's `Info.plist`; the link that launched the app and those that come while it runs |
-| Android | An `ACTION_VIEW` intent filter in the manifest `nsh package` writes; the activity runs as `singleTask`, so a link reaches the running app |
+| Android | An `ACTION_VIEW` intent filter in the manifest `nsh package` writes; a link reaches the running app |
 | Windows | The app, under `HKEY_CURRENT_USER\\Software\\Classes`, each time it starts; an [MSIX](../docs/packaging.md#msix) package's manifest (`windows.protocol`). A second launch hands its URL to the running app |
 | Linux | The app: its desktop entry (`<app id>.desktop`) with `x-scheme-handler/<scheme>`, checked when it starts. A system entry in `XDG_DATA_DIRS` (such as `/usr/share/applications`) that already starts this executable with its schemes is left unshadowed (and any stale NSH-generated copy in `~/.local/share/applications` is removed); otherwise NSH writes or updates `~/.local/share/applications/<app id>.desktop`. An entry an installer or the user put there for this executable is kept, with the schemes it lacks added; one for another copy of the app is left alone. The app becomes a scheme's default handler only where no application handles it yet. `nsh run` registers the development host the same way. A second launch hands its URL to the running app |
 
@@ -2737,7 +2737,7 @@ Until it does, the system opens the links in the browser.
 | --- | --- |
 | iOS | `applinks:<host>` in the `com.apple.developer.associated-domains` entitlement `nsh package` signs the app with, after those `ios.entitlements` lists; a device build's provisioning profile must grant Associated Domains. The link that launched the app and those that come while it runs |
 | macOS | The same entitlement, which macOS honors only under a provisioning profile: an unsigned or ad hoc signed app (`nsh package` without `--sign`, or `--sign -`) leaves it out, so list it in `macos.entitlements` and sign the app with a profile that grants it. The app then takes the links |
-| Android | An `ACTION_VIEW` intent filter with `android:autoVerify="true"` for each link, with its host as an `https` host and each path as an `android:path` (or `android:pathPrefix` for one ending in `*`), which Android verifies as the app installs; the activity runs as `singleTask`, so a link reaches the running app |
+| Android | An `ACTION_VIEW` intent filter with `android:autoVerify="true"` for each link, with its host as an `https` host and each path as an `android:path` (or `android:pathPrefix` for one ending in `*`), which Android verifies as the app installs; a link reaches the running app |
 | Web | The page is the link: `nsh package` leaves `links` out, with a warning |
 | Windows, Linux | No app links: the browser opens them, and `nsh package` leaves `links` out, with a warning |
 

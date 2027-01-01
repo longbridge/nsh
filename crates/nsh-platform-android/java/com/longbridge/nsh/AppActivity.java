@@ -33,6 +33,7 @@ public final class AppActivity extends Activity {
 
     @Override
     protected void onCreate(Bundle state) {
+        setIntent(OpenActivity.opened(getIntent()));
         super.onCreate(state);
         Intent intent = getIntent();
         DevActivity.edgeToEdge(this);
@@ -47,6 +48,7 @@ public final class AppActivity extends Activity {
             view.enterActivity(this);
             return;
         }
+        if (OpenActivity.leavesToFirst(this)) return;
         shares = new ShareReceiver();
         // `nsh run` passes the app's declared environment as extras. Only a
         // development build (debuggable) takes them: the activity is
@@ -90,7 +92,7 @@ public final class AppActivity extends Activity {
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
-        if (view != null) handleIntent(intent, true);
+        if (view != null) handleIntent(OpenActivity.opened(intent), true);
     }
 
     private void handleIntent(Intent intent, boolean firstDelivery) {
@@ -121,9 +123,9 @@ public final class AppActivity extends Activity {
 
     @Override
     protected void onDestroy() {
-        if (isChangingConfigurations() && view.canMove()) {
+        if (view != null && isChangingConfigurations() && view.canMove()) {
             view.leaveActivity();
-        } else {
+        } else if (view != null) {
             shares.destroy();
             view.destroy();
         }

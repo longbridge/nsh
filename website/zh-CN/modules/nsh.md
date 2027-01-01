@@ -2518,7 +2518,7 @@ scheme 以字母开头，后面是字母、数字、`+`、`-` 或 `.`，按小�
 | --- | --- |
 | macOS | 应用 `Info.plist` 中的 `CFBundleURLTypes`；系统会打开应用，或把链接交给正在运行的那个 |
 | iOS、Mac Catalyst | 应用 `Info.plist` 中的 `CFBundleURLTypes`；包括启动应用的链接和运行中到达的链接 |
-| Android | `nsh package` 写入清单的 `ACTION_VIEW` intent filter；Activity 以 `singleTask` 运行，链接会交给正在运行的应用 |
+| Android | `nsh package` 写入清单的 `ACTION_VIEW` intent filter；链接会交给正在运行的应用 |
 | Windows | 应用每次启动时写入 `HKEY_CURRENT_USER\\Software\\Classes`；[MSIX](../docs/packaging.md#msix) 包则由清单声明（`windows.protocol`）。第二次启动会把 URL 交给正在运行的应用 |
 | Linux | 应用启动时检查其桌面文件（`<应用 id>.desktop`）是否声明了 `x-scheme-handler/<scheme>`。如果 `XDG_DATA_DIRS`（如 `/usr/share/applications`）中的系统级条目已指向本可执行文件并包含全部 scheme，则不再在 `~/.local/share/applications` 写入遮挡条目（并顺手清理旧的 NSH 生成副本）；否则在 `~/.local/share/applications/<应用 id>.desktop` 写入或更新。安装器或用户为本可执行文件放在那里的条目会保留，只补上它缺少的 scheme；属于应用另一份副本的条目不会改动。只有某个 scheme 还没有任何应用处理时，应用才设为它的默认处理程序。`nsh run` 以同样方式注册开发宿主。第二次启动会把 URL 交给正在运行的应用 |
 
@@ -2582,7 +2582,7 @@ Activity，核心会丢弃应用没有声明的链接。和 scheme 一样，任�
 | --- | --- |
 | iOS | `nsh package` 签名应用时使用的 `com.apple.developer.associated-domains` entitlement 中的 `applinks:<主机>`，排在 `ios.entitlements` 列出的条目之后；真机构建的描述文件必须授予 Associated Domains。包括启动应用的链接和运行中到达的链接 |
 | macOS | 同一个 entitlement，但 macOS 只在描述文件下承认它：未签名或 ad hoc 签名的应用（`nsh package` 不带 `--sign`，或 `--sign -`）不包含它，请在 `macos.entitlements` 中列出，并用授予它的描述文件签名应用。之后应用就会接收这些链接 |
-| Android | 每个链接一个带 `android:autoVerify="true"` 的 `ACTION_VIEW` intent filter，主机作为 `https` 主机，每个路径作为 `android:path`（以 `*` 结尾的作为 `android:pathPrefix`），Android 在安装应用时验证；Activity 以 `singleTask` 运行，链接会交给正在运行的应用 |
+| Android | 每个链接一个带 `android:autoVerify="true"` 的 `ACTION_VIEW` intent filter，主机作为 `https` 主机，每个路径作为 `android:path`（以 `*` 结尾的作为 `android:pathPrefix`），Android 在安装应用时验证；链接会交给正在运行的应用 |
 | Web | 页面本身就是链接：`nsh package` 略过 `links` 并给出警告 |
 | Windows、Linux | 没有应用链接：由浏览器打开，`nsh package` 略过 `links` 并给出警告 |
 

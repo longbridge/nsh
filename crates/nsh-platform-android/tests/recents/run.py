@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build and run the check that Android bringing the app back does not report a notification press or a link again, and that only the intent of one of NSH's notifications is a press, against the local dev runtime.
+"""Build and run the check that Android bringing the app back does not report a notification press or a link again, that the app's icon leaves a page above the app open, and that only the intent of one of NSH's notifications is a press, against the local dev runtime.
 
 AppActivity and DevActivity are started by a press or a link, killed in the background and opened again, as from the
 launcher or Recents, or finished and opened again from Recents. This needs the process to end, so it drives the
@@ -51,7 +51,7 @@ if os.environ.get("ANDROID_SERIAL"):
     adb += ["-s", os.environ["ANDROID_SERIAL"]]
 PACKAGE = "com.longbridge.nsh.recentschecks"
 FROM_RECENTS = 0x00100000  # Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY
-NEW_TASK, SINGLE_TOP = 0x10000000, 0x20000000
+NEW_TASK, SINGLE_TOP, CLEAR_TOP = 0x10000000, 0x20000000, 0x04000000
 
 
 def shell(*args):
@@ -73,28 +73,30 @@ def wait(what, done):
 
 
 LAUNCH = ["-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER"]
-# What opens the activity, and the count of the probe's log it adds one to.
-PRESS = [*LAUNCH, "--es", "com.longbridge.nsh.NOTIFICATION", "one"]
 MARK = "com.longbridge.nsh.NOTIFICATION_MARK"
-OPENS = {
-    "press": ("presses", [*PRESS, "--es", MARK, "recents"]),  # The mark `RecentsProbe` sets.
-    "link": ("links", ["-a", "android.intent.action.VIEW", "-d", "recents://one"]),
-}
+UNMARKED = ["--es", "com.longbridge.nsh.NOTIFICATION", "one"]
+PRESS = [*UNMARKED, "--es", MARK, "recents"]  # The mark `RecentsProbe` sets.
+LINK = ["-a", "android.intent.action.VIEW", "-d", "recents://one"]
 
 
 def start(activity, intent=LAUNCH, flags=NEW_TASK):
-    """Opens `activity` with `intent`, by default as the launcher does; the presses and links its process then
-    reported, and whether the system restored the activity."""
+    """Opens `activity` with `intent`, by default as the launcher does; the activity that then shows, with the presses
+    and links its process reported and the apps it ran, and whether the system restored it."""
     shell("logcat", "-c")
-    shell("am", "start", *intent, "-f", hex(flags), "-n", f"{PACKAGE}/com.longbridge.nsh.{activity}")
-    line = wait(f"{activity} shows", lambda: re.search(rf"{activity} presses=(\d+) links=(\d+) restored=(\w+)",
+    shell("am", "start", *intent, "-f", hex(flags), "-n", f"'{PACKAGE}/com.longbridge.nsh.{activity}'")
+    line = wait(f"{activity} opens", lambda: re.search(r"(\w+) presses=(\d+) links=(\d+) apps=(\d+) restored=(\w+)",
                                                        shell("logcat", "-d", "-s", "nsh-recents")))
-    return {"presses": int(line.group(1)), "links": int(line.group(2))}, line.group(3) == "true"
+    presses, links, apps = map(int, line.groups()[1:4])
+    return {"shown": line.group(1), "presses": presses, "links": links, "apps": apps}, line.group(5) == "true"
+
+
+def home():
+    shell("input", "keyevent", "KEYCODE_HOME")
 
 
 def kill():
     """Ends the process in the background, as the system does for memory: its task and activity stay."""
-    shell("input", "keyevent", "KEYCODE_HOME")
+    home()
 
     def gone():
         shell("am", "kill", PACKAGE)
@@ -106,7 +108,7 @@ def kill():
 failed = []
 
 
-def check(name, result, count, want, restored):
+def check(name, result, count, want, restored=False):
     counts, was_restored = result
     got = counts[count]
     if was_restored != restored:
@@ -118,29 +120,62 @@ def check(name, result, count, want, restored):
 
 run(*adb, "install", "-r", "-t", OUT / "test.apk")
 try:
-    for activity in ["AppActivity", "DevActivity"]:
-        for what, (count, intent) in OPENS.items():
+    for activity, other in [("AppActivity", "DevActivity"), ("DevActivity", "AppActivity")]:
+        shell("pm", "enable", f"{PACKAGE}/com.longbridge.nsh.{activity}")
+        shell("pm", "disable", f"{PACKAGE}/com.longbridge.nsh.{other}")
+        # What each opens, and the count of the probe's log it adds one to.
+        opens = {
+            "press": ("presses", activity, [*LAUNCH, *PRESS]),
+            "link": ("links", "OpenActivity", LINK),
+        }
+        for what, (count, opened, intent) in opens.items():
             shell("am", "force-stop", PACKAGE)
-            check(f"{activity} started by a {what}", start(activity, intent), count, 1, restored=False)
+            check(f"{activity} started by a {what}", start(opened, intent), count, 1)
             kill()
             check(f"{activity} started by a {what}, opened again after its process was killed", start(activity),
                   count, 0, restored=True)
             kill()
             check(f"{activity} opened by a {what} after its process was killed",
-                  start(activity, intent, NEW_TASK | SINGLE_TOP), count, 1, restored=True)
+                  start(opened, intent, NEW_TASK | SINGLE_TOP), count, 1, restored=True)
             shell("am", "force-stop", PACKAGE)
-            check(f"{activity} started by a {what} and finished, opened again from Recents",
-                  start(activity, intent, NEW_TASK | FROM_RECENTS), count, 0, restored=False)
+            # `am` cannot make the intent of the task a link started: `RecentsProbe.Again` does, with the flag.
+            again = (activity, intent, NEW_TASK | FROM_RECENTS) if opened == activity else ("RecentsProbe$Again", intent)
+            check(f"{activity} started by a {what} and finished, opened again from Recents", start(*again), count, 0)
         button = ["--es", "com.longbridge.nsh.NOTIFICATION_ACTION", "yes"]
         for what, intent in {
-            "no mark": PRESS,
-            "no mark and a button": [*PRESS, *button],
-            "another mark": [*PRESS, *button, "--es", MARK, "other"],
+            "no mark": UNMARKED,
+            "no mark and a button": [*UNMARKED, *button],
+            "another mark": [*UNMARKED, *button, "--es", MARK, "other"],
         }.items():
             shell("am", "force-stop", PACKAGE)
-            check(f"{activity} started by a notification's intent with {what}", start(activity, intent), "presses", 0,
-                  restored=False)
+            check(f"{activity} started by a notification's intent with {what}", start(activity, [*LAUNCH, *intent]),
+                  "presses", 0)
+        # `nsh run` names the activity and nothing else, so the icon's intent is another one.
+        for what, (opened, intent) in {
+            "its icon": (activity, LAUNCH),
+            "a link": ("OpenActivity", LINK),
+            "nsh run": (activity, []),
+        }.items():
+            shell("am", "force-stop", PACKAGE)
+            start(opened, intent)
+            start("RecentsProbe$Page")
+            home()
+            result = start(activity)
+            check(f"{activity} started by {what} and below a page, opened by its icon", result, "shown", "Page")
+            check(f"{activity} started by {what} and below a page, opened by its icon", result, "apps", 1)
+        for what, (count, opened, intent, flags) in {
+            "link": ("links", "OpenActivity", LINK, NEW_TASK),
+            "press": ("presses", activity, [*LAUNCH, *PRESS], NEW_TASK | SINGLE_TOP | CLEAR_TOP),
+            "press with an SDK's intent": ("presses", activity, PRESS, NEW_TASK),
+        }.items():
+            shell("am", "force-stop", PACKAGE)
+            start(activity)
+            start("RecentsProbe$Page")
+            result = start(opened, intent, flags)
+            check(f"{activity} below a page, opened by a {what}", result, "shown", activity)
+            check(f"{activity} below a page, opened by a {what}", result, count, 1)
+            check(f"{activity} below a page, opened by a {what}", result, "apps", 1)
 finally:
     run(*adb, "uninstall", PACKAGE)
 if failed:
-    raise SystemExit("A notification press or a link was reported again, or an intent NSH did not make as a press")
+    raise SystemExit(f"{len(failed)} checks failed")

@@ -691,7 +691,7 @@ Application.on("openFiles", ({ paths }) => {
 | Web | 不声明；它的包不包含 `fileTypes` |
 
 Android 上，当某个类型给出 `mimeTypes` 时，应用会收到其他应用分享给它或用它打开的文件：只接收这些类型的 `content://` 流，最多 16 个文件、
-每个 256 MiB（每次分享共 512 MiB）。应用已在运行时，分享会交给现有的 Activity（`singleTask`）。路径指向临时副本，Android 可能清理这些缓存；NSH 收到新分享时也会清理超过一周的副本。
+每个 256 MiB（每次分享共 512 MiB）。应用已在运行时，分享会直接交给它。路径指向临时副本，Android 可能清理这些缓存；NSH 收到新分享时也会清理超过一周的副本。
 
 开启 [`singleInstance`](#单实例) 时，第二次启动还会以原样的参数报告 `secondInstance`。
 

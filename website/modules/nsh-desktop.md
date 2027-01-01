@@ -735,7 +735,7 @@ NSH takes opened files only for an app that declares file types.
 
 On Android the app receives the files other apps share to it (Share, Send to) or open with it (Open with), when a type
 names `mimeTypes`: only `content://` streams of those types are taken, at most 16 files and 256 MiB each (512 MiB per
-share), and a running app keeps its activity (`singleTask`). The paths point to temporary cache copies, which Android can evict.
+share), and they reach the running app. The paths point to temporary cache copies, which Android can evict.
 NSH also removes copies older than one week when it receives another share.
 
 With [`singleInstance`](#single-instance) a second launch also reports `secondInstance`, with its arguments as given.
