@@ -6,6 +6,8 @@
 //! shows and scrolls into view when the node shows its content, and stays
 //! the app's when a render function shows it.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use nsh_base::{
     TextView, TextViewApi, TextViewRange, text_view,
     text_view::{Block, CustomNode, MarkdownExtension},
@@ -147,10 +149,26 @@ fn empty_ranges_or_a_new_text_show_no_match() {
 
 #[component]
 fn FootnoteSearch() -> impl IntoElement {
-    let markdown = format!(
-        "Reply 🦀[^a][^b]\n\n[^a]: First needle {}\n\n[^b]: Last needle",
-        "文字 ".repeat(100)
-    );
+    let open = signal(false);
+    view()
+        .child(button("Open", move || open.set(true)))
+        .child(when(move || open.get(), footnote_search_view))
+}
+
+fn footnote_search_view() -> impl IntoElement {
+    use std::fmt::Write;
+
+    let mut markdown = String::from("Reply 🦀[^a]");
+    let mut notes = String::new();
+    for i in 0..48 {
+        write!(markdown, "[^{i}]").unwrap();
+        write!(notes, "[^{i}]: Note {i} 文字\n\n").unwrap();
+    }
+    write!(
+        markdown,
+        "[^b]\n\n[^a]: First needle\n\n{notes}[^b]: Last needle"
+    )
+    .unwrap();
     let ranges = ranges_of(&markdown, "needle");
     let last = ranges[1];
     let current = signal(Some(0));
@@ -172,14 +190,22 @@ fn FootnoteSearch() -> impl IntoElement {
         }))
 }
 
-#[test]
-fn a_search_match_in_a_footnote_shows_and_comes_into_view() {
+fn open_footnotes(culling: bool) -> Headless {
     let config = EngineConfig {
         viewport: Size::new(px(400.0), px(800.0)),
         ..EngineConfig::new(nsh_testing::windowed_root::<FootnoteSearch>())
     };
     let mut app = Headless::start(config).unwrap();
-    app.first_render().unwrap();
+    app.wait_for("text:Open").unwrap();
+    app.engine().control().set_content_culling(culling);
+    app.press("text:Open").unwrap();
+    app.wait_for("text:Next").unwrap();
+    app
+}
+
+#[test]
+fn a_search_match_in_a_footnote_shows_and_comes_into_view() {
+    let mut app = open_footnotes(false);
     let cut =
         |screen: &nsh_testing::Screen| screen.layout("text:Last needle").unwrap().unwrap().clipped;
     assert!(cut(app.screen()));
@@ -190,11 +216,88 @@ fn a_search_match_in_a_footnote_shows_and_comes_into_view() {
     app.press("text:Next").unwrap();
     wait(&mut app, "needle", &[Some(0.25), Some(0.55)]);
     app.wait_until(
-        "the second footnote in view",
+        "the last footnote in view",
         std::time::Duration::from_secs(5),
         |screen| !cut(screen),
     )
     .unwrap();
+}
+
+#[test]
+fn a_match_in_a_distant_footnote_can_be_revealed_with_culling() {
+    let mut app = open_footnotes(true);
+    let visible = |screen: &nsh_testing::Screen| {
+        screen
+            .layout("text:Last needle")
+            .ok()
+            .flatten()
+            .is_some_and(|r| !r.clipped)
+    };
+    assert!(!visible(app.screen()));
+    app.press("text:Next").unwrap();
+    app.wait_until(
+        "the last footnote in view",
+        std::time::Duration::from_secs(5),
+        visible,
+    )
+    .unwrap();
+}
+
+static NOTES_MADE: AtomicUsize = AtomicUsize::new(0);
+
+#[component]
+fn CountedFootnotes() -> impl IntoElement {
+    use nsh_base::{TextViewPart, TextViewParts, TextViewTaskPressEvent};
+
+    provide_context(TextViewParts::new().part(TextViewPart::Footnote, |style| {
+        NOTES_MADE.fetch_add(1, Ordering::Relaxed);
+        style
+    }));
+    let markdown = "- [ ] needle needle[^a][^b][^c]\n\n[^a]: - [ ] needle needle\n\n[^b]: - [ ] Second needle\n\n[^c]: Last needle";
+    let ranges = signal(ranges_of(markdown, "needle"));
+    let current = signal(0u32);
+    let task = signal(None);
+    view()
+        .child(
+            text_view()
+                .test_id("view")
+                .markdown(markdown)
+                .search_matches(move || ranges.get())
+                .current_search_match(move || Some(current.get()))
+                .on_task_press(move |e: &TextViewTaskPressEvent| task.set(Some(e.index))),
+        )
+        .child(text(move || format!("Task {:?}", task.get())))
+        .child(button("Next", move || current.update(|i| *i += 1)))
+        .child(button("Clear", move || ranges.set(Vec::new())))
+}
+
+#[test]
+fn moving_the_current_match_remakes_only_the_footnotes_it_leaves_and_enters() {
+    let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+        CountedFootnotes,
+    >()))
+    .unwrap();
+    app.first_render().unwrap();
+    // Two matches in the body, two in the first footnote and one in each of the others.
+    let mut want = [Some(0.25); 6];
+    want[0] = Some(0.55);
+    wait(&mut app, "needle", &want);
+    assert_eq!(NOTES_MADE.load(Ordering::Relaxed), 3);
+    for (i, made) in [0, 1, 1, 2, 2].into_iter().enumerate() {
+        let before = NOTES_MADE.load(Ordering::Relaxed);
+        app.press("text:Next").unwrap();
+        want.swap(i, i + 1);
+        wait(&mut app, "needle", &want);
+        assert_eq!(
+            NOTES_MADE.load(Ordering::Relaxed) - before,
+            made,
+            "from match {i}"
+        );
+    }
+    app.press("label:Second needle").unwrap();
+    app.wait_for("Task Some(2)").unwrap();
+    app.press("text:Clear").unwrap();
+    wait(&mut app, "needle", &[None; 6]);
 }
 
 #[derive(Clone, PartialEq, Props)]

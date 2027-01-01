@@ -687,10 +687,10 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
     });
     // The footnotes, shared: a document read again with the same footnotes
     // (every token of a stream) keeps the earlier ones, so their part is
-    // not made again.
+    // not made again. Keep this region independent of the current match.
     let kept_notes = std::cell::RefCell::new(Footnotes::default());
     let footnotes = computed(move || {
-        shown_document.with(|d| {
+        document.with(|d| {
             let mut kept = kept_notes.borrow_mut();
             if *kept.notes != *d.footnotes {
                 kept.notes = d.footnotes.as_slice().into();
@@ -702,6 +702,11 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
             }
             kept.clone()
         })
+    });
+    // Only a search that marks a footnote needs independently updating rows.
+    let marked_notes = computed(move || {
+        !props.search_matches.with(Vec::is_empty)
+            && document.with(|d| shown_document.with(|s| d.footnotes != s.footnotes))
     });
     let plugins = Rc::new(plugins);
     let row_plugins = plugins.clone();
@@ -901,24 +906,12 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                 .line_height(px(SMALL_SIZE * 1.6))
                 .text_color(move || theme().muted_foreground);
             let gap = is_terminal().then(|| view().h(crate::terminal::cell_height()));
-            let footnotes =
-                cx.part(footnotes.child(gap), Part::Footnotes)
-                    .children(notes.iter().map(|note| {
-                        let key = format!("f{}", note.index);
-                        cx.part(view().flex_row().gap(px(6.0)), Part::Footnote)
-                            .child(cx.part(
-                                cx.chrome(text(format!("{}.", note.index))),
-                                Part::FootnoteLabel,
-                            ))
-                            .child(cx.with_line(SMALL_SIZE * 1.6, || {
-                                cx.blocks(
-                                    view().flex_col().flex_1().gap(px(4.0)),
-                                    &note.children,
-                                    &key,
-                                    false,
-                                )
-                            }))
-                    }));
+            let footnotes = cx.part(footnotes.child(gap), Part::Footnotes);
+            let footnotes = if marked_notes.get() {
+                cx.marked_footnotes(footnotes, &notes, shown_document)
+            } else {
+                footnotes.children(notes.iter().map(|note| cx.footnote(note)))
+            };
             Vec::from_iter([Some(footnotes.into_element()), menu].into_iter().flatten())
         }))
 }
@@ -1280,6 +1273,41 @@ impl Cx {
         } else {
             el
         }
+    }
+
+    fn footnote(&self, note: &Footnote) -> View {
+        self.part(view().flex_row().gap(px(6.0)), Part::Footnote)
+            .child(self.part(
+                self.chrome(text(format!("{}.", note.index))),
+                Part::FootnoteLabel,
+            ))
+            .child(self.with_line(SMALL_SIZE * 1.6, || {
+                self.blocks(
+                    view().flex_col().flex_1().gap(px(4.0)),
+                    &note.children,
+                    &format!("f{}", note.index),
+                    false,
+                )
+            }))
+    }
+
+    /// The outer region follows the original notes and the body's task count,
+    /// so the rows and their task offsets stay fixed while a match moves.
+    /// An `Each` could defer distant rows in a scroll, leaving `revealRange`
+    /// without the text to reveal.
+    fn marked_footnotes(self, column: View, notes: &[Footnote], shown: Memo<Parsed>) -> View {
+        let mut tasks = self.task.get();
+        let cx = Rc::new(self);
+        column.children(notes.iter().enumerate().map(|(index, note)| {
+            let before = tasks;
+            tasks += note.children.iter().map(Block::tasks).sum::<u32>();
+            let row = computed(move || shown.with(|d| d.footnotes.get(index).cloned()));
+            let cx = cx.clone();
+            dynamic(move || {
+                cx.task.set(before);
+                row.with(|note| note.as_ref().map(|n| cx.footnote(n)))
+            })
+        }))
     }
 
     /// `blocks` in `column`, each keyed under `key`; the last one is
