@@ -23,8 +23,9 @@
 //! A strip that scrolls shifts its tab bounds by the actual scroll delta.
 //! Each move resolves the target from those bounds
 //! ([`AreaCx::drag_to`]): over a tab bar, the slot between the tabs the
-//! pointer is past (counted without the dragged tab, which is where
-//! [`super::PaneTree::move_panel`] puts it after taking it out); over a
+//! pointer is past, beside one of them (counted without the dragged tab,
+//! as [`super::PaneTree::move_panel`] takes it out first, and with the
+//! group's hidden panels, which have no tab and keep their places); over a
 //! content frame, its middle merges and its edges split
 //! (`split_placement_at`), except back onto its own group when that would
 //! change nothing. The drop indicator part, an overlay above the area,
@@ -961,22 +962,29 @@ impl AreaCx {
         })
     }
 
-    /// Whether `target` is the slot `drag`'s panel already holds: a drop
-    /// there moves nothing, so it shows no insertion line (as the source
-    /// group's own content shows no indicator) and drops nothing.
+    /// Whether `target` is the slot `drag`'s panel already holds among the
+    /// tabs that show: a drop there moves nothing, so it shows no insertion
+    /// line (as the source group's own content shows no indicator) and
+    /// drops nothing.
     fn is_own_slot(self, drag: &TabDrag, target: &DropAt) -> bool {
-        target.side.is_none()
-            && self.area.with(|area| {
-                area.group_of_panel(drag.panel.as_str()) == Some(target.group)
-                    && area.group(target.group).is_some_and(|g| {
-                        g.panels.iter().position(|p| *p == drag.panel) == target.index
-                    })
-            })
+        let Some(index) = target.index else {
+            return false;
+        };
+        self.area.with(|area| {
+            area.group_of_panel(drag.panel.as_str()) == Some(target.group)
+                && area.group(target.group).is_some_and(|g| {
+                    let held = g.panels.iter().take_while(|p| **p != drag.panel);
+                    let slot = g.panels.iter().filter(|p| **p != drag.panel).take(index);
+                    held.filter(|p| self.visible(p)).count()
+                        == slot.filter(|p| self.visible(p)).count()
+                })
+        })
     }
 
-    /// Over a tab bar: the slot the pointer is at. The compact strip lists
-    /// several groups' panels; its slot is the place before (or after the
-    /// last) panel there, in that panel's group.
+    /// Over a tab bar: the slot the pointer is at. A bar shows no tab for
+    /// its group's hidden panels, and the compact strip lists several
+    /// groups' panels; the slot is the place before (or after the last)
+    /// panel with a tab there, in that panel's group.
     fn resolve_bar(self, drag: &TabDrag, zone: &Zone, at: Point<Points>) -> Option<DropAt> {
         let bar = zone.bar?;
         let (index, others) = slot_at(bar, &zone.tabs, &drag.panel, at);
@@ -1001,34 +1009,33 @@ impl AreaCx {
         }
         let line = Some(slot);
         let others: Vec<PanelId> = others.into_iter().map(|(p, _)| p.clone()).collect();
-        match zone.group {
-            Some(group) => Some(DropAt {
-                group,
-                side: None,
-                index: Some(index),
-                content: zone.content.unwrap_or(bar),
-                line,
-            }),
-            None => {
-                let (neighbor, after) = match others.get(index) {
-                    Some(next) => (next.clone(), false),
-                    None => (others.last()?.clone(), true),
-                };
-                self.area.with(|area| {
-                    let group = area.group(area.group_of_panel(neighbor.as_str())?)?;
-                    let kept: Vec<&PanelId> =
-                        group.panels.iter().filter(|p| **p != drag.panel).collect();
-                    let at = kept.iter().position(|p| **p == neighbor)? + usize::from(after);
-                    Some(DropAt {
-                        group: group.node,
-                        side: None,
-                        index: Some(at),
-                        content: bar,
-                        line,
-                    })
-                })
+        let content = zone.content.unwrap_or(bar);
+        let (neighbor, after) = match (others.get(index), others.last()) {
+            (Some(next), _) => (next, false),
+            (None, Some(last)) => (last, true),
+            // No other tab to go beside: the bar's first place.
+            (None, None) => {
+                return Some(DropAt {
+                    group: zone.group?,
+                    side: None,
+                    index: Some(0),
+                    content,
+                    line,
+                });
             }
-        }
+        };
+        self.area.with(|area| {
+            let group = area.group(area.group_of_panel(neighbor.as_str())?)?;
+            let mut kept = group.panels.iter().filter(|p| **p != drag.panel);
+            let at = kept.position(|p| p == neighbor)? + usize::from(after);
+            Some(DropAt {
+                group: group.node,
+                side: None,
+                index: Some(at),
+                content,
+                line,
+            })
+        })
     }
 }
 

@@ -788,6 +788,81 @@ fn a_tab_held_over_its_own_slot_shows_no_line_and_moves_nothing() {
     assert!(app.screen().texts().contains(&"Layout h([a *b c d])"));
 }
 
+/// One group of `panels`, `h` among them hidden.
+fn with_hidden(panels: &[&'static str]) -> Headless {
+    let tabs = panels
+        .iter()
+        .fold(DockLayout::tabs(), |tabs, panel| tabs.panel(*panel));
+    start_with_panels(DockAreaLayout::new(tabs), vec![hidden("h")])
+}
+
+/// `panels`' entry that keeps panel `id` from showing.
+fn hidden(id: &'static str) -> DockPanelOptions {
+    let mut options = DockPanelOptions::new(id);
+    options.visible = Some(false);
+    options
+}
+
+#[test]
+fn a_tab_dropped_beside_hidden_panels_lands_where_the_line_shows() {
+    // Tabs 80 wide from 0, none for h: a past the last tab, and between b
+    // and c.
+    for (panels, moved) in [
+        (&["h", "a", "b"][..], "Layout h([h b *a])"),
+        (&["a", "h", "b", "c"], "Layout h([h b *a c])"),
+    ] {
+        let mut app = with_hidden(panels);
+        app.drag(
+            "id:tab-a",
+            point(px(100.0), px(0.0)),
+            DragOptions::default(),
+        )
+        .unwrap();
+        app.wait_for(moved).unwrap();
+    }
+
+    // c of the group beside (its tab from 401) between a and b.
+    let layout = DockAreaLayout::new(
+        DockLayout::h_split()
+            .child(
+                DockLayout::tabs().panel("h").panel("a").panel("b"),
+                Some(px(400.0)),
+            )
+            .child(DockLayout::tabs().panel("c"), None),
+    );
+    let mut app = start_with_panels(layout, vec![hidden("h")]);
+    app.drag(
+        "id:tab-c",
+        point(px(-361.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    app.wait_for("Layout h([h a *c b]:400)").unwrap();
+}
+
+#[test]
+fn a_tab_held_over_its_own_slot_beside_a_hidden_panel_moves_nothing() {
+    for (panels, moved) in [
+        (["h", "a", "b"], "Layout h([h *b a])"),
+        (["a", "h", "b"], "Layout h([*b a h])"),
+    ] {
+        let mut app = with_hidden(&panels);
+        app.drag_and_hold("id:tab-a", point(px(12.0), px(0.0)), DragOptions::default())
+            .unwrap();
+        app.settle();
+        assert!(!shows_a_line(app.screen()), "{panels:?}");
+        app.drop_held().unwrap();
+        // The next drag starts from the same order.
+        app.drag(
+            "id:tab-b",
+            point(px(-100.0), px(0.0)),
+            DragOptions::default(),
+        )
+        .unwrap();
+        app.wait_for(moved).unwrap();
+    }
+}
+
 #[test]
 fn a_drag_over_a_group_s_content_shows_the_indicator_and_no_line() {
     let mut app = start(two_groups(), 1000.0);
