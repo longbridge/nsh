@@ -11878,6 +11878,10 @@ mod selection_layer_tests {
             let mut roomy = Shown::new();
             roomy.mount(whole, true, shadowed("MgM", Some(shadow), AT).0);
             let expected = roomy.pixels();
+            // Core Animation smooths the glyphs otherwise than the picture
+            // painted off the main thread.
+            roomy.view().redraw();
+            let redrawn = roomy.pixels();
             for leaf in [true, false] {
                 let (item, size) = shadowed("MgM", Some(shadow), (0.0, 0.0));
                 let (w, h) = (size.width.0, size.height.0);
@@ -11887,7 +11891,7 @@ mod selection_layer_tests {
                 let wrong = difference(&tight.pixels(), &expected);
                 assert_eq!(wrong, None, "{shadow:?}, leaf {leaf}, off-thread");
                 tight.view().redraw();
-                let wrong = difference(&tight.pixels(), &expected);
+                let wrong = difference(&tight.pixels(), &redrawn);
                 assert_eq!(wrong, None, "{shadow:?}, leaf {leaf}, redrawn");
 
                 // It clips, then no longer.
@@ -11908,7 +11912,7 @@ mod selection_layer_tests {
                 let outside = (0..clipped.len()).find(|&i| !inside(i) && clipped[i][3] > 0);
                 assert_eq!(outside, None, "{shadow:?}, leaf {leaf}, clipped");
                 tight.submit(vec![clip(false)]);
-                let wrong = difference(&tight.pixels(), &expected);
+                let wrong = difference(&tight.pixels(), &redrawn);
                 assert_eq!(wrong, None, "{shadow:?}, leaf {leaf}, clips no more");
 
                 // Without its shadow nothing of it stays.
@@ -11934,6 +11938,8 @@ mod selection_layer_tests {
             let red = |px: &[u8; 4]| px[2] > 128;
             shown.pixels().iter().map(red).collect::<Vec<_>>()
         };
+        // By Core Animation, as it is once the size changes.
+        shown.view().redraw();
         let before = glyphs(&shown);
         for width in [2045.0, 2000.0] {
             shown.submit(vec![frame_item(10, AT.0, AT.1, width, height)]);
