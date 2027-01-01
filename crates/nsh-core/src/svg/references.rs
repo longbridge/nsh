@@ -20,6 +20,7 @@ use resvg::usvg::roxmltree::{Attribute, Document, NS_XML_URI, Node, NodeId};
 use super::{
     Expansion, SVG_NS, XLINK_NS,
     arcs::{Arcs, Curves, MAX_RADIUS},
+    exact::STOPS,
     href,
     limits::{count, is_known, style_text},
     matching::{Random, Sheets, class_bit, contains, few_bytes, has_entities},
@@ -513,8 +514,12 @@ pub(super) struct References<'a, 'input> {
     classed: Vec<NodeId>,
     /// Whether elements may have a copy of the paint around them.
     pub(super) has_context: bool,
-    /// The elements that were read whose fill or stroke may be a pattern, if `has_context`.
-    patterned: Vec<NodeId>,
+    /// Whether an element that was read names a pattern or a marker and may pass it on, or
+    /// names both, if `has_context`.
+    passes_paint: bool,
+    /// For those that name one of these only and have a class, the place of that in
+    /// `classes`, and the bits.
+    linked_classes: Vec<(u32, u8)>,
     /// How many names of resources the stylesheets have, if that is not how many are
     /// [`named`](Resource::named) any more.
     sheet_count: Option<usize>,
@@ -598,7 +603,8 @@ impl<'a, 'input> References<'a, 'input> {
             classes: Vec::new(),
             classed: Vec::new(),
             has_context: false,
-            patterned: Vec::new(),
+            passes_paint: false,
+            linked_classes: Vec::new(),
             sheet_count: None,
             has_styles: false,
             resources: Vec::new(),
@@ -936,6 +942,16 @@ impl<'a, 'input> References<'a, 'input> {
         }
     }
 
+    /// How many nodes the document has.
+    pub(super) fn nodes(&self) -> usize {
+        self.doc.descendants().len()
+    }
+
+    /// How many elements take as much as a copy of any gradient.
+    pub(super) fn gradient_copy(&self) -> u32 {
+        self.most_stops().div_ceil(STOPS)
+    }
+
     /// The stops of the gradient that has the most, of those with an id.
     pub(super) fn most_stops(&self) -> u32 {
         let ids = self.ids.iter().filter(|id| id.main && id.resource == 0);
@@ -967,106 +983,150 @@ impl<'a, 'input> References<'a, 'input> {
         if rules.is_some_and(|rules| !rules.are_for_classes()) {
             return true;
         }
-        let doc = self.doc;
-        let mut patterned = std::mem::take(&mut self.patterned);
-        patterned.retain(|&id| (doc.get_node(id)).is_none_or(|node| self.may_be_patterned(node)));
-        self.patterned = patterned;
         let classes = |kind: ResourceKind| {
             let is_kind = |name: &SheetName| self.resources[name.resource as usize].kind == kind;
             rules.map_or_else(HashSet::default, |rules| rules.classes(is_kind))
         };
         let painted = classes(ResourceKind::Pattern);
         let marked = classes(ResourceKind::Marker);
-        let has_any = |classes: &HashSet<&str, Random>, value: &str| {
-            !classes.is_empty()
-                && value
-                    .split_ascii_whitespace()
-                    .any(|it| classes.contains(it))
-        };
-        // What is drawn was read, and has what an element that it is in has.
-        if !self.has_uses && !self.has_images {
-            let mut left = 4 * self.doc.descendants().len() + 64;
-            let mut has_class = |node: Node<'_, '_>, classes: &_, is_marker: bool| {
-                left = left.saturating_sub(1 + node.attributes().len());
-                node.attributes().any(|attribute| {
-                    let name = attribute.name();
-                    if !matches!(name, "class" | "style") {
-                        return is_marker && name.starts_with("marker-");
-                    }
-                    // Many may be in one with a long value.
-                    let value = attribute.value();
-                    left = left.saturating_sub(value.len() / 8);
-                    match name {
-                        "class" => has_any(classes, value),
-                        _ => is_marker && value.contains("marker"),
-                    }
-                }) || left == 0
+        // The bits of what rules name for an element with the class `value`.
+        let named = |value: &str| {
+            let has_any = |classes: &HashSet<&str, Random>| {
+                !classes.is_empty()
+                    && value
+                        .split_ascii_whitespace()
+                        .any(|it| classes.contains(it))
             };
-            // What is around a resource may not have been read: only without a class it is
-            // known to have no pattern.
-            let mut last = None;
-            let mut around = self.resources.iter().filter_map(|of| {
-                let parent = of.node.parent();
-                let is_same = std::mem::replace(&mut last, parent) == parent;
-                parent.filter(|_| !is_same)
-            });
-            if !painted.is_empty()
-                && around.any(|it| it.ancestors().any(|it| has_class(it, &painted, false)))
-            {
+            (if has_any(&painted) { PATTERN } else { 0 })
+                | (if has_any(&marked) { MARKER } else { 0 })
+        };
+        !self.are_paints_apart(named) && self.is_pattern_around(named)
+    }
+
+    /// Whether no element that was read has both a pattern and a marker, and none of those
+    /// that have one may pass it on. This takes little, and is so for most drawings. `named`
+    /// has the [`kind_bit`]s of what rules name for a class.
+    fn are_paints_apart(&self, named: impl Fn(&str) -> u8) -> bool {
+        if self.has_uses || self.has_images || self.inherits || self.passes_paint {
+            return false;
+        }
+        // Several in a row are often of the same class.
+        let is_apart = |&(place, linked): &(u32, u8)| {
+            let class = self.classes.get(place as usize);
+            class.is_some_and(|(class, ..)| {
+                let all = linked | named(class);
+                all & PATTERN == 0 || all & MARKER == 0
+            })
+        };
+        if !self.linked_classes.iter().all(is_apart) {
+            return false;
+        }
+        let holds = |&id: &NodeId| self.doc.get_node(id).is_none_or(|it| it.has_children());
+        for (place, (class, first, others)) in self.classes.iter().enumerate() {
+            let named = named(class);
+            if named == 0 {
+                continue;
+            }
+            let end = match self.classes.get(place + 1) {
+                Some(next) => next.2 as usize,
+                None => self.classed.len(),
+            };
+            let mut same = self.classed[*others as usize..end].iter();
+            if named == PATTERN | MARKER || holds(first) || same.any(holds) {
+                return false;
+            }
+        }
+        // What is around a resource may not have been read.
+        let mut last = None;
+        let mut left = self.doc.descendants().len() + 64;
+        self.resources.iter().all(|of| {
+            let parent = of.node.parent();
+            if std::mem::replace(&mut last, parent) == parent {
                 return true;
             }
-            let by_class = self.classes.iter().enumerate().flat_map(|(index, of)| {
-                let (value, node, start) = *of;
-                let next = self.classes.get(index + 1);
-                let end = next.map_or(self.classed.len(), |next| next.2 as usize);
-                let is_painted = has_any(&painted, value);
-                let same = &self.classed[start as usize..end];
-                let all = std::iter::once(node).chain(same.iter().copied());
-                all.take(if is_painted { usize::MAX } else { 0 })
-            });
-            return self.patterned.iter().copied().chain(by_class).any(|id| {
-                self.doc.get_node(id).is_none_or(|node| {
-                    node.children().any(|child| child.is_element())
-                        || node.ancestors().any(|it| has_class(it, &marked, true))
+            parent.is_none_or(|parent| {
+                parent.ancestors().all(|node| {
+                    left = left.saturating_sub(1 + node.attributes().len());
+                    left > 0
+                        && node.attributes().all(|it| match it.name() {
+                            "class" => named(it.value()) == 0,
+                            "fill" | "stroke" | "style" => !it.value().contains('('),
+                            name => !name.starts_with("marker-"),
+                        })
                 })
-            });
-        }
+            })
+        })
+    }
+
+    /// Looks at all elements for what [`Self::may_pattern_be_around`] asks.
+    fn is_pattern_around(&mut self, named: impl Fn(&str) -> u8) -> bool {
+        // Up to where the elements are that one with a pattern holds, and one with a marker.
+        let (mut painted, mut marked) = (0, 0);
         // Many in a row often have the same.
-        let mut last = ("", false, false);
-        // Most paints are shorter than `url(#a)`.
-        let is_server =
-            |value: &str| value.len() >= 7 && value.contains('(') && value.contains('#');
-        self.doc.descendants().filter(Node::is_element).any(|node| {
-            let (mut is_painted, mut has_marker) = (false, false);
+        let (mut class, mut paint) = (("", 0), ("", 0));
+        let doc = self.doc;
+        for node in doc.descendants().filter(Node::is_element) {
+            let mut has = 0;
             for attribute in node.attributes() {
-                // As bytes, a name is found by its length.
-                let name = attribute.name().as_bytes();
-                if !matches!(name.len(), 4..=6 | 10..) {
-                    continue;
-                }
                 let value = attribute.value();
-                match name {
-                    b"fill" | b"stroke" => is_painted |= is_server(value),
-                    b"style" => {
-                        is_painted |= is_server(value);
-                        has_marker |= value.contains("marker");
-                    }
-                    b"class" => {
-                        if last.0 != value {
-                            last = (value, has_any(&painted, value), has_any(&marked, value));
+                match attribute.name() {
+                    "class" => {
+                        if class.0 != value {
+                            class = (value, named(value));
                         }
-                        is_painted |= last.1;
-                        has_marker |= last.2;
+                        has |= class.1;
                     }
-                    _ => has_marker |= name.starts_with(b"marker-"),
+                    "style" if may_refer(value) => {
+                        for it in simplecss::DeclarationTokenizer::from(value) {
+                            // It is for all three.
+                            let name = if it.name == "marker" {
+                                "marker-end"
+                            } else {
+                                it.name
+                            };
+                            has |= self.named_by(name, it.value);
+                        }
+                    }
+                    name @ ("fill" | "stroke") => {
+                        if paint.0 != value {
+                            paint = (value, self.named_by(name, value));
+                        }
+                        has |= paint.1;
+                    }
+                    name => has |= self.named_by(name, value),
                 }
             }
-            // Others have what these have.
-            let is_inherited = || {
-                node.tag_name().name() == "use" || node.children().any(|child| child.is_element())
-            };
-            is_painted && has_marker || (is_painted || has_marker) && is_inherited()
-        })
+            let at = node.id().get_usize();
+            if has != 0 && node.has_children() {
+                let end = at + node.descendants().len();
+                if has & PATTERN != 0 {
+                    painted = painted.max(end);
+                }
+                if has & MARKER != 0 {
+                    marked = marked.max(end);
+                }
+            }
+            has |= if at < painted { PATTERN } else { 0 };
+            has |= if at < marked { MARKER } else { 0 };
+            // What a copy draws has what is around the copy too.
+            let is_copy = || matches!(node.tag_name().name(), "use" | "feImage");
+            if has == PATTERN | MARKER || has != 0 && is_copy() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The [`kind_bit`] of the pattern or marker that `value` names for a property.
+    fn named_by(&mut self, property: &str, value: &str) -> u8 {
+        let kind = Property::of(property).map(Property::kind);
+        let Some(kind @ (ResourceKind::Pattern | ResourceKind::Marker)) = kind else {
+            return 0;
+        };
+        match func_iri(value).and_then(|id| self.resource(id, kind)) {
+            Some(_) => kind_bit(kind),
+            None => 0,
+        }
     }
 
     /// Whether one of `rules` may be for an element that is a pattern, in one or around one.
@@ -1251,9 +1311,21 @@ impl<'a, 'input> References<'a, 'input> {
         if sheets.uses.is_empty() {
             return true;
         }
-        let is_inside = |node: Node<'_, '_>| {
-            let mut around = node.ancestors();
-            around.any(|node| ResourceKind::of(node.tag_name().name()).is_some())
+        // Most of these are beside each other. Others may each be deep in the same elements.
+        let mut left = self.doc.descendants().len() + 64;
+        let mut last = None;
+        let mut may_be_inside = |node: Node<'_, '_>| {
+            let parent = node.parent();
+            let id = parent.map(|it| it.id());
+            let is_same = std::mem::replace(&mut last, id) == id;
+            // The one before was in no resource.
+            let around = parent.filter(|_| !is_same);
+            let mut all =
+                std::iter::once(node).chain(around.into_iter().flat_map(|it| it.ancestors()));
+            all.any(|node| {
+                left = left.saturating_sub(1);
+                left == 0 || ResourceKind::of(node.tag_name().name()).is_some()
+            })
         };
         // A resource may draw a copy of what is written elsewhere, or an element a copy of
         // what is written in one.
@@ -1262,8 +1334,8 @@ impl<'a, 'input> References<'a, 'input> {
             known.iter().any(|&how| id.known[how as usize] > 0)
         };
         let mut targets = self.ids.iter().filter(is_drawn);
-        !sheets.uses.iter().any(|&node| is_inside(node))
-            && !targets.any(|id| self.doc.get_node(id.node).is_none_or(is_inside))
+        !sheets.uses.iter().any(|&node| may_be_inside(node))
+            && !targets.any(|id| self.doc.get_node(id.node).is_none_or(&mut may_be_inside))
     }
 
     /// The `bits` of the resources that `rules` may name for the one at `index` or for what
@@ -2046,13 +2118,15 @@ impl<'a, 'input> References<'a, 'input> {
     #[inline(always)]
     fn read_own(&mut self, node: Node<'a, 'input>, tag: &str, mut element: Element) -> Element {
         let start = self.value_links.len();
-        let length = self.read_values(node, None);
         if self.has_markers {
+            let length = self.read_values::<true>(node, None);
             element.vertices = vertex_bound(tag, length);
             self.most_vertices = self.most_vertices.max(element.vertices);
             if element.vertices == 0 {
                 self.svgs += u32::from(tag == "svg");
             }
+        } else {
+            self.read_values::<false>(node, None);
         }
         element.values = Span::since(start, &self.value_links);
         element
@@ -2086,15 +2160,23 @@ impl<'a, 'input> References<'a, 'input> {
     /// value counts, but a child inherits the one usvg keeps, which goes into
     /// `kept`: the first attribute, then the declarations of the
     /// first `style`, each in place of the one before unless that is important.
-    /// Returns the length of its path data or points.
+    /// If it is `MARKED`, as there are markers, this reads its radii too and returns the
+    /// length of its path data or points.
     #[inline(always)]
-    fn read_values(&mut self, node: Node<'a, 'input>, mut kept: Option<&mut Kept>) -> usize {
+    fn read_values<const MARKED: bool>(
+        &mut self,
+        node: Node<'a, 'input>,
+        mut kept: Option<&mut Kept>,
+    ) -> usize {
         let mut styled = false;
         let mut length = 0;
         for attribute in node.attributes() {
             let name = attribute.name();
             // No property has so short a name, and the first byte tells these.
             if let [first] | [first, _] = *name.as_bytes() {
+                if !MARKED {
+                    continue;
+                }
                 if first == b'r' {
                     if self.has_middle {
                         self.read_radius(attribute.value());
@@ -2106,23 +2188,26 @@ impl<'a, 'input> References<'a, 'input> {
                 }
                 continue;
             }
-            // As bytes, what a name is is found by its length.
-            let property = match name.as_bytes() {
-                b"points" => {
-                    length = length.max(attribute.value().len());
-                    continue;
-                }
-                b"style" => {
-                    styled = true;
-                    continue;
-                }
-                b"class" => {
+            // The first byte tells most others, as `width` and `transform`.
+            let property = match name.as_bytes().first() {
+                Some(b'c') if name == "class" => {
                     if self.has_styles {
                         self.read_class(node.id(), attribute.value());
                     }
                     continue;
                 }
-                _ => Property::of(name),
+                Some(b's') if name == "style" => {
+                    styled = true;
+                    continue;
+                }
+                Some(b'p') if MARKED && name == "points" => {
+                    length = length.max(attribute.value().len());
+                    continue;
+                }
+                Some(b'f') if name == "fill" => Some(Property::Fill),
+                Some(b's') if name == "stroke" => Some(Property::Stroke),
+                Some(b'c' | b'f' | b'm') => Property::of(name),
+                _ => None,
             };
             if let Some(property) = property {
                 // Most are a color, which names nothing.
@@ -2189,9 +2274,6 @@ impl<'a, 'input> References<'a, 'input> {
         text: &str,
         important: bool,
     ) -> Value {
-        if self.has_context && property.kind() == ResourceKind::Pattern {
-            self.add_patterned(node, text);
-        }
         let value = if text == "inherit" {
             self.inherited(node, property)
         } else {
@@ -2216,31 +2298,38 @@ impl<'a, 'input> References<'a, 'input> {
         value
     }
 
-    /// Keeps `node` if its fill or stroke, which is `text`, may be a pattern. This is not
-    /// in [`Self::value`], as that is for all documents.
-    #[inline(never)]
-    fn add_patterned(&mut self, node: Node<'a, 'input>, text: &str) {
-        // Most others are a color: `url` and `inherit` start with other letters than those.
-        let is_color = |byte: &u8| matches!(byte, b'#' | b'a'..=b'h' | b'j'..=b't');
-        if !text.as_bytes().first().is_none_or(is_color) {
-            if self.patterned.is_empty() {
-                self.patterned.reserve(128);
-            }
-            self.patterned.push(node.id());
-        }
+    /// Whether `leaf`, which was read last, says more of [`Self::may_pattern_be_around`]
+    /// with so many `values` than that it has one of the two: it may have both, or a class.
+    #[inline(always)]
+    pub(super) fn says_more(&self, leaf: NodeId, values: usize) -> bool {
+        let is_last = || {
+            let first = self.classes.last().map(|last| last.1);
+            first == Some(leaf) || self.classed.last() == Some(&leaf)
+        };
+        self.has_context && (values > 1 || is_last())
     }
 
-    /// Whether `node` has a pattern as its fill or stroke, as far as its attributes say.
-    fn may_be_patterned(&mut self, node: Node<'a, 'input>) -> bool {
-        node.attributes().any(|attribute| match attribute.name() {
-            "fill" | "stroke" => {
-                let value = attribute.value();
-                let mut is_pattern = |id| self.resource(id, ResourceKind::Pattern).is_some();
-                value == "inherit" || func_iri(value).is_some_and(&mut is_pattern)
-            }
-            "style" => attribute.value().contains('('),
-            _ => false,
-        })
+    /// Keeps what an element says of [`Self::may_pattern_be_around`] by the resources that
+    /// it names. It may pass them on, unless it is a `leaf`, which was read last then.
+    #[inline(never)]
+    pub(super) fn add_linked(&mut self, element: Element, leaf: Option<NodeId>) {
+        let values = &self.value_links[element.values.range()];
+        let links = values.iter().flat_map(|links| &self.links[links.range()]);
+        let kinds = links.map(|link| self.resources[link.resource as usize].kind);
+        let linked = kinds.fold(0, |all, kind| all | kind_bit(kind)) & (PATTERN | MARKER);
+        if linked == 0 {
+            return;
+        }
+        self.passes_paint |= leaf.is_none() || linked == PATTERN | MARKER;
+        let (Some(leaf), Some((_, first, others))) = (leaf, self.classes.last()) else {
+            return;
+        };
+        // Its class is the last one that was read, if it has one.
+        let last = self.classed[*others as usize..].last().unwrap_or(first);
+        let linked = (self.classes.len() as u32 - 1, linked);
+        if *last == leaf && self.linked_classes.last() != Some(&linked) {
+            self.linked_classes.push(linked);
+        }
     }
 
     fn link(&mut self, id: &str, property: Property) {
@@ -2292,7 +2381,7 @@ impl<'a, 'input> References<'a, 'input> {
             let mut kept = Kept::default();
             // The values are of an ancestor, not of the element being read.
             let values = self.value_links.len();
-            self.read_values(top, Some(&mut kept));
+            self.read_values::<true>(top, Some(&mut kept));
             self.value_links.truncate(values);
             let place = if kept.iter().flatten().all(Value::is_none) {
                 1
@@ -2308,6 +2397,14 @@ impl<'a, 'input> References<'a, 'input> {
         }
     }
 }
+
+/// For a set of kinds.
+const fn kind_bit(kind: ResourceKind) -> u8 {
+    1 << kind as u8
+}
+
+const PATTERN: u8 = kind_bit(ResourceKind::Pattern);
+const MARKER: u8 = kind_bit(ResourceKind::Marker);
 
 /// Whether usvg reads `attribute`, which it does not in a foreign namespace.
 pub(super) fn is_read(attribute: &Attribute<'_, '_>) -> bool {
@@ -3229,22 +3326,25 @@ pub(super) struct Within<'a> {
 }
 
 impl<'a> Within<'a> {
-    pub(super) fn of(rules: &Rules<'_>) -> Self {
+    /// For the names that `rules` ask for. `None` if these are too long.
+    pub(super) fn of(rules: &Rules<'_>) -> Option<Self> {
+        let mut left = 1usize << 14;
         let is_sign = |byte: &u8| !matches!(SELECTOR[usize::from(*byte)], Sign::Name);
         let mut asked = 0;
         let mut last = "";
         for selectors in rules.selectors.iter().flatten() {
             if std::mem::replace(&mut last, selectors) != *selectors {
+                left = left.checked_sub(selectors.len() / 8)?;
                 let names = selectors.as_bytes().split(is_sign);
                 asked |= names.fold(0, |all, name| all | class_bit(name));
             }
         }
-        Self {
+        Some(Self {
             names: Vec::new(),
             asked,
             last: ("", "", 0),
-            left: 1 << 14,
-        }
+            left,
+        })
     }
 
     /// Adds what `node` has. `None` if there is too much.
@@ -3285,7 +3385,9 @@ impl<'a> Within<'a> {
         if self.asked & class_bit(name.as_bytes()) == 0 {
             return Some(());
         }
-        self.left = self.left.checked_sub(self.names.len())?;
+        // Names of the same length are compared.
+        let takes = self.names.len() + name.len() / 8;
+        self.left = self.left.checked_sub(takes)?;
         let mut names = self.names.iter_mut();
         match names.find(|it| (it.0, it.1) == (sign, name)) {
             Some(it) => it.2 |= place,
@@ -3763,6 +3865,28 @@ mod tests {
             });
             assert_eq!(named.as_deref(), ids, "{sheet}");
         }
+    }
+
+    #[test]
+    fn svg_references_look_at_so_much_in_a_resource() {
+        let is_told = |selectors: &str, class: &str, id: &str| {
+            let text = format!(r#"<svg><g id="{id}" class="{class}"/></svg>"#);
+            let doc = Document::parse(&text).unwrap();
+            let rules = Rules {
+                names: Vec::new(),
+                selectors: vec![Some(selectors)],
+                left: 1,
+            };
+            let node = doc.root_element().first_child().unwrap();
+            Within::of(&rules).is_some_and(|mut it| it.add(node, Place::Around).is_some())
+        };
+        let long = "a ".repeat(1 << 18);
+        // One that has the same `class_bit` as a `b`.
+        let name = "b".repeat((1 << 18) + 1);
+        assert!(is_told(".b", "a b", "c"));
+        assert!(!is_told(".b", &long, "c"));
+        assert!(!is_told(&format!(".{name}"), "a", "c"));
+        assert!(!is_told(".b", "a", &name));
     }
 
     #[test]

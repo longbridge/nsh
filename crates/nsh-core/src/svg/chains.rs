@@ -240,7 +240,7 @@ impl TextScan<'_, '_> {
         for (at, of) in named.iter().enumerate() {
             bits[of.index as usize] = 1 << at;
         }
-        let mut within = Within::of(rules);
+        let mut within = Within::of(rules)?;
         for of in named.iter_mut().chain(&mut others) {
             let index = of.index as usize;
             of.takes = self.references.takes(index, rules, &bits, &mut within)?;

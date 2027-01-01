@@ -3885,7 +3885,7 @@ fn svg_text_of_tiny_documents_is_not_walked() {
             let tiny = is_tiny(&doc);
             seen[usize::from(tiny)] += 1;
             if tiny {
-                let walked = walk_text(&doc, &sheets, references, None);
+                let walked = walk_text(&doc, &sheets, references, false);
                 assert!(matches!(walked, Ok(false)), "{deep} {inner} {wide}");
             }
         }
@@ -4197,4 +4197,88 @@ fn svg_context_paints_by_rules_are_only_counted_where_they_may_be_large() {
     );
     let (is_taken, runs) = ran(".h{marker-start:url(#d)}", "class='h'", "", &many, painted);
     assert_eq!((is_taken, runs), (false, 1));
+}
+
+/// Shapes with a pattern may be many beside many arrows. Only where a shape may have both
+/// is the document counted exactly.
+#[test]
+fn svg_context_paints_beside_many_patterns_are_not_counted_exactly() {
+    let ran = |rules: &str, body: &str| {
+        let hatch = "<path d='M0 0h9'/>".repeat(20);
+        let doc = format!(
+            "<svg xmlns='{SVG_NS}' width='32' height='32'><style>.l{{marker-end:url(#m)}}.h{{fill:url(#p)}}{rules}</style><pattern id='p' width='9' height='9' patternUnits='userSpaceOnUse'>{hatch}</pattern><marker id='d'><path d='M0 0h1' fill='context-fill'/></marker>{body}</svg>"
+        );
+        guarded(doc.as_bytes(), |checked, _| {
+            let before = exact::RUNS.get();
+            check_text(&checked.doc, checked.css.as_ref(), checked.nesting.context)?;
+            Ok(exact::RUNS.get() - before)
+        })
+    };
+    let marker = |part: &str| {
+        format!("<marker id='m'><path d='M0 0L4 2L0 4z' fill='context-stroke'/>{part}</marker>")
+    };
+    let many = |attributes: &str| format!("<path {attributes} d='M1 1h9'/>").repeat(4000);
+    let head = marker("");
+    let (line, arrow) = (many("class='l'"), many("marker-end='url(#m)'"));
+    let (hatch, filled) = (many("class='h'"), many("fill='url(#p)'"));
+    let group = |attributes: &str, body: &str| format!("<g {attributes}>{body}</g>");
+    for body in [
+        format!("{line}{hatch}"),
+        format!("{line}{filled}"),
+        format!("{arrow}{hatch}"),
+        format!("{arrow}{filled}"),
+        format!("{line}{}", many("style='fill:url(#p)'")),
+        format!("{arrow}{}", group("class='h'", &many(""))),
+        format!("{}{filled}", group("class='l'", &many(""))),
+        format!("{}{hatch}", group("marker-end='url(#m)'", &many(""))),
+        // These name no pattern.
+        format!("{line}{}", many("class='l' fill='url(#none)'")),
+    ] {
+        let doc = format!("{head}{body}");
+        assert_eq!(ran("", &doc), Ok(0), "{}", &body[..60]);
+    }
+    let all = format!("{line}{hatch}");
+    for (rules, more) in [
+        ("", "<path class='l h' d='M1 1h9'/>".to_owned()),
+        ("", "<path class='l' fill='url(#p)' d='M1 1h9'/>".to_owned()),
+        (
+            "",
+            "<path class='h' marker-mid='url(#d)' d='M1 1h9'/>".to_owned(),
+        ),
+        (
+            "",
+            "<path fill='url(#p)' marker-end='url(#m)' d='M1 1h9'/>".to_owned(),
+        ),
+        (
+            "",
+            "<path style='marker:url(#m);fill:url(#p)' d='M1 1h9'/>".to_owned(),
+        ),
+        ("", group("class='h'", "<path class='l' d='M1 1h9'/>")),
+        ("", group("class='l'", "<path fill='url(#p)' d='M1 1h9'/>")),
+        ("", group("fill='url(#p)'", "<path class='l' d='M1 1h9'/>")),
+        (
+            ".k path{fill:url(#p)}",
+            group("class='k'", "<path class='l' d='M1 1h9'/>"),
+        ),
+        (
+            "",
+            group(
+                "fill='url(#p)'",
+                "<path fill='inherit' class='l' d='M1 1h9'/>",
+            ),
+        ),
+        (
+            "",
+            "<defs><path id='g' d='M1 1h9'/></defs><use href='#g' class='h'/>".to_owned(),
+        ),
+    ] {
+        let doc = format!("{head}{all}{more}");
+        assert_eq!(ran(rules, &doc), Ok(1), "{rules} {more}");
+    }
+    // What is around a marker is not drawn, but the shapes in it inherit that.
+    let part = marker("<path d='M0 0h1' marker-end='url(#d)'/>");
+    for around in ["class='h'", "fill='url(#p)'", "style='fill:url(#p)'"] {
+        let doc = format!("<defs {around}>{part}</defs>{all}");
+        assert_eq!(ran("", &doc), Ok(1), "{around}");
+    }
 }
