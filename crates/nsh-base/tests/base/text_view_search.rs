@@ -231,12 +231,16 @@ fn a_custom_node_the_app_shows_comes_to_it_without_the_matches() {
     app.wait_for(node).unwrap();
 }
 
-#[component]
-fn FindInList() -> impl IntoElement {
-    let markdown = (1..=96)
+fn numbered_list() -> String {
+    (1..=96)
         .map(|i| format!("{i}. Entry {i}"))
         .collect::<Vec<_>>()
-        .join("\n");
+        .join("\n")
+}
+
+#[component]
+fn FindInList() -> impl IntoElement {
+    let markdown = numbered_list();
     let ranges = ranges_of(&markdown, "Entry");
     let (target, earlier) = (ranges[79], ranges[65]);
     let current = signal(None);
@@ -287,4 +291,38 @@ fn a_match_in_a_deferred_list_item_comes_into_view_on_the_first_reveal() {
     reveal(&mut app, "text:Reveal", "text:Entry 80");
     // The opposite end of the same run now has its own target too.
     reveal(&mut app, "text:Earlier", "text:Entry 66");
+}
+
+#[test]
+fn starting_a_search_and_revealing_a_list_item_together_keeps_it_in_view() {
+    #[component]
+    fn FirstSearch() -> impl IntoElement {
+        let markdown = numbered_list();
+        let target = ranges_of(&markdown, "Entry")[69];
+        let ranges = signal(Vec::<TextViewRange>::new());
+        let view_ref = component_ref::<TextView>();
+        view()
+            .child(
+                scroll().h(px(120.0)).child(
+                    text_view()
+                        .component_ref(&view_ref)
+                        .markdown(markdown)
+                        .search_matches(move || ranges.get()),
+                ),
+            )
+            .child(button("Find", move || {
+                ranges.set(vec![target]);
+                view_ref.api::<TextViewApi>().unwrap().reveal_range(target);
+            }))
+    }
+
+    let config = EngineConfig::new(nsh_testing::windowed_root::<FirstSearch>());
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("text:Find").unwrap();
+    assert!(app.shows("70. Entry 70"));
+    app.press("text:Find").unwrap();
+    // Measuring the runs above the match must not undo the scroll.
+    assert!(app.settle());
+    let row = app.screen().layout("text:Entry 70").unwrap().unwrap();
+    assert!(!row.clipped, "{row:?}");
 }

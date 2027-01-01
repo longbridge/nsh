@@ -381,13 +381,11 @@ impl TextViewApi {
                     && m.end > range.start
             };
             let held = matches.with_untracked(|matches| {
-                let found = blocks.found.borrow();
                 matches
                     .iter()
                     .enumerate()
                     .filter(|(_, m)| meets(m))
-                    .map(|(i, _)| i as u32)
-                    .find_map(|i| found.get(&i).map(|&target| (i, target)))
+                    .find_map(|(i, _)| blocks.match_target(i).map(|target| (i, target)))
             });
             let options = RevealOptions::default().vertical(ScrollAlignment::Center);
             match held {
@@ -397,7 +395,7 @@ impl TextViewApi {
                     // this commit, so reveal the exact row in the same batch.
                     show.set(true);
                     nsh_core::element::after_render(move || {
-                        if let Some(MatchTarget::Text(text)) = blocks.found.borrow().get(&index) {
+                        if let Some(MatchTarget::Text(text)) = blocks.match_target(index) {
                             text.reveal(options);
                         }
                     });
@@ -431,11 +429,17 @@ pub(super) struct RowsShown {
     props: TextViewProps,
     os: Os,
     /// What `revealRange` brings into view, by the search match's place.
-    found: std::cell::RefCell<std::collections::HashMap<u32, MatchTarget>>,
+    found: std::cell::RefCell<Vec<Option<MatchTarget>>>,
     roots: std::cell::RefCell<std::collections::HashMap<usize, ElementRef>>,
     /// iOS and Android: a block shown so far has a link (only blocks that
     /// changed are looked into).
     links: std::cell::Cell<bool>,
+}
+
+impl RowsShown {
+    fn match_target(&self, index: usize) -> Option<MatchTarget> {
+        self.found.borrow().get(index).copied().flatten()
+    }
 }
 
 /// The selection of a [`TextView`] changed (`onSelectionChange`).
@@ -1284,14 +1288,29 @@ impl Cx {
     /// have taken its place by the time it goes.
     fn hold_matches(&self, held: Vec<u32>, target: MatchTarget) {
         let rows = self.rows.clone();
-        rows.found
-            .borrow_mut()
-            .extend(held.iter().map(|&i| (i, target)));
+        {
+            let mut found = rows.found.borrow_mut();
+            for &i in &held {
+                let i = i as usize;
+                // Indices are places in the app's ranges. Grow once on
+                // the first hit, keeping the targets of unchanged rows.
+                if i >= found.len() {
+                    let count = rows.props.search_matches.with_untracked(Vec::len);
+                    if i >= count {
+                        continue;
+                    }
+                    found.resize(count, None);
+                }
+                found[i] = Some(target);
+            }
+        }
         cleanup(move || {
             let mut found = rows.found.borrow_mut();
             for i in held {
-                if found.get(&i) == Some(&target) {
-                    found.remove(&i);
+                if let Some(slot) = found.get_mut(i as usize)
+                    && *slot == Some(target)
+                {
+                    *slot = None;
                 }
             }
         });
@@ -1913,16 +1932,17 @@ impl Cx {
                 // render writes no state.
                 let asked = std::cell::Cell::new(false);
                 let shown = shown.clone();
+                // A probe above the match must not shrink from its estimate
+                // to zero and pull the scroll back when it is measured.
+                let height = px(lines as f32 * (BODY_SIZE * BODY_LINE + ITEM_GAP) - ITEM_GAP);
                 let probe = list(1, move |_| {
                     if !asked.replace(true) {
                         shown.show(from);
                     }
-                    view()
+                    view().h(height)
                 })
                 .viewport(ListViewport::Parent)
-                .estimated_item_size(px(
-                    lines as f32 * (BODY_SIZE * BODY_LINE + ITEM_GAP) - ITEM_GAP
-                ))
+                .estimated_item_size(height)
                 .absolute()
                 .inset_0()
                 .pointer_events(PointerEvents::None);
