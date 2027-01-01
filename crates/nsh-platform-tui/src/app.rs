@@ -2093,6 +2093,11 @@ impl AppView {
             }
             if let Some(engine) = &self.surface.engine {
                 let control = engine.control();
+                for id in std::mem::take(&mut self.tree.edited) {
+                    if let Some(field) = self.tree.get_mut(id).and_then(|v| v.field.as_mut()) {
+                        field.report(id, &control, true);
+                    }
+                }
                 for (id, focus) in std::mem::take(&mut self.tree.focus_requests) {
                     // A target scrolled out of sight is focused and revealed,
                     // as keyboard navigation reveals what it moves to.
