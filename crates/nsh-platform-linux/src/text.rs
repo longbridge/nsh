@@ -4552,6 +4552,15 @@ impl LinuxLayout {
     /// Sets the end of each of `clusters` (those of `line`): where the next
     /// cluster in the text starts, the line's end for the last.
     fn set_ends(line: &Line, clusters: &mut [Cluster]) {
+        // Left to right each ends where the next one starts.
+        if clusters.is_sorted_by(|a, b| a.start < b.start) {
+            let mut end = line.info.end;
+            for c in clusters.iter_mut().rev() {
+                c.end = end.max(c.start);
+                end = c.start;
+            }
+            return;
+        }
         let mut starts: Vec<u32> = clusters.iter().map(|c| c.start).collect();
         starts.sort_unstable();
         starts.dedup();
@@ -4635,6 +4644,9 @@ impl LinuxLayout {
             let d = offset.abs_diff(position.offset);
             if best.is_none_or(|b| d < b.0) {
                 best = Some((d, edge));
+            }
+            if d == 0 {
+                break;
             }
         }
         let x = best.map_or(line.info.x.0, |b| b.1);
