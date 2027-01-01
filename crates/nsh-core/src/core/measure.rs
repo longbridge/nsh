@@ -1265,7 +1265,7 @@ impl<M: TextEngine> Core<M> {
     /// not add its ancestors': modals, input accessories and the header
     /// items a native header places. A screen's drawn `header` slot (no
     /// native header, as on desktop) is a view in its screen.
-    fn own_root_view(&self, key: Key) -> bool {
+    pub(super) fn own_root_view(&self, key: Key) -> bool {
         self.is_own_root_view(&self.nodes[key as usize])
     }
 

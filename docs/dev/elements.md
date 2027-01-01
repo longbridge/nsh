@@ -77,9 +77,11 @@ sets on its own overlay). Destinations are hit tested from the last layout on ev
 also steps the scroll view or list near whose edge the pointer is. Both skip what the views around it clip under the
 pointer (`Core::shows_at`): each clip counts where it is drawn, translations and sticky pinning included, and not at all
 where the core cannot tell (a scale, a rotation, an animated value, a mirrored list's rows). Both go by the box a view
-shows as under the zooms of the scroll views around it (`Core::shown`). While a drag goes on, the
-core binds Escape in its window with every combination of modifiers, over the app's, the views' and the overlays'
-bindings.
+shows as under the zooms of the scroll views around it (`Core::shown`). The source may leave the tree
+and be released meanwhile: the drag keeps the value and goes on. When a JS element is released is up to its engine's
+collector, so nothing an app sees may follow from it: what ends a drag, and who hears a leave, goes by what is in the
+tree (`Core::in_tree`). While a drag goes on, the core binds Escape in its window with every combination of modifiers,
+over the app's, the views' and the overlays' bindings.
 
 ## WebView downloads
 

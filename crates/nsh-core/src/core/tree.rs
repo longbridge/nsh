@@ -1215,7 +1215,7 @@ impl<M: TextEngine> Core<M> {
             self.tooltip_released(id);
         }
         self.hide_cut_text(id);
-        // So does its drag preview; a drag of it ends.
+        // So does its drag preview; a drag of it goes on.
         if !self.drag.is_idle() || self.nodes[key as usize].events.contains(EventKind::Drop) {
             self.drag_released(id);
         }

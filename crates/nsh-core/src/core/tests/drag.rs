@@ -312,19 +312,163 @@ fn a_destination_released_mid_drag_is_not_dropped_on() {
     assert!(!events.iter().any(|e| e.0 == 8), "{events:?}");
 }
 
+/// The ways view `id` leaves the tree, by when the JS engine frees its
+/// element: once it is out of it, much later (never, here), and at once.
+fn leaves(id: NodeId) -> [Vec<Op>; 3] {
+    let remove = || Op::Remove {
+        parent: ROOT_ID,
+        child: id,
+    };
+    [
+        vec![remove()],
+        vec![remove(), Op::Release { id }],
+        vec![Op::Release { id }],
+    ]
+}
+
 #[test]
-fn the_source_released_mid_drag_ends_it() {
+fn a_drag_goes_on_without_its_source_whenever_that_is_released() {
+    use PointerType::Mouse;
+    for ops in leaves(2) {
+        let mut c = board();
+        send(&mut c, TouchPhase::Start, Mouse, 10.0);
+        send(&mut c, TouchPhase::Move, Mouse, 60.0);
+        drag_events(&mut c);
+        let case = format!("{ops:?}");
+        apply(&mut c, ops);
+        // The destinations keep their places.
+        apply(
+            &mut c,
+            vec![style_op(4, &[("marginTop", StyleValue::Number(40.0))])],
+        );
+        c.commit();
+        assert!(drag_events(&mut c).is_empty(), "{case}");
+        let session = c.drag.session().expect("it goes on");
+        c.drag_tick(session);
+        send(&mut c, TouchPhase::Move, Mouse, 70.0);
+        send(&mut c, TouchPhase::End, Mouse, 70.0);
+        let over = (8, EventKind::DragOver, 30.0);
+        let drop = (8, EventKind::Drop, 30.0);
+        assert_eq!(drag_events(&mut c), [over, drop], "{case}");
+        assert!(c.drag.session().is_none() && c.drag.escape_window().is_none());
+    }
+}
+
+#[test]
+fn a_press_on_a_source_that_left_starts_no_drag() {
+    use PointerType::Mouse;
+    for ops in leaves(2) {
+        let mut c = board();
+        send(&mut c, TouchPhase::Start, Mouse, 10.0);
+        apply(&mut c, ops);
+        c.commit();
+        send(&mut c, TouchPhase::Move, Mouse, 60.0);
+        assert!(c.drag.session().is_none());
+        assert!(drag_events(&mut c).is_empty());
+    }
+}
+
+#[test]
+fn a_destination_that_left_hears_no_leave() {
+    use PointerType::Mouse;
+    for ops in leaves(4) {
+        let mut c = board();
+        send(&mut c, TouchPhase::Start, Mouse, 10.0);
+        // Over 4, past 8 in it.
+        send(&mut c, TouchPhase::Move, Mouse, 110.0);
+        assert_eq!(drag_events(&mut c)[0], (4, EventKind::DragEnter, 0.0));
+        apply(&mut c, ops);
+        c.commit();
+        send(&mut c, TouchPhase::Move, Mouse, 120.0);
+        send(&mut c, TouchPhase::End, Mouse, 120.0);
+        assert!(drag_events(&mut c).is_empty());
+    }
+}
+
+#[test]
+fn a_destination_is_asked_once_it_is_in_the_tree() {
+    use StyleValue::Number;
     let mut c = board();
     use PointerType::Mouse;
     send(&mut c, TouchPhase::Start, Mouse, 10.0);
     send(&mut c, TouchPhase::Move, Mouse, 60.0);
-    drag_events(&mut c);
-    apply(&mut c, vec![Op::Release { id: 2 }]);
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let count = {
+        let asked = asked.clone();
+        move || asked.load(std::sync::atomic::Ordering::Relaxed)
+    };
+    // As JS mounts one: it listens before it is put in the tree.
+    let mut ops = vec![
+        Op::Create {
+            id: 12,
+            tag: Tag::View,
+        },
+        style_op(12, &[("height", Number(100.0))]),
+        Op::SetProp {
+            id: 12,
+            prop: Prop::CanDrop(Some(CanDrop::new(move |_: &DragValue| {
+                asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                true
+            }))),
+        },
+    ];
+    ops.extend(listen(12, &DESTINATION));
+    apply(&mut c, ops);
     c.commit();
-    assert_eq!(drag_events(&mut c), [(8, EventKind::DragLeave, 0.0)]);
-    assert!(c.drag.escape_window().is_none());
-    send(&mut c, TouchPhase::End, Mouse, 60.0);
-    assert!(drag_events(&mut c).is_empty());
+    let session = c.drag.session().unwrap();
+    c.drag_tick(session);
+    assert_eq!(count(), 0, "not while it is out of it");
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: ROOT_ID,
+            child: 12,
+            before: None,
+        }],
+    );
+    c.commit();
+    c.drag_tick(session);
+    drag_events(&mut c);
+    send(&mut c, TouchPhase::Move, Mouse, 250.0);
+    send(&mut c, TouchPhase::End, Mouse, 251.0);
+    assert_eq!(count(), 1);
+    assert!(drag_events(&mut c).contains(&(12, EventKind::Drop, 11.0)));
+}
+
+#[test]
+fn a_drag_ends_as_the_dialog_it_started_in_goes() {
+    use StyleValue::Number;
+    for next in ["tick", "move", "release"] {
+        for ops in leaves(30) {
+            let mut c = core();
+            add(&mut c, 30, Tag::Modal, ROOT_ID, &[]);
+            add(&mut c, 2, Tag::View, 30, &[("height", Number(40.0))]);
+            add(&mut c, 4, Tag::View, 30, &[("height", Number(100.0))]);
+            let mut wanted = listen(4, &DESTINATION);
+            wanted.push(Op::SetProp {
+                id: 2,
+                prop: Prop::DragValue(Some(DragValue::new("bot"))),
+            });
+            apply(&mut c, wanted);
+            c.commit();
+            send(&mut c, TouchPhase::Start, PointerType::Mouse, 10.0);
+            send(&mut c, TouchPhase::Move, PointerType::Mouse, 60.0);
+            assert_eq!(drag_events(&mut c)[0], (4, EventKind::DragEnter, 0.0));
+            apply(&mut c, ops);
+            c.commit();
+            match next {
+                "tick" => {
+                    let session = c.drag.session().expect("until it looks again");
+                    c.drag_tick(session);
+                }
+                "move" => send(&mut c, TouchPhase::Move, PointerType::Mouse, 70.0),
+                _ => send(&mut c, TouchPhase::End, PointerType::Mouse, 60.0),
+            }
+            assert!(c.drag.session().is_none());
+            assert!(c.drag.escape_window().is_none());
+            assert!(drag_events(&mut c).is_empty());
+        }
+    }
 }
 
 #[test]
